@@ -1,0 +1,53 @@
+{
+  "threads": [
+    {
+      "id": "c-39470001",
+      "title": "The release cadence",
+      "kind": "conversation",
+      "state": "open",
+      "updated_at": "20261223T160500Z",
+      "projects": [
+        "demo",
+        "example-repo"
+      ],
+      "hits": [
+        {
+          "decision": {
+            "id": "dec-3947-0002",
+            "at": "20261223T160000Z",
+            "line": "Release every two weeks.",
+            "by": "deputy",
+            "message": "req-3947-0003",
+            "issue": "demo#12",
+            "replaces": {
+              "thread": "q-0badc0de",
+              "id": "dec-3947-0001"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "q-0badc0de",
+      "title": "How often do we release?",
+      "kind": "question",
+      "state": "answered",
+      "updated_at": "20261201T090000Z",
+      "hits": [
+        {
+          "decision": {
+            "id": "dec-3947-0001",
+            "at": "20261201T090000Z",
+            "line": "Release every week.",
+            "by": "owner",
+            "replaced_by": {
+              "thread": "c-39470001",
+              "id": "dec-3947-0002"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "days": []
+}

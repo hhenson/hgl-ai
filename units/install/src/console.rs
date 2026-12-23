@@ -1,6 +1,6 @@
 //! The parts of `install console FILE` that need no root (hgl-ai#3931). The console has a
 //! login of its own, under which no agent runs: only there does the owner's sign-in prove
-//! who asks. That login makes and keeps the key; the hub's login gets its public half.
+//! who asks. That login makes and keeps the key. Root keeps its public half.
 use crate::{
     client::Host,
     files, hub, linux,
@@ -68,14 +68,18 @@ pub fn key(home: &Path) -> Result<String> {
     Ok(key.public_key())
 }
 
-/// Take the public half in place of a key of the hub's login, whose console stops for good.
-/// `apply` then tells the hub.
+/// Root keeps the public half now: give up the key of the hub's login, whose console stops
+/// for good. `apply` then tells the hub.
 pub fn hand_over(
     host: &Host,
     given: &Handover,
     control: impl Fn(&[&str]) -> Result<String>,
 ) -> Result<()> {
     let key = hub::public_key(&given.key)?;
+    ensure!(
+        hub::apart(&host.home, NAME)? == Some(key),
+        "root has not kept this key as the console's"
+    );
     if host.tables.contains_key("install") {
         let logins = host.settings()?.logins;
         let agent = logins.iter().find(|(_, login)| login.user == given.login);
@@ -97,13 +101,6 @@ pub fn hand_over(
         "the console of this login does not stop"
     );
     let dir = host.credentials();
-    let path = dir.join(format!("{NAME}.pub"));
-    let old = host.managed.read(&path)?;
-    let text = format!("{key}\n");
-    if old.as_ref() != Some(&text) {
-        host.managed.write(&path, &text, old.as_deref())?;
-        report!("the hub's login has the public half of the console's key");
-    }
     let whole = dir.join(KEY);
     if host.managed.read(&whole)?.is_some() {
         host.managed.remove_temp(&whole)?;
@@ -119,6 +116,18 @@ fn settings(home: &Path, given: &Files) -> Result<toml::Table> {
         Ok(path.to_str().context("a path is not UTF-8")?.into())
     };
     let mut table = given.settings.clone();
+    // Its key is the one that may ask, once it is let (`hub::ASK_NOTHING`).
+    let users = table.get("sign_in").and_then(|s| s.get("users"));
+    ensure!(
+        users.and_then(|u| u.as_array()).is_some_and(|all| {
+            !all.is_empty()
+                && all
+                    .iter()
+                    .all(|u| u.get("email").is_some_and(|e| e.is_str()))
+        }),
+        "settings.sign_in names no user: under a login of its own the console has a sign-in. \
+         For a page that is only read, install stage takes it under the hub's login"
+    );
     let mut hub = toml::Table::new();
     hub.insert("url".into(), given.url.clone().into());
     hub.insert("credential".into(), text(home.join(KEY))?);
@@ -127,17 +136,15 @@ fn settings(home: &Path, given: &Files) -> Result<toml::Table> {
         table.insert("hub".into(), hub.into()).is_none(),
         "settings may not name the hub: {known}"
     );
-    if let Some(sign_in) = table.get_mut("sign_in") {
-        let sign_in = sign_in
-            .as_table_mut()
-            .context("settings.sign_in is no table")?;
-        ensure!(
-            sign_in
-                .insert("dir".into(), text(home.join(SIGN_IN))?)
-                .is_none(),
-            "settings.sign_in may not have dir: {known}"
-        );
-    }
+    let sign_in = table.get_mut("sign_in").and_then(|s| s.as_table_mut());
+    let dir = text(home.join(SIGN_IN))?;
+    ensure!(
+        sign_in
+            .context("no sign_in")?
+            .insert("dir".into(), dir)
+            .is_none(),
+        "settings.sign_in may not have dir: {known}"
+    );
     Ok(toml::Table::from_iter([(NAME.to_owned(), table.into())]))
 }
 
@@ -150,9 +157,7 @@ pub fn check(home: &Path, given: &Files) -> Result<()> {
 pub async fn files(home: &Path, given: &Files) -> Result<()> {
     let table = settings(home, given)?;
     let managed = own(home)?;
-    if table[NAME].get("sign_in").is_some() {
-        files::child_dir(&files::directory(home, false)?, SIGN_IN, true)?;
-    }
+    files::child_dir(&files::directory(home, false)?, SIGN_IN, true)?;
     let text = toml::to_string(&table)?;
     let path = home.join(HOST_FILE);
     let old = managed.read(&path)?;
@@ -239,6 +244,8 @@ mod tests {
     use super::*;
     use crate::sys::Output;
 
+    const USERS: &str = "[sign_in]\nusers = [{ email = 'o@example.com' }]\n";
+
     fn files(settings: &str) -> Files {
         Files {
             url: "nats://192.0.2.1:4222".into(),
@@ -249,7 +256,7 @@ mod tests {
     #[test]
     fn the_places_of_the_key_and_the_sign_in_are_not_the_owners_to_name() {
         let home = Path::new("/var/lib/c");
-        let table = settings(home, &files("port = 900\n[sign_in]\nusers = []")).unwrap();
+        let table = settings(home, &files(&format!("port = 900\n{USERS}"))).unwrap();
         let of = &table["console"];
         assert_eq!(of["port"].as_integer(), Some(900));
         assert_eq!(
@@ -258,14 +265,16 @@ mod tests {
         );
         assert_eq!(of["sign_in"]["dir"].as_str(), Some("/var/lib/c/sign-in"));
         for bad in [
-            "[hub]\nurl = 'x'",
-            "[sign_in]\ndir = '/home/agent'",
+            &format!("{USERS}dir = '/home/agent'"),
+            &format!("{USERS}[hub]\nurl = 'x'"),
+            // Without a user nobody would be who asks.
+            "port = 900",
             "sign_in = 1",
+            "sign_in = { users = [] }",
+            "sign_in = { users = [{ handle = 'x' }] }",
         ] {
             assert!(check(home, &files(bad)).is_err(), "{bad}");
         }
-        let table = settings(home, &files("port = 900")).unwrap();
-        assert!(table["console"].get("sign_in").is_none());
     }
 
     #[test]

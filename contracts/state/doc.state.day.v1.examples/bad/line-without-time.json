@@ -1,0 +1,16 @@
+{
+  "day": "2026-12-22",
+  "folded": {
+    "place": 130412,
+    "id": "evt-3948-0001"
+  },
+  "lines": [
+    {
+      "kind": "landing",
+      "text": "A build that fails names its step.",
+      "repo": "demo",
+      "issue": 12,
+      "pr": 40
+    }
+  ]
+}

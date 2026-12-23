@@ -47,6 +47,7 @@ fn setup() -> Result<(OwnedDir, Profile, Paths, PathBuf)> {
         memory_mib: 128,
         file_mib: 256,
         reload_seconds: 30,
+        reload_check_ms: 100,
         other_hosts: vec![],
         remove_hosts: vec![],
     };
@@ -1380,11 +1381,38 @@ async fn the_consoles_key_goes_to_its_own_login_and_still_asks_nothing() -> Resu
         login: "page".into(),
         key: key.into(),
     };
+    // What root keeps. A file of the hub's login says nothing.
+    let by_root = p.home.join("by-root");
+    DirBuilder::new().mode(0o755).create(&by_root)?;
+    let kept = by_root.join("console.pub");
+    let keep = |key: &str| -> Result<()> {
+        fs::write(&kept, format!("{key}\n"))?;
+        Ok(fs::set_permissions(
+            &kept,
+            fs::Permissions::from_mode(0o644),
+        )?)
+    };
     {
         let host = crate::client::Host::open_at(p.home.clone(), false)?;
         let seed = given.keypair().seed()?;
         assert!(console::hand_over(&host, &handover(&seed), control).is_err());
+        let own = creds.join("console.pub");
+        fs::write(&own, format!("{key}\n"))?;
+        assert_eq!(host.apart("console")?, None);
+        fs::remove_file(own)?;
+        assert!(console::hand_over(&host, &handover(&key), control).is_err());
+        let agents = Credential::generate("console")?.public_key();
+        keep(&agents)?;
+        assert!(console::hand_over(&host, &handover(&key), control).is_err());
         assert!(runs.get() && creds.join("console.cred").exists());
+        keep(&key)?;
+        for (path, mode) in [(&kept, 0o664), (&by_root, 0o777)] {
+            let before = path.metadata()?.permissions();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+            let said = host.apart("console").unwrap_err().to_string();
+            assert!(said.contains("only root can change"), "{said}");
+            fs::set_permissions(path, before)?;
+        }
         console::hand_over(&host, &handover(&key), control)?;
         console::hand_over(&host, &handover(&key), control)?;
     }
@@ -1431,7 +1459,7 @@ async fn the_consoles_key_goes_to_its_own_login_and_still_asks_nothing() -> Resu
     // Its settings, where only it reads them, and its key on the hub.
     let files = Files {
         url: manager.url(),
-        settings: toml::from_str("port = 900\n[sign_in]\nusers = []")?,
+        settings: toml::from_str("port = 900\n[sign_in]\nusers = [{ email = 'o@example.com' }]")?,
     };
     console::files(&own, &files).await?;
     assert_eq!(own.join("host.toml").metadata()?.mode() & 0o7777, 0o600);
@@ -1449,6 +1477,7 @@ async fn the_consoles_key_goes_to_its_own_login_and_still_asks_nothing() -> Resu
         assert!(console::files(&own, &files).await.is_err());
         let again = console::key(&own)?;
         assert_ne!(again, key);
+        keep(&again)?;
         console::hand_over(&host, &handover(&again), control)?;
     }
     run(&p, &manager, Mode::Apply).await?;

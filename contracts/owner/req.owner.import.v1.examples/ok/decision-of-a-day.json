@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "req-3948-0020",
+    "kind": "req.owner.import",
+    "v": 1,
+    "time": "20261223T170000Z",
+    "sender": "operator",
+    "until": "20261223T170200Z"
+  },
+  "body": {
+    "decision": {
+      "id": "dec-3948-0002",
+      "at": "20261203T140000Z",
+      "line": "No release in the last week of the year.",
+      "by": "seat-a",
+      "link": "https://forge.example/demo/issues/7#issuecomment-901",
+      "day": "2026-12-03"
+    }
+  }
+}

@@ -1,0 +1,283 @@
+//! A scripted `tree list`, the memory hub and scripted time: no program starts
+//! and no disk is measured.
+use super::*;
+use kit::{
+    Clock,
+    testing::player::{PLAYED_HOST, Player},
+};
+
+type Answer = oneshot::Sender<Result<Said, Fault>>;
+
+/// Each listing waits for its answer.
+struct Play {
+    asks: mpsc::UnboundedSender<Answer>,
+    free: Mutex<Option<u64>>,
+}
+
+#[async_trait::async_trait]
+impl Look for Play {
+    async fn list(&self) -> Result<Said, Fault> {
+        let (answer, said) = oneshot::channel();
+        self.asks.send(answer).unwrap();
+        said.await.unwrap_or(Err("was killed".into()))
+    }
+
+    async fn free(&self, work: &Path) -> Option<u64> {
+        assert_eq!(work, Path::new("/work"));
+        *self.free.lock().unwrap()
+    }
+}
+
+struct T {
+    p: Player,
+    dir: tempfile::TempDir,
+    tuning: tuning::Shown,
+    play: Arc<Play>,
+    asked: mpsc::UnboundedReceiver<Answer>,
+    room: Room,
+}
+
+impl T {
+    fn new() -> Self {
+        let paths = [PathBuf::from("../../contracts")];
+        let p = Player::new(&paths).unwrap();
+        let bus = Bus {
+            hub: p.connect(&p.identity("bridge")),
+            contracts: Arc::new(Mutex::new(Contracts::open(&paths).unwrap())),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        std::fs::write(&file, "[tree]\nwork_root = '/work'\n").unwrap();
+        let (asks, asked) = mpsc::unbounded_channel();
+        let free = Mutex::new(Some(41_999_999_999));
+        let play = Arc::new(Play { asks, free });
+        let tuning = tuning::Shown::default();
+        let room = Room::of(&bus, PLAYED_HOST, Some(file), &tuning, play.clone());
+        Self {
+            p,
+            dir,
+            tuning,
+            play,
+            asked,
+            room,
+        }
+    }
+
+    async fn answer(&mut self, exit: i32, result: Value) {
+        let answer = self.asked.recv().await.unwrap();
+        let _ = answer.send(Ok(Said { exit, result }));
+    }
+
+    /// The task has gone as far as it can, and asks for no listing.
+    async fn quiet(&mut self) {
+        settle().await;
+        assert!(self.asked.try_recv().is_err(), "a listing is asked for");
+    }
+
+    /// No listing is asked for until `seconds` from now, and then one is.
+    async fn asks_after(&mut self, seconds: i64) {
+        self.quiet().await;
+        self.advance(seconds - 1);
+        self.quiet().await;
+        self.advance(1);
+        settle().await;
+        assert!(!self.asked.is_empty(), "no listing is asked for");
+    }
+
+    fn advance(&self, seconds: i64) {
+        self.p.clock.advance(chrono::Duration::seconds(seconds));
+    }
+
+    fn events(&self) -> Vec<Message> {
+        let stored = self.p.hub.stored().into_iter();
+        let of = stored.filter(|s| s.subject == "evt.bridge.host");
+        of.map(|s| s.decode().unwrap()).collect()
+    }
+
+    fn shows(&self, level: &str, what: &str) {
+        let line = self.room.check().line();
+        assert!(line.starts_with(level) && line.contains(what), "{line}");
+    }
+}
+
+async fn settle() {
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// A row as `tree list` has it, with what the event leaves out.
+fn row(key: &str, kind: &str, more: Value) -> Value {
+    let mut row = json!({"host":PLAYED_HOST,"key":format!("{PLAYED_HOST}={key}"),"kind":kind,
+        "path":format!("/work/{key}"),"branch":null,"created_at":"20261218T160000Z","age_secs":60});
+    let row_of = row.as_object_mut().unwrap();
+    row_of.extend(more.as_object().unwrap().clone());
+    row
+}
+
+fn listing() -> Value {
+    let task = json!({"repo":"demo","issue":12});
+    let user = json!({"kind":"build","build":"20261219-090500-ab12cd"});
+    json!([
+        row(
+            "demo",
+            "main",
+            json!({"repo":"demo","size_bytes":4_200,"build_bytes":1_900})
+        ),
+        row(
+            "demo=12",
+            "task",
+            json!({"task":task,"review":false,"size_bytes":912,"build_bytes":null})
+        ),
+        row(
+            "demo=12=gate",
+            "gate",
+            json!({"task":task,"review":true,"user":user,"size_bytes":470,"build_bytes":231})
+        ),
+    ])
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_event_has_the_free_room_and_each_tree_without_its_path() {
+    let mut t = T::new();
+    t.shows("ok", "nothing yet");
+    t.answer(0, listing()).await;
+    settle().await;
+    let task = json!({"repo":"demo","issue":12});
+    let key = |key: &str| format!("{PLAYED_HOST}={key}");
+    let expected = json!({"host":PLAYED_HOST,"work_root_free_gb":41,"free_measured":true,"trees":[
+        {"key":key("demo"),"kind":"main","repo":"demo","size_bytes":4_200,"build_bytes":1_900},
+        {"key":key("demo=12"),"kind":"task","task":task,"review":false,
+            "size_bytes":912,"build_bytes":null},
+        {"key":key("demo=12=gate"),"kind":"gate","task":task,"review":true,
+            "user":{"kind":"build","build":"20261219-090500-ab12cd"},
+            "size_bytes":470,"build_bytes":231}]});
+    let events = t.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].body, expected);
+    let at = utc_stamp(t.p.clock.now());
+    t.shows("ok", &format!("last published: {at}"));
+
+    // Room that is not known is 0, and says so. A host can have no trees.
+    *t.play.free.lock().unwrap() = None;
+    t.asks_after(600).await;
+    t.answer(0, json!([])).await;
+    settle().await;
+    let expected =
+        json!({"host":PLAYED_HOST,"work_root_free_gb":0,"free_measured":false,"trees":[]});
+    assert_eq!(t.events()[1].body, expected);
+    t.shows("warn", "free room of the work root is not known");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_listing_publishes_nothing_and_the_next_beat_tries_again() {
+    let mut t = T::new();
+    t.answer(0, listing()).await;
+    settle().await;
+    let first = utc_stamp(t.p.clock.now());
+    let mut foreign = listing();
+    foreign[1]["host"] = json!("elsewhere");
+    let mut pathless = listing();
+    pathless[1].as_object_mut().unwrap().remove("path");
+    let failed = json!({"code":"tree","error":"private words"});
+    let mut wait = 600;
+    for (exit, result, why) in [
+        (1, failed, "tree list failed: tree"),
+        (2, Value::Null, "tree list failed with exit 2"),
+        (0, Value::Null, "invalid answer"),
+        (0, pathless, "invalid answer"),
+        (0, foreign, "of another host"),
+    ] {
+        t.asks_after(wait).await;
+        t.answer(exit, result).await;
+        settle().await;
+        t.shows("warn", why);
+        t.shows("warn", &format!("last published: {first}"));
+        assert!(!t.room.check().line().contains("private"));
+        assert_eq!(t.events().len(), 1, "{why}");
+        wait = 30;
+    }
+    t.asks_after(30).await;
+    t.answer(0, listing()).await;
+    settle().await;
+    assert_eq!(t.events().len(), 2);
+    t.shows("ok", "last published");
+    t.asks_after(600).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_listing_that_does_not_end_is_the_only_one_and_health_says_so() {
+    let mut t = T::new();
+    let answer = t.asked.recv().await.unwrap();
+    let since = utc_stamp(t.p.clock.now());
+    t.advance(599);
+    t.quiet().await;
+    t.shows("ok", "nothing yet");
+    t.advance(1);
+    t.quiet().await;
+    t.shows("warn", &format!("tree list runs since {since}"));
+    t.advance(6000);
+    t.quiet().await;
+    assert!(t.events().is_empty());
+    let result = listing();
+    let _ = answer.send(Ok(Said { exit: 0, result }));
+    settle().await;
+    assert_eq!(t.events().len(), 1);
+    t.shows("ok", "last published");
+    // The next is as long after its end as any.
+    t.asks_after(600).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_event_that_the_hub_did_not_confirm_goes_again_without_a_new_listing() {
+    let mut t = T::new();
+    t.p.hub.cut("evt.bridge.host", 0);
+    t.answer(0, listing()).await;
+    t.quiet().await;
+    t.shows("warn", "not confirmed");
+    assert!(t.events().is_empty());
+    t.advance(30);
+    t.quiet().await;
+    assert_eq!(t.events().len(), 1);
+    t.shows("ok", "last published");
+}
+
+/// As an older `tree` gives them: the event's contract needs the figure.
+#[tokio::test(start_paused = true)]
+async fn an_event_that_the_contract_refuses_waits_for_the_next_interval() {
+    let mut t = T::new();
+    let mut old = listing();
+    old[1].as_object_mut().unwrap().remove("build_bytes");
+    t.answer(0, old).await;
+    settle().await;
+    t.shows("warn", "not published: invalid evt.bridge.host.v1");
+    assert!(t.events().is_empty());
+    t.asks_after(600).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_interval_and_the_work_root_are_taken_without_a_restart() {
+    let mut t = T::new();
+    t.answer(0, listing()).await;
+    settle().await;
+    let tuning = Tuning {
+        host_every_s: 5,
+        ..Default::default()
+    };
+    t.tuning.set(tuning, None);
+    t.asks_after(5).await;
+    t.answer(0, listing()).await;
+    settle().await;
+
+    let file = t.dir.path().join("host.toml");
+    std::fs::write(&file, "[tree]\nhost = 'one'\n").unwrap();
+    t.advance(5);
+    t.quiet().await;
+    t.shows("warn", "no [tree] work_root");
+    std::fs::write(&file, "[tree]\nwork_root = '/work'\n").unwrap();
+    t.asks_after(5).await;
+}

@@ -1,0 +1,149 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "req.owner.find: a search of the owner's threads and of the lines of the day, or the messages around a place in one thread (hgl-ai#3948; design/v3/9-chat.md, \"Search\"). New: v2 searches titles only (`thread list --search`). Exactly one of the two forms. In a search every field narrows the result, and no field at all is the list by time, the newest first. The reply is `done` with find-result.v1 as its value, or `refused` with the reason. It changes nothing.",
+  "type": "object",
+  "properties": {
+    "words": {
+      "description": "search: every word must be there, in any order, also inside a longer word. Words in double quotes are one phrase.",
+      "type": "string",
+      "minLength": 1
+    },
+    "from": {
+      "description": "search: from this time on.",
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+    },
+    "to": {
+      "description": "search: before this time.",
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+    },
+    "around": {
+      "description": "search: the list around this time.",
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+    },
+    "projects": {
+      "description": "search: threads about one of these repositories at least.",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"
+      }
+    },
+    "changes": {
+      "description": "search: threads with a change of one of these kinds at least: `changes.kind` of doc.owner.thread.v1.",
+      "type": "array",
+      "items": {
+        "$ref": "doc.owner.thread.v1.schema.json#/properties/changes/items/properties/kind"
+      }
+    },
+    "decided": {
+      "description": "search: true for decisions only.",
+      "type": "boolean"
+    },
+    "via": {
+      "description": "search: threads with a message that was said there.",
+      "$ref": "doc.owner.thread.v1.schema.json#/properties/messages/items/properties/via"
+    },
+    "limit": {
+      "description": "search: at most so many rows. Absent: the unit's setting, which also bounds it.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "thread": {
+      "description": "place: the thread's id.",
+      "type": "string",
+      "pattern": "^[qc]-[0-9a-f]{8}$"
+    },
+    "message": {
+      "description": "place: the message's id, as a hit gives it.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$"
+    },
+    "before": {
+      "description": "place: how many messages before it. Absent: the unit's setting, which also bounds it.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "after": {
+      "description": "search: `next` of the reply before, for the rows after it. place: how many messages after it, as `before`.",
+      "type": [
+        "string",
+        "integer"
+      ],
+      "minLength": 1,
+      "minimum": 0
+    }
+  },
+  "oneOf": [
+    {
+      "description": "A search.",
+      "properties": {
+        "thread": {
+          "description": "Not here.",
+          "enum": []
+        },
+        "message": {
+          "description": "Not here.",
+          "enum": []
+        },
+        "before": {
+          "description": "Not here.",
+          "enum": []
+        },
+        "after": {
+          "type": "string"
+        }
+      }
+    },
+    {
+      "description": "A place in a thread.",
+      "required": [
+        "thread",
+        "message"
+      ],
+      "properties": {
+        "words": {
+          "description": "Not here.",
+          "enum": []
+        },
+        "from": {
+          "description": "Not here.",
+          "enum": []
+        },
+        "to": {
+          "description": "Not here.",
+          "enum": []
+        },
+        "around": {
+          "description": "Not here.",
+          "enum": []
+        },
+        "projects": {
+          "description": "Not here.",
+          "enum": []
+        },
+        "changes": {
+          "description": "Not here.",
+          "enum": []
+        },
+        "decided": {
+          "description": "Not here.",
+          "enum": []
+        },
+        "via": {
+          "description": "Not here.",
+          "enum": []
+        },
+        "limit": {
+          "description": "Not here.",
+          "enum": []
+        },
+        "after": {
+          "type": "integer"
+        }
+      }
+    }
+  ]
+}
