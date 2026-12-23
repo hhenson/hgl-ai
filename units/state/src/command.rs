@@ -15,7 +15,7 @@ pub(crate) const WAYS: &[&str] = &["rebuild"];
 const USAGE: &str = "status [REPO#N] | state get KEY | \
     state override [WAY ITEM --reason REASON [--thread ID] [--id ID]]";
 
-pub async fn rules(hub: &dyn Hub, name: &str) -> Result<Option<i64>> {
+pub async fn rules(hub: &dyn Hub, name: &str) -> Result<Option<Value>> {
     let Some(doc) = hub.doc_get(name).await? else {
         return Ok(None);
     };
@@ -23,7 +23,12 @@ pub async fn rules(hub: &dyn Hub, name: &str) -> Result<Option<i64>> {
         schema::accepts("doc.rules.v2", &doc.value),
         "invalid rules document"
     );
-    let s = text(&doc.value["timeline_kept"]).trim();
+    Ok(Some(doc.value))
+}
+
+/// How many seconds the rules keep a timeline after its task ends.
+fn kept(rules: &Value) -> i64 {
+    let s = text(&rules["timeline_kept"]).trim();
     let (n, scale) = match s.as_bytes().last() {
         Some(b's') => (&s[..s.len() - 1], 1),
         Some(b'm') => (&s[..s.len() - 1], 60),
@@ -31,11 +36,11 @@ pub async fn rules(hub: &dyn Hub, name: &str) -> Result<Option<i64>> {
         Some(b'd') => (&s[..s.len() - 1], 86400),
         _ => (s, 1),
     };
-    Ok(Some(if n.is_empty() {
+    if n.is_empty() {
         0
     } else {
         n.parse::<i64>().unwrap_or(i64::MAX).saturating_mul(scale)
-    }))
+    }
 }
 
 fn check_unit_part(first: &Value, part: &Value, n: u64) -> Result<()> {
@@ -52,7 +57,48 @@ fn check_unit_part(first: &Value, part: &Value, n: u64) -> Result<()> {
     Ok(())
 }
 
+/// Why an ended task's timeline is no longer shown, in words for a person.
+/// `first` is the timeline's first part.
+async fn expired(hub: &dyn Hub, first: &Value) -> Result<Option<String>> {
+    let Some(done) = parse_stamp(text(&first["done_at"])) else {
+        return Ok(None);
+    };
+    let Some(rules) = rules(hub, "doc.rules.rules").await? else {
+        return Ok(None);
+    };
+    if (hub.clock().now() - done).num_seconds() < kept(&rules) {
+        return Ok(None);
+    }
+    let rule = match rules["timeline_kept"].as_str() {
+        Some(s) => format!(
+            "the rules keep it for {} after a task ends (timeline_kept)",
+            single_line(s.trim(), 64)
+        ),
+        None => "the rules set no time to keep it after a task ends (timeline_kept)".into(),
+    };
+    Ok(Some(format!(
+        "the timeline of {}#{} is no longer kept: the task ended at {} and {rule}",
+        single_line(text(&first["repo"]), 128),
+        first["issue"],
+        text(&first["done_at"]),
+    )))
+}
+
 async fn get(hub: &dyn Hub, key: &str) -> Result<hgl_ai_kit::Doc> {
+    let (doc, root) = read(hub, key).await?;
+    if key
+        .strip_prefix("doc.state.")
+        .unwrap_or(key)
+        .starts_with("timeline.")
+        && let Some(why) = expired(hub, &root.as_ref().unwrap_or(&doc).value).await?
+    {
+        bail!(why)
+    }
+    Ok(doc)
+}
+
+/// The document, and the first part if the key names a later one.
+async fn read(hub: &dyn Hub, key: &str) -> Result<(hgl_ai_kit::Doc, Option<hgl_ai_kit::Doc>)> {
     let name = key.strip_prefix("doc.state.").unwrap_or(key);
     ensure!(
         matches!(
@@ -87,14 +133,7 @@ async fn get(hub: &dyn Hub, key: &str) -> Result<hgl_ai_kit::Doc> {
     } else {
         None
     };
-    if name.starts_with("timeline.")
-        && let Some(done) = parse_stamp(text(&root.as_ref().unwrap_or(&doc).value["done_at"]))
-        && let Some(kept) = rules(hub, "doc.rules.rules").await?
-        && (hub.clock().now() - done).num_seconds() >= kept
-    {
-        bail!("timeline expired")
-    }
-    Ok(doc)
+    Ok((doc, root))
 }
 // doc.rules.v2 supplies queue_priority but not v2's github.repos list.
 // Use repository name for otherwise equal, unranked creation instants.
@@ -242,11 +281,37 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
         ["status", task] => {
             let (repo, issue) = task.rsplit_once('#').context("expected REPO#N")?;
             let key = format!("timeline.{}.{}", token(repo), issue.parse::<u64>()?);
-            let first = get(hub, &key).await?.value;
+            let first = read(hub, &key).await?.0.value;
+            // The timeline is no record, but the task's own document stays.
+            if let Some(why) = expired(hub, &first).await? {
+                let mut task = read(hub, &key.replacen("timeline", "task", 1))
+                    .await?
+                    .0
+                    .value;
+                mask(&mut task);
+                let mut line = format!(
+                    "{}#{} {} {}",
+                    text(&task["repo"]),
+                    task["issue"],
+                    text(&task["state"]["name"]),
+                    text(&task["state"]["since"])
+                );
+                if let Some(pr) = task["pr"]["number"].as_u64() {
+                    line += &format!(" PR #{pr}");
+                }
+                if let Some(place) = task["landed"]["place"].as_u64() {
+                    line += &format!(" landed at EVT/{place}");
+                }
+                return Ok(Done::new(
+                    json!({"task":task,"timeline":null,"why":why}),
+                    format!("{}\n{why}\n", single_line(&line, 512)),
+                ));
+            }
             let mut history = rows(&first["rows"]).to_vec();
             for p in 2..=first["parts"].as_u64().unwrap_or(1) {
-                history
-                    .extend_from_slice(rows(&get(hub, &format!("{key}.{p}")).await?.value["rows"]));
+                history.extend_from_slice(rows(
+                    &read(hub, &format!("{key}.{p}")).await?.0.value["rows"],
+                ));
             }
             let mut lines = String::new();
             for r in &history {

@@ -15,7 +15,8 @@ identity alone. If no answer comes, ask again with the printed ID.
 
 A task is in the queue only with the label `ready`. `priority` only orders it
 (hgl-ai#3604); in v2 it was enough alone. A stored row changes at the task's
-next label event, or by `override rebuild`.
+next label event, or by `override rebuild`. A reopened issue is queued by the
+labels it kept, since the forge sends no label event for them (hgl-ai#3651).
 
 The queue follows `doc.rules.v2.queue_priority` within each priority class.
 For equal creation times outside that list, v2 used `github.repos` order.
@@ -112,7 +113,11 @@ Preserve the index and rebuild journals with the durable consumer.
 The kit has no bounded EVT scan or acceptance timestamp, so the
 index grows with history and its first hub write supplies the observation time.
 The CLI applies timeline retention using the hub clock. Expired documents
-remain in storage because the kit has no delete operation.
+remain in storage because the kit has no delete operation. The rule
+`timeline_kept` counts from the task's end; without it a timeline expires as
+the task ends. `status REPO#N` then gives the task's state and landing and
+says why its timeline is not shown (hgl-ai#3665). With `--json` that is an
+object with `task`, `timeline` (null) and `why`, in place of the rows.
 
 Host `tree_inventory` keeps all heartbeat rows without paths. The v1
 `trees` field keeps main trees even when idle. Tasks and copies need
