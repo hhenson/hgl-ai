@@ -187,6 +187,9 @@ struct Row {
     // Failed turns in a row, by the worker's role.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     failures: BTreeMap<String, routing::Failures>,
+    // The implementor's last refused commit (#4243).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused_commit: Option<routing::RefusedCommit>,
 }
 
 /// Saved with the end of its step, before its park goes out.
@@ -256,6 +259,7 @@ impl Row {
             reruns: Vec::new(),
             spent: None,
             failures: BTreeMap::new(),
+            refused_commit: None,
         }
     }
 

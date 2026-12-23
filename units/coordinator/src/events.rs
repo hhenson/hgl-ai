@@ -706,10 +706,11 @@ pub(crate) struct Step {
 }
 
 /// What the implementor was asked when its turn ended on a spent allowance
-/// (#4135) or failed (#3645). Its IDs come from that end, so the request goes out again once.
+/// (#4135) or failed (#3645), or the send-back of a refused commit (#4243). Its
+/// IDs come from that event, so the request goes out once.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Resent {
-    /// The EVT place of the turn's end.
+    /// The EVT place of the turn's end, or of the commit's refusal.
     pub at: u64,
     pub kind: String,
     pub body: Value,
@@ -723,11 +724,18 @@ pub(crate) struct Resent {
     /// After a failed turn: which try in a row this is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub again: Option<usize>,
+    /// The send-back of a refused commit, and no repeat of a request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
 }
+
+/// The rule of what follows a refused commit.
+pub(crate) const COMMIT_REFUSED: &str = "commit-refused";
 
 impl Resent {
     pub fn rule(&self) -> &'static str {
         match self.again {
+            _ if self.refused => COMMIT_REFUSED,
             Some(_) => "failed-turn-again",
             None => "allowance-spent",
         }
@@ -735,6 +743,7 @@ impl Resent {
 
     fn key(&self, task: &Task) -> String {
         let cause = match self.again {
+            _ if self.refused => "refused",
             Some(_) => "failed",
             None => "quota",
         };
