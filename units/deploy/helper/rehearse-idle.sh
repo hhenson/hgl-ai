@@ -71,10 +71,18 @@ ctl stop v3-a.service hold.service
 give install-idle six 6
 has six 6
 
+# Services that no roll could use.
+sed -i 's/^Type=.*/Type=exec/' "$units/v3-a.service"
+ctl daemon-reload
+refuse 'is not Type=notify' give install-idle seven 7
+sed -i "s|^Type=.*|Type=notify|; s|^ExecStart=.*|ExecStart=/usr/bin/true|" "$units/v3-a.service"
+ctl daemon-reload
+refuse "does not start $base/program" give install-idle seven 7
+
 # Without its services it is no pair.
 rm "$units/v3-a.service" "$units/v3-b.service"
 ctl daemon-reload
-refuse "$busy" give install-idle seven 7
+refuse 'is not loaded' give install-idle seven 7
 has six 6
 
 # A helper without a manager has no pair to fill.
