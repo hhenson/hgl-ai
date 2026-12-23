@@ -1,0 +1,13 @@
+{
+  "kind": "evt.roles.ready",
+  "body": {
+    "text": "[claude] Ready for demo#12 at 0e9d8c7b6a5f4e3d2c1b0a99887766554433221f.",
+    "branch": "q12-fix",
+    "headline": ""
+  },
+  "about": {
+    "repo": "demo",
+    "issue": 12,
+    "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"
+  }
+}

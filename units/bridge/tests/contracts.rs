@@ -22,6 +22,7 @@ kit::command_player_test!();
 mod outage;
 #[path = "contracts/replies.rs"]
 mod replies;
+mod scope;
 #[path = "contracts/workers.rs"]
 mod workers;
 
@@ -278,7 +279,9 @@ fn messages(hub: &MemoryHub, kind: &str) -> Vec<Message> {
 impl H {
     async fn new(holds: Value) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let mut p = Player::new(&[contracts()]).unwrap();
+        // One identity for each service. The tests of the change to the hosts' cut over.
+        let single = scope::scoped(&contracts(), dir.path().join("single"), false);
+        let mut p = Player::new(std::slice::from_ref(&single)).unwrap();
         p.limit_reads(&unit());
         p.fixtures = Fixtures::new().doc("doc.rules.v2", "rules", rules(holds));
         let findings = p.supply_docs(&unit()).await;
@@ -295,7 +298,8 @@ impl H {
         )
         .unwrap();
         roles.answer(CLEAN).unwrap();
-        let opts = options(dir.path(), preparing(dir.path(), roles.program()));
+        let mut opts = options(dir.path(), preparing(dir.path(), roles.program()));
+        opts.contracts = single;
         Self {
             _dir: dir,
             p,

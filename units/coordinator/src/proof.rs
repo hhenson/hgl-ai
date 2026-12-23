@@ -446,6 +446,19 @@ impl Proofs {
             .is_some_and(|old| old != r);
     }
 
+    /// The NOTE place of the newest review request that went out, or 0.
+    pub fn last_request(&self) -> u64 {
+        self.requests.keys().next_back().copied().unwrap_or(0)
+    }
+
+    /// The NOTE place of the newest request to this reviewer for a visit.
+    pub fn newest_request(&self, worker: &Worker, head: &str, visit: u64) -> Option<u64> {
+        let mut newest = self.requests.iter().rev();
+        newest
+            .find(|(_, r)| r.worker == *worker && r.head == head && r.visit == visit)
+            .map(|(seq, _)| *seq)
+    }
+
     /// Whether this reviewer's receipt answers the request NOTE at this place,
     /// even one that earns no credit.
     pub fn answers(&self, request: u64, reviewer: &Seat) -> bool {
@@ -795,6 +808,15 @@ impl Checked<'_> {
         let newest = self.receipts.iter().filter(counts).map(|r| r.seq).max()?;
         let seen = self.past.iter().find(|s| s.seq == newest)?;
         Some(seen.main.clone())
+    }
+
+    /// The EVT places of the receipts whose request is at or before this NOTE
+    /// place, or not known.
+    pub fn requested_through(&self, through: u64) -> BTreeSet<u64> {
+        let past = self.past.iter();
+        past.filter(|s| s.request.is_none_or(|q| q <= through))
+            .map(|s| s.seq)
+            .collect()
     }
 
     pub fn last_finding(&self) -> Option<u64> {

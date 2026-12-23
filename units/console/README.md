@@ -1,8 +1,8 @@
 # Console
 
 One page on which the owner sees what v3 does. First slice of hgl-ai#2403 (hgl-ai#3825).
-It only reads: nothing on it acts for a user yet, and no message is sent for the page. Who
-is at it is known by a passkey, for the parts that will.
+Everybody who reaches it reads it. It sends one thing, the answer to a question, for an owner
+who signed in with a passkey.
 
 - Provides nothing of its own; the kit's `health`, and `override` with `skip` and `unskip`.
 - Consumes the documents in `unit.toml`. Of all but tasks and timelines the page is given
@@ -25,11 +25,13 @@ is at it is known by a passkey, for the parts that will.
   - Each account in short: its longest window, with a mark at the use that lasts until the
     reset at an even pace, the other windows, how many workers of open tasks are bound to
     it, and whether it is spent or is forecast to be.
+  - Each machine in short, from `doc.bridge.load`: CPU, memory and disk in use.
 - **Questions**, from `doc.owner.thread`: a card for each, with the options, what follows
   from each, which is recommended and why. Those that hold up a task come first, then the
   oldest; the first one stands beside the status. An answered one says who took the answer
-  and what came of it, and is found by its words. The page takes no answer: it does not know
-  yet who reads it (hgl-ai#3857, question 3).
+  and what came of it, and is found by its words. The login that gave it (`user`, `handle`)
+  is not in the page's data, since reading needs no sign-in. A signed-in reader answers an
+  open one on its card (below).
 - **Landed**: each day in the reader's zone, by project, with a link to the pull request.
 - **A task's story**, by its link, from `doc.state.timeline.<repo>.<n>`: the rounds, newest
   first, each step with how long it took, what it waited for before, how it ended and what
@@ -40,7 +42,11 @@ is at it is known by a passkey, for the parts that will.
 - **Health**, `#health`. Each build and test run that has not ended: for how long, how long
   it usually takes, the step that runs and what was left out as not needed. Of the steps
   that it runs, how many are done (`total_steps`). One that waits has its place in the line
-  of its host and the reason. Then each service on each host, as it was last stated.
+  of its host and the reason. Then each service on each host, as it was last stated. Then
+  each machine: all figures of its last sample, and CPU, memory and disk use over the time
+  that its document holds. A gap in a line is a time without a row. A machine whose last
+  sample is older than three times its `every_s` is silent: the page says since when, and
+  shows none of its figures of then as those of now.
 - **Accounts**, `#accounts`: each window of each account, how much is used, when it resets
   and when it is forecast to be spent.
 
@@ -64,6 +70,8 @@ Missing in the documents, asked for on hgl-ai#3825:
   A fault without a priority in its title is not marked as fixed: no document of a landed
   task has the issue's labels, and no contract has a pull request's title.
 - Whether the coordinator gives an account work now, and why not (hgl-ai#3904).
+- How full the hub's store is. Doctor's `hub store` row has it (hgl-ai#3941), but no
+  document does, and doctor needs the hub's admin key.
 - `doc.state.host`: whether a service runs now. Deploy looks at one once, after it has
   installed it, and `units` holds only that it started, without the time.
 
@@ -130,6 +138,24 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
 - Without `users` there is no sign-in, and no file is made. The health check `sign-in` says
   what is missing.
 
+## The owner's answer
+
+`POST api/threads/<id>/answer`, for a session that a passkey opened (`signin::poster`). It is
+the one thing that the page sends: `req.owner.answer` to unit owner, which checks and records
+it. The card then shows the record.
+
+- **What was tapped is what is sent:** the option by its label, also the recommended one;
+  none of them; or the owner's own words. A note can go with the first two. An answer is
+  final, so choosing and sending are two steps.
+- **Under the handle, never the email,** since the record is read without a sign-in. A user
+  without a handle cannot answer.
+- **Once:** unit owner takes one answer to an open question. Each try is a request of its
+  own, so one that got no reply within `answer_seconds` is safe to send again.
+- **A failure stays on the card** with its reason, and what was written stays in the tab, also
+  over a sign-in.
+- **The right to send it** is in the contracts. The console's key has it once the console
+  has a login of its own (hgl-ai#3931). Until then each answer fails as "not sent".
+
 ## Settings
 
 `[console]` of the host file. It is read again at each check of the hub, so no change needs a
@@ -184,6 +210,7 @@ defaults in v2's `crates/config/src/console.rs`; Apple's issuer is the origin of
 | `hub_check_seconds` | 5 | 1 to 300 | Between two checks of the hub, and before a failed read is tried again |
 | `hub_answer_seconds` | 5 | 1 to 60 | How long such a check waits for the hub's answer |
 | `beat_seconds` | 10 | 1 to 300 | Without a change until the page hears a beat |
+| `answer_seconds` | 15 | 1 to 120 | For unit owner's reply to an answer |
 
 | `[console.sign_in]` | Default | Range | |
 | --- | --- | --- | --- |

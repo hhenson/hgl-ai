@@ -9,6 +9,9 @@ The binary takes the words after `hgl-ai`, including `tree`. Its host file's
 `[tree]` table supplies `host`, absolute `work_root` and `clone_url` with a
 `{repo}` placeholder. Optional `branch_prefix` defaults to empty and
 `stale_after` to `3d`. Listing is local. Staleness uses age only.
+Each row has `size_bytes` and `build_bytes`, the size of the tree's own `build`
+directory (`null` if absent or a link). Both are measured after the place lock
+is released.
 
 Under the work root, `.tasks/<repo>#N` holds the primary tree and its
 `-test`, `-debug` and `-gate` siblings. Each directory has `src`, `build`

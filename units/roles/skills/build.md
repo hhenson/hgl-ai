@@ -1,3 +1,4 @@
+- `--headline` is required with each Ready, also in a later round: one line of at most 160 characters for the owner. It says what this lets the user do, or what no longer goes wrong, in plain words, with no unit name and no issue number. Say only what the change does. Without it, or with one that does not fit, the command fails: put it right and send again.
 - The body says what changed and what you checked, and becomes part of your Ready. The role commits and pushes your work after the turn, then asks for the build at that commit. A refused push asks for none.
 - The answer `deferred` is no result. Your say-so is no Ready either: the role makes it from the release tests of that build.
 - Send it once, when the change is complete. A build without Ready is not available to you.

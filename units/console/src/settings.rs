@@ -33,6 +33,8 @@ pub struct Tuning {
     /// Seconds without a change after which the page is told that all is well. It takes
     /// the console for lost after three of them.
     pub beat_seconds: u32,
+    /// Seconds for which unit owner's reply to an answer is awaited.
+    pub answer_seconds: u32,
 }
 
 impl Default for Tuning {
@@ -42,6 +44,7 @@ impl Default for Tuning {
             hub_check_seconds: 5,
             hub_answer_seconds: 5,
             beat_seconds: 10,
+            answer_seconds: 15,
         }
     }
 }
@@ -52,7 +55,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut u32,
 }
 
-const KEYS: [Key; 4] = [
+const KEYS: [Key; 5] = [
     Key {
         name: "landed_hours",
         range: 1..=720,
@@ -72,6 +75,11 @@ const KEYS: [Key; 4] = [
         name: "beat_seconds",
         range: 1..=300,
         slot: |t| &mut t.beat_seconds,
+    },
+    Key {
+        name: "answer_seconds",
+        range: 1..=120,
+        slot: |t| &mut t.answer_seconds,
     },
 ];
 
@@ -118,6 +126,10 @@ impl Tuning {
 
     pub fn beat(&self) -> Duration {
         Duration::from_secs(self.beat_seconds.into())
+    }
+
+    pub fn answer(&self) -> Duration {
+        Duration::from_secs(self.answer_seconds.into())
     }
 
     fn shown(mut self) -> String {

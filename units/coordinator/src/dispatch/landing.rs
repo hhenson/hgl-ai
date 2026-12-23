@@ -11,7 +11,7 @@ use crate::{
     proof::Checked,
     refusal::{Refusal, Refusals},
     review::Visit,
-    review_judge::judge,
+    review_judge::{Held, judge_held},
     review_policy::PolicyDoc,
     tuning::Tuning,
 };
@@ -388,11 +388,16 @@ fn waits(r: &Refusal) -> bool {
 /// Judge what the lander could count (#2409): a receipt that `main` or a
 /// merge of `main` has since passed may still carry. Only the lander can
 /// establish it, so ask first and review again where it names the review.
-pub(super) fn reviewed(doc: Option<&PolicyDoc>, facts: &Checked<'_>, tuning: &Tuning) -> bool {
+pub(super) fn reviewed(
+    doc: Option<&PolicyDoc>,
+    facts: &Checked<'_>,
+    tuning: &Tuning,
+    held: &Held,
+) -> bool {
     match doc {
         // Whatever the policy asks after findings, an open one stops the ask.
         _ if facts.conflict || facts.open_finding => false,
-        Some(doc) => judge(Ok(doc), &facts.change, &facts.receipts, tuning).holds(),
+        Some(doc) => judge_held(Ok(doc), &facts.change, &facts.receipts, tuning, held).holds(),
         None => true,
     }
 }

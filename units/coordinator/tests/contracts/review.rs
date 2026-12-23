@@ -8,7 +8,8 @@ const NEXT: &str = "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b";
 
 fn service() -> Dispatch {
     let gate = json!({"review_receipt":false,"tiers":{"3":{"review_receipt":true}},
-        "tier3_paths":["sensitive/"],"owner_bar":true,"signoff_paths":["design/"]});
+        "tier3_paths":["sensitive/"],"owner_bar":true,"signoff_paths":["design/"],
+        "units":{"repository":{"verdicts":["linux-x86_64"]}}});
     let landing = serde_json::from_value(
         json!({"github":{"gate":{"demo":gate,"other":gate}},"landing":{"overriders":[]}}),
     )

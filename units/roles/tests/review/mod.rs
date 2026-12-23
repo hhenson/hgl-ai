@@ -208,7 +208,7 @@ fn full_findings_then_same_worker_delta_then_a_fresh_final() {
     let first = f.review("review", "findings");
     let result = f.review_run(&first, "findings", 0);
     assert!(prompt().contains("Read the whole diff") && prompt().contains("Fix drain"));
-    assert!(prompt().contains("+first"));
+    assert!(prompt().contains("+first") && prompt().contains("one plain sentence for the owner"));
     // A reviewer asks for no build, test or debugger.
     for kind in ["ready", "write-tests", "debug"] {
         assert!(!prompt().contains(&format!("--kind {kind}")), "{kind}");

@@ -3917,6 +3917,33 @@ fn a_replace_never_removes_a_directory_it_cannot_read_as_this_tree() {
     );
 }
 
+#[test]
+fn a_tree_is_taken_while_a_listing_measures_its_place() {
+    let e = env();
+    let make = serde_json::json!({"task":task(12),"create":{"kind":"implement","title":"Fix"},
+        "user":{"kind":"turn","seat":{"kind":"worker","role":"impl","repo":"demo","issue":12},
+            "turn":"20261219T103000Z-impl"}});
+    let dir = PathBuf::from(e.trees.take(&make, false).unwrap()["dir"].as_str().unwrap());
+    let mut taken = false;
+    let rows = e
+        .trees
+        .rows_measured(None, |measured| {
+            assert_eq!(measured, dir);
+            // Asked without waiting first: a held lock fails here, where the
+            // take would wait on it for ever.
+            let place = dir.parent().unwrap();
+            let free = crate::lock::FileLock::try_turn(e.trees.layout().root(), place).unwrap();
+            assert!(free.is_some(), "the listing holds the place lock");
+            drop(free);
+            e.trees.take(&make, false).unwrap();
+            taken = true;
+            tree_sizes(measured)
+        })
+        .unwrap();
+    assert!(taken);
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+}
+
 /// r6 on 38410847 (round 5): a FIFO at `task.json` cannot stall the listing; the tree is
 /// listed with no record.
 #[test]
