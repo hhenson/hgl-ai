@@ -51,7 +51,9 @@ supported() {
 }
 
 # v2 standby::settled. Check both slots and outstanding jobs in one manager
-# snapshot, including jobs queued on inactive units.
+# snapshot, including jobs queued on inactive units. Nobody waits for the old
+# process of a unit that hands over, so its slot can be left failed. The next
+# start clears that.
 settled() {
     read_profile
     supported "$1" "$2"
@@ -59,14 +61,15 @@ settled() {
         rows=$(/usr/bin/busctl "$1" --timeout=5 --json=short call org.freedesktop.systemd1 \
             /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager \
             ListUnitsByNames as 2 "$2" "$3") || exit 20
-        printf "%s\n" "$rows" | /usr/bin/jq -e --arg active "$2" --arg standby "$3" "$4" || exit 21
-    ' settled "$scope" "$1" "$2" '
+        printf "%s\n" "$rows" | /usr/bin/jq -e --arg active "$2" --arg standby "$3" --arg over "$4" "$5" || exit 21
+    ' settled "$scope" "$1" "$2" "$hands_over" '
         def matches($name; $state; $sub):
           any(.[]; length == 10 and .[0] == $name and .[2] == "loaded" and
               .[3] == $state and .[4] == $sub and .[5] == "" and .[7] == 0);
         .type == "a(ssssssouso)" and (.data | length == 1) and
         (.data[0] | length == 2 and matches($active; "active"; "running")
-          and matches($standby; "inactive"; "dead"))' && return
+          and (matches($standby; "inactive"; "dead")
+            or ($over == "yes" and matches($standby; "failed"; "failed"))))' && return
     case $? in
         20) die "$where does not answer on its bus" ;;
         21) die "$1 is not running alone with $2 idle, or a job is pending" ;;
@@ -79,16 +82,31 @@ case $2 in a) unit=$a; other=$b ;; b) unit=$b; other=$a ;; *) exit 2 ;; esac
 case $1 in
     describe)
         settled "$unit" "$other"
-        printf 'manager %s\nlimit %s\nrunning %s\nidle %s\n' "$where" "$limit" "$unit" "$other" ;;
+        printf 'manager %s\nlimit %s\nrunning %s\nidle %s\n' "$where" "$limit" "$unit" "$other"
+        [ -z "$hands_over" ] || echo 'hands_over yes' ;;
     settled) settled "$unit" "$other" ;;
     # A job that somebody else queued meanwhile is not replaced.
-    start) ctl --job-mode=fail start "$unit" ;;
+    start)
+        clear_failed "$unit"
+        ctl --job-mode=fail start "$unit" ;;
     ready) ctl is-active --quiet "$unit" ;;
     retire)
         ctl enable "$other"
         ctl disable "$unit"
         ctl stop "$unit"
         clear_failed "$unit" ;;
+    # A unit that hands over. The old process ends when its work has, which can
+    # take hours. `keep` does nothing to a process that runs.
+    release)
+        ctl enable "$other"
+        ctl disable "$unit"
+        ctl --no-block stop "$unit" ;;
+    keep)
+        clear_failed "$unit"
+        ctl start "$unit" ;;
+    renew)
+        clear_failed "$unit"
+        ctl --no-block restart "$unit" ;;
     abandon)
         ctl stop "$unit"
         clear_failed "$unit" ;;

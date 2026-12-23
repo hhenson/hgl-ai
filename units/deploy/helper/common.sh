@@ -35,7 +35,7 @@ absolute() {
 
 read_profile() {
     protected "$profile" f
-    deploy_user= stage= binary= manager=
+    deploy_user= stage= binary= manager= hands_over=
     while read -r key value extra || [ -n "$key" ]; do
         [ -z "$extra" ] || die 'extra field'
         case $key in
@@ -43,6 +43,7 @@ read_profile() {
             stage) absolute "$value"; stage=$value ;;
             binary) absolute "$value"; binary=$value ;;
             manager) absolute "$value"; manager=$value; protected "$manager" f ;;
+            hands_over) [ "$value" = yes ] || die 'hands_over takes yes'; hands_over=yes ;;
             '') ;;
             *) die 'unknown profile key' ;;
         esac
@@ -129,8 +130,32 @@ select_slot() {
     /usr/bin/mv -Tf "$state/slot.tmp" "$state/slot"
     fsync "$state"
 }
+
+# For a unit that hands over: the slot and image of the last start. After a
+# finished switch the selected slot runs the new image, and only a restart
+# puts the old one back. In every other case it has the right one, with work
+# under way, and is left alone. A lost reply repeats `abandon` in either case.
+note_start() {
+    printf '%s %s\n' "$1" "$installed" > "$state/started.tmp"
+    fsync "$state/started.tmp"
+    /usr/bin/mv -Tf "$state/started.tmp" "$state/started"
+    fsync "$state"
+}
+put_back() {
+    if [ -z "$hands_over" ]; then "$manager" restore "$1"; return; fi
+    slot= image=
+    [ ! -e "$state/started" ] || read -r slot image < "$state/started"
+    if [ "$slot" = "$1" ] && [ "$image" != "$installed" ]; then
+        "$manager" renew "$1"
+        note_start "$1"
+    else
+        "$manager" keep "$1"
+    fi
+}
 pair() {
     [ -n "$manager" ] || die 'not a service'
+    retire=retire
+    [ -z "$hands_over" ] || retire=release
     selection=$(/usr/bin/cat "$state/slot")
     case $selection in
         a|'start a'|'switch a') incoming=a; old=b ;;
@@ -142,13 +167,14 @@ pair() {
         start-a|start-b)
             [ "$selection" = "$incoming" ] && [ "$1" = "start-$old" ] || die 'stale selection'
             "$manager" settled "$incoming" "$old"
+            [ -z "$hands_over" ] || note_start "$old"
             select_slot "start $old"
             "$manager" start "$old" ;;
         drain)
             [ "$selection" != "$incoming" ] || return 0
             "$manager" ready "$incoming"
             select_slot "switch $incoming"
-            "$manager" retire "$old" "$incoming"
+            "$manager" "$retire" "$old" "$incoming"
             select_slot "$incoming" ;;
         abandon)
             case $selection in
@@ -156,8 +182,8 @@ pair() {
                 # A cut-off drain. The old slot can be stopped already, so
                 # finish the switch. The new one can be down. It starts below,
                 # from the binary that was put back.
-                "switch "*) "$manager" retire "$old" "$incoming"; select_slot "$incoming" ;;
+                "switch "*) "$manager" "$retire" "$old" "$incoming"; select_slot "$incoming" ;;
             esac
-            "$manager" restore "$incoming" ;;
+            put_back "$incoming" ;;
     esac
 }
