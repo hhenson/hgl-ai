@@ -29,6 +29,7 @@ mod landing;
 mod owner;
 pub(crate) use owner::waits_doc;
 mod progress;
+use progress::{Row, cut_short, waits_no_more};
 mod queue;
 pub(crate) mod resources;
 mod routing;
@@ -223,6 +224,7 @@ pub struct Worker {
     admin: Arc<dyn Admin>,
     active: Arc<Mutex<HashMap<String, Cancel>>>,
     slots: Arc<tokio::sync::Semaphore>,
+    line: queue::Line,
     main_tree: Arc<tokio::sync::Semaphore>,
     task_trees: TreeLocks,
     unsubmitted: Arc<Mutex<BTreeSet<String>>>,
@@ -254,6 +256,7 @@ impl Worker {
             slots: Arc::new(tokio::sync::Semaphore::new(slots)),
             task_trees: Default::default(),
             main_tree: Arc::new(tokio::sync::Semaphore::new(1)),
+            line: Default::default(),
             unsubmitted: Default::default(),
             retry_landing: Default::default(),
             cleanup: Default::default(),
@@ -644,7 +647,7 @@ impl Worker {
                 );
                 tree_key = job.tree_key.clone();
             }
-            let result = self.execute(h.clone(), r, job, cancel.clone()).await?;
+            let result = self.execute(h.clone(), &mut d, job, cancel.clone()).await?;
             freed = self.free(&tree_key, id).await?;
             released = true;
             result
@@ -653,7 +656,7 @@ impl Worker {
             freed = self.free(&tree_key, id).await?;
         }
         if freed {
-            r.as_object_mut().unwrap().remove("taking_tree");
+            d.value.as_object_mut().unwrap().remove("taking_tree");
         }
         self.complete(h.as_ref(), d, summary, cancel).await
     }
@@ -665,6 +668,8 @@ impl Worker {
         cancel: &Cancel,
     ) -> Result<()> {
         let r = &mut d.value;
+        // While it ran this was the count of the steps to run.
+        r.as_object_mut().unwrap().remove("total_steps");
         let mut portable = crate::summary::bounded(&summary);
         portable.started_at = field(r, "started_at")?.to_owned();
         portable.ended_at = Some(utc_stamp(h.clock().now()));
@@ -835,6 +840,7 @@ impl Worker {
             if !d.value["taking_tree"].is_null() && self.free_owned(id).await? {
                 d.value.as_object_mut().unwrap().remove("taking_tree");
             }
+            cut_short(&mut d.value);
             // Checkout can be the first time we see the requested steps.
             if let Some(error) = error {
                 if error.is::<crate::lane::InvalidSteps>() || error.is::<crate::lane::WrongTarget>()

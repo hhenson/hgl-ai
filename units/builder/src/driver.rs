@@ -832,7 +832,8 @@ fn drive_at_width<const WIDTH: usize>(
     } else {
         selection::changed_paths(exec, ws, &planned, &opts.trigger)
     };
-    s.total_steps = u32::try_from(planned.len()).ok();
+    // Those left out are rows of the summary, and never of this count.
+    s.total_steps = u32::try_from(planned.iter().filter(|(_, p)| !p.is_skipped()).count()).ok();
     // Dependencies before the first step, outside every step's profile (hgl-ai#555). A
     // fetch that fails is the builder's, not the change's: the build is not run.
     let runs_a_step = planned.iter().any(|(_, p)| !p.is_skipped());
