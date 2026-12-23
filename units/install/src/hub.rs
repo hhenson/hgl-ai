@@ -16,7 +16,7 @@ use hgl_ai_kit::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::Profile;
+use crate::{Profile, managed::Managed};
 
 pub fn contracts() -> Result<Layout> {
     let files: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/contracts.rs"));
@@ -45,9 +45,33 @@ pub const APPLICATIONS: &[&str] = &[
     "console",
 ];
 
-/// Services whose key sends no request, whatever the contracts let them ask. The
-/// console has no sign-in yet (hgl-ai#3825): who reaches its page speaks for no one.
-const ASK_NOTHING: &[&str] = &["console"];
+/// Services with a login of their own, under which no agent runs, and which alone holds
+/// their key (`install console`, hgl-ai#3931). The hub's login has the public half. While
+/// it still holds a whole key, an agent might too, so that key sends no request, whatever
+/// the contracts let it ask.
+pub const APART: &[&str] = &["console"];
+
+/// The public key of `principal`, if the key itself is with a login of its own. An earlier
+/// key that an interrupted handover left here is then nobody's: the hub is told this one.
+pub fn apart(managed: &Managed, credentials: &Path, principal: &str) -> Result<Option<String>> {
+    if !APART.contains(&principal) {
+        return Ok(None);
+    }
+    let Some(text) = managed.read(&credentials.join(format!("{principal}.pub")))? else {
+        return Ok(None);
+    };
+    Ok(Some(public_key(&text)?))
+}
+
+/// A user's public key, and no seed.
+pub fn public_key(text: &str) -> Result<String> {
+    let key = text.trim();
+    ensure!(
+        key.starts_with('U') && nkeys::KeyPair::from_public_key(key).is_ok(),
+        "not the public key of a hub user"
+    );
+    Ok(key.into())
+}
 
 /// Identities with a key and no service here. Forgejo runs the receiver as a
 /// Git hook, under its own login, so its key goes there (`install landing`).
@@ -99,6 +123,8 @@ pub fn principals(layout: &Layout, hosts: &[String]) -> Result<Vec<(String, Stri
 pub struct Keys {
     pub admin: Credential,
     pub users: Vec<Credential>,
+    /// Identities whose key another login holds (`APART`), with its public half.
+    pub apart: Vec<(String, String)>,
 }
 
 impl Keys {
@@ -113,6 +139,7 @@ impl Keys {
             .users
             .iter()
             .map(|c| (c.identity.clone(), c.public_key()))
+            .chain(self.apart.iter().cloned())
             .collect::<Vec<_>>();
         let admin = self.admin.public_key();
         let distinct = users
@@ -130,14 +157,15 @@ impl Keys {
         // as in the contracts, so such a key too joins a running hub by a reload.
         let mut less = layout.clone();
         for request in &mut less.requests {
-            let asks = |s: &String| !ASK_NOTHING.contains(&s.as_str());
+            let asks = |s: &String| !APART.contains(&s.as_str());
             request.senders.retain(asks);
         }
         let less = render(&less)?;
         let narrow = |line: &str| {
             let (_, id) = line.split_once(MARK)?;
             let own = |l: &&str| l.split_once(MARK).is_some_and(|(_, of)| of == id);
-            let line = ASK_NOTHING.contains(&id).then(|| less.lines().find(own));
+            let held = APART.contains(&id) && self.users.iter().any(|c| c.identity == id);
+            let line = held.then(|| less.lines().find(own));
             line.flatten().map(str::to_owned)
         };
         let full = render(layout)?;
@@ -216,10 +244,24 @@ jetstream {{
         Ok(())
     }
 
-    /// Waits until the running hub knows each key. A reload has no answer.
-    pub async fn known(&self, url: &str, seconds: u32) -> Result<()> {
+    /// Waits until the running hub has read its file and knows each key. A reload has no
+    /// answer. `read` says whether it is done, which no key that is elsewhere can show.
+    pub async fn known(
+        &self,
+        url: &str,
+        seconds: u32,
+        read: impl Fn() -> Result<bool>,
+    ) -> Result<()> {
         let limit = std::time::Duration::from_secs(seconds.into());
         let end = tokio::time::Instant::now() + limit;
+        while !read()? {
+            ensure!(
+                tokio::time::Instant::now() < end,
+                "the hub did not read its configuration again in {seconds} s (reload_seconds). \
+                 It runs on as before. Its log says why, .local/state/hgl-v3/logs/nats.log"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
         for c in &self.users {
             while let Err(e) = NatsHub::connect_with(url, c, Arc::new(UtcClock)).await {
                 ensure!(
@@ -289,7 +331,8 @@ fn is_generation(name: &str) -> bool {
 const MARK: &str = "  # ";
 
 /// `conf` for a server that runs `old`, where it is `old` with the keys of new
-/// identities and nothing else. A server takes those by a reload, but no reload
+/// identities, or another key or other rights of one in `APART`, and nothing else. A
+/// server takes those by a reload, but no reload
 /// changes its name. So the name stays, with the generation of the new body
 /// beside it. `old` itself if nothing changed.
 pub fn joined(old: &str, conf: &str) -> Result<Option<String>> {
@@ -301,11 +344,12 @@ pub fn joined(old: &str, conf: &str) -> Result<Option<String>> {
     }
     let identity = |line: &str| line.split_once(MARK).map(|(_, id)| id.to_owned());
     let known: BTreeSet<_> = was.lines().filter_map(identity).collect();
-    let rest = body
-        .lines()
-        .filter(|line| identity(line).is_none_or(|id| known.contains(&id)));
+    let stays = |line: &&str| {
+        identity(line).is_none_or(|id| known.contains(&id) && !APART.contains(&id.as_str()))
+    };
+    let rest = body.lines().filter(stays);
     Ok(rest
-        .eq(was.lines())
+        .eq(was.lines().filter(stays))
         .then(|| format!("server_name: {name}{MARK}{}\n{body}", generation(&body))))
 }
 

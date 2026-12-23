@@ -465,9 +465,11 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
     );
     let page = port()?;
     let console = example("**The owner's page.**", "toml")?;
-    let (_, console) = console
-        .split_once("[program.console.settings]\n")
-        .context("page")?;
+    // `install console` needs root. Without its sign-in the page also runs from a stage.
+    let (_, console) = console.split_once("[settings]\n").context("page")?;
+    let (console, _) = console
+        .split_once("[settings.sign_in]\n")
+        .context("sign-in")?;
     let console = console.replace("PORT", &page.to_string());
     let settings = |unit: &str| -> Result<String> {
         Ok(match unit {

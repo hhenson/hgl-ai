@@ -274,7 +274,7 @@ unverified and does not ask it: check it there.
 | coordinator | The first rules are set, see "First rules". Until then its `pool` row fails. | |
 | forge | The forge answers at `api_base`. | |
 | notifier | The rules' `urgent` has every row that the owner wants, see "The owner's notices". | |
-| console | Its `port` is free on loopback and none of the profile's, see "The owner's page". | |
+| console | It has a login of its own and a command of its own, see "The owner's page". | |
 
 The installer cannot see what a build holds. Check it in a clone, with
 `git merge-base --is-ancestor <landing commit of the change> <commit of the
@@ -368,27 +368,64 @@ HGL_AI_HOST_FILE=$v3/operator.toml $v3/bin/hgl-ai rules set urgent '[
 ```
 
 **The owner's page.** The console (units/console) shows the tasks, the health and the
-accounts. One runs in the fleet, on the hub's host. It listens on loopback alone:
+accounts. One runs in the fleet, on the hub's host, **under a login of its own**: every
+agent runs under the hub's login or a further user's, and one there could read the cookie
+key or add a passkey, so the sign-in would prove nothing (#3931). `install console FILE`,
+run as root, puts it there:
 
 ```toml
-[program.console.settings]
-port = PORT                         # free, and none of the profile's three
-url = "https://hub.example:PORT"    # the proxy's name for it
+account = "hgl-v3"                  # the v3 service login
+login = "hgl-v3-console"            # the default: the console's, made before by root
+health_wait = "60s"                 # the default
+step_wait = "10m"                   # the default, for each step
+
+[program]                           # the reviewed build
+path = "/reviewed/hgl-ai-console"
+sha256 = "..."
+manifest = "/reviewed/console/unit.toml"
+
+[settings]                          # [console], as units/console has it
+port = PORT                         # below 1024 and free
+url = "https://hub.example:HTTPS"   # the proxy's name for it
 issue_url = "https://forge.example/owner/{repo}/issues/{n}"
 pr_url = "https://forge.example/owner/{repo}/pulls/{n}"
+[settings.sign_in]                  # `hub` and `dir` are the command's to set
+users = [{ email = "owner@example.com", handle = "Owner" }]
 ```
 
-`local` of the profile is not free: `install` refuses while something listens there.
-The private network reaches the page through its own proxy, beside v2's console:
+Before the first run, as root. The directory holds v2's passkeys, if they are to stay:
 
 ```sh
-tailscale serve --bg --https=PORT PORT
+useradd --system --user-group --no-create-home --home-dir /var/lib/hgl-v3-console \
+  --shell /usr/sbin/nologin hgl-v3-console
+own="-o hgl-v3-console -g hgl-v3-console"
+install -d -m 0700 $own /var/lib/hgl-v3-console /var/lib/hgl-v3-console/sign-in
+install -m 0600 $own V2_DATA/console/passkeys.json /var/lib/hgl-v3-console/sign-in/
+hgl-ai-install install console FILE
+tailscale serve --bg --https=HTTPS http://127.0.0.1:PORT
 ```
 
-**It has no sign-in yet: whoever the network lets reach that port reads the page.** Never
-give it to `tailscale funnel`. Its key only reads, beside what every service does under
-its own name: it sends no request, although the contracts let the console ask for
-landings, rolls and rules once it has a sign-in (hgl-ai#2403).
+- **It checks first.** The login has no further group, no sudo rule lets the hub's login
+  run commands as it, and its home is its own. A refusal has changed nothing.
+- **The key** is made by the console's login and never leaves it. The hub's login gets the
+  public half, and its earlier key of the console goes. The hub takes the change by a
+  reload, so no v3 service stops. A console that runs under the hub's login stops for good.
+- **Only then may the console send requests**, those that the contracts name it for. A key
+  that the hub's login holds only reads, whatever the contracts say.
+- **The port is below 1024**, which no agent can take. Else one could stand in for the page
+  behind the same proxy while the console is stopped, and get the owner's session.
+- **The service** is the host's own, `hgl-v3-console.service`: `systemctl status`, and its
+  log with `journalctl -u`. Doctor has the rows `console service` and `console login`. The
+  second fails if the hub's login can open the console's files.
+- **Again** for a new program or other settings, with the whole file. It restarts the
+  console, and nobody has to sign in again. After a failure run it again too.
+- For GitHub, Apple or Google, put the secret in the login's home, 0600 and its own, before
+  the run that names it, and enter `<url>/auth/<provider>/callback` at the provider.
+- `install login` and `install root` refuse the console's login for an agent.
+
+**Whoever the network lets reach the page reads it, without a sign-in.** Never give it to
+`tailscale funnel`. `install stage` still takes the console, under the hub's login and
+without `sign_in`, for a page that is only read.
 
 `sh real.sh` starts the real programs of this checkout from a stage on a hub of
 their own, with the row above, doctor, the operator's commands, a first review by
@@ -826,7 +863,8 @@ installer refuse. No v3 service has to stop for it:
 1. `install profile` prints the profile of the hub that runs here. Feed it to
    `install prepare`. It must say `the hub takes new keys by a reload`.
 2. Feed it to `install apply`, then to `install verify`.
-3. Stage and start the service as in "First start beside v2".
+3. Stage and start the service as in "First start beside v2". For the console run
+   `install console FILE` in place of all three, see "The owner's page".
 
 Apply writes the key, the definition of the service and the hub's configuration,
 and lets the hub read that again (SIGHUP). The process, its connections and what
@@ -835,6 +873,7 @@ the generation of the new text beside it. Apply ends once the hub knows every ke
 It waits `reload_seconds` of the profile for that, 30 if not set, and prints the value.
 If it is interrupted, or the hub refuses the reload, repeat it.
 
+The console's key may also change, or go to a login of its own, this way.
 This holds only where keys are all that is new. For any other change of the
 configuration, such as a new unit in the contracts or another limit, `prepare`
 names the services that must stop first, and apply restarts the hub.
