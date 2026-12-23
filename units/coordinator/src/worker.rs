@@ -704,7 +704,12 @@ impl Pool<'_> {
             let plan = self.can_land_all(&active, w, class, binding, current.is_none());
             option.aside.extend(plan.err().map(String::from));
         }
-        options.sort_by_key(|c| c.aside.len());
+        // A host whose bridge does not answer comes last here too: the task
+        // would hold a place until it does.
+        options.sort_by_key(|c| {
+            let silent = s.silent.contains(&c.binding.host) && Some(&c.binding) != current;
+            (silent, c.aside.len())
+        });
         let Candidate {
             binding,
             aside: own,

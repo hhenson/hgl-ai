@@ -110,7 +110,7 @@ struct Asks {
 struct Ask {
     #[serde(flatten)]
     task: Task,
-    /// The event that left the ask here. It names the one wake.
+    /// The event that left the ask here. With `at` it names the one wake.
     trigger: u64,
     since: Time,
     at: Time,
@@ -179,10 +179,13 @@ impl Asks {
     async fn wake(&self, list: &List, hub: &dyn Hub) -> Result<Option<Time>> {
         let now = hub.clock().now();
         for a in self.asks.iter().filter(|a| a.at <= now) {
+            // A delivery that comes again lists its task under the same event.
+            // The time gives that try a wake of its own.
             let id = format!(
-                "{}-{}-{}",
+                "{}-{}-{}-{}",
                 list.rule,
                 a.trigger,
+                a.at.timestamp_millis(),
                 crate::review::scope(&a.task)
             );
             let why = list.why.into();

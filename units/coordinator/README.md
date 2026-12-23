@@ -72,7 +72,8 @@ worker takes it up at once. An issue that is opened again waits in the same
 list while the bind of its earlier lifetime has no answer to its void.
 
 A host in that list takes no new task, so a silent bridge does not fill N. If no
-other account can take the task, its `park` says so with the word `hold`. A
+other account can take the task, its `park` says so with the word `hold`. Only
+an operator's `assign` can still pick such a host, if no other candidate fits. A
 review or a repeated request, whose task has its place, goes to another host if
 one can take it. Else it joins the list with no ask. The binds that wait for one
 host are asked for one at a time: no answer to one moves the others as well.
@@ -903,7 +904,7 @@ review plan (room for every review, by a reviewer who stays independent). The
 command prints what was set aside, from the kit's record of the request, and
 the decision's reason names it too. Where N is full, the repository cap is not
 looked at. The candidate with the fewest against it is taken, then the order
-of the mix. The task counts toward N from then on. A step that binds needs a
+of the mix. One on a host whose bridge does not answer a bind comes last. The task counts toward N from then on. A step that binds needs a
 class, and an account and model that the mix offers: for that class, or for
 any class if `--model` names the model.
 

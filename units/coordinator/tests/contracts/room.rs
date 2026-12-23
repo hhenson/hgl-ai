@@ -439,6 +439,30 @@ async fn a_label_whose_bind_has_no_answer_is_done_and_the_next_task_starts() {
     assert_eq!(assigned(&p), [77]);
 }
 
+/// The event is delivered again after the wake for its bind went out.
+#[tokio::test]
+async fn an_event_that_comes_again_leaves_its_bind_a_wake_for_the_next_try() {
+    let (p, unit, ctx, m) = setup().await;
+    let outcome = with_silence(dispatch(), &p, &ctx, &m, "host-a").await;
+    assert_eq!(outcome, Handled::Done);
+    p.clock.advance(chrono::Duration::seconds(300));
+    let early = binds_due(&p, &ctx, 1).await.remove(0);
+    // The second delivery asks before that wake is read, which then asks nothing.
+    for m in [&m, &early] {
+        let outcome = with_silence(dispatch(), &p, &ctx, m, "host-a").await;
+        assert_eq!(outcome, Handled::Done);
+        assert_eq!(bind_requests(&p).len(), 2);
+    }
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 2).await.remove(1);
+    assert_eq!(due.body["trigger"], early.body["trigger"]);
+    let answering = p.answer_requests(&unit).await;
+    assert_eq!(dispatch().handle(&ctx, &due).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST]);
+    assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Ok);
+    assert!(answering.findings().is_empty());
+}
+
 /// Every account that can take the two tasks is on the silent host.
 #[tokio::test]
 async fn a_silent_host_takes_one_place_and_the_rest_wait_until_it_answers() {
