@@ -42,6 +42,15 @@ fn decision(at: u64, head: &str, tier: u64) -> Message {
     m
 }
 
+/// The same, for the coordinator to publish.
+fn draft(tier: u64) -> Draft {
+    let Message { env, body, .. } = decision(1, HEAD, tier);
+    Draft::new(env.kind, body)
+        .v(env.v)
+        .id(env.id)
+        .about(env.about.unwrap())
+}
+
 impl Rig {
     /// Task 12 has PR 40, by a Ready.
     async fn bound() -> Self {
@@ -99,6 +108,12 @@ impl Rig {
         tiers::load(&self.ingress).await.unwrap();
         self.work = working(&self.ingress);
         self.idle().await;
+    }
+
+    /// How far the decisions are saved.
+    async fn through(&self) -> u64 {
+        let doc = self.ingress.hub.doc_get("doc.forge.tiers").await;
+        doc.unwrap().unwrap().value["seq"].as_u64().unwrap()
     }
 
     /// Every write of a label.
@@ -245,4 +260,58 @@ async fn a_forge_that_is_away_holds_back_no_other_event() {
     rig.forge(|f| f.pull_unavailable = false);
     rig.later().await;
     assert_eq!(rig.writes(), ["tier-3"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_decision_that_the_consumer_passed_is_found_at_the_start() {
+    let mut rig = Rig::bound().await;
+    let coordinator = rig.bus.connect("coordinator");
+    // No consumer gives these, as if it had passed their places already (#3469).
+    coordinator.publish(draft(2)).await.unwrap();
+    let last = coordinator.publish(draft(3)).await.unwrap().place;
+    rig.restart().await;
+    // The newest counts.
+    assert_eq!(rig.writes(), ["tier-3"]);
+    assert!(rig.through().await >= last.seq);
+    // Neither the next start nor a delivery after all writes it again.
+    rig.restart().await;
+    rig.told(last.seq, HEAD, 3).await;
+    assert_eq!(rig.writes(), ["tier-3"]);
+    assert_eq!(rig.trouble(), "retry_s 30");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_next_start_reads_on_from_the_last_decision_that_was_saved() {
+    let mut rig = Rig::bound().await;
+    rig.restart().await;
+    let start = rig.through().await;
+    let coordinator = rig.bus.connect("coordinator");
+    let sent = coordinator.publish(draft(2)).await.unwrap().place;
+    assert!(sent.seq > start);
+    let key = crate::fact::digest(&("demo", 40));
+    rig.bus.cut(&format!("doc.forge.tier.{key}"), 0);
+    let m = decision(sent.seq, HEAD, 2);
+    assert!(matches!(rig.hear(&m).await, Handled::Stuck(_)));
+    assert_eq!(rig.through().await, start);
+    assert_eq!(rig.hear(&m).await, Handled::Done);
+    assert_eq!(rig.through().await, sent.seq);
+    // An older one that is given again takes nothing back.
+    rig.told(1, HEAD, 2).await;
+    assert_eq!(rig.through().await, sent.seq);
+}
+
+#[tokio::test(start_paused = true)]
+async fn decisions_that_were_gone_before_a_start_are_told_until_the_next() {
+    let mut rig = Rig::bound().await;
+    rig.restart().await;
+    let coordinator = rig.bus.connect("coordinator");
+    let sent = coordinator.publish(draft(2)).await.unwrap().place;
+    rig.bus.remove(&sent);
+    rig.restart().await;
+    let seq = sent.seq;
+    let gone = format!("1 events from EVT/{seq} to EVT/{seq} were gone");
+    assert!(rig.trouble().contains(&gone), "{}", rig.trouble());
+    assert_eq!(rig.writes(), Vec::<String>::new());
+    rig.restart().await;
+    assert_eq!(rig.trouble(), "retry_s 30");
 }

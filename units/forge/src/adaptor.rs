@@ -27,6 +27,7 @@ mod due;
 mod figures;
 mod landings;
 pub use landings::Figures as LandedFigures;
+mod missed;
 mod pulls;
 pub use pulls::Figures as ReadFigures;
 mod read;
