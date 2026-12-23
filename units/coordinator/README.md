@@ -94,7 +94,8 @@ service one level above the test program, never from a build-time path.
 | `sendback_evidence_bytes` | 16384 | 64 to 65536 | One review's evidence, or its limitations, in a send-back's note |
 | `sendback_note_bytes` | 262144 | 4096 to 1000000 | The whole text of a send-back, as its note encodes it. What is cut stays named by its EVT place |
 | `lander_text_bytes` | 1024 | 64 to 16384 | The text kept from a lander's answer, such as a failed gate's line |
-| `land_ask_seconds` | 30 | 1 to 3600 | Seconds to wait for the lander's reply to one land request. The request itself stays good for 14 days |
+| `land_ask_seconds` | 30 | 1 to 3600 | Seconds to wait for the lander's reply to one land request |
+| `land_valid_seconds` | 1209600 | 86401 to 31536000 | Seconds for which the lander can take one land request, from each time it is sent. Longer than the day for which the hub takes a repeat for sent already, so that a later try is a new message |
 | `land_retry_seconds` | 300 | 1 to 86400 | Seconds until a land request that waits for the lander is tried again. No other land request goes out while one has had no answer for less than this. A new value counts from the next wait |
 
 An escalation can quote the judge's text, so its detail is cut by the two
@@ -317,7 +318,7 @@ gate do not release it.
 
 Save the step with its one request id, publish its decision, then ask. Check
 the rules and the row again before every request. Wait `land_ask_seconds` for
-the reply, but let the lander take the ask for 14 days. A lost reply is asked
+the reply, but let the lander take the ask for `land_valid_seconds`. A lost reply is asked
 for again under the same id, which the lander takes once. The step keeps
 that id (#3310). The hub takes a repeat for sent already only for a
 day, so a later try is a new message, and it can meet the kept refusal of an
@@ -359,11 +360,19 @@ first, and the renewal would undo it.
 
 Read the queue before anything rests on the step (#3314). The step moves to
 an entry that somebody else made since. The lander keeps the first request of
-an entry and tells a later one only its place, so our ask can join an entry
-that has gone when the queue is read again. If the queue lists nothing, a
-newer answer that ended an ask for this head ends the step. The queue
-corrects that if it lists our own request later. An answer that came before
-any step, such as before the signoff, counts when the step starts.
+an entry, and its reply to a later one names that request. The step takes it
+up in the save of the reply, so a late answer to an entry that has gone ends
+nothing, also while the queue's document is owed (#3389). A reply that names
+no request is of an older lander: then the queue tells, and if it lists
+nothing, a newer answer that ended an ask for this head ends the step. The
+queue corrects that if it lists our own request later. An entry that an
+answer has ended is not taken up again from an old view of the queue. An
+answer that came before any step, such as before the signoff, counts when the
+step starts. The queue is read without a step too, so a failed gate of an
+entry that another has replaced sends nobody back.
+
+Keep the newest status of each ask from before its PR's task is proved, as
+what it says and not only its place. It then counts as if it came after.
 
 Keep an operator's drop as a fact of its head, even if no step knows the
 entry yet or the PR's task is not proved. It counts for the task that the
@@ -384,7 +393,10 @@ no more and slice 3 requests the review. Only the newest status of the entry
 counts, in whatever order they come, and one that did not come to judge the
 review says nothing of it. If the lander misses a review that holds here on
 older evidence, one `escalate` says so, since the two then read different
-settings. A family that the lander names as a
+settings. If it misses only a signoff that holds here, ask for a fresh one
+once: the earlier no longer counts for this step. If the lander misses that
+too, one `escalate` says so. An owner's word reaches the lander alone, so
+nothing is said of that. A family that the lander names as a
 writer reviews no more at this head, unless the stage lets it. A broken chain of turns goes to the
 controller, whether or not the review and the signoff here still hold, since
 neither mends it.
@@ -393,7 +405,7 @@ neither mends it.
 | --- | --- |
 | status, or a refusal with `retry` | hold: the lander keeps the ask |
 | `review` refused | review, then a new step on newer evidence |
-| `build_not_run` | a new step once this refusal and the watcher's `not_run_wait` gate report are both in. The report names the same `main` and work that no earlier ask has used. If `doc.state.pr` holds no such work, no report can come: one `escalate` |
+| `build_not_run` | a new step once this refusal and the watcher's `not_run_wait` gate report of the same work are both in, in either order. The refusal names its work, so the report of an earlier attempt renews nothing. If it names none, or `doc.state.pr` does not hold it, no report can come: one `escalate` |
 | failed gate or conflict | slice 4 sends it back; a new head asks again. If `main` moved first, nothing goes back and a new step gets a fresh gate |
 | `stacked`, `WAIT`, `BEHIND` | a new step when `main` moves, and on nothing else; if it names no `main`, one `escalate` |
 | any other refusal | one `escalate`, then a new step on newer evidence or Ready |
@@ -427,7 +439,8 @@ A task ends once, by the first of these:
 
 - `evt.lander.landed.v1` for its issue. A record that names the PR alone,
   as for a merge by the owner's hand, ends the task that the PR was proved
-  to belong to. One that names another task, another PR or another head than
+  to belong to. If no task is proved yet, it is kept with the PR and counts
+  once one is. One that names another task, another PR or another head than
   the forge's merge is refused. One for a head that the forge has not yet
   stated is kept in the row, and so is one that names no PR and has the head
   of a PR that gave way to another. The event is done, since the kit gives the
@@ -448,7 +461,8 @@ are open the second one's events are refused, so that it is seen, but kept
 for when the first closes. A Ready that names no PR counts only for the PR
 followed at its place: after the close at which the earlier one gave way,
 whatever becomes of that one later. A cut can leave a proved PR out of the
-task's row, so the proofs are read again before a closure ends the task.
+task's row, so the proofs are read again before a closure ends the task, and
+before a landing of a PR that the row does not have is judged by its head.
 
 `pull-request-closed` confirms that a PR did not land: `units/forge` states a
 merge onto main only as `pull-request-merged`. A closed PR can still be opened
@@ -474,3 +488,11 @@ An issue opened again starts a new lifetime once the old notes are out. A
 worker that the bridge has yet to clear takes no place in it.
 Events of the earlier one, and its PRs, then change nothing. Reopening a
 closed PR is not followed: the task needs a new PR.
+
+The opening's place says where the new lifetime begins, whatever comes first
+(#3389). Events after it can have come before it, to the ended row, or before
+the landing at an earlier place, to the row of the lifetime that this ends.
+The new row reads EVT again from the opening to its tail and folds what is of
+the task. It saves its place after each event, so a cut goes on from there.
+Nothing is sent on the way: one step and one offer of room follow. What EVT
+no longer holds is lost to it.

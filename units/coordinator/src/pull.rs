@@ -3,7 +3,7 @@
 //! From then on all changes (including an unbound close) go through the pool.
 use crate::{
     Task,
-    events::{commit, timestamp},
+    events::{Landing, commit, timestamp},
     refusal::Refusals,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -147,6 +147,27 @@ impl Observation {
         (repo, pr): (&str, u64),
         keep: impl FnOnce(&mut Refusals) -> bool,
     ) -> Result<Option<Task>> {
+        Self::owner(hub, (repo, pr), |s| keep(&mut s.refusals)).await
+    }
+
+    /// The task proved to own the PR that has landed. Until one is proved,
+    /// keep a landing that names no task with the PR, so that the proof can
+    /// still end the task by it.
+    pub async fn landed(
+        hub: &dyn Hub,
+        (repo, pr): (&str, u64),
+        at: u64,
+        l: &Landing,
+    ) -> Result<Option<Task>> {
+        let keep = |s: &mut Stage| l.issue.is_none() && s.landings.insert(at, l.clone()).is_none();
+        Self::owner(hub, (repo, pr), keep).await
+    }
+
+    async fn owner(
+        hub: &dyn Hub,
+        (repo, pr): (&str, u64),
+        keep: impl FnOnce(&mut Stage) -> bool,
+    ) -> Result<Option<Task>> {
         let key = stage_key(repo, pr)?;
         let (mut staged, revision) = match crate::evidence::recover::<Stage>(hub, &key).await? {
             Some((stage, rev)) => (stage, Some(rev)),
@@ -156,7 +177,7 @@ impl Observation {
             let repo = repo.into();
             return Ok(Some(Task { repo, issue }));
         }
-        if keep(&mut staged.refusals) {
+        if keep(&mut staged) {
             crate::evidence::save(hub, &key, revision, serde_json::to_value(&staged)?).await?;
         }
         Ok(None)
@@ -170,8 +191,7 @@ impl Observation {
             if let Some((s, _)) = crate::evidence::recover::<Stage>(hub, &key).await?
                 && s.issue == Some(task.issue)
             {
-                let (pull, refusals) = (s.pull, s.refusals);
-                found.push(Staged { pull, refusals });
+                found.push(s.into());
             }
         }
         Ok(found)
@@ -200,18 +220,11 @@ impl Observation {
             }
             crate::evidence::save(hub, &key, revision, serde_json::to_value(&staged)?).await?;
         }
-        Ok(Ok(staged.issue.map(|issue| {
-            (
-                Task {
-                    repo: self.repo.clone(),
-                    issue,
-                },
-                Staged {
-                    pull: staged.pull,
-                    refusals: staged.refusals,
-                },
-            )
-        })))
+        let task = staged.issue.map(|issue| Task {
+            repo: self.repo.clone(),
+            issue,
+        });
+        Ok(Ok(task.map(|task| (task, staged.into()))))
     }
 }
 
@@ -232,12 +245,26 @@ struct Stage {
     pull: Pull,
     #[serde(default)]
     refusals: Refusals,
+    // Landings that named the PR alone, by EVT place.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    landings: BTreeMap<u64, Landing>,
 }
 
 /// What a task takes over with its PR.
 pub(crate) struct Staged {
     pub pull: Pull,
     pub refusals: Refusals,
+    pub landings: BTreeMap<u64, Landing>,
+}
+
+impl From<Stage> for Staged {
+    fn from(s: Stage) -> Self {
+        Self {
+            pull: s.pull,
+            refusals: s.refusals,
+            landings: s.landings,
+        }
+    }
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]

@@ -83,3 +83,17 @@ async fn invalid_review_evidence_never_closes_a_task() {
         assert!(!ended, "{why}");
     }
 }
+
+/// The schema refuses a commit of zeros in each place that a landing has one.
+#[tokio::test]
+async fn a_landing_with_a_commit_of_zeros_never_closes_a_task() {
+    for field in ["merge_commit", "resulting_main", "previous_main"] {
+        for (commit, ends) in [("0".repeat(40), false), ("a".repeat(40), true)] {
+            let mut m = landed("by-rules");
+            m.body["merge"][field] = json!(commit);
+            let (outcome, ended) = close_with(&m).await;
+            assert_eq!(ended, ends, "{field} {commit}");
+            assert_eq!(matches!(outcome, Handled::Refused(_)), !ends, "{outcome:?}");
+        }
+    }
+}

@@ -1,0 +1,270 @@
+//! A PR that is staged and not in its row, a landing that names a PR alone,
+//! and a lifetime that began before events the row has taken (#3389).
+use super::*;
+
+fn at(mut m: Message, head: &str) -> Message {
+    m.env.about.as_mut().unwrap().head = Some(head.into());
+    m
+}
+
+/// An event of the task's second pull request.
+fn second(mut m: Message) -> Message {
+    m.env.about.as_mut().unwrap().pr = Some(41);
+    m
+}
+
+/// The delivery that proves PR 41's task saves its owner and not the row.
+async fn staged_only(p: &Player, ctx: &Ctx, seq: u64) {
+    p.hub.cut("doc.coordinator.pool", 0);
+    let opened = second(pr(seq, "opened-with-files", NEXT, Some(12)));
+    let cut = service().handle(ctx, &opened).await;
+    assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
+}
+
+#[tokio::test]
+async fn a_landing_of_a_staged_pr_needs_the_head_that_the_forge_stated() {
+    for (row_has_pr, names_pr) in [(true, true), (false, true), (false, false)] {
+        let why = format!("{row_has_pr} {names_pr}");
+        let (p, ctx) = if row_has_pr {
+            let (p, _, ctx, _) = setup_route(19, true, false).await;
+            (p, ctx)
+        } else {
+            let (p, _, ctx) = setup_unopened(19, true, Some(MAIN), Some(writer(3))).await;
+            (p, ctx)
+        };
+        staged_only(&p, &ctx, 19).await;
+        let pr = names_pr.then_some(41);
+        play(&ctx, &landed(20, Some(12), pr)).await;
+        assert!(!ended(&ctx).await, "{why}");
+        assert!(told(&p, "note.landed").is_empty(), "{why}");
+        play(&ctx, &at(landed(21, Some(12), pr), NEXT)).await;
+        assert!(ended(&ctx).await, "{why}");
+        assert_eq!(told(&p, "note.landed").len(), 1, "{why}");
+        assert_eq!(decisions(&p, "landed")[0].body["trigger"], 21, "{why}");
+    }
+}
+
+/// An owner's landing by hand names the PR and no task. The PR can be bound
+/// to its task only after it.
+#[tokio::test]
+async fn a_landing_that_names_a_pr_alone_waits_for_its_task() {
+    for cut in [None, Some(0), Some(1)] {
+        let (mut p, unit, ctx) = setup_unopened(19, true, Some(MAIN), Some(writer(3))).await;
+        let landing = at(second(landed(20, None, None)), NEXT);
+        play(&ctx, &landing).await;
+        play(&ctx, &landing).await;
+        assert!(!ended(&ctx).await);
+        let bound = second(pr(21, "opened-with-files", NEXT, Some(12)));
+        if let Some(after) = cut {
+            p.hub.cut("doc.coordinator.pool", after);
+            let first = service().handle(&ctx, &bound).await;
+            assert!(matches!(first, Handled::Stuck(_)), "{after}: {first:?}");
+        }
+        play(&ctx, &bound).await;
+        play(&ctx, &at(pull(22, 41, "pull-request-merged"), NEXT)).await;
+        play(&ctx, &issue(23, "issue-closed")).await;
+        assert!(ended(&ctx).await);
+        assert_eq!(told(&p, "note.landed").len(), 1);
+        assert!(all(&p, "note.closed").is_empty());
+        let end = decisions(&p, "landed");
+        assert_eq!((end.len(), &end[0].body["trigger"]), (1, &json!(20)));
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn a_landing_kept_with_its_pr_does_not_end_the_task_at_another_head() {
+    let (p, _, ctx) = setup_unopened(19, true, Some(MAIN), Some(writer(3))).await;
+    play(&ctx, &second(landed(20, None, None))).await;
+    play(&ctx, &second(pr(21, "opened-with-files", NEXT, Some(12)))).await;
+    play(&ctx, &at(pull(22, 41, "pull-request-merged"), NEXT)).await;
+    assert!(!ended(&ctx).await);
+    assert!(told(&p, "note.landed").is_empty());
+    play(&ctx, &at(landed(23, None, Some(41)), NEXT)).await;
+    assert!(ended(&ctx).await);
+    assert_eq!(told(&p, "note.landed").len(), 1);
+}
+
+/// Put the events in EVT in this order, past the places of the setup.
+fn store<const N: usize>(p: &Player, mut events: [Message; N]) -> [Message; N] {
+    upgrade(p, 19);
+    for m in &mut events {
+        inject(p, m);
+    }
+    events
+}
+
+/// The first PR's end, the opening, and the second PR's candidate.
+fn lifetimes(p: &Player, end: [Message; 2]) -> [Message; 9] {
+    let [a, b] = end;
+    let mut labelled = event("forge/evt.forge.issue.v1.examples/ok/labelled", 137);
+    labelled.env.about.as_mut().unwrap().repo = Some("demo".into());
+    labelled.body["number"] = json!(12);
+    labelled.body["names"][2] = json!("risk:sensitive");
+    let mut wrote = writer(136);
+    wrote.body["family"] = json!("gpt");
+    store(
+        p,
+        [
+            a,
+            b,
+            issue(130, "issue-opened"),
+            labelled,
+            second(pr(131, "opened-with-files", HEAD, Some(12))),
+            second(pr(132, "read", HEAD, Some(12))),
+            second(pr(133, "unlabelled", HEAD, None)),
+            wrote,
+            ready(135, HEAD, Some(41)),
+        ],
+    )
+}
+
+fn closure() -> [Message; 2] {
+    [
+        pull(120, 40, "pull-request-closed"),
+        issue(121, "issue-closed"),
+    ]
+}
+
+fn landing() -> [Message; 2] {
+    [
+        pull(120, 40, "pull-request-merged"),
+        landed(121, Some(12), Some(40)),
+    ]
+}
+
+/// The event at `late` comes after all the others.
+fn delayed(events: &[Message; 9], late: usize) -> Vec<&Message> {
+    let mut order: Vec<_> = events.iter().collect();
+    let m = order.remove(late);
+    order.push(m);
+    order
+}
+
+#[tokio::test]
+async fn a_lifetime_keeps_the_events_that_came_before_it_began_here() {
+    // The opening comes last, to an ended row, or the end does, to a row
+    // that already took the opening for its own.
+    for (end, late, action) in [
+        (closure(), 2, "closed"),
+        (landing(), 2, "landed"),
+        (landing(), 1, "landed"),
+    ] {
+        let (mut p, unit, ctx, _) = setup_route(19, true, false).await;
+        let answering = p.answer_requests(&unit).await;
+        let events = lifetimes(&p, end);
+        fold(&p, &events[3]).await;
+        for m in delayed(&events, late) {
+            play(&ctx, m).await;
+        }
+        let why = format!("{action} {late}");
+        assert!(!ended(&ctx).await, "{why}");
+        let row = one(&ctx).await;
+        assert_eq!(row.pr, Some(41), "{why}");
+        let ready_at = row.choice.as_ref().map(|c| c.ready_at);
+        assert_eq!(ready_at, Ok(events[8].place.seq), "{why}");
+        assert_eq!(decisions(&p, action).len(), 1, "{why}");
+        let kind = format!("note.{action}");
+        assert!(told(&p, &kind).contains(&key(&own()[0])), "{why}");
+        // The review of the candidate is asked for once.
+        let of_new = |p: &Player| {
+            let mut asks = asks(p);
+            asks.retain(|m| m.env.about.as_ref().unwrap().pr == Some(41));
+            asks.len()
+        };
+        assert_eq!(of_new(&p), 1, "{why}");
+        let calls = p.hub.sent_calls();
+        for m in &events {
+            play(&ctx, m).await;
+        }
+        assert_eq!(p.hub.sent_calls(), calls, "{why}");
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn a_cut_while_a_lifetime_reads_its_events_again_loses_none() {
+    for late in [2, 1] {
+        let mut cuts = 0;
+        for after in 0.. {
+            let (mut p, unit, ctx, _) = setup_route(19, true, false).await;
+            let answering = p.answer_requests(&unit).await;
+            let events = lifetimes(&p, landing());
+            fold(&p, &events[3]).await;
+            let order = delayed(&events, late);
+            let (last, before) = order.split_last().unwrap();
+            for m in before {
+                play(&ctx, m).await;
+            }
+            p.hub.cut("doc.coordinator.pool", after);
+            let outcome = service().handle(&ctx, last).await;
+            if outcome == Handled::Done {
+                break;
+            }
+            cuts += 1;
+            // Another event of the task can come before the same one again.
+            if after % 2 == 1 {
+                play(&ctx, &events[8]).await;
+            }
+            play(&ctx, last).await;
+            let why = format!("{late} {after}");
+            assert!(!ended(&ctx).await, "{why}");
+            let row = one(&ctx).await;
+            assert_eq!(row.pr, Some(41), "{why}");
+            let ready_at = row.choice.as_ref().map(|c| c.ready_at);
+            assert_eq!(ready_at, Ok(events[8].place.seq), "{why}");
+            assert_eq!(decisions(&p, "landed").len(), 1, "{why}");
+            assert_eq!(told(&p, "note.landed").len(), 1, "{why}");
+            assert!(answering.findings().is_empty());
+            assert_eq!(p.check_published(&unit), Vec::<String>::new());
+        }
+        // The end, its record and note, the new row and each event.
+        assert!(cuts > 8, "{late}: {cuts}");
+    }
+}
+
+/// The room is offered at the opening, which is where the lifetime begins
+/// here. A task that gets none has its refusal on record, once.
+#[tokio::test]
+async fn a_label_from_before_the_lifetime_began_here_gets_its_worker() {
+    for room in [true, false] {
+        let (p, unit, ctx, labelled) = setup().await;
+        let answering = p.answer_requests(&unit).await;
+        let own = |mut m: Message| {
+            m.env.about = labelled.env.about.clone();
+            m.body["number"] = labelled.body["number"].clone();
+            m
+        };
+        let mut again = labelled.clone();
+        again.env.id = "labelled-again".into();
+        let [first, closed, opened, again] = store(
+            &p,
+            [
+                labelled.clone(),
+                own(issue(120, "issue-closed")),
+                own(issue(121, "issue-opened")),
+                again,
+            ],
+        );
+        fold(&p, &first).await;
+        play(&ctx, &first).await;
+        play(&ctx, &closed).await;
+        fold(&p, &again).await;
+        play(&ctx, &again).await;
+        if !room {
+            revise(&p, "rules", "doc.rules.rules", |r| {
+                r["tasks_in_hand"] = json!(0)
+            })
+            .await;
+        }
+        let said = |p: &Player| (all(p, "note.assign").len(), decisions(p, "park").len());
+        assert_eq!(said(&p), (1, 0));
+        let want = if room { (2, 0) } else { (1, 1) };
+        for m in [&opened, &opened, &again] {
+            play(&ctx, m).await;
+            assert_eq!(said(&p), want);
+        }
+        assert!(answering.findings().is_empty());
+    }
+}

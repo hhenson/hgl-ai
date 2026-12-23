@@ -4,7 +4,8 @@
 //! that record. The bridge clears each worker, and roles owns its last turn.
 use super::*;
 use crate::events::Landing;
-use hgl_ai_kit::{About, Draft, Seat};
+use futures::future::BoxFuture;
+use hgl_ai_kit::{About, Draft, EventStep, Place, Seat, hub::EVENTS};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -16,6 +17,13 @@ pub(super) struct Closing {
     started: u64,
     // Pull requests of earlier lifetimes.
     retired: BTreeSet<u64>,
+    // This lifetime's events through here are folded, while those that came
+    // before it began here are still being read again.
+    #[serde(default)]
+    pub(super) replay: Option<u64>,
+    // The event whose delivery finished that.
+    #[serde(default)]
+    pub(super) replayed: u64,
     end: Option<End>,
 }
 
@@ -221,12 +229,6 @@ impl Closing {
             .as_ref()
             .is_some_and(|e| e.trigger.max(e.by) == trigger)
     }
-
-    /// Ended by a landing that had to wait for the forge.
-    fn held(&self) -> bool {
-        let end = self.end.as_ref().filter(|e| e.landing.is_some());
-        end.is_some_and(|e| e.by > e.trigger)
-    }
 }
 
 /// What a landing means for the task.
@@ -238,15 +240,9 @@ pub(super) enum Lands {
 }
 
 impl Row {
-    /// Whether the issue was opened again after its landing, while that
-    /// landing still waited for the forge.
-    pub(super) fn reopened_meanwhile(&self) -> bool {
-        self.closing.held() && self.reopens()
-    }
-
-    /// An issue opened again after the end starts the next lifetime. A
-    /// landing is itself the end. Otherwise the closure is, and the later
-    /// event that let it end the task is not.
+    /// An issue opened again after the end starts the next lifetime, in
+    /// whatever order the two come. A landing is itself the end. Otherwise
+    /// the closure is, and the later event that let it end the task is not.
     pub(super) fn reopens(&self) -> bool {
         let issue = self.review.issue_state;
         let landed = self.closing.end.as_ref().filter(|e| e.landing.is_some());
@@ -260,12 +256,21 @@ impl Row {
         for staged in crate::pull::Observation::proved(hub, &self.task).await? {
             let n = staged.pull.number;
             if !self.review.knows(n) && !self.closing.retires(Some(n)) {
-                self.refusals.absorb(staged.refusals, self.task.issue);
-                self.review.adopt(staged.pull);
+                let pull = self.absorb(staged);
+                self.review.adopt(pull);
                 found = true;
             }
         }
         Ok(found)
+    }
+
+    /// Take over what came before this PR's task was proved.
+    pub(super) fn absorb(&mut self, staged: crate::pull::Staged) -> crate::pull::Pull {
+        self.refusals.absorb(staged.refusals, self.task.issue);
+        for (at, l) in staged.landings {
+            self.review.hold(at, l);
+        }
+        staged.pull
     }
 
     pub(super) async fn next(&mut self, hub: &dyn Hub) -> Result<()> {
@@ -283,6 +288,7 @@ impl Row {
         next.review.issue_state = self.review.issue_state;
         next.closing.retired = std::mem::take(&mut self.closing.retired);
         next.closing.started = next.review.issue_state.opened;
+        next.closing.replay = Some(next.closing.started);
         *self = next;
         Ok(())
     }
@@ -290,27 +296,17 @@ impl Row {
     /// Whether this is the landing of a PR of the task. The event that states
     /// its head comes later in EVT, so an early one is kept in the row and
     /// never holds the stream (#3407).
-    pub(super) async fn lands(&self, hub: &dyn Hub, l: &Landing) -> Result<Lands> {
-        match self.review.lands(l) {
-            Ok(true) => Ok(Lands::Ends),
-            Ok(false) => Ok(Lands::Early),
-            Err(why) => {
-                // The PR is proved to be the task's, though not yet in its row.
-                let own = match l.pr {
-                    Some(n) if !self.review.knows(n) => {
-                        crate::pull::Observation::answered(hub, (&l.repo, n), |_| false)
-                            .await?
-                            .is_some_and(|t| t == self.task)
-                    }
-                    _ => false,
-                };
-                Ok(if own {
-                    Lands::Ends
-                } else {
-                    Lands::Refused(why)
-                })
-            }
+    pub(super) async fn lands(&mut self, hub: &dyn Hub, l: &Landing) -> Result<Lands> {
+        // A PR can be proved to be the task's and not be in its row yet. What
+        // the forge said of its head counts all the same (#3389).
+        if l.pr.is_none_or(|n| !self.review.knows(n)) {
+            self.reconcile_pulls(hub).await?;
         }
+        Ok(match self.review.lands(l) {
+            Ok(true) => Lands::Ends,
+            Ok(false) => Lands::Early,
+            Err(why) => Lands::Refused(why),
+        })
     }
 
     /// The landing of a PR of a task that ended without one.
@@ -390,7 +386,11 @@ impl Journal {
         self.reservations.retain(|(w, _)| w.task != task);
         self.reserved_asks.retain(|r| r.worker.task != task);
         row.closing.retired.extend(pr);
-        row.closing.retired.extend(row.review.numbers());
+        // Opened again after a landing that came late: a PR from after that
+        // is of the next lifetime.
+        let opened = Some(row.review.issue_state.opened).filter(|&at| at > trigger);
+        let old = row.review.first_before(opened.unwrap_or(u64::MAX));
+        row.closing.retired.extend(old);
         row.closing.end = Some(end);
         row.review.close(by);
         row.routing = Default::default();
@@ -562,12 +562,81 @@ impl Dispatch {
         hub: &dyn Hub,
         j: &mut Journal,
         rev: &mut Revision,
+        trigger: u64,
     ) -> Result<()> {
         self.close_out(hub, j, rev).await?;
         self.settled(j)?;
         j.row.next(hub).await?;
         *rev = j.save(hub, Some(*rev)).await?;
-        Ok(())
+        self.replay(hub, &j.row.task, trigger).await
+    }
+
+    /// Fold again what EVT holds of the task from after the opening. The row
+    /// of the lifetime before took it, or passed it over (#3389). Nothing but
+    /// the row changes on the way: one step and one offer of room follow, for
+    /// the delivery at `trigger`. A cut is taken up at the next delivery.
+    pub(super) fn replay<'a>(
+        &'a self,
+        hub: &'a dyn Hub,
+        task: &'a Task,
+        trigger: u64,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let load = async || {
+                let reads = self.tuning.get().history_reads;
+                Journal::load(hub, task, None, reads).await
+            };
+            let (j, _) = load().await?;
+            let Some(mut at) = j.row.closing.replay else {
+                return Ok(());
+            };
+            let started = j.row.closing.started;
+            let tail = hub.events_tail().await?;
+            let kinds = TASK_EVENTS.map(str::to_owned);
+            while at < tail.seq {
+                let step = hub
+                    .event_next(&kinds, &Place::new(EVENTS, at), &tail)
+                    .await?;
+                let Some(place) = step.place() else { break };
+                at = place.seq;
+                let EventStep::Event(m) = step else { continue };
+                let facts = match self.read(hub, &m).await {
+                    Ok(facts) => facts,
+                    Err(Handled::Stuck(why)) => bail!(why),
+                    // It was refused when it was delivered, or will be.
+                    Err(_) => continue,
+                };
+                for (m, fact) in facts {
+                    let Ok(found) = self.locate(hub, &m, fact).await? else {
+                        continue;
+                    };
+                    if found.task.as_ref() != Some(task) {
+                        continue;
+                    }
+                    self.fold_one(hub, &m, found.fact, task.clone(), found.staged, true)
+                        .await?;
+                    let (mut j, rev) = load().await?;
+                    // A later opening has read the rest again itself.
+                    if j.row.closing.started != started {
+                        return Ok(());
+                    }
+                    j.row.closing.replay = Some(at);
+                    j.save(hub, rev).await?;
+                }
+            }
+            let (mut j, rev) = load().await?;
+            j.row.closing.replay = None;
+            j.row.closing.replayed = trigger;
+            let row = &mut j.row;
+            if !row.work.ended && row.review.active() {
+                let scope = format!("again-{started}-{}", crate::review::scope(task));
+                let rules = rules(hub).await?;
+                row.review
+                    .refresh(task, trigger, Some(scope), &rules, &self.landing);
+            }
+            j.save(hub, rev).await?;
+            Self::publish_review(hub, &j.row).await
+        })
     }
 
     /// The next lifetime uses the same worker names. Settle the last first.
