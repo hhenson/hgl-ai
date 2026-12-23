@@ -67,7 +67,7 @@ test("a row says the step, the wait, the workers and the links in words", () => 
     ["claude-opus-5-5 @ claude-a: writes", "gpt-6.2-sol @ codex-b: reviews (spec)"]);
   assert.equal(row.issue, "https://forge.example/o/demo/issues/7");
   const says = (name, round) => model.row("demo.7", task(7, { name }, { round }), STATUS).says;
-  assert.deepEqual([says("REVIEWING", 1), says("REVIEWING", 2), says("FIXING", 1), says("CODING", 0)], ["", ", round 2", ", after review 1", ""]);
+  assert.deepEqual([says("REVIEWING", 1), says("REVIEWING", 2), says("FIXING", 1), says("CODING", 0)], ["", ", round\u00a02", ", after review\u00a01", ""]);
   assert.deepEqual(row.pr, { name: "#40", url: "https://forge.example/o/demo/pulls/40" });
   // A state or a reason that this version does not know is shown as it is stated.
   assert.equal(model.step("WAITING", "moon"), "Waits: moon");
@@ -176,18 +176,22 @@ test("a build says what runs and what the change does not need, and no count", (
       unit: "repository", started_at: "20261223T100000Z",
       steps: [{ name: "fmt", status: "pass" }, { name: "test", status: "running" }, { name: "web", status: "skipped", selection: "unrelated" }, { name: "pack", status: "skipped", reason: "a step before it failed" }],
     }),
-    "doc.builder.build.b-3": build("b-3", { status: "queued", started_at: "20261223T090000Z" }),
+    "doc.builder.build.b-3": build("b-3", { status: "queued", unit: "demo", started_at: "20261223T090000Z" }),
     "doc.tester.run.r-1": build("r-1", { purpose: undefined, kind: "rehearsal" }),
+    "doc.state.thread.demo.7": { issue_text: { title: "v3 kit: a clock" } },
   };
   const rows = model.runs(all, STATUS);
   // The longest first, and what only waits after what runs.
   assert.deepEqual(rows.map((r) => r.id), ["b-2", "b-1", "r-1", "b-3"]);
   const [whole, one, run, queued] = rows;
   assert.deepEqual([one.now, one.usual, one.issue.name, one.of, one.why], [["lint"], "14 min", "demo#7", "demo, kit", "to land"]);
+  // It has its task's title and leads to it. One without a task has neither.
+  assert.deepEqual([one.title, one.area, one.key, one.usualMs], ["A clock", "kit", "demo.7", 840_000]);
+  assert.deepEqual([whole.title, whole.key, whole.usualMs], ["", null, null]);
   assert.deepEqual([one.unneeded, one.untested], [[], ["docs", "night"]]);
   assert.deepEqual([whole.now, whole.unneeded, whole.of, whole.issue], [["test"], ["web"], "demo", null]);
   assert.deepEqual([run.kind, run.why, run.now], ["Tests", "rehearsal", []]);
-  assert.equal(queued.status, "In the queue");
+  assert.deepEqual([queued.status, queued.of], ["In the queue", "demo"]);
   assert.ok(!JSON.stringify(rows).includes("75"));
 });
 

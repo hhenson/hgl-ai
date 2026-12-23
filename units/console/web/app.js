@@ -146,6 +146,30 @@ function statusView({ active, queue }, day) {
 
 const MOST = 5;
 
+/** A build or test run that is going: what it is for, its time against the usual one, its step. */
+const runItem = (r) => {
+  const ms = Math.max(0, now() - (model.time(r.since) ?? now()));
+  const what = r.title ? prose(r.title) : r.of;
+  const kind = `${r.kind === "Build" ? "Build" : "Tests"} ${r.why}`.trim();
+  return h("li", null,
+    h("div", { class: "ends" }, h("span", null, r.key ? h("a", { href: `#task/${r.key}` }, what) : h("b", null, what), " ", h("small", null, r.title ? r.area : "")),
+      h("span", { title: clock(r.since) }, model.length(ms))),
+    r.usualMs ? h("progress", { max: Math.max(r.usualMs, ms), value: ms, "aria-label": "Time so far against the usual time" }) : null,
+    h("div", { class: "ends" }, h("small", null, [kind, r.host, r.now.join(", ")].filter(Boolean).join(", ")),
+      r.usual ? h("small", null, ms > r.usualMs ? `▲ longer than its usual ${r.usual}` : `usually ${r.usual}`) : null));
+};
+
+function runsView() {
+  const runs = model.runs(state.docs, state.status);
+  const [going, waiting] = [runs.filter((r) => r.live), runs.filter((r) => !r.live)];
+  const says = [going.length && `${going.length} going`, waiting.length && `${waiting.length} waiting`].filter(Boolean);
+  return h("section", null, h("h2", null, "Builds and tests ", h("small", null, says.join(", "))),
+    runs.length ? h("ul", { class: "card list runs" }, going.map(runItem),
+      waiting.map((r) => h("li", null, r.key ? h("a", { href: `#task/${r.key}` }, prose(r.title || r.of)) : h("b", null, r.title ? prose(r.title) : r.of), " ",
+        h("small", null, [r.status.toLowerCase(), r.why, r.host, r.reason].filter(Boolean).join(", ")))))
+      : h("p", { class: "empty card" }, "No build and no test run is going."));
+}
+
 function tasksView() {
   const all = model.tasks(state.docs, state.status, now());
   const [day] = model.days(all.landed, now());
@@ -156,13 +180,13 @@ function tasksView() {
       h("section", null, h("h2", null, "Active tasks ", h("small", null, active.length ? `${active.length}, ${active[0].person ? "those that wait for a person, then " : ""}the nearest to landing first` : "")),
         activeList(active, "short"),
         active.length > MOST ? h("p", { class: "narrow" }, h("a", { href: "#active" }, `Show all ${active.length}`)) : null),
-      h("section", null, h("h2", null, "Queue ", h("small", null, queue.length ? `${queue.length}, in the order of their turn` : "")),
+      h("div", null, runsView(), h("section", null, h("h2", null, "Queue ", h("small", null, queue.length ? `${queue.length}, in the order of their turn` : "")),
         queue.length
           ? h("ol", { class: "card list queue" }, queue.slice(0, MOST).map((r) => h("li", null, h("a", { href: `#task/${r.key}` }, prose(r.title)), " ",
             h("small", null, [r.area || r.repo, r.priority && "priority", r.waits && r.step.toLowerCase()].filter(Boolean).join(", ")))),
           queue.length > MOST ? h("li", null, h("a", { href: "#queue" }, `Show all ${queue.length}`)) : null)
           : h("p", { class: "empty card" }, "The queue is empty."),
-        unready ? h("p", { class: "quiet" }, `${some(unready, "more open issue is", "more open issues are")} not labelled ready.`) : null)),
+        unready ? h("p", { class: "quiet" }, `${some(unready, "more open issue is", "more open issues are")} not labelled ready.`) : null))),
     h("section", null, h("h2", null, `Landed ${day?.day ?? ""} `, h("small", null, day ? `${day.rows.length}, the newest first` : "", " ", h("a", { href: "#landed" }, "all days"))),
       day ? [landedList(day, MOST), landedNote()] : h("p", { class: "empty card" }, "Nothing has landed lately.")),
   ];

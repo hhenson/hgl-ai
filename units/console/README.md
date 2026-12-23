@@ -17,6 +17,8 @@ It only reads: no button, no route that writes, and no message sent for the page
     land), the step in words, the round from the second on, and since when. First those that
     wait for a person, then the nearest to landing. A hold or a question does not state the
     place, so none is marked.
+  - Each build and test run that goes on: what it is for, its machine and step, its time
+    against the usual one where that is stated. Then those that wait, with the reason.
   - The queue in its order, and what landed that day by project.
 - **Landed**: each day in the reader's zone, by project, with a link to the pull request.
 - **A task's story**, by its link, from `doc.state.timeline.<repo>.<n>`: the rounds, newest
