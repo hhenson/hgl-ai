@@ -31,7 +31,7 @@ struct Binding {
 /// another host. Whether it is current is for the check of the live head.
 pub(super) async fn check(hub: &dyn Hub, work: &Work, attempt: Attempt) -> Result<()> {
     let worker = Seat::Worker {
-        role: "impl".into(),
+        role: work.worker.clone(),
         repo: work.repo.clone(),
         issue: work.issue,
     };

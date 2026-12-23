@@ -141,6 +141,32 @@ fn defaults(file: &Value, repo: &str) -> BTreeSet<String> {
     names.map(|name| platform(name).to_owned()).collect()
 }
 
+/// The `unit.toml` of each of these units, as it is. `None`: there is no such
+/// file. An error is git's alone, never one of what another lander let in.
+async fn manifests(
+    ws: &GitWorkspace,
+    commit: &str,
+    units: &[String],
+) -> Result<Vec<Option<Vec<u8>>>> {
+    let mut found = Vec::new();
+    for unit in units {
+        let path = format!("units/{unit}/unit.toml");
+        let args = ["ls-tree", "-z", "--full-tree", commit, "--", &path];
+        let entry = ws.run_checked(&args, None, None).await?;
+        let mut fields = entry.split(['\t', ' ']);
+        let (kind, object) = (fields.nth(1), fields.next());
+        let Some(object) = object.filter(|_| kind == Some("blob")) else {
+            found.push(None);
+            continue;
+        };
+        let out = ws.run_raw(&["cat-file", "blob", object], None, None);
+        let out = out.await?;
+        ensure!(out.status.success(), "git cat-file failed");
+        found.push(Some(out.stdout));
+    }
+    Ok(found)
+}
+
 /// The units that a merge by another lander touched and left in the tree, each
 /// with the platforms of its gate: those of the owner's row. A followed
 /// repository needs no rows. Then they are those of the manifest, and of them only
@@ -153,15 +179,15 @@ pub(crate) async fn touched(
     paths: &BTreeSet<String>,
 ) -> Result<Vec<GateUnit>> {
     let units: Vec<String> = plan::units(paths).into_iter().collect();
-    let files: Vec<_> = units
-        .iter()
-        .map(|unit| format!("{merge}:units/{unit}/unit.toml"))
-        .collect();
-    let texts = ws.texts(&files).await?;
+    let texts = manifests(ws, merge, &units).await?;
     let (rows, defaults) = (plan::rows(file, repo), defaults(file, repo));
     let mut found = Vec::new();
     for (unit, text) in units.into_iter().zip(texts) {
         let Some(text) = text else { continue };
+        let Ok(text) = String::from_utf8(text) else {
+            tracing::warn!(repo, %unit, "a unit of a merge has an unreadable unit.toml");
+            continue;
+        };
         let platforms: BTreeSet<String> = match rows[unit.as_str()]["verdicts"].as_array() {
             Some(row) => row
                 .iter()

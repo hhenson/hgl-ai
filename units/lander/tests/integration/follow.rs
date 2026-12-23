@@ -62,7 +62,7 @@ fn wrote(hub: &MemoryHub, name: &str) -> bool {
 /// The place after a merge is saved.
 fn placed(hub: &MemoryHub) -> bool {
     let mut writes = hub.writes().into_iter();
-    writes.any(|w| w.name == FOLLOW && w.value["main"].is_string())
+    writes.any(|w| w.name == FOLLOW && w.value["mains"][0].is_string())
 }
 
 /// No mark, no staged merge and no `main` on either host by this lander.
@@ -124,6 +124,83 @@ async fn a_merge_on_a_followed_repository_is_recorded_once() -> Result<()> {
     // What `main` was before is not known.
     assert!(body["merge"].get("previous_main").is_none());
     unmoved(&fleet, &second).await?;
+    running.stop().await?;
+    Ok(())
+}
+
+/// A child of this commit with these files, whatever their bytes.
+async fn with_bytes(ws: &GitWorkspace, parent: &str, files: &[(&[u8], &[u8])]) -> Result<String> {
+    let mut rows = Vec::new();
+    for (path, text) in files {
+        let args = ["hash-object", "-w", "--stdin"];
+        let blob = ws.run_checked(&args, None, Some(text)).await?;
+        rows.extend_from_slice(format!("100644 {}\t", blob.trim()).as_bytes());
+        rows.extend_from_slice(path);
+        rows.push(0);
+    }
+    ws.run_checked(&["read-tree", parent], None, None).await?;
+    let args = ["update-index", "-z", "--index-info"];
+    ws.run_checked(&args, None, Some(&rows)).await?;
+    let tree = ws.run_checked(&["write-tree"], None, None).await?;
+    let who = CommitIdentity {
+        name: "other".into(),
+        email: "other@example.invalid".into(),
+    };
+    ws.commit_tree(tree.trim(), &[parent], "bytes", &who, Time::UNIX_EPOCH)
+        .await
+}
+
+/// A rebase of two commits, whose event comes after that of the next merge.
+#[tokio::test]
+async fn a_merge_told_of_late_names_all_its_units() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    settings(&fleet, "followed=true")?;
+    let (ws, base) = (&fleet.rig.primary, fleet.rig.staged.main.clone());
+    let head = with_text(ws, &base, "units/demo/unit.toml", MANIFEST).await?;
+    let first = merged(&fleet, &base, &head).await?;
+    let unit = with_text(ws, &first, "units/demo/c", "3\n").await?;
+    let rebased = with_text(ws, &unit, "docs/b", "3\n").await?;
+    let next = with_text(ws, &rebased, "docs/c", "4\n").await?;
+    let last = merged(&fleet, &rebased, &next).await?;
+    told(&fleet, "pr-34", 34, &head, &first).await?;
+    told(&fleet, "pr-36", 36, &next, &last).await?;
+    told(&fleet, "pr-35", 35, &"e".repeat(40), &rebased).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    until(&lander, &hub, |hub| recorded(hub).len() > 2).await;
+    assert_eq!(recorded(&hub), [34, 36, 35]);
+    let landed = stated(&hub, LANDED);
+    assert_eq!(landed[1].body["units"], json!([]));
+    assert_eq!(landed[2].body["units"][0]["unit"], "demo");
+    running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn what_cannot_be_read_in_a_merge_holds_up_no_other() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    settings(&fleet, "followed=true")?;
+    let (ws, base) = (&fleet.rig.primary, fleet.rig.staged.main.clone());
+    let files: [(&[u8], &[u8]); 5] = [
+        (b"units/demo/unit.toml", MANIFEST.as_bytes()),
+        (b"units/demo/\xff", b"1\n"),
+        (b"docs/\xff", b"1\n"),
+        (b"units/bytes/unit.toml", b"name='\xff'\n"),
+        (b"units/tree/unit.toml/a", b"1\n"),
+    ];
+    let head = with_bytes(ws, &base, &files).await?;
+    let first = merged(&fleet, &base, &head).await?;
+    told(&fleet, "pr-34", 34, &head, &first).await?;
+    // Here the name that is not UTF-8 alone shows the unit.
+    let head = with_bytes(ws, &first, &[(b"units/demo/\xfe", b"2\n")]).await?;
+    let second = merged(&fleet, &first, &head).await?;
+    told(&fleet, "pr-35", 35, &head, &second).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    until(&lander, &hub, |hub| recorded(hub).len() > 1).await;
+    for event in stated(&hub, LANDED) {
+        let units = event.body["units"].as_array().unwrap();
+        assert_eq!(units.len(), 1, "{units:?}");
+        assert_eq!(units[0]["unit"], "demo");
+    }
     running.stop().await?;
     Ok(())
 }

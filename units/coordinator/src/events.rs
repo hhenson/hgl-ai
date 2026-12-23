@@ -435,7 +435,10 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             if let Some(parts) = &m.env.seat_parts {
                 let (repo, issue) = match &parts.seat {
                     Seat::Worker { repo, issue, role }
-                        if role == "impl" && m.env.role.as_deref() == Some("implementor") =>
+                        if matches!(
+                            (role.as_str(), m.env.role.as_deref()),
+                            ("impl", Some("implementor")) | ("pin", Some("pin-updater"))
+                        ) =>
                     {
                         (repo, issue)
                     }

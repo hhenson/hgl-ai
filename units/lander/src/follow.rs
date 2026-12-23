@@ -2,7 +2,6 @@
 //! lander moves its `main`. This one only fetches from it, and records each
 //! merge that Forge tells of as `evt.lander.landed` with the mark `followed`.
 use crate::{
-    evidence::carry,
     git::{GitWorkspace, full_head},
     journal::{GateUnit, landed_id},
     landing::{MAIN, Remotes},
@@ -12,9 +11,13 @@ use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Draft, EventStep, Hub, Message, Place, Time, hub};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 const PULLS: &str = "evt.forge.pr";
 const LANDED: &str = "evt.lander.landed";
+
+/// How many recorded `main`s are kept, for merges that Forge tells of late.
+const MAINS: usize = 32;
 
 /// The answer to a land ask and to an override.
 pub(crate) const REFUSED: &str = "another lander lands this repository: the landing settings say \
@@ -31,9 +34,8 @@ struct Cursor {
     /// When the hub made the EVT of `through`.
     made: Time,
     through: u64,
-    /// `main` after the last merge recorded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    main: Option<String>,
+    /// `main` after each of the last merges recorded, the newest event last.
+    mains: Vec<String>,
 }
 
 fn key(repo: &str) -> Result<String> {
@@ -73,7 +75,7 @@ pub(crate) async fn look(hub: &dyn Hub, remotes: &Remotes, file: &Value, repo: &
             let cursor = Cursor {
                 made: evt.created,
                 through: if served { evt.last } else { 0 },
-                main: None,
+                mains: Vec::new(),
             };
             let revision = hub.doc_create(&key, json!(cursor)).await?;
             (cursor, revision)
@@ -92,7 +94,11 @@ pub(crate) async fn look(hub: &dyn Hub, remotes: &Remotes, file: &Value, repo: &
         };
         match step {
             EventStep::Event(m) if is_merge(&m, repo) => {
-                cursor.main = Some(record(hub, remotes, file, &m, cursor.main.as_deref()).await?);
+                let main = record(hub, remotes, file, &m, &cursor.mains).await?;
+                cursor.mains.retain(|known| *known != main);
+                cursor.mains.push(main);
+                let old = cursor.mains.len().saturating_sub(MAINS);
+                cursor.mains.drain(..old);
                 cursor.through = place.seq;
                 revision = hub.doc_update(&key, json!(cursor), revision).await?;
             }
@@ -139,13 +145,13 @@ fn is_merge(m: &Message, repo: &str) -> bool {
 }
 
 /// State one merge, unless it is stated. Returns the `main` that it left.
-/// `last`: `main` after the merge before it.
+/// `mains`: `main` after each of the merges recorded before it.
 async fn record(
     hub: &dyn Hub,
     remotes: &Remotes,
     file: &Value,
     m: &Message,
-    last: Option<&str>,
+    mains: &[String],
 ) -> Result<String> {
     let about = m.env.about.as_ref().context("missing merge target")?;
     let repo = about.repo.as_deref().context("missing repository")?;
@@ -169,8 +175,8 @@ async fn record(
         ws.is_ancestor(main, &now).await?,
         "the merge of #{pr} is not on main: {main}"
     );
-    let (base, previous) = before(ws, main, head, last).await?;
-    let paths = carry::files(ws, &base, main, false).await?;
+    let (base, previous) = before(ws, main, head, mains).await?;
+    let paths = paths(ws, &base, main).await?;
     let mut units = required::touched(ws, file, repo, main, &paths).await?;
     let body = |units: &[GateUnit]| {
         let mut body = json!({
@@ -240,26 +246,52 @@ async fn own_push(hub: &dyn Hub, repo: &str, merge: &str) -> Result<bool> {
 }
 
 /// The commit that the merge is compared with, and whether it is known to be
-/// `main` before it: Forge does not say. A merge commit of the head shows it. Of
-/// a squash, a rebase or a fast-forward it is not known, and what came since the
-/// last recorded merge is taken: that can name a unit too many, never one too few.
+/// `main` before it: Forge does not say. A merge commit of the head shows it.
+/// Of a squash, a rebase or a fast-forward it is not known. Then it is the
+/// newest recorded `main` below the merge, so what is named covers all since,
+/// also where Forge told of a later merge first. Without one there is only the
+/// first parent, which can name too few units: that is logged.
 async fn before(
     ws: &GitWorkspace,
     main: &str,
     head: &str,
-    last: Option<&str>,
+    mains: &[String],
 ) -> Result<(String, bool)> {
     let parents = ws.parents_of(main).await?;
     let first = parents.first().context("the merge has no parent")?;
     if parents[1..].iter().any(|p| p == head) {
         return Ok((first.clone(), true));
     }
-    if let Some(last) = last.filter(|last| *last != main)
-        && ws.is_ancestor(last, main).await?
-    {
-        return Ok((last.into(), false));
+    for known in mains.iter().rev().filter(|known| *known != main) {
+        if ws.is_ancestor(known, main).await? {
+            return Ok((known.clone(), false));
+        }
     }
+    tracing::warn!(
+        main,
+        "no recorded main is below this merge: only its last commit is read for its units"
+    );
     Ok((first.clone(), false))
+}
+
+/// The paths that differ, a rename by both names. Another lander let them in, so
+/// one that is not UTF-8 is read as far as it can be: its unit still shows.
+async fn paths(ws: &GitWorkspace, base: &str, main: &str) -> Result<BTreeSet<String>> {
+    let args = [
+        "diff",
+        "-z",
+        "--name-only",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "--no-ext-diff",
+        base,
+        main,
+        "--",
+    ];
+    let out = ws.run_raw(&args, None, None).await?;
+    ensure!(out.status.success(), "git diff failed");
+    let list = String::from_utf8_lossy(&out.stdout);
+    Ok(list.split_terminator('\0').map(String::from).collect())
 }
 
 #[cfg(test)]

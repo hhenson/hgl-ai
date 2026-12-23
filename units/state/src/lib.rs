@@ -4,6 +4,7 @@ pub mod command;
 mod delivery;
 mod fleet;
 mod pipeline;
+pub mod program;
 mod rebuild;
 mod redact;
 mod requests;

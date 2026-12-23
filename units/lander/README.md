@@ -107,8 +107,14 @@ each ask and override, and at both checks of an attempt.
   one of the two if a `unit.toml` names a platform that has no builder. A refresh of the
   kit's dependencies names no unit, as after a landing by the rules.
 - `previous_main` is there for a merge commit of the head. After a squash, a rebase or a
-  fast-forward it is not known. The units are then those of all that came since the last
-  recorded merge. The first merge recorded has none before it: its last commit alone counts.
+  fast-forward it is not known. The units are then those of all that came since the
+  newest recorded `main` below the merge, of the last 32, so also where Forge told of a
+  later merge first. If there is none, the last commit alone counts, which can name too few
+  units: the log says so. That is the first merge recorded, one told of after it that is
+  older, and a `main` that was rewritten.
+- What another lander let in holds up nothing. A path that is not UTF-8 still shows its
+  unit. A unit whose `unit.toml` is a directory, not UTF-8 or invalid is left out, and
+  the log names an unreadable or invalid one.
 - A merge that git does not show on `main` waits, with those after it, and the health check
   `landing` names it.
 - **The line is set on a served repository.** Merges count from the first look that finds

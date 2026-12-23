@@ -593,7 +593,16 @@ pub(in crate::adaptor) fn workers(ingress: &Arc<Ingress>) -> JoinSet<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::Queues;
+    use super::{Queues, Work};
+    use serde_json::json;
+
+    #[test]
+    fn a_ready_queued_with_no_worker_is_the_implementors() {
+        let old = json!({"repo":"demo","issue":12,"host":"host-a","branch":"tasks/demo-12",
+            "assignment":"a","id":"first","head":"b","pr":null});
+        let work: Work = serde_json::from_value(old).unwrap();
+        assert_eq!(work.worker, "impl");
+    }
 
     #[test]
     fn a_ready_that_comes_as_its_worker_ends_is_not_left() {
