@@ -1,5 +1,7 @@
 //! Current open records at startup and an explicit read of one issue or PR.
-use super::{Delivery, ForgejoForge, Ingress, landings, record, risk, sync, sync::Origin, tiers};
+use super::{
+    Delivery, ForgejoForge, Ingress, landings, receipts, record, risk, sync, sync::Origin, tiers,
+};
 use crate::{
     Error, MAX_JSON, Result,
     fact::{Event, ForgeFact},
@@ -25,6 +27,7 @@ impl Unit for Reader {
         checks.push(self.0.pulls.check());
         checks.push(self.0.tiers.check());
         checks.push(self.0.landings.check());
+        checks.push(self.0.receipts.check());
         checks
     }
 
@@ -35,6 +38,9 @@ impl Unit for Reader {
         }
         if msg.env.kind == landings::SUBJECT {
             return landings::handle(&self.0, hub, msg).await;
+        }
+        if msg.env.kind == receipts::SUBJECT {
+            return receipts::handle(&self.0, hub, msg).await;
         }
         super::ready::handle(&self.0, hub, msg).await
     }
