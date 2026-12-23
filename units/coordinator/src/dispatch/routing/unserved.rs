@@ -146,9 +146,9 @@ pub(in crate::dispatch) struct RefusedReady {
     head: String,
     #[serde(default)]
     cause: String,
-    /// The worker has the note of this cause at this head.
+    /// The causes at this head whose note the worker has.
     #[serde(default)]
-    told: bool,
+    causes: BTreeSet<String>,
 }
 
 enum Handed {
@@ -201,11 +201,9 @@ impl Dispatch {
                 .is_some_and(|h| !h.cleared && h.current.is_some());
         // A new Ready at the same head that fails the same way would go back
         // and forth for good.
-        let again = r.worker
-            && j.row
-                .refused_ready
-                .as_ref()
-                .is_some_and(|old| old.told && old.head == r.head && old.cause == r.cause);
+        let old = j.row.refused_ready.take().filter(|old| old.head == r.head);
+        let causes = old.map(|old| old.causes).unwrap_or_default();
+        let again = r.worker && causes.contains(&r.cause);
         let to_worker = bound && !again;
         let to = if to_worker {
             Some(worker.seat())
@@ -219,7 +217,7 @@ impl Dispatch {
             to_worker,
             head: r.head.clone(),
             cause: r.cause.clone(),
-            told: again,
+            causes,
         });
         j.row.unserved.push(back);
         Ok(None)
@@ -247,7 +245,7 @@ impl Dispatch {
                         j.row.last_note = Some(back.note_id(&j.row.task));
                         let refused = j.row.refused_ready.as_mut();
                         if let Some(r) = refused.filter(|r| r.at == back.ready) {
-                            r.told = true;
+                            r.causes.insert(r.cause.clone());
                         }
                     }
                     j.row.unserved.remove(at);

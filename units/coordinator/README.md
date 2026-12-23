@@ -54,8 +54,8 @@ cap. A pull request that an end is known to have closed does not, even while
 state still shows it open: nothing offers the room again once state catches up.
 A bind that such an offer began holds its place, so a redelivery finishes it
 before it looks for more. A refusal is saved with the end of its step, and its
-`park` follows from there. The bridge keeps its answer to the request, so only
-a later event tries that task again.
+`park` follows from there. The same event does not offer that task the room
+again: only a later one does.
 
 `start_labels` in `doc.rules` lists, by repository, the labels that a task
 starts by (#3612). A task starts by rule only if its issue has a listed label
@@ -336,7 +336,7 @@ out. Until it is out, a newer Ready or the task's end takes it back. A note
 that is out still gets its decision. If EVT no longer holds the Ready, the
 refusal counts if its head is that of the newest Ready in the row. If the
 worker already has a note of the same cause at the same head, the next such
-refusal goes to the controller. A refusal
+refusal goes to the controller, whatever other causes came in between. A refusal
 does not stop the review of a pull request that is open at the same head.
 
 ### A worker that stands still

@@ -172,8 +172,8 @@ struct Unassigned {
     /// The event whose delivery asked for the bind.
     at: u64,
     why: String,
-    /// The bind was for an offer of room. The bridge keeps its answer to the
-    /// request, so only a later event tries the task again.
+    /// The bind was for an offer of room. It is not made again for the same
+    /// event: only a later one tries the task again.
     offered: bool,
     /// The park is on record.
     told: bool,
@@ -542,6 +542,7 @@ impl Dispatch {
     ) -> Result<(Handled, Revision)> {
         let step = journal.row.pending.as_ref().context("missing step")?;
         let replay = step.delivery();
+        let scope = step.scope.clone();
         // Both labels and turn ends can arrive while the delivery is
         // skipped. Recheck the queue through the newest such trigger.
         let labels = journal.row.work.labels_at;
@@ -559,6 +560,8 @@ impl Dispatch {
                 .await?;
             outcome = if let Some(next) = &mut journal.row.pending {
                 next.replay = Some(replay);
+                // It is still for the room, if the first one was.
+                next.scope = scope;
                 revision = journal.save(hub, Some(revision)).await?;
                 self.resolve(hub, journal, &mut revision, false).await?
             } else {
@@ -566,8 +569,6 @@ impl Dispatch {
             };
         }
         if let (Some(at), Handled::Refused(why)) = (offer, &outcome) {
-            // A label can have replaced the step on the way.
-            journal.row.wants_room = journal.row.deferred.is_none();
             journal.row.unassigned = Some(self.unassigned(at, why, true));
         }
         revision = journal.save(hub, Some(revision)).await?;
@@ -1235,17 +1236,19 @@ impl Dispatch {
                 None
             };
             let mut began = false;
+            let mut result = Handled::Done;
             // Release the landed task's reservations first so waiting
             // candidates see the newly available account on this event.
             if let Some(task) = &task {
-                let result = Box::pin(self.fold(hub, m, fact, task.clone(), None)).await?;
-                if !matches!(result, Handled::Done) {
+                result = Box::pin(self.fold(hub, m, fact, task.clone(), None)).await?;
+                // One that is refused can have finished the reading as well.
+                began = self.ended_or_began(hub, task, m.place.seq).await?.1;
+                if !began && !matches!(result, Handled::Done) {
                     return Ok(result);
                 }
-                if landed {
+                if landed || began {
                     Box::pin(self.route(hub, task, m.place.seq)).await?;
                 }
-                began = self.ended_or_began(hub, task, m.place.seq).await?.1;
             }
             let closing = task.filter(|_| landed);
             for input in self.review_inputs(hub).await? {
@@ -1259,7 +1262,7 @@ impl Dispatch {
             if rules || landed || began {
                 Box::pin(self.fill_room(hub, m.place.seq)).await?;
             }
-            return Ok(Handled::Done);
+            return Ok(result);
         }
         let Some(task) = task else {
             return Ok(Handled::Done);
@@ -1366,8 +1369,24 @@ impl Dispatch {
             // Fence a concurrent first refusal before another request can
             // be in flight. On replay the previous outcome is unknown.
             let revision = journal.save(hub, revision).await?;
-            let done = self.finish(hub, &mut journal, revision, true, None).await?;
-            return Ok(done.0);
+            // A task can be offered the room of its own event. A wake's step
+            // has a scope too, and is an offer only if a lifetime began there.
+            let scoped = journal
+                .row
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.scope.is_some());
+            let woken = matches!(fact, Fact::Wake(_)) && journal.row.closing.replayed != trigger;
+            let offer = (scoped && !woken).then_some(trigger);
+            let (outcome, revision) = self
+                .finish(hub, &mut journal, revision, true, offer)
+                .await?;
+            if offer.is_some() {
+                // The bind was refused, and not the event: the rest follows.
+                self.park(hub, &mut journal, revision).await?;
+                return Ok(Handled::Done);
+            }
+            return Ok(outcome);
         }
         if journal.row.work.ended {
             // Every event of an ended task takes up what its end still owes.

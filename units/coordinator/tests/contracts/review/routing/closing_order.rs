@@ -586,3 +586,50 @@ async fn an_end_that_a_reopening_hides_still_gives_its_room() {
     }
     assert!(answering.findings().is_empty());
 }
+
+/// The next event of the task finishes the reading of its new lifetime, and
+/// is refused for itself.
+#[tokio::test]
+async fn a_refused_landing_that_finishes_a_new_lifetime_gives_its_room() {
+    let mut given = 0;
+    for after in 0.. {
+        let (p, unit, ctx, m) = crate::room::full().await;
+        let answering = p.answer_requests(&unit).await;
+        let first = m.body["number"].as_u64().unwrap();
+        let own = |mut m: Message| {
+            let about = m.env.about.as_mut().unwrap();
+            about.repo = Some("hgl-ai".into());
+            about.issue = about.issue.map(|_| first);
+            if m.body.get("number").is_some() {
+                m.body["number"] = json!(first);
+            }
+            m
+        };
+        play(&ctx, &own(pr(10, "opened-with-files", HEAD, Some(12)))).await;
+        play(&ctx, &own(at(landed(20, Some(12), Some(40)), NEXT))).await;
+        play(&ctx, &own(issue(21, "issue-closed"))).await;
+        play(&ctx, &own(issue(22, "issue-opened"))).await;
+        let next = second(pr(24, "opened-with-files", HEAD, Some(12)));
+        refused(&ctx, &own(next)).await;
+        let merged = own(at(pull(25, 40, "pull-request-merged"), NEXT));
+        p.hub.cut("doc.coordinator.pool", after);
+        if service().handle(&ctx, &merged).await == Handled::Done {
+            break;
+        }
+        assert_eq!(crate::room::assigned(&p), [first], "{after}");
+        // Neither PR of the task is 77.
+        let other = own(landed(26, Some(12), Some(77)));
+        let outcome = service().handle(&ctx, &other).await;
+        assert!(
+            !matches!(outcome, Handled::Stuck(_)),
+            "{after}: {outcome:?}"
+        );
+        // An ended row takes it without a word, and begins the lifetime.
+        let was_refused = matches!(outcome, Handled::Refused(_));
+        given += usize::from(was_refused && crate::room::assigned(&p) == [first, 77]);
+        play(&ctx, &merged).await;
+        assert_eq!(crate::room::assigned(&p), [first, 77], "{after}");
+        assert!(answering.findings().is_empty());
+    }
+    assert!(given >= 1, "no refused landing finished the reading");
+}

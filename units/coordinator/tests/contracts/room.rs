@@ -271,8 +271,7 @@ async fn a_cut_offer_is_finished_past_a_task_that_its_repository_holds_back() {
     assert!(cuts >= 6, "{cuts}");
 }
 
-/// The bridge keeps its answer to a request, so the same one is not sent for
-/// a new pick.
+/// The same event does not offer the task the room again.
 #[tokio::test]
 async fn a_cut_before_a_refusal_is_on_record_asks_for_no_second_bind() {
     let (mut p, unit, ctx, m) = full().await;
