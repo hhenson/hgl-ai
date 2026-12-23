@@ -32,6 +32,15 @@ pub(crate) struct Refusal {
     pub ids: BTreeSet<String>,
 }
 
+/// A head that the lander refused for a merge conflict, and the `main` it
+/// conflicts with.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Conflicted {
+    pub pr: u64,
+    pub head: String,
+    pub base: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fault {
     Gate,
@@ -255,6 +264,23 @@ impl Refusals {
             .into_iter()
             .filter(|r| r.issue.is_none_or(|n| n == issue))
             .max_by_key(|r| r.seq)
+    }
+
+    /// The merge conflict of this head, if that is the newest fault found at
+    /// this visit. It stands though `main` has moved on since: the head still
+    /// conflicts with the commit named here. A gate that failed later ran on a
+    /// clean merge.
+    pub fn conflicted(&self, now: &Visit, issue: u64) -> Option<Conflicted> {
+        let (newest, fault) = self
+            .faults(now, None)
+            .into_iter()
+            .rfind(|(r, _)| r.issue.is_none_or(|n| n == issue))?;
+        let base = newest.main.clone().filter(|_| fault == Fault::Conflict)?;
+        Some(Conflicted {
+            pr: now.pr,
+            head: now.head.clone(),
+            base,
+        })
     }
 
     fn at(&self, now: &Visit) -> Vec<&Refusal> {

@@ -399,6 +399,10 @@ task row once EVT has dropped it. Text is redacted and bounded, first each
 part and then the whole note. What is cut keeps its EVT place. `branch`
 and `class` are left out, since no event here names them.
 
+For a merge conflict the note's `conflict.base` is the `main` of the newest such
+refusal, which the role merges (#3086). Any other send-back has no `conflict`.
+If the next head conflicts with a newer `main`, its own send-back names that one.
+
 ### A Ready that the forge refused
 
 The forge adaptor states each Ready that it does not act on, with the reason
@@ -743,6 +747,12 @@ looked at. The candidate with the fewest against it is taken, then the order
 of the mix. The task counts toward N from then on. A step that binds needs a
 class, and an account and model that the mix offers: for that class, or for
 any class if `--model` names the model.
+
+If the newest fault that the lander found at the current head is a merge
+conflict, the note of an `assign` is a `note.sendback` with `conflict.base`, in
+each of the three cases (#3086). The base is the `main` of that refusal, also
+where `main` has moved on since. A conflict that only the forge knows of is not
+named: no refusal gives its commit.
 
 A hold is set aside for the bind alone. The bridge starts no turn under it, so
 the note waits until the hold ends, also for a worker that is bound already.
