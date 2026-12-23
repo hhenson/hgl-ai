@@ -200,14 +200,23 @@ impl Played {
 
     /// Label an issue ready, and fold it as the state unit does.
     async fn label(&self, issue: u64) -> u64 {
+        let place = self.label_alone(issue).await;
+        self.fold(issue, place).await;
+        place
+    }
+
+    async fn label_alone(&self, issue: u64) -> u64 {
         let id = format!("labelled-{issue}");
-        let place = self.issue(&id, labelled(issue)).await;
+        self.issue(&id, labelled(issue)).await
+    }
+
+    async fn fold(&self, issue: u64, place: u64) {
+        let id = format!("labelled-{issue}");
         let mut task = example("state/doc.state.task.v1.examples/ok/ready");
         task["issue"] = json!(issue);
         task["folded"] = json!({"place":place,"id":id});
         let key = format!("doc.state.task.hgl-ai.{issue}");
         self.state.doc_create(&key, task).await.unwrap();
-        place
     }
 
     async fn land(&self, id: &str) -> u64 {
@@ -655,6 +664,26 @@ async fn the_built_program_goes_on_while_the_lander_does_not_answer() {
     let hub = live.connect("coordinator", clock).await.unwrap();
     let mut waits = hub.doc_watch("doc.coordinator.asks").await.unwrap();
     while waits.next().await.unwrap().unwrap().value["asks"] != json!([]) {}
+}
+
+/// State can be behind the coordinator. The label is done with all the same,
+/// and the document alone brings the worker (#3559).
+#[tokio::test]
+async fn the_built_program_starts_a_task_whose_document_comes_after_its_label() {
+    let (live, played, _dir, settings) = rig(|_| ()).await;
+    let mut binds = played.bridge.requests("bridge").await.unwrap();
+    let clock = Arc::new(UtcClock);
+    let hub = live.connect("coordinator", clock).await.unwrap();
+    let mut waits = hub.doc_watch("doc.coordinator.waits").await.unwrap();
+    let place = played.label_alone(FIRST).await;
+    let _program = Program::start(&settings);
+    let wait = json!([{"repo":"hgl-ai","issue":FIRST,"through":place,"on":"task"}]);
+    while waits.next().await.unwrap().unwrap().value["waits"] != wait {}
+    played.fold(FIRST, place).await;
+    let first = played.bind(&mut binds).await;
+    assert!(matches!(first, Seat::Worker { issue: FIRST, .. }));
+    played.notes(&first, &["note.assign"]).await;
+    while waits.next().await.unwrap().unwrap().value["waits"] != json!([]) {}
 }
 
 /// The kit gives the merge only once the landing is done with, and the

@@ -386,7 +386,17 @@ impl Dispatch {
         retry: bool,
     ) -> Result<(Handled, Revision)> {
         let outcome = if j.row.pending.is_some() {
-            self.resolve(hub, j, &mut rev, retry).await?
+            let outcome = self.resolve(hub, j, &mut rev, retry).await?;
+            // The wake for the task's document can have come while this step
+            // was open, and it comes once. Before the save, so that a stop
+            // between the two leaves the step to do it again.
+            if retry
+                && outcome != Handled::Done
+                && let Some(through) = j.row.awaits
+            {
+                crate::wake::renew(hub, &j.row.task, through).await?;
+            }
+            outcome
         } else {
             self.one_more_turn(hub, j).await?
         };
