@@ -34,6 +34,9 @@
 # HGL_AI_V3_TEST_SHARE percent (default 50) of RUST_TEST_THREADS. Each target's output is
 # printed whole when it ends. The units' release builds are at optimisation level
 # HGL_AI_V3_RELEASE_OPT (0 to 3, default 0): the gate proves that they build, and runs none.
+# A test program that writes nothing for HGL_AI_V3_TEST_SILENCE_SECONDS (default 300, 0 for
+# no limit) is stopped by ci/v3-silence.rs. That fails its unit, by the test that was
+# running; the other units still run.
 # Exit 0: passed. 1: a check failed or the change is refused. 2: a usage error.
 set -u
 
@@ -438,10 +441,31 @@ run() {
   say "$dir: $*"
   (cd "$dir" && "$@") || fail "$dir: $*"
 }
+run_tests() {
+  dir=$1
+  shift
+  say "$dir: $*"
+  (cd "$dir" && watched "$@") || fail "$dir: $*"
+  silent_tests "$dir"
+}
+# A command that runs tests, under the limit on their silence.
+watched() {
+  if [ -n "$silence" ]; then
+    HGL_AI_V3_SILENT_FILE=$scratch/silent-$key
+    export HGL_AI_V3_SILENT_FILE "$silence_var=$silence"
+  fi
+  "$@"
+}
+# Names each test that was stopped, as `integrate` names one that failed.
+silent_tests() {
+  [ -f "$scratch/silent-$key" ] || return 0
+  while IFS= read -r red; do fail "$1: $red"; done <"$scratch/silent-$key"
+  rm "$scratch/silent-$key" || die "cannot remove the list of silent tests"
+}
 # The unit tier. Clippy with every feature keeps the integration tier compiling.
 tests() {
   run "$1" cargo clippy --all-targets --all-features --locked -- -D warnings
-  run "$1" cargo test --locked
+  run_tests "$1" cargo test --locked
 }
 gate() {
   run "$1" cargo fmt --check
@@ -456,9 +480,10 @@ integrate() {
   shift
   say "$dir: $*"
   : >"$scratch/status-$key"
-  { (cd "$dir" && "$@") 2>&1; echo $? >"$scratch/status-$key"; } | tee "$scratch/output-$key"
+  { (cd "$dir" && watched "$@") 2>&1; echo $? >"$scratch/status-$key"; } | tee "$scratch/output-$key"
   [ "$(cat "$scratch/status-$key")" != 0 ] || return 0
   fail "$dir: $*"
+  silent_tests "$dir"
   sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' "$scratch/output-$key" >"$scratch/red-$key.all" ||
     die "$dir: cannot read the test output"
   # With --nocapture the result is not on the test's line: the list at the end names it.
@@ -517,7 +542,7 @@ gate_contracts() {
   if [ "$kit" = 1 ] && [ -f kit/tests/contracts.rs ]; then
     say "contracts: judged by the kit's tests"
   elif [ -f kit/tests/contracts.rs ]; then
-    run kit cargo test --locked --test contracts
+    run_tests kit cargo test --locked --test contracts
   elif [ -n "$checked" ]; then
     say "contracts: judged by units/checks"
   else
@@ -568,6 +593,33 @@ if [ "$release_opt" = 0 ]; then
   # As Cargo's dev profile has: more parts compile side by side.
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256
   export CARGO_PROFILE_RELEASE_CODEGEN_UNITS
+fi
+
+# The limit on a test program's silence, held by Cargo's runner for the host.
+silence=
+silence_var=
+silence_seconds=${HGL_AI_V3_TEST_SILENCE_SECONDS:-300}
+case $silence_seconds in
+  *[!0-9]* | 0?* | ??????*)
+    say "HGL_AI_V3_TEST_SILENCE_SECONDS=$silence_seconds is not a number from 0 to 99999: the default, 300, is used"
+    silence_seconds=300
+    ;;
+esac
+# The fixtures of units/checks and crates/ci copy this script alone, and run no test.
+if [ ! -f ci/v3-silence.rs ]; then
+  silence_note="no limit on a test's silence: no ci/v3-silence.rs"
+elif [ "$silence_seconds" = 0 ]; then
+  silence_note="no limit on a test's silence (HGL_AI_V3_TEST_SILENCE_SECONDS=0)"
+elif [ -n "$targets" ]; then
+  silence=$scratch/v3-silence
+  # Cargo splits the value at spaces.
+  case $silence in *' '*) die "$scratch: a space in the path; set TMPDIR, or HGL_AI_V3_TEST_SILENCE_SECONDS=0" ;; esac
+  rustc --edition 2024 -o "$silence" ci/v3-silence.rs || die "cannot compile ci/v3-silence.rs"
+  silence_var=$(rustc -vV) || die "cannot read the host of rustc"
+  silence_var=CARGO_TARGET_$(printf '%s\n' "$silence_var" | sed -n 's/^host: //p' | tr 'a-z.-' 'A-Z__')_RUNNER
+  HGL_AI_V3_TEST_SILENCE_SECONDS=$silence_seconds
+  export HGL_AI_V3_TEST_SILENCE_SECONDS
+  silence_note="a test program is stopped after $silence_seconds s of silence (HGL_AI_V3_TEST_SILENCE_SECONDS)"
 fi
 
 # A target's own files in the scratch directory. A unit may be named as another target.
@@ -660,6 +712,7 @@ runner=
 [ -z "$recipes" ] || prepare_runner
 [ -z "$recipes" ] || say "release builds at optimisation level $release_opt (HGL_AI_V3_RELEASE_OPT)"
 [ -z "$targets" ] || say "runs $at_once at once (HGL_AI_V3_AT_ONCE)$threads"
+[ -z "$targets" ] || say "$silence_note"
 [ -z "$targets" ] || say "programs in $programs/<target>, one build directory: $CARGO_BUILD_BUILD_DIR"
 lanes | report
 [ -f "$scratch/reported" ] || die "the targets' results were not read"

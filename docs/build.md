@@ -401,9 +401,14 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     a step share its Cargo outputs, so their builds take turns and their tests overlap,
     each with `HGL_AI_V3_TEST_SHARE` percent (default 50) of the step's test threads.
     Both are 1 to 100. `HGL_AI_V3_RELEASE_OPT` (0 to 3, default 0) is the optimisation
-    level of the units' release builds, which the gate does not run. All three are set in
-    each step's `env`: a new recipe revision changes them for the next build. The log
-    names the figures in force. A bad value gives the default.
+    level of the units' release builds, which the gate does not run.
+    `HGL_AI_V3_TEST_SILENCE_SECONDS` (default 300, 0 for no limit) is how long one test
+    program may write nothing. `ci/v3-silence.rs`, as Cargo's runner, then stops it and
+    what it started. That fails its unit as `<unit>: test <name>`, and the other units
+    still run. The name is from libtest's output, which names a running test at once with
+    one test thread and after 60 seconds with more: a lower limit may name the program
+    alone. All four are set in each step's `env`: a new recipe revision changes them for
+    the next build. The log names the figures in force. A bad value gives the default.
     The two steps have a group each, so they overlap too.
 - `artifacts` are copied to `<log dir>/artifacts/<step>/`; `junit` and `catch2` read the
   `.xml` ones (else the log). `lines` takes `patterns = { error = [...], warning = [...] }`
