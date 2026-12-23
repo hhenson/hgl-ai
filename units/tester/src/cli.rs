@@ -7,8 +7,9 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use futures::{Stream, StreamExt, stream};
 use hgl_ai_kit::{
-    Answer, Draft, Hub, Reply, State, UtcClock,
+    Answer, Draft, Hub, Reply, Running, State, UtcClock,
     command::{Command, Ctx, Done},
     hub::nats::NatsHub,
     settings::{self, HubSettings},
@@ -16,7 +17,7 @@ use hgl_ai_kit::{
     way::{self, SKIP, UNSKIP},
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{sync::Arc, task::Poll};
 pub struct Test;
 impl Command for Test {
     fn unit(&self) -> &str {
@@ -79,7 +80,7 @@ impl Command for Test {
                     ensure!(args.is_empty(), "unexpected arguments");
                     let mut cfg: Settings = settings::load_from(&path, "tester")?;
                     cfg.host_file = Some(path);
-                    serve(hub, cfg).await
+                    serve(hub, cfg, stops()?).await
                 }
                 _ => client(hub.as_ref(), cmd, args, ctx.request.clone()).await,
             }
@@ -90,7 +91,25 @@ fn display(value: Value) -> Result<Done> {
     let text = serde_json::to_string_pretty(&value)?;
     Ok(Done::new(value, text))
 }
-pub(crate) async fn serve(h: Arc<dyn Hub>, cfg: Settings) -> Result<Done> {
+/// SIGTERM, as from the service manager, and SIGINT. Each one is a stop.
+fn stops() -> Result<impl Stream<Item = ()> + Unpin> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    Ok(stream::poll_fn(move |cx| {
+        match term.poll_recv(cx).is_ready() || int.poll_recv(cx).is_ready() {
+            true => Poll::Ready(Some(())),
+            false => Poll::Pending,
+        }
+    }))
+}
+/// Serve until the first of `stops`. Then no test starts, and those that run
+/// finish. The second one ends them.
+pub(crate) async fn serve(
+    h: Arc<dyn Hub>,
+    cfg: Settings,
+    mut stops: impl Stream<Item = ()> + Unpin,
+) -> Result<Done> {
     let contracts =
         Contracts::open(std::slice::from_ref(&cfg.contracts)).map_err(anyhow::Error::msg)?;
     std::fs::create_dir_all(&cfg.root)?;
@@ -99,7 +118,11 @@ pub(crate) async fn serve(h: Arc<dyn Hub>, cfg: Settings) -> Result<Done> {
     let host = cfg.host.clone();
     let worker = Worker::new(Lane::new(cfg)?);
     let served: Result<()> = async {
-        worker.start(h.clone()).await?;
+        // A start waits for a cap that an earlier process left.
+        tokio::select! {
+            started = worker.start(h.clone()) => started?,
+            Some(()) = stops.next() => return Ok(()),
+        }
         let mut service =
             Tester::service(h.clone()).boot(way::boot().context("cannot read boot")?, Some(&host));
         // The kit reads the id itself only where the unit gives no boot.
@@ -112,10 +135,7 @@ pub(crate) async fn serve(h: Arc<dyn Hub>, cfg: Settings) -> Result<Done> {
         tokio::select! {
             // Closing the runner's status channel wakes this wait.
             _ = running.wait(|_| false) => running.join().await?,
-            signal = tokio::signal::ctrl_c() => {
-                running.stop().await?;
-                signal?;
-            }
+            Some(()) = stops.next() => finish(&worker, running, &mut stops).await?,
         }
         Ok(())
     }
@@ -124,6 +144,38 @@ pub(crate) async fn serve(h: Arc<dyn Hub>, cfg: Settings) -> Result<Done> {
     worker.shutdown().await;
     served?;
     display(json!({"stopped":true}))
+}
+/// Take no more messages and begin no more runs, and wait for those that run.
+async fn finish(
+    worker: &Worker,
+    running: Running,
+    stops: &mut (impl Stream<Item = ()> + Unpin),
+) -> Result<()> {
+    worker.quiesce();
+    tracing::info!("stopping: no new test starts, a second signal ends those that run");
+    let again = async {
+        if stops.next().await.is_none() {
+            std::future::pending().await
+        }
+    };
+    tokio::pin!(again);
+    let Some(stopped) = running.stop_unless(&mut again).await else {
+        return Ok(());
+    };
+    // Say so now: the exit waits for the runs.
+    if let Err(error) = &stopped {
+        tracing::error!(%error, "the service failed as it stopped");
+    }
+    let left = worker.at_work();
+    if !left.is_empty() {
+        tracing::info!(runs = %left.join(" "), "the exit waits for these");
+    }
+    tokio::select! {
+        biased;
+        () = worker.drained() => {}
+        () = &mut again => tracing::warn!("stopped again: ending what still runs"),
+    }
+    Ok(stopped?)
 }
 fn override_id(value: &str) -> Result<&str> {
     ensure!(hgl_ai_kit::hub::is_id(value), "invalid request id");

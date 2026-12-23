@@ -414,12 +414,11 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                     edit::authorize_change(m, &old, next)?;
                 }
                 // v2 CapsWrite: a retry which has already converged is
-                // unchanged even when the caller's snapshot is stale.
+                // unchanged even when the caller's snapshot is stale. A
+                // revert compares after its holds are normalized.
                 if let Some(expected) = m.body["if_revision"].as_u64()
                     && base.0 != expected
-                    && (legacy
-                        || m.body.get("key").is_none()
-                        || !plan.as_ref().is_ok_and(|(next, _)| next == &old))
+                    && (legacy || !plan.as_ref().is_ok_and(|(next, _)| next == &old))
                 {
                     let result =
                         json!({"state":"stale","stale":{"expected":expected,"current":base}});
@@ -440,7 +439,8 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
             validate::document(h, &document, &old, &event).await?;
         }
         // Reaffirming identical legacy rows still needs a new checked revision.
-        if !legacy && document == old && event.get("reverted_to").is_none() {
+        // So does recovery, even of an empty document: its current key is missing.
+        if !legacy && document == old && matches!(input, Input::Request(_)) {
             let result = json!({"state":"unchanged","revision":base});
             let id = event["request"].as_str().context("missing request id")?;
             if let Some(reply) =

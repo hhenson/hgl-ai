@@ -240,7 +240,7 @@ helpers and narrow sudo grants. The agent never takes a path from an order.
 
 The exported root helper is Linux-specific. Each unit has its own protected
 directory with `hgl-ai-deploy`, `common.sh`, `private` and a `profile` of
-`deploy_user`, `binary`, `stage` and optionally `manager`, one key and value
+`deploy_user`, `binary`, `stage` and optionally `manager` and `hands_over`, one key and value
 per line. A service names its pair program as `manager`, see Service pairs.
 The service manager must drain on stop. A drain can be
 cut off after it chose the new slot. A later roll-back then finishes that
@@ -305,6 +305,29 @@ login can still change or stop its own services, as before, but no other login's
 and no system service. `manager_seconds` is read at each use. A bad value leaves
 the last good one in force, and `verify` and each time-out show both.
 
+The line `hands_over yes` in `profile` is for a unit whose old process works on
+beside the new one, for hours if need be:
+
+- `drain` tells the old slot to stop and does not wait for its end. The next
+  install and start are refused until it has ended, also if it ended with an
+  error.
+- `abandon` of a start ends the new slot and leaves the old process alone. It
+  starts the old slot only if that has ended by itself.
+- `abandon` after the switch ends the new slot and starts it again from the
+  version put back. The old process works on.
+- An old process that crashed while the new file was in place came back as the
+  new version. `abandon` ends it too and starts it from the version put back.
+
+`abandon` ends a process with SIGKILL to its whole service, so the work of the
+version that is taken back is lost. It knows that version by the start of the
+process: `from` and `until` beside the journal hold the boot and the uptime
+when the new file came and went. A repeated `abandon` therefore does nothing.
+
+Both services need a `TimeoutStopSec` as long as their work can take, as
+systemd's own default kills them after 90 seconds, and `KillMode=mixed`, else
+the stop signal also goes to what they started. The helper checks neither. The program must take SIGTERM as "finish, then end", and
+must start as a standby beside the old one.
+
 A failed service is set back to idle after it is retired or abandoned, so that
 the next roll can use its slot. Its log stays.
 
@@ -314,7 +337,7 @@ Run `sh ci/v3-gate.sh deploy` at the repository root. Paused-time tests
 exercise interruption, replacement, pins and reboot decisions. Integration
 starts the real service on JetStream with played peers and an in-process
 host helper. Linux also runs the privileged helper under mapped Podman
-users, with a real user manager that sees only the test's own units, and with
+users, with real user managers that see only the test's own units, and with
 scripted managers. This helper test is independent of release selection.
 Fleet health exposes durable conditions for the coordinator and notifier
 (#2399, #2400).

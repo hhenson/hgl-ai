@@ -326,6 +326,7 @@ async fn checked_history_distinguishes_unset_requested_revert_and_recovery() {
     assert!(automatic.get("request").is_none());
     assert_eq!(automatic["reverted_to"], unset.revision.0);
 
+    ok(&ctx, &controller(set("again", "tasks_in_hand", json!(5)))).await;
     // Matching the automatic author's text cannot turn a requested revert
     // into recovery if the event loses its request id.
     let mut undo = revert("undo", &first["revision"]);
