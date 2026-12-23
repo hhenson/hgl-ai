@@ -176,7 +176,8 @@ fn restore(old: &Value, doc: &mut Value) -> Result<Vec<Value>> {
     if let Some(v) = doc.get(KEY) {
         ensure!(schema::section(KEY, v), "invalid dispatch_hold")
     }
-    let current = holds(old)?;
+    let mut current = holds(old)?;
+    current.holds.sort_by_key(|h| h.id);
     let mut incoming = holds(doc)?;
     ensure!(incoming.holds.len() <= MAX_HOLDS, "too many holds");
     incoming.holds.sort_by_key(|h| h.id);
@@ -198,7 +199,13 @@ fn restore(old: &Value, doc: &mut Value) -> Result<Vec<Value>> {
             renumbered.push(json!({"was":was,"id":id}));
         }
     }
-    doc[KEY] = json!(out);
+    out.holds.sort_by_key(|h| h.id);
+    // Order means nothing. Earlier versions stored holds out of id order: the same
+    // holds keep the stored form, so they are no change.
+    doc[KEY] = match old.get(KEY) {
+        Some(stored) if out == current => stored.clone(),
+        _ => json!(out),
+    };
     Ok(renumbered)
 }
 
