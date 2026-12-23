@@ -16,6 +16,9 @@ use std::collections::BTreeSet;
 pub(super) enum Look {
     /// The write is done. What its result has of its own.
     There(Value),
+    /// The new issue is there and was never given these labels: the forge leaves them out
+    /// with no error where the account may not set them.
+    Unlabelled(u64, Vec<String>),
     Absent(Plan),
 }
 
@@ -86,6 +89,12 @@ fn number_of(row: &Value, field: &str) -> Option<u64> {
     row[field].as_u64().filter(|n| *n > 0)
 }
 
+/// A timeline's record that this label was added, or taken off.
+fn is_label(row: &Value, label: &str, added: bool) -> bool {
+    let name = row["label"]["name"].as_str().unwrap_or_default();
+    row["type"] == "label" && (row["body"] == "1") == added && name.eq_ignore_ascii_case(label)
+}
+
 impl Target<'_> {
     fn api(&self) -> std::result::Result<String, Stop> {
         self.repo.repo_api(&self.repo.repo).map_err(unread)
@@ -117,8 +126,16 @@ impl Target<'_> {
                 first_attempt,
             } => {
                 let from = record.at.min(*first_attempt);
-                if let Some(number) = self.issue(from, sent).await? {
-                    return Ok(Look::There(json!({"number":number,"created":wrote})));
+                if let Some(row) = self.issue(from, sent).await? {
+                    let number = number_of(&row, "number");
+                    let number =
+                        number.ok_or_else(|| unread(resp("issues", "issue without a number")))?;
+                    let lacks = self.lacks(number, &row, labels).await?;
+                    return Ok(if lacks.is_empty() {
+                        Look::There(json!({"number":number,"created":wrote}))
+                    } else {
+                        Look::Unlabelled(number, lacks)
+                    });
                 }
                 let ids = self.label_ids(labels).await?;
                 let body = json!({"title":title,"body":self.with_marker(body),"labels":ids});
@@ -149,6 +166,13 @@ impl Target<'_> {
                 if made {
                     return there();
                 }
+                // The forge answers a circle with an error that proves nothing.
+                if *set && self.waits_back(*number, on).await? {
+                    return Err(Stop::Refused(format!(
+                        "{}#{} waits on {}#{number} already, and the forge takes no circle",
+                        on.0, on.1, self.asked.repo
+                    )));
+                }
                 let method = if *set { Method::Post } else { Method::Delete };
                 let path = format!("{}/issues/{number}/dependencies", self.api()?);
                 let body = json!({"owner":self.repo.owner,"repo":on.0,"index":on.1});
@@ -164,30 +188,43 @@ impl Target<'_> {
         &self,
         from: Time,
         sent: Option<&Sent>,
-    ) -> std::result::Result<Option<u64>, Stop> {
+    ) -> std::result::Result<Option<Value>, Stop> {
         let issues = format!("{}/issues", self.api()?);
         if let Some(made) = sent.and_then(|s| s.made) {
             let path = format!("{issues}/{made}");
             let row = self.repo.get_opt("issue", &path, MAX_JSON).await;
             return Ok(row
                 .map_err(unread)?
-                .filter(|row| row["number"] == made && self.mine(row))
-                .map(|_| made));
+                .filter(|row| row["number"] == made && self.mine(row)));
         }
         let path = format!("{issues}?state=all&type=issues&since={}", since(from));
         let rows = self.repo.list("issues", &path).await.map_err(unread)?;
         let own = |row: &&Value| row["pull_request"].is_null() && self.marked(row);
-        let Some(row) = rows
-            .iter()
-            .filter(own)
-            .min_by_key(|row| row["number"].as_u64())
-        else {
-            return Ok(None);
-        };
-        let number = number_of(row, "number");
-        number
-            .map(Some)
-            .ok_or_else(|| unread(resp("issues", "issue without a number")))
+        let row = rows.iter().filter(own);
+        Ok(row.min_by_key(|row| row["number"].as_u64()).cloned())
+    }
+
+    /// The labels that the new issue never got. One that it had and lost since has its
+    /// record of this account in the timeline.
+    async fn lacks(
+        &self,
+        number: u64,
+        row: &Value,
+        labels: &[String],
+    ) -> std::result::Result<Vec<String>, Stop> {
+        let there = row["labels"].as_array();
+        let there = there.ok_or_else(|| unread(resp("issue", "no labels")))?;
+        let absent = |label: &&String| !there.iter().any(|l| l["name"] == **label);
+        let mut lacks = labels.iter().filter(absent).cloned().collect::<Vec<_>>();
+        if !lacks.is_empty() {
+            let rows = self.timeline(number).await?;
+            let given = |label: &String| {
+                let own = |row: &Value| self.mine(row) && is_label(row, label, true);
+                rows.iter().any(own)
+            };
+            lacks.retain(|label| !given(label));
+        }
+        Ok(lacks)
     }
 
     async fn comment(
@@ -246,9 +283,16 @@ impl Target<'_> {
                     self.asked.lane()
                 )));
             };
-            // By ID: a label named like a number is never taken for another one's ID.
             let id =
                 number_of(one, "id").ok_or_else(|| unread(resp("issue", "label without id")))?;
+            // The forge takes what stands in the path as a name first, and then as an ID.
+            let named = |(name, own): &(String, u64)| *own != id && *name == id.to_string();
+            if self.labels().await?.iter().any(named) {
+                return Err(Stop::Refused(format!(
+                    "{} has a label named {id}, which the forge would take off in the place of {label}",
+                    self.asked.repo
+                )));
+            }
             Plan::new(Method::Delete, format!("{issue}/labels/{id}"), None)
         };
         plan.after = after;
@@ -343,10 +387,25 @@ impl Target<'_> {
         let Op::Wait { number, on, .. } = &self.asked.op else {
             return Ok(false);
         };
-        let rows = self.dependencies(*number).await.map_err(unread)?;
-        let rows = rows.ok_or_else(|| self.no_issue(*number))?;
-        let full = self.repo.full(&on.0);
-        for row in &rows {
+        self.depends((&self.asked.repo, *number), (&on.0, on.1))
+            .await
+    }
+
+    /// Whether the other issue waits on this one.
+    async fn waits_back(&self, number: u64, on: &(String, u64)) -> std::result::Result<bool, Stop> {
+        self.depends((&on.0, on.1), (&self.asked.repo, number))
+            .await
+    }
+
+    async fn depends(
+        &self,
+        issue: (&str, u64),
+        on: (&str, u64),
+    ) -> std::result::Result<bool, Stop> {
+        let rows = self.dependencies(issue).await.map_err(unread)?;
+        let absent = || Stop::Refused(format!("{} has no issue #{}", issue.0, issue.1));
+        let full = self.repo.full(on.0);
+        for row in &rows.ok_or_else(absent)? {
             let name = row["repository"]["full_name"].as_str();
             let name = name.ok_or_else(|| unread(resp("issue dependencies", "no repository")))?;
             if row["number"] == on.1 && name.eq_ignore_ascii_case(&full) {
@@ -357,10 +416,11 @@ impl Target<'_> {
     }
 
     // v2's intake_dependencies. The forge gives no count and no link here: the list ends
-    // with an empty page. None: there is no such issue.
-    async fn dependencies(&self, number: u64) -> Result<Option<Vec<Value>>> {
+    // with an empty page. None: there is no such issue. It can be in a repository that is
+    // not this adaptor's: the request's schema holds its name.
+    async fn dependencies(&self, (repo, number): (&str, u64)) -> Result<Option<Vec<Value>>> {
         const WHAT: &str = "issue dependencies";
-        let api = self.repo.repo_api(&self.repo.repo)?;
+        let api = format!("repos/{}", self.repo.full(repo));
         let mut rows = Vec::new();
         let mut seen = BTreeSet::new();
         let mut bytes = 0;
@@ -395,6 +455,19 @@ impl Target<'_> {
         Err(Error::PageLimit(WHAT.into()))
     }
 
+    // Page zero asks for the whole timeline. The count that comes with any other page is of
+    // that page's rows alone, so the end of a longer one would be missed without an error.
+    async fn timeline(&self, number: u64) -> std::result::Result<Vec<Value>, Stop> {
+        const WHAT: &str = "issue timeline";
+        let path = format!("{}/issues/{number}/timeline?page=0", self.api()?);
+        let rows = self.repo.get(WHAT, &path, MAX_LIST).await;
+        match rows.map_err(unread)? {
+            Value::Array(rows) => Ok(rows),
+            Value::Null => Ok(Vec::new()),
+            _ => Err(unread(resp(WHAT, "not a list"))),
+        }
+    }
+
     /// The last record in the issue's timeline, and whether it has this account's own of
     /// the change since the write was sent.
     async fn recorded(
@@ -402,9 +475,7 @@ impl Target<'_> {
         number: u64,
         sent: Option<&Sent>,
     ) -> std::result::Result<(u64, bool), Stop> {
-        let path = format!("{}/issues/{number}/timeline", self.api()?);
-        let rows = self.repo.list("issue timeline", &path).await;
-        let rows = rows.map_err(unread)?;
+        let rows = self.timeline(number).await?;
         let last = rows.iter().filter_map(|row| row["id"].as_u64()).max();
         let made = sent.is_some_and(|sent| {
             let later = |row: &&Value| row["id"].as_u64().is_some_and(|id| id > sent.after);
@@ -416,12 +487,7 @@ impl Target<'_> {
 
     fn is_change(&self, row: &Value) -> bool {
         match &self.asked.op {
-            Op::Label { label, add, .. } => {
-                let name = row["label"]["name"].as_str().unwrap_or_default();
-                row["type"] == "label"
-                    && (row["body"] == "1") == *add
-                    && name.eq_ignore_ascii_case(label)
-            }
+            Op::Label { label, add, .. } => is_label(row, label, *add),
             Op::Wait { on, set, .. } => {
                 let kind = if *set {
                     "add_dependency"
@@ -491,16 +557,5 @@ impl Target<'_> {
             Op::Comment { .. } => number_of(answer, "id"),
             _ => None,
         }
-    }
-
-    /// The labels that a new issue did not get: the forge leaves them out with no error
-    /// where the account may not set them.
-    pub fn lacks(&self, answer: &Value) -> Vec<String> {
-        let (Op::Issue { labels, .. }, Some(there)) = (&self.asked.op, answer["labels"].as_array())
-        else {
-            return Vec::new();
-        };
-        let absent = |label: &&String| !there.iter().any(|l| l["name"] == **label);
-        labels.iter().filter(absent).cloned().collect()
     }
 }

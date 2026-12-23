@@ -385,6 +385,19 @@ async fn attempt(
     loop {
         let plan = match target.look(&saved.record, *wrote).await? {
             Look::There(value) => return saved.settle(asked, value).await,
+            Look::Unlabelled(number, labels) => {
+                let why = format!(
+                    "issue #{number} was made without {}: the forge token may not set labels",
+                    labels.join(", ")
+                );
+                saved.record.settled = Some(Settled {
+                    request: asked.request.clone(),
+                    value: json!({"number":number,"created":*wrote}),
+                    refused: Some(why.clone()),
+                });
+                saved.save().await?;
+                return Err(Stop::Refused(why));
+            }
             Look::Absent(plan) => plan,
         };
         if let Some(sent) = &saved.record.sent {
@@ -432,20 +445,6 @@ async fn attempt(
         if let Some(sent) = &mut saved.record.sent {
             sent.answered = true;
             sent.made = made;
-        }
-        let lacks = target.lacks(&answer);
-        if let (Some(number), false) = (made, lacks.is_empty()) {
-            let why = format!(
-                "issue #{number} was made without {}: the forge token may not set labels",
-                lacks.join(", ")
-            );
-            saved.record.settled = Some(Settled {
-                request: asked.request.clone(),
-                value: json!({"number":number,"created":true}),
-                refused: Some(why.clone()),
-            });
-            saved.save().await?;
-            return Err(Stop::Refused(why));
         }
         // Then it is read back.
         saved.save().await?;

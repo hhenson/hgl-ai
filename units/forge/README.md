@@ -465,8 +465,8 @@ same write, under any request id. Anything else under the key is refused.
 **Once.** A new issue and a comment end with the line `<!-- hgl-ai-key:KEY -->`. They are
 found again by that last line and the account, a new issue among those updated since its
 `first_attempt`. A change of a label or a dependency is found by the state of the issue
-and, if somebody changed it back since, by the account's own row in the timeline. So a
-repeat does not undo what came later. A dependency's answer always has the state of now.
+and, if somebody changed it back since, by the account's own row in the timeline, which is
+read whole (`page=0`). So a repeat does not undo what came later. A dependency's answer always has the state of now.
 
 If the forge gave no answer, or one that can follow a write (a 5xx), the adaptor looks
 again every `retry_s`. Only after `settle_s` without a trace does it make the write
@@ -484,7 +484,12 @@ are sent. A key that looks like a secret stands in the marker as its digest.
 
 A comment that the account may not make (HTTP 401, 403, 404 or 423) is `done` with
 `declined`, as in v2. A new issue that the forge made without its labels is refused, with
-its number: it leaves them out without an error if the token may not set them.
+its number, also where the answer was lost: it leaves them out without an error if the token
+may not set them.
+
+A dependency is refused if the other issue waits on this one already. To take a label off is
+refused if the repository has another label whose name is that label's ID: the forge would
+take that one.
 
 ```toml
 [forge.write]

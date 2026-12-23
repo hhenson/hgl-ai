@@ -29,6 +29,8 @@ pub(super) struct Board {
     comments: BTreeMap<u64, Vec<Value>>,
     timeline: BTreeMap<u64, Vec<Value>>,
     waits: BTreeMap<u64, Vec<(String, u64)>>,
+    /// What each issue of the repository `other` waits on.
+    others: BTreeMap<u64, Vec<(String, u64)>>,
     labels: Vec<(u64, String)>,
     next: u64,
     /// The path of each read, and each write that came with its body.
@@ -62,6 +64,7 @@ impl Board {
             comments: BTreeMap::new(),
             timeline: BTreeMap::new(),
             waits: BTreeMap::new(),
+            others: issues.iter().map(|n| (*n, vec![])).collect(),
             labels,
             next: 100,
             reads: vec![],
@@ -86,6 +89,11 @@ impl Board {
         let labels = self.issues[&number]["labels"].as_array().unwrap();
         let name = |l: &Value| l["name"].as_str().unwrap().to_owned();
         labels.iter().map(name).collect()
+    }
+
+    /// The number of the newest issue.
+    fn newest(&self) -> u64 {
+        *self.issues.keys().next_back().unwrap()
     }
 
     fn set_labels(&mut self, number: u64, names: &[&str]) {
@@ -137,20 +145,22 @@ impl Board {
             ["issues", n, "comments"] => {
                 rows(self.comments.get(&number(n)).cloned().unwrap_or_default())
             }
+            // As Forgejo: page zero has it all, and the count is of the page's own rows.
             ["issues", n, "timeline"] => {
-                rows(self.timeline.get(&number(n)).cloned().unwrap_or_default())
+                let mut all = self.timeline.get(&number(n)).cloned().unwrap_or_default();
+                if query != "page=0" {
+                    all.truncate(50);
+                }
+                rows(all)
             }
             // As Forgejo: no count, and an empty page at the end.
-            ["issues", n, "dependencies"] => {
-                let waits = self.waits.get(&number(n)).cloned().unwrap_or_default();
-                let row = |(repo, n): &(String, u64)| {
-                    json!({"id":n + 9000,"number":n,
-                        "repository":{"full_name":format!("Owner/{repo}")}})
-                };
-                let page = query.ends_with("page=1");
-                let own = waits.iter().filter(|_| page).map(row).collect::<Vec<_>>();
-                Answered::new(200, json!(own).to_string())
-            }
+            ["issues", n, "dependencies"] => dependencies(
+                self.waits
+                    .get(&number(n))
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+                query,
+            ),
             _ => panic!("unexpected read {path}"),
         }
     }
@@ -184,6 +194,9 @@ impl Board {
                 let row = json!({"id":n,"number":n,"title":body["title"],"body":body["body"],
                     "state":"open","labels":labels,"user":user});
                 self.issues.insert(n, row.clone());
+                for label in labels {
+                    self.record(n, json!({"type":"label","body":"1","label":label}));
+                }
                 Answered::new(201, row.to_string())
             }
             (Method::Post, ["issues", n, "comments"]) => {
@@ -206,7 +219,10 @@ impl Board {
             }
             (Method::Delete, ["issues", n, "labels", id]) => {
                 let n = number(n);
-                let label = self.label(&json!(number(id)));
+                // As Forgejo: a name first.
+                let named = self.labels.iter().find(|(_, name)| name == id);
+                let id = named.map_or_else(|| number(id), |(id, _)| *id);
+                let label = self.label(&json!(id));
                 let row = self.issues.get_mut(&n).unwrap();
                 let labels = row["labels"].as_array_mut().unwrap();
                 labels.retain(|l| l["id"] != label["id"]);
@@ -246,6 +262,13 @@ impl Board {
     }
 }
 
+fn dependencies(waits: &[(String, u64)], query: &str) -> Answered {
+    let row = |(repo, n): &(String, u64)| json!({"id":n + 9000,"number":n,"repository":{"full_name":format!("Owner/{repo}")}});
+    let page = query.ends_with("page=1");
+    let own = waits.iter().filter(|_| page).map(row).collect::<Vec<_>>();
+    Answered::new(200, json!(own).to_string())
+}
+
 /// The repository `name`, as this board has it.
 pub(super) fn repository(name: &str, board: &Shared) -> ForgejoForge {
     let (own, board) = (format!("repos/Owner/{name}/"), board.clone());
@@ -256,7 +279,17 @@ pub(super) fn repository(name: &str, board: &Shared) -> ForgejoForge {
         if path == "user" {
             return Ok(Answered::new(200, json!({"id":board.writer}).to_string()));
         }
-        let path = path.strip_prefix(&own).unwrap();
+        let Some(path) = path.strip_prefix(&own) else {
+            // An issue of another repository is only read, for what it waits on.
+            assert_eq!(req.method, Method::Get);
+            let (path, query) = path.split_once('?').unwrap();
+            let number = path.strip_suffix("/dependencies").unwrap();
+            let number = number.rsplit('/').next().unwrap().parse::<u64>().unwrap();
+            return Ok(match board.others.get(&number) {
+                Some(waits) => dependencies(waits, query),
+                None => Answered::new(404, ""),
+            });
+        };
         match req.method {
             Method::Get => Ok(board.read(path)),
             method => board.write(method, path, req.body.cloned().unwrap_or_default()),
@@ -683,6 +716,12 @@ async fn a_change_that_somebody_took_back_since_is_not_made_again() {
             continue;
         }
         let mut rig = prepared(&body);
+        // More than one page of the timeline came before it.
+        rig.board(|b| {
+            for _ in 0..60 {
+                b.record(12, json!({"type":"comment"}));
+            }
+        });
         let key = format!("doc.forge.write.{}", crate::fact::digest("k"));
         rig.bus.cut(&key, 2);
         let msg = rig.message("a", "operator", &body);
@@ -886,14 +925,66 @@ async fn labels_that_are_not_there_or_are_ambiguous_are_refused_and_not_guessed_
 
 #[tokio::test(start_paused = true)]
 async fn an_issue_that_the_forge_makes_without_its_labels_is_not_done() {
-    let rig = Rig::new();
-    rig.board(|b| b.unlabelled = true);
-    let body = new_issue("k", &["triage"]);
-    for id in ["a", "a", "b"] {
-        let why = rig.refused(id, "operator", &body);
-        assert!(why.contains("was made without triage"), "{why}");
+    // Also where its answer is lost.
+    for fault in [None, Some(Fault::Done)] {
+        let rig = Rig::new();
+        rig.board(|b| {
+            b.unlabelled = true;
+            b.faults.extend(fault);
+        });
+        let body = new_issue("k", &["triage"]);
+        for id in ["a", "a", "b"] {
+            let why = rig.refused(id, "operator", &body);
+            assert!(why.contains("was made without triage"), "{why}");
+        }
+        assert_eq!(rig.writes().len(), 1);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_label_that_a_new_issue_had_and_lost_since_does_not_refuse_it() {
+    let rig = Rig::new();
+    rig.board(|b| b.faults.push_back(Fault::Done));
+    let mut asked = rig.begin(rig.message("a", "operator", &new_issue("k", &["triage"])));
+    assert!(poll(&mut asked).is_none());
+    rig.board(|b| {
+        let made = b.newest();
+        b.set_labels(made, &[]);
+    });
+    assert_eq!(rig.end(asked).state, State::Done);
     assert_eq!(rig.writes().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_in_a_circle_is_refused_before_it_is_sent() {
+    let rig = Rig::new();
+    let set = wait("set_dependency", "k");
+    let back = vec![("demo".to_owned(), 12)];
+    rig.board(|b| b.others.insert(12, back));
+    let why = rig.refused("a", "operator", &set);
+    assert!(why.contains("other#12 waits on demo#12 already"), "{why}");
+    assert_eq!((rig.writes().len(), rig.waited()), (0, 0));
+    // Once the other wait is off, the same key goes on.
+    rig.board(|b| b.others.insert(12, vec![]));
+    assert_eq!(rig.done("b", "operator", &set)["present"], true);
+    let mut nowhere = wait("set_dependency", "k2");
+    nowhere["waits_on"]["number"] = json!(99);
+    let why = rig.refused("c", "operator", &nowhere);
+    assert!(why.contains("other has no issue #99"), "{why}");
+    assert_eq!(rig.writes().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_label_named_like_the_id_of_another_is_not_taken_off_for_it() {
+    let rig = Rig::new();
+    rig.board(|b| {
+        b.set_labels(12, &["ready"]);
+        b.labels.push((60, "1".into()));
+    });
+    let body = label("remove_label", "k", "ready");
+    let why = rig.refused("a", "operator", &body);
+    assert!(why.contains("a label named 1"), "{why}");
+    assert!(rig.writes().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
