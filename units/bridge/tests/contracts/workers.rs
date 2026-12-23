@@ -4,6 +4,9 @@ use super::*;
 use hgl_ai_kit::hub::{Answer, Seat};
 use std::collections::BTreeMap;
 
+#[cfg(feature = "integration")]
+#[path = "given_up.rs"]
+mod given_up;
 #[path = "idle.rs"]
 mod idle;
 #[cfg(feature = "integration")]
