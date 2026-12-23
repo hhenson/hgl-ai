@@ -131,13 +131,15 @@ const activeList = (rows, kind) =>
     : h("p", { class: "empty card" }, "No task is in work.");
 
 /** No document says yet what a landing changed for its reader (hgl-ai#3881). */
-const landedNote = () => h("p", { class: "quiet" }, h("small", null, "Each line is the title of its issue: a fault that is mended now reads as the fault."));
+const landedNote = () => h("p", { class: "quiet" }, h("small", null, "Each line is the title of its issue. “Fixed” stands before a fault that is mended, where its title has a priority."));
 
 const landedList = (day, most = Infinity) =>
   h("div", { class: "card landed" }, day.projects.map((p) =>
     h("div", null, h("h3", null, p.repo, " ", h("small", null, String(p.rows.length))),
       h("ul", null, p.rows.slice(0, most).map((r) => h("li", { title: `${r.name}, ${clock(r.since)}` }, a(r.pr?.url ?? r.issue, prose(r.title)))),
         p.rows.length > most ? h("li", null, h("a", { href: "#landed" }, `${p.rows.length - most} more`)) : null))));
+
+const queued = (r) => [r.area || r.repo, r.priority && "priority", r.waits && r.step.toLowerCase()].filter(Boolean).join(", ");
 
 /** `one` or `many` with their number: `1 task`, `2 tasks`. */
 const some = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
@@ -269,7 +271,7 @@ function tasksView() {
       h("div", null, runsView(), h("section", null, h("h2", null, "Queue ", h("small", null, queue.length ? `${queue.length}, in the order of their turn` : "")),
         queue.length
           ? h("ol", { class: "card list queue" }, queue.slice(0, MOST).map((r) => h("li", null, h("a", { href: `#task/${r.key}` }, prose(r.title)), " ",
-            h("small", null, [r.area || r.repo, r.priority && "priority", r.waits && r.step.toLowerCase()].filter(Boolean).join(", ")))),
+            h("small", { title: r.detail || null }, queued(r)))),
           queue.length > MOST ? h("li", null, h("a", { href: "#queue" }, `Show all ${queue.length}`)) : null)
           : h("p", { class: "empty card" }, "The queue is empty."),
         unready ? h("p", { class: "quiet" }, `${some(unready, "more open issue is", "more open issues are")} not labelled ready.`) : null))),
@@ -289,7 +291,7 @@ function activeView() {
 function queueView() {
   const { queue } = model.tasks(state.docs, state.status, now());
   return [back(), h("h2", null, "Queue"), h("ol", { class: "card list queue" }, queue.map((r) =>
-    h("li", null, h("a", { href: `#task/${r.key}` }, prose(r.title)), " ", h("small", null, [r.area || r.repo, r.priority && "priority"].filter(Boolean).join(", ")))))];
+    h("li", null, h("a", { href: `#task/${r.key}` }, prose(r.title)), " ", h("small", null, queued(r)), r.detail ? h("div", { class: "quiet" }, h("small", null, r.detail)) : null)))];
 }
 
 function landedView() {
