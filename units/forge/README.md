@@ -72,14 +72,15 @@ A file that is not valid leaves the last good ones in force, and the health chec
 `ready` says why. The other settings of `[forge]`, also `repositories` and
 `main_branch`, are read at the start only.
 
-**The worker.** A Ready names its task's `impl` worker in `seat_parts`. The adaptor
-reads `doc.bridge.seat.<worker>` at each attempt. The Ready is taken if the worker
-is not cleared and a binding that is not void names the host whose bridge sent it.
-An earlier binding counts once a finished turn has proven it: a Ready can wait while
-its task moves to another host, and the check of the live head decides whether it is
-current. The bridge voids an unproven one at a move, and its Ready is refused. A
-repeat of a published Ready is done and never refused, whatever has changed since:
-the settings, or its worker was cleared.
+**The worker.** A Ready names its task's worker in `seat_parts`: `impl` from the
+role `implementor`, `pin` from the role `pin-updater`. All else is the same for both.
+The adaptor reads `doc.bridge.seat.<worker>` at each attempt. The Ready is taken if
+the worker is not cleared and a binding that is not void names the host whose bridge
+sent it. An earlier binding counts once a finished turn has proven it: a Ready can
+wait while its task moves to another host, and the check of the live head decides
+whether it is current. The bridge voids an unproven one at a move, and its Ready is
+refused. A repeat of a published Ready is done and never refused, whatever has changed
+since: the settings, or its worker was cleared.
 
 **The branch** is the Ready's, which roles checked on the forge. A Ready without one
 takes the branch of the task's saved claim. The main branch and a branch that

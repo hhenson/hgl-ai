@@ -277,8 +277,12 @@ fn shown(text: &str, quoted: usize) -> String {
     line.escape_debug().to_string()
 }
 
-/// Its host.
-fn check(msg: &Message, quoted: usize) -> Result<&str> {
+/// Who sends a Ready: the role, and the role of its worker seat.
+const SENDERS: [(&str, &str); 2] = [("implementor", IMPL), ("pin-updater", "pin")];
+const IMPL: &str = "impl";
+
+/// Its host, and the role of the worker seat that it must come from.
+fn check(msg: &Message, quoted: usize) -> Result<(&str, &'static str)> {
     let host = msg.env.sender.strip_prefix("bridge.");
     let Some(host) = host.filter(|host| is_host(host)) else {
         return Err(refuse(Cause::Unbound, "the Ready is not from a bridge"));
@@ -293,12 +297,13 @@ fn check(msg: &Message, quoted: usize) -> Result<&str> {
     {
         return Err(reject("the message is no valid evt.roles.ready.v1"));
     }
-    if msg.env.role.as_deref() != Some("implementor") {
+    let role = msg.env.role.as_deref();
+    let Some((_, worker)) = SENDERS.into_iter().find(|(from, _)| role == Some(*from)) else {
         return Err(refuse(
             Cause::Unbound,
-            "the Ready is not from an implementor",
+            "the Ready is not from an implementor or a pin updater",
         ));
-    }
+    };
     if let Some(branch) = msg.body.get("branch")
         && !branch.as_str().is_some_and(branch_ok)
     {
@@ -330,7 +335,7 @@ fn check(msg: &Message, quoted: usize) -> Result<&str> {
             return Err(wrong());
         }
     }
-    Ok(host)
+    Ok((host, worker))
 }
 
 // Keep only checked routing fields. A queued Ready must never go to another
@@ -342,11 +347,19 @@ struct Work {
     issue: u64,
     /// Whose bridge sent it.
     host: String,
+    /// The role of the worker seat that sent it. One queued before pin updaters
+    /// sent any has none.
+    #[serde(default = "implementor")]
+    worker: String,
     branch: String,
     assignment: String,
     id: String,
     head: String,
     pr: Option<u64>,
+}
+
+fn implementor() -> String {
+    IMPL.into()
 }
 
 impl Work {
@@ -406,7 +419,7 @@ async fn checked(
     attempt: Attempt,
 ) -> Result<Work> {
     let quoted = ingress.refusals.quoted();
-    let host = check(msg, quoted)?.to_owned();
+    let (host, sender) = check(msg, quoted)?;
     let nameless = || reject("the Ready does not name its repository, issue and full head");
     let about = msg.env.about.as_ref().ok_or_else(nameless)?;
     let repo = about.repo.as_ref().ok_or_else(nameless)?;
@@ -433,12 +446,12 @@ async fn checked(
     }
     let worker = msg.env.seat_parts.as_ref().map(|parts| &parts.seat);
     if !matches!(worker, Some(Seat::Worker { role, repo: of, issue: task })
-        if role == "impl" && of == repo && *task == issue)
+        if role == sender && of == repo && *task == issue)
     {
         return Err(refuse(
             Cause::Unbound,
             format!(
-                "the Ready's seat_parts do not name impl-{}#{issue}, the task's worker",
+                "the Ready's seat_parts do not name {sender}-{}#{issue}, the task's worker",
                 shown(repo, quoted)
             ),
         ));
@@ -477,7 +490,8 @@ async fn checked(
     let mut work = Work {
         repo: repo.clone(),
         issue,
-        host,
+        host: host.to_owned(),
+        worker: sender.to_owned(),
         branch,
         assignment: String::new(),
         id: msg.env.id.clone(),
