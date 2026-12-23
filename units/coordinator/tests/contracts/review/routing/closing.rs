@@ -604,6 +604,37 @@ async fn an_unanswered_bind_of_a_task_opened_again_is_asked_again() {
     assert!(answering.findings().is_empty());
 }
 
+/// Nothing else starts the task here, since N is 0.
+#[tokio::test]
+async fn an_operators_step_binds_the_cleared_worker_of_a_task_opened_again() {
+    use crate::step::{assign, refusal, request, set_aside, take};
+    let (p, unit, ctx, labelled) = setup().await;
+    let answering = p.answer_requests(&unit).await;
+    let (impl_, at) = taken_back(&p, &ctx, &labelled).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(0)
+    })
+    .await;
+    play(&ctx, &at(22, "issue-opened")).await;
+    let again = at(23, "labelled");
+    fold(&p, &again).await;
+    play(&ctx, &again).await;
+    let number = labelled.body["number"].as_u64().unwrap();
+    let why = refusal(take(&ctx, &request("ov-1", number, assign())).await);
+    assert!(why.contains("yet to clear"), "{why}");
+    assert_eq!(all(&p, "req.bridge.bind").len(), 1);
+
+    clear(&p, 24, &impl_).await;
+    set_aside(take(&ctx, &request("ov-2", number, assign())).await);
+    let binds = all(&p, "req.bridge.bind");
+    assert_eq!(binds.len(), 2);
+    assert_eq!(binds[1].body["worker"], impl_);
+    assert_eq!(binds[1].body["again"], true);
+    assert_eq!(binds[1].body["number"], 2);
+    assert_eq!(all(&p, "note.assign").len(), 2);
+    assert!(answering.findings().is_empty());
+}
+
 #[tokio::test]
 async fn a_pin_is_told_and_so_is_the_implementor_bound_late_to_take_it_over() {
     let (p, _, ctx, m) = super::sendbacks::pin_update(1).await;

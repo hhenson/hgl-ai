@@ -401,6 +401,41 @@ async fn an_old_pr_opened_after_its_issue_is_the_tasks_again() {
     }
 }
 
+#[tokio::test]
+async fn a_cleared_reviewer_is_bound_again_for_a_task_opened_again() {
+    let (mut p, unit, ctx, m) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    let first = all(&p, "req.bridge.bind").pop().unwrap();
+    let reviewer = first.body["worker"].clone();
+    assert_eq!(reviewer["role"], "review");
+    assert_eq!(first.body["number"], 1);
+    assert!(first.body.get("again").is_none());
+    bridge_wrote(&p, &first).await;
+    let events = same_pr(&p, closure(), true);
+    fold(&p, &events[6]).await;
+    let (end, next) = events.split_at(2);
+    for m in end {
+        play(&ctx, m).await;
+    }
+    assert!(ended(&ctx).await);
+    assert!(told(&p, "note.closed").contains(&key(&reviewer)));
+    clear(&p, 0, &reviewer).await;
+    for m in next.iter().chain(next) {
+        play(&ctx, m).await;
+    }
+    let binds = all(&p, "req.bridge.bind");
+    assert_eq!(binds.len(), 2);
+    assert_eq!(binds[1].body["worker"], reviewer);
+    assert_eq!(binds[1].body["again"], true);
+    assert_eq!(binds[1].body["number"], 2);
+    let asks = asks(&p);
+    assert_eq!(asks.len(), 2);
+    assert_eq!(asks[1].env.recipient(), asks[0].env.recipient());
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
 /// EVT does not have these when the lifetime begins, so none is read again.
 #[tokio::test]
 async fn what_comes_before_an_old_prs_opening_is_kept_for_it() {

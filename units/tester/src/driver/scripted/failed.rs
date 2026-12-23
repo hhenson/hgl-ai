@@ -173,3 +173,38 @@ fn every_repetition_and_every_failed_step_has_its_failures() {
     };
     assert_eq!((of("many"), of("one")), (20, 1));
 }
+
+/// hgl-ai#4213: nobody was told, and the run was asked for again and again.
+#[test]
+fn a_step_that_names_what_the_pack_lacks_fails_at_the_first_try() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let why = "test command could not start: tests/gone of `run` is missing";
+    for (absent, times) in [(true, 1), (true, 3), (false, 1)] {
+        let mut build = Build::new(&[("suite", &[])]);
+        build.opts.times = times;
+        let calls = AtomicUsize::new(0);
+        let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            StepRun {
+                error: Some(why.into()),
+                absent,
+                ..Default::default()
+            }
+        });
+        let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+        assert_eq!(calls.into_inner(), 1);
+        assert_eq!(s.steps[0].reason.as_deref(), Some(why));
+        // Where the pack has it, the host is at fault, and nothing was judged.
+        let (status, step, failed) = match absent {
+            true => (BuildStatus::Fail, StepStatus::Fail, 1),
+            false => (BuildStatus::NotRun, StepStatus::NotRun, 0),
+        };
+        assert_eq!((s.status, statuses(&s)), (status, vec![step]));
+        assert_eq!(s.tests.failed, failed);
+        assert!(
+            !absent || told(&s).1[0].1.starts_with(why),
+            "{:?}",
+            told(&s)
+        );
+    }
+}

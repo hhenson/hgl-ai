@@ -28,6 +28,7 @@ mod seat;
 mod service;
 mod topics;
 mod tuning;
+mod unreported;
 mod work;
 
 pub use accounts::own_user;
@@ -392,6 +393,8 @@ struct RunState {
     holds: Vec<Hold>,
     stopped: bool,
     tuning: Tuning,
+    /// The asks whose askers know that no report came ([`unreported`]).
+    told: std::collections::BTreeSet<String>,
     /// What was read of the logins here, for the check before a turn.
     logins: accounts::Shown,
     unavailable: Vec<SeatConfig>,
@@ -520,6 +523,7 @@ impl Bridge {
                             seat.resume_sends(&bus).await?;
                         }
                         self.beat_bound().await;
+                        self.tell_unreported().await;
                         self.retry_binds().await;
                         if !self.state.invalid {
                             let waiting = std::mem::take(&mut self.state.unavailable);

@@ -177,7 +177,7 @@ pub(super) async fn amend(h: &H, unit: &str, name: &str, change: impl FnOnce(&mu
 }
 
 /// `from`'s record again as `id`, changed by `change`.
-async fn copy(h: &H, unit: &str, from: &str, id: &str, change: impl FnOnce(&mut Value)) {
+pub(super) async fn copy(h: &H, unit: &str, from: &str, id: &str, change: impl FnOnce(&mut Value)) {
     let hub = h.p.connect(&h.p.identity(unit));
     let kind = if unit == "tester" {
         "doc.tester.run."
