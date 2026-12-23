@@ -1,0 +1,30 @@
+{
+  "id": "c-39470002",
+  "kind": "conversation",
+  "title": "The terminal, 23 December 2026",
+  "state": "open",
+  "seat": "operator",
+  "created_at": "20261223T080000Z",
+  "updated_at": "20261223T081000Z",
+  "seq": 70,
+  "day": "2026-12-23",
+  "messages": [
+    {
+      "id": "req-3947-0011",
+      "sender": "owner",
+      "user": "owner",
+      "at": "20261223T080000Z",
+      "body": "Use this address: [pasted text, left out]",
+      "relayed": true,
+      "via": "terminal",
+      "left_out": true
+    },
+    {
+      "id": "req-3947-0012",
+      "sender": "operator",
+      "at": "20261223T081000Z",
+      "body": "Both builds passed. The change lands next.",
+      "via": "terminal"
+    }
+  ]
+}

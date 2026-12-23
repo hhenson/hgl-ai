@@ -1,0 +1,31 @@
+{
+  "env": {
+    "id": "01JFM394700000000000000022",
+    "kind": "evt.owner.decided",
+    "v": 1,
+    "time": "20261223T160000Z",
+    "sender": "owner",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    }
+  },
+  "body": {
+    "id": "dec-3947-0002",
+    "thread": "c-39470001",
+    "what": "decided",
+    "line": "Release every two weeks.",
+    "by": "seat-a",
+    "issue": "demo#12",
+    "message": {
+      "id": "req-3947-0003",
+      "text": "Weekly is too much work. Every two weeks, please.",
+      "at": "20261223T155800Z",
+      "handle": "owner-a"
+    },
+    "replaces": {
+      "thread": "q-0badc0de",
+      "id": "dec-3947-0001"
+    }
+  }
+}

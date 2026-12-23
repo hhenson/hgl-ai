@@ -1,0 +1,13 @@
+{
+  "id": "c-39470001",
+  "kind": "conversation",
+  "title": "The release cadence",
+  "state": "open",
+  "seat": "deputy",
+  "created_at": "20261222T090000Z",
+  "updated_at": "20261223T160500Z",
+  "seq": 88,
+  "projects": [
+    "demo#12"
+  ]
+}
