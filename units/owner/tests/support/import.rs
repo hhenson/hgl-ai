@@ -51,6 +51,7 @@ impl Fleet {
     async fn brings(&self, text: &str, dry: bool) -> (Value, bool) {
         let hub = self.bus.connect("operator");
         let wait = Duration::hours(1);
+        let dry = dry.then(|| Live::default().refresh().limits());
         let done = old::bring(&hub, old::rows(text), dry, wait).await;
         match done {
             Ok(done) => (done.value, true),
@@ -473,6 +474,91 @@ async fn a_stopped_update_goes_on() {
             let t = fleet.thread(Q).await;
             let said = t["messages"].as_array().unwrap().iter();
             assert_eq!(said.filter(|m| m["body"] == "Landed.").count(), 1, "{doc}");
+        }
+    }
+}
+
+/// The dry run says of each row what the import then does, in the same words (designer2's
+/// cases on #4124), and writes nothing. So do both for the same file again.
+#[tokio::test]
+async fn the_dry_run_says_what_the_import_does() {
+    let of_day = |id: &str, line: &str, at: &str| {
+        let mut r = row(id, Q, line, at);
+        r.as_object_mut().unwrap().remove("thread");
+        r["day"] = json!("2026-12-03");
+        r
+    };
+    let day = hgl_ai_owner::model::conversation_id("day:2026-12-03", 0);
+    let answer = hgl_ai_owner::model::decision_id(&format!("import:{Q}"));
+    let with = |mut r: Value, thread: &str, id: &str| {
+        r["replaces"] = json!({ "thread": thread, "id": id });
+        r
+    };
+    let old = || of_day("dec-1", "Old.", "20261203T080000Z");
+    let new = || of_day("dec-2", "New.", "20261203T090000Z");
+    let in_thread = || row("dec-2", Q, "New.", "20261203T090000Z");
+    let newer = || of_day("dec-3", "Newer.", "20261203T100000Z");
+    // The rows, and why the last of them is refused.
+    let cases = [
+        (vec![answered(Q), with(new(), Q, &answer)], None),
+        (vec![answered(Q), with(in_thread(), Q, &answer)], None),
+        (vec![old(), with(new(), &day, "dec-1")], None),
+        (
+            vec![answered(Q), with(in_thread(), Q, "d-000000000000")],
+            Some(format!("no decision d-000000000000 in {Q}")),
+        ),
+        (
+            vec![answered(Q), old(), with(new(), Q, "dec-1")],
+            Some(format!("no decision dec-1 in {Q}")),
+        ),
+        (
+            vec![
+                old(),
+                with(new(), &day, "dec-1"),
+                with(newer(), &day, "dec-1"),
+            ],
+            Some(format!("is replaced already, by {day}/dec-2")),
+        ),
+        (
+            vec![
+                answered(Q),
+                with(in_thread(), Q, &answer),
+                with(newer(), Q, &answer),
+            ],
+            Some(format!("is replaced already, by {Q}/dec-2")),
+        ),
+        // The id of an answer's decision, and one of another row, for something else.
+        (
+            vec![answered(Q), row(&answer, Q, "x", "20261203T080000Z")],
+            Some(format!("{answer} is another decision, in {Q}")),
+        ),
+        (
+            vec![answered(Q), old(), row("dec-1", Q, "x", "20261203T090000Z")],
+            Some(format!("dec-1 is another decision, in {day}")),
+        ),
+    ];
+    for (rows, why) in cases {
+        let fleet = Fleet::new().await;
+        let _up = fleet.start().await;
+        let file = text(&rows);
+        for again in [false, true] {
+            let before = fleet.written();
+            let (dry, dry_ok) = fleet.brings(&file, true).await;
+            assert_eq!(fleet.written(), before);
+            let (v, ok) = fleet.brings(&file, false).await;
+            assert_eq!((&dry["rows"], dry_ok), (&v["rows"], ok), "{again}");
+            assert_eq!(ok, why.is_none(), "{v}");
+            let ends = v["rows"].as_array().unwrap();
+            let (last, others) = ends.split_last().unwrap();
+            let there = if again { "same" } else { "in" };
+            assert!(others.iter().all(|r| r["state"] == there), "{v}");
+            match &why {
+                None => assert_eq!(last["state"], there, "{v}"),
+                Some(why) => {
+                    let said = last["reason"].as_str().unwrap();
+                    assert!(said.contains(why), "{said}");
+                }
+            }
         }
     }
 }

@@ -2,7 +2,7 @@
 //! `req.owner.import` ([`crate::import`]). A row is a thread as v2's `thread list --json` or
 //! `thread show --json` prints it, or a decision, or a whole body of the request.
 
-use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Duration;
@@ -13,9 +13,10 @@ use hgl_ai_kit::{
 use serde_json::{Value, json};
 
 use crate::{
-    import::plan,
-    index::Index,
-    model::decision_id,
+    dry::Dry,
+    import::take,
+    index::{Index, Noted},
+    model::{Limits, decision_id},
     schema,
     store::{Error, Taken},
     text::plain,
@@ -109,21 +110,26 @@ enum End {
     Refused(String),
 }
 
-/// Bring in `rows`, or with `dry` say what would come in and write nothing.
-pub async fn bring(hub: &dyn Hub, rows: Vec<Row>, dry: bool, wait: Duration) -> Result<Done> {
-    let index = Index::new(hub.clock().now());
-    if dry {
+/// Bring in `rows`, or with `dry`, the unit's bounds of a record, say what would come in and
+/// write nothing.
+pub async fn bring(
+    hub: &dyn Hub,
+    rows: Vec<Row>,
+    dry: Option<Limits>,
+    wait: Duration,
+) -> Result<Done> {
+    let index = Arc::new(Index::new(hub.clock().now()));
+    let over = Dry::new(hub);
+    if dry.is_some() {
         index.load(hub).await?;
     }
-    // Of this file, for what comes after them.
-    let mut coming = BTreeSet::new();
     let (mut all, mut lines) = (Vec::new(), String::new());
     let mut counts = [[0; 3]; 2];
     for row in rows {
-        let end = match &row.body {
-            Err(why) => End::Refused(why.clone()),
-            Ok(body) if dry => look(hub, &index, body, &mut coming).await?,
-            Ok(body) => ask(hub, &row, body, wait).await?,
+        let end = match (&row.body, &dry) {
+            (Err(why), _) => End::Refused(why.clone()),
+            (Ok(body), Some(limits)) => look(&over, &index, body, limits).await?,
+            (Ok(body), None) => ask(hub, &row, body, wait).await?,
         };
         let (state, n, why) = match &end {
             End::In(taken) if taken.repeated => ("same", 1, None),
@@ -141,7 +147,11 @@ pub async fn bring(hub: &dyn Hub, rows: Vec<Row>, dry: bool, wait: Duration) -> 
         lines.push_str(&(line + "\n"));
     }
     let of = |[new, same, refused]: [usize; 3]| {
-        let new_is = if dry { "would come in" } else { "came in" };
+        let new_is = if dry.is_some() {
+            "would come in"
+        } else {
+            "came in"
+        };
         format!("{new} {new_is}, {same} were there already, {refused} refused")
     };
     let [threads, decisions] = counts;
@@ -151,7 +161,7 @@ pub async fn bring(hub: &dyn Hub, rows: Vec<Row>, dry: bool, wait: Duration) -> 
         of(decisions)
     ));
     let count = |c: [usize; 3]| json!({ "in": c[0], "same": c[1], "refused": c[2] });
-    let value = json!({ "dry_run": dry, "threads": count(threads),
+    let value = json!({ "dry_run": dry.is_some(), "threads": count(threads),
         "decisions": count(decisions), "rows": all });
     match threads[2] + decisions[2] {
         0 => Ok(Done::new(value, lines)),
@@ -195,41 +205,13 @@ async fn ask(hub: &dyn Hub, row: &Row, body: &Value, wait: Duration) -> Result<E
     })
 }
 
-/// Whether the unit would take one row, as far as the hub and the rows before it say.
-async fn look(
-    hub: &dyn Hub,
-    index: &Index,
-    body: &Value,
-    coming: &mut BTreeSet<String>,
-) -> Result<End> {
-    let mut body = body.clone();
-    let d = &mut body["decision"];
-    if d.is_object() {
-        let id = d["id"].as_str().unwrap_or_default().to_owned();
-        let older = d["replaces"]["id"].as_str().map(str::to_owned);
-        if older.is_some_and(|older| coming.contains(&older)) {
-            d.as_object_mut().map(|d| d.remove("replaces"));
-        }
-        let new = d["thread"].as_str().is_some_and(|t| coming.contains(t));
-        coming.insert(id.clone());
-        if new && index.held().decided_in(&id).is_none() {
-            return Ok(End::In(Taken {
-                thread: String::new(),
-                repeated: false,
-                decision: Some(id),
-            }));
-        }
-    } else {
-        body.as_object_mut().map(|b| b.remove("decision"));
-    }
+/// What the unit would do with one row: the import itself, over a hub that keeps its writes.
+async fn look(dry: &Dry<'_>, index: &Arc<Index>, body: &Value, limits: &Limits) -> Result<End> {
+    let hub = &Noted { hub: dry, index };
+    index.catch_up(hub).await?;
     let has = |id: &str| index.held().decided_in(id);
-    match plan(hub, &body, has).await {
-        Ok(plan) => {
-            if !plan.taken.repeated && body["thread"].is_object() {
-                coming.insert(plan.taken.thread.clone());
-            }
-            Ok(End::In(plan.taken))
-        }
+    match take(hub, body, has, limits).await {
+        Ok(taken) => Ok(End::In(taken)),
         Err(Error::Refused(why)) => Ok(End::Refused(why.0)),
         Err(e) => Err(e.into()),
     }

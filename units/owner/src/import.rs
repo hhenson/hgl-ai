@@ -43,8 +43,8 @@ struct Row {
 }
 
 /// What an import writes, once it is checked.
-pub struct Plan {
-    pub taken: Taken,
+struct Plan {
+    taken: Taken,
     /// The first words of a conversation, or the claim of a thread's id.
     opening: Option<(Opened, Option<Revision>)>,
     record: Option<(Thread, Option<Revision>)>,
@@ -54,7 +54,7 @@ pub struct Plan {
 
 /// Look what the import of `body` would write, and write nothing. `has` gives the thread that
 /// has a decision.
-pub async fn plan(
+async fn plan(
     hub: &dyn Hub,
     body: &Value,
     has: impl Fn(&str) -> Option<String>,

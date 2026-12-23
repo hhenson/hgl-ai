@@ -92,8 +92,9 @@ impl command::Command for Owner {
                         order.find(hub.as_ref(), wait, find::printed).await
                     }
                     Cmd::Import { rows, dry } => {
-                        let wait = live.refresh().answer_wait();
-                        old::bring(hub.as_ref(), rows, dry, wait).await
+                        let tuning = live.refresh();
+                        let dry = dry.then(|| tuning.limits());
+                        old::bring(hub.as_ref(), rows, dry, tuning.answer_wait()).await
                     }
                     cmd => read(hub.as_ref(), &cmd).await,
                 }

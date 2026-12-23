@@ -141,7 +141,8 @@ paste shows as typed there, it stays off, and the operator enters decisions by c
 
 `hgl-ai thread import FILE`, the operator's, brings in v2's threads and the old decisions
 (`src/import.rs`, `src/old.rs`). One request for each row, no note and no event, since each is on its
-issue already. `--dry-run` says what would come in.
+issue already. `--dry-run` runs the same import over a hub that keeps the writes to itself
+(`src/dry.rs`), so it says of each row what the import would, and writes nothing.
 
 ```
 hgl-ai thread list --json > FILE        in v2
