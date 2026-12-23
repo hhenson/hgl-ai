@@ -190,6 +190,8 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
         ("doc.usage.account", "doc.usage.account.v1"),
         ("doc.bridge.load", "doc.bridge.load.v1"),
         ("doc.owner.thread", "doc.owner.thread.v1"),
+        ("doc.rules.alive", "alive.v1"),
+        ("doc.bridge.alive", "alive.v1"),
     ] {
         // The bridge has an identity for each host.
         let unit = match of.split('.').nth(1).unwrap() {
