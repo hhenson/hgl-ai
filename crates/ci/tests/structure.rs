@@ -252,7 +252,17 @@ const MIGRATED: &[&str] = &[
 ];
 
 fn recipe_step(repo: &Fixture, name: &str, reference: Option<&str>) -> std::process::Output {
-    let recipe: toml::Value = toml::from_str(RECIPE).unwrap();
+    let base = reference.map(|reference| ("HGL_AI_STRUCTURE_BASE", reference));
+    step_of(RECIPE, repo, name, base)
+}
+
+fn step_of(
+    recipe: &str,
+    repo: &Fixture,
+    name: &str,
+    base: Option<(&str, &str)>,
+) -> std::process::Output {
+    let recipe: toml::Value = toml::from_str(recipe).unwrap();
     let run = recipe["step"]
         .as_array()
         .unwrap()
@@ -289,11 +299,36 @@ esac
         .current_dir(repo.root())
         .env("PATH", std::env::join_paths(path).unwrap())
         .env("CI_FIXTURE_BIN", env!("CARGO_BIN_EXE_hgl-ai-ci"))
-        .env_remove("HGL_AI_STRUCTURE_BASE");
-    if let Some(reference) = reference {
-        sh.env("HGL_AI_STRUCTURE_BASE", reference);
-    }
+        .env_remove("HGL_AI_STRUCTURE_BASE")
+        .env_remove("HGL_AI_BASE_SHA")
+        .envs(base);
     sh.output().unwrap()
+}
+
+/// The gate of v3's unit `repository` (hgl-ai#3653).
+#[test]
+fn the_repository_recipe_refuses_a_script_and_compares_with_the_jobs_base() {
+    let recipe = v3_gate::repo_file("recipe.toml");
+    let repo = Fixture::new();
+    repo.init();
+    repo.write(BASE, HEADER);
+    repo.write("crates/ci/Cargo.toml", "");
+    branch(&repo);
+    repo.write("integration/landing/run.sh", "true\n");
+    repo.stage();
+    let run = |base| step_of(&recipe, &repo, COMMAND, Some(("HGL_AI_BASE_SHA", base)));
+    // The builder says `none` for a job without a base.
+    for base in ["none", "main"] {
+        assert_output(run(base), 0, &["structure: pass"]);
+    }
+    assert_output(run("missing"), 2, &["no merge base with missing"]);
+    repo.write("integration/landing/helper.py", "");
+    repo.stage();
+    assert_output(
+        run("main"),
+        1,
+        &["integration/landing/helper.py: new Python, Ruby or Perl files belong in"],
+    );
 }
 
 #[test]
