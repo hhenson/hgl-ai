@@ -15,10 +15,10 @@ use hgl_ai_kit::{
 use super::{Daemon, layout, program};
 
 #[path = "../support/signin.rs"]
-mod common;
+pub mod common;
 use common::*;
 
-fn start(h: &Harness) -> (Daemon, String) {
+pub fn start(h: &Harness) -> (Daemon, String) {
     let mut daemon = Daemon(
         Command::new(program())
             .env("HGL_AI_HOST_FILE", &h.file)
