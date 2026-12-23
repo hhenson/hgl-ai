@@ -124,6 +124,13 @@ the three times in milliseconds, which are never off.
 | `step_cpu_burst_ms` | 250 | The same for the recent reading. |
 | `step_poll_ms` | 1000 | How often a waiting build looks again for what another builder process released. |
 | `step_reprobe_heartbeats` | 32 | macOS: the longest wait between two probes of a serial pool. 0: no probe. |
+| `step_artifacts_mib` | 256 | What the artifacts of one step may take together, and each packed program or test file alone. 0: no limit. |
+
+`step_artifacts_mib` is no admission rule. It also holds on a lane without a
+step pool, and for each step that ends after a change. A step passes only with
+every file that its `artifacts` match (#3897). One that does not fit, one past
+the 100 files of a step, and a link or a directory fail it. The reason names the
+file, its size and the limit. There is no retry, which would leave out the same.
 
 The host file's `resources` holds the figures at the start. It is install's,
 so only the owner changes it. The owner's channels and the operator change a

@@ -128,6 +128,7 @@ pub struct Lane {
     /// One for each checkout that was given back: see [`Lane::free_at`].
     releases: std::sync::Mutex<BTreeMap<String, Arc<std::sync::Mutex<()>>>>,
     admission: Option<Arc<driver::admission::Host>>,
+    pub(crate) artifact_limit: crate::exec::ArtifactLimit,
 }
 
 pub fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
@@ -289,6 +290,7 @@ impl Lane {
         fs::create_dir_all(&cfg.root)?;
         let mut arch = std::env::consts::ARCH.to_owned();
         let mut admission = None;
+        let artifacts = driver::figures::artifacts(&cfg.resources).map_err(anyhow::Error::msg)?;
         let exec: Arc<dyn Executor> = if let Some(remote) = &cfg.remote {
             let dialect = Dialect::parse(&remote.dialect).context("unknown remote shell")?;
             ensure!(
@@ -379,6 +381,7 @@ impl Lane {
             exec,
             arch,
             admission,
+            artifact_limit: crate::exec::ArtifactLimit::of(artifacts),
         };
         lane.check_site().await?;
         Ok(lane)
@@ -1095,6 +1098,7 @@ impl Lane {
             git_urls: self.cfg.git_urls.clone(),
             keep_going: b["keep_going"] == true,
             admission: self.admission.as_ref().map(|a| a.build()),
+            artifact_limit: self.artifact_limit.clone(),
             sdk_authority: self.sdk_authority(repo, unit, purpose),
             ..planning
         };

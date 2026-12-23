@@ -435,9 +435,91 @@ pub struct ArtifactTarget<'a> {
     /// What this attempt has used of its limits.
     pub spent: &'a mut Spent,
     pub seen: &'a mut std::collections::BTreeSet<(PathBuf, String)>,
+    /// The most bytes of one attempt.
+    pub limit: u64,
+}
+
+/// What the artifacts of one step may take, `step_artifacts_mib`. The running builds share
+/// it, so a change counts for each step that ends after it.
+#[derive(Clone, Debug)]
+pub struct ArtifactLimit(Arc<std::sync::atomic::AtomicU64>);
+impl Default for ArtifactLimit {
+    fn default() -> Self {
+        Self::of(ARTIFACT_LIMIT)
+    }
+}
+impl ArtifactLimit {
+    pub fn of(bytes: u64) -> Self {
+        Self(Arc::new(bytes.into()))
+    }
+    pub fn get(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn set(&self, bytes: u64) {
+        self.0.store(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// What [`Executor::collect`] made of the files that match.
+#[derive(Debug, Default)]
+pub struct Collected {
+    pub files: Vec<PathBuf>,
+    /// The files that it did not keep, each with the reason (hgl-ai#3897). One that this
+    /// attempt has a newer copy of, or that was seen before, is not among them.
+    pub left_out: Vec<String>,
+}
+
+impl Collected {
+    /// `name` comes from the step, so it is made fit to show.
+    pub fn leave(&mut self, name: &str, why: impl std::fmt::Display) {
+        let name = crate::redact::single_line(name, 200);
+        self.note(format!("{name} {why}"));
+    }
+    fn note(&mut self, left: String) {
+        if !self.left_out.contains(&left) {
+            self.left_out.push(left);
+        }
+    }
+    /// Add what a later pass over the same patterns left out.
+    pub fn also(&mut self, left_out: Vec<String>) {
+        left_out.into_iter().for_each(|left| self.note(left));
+    }
+    /// The first of the files that were left out, and how many more.
+    pub fn why(&self) -> Option<String> {
+        const SHOWN: usize = 3;
+        let shown = self.left_out.get(..SHOWN).unwrap_or(&self.left_out);
+        let more = match self.left_out.len() - shown.len() {
+            0 => String::new(),
+            n => format!("; and {n} more"),
+        };
+        (!shown.is_empty()).then(|| format!("artifact left out: {}{more}", shown.join("; ")))
+    }
 }
 
 impl ArtifactTarget<'_> {
+    /// How many bytes a file of `size` may take, or why it does not fit.
+    fn room(&self, size: u64) -> Result<u64, String> {
+        let show = crate::cap::format_size;
+        if self.spent.files >= ARTIFACT_FILES {
+            return Err(format!(
+                "({}): a step keeps at most {ARTIFACT_FILES} files",
+                show(size)
+            ));
+        }
+        let room = self.limit.saturating_sub(self.spent.bytes);
+        if size > room {
+            let used = match self.spent.bytes {
+                0 => String::new(),
+                used => format!(", {} used", show(used)),
+            };
+            return Err(format!(
+                "({}): a step keeps {} of artifacts (step_artifacts_mib){used}",
+                show(size),
+                show(self.limit)
+            ));
+        }
+        Ok(room)
+    }
     /// Whether `to` is one of the kept files. `dir` may take two spellings for one name,
     /// so the files are compared and not the names.
     fn keeps(&self, to: &Path) -> bool {
@@ -612,7 +694,7 @@ pub trait Executor: Send + Sync {
     /// Run one step, its stdout and stderr together in `log` (a local file).
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun;
     /// Copy the files matching `patterns` (relative to the step's `cwd`; `$VAR` from
-    /// `env`) into `dest`, stopping at `cancel`; returns the copies.
+    /// `env`) into `dest`, stopping at `cancel`; returns the copies and what it left out.
     fn collect(
         &self,
         ws: &Workspace,
@@ -621,7 +703,7 @@ pub trait Executor: Send + Sync {
         env: &[(String, String)],
         target: ArtifactTarget<'_>,
         cancel: &Cancel,
-    ) -> Vec<PathBuf>;
+    ) -> Collected;
     /// Remove the job directory and its worktree. Always called after `prepare` succeeded.
     fn cleanup(&self, ws: &Workspace) -> Result<(), HostError>;
     /// End every command that may still write in the checkout `dir` (in any, for `None`).
@@ -1265,8 +1347,11 @@ pub fn wildcard(pattern: &str, name: &str) -> bool {
     go(pattern.as_bytes(), name.as_bytes())
 }
 
-/// Bound on the artifacts kept of one step.
+/// The default of `step_artifacts_mib`, in bytes.
 pub const ARTIFACT_LIMIT: u64 = 256 << 20;
+/// Why a link, a directory or a device is not kept.
+const NOT_REGULAR: &str = "is not a regular file";
+/// The most artifacts kept of one step.
 pub const ARTIFACT_FILES: usize = 100;
 
 #[cfg(test)]

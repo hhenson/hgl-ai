@@ -689,7 +689,7 @@ async fn a_displaced_builder_leaves_its_checkout_to_the_new_owner_of_the_root() 
 #[test]
 fn a_replaced_copy_is_charged_once_over_both_passes() {
     let remote = Remote::new();
-    let ssh = remote.unowned().with_artifact_limit(256);
+    let ssh = remote.unowned();
     let src = remote.place.join("src");
     for (name, size) in [("a/report.bin", 1), ("b/report.bin", 140), ("notes.txt", 8)] {
         let file = src.join(name);
@@ -705,6 +705,7 @@ fn a_replaced_copy_is_charged_once_over_both_passes() {
             kept,
             spent: &mut spent,
             seen: &mut Default::default(),
+            limit: 256,
         };
         ssh.collect(
             &remote.workspace(),
@@ -716,9 +717,25 @@ fn a_replaced_copy_is_charged_once_over_both_passes() {
         )
     };
     let report = dir.join("report.bin");
-    let first = collect(&["a/report.bin", "b/report.bin"], &[]);
+    let first = collect(&["a/report.bin", "b/report.bin"], &[]).files;
     assert_eq!(first, [report.clone(), report]);
-    assert_eq!(collect(&["notes.txt"], &first), [dir.join("notes.txt")]);
+    let got = collect(&["notes.txt"], &first);
+    assert_eq!(got.files, [dir.join("notes.txt")]);
+    assert_eq!(got.left_out, Vec::<String>::new());
+    // hgl-ai#3897: what does not fit, and what is no file, is named.
+    fs::write(src.join("rest.bin"), [b'x'; 200]).unwrap();
+    fs::create_dir(src.join("rest.dir")).unwrap();
+    std::os::unix::fs::symlink("notes.txt", src.join("rest.link")).unwrap();
+    let got = collect(&["rest.*", "none.*"], &[]);
+    assert_eq!(got.files, Vec::<PathBuf>::new());
+    assert_eq!(
+        got.left_out,
+        [
+            "rest.bin (200): a step keeps 256 of artifacts (step_artifacts_mib), 149 used",
+            "rest.dir is not a regular file",
+            "rest.link is not a regular file",
+        ]
+    );
     assert_eq!((spent.files, spent.bytes), (3, 149));
 }
 
