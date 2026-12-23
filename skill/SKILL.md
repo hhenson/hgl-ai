@@ -401,6 +401,30 @@ only claimable or priority issues. Use the names from `hgl-ai gh labels show REP
 when labelling work. Reserve the PR-ready label for pull requests. Use `hgl-ai gh pick-worker REPO ISSUE` for an
 implementation seat, then recheck availability before assigning. Write no code.
 
+Collect related issues into bundles (owner 2026-12-23; `docs/roles.md` ROLE-28). The
+figures are starting values to tune.
+- Review every repository's open issues once each morning, and in between when a
+  repository has 10 new open issues.
+- A bundle is one issue for one author and one pull request (or one stack, gated once).
+  Group by the same cause first, then the same function or file, then the same rules;
+  never by label alone. Start with 4 to 8 issues, fewer where one is complex. After a
+  week report which size landed fastest.
+- Before an issue goes in, check on `main` that it still happens. Close what no longer
+  does, and link duplicates.
+- For each member give its number, the failing example in one line and the wanted result.
+  The pull request closes every member it corrects (`Closes #a. Closes #b.`). A member
+  that proves harder is left out and stays open, without the `bundled` label; it does not
+  hold the rest.
+- Label each member `bundled` and never assign it alone. The bundle takes the highest
+  priority and risk of its members.
+- Keep P1s and wrong results a user meets today out of bundles of small faults. A group
+  of them with the same cause does make one bundle, at P1 or P2.
+- Do not bundle design questions, anything waiting for the owner, or work of a stage that
+  is running. In hgl-ai and the HGL standard library keep a bundle inside one unit.
+- Put a new small review finding into the open bundle of its area while that has no
+  author yet, not into an issue of its own.
+- Order first the bundle whose cause removes the most members.
+
 **Implementor.** One issue at a time in `$HGL_AI_TASK_DIR/src`, on the branch
 the bridge made. Format, lint and test under `cap`, push, open or update the pull
 request on the forge, then send `ready`;
