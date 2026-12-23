@@ -512,12 +512,12 @@ async fn pin_ready(n: u64) -> (Player, UnitToml, Ctx, Message) {
         .await
         .unwrap();
     play(&ctx, &pinned(7)).await;
-    (p, unit, ctx, ready(9, HEAD, Some(40)))
+    (p, unit, ctx, pin_updater_ready(9, HEAD, Some(40)))
 }
 
 const PIN: &str = "doc.bridge.seat.worker.pin.demo.12";
 
-async fn started(p: &Player) {
+pub(super) async fn started(p: &Player) {
     let (decision, note) = sent_back(p, ["decision", "note"]);
     assert_eq!(note.env.recipient(), Some(author()));
     assert_eq!(decision.body["rule"], "gate-failed");

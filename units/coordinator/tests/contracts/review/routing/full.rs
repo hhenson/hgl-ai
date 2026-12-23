@@ -3,6 +3,7 @@
 use super::quota::{add_account, binds, reading, resets, waiting};
 use super::*;
 use crate::review::routing::landing::{give, keeps_contracts};
+use crate::review::routing::sendbacks::{pin_update, started};
 
 const OTHER: &str = "doc.bridge.seat.worker.review.demo.77";
 
@@ -201,6 +202,95 @@ async fn a_limit_too_small_for_the_tasks_own_reviews_is_for_the_owner() {
         assert!(parks(&p).is_empty());
     }
     assert!(answering.findings().is_empty());
+}
+
+/// The policy's first stage takes no CARBON, so only codex-b can have it. The
+/// last review then has no place while the task goes on.
+#[tokio::test]
+async fn a_first_review_that_takes_the_last_ones_only_place_is_for_the_owner() {
+    let (p, unit, ctx, _) = setup_route(19, true, false).await;
+    add_account(&p, &ctx, "codex-b", "codex-c").await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["accounts"]["codex-b"]["workers"] = json!(1);
+        for offer in r["mix"][0]["models"].as_array_mut().unwrap() {
+            if offer["model"] == CARBON {
+                offer["accounts"] = json!(["codex-c"]);
+            }
+        }
+        r["mix"][1]["models"] = json!([{"model":CARBON,"accounts":["codex-b"]}]);
+    })
+    .await;
+    upgrade(&p, 20);
+    let answering = p.answer_requests(&unit).await;
+    let m = placed(&p, "ready-1", ready(0, HEAD, Some(40)));
+    for _ in 0..2 {
+        give(&ctx, &m).await;
+        let said = decisions(&p, "escalate");
+        assert_eq!(said.len(), 1);
+        let why = said[0].body["reason"].as_str().unwrap();
+        assert!(why.contains("no landing order"), "{why}");
+        assert!(parks(&p).is_empty());
+        assert_eq!((binds(&p).len(), waiting(&ctx).await), (0, 0));
+    }
+    assert!(answering.findings().is_empty());
+}
+
+/// A failed pin update needs an implementor on claude-a, which is full or
+/// spent. The end of the worker there, or a reading, starts it once.
+#[tokio::test]
+async fn a_takeover_that_waits_for_an_account_starts_once_when_it_has_room() {
+    for full in [true, false] {
+        let (mut p, unit, ctx, _) = pin_update(1).await;
+        let (key, _) = reading(&ctx, "claude-a").await;
+        if full {
+            // Two control seats have the other places.
+            revise(&p, "rules", "doc.rules.rules", |r| {
+                r["accounts"]["claude-a"]["workers"] = json!(3);
+            })
+            .await;
+            let doc = json!({"seat":{"kind":"worker","role":"review","repo":"demo","issue":77},
+                "repo":"demo","issue":77,
+                "bindings":[{"number":1,"model":NEON,"account":"claude-a","host":"host-a"}]});
+            let bridge = p.connect("bridge.host-a");
+            bridge.doc_create(OTHER, doc).await.unwrap();
+        } else {
+            revise(&p, "usage", &key, |r| r["limit_reached"] = json!("primary")).await;
+        }
+        upgrade(&p, 20);
+        let answering = p.answer_requests(&unit).await;
+        let m = placed(&p, "ready-1", ready(0, HEAD, Some(40)));
+        waits(&p, &ctx, &m, if full { "room" } else { "allowance" }).await;
+        let parked = parks(&p).remove(0);
+        assert_eq!(parked.body["rule"], "gate-failed");
+        assert!(all(&p, "note.sendback").is_empty());
+        let next = if full {
+            let mut end = event("forge/evt.forge.issue.v1.examples/ok/labelled", 0);
+            end.env.about.as_mut().unwrap().repo = Some("demo".into());
+            end.body = json!({"kind":"issue-closed","number":77,
+                "closed_at":"2026-12-20T09:00:00Z"});
+            placed(&p, "closed-77", end)
+        } else {
+            assert_eq!(waiting(&ctx).await, 1);
+            assert!(resets(&p, &ctx).await.is_empty());
+            revise(&p, "usage", &key, |r| {
+                r.as_object_mut().unwrap().remove("limit_reached");
+            })
+            .await;
+            let mut reset = resets(&p, &ctx).await;
+            assert_eq!(reset.len(), 1);
+            reset.remove(0)
+        };
+        for m in [&next, &next, &m] {
+            give(&ctx, m).await;
+            started(&p).await;
+        }
+        let back = decisions(&p, "sendback").remove(0);
+        assert_eq!(back.body["supersedes"], parked.env.id);
+        assert!(decisions(&p, "escalate").is_empty());
+        assert_eq!(waiting(&ctx).await, 0);
+        assert!(answering.findings().is_empty());
+        keeps_contracts(&mut p, &unit);
+    }
 }
 
 #[tokio::test]

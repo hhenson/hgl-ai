@@ -417,13 +417,13 @@ impl Pool<'_> {
         &self,
         w: &Worker,
         class: Complexity,
-        request: Request,
         counts: &Counts,
+        own: &Counts,
         writers: &BTreeSet<String>,
-        required_host: Option<&str>,
     ) -> Result<Vec<Binding>, Refusal> {
+        let request = Request::Bind;
         let (found, passed) =
-            self.candidates(w, class, request, counts, writers, required_host, None)?;
+            self.candidates(w, class, request, counts, own, writers, None, None)?;
         if found.is_empty() {
             return Err(Self::none_left(w, class, None, passed));
         }
@@ -466,7 +466,8 @@ impl Pool<'_> {
         refusal.told(|why| format!("{} {class:?}: {why}", w.role))
     }
 
-    /// The candidates in order, and the accounts passed over. For an
+    /// The candidates in order, and the accounts passed over. `own` are the
+    /// places that no end of another task frees ([`Self::kept`]). For an
     /// operator's step a hold, a limit and the usage are no refusal: the ones
     /// with the fewest of them go first.
     #[allow(clippy::too_many_arguments)]
@@ -476,6 +477,7 @@ impl Pool<'_> {
         class: Complexity,
         request: Request,
         counts: &Counts,
+        own: &Counts,
         writers: &BTreeSet<String>,
         required_host: Option<&str>,
         named: Option<Named<'_>>,
@@ -526,8 +528,6 @@ impl Pool<'_> {
             };
             return Ok((vec![only], Vec::new()));
         }
-        // No end of another task frees what these hold.
-        let kept = self.kept(&w.task, w);
         let mut eligible = Vec::new();
         let mut passed = Vec::new();
         // A model that the operator names needs no offer for the class.
@@ -584,14 +584,14 @@ impl Pool<'_> {
                     if let Some(limit) = account.workers
                         && counts.account(login) >= limit
                     {
-                        let places = limit.saturating_sub(kept.account(login));
+                        let places = limit.saturating_sub(own.account(login));
                         against.push(Refusal::limit(places, "account limit"));
                     }
                     if let Some(limit) = account.models.get(model).map(|l| l.workers)
                         && counts.model(login, model) >= limit
                     {
                         let why = format!("model limit for {model}");
-                        let places = limit.saturating_sub(kept.model(login, model));
+                        let places = limit.saturating_sub(own.model(login, model));
                         against.push(Refusal::limit(places, why));
                     }
                     let used = match self
@@ -695,9 +695,10 @@ impl Pool<'_> {
             active.insert(w.task.clone());
         }
         let counts = self.counts(w, &BTreeSet::new());
+        let own = self.kept(&w.task, w, None);
         let none = BTreeSet::new();
         let (mut options, passed) =
-            self.candidates(w, class, request, &counts, &none, None, Some(named))?;
+            self.candidates(w, class, request, &counts, &own, &none, None, Some(named))?;
         if options.is_empty() {
             return Err(Self::none_left(w, class, Some(named), passed).into());
         }
@@ -907,8 +908,9 @@ impl Pool<'_> {
                 why
             }
         };
+        let own = self.kept(&w.task, w, None);
         let (found, mut passed) = self
-            .candidates(w, class, request, &counts, &writers, host, None)
+            .candidates(w, class, request, &counts, &own, &writers, host, None)
             .map_err(ordered)?;
         let found = found.into_iter().map(|c| c.binding).collect();
         let eligible = filter(found, &mut passed);
@@ -1093,6 +1095,7 @@ impl Pool<'_> {
         &self,
         reviews: &Reviews,
         counts: &Counts,
+        own: &Counts,
         room: &mut crate::cap::Room,
     ) -> Result<(), Refusal> {
         if let Some(why) = &reviews.conflict {
@@ -1101,35 +1104,29 @@ impl Pool<'_> {
         // Each stage needs a place, so a later one can hold the task up for
         // longer than the first that has none.
         let refused = reviews.stages.iter().filter_map(|stage| {
-            self.pick(
-                stage,
-                reviews.class,
-                Request::Bind,
-                counts,
-                &reviews.writers,
-                None,
-            )
-            .and_then(|options| {
-                room.reserve(self.rules, counts, stage, &options)
-                    .then_some(())
-                    .ok_or_else(|| Refusal::new(Cause::Full, "no room in limits"))
-            })
-            .err()
-            .map(|why| {
-                why.told(|why| {
-                    format!(
-                        "{}#{} {} needs an independent family outside {:?}: {why}",
-                        stage.task.repo, stage.task.issue, stage.role, reviews.writers
-                    )
+            self.pick(stage, reviews.class, counts, own, &reviews.writers)
+                .and_then(|options| {
+                    room.reserve(self.rules, counts, stage, &options)
+                        .then_some(())
+                        .ok_or_else(|| Refusal::new(Cause::Full, "no room in limits"))
                 })
-            })
+                .err()
+                .map(|why| {
+                    why.told(|why| {
+                        format!(
+                            "{}#{} {} needs an independent family outside {:?}: {why}",
+                            stage.task.repo, stage.task.issue, stage.role, reviews.writers
+                        )
+                    })
+                })
         });
         cause::all(refused).map_or(Ok(()), Err)
     }
 
-    /// The places of the control seats and of this task's own workers but this
-    /// one. The task holds them until it ends itself.
-    fn kept(&self, task: &Task, worker: &Worker) -> Counts {
+    /// The places of the control seats and of this task's own workers, with
+    /// `charge` as the binding of this one. The task holds them until it ends
+    /// itself.
+    fn kept(&self, task: &Task, worker: &Worker, charge: Option<&Binding>) -> Counts {
         let s = self.snapshot;
         let mut counts = self.seats();
         let own: BTreeSet<_> = s
@@ -1141,22 +1138,15 @@ impl Pool<'_> {
         for binding in own.into_iter().filter_map(|w| s.bindings(w).last()) {
             counts.bind(binding);
         }
+        if let Some(binding) = charge.filter(|_| *task == worker.task) {
+            counts.bind(binding);
+        }
         counts
     }
 
     /// Whether the limits have a place for each stage of this task beside its
     /// own workers and the control seats. If not, no other task's end helps.
-    fn fits_alone(
-        &self,
-        task: &Task,
-        reviews: &Reviews,
-        worker: &Worker,
-        charge: Option<&Binding>,
-    ) -> bool {
-        let mut counts = self.kept(task, worker);
-        if let Some(binding) = charge.filter(|_| *task == worker.task) {
-            counts.bind(binding);
-        }
+    fn fits_alone(&self, reviews: &Reviews, own: &Counts) -> bool {
         let mut room = crate::cap::Room::default();
         reviews.stages.iter().all(|stage| {
             let mut options = Vec::new();
@@ -1176,7 +1166,7 @@ impl Pool<'_> {
                     }
                 }
             }
-            room.reserve(self.rules, &counts, stage, &options)
+            room.reserve(self.rules, own, stage, &options)
         })
     }
 
@@ -1225,6 +1215,17 @@ impl Pool<'_> {
                 .next()
                 .filter(|_| !worker.helper() || s.ask_open(worker))
         });
+        // Why a task's reviews have no place. One that the task itself takes
+        // never comes free for it.
+        let refusal =
+            |task: &Task, reviews: &Reviews, counts: &Counts, room: &mut crate::cap::Room| {
+                let own = self.kept(task, worker, charge);
+                let mut why = self.reserve_reviews(reviews, counts, &own, room).err()?;
+                if why.cause == Some(Cause::Full) && !self.fits_alone(reviews, &own) {
+                    why.cause = Some(Cause::Off);
+                }
+                Some(why)
+            };
         let mut plan = Landing::default();
         while !remaining.is_empty() {
             let mut counts = self.counts(worker, &plan.landed);
@@ -1236,15 +1237,9 @@ impl Pool<'_> {
             // #2490 admission alone requires every task to fit at once.
             if start {
                 let mut shared = crate::cap::Room::default();
-                let refused = remaining.iter().filter_map(|(task, reviews)| {
-                    let mut why = self.reserve_reviews(reviews, &counts, &mut shared).err()?;
-                    if why.cause == Some(Cause::Full)
-                        && !self.fits_alone(task, reviews, worker, charge)
-                    {
-                        why.cause = Some(Cause::Off);
-                    }
-                    Some(why)
-                });
+                let refused = remaining
+                    .iter()
+                    .filter_map(|(task, reviews)| refusal(task, reviews, &counts, &mut shared));
                 if let Some(why) = cause::all(refused) {
                     return Err(why);
                 }
@@ -1254,12 +1249,12 @@ impl Pool<'_> {
             let previous = remaining.len();
             plan.waits.clear();
             remaining.retain(|task, reviews| {
-                match self.reserve_reviews(reviews, &counts, &mut crate::cap::Room::default()) {
-                    Ok(()) => {
+                match refusal(task, reviews, &counts, &mut crate::cap::Room::default()) {
+                    None => {
                         plan.landed.insert((*task).clone());
                         false
                     }
-                    Err(why) => {
+                    Some(why) => {
                         plan.waits.push(((*task).clone(), why));
                         true
                     }

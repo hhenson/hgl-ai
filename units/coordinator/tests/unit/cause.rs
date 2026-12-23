@@ -335,6 +335,38 @@ fn a_place_that_the_tasks_own_reviewer_holds_is_the_owners() {
     }
 }
 
+/// The last review has `b` and `d`. The first one fits on `c`, but has to be on
+/// `b` here, and would take its one place from the last.
+#[test]
+fn a_place_that_the_pick_takes_from_the_tasks_last_review_is_no_wait() {
+    type Edit = fn(&mut Fixture);
+    let cases: [(Edit, For); 3] = [
+        (|f| f.limit("d", 0), For::Owner),
+        (|f| f.hold_account("d"), For::Hold),
+        // Another task's worker there ends.
+        (|f| f.full("d"), For::Room),
+    ];
+    for (edit, word) in cases {
+        let mut f = reviewed();
+        f.rules.accounts.insert(
+            "d".into(),
+            serde_json::from_value(json!({"host":"d","user":"user","runtime":"codex"})).unwrap(),
+        );
+        f.usage.push(record("d", "d", 50., NOW, NOW));
+        f.rules.mix[2].models[0].accounts.push("d".into());
+        f.bound(1, "impl", "a", "balanced");
+        f.limit("b", 1);
+        let pick = |f: &Fixture| {
+            let first = task(1).worker("review");
+            f.pool().recommend(&first, CLASS, Request::Bind, Some("b"))
+        };
+        assert_eq!(pick(&f).unwrap().binding.host, "b");
+        edit(&mut f);
+        let refusal = pick(&f).unwrap_err();
+        assert_eq!(refusal.word(), Some(word), "{refusal:?}");
+    }
+}
+
 #[test]
 fn an_author_that_waits_for_a_place_does_not_hide_a_review_that_has_none() {
     let mut f = reviewed();

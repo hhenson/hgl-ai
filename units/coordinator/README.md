@@ -98,15 +98,18 @@ place, so there the last counts. An account that is out of the choice, such as
 one on another host than the one required, counts for nothing. A refusal without
 a word, as for a task that has ended, has no `for`. The word is made with the
 refusal (`src/cause.rs`) and never read from its text. A place that the task's
-own workers hold never comes free for it, so it is `owner` too.
+own workers hold, or that the pick itself would take from a later review of the
+task, never comes free for it, so it is `owner` too.
 
-A refused review or takeover follows the same words (#4138). With `room` or
-`allowance` it is an applied `park` with that word, and no question to the
-owner. An account counts only if the missing stage takes it. The review is tried
+A refused review or takeover of a pin update follows the same words (#4138).
+With `room` or `allowance` it is an applied `park` with that word, and no
+question to the owner. An account counts only if the missing stage takes it. The review is tried
 again at the end of any task or ask, when a worker is bound anew elsewhere, when
 the rules change, and at an `allowance-reset`, for which it is listed as below,
 also where a full account is the first cause. It says something new only if its
-word or its stage changes. Any other word is an `escalate`, as before.
+word or its stage changes. With any other word a refused review is an `escalate`,
+and a refused takeover a `park` that is `not-acted` and has no `for`, which state
+does not show. Both are as before.
 
 An allowance comes back with no event of a task (#2994). A task that is refused
 while N and its repository have room is listed in `doc.coordinator.allowances`
@@ -244,7 +247,9 @@ a forge open or read proves the owning issue at the current head. That
 snapshot then stays fixed. The task row in the pool takes over, including
 later unbound pushes and closes. A Ready can come first and need not
 name a PR. If it states a `branch`, that is a nonempty string, or the Ready
-is refused before anything is recorded. Roles and the forge check the remote
+is refused before anything is recorded. A worker's Ready comes from the
+implementor at an `impl` seat or the pin updater at a `pin` seat, for the
+seat's own task (#3092). Roles and the forge check the remote
 branch itself. A skipped push can reveal a return to an earlier head.
 The coordinator looks up the first EVT place by ID before folding
 the facts. A different head invalidates earlier Ready claims even before
