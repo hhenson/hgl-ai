@@ -12,10 +12,7 @@ function h(tag, attributes, ...children) {
 
 const state = { docs: {}, status: null, offset: 0, heard: 0, lost: null, timeline: null };
 const now = () => Date.now() + state.offset;
-const clock = (stamp) => {
-  const at = model.time(stamp);
-  return at === null ? "" : new Date(at).toLocaleString([], { dateStyle: "medium", timeStyle: "medium" });
-};
+const clock = (stamp) => model.clock(model.time(stamp), now());
 
 // ---- The connection -------------------------------------------------------------------
 
@@ -49,7 +46,7 @@ function listen() {
 }
 
 function alerts() {
-  const at = (ms) => new Date(ms).toLocaleTimeString();
+  const at = (ms) => model.clock(ms, Date.now());
   const { status, lost } = state;
   const out = [];
   if (lost) out.push(`Lost the console at ${at(lost)}. This is what it showed then. Trying again.`);

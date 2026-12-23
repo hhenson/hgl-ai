@@ -394,3 +394,12 @@ export function when(stamp, now) {
   if (at === null) return "";
   return at > now ? `in ${length(at - now)}` : `${length(now - at)} ago`;
 }
+
+/** A time in the browser's zone, 24 hours. The date comes before it only on another day. */
+export function clock(ms, now, locale = []) {
+  if (ms === null) return "";
+  const [at, today] = [new Date(ms), new Date(now)];
+  const time = at.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  if (at.toDateString() === today.toDateString()) return time;
+  return `${at.toLocaleDateString(locale, { dateStyle: "medium" })}, ${time}`;
+}
