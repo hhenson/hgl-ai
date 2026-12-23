@@ -195,6 +195,12 @@ impl History {
         })
     }
 
+    /// The open PR lacks its read alone, which is on its way.
+    pub fn awaits_read(&self) -> bool {
+        let open = self.pull.as_ref().filter(|p| !p.closed);
+        open.is_some_and(|p| p.current().awaits_read())
+    }
+
     pub fn active(&self) -> bool {
         self.pull.is_some() || !self.ready.is_empty()
     }
