@@ -926,7 +926,7 @@ mod claim;
 mod feed;
 mod landed;
 mod reads;
-mod receipts;
+mod receipt_text;
 mod recovery;
 mod refused;
 mod taken;

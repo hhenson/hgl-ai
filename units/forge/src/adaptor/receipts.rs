@@ -202,7 +202,7 @@ impl Receipts {
                 THROUGH,
                 "a review receipt among them may not be on its pull request",
             )
-            .from_now(),
+            .starting_now(),
         }
     }
 

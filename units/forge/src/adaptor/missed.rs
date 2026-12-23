@@ -44,7 +44,7 @@ impl Missed {
     }
 
     /// The first start reads no event from before it.
-    pub fn from_now(mut self) -> Self {
+    pub fn starting_now(mut self) -> Self {
         self.from_now = true;
         self
     }
