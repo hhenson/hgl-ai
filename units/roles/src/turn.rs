@@ -13,11 +13,14 @@ use crate::{
     run_lock::{Idle, RunLock},
     soft_limit::Control,
     target::Ask,
-    work::{self, Checkpoint, Conflict, Merged, Rules, Stamp, Successor, Until, WorkRecord},
+    work::{
+        self, Checkpoint, Conflict, Hits, Merged, Refused, Rules, Stamp, Successor, Until,
+        WorkRecord,
+    },
 };
 use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value, json};
-use std::{fs::File, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
+use std::{cell::RefCell, fs::File, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
 
 // Tree admits the same user again for crash recovery. Fence concurrent
 // deliveries before make, including the interval after the checkout lock
@@ -72,6 +75,8 @@ struct Checkout {
     file: TaskFile,
     meta: Value,
     rules: Rules,
+    /// What hygiene refused at the last round end, until it is told.
+    refused: RefCell<Option<Hits>>,
 }
 
 impl Checkout {
@@ -140,6 +145,7 @@ impl Checkout {
             file,
             meta,
             rules: Rules::new()?,
+            refused: RefCell::default(),
         })
     }
 
@@ -289,11 +295,15 @@ impl Checkout {
                 &mut committed,
             )
             .await;
-        let refusal = match result {
+        let refusal = match &result {
             Ok(Ok(_)) => None,
             Ok(Err(e)) => Some(e.to_string()),
             Err(e) => Some(e.to_string()),
         };
+        self.refused.replace(match result {
+            Ok(Err(Refused::Hygiene(hits))) => Some(hits),
+            _ => None,
+        });
         let end = self.ended(start, committed.as_deref(), refusal, until == Until::Push);
         (end, committed.is_some())
     }
@@ -452,6 +462,17 @@ fn session(j: &Job) -> &'static str {
     }
 }
 
+/// The result of a turn whose round end is owed. A commit that hygiene refused is the
+/// worker's to put right and no crash (hgl-ai#4242): the same tree is refused again.
+fn unpaid_end(j: &Job, result: &mut Value, why: &str, refused: bool) {
+    if refused {
+        result["outcome"] = "blocked".into();
+        result["why"] = json!(single_line(why, 512));
+    } else {
+        fail(j, result, why, None);
+    }
+}
+
 fn fail(j: &Job, result: &mut Value, why: &str, ending: Option<Value>) {
     let why = single_line(why, 512);
     result["outcome"] = "failed".into();
@@ -554,7 +575,7 @@ async fn execute(
         result["messages"]
             .as_array_mut()
             .unwrap()
-            .retain(|m| m["kind"] == "evt.roles.run");
+            .retain(|m| m["kind"] == "evt.roles.run" || m["body"]["commit_refused"].is_object());
         // Keep durable commit/push facts. Without a build or Ready event,
         // no wait was added or retired. Omission preserves the prior model.
         if let Some(handoff) = result.get_mut("handoff") {
@@ -640,6 +661,7 @@ async fn run_held(
             Some(head) => (control.step(ck.push_end(before, head)).await, true),
             None => control.step(ck.round_end(before, Until::Push)).await,
         };
+        let mut refused = ck.refused.take();
         let ended = control.ended();
         let mut stop_after_owed =
             ended.is_some() || j.notes.is_none() || (end["pushed"] != true && j.pass().is_some());
@@ -654,6 +676,7 @@ async fn run_held(
                 // would replace the only record of who left these edits.
                 stop_after_owed = true;
                 committed = saved;
+                refused = ck.refused.take();
             } else {
                 snapshot["refusal"] = end["refusal"].take();
                 committed = true;
@@ -691,10 +714,16 @@ async fn run_held(
         }
         result["owed_end"] = end.clone();
         if stop_after_owed {
+            // The turn that owes it has said the same refusal already.
+            if let Some(hits) = &refused
+                && owed.refusal.as_deref() != end["refusal"].as_str()
+            {
+                result["messages"] = json!([hits.event(&j.turn_id)]);
+            }
             if let Some((why, ending)) = ended {
                 fail(j, &mut result, &why, Some(ending));
             } else if let Some(reason) = refusal {
-                fail(j, &mut result, &reason, None);
+                unpaid_end(j, &mut result, &reason, refused.is_some());
             }
             result["handoff"] = ck.handoff(j, &end, json!(j.asked()));
             draft.round_end(&end, committed);
@@ -847,6 +876,7 @@ async fn run_held(
         Err(_) => unpaid(&start, "no commit: a process of this turn is still running"),
     };
     draft.round_end(&end, committed);
+    let refused = ck.refused.take();
     let head = end["head"].as_str().unwrap();
     // A rewind or a failed rev-list can leave an empty commit list despite
     // a changed head. Only a completed round at the same head needs launch evidence.
@@ -866,6 +896,9 @@ async fn run_held(
     }
     if run.launched {
         events.messages.push(record::usage(j, &run));
+    }
+    if let Some(hits) = &refused {
+        events.messages.push(hits.event(&j.turn_id));
     }
     // The Ready build needs a round end that is paid and a run without a fault.
     let ready = match events.ready {
@@ -898,7 +931,7 @@ async fn run_held(
         result["outcome"] = "quota".into();
         result["why"] = json!("allowance spent");
     } else if let Some(why) = end["refusal"].as_str() {
-        fail(j, &mut result, why, None);
+        unpaid_end(j, &mut result, why, refused.is_some());
     } else {
         match ready {
             Some(Err(why)) => fail(j, &mut result, &why, None),

@@ -1051,6 +1051,66 @@ git -C "$9" -c user.email=t@example.invalid -c user.name=t commit -q --allow-emp
     }
 }
 
+/// hgl-ai#4242: hgl-ai#3645 and hgl-ai#3767 stood still after such a refusal.
+#[test]
+fn a_commit_that_hygiene_refuses_is_told_once_and_is_no_crash() {
+    let f = Fixture::new();
+    // Built when it runs, so that this source holds no such path.
+    let path = ["/", "home/someone/x"].concat();
+    f.adaptor(&format!(
+        "printf 'one\\n{path}\\n' >\"$9/report.rs\"\nexec run/program \"$@\""
+    ));
+    let told = |r: &Value| -> Vec<Value> {
+        let all = r["messages"].as_array().unwrap().iter();
+        all.filter_map(|m| m["body"].get("commit_refused").cloned())
+            .collect()
+    };
+    let mut j = assign();
+    let first = f.turn(&j);
+    assert_eq!(first["outcome"], "blocked", "{first}");
+    assert!(first.get("failure").is_none(), "{first}");
+    assert_eq!(first["why"], first["round_end"]["refusal"]);
+    assert_eq!(first["round_end"]["pushed"], false);
+    assert_eq!(first["record"]["phase"], "ended");
+    assert!(first["record"].get("ending").is_none(), "{first}");
+    assert_eq!(first["record"]["forge_has"], false);
+    assert_eq!(
+        told(&first),
+        [json!({"turn":j["turn_id"],"at":[{"rule":"home-path","path":"report.rs","line":2}]})]
+    );
+    assert!(!first.to_string().contains(&path), "{first}");
+    assert!(find(&first, "req.builder.run").is_none());
+
+    // The round end alone: the same tree is refused again, and nothing new is said.
+    j["owed"] = json!({"turn":"evt-first","refusal":first["round_end"]["refusal"]});
+    j["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
+    let mut alone = j.clone();
+    alone.as_object_mut().unwrap().remove("notes");
+    let again = f.turn(&alone);
+    assert_eq!(again["outcome"], "blocked", "{again}");
+    assert_eq!(again["messages"], json!([]));
+    // Where the first turn could not say it, this one does.
+    alone["owed"].as_object_mut().unwrap().remove("refusal");
+    let late = f.turn(&alone);
+    assert_eq!(told(&late)[0]["turn"], alone["turn_id"], "{late}");
+    assert_eq!(f.run.runs().len(), 1);
+
+    // A second try that leaves it as it is says so again.
+    let second = f.turn(&j);
+    assert_eq!(second["outcome"], "blocked", "{second}");
+    assert_eq!(told(&second)[0]["turn"], j["turn_id"]);
+    let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+    assert!(prompt.contains("home-path at report.rs:2"), "{prompt}");
+
+    j["owed"] = json!({"turn":"evt-second","refusal":second["round_end"]["refusal"]});
+    j["turn_id"] = "20261219T120000Z-host-a-impl-demo-12-1-3".into();
+    f.adaptor("rm \"$9/report.rs\"\nexec run/program \"$@\"");
+    let paid = f.turn(&j);
+    assert_eq!(paid["outcome"], "clean", "{paid}");
+    assert!(told(&paid).is_empty());
+    f.pushed(&paid);
+}
+
 fn conflicting_branches() -> Fixture {
     let f = Fixture::new();
     f.git.run(&f.src, ["checkout", "-q", "-b", "side"]).unwrap();

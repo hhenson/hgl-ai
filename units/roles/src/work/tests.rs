@@ -73,6 +73,69 @@ fn stamp() -> Stamp {
     }
 }
 
+/// Each rule by its name, and the advice breaks none of them.
+#[test]
+fn every_hygiene_rule_has_a_name_and_the_advice_breaks_none() {
+    let rules = Rules::new().unwrap();
+    let name = |all: &[Rule], text: &str| {
+        let rule = all.iter().find(|r| r.finds.is_match(text));
+        rule.map(|r| r.name)
+    };
+    // Built at run time so this source holds no local path.
+    for (path, rule) in [
+        (["/", "home/someone"].concat(), "home-path"),
+        (["/", "Users/someone"].concat(), "home-path"),
+        (["/", "tmp/claude-1"].concat(), "session-path"),
+    ] {
+        assert_eq!(
+            name(&rules.lines, &format!("let p = \"{path}\";")),
+            Some(rule)
+        );
+    }
+    for (file, rule) in [
+        ("a/__pycache__/b", "cache-file"),
+        ("a.pyc", "cache-file"),
+        ("target/debug/a", "build-output"),
+        ("a.keep/b", "leftover-file"),
+        ("a.orig", "leftover-file"),
+        ("a.rej", "leftover-file"),
+        (".venv/bin/a", "virtual-env"),
+        ("a.log", "log-file"),
+    ] {
+        assert_eq!(name(&rules.files, file), Some(rule), "{file}");
+    }
+    assert_eq!(name(&rules.lines, HYGIENE), None);
+    assert!(!HYGIENE.contains('\n'));
+}
+
+#[test]
+fn a_refused_commit_is_told_by_rule_file_and_line() {
+    let rules = Rules::new().unwrap();
+    let mut hits = Hits::default();
+    hits.push(&rules.lines[0], "src/report.rs", Some(84));
+    hits.push(&rules.files[4], "a.orig", None);
+    let event = hits.event("turn-1");
+    assert_eq!(event["kind"], "evt.roles.blocked");
+    assert_eq!(
+        event["body"]["commit_refused"],
+        json!({"turn":"turn-1","at":[
+            {"rule":"home-path","path":"src/report.rs","line":84},
+            {"rule":"leftover-file","path":"a.orig"}]})
+    );
+    let text = event["body"]["text"].as_str().unwrap();
+    assert!(
+        text.contains("home-path at src/report.rs:84, leftover-file at a.orig."),
+        "{text}"
+    );
+    assert!(text.contains(HYGIENE), "{text}");
+    for _ in 0..MAX_NAMED {
+        hits.push(&rules.files[4], "b.orig", None);
+    }
+    let refused = &hits.event("turn-1")["body"]["commit_refused"];
+    assert_eq!(refused["at"].as_array().unwrap().len(), MAX_NAMED);
+    assert_eq!(refused["omitted"], 2);
+}
+
 /// A task tree of `demo#7` on a new branch, its turn stamped.
 #[cfg(feature = "integration")]
 fn env() -> Env {
@@ -279,7 +342,7 @@ fn hygiene_and_size_hits_are_refused_by_line_and_the_index_is_left_as_it_was() {
     let staged = e.status();
     let before = e.head();
     match e.checkpoint("Add lib").unwrap_err() {
-        Refused::Hygiene(n) => assert_eq!(n.items, vec!["src/lib.rs:2".to_string()]),
+        Refused::Hygiene(n) => assert_eq!(n.to_string(), "home-path at src/lib.rs:2"),
         other => panic!("{other:?}"),
     }
     assert_eq!(e.status(), staged, "the index is put back");
@@ -287,7 +350,7 @@ fn hygiene_and_size_hits_are_refused_by_line_and_the_index_is_left_as_it_was() {
     std::fs::remove_file(e.src().join("src/lib.rs")).unwrap();
     e.write("x.orig", "left over\n");
     match e.turn_end().unwrap_err() {
-        Refused::Hygiene(n) => assert_eq!(n.items, vec!["x.orig".to_string()]),
+        Refused::Hygiene(n) => assert_eq!(n.to_string(), "leftover-file at x.orig"),
         other => panic!("{other:?}"),
     }
     let held = e.record().held.unwrap();
@@ -321,7 +384,7 @@ fn many_hits_are_bounded_and_escaped() {
     match e.turn_end().unwrap_err() {
         Refused::Hygiene(n) => {
             assert_eq!((n.items.len(), n.omitted), (10, 3));
-            assert!(n.items.iter().all(|i| !i.contains('\u{1b}')), "{n:?}");
+            assert!(n.items.iter().all(|i| !i.path.contains('\u{1b}')), "{n:?}");
             assert!(n.to_string().ends_with(", and 3 more"));
         }
         other => panic!("{other:?}"),

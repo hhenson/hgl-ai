@@ -49,6 +49,11 @@ Where cap counts a kill for memory that was not the run's own limit, and
 that kill ended the adaptor or the vendor CLI, the turn fails as `crashed`
 with "host out of memory". Another process of the run that was killed that
 way, such as a build, does not change how the turn ended.
+A commit that hygiene refuses is no crash (#4242): the turn ends `blocked`,
+and one `evt.roles.blocked` has each rule by name, with its file and line,
+in `commit_refused`. It never has the text found. A round end that runs again
+alone and is refused the same way sends no second one. The prompt gives the
+rules in one line beforehand.
 Rejected and conflicted paths stay in the checkout. The repair starts at
 the checkpoint and carries its own writer's stamp. A round end alone runs
 no model.

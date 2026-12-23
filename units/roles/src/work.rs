@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use crate::redact::single_line;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::pin::Want;
 use crate::{Result, TaskFile, TreeError, Trees};
@@ -204,11 +205,21 @@ impl Stamp {
     }
 }
 
+/// A hygiene rule. Only its name is ever told, never the text it found.
+#[derive(Debug, Clone)]
+pub struct Rule {
+    pub name: &'static str,
+    pub finds: regex::Regex,
+}
+
+/// The hygiene rules in one line for the prompt (hgl-ai#4242).
+pub const HYGIENE: &str = "The commit is refused if a line you add holds a full path in a home directory or in a session's directory under `/tmp`, or if you leave a cache, build, log, virtual environment or merge leftover file. Where code or a test needs such a path, build it when it runs, as in `[\"/\", \"home\"].concat()`.";
+
 /// What a commit must not take (`[github] hygiene_*`, `[bridge] max_file_bytes`).
 #[derive(Debug, Clone)]
 pub struct Rules {
-    pub files: Vec<regex::Regex>,
-    pub lines: Vec<regex::Regex>,
+    pub files: Vec<Rule>,
+    pub lines: Vec<Rule>,
     pub max_file_bytes: u64,
     /// Linux: the PID namespace in which every process that can touch the checkout is
     /// visible, the bridge's (agents' processes run in it or below it). A step running in
@@ -219,26 +230,30 @@ pub struct Rules {
 impl Rules {
     pub fn new() -> Result<Rules> {
         // v2 defaults. The turn contract supplies no per-repository overrides.
-        let compile = |pats: &[&str]| -> Result<Vec<regex::Regex>> {
+        let compile = |pats: &[(&'static str, &str)]| -> Result<Vec<Rule>> {
             pats.iter()
-                .map(|p| {
-                    regex::Regex::new(p)
-                        .map_err(|e| TreeError::Invalid(format!("hygiene pattern {p:?}: {e}")))
+                .map(|(name, p)| {
+                    let finds = regex::Regex::new(p)
+                        .map_err(|e| TreeError::Invalid(format!("hygiene pattern {p:?}: {e}")))?;
+                    Ok(Rule { name, finds })
                 })
                 .collect()
         };
         Ok(Rules {
             files: compile(&[
-                r"(^|/)__pycache__/",
-                r"\.pyc$",
-                r"(^|/)target/",
-                r"\.keep/",
-                r"\.orig$",
-                r"\.rej$",
-                r"(^|/)\.venv",
-                r"\.log$",
+                ("cache-file", r"(^|/)__pycache__/"),
+                ("cache-file", r"\.pyc$"),
+                ("build-output", r"(^|/)target/"),
+                ("leftover-file", r"\.keep/"),
+                ("leftover-file", r"\.orig$"),
+                ("leftover-file", r"\.rej$"),
+                ("virtual-env", r"(^|/)\.venv"),
+                ("log-file", r"\.log$"),
             ])?,
-            lines: compile(&[r"/(?:home|Users)/[A-Za-z]", r"/(?:tmp)/claude[-]"])?,
+            lines: compile(&[
+                ("home-path", r"/(?:home|Users)/[A-Za-z]"),
+                ("session-path", r"/(?:tmp)/claude[-]"),
+            ])?,
             max_file_bytes: 5_000_000,
             pid_ns: own_pid_ns(),
         })
@@ -257,7 +272,7 @@ pub enum Refused {
     /// Unmerged paths, or conflict markers in a merge's resolution.
     Conflict(Named),
     /// Files or added lines `[github] hygiene_*` match.
-    Hygiene(Named),
+    Hygiene(Hits),
     /// Files over `[bridge] max_file_bytes`.
     Size(Named),
     /// Origin refused the push; the commit stays local.
@@ -266,6 +281,72 @@ pub enum Refused {
         remote: Option<String>,
         why: String,
     },
+}
+
+/// What one hygiene rule refused: a file by its name, or a line added to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hit {
+    pub rule: &'static str,
+    pub path: String,
+    pub line: Option<u64>,
+}
+
+impl fmt::Display for Hit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} at {}", self.rule, self.path)?;
+        self.line.map_or(Ok(()), |line| write!(f, ":{line}"))
+    }
+}
+
+/// A bounded list of hits and the count left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Hits {
+    pub items: Vec<Hit>,
+    pub omitted: usize,
+}
+
+impl Hits {
+    fn push(&mut self, rule: &Rule, path: &str, line: Option<u64>) {
+        if self.items.len() < MAX_NAMED {
+            self.items.push(Hit {
+                rule: rule.name,
+                path: single_line(path, MAX_LABEL),
+                line,
+            });
+        } else {
+            self.omitted += 1;
+        }
+    }
+
+    /// The role's word that the commit of `turn` was refused (evt.roles.blocked.v1).
+    pub(crate) fn event(&self, turn: &str) -> Value {
+        let at = self.items.iter().map(|hit| {
+            let mut at = json!({"rule":hit.rule,"path":hit.path});
+            if let Some(line) = hit.line {
+                at["line"] = json!(line);
+            }
+            at
+        });
+        let mut refused = json!({"turn":turn,"at":at.collect::<Vec<_>>()});
+        if self.omitted > 0 {
+            refused["omitted"] = json!(self.omitted);
+        }
+        let text = format!(
+            "The commit was refused: {self}. The files are still in the checkout. Put each one right, or delete it if it is a leftover. {HYGIENE}\n"
+        );
+        json!({"kind":"evt.roles.blocked","body":{"text":text,"commit_refused":refused}})
+    }
+}
+
+impl fmt::Display for Hits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let items: Vec<String> = self.items.iter().map(Hit::to_string).collect();
+        f.write_str(&items.join(", "))?;
+        if self.omitted > 0 {
+            write!(f, ", and {} more", self.omitted)?;
+        }
+        Ok(())
+    }
 }
 
 /// A bounded list of labels and the count left out.
@@ -305,10 +386,7 @@ impl fmt::Display for Refused {
             Refused::Message(why) => write!(f, "no commit: {why}"),
             Refused::Blocked(why) => write!(f, "no commit: {why}"),
             Refused::Conflict(n) => write!(f, "no commit: unresolved conflict: {n}"),
-            Refused::Hygiene(n) => write!(
-                f,
-                "no commit: hygiene ([github] hygiene_files, hygiene_lines): {n}"
-            ),
+            Refused::Hygiene(hits) => write!(f, "no commit: hygiene: {hits}"),
             Refused::Size(n) => write!(f, "no commit: over [bridge] max_file_bytes: {n}"),
             Refused::Push { local, remote, why } => write!(
                 f,
@@ -1538,12 +1616,12 @@ impl Trees {
             let own = self.staged_paths(src, theirs, &files, env)?;
             changed.retain(|p| own.contains(p));
         }
-        let (mut hygiene, mut size) = (Named::default(), Named::default());
+        let (mut hygiene, mut size) = (Hits::default(), Named::default());
         for p in changed {
             let name = String::from_utf8_lossy(&p);
-            if rules.files.iter().any(|r| r.is_match(&name)) {
+            if let Some(rule) = rules.files.iter().find(|r| r.finds.is_match(&name)) {
                 excluded.insert(p.clone());
-                hygiene.push(&name);
+                hygiene.push(rule, &name, None);
             }
             // A file's bytes; a gitlink's directory is no file.
             if let Ok(m) = std::fs::symlink_metadata(src.join(os_path(&p)))
@@ -1589,19 +1667,19 @@ impl Trees {
                     "the staged patch and its file list differ".into(),
                 ));
             };
-            let label = || format!("{}:{line}", String::from_utf8_lossy(path));
-            if rules.lines.iter().any(|r| r.is_match(text)) {
+            let name = String::from_utf8_lossy(path);
+            if let Some(rule) = rules.lines.iter().find(|r| r.finds.is_match(text)) {
                 excluded.insert(path.clone());
-                hygiene.push(&label());
+                hygiene.push(rule, &name, Some(*line));
             }
             if merging && is_marker(text, sizes.get(path).copied().unwrap_or(7)) {
                 excluded.insert(path.clone());
-                markers.push(&label());
+                markers.push(&format!("{name}:{line}"));
             }
         }
         Ok(if !markers.is_empty() {
             Err(Refused::Conflict(markers))
-        } else if !hygiene.is_empty() {
+        } else if !hygiene.items.is_empty() {
             Err(Refused::Hygiene(hygiene))
         } else if !size.is_empty() {
             Err(Refused::Size(size))
