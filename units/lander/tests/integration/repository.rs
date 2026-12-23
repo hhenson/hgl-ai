@@ -1,6 +1,7 @@
 //! The gate by the owner's rows: a repository without `units/`, the paths
 //! outside them, and settings that do not fit the repository (hgl-ai#3543).
 use super::*;
+use hgl_ai_lander::builds::Change;
 
 const ONLY: &str = "[github.gate.demo.units.repository]\nverdicts=['linux-x86_64']\n";
 const DEMO: &str = "[github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n";
@@ -29,9 +30,13 @@ async fn with_file(ws: &GitWorkspace, parent: &str, path: &str) -> Result<String
 
 /// `main` with one more file if named, and a head that adds these.
 async fn change(dir: &str, main: Option<&str>, files: &[&str]) -> Result<Rig> {
+    change_with(TESTS, dir, main, files).await
+}
+
+async fn change_with(tests: &str, dir: &str, main: Option<&str>, files: &[&str]) -> Result<Rig> {
     let mut r = Rig::new().await?;
     let ws = r.primary.clone();
-    let base = [("a", "1\n"), ("tests.toml", TESTS)];
+    let base = [("a", "1\n"), ("tests.toml", tests)];
     let mut base = unit_commit(&ws, &[], dir, &base).await?;
     if let Some(path) = main {
         base = with_file(&ws, &base, path).await?;
@@ -49,11 +54,19 @@ async fn change(dir: &str, main: Option<&str>, files: &[&str]) -> Result<Rig> {
 }
 
 async fn asked(rig: Rig, units: &str) -> Result<(Fleet, MemoryHub, Arc<Lander>, Running)> {
+    played(rig, units, Work::Pass).await
+}
+
+async fn played(
+    rig: Rig,
+    units: &str,
+    work: Work,
+) -> Result<(Fleet, MemoryHub, Arc<Lander>, Running)> {
     let clock = ScriptedClock::at_epoch();
     let hub = memory(clock.clone());
     let of = hub.clone();
     let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
-    let fleet = Fleet::of(connect, clock, Work::Pass, rig, units).await?;
+    let fleet = Fleet::of(connect, clock, work, rig, units).await?;
     fleet.publish(&fleet.facts().await?).await?;
     let (lander, running) = fleet.start(fleet.site()).await?;
     let reply = fleet.ask("coordinator", fleet.landing()).await?;
@@ -73,6 +86,7 @@ async fn a_repository_without_units_lands_through_the_gate_of_its_root() -> Resu
     let gates = fleet.gates.lock().unwrap().clone();
     assert_eq!(gates.len(), 1);
     assert_eq!(gates[0].body["unit"], "repository");
+    assert_eq!(gates[0].body["full"], false);
     let ready = stated(&hub, STATUS).pop().unwrap();
     assert_eq!(ready.body["outcome"], "ready");
     assert_eq!(ready.body["units"][0]["unit"], "repository");
@@ -166,5 +180,65 @@ async fn rows_that_changed_since_the_gate_was_chosen_stop_the_push() -> Result<(
             assert_eq!(main, r.staged.main);
         }
     }
+    Ok(())
+}
+
+const RELEASE: &str = "repo = \"demo\"\n[release]\npaths=['docs/releases']\nsteps=['full']\n\
+                       [[step]]\nname='unit'\n[[step]]\nname='full'\n";
+
+/// The lander compares the merge itself (hgl-ai#3594): the gate of a release
+/// cut that left out a release step moves nothing.
+#[tokio::test]
+async fn a_release_cut_lands_only_with_its_release_steps() -> Result<()> {
+    let (cut, other) = ("docs/releases/1.md", "docs/a.md");
+    let left_out = Work::Planned(RELEASE, &[("unit", false), ("full", true)]);
+    let whole = Work::Planned(RELEASE, &[("unit", false), ("full", false)]);
+    for (path, work, lands) in [
+        (cut, left_out, false),
+        (cut, whole, true),
+        (other, left_out, true),
+    ] {
+        let rig = change_with(RELEASE, "", None, &[path]).await?;
+        let (fleet, hub, lander, running) = played(rig, ONLY, work).await?;
+        let unproved = |hub: &MemoryHub| {
+            let last = stated(hub, STATUS).pop();
+            last.is_some_and(|m| row(&m, 5).1.contains("does not prove this gate"))
+        };
+        until(&lander, &hub, |hub| {
+            landed(hub) || ended(hub) || unproved(hub)
+        })
+        .await;
+        let main = fleet.on(MAIN).await?;
+        assert_eq!(landed(&hub), lands, "{path}");
+        assert_eq!(main != fleet.rig.staged.main, lands, "{path}");
+        assert_eq!(fleet.gates.lock().unwrap().len(), 1);
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// Without its own comparison the lander counts no pass, so it asks for none.
+#[tokio::test]
+async fn a_change_that_cannot_be_compared_gets_no_gate() -> Result<()> {
+    let bad = "repo = \"demo\"\n[release]\npaths=['docs/**']\nsteps=['full']\n";
+    let rig = change_with(bad, "", None, &["src/b"]).await?;
+    let mut staged = rig.staged.clone();
+    let e = Change::read(&rig.remote.ws, &staged).await.unwrap_err();
+    assert!(e.to_string().contains("[release]"), "{e}");
+    let (fleet, hub, lander, running) = asked(rig, ONLY).await?;
+    until(&lander, &hub, |hub| !stated(hub, STATUS).is_empty()).await;
+    let status = stated(&hub, STATUS).pop().unwrap();
+    let (_, why) = row(&status, 5);
+    assert!(why.contains("[release] of tests.toml"), "{why}");
+    assert!(fleet.gates.lock().unwrap().is_empty());
+    assert_eq!(fleet.on(MAIN).await?, staged.main);
+    running.stop().await?;
+
+    let rig = change_with(RELEASE, "", None, &["src/b"]).await?;
+    staged = rig.staged.clone();
+    Change::read(&rig.remote.ws, &staged).await?;
+    staged.main = "e".repeat(40);
+    let e = Change::read(&rig.remote.ws, &staged).await.unwrap_err();
+    assert!(e.to_string().contains("cannot be compared"), "{e}");
     Ok(())
 }

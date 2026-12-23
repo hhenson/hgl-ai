@@ -2,7 +2,7 @@
 //! answer them. A request's ids follow from the ask, both commits and the
 //! work it replaces, so a restart asks the same request again.
 use crate::{
-    builds::{Want, platform as stated},
+    builds::{Change, Want, platform as stated},
     evidence::{Target, earlier},
     journal::{Work, current_visit},
     landing::Staged,
@@ -109,6 +109,8 @@ pub struct Gate<'a> {
     pub unit: &'a str,
     /// The revision of the staged merge's `tests.toml`.
     pub test_recipe: u64,
+    /// Read for the unit `repository` alone.
+    pub change: Option<&'a Change>,
     pub originals: &'a [&'a Message],
     /// The EVT place that began the head's current visit.
     pub after: u64,
@@ -159,7 +161,8 @@ impl Gate<'_> {
             "head":self.ask.head,
             "base":self.staged.main,
             "issue":self.ask.pr,
-            "full":true,
+            // `false` lets the builder leave out steps by their `paths`.
+            "full":self.unit != REPOSITORY,
             "requester":"lander",
             "purpose":"gate",
             "unit":self.unit,
@@ -212,6 +215,7 @@ impl Gate<'_> {
                 build_recipe,
                 test_recipe: self.test_recipe,
                 packed: &packed,
+                change: self.change,
             };
             if want.verdict_state(hub, built, verdict).await.is_ok() {
                 return Some(Work {
@@ -538,6 +542,7 @@ mod tests {
                 staged: &staged(main),
                 unit: "tree",
                 test_recipe: 1,
+                change: None,
                 originals: &[],
                 after: visit,
             }
@@ -548,6 +553,8 @@ mod tests {
         let first = gate("b", "macos-arm64", "");
         assert!(crate::schema::accepts("req.builder.run.v2", &first.body));
         assert_eq!(first.body["arch"], "aarch64");
+        // No path leaves out a step of a unit.
+        assert_eq!(first.body["full"], true);
         assert_eq!(first.about.as_ref().unwrap().issue, Some(12));
         let again = gate("b", "macos-arm64", "");
         assert_eq!((&again.id, &again.body), (&first.id, &first.body));
@@ -593,6 +600,7 @@ mod tests {
                 staged: &staged,
                 unit: "tree",
                 test_recipe: 1,
+                change: None,
                 originals: &originals,
                 after,
             };
@@ -628,6 +636,7 @@ mod tests {
                 staged: &staged,
                 unit: "tree",
                 test_recipe: 1,
+                change: None,
                 originals: &[],
                 after: 0,
             };

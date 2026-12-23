@@ -2,6 +2,7 @@
 //! on the evidence so far, push once and state the outcome. A restart settles
 //! an outstanding push before anything else (v2: crates/gh/src/land/service.rs).
 use crate::{
+    builds::Change,
     closing,
     count::Counted,
     evidence::{Target, complete_originals},
@@ -1004,11 +1005,17 @@ impl Lander {
         let recipe = format!("{}:{}tests.toml", staged.merge, plan::directory(&unit.unit));
         let recipe = remotes.ws.run_checked(&["show", &recipe], None, None).await;
         let recipe = recipe.ok().context("missing tests.toml in the merge")?;
+        // Without it no pass of a whole repository counts, so none is asked for.
+        let change = match unit.unit.as_str() {
+            plan::REPOSITORY => Some(Change::read(&remotes.ws, staged).await?),
+            _ => None,
+        };
         let gate = plan::Gate {
             ask,
             staged,
             unit: &unit.unit,
             test_recipe: plan::recipe_rev(recipe.as_bytes()),
+            change: change.as_ref(),
             originals: &originals,
             after,
         };

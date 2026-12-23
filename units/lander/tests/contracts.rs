@@ -188,6 +188,7 @@ async fn both_build_versions_require_current_originals_for_the_build_and_run() {
         build_recipe: 41,
         test_recipe: 7,
         packed: &Default::default(),
+        change: None,
     };
     let mut ask: Value = serde_json::from_str(include_str!(
         "../../../contracts/builder/req.builder.run.v2.examples/ok/gate.json"
@@ -502,6 +503,7 @@ async fn nightly_selector_never_proves_a_gate_even_with_the_good_records() {
         build_recipe: 41,
         test_recipe: 7,
         packed: &Default::default(),
+        change: None,
     };
     let (hub, _) = MemoryHub::scripted();
     let h = hub.connect("lander");

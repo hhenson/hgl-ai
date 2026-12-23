@@ -3,7 +3,7 @@
 use super::{GateUnit, LandAsk, Remotes, Staged};
 use crate::{
     attempt::{Bound, Evidence, digest},
-    builds::{DispatchPass, Want},
+    builds::{Change, DispatchPass, Want},
     evidence::{
         Checked, Passed, Review, Target, Writers, complete_originals, main_carries, reviews,
     },
@@ -461,7 +461,7 @@ impl Gate<'_> {
         };
         st.take(7, unfrozen);
         let gate = self
-            .passes(hub, target, staged, &originals, after, &file)
+            .passes(hub, remote, target, staged, &originals, after, &file)
             .await;
         let gate = st.take(5, gate);
         let tier = match &risk {
@@ -632,9 +632,11 @@ impl Gate<'_> {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn passes(
         &self,
         hub: &dyn Hub,
+        remote: &Remotes,
         target: Target<'_>,
         staged: &Staged,
         originals: &[&Message],
@@ -658,6 +660,10 @@ impl Gate<'_> {
             );
             Ok::<_, anyhow::Error>(event)
         };
+        let change = match self.unit {
+            crate::plan::REPOSITORY => Some(Change::read(&remote.ws, staged).await?),
+            _ => None,
+        };
         let mut passes = Vec::new();
         for platform in &platforms {
             let work = self.work.get(platform).context("missing gate platform")?;
@@ -669,6 +675,7 @@ impl Gate<'_> {
                 build_recipe: work.build_recipe,
                 test_recipe: work.test_recipe,
                 packed: &work.packed,
+                change: change.as_ref(),
             };
             passes.push(
                 want.verdict_state(hub, at(work.build)?, at(work.verdict)?)
