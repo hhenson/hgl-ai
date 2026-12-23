@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "req.forge.find: a search in the text of the issues, in the copy that the forge adaptor keeps (hgl-ai#3948; design/v3/9-chat.md, \"Search\"). New: v2 has no such request. It reads nothing on the forge and changes nothing. The reply is `done` with forge-find-result.v1 as its value, or `refused` with the reason.",
+  "type": "object",
+  "required": [
+    "words"
+  ],
+  "properties": {
+    "words": {
+      "description": "Every word must be in the issue, in any order, also inside a longer word. Words in double quotes are one phrase.",
+      "type": "string",
+      "minLength": 1
+    },
+    "repos": {
+      "description": "In these repositories. Absent: in every one that the adaptor serves.",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"
+      }
+    },
+    "state": {
+      "description": "Absent: both.",
+      "type": "string",
+      "enum": [
+        "open",
+        "closed"
+      ]
+    },
+    "from": {
+      "description": "Issues updated from this time on.",
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+    },
+    "to": {
+      "description": "Issues updated before this time.",
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+    },
+    "limit": {
+      "description": "At most so many issues. Absent: the adaptor's setting, which also bounds it.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "after": {
+      "description": "`next` of the reply before, for the issues after it.",
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

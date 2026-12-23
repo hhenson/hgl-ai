@@ -9,6 +9,16 @@ name = "req.owner.answer"
 senders = ["console", "slack", "operator"]
 note = "the operator's command line, marked as relayed"
 
+[[request]]
+name = "req.owner.find"
+senders = ["console", "slack", "bridge", "operator"]
+note = "A bridge asks for any of its roles. It changes nothing."
+
+[[request]]
+name = "req.owner.import"
+senders = ["operator"]
+note = "Old threads and decisions, brought in once. It sends no note and no event."
+
 # The notes that carry the owner's words to a seat.
 [[access]]
 target = { kind = "subjects", subject = "note.>" }

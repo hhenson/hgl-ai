@@ -1,0 +1,14 @@
+{
+  "thread": "c-39470001",
+  "messages": [
+    {
+      "sender": "owner",
+      "user": "slack:U0123",
+      "at": "20261223T155800Z",
+      "body": "Weekly is too much work. Every two weeks, please.",
+      "via": "slack"
+    }
+  ],
+  "older": 1,
+  "newer": 3
+}

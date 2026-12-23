@@ -1,0 +1,204 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "find-result.v1: the value of a `done` reply to req.owner.find (hgl-ai#3948). A part: an example is the value. For a search `threads` and `days`; for a place in a thread `thread` and `messages`. New: v2 has no such reply. The text is a person's or a model's, untrusted data: bound and escape it before printing.",
+  "type": "object",
+  "properties": {
+    "threads": {
+      "description": "search: the threads, the newest first.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "kind",
+          "state",
+          "updated_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[qc]-[0-9a-f]{8}$"
+          },
+          "title": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "doc.owner.thread.v1.schema.json#/properties/kind"
+          },
+          "state": {
+            "$ref": "doc.owner.thread.v1.schema.json#/properties/state"
+          },
+          "updated_at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+          },
+          "projects": {
+            "$ref": "doc.owner.thread.v1.schema.json#/properties/projects"
+          },
+          "hits": {
+            "description": "The places that were found, in the thread's order. Absent or empty where the filters alone chose the thread, or the words are only in its title, its question or its context.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "message": {
+                  "description": "The message's id, which req.owner.find takes for a place. A message that has none in its record gets one from the unit, always the same.",
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{1,160}$"
+                },
+                "at": {
+                  "description": "When it was said.",
+                  "type": "string",
+                  "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+                },
+                "before": {
+                  "description": "The text before the hit, in its sentence.",
+                  "type": "string"
+                },
+                "hit": {
+                  "description": "The words that were found, as they stand in the text.",
+                  "type": "string",
+                  "minLength": 1
+                },
+                "after": {
+                  "description": "The text after the hit, in its sentence.",
+                  "type": "string"
+                },
+                "decision": {
+                  "description": "The decision, whole: `replaced_by` names the newer one.",
+                  "$ref": "doc.owner.thread.v1.schema.json#/properties/decisions/items"
+                }
+              },
+              "oneOf": [
+                {
+                  "description": "In a message.",
+                  "required": [
+                    "message",
+                    "at",
+                    "hit"
+                  ],
+                  "properties": {
+                    "decision": {
+                      "description": "Not here.",
+                      "enum": []
+                    }
+                  }
+                },
+                {
+                  "description": "In a decision, or a decision that the filters alone chose.",
+                  "required": [
+                    "decision"
+                  ],
+                  "properties": {
+                    "message": {
+                      "description": "Not here.",
+                      "enum": []
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    "days": {
+      "description": "search: the lines of the day (doc.state.day.v1), each with its day, the newest first.",
+      "type": "array",
+      "items": {
+        "$ref": "../state/doc.state.day.v1.schema.json#/properties/lines/items",
+        "required": [
+          "day"
+        ],
+        "properties": {
+          "day": {
+            "description": "The line's day in UTC, the key of its document.",
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+          }
+        }
+      }
+    },
+    "next": {
+      "description": "search: there is more: `after` of the next request, with the same fields. Opaque.",
+      "type": "string",
+      "minLength": 1
+    },
+    "thread": {
+      "description": "place: the thread's id.",
+      "type": "string",
+      "pattern": "^[qc]-[0-9a-f]{8}$"
+    },
+    "messages": {
+      "description": "place: the messages around the place and the one asked for, each whole, the oldest first; also those that the thread's record leaves out.",
+      "type": "array",
+      "items": {
+        "$ref": "doc.owner.thread.v1.schema.json#/properties/messages/items",
+        "required": [
+          "id"
+        ]
+      }
+    },
+    "older": {
+      "description": "place: how many messages of the thread are before these.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "newer": {
+      "description": "place: how many messages of the thread are after these.",
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "oneOf": [
+    {
+      "description": "Of a search.",
+      "required": [
+        "threads",
+        "days"
+      ],
+      "properties": {
+        "thread": {
+          "description": "Not here.",
+          "enum": []
+        },
+        "messages": {
+          "description": "Not here.",
+          "enum": []
+        },
+        "older": {
+          "description": "Not here.",
+          "enum": []
+        },
+        "newer": {
+          "description": "Not here.",
+          "enum": []
+        }
+      }
+    },
+    {
+      "description": "Of a place in a thread.",
+      "required": [
+        "thread",
+        "messages",
+        "older",
+        "newer"
+      ],
+      "properties": {
+        "threads": {
+          "description": "Not here.",
+          "enum": []
+        },
+        "days": {
+          "description": "Not here.",
+          "enum": []
+        },
+        "next": {
+          "description": "Not here.",
+          "enum": []
+        }
+      }
+    }
+  ]
+}
