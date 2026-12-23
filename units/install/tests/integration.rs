@@ -6,6 +6,9 @@ mod forge;
 #[cfg(target_os = "linux")]
 #[path = "integration/kept.rs"]
 mod kept;
+#[cfg(target_os = "linux")]
+#[path = "integration/pairs.rs"]
+mod pairs;
 use hgl_ai_kit::{hub::cred::Credential, testing::hub_process::OwnedDir};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -751,7 +754,7 @@ cat "$root/$VERSION/tree/unit.toml"
 "#;
 
     // A complete program table of either role, and its service definition.
-    fn profile(f: &Fixture, app: &str) -> String {
+    pub fn profile(f: &Fixture, app: &str) -> String {
         write(
             &f.home
                 .join(format!(".config/systemd/user/hgl-v3-{app}.service")),
