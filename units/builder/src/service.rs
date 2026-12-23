@@ -14,7 +14,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::StreamExt;
 use hgl_ai_kit::{
     About, Changed, Ctx, Doc, Draft, Handled, Hub, HubError, Message, Override, Reply, Service,
-    Unit, WayOutcome, clock::utc_stamp, testing::player::Contracts,
+    Unit, WayOutcome, clock::utc_stamp, hub::Seat, testing::player::Contracts,
 };
 use serde_json::{Value, json};
 use std::{
@@ -279,10 +279,14 @@ impl Worker {
                 r[k] = b[k].clone();
             }
         }
-        if matches!(b["purpose"].as_str(), Some("iterate" | "custom" | "ready"))
-            && let Some(seat) = asked["request"]["env"]["seat"].as_str()
-        {
-            r["notify"] = seat.into();
+        if matches!(b["purpose"].as_str(), Some("iterate" | "custom" | "ready")) {
+            // The bridge's stamp: a control seat's name, or a worker's or topic's parts.
+            let env = &asked["request"]["env"];
+            for (k, stamp) in [("notify", "seat"), ("notify_parts", "seat_parts")] {
+                if !env[stamp].is_null() {
+                    r[k] = env[stamp].clone();
+                }
+            }
         }
         r["asked"] = asked;
         r
@@ -1101,22 +1105,33 @@ async fn publish(h: &dyn Hub, r: &Value) -> Result<()> {
     } else {
         "evt.builder.not_run"
     };
-    let mut draft = Draft::new(event, body.clone()).id(format!("result-{id}"));
+    // Two seats can have one written name, so a worker or topic goes by its parts only.
+    let parts = &r["notify_parts"];
+    let seat = match r["notify"].as_str() {
+        Some(name) => Some(Seat::Control { name: name.into() }),
+        None if parts.is_null() => None,
+        None => Some(serde_json::from_value(parts.clone())?),
+    };
+    // v1 of a result has no parts. A reader of v1 would take the result for unasked.
+    let v = if judged(r) && !parts.is_null() { 2 } else { 1 };
+    let mut draft = Draft::new(event, body.clone())
+        .v(v)
+        .id(format!("result-{id}"));
     if about != About::default() {
         draft = draft.about(about.clone());
     }
     h.publish(draft).await?;
     if judged(r)
         && r["test"].is_null()
-        && let Some(seat) = r["notify"].as_str()
+        && let Some(seat) = seat
     {
-        h.send_note(
-            seat,
-            Draft::new("note.build", body)
-                .id(format!("build-{id}"))
-                .about(about),
-        )
-        .await?;
+        let note = Draft::new("note.build", body)
+            .id(format!("build-{id}"))
+            .about(about);
+        match &seat {
+            Seat::Control { name } => h.send_note(name, note).await?,
+            _ => h.send_note_to(&seat, note).await?,
+        };
     }
     loop {
         let mut latest = get(h, id).await?;
