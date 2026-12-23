@@ -9,3 +9,10 @@ identity = "coordinator"
 [[access]]
 target = { kind = "subjects", subject = "note.>" }
 access = "w"
+
+# Page 3, "Who may ask what". The operator has `override step TASK assign`.
+[[request]]
+name = "req.coordinator.again"
+senders = ["bridge"]
+roles = ["controller"]
+note = "one more turn for a worker, once for each escalation (hgl-ai#3654)"
