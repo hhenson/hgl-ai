@@ -1,6 +1,6 @@
 //! Forgejo checks and the single create operation for a task branch.
 use super::{
-    Assignment, ForgejoForge, Handled, Intent, Ready, Result, Tracking, record, refuse, retry,
+    ForgejoForge, Handled, Intent, Ready, Result, Tracking, record, refuse, retry, rows, shown,
 };
 use crate::{
     MAX_JSON,
@@ -9,26 +9,35 @@ use crate::{
 };
 use hgl_ai_kit::hub::is_repo;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 pub(super) enum OpenFailure {
     NotCreated(Handled),
     Uncertain,
 }
 
-impl Assignment {
-    pub(in crate::adaptor) async fn branch_tip(&self, repo: &ForgejoForge) -> Result<String> {
-        tip(repo, &self.branch).await
-    }
+/// What the forge says of the task now.
+pub(super) struct Live {
+    /// The tip of the main branch.
+    pub base: String,
+    /// What the issue's labels allow.
+    pub allowed: BTreeSet<String>,
 }
 
 pub(super) async fn tip(repo: &ForgejoForge, branch: &str) -> Result<String> {
-    let api = repo.repo_api(&repo.repo).map_err(|_| refuse())?;
+    let api = api(repo)?;
+    let absent = || {
+        refuse(format!(
+            "the forge has no single branch {}: push it, then send a new Ready",
+            shown(branch)
+        ))
+    };
     let suffix = format!("heads/{branch}");
     let rows = repo
         .get_opt("branch ref", &format!("{api}/git/refs/{suffix}"), MAX_JSON)
         .await
         .map_err(|_| retry())?
-        .ok_or_else(refuse)?;
+        .ok_or_else(absent)?;
     // Forgejo returns a prefix search, even for a full branch name.
     let name = format!("refs/{suffix}");
     let mut exact = rows
@@ -36,43 +45,85 @@ pub(super) async fn tip(repo: &ForgejoForge, branch: &str) -> Result<String> {
         .ok_or_else(retry)?
         .iter()
         .filter(|row| row["ref"] == name);
-    let row = exact.next().ok_or_else(refuse)?;
+    let row = exact.next().ok_or_else(absent)?;
     if exact.next().is_some() || row["object"]["type"] != "commit" {
-        return Err(refuse());
+        return Err(absent());
     }
     sha_at(row, "/object/sha")
         .map(str::to_owned)
-        .ok_or_else(refuse)
+        .ok_or_else(absent)
+}
+
+fn api(repo: &ForgejoForge) -> Result<String> {
+    repo.repo_api(&repo.repo)
+        .map_err(|_| refuse("the repository has no valid name on the forge"))
+}
+
+/// Every changed path is in what the labels allow.
+pub(super) fn inside(allowed: &BTreeSet<String>, files: &[String]) -> Result<()> {
+    let mut outside = files.iter().filter(|path| !rows::covers(allowed, path));
+    let Some(first) = outside.next() else {
+        return Ok(());
+    };
+    let more = match outside.count() {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    let allowed = allowed.iter().map(String::as_str).collect::<Vec<_>>();
+    Err(refuse(format!(
+        "{}{more} is outside {}, which the issue's labels allow: take it out of the change",
+        shown(first),
+        shown(&allowed.join(", "))
+    )))
 }
 
 impl Ready<'_> {
     fn api(&self) -> Result<String> {
-        self.repo
-            .repo_api(&self.assignment.repo)
-            .map_err(|_| refuse())
+        api(self.repo)
+    }
+
+    /// The task and the head, as in a refusal.
+    pub(super) fn task(&self) -> String {
+        self.work.task()
     }
 
     // For an existing PR the caller holds its lock. A stale Ready can
     // be the only reader of a branch tip ahead of the PR and both feeds.
-    pub(super) async fn live(&self, tracking: Option<Tracking<'_>>) -> Result<String> {
-        let row = self.assignment;
-        let path = format!("{}/issues/{}", self.api()?, row.issue);
+    // The labels can change after the comparison: `files` are checked against
+    // the ones that are there now.
+    pub(super) async fn live(
+        &self,
+        tracking: Option<Tracking<'_>>,
+        files: &[String],
+    ) -> Result<Live> {
+        let work = self.work;
+        let task = self.task();
+        let path = format!("{}/issues/{}", self.api()?, work.issue);
         let issue = self
             .repo
             .get("Ready task", &path, MAX_JSON)
             .await
             .map_err(|_| retry())?;
-        if issue["number"] != row.issue
-            || !issue["pull_request"].is_null()
-            || issue["state"] != "open"
-            || !issue["labels"]
-                .as_array()
-                .is_some_and(|labels| labels.iter().any(|l| l["name"] == row.label))
-        {
-            return Err(refuse());
+        if issue["number"] != work.issue || !issue["pull_request"].is_null() {
+            return Err(refuse(format!("{task} is not an issue on the forge")));
         }
+        if issue["state"] != "open" {
+            return Err(refuse(format!("{task} is not open: open the issue again")));
+        }
+        let labels = issue["labels"].as_array().into_iter().flatten();
+        let labels = labels
+            .filter_map(|label| label["name"].as_str())
+            .collect::<Vec<_>>();
+        let allowed = self.row.allowed(&labels);
+        if allowed.is_empty() {
+            return Err(refuse(format!(
+                "no label of {task} ({}) has a scope in [[forge.ready]]: label the issue, or add the scope",
+                shown(&labels.join(", "))
+            )));
+        }
+        inside(&allowed, files)?;
         let base = tip(self.repo, self.base).await?;
-        let tip = row.branch_tip(self.repo).await?;
+        let tip = tip(self.repo, &work.branch).await?;
         if let Some(tracking) = tracking {
             let branch = record::Observation::Branch {
                 head: &tip,
@@ -82,16 +133,20 @@ impl Ready<'_> {
                 .await
                 .map_err(|_| retry())?;
         }
-        if tip != self.head {
-            return Err(refuse());
+        if tip != work.head {
+            return Err(refuse(format!(
+                "branch {} is at {tip}, not at the Ready's {}: send a Ready for its present head",
+                shown(&work.branch),
+                work.head
+            )));
         }
-        Ok(base)
+        Ok(Live { base, allowed })
     }
 
     // v2 read_branch_pulls. Forgejo cannot filter by head branch. Include
     // closed PRs: a closed result after a lost response still spent the key.
     pub(super) async fn branch_pr(&self) -> Result<Option<u64>> {
-        let full = self.repo.full(&self.assignment.repo);
+        let full = self.repo.full(&self.repo.repo);
         let pulls = self
             .repo
             .list(
@@ -102,7 +157,7 @@ impl Ready<'_> {
             .map_err(|_| retry())?;
         let mut found = None;
         for pull in pulls {
-            if pull["head"]["ref"].as_str().ok_or_else(retry)? != self.assignment.branch {
+            if pull["head"]["ref"].as_str().ok_or_else(retry)? != self.work.branch {
                 continue;
             }
             // A deleted fork can leave its branch name in the PR history.
@@ -124,8 +179,16 @@ impl Ready<'_> {
                 .as_u64()
                 .filter(|&n| n > 0)
                 .ok_or_else(retry)?;
-            if found.replace(number).is_some() || pull["state"] != "open" {
-                return Err(refuse());
+            let branch = shown(&self.work.branch);
+            if pull["state"] != "open" {
+                return Err(refuse(format!(
+                    "pull request #{number} of branch {branch} is closed: a branch has one pull request"
+                )));
+            }
+            if let Some(first) = found.replace(number) {
+                return Err(refuse(format!(
+                    "branch {branch} has two pull requests, #{first} and #{number}: close the foreign one"
+                )));
             }
         }
         Ok(found)
@@ -133,16 +196,24 @@ impl Ready<'_> {
 
     // v2 open_pull_request, always to the configured base. No model text
     // or forge credentials are included in a write or a diagnostic.
-    pub(super) async fn check_create(&self, intent: &Intent, base: &str) -> Result<()> {
+    pub(super) async fn check_create(
+        &self,
+        intent: &Intent,
+        base: &str,
+        files: &[String],
+    ) -> Result<()> {
         let actor = self
             .repo
             .get("forge writer", "user", MAX_JSON)
             .await
             .map_err(|_| retry())?;
         if actor["id"] != intent.writer_id {
-            return Err(refuse());
+            return Err(refuse(format!(
+                "the adaptor's token is not of the writer {}: correct writer_id in [[forge.ready]] or the token",
+                intent.writer_id
+            )));
         }
-        if self.live(None).await? != base {
+        if self.live(None, files).await?.base != base {
             return Err(retry());
         }
         Ok(())
@@ -152,12 +223,13 @@ impl Ready<'_> {
         &self,
         intent: &mut Intent,
         base: &str,
+        files: &[String],
     ) -> std::result::Result<(), OpenFailure> {
         use OpenFailure::{NotCreated, Uncertain};
 
         // The claim may have waited behind other hub writes. Recheck
         // live evidence with no hub round trip before the POST.
-        if self.live(None).await.map_err(NotCreated)? != base {
+        if self.live(None, files).await.map_err(NotCreated)?.base != base {
             return Err(NotCreated(retry()));
         }
         let body = json!({
@@ -210,7 +282,7 @@ impl Ready<'_> {
                 // The create response establishes an empty opening even
                 // when the branch moved during POST.
                 intent.empty_opening = Some(head.to_owned());
-            } else if head == self.head {
+            } else if head == self.work.head {
                 intent.confirmed_head = Some(head.to_owned());
             } else {
                 // A different reported tip can be the opening or a later
@@ -226,11 +298,14 @@ impl Ready<'_> {
     pub(super) async fn current(&self, intent: &Intent, number: u64) -> Result<Value> {
         let pull = self
             .repo
-            .pr_value(&self.assignment.repo, number, MAX_JSON)
+            .pr_value(&self.repo.repo, number, MAX_JSON)
             .await
             .map_err(|_| retry())?;
         if !intent.matches(number, &pull) {
-            return Err(refuse());
+            return Err(refuse(format!(
+                "pull request #{number} is not the open one that the adaptor made for {}",
+                self.task()
+            )));
         }
         Ok(pull)
     }

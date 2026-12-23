@@ -1,4 +1,5 @@
 //! The queues of several tasks, and of one that the settings no longer name.
+use super::super::taken::record;
 use super::stall::{bound, deferred};
 use super::*;
 
@@ -39,9 +40,9 @@ async fn a_claimed_task_without_a_row_waits_and_can_be_skipped() {
     let mut held = hub.doc_watch("doc.forge.stuck.blocked").await.unwrap();
     let mut behind = hub.doc_watch("doc.forge.stuck.behind").await.unwrap();
     let workers = ready::workers(&restarted);
-    while held.next().await.unwrap().unwrap().value["why"] != "the task has no row in the settings"
-    {
-    }
+    while held.next().await.unwrap().unwrap().value["why"]
+        != "the repository has no row in the settings"
+    {}
     let checks = ready_checks(&ask(&bus, "health").await);
     assert_eq!(checks.len(), 1, "{checks:?}");
     assert_eq!(checks[0]["name"], "ready-demo-12");
@@ -81,7 +82,7 @@ async fn send_to(bus: &MemoryHub, repo: &str, id: &str) {
     let ready = Draft::new(ready::SUBJECT, json!({"text":id,"branch":BRANCH}))
         .id(id)
         .about(about)
-        .from_seat("seat-a", "implementor");
+        .from_parts(worker(repo, 12), "implementor");
     bus.connect("bridge.host-a").publish(ready).await.unwrap();
 }
 
@@ -163,4 +164,40 @@ async fn a_slot_that_cannot_be_read_is_named_and_holds_its_own_task_only() {
     assert!(checks.iter().any(|c| c["name"] == "ready-demo-12"));
     running.stop().await.unwrap();
     drop(workers);
+}
+
+/// The task's worker changes while its Ready waits for the forge.
+async fn waited(change: impl FnOnce(&mut Value)) -> (usize, Vec<Value>) {
+    let (bus, _) = MemoryHub::scripted();
+    let state = unavailable(&bus);
+    let ingress = start(&bus, &state);
+    let running = deferred(&bus, &ingress, &["blocked"]).await;
+    record(&bus, change).await;
+    state.lock().unwrap().unavailable = false;
+    let workers = ready::workers(&ingress);
+    past(&ingress.hub, "blocked").await;
+    let health = ask(&bus, "health").await;
+    running.stop().await.unwrap();
+    drop(workers);
+    let checks = health["value"]["checks"].as_array().unwrap().iter();
+    let ready = checks.filter(|c| c["name"] == "ready").cloned().collect();
+    let posts = state.lock().unwrap().posts;
+    (posts, ready)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ready_whose_task_moved_to_another_host_while_it_waited_is_taken() {
+    let (posts, ready) = waited(|doc| {
+        let bindings = doc["bindings"].as_array_mut().unwrap();
+        bindings.push(json!({"number":2,"host":"host-b"}));
+    })
+    .await;
+    assert_eq!((posts, &ready[0]["level"]), (1, &json!("ok")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ready_whose_worker_was_cleared_while_it_waited_is_refused_and_shown() {
+    let (posts, ready) = waited(|doc| doc["cleared"] = json!(true)).await;
+    assert_eq!((posts, &ready[0]["level"]), (0, &json!("warn")));
+    assert!(ready[0].to_string().contains("impl-demo#12 was cleared"));
 }

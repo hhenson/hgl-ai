@@ -2,10 +2,10 @@
 //! durable FIFO for the assigned task before releasing that cursor.
 //! The single kit producer appends immutable slots. A task's single
 //! worker advances its cursor after publication, refusal or a kit skip.
-//! It runs while the queue holds a Ready, whatever the settings name now.
+//! It runs while the queue holds a Ready, whatever the settings say now.
 use super::{
-    Assignment, Attempt, Handled, Hub, Ingress, Message, Result, Work, apply, checked, digest,
-    lookup, refuse, resume_unskip, retry,
+    Attempt, Handled, Hub, Ingress, Message, Result, Work, apply, checked, digest, lookup,
+    refusals, refuse, resume_unskip, retry, task_of,
 };
 use crate::adaptor::read::{backoff, pause, transient_lookup};
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -138,10 +138,11 @@ impl Cursor {
 }
 
 pub(in crate::adaptor) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Handled {
-    receive(ingress, hub, msg)
-        .await
-        .err()
-        .unwrap_or(Handled::Done)
+    let outcome = receive(ingress, hub, msg).await;
+    if let Err(Handled::Refused(why)) = &outcome {
+        ingress.refusals.add(hub, task_of(msg), why);
+    }
+    outcome.err().unwrap_or(Handled::Done)
 }
 
 async fn leased(hub: &dyn Hub, msg: &Message) -> Result<bool> {
@@ -166,9 +167,10 @@ async fn leased(hub: &dyn Hub, msg: &Message) -> Result<bool> {
     let Some(doc) = aside else {
         return Ok(false);
     };
-    let aside: Aside = serde_json::from_value(doc.value).map_err(|_| refuse())?;
+    let other = || refuse("the Ready that was set aside under this id is another one");
+    let aside: Aside = serde_json::from_value(doc.value).map_err(|_| other())?;
     if aside.place != msg.place || aside.unskip.is_none() {
-        return Err(refuse());
+        return Err(other());
     }
     Ok(true)
 }
@@ -180,21 +182,22 @@ async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> 
         if resume_unskip(ingress, hub, msg).await? {
             return Ok(());
         }
-        let (row, work) = checked(ingress, msg)?.ok_or_else(refuse)?;
+        let work = checked(ingress, hub, msg, Attempt::Unskip).await?;
         // The kit can skip before deferral. Its aside alone cannot
-        // prove which assignment applied to the original delivery.
-        let saved = lookup(hub, &source(&work.id)).await?.ok_or_else(refuse)?;
-        if saved.value != original(&work, msg) {
-            return Err(refuse());
+        // prove which branch and writer the original delivery came for.
+        let saved = lookup(hub, &source(&work.id)).await?;
+        let unproved = || refuse("the Ready was skipped before it was saved: send a new Ready");
+        if saved.ok_or_else(unproved)?.value != original(&work, msg) {
+            return Err(refuse(
+                "the writer, the branch or the forge changed after the Ready came: send a new Ready",
+            ));
         }
-        return apply(ingress, hub, row, &work, Attempt::Unskip, None).await;
+        return apply(ingress, hub, &work, Attempt::Unskip, None).await;
     }
-    let Some((row, work)) = checked(ingress, msg)? else {
-        return Ok(());
-    };
-    let key = format!("{RETRY}{}", digest(&(&row.repo, row.issue)));
+    let work = checked(ingress, hub, msg, Attempt::Delivery).await?;
+    let key = format!("{RETRY}{}", digest(&(&work.repo, work.issue)));
     let wake = || {
-        let name = check_name(&row.repo, row.issue);
+        let name = check_name(&work.repo, work.issue);
         ingress.queues.start(&key, name);
     };
     let mut cursor = Cursor::load(hub, &key).await?;
@@ -202,7 +205,7 @@ async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> 
     // task waits for it.
     let mut pending = cursor.slot(hub).await?;
     if pending.is_none() {
-        match apply(ingress, hub, row, &work, Attempt::Delivery, None).await {
+        match apply(ingress, hub, &work, Attempt::Delivery, None).await {
             Err(Handled::Stuck(_)) => (),
             outcome => return outcome,
         }
@@ -221,7 +224,11 @@ async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> 
     let name = source(&work.id);
     let original = original(&work, msg);
     match hub.doc_get(&name).await.map_err(|_| retry())? {
-        Some(saved) if saved.value != original => return Err(refuse()),
+        Some(saved) if saved.value != original => {
+            return Err(refuse(
+                "another Ready is saved under this id: send a new Ready",
+            ));
+        }
         Some(_) => (),
         None => {
             hub.doc_create(&name, original).await.map_err(|_| retry())?;
@@ -348,20 +355,7 @@ fn delay(failures: u32) -> i64 {
     1 << failures.min(5)
 }
 
-fn assignment<'a>(ingress: &'a Ingress, work: &Work) -> Option<&'a Assignment> {
-    let mut rows = ingress.ready.iter();
-    rows.find(|row| row.is_for(&work.repo, work.issue))
-}
-
-// A Ready whose row has left the settings has no authority to go on. It
-// waits for the row or a skip, since a refusal would lose it unseen.
-async fn attempt(ingress: &Ingress, work: &Work, held: &mut Held<'_>) -> Result<()> {
-    let Some(row) = assignment(ingress, work) else {
-        return Err(Handled::Stuck("the task has no row in the settings".into()));
-    };
-    let hub = ingress.hub.as_ref();
-    apply(ingress, hub, row, work, Attempt::Delivery, Some(held)).await
-}
+pub(super) const NO_ROW: &str = "the repository has no row in the settings";
 
 async fn run_front(ingress: &Ingress, work: &Work, failures: u32) -> Result<Front> {
     let hub = ingress.hub.as_ref();
@@ -381,7 +375,7 @@ async fn run_front(ingress: &Ingress, work: &Work, failures: u32) -> Result<Fron
     let outcome = tokio::select! {
         // A skip releases the next item without waiting for the forge.
         done = &mut termed => return done,
-        outcome = attempt(ingress, work, &mut held) => outcome,
+        outcome = apply(ingress, hub, work, Attempt::Delivery, Some(&mut held)) => outcome,
     };
     if let Err(Handled::Stuck(why)) = outcome {
         if held.record["hold"] != "stuck" || held.record["why"] != json!(why) {
@@ -396,6 +390,7 @@ async fn run_front(ingress: &Ingress, work: &Work, failures: u32) -> Result<Fron
     }
     if let Err(Handled::Refused(reason)) = outcome {
         tracing::warn!(repo=%work.repo,issue=work.issue,%reason,"deferred Ready refused");
+        ingress.refusals.add(hub, work.task(), &reason);
     }
     held.set("past").await?;
     Ok(Front::Settled)
@@ -409,9 +404,9 @@ pub(in crate::adaptor) async fn checks(ingress: &Ingress, hub: &dyn Hub) -> Vec<
         match front {
             Ok(None) => (),
             Ok(Some(work)) => {
-                let repair = match assignment(ingress, &work) {
+                let repair = match ingress.rows.of(&work.repo) {
                     Some(_) => "repair the forge",
-                    None => "put the task's [[forge.ready]] row back",
+                    None => "put the repository's [[forge.ready]] row back",
                 };
                 checks.push(Check::fail(
                     name,
@@ -426,6 +421,7 @@ pub(in crate::adaptor) async fn checks(ingress: &Ingress, hub: &dyn Hub) -> Vec<
             )),
         }
     }
+    checks.push(refusals::check(ingress));
     checks
 }
 

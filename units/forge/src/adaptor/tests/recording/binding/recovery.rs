@@ -1,5 +1,4 @@
 use super::*;
-use hgl_ai_kit::hub::Seat;
 
 #[tokio::test(start_paused = true)]
 async fn only_matching_structured_implementor_may_write() {
@@ -237,7 +236,7 @@ pub(super) fn two_repos(
     let mut service = start(bus, demo);
     let second = Arc::into_inner(start_repo(bus, other, "other")).unwrap();
     let both = Arc::get_mut(&mut service).unwrap();
-    both.ready.extend(second.ready);
+    both.rows = rows(&["demo", "other"]);
     both.repos.extend(second.repos);
     service
 }
