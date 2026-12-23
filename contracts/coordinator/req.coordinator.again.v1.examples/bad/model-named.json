@@ -1,0 +1,22 @@
+{
+  "env": {
+    "id": "req-again-0126",
+    "kind": "req.coordinator.again",
+    "v": 1,
+    "time": "20261223T081500Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "seat": "controller",
+    "role": "controller",
+    "until": "20261223T081600Z",
+    "reply": "_INBOX.bridge.again-0126"
+  },
+  "body": {
+    "escalation": "escalate-idle-impl-demo-12-1",
+    "reason": "The build that it waited for was refused for a missing step, which is in the recipe now. Ask for it again.",
+    "model": "claude-opus-5-5"
+  }
+}

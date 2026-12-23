@@ -125,6 +125,7 @@ pub async fn run(f: &dyn Fixture) {
     reads_a_message_at_its_place(f).await;
     keeps_documents_at_revisions(f).await;
     watches_a_document(f).await;
+    watches_a_set_of_documents(f).await;
     Box::pin(ends_a_watch_with_its_bucket(f)).await;
     deletes_only_the_current_revision(f).await;
     refuses_what_the_names_do_not_grant(f).await;
@@ -1605,6 +1606,52 @@ pub async fn watches_a_document(f: &dyn Fixture) {
     assert_eq!((got.value, got.revision), (json!(2), r2));
     let rw = hub.doc_create("doc.watch.w", json!("w")).await.unwrap();
     assert_eq!(fresh.next().await.unwrap().unwrap().revision, rw);
+}
+
+/// One watch gives the current value of each document under a prefix, in the order of their
+/// writes, then what is written and deleted after it, a document made later too.
+pub async fn watches_a_set_of_documents(f: &dyn Fixture) {
+    let hub = f.connect("shelf").await;
+    let (a, b, c) = ("doc.shelf.set.a", "doc.shelf.set.b.2", "doc.shelf.set.c");
+    let ra = hub.doc_create(a, json!(1)).await.unwrap();
+    let rb = hub.doc_create(b, json!(1)).await.unwrap();
+    hub.doc_create("doc.shelf.settled", json!(1)).await.unwrap();
+    let ra = hub.doc_update(a, json!(2), ra).await.unwrap();
+    let mut set = hub.doc_watch_all("doc.shelf.set.").await.unwrap();
+    let mut unit = hub.doc_watch_all("doc.shelf.").await.unwrap();
+    let mut next = async || {
+        let doc = set.next().await.unwrap().unwrap();
+        (doc.name.clone(), doc.value.clone(), doc.revision)
+    };
+    assert_eq!(next().await, (b.into(), json!(1), rb));
+    assert_eq!(next().await, (a.into(), json!(2), ra));
+
+    let rc = hub.doc_create(c, json!(3)).await.unwrap();
+    assert_eq!(next().await, (c.into(), json!(3), rc));
+    hub.doc_create("doc.shelf.other", json!(1)).await.unwrap();
+    hub.doc_delete(b, rb).await.unwrap();
+    assert_eq!(next().await, (b.into(), json!(null), Revision(0)));
+    let rb = hub.doc_create(b, json!(4)).await.unwrap();
+    assert_eq!(next().await, (b.into(), json!(4), rb));
+
+    // A slow watch passes over what a deletion took with it.
+    let mut names = Vec::new();
+    while names.len() < 6 {
+        names.push(unit.next().await.unwrap().unwrap().name);
+    }
+    let settled = "doc.shelf.settled";
+    assert_eq!(names, [settled, a, c, "doc.shelf.other", b, b]);
+
+    for not in ["doc.shelf.set", "doc.shelf", "doc.", "", "evt.shelf."] {
+        let refused = hub.doc_watch_all(not).await.map(drop);
+        assert!(matches!(refused, Err(HubError::Invalid(_))), "{refused:?}");
+    }
+    f.remake("KV_doc_shelf").await;
+    for old in [&mut set, &mut unit] {
+        let ended = old.next().await.expect("why it ended");
+        assert!(matches!(ended, Err(HubError::Invalid(_))), "{ended:?}");
+        assert!(old.next().await.is_none());
+    }
 }
 
 /// A bucket made again counts its revisions anew: a watch of the old one ends, also

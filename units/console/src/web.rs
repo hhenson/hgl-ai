@@ -1,0 +1,180 @@
+//! The page and its data, over plain HTTP on loopback. A TLS proxy gives it to the private
+//! network, as it does v2's console. No route here writes: the one that does is in `answer`,
+//! and those of the sign-in are in `signin`.
+
+use std::{convert::Infallible, net::SocketAddr, sync::Arc};
+
+use axum::{
+    Json, Router,
+    extract::{Path, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response, Sse, sse::Event},
+    routing::{get, post},
+};
+use futures::Stream;
+use hgl_ai_kit::{Hub, HubError};
+use serde_json::json;
+
+use crate::{
+    answer,
+    feed::{self, Feed},
+    redact::single_line,
+    settings::Live,
+    signin::{self, Auth},
+};
+
+pub struct App {
+    /// Where the page listens, which `port` 0 leaves to the host.
+    pub address: SocketAddr,
+    pub feed: Arc<Feed>,
+    pub hub: Arc<dyn Hub>,
+    pub live: Arc<Live>,
+    pub auth: Arc<Auth>,
+}
+
+/// v2's headers, for a page that loads its own files and nothing else.
+const HEADERS: [(header::HeaderName, &str); 6] = [
+    (
+        header::CONTENT_SECURITY_POLICY,
+        "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
+         frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+    ),
+    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    (header::REFERRER_POLICY, "no-referrer"),
+    (header::X_FRAME_OPTIONS, "DENY"),
+    (header::STRICT_TRANSPORT_SECURITY, "max-age=31536000"),
+    (header::CACHE_CONTROL, "no-store"),
+];
+
+/// The page is read without a sign-in, so a page of another site must not reach it by a
+/// name of its own that it points at this address: the request names the console itself.
+fn names_us(headers: &HeaderMap, address: SocketAddr, url: Option<&str>) -> bool {
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let port = address.port();
+    let ours = url
+        .and_then(|url| url.split_once("://"))
+        .is_some_and(|(_, rest)| {
+            let name = rest.split('/').next().unwrap_or_default();
+            name.eq_ignore_ascii_case(host)
+        });
+    ours || host == address.to_string() || host == format!("localhost:{port}")
+}
+
+async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+    let url = app.live.now().url;
+    let mut response = if names_us(request.headers(), app.address, url.as_deref()) {
+        next.run(request).await
+    } else {
+        let why = "this name is not the console's: set url in [console] of the host file\n";
+        (StatusCode::MISDIRECTED_REQUEST, why).into_response()
+    };
+    for (name, value) in HEADERS {
+        response
+            .headers_mut()
+            .insert(name, HeaderValue::from_static(value));
+    }
+    response
+}
+
+/// One stream for each open page: all there is, then each change as it comes, and a beat
+/// where nothing changes. A slow page is given the last of several changes.
+async fn live(State(app): State<Arc<App>>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let changes = app.feed.changes();
+    let updates =
+        futures::stream::unfold((app, changes, 0), |(app, mut changes, from)| async move {
+            if from > 0 {
+                let beat = app.live.now().tuning.beat();
+                // The feed lives as long as `app`, so its sender does too.
+                let _ = tokio::time::timeout(beat, changes.changed()).await;
+            }
+            changes.borrow_and_update();
+            let (at, update) = app.feed.since(from, app.hub.clock().now());
+            let event = Event::default().data(update.to_string());
+            Some((Ok(event), (app, changes, at)))
+        });
+    Sse::new(updates)
+}
+
+async fn timeline(State(app): State<Arc<App>>, Path(key): Path<String>) -> Response {
+    let fail = |status, why: &str| (status, Json(json!({ "why": why }))).into_response();
+    if key.split('.').count() != 2 {
+        return fail(StatusCode::NOT_FOUND, "no such task");
+    }
+    match feed::timeline(app.hub.as_ref(), &key).await {
+        Ok(Some(rows)) => {
+            // The timeline stands without them, and the page says that they are missing.
+            let (reviews, why) = match feed::reviews(app.hub.as_ref(), &key).await {
+                Ok(reviews) => (reviews, None),
+                Err(e) => (Vec::new(), Some(single_line(&e.to_string(), 300))),
+            };
+            Json(json!({ "rows": rows, "reviews": reviews, "no_reviews": why })).into_response()
+        }
+        Ok(None) => fail(
+            StatusCode::NOT_FOUND,
+            "the hub has no timeline of this task",
+        ),
+        Err(e) => {
+            let status = match e {
+                HubError::Unreachable { .. } => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            fail(status, &single_line(&e.to_string(), 300))
+        }
+    }
+}
+
+pub fn router(app: Arc<App>) -> Router {
+    let file = |kind: &'static str, text: &'static str| {
+        get(move || async move { ([(header::CONTENT_TYPE, kind)], text) })
+    };
+    let (html, css, js) = (
+        "text/html; charset=utf-8",
+        "text/css; charset=utf-8",
+        "text/javascript; charset=utf-8",
+    );
+    Router::new()
+        .route("/", file(html, include_str!("../web/index.html")))
+        .route("/app.css", file(css, include_str!("../web/app.css")))
+        .route("/app.js", file(js, include_str!("../web/app.js")))
+        .route("/model.js", file(js, include_str!("../web/model.js")))
+        .route("/api/live", get(live))
+        .route("/api/timeline/{key}", get(timeline))
+        .route("/api/threads/{id}/answer", post(answer::answer))
+        .route("/healthz", get(|| async { "ok\n" }))
+        .merge(signin::routes())
+        .fallback(|| async { (StatusCode::NOT_FOUND, "not found\n") })
+        .layer(middleware::from_fn_with_state(app.clone(), guard))
+        .with_state(app)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_consoles_own_names_are_served() {
+        let asked = |host: Option<&'static str>, url| {
+            let mut headers = HeaderMap::new();
+            if let Some(host) = host {
+                headers.insert(header::HOST, HeaderValue::from_static(host));
+            }
+            names_us(&headers, "127.0.0.1:1".parse().unwrap(), url)
+        };
+        let url = Some("https://console.example/v3");
+        for (host, url, served) in [
+            ("127.0.0.1:1", None, true),
+            ("localhost:1", None, true),
+            ("Console.example", url, true),
+            ("console.example", None, false),
+            ("other.example", url, false),
+            ("other.example:1", url, false),
+            ("localhost:2", url, false),
+        ] {
+            assert_eq!(asked(Some(host), url), served, "{host} {url:?}");
+        }
+        assert!(!asked(None, url));
+    }
+}

@@ -32,6 +32,7 @@ mod reader;
 mod receiver;
 mod requests;
 mod start;
+mod store;
 pub mod sys;
 mod tools;
 mod tty;
@@ -60,10 +61,17 @@ struct Profile {
     monitor: u16,
     memory_mib: u32,
     file_mib: u32,
+    /// How long the hub may take to read its configuration again.
+    #[serde(default = "reload_seconds")]
+    reload_seconds: u32,
     #[serde(default)]
     other_hosts: Vec<String>,
     #[serde(default)]
     remove_hosts: Vec<String>,
+}
+
+fn reload_seconds() -> u32 {
+    30
 }
 
 impl Profile {
@@ -133,6 +141,10 @@ impl Profile {
         ensure!(
             (64..=4096).contains(&self.memory_mib) && (64..=65536).contains(&self.file_mib),
             "JetStream limits outside pilot bounds"
+        );
+        ensure!(
+            (1..=3600).contains(&self.reload_seconds),
+            "reload_seconds must be 1 to 3600"
         );
         Ok(())
     }

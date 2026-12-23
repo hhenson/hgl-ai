@@ -1,0 +1,375 @@
+//! The feed on a hub in memory: what the page is given, and when.
+#[path = "support/inputs.rs"]
+mod inputs;
+
+use std::{pin::pin, sync::Arc};
+
+use hgl_ai_console::{
+    feed::{self, Feed},
+    settings::{Live, Settings},
+};
+use hgl_ai_kit::{Hub, hub::memory::MemoryHub};
+use inputs::CONTRACTS;
+use serde_json::{Value, json};
+
+const TASK: &str = "doc.state.task.hgl-ai.2448";
+const RULES: &str = "doc.rules.rules";
+
+fn example(name: &str) -> Value {
+    serde_json::from_str(&CONTRACTS[name]).unwrap()
+}
+
+fn building() -> Value {
+    example("state/doc.state.task.v1.examples/ok/v3-building.json")
+}
+
+struct Page {
+    feed: Arc<Feed>,
+    hub: MemoryHub,
+    from: u64,
+}
+
+impl Page {
+    fn new() -> Self {
+        Self {
+            feed: Arc::default(),
+            hub: MemoryHub::scripted().0,
+            from: 0,
+        }
+    }
+
+    /// Another page on the same feed.
+    fn reader(&self) -> Self {
+        Self {
+            feed: self.feed.clone(),
+            hub: self.hub.clone(),
+            from: 0,
+        }
+    }
+
+    /// Run the feed beside `test`.
+    async fn beside(&self, test: impl Future<Output = ()>) {
+        let live = Arc::new(Live::fixed(Settings::default()));
+        let console = Arc::new(self.hub.connect("console"));
+        let follow = pin!(feed::run(self.feed.clone(), console, live));
+        tokio::select! {
+            () = follow => panic!("the feed ended"),
+            () = test => {}
+        }
+    }
+
+    /// The updates from here on, until one for which `done` holds.
+    async fn until(&mut self, done: impl Fn(&Value) -> bool) -> Value {
+        let mut changes = self.feed.changes();
+        loop {
+            changes.borrow_and_update();
+            let now = self.hub.connect("console").clock().now();
+            let (at, update) = self.feed.since(self.from, now);
+            self.from = at;
+            if done(&update) {
+                return update;
+            }
+            changes.changed().await.unwrap();
+        }
+    }
+}
+
+fn followed(update: &Value) -> bool {
+    let sources = update["status"]["sources"].as_object();
+    sources.is_some_and(|s| s.values().all(Value::is_null))
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_page_has_the_documents_and_each_change_after_them() {
+    let page = Page::new();
+    let state = page.hub.connect("state");
+    let rules = page.hub.connect("rules");
+    let first = state.doc_create(TASK, building()).await.unwrap();
+    let all = example("rules/doc.rules.v2.examples/ok/fleet.json");
+    rules.doc_create(RULES, all.clone()).await.unwrap();
+    let mut reader = page.reader();
+    page.beside(async {
+        reader.until(followed).await;
+        let whole = page.reader().until(|u| u["all"] == true).await;
+        // Of the rules the page is given the queue's order alone.
+        let order = json!({ "queue_priority": all["queue_priority"] });
+        assert_eq!(whole["docs"], json!({ TASK: building(), RULES: order }));
+        assert_eq!(whole["status"]["landed_hours"], 168);
+
+        let mut changed = building();
+        changed["round"] = json!(2);
+        let next = state
+            .doc_update(TASK, changed.clone(), first)
+            .await
+            .unwrap();
+        let update = reader.until(|u| u.get("docs").is_some()).await;
+        assert_eq!(update["docs"], json!({ TASK: changed }));
+        assert!(update.get("all").is_none() && update.get("status").is_none());
+
+        state.doc_delete(TASK, next).await.unwrap();
+        let update = reader.until(|u| u.get("docs").is_some()).await;
+        assert_eq!(update["docs"], json!({ TASK: null }));
+        // A page that is opened now does not hear of it.
+        reader.from = 0;
+        let whole = reader.until(|_| true).await;
+        assert!(whole["docs"].get(TASK).is_none());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_withdrawn_task_goes_and_a_bad_one_is_named() {
+    let page = Page::new();
+    let state = page.hub.connect("state");
+    let mut reader = page.reader();
+    let at = state.doc_create(TASK, building()).await.unwrap();
+    page.beside(async {
+        reader.until(followed).await;
+        let gone = json!({ "repo": "hgl-ai", "issue": 2448, "withdrawn": true });
+        let at = state.doc_update(TASK, gone, at).await.unwrap();
+        let update = reader.until(|u| u["docs"].get(TASK).is_some()).await;
+        assert_eq!(update["docs"][TASK], Value::Null);
+
+        let bad = json!({ "repo": "hgl-ai" });
+        let at = state.doc_update(TASK, bad, at).await.unwrap();
+        let update = reader.until(|u| u["status"].is_object()).await;
+        assert_eq!(update["status"]["refused"], json!([TASK]));
+        // The page knows already that it is gone.
+        assert!(update["docs"].is_null());
+        assert!(page.feed.check().detail.contains(TASK));
+
+        state.doc_update(TASK, building(), at).await.unwrap();
+        let update = reader.until(|u| u["docs"].get(TASK).is_some()).await;
+        assert_eq!(update["docs"][TASK], building());
+        assert_eq!(update["status"]["refused"], json!([]));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_secret_in_a_document_is_masked() {
+    let page = Page::new();
+    let state = page.hub.connect("state");
+    let mut task = building();
+    task["state"]["detail"] = json!("password=hunter22 was refused");
+    task["state"]["name"] = json!("WAITING");
+    task["state"]["for"] = json!("owner");
+    state.doc_create(TASK, task).await.unwrap();
+    let mut reader = page.reader();
+    page.beside(async {
+        let update = reader.until(|u| u["docs"].get(TASK).is_some()).await;
+        let detail = &update["docs"][TASK]["state"]["detail"];
+        assert_eq!(detail, "[redacted] was refused");
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_page_is_told_when_the_hub_is_lost_and_when_it_is_back() {
+    let page = Page::new();
+    let state = page.hub.connect("state");
+    state.doc_create(TASK, building()).await.unwrap();
+    let mut reader = page.reader();
+    page.beside(async {
+        reader.until(followed).await;
+        page.hub.cut("stream:KV_doc_state", 0);
+        let update = reader.until(|u| u["status"]["lost"].is_string()).await;
+        // What was read is kept.
+        assert!(update.get("docs").is_none());
+        assert!(page.feed.check().detail.contains("no answer from the hub"));
+        reader
+            .until(|u| u["status"].get("lost") == Some(&Value::Null))
+            .await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bucket_made_again_leaves_nothing_of_the_old() {
+    let page = Page::new();
+    let state = page.hub.connect("state");
+    state.doc_create(TASK, building()).await.unwrap();
+    let mut reader = page.reader();
+    page.beside(async {
+        reader.until(followed).await;
+        page.hub.remake_stream("KV_doc_state");
+        let update = reader.until(|u| u["docs"].get(TASK).is_some()).await;
+        assert_eq!(update["docs"][TASK], Value::Null);
+        // The new bucket is followed, which the same update can say.
+        if !followed(&update) {
+            reader.until(followed).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_task_that_ended_long_ago_is_not_given_to_a_new_page() {
+    let page = Page::new();
+    let state = page.hub.connect("state");
+    let now = page.hub.connect("console").clock().now();
+    let kept = i64::from(hgl_ai_console::settings::Tuning::default().landed_hours);
+    for (n, hours) in [(1, kept - 1), (2, kept + 1)] {
+        let since = hgl_ai_kit::clock::utc_stamp(now - chrono::Duration::hours(hours));
+        let done = json!({ "repo": "hgl-ai", "issue": n, "landed": { "place": 9 },
+            "folded": { "place": 9, "id": "evt-9" },
+            "state": { "name": "DONE", "since": since, "place": 9 } });
+        let name = format!("doc.state.task.hgl-ai.{n}");
+        state.doc_create(&name, done).await.unwrap();
+    }
+    let mut reader = page.reader();
+    page.beside(async {
+        reader.until(followed).await;
+        reader.from = 0;
+        let whole = reader.until(|u| u["all"] == true).await;
+        let names: Vec<_> = whole["docs"].as_object().unwrap().keys().collect();
+        assert_eq!(names, ["doc.state.task.hgl-ai.1"]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_timeline_is_read_with_all_its_parts() {
+    let hub = MemoryHub::scripted().0;
+    let state = hub.connect("state");
+    let console = hub.connect("console");
+    let key = "hgl-ai.2448";
+    assert_eq!(feed::timeline(&console, key).await.unwrap(), None);
+
+    let whole = example("state/doc.state.timeline.v1.examples/ok/assigned-and-coding.json");
+    let rows = whole["rows"].as_array().unwrap();
+    let (mut first, mut second) = (whole.clone(), whole.clone());
+    first["rows"] = json!(rows[..2]);
+    first["parts"] = json!(2);
+    second["rows"] = json!(rows[2..]);
+    second["part"] = json!(2);
+    second.as_object_mut().unwrap().remove("parts");
+    let name = format!("doc.state.timeline.{key}");
+    state.doc_create(&name, first).await.unwrap();
+    assert!(feed::timeline(&console, key).await.is_err());
+    state
+        .doc_create(&format!("{name}.2"), second)
+        .await
+        .unwrap();
+    let read = feed::timeline(&console, key).await.unwrap().unwrap();
+    assert_eq!(&read, rows);
+}
+
+#[tokio::test]
+async fn a_task_has_its_reviews_and_no_comment() {
+    let hub = MemoryHub::scripted().0;
+    let state = hub.connect("state");
+    let console = hub.connect("console");
+    let key = "demo.17";
+    assert!(feed::reviews(&console, key).await.unwrap().is_empty());
+
+    let thread = example("state/doc.state.thread.v2.examples/ok/edited-issue-and-reply.json");
+    let name = format!("doc.state.thread.{key}");
+    let at = state.doc_create(&name, thread.clone()).await.unwrap();
+    let read = feed::reviews(&console, key).await.unwrap();
+    let review = &thread["reviews"][0];
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0]["findings"], review["findings"]);
+    assert_eq!(read[0]["at"], review["at"]);
+    assert!(read[0].get("author").is_none(), "{read:?}");
+
+    let bad = json!({ "repo": "demo", "reviews": 7 });
+    state.doc_update(&name, bad, at).await.unwrap();
+    assert!(feed::reviews(&console, key).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_build_is_held_until_it_has_ended() {
+    let page = Page::new();
+    let builder = page.hub.connect("builder");
+    let running = example("builder/doc.builder.build.v2.examples/ok/running-handed-off.json");
+    let ended = example("builder/doc.builder.build.v2.examples/ok/ready-test-plan.json");
+    let live = "doc.builder.build.live";
+    let at = builder.doc_create(live, running.clone()).await.unwrap();
+    for n in 0..3 {
+        let name = format!("doc.builder.build.old-{n}");
+        builder.doc_create(&name, ended.clone()).await.unwrap();
+    }
+    // What is over is not read, so it is not named as bad.
+    let bad = json!({ "status": "pass" });
+    let old = "doc.builder.build.old-bad";
+    builder.doc_create(old, bad).await.unwrap();
+    let bad = json!({ "status": "running" });
+    let odd = "doc.builder.build.odd";
+    builder.doc_create(odd, bad).await.unwrap();
+
+    let mut reader = page.reader();
+    page.beside(async {
+        reader.until(followed).await;
+        let mut new = reader.reader();
+        let all = new.until(followed).await;
+        assert_eq!(all["status"]["refused"], json!([odd]));
+        let docs = all["docs"].as_object().unwrap();
+        assert_eq!(docs.keys().collect::<Vec<_>>(), [live]);
+        assert_eq!(docs[live]["steps"], running["steps"]);
+        assert!(docs[live].get("handoff").is_none());
+
+        builder.doc_update(live, ended, at).await.unwrap();
+        let update = new.until(|u| u["docs"].is_object()).await;
+        assert_eq!(update["docs"], json!({ live: null }));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_page_has_a_title_and_no_more_of_the_text() {
+    let page = Page::new();
+    let state = page.hub.connect("state");
+    let name = "doc.state.thread.demo.7";
+    let mut thread = example("state/doc.state.thread.v2.examples/ok/edited-issue-and-reply.json");
+    let title = thread["issue_text"]["title"].clone();
+    assert!(title.is_string());
+    let at = state.doc_create(name, thread.clone()).await.unwrap();
+    // A later part has no title.
+    let part = example("state/doc.state.thread.v2.examples/ok/second-part.json");
+    let second = "doc.state.thread.demo.7.2";
+    state.doc_create(second, part).await.unwrap();
+
+    let mut reader = page.reader();
+    page.beside(async {
+        reader.until(followed).await;
+        let all = reader.reader().until(followed).await;
+        let shown = json!({ "issue_text": { "title": title } });
+        assert_eq!(all["docs"], json!({ name: shown }));
+
+        // A comment changes nothing that the page has. A new title does.
+        thread["comments"] = json!([]);
+        let at = state.doc_update(name, thread.clone(), at).await.unwrap();
+        thread["issue_text"]["title"] = json!("another title");
+        state.doc_update(name, thread, at).await.unwrap();
+        let update = reader.until(|u| u["docs"].is_object()).await;
+        let shown = json!({ "issue_text": { "title": "another title" } });
+        assert_eq!(update["docs"], json!({ name: shown }));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_page_is_not_given_who_answered() {
+    let page = Page::new();
+    let owner = page.hub.connect("owner");
+    let name = "doc.owner.thread.q-0123abcd";
+    let mut thread = example("owner/doc.owner.thread.v1.examples/ok/question-answer-dropped.json");
+    owner.doc_create(name, thread.clone()).await.unwrap();
+    let mut reader = page.reader();
+    page.beside(async {
+        let all = reader.until(|u| u["docs"].get(name).is_some()).await;
+        // All else stays: the answer, and what each side wrote.
+        let mut named = 0;
+        let messages = thread["messages"].as_array_mut().unwrap();
+        for said in messages.iter_mut() {
+            let said = said.as_object_mut().unwrap();
+            named += usize::from(said.remove("user").is_some());
+            said.remove("handle");
+        }
+        let answer = thread["answer"].as_object_mut().unwrap();
+        assert!(named > 0 && answer.remove("user").is_some() && answer.remove("handle").is_some());
+        assert_eq!(all["docs"][name], thread);
+    })
+    .await;
+}

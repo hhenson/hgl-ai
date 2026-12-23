@@ -1,0 +1,29 @@
+{
+  "env": {
+    "id": "custom-on-test-a-2680",
+    "kind": "req.tester.run",
+    "v": 1,
+    "time": "20261218T164107Z",
+    "sender": "bridge.host-a",
+    "seat": "seat-a",
+    "role": "implementor",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2405
+    },
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.bridge.host-a.2680",
+    "host": "test-a"
+  },
+  "body": {
+    "id": "20261218-183500-2680b2",
+    "repo": "hgl-ai",
+    "kind": "custom",
+    "build": "20261127-083000-3fa9c1",
+    "steps": [
+      "integration"
+    ],
+    "times": 20,
+    "notify": "seat-a"
+  }
+}

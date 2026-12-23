@@ -1,0 +1,25 @@
+{
+  "github": {
+    "gate": {
+      "hgl_std": {
+        "review_receipt": true,
+        "units": {
+          "repository": {
+            "verdicts": [
+              "linux-x86_64",
+              "macos-arm64"
+            ]
+          }
+        }
+      },
+      "hgl-ai": {
+        "followed": "yes"
+      }
+    }
+  },
+  "landing": {
+    "overriders": [
+      "operator"
+    ]
+  }
+}

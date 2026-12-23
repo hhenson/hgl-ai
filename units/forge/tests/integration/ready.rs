@@ -193,7 +193,8 @@ pub(super) async fn risk(lander: &dyn Hub, first: bool) {
                 ..Default::default()
             })
             .id(id);
-        let until = lander.clock().now() + chrono::Duration::minutes(1);
+        // The first answer is asked for again after the restart, and is kept until then.
+        let until = lander.clock().now() + chrono::Duration::hours(1);
         let hgl_ai_kit::Answer::Reply(reply) = lander.request(request, until).await.unwrap() else {
             panic!("no reply to {id}");
         };

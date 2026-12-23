@@ -482,6 +482,13 @@ async fn a_bind_with_no_answer_is_tried_again_by_the_timer_and_shown_until_then(
 
 #[tokio::test]
 async fn a_late_refusal_is_told_and_frees_the_place_for_the_others() {
+    for cut in [false, true] {
+        late_refusal(cut).await;
+    }
+}
+
+/// With `cut`, the unit stops before the refusal is on record.
+async fn late_refusal(cut: bool) {
     let (mut p, unit, ctx) = unanswered().await;
     // The step holds the second place.
     revise(&p, "rules", "doc.rules.rules", |r| {
@@ -500,6 +507,11 @@ async fn a_late_refusal_is_told_and_frees_the_place_for_the_others() {
     let _answering = p.answer_requests(&unit).await;
     p.clock.advance(RETRY);
     let again = watched(&p, &ctx, 1).await.remove(0);
+    if cut {
+        p.hub.cut("evt.coordinator.decision", 0);
+        let first = dispatch().handle(&ctx, &again).await;
+        assert!(matches!(first, Handled::Stuck(_)), "{first:?}");
+    }
     assert_eq!(dispatch().handle(&ctx, &again).await, Handled::Done);
     let mut told = sent(&p, "evt.coordinator.decision");
     told.retain(|m| m.body["reason"] == "bind refused: tree in use");

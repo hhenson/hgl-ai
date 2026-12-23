@@ -1,0 +1,9 @@
+# The contracts' suite, from a pack laid out as kit/README.md says ("Tests from a pack").
+repo = "hgl-ai"
+unit = "contracts"
+
+[[step]]
+name = "contracts"
+run = "tests/contracts"
+parser = "cargo"
+time = "10m"

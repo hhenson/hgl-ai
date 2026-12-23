@@ -421,6 +421,24 @@ impl DispatchPass {
     }
 }
 
+/// The host in `<unit>.<host>`.
+fn service_host<'a>(sender: &'a str, unit: &str) -> Option<&'a str> {
+    let host = sender.strip_prefix(unit)?.strip_prefix('.')?;
+    hub::is_host(host).then_some(host)
+}
+
+/// Whether a hub identity is `unit`'s: `<unit>.<host>`, or the bare name of a
+/// unit with one identity. Statements from both stand (hgl-ai#3839).
+pub fn is_service(sender: &str, unit: &str) -> bool {
+    sender == unit || service_host(sender, unit).is_some()
+}
+
+/// `unit` made this statement, on the host that it states where the identity
+/// names one.
+fn stated_by(m: &Message, unit: &str) -> bool {
+    m.env.sender == unit || service_host(&m.env.sender, unit).is_some_and(|h| m.body["host"] == h)
+}
+
 impl Want<'_> {
     fn matches(&self, m: &Message) -> bool {
         let b = &m.body;
@@ -455,7 +473,7 @@ impl Want<'_> {
     ) -> Result<DispatchPass> {
         let (b, v) = (&built.body, &tested.body);
         ensure!(
-            built.env.sender == "builder"
+            stated_by(built, "builder")
                 && built.env.kind == "evt.builder.built"
                 && match built.env.v {
                     1 => accepts("evt.builder.built.v1", b),
@@ -469,7 +487,7 @@ impl Want<'_> {
             "missing build"
         );
         ensure!(
-            tested.env.sender == "tester"
+            stated_by(tested, "tester")
                 && tested.env.kind == "evt.tester.verdict"
                 && tested.env.v == 1
                 && accepts("evt.tester.verdict.v1", v)
@@ -526,14 +544,19 @@ impl Want<'_> {
                     "builder",
                     "steps",
                     "tests",
-                    "compared",
-                    "test_plan"
+                    "compared"
                 ]
                 .iter()
                 .all(|k| event[k] == doc[k]),
                 "event differs from record"
             );
         }
+        // A verdict states no plan. Its record can hold the build's.
+        ensure!(
+            b["test_plan"] == build.record["test_plan"] && v["test_plan"].is_null(),
+            "event differs from record"
+        );
+        repository::same_plan(&run.record, &build.record)?;
         pass.packed_inputs(h, self, b).await?;
         let mut builds = vec![&build.record, &build.original];
         let tested_id = string(&run.original["build"]);

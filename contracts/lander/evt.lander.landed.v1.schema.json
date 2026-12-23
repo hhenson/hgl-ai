@@ -26,7 +26,7 @@
           "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
           "minLength": 40,
           "maxLength": 40,
-          "description": "Added (workflow 5: the landed fact names main before and after; v2 has no field): the main that the head was merged onto, which the gate proved. Required for a landing by the rules or an override; for the owner's hand where the lander knows it, since evt.forge.pr names no previous main. A full 40-character commit, not all zeros, as check_merge_sha has the other two."
+          "description": "Added (workflow 5: the landed fact names main before and after; v2 has no field): the main that the head was merged onto, which the gate proved. Required for a landing by the rules or an override; for the owner's hand and on a followed repository where the lander knows it, since evt.forge.pr names no previous main. A full 40-character commit, not all zeros, as check_merge_sha has the other two."
         }
       },
       "required": [
@@ -66,9 +66,10 @@
       "enum": [
         "rules",
         "override",
-        "owner"
+        "owner",
+        "followed"
       ],
-      "description": "Added (the card): by the landing rules; by req.lander.override merge; or a merge by the owner's own hand, which the lander records from evt.forge.pr. Absent is rules."
+      "description": "Added (the card): by the landing rules; by req.lander.override merge; a merge by the owner's own hand, which the lander records from evt.forge.pr; or, added (hgl-ai#3109), a merge by another lander on a followed repository (file.lander.landing `followed`), recorded the same way. A reader that counts the owner's own merges does not count a followed one. Absent is rules."
     },
     "override": {
       "type": "object",
@@ -290,6 +291,32 @@
       },
       "required": [
         "mark"
+      ]
+    },
+    {
+      "description": "By another lander, on a followed repository: no override record and no review evidence.",
+      "properties": {
+        "mark": {
+          "const": "followed"
+        }
+      },
+      "required": [
+        "mark"
+      ],
+      "oneOf": [
+        {
+          "description": "Neither. A body with one of them matches a branch below as well, and is refused."
+        },
+        {
+          "required": [
+            "override"
+          ]
+        },
+        {
+          "required": [
+            "review"
+          ]
+        }
       ]
     }
   ]

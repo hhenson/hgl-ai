@@ -36,6 +36,7 @@ impl Beside {
     async fn new() -> Result<Self> {
         let (dir, mut p, _, server) = setup()?;
         p.client = port()?;
+        p.monitor = port()?;
         p.account = said("id", "-un")?;
         p.machine = said("uname", "-n")?;
         let manager = FixtureManager::new(&dir, server, &p);
@@ -150,6 +151,48 @@ async fn a_staged_service_is_replaced_only_where_its_table_says_so() -> Result<(
     write(&f.base.join("services/rules.toml"), "changed")?;
     let e = f.stage(&next, true).unwrap_err();
     assert!(e.to_string().contains("artifact drift"), "{e}");
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "the hub's host is Linux only")]
+async fn doctor_shows_the_running_hubs_store_against_the_figures_in_force() -> Result<()> {
+    use hgl_ai_kit::Level;
+    let f = Beside::new().await?;
+    // As doctor does: each run opens the host and reads the settings again.
+    let row = || -> Result<hgl_ai_kit::Check> {
+        let host = Host::open_at(f.p.home.clone(), false)?;
+        let limits = host.settings()?.limits;
+        Ok(crate::store::check(&crate::sys::RealSystem, &host, &limits))
+    };
+    f.stage("[limits]\nadaptor_seconds=600\n", true)?;
+    let first = row()?;
+    assert_eq!(first.level, Level::Ok, "{}", first.line());
+    assert!(first.detail.contains("of 0.3 GB used"), "{}", first.detail);
+    assert!(first.detail.contains("warns from 60%"), "{}", first.detail);
+
+    // 3 MB of the store's 256 MiB, in the stream that filled the live hub.
+    let host = Host::open_at(f.p.home.clone(), false)?;
+    let (keys, ..) = host.audit(&host.settings()?)?;
+    drop(host);
+    let (_, js) = keys.admin(&f.url()).await?;
+    for n in 0..6 {
+        let subject = format!("{}.fill.{n}", hgl_ai_kit::hub::nats::REPLY_PREFIX);
+        js.publish(subject, vec![b'x'; 500_000].into())
+            .await?
+            .await?;
+    }
+    f.stage(
+        "[limits]\nstore_warn_percent=1\nstore_fail_percent=2\n",
+        true,
+    )?;
+    let warned = row()?;
+    assert_eq!(warned.level, Level::Warn, "{}", warned.line());
+    assert!(warned.detail.contains(", 1%; warns from 1%"));
+
+    // A refused figure leaves those in force.
+    assert!(f.stage("[limits]\nstore_warn_percent=2\n", true).is_err());
+    assert_eq!(row()?.line(), warned.line());
     Ok(())
 }
 
@@ -405,7 +448,7 @@ const COMMANDS: [&str; 7] = [
     "seat-claude",
     "seat-codex",
 ];
-const SERVICES: [&str; 9] = [
+const SERVICES: [&str; 11] = [
     "rules",
     "state",
     "usage",
@@ -414,6 +457,8 @@ const SERVICES: [&str; 9] = [
     "builder",
     "tester",
     "deploy",
+    "notifier",
+    "console",
     "forge",
 ];
 
@@ -453,8 +498,24 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
         private("forge.token", word)?,
         example("**The first task.**", "toml")?
     );
+    let notices = example("**The owner's notices.**", "toml")?;
+    let (_, notices) = notices
+        .split_once("[program.notifier.settings]\n")
+        .context("notices")?;
+    let notices = notices.replace(
+        "/path/to/slack.url",
+        &private("slack.url", "http://127.0.0.1:1/x")?,
+    );
+    let page = port()?;
+    let console = example("**The owner's page.**", "toml")?;
+    let (_, console) = console
+        .split_once("[program.console.settings]\n")
+        .context("page")?;
+    let console = console.replace("PORT", &page.to_string());
     let settings = |unit: &str| -> Result<String> {
         Ok(match unit {
+            "notifier" => notices.clone(),
+            "console" => console.clone(),
             "forge" => forge.clone(),
             "coordinator" => "bind_seconds=60\n".into(),
             "builder" => "toolchain='fixture'\n".into(),
@@ -568,6 +629,43 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
     ] {
         front(words)?;
     }
+    // The runbook's list is the one of a new hub, and `set` takes it.
+    let given = example("**The owner's notices.**", "sh")?;
+    let (_, rows) = given.split_once("rules set urgent '").context("urgent")?;
+    let (rows, _) = rows.split_once('\'').context("urgent")?;
+    let rows: serde_json::Value = serde_json::from_str(rows)?;
+    let new = operator
+        .doc_get("doc.rules.rules")
+        .await?
+        .context("rules")?;
+    assert_eq!(new.value["urgent"], rows);
+    front(&[
+        "rules",
+        "set",
+        "urgent",
+        &rows.to_string(),
+        "--reason",
+        "all rows",
+    ])?;
+    let checks = crate::doctor::service_within(&operator, "notifier", None, guard).await?;
+    let row = |name: &str| checks.iter().find(|c| c.name == format!("notifier {name}"));
+    for name in ["settings", "delivery"] {
+        let check = row(name).context(name)?;
+        assert_eq!(check.level, Level::Ok, "{}", check.line());
+    }
+    assert!(row("channels").is_none());
+    let urgent = row("urgent").context("urgent")?.line();
+    assert!(urgent.contains("evt.coordinator.decision"), "{urgent}");
+    // The owner's page is there, with the documents of the services beside it.
+    let checks = crate::doctor::service_within(&operator, "console", None, guard).await?;
+    for name in ["settings", "documents"] {
+        let check = checks.iter().find(|c| c.name == format!("console {name}"));
+        let check = check.context(name)?;
+        assert_eq!(check.level, Level::Ok, "{}", check.line());
+    }
+    let url = format!("http://127.0.0.1:{page}/healthz");
+    let out = Command::new("curl").args(["-fsS", &url]).output()?;
+    assert!(out.status.success(), "{out:?}");
     // Not through the front, which passes its group word on.
     let lander =
         f.p.home

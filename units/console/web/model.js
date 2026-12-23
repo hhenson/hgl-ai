@@ -1,0 +1,752 @@
+// What the page says, from the documents as they are. No document's field is worked out
+// here: a row is put in a group by its state, sorted by its own fields, and put in words.
+
+const TASK = "doc.state.task.";
+const RULES = "doc.rules.rules";
+const THREAD = "doc.state.thread.";
+const BUILD = "doc.builder.build.";
+const RUN = "doc.tester.run.";
+const DEPLOYED = "doc.deploy.host.";
+const HOST = "doc.state.host.";
+const ACCOUNT = "doc.usage.account.";
+const ASKED = "doc.owner.thread.";
+
+/** The documents under a prefix, each with the rest of its name. */
+const under = (docs, prefix) =>
+  Object.entries(docs).filter(([name]) => name.startsWith(prefix)).map(([name, doc]) => [name.slice(prefix.length), doc]);
+const text = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+/** The step in words, by `state.name`. */
+const STEPS = {
+  QUEUED: "In the queue",
+  CODING: "Writing the change",
+  FIXING: "Correcting the change",
+  REVIEWING: "Under review",
+  DEBUGGING: "Looking for the cause of a failure",
+  BUILDING: "Building",
+  TESTING: "Testing",
+  LANDING: "Landing",
+  DONE: "Done",
+};
+
+/** What a WAITING task waits for, by `state.for`. */
+const WAITS = {
+  review: "Waits for a review",
+  signoff: "Waits for a sign-off",
+  build: "Waits for a build",
+  test: "Waits for a test run",
+  queue: "Waits for its turn to land",
+  owner: "Waits for a person",
+  hold: "Held back by a hold",
+  room: "Waits for a free place",
+  allowance: "Waits until an account may work again",
+  family: "Waits for a model family that may review it",
+  push: "Waits for the push of a finished turn",
+  change: "Waits for another change",
+  turn: "Waits for its next turn to start",
+};
+
+/** `state.detail` of a wait for a turn is the kind of its note. */
+const NOTES = {
+  assign: "to begin the work",
+  sendback: "to correct what was sent back",
+  review: "to review",
+  signoff: "to sign off",
+  debug: "to look for the cause of a failure",
+  test: "to test",
+  "write-tests": "to write tests",
+  build: "with the result of a build",
+  report: "with the answer to its question",
+  answer: "with an answer",
+};
+
+export const ROLES = {
+  impl: "writes",
+  review: "reviews",
+  debug: "debugs",
+  test: "tests",
+  pin: "updates pins",
+};
+
+/** A stamp of the hub, `YYYYMMDDTHHMMSSZ`, or a forge time, in milliseconds. */
+export function time(stamp) {
+  const m = /^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/.exec(stamp ?? "");
+  const at = m ? Date.UTC(m[1], m[2] - 1, m[3], m[4], m[5], m[6]) : Date.parse(stamp);
+  return Number.isNaN(at) ? null : at;
+}
+
+/** A length of time in words, its two largest parts. */
+export function length(ms) {
+  const minutes = Math.floor(ms / 60_000);
+  if (minutes < 1) return "less than a minute";
+  const [days, hours, rest] = [Math.floor(minutes / 1440), Math.floor((minutes % 1440) / 60), minutes % 60];
+  const parts = [[days, "d"], [hours, "h"], [rest, "min"]].filter(([n]) => n > 0);
+  return parts.slice(0, 2).map(([n, unit]) => `${n} ${unit}`).join(" ");
+}
+
+export const ago = (stamp, now) => {
+  const at = time(stamp);
+  return at === null ? "" : length(Math.max(0, now - at));
+};
+
+/** A state, or a change of a timeline, in words. `reason` is `state.for`. */
+export function step(name, reason) {
+  if (name === "WAITING") return WAITS[reason] ?? (reason ? `Waits: ${reason}` : "Waits");
+  return STEPS[name] ?? name ?? "";
+}
+
+/**
+ * The task's state. Unit state writes `for: owner` for each task that the coordinator
+ * parked, and most of them only wait for a place (hgl-ai#3888, #3886). One without a worker
+ * has nobody who could ask: it waits for a place, and `detail` has the coordinator's words.
+ */
+function stateOf(t) {
+  const parked = t.state?.name === "WAITING" && t.state.for === "owner" && !t.workers?.length;
+  return parked ? { ...t.state, for: "room" } : t.state;
+}
+
+/** Whether a person has to do something before the task goes on. */
+const person = (t) => stateOf(t)?.for === "owner";
+
+function detail(state) {
+  if (!state?.detail) return "";
+  return (state.for === "turn" && NOTES[state.detail]) || state.detail;
+}
+
+/** The address with `{repo}` and `{n}` filled in; `null` without a template. */
+export function link(template, repo, n) {
+  if (!template || !n) return null;
+  return template.replace("{repo}", encodeURIComponent(repo)).replace("{n}", encodeURIComponent(n));
+}
+
+const role = (r) => ROLES[r] ?? (r?.startsWith("review-") ? `reviews (${r.slice(7)})` : r);
+
+/** Each worker of the task as its binding has it: the model, the account, what it does. */
+const workers = (task) =>
+  (task.workers ?? []).map((w) => ({
+    who: w.model ? `${w.model} @ ${w.account}` : role(w.worker.role),
+    does: w.model ? role(w.worker.role) : "",
+    host: w.host,
+  }));
+
+/** The queue's order, as `hgl-ai status` has it (units/state/src/command.rs, `prioritise`). */
+export function inOrder(tasks, first) {
+  const rank = (t) => (first.includes(t.repo) ? first.indexOf(t.repo) : first.length);
+  const opened = (t) => time(t.queue?.created_at) ?? 0;
+  return [...tasks].sort((a, b) =>
+    !a.queue - !b.queue ||
+    !a.priority - !b.priority ||
+    rank(a) - rank(b) ||
+    opened(a) - opened(b) ||
+    text(a.repo, b.repo) ||
+    a.issue - b.issue);
+}
+
+const since = (t) => time(t.state?.since) ?? 0;
+
+/** Which group a task is in, by its own fields; `null`: it is not shown. */
+function group(t, now, landedHours) {
+  const { name: state, for: reason } = stateOf(t) ?? {};
+  if (state === "DONE") {
+    return t.landed && now - since(t) < landedHours * 3_600_000 ? "landed" : null;
+  }
+  if (t.closed_at) return null;
+  // A task that only waits for a free place is in the queue: it asks nobody.
+  if (state && state !== "QUEUED" && reason !== "room") return "active";
+  if (state === "WAITING") return "queue";
+  return t.queue ? "queue" : "unready";
+}
+
+/** Its parts on the way from the first line to `main`. */
+export const WAY = ["Write", "Build", "Test", "Review", "Land"];
+
+/** The part of the way that a state belongs to. A state that does not tell has none. */
+const PART = {
+  CODING: 0, FIXING: 0, DEBUGGING: 0, BUILDING: 1, TESTING: 2, REVIEWING: 3, LANDING: 4,
+  push: 0, build: 1, test: 2, review: 3, signoff: 3, family: 3, queue: 4,
+};
+/** The same for a wait for a turn, by the kind of its note. */
+const TURN = { assign: 0, sendback: 0, debug: 0, build: 0, report: 0, answer: 0, "write-tests": 2, test: 2, review: 3, signoff: 3 };
+
+/** Where on the way a task is, as an index of `WAY`; `null` where its state does not tell. */
+export function part(state) {
+  if (state?.name !== "WAITING") return PART[state?.name] ?? null;
+  return (state.for === "turn" ? TURN[state.detail] : PART[state.for]) ?? null;
+}
+
+/** A priority in front of a title: `[P2]`, `[P2/P3]`, `P2:` or `P2 —`. Only a fault has one. */
+const PRIORITY = /^(?:\[P\d(?:\/P\d)*\]\s*|P\d\s*(?::|—)\s*)+/;
+
+/**
+ * An issue's title as a sentence, and the part of the project that it names in front:
+ * `[P2] v3 builder: a retry loses its error (#7)` is `A retry loses its error`, of `builder`.
+ */
+export function sentence(title) {
+  const plain = title.replace(PRIORITY, "").replace(/\s*\([^()]*#\d+[^()]*\)$/, "").trim();
+  const m = /^(?:v\d\s+)?([a-z][\w-]*(?:,\s*[a-z][\w-]*)*)?\s*(?::|—)\s+(.+)$/.exec(plain);
+  const [area, says] = m && m[1] !== "unit" ? [m[1] ?? "", m[2]] : ["", plain];
+  // A name stays as it is written, such as `ok_value` or `isOpen`.
+  const first = says.split(/\s/)[0];
+  const name = /[^a-z'’,;-]/.test(first) || /^h(gl|graph)$/.test(first);
+  return { area, says: name ? says : says.charAt(0).toUpperCase() + says.slice(1) };
+}
+
+const titled = (docs, key) => docs[THREAD + key]?.issue_text?.title ?? "";
+
+/** The round, behind the step in words. A correction belongs to no review yet. */
+function rounds({ round, state }) {
+  if (!round) return "";
+  if (state?.name === "FIXING") return `, after review\u00a0${round}`;
+  return round > 1 ? `, round\u00a0${round}` : "";
+}
+
+/** `title` is the issue's, from the task's thread. */
+export function row(key, t, status, title = "") {
+  const name = `${t.repo}#${t.issue}`;
+  const { area, says } = sentence(title);
+  const state = stateOf(t);
+  const landed = t.landed && state?.name === "DONE";
+  // The title of a fault says what was wrong, so alone it reads as if that had landed.
+  const fixed = landed && PRIORITY.test(title) ? "Fixed: " : "";
+  return {
+    key,
+    name,
+    repo: t.repo,
+    title: says ? fixed + says : name,
+    area,
+    issue: link(status.issue_url, t.repo, t.issue),
+    step: landed ? "Landed" : step(state?.name ?? "QUEUED", state?.for),
+    part: part(state),
+    waits: state?.name === "WAITING",
+    detail: detail(state),
+    since: t.state?.since ?? null,
+    workers: workers(t),
+    round: t.round || null,
+    says: rounds(t),
+    priority: t.priority === true,
+    pr: t.pr ? { name: `#${t.pr.number}`, url: link(status.pr_url, t.repo, t.pr.number) } : null,
+  };
+}
+
+/**
+ * The tasks: those on their way, the queue in its order, and what landed, the newest
+ * first. Of those on their way, first what waits for a person, then the nearest to `main`.
+ */
+export function tasks(docs, status, now) {
+  const of = { active: [], queue: [], landed: [] };
+  let unready = 0;
+  const named = new Map();
+  for (const [key, t] of under(docs, TASK)) {
+    const id = group(t, now, status.landed_hours);
+    if (id === "unready") unready += 1;
+    if (!of[id]) continue;
+    named.set(t, { ...row(key, t, status, titled(docs, key)), person: person(t) });
+    of[id].push(t);
+  }
+  const [first, place] = [(t) => named.get(t).person, (t) => named.get(t).part ?? -1];
+  of.active.sort((a, b) => first(b) - first(a) || place(b) - place(a) || since(a) - since(b));
+  of.landed.sort((a, b) => since(b) - since(a));
+  of.queue = inOrder(of.queue, docs[RULES]?.queue_priority ?? []);
+  const rows = Object.fromEntries(Object.entries(of).map(([id, list]) => [id, list.map((t) => named.get(t))]));
+  return { ...rows, unready };
+}
+
+/** How many of each, the most first: `[["builder", 3], ["lander", 1]]`. */
+function count(names) {
+  const of = new Map();
+  for (const n of names) of.set(n, (of.get(n) ?? 0) + 1);
+  return [...of].sort((a, b) => b[1] - a[1]);
+}
+
+/** What the rows are about: the part that each title names, or else its project. */
+export const about = (rows) => count(rows.map((r) => r.area.split(",")[0] || r.repo));
+
+/** What the rows wait for, in the words of their steps. */
+export const waits = (rows) => count(rows.map((r) => r.step.replace(/^Waits:? /, "").replace(/^Held/, "held")));
+
+/** The rows by the day on which they landed, in the reader's zone, and by project. */
+export function days(rows, now, locale = []) {
+  const [today, yesterday] = [new Date(now), new Date(now)];
+  yesterday.setDate(today.getDate() - 1);
+  const names = { [today.toDateString()]: "today", [yesterday.toDateString()]: "yesterday" };
+  const out = new Map();
+  for (const r of rows) {
+    const at = new Date(time(r.since));
+    const key = at.toDateString();
+    if (!out.has(key)) {
+      const date = at.toLocaleDateString(locale, { weekday: "long", day: "numeric", month: "long" });
+      out.set(key, { day: names[key] ?? `on ${date}`, rows: [], of: new Map() });
+    }
+    const day = out.get(key);
+    day.rows.push(r);
+    if (!day.of.has(r.repo)) day.of.set(r.repo, []);
+    day.of.get(r.repo).push(r);
+  }
+  return [...out.values()].map((d) => ({
+    day: d.day,
+    rows: d.rows,
+    projects: [...d.of].map(([repo, list]) => ({ repo, rows: list })),
+  }));
+}
+
+export const task = (docs, key, status) => {
+  const t = docs[TASK + key];
+  return t ? row(key, t, status, titled(docs, key)) : null;
+};
+
+/** The place in the hub of the last event folded into a task: its timeline has it too. */
+export const folded = (docs, key) => docs[TASK + key]?.folded?.place ?? 0;
+
+const EVENTS = {
+  "evt.bridge.seat": "Worker",
+  "evt.bridge.turn": "Turn",
+  "evt.bridge.note": "Note",
+  "evt.coordinator.decision": "Decision",
+  "evt.builder.built": "Build ended",
+  "evt.builder.not_run": "Build not run",
+  "evt.builder.progress": "Build",
+  "evt.tester.verdict": "Tests ended",
+  "evt.tester.not_run": "Tests not run",
+  "evt.tester.run": "Test run",
+  "evt.tester.progress": "Test run",
+  "evt.roles.ready": "Ready for review",
+  "evt.roles.receipt": "Review",
+  "evt.roles.signoff": "Sign-off",
+  "evt.roles.blocked": "Blocked",
+  "evt.lander.landed": "Landed",
+  "evt.lander.refused": "Landing refused",
+  "evt.lander.status": "Landing",
+  "evt.forge.issue": "Issue",
+  "evt.forge.pr": "Pull request",
+  "evt.usage.cost": "Cost",
+};
+
+const seat = (s) => {
+  if (!s || typeof s === "string") return s ?? "";
+  if (s.kind === "control") return s.name;
+  return s.kind === "topic" ? `${s.name}, topic ${s.repo}#${s.issue}` : `${s.role}-${s.repo}#${s.issue}`;
+};
+
+function note(n) {
+  if (!n) return "";
+  const what = (n.kind ?? "note").replace(/^note\./, "");
+  const to = n.seat ? ` to ${seat(n.seat)}` : "";
+  const from = n.sender ? ` from ${seat(n.sender)}` : "";
+  return `${what}${from}${to}: ${n.state === "ended" ? `ended, ${n.end}` : n.state}`;
+}
+
+/** A timeline, newest first. */
+export const timeline = (rows) =>
+  rows.map((r) => ({
+    place: r.place,
+    at: r.at,
+    event: EVENTS[r.kind] ?? r.kind,
+    kind: r.kind,
+    says: r.summary ?? note(r.note),
+    change: r.change ? { from: step(r.change.from), to: step(r.change.to, r.change.for) } : null,
+    sender: r.sender,
+  })).reverse();
+
+// ---- Questions ------------------------------------------------------------------------
+
+const ENDED = { withdrawn: "Withdrawn by the seat that asked", closed: "Closed by the operator" };
+
+/** What was answered, in the words of the option that it took. */
+function answered(q) {
+  const { choice, option, text: own, note: more } = q.answer;
+  const label = choice === "accept" ? option ?? q.suggested : option;
+  const line = q.options?.find((o) => o.label === label)?.line;
+  const said = choice === "reject" ? "None of these" : [label, line].filter(Boolean).join(": ");
+  return [said, own, more].filter(Boolean).join(". ") || choice;
+}
+
+/** What became of the answer, in its order: received, taken, what came of it. */
+function became({ answer, messages = [] }) {
+  const out = [{ at: time(answer.at), says: answer.relayed ? "Received, through the operator" : "Received" }];
+  if (answer.taken_by) out.push({ at: time(answer.taken_at), says: `Taken by ${answer.taken_by}` });
+  else if (answer.dropped) out.push({ at: null, says: `Nobody takes it: ${answer.dropped}`, bad: true });
+  else out.push({ at: null, says: "Still on its way to who asked" });
+  const came = messages.findLast((m) => m.outcome);
+  if (came) out.push({ at: time(came.at), says: came.body });
+  return out;
+}
+
+/**
+ * The questions to the owner: the open ones, those that hold up a task first and then the
+ * oldest; and those that are over, the newest first.
+ */
+export function questions(docs, status) {
+  const rows = under(docs, ASKED).filter(([, q]) => q.kind === "question").map(([, q]) => {
+    const [, repo, n] = /^([\w.-]+)#(\d+)$/.exec(q.issue ?? "") ?? [];
+    const key = repo ? `${repo}.${n}` : null;
+    const t = docs[TASK + key];
+    return {
+      id: q.id,
+      title: q.title,
+      open: q.state === "open",
+      asks: q.question || q.title,
+      context: q.context ?? "",
+      example: q.example ?? "",
+      reason: q.reason ?? "",
+      options: (q.options ?? []).map((o) => ({ ...o, best: o.label === q.suggested })),
+      about: repo ? { key: t ? key : null, url: link(status.issue_url, repo, n), says: sentence(titled(docs, key)).says || q.issue } : null,
+      // The task itself says that it waits for an answer.
+      holds: Boolean(t && !t.closed_at && person(t)),
+      priority: q.priority ?? "",
+      seat: q.seat,
+      since: q.created_at,
+      last: q.updated_at,
+      answer: q.answer ? answered(q) : "",
+      became: q.answer ? became(q) : [],
+      ended: ENDED[q.state] ?? "",
+      messages: (q.messages ?? []).map((m) => ({ who: m.sender === "owner" ? "You" : m.sender, at: time(m.at), says: m.body })),
+      older: q.older ?? 0,
+    };
+  });
+  return {
+    open: rows.filter((q) => q.open).sort((a, b) => b.holds - a.holds || text(a.since, b.since)),
+    over: rows.filter((q) => !q.open).sort((a, b) => text(b.last, a.last)),
+  };
+}
+
+/**
+ * What is sent for `draft`, the reader's choice and words so far, or why it is no answer yet.
+ * The option is always named, also the recommended one: what was tapped is what is recorded.
+ */
+export function reply(q, draft) {
+  const { choice = "", text = "", note = "" } = draft ?? {};
+  const more = note.trim() ? { note: note.trim() } : {};
+  if (choice === "other") {
+    return text.trim() ? { send: { choice, text: text.trim() }, says: "your own answer" } : { why: "Write your answer first." };
+  }
+  if (choice === "reject") return { send: { choice, ...more }, says: "none of these" };
+  const option = q.options.find((o) => `option ${o.label}` === choice);
+  if (!option) return { why: "Choose an answer first." };
+  return { send: { choice: "option", option: option.label, ...more }, says: option.label };
+}
+
+/** Those that have every word of `words`, in any part of them. */
+export function found(rows, words) {
+  const all = words.toLowerCase().split(/\s+/).filter(Boolean);
+  return rows.filter((q) => {
+    const said = [q.id, q.title, q.asks, q.context, q.answer, q.about?.says, ...q.options.map((o) => o.line), ...q.messages.map((m) => m.says)].join(" ").toLowerCase();
+    return all.every((w) => said.includes(w));
+  });
+}
+
+// ---- A task's story -------------------------------------------------------------------
+
+/** A step that is over, in words, and what its time is counted as. */
+const DID = {
+  CODING: ["Written", "Writing"],
+  FIXING: ["Corrected", "Writing"],
+  DEBUGGING: ["The cause of a failure was looked for", "Writing"],
+  BUILDING: ["Built", "Build and test"],
+  TESTING: ["Tested", "Build and test"],
+  REVIEWING: ["Reviewed", "Review"],
+  LANDING: ["Landing tried", "Landing"],
+};
+
+/** The events that say how a step ended: the step, and the words for their status. */
+const RESULT = { pass: "passed", fail: "failed" };
+const VERDICT = { clean: "nothing found", findings: "changes asked for" };
+const OUTCOME = {
+  "evt.builder.built": ["BUILDING", RESULT],
+  "evt.builder.not_run": ["BUILDING", {}, "not run"],
+  "evt.tester.verdict": ["TESTING", RESULT],
+  "evt.tester.not_run": ["TESTING", {}, "not run"],
+  "evt.roles.receipt": ["REVIEWING", VERDICT],
+  "evt.lander.refused": ["LANDING", {}, "refused"],
+};
+
+/** One entry for each review, its findings in one list, without the replies to them. */
+function whole(reviews) {
+  const of = new Map();
+  for (const r of reviews) {
+    if (!of.has(r.id)) of.set(r.id, { at: time(r.at), verdict: r.verdict, body: r.body ?? "", findings: new Map() });
+    for (const [i, f] of (r.findings ?? []).entries()) {
+      const key = f.thread ?? f.id ?? `${r.id} ${i}`;
+      const { findings } = of.get(r.id);
+      if (!findings.has(key)) findings.set(key, { where: [f.path, f.line].filter(Boolean).join(":"), says: f.body, resolved: f.resolved === true });
+    }
+  }
+  return [...of.values()].map((r) => ({ ...r, findings: [...r.findings.values()] }));
+}
+
+/**
+ * A task's timeline as its story: the rounds, each with its steps, how long each took, what
+ * it waited for before it, and what the reviews found. A round ends where the change is
+ * corrected after a review that asked for it. The lengths are between the hub's own times.
+ */
+export function story(rows, reviews, now) {
+  const steps = [];
+  let [open, waits] = [null, []];
+  const close = (at) => {
+    if (open) open.to = at;
+    if (open?.name === "WAITING") {
+      waits.push({ for: step("WAITING", open.for).replace(/^Waits:? /, ""), ms: at - open.from });
+      steps.pop();
+    }
+    open = null;
+  };
+  let [asked, bound] = [false, false];
+  for (const r of rows) {
+    const at = time(r.at);
+    // As in `stateOf`: before it had a worker, it can only have waited for a place.
+    bound ||= r.kind.startsWith("evt.bridge.") || !["QUEUED", "WAITING", undefined].includes(r.change?.from);
+    const reason = r.change?.for === "owner" && !bound ? "room" : r.change?.for;
+    const [name, words, fixed] = OUTCOME[r.kind] ?? [];
+    if (name) {
+      const says = fixed ?? words[r.summary?.split(" ")[0]] ?? "";
+      const before = steps.at(open ? -2 : -1);
+      if (open?.name === "WAITING" && before?.name === name && !before.outcomes.length) {
+        // The turn's end came first.
+        before.outcomes.push(says);
+      } else if (open?.name !== name) {
+        // It ran beside another step, which the task's state was.
+        steps.push({ name, from: at, to: at, beside: true, outcomes: [says], waits: [] });
+        if (open) steps.push(steps.splice(steps.indexOf(open), 1)[0]);
+      } else if (says) open.outcomes.push(says);
+      asked ||= name === "REVIEWING" && says === VERDICT.findings;
+    }
+    if (!r.change || (open && open.name === r.change.to && open.for === reason)) continue;
+    close(at);
+    const to = r.change.to;
+    const next = to === "FIXING" && asked;
+    if (next) asked = false;
+    open = { name: to, for: reason, from: at, to: null, outcomes: [], waits: [], next };
+    if (to !== "WAITING") [open.waits, waits] = [waits, []];
+    steps.push(open);
+  }
+  if (open?.name === "WAITING") open.waits = waits;
+  const landed = rows.some((r) => r.kind === "evt.lander.landed");
+
+  const rounds = [];
+  const spent = new Map();
+  const spend = (what, ms) => spent.set(what, (spent.get(what) ?? 0) + ms);
+  for (const s of steps) {
+    if (!rounds.length || s.next) rounds.push({ n: rounds.length + 1, begins: s.from, steps: [] });
+    const done = s.name === "DONE";
+    const ms = (s.to ?? now) - s.from;
+    const [did, counts] = DID[s.name] ?? [step(s.name, s.for), "Waiting"];
+    if (!done && !s.beside) spend(counts, ms);
+    for (const w of s.waits) spend("Waiting", w.ms);
+    rounds.at(-1).steps.push({
+      name: s.name,
+      now: s.to === null && !done,
+      says: done ? (landed ? "Landed" : "Closed") : s.to === null ? step(s.name, s.for) : did,
+      outcome: [...new Set(s.outcomes.filter(Boolean))].join(", "),
+      from: s.from,
+      took: done || s.beside ? null : ms,
+      waits: s.waits.filter((w) => w.ms >= 60_000),
+      reviews: [],
+    });
+  }
+  for (const r of whole(reviews)) {
+    if (r.at === null || r.verdict === "approved" || !(r.findings.length || r.body)) continue;
+    // It is on the forge soon after the review's end, and before the correction begins.
+    const round = rounds.findLast((x) => x.begins <= r.at) ?? rounds[0];
+    const at = round?.steps.findLast((s) => s.name === "REVIEWING" && s.from <= r.at) ?? round?.steps.at(-1);
+    at?.reviews.push(r);
+  }
+  return { rounds, spent: [...spent].map(([what, ms]) => ({ what, ms })).filter((s) => s.ms >= 60_000).sort((a, b) => b.ms - a.ms) };
+}
+
+// ---- Health ---------------------------------------------------------------------------
+
+const PURPOSES = {
+  iterate: "to try a change",
+  ready: "for a review",
+  gate: "to land",
+  custom: "as asked by a role",
+  release: "for a release",
+  artifact: "to install",
+  nightly: "for the night",
+};
+const STATUS = { queued: "In the queue", paused: "Paused", running: "Runs" };
+
+/** The last progress of each piece of work, by its id, and its task: state has both. */
+function progress(docs) {
+  const of = new Map();
+  for (const [, t] of under(docs, TASK)) {
+    for (const p of t.progress ?? []) {
+      const said = (name) => p.fields?.find((f) => f.name === name)?.value;
+      of.set(p.work.id, { task: t, step: said("step") ?? said("suite") ?? null, usual: said("usual_s") ?? null });
+    }
+  }
+  return of;
+}
+
+const leftOut = (row) => row.selection === "unrelated" || Boolean(row.trigger_skip);
+
+/** Each build and test run that has not ended, the longest first. */
+export function runs(docs, status) {
+  const said = progress(docs);
+  const row = (kind) => ([id, r]) => {
+    const p = said.get(id);
+    const steps = r.steps ?? [];
+    const issue = p?.task.issue ?? r.issue;
+    const running = steps.filter((s) => s.status === "running").map((s) => s.name);
+    const ended = steps.filter((s) => s.status !== "running" && !leftOut(s)).length;
+    const key = `${p?.task.repo ?? r.repo}.${issue}`;
+    const { says, area } = sentence(titled(docs, key));
+    return {
+      id,
+      key: docs[TASK + key] ? key : null,
+      title: says,
+      area,
+      kind,
+      // The first unit of hgl-ai has the name of the whole repository.
+      of: r.unit && r.unit !== "repository" && r.unit !== r.repo ? `${r.repo}, ${r.unit}` : r.repo,
+      why: PURPOSES[r.purpose] ?? r.purpose ?? r.kind ?? "",
+      issue: issue ? { name: `${r.repo}#${issue}`, url: link(status.issue_url, r.repo, issue) } : null,
+      status: STATUS[r.status] ?? r.status,
+      live: r.status === "running",
+      reason: r.reason ?? "",
+      // Of those that it runs. The count in the task's progress has the others too.
+      done: r.status === "running" && r.total_steps ? `${Math.min(ended, r.total_steps)} of ${r.total_steps} steps done` : "",
+      place: r.status === "queued" ? r.queue_position ?? null : null,
+      now: running.length ? running : p?.step ? [p.step] : [],
+      usual: p?.usual ? length(p.usual * 1000) : "",
+      usualMs: p?.usual ? p.usual * 1000 : null,
+      unneeded: steps.filter((s) => s.status === "skipped" && leftOut(s)).map((s) => s.name),
+      untested: (r.test_plan ?? []).filter(leftOut).map((s) => s.name),
+      host: r.host,
+      platform: [r.platform, r.arch].filter(Boolean).join("-"),
+      since: r.started_at,
+    };
+  };
+  return [...under(docs, BUILD).map(row("Build")), ...under(docs, RUN).map(row("Tests"))]
+    .sort((a, b) => b.live - a.live || (a.place ?? Infinity) - (b.place ?? Infinity) || text(a.since, b.since) || text(a.id, b.id));
+}
+
+const ROUNDS = {
+  building: "Its new version is built",
+  checking: "Its new version is checked",
+  installing: "Its new version is installed",
+  verifying: "Its new version is tried",
+  rolling_back: "Goes back to the version before",
+  restoring: "Goes back to the version before",
+  broken: "Broken",
+};
+
+/** A unit on a host: what deploy (`u`) and its own start (`up`) last said of it. */
+function unitSays(u, up) {
+  if (ROUNDS[u?.state]) return [u.state === "broken" ? "bad" : "work", ROUNDS[u.state]];
+  // Deploy looks at a service once, after it has installed it.
+  const daemon = u?.status?.daemon;
+  if (daemon) return daemon.ready ? ["good", "Started, and was ready"] : ["bad", "Started, and was not ready"];
+  if (up) return ["good", "Has started"];
+  return ["", u.installed ? "Installed" : "Not installed"];
+}
+
+/** Each unit on each host, those that need a look first. None says whether it runs now. */
+export function services(docs) {
+  const rows = new Map();
+  const at = (host, unit) => {
+    const key = `${unit} ${host}`;
+    if (!rows.has(key)) rows.set(key, { unit, host });
+    return rows.get(key);
+  };
+  for (const [host, d] of under(docs, DEPLOYED)) {
+    for (const [unit, u] of Object.entries(d.units)) at(host, unit).deployed = u;
+  }
+  for (const [, h] of under(docs, HOST)) {
+    for (const up of h.units ?? []) at(h.host, up.unit).up = up;
+  }
+  const first = { bad: 0, work: 1 };
+  return [...rows.values()].map(({ unit, host, deployed: u, up }) => {
+    const [mark, says] = unitSays(u, up);
+    const daemon = u?.status?.daemon;
+    return {
+      unit, host, mark, says,
+      reason: u?.reason ?? "",
+      version: (up?.version ?? daemon?.running_version ?? u?.installed ?? "").slice(0, 9),
+      started: daemon?.started_at ?? null,
+    };
+  }).sort((a, b) => (first[a.mark] ?? 2) - (first[b.mark] ?? 2) || text(a.unit, b.unit) || text(a.host, b.host));
+}
+
+// ---- Accounts -------------------------------------------------------------------------
+
+const WINDOWS = { "5h": "5 hours", week: "Week", month: "Month" };
+
+/** Each account with its windows as they were last read. One that another replaced is left out. */
+export function accounts(docs) {
+  return under(docs, ACCOUNT)
+    .filter(([, a]) => !a.replaced_by)
+    .map(([id, a]) => ({
+      id,
+      name: a.label ?? a.login ?? a.account,
+      login: a.label && a.login ? a.login : "",
+      runtime: a.runtime,
+      plan: a.plan ?? "",
+      host: a.host,
+      read: a.observed_at,
+      limit: a.limit_reached ?? "",
+      windows: a.buckets.map((b) => ({
+        name: [WINDOWS[b.window] ?? b.window, b.scope === "all" ? "" : b.scope].filter(Boolean).join(", "),
+        used: b.used_pct,
+        resets: b.resets_at ?? null,
+        spent: a.forecast?.find((f) => f.scope === b.scope && f.window === b.window)?.spent_at ?? null,
+      })),
+    }))
+    .sort((a, b) => text(a.runtime, b.runtime) || text(a.name, b.name) || text(a.id, b.id));
+}
+
+/** How long a window is, by its name; `null` for one whose name does not say it. */
+function span(window) {
+  const minutes = /^(\d+)m$/.exec(window)?.[1];
+  return { "5h": 5 * 3_600_000, week: 7 * 86_400_000 }[window] ?? (minutes ? minutes * 60_000 : null);
+}
+
+/**
+ * Each account in short: its longest window with the use that would last until the reset
+ * at an even pace, its other windows, the workers bound to it, and whether it is spent.
+ */
+export function allowances(docs, now) {
+  const bound = new Map();
+  for (const [, t] of under(docs, TASK)) {
+    if (t.closed_at || t.state?.name === "DONE") continue;
+    for (const w of t.workers ?? []) if (w.account) bound.set(w.account, (bound.get(w.account) ?? 0) + 1);
+  }
+  return accounts(docs).map((x) => {
+    const a = docs[ACCOUNT + x.id];
+    const windows = a.buckets.map((b, i) => ({ ...x.windows[i], scope: b.scope, long: span(b.window) }));
+    const all = windows.filter((w) => w.scope === "all");
+    const [main = null] = [...(all.length ? all : windows)].sort((p, q) => (q.long ?? Infinity) - (p.long ?? Infinity));
+    const left = main?.long && main.resets ? time(main.resets) - now : null;
+    const pace = left === null || left < 0 || left > main.long ? null : 100 * (1 - left / main.long);
+    // Spent for all its models. Of several windows the last reset counts.
+    const spent = [...all.filter((w) => w.used >= 100).map((w) => w.resets),
+      ...(a.exhaustion ?? []).filter((e) => e.scope === "all").map((e) => e.resets_at)]
+      .filter((r) => r === null || time(r) > now).sort().at(-1);
+    const soon = windows.filter((w) => w.spent && time(w.spent) > now && (!w.resets || time(w.spent) < time(w.resets))).map((w) => w.spent).sort()[0];
+    return {
+      id: x.id, name: x.name, runtime: x.runtime, read: x.read, main, pace,
+      others: windows.filter((w) => w !== main),
+      workers: bound.get(a.login) ?? 0,
+      spent: Boolean(x.limit) || spent !== undefined,
+      until: spent ?? null,
+      soon: soon ?? null,
+    };
+  });
+}
+
+/** When a time is, seen from now. */
+export function when(stamp, now) {
+  const at = time(stamp);
+  if (at === null) return "";
+  return at > now ? `in ${length(at - now)}` : `${length(now - at)} ago`;
+}
+
+/** A time in the browser's zone, 24 hours. The date comes before it only on another day. */
+export function clock(ms, now, locale = []) {
+  if (ms === null) return "";
+  const [at, today] = [new Date(ms), new Date(now)];
+  const time = at.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  if (at.toDateString() === today.toDateString()) return time;
+  // Of the days around today the weekday says enough.
+  if (Math.abs(ms - now) < 6 * 86_400_000) return `${at.toLocaleDateString(locale, { weekday: "short" })} ${time}`;
+  return `${at.toLocaleDateString(locale, { dateStyle: "medium" })}, ${time}`;
+}

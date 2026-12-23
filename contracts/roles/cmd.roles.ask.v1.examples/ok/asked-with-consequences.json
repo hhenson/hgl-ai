@@ -1,0 +1,31 @@
+{
+  "args": [
+    "--title",
+    "Drain wording",
+    "--priority",
+    "p2",
+    "--issue",
+    "demo#12",
+    "--question",
+    "Keep the v2 drain wording?",
+    "--option",
+    "a:Keep it",
+    "--consequence",
+    "a:Nobody has to learn a new word; the page and the card differ.",
+    "--option",
+    "b:Use the card's",
+    "--consequence",
+    "b:One wording everywhere; the old one is gone from the logs.",
+    "--suggest",
+    "b",
+    "--reason",
+    "The page shows the card already.",
+    "--example",
+    "`draining: 2 turns left` (v2) or `finishing 2 turns` (card)",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "id": "q-4567cdef"
+  }
+}

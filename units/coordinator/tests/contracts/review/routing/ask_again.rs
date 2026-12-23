@@ -286,6 +286,13 @@ async fn a_restart_at_any_write_asks_once() {
 /// A push comes before the note is out: the old request is not repeated.
 #[tokio::test]
 async fn a_cut_step_whose_head_has_gone_sends_nothing_and_says_so() {
+    for cut in [false, true] {
+        head_has_gone(cut).await;
+    }
+}
+
+/// With `cut`, the unit stops before the refusal is on record.
+async fn head_has_gone(cut: bool) {
     let once = HostFile::new("ask-again-gone");
     once.set("step_tries = 1");
     let (p, unit, ctx, first) = under_review().await;
@@ -302,6 +309,11 @@ async fn a_cut_step_whose_head_has_gone_sends_nothing_and_says_so() {
     push.env.id = "push-1".into();
     push.body["push"] = json!(1);
     inject(&p, &mut push);
+    if cut {
+        p.hub.cut("evt.coordinator.decision", 0);
+        let first = lands().handle(&ctx, &push).await;
+        assert!(matches!(first, Handled::Stuck(_)), "{first:?}");
+    }
     give(&ctx, &push).await;
     assert_eq!(asks(&p).len(), 1);
     let mut said = decisions(&p, "park");

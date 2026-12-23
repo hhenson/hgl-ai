@@ -65,6 +65,8 @@ pub struct Options {
     pub gate: bool,
     /// Environment of every step, before the recipe's (the caller's build variables).
     pub env: Vec<(String, String)>,
+    /// What the files that each step leaves may take.
+    pub artifact_limit: crate::exec::ArtifactLimit,
     /// Where the step logs and artifacts go (a local directory).
     pub log_dir: PathBuf,
 }

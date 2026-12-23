@@ -7,15 +7,17 @@ use super::*;
 use crate::{
     Bar, Candidate,
     again::Later,
+    events::AskedBy,
     lander::{Answer as Said, Review, Signoff, What},
     proof::Checked,
     refusal::{Refusal, Refusals},
     review::Visit,
-    review_judge::judge,
+    review_judge::{Held, judge_held},
     review_policy::PolicyDoc,
     tuning::Tuning,
+    unrun::Limits,
 };
-use hgl_ai_kit::{About, Draft, hub::new_id};
+use hgl_ai_kit::{About, Draft, Time, hub::new_id};
 use serde_json::json;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -57,7 +59,56 @@ pub(super) struct Land {
     // step. A newer one can be of the entry that its request joined.
     #[serde(default)]
     seen: u64,
+    // The lander's last answer was a fault of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fault: Option<Fault>,
+    // What its gate that was not run waits for.
+    #[serde(default)]
+    unrun: Unrun,
+    // The operator asked for this step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asked: Option<AskedBy>,
+    // The operator asks for another step at this head, in place of this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wanted: Option<AskedBy>,
     state: Standing,
+}
+
+/// The gate of this head that was not run. Nothing runs for the change until
+/// the step is asked for again.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Unrun {
+    /// The steps before this one, in a row, that took the place of one whose
+    /// gate was not run.
+    #[serde(default)]
+    done: usize,
+    /// When the next step is due, once this one has its answer.
+    #[serde(default)]
+    due: Option<Time>,
+    /// The controller is told of this step.
+    #[serde(default)]
+    told: bool,
+    /// The controller was told of a step before, so nothing more is said.
+    #[serde(default)]
+    known: bool,
+}
+
+/// Faults of the lander in a row, for one step.
+#[derive(Clone, Serialize, Deserialize)]
+struct Fault {
+    /// No try goes out before this, whatever event routes the task.
+    due: Time,
+    times: u64,
+}
+
+impl Fault {
+    /// One is no news: a push that is under way refuses an ask as well.
+    fn later(&self) -> Later {
+        Later::Fault {
+            at: self.due,
+            failing: self.times > 1,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -190,7 +241,16 @@ impl Land {
             self.denied_at = self.denied_at.max(r.seq);
         }
         self.entry = Some(r.request.clone());
+        self.unrun.due = None;
         self.state = Standing::Refused(r.clone());
+    }
+
+    /// The answer that says that the gate was not run.
+    fn unrun(&self) -> Option<&Refusal> {
+        match &self.state {
+            Standing::Refused(r) if r.failure == "build_not_run" => Some(r),
+            _ => None,
+        }
     }
 
     /// Whether this answer ended an entry that the step did not know. A reply
@@ -229,14 +289,22 @@ impl Land {
     }
 
     /// Whether something that this answer lacked has since arrived.
-    fn renewed(&self, ask: &Ask<'_>, said: &Refusals, now: &Visit) -> bool {
+    fn renewed(&self, ask: &Ask<'_>) -> bool {
         let (evidence, main) = (ask.evidence, ask.main);
+        if self.wanted.is_some() && self.ended_by_lander() {
+            return true;
+        }
         let moved = |old: &Option<String>| main.is_some() && main != old.as_deref();
         match &self.state {
-            // Only the watcher's report renews a gate that was not run, and
-            // only once the lander's refusal has ended the ask. A listed ask
-            // can be dropped before a renewal reaches the lander.
-            Standing::Refused(r) if r.failure == "build_not_run" => said.reported(r, now),
+            // The time renews a gate that was not run (#3908), and so does a
+            // Ready of this head or another `main`. Only the lander's refusal
+            // sets that time: a listed ask can be dropped before a renewal
+            // reaches the lander.
+            Standing::Refused(r) if r.failure == "build_not_run" => {
+                let due = self.unrun.done < ask.limits.tries
+                    && self.unrun.due.is_some_and(|at| at <= ask.now);
+                due || ask.change.ready_at > r.seq || (r.main.is_some() && r.outdated(ask.known))
+            }
             // Only a new head mends an author's fault. One found on an older
             // `main` went back to nobody, so it needs a fresh gate.
             Standing::Refused(r) if r.fault().is_some() => r.outdated(ask.known),
@@ -253,10 +321,14 @@ impl Land {
         }
     }
 
-    /// An ask that no evidence, watcher or author will move on. A `dropped`
-    /// head has an operator's drop of any of its entries, and no watcher
-    /// will report the gate of an `unwatched` one.
-    fn attention(&self, ask: &Ask<'_>, dropped: bool, unwatched: bool) -> Option<String> {
+    /// Whether the lander's answer ended the ask, and no operator's drop.
+    fn ended_by_lander(&self) -> bool {
+        matches!(self.state, Standing::Refused(_) | Standing::Denied { .. })
+    }
+
+    /// An ask that no evidence, time or author will move on. A `dropped`
+    /// head has an operator's drop of any of its entries.
+    fn attention(&self, t: &Task, ask: &Ask<'_>, dropped: bool) -> Option<String> {
         let evidence = ask.evidence;
         match &self.state {
             Standing::Queued if dropped && self.listed_ours() => Some(format!(
@@ -275,14 +347,13 @@ impl Land {
                     "the lander finds no signoff that counts, but the signoff holds here: compare the landing settings of both".into()
                 })
             }),
-            Standing::Refused(r) if unwatched => Some(format!(
-                "the gate was not run and left nothing for the watcher to report: ask for the landing again ({})",
-                r.line
-            )),
+            Standing::Refused(r) if r.failure == "build_not_run" => {
+                let over = self.unrun.done >= ask.limits.tries && !self.unrun.known;
+                over.then(|| self.never_ran(t, r))
+            }
             Standing::Denied { reason, .. } => Some(format!("land ask not taken: {reason}")),
             Standing::Refused(r)
-                if r.failure != "build_not_run"
-                    && r.fault().is_none()
+                if r.fault().is_none()
                     && !(waits(r) && r.main.is_some()) =>
             {
                 Some(format!(
@@ -292,6 +363,20 @@ impl Land {
             }
             _ => None,
         }
+    }
+
+    /// What the controller is told once no more tries are left.
+    fn never_ran(&self, t: &Task, r: &Refusal) -> String {
+        let work = match r.ids.iter().map(String::as_str).collect::<Vec<_>>() {
+            ids if ids.is_empty() => "the builder refused its request".to_owned(),
+            ids => ids.join(", "),
+        };
+        let done = self.unrun.done;
+        format!(
+            "the gate was not run and nothing runs now ({work}): {}. It was asked for again {done} \
+             times. Once the cause is gone: hgl-ai coordinator override step {}#{} land --reason TEXT",
+            r.line, t.repo, t.issue
+        )
     }
 
     /// Whether the entry that the step stands in is of its own request.
@@ -332,8 +417,15 @@ impl Land {
     }
 
     fn decision(&self, t: &Task) -> Draft {
-        let reason = format!("rules r{}: {}", self.revision.0, self.reason);
-        self.event(t, &self.id, "ready-review", ["land", "applied", &reason])
+        let mut reason = format!("rules r{}: {}", self.revision.0, self.reason);
+        if let Some(asked) = &self.asked {
+            reason += &format!("; the operator: {}", asked.reason);
+        }
+        let mut event = self.event(t, &self.id, "ready-review", ["land", "applied", &reason]);
+        if let Some(asked) = &self.asked {
+            asked.mark(&mut event.body);
+        }
+        event
     }
 
     /// The operator's drop, as the decision in force at this head. It
@@ -367,11 +459,16 @@ fn waits(r: &Refusal) -> bool {
 /// Judge what the lander could count (#2409): a receipt that `main` or a
 /// merge of `main` has since passed may still carry. Only the lander can
 /// establish it, so ask first and review again where it names the review.
-pub(super) fn reviewed(doc: Option<&PolicyDoc>, facts: &Checked<'_>, tuning: &Tuning) -> bool {
+pub(super) fn reviewed(
+    doc: Option<&PolicyDoc>,
+    facts: &Checked<'_>,
+    tuning: &Tuning,
+    held: &Held,
+) -> bool {
     match doc {
         // Whatever the policy asks after findings, an open one stops the ask.
         _ if facts.conflict || facts.open_finding => false,
-        Some(doc) => judge(Ok(doc), &facts.change, &facts.receipts, tuning).holds(),
+        Some(doc) => judge_held(Ok(doc), &facts.change, &facts.receipts, tuning, held).holds(),
         None => true,
     }
 }
@@ -384,10 +481,12 @@ pub(super) struct Ask<'a> {
     pub main: Option<&'a str>,
     /// The newest `main` that a lander event named, and its place.
     pub known: Option<(u64, &'a str)>,
+    pub limits: Limits,
+    pub now: Time,
 }
 
 impl routing::Routing {
-    /// Take the lander's or the watcher's word on an ask.
+    /// Take the lander's word on an ask.
     pub(super) fn answered(&mut self, a: &Said) {
         if let Some(land) = &mut self.land {
             land.answered(a);
@@ -418,15 +517,69 @@ impl routing::Routing {
     /// Why the change waits for the controller, when no step can renew it.
     pub(super) fn attention(
         &self,
+        t: &Task,
         ask: &Ask<'_>,
-        said: &Refusals,
         now: Option<&Visit>,
         dropped: bool,
-        unwatched: bool,
     ) -> Option<String> {
         self.step(now)
-            .filter(|l| now.is_some_and(|now| !l.renewed(ask, said, now)))?
-            .attention(ask, dropped, unwatched)
+            .filter(|l| !l.renewed(ask))?
+            .attention(t, ask, dropped)
+    }
+
+    /// Whether this request of the operator is the step's, or is to become the
+    /// next one's.
+    pub(super) fn lands_by(&self, request: &str) -> bool {
+        self.land.as_ref().is_some_and(|l| {
+            let by = [&l.asked, &l.wanted];
+            by.into_iter().flatten().any(|a| a.request == request)
+        })
+    }
+
+    /// Let the operator's word renew the step of this visit, or say what
+    /// stands in the way.
+    pub(super) fn want_landing(
+        &mut self,
+        now: &Visit,
+        dropped: bool,
+        asked: AskedBy,
+    ) -> Result<(), &'static str> {
+        let land = self.land.as_mut().filter(|l| l.covers(now));
+        let Some(land) = land else {
+            return Err(
+                "no landing was asked for at this head yet: it goes out by itself once \
+                 the review and the sign-off hold",
+            );
+        };
+        match &land.state {
+            _ if dropped => Err("the operator dropped this head: it waits for a new one"),
+            Standing::Dropped => Err("the operator dropped this head: it waits for a new one"),
+            Standing::Asking => Err("its landing is asked for, and the lander has yet to answer"),
+            Standing::Queued => {
+                Err("its landing is asked for and waits in the queue of the lander")
+            }
+            Standing::Landed(_) | Standing::Closed(_) => Err("the change is over"),
+            Standing::Refused(r) if r.fault().is_some() => {
+                Err("its gate failed or it conflicts with main: it waits for a new head")
+            }
+            Standing::Refused(_) | Standing::Denied { .. } => {
+                land.wanted = Some(asked);
+                Ok(())
+            }
+        }
+    }
+
+    /// Take back a request that made no step. True if it was open still.
+    pub(super) fn unwanted(&mut self, request: &str) -> bool {
+        let land = self.land.as_mut();
+        land.is_some_and(|l| l.wanted.take_if(|a| a.request == request).is_some())
+    }
+
+    /// The controller is told what `attention` gave. Saved with that order.
+    pub(super) fn told_controller(&mut self) {
+        if let Some(land) = &mut self.land {
+            land.unrun.told |= land.unrun().is_some();
+        }
     }
 
     /// Whether a newer entry than the one this answer ended is in force.
@@ -437,7 +590,7 @@ impl routing::Routing {
     /// The land step of this visit.
     fn step(&self, now: Option<&Visit>) -> Option<&Land> {
         self.land
-            .as_ref()
+            .as_deref()
             .filter(|l| now.is_some_and(|v| l.covers(v)))
     }
 }
@@ -499,40 +652,6 @@ impl Dispatch {
         changed
     }
 
-    /// Whether the step waits for a watcher's report that cannot come. The
-    /// watcher reads the work that was not run from the pull request's state.
-    /// A gate request that the builder refused leaves none there.
-    pub(super) async fn unwatched(&self, hub: &dyn Hub, row: &Row, now: &Visit) -> Result<bool> {
-        let Some(Standing::Refused(r)) = row.routing.step(Some(now)).map(|l| &l.state) else {
-            return Ok(false);
-        };
-        if r.failure != "build_not_run" || row.refusals.reported(r, now) {
-            return Ok(false);
-        }
-        let repo = hgl_ai_kit::key_token(&r.repo).map_err(anyhow::Error::msg)?;
-        // The refusal names the work. Without any, the builder refused it.
-        if r.ids.is_empty() {
-            return Ok(true);
-        }
-        let Some(doc) = hub
-            .doc_get(&format!("doc.state.pr.{repo}.{}", r.pr))
-            .await?
-        else {
-            return Ok(true);
-        };
-        let place = doc.value["folded"]["place"].as_u64();
-        ensure!(
-            place.context("missing state place")? >= r.seq,
-            "waiting for state to fold the gate that was not run"
-        );
-        let waits = &doc.value["waits"];
-        let ours = doc.value["head"] == json!(r.head)
-            && waits["on"] == "gate"
-            && waits["result"] == "not-run";
-        let mut work = waits["platforms"].as_array().into_iter().flatten();
-        Ok(!ours || !work.any(|w| w["id"].as_str().is_some_and(|id| r.ids.contains(id))))
-    }
-
     /// A new step for this change, in place of the one that `same` ended.
     async fn begin(
         &self,
@@ -541,7 +660,7 @@ impl Dispatch {
         at: (u64, Revision),
         ask: &Ask<'_>,
         same: Option<&Land>,
-    ) -> Result<Land> {
+    ) -> Result<Box<Land>> {
         let c = ask.change;
         let supersedes = match &row.routing.land {
             Some(l) if hub.fetch(&l.id).await?.is_some() => Some(l.id.clone()),
@@ -551,7 +670,7 @@ impl Dispatch {
         let now = row.review.visit().context("missing visit")?;
         let last = row.refusals.last(&now, row.task.issue);
         let (trigger, rev) = at;
-        Ok(Land {
+        Ok(Box::new(Land {
             id: format!(
                 "land-{trigger}-{}-{}",
                 rev.0,
@@ -576,8 +695,20 @@ impl Dispatch {
             unsigned: None,
             signoff_after: same.map_or(0, |l| l.signoff_after),
             seen: last.map_or(0, |r| r.seq),
+            fault: None,
+            unrun: match same.and_then(|l| Some((l, l.unrun()?))) {
+                // A new Ready and the operator's word begin the count anew.
+                Some((l, r)) if l.wanted.is_none() && c.ready_at <= r.seq => Unrun {
+                    done: l.unrun.done + 1,
+                    known: l.unrun.known || l.unrun.told,
+                    ..Unrun::default()
+                },
+                _ => Unrun::default(),
+            },
+            asked: same.and_then(|l| l.wanted.clone()),
+            wanted: None,
             state: Standing::Asking,
-        })
+        }))
     }
 
     /// Take the change's one ask as far as the lander's record allows. A
@@ -609,10 +740,10 @@ impl Dispatch {
             same = Some(found);
         }
         let mut land = match same {
-            Some(l) if !l.renewed(ask, &j.row.refusals, &now) => l,
+            Some(l) if !l.renewed(ask) => l,
             old => {
                 let at = (trigger, rev);
-                let next = self.begin(hub, &j.row, at, ask, old.as_ref()).await?;
+                let next = self.begin(hub, &j.row, at, ask, old.as_deref()).await?;
                 fresh = true;
                 next
             }
@@ -641,7 +772,10 @@ impl Dispatch {
         // Our own entry cannot be meant to follow a drop. Say so at once.
         let changed = met.is_some_and(|new| new || (!drops.is_empty() && land.listed_ours()));
         if !land.open() {
-            return Ok(Asked::told(changed || fresh));
+            if changed || fresh {
+                return Ok(Asked::Changed);
+            }
+            return Box::pin(self.unrun(hub, j, land, rev, ask)).await;
         }
         if published(hub, &land.decision(&task), None).await?.is_none() {
             // An unpublished step can stand under the new rules.
@@ -666,7 +800,10 @@ impl Dispatch {
         if entry.is_some() {
             return Ok(Asked::Later(Later::Record(due())));
         }
-        if let Some(at) = crate::again::quiet(hub).await? {
+        if let Some(fault) = land.fault.as_ref().filter(|f| f.due > clock.now()) {
+            return Ok(Asked::Later(fault.later()));
+        }
+        if let Some(at) = crate::again::quiet(&crate::again::LAND, hub).await? {
             return Ok(Asked::Later(Later::Held(at)));
         }
         let wait = std::time::Duration::from_secs(tuning.land_ask_seconds as u64);
@@ -677,7 +814,11 @@ impl Dispatch {
             answer = hub.request(land.ask(&task), sent + valid) => Some(answer?),
             () = clock.until(sent + wait) => None,
         };
+        let faults = land.fault.take().map_or(0, |f| f.times);
         let Some(Answer::Reply(answer)) = answer else {
+            if faults > 0 {
+                put(hub, j, &land, rev).await?;
+            }
             return Ok(Asked::Later(Later::Unanswered(due())));
         };
         let (reply_id, reply) = Reply::of(&answer.body).context("invalid lander reply")?;
@@ -707,14 +848,26 @@ impl Dispatch {
                 Ok(Asked::told(changed))
             }
             // It answers an earlier try. The one just sent can still be taken.
-            State::Refused if late(&reply) => Ok(Asked::Later(Later::Record(due()))),
+            State::Refused if late(&reply) => {
+                if faults > 0 {
+                    put(hub, j, &land, rev).await?;
+                }
+                Ok(Asked::Later(Later::Record(due())))
+            }
             // The fault is the lander's own, and it did not take the ask. It
             // keeps this answer to the id, so the next try has another (#3407).
-            // A drop meanwhile holds: the lander keeps it too (#3384).
+            // A drop meanwhile holds: the lander keeps it too (#3384). An
+            // earlier copy can still be taken, so `asked` knows every try.
             State::Refused if again(&reply) => {
-                land.request = new_id();
+                land.request = crate::refusal::next_try(&land.request);
+                let fault = Fault {
+                    due: due(),
+                    times: faults + 1,
+                };
+                let later = fault.later();
+                land.fault = Some(fault);
                 put(hub, j, &land, rev).await?;
-                Ok(Asked::Later(Later::Fault(due())))
+                Ok(Asked::Later(later))
             }
             State::Refused => {
                 let reason = reply.reason.unwrap_or_default();
@@ -724,6 +877,37 @@ impl Dispatch {
                 Ok(Asked::Changed)
             }
         }
+    }
+
+    /// Set the time of the next step of one whose gate was not run, and say
+    /// once that nothing runs until then (#3908).
+    async fn unrun(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        mut land: Box<Land>,
+        rev: Revision,
+        ask: &Ask<'_>,
+    ) -> Result<Asked> {
+        let Some(r) = land.unrun().cloned() else {
+            return Ok(Asked::Settled);
+        };
+        let done = land.unrun.done;
+        let Some(next) = ask.limits.due(ask.now, done) else {
+            return Ok(Asked::Settled);
+        };
+        let due = match land.unrun.due {
+            Some(due) => due,
+            None => {
+                land.unrun.due = Some(next);
+                put(hub, j, &land, rev).await?;
+                next
+            }
+        };
+        let what = format!("the gate was not run ({})", r.line);
+        let why = ask.limits.waits(&what, due, done);
+        crate::wake::not_run(hub, &j.row.task, r.seq, why).await?;
+        Ok(Asked::Later(Later::NotRun(due)))
     }
 }
 
@@ -827,7 +1011,7 @@ async fn put(hub: &dyn Hub, j: &mut Journal, land: &Land, rev: Revision) -> Resu
     // Our own request belongs to this visit, however old its trigger is.
     let at = land.trigger.max(land.visit);
     j.row.refusals.asked(&land.request, at);
-    j.row.routing.land = Some(land.clone());
+    j.row.routing.land = Some(Box::new(land.clone()));
     j.save(hub, Some(rev)).await
 }
 

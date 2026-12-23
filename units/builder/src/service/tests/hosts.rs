@@ -21,10 +21,7 @@ const MAC: &str = "host-b";
 
 fn fleet() -> (MemoryHub, ScriptedClock) {
     let (hub, clock) = MemoryHub::scripted();
-    let mut layout: Value =
-        toml::from_str(include_str!("../../../../../contracts/builder/hub.toml")).unwrap();
-    layout["per_host"] = true.into();
-    hub.rights(&layout);
+    hub.rights(&crate::rights(true));
     hub.unit("bridge", "bridge", true);
     (hub, clock)
 }
@@ -464,7 +461,11 @@ async fn competing_consumers_restart_after_election_before_any_queue_write() {
         for (platform, host) in [("linux-x86_64", LINUX), ("macos-arm64", MAC)] {
             let id = next_id(&event, &format!("demo-{platform}"));
             let writes = memory.writes();
-            let builds: Vec<_> = writes.iter().filter(|d| d.name == key(&id)).collect();
+            // A later write only states what the queued build waits for.
+            let builds: Vec<_> = writes
+                .iter()
+                .filter(|d| d.name == key(&id) && d.value["queue_position"].is_null())
+                .collect();
             assert_eq!(builds.len(), 1);
             assert_eq!(builds[0].writer, format!("builder.{host}"));
             assert_eq!(builds[0].value["host"], host);

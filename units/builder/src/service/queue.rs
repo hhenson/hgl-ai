@@ -1,9 +1,109 @@
 //! Drain stops new starts, while the hub keeps queued records available
 //! for resume. A successor takes them through startup reconciliation.
 use super::*;
-use tokio::sync::SemaphorePermit;
+use std::pin::pin;
+use tokio::sync::{SemaphorePermit, watch};
+
+/// What a queued build waits for, in the order in which such builds start: those that
+/// have their checkout are first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum For {
+    Slot,
+    Tree,
+    Resume,
+}
+
+/// The builds that wait, by what for and since when.
+#[derive(Default)]
+struct Waiting {
+    last: u64,
+    line: BTreeSet<(For, u64)>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Line(Arc<watch::Sender<Waiting>>);
+
+/// One build in the line. It leaves when this is dropped.
+struct Place {
+    line: Line,
+    at: Option<(For, u64)>,
+}
+
+impl Place {
+    /// Wait for `what` from now on, behind those that do already.
+    fn wait(&mut self, what: For) {
+        if self.at.is_some_and(|(now, _)| now == what) {
+            return;
+        }
+        self.line.0.send_modify(|w| {
+            if let Some(old) = self.at {
+                w.line.remove(&old);
+            }
+            w.last += 1;
+            w.line.insert((what, w.last));
+            self.at = Some((what, w.last));
+        });
+    }
+    fn position(&self, w: &Waiting) -> usize {
+        self.at.map_or(1, |at| w.line.range(..at).count() + 1)
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        if let Some(at) = self.at {
+            self.line.0.send_modify(|w| {
+                w.line.remove(&at);
+            });
+        }
+    }
+}
+
+/// The checkout that a build takes, in words.
+fn checkout(r: &Value) -> String {
+    match task_issue(r) {
+        Some(n) => format!("{}#{n}", r["repo"].as_str().unwrap_or_default()),
+        None => "main".into(),
+    }
+}
 
 impl Worker {
+    /// Wait for `end`, and meanwhile state in the queued record what the build waits for
+    /// and its place in the line. A build that need not wait writes nothing.
+    async fn wait_for<T>(
+        &self,
+        h: &dyn Hub,
+        row: &mut Row<'_>,
+        place: &mut Place,
+        (what, why): (For, String),
+        end: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let mut end = pin!(end);
+        tokio::select! {
+            biased;
+            got = &mut end => return got,
+            () = std::future::ready(()) => {}
+        }
+        place.wait(what);
+        let clock = h.clock();
+        let mut line = self.line.0.subscribe();
+        loop {
+            let position = place.position(&line.borrow_and_update());
+            let stated = self
+                .state(h, row, |r| {
+                    r["queue_position"] = position.into();
+                    r["reason"] = why.clone().into();
+                })
+                .await;
+            tokio::select! {
+                biased;
+                got = &mut end => return got,
+                changed = line.changed() => changed?,
+                () = self.lane.cfg.waits.pause(clock.as_ref(), |w| w.owner_retry), if !stated => {}
+            }
+        }
+    }
+
     pub fn quiesce(&self) {
         self.shutdown.cancel();
     }
@@ -50,6 +150,13 @@ impl Worker {
         let _end = cancel.hook(move || wake.notify_one());
         let wake = stop.clone();
         let _shutdown = self.shutdown.hook(move || wake.notify_one());
+        let host = self.lane.cfg.host.clone();
+        let in_tree = checkout(&d.value);
+        let mut row = Row::of(d);
+        let mut place = Place {
+            line: self.line.clone(),
+            at: None,
+        };
         loop {
             ensure!(!cancel.is_cancelled(), "ended");
             if self.shutdown.is_cancelled() {
@@ -62,14 +169,19 @@ impl Worker {
                         // Watch includes the current revision, including a
                         // resume that arrived between the read and watch.
                         let mut updates = h.doc_watch(&control).await?;
-                        loop {
-                            tokio::select! {
-                                _=stop.notified()=>break,
-                                row=updates.next()=>{
-                                    if row.context("control stream ended")??.value["state"]!="draining"{break;}
+                        let resumed = async {
+                            loop {
+                                tokio::select! {
+                                    _=stop.notified()=>return Ok(()),
+                                    row=updates.next()=>{
+                                        if row.context("control stream ended")??.value["state"]!="draining"{return Ok(());}
+                                    }
                                 }
                             }
-                        }
+                        };
+                        let why = format!("waits until {host} starts builds again: it is drained");
+                        self.wait_for(h, &mut row, &mut place, (For::Resume, why), resumed)
+                            .await?;
                         continue;
                     }
                     Some("handover" | "retired") => return Ok(None),
@@ -78,13 +190,24 @@ impl Worker {
             }
             // All the units of a landing use the same main tree. Wait
             // for it outside the execution slots.
-            let tree = Some(acquire(tree_lock, cancel).await?);
-            let slot = acquire(&self.slots, cancel).await?;
+            let why = format!("waits for the checkout of {in_tree}, which an earlier build has");
+            let tree = acquire(tree_lock, cancel);
+            let tree = self.wait_for(h, &mut row, &mut place, (For::Tree, why), tree);
+            let tree = Some(tree.await?);
+            let why = match self.lane.cfg.resources.concurrency.max(1) {
+                1 => format!("waits for its turn on {host}, which runs one build at a time"),
+                n => format!("waits for one of the {n} places on {host}: other builds have them"),
+            };
+            let slot = acquire(&self.slots, cancel);
+            let slot = self.wait_for(h, &mut row, &mut place, (For::Slot, why), slot);
+            let slot = slot.await?;
             if self.shutdown.is_cancelled() {
                 return Ok(None);
             }
-            d.value["status"] = "running".into();
-            self.save(h, d).await?;
+            self.settle(h, &mut row).await?;
+            waits_no_more(&mut row.doc.value);
+            row.doc.value["status"] = "running".into();
+            self.save(h, row.doc).await?;
             if h.doc_get(&control)
                 .await?
                 .is_none_or(|v| v.value["state"] == "active")
@@ -93,8 +216,8 @@ impl Worker {
             }
             // Drain may have arrived while the claim was in flight.
             // No tree or execution has started. Restore the queued job.
-            d.value["status"] = "queued".into();
-            self.save(h, d).await?;
+            row.doc.value["status"] = "queued".into();
+            self.save(h, row.doc).await?;
         }
     }
 }

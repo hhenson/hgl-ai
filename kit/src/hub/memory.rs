@@ -21,7 +21,7 @@
 //! it names of its own: the player does that for the unit under test, and records each
 //! read refused ([`MemoryHub::refused_reads`]).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -32,7 +32,7 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::clock::{Clock, ScriptedClock, Time, whole_second_up};
-use crate::hub::nats::bucket;
+use crate::hub::nats::{bucket, check_under};
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX, Hub,
     HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions,
@@ -1137,6 +1137,69 @@ fn doc_of(w: &Write) -> Doc {
 }
 
 impl MemoryClient {
+    /// The revisions of the documents of `unit` that `of` takes, watched as `what`.
+    fn watch(
+        &self,
+        unit: &str,
+        what: &str,
+        of: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) -> Revisions {
+        let stream = format!("KV_{}", bucket(unit));
+        let rx = self.hub.changed.subscribe();
+        // The current values first, then each write after them: positions in the writes.
+        let (now, from, made) = {
+            let state = self.hub.lock();
+            let mut now: Vec<usize> = (state.docs.iter())
+                .filter(|(name, _)| of(name))
+                .map(|(_, at)| *at)
+                .collect();
+            now.sort_unstable();
+            let made = state.remade.get(&stream).copied();
+            (VecDeque::from(now), state.writes.len(), made)
+        };
+        let read = Arc::new((of, stream, what.to_owned()));
+        let open = Some((self.hub.clone(), rx, now, from));
+        futures::stream::unfold(open, move |open| {
+            let read = read.clone();
+            async move {
+                let (of, stream, what) = &*read;
+                let (hub, mut rx, mut now, mut from) = open?;
+                loop {
+                    rx.borrow_and_update();
+                    let next = {
+                        let state = hub.lock();
+                        if state.remade.get(stream).copied() != made {
+                            return Some((Err(bucket_made_again(what)), None));
+                        }
+                        // A purge rolls up even the revisions a slow watch has yet to read.
+                        let kept = |at: usize| {
+                            let purged = state.purged.get(&state.writes[at].name);
+                            purged.is_none_or(|purged| at >= *purged)
+                        };
+                        let mut found = None;
+                        while found.is_none()
+                            && let Some(at) = now.pop_front()
+                        {
+                            found = kept(at).then_some(at);
+                        }
+                        while found.is_none() && from < state.writes.len() {
+                            found = (of(&state.writes[from].name) && kept(from)).then_some(from);
+                            from += 1;
+                        }
+                        found.map(|at| doc_of(&state.writes[at]))
+                    };
+                    if let Some(doc) = next {
+                        return Some((Ok(doc), Some((hub, rx, now, from))));
+                    }
+                    if rx.changed().await.is_err() {
+                        return None;
+                    }
+                }
+            }
+        })
+        .boxed()
+    }
+
     /// The inbox `durable` on the note subjects `filters`.
     fn inbox(&self, durable: &str, filters: Vec<String>) -> Result<NoteInbox> {
         check_durable(durable)?;
@@ -1516,43 +1579,17 @@ impl Hub for MemoryClient {
     }
 
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
-        let stream = format!("KV_{}", bucket(check_doc(name)?));
+        let unit = check_doc(name)?;
         self.check_read(name)?;
-        let rx = self.hub.changed.subscribe();
-        let name = name.to_owned();
-        // The current value first, then each write after it: a position in the writes.
-        let (from, made) = {
-            let state = self.hub.lock();
-            let from = state.docs.get(&name).copied().unwrap_or(state.writes.len());
-            (from, state.remade.get(&stream).copied())
-        };
-        let open = Some((self.hub.clone(), rx, from));
-        let later = futures::stream::unfold(open, move |open| {
-            let (name, stream) = (name.clone(), stream.clone());
-            async move {
-                let (hub, mut rx, from) = open?;
-                loop {
-                    rx.borrow_and_update();
-                    let next = {
-                        let state = hub.lock();
-                        if state.remade.get(&stream).copied() != made {
-                            return Some((Err(bucket_made_again(&name)), None));
-                        }
-                        // A purge rolls up even the revisions a slow watch has yet to read.
-                        let from = from.max(state.purged.get(&name).copied().unwrap_or(0));
-                        let found = state.writes[from..].iter().position(|w| w.name == name);
-                        found.map(|i| (from + i, doc_of(&state.writes[from + i])))
-                    };
-                    if let Some((at, doc)) = next {
-                        return Some((Ok(doc), Some((hub, rx, at + 1))));
-                    }
-                    if rx.changed().await.is_err() {
-                        return None;
-                    }
-                }
-            }
-        });
-        Ok(later.boxed())
+        let of = name.to_owned();
+        Ok(self.watch(unit, name, move |n| n == of))
+    }
+
+    async fn doc_watch_all(&self, prefix: &str) -> Result<Revisions> {
+        let (unit, _) = check_under(prefix)?;
+        self.check_read(&format!("{prefix}>"))?;
+        let of = prefix.to_owned();
+        Ok(self.watch(unit, prefix, move |n| n.starts_with(&of)))
     }
 
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {

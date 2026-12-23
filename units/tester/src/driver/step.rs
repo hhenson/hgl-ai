@@ -231,6 +231,7 @@ impl StepContext<'_> {
             let target = crate::exec::ArtifactTarget {
                 dir: copies.path(),
                 seen: &mut seen,
+                limit: self.opts.artifact_limit,
             };
             let env = &attempt.spec.env;
             self.exec
@@ -685,6 +686,7 @@ impl StepContext<'_> {
         // Artifacts, then the parse (which may read XML reports among them).
         let uses_xml = uses_xml(step);
         let mut reports_incomplete = false;
+        let mut left_out = None;
         let mut reports: Vec<(String, Vec<u8>)> = Vec::new();
         if *own && !step.artifacts.is_empty() {
             let mut dest = log_dir.join("artifacts").join(&step.name);
@@ -694,9 +696,14 @@ impl StepContext<'_> {
             let target = crate::exec::ArtifactTarget {
                 dir: &dest,
                 seen: versions,
+                limit: self.opts.artifact_limit,
             };
             let collected = exec.collect(ws, &step.cwd, &step.artifacts, &spec.env, target, cancel);
             reports_incomplete = collected.reports_incomplete;
+            left_out = collected.why();
+            if let Some(why) = &left_out {
+                tracing::warn!(step = %step.name, "artifact left out: {why}");
+            }
             for (p, size) in collected.files {
                 let rel = p
                     .strip_prefix(log_dir)
@@ -739,7 +746,8 @@ impl StepContext<'_> {
             st.reason = Some("test report contains failures".into());
         } else if st.status == StepStatus::Pass && uses_xml && parsed.incomplete_xml {
             st.status = StepStatus::NotRun;
-            st.reason = Some(INCOMPLETE_XML.into());
+            let why = left_out.map(|why| format!(": {why}")).unwrap_or_default();
+            st.reason = Some(format!("{INCOMPLETE_XML}{why}"));
         } else if st.status == StepStatus::Pass && output_incomplete {
             // Exit zero alone cannot clear an earlier failure or judge a
             // repetition when the parser only saw a prefix of its output.
@@ -1667,7 +1675,7 @@ fn rejected_artifact_directory_only_affects_possible_xml_globs() {
 #[cfg(all(test, feature = "integration"))]
 #[test]
 fn lost_xml_report_prevents_a_zero_exit_pass() {
-    use crate::exec::{ARTIFACT_FILES, ARTIFACT_LIMIT, launch::PIPED_LOG_BYTES};
+    use crate::exec::{ARTIFACT_FILES, ArtifactLimit, launch::PIPED_LOG_BYTES};
     for parser in ["junit", "catch2"] {
         let recipe = Recipe::parse(&format!("repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='{parser}'\nartifacts=['*.xml']")).unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -1687,19 +1695,25 @@ echo '<testsuite><testcase name="lost"><failure/></testcase></testsuite>' >z.xml
         assert_eq!(result.exit, Some(0), "{result:?}");
         assert_eq!(result.artifacts.len(), ARTIFACT_FILES);
         assert_eq!(result.status, StepStatus::NotRun);
-        assert!(result.reason.unwrap().contains("XML"));
+        let why = result.reason.unwrap();
+        assert!(why.contains("XML reports for verdict: z.xml ("), "{why}");
+        assert!(why.ends_with("): a step keeps at most 100 files"), "{why}");
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         std::fs::create_dir(root.join("pack")).unwrap();
         std::fs::File::create(root.join("pack/large.xml"))
             .unwrap()
-            .set_len(ARTIFACT_LIMIT + 1)
+            .set_len(ArtifactLimit::default().0 + 1)
             .unwrap();
         let result = packed_suite(root, &recipe, "#!/bin/sh\nexit 0\n", 1, PIPED_LOG_BYTES);
         assert_eq!(result.exit, Some(0), "{result:?}");
         assert_eq!(result.status, StepStatus::NotRun);
-        assert!(result.reason.unwrap().contains("XML"));
+        assert_eq!(
+            result.reason.unwrap(),
+            "incomplete XML reports for verdict: large.xml (257M): \
+             a step keeps 256M of artifacts (tester.step_artifacts_mib)"
+        );
     }
 }
 

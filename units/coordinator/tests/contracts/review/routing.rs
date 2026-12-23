@@ -1076,7 +1076,7 @@ async fn a_new_writer_invalidates_an_outstanding_stage() {
 }
 
 #[path = "routing/altered.rs"]
-mod altered;
+pub(crate) mod altered;
 use altered::{Altered, during, expire, keeping};
 
 #[path = "routing/recovery.rs"]
@@ -1114,3 +1114,6 @@ mod closing;
 
 #[path = "routing/text_edits.rs"]
 mod text_edits;
+
+#[path = "routing/contract_read.rs"]
+mod contract_read;

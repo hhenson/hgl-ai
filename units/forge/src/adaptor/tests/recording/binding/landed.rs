@@ -1,4 +1,5 @@
 //! What has landed is closed on the forge (#3695).
+use super::skip::fault::FailReads;
 use super::*;
 use hgl_ai_kit::Clock;
 use tokio::task::JoinHandle;
@@ -8,6 +9,7 @@ const COMMENT: &str = "POST issues/40/comments";
 const PULL: &str = "PATCH pulls/40";
 const ISSUE: &str = "PATCH issues/12";
 const QUIET: &str = "retry_s 30";
+const LEFT: &str = "retry_s 30; issues left open: demo#12 by #40";
 
 struct Rig {
     bus: MemoryHub,
@@ -211,8 +213,117 @@ async fn the_issue_stays_open_unless_the_pull_request_says_that_it_closes_it() {
         rig.hear(event(Some(12))).await;
         assert_eq!(rig.written(), [COMMENT, PULL]);
         assert_eq!(rig.states(), ["closed", "open"]);
-        assert_eq!(rig.trouble(), QUIET);
+        assert_eq!(rig.trouble(), LEFT);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_issue_left_open_is_named_until_it_is_closed() {
+    for how in ["read", "webhook", "start"] {
+        let mut rig = Rig::bound().await;
+        rig.ingress.reconcile().await.unwrap();
+        rig.forge(|f| {
+            f.issue_timeline = json!([says(5, "none")]);
+            let close = turn(82, "close", DATE);
+            f.timeline.as_array_mut().unwrap().push(close);
+        });
+        rig.hear(event(Some(12))).await;
+        assert_eq!(rig.trouble(), LEFT);
+        assert_eq!(rig.ingress.landings.check().level, hgl_ai_kit::Level::Ok);
+        // Neither a read of the open issue nor a start hides it.
+        rig.read_again().await;
+        rig.restart().await;
+        rig.ingress.reconcile().await.unwrap();
+        assert_eq!(rig.trouble(), LEFT, "{how}");
+        rig.forge(|f| {
+            f.issue["state"] = json!("closed");
+            f.issue["closed_at"] = json!(DATE);
+            f.open_items = json!([]);
+        });
+        match how {
+            "read" => {
+                let repo = rig.ingress.repos.values().next().unwrap();
+                rig.ingress.defer(repo, 12);
+                rig.read_again().await;
+            }
+            "webhook" => {
+                let issue = rig.forge(|f| f.issue.clone());
+                let payload = json!({"repository":{"full_name":REPO},"action":"closed",
+                    "sender":{"id":8},"issue":issue});
+                let hook = signed("issues", payload);
+                delivery(&rig.ingress, hook).await.unwrap();
+            }
+            // Closed while the adaptor was away.
+            _ => (),
+        }
+        let told = if how == "start" { LEFT } else { QUIET };
+        assert_eq!(rig.trouble(), told, "{how}");
+        // The document still says that it was left open. After a read or a webhook the
+        // issue is no longer tracked, so only the list of open items tells the start.
+        for _ in 0..2 {
+            rig.restart().await;
+            assert_eq!(rig.trouble(), LEFT, "{how}");
+            rig.ingress.reconcile().await.unwrap();
+            assert_eq!(rig.trouble(), QUIET, "{how}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_check_names_five_issues_left_open_and_only_in_repositories_of_ours() {
+    let mut rig = Rig::bound().await;
+    let hub = rig.ingress.hub.clone();
+    let left = async |repo: &str, issue: u64| {
+        let pr = issue + 30;
+        let key = crate::fact::digest(&(repo, pr, MERGE));
+        let doc = json!({"repo":repo,"issue":issue,"pr":pr,"head":HEAD,"merge":MERGE,
+            "settled":true,"left_open":true});
+        let key = format!("doc.forge.landed.{key}");
+        hub.doc_create(&key, doc).await.unwrap();
+    };
+    // One that v3 only follows has no row.
+    left("another", 20).await;
+    for issue in 21..=25 {
+        left("demo", issue).await;
+    }
+    rig.restart().await;
+    let five = "retry_s 30; issues left open: demo#21 by #51, demo#22 by #52, \
+                demo#23 by #53, demo#24 by #54, demo#25 by #55";
+    assert_eq!(rig.trouble(), five);
+    for issue in [26, 27] {
+        left("demo", issue).await;
+    }
+    rig.restart().await;
+    assert_eq!(rig.trouble(), format!("{five} and 2 more"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_answer_to_the_settlement_still_tells_the_issue_left_open() {
+    let mut rig = Rig::bound().await;
+    rig.stop();
+    let mut ingress = start(&rig.bus, &rig.state);
+    let faults = Arc::new(FailReads::new(ingress.hub.clone()));
+    let key = crate::fact::digest(&("demo", 40, MERGE));
+    let key = format!("doc.forge.landed.{key}");
+    let lost = (key.clone(), true);
+    faults.answers.lock().unwrap().push_back(lost);
+    Arc::get_mut(&mut ingress).unwrap().hub = faults.clone();
+    rig.ingress = ingress;
+    rig.go();
+    rig.forge(|f| f.issue_timeline = json!([says(5, "none")]));
+    rig.hear(event(Some(12))).await;
+    // It is written, and the adaptor does not know that.
+    assert!(faults.answers.lock().unwrap().is_empty());
+    assert!(rig.trouble().contains("the hub could not"));
+    let doc = faults.doc_get(&key).await.unwrap().unwrap();
+    assert_eq!(doc.value["settled"], true);
+    assert_eq!(doc.value["left_open"], true);
+    // The next try goes by the document: one that read the issue would now close it.
+    rig.forge(|f| f.issue_timeline = json!([says(5, "closes")]));
+    rig.later().await;
+    assert_eq!(rig.trouble(), LEFT);
+    assert_eq!(rig.written(), [COMMENT, PULL]);
+    assert_eq!(rig.states(), ["closed", "open"]);
 }
 
 #[tokio::test(start_paused = true)]

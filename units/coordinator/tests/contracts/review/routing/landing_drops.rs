@@ -88,12 +88,8 @@ async fn a_drop_before_the_signoff_holds_until_a_new_head() {
             give(&ctx, m).await;
         }
         queue(&p, None).await;
-        for m in [
-            status(46, MAIN),
-            stall(47),
-            ready(48, HEAD, Some(40)),
-            changed(49),
-        ] {
+        p.clock.advance(RETRY);
+        for m in [status(46, MAIN), ready(48, HEAD, Some(40)), changed(49)] {
             give(&ctx, &m).await;
         }
         assert_eq!(asked(&p).len(), 0);

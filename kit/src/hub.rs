@@ -28,6 +28,7 @@ use crate::clock::{Clock, Time, compact};
 pub mod cred;
 pub mod memory;
 pub mod nats;
+pub mod relay;
 mod seat;
 pub use seat::{EnvelopeSeat, Seat, SeatKind, key_token, read_key_token};
 
@@ -1164,6 +1165,15 @@ pub trait Hub: Send + Sync {
     /// counts its revisions anew, so the watch then ends with an error, whatever they are:
     /// watch and read the document again.
     async fn doc_watch(&self, name: &str) -> Result<Revisions>;
+
+    /// [`Self::doc_watch`] of every document under `prefix`, whole tokens and a last dot
+    /// (`doc.state.task.`): the current value of each, then each write and deletion after
+    /// it, one made later too. All in the order of the writes. One reader on the hub,
+    /// however many documents there are. A document that was already gone at the start can
+    /// be given as deleted.
+    async fn doc_watch_all(&self, _prefix: &str) -> Result<Revisions> {
+        Err(HubError::Invalid("watching a prefix is unsupported".into()))
+    }
 
     /// The names of the documents under `prefix` (`doc.bridge.note.`), in order
     /// (`state_keys`).

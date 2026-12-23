@@ -64,6 +64,10 @@ the command line.
    adaptor's own default limits together, since the adaptor must end its
    CLI itself. It can be staged alone and acts from the next command. A
    refused value leaves the last one in force, which doctor shows.
+   `store_warn_percent` (60) and `store_fail_percent` (85) are from how full
+   the hub's store is doctor warns and fails, see "Health". They go to the
+   hub's host alone, are 1 to 100, and the first is below the second. A
+   figure that `[limits]` does not name stays as it is.
 4. The base is `.local/share/hgl-v3` under the Linux service home, or the
    Mac seat home. Service managers call `bin/<role>` with zero arguments.
    The Linux bridge uses `bin/bridge` for `bridge.<host>` and the bootstrap
@@ -273,6 +277,8 @@ unverified and does not ask it: check it there.
 | builder, tester, deploy | The contract tree of the build is in `.local/share/hgl-v3/contracts`, directories 0700 and files 0600. | |
 | coordinator | The first rules are set, see "First rules". Until then its `pool` row fails. | |
 | forge | The forge answers at `api_base`. | |
+| notifier | The rules' `urgent` has every row that the owner wants, see "The owner's notices". | |
+| console | Its `port` is free on loopback and none of the profile's, see "The owner's page". | |
 
 The installer cannot see what a build holds. Check it in a clone, with
 `git merge-base --is-ancestor <landing commit of the change> <commit of the
@@ -331,6 +337,62 @@ meanwhile, and reads the rows again at each Ready. A new repository also joins
 user, its number is known only then: correct `writer_id` the same way before the
 first task, and in the file of `install landing` too. Until then a Ready is
 refused, and the health check `ready` says why.
+
+**The owner's notices.** The notifier (units/notifier) sends what the rules'
+`urgent` names: a `p1` question, an escalation, a roll-back, a landing that a
+person must look at. One runs in the fleet, on the hub's host. Its settings name
+at least one channel, tried in their order:
+
+```toml
+[program.notifier.settings]
+issue_url = "https://forge.example/owner/{repo}/issues/{n}" # the link of a notice
+[[program.notifier.settings.notify]]
+kind = "slack"                      # or ntfy or email, as units/notifier has them
+webhook_file = "/path/to/slack.url" # 0600, the service login's own
+```
+
+Put the secret in its file first. Stage and doctor neither read nor print it.
+Without one the notifier runs, and its health rows `settings`, `channels` and
+`delivery` say what is missing. It reads its settings again for each notice, so a
+channel changed by a stage with `replace = true` needs no restart.
+
+A hub from before #3782 keeps its rules, which send no escalation. `set` replaces
+the whole list, so give every row. First compare `rules show`: a row of your own
+there has to be in the list too.
+
+```sh
+HGL_AI_HOST_FILE=$v3/operator.toml $v3/bin/hgl-ai rules set urgent '[
+  {"event": "evt.roles.question", "when": {"priority": ["p1"]}},
+  {"event": "evt.watcher.stall", "when": {"kind": ["disk"], "level": ["critical"]}},
+  {"event": "evt.watcher.stall", "when": {"kind": ["ready_stalled"], "on": ["landing"]}},
+  {"event": "evt.coordinator.decision", "when": {"action": ["escalate"], "state": ["applied"]}},
+  {"event": "evt.deploy.rolled_back"},
+  {"event": "evt.receiver.report"}
+]' --reason 'escalations, roll-backs and receiver reports reach the owner (#3782)'
+```
+
+**The owner's page.** The console (units/console) shows the tasks, the health and the
+accounts. One runs in the fleet, on the hub's host. It listens on loopback alone:
+
+```toml
+[program.console.settings]
+port = PORT                         # free, and none of the profile's three
+url = "https://hub.example:PORT"    # the proxy's name for it
+issue_url = "https://forge.example/owner/{repo}/issues/{n}"
+pr_url = "https://forge.example/owner/{repo}/pulls/{n}"
+```
+
+`local` of the profile is not free: `install` refuses while something listens there.
+The private network reaches the page through its own proxy, beside v2's console:
+
+```sh
+tailscale serve --bg --https=PORT PORT
+```
+
+**It has no sign-in yet: whoever the network lets reach that port reads the page.** Never
+give it to `tailscale funnel`. Its key only reads, beside what every service does under
+its own name: it sends no request, although the contracts let the console ask for
+landings, rolls and rules once it has a sign-in (hgl-ai#2403).
 
 `sh real.sh` starts the real programs of this checkout from a stage on a hub of
 their own, with the row above, doctor, the operator's commands, a first review by
@@ -552,6 +614,11 @@ unsupported. The bridge owns admission for each real binding (#2684).
 
 More rows name what would stop or harm a task later:
 
+- `hub store`, on the hub's host: used and limit of the hub's file store, and the two
+  `[limits]` figures in force (#3941). A full store refuses every write, so the services
+  stop. It is read from the hub's monitor port, with no key and no request, and so shows
+  on a full hub too. If the port does not answer, it warns. `doctor --json` has the same
+  row for a program that watches the hub.
 - `test tools`, where the tester is staged. It reads each `tests.toml` on `main` of
   the tree's shared clones, as last fetched, and names each `tool:` that a step for
   this host needs and the launchers' `PATH` does not have, with those steps. The
@@ -757,6 +824,29 @@ fails too, or the run was killed, `/etc/hgl-v3/policy-change` keeps the old rule
 the names of the readers: correct the cause and run the same command again. Until
 then `install landing FILE` refuses. To go back later, give the earlier
 reviewed file the same way.
+
+## A new service on a running hub
+
+A service that is new in this installer, such as the notifier (#3787) or the console
+(#3825), needs a key
+on a hub from before it. Until the hub has it, `doctor` and `stage` of the new
+installer refuse. No v3 service has to stop for it:
+
+1. `install profile` prints the profile of the hub that runs here. Feed it to
+   `install prepare`. It must say `the hub takes new keys by a reload`.
+2. Feed it to `install apply`, then to `install verify`.
+3. Stage and start the service as in "First start beside v2".
+
+Apply writes the key, the definition of the service and the hub's configuration,
+and lets the hub read that again (SIGHUP). The process, its connections and what
+waits on them stay. No reload changes the server's name, so the file keeps it, with
+the generation of the new text beside it. Apply ends once the hub knows every key.
+It waits `reload_seconds` of the profile for that, 30 if not set, and prints the value.
+If it is interrupted, or the hub refuses the reload, repeat it.
+
+This holds only where keys are all that is new. For any other change of the
+configuration, such as a new unit in the contracts or another limit, `prepare`
+names the services that must stop first, and apply restarts the hub.
 
 ## Host changes
 

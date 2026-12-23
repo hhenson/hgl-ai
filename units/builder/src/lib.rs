@@ -69,3 +69,13 @@ mod local_tests;
 pub mod pack;
 pub mod service;
 mod unit;
+
+/// The builder's rights, with one identity or one for each host. The tests state which
+/// and hold for the tree's rows either way (hgl-ai#2680).
+#[cfg(test)]
+fn rights(per_host: bool) -> serde_json::Value {
+    let mut rights: serde_json::Value =
+        toml::from_str(include_str!("../../../contracts/builder/hub.toml")).unwrap();
+    rights["per_host"] = per_host.into();
+    rights
+}

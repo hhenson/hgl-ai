@@ -115,11 +115,10 @@ async fn an_ask_that_the_lander_took_late_needs_no_other_try() {
 async fn a_renewal_waits_for_the_ended_entry_by_the_timer() {
     let (mut p, unit, ctx, answering) = queued(carries).await;
     let first = asked(&p)[0].clone();
-    unrun(&p, 42, MAIN, Some(46)).await;
-    let no = no_gate(42, 46);
+    let no = no_gate(42);
     give(&ctx, &re(&p, no)).await;
     // The ended entry is still listed, and no event tells when it leaves.
-    give(&ctx, &stall(46)).await;
+    due(&p, &ctx, 46).await;
     assert_eq!(asked(&p).len(), 1);
     assert_eq!(health(&ctx).await.0, Level::Ok);
     queue(&p, None).await;
@@ -169,14 +168,48 @@ async fn the_time_to_the_next_try_follows_the_host_file() {
     assert_eq!(at - p.clock.now(), chrono::Duration::seconds(60));
 }
 
+fn fault() -> Reply {
+    let mut fault = Reply::refused("the hub is away");
+    fault.value = Some(json!({"again":true}));
+    fault
+}
+
+#[tokio::test]
+async fn no_other_event_tries_a_fault_again_before_its_time() {
+    let (mut p, unit, ctx, m) = issue_12().await;
+    p.fixtures = p.fixtures.reply("req.lander.land.v1", fault());
+    let _answering = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    let due = listed(&ctx).await["asks"][0]["at"].clone();
+    p.clock.advance(chrono::Duration::seconds(299));
+    for seq in [50, 51] {
+        give(&ctx, &changed(seq)).await;
+        assert_eq!(tries(&p).len(), 1);
+        assert_eq!(listed(&ctx).await["asks"][0]["at"], due);
+        // Still one fault.
+        assert_eq!(health(&ctx).await.0, Level::Ok);
+    }
+    p.clock.advance(chrono::Duration::seconds(1));
+    give(&ctx, &changed(52)).await;
+    assert_eq!(tries(&p).len(), 2);
+    assert_eq!(health(&ctx).await.0, Level::Warn);
+}
+
+#[tokio::test]
+async fn one_fault_after_a_silence_is_no_news() {
+    let (mut p, unit, ctx, _) = unanswered().await;
+    assert_eq!(health(&ctx).await.0, Level::Warn);
+    p.fixtures = p.fixtures.reply("req.lander.land.v1", fault());
+    let _answering = p.answer_requests(&unit).await;
+    p.clock.advance(RETRY);
+    give(&ctx, &watched(&p, &ctx, 1).await[0]).await;
+    assert_eq!(tries(&p).len(), 2);
+    assert_eq!(health(&ctx).await.0, Level::Ok);
+}
+
 #[tokio::test]
 async fn a_fault_of_the_lander_is_tried_again_and_nobody_is_told() {
     let (mut p, unit, ctx, m) = issue_12().await;
-    let fault = || {
-        let mut fault = Reply::refused("the hub is away");
-        fault.value = Some(json!({"again":true}));
-        fault
-    };
     p.fixtures = p.fixtures.reply("req.lander.land.v1", fault());
     let answering = p.answer_requests(&unit).await;
     give(&ctx, &m).await;
@@ -203,6 +236,9 @@ async fn a_fault_of_the_lander_is_tried_again_and_nobody_is_told() {
     ids.sort();
     ids.dedup();
     assert_eq!(ids.len(), 3);
+    // The row keeps one entry for all of them.
+    let known = standing(&ctx).await["refusals"]["asked"].clone();
+    assert_eq!(known.as_object().unwrap().len(), 1, "{known}");
     assert_eq!(decisions(&p, "land").len(), 1);
     assert!(decisions(&p, "escalate").is_empty());
     assert_eq!(listed(&ctx).await["asks"], json!([]));

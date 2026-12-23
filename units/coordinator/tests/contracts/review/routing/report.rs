@@ -536,3 +536,6 @@ async fn a_kept_note_goes_out_once_or_ends_with_the_next_turn() {
         }
     }
 }
+
+#[path = "rerun.rs"]
+mod rerun;

@@ -20,19 +20,22 @@ const RUN_LIMIT: usize = hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES - (64 << 10);
 /// of the build's plan, which readers compare with it.
 const KEPT: [&str; 5] = ["name", "status", "flaky", "selection", "trigger_skip"];
 
-fn fit_result(run: &mut Value) -> Result<()> {
+/// Whether the run fits a message, if need be with only the kept part of its
+/// rows: every suite's identity and outcome, even for verbose recipes.
+fn fit_rows(run: &mut Value) -> Result<bool> {
     if serde_json::to_vec(run)?.len() <= RUN_LIMIT {
-        return Ok(());
+        return Ok(true);
     }
-    // Preserve every suite's identity and outcome even for verbose recipes.
-    if let Some(rows) = run["steps"].as_array_mut() {
-        for row in rows {
-            if let Some(row) = row.as_object_mut() {
-                row.retain(|k, _| KEPT.contains(&k.as_str()));
-            }
+    for row in run["steps"].as_array_mut().into_iter().flatten() {
+        if let Some(row) = row.as_object_mut() {
+            row.retain(|k, _| KEPT.contains(&k.as_str()));
         }
     }
-    if serde_json::to_vec(run)?.len() > RUN_LIMIT {
+    Ok(serde_json::to_vec(run)?.len() <= RUN_LIMIT)
+}
+
+fn fit_result(run: &mut Value) -> Result<()> {
+    if !fit_rows(run)? {
         // A partial list cannot substantiate a verdict. Keep the evidence
         // local and report why the result could not be delivered.
         run["steps"] = json!([]);
@@ -96,7 +99,7 @@ async fn amend(
 /// A step of the job itself. It stops when the run already has an outcome.
 async fn advance(h: &dyn Hub, id: &str, change: impl Fn(&mut Value)) -> Result<Doc> {
     amend(h, id, |r| {
-        ensure!(r["status"] == "running", "ended");
+        ensure!(pending(r), "ended");
         change(r);
         Ok(true)
     })
@@ -323,6 +326,7 @@ mod admission;
 mod hosts;
 #[cfg(test)]
 mod hosts_tests;
+mod line;
 mod nightly;
 mod progress;
 mod publish;
@@ -447,6 +451,7 @@ pub struct Worker {
     lane: Arc<Lane>,
     active: Active,
     slots: Arc<tokio::sync::Semaphore>,
+    line: Arc<tokio::sync::watch::Sender<line::Line>>,
     tasks: KeyLocks,
     queues: KeyLocks,
     // A replacement owns its id from the leader write through creation,
@@ -472,6 +477,7 @@ impl Worker {
             active: Default::default(),
             tasks: Default::default(),
             queues: Default::default(),
+            line: Arc::new(tokio::sync::watch::channel(Default::default()).0),
             slots: Arc::new(tokio::sync::Semaphore::new(slots)),
             intake: Default::default(),
             discovery: Default::default(),
@@ -761,23 +767,6 @@ impl Worker {
             return Ok(());
         }
         let _live = self.lane.live.register(id, d.revision.0)?;
-        let mut started = false;
-        d = amend(h.as_ref(), id, |r| {
-            started = r["status"] == "queued";
-            if started {
-                r["status"] = "running".into();
-                r["starting"] = true.into();
-                r["started_at"] = utc_stamp(h.clock().now()).into();
-            }
-            Ok(started)
-        })
-        .await?;
-        if !started {
-            // Something else took the run on, or ended it.
-            return Ok(());
-        }
-        publish::started(h.as_ref(), &d.value).await?;
-        d = advance(h.as_ref(), id, |r| r["sent_start"] = true.into()).await?;
         let r = &d.value;
         ensure!(r["kind"] != "rehearsal", "rehearsals retired");
         ensure!(self.lane.here.runs(r), "no tester for this platform");
@@ -808,6 +797,10 @@ impl Worker {
             if let Some((leader, how)) =
                 admission::admit(h.as_ref(), &d.value, &name, cancel).await?
             {
+                // Only the answer starts it: until then it waited for the leader.
+                let Some(d) = self.begin(h.as_ref(), id).await? else {
+                    return Ok(());
+                };
                 let own: Summary = serde_json::from_value(d.value)?;
                 let answer = crate::admit::answer(own, &leader, how, h.clock().now());
                 self.finish_job(h, id, Ok(answer)).await;
@@ -815,13 +808,23 @@ impl Worker {
             }
         }
         let r = &d.value;
-        let lock = task(r).map(|t| self.tasks.get(t.to_string()));
+        let of = task(r).map(|t| t.to_string());
+        let lock = of.clone().map(|t| self.tasks.get(t));
+        let turn = self.enter(id, of);
         let _task = match &lock {
-            Some(l) => Some(acquire(l, cancel).await?),
+            Some(l) => Some(self.wait_for(h.as_ref(), id, l, cancel).await?),
             None => None,
         };
-        let _slot = acquire(&self.slots, cancel).await?;
+        if lock.is_some() {
+            turn.step(line::At::Place);
+        }
+        let _slot = self.wait_for(h.as_ref(), id, &self.slots, cancel).await?;
+        turn.step(line::At::Runs);
         ensure!(!cancel.is_cancelled(), "ended");
+        let Some(d) = self.begin(h.as_ref(), id).await? else {
+            return Ok(());
+        };
+        let r = &d.value;
         let lane = self.lane.clone();
         let record = r.clone();
         // Persist ownership before any filesystem work. A missing index
@@ -853,6 +856,29 @@ impl Worker {
         .await;
         self.finish_job(h, id, result).await;
         Ok(())
+    }
+
+    /// A queued run starts: its record says so, and then its event. `None`
+    /// when something else took the run on, or ended it.
+    async fn begin(&self, h: &dyn Hub, id: &str) -> Result<Option<Doc>> {
+        let mut started = false;
+        let d = amend(h, id, |r| {
+            started = r["status"] == "queued";
+            if started {
+                line::clear(r);
+                r["status"] = "running".into();
+                r["starting"] = true.into();
+                r["started_at"] = utc_stamp(h.clock().now()).into();
+            }
+            Ok(started)
+        })
+        .await?;
+        if !started {
+            return Ok(None);
+        }
+        publish::started(h, &d.value).await?;
+        let d = advance(h, id, |r| r["sent_start"] = true.into()).await?;
+        Ok(Some(d))
     }
 
     // A failed write or release is not a new test outcome. Retry the same
@@ -904,10 +930,14 @@ impl Worker {
                 .unwrap()
                 .get(id)
                 .is_some_and(|(c, _)| c.is_cancelled());
+        // What it waited for is no reason of its end.
+        line::clear(&mut r);
         let ended = anyhow::anyhow!("ended");
         let result = if cancelled {
             if let Ok(summary) = result {
-                r["tests"] = json!(crate::summary::bounded(summary).tests);
+                let bounded = crate::summary::bounded(summary);
+                r["tests"] = json!(bounded.tests);
+                r["steps"] = json!(bounded.steps);
             }
             Err(&ended)
         } else {
@@ -965,6 +995,12 @@ impl Worker {
                     r["not_run_cause"] = "no-tester".into()
                 }
                 r["reason"] = reason.into();
+                // The rows are the last ones stated, and nothing runs now.
+                for row in r["steps"].as_array_mut().into_iter().flatten() {
+                    if row["status"] == "running" {
+                        row["status"] = "stopped".into();
+                    }
+                }
             }
         }
         r["ended_at"] = utc_stamp(h.clock().now()).into();

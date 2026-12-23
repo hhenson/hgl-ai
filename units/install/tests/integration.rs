@@ -194,7 +194,7 @@ impl Fixture {
             );
             let admin = Credential::generate("admin").unwrap();
             write(&base.join("nats/admin.cred"), &admin.render());
-            let layout =
+            let mut layout =
                 hgl_ai_kit::testing::layout::Layout::read(Path::new("../../contracts")).unwrap();
             let mut users = vec![];
             for role in [
@@ -210,6 +210,8 @@ impl Fixture {
                 "bridge.one",
                 "deploy",
                 "deploy-agent",
+                "notifier",
+                "console",
                 "receiver",
             ] {
                 let id = if role == "deploy-agent" {
@@ -221,9 +223,22 @@ impl Fixture {
                 write(&creds.join(format!("{role}.cred")), &key.render());
                 users.push((id.to_owned(), key.public_key()));
             }
-            let accounts = layout
-                .render_accounts(&[admin.public_key()], &users)
-                .unwrap();
+            let render = |layout: &hgl_ai_kit::testing::layout::Layout| {
+                let accounts = layout.render_accounts(&[admin.public_key()], &users);
+                accounts.unwrap()
+            };
+            let full = render(&layout);
+            // As the installer has it: the console's key alone sends no request.
+            for request in &mut layout.requests {
+                request.senders.retain(|s| s != "console");
+            }
+            let less = render(&layout);
+            let own = |text: &str| {
+                let line = text.lines().find(|l| l.ends_with("  # console"));
+                line.unwrap().to_owned()
+            };
+            let accounts = full.replace(&own(&full), &own(&less));
+            assert_ne!(accounts, full);
             let body = format!("host: 127.0.0.1\nport: 0\n{accounts}");
             write(
                 &base.join("nats/generation"),
@@ -1248,7 +1263,7 @@ fn doctor_reads_the_bootstrap_stub_before_the_first_stage() {
     let services = rows
         .iter()
         .filter(|r| r["name"].as_str().unwrap().ends_with(" service"));
-    assert_eq!(services.count(), 11);
+    assert_eq!(services.count(), 13);
     assert_eq!(fs::read(&f.file).unwrap(), before);
     // Only the stub that apply wrote is read.
     write(&f.file, "[bridge]\nhost = 'one'\n");

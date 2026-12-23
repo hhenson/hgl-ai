@@ -3,6 +3,7 @@ use hgl_ai_kit::clock::{Clock, UtcClock, utc_stamp};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+mod ask;
 mod child;
 mod close;
 mod endpoint;
@@ -24,6 +25,9 @@ mod review;
 mod run_lock;
 #[cfg(test)]
 mod scripted;
+#[cfg(test)]
+#[path = "../tests/support/service.rs"]
+mod service;
 mod soft_limit;
 mod target;
 mod turn;
@@ -231,6 +235,9 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
         match id {
             "cmd.roles.turn.v2" => vec!["roles".into(), "turn".into()],
             "cmd.roles.note-send.v1" => vec!["note".into(), "send".into()],
+            "cmd.roles.ask.v1" => vec!["ask".into()],
+            "cmd.roles.ask-reply.v1" => vec!["ask".into(), "reply".into()],
+            "cmd.roles.ask-withdraw.v1" => vec!["ask".into(), "withdraw".into()],
             _ => vec![],
         }
     }
@@ -303,8 +310,10 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
             Ok(hgl_ai_kit::command::Done::new(result, ""))
         } else if args.starts_with(&["note".into(), "send".into()]) {
             rt.block_on(note_send::send_in_turn(env, &args[2..], input))
+        } else if args.first().is_some_and(|word| word == "ask") {
+            rt.block_on(ask::send_in_turn(env, &args[1..], input))
         } else {
-            anyhow::bail!("expected roles turn or note send")
+            anyhow::bail!("expected roles turn, note send or ask")
         }
     }
 }

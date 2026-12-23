@@ -1,0 +1,56 @@
+{
+  "env": {
+    "id": "route-again-0137",
+    "kind": "evt.coordinator.decision",
+    "v": 2,
+    "time": "20261223T081501Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "pr": 40,
+      "head": "478ce0807bfbc374b9cf8c0e2bf44376be449701"
+    }
+  },
+  "body": {
+    "trigger": 0,
+    "candidates": [],
+    "state": "applied",
+    "to": null,
+    "rule": "asked",
+    "action": "assign",
+    "reason": "one more turn for the worker it has; the controller: The build that it waited for was refused for a missing step, which is in the recipe now. Ask for it again.",
+    "supersedes": "escalate-idle-impl-demo-12-1",
+    "asked": {
+      "request": "req-again-0137",
+      "seat": {
+        "kind": "control",
+        "name": "controller"
+      }
+    },
+    "worker": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 12
+    },
+    "note": {
+      "stream": "NOTE",
+      "seq": 121400,
+      "id": "note-again-0137",
+      "time": "20261223T081501Z"
+    },
+    "binding": {
+      "worker": {
+        "kind": "worker",
+        "role": "impl",
+        "repo": "demo",
+        "issue": 12
+      },
+      "number": 2,
+      "host": "host-a",
+      "account": "claude-b",
+      "model": "claude-opus-5-5"
+    }
+  }
+}

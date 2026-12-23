@@ -396,6 +396,10 @@ the task waits for a new Ready.
   the forge's, so their clocks must agree. A document from before #3716 has no time of the
   landing: the time of its last write counts. The override `read` states the issue in any
   case.
+- The log names an issue that the landing did not close, and the health check `landed`
+  shows it until the forge shows it closed. That alone is no warning: the pull request
+  may have asked for it. After a restart the check can also show one that was closed
+  and opened again since.
 - If EVT no longer holds some of the events that the start has to read, a landing among
   them may never be closed. The log names the places, and the health check `landed` does
   until the next start: close by hand what landed then and is still open. The place moves
@@ -447,8 +451,8 @@ names another base repository, is not readable.
 A subject is one issue by its full repository name in lower case. The
 issue of the verified binding is the task. Closing issues are those whose
 timeline records this PR as closing them. A candidate that the forge
-answers with 404 is a mention. A comment with no `body` field makes the
-set unknown. `owner` is true only for the login and the verified account
+answers with 404 is a mention. A `PENDING` draft review names none. A
+comment with no `body` field makes the set unknown. `owner` is true only for the login and the verified account
 ID of the configured repository's owner, on every subject.
 
 The label history is `unknown`, never empty, if a page or a record of it
@@ -498,7 +502,10 @@ row of `seen` that does not fit is left out. `whole` is then false, and
 `seen.from` is the greatest `from` left out.
 
 `req.forge.refresh-risk` asks for a fresh attempt. It publishes no event.
-Answers are kept in `doc.forge.refreshed.*`. The document is deleted once
+The service goes on while the forge is read, and one attempt can answer
+several requests. Each answer is kept in `doc.forge.refreshed.<id>` until
+the request's `until`, and then removed. One that has no `until` is removed
+at the next start. The risk document is deleted once
 the PR is closed and the task's issue is closed or no task is bound.
 
 ```toml
@@ -665,8 +672,9 @@ The reason for a refusal reaches the lander from `pre-receive`. If a change come
 after that check, it is certain only in the forge's log.
 
 Limits:
-- The hub has no `receiver` identity yet. Its contract file is a change of its
-  own, and live landing stays closed until then.
+- `contracts/receiver/hub.toml` defines the `receiver` identity and its rights. Each
+  hub must also have its key deployed (`units/install/README.md`). Live landing stays
+  closed until then.
 - Event subjects name no repository. An event of any other task on a bound
   subject refuses the attempt, and the lander tries again.
 - If a process that holds the locks is killed (SIGKILL) between the check and
@@ -697,7 +705,9 @@ The scan uses numbered pages at the configured API base and restarts
 from page one if the listing changes. `doc.forge.open.*` names each issue
 and PR that was last published open. The scan also reads those absent from
 the open list, so a close or merge during downtime is published once. It
-does the same for a PR that only a create claim names. An item that the
+does the same for a PR that only a create claim names. For an open PR whose
+base is not `main_branch` it also states `pull-request-edited` with
+`base_changed` true, unless that edit is already published (#3744). An item that the
 forge no longer has is dropped with a warning. Webhooks read current fields even
 on closed items. Open and reopen deliveries include current labels in the
 same batch when the corresponding label subscription is enabled.

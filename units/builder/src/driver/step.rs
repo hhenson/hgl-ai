@@ -37,6 +37,8 @@ pub(super) struct Completion {
     pub summary: StepSummary,
     pub parsed: Parsed,
     pub unreachable: bool,
+    /// The command passed, and an artifact of it was left out. Another run changes nothing.
+    pub left_out: bool,
 }
 
 impl Completion {
@@ -50,6 +52,22 @@ impl Completion {
         };
         self.summary.reason =
             Some("retry refused: tracked inputs changed or could not be verified".into());
+    }
+
+    /// Add `why` there is no result of a retry to this result of the first attempt.
+    fn no_retry(&mut self, why: &str) {
+        let reason = &mut self.summary.reason;
+        let failed = reason.take().map(|r| format!("{r}; ")).unwrap_or_default();
+        *reason = Some(format!("{failed}{why}"));
+    }
+
+    /// The first attempt's failure stands when a stop cuts off its retry. Only a stop of
+    /// the whole build leaves the step without a verdict.
+    fn retry_stopped(&mut self, build: bool) {
+        if build {
+            self.summary.status = StepStatus::Stopped;
+        }
+        self.no_retry("the retry was stopped");
     }
 }
 
@@ -193,17 +211,7 @@ impl StepContext<'_> {
                 (o.under.clone(), o.all.clone())
             });
         if cold {
-            env.retain(|(k, _)| {
-                let key = k.to_ascii_uppercase();
-                !key.starts_with("SCCACHE_")
-                    && !matches!(
-                        key.as_str(),
-                        "RUSTC_WRAPPER"
-                            | "RUSTC_WORKSPACE_WRAPPER"
-                            | "CARGO_BUILD_RUSTC_WRAPPER"
-                            | "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"
-                    )
-            });
+            env.retain(|(k, _)| !crate::cache::sets_rust_wrapper(k));
         }
         env.push((CHANGED_ENV.into(), under));
         env.push((CHANGED_ALL_ENV.into(), all));
@@ -317,11 +325,13 @@ impl StepContext<'_> {
         retrying: impl FnOnce(),
     ) -> Completion {
         let cancel = &cancel.for_worker(self.build_stop);
+        let build_stopped = || self.build_stop.is_cancelled();
         let mut versions = BTreeSet::new();
         let run = self.exec.run_step(self.ws, &spec, &self.log(step), cancel);
         let mut first = self.finish(step, &spec, st.clone(), cancel, &mut versions, run);
         if first.summary.status != StepStatus::Fail
             || first.summary.limit.is_some()
+            || first.left_out
             || cancel.is_cancelled()
         {
             return first;
@@ -329,14 +339,20 @@ impl StepContext<'_> {
         // Verification and the second execution share a fresh attempt budget.
         retrying();
         if cancel.is_cancelled() {
+            first.no_retry("the retry was stopped");
             return first;
         }
         let started = Instant::now();
         if let Err(check) = self.verify_retry(&spec, cancel, started) {
-            first.verification_failed(*check);
+            if check.stopped && !check.unreachable {
+                first.retry_stopped(build_stopped());
+            } else {
+                first.verification_failed(*check);
+            }
             return first;
         }
         if cancel.is_cancelled() {
+            first.no_retry("the retry was stopped");
             return first;
         }
         // Keep STEP.log as the source of final diagnostic ranges for old clients.
@@ -365,20 +381,24 @@ impl StepContext<'_> {
             .error
             .as_ref()
             .filter(|_| run.launched.is_none() && !run.unreachable);
-        if run.exit.is_none() && (run.stopped || run.limit.is_some() || refused.is_some()) {
-            // A launch refused after rotation is not a second execution.
+        // A stopped retry has no result either, even where cap reports its exit.
+        let stopped = run.stopped && !run.unreachable;
+        if stopped || run.exit.is_none() && (run.limit.is_some() || refused.is_some()) {
+            // The first attempt is the step's result, so STEP.log is its log again.
             if saved && let Err(e) = std::fs::rename(&earlier, self.log(step)) {
                 first.summary.reason = Some(format!("could not restore the first log: {e}"));
                 return first;
             }
-            first.summary.limit = run.limit.map(String::from);
-            if run.stopped {
-                first.summary.status = StepStatus::Stopped;
-                first.summary.reason = Some("stopped before retry".into());
+            if !saved {
+                let _ = std::fs::remove_file(self.log(step));
+            }
+            let result = &mut first.summary;
+            result.limit = run.limit.map(String::from);
+            if stopped {
+                result.wall_ms = result.wall_ms.saturating_add(run.wall.as_millis() as u64);
+                first.retry_stopped(build_stopped());
             } else if let Some(error) = refused {
-                let failed = first.summary.reason.take();
-                let failed = failed.map(|r| format!("{r}; ")).unwrap_or_default();
-                first.summary.reason = Some(format!("{failed}the retry could not start: {error}"));
+                first.no_retry(&format!("the retry could not start: {error}"));
             }
             return first;
         }
@@ -395,6 +415,7 @@ impl StepContext<'_> {
                     },
                     parsed: first.parsed,
                     unreachable: false,
+                    left_out: false,
                 };
             }
             for path in &mut failed.artifacts {
@@ -460,6 +481,7 @@ impl StepContext<'_> {
                 summary: st,
                 parsed: Parsed::default(),
                 unreachable: true,
+                left_out: false,
             };
         }
         st.exit = r.exit;
@@ -500,18 +522,23 @@ impl StepContext<'_> {
         };
         // Artifacts, then the parse (which may read XML reports among them).
         let mut reports: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut left_out = false;
         if !step.artifacts.is_empty() {
             let dest = log_dir.join("artifacts").join(&step.name);
             let mut spent = crate::exec::Spent::default();
+            let mut all = crate::exec::Collected::default();
+            let limit = self.opts.artifact_limit.get();
             let mut collect = |seen: &mut BTreeSet<(PathBuf, String)>, kept: &[PathBuf]| {
                 let target = crate::exec::ArtifactTarget {
                     dir: &dest,
                     kept,
                     spent: &mut spent,
                     seen,
+                    limit,
                 };
-                let files = exec.collect(ws, &step.cwd, &step.artifacts, &spec.env, target, cancel);
-                let named = files.into_iter().map(|p| {
+                let got = exec.collect(ws, &step.cwd, &step.artifacts, &spec.env, target, cancel);
+                all.also(got.left_out);
+                let named = got.files.into_iter().map(|p| {
                     let rel = p.strip_prefix(log_dir).unwrap_or(&p).display().to_string();
                     (rel, p)
                 });
@@ -533,6 +560,20 @@ impl StepContext<'_> {
                 let mut written = versions.difference(&earlier).cloned().collect();
                 let left = collect(&mut written, &kept).into_iter().map(|(rel, _)| rel);
                 st.artifacts.extend(left);
+            }
+            // The next unit to need the file could not tell why it is not there. A step
+            // that has failed says so too, beside its own reason.
+            if let Some(why) = all.why()
+                && matches!(st.status, StepStatus::Pass | StepStatus::Fail)
+            {
+                left_out = st.status == StepStatus::Pass;
+                st.status = StepStatus::Fail;
+                let own = st
+                    .reason
+                    .take()
+                    .map(|r| format!("{r}; "))
+                    .unwrap_or_default();
+                st.reason = Some(own + &why);
             }
         }
         let bytes = read_log(&log);
@@ -561,6 +602,7 @@ impl StepContext<'_> {
             summary: st,
             parsed,
             unreachable: false,
+            left_out,
         }
     }
 }

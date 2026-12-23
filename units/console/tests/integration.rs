@@ -1,0 +1,328 @@
+#![cfg(feature = "integration")]
+//! The real program on a live JetStream hub, with the reads that its `unit.toml` gives it.
+//! The contracts' examples play the other units.
+
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpStream,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::Arc,
+    time::Duration,
+};
+
+use hgl_ai_kit::{
+    Hub, UtcClock,
+    testing::{
+        hub_process::OwnedDir,
+        layout::{LaidOut, Layout},
+    },
+};
+use serde_json::{Map, Value, json};
+
+#[path = "support/inputs.rs"]
+mod inputs;
+use inputs::CONTRACTS;
+#[path = "integration/answer.rs"]
+mod answer;
+#[path = "integration/signin.rs"]
+mod signin;
+
+const GUARD: Duration = Duration::from_secs(60);
+
+struct Daemon(Child);
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The unit's program: in the pack's `bin/` where this test runs from its `tests/`.
+fn program() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap();
+    if dir.ends_with("tests") {
+        dir.with_file_name("bin").join("hgl-ai-console")
+    } else {
+        env!("CARGO_BIN_EXE_hgl-ai-console").into()
+    }
+}
+
+fn layout() -> Layout {
+    let hubs = CONTRACTS
+        .iter()
+        .filter(|(name, _)| name.ends_with("/hub.toml"))
+        .map(|(name, text)| (name.clone(), text.clone()))
+        .collect::<Vec<_>>();
+    let unit = (
+        "console/unit.toml".to_owned(),
+        include_str!("../unit.toml").to_owned(),
+    );
+    let layout = Layout::from_files(&hubs).unwrap();
+    layout.with_units(&[unit]).unwrap()
+}
+
+/// The good examples of a contract, by their file's name.
+fn examples(contract: &str) -> impl Iterator<Item = (String, Value)> {
+    let unit = contract.split('.').nth(1).unwrap();
+    let dir = format!("{unit}/{contract}.examples/ok/");
+    CONTRACTS.iter().filter_map(move |(name, text)| {
+        let file = name.strip_prefix(&dir)?.strip_suffix(".json")?;
+        Some((file.to_owned(), serde_json::from_str(text).unwrap()))
+    })
+}
+
+fn ask(address: &str, path: &str, host: &str) -> (u16, BufReader<TcpStream>) {
+    let mut stream = TcpStream::connect(address).unwrap();
+    // A hang guard: the page has a beat each second.
+    stream.set_read_timeout(Some(GUARD)).unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut status = 0;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        if let Some(rest) = line.strip_prefix("HTTP/1.1 ") {
+            status = rest[..3].parse().unwrap();
+        }
+        if line.trim_end().is_empty() {
+            return (status, reader);
+        }
+    }
+}
+
+fn body(address: &str, path: &str) -> (u16, String) {
+    let (status, mut reader) = ask(address, path, address);
+    let mut text = String::new();
+    reader.read_to_string(&mut text).unwrap();
+    (status, text)
+}
+
+/// The page's data, kept as the page keeps it, over one connection.
+struct Page {
+    lines: BufReader<TcpStream>,
+    docs: Map<String, Value>,
+    status: Value,
+}
+
+impl Page {
+    fn open(address: &str) -> Self {
+        let (status, lines) = ask(address, "/api/live", address);
+        assert_eq!(status, 200);
+        Self {
+            lines,
+            docs: Map::new(),
+            status: Value::Null,
+        }
+    }
+
+    /// Take updates until `done`. Each is waited for, and a beat comes in between.
+    fn until(&mut self, done: impl Fn(&Self) -> bool) {
+        while !done(self) {
+            let mut line = String::new();
+            assert!(self.lines.read_line(&mut line).unwrap() > 0, "it ended");
+            let Some(data) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            let mut update: Value = serde_json::from_str(data).unwrap();
+            if update["status"].is_object() {
+                self.status = update["status"].take();
+            }
+            if let Value::Object(docs) = update["docs"].take() {
+                self.docs.extend(docs);
+                self.docs.retain(|_, doc| !doc.is_null());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
+    let units = [
+        "console", "state", "rules", "builder", "tester", "deploy", "usage", "owner",
+    ];
+    let live = LaidOut::start(&layout(), &units).await;
+    let connect = |who: &'static str| live.connect(who, Arc::new(UtcClock));
+    let state = connect("state").await.unwrap();
+    let rules = connect("rules").await.unwrap();
+    let mut tasks = Map::new();
+    for (file, task) in examples("doc.state.task.v1") {
+        let name = format!("doc.state.task.demo.{file}");
+        state.doc_create(&name, task.clone()).await.unwrap();
+        tasks.insert(name, task);
+    }
+    assert!(tasks.len() > 20);
+    let (_, fleet) = examples("doc.rules.v2")
+        .find(|(n, _)| n == "fleet")
+        .unwrap();
+    rules
+        .doc_create("doc.rules.rules", fleet.clone())
+        .await
+        .unwrap();
+    let (_, timeline) = examples("doc.state.timeline.v1")
+        .find(|(n, _)| n == "assigned-and-coding")
+        .unwrap();
+    let name = "doc.state.timeline.demo.v3-building";
+    state.doc_create(name, timeline.clone()).await.unwrap();
+
+    // What health and accounts read. A build or a run that has ended is not shown.
+    let mut others = Map::new();
+    for (of, contract) in [
+        ("doc.state.host", "doc.state.host.v1"),
+        ("doc.state.thread", "doc.state.thread.v2"),
+        ("doc.deploy.host", "doc.deploy.host.v1"),
+        ("doc.builder.build", "doc.builder.build.v2"),
+        ("doc.tester.run", "doc.tester.run.v2"),
+        ("doc.usage.account", "doc.usage.account.v1"),
+        ("doc.owner.thread", "doc.owner.thread.v1"),
+    ] {
+        let unit = of.split('.').nth(1).unwrap();
+        let hub = live.connect(unit, Arc::new(UtcClock)).await.unwrap();
+        let before = others.len();
+        for (file, mut doc) in examples(contract) {
+            let name = format!("{of}.{file}");
+            hub.doc_create(&name, doc.clone()).await.unwrap();
+            // Of a question's thread the page is not given who answered.
+            if contract == "doc.owner.thread.v1" {
+                let said = doc["messages"].as_array_mut().into_iter().flatten();
+                for said in said.filter_map(Value::as_object_mut) {
+                    said.retain(|field, _| field != "user" && field != "handle");
+                }
+                if let Some(answer) = doc.get_mut("answer").and_then(Value::as_object_mut) {
+                    answer.retain(|field, _| field != "user" && field != "handle");
+                }
+            }
+            // Of a thread only the title is shown.
+            if contract == "doc.state.thread.v2" {
+                if let Some(title) = doc["issue_text"].get("title") {
+                    others.insert(name, json!({ "issue_text": { "title": title } }));
+                }
+                continue;
+            }
+            let status = doc["status"].as_str();
+            if status.is_none_or(|s| ["queued", "paused", "running"].contains(&s)) {
+                others.insert(name, doc);
+            }
+        }
+        assert!(others.len() > before, "{of}");
+    }
+
+    let dir = OwnedDir::new("console").unwrap();
+    let key = dir.path().join("console.nk");
+    fs::write(&key, live.credential("console").render()).unwrap();
+    let settings = dir.path().join("host.toml");
+    let write = |hours: u32| {
+        let text = format!(
+            "[console]\nport = 0\n[console.hub]\nurl = {:?}\ncredential = {key:?}\n\
+             [console.tuning]\nlanded_hours = {hours}\nhub_check_seconds = 1\nbeat_seconds = 1\n",
+            live.url()
+        );
+        fs::write(&settings, text).unwrap();
+    };
+    write(720);
+    let mut daemon = Daemon(
+        Command::new(program())
+            .env("HGL_AI_HOST_FILE", &settings)
+            .args(["serve"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut said = String::new();
+    let mut stdout = BufReader::new(daemon.0.stdout.take().unwrap());
+    stdout.read_line(&mut said).unwrap();
+    let address = (said.trim_end())
+        .strip_prefix("the page is at http://")
+        .and_then(|rest| rest.strip_suffix('/'))
+        .expect(&said)
+        .to_owned();
+
+    // The page's data are the documents.
+    let mut page = Page::open(&address);
+    page.until(|p| {
+        let sources = p.status["sources"].as_object();
+        sources.is_some_and(|s| s.values().all(Value::is_null))
+    });
+    let order = json!({ "queue_priority": fleet["queue_priority"] });
+    assert_eq!(page.docs.remove("doc.rules.rules"), Some(order));
+    let (shown, rest): (Map<_, _>, Map<_, _>) =
+        (page.docs.clone().into_iter()).partition(|(name, _)| name.starts_with("doc.state.task."));
+    assert_eq!(shown, tasks);
+    // Of these the page is given some fields, each as it is in the document.
+    assert!(rest.keys().eq(others.keys()), "{:?}", rest.keys());
+    for (name, doc) in &rest {
+        let doc = doc.as_object().unwrap();
+        assert!(!doc.is_empty(), "{name}");
+        for (field, value) in doc {
+            assert_eq!(value, &others[name][field], "{name} {field}");
+        }
+    }
+    assert_eq!(page.status["refused"], json!([]));
+
+    // A change, a new task and a deletion come over the same connection.
+    let building = "doc.state.task.demo.v3-building";
+    let doc = state.doc_get(building).await.unwrap().unwrap();
+    let mut changed = doc.value.clone();
+    changed["round"] = json!(7);
+    state
+        .doc_update(building, changed.clone(), doc.revision)
+        .await
+        .unwrap();
+    page.until(|p| p.docs[building] == changed);
+    let new = "doc.state.task.demo.2500";
+    let at = state.doc_create(new, changed).await.unwrap();
+    page.until(|p| p.docs.contains_key(new));
+    state.doc_delete(new, at).await.unwrap();
+    page.until(|p| !p.docs.contains_key(new));
+
+    // A setting is taken without a restart, and the page has the value in force.
+    write(48);
+    page.until(|p| p.status["landed_hours"] == 48);
+
+    let (status, text) = body(&address, "/api/timeline/demo.v3-building");
+    let rows: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!((status, &rows["rows"]), (200, &timeline["rows"]));
+    assert_eq!(rows["no_reviews"], Value::Null);
+    assert_eq!(body(&address, "/api/timeline/demo.none").0, 404);
+    for (path, holds) in [
+        ("/", "app.js"),
+        ("/app.js", "model.js"),
+        ("/model.js", "export function tasks"),
+    ] {
+        let (status, text) = body(&address, path);
+        assert!(status == 200 && text.contains(holds), "{path}");
+    }
+    assert_eq!(ask(&address, "/", "other.example").0, 421);
+
+    // It says so when it has lost the hub, and keeps what it knew.
+    let known = page.docs.clone();
+    drop(live);
+    page.until(|p| p.status["lost"].is_string());
+    assert_eq!(page.docs, known);
+}
+
+/// The words and the order of the page, in node, on the files as they are embedded.
+#[test]
+fn the_pages_own_tests() {
+    let dir = OwnedDir::new("console-web").unwrap();
+    for (name, text) in [
+        ("model.js", include_str!("../web/model.js")),
+        ("model.test.mjs", include_str!("model.test.mjs")),
+        ("package.json", r#"{ "type": "module" }"#),
+    ] {
+        fs::write(dir.path().join(name), text).unwrap();
+    }
+    let run = Command::new("node")
+        .args(["--test", "model.test.mjs"])
+        .current_dir(dir.path())
+        .output()
+        .expect("node");
+    let text = String::from_utf8_lossy(&run.stdout);
+    assert!(run.status.success(), "{text}");
+}

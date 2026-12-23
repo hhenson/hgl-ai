@@ -18,9 +18,8 @@ mod tree;
 
 use super::launch::Launcher;
 use super::{
-    ARTIFACT_FILES, ARTIFACT_LIMIT, Cancel, CargoPaths, Checkout, Executor, HostError, HostOps,
-    Out, Prep, Probe, StepRun, StepSpec, Takeover, Unremoved, Workspace, checkout, expand_vars,
-    remove_job, wildcard,
+    Cancel, CargoPaths, Checkout, Executor, HostError, HostOps, Out, Prep, Probe, StepRun,
+    StepSpec, Takeover, Unremoved, Workspace, checkout, expand_vars, remove_job, wildcard,
 };
 
 pub struct Local {
@@ -108,7 +107,7 @@ impl Local {
         self
     }
 
-    /// Let steps read the directories of these programs (checks, the compiler wrapper).
+    /// Let steps read the directories of these programs (checks).
     pub(crate) fn programs(mut self, programs: impl IntoIterator<Item = PathBuf>) -> Self {
         self.programs = programs.into_iter().collect();
         self
@@ -1135,6 +1134,16 @@ fn direct_step(ws: &Workspace, step: &StepSpec) -> Command {
     if step.env.iter().any(|(k, _)| k == ccache::TOOL_ENV) {
         ccache::clear_inherited(&mut cmd);
     }
+    // The builder's own environment gives a step no compiler wrapper: its server
+    // would run what the step names outside the sandbox (hgl-ai#3101).
+    for key in crate::cache::RUST_WRAPPERS {
+        cmd.env_remove(key);
+    }
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(crate::cache::sets_rust_wrapper) {
+            cmd.env_remove(key);
+        }
+    }
     if ws.job.is_some() {
         // An old service drop-in can pin a different release. Match the
         // env -i launchers and accept only the job's explicit values.
@@ -1152,6 +1161,28 @@ fn direct_step(ws: &Workspace, step: &StepSpec) -> Command {
 }
 
 /// Pin the root and each directory before enumerating or opening an artifact.
+/// Publish only a complete regular file. Replacing a destination name atomically also
+/// avoids following a pre-existing destination symlink.
+fn copy_artifact(
+    file: std::fs::File,
+    meta: &std::fs::Metadata,
+    dest: &Path,
+    to: &Path,
+    budget: u64,
+) -> std::io::Result<u64> {
+    use std::{io::Read as _, os::unix::fs::PermissionsExt};
+    std::fs::create_dir_all(dest)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dest)?;
+    let bytes = std::io::copy(&mut file.take(budget.saturating_add(1)), &mut tmp)?;
+    if bytes > budget {
+        return Err(std::io::Error::other("it grew over the limit meanwhile"));
+    }
+    let permissions = std::fs::Permissions::from_mode(meta.permissions().mode() & 0o777);
+    tmp.as_file().set_permissions(permissions)?;
+    tmp.persist(to)?;
+    Ok(bytes)
+}
+
 fn artifact_directory(ws: &Workspace, dir: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
     use rustix::fs::{Mode, OFlags, open, openat};
     let roots = [&ws.src, &ws.build, &ws.tmp];
@@ -1749,11 +1780,11 @@ cargo fetch --offline --locked --target "$host""#;
         env: &[(String, String)],
         target: super::ArtifactTarget<'_>,
         cancel: &Cancel,
-    ) -> Vec<PathBuf> {
+    ) -> super::Collected {
         use std::os::unix::fs::MetadataExt;
         let dest = target.dir;
         let base = Path::new(&ws.src).join(cwd);
-        let mut out = Vec::new();
+        let mut out = super::Collected::default();
         for p in patterns {
             let p = expand_vars(p, env);
             let full = if Path::new(&p).is_absolute() {
@@ -1771,30 +1802,43 @@ cargo fetch --offline --locked --target "$host""#;
             let Ok(entries) = rustix::fs::Dir::read_from(&directory) else {
                 continue;
             };
-            let mut names: Vec<_> = entries
-                .flatten()
-                .filter_map(|entry| {
-                    let name = entry.file_name().to_str().ok()?;
-                    (name != "." && name != ".." && wildcard(&pat, name)).then(|| name.to_owned())
-                })
-                .collect();
+            let mut names = Vec::new();
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy();
+                if name == "." || name == ".." || !wildcard(&pat, &name) {
+                    continue;
+                }
+                match entry.file_name().to_str() {
+                    Ok(name) => names.push(name.to_owned()),
+                    Err(_) => out.leave(&name, "has a name that is not UTF-8"),
+                }
+            }
             names.sort();
             for n in names {
                 if cancel.is_cancelled() {
                     return out;
                 }
                 use rustix::fs::{Mode, OFlags, openat};
-                use std::io::Read as _;
-                let Ok(fd) = openat(
+                let opened = openat(
                     &directory,
                     n.as_str(),
                     OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
                     Mode::empty(),
-                ) else {
-                    continue;
+                )
+                .map(std::fs::File::from)
+                .map_err(std::io::Error::from)
+                .and_then(|file| file.metadata().map(|meta| (file, meta)));
+                let (file, meta) = match opened {
+                    Ok(opened) => opened,
+                    Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                        out.leave(&n, super::NOT_REGULAR);
+                        continue;
+                    }
+                    Err(e) => {
+                        out.leave(&n, format!("could not be opened: {e}"));
+                        continue;
+                    }
                 };
-                let file = std::fs::File::from(fd);
-                let Ok(meta) = file.metadata() else { continue };
                 let version = format!(
                     "{}:{}:{}:{}:{}",
                     meta.dev(),
@@ -1807,36 +1851,27 @@ cargo fetch --offline --locked --target "$host""#;
                     continue;
                 }
                 let to = dest.join(&n);
-                let budget = ARTIFACT_LIMIT.saturating_sub(target.spent.bytes);
-                // The copy limit must not truncate the first attempt's inventory.
-                if target.spent.files >= ARTIFACT_FILES
-                    || !meta.is_file()
-                    || meta.len() > budget
-                    || target.keeps(&to)
-                {
+                if target.keeps(&to) {
                     continue;
                 }
-                if std::fs::create_dir_all(dest).is_err() {
+                if !meta.is_file() {
+                    out.leave(&n, super::NOT_REGULAR);
                     continue;
                 }
-                // Publish only a complete regular file. Replacing a destination name
-                // atomically also avoids following a pre-existing destination symlink.
-                let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dest) else {
-                    continue;
+                let budget = match target.room(meta.len()) {
+                    Ok(budget) => budget,
+                    Err(why) => {
+                        out.leave(&n, why);
+                        continue;
+                    }
                 };
-                let Ok(bytes) = std::io::copy(&mut file.take(budget + 1), &mut tmp) else {
-                    continue;
-                };
-                use std::os::unix::fs::PermissionsExt;
-                let permissions =
-                    std::fs::Permissions::from_mode(meta.permissions().mode() & 0o777);
-                if bytes <= budget
-                    && tmp.as_file().set_permissions(permissions).is_ok()
-                    && tmp.persist(&to).is_ok()
-                {
-                    target.spent.files += 1;
-                    target.spent.bytes += bytes;
-                    out.push(to);
+                match copy_artifact(file, &meta, dest, &to, budget) {
+                    Ok(bytes) => {
+                        target.spent.files += 1;
+                        target.spent.bytes += bytes;
+                        out.files.push(to);
+                    }
+                    Err(e) => out.leave(&n, format!("could not be copied: {e}")),
                 }
             }
         }
@@ -2904,6 +2939,10 @@ touch "$TMPDIR/proof""#
             assert!(explicit.get_envs().any(
                 |(name, value)| name == key && value == Some(std::ffi::OsStr::new("selected"))
             ));
+        }
+        let cmd = direct_step(&ws, &step);
+        for key in crate::cache::RUST_WRAPPERS {
+            assert!(cmd.get_envs().any(|(k, v)| k == key && v.is_none()));
         }
         step.env.push(("CCACHE_MAXSIZE".into(), "32G".into()));
         assert!(

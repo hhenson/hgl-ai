@@ -1,4 +1,14 @@
 use super::*;
+
+/// State whose result the run waits for. It runs nothing itself, so it has no
+/// position. The wait goes on without the statement.
+async fn wait_on(h: &dyn Hub, id: &str, other: &str) {
+    let why = format!("waits for test run {other} of the same build");
+    if let Err(e) = line::state(h, id, None, &why).await {
+        tracing::warn!(%id, %e, "could not state what the run waits for");
+    }
+}
+
 pub(super) async fn admit(
     h: &dyn Hub,
     r: &Value,
@@ -25,6 +35,7 @@ pub(super) async fn admit(
             {
                 crate::build::check_build_id(next)?;
                 ensure!(seen.insert(next.to_owned()), "invalid replacement chain");
+                wait_on(h, id, next).await;
                 let mut watch = h.doc_watch(&key(next)).await?;
                 tokio::select! {
                     v=watch.next()=>d=v.context("replacement disappeared")??,
@@ -35,6 +46,7 @@ pub(super) async fn admit(
                 && (d.value["fingerprint"].is_null() || d.value["fingerprint"] == name)
             {
                 attached = Some(d.name.clone());
+                wait_on(h, id, field(&d.value, "id")?).await;
                 let mut watch = h.doc_watch(&d.name).await?;
                 while pending(&d.value) {
                     tokio::select! {

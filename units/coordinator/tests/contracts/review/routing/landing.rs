@@ -10,7 +10,8 @@ pub(super) fn lands() -> Dispatch {
 /// The repositories' rows, with these settings of v2's ways to land.
 fn lands_with(v2: Value) -> Dispatch {
     let mut gate = json!({"review_receipt":false,"tiers":{"3":{"review_receipt":true}},
-        "tier3_paths":["sensitive/"],"owner_bar":true,"signoff_paths":["design/"]});
+        "tier3_paths":["sensitive/"],"owner_bar":true,"signoff_paths":["design/"],
+        "units":{"repository":{"verdicts":["linux-x86_64"]}}});
     gate.as_object_mut()
         .unwrap()
         .extend(v2.as_object().unwrap().clone());
@@ -86,44 +87,19 @@ fn refusal(seq: u64, failure: &str, kind: &str, retry: bool) -> Message {
     m.body["main"] = json!(MAIN);
     m
 }
-/// The gate's one build was not run. A stall at `reported` will name it.
-fn no_gate(seq: u64, reported: u64) -> Message {
+/// The gate's one build was not run.
+fn no_gate(seq: u64) -> Message {
     let mut m = refusal(seq, "build_not_run", "BLOCKED", false);
-    m.body["ids"] = json!([build(reported)]);
+    m.body["ids"] = json!([build(seq)]);
     m
 }
-/// The one build that the gate of this report lacked.
 fn build(seq: u64) -> String {
     format!("20261218-{seq:06}-0c1d2e")
 }
-/// State has folded the PR through this place. Its gate on `main` lacks the
-/// build that a stall at `reported` will name, if it lacks any.
-async fn unrun(p: &Player, through: u64, main: &str, reported: Option<u64>) {
-    let mut doc = json!({"repo":"demo","number":40,"head":HEAD,"task":{"repo":"demo","issue":12},
-        "gate_main":main,"folded":{"place":through,"id":format!("event-{through}")}});
-    if let Some(seq) = reported {
-        doc["waits"] = json!({"on":"gate","since":"20261218T164107Z","result":"not-run","main":main,
-            "platforms":[{"work":"build","platform":"linux-arm64","id":build(seq),"reason":"no builder"}]});
-    }
-    let (hub, key) = (p.connect("state"), "doc.state.pr.demo.40");
-    match hub.doc_get(key).await.unwrap() {
-        Some(d) => hub.doc_update(key, doc, d.revision).await.unwrap(),
-        None => hub.doc_create(key, doc).await.unwrap(),
-    };
-}
-fn stall(seq: u64) -> Message {
-    let mut m = event(
-        "watcher/evt.watcher.stall.v1.examples/ok/not-run-wait-gate",
-        seq,
-    );
-    m.env.about = status(seq, MAIN).env.about;
-    m.body["repo"] = json!("demo");
-    m.body["pr"] = json!(40);
-    m.body["head"] = json!(HEAD);
-    m.body["main"] = json!(MAIN);
-    m.body["platforms"] = json!(["linux-arm64"]);
-    m.body["ids"] = json!([build(seq)]);
-    m
+/// The first wait of a gate that was not run is over, and an event comes.
+async fn due(p: &Player, ctx: &Ctx, seq: u64) {
+    p.clock.advance(chrono::Duration::seconds(60));
+    give(ctx, &changed(seq)).await;
 }
 fn dropped(seq: u64) -> Message {
     let mut m = event("common/override-record.v1.examples/ok/rewrite-done", seq);
@@ -450,12 +426,13 @@ async fn an_entry_that_vanishes_waits_for_the_event_that_says_why() {
     let (mut p, unit, ctx, _a) = queued(carries).await;
     // The lander empties its queue before the drop's event is out.
     queue(&p, None).await;
-    for m in [changed(42), status(43, MAIN), stall(44), changed(45)] {
+    for m in [changed(42), status(43, MAIN), changed(45)] {
         give(&ctx, &m).await;
         assert_eq!(asked(&p).len(), 1, "{}", m.env.kind);
     }
     give(&ctx, &re(&p, dropped(46))).await;
-    for m in [stall(47), ready(48, HEAD, Some(40)), changed(49)] {
+    p.clock.advance(RETRY);
+    for m in [ready(48, HEAD, Some(40)), changed(49)] {
         give(&ctx, &m).await;
     }
     assert_eq!(asked(&p).len(), 1);
@@ -477,7 +454,6 @@ async fn a_drop_ends_a_renewal_that_waits_for_its_review() {
     })
     .await;
     give(&ctx, &changed(42)).await;
-    give(&ctx, &stall(43)).await;
     assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2));
     let drop = re(&p, dropped(44));
     queue(&p, None).await;
@@ -514,11 +490,10 @@ async fn an_answer_about_another_ask_changes_nothing_here() {
         let (p, _, ctx, _a) = queued(carries).await;
         let first = asked(&p)[0].env.id.clone();
         if about == "the ended step" {
-            unrun(&p, 41, MAIN, Some(42)).await;
-            let ended = no_gate(41, 42);
+            let ended = no_gate(41);
             give(&ctx, &re(&p, ended)).await;
             queue(&p, None).await;
-            give(&ctx, &stall(42)).await;
+            due(&p, &ctx, 42).await;
             assert_eq!(asked(&p).len(), 2);
             queue(&p, asked(&p).last()).await;
             give(&ctx, &names(m, &first)).await;
@@ -549,10 +524,10 @@ async fn a_renewal_with_a_lost_reply_asks_for_one_request() {
     let (p, _, ctx, a) = queued(carries).await;
     let first = asked(&p)[0].clone();
     drop(a);
-    unrun(&p, 42, MAIN, Some(46)).await;
-    give(&ctx, &re(&p, no_gate(42, 46))).await;
+    give(&ctx, &re(&p, no_gate(42))).await;
+    p.clock.advance(chrono::Duration::seconds(60));
     // The ended ask has yet to leave the queue: do not stand in it again.
-    let again = stall(46);
+    let again = changed(46);
     give(&ctx, &again).await;
     assert_eq!(asked(&p).len(), 1);
     queue(&p, None).await;
@@ -583,14 +558,14 @@ async fn a_renewal_with_a_lost_reply_asks_for_one_request() {
 #[tokio::test]
 async fn a_drop_while_a_gate_waits_to_run_is_never_undone() {
     let (p, _, ctx, _a) = queued(carries).await;
-    // The watcher reports the gate before the lander has ended the ask.
-    give(&ctx, &stall(42)).await;
+    // No time renews an ask that the lander has not ended.
+    p.clock.advance(RETRY);
     give(&ctx, &changed(43)).await;
     assert_eq!(asked(&p).len(), 1);
     // The drop leaves the queue first. Its event comes later.
     queue(&p, None).await;
     give(&ctx, &changed(44)).await;
-    give(&ctx, &stall(45)).await;
+    p.clock.advance(RETRY);
     give(&ctx, &re(&p, dropped(46))).await;
     give(&ctx, &changed(47)).await;
     assert_eq!((asked(&p).len(), decisions(&p, "land").len()), (1, 1));
@@ -990,6 +965,61 @@ async fn a_finding_nobody_asked_for_holds_the_ask_and_is_told() {
     }
 }
 
+/// #3537: an earlier clean fills the only stage. The later one answers the finding
+/// only where that stage takes it too, as the lander has it.
+#[tokio::test]
+async fn a_clean_review_that_the_stage_refuses_answers_no_finding() {
+    let both = json!(["gemini-*-neon*", "gemini-*-carbon*"]);
+    for (reviewer, effort, answers) in [
+        (json!({"model":["gemini-*-neon*"]}), "high", false),
+        (json!({"model":both}), "high", true),
+        (json!({"model":both,"effort":["high"]}), "low", false),
+        (json!({"model":both,"effort":["high"]}), "high", true),
+    ] {
+        let (p, unit, ctx, m) = setup_route(19, true, false).await;
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            for stage in r["review"]["rule"][0]["path"][0]["stage"]
+                .as_array_mut()
+                .unwrap()
+            {
+                stage.as_object_mut().unwrap().remove("after_findings");
+            }
+        })
+        .await;
+        let _a = p.answer_requests(&unit).await;
+        give(&ctx, &m).await;
+        give(&ctx, &receipt(&asks(&p)[0], 41, NEON, "clean")).await;
+        assert_eq!(asks(&p).len(), 2);
+        // Nobody asked for this finding.
+        let mut finding = receipt(&asks(&p)[0], 42, NEON, "findings");
+        finding.body["reviewer"]["role"] = json!("review-final");
+        let body = finding.body.as_object_mut().unwrap();
+        body.remove("receipt_checkout");
+        give(&ctx, &finding).await;
+        assert!(asked(&p).is_empty(), "{reviewer} {effort}");
+        // The second review is out when the policy comes to need only the first.
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["review"] = policy(14);
+            let path = &mut r["review"]["rule"][0]["path"][0];
+            let stage = path["stage"][0].as_object_mut().unwrap();
+            stage.remove("after_findings");
+            stage.insert("reviewer".into(), reviewer.clone());
+        })
+        .await;
+        let mut later = receipt(&asks(&p)[1], 43, CARBON, "clean");
+        later.body["receipt_effort"] = json!(effort);
+        give(&ctx, &later).await;
+        assert_eq!(asked(&p).len(), usize::from(answers), "{reviewer} {effort}");
+        // An open finding is told once, and no review is asked for again.
+        let said = decisions(&p, "escalate");
+        assert_eq!(said.len(), usize::from(!answers), "{reviewer} {effort}");
+        for m in said {
+            assert!(m.body["reason"].to_string().contains("EVT 42"));
+        }
+        assert_eq!(asks(&p).len(), 2);
+    }
+}
+
 #[tokio::test]
 async fn no_request_goes_out_under_rules_that_changed_after_the_judgement() {
     // The rules were judged before the queue is read and the step saved.
@@ -1145,51 +1175,6 @@ async fn an_earlier_finding_never_carries_and_never_holds_a_reviewed_head() {
 }
 
 #[tokio::test]
-async fn a_gate_not_run_is_asked_again_only_on_the_watchers_report() {
-    for refused in [true, false] {
-        let (mut p, unit, ctx, _a) = queued(carries).await;
-        let no = re(&p, no_gate(42, 46));
-        unrun(&p, 42, MAIN, Some(46)).await;
-        if refused {
-            give(&ctx, &no).await;
-            queue(&p, None).await;
-        }
-        give(&ctx, &status(43, LATER)).await;
-        give(&ctx, &ready(44, HEAD, Some(40))).await;
-        assert_eq!(asked(&p).len(), 1);
-        assert!(decisions(&p, "escalate").is_empty());
-        let mut other = stall(45);
-        other.env.about.as_mut().unwrap().head = Some(NEXT.into());
-        other.body["head"] = json!(NEXT);
-        give(&ctx, &other).await;
-        assert_eq!(asked(&p).len(), 1);
-        give(&ctx, &stall(46)).await;
-        give(&ctx, &stall(46)).await;
-        if !refused {
-            // The lander has yet to end the ask.
-            assert_eq!(asked(&p).len(), 1);
-            queue(&p, None).await;
-            give(&ctx, &no).await;
-        }
-        assert_eq!(asked(&p).len(), 2);
-        let steps = decisions(&p, "land");
-        assert_eq!(steps[1].body["supersedes"], json!(steps[0].env.id));
-        assert_eq!(asks(&p).len(), 1);
-        // That report renews no second ask. Only a new one does.
-        queue(&p, asked(&p).last()).await;
-        give(&ctx, &stall(46)).await;
-        queue(&p, None).await;
-        let again = re(&p, no_gate(47, 48));
-        unrun(&p, 47, MAIN, Some(48)).await;
-        give(&ctx, &again).await;
-        assert_eq!(asked(&p).len(), 2, "refused first: {refused}");
-        give(&ctx, &stall(48)).await;
-        assert_eq!(asked(&p).len(), 3);
-        keeps_contracts(&mut p, &unit);
-    }
-}
-
-#[tokio::test]
 async fn an_authors_fault_and_a_drop_wait_for_a_new_head() {
     for end in [
         refusal(42, "checks_failed", "BLOCKED", false),
@@ -1200,10 +1185,11 @@ async fn an_authors_fault_and_a_drop_wait_for_a_new_head() {
         let (mut p, unit, ctx, _a) = queued(carries).await;
         give(&ctx, &re(&p, end.clone())).await;
         queue(&p, None).await;
+        p.clock.advance(RETRY);
         for m in [
             status(43, LATER),
             re(&p, refusal(44, "review", "BLOCKED", false)),
-            stall(45),
+            changed(45),
             ready(46, HEAD, Some(40)),
         ] {
             give(&ctx, &m).await;
@@ -1434,3 +1420,5 @@ mod entries;
 mod reconcile;
 #[path = "landing_silence.rs"]
 mod silence;
+#[path = "landing_unrun.rs"]
+mod unrun;

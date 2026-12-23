@@ -61,6 +61,11 @@ pub struct Figures {
     pub artifact_wait_seconds: u32,
     /// How long a run that has ended waits for its last progress events.
     pub progress_wait_seconds: u32,
+    /// What the files that one test step leaves may take together. 0: no limit. The
+    /// builder's figure of this name is for what a build step leaves.
+    pub step_artifacts_mib: u32,
+    /// What a run takes of the artifacts of one build.
+    pub build_artifacts_gib: u32,
     /// The testers on the other hosts, by the host in their hub identity.
     /// They count only where this tester's own identity names its host.
     pub peers: BTreeMap<String, Peer>,
@@ -70,6 +75,8 @@ impl Default for Figures {
         Self {
             artifact_wait_seconds: 300,
             progress_wait_seconds: 5,
+            step_artifacts_mib: 256,
+            build_artifacts_gib: 16,
             peers: BTreeMap::new(),
         }
     }
@@ -81,6 +88,12 @@ impl Figures {
         }
         if self.progress_wait_seconds > 600 {
             return Err("progress_wait_seconds is not 0 to 600".into());
+        }
+        if self.step_artifacts_mib > 1 << 20 {
+            return Err("step_artifacts_mib is not 0 to 1048576".into());
+        }
+        if !(1..=1024).contains(&self.build_artifacts_gib) {
+            return Err("build_artifacts_gib is not 1 to 1024".into());
         }
         for (host, peer) in &self.peers {
             if !hgl_ai_kit::hub::is_host(host) {
@@ -96,16 +109,27 @@ impl Figures {
         Ok(())
     }
 }
+impl Figures {
+    pub(crate) fn step_artifacts(&self) -> crate::exec::ArtifactLimit {
+        crate::exec::ArtifactLimit(match self.step_artifacts_mib {
+            0 => u64::MAX,
+            mib => u64::from(mib) << 20,
+        })
+    }
+}
 impl std::fmt::Display for Figures {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
             artifact_wait_seconds: artifact,
             progress_wait_seconds: progress,
+            step_artifacts_mib: step,
+            build_artifacts_gib: build,
             peers,
         } = self;
         write!(
             f,
-            "artifact_wait_seconds={artifact} progress_wait_seconds={progress}"
+            "artifact_wait_seconds={artifact} progress_wait_seconds={progress} \
+             step_artifacts_mib={step} build_artifacts_gib={build}"
         )?;
         for (host, peer) in peers {
             write!(f, " peers.{host}={peer}")?;
@@ -136,6 +160,38 @@ fn the_least_jobs_of_a_step_are_a_setting() {
     }
     let refused = read("step_min_jobs=1025").unwrap_err().to_string();
     assert!(refused.contains("resources.step_min_jobs"), "{refused}");
+}
+
+#[test]
+fn the_limits_of_artifacts_are_settings() {
+    let read = |text: &str| toml::from_str::<Figures>(text).unwrap();
+    for (text, step, build) in [
+        ("", 256 << 20, 16),
+        (
+            "step_artifacts_mib=1\nbuild_artifacts_gib=1024",
+            1 << 20,
+            1024,
+        ),
+        ("step_artifacts_mib=0", u64::MAX, 16),
+        ("step_artifacts_mib=1048576", 1 << 40, 16),
+    ] {
+        let figures = read(text);
+        figures.check().unwrap();
+        assert_eq!(figures.step_artifacts().0, step, "{text}");
+        assert_eq!(figures.build_artifacts_gib, build, "{text}");
+    }
+    assert!(
+        read("")
+            .to_string()
+            .contains(" step_artifacts_mib=256 build_artifacts_gib=16")
+    );
+    for (text, name) in [
+        ("step_artifacts_mib=1048577", "step_artifacts_mib"),
+        ("build_artifacts_gib=0", "build_artifacts_gib"),
+        ("build_artifacts_gib=1025", "build_artifacts_gib"),
+    ] {
+        assert!(read(text).check().unwrap_err().starts_with(name), "{text}");
+    }
 }
 
 #[test]

@@ -41,7 +41,13 @@ pub const APPLICATIONS: &[&str] = &[
     "bridge",
     "deploy",
     "deploy-agent",
+    "notifier",
+    "console",
 ];
+
+/// Services whose key sends no request, whatever the contracts let them ask. The
+/// console has no sign-in yet (hgl-ai#3825): who reaches its page speaks for no one.
+const ASK_NOTHING: &[&str] = &["console"];
 
 /// Identities with a key and no service here. Forgejo runs the receiver as a
 /// Git hook, under its own login, so its key goes there (`install landing`).
@@ -115,9 +121,30 @@ impl Keys {
             .chain([&admin])
             .collect::<BTreeSet<_>>();
         ensure!(distinct.len() == users.len() + 1, "repeated public key");
-        layout
-            .render_accounts(&[admin], &users)
-            .map_err(anyhow::Error::msg)
+        let render = |layout: &Layout| {
+            layout
+                .render_accounts(std::slice::from_ref(&admin), &users)
+                .map_err(anyhow::Error::msg)
+        };
+        // Only the line of the key differs. What the hub exports to the account stays
+        // as in the contracts, so such a key too joins a running hub by a reload.
+        let mut less = layout.clone();
+        for request in &mut less.requests {
+            let asks = |s: &String| !ASK_NOTHING.contains(&s.as_str());
+            request.senders.retain(asks);
+        }
+        let less = render(&less)?;
+        let narrow = |line: &str| {
+            let (_, id) = line.split_once(MARK)?;
+            let own = |l: &&str| l.split_once(MARK).is_some_and(|(_, of)| of == id);
+            let line = ASK_NOTHING.contains(&id).then(|| less.lines().find(own));
+            line.flatten().map(str::to_owned)
+        };
+        let full = render(layout)?;
+        Ok(full
+            .lines()
+            .map(|line| narrow(line).unwrap_or_else(|| line.into()) + "\n")
+            .collect())
     }
     pub fn audit(&self, layout: &Layout, conf: &str) -> Result<()> {
         let accounts = self.accounts(layout)?;
@@ -188,6 +215,25 @@ jetstream {{
         );
         Ok(())
     }
+
+    /// Waits until the running hub knows each key. A reload has no answer.
+    pub async fn known(&self, url: &str, seconds: u32) -> Result<()> {
+        let limit = std::time::Duration::from_secs(seconds.into());
+        let end = tokio::time::Instant::now() + limit;
+        for c in &self.users {
+            while let Err(e) = NatsHub::connect_with(url, c, Arc::new(UtcClock)).await {
+                ensure!(
+                    tokio::time::Instant::now() < end,
+                    "the hub did not take the key of {} by a reload in {seconds} s \
+                     (reload_seconds): {e}. It runs on as before. Its log says why, \
+                     .local/state/hgl-v3/logs/nats.log",
+                    c.identity
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) async fn check_access(hub: &dyn Hub, layout: &Layout) -> Result<()> {
@@ -218,14 +264,49 @@ fn generation(body: &str) -> String {
     format!("hgl-v3-{:x}", Sha256::digest(body))
 }
 
+/// The name of the server that runs `conf`. It is the generation of the body, or
+/// that of an earlier one to which keys were added (`joined`).
 pub fn checked_name(conf: &str) -> Result<String> {
     let (header, body) = conf.split_once('\n').context("unknown config")?;
-    let name = generation(body);
-    ensure!(
-        header == format!("server_name: {name}"),
-        "unmanaged or edited config"
-    );
-    Ok(name)
+    let own = generation(body);
+    let name = header
+        .strip_prefix("server_name: ")
+        .and_then(|names| match names.split_once(MARK) {
+            Some((name, of)) => (of == own && is_generation(name)).then_some(name),
+            None => (names == own).then_some(names),
+        })
+        .context("unmanaged or edited config")?;
+    Ok(name.into())
+}
+
+fn is_generation(name: &str) -> bool {
+    name.strip_prefix("hgl-v3-").is_some_and(|sha| {
+        sha.len() == 64 && sha.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// Before the identity at the end of a key's line.
+const MARK: &str = "  # ";
+
+/// `conf` for a server that runs `old`, where it is `old` with the keys of new
+/// identities and nothing else. A server takes those by a reload, but no reload
+/// changes its name. So the name stays, with the generation of the new body
+/// beside it. `old` itself if nothing changed.
+pub fn joined(old: &str, conf: &str) -> Result<Option<String>> {
+    let name = checked_name(old)?;
+    let body = |conf: &'_ str| conf.split_once('\n').map(|(_, body)| body.to_owned());
+    let (was, body) = body(old).zip(body(conf)).context("unknown config")?;
+    if was == body {
+        return Ok(Some(old.into()));
+    }
+    let identity = |line: &str| line.split_once(MARK).map(|(_, id)| id.to_owned());
+    let known: BTreeSet<_> = was.lines().filter_map(identity).collect();
+    let rest = body
+        .lines()
+        .filter(|line| identity(line).is_none_or(|id| known.contains(&id)));
+    Ok(rest
+        .eq(was.lines())
+        .then(|| format!("server_name: {name}{MARK}{}\n{body}", generation(&body))))
 }
 
 fn stream_limits(cfg: &Config) -> bool {

@@ -13,15 +13,19 @@ use std::{
     process::{Command, Stdio},
 };
 hgl_ai_kit::command_player_test!();
+mod ask;
 mod close;
 mod conflict;
 mod ended;
+mod main_moved;
 mod platform;
 mod prepared;
 mod review;
 
 #[path = "support/inputs.rs"]
 mod inputs;
+#[path = "support/service.rs"]
+mod service;
 
 /// The contract file at `path` under `contracts/`.
 fn contract(path: &str) -> Value {
@@ -141,7 +145,7 @@ tree)
     else
         exec tree/program "$@"
     fi ;;
-note) exec roles "$@" ;;
+note|ask) exec roles "$@" ;;
 cap)
     # Play cap's own failures and kills, including a truncated stream.
     cap/program "$@" </dev/null >cap-record || {
@@ -210,7 +214,7 @@ echo change >>"$9/file"
 [ -z "${HGL_AI_HUB_CREDENTIAL:-}" ] || exit 1
 if HGL_AI_NOTE_TOKEN=foreign hgl-ai note send --kind blocked --body forged >bad 2>&1; then exit 1; fi
 hgl-ai note send --kind blocked --body check --repo other --issue 93 --head wrong --from other --json >stamped
-hgl-ai note send --kind ready --to controller --body done --json >ack
+hgl-ai note send --kind ready --headline Sooner. --to controller --body done --json >ack
 "#;
         script(
             &self.root.join("bin/seat-claude"),
@@ -316,6 +320,7 @@ impl Fixture {
         let mut j = assign();
         j["turn_id"] = json!("20261219T110000Z-host-a-impl-demo-12-1-2");
         let mut note = contract("roles/note.test.v1.examples/ok/ready-pass.json");
+        service::sent(&mut note);
         note["body"]["head"] = json!(self.head());
         note["body"]["build"] = build.clone();
         let env = note["env"].as_object_mut().unwrap();
@@ -693,9 +698,29 @@ fn only_a_release_pass_at_the_clean_pushed_head_makes_ready_without_a_model() {
         let text = sent["body"]["text"].as_str().unwrap();
         let named = pr.map_or("Ready for task demo#12 at", |_| "Ready: demo#40 at");
         assert!(text.contains(named), "{text}");
+        // What the author sent with the ask, since this turn has no model.
+        assert!(text.ends_with("\n\ndone"), "{text}");
+        assert_eq!(text.lines().nth(2), Some("Sooner."), "{text}");
+        assert_eq!(sent["body"]["headline"], "Sooner.");
         assert!(ready.get("run").is_none());
     }
     assert_eq!(f.run.runs().len(), 1);
+    // A journal of the program before the headline: the Ready goes out without one.
+    let journal = f.src.parent().unwrap().join("work.json");
+    let whole = read(&journal);
+    let mut older = whole.clone();
+    older.as_object_mut().unwrap().remove("headline").unwrap();
+    // And one whose headline is of another head.
+    let mut stale = whole.clone();
+    stale["headline"][0] = json!("0".repeat(40));
+    for kept in [older, stale] {
+        fs::write(&journal, kept.to_string()).unwrap();
+        let ready = f.turn(&j);
+        let body = &find(&ready, "evt.roles.ready").unwrap()["body"];
+        assert!(body.get("headline").is_none(), "{body}");
+        assert!(body["text"].as_str().unwrap().ends_with("\n\ndone"));
+    }
+    fs::write(&journal, whole.to_string()).unwrap();
 
     let head = f.head();
     let old = f.git.run(&f.src, ["rev-parse", "HEAD^"]).unwrap();

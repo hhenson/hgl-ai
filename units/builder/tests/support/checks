@@ -4,4 +4,33 @@ if [ "$1" = health ]; then
   exit 0
 fi
 set -eu
+if [ "$#" = 4 ] && [ "$1 $2 $3" = 'change --json --request' ] ||
+  { [ "$#" = 4 ] && [ "$1 $2 $4" = 'change --request --json' ]; }; then
+  [ "$2" = --json ] && request=$4 || request=$3
+  # Beside a link to this program a test can leave the answer, or ask for the request.
+  root=${0%/*}
+  if [ -L "$0" ]; then cp "$request" "$root/change-request.json"; fi
+  if [ -f "$root/change-answer.json" ]; then
+    cat "$root/change-answer.json"
+    exit "$(cat "$root/change-answer.exit")"
+  fi
+  # The areas of the request's paths. Two areas pass only as the kit's dependencies with
+  # locks of units (units/checks, `one-area`).
+  paths=$(grep -oE '"([^"\\]|\\.)*":"[ab][a-z]*"' "$request" | sed 's/":".*//; s/^"//' | sort -u)
+  areas=$(printf '%s\n' "$paths" | sed -n \
+    -e 's|^units/\([^/]*\)/.*|units/\1|p;t' -e 's|^\(kit\)/.*|\1|p;t' \
+    -e 's|^\(contracts\)/.*|\1|p;t' -e 's|..*|other|p' | sort -u)
+  list=$(printf '%s\n' "$areas" | sed -n 's|..*|"&"|p' | paste -sd, -)
+  exit=0
+  if [ "$(printf '%s\n' "$areas" | wc -l)" -gt 1 ] &&
+    printf '%s\n' "$paths" | grep -Evq '^kit/Cargo\.(toml|lock)$|^units/[^/]*/Cargo\.lock$'; then
+    exit=3
+  fi
+  if [ "$exit" = 3 ]; then
+    printf '{"areas":[%s],"findings":[{"rule":"one-area","file":"x","message":"two areas"}]}\n' "$list"
+  else
+    printf '{"areas":[%s],"findings":[]}\n' "$list"
+  fi
+  exit "$exit"
+fi
 echo "$1" >> "$HGL_AI_BUILD_DIR/checked"

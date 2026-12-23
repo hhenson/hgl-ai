@@ -145,6 +145,14 @@ impl T {
         self.p.clock.advance(chrono::Duration::seconds(seconds));
     }
 
+    /// A reading starts without a move of the clock.
+    async fn asks_now(&self) {
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!self.asked.is_empty(), "no reading is asked for");
+    }
+
     /// Nothing is asked until the clock moves.
     async fn quiet(&mut self) {
         for _ in 0..50 {
@@ -190,6 +198,33 @@ async fn a_login_is_reported_with_its_own_times_before_any_rules() {
     let event = t.reported(3).await.remove(2);
     assert_eq!(event.body["account"], "0123456789ab");
     t.shows("main", "ok", "signed in as 0123456789ab").await;
+}
+
+/// #3803: a login that is signed in again is not held for the rest of `usage_every_s`.
+#[tokio::test(start_paused = true)]
+async fn a_signed_out_login_is_read_again_after_the_least_time() {
+    let mut t = T::new();
+    t.follow(&logins(&[("main", "hgl")]), &Value::Null);
+    t.reading(0, figures(FIRST, OLD), 1).await;
+    t.advance(900);
+    let out = || json!({"error":"the login main is not signed in","code":"not-signed-in"});
+    t.reading(1, out(), 2).await;
+    // A turn that ends meanwhile does not move it.
+    t.accounts.turn_ended(&json!("main"), None);
+    t.advance(59);
+    t.quiet().await;
+    t.advance(1);
+    t.asks_now().await;
+    t.reading(1, out(), 3).await;
+    t.advance(60);
+    t.asks_now().await;
+    t.reading(0, figures(FIRST, OLD), 4).await;
+    t.shows("main", "ok", "signed in").await;
+    // Signed in, it has the usual interval again.
+    t.advance(899);
+    t.quiet().await;
+    t.advance(1);
+    t.reading(0, figures(FIRST, OLD), 5).await;
 }
 
 #[tokio::test(start_paused = true)]

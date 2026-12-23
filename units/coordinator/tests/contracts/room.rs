@@ -67,8 +67,24 @@ pub(super) async fn full() -> (Player, UnitToml, Ctx, Message) {
 pub(super) async fn full_with(repo: &str) -> (Player, UnitToml, Ctx, Message) {
     let (p, unit, ctx, m) = setup().await;
     assert_eq!(m.body["number"], FIRST);
-    revise(&p, "rules", "doc.rules.rules", |r| {
-        r["tasks_in_hand"] = json!(1);
+    roomy(&p, 1).await;
+    let answering = p.answer_requests(&unit).await;
+    let others = [
+        label(&p, &m, 2, ("hgl-ai", 77)).await,
+        label(&p, &m, 3, (repo, 66)).await,
+    ];
+    for m in [&m, &others[0], &others[1]] {
+        assert_eq!(dispatch().handle(&ctx, m).await, Handled::Done);
+    }
+    assert_eq!((assigned(&p), parked(&p)), (vec![FIRST], 2));
+    assert!(answering.findings().is_empty());
+    (p, unit, ctx, m)
+}
+
+/// Rules under which N alone limits the tasks in hand.
+pub(super) async fn roomy(p: &Player, n: u64) {
+    revise(p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(n);
         // Either family can review, so N alone is short.
         let offers = r["mix"][0]["models"].clone();
         for row in r["mix"].as_array_mut().unwrap() {
@@ -81,17 +97,6 @@ pub(super) async fn full_with(repo: &str) -> (Player, UnitToml, Ctx, Message) {
         }
     })
     .await;
-    let answering = p.answer_requests(&unit).await;
-    let others = [
-        label(&p, &m, 2, ("hgl-ai", 77)).await,
-        label(&p, &m, 3, (repo, 66)).await,
-    ];
-    for m in [&m, &others[0], &others[1]] {
-        assert_eq!(dispatch().handle(&ctx, m).await, Handled::Done);
-    }
-    assert_eq!((assigned(&p), parked(&p)), (vec![FIRST], 2));
-    assert!(answering.findings().is_empty());
-    (p, unit, ctx, m)
 }
 
 #[tokio::test]
@@ -194,4 +199,107 @@ async fn the_owners_priority_goes_before_the_longest_wait() {
     assert_eq!(dispatch().handle(&ctx, &end).await, Handled::Done);
     assert_eq!(assigned(&p), [FIRST, 66]);
     assert!(answering.findings().is_empty());
+}
+
+/// State shows this one pull request of the repository as open, and its cap
+/// is 1.
+async fn one_pull(p: &Player, ctx: &Ctx, edit: impl FnOnce(&mut Value)) {
+    for key in ctx.hub.doc_keys("doc.state.pr.").await.unwrap() {
+        revise(p, "state", &key, |r| r["repo"] = json!("other")).await;
+    }
+    let mut pr = example("state/doc.state.pr.v1.examples/ok/with-task.json");
+    edit(&mut pr);
+    let state = p.connect("state");
+    state.doc_create("doc.state.pr.only", pr).await.unwrap();
+    revise(p, "rules", "doc.rules.rules", |r| {
+        r["fleet"] = json!({"open_prs":{"hgl-ai":1}});
+    })
+    .await;
+}
+
+/// Nothing offers the room again once state has caught up with the landing.
+#[tokio::test]
+async fn the_landed_pull_that_state_still_shows_open_takes_no_place() {
+    // At 12 it was opened again after the landing at 9.
+    for (folded, given) in [(5, vec![FIRST, 77]), (12, vec![FIRST])] {
+        let (p, unit, ctx, m) = full().await;
+        let answering = p.answer_requests(&unit).await;
+        one_pull(&p, &ctx, |pr| {
+            pr["number"] = json!(365);
+            pr["task"]["issue"] = json!(FIRST);
+            pr["folded"]["place"] = json!(folded);
+        })
+        .await;
+        let mut end = end(&m, 9, true);
+        end.env.about.as_mut().unwrap().pr = Some(365);
+        assert_eq!(dispatch().handle(&ctx, &end).await, Handled::Done);
+        assert_eq!(assigned(&p), given, "{folded}");
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_cut_offer_is_finished_past_a_task_that_its_repository_holds_back() {
+    let mut cuts = 0;
+    for point in [
+        "doc.coordinator.pool",
+        "evt.coordinator.decision",
+        "req.bridge.bind",
+        "note.worker.impl.demo.66",
+    ] {
+        for after in 0.. {
+            let (p, unit, ctx, m) = full_with("demo").await;
+            let answering = p.answer_requests(&unit).await;
+            // The first that waits, 77, has no room in its repository.
+            one_pull(&p, &ctx, |pr| {
+                pr["number"] = json!(7);
+                pr.as_object_mut().unwrap().remove("task");
+            })
+            .await;
+            let end = end(&m, 9, true);
+            p.hub.cut(point, after);
+            let first = dispatch().handle(&ctx, &end).await;
+            if first == Handled::Done {
+                break;
+            }
+            cuts += 1;
+            assert_eq!(dispatch().handle(&ctx, &end).await, Handled::Done);
+            assert_eq!(assigned(&p), [FIRST, 66], "{point} {after}");
+            assert!(answering.findings().is_empty());
+        }
+    }
+    assert!(cuts >= 6, "{cuts}");
+}
+
+/// The same event does not offer the task the room again.
+#[tokio::test]
+async fn a_cut_before_a_refusal_is_on_record_asks_for_no_second_bind() {
+    let (mut p, unit, ctx, m) = full().await;
+    p.fixtures = p
+        .fixtures
+        .reply("req.bridge.bind.v1", Reply::refused("tree in use"));
+    let answering = p.answer_requests(&unit).await;
+    let first = end(&m, 9, true);
+    // The end's own decision goes out, and the first park does not.
+    p.hub.cut("evt.coordinator.decision", 1);
+    let cut = dispatch().handle(&ctx, &first).await;
+    assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
+    for _ in 0..2 {
+        assert_eq!(dispatch().handle(&ctx, &first).await, Handled::Done);
+    }
+    let sent = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+    let refused = sent.filter(|m| m.body["reason"] == "bind refused: tree in use");
+    let refused: Vec<_> = refused.map(|m| m.env.about.unwrap().issue).collect();
+    assert_eq!(refused, [Some(77), Some(66)]);
+    let mut binds = p.hub.sent_calls();
+    binds.retain(|(subject, _)| subject.starts_with("req.bridge.bind"));
+    // The first task's, and one for each of the two.
+    assert_eq!(binds.len(), 3, "{binds:?}");
+    drop(answering);
+
+    p.fixtures = p.fixtures.reply("req.bridge.bind.v1", Reply::done());
+    let _answering = p.answer_requests(&unit).await;
+    let next = end(&m, 10, true);
+    assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST, 77]);
 }

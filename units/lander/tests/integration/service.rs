@@ -161,13 +161,15 @@ impl Drop for Fleet {
 
 fn memory(clock: impl Clock + 'static) -> MemoryHub {
     let hub = MemoryHub::new(Arc::new(clock));
+    let builder = include_str!("../../../../contracts/builder/hub.toml");
+    let tester = include_str!("../../../../contracts/tester/hub.toml");
     for text in [
+        &jetstream::scoped(builder, false),
+        &jetstream::scoped(tester, false),
         include_str!("../../../../contracts/common/hub.toml"),
         include_str!("../../../../contracts/lander/hub.toml"),
         include_str!("../../../../contracts/coordinator/hub.toml"),
         include_str!("../../../../contracts/rules/hub.toml"),
-        include_str!("../../../../contracts/builder/hub.toml"),
-        include_str!("../../../../contracts/tester/hub.toml"),
         include_str!("../../../../contracts/forge/hub.toml"),
         include_str!("../../../../contracts/bridge/hub.toml"),
         include_str!("../../../../contracts/owner/hub.toml"),
@@ -541,13 +543,17 @@ async fn answer_gate(
     run["recipe_rev"] = json!(recipe_rev(tests));
     if let Some(rows) = ran {
         run["steps"] = rows;
+        run["test_plan"] = built["test_plan"].clone();
     }
     if work == Work::TestsFail {
         run["status"] = json!("fail");
         run["steps"][0]["status"] = json!("fail");
     }
     let mut verdict = run.clone();
-    verdict.as_object_mut().unwrap().remove("asked");
+    // The tester's record has these, its verdict does not.
+    for k in ["asked", "test_plan"] {
+        verdict.as_object_mut().unwrap().remove(k);
+    }
     verdict["word"] = run["status"].clone();
     tester
         .doc_create(&format!("doc.tester.run.{run_id}"), run)
@@ -567,7 +573,17 @@ fn recipe_rev(text: &str) -> u64 {
 
 #[tokio::test]
 async fn an_ask_lands_through_its_gate_on_jetstream() -> Result<()> {
-    let live = jetstream::start().await?;
+    lands_through_its_gate(false).await
+}
+
+/// hgl-ai#3839: the build of one host, tested on another.
+#[tokio::test]
+async fn an_ask_lands_through_the_gate_of_two_hosts_on_jetstream() -> Result<()> {
+    lands_through_its_gate(true).await
+}
+
+async fn lands_through_its_gate(per_host: bool) -> Result<()> {
+    let live = jetstream::start_as(per_host).await?;
     let clock = ScriptedClock::at_epoch();
     let mut hubs = std::collections::BTreeMap::<String, Arc<NatsHub>>::new();
     for who in [
@@ -580,7 +596,9 @@ async fn an_ask_lands_through_its_gate_on_jetstream() -> Result<()> {
         "forge",
         "bridge.host-a",
     ] {
-        let hub = live.connect(who, Arc::new(clock.clone())).await?;
+        let id = jetstream::identity(who, per_host);
+        let hub = live.connect(&id, Arc::new(clock.clone())).await?;
+        assert_eq!(hub.identity(), id);
         hubs.insert(who.into(), Arc::new(hub));
     }
     let connect: Connect = Box::new(move |who| hubs[who].clone());

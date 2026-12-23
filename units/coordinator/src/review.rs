@@ -91,6 +91,8 @@ pub struct Candidate {
     pub ready_at: u64,
     pub class: Requirement,
     pub assessment: Assessment,
+    #[serde(default, skip_serializing_if = "crate::Area::plain")]
+    pub area: crate::Area,
     pub writers: BTreeSet<String>,
 }
 
@@ -460,6 +462,7 @@ impl History {
         let class = Requirement::parse(labels).ok_or("missing or ambiguous complexity and risk")?;
         let pr_labels = pull.labels(&current).ok_or("missing PR labels")?;
         let assessment = settings.for_routing(&task.repo, files, labels, &pr_labels, class)?;
+        let area = settings.area(&task.repo, files);
         let writers = self.writers.chain(task, head, rules)?;
         Ok(Candidate {
             pr: pull.number,
@@ -467,6 +470,7 @@ impl History {
             ready_at: ready.at,
             class,
             assessment,
+            area,
             writers,
         })
     }

@@ -2,10 +2,12 @@
 //! The job contributes a numeric tag from its checkout or compiler mirror.
 //! Neither the job nor the release supplies any installer scripts.
 mod cache;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use super::{Local, MacStepMode};
 use crate::Recipe;
@@ -18,8 +20,24 @@ pub(super) use cache::{Adoption, Cache};
 const MEM: u64 = 32 << 30;
 const SCRIPT: &str = "scripts/provision-hgraph-sdk.sh";
 const LOG: &str = "provision-hgraph-sdk.log";
+const DEPS_LOG: &str = "provision-hgraph-deps.log";
 const COMPILER: &str = "hgl-compiler";
 const TAG_FILE_BYTES: u64 = 64 + 2; // Numeric release plus optional CRLF.
+
+// The installer makes the dependencies only where their prefix is absent, and cap grants
+// only a directory that exists. So the installer gets an absent path in the stage, and
+// this in place of micromamba: it fills the granted prefix and ends the installer.
+const FILL: &str = r#"#!/bin/bash
+args=()
+for arg do
+  if [ "$arg" = "$HGL_AI_DEPS_ABSENT" ]; then arg=$HGL_AI_DEPS; fi
+  args+=("$arg")
+done
+"${0%/*}/micromamba" "${args[@]}" || exit
+: > "$HGL_AI_DEPS_FILLED"
+echo 'hgl-ai: the dependencies are made, the SDK is built next'
+exit 1
+"#;
 
 fn read_file(path: &Path, limit: u64) -> io::Result<String> {
     let file = fs::File::options()
@@ -63,6 +81,30 @@ fn readonly(path: &Path) -> io::Result<()> {
         path,
         fs::Permissions::from_mode(meta.permissions().mode() & 0o555),
     )
+}
+
+fn micromamba() -> Option<PathBuf> {
+    #[cfg(all(test, feature = "integration"))]
+    return Path::new("tests/support/micromamba").canonicalize().ok();
+    #[cfg(not(all(test, feature = "integration")))]
+    super::find_on_path("micromamba")
+}
+
+/// What fills a first dependency prefix, in a directory that the installer only reads.
+/// The service account's home, where micromamba can be, is closed to a fetch.
+fn fill_tools(src: &Path) -> Result<PathBuf, String> {
+    let micromamba = micromamba().ok_or("the first SDK needs micromamba on PATH")?;
+    let dir = src.join("tools");
+    (|| {
+        fs::create_dir(&dir)?;
+        fs::copy(micromamba, dir.join("micromamba"))?;
+        let fill = dir.join("fill");
+        fs::write(&fill, FILL)?;
+        fs::set_permissions(fill, fs::Permissions::from_mode(0o755))?;
+        readonly(&dir)
+    })()
+    .map_err(|e: io::Error| format!("preparing micromamba: {e}"))?;
+    Ok(dir)
 }
 
 struct Provision<'a> {
@@ -371,6 +413,7 @@ impl Provision<'_> {
         wait: &Wait,
     ) -> Result<String, String> {
         let local = self.local;
+        let tools = create.then(|| fill_tools(src)).transpose()?;
         self.export(src, COMPILER, "refs/heads/main", true, wait)?;
         let repo = self.recipe.hgraph_repo().ok_or("missing HGL_HGRAPH_REPO")?;
         let commit = self.export(src, repo, &format!("refs/tags/{tag}"), false, wait)?;
@@ -398,7 +441,6 @@ impl Provision<'_> {
         env.extend([
             ("HGL_HGRAPH_SOURCE", src.join("release").into_os_string()),
             ("HGL_HGRAPH_COMMIT", commit.clone().into()),
-            ("HGL_HGRAPH_DEPS", deps.as_os_str().to_owned()),
             ("HGL_HGRAPH_DATE_SOURCE", date.as_os_str().to_owned()),
             ("HGL_BUILD_JOBS", jobs.to_string().into()),
             // A nonempty launcher keeps CMake from discovering host caches.
@@ -406,7 +448,6 @@ impl Provision<'_> {
         ]);
         if local.platform == Platform::Linux {
             env.push(("CXX", "g++-15".into()));
-            env.push(("LD_LIBRARY_PATH", deps.join("lib").into_os_string()));
         } else {
             env.push(("CXX", "clang++".into()));
             env.push(("MACOSX_DEPLOYMENT_TARGET", "26.0".into()));
@@ -427,32 +468,59 @@ impl Provision<'_> {
                     .into_os_string(),
             ));
         }
-        let mut cmd = crate::cache::fetch_env::command(Path::new("/bin/bash"), stage, &env);
-        cmd.arg(src.join("installer").join(SCRIPT))
-            .arg(tag)
-            .arg(stage.join("sdk"));
         let (release, installer) = (src.join("release"), src.join("installer"));
-        let mut roots = vec![stage];
-        let mut readable = vec![release.as_path(), &installer, &date];
-        if create {
-            roots.push(deps);
-        } else {
-            readable.push(deps);
+        let started = Instant::now();
+        // Both runs share the time and the memory of one installation.
+        let run = |what,
+                   more: Vec<(&'static str, OsString)>,
+                   writable: &[&Path],
+                   readable: &[&Path],
+                   log| {
+            let env = [env.as_slice(), &more].concat();
+            let mut cmd = crate::cache::fetch_env::command(Path::new("/bin/bash"), stage, &env);
+            cmd.arg(installer.join(SCRIPT))
+                .arg(tag)
+                .arg(stage.join("sdk"));
+            let time = crate::driver::SDK_BUILD.saturating_sub(started.elapsed());
+            let cap = crate::cap::CapSpec::new(MEM).with_time(time);
+            let result = local
+                .launcher
+                .start(what, writable, readable)
+                .map(|l| l.run_piped(&cmd, cap, &self.opts.log_dir.join(log), self.cancel))
+                .map_err(|e| format!("starting installer: {e}"))?;
+            if result.stopped || self.cancel.is_cancelled() {
+                return Err("stopped".to_owned());
+            }
+            Ok(result)
+        };
+        if let Some(tools) = &tools {
+            fs::create_dir(deps).map_err(|e| format!("making the dependency prefix: {e}"))?;
+            let (absent, filled) = (stage.join("deps"), stage.join("filled"));
+            let more = vec![
+                ("HGL_HGRAPH_DEPS", absent.clone().into_os_string()),
+                ("MAMBA_EXE", tools.join("fill").into_os_string()),
+                ("HGL_AI_DEPS_ABSENT", absent.into_os_string()),
+                ("HGL_AI_DEPS", deps.as_os_str().to_owned()),
+                ("HGL_AI_DEPS_FILLED", filled.clone().into_os_string()),
+            ];
+            let readable = [installer.as_path(), tools];
+            let result = run("fetch", more, &[stage, deps], &readable, DEPS_LOG)?;
+            if result.error.as_deref() == Some(HOST_OOM) {
+                return Err(HOST_OOM.into());
+            }
+            if result.limit.is_some() || result.error.is_some() || !filled.is_file() {
+                return Err(format!(
+                    "making the dependencies of {tag} failed (log {DEPS_LOG})"
+                ));
+            }
         }
-        let cap = crate::cap::CapSpec::new(MEM).with_time(crate::driver::SDK_BUILD);
-        let result = (|| -> io::Result<_> {
-            let recorded =
-                local
-                    .launcher
-                    .start(if create { "fetch" } else { "step" }, &roots, &readable)?;
-            let _reservation = reservation;
-            let run = recorded.run_piped(&cmd, cap, &self.opts.log_dir.join(LOG), self.cancel);
-            Ok(run)
-        })()
-        .map_err(|e| format!("starting installer: {e}"))?;
-        if result.stopped || self.cancel.is_cancelled() {
-            return Err("stopped".into());
+        let mut more = vec![("HGL_HGRAPH_DEPS", deps.as_os_str().to_owned())];
+        if local.platform == Platform::Linux {
+            more.push(("LD_LIBRARY_PATH", deps.join("lib").into_os_string()));
         }
+        // The first SDK is built as every later one: it only reads the dependencies.
+        let readable = [release.as_path(), &installer, &date, deps];
+        let result = run("step", more, &[stage], &readable, LOG)?;
         installer_result(tag, commit, result)
     }
 }

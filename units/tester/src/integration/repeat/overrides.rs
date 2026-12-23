@@ -33,7 +33,7 @@ async fn replay_end(loss: Option<LostRead>) {
     let id = "20261219-101502-3cb902";
     let run = format!("doc.tester.run.{id}");
     let before = h.doc_get(&run).await.unwrap().unwrap().value;
-    assert_eq!(before["status"], "running");
+    assert_eq!(before["status"], "queued");
     let _hook = w.run_cancel(id).hook(move || gate.open());
     let mut ov = fixture(&p, "override.tester.v2", "end.json");
     ov["body"]["item"]["id"] = id.into();

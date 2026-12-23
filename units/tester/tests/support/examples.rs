@@ -16,6 +16,23 @@ impl Examples {
             std::fs::write(path, data).unwrap();
         }
         std::fs::write(dir.join("unit.toml"), include_str!("../../unit.toml")).unwrap();
+        for unit in ["builder", "tester"] {
+            Self::per_host(dir, unit, false);
+        }
+    }
+
+    /// Whether each host has an identity of its `unit`. The tests state it and hold
+    /// for the tree's rows either way (hgl-ai#2680).
+    pub fn per_host(dir: &std::path::Path, unit: &str, yes: bool) {
+        let file = dir.join(unit).join("hub.toml");
+        let text = std::fs::read_to_string(&file).unwrap();
+        let text = text
+            .replace("per_host = true\n", "")
+            .replace("per_host = false\n", "");
+        let own = format!("identity = \"{unit}\"\n");
+        assert!(text.contains(&own));
+        let stated = format!("{own}per_host = {yes}\n");
+        std::fs::write(&file, text.replace(&own, &stated)).unwrap();
     }
     pub fn roots(&self) -> [PathBuf; 1] {
         [self.0.path().to_owned()]

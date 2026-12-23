@@ -280,19 +280,35 @@ pub enum Ask {
 }
 
 impl Ask {
-    pub fn of(trees: &Trees) -> Result<Self> {
-        Self::on(trees, Platform::local())
+    /// `main` is the last one that the role merged: the clone's own can be older.
+    pub fn of(trees: &Trees, main: Option<&str>) -> Result<Self> {
+        Self::on(trees, main, Platform::local())
     }
 
-    fn on(trees: &Trees, local: Platform) -> Result<Self> {
+    fn on(trees: &Trees, main: Option<&str>, local: Platform) -> Result<Self> {
         let head = trees.head()?;
         let units = units_at(trees, &head)?;
         if units.is_empty() {
             return Ok(Self::Plain);
         }
         // Without main in the clone nothing is known of the branch's own changes.
-        let range = format!("origin/main...{head}");
-        let args = ["diff", "--name-only", "--no-renames", "-z", &range, "--"];
+        let mains = ["merge-base", &head, "origin/main"];
+        let base = trees
+            .git
+            .output(&trees.checkout, mains.into_iter().chain(main))?;
+        if !base.ok {
+            return Ok(Self::Units(local));
+        }
+        let base = base.stdout.trim();
+        let args = [
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            base,
+            &head,
+            "--",
+        ];
         let changed = trees.git.output(&trees.checkout, args)?;
         if !changed.ok {
             return Ok(Self::Units(local));
@@ -321,7 +337,9 @@ impl Ask {
     }
 
     pub fn text(&self) -> String {
-        let send = |args: &str| format!("`hgl-ai note send --kind ready{args} --body-file -`");
+        let send = |args: &str| {
+            format!("`hgl-ai note send --kind ready --headline \"TEXT\"{args} --body-file -`")
+        };
         match self {
             Self::Plain => format!("Ask with {}, the body on stdin.", send("")),
             Self::Units(local) => format!(
@@ -520,7 +538,7 @@ mod tests {
         let text = Ask::Unit("coordinator".into(), at("linux-x86_64")).text();
         assert!(
             text.contains(
-                "`hgl-ai note send --kind ready --unit coordinator --platform linux --body-file -`"
+                "`hgl-ai note send --kind ready --headline \"TEXT\" --unit coordinator --platform linux --body-file -`"
             ) && text.contains("on linux-x86_64"),
             "{text}"
         );
@@ -533,7 +551,7 @@ mod tests {
         );
         let text = Ask::Repository.text();
         assert!(
-            text.contains("--kind ready --unit repository --body-file -`"),
+            text.contains("--headline \"TEXT\" --unit repository --body-file -`"),
             "{text}"
         );
         assert!(!Ask::Plain.text().contains("--unit"));

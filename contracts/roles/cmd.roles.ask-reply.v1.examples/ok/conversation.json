@@ -1,0 +1,12 @@
+{
+  "args": [
+    "c-89ab4567",
+    "--body",
+    "Yes, from the next tag.",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "id": "c-89ab4567"
+  }
+}

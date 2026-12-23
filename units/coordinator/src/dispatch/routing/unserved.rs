@@ -38,7 +38,7 @@ impl HandBack {
         task: &Task,
         (trigger, ready): (u64, u64),
         r: &Unserved,
-        to: Option<Seat>,
+        (to, again): (Option<Seat>, bool),
         tuning: &Tuning,
     ) -> Self {
         let shown = |s: &str| quoted(&single_line(s, tuning.lander_text_bytes), usize::MAX);
@@ -73,6 +73,7 @@ impl HandBack {
         };
         let who = match &to {
             Some(seat) if worker => format!("; {} stays bound", seat.written()),
+            _ if again => "; its worker was told of this cause at this head before".into(),
             _ if r.worker => "; no worker is bound to put it right".into(),
             _ => String::new(),
         };
@@ -141,6 +142,13 @@ impl HandBack {
 pub(in crate::dispatch) struct RefusedReady {
     pub at: u64,
     pub to_worker: bool,
+    #[serde(default)]
+    head: String,
+    #[serde(default)]
+    cause: String,
+    /// The causes at this head whose note the worker has.
+    #[serde(default)]
+    causes: BTreeSet<String>,
 }
 
 enum Handed {
@@ -191,15 +199,25 @@ impl Dispatch {
                 .workers
                 .get(&worker)
                 .is_some_and(|h| !h.cleared && h.current.is_some());
-        let to = if bound {
+        // A new Ready at the same head that fails the same way would go back
+        // and forth for good.
+        let old = j.row.refused_ready.take().filter(|old| old.head == r.head);
+        let causes = old.map(|old| old.causes).unwrap_or_default();
+        let again = r.worker && causes.contains(&r.cause);
+        let to_worker = bound && !again;
+        let to = if to_worker {
             Some(worker.seat())
         } else {
             control(&rules(hub).await?, "controller")
         };
+        let to = (to, again);
         let back = HandBack::new(&task, (trigger, at), r, to, &self.tuning.get());
         j.row.refused_ready = Some(RefusedReady {
             at,
-            to_worker: bound,
+            to_worker,
+            head: r.head.clone(),
+            cause: r.cause.clone(),
+            causes,
         });
         j.row.unserved.push(back);
         Ok(None)
@@ -225,6 +243,10 @@ impl Dispatch {
                 Handed::Over(told) => {
                     if told {
                         j.row.last_note = Some(back.note_id(&j.row.task));
+                        let refused = j.row.refused_ready.as_mut();
+                        if let Some(r) = refused.filter(|r| r.at == back.ready) {
+                            r.causes.insert(r.cause.clone());
+                        }
                     }
                     j.row.unserved.remove(at);
                     *rev = j.save(hub, Some(*rev)).await?;

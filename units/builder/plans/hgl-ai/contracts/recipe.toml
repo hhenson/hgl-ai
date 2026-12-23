@@ -1,0 +1,13 @@
+# How a change of `contracts/` is built (README.md, "Reviewed plans"). The builder reads this
+# file at the pinned main and never from the change. The steps run in `kit/`, whose test
+# program `contracts` holds the contracts to their rules.
+repo = "hgl-ai"
+unit = "contracts"
+
+[[step]]
+name = "compile"
+run = "cargo build --release --locked --test contracts --message-format=json"
+parser = "cargo"
+needs = ["tool:cargo"]
+memcap_gb = 8
+time = "30m"

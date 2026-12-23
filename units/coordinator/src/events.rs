@@ -9,6 +9,7 @@ use hgl_ai_kit::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 /// What a landing's own note says of it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -34,6 +35,75 @@ pub(crate) struct Unserved {
     pub paths: Vec<String>,
 }
 
+/// A build or a test run that a worker asked for and that was not run.
+pub(crate) struct NotRun {
+    pub worker: Worker,
+    /// A test run, and not a build.
+    pub test: bool,
+    /// The build or the run.
+    pub id: String,
+    /// The worker's first ask. It is the same after each new try.
+    pub ask: Option<String>,
+    pub head: Option<String>,
+    pub cause: Option<String>,
+    pub reason: String,
+}
+
+/// The designer's word on one step of this unit (#2693): done, or blocked.
+pub(crate) struct Said {
+    pub id: String,
+    pub seq: u64,
+    pub sender: String,
+    pub seat: Seat,
+    pub step: String,
+    /// The note, if it names that too.
+    pub note: Option<String>,
+    pub pr: u64,
+    pub head: String,
+    pub text: String,
+    /// The designer objects, or could not read the change.
+    pub objects: bool,
+}
+
+impl Said {
+    /// None if the message is not a designer topic's, or names no step, PR
+    /// and head: such words answer no request.
+    fn read(m: &Message, objects: bool) -> Result<Option<(Task, Self)>> {
+        let seat = m.env.seat_parts.as_ref().map(|p| p.seat.clone());
+        let (Some(seat @ Seat::Topic { .. }), Some(about)) = (seat, &m.env.about) else {
+            return Ok(None);
+        };
+        let (Some(step), Some(pr), Some(head)) = (&about.step, about.pr, &about.head) else {
+            return Ok(None);
+        };
+        if m.env.role.as_deref() != Some("designer") {
+            return Ok(None);
+        }
+        ensure!(
+            m.env.sender.strip_prefix("bridge.").is_some_and(is_host),
+            "designer's word from an unverified sender"
+        );
+        let task: Task = serde_json::from_value(json!(seat))?;
+        ensure!(
+            about.repo.as_ref() == Some(&task.repo) && about.issue == Some(task.issue),
+            "designer's word for another task"
+        );
+        let said = Self {
+            id: m.env.id.clone(),
+            seq: m.place.seq,
+            sender: m.env.sender.clone(),
+            seat,
+            step: step.clone(),
+            note: about.note.clone(),
+            pr,
+            head: head.clone(),
+            text: m.body["text"].as_str().unwrap_or_default().to_owned(),
+            objects,
+        };
+        Ok(Some((task, said)))
+    }
+}
+
 pub(crate) enum Fact {
     Rules,
     Receipt(Task, Box<crate::proof::Seen>),
@@ -55,6 +125,10 @@ pub(crate) enum Fact {
     Turn(Task),
     // A worker says that it cannot go on.
     Blocked(Worker),
+    // A worker's own build or test run was not run.
+    NotRun(Box<NotRun>),
+    /// The designer's answer to a contract read.
+    Said(Task, Box<Said>),
     WriterConflict(Task),
     // Whether either copy is an architect signoff, and each copy's PR and head.
     ReceiptConflict(Task, bool, Vec<(u64, String)>),
@@ -62,6 +136,10 @@ pub(crate) enum Fact {
     Wake(Task),
     /// A land ask is due again.
     Again(Task),
+    /// An account can be used again, for a task that waits.
+    Allowance,
+    /// A bridge read an account. Usage keeps the reading in this document.
+    Reading(String),
     /// An operator's step is still open.
     StepAgain(Task),
     Done(Worker, String),
@@ -84,8 +162,12 @@ impl Fact {
             | Self::Again(t)
             | Self::StepAgain(t) => Some(t),
             Self::Receipt(t, _) => Some(t),
+            Self::Said(t, _) => Some(t),
             Self::Seat(w) | Self::Blocked(w) | Self::Done(w, _) => Some(&w.task),
+            Self::NotRun(n) => Some(&n.worker.task),
             Self::Rules
+            | Self::Allowance
+            | Self::Reading(_)
             | Self::Other
             | Self::Pull(_)
             | Self::Refusal(_)
@@ -215,6 +297,20 @@ fn landed(b: &Value, about: &About) -> Result<()> {
         crate::schema::accepts("evt.lander.landed.v1", owner.as_ref().unwrap_or(b)),
         "invalid landing"
     );
+    // One distinct original receipt for each stage of the path, as in the
+    // lander's valid_success. The body's schema cannot say it.
+    if let Some(review) = b.get("review") {
+        let stages = review["stages"].as_array().context("missing stages")?;
+        let (mut names, mut receipts) = (BTreeSet::new(), BTreeSet::new());
+        ensure!(
+            !stages.is_empty()
+                && stages.iter().all(|s| {
+                    s["stage"].as_str().is_some_and(|n| names.insert(n))
+                        && s["seq"].as_u64().is_some_and(|n| receipts.insert(n))
+                }),
+            "inconsistent landing review"
+        );
+    }
     Ok(())
 }
 
@@ -242,7 +338,7 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             );
             Ok(Fact::Rules)
         }
-        ("evt.lander.status" | "evt.lander.override" | "evt.watcher.stall", 1) => {
+        ("evt.lander.status" | "evt.lander.override", 1) => {
             Ok(crate::lander::read(m)?.map_or(Fact::Other, Fact::Lander))
         }
         ("evt.lander.refused", 1) => Ok(Fact::Refusal(crate::refusal::Refusal::read(m)?)),
@@ -297,6 +393,19 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             );
             Ok(Fact::Seat(w))
         }
+        ("evt.bridge.account", 1) => {
+            ensure!(
+                bridge && crate::schema::accepts("evt.bridge.account.v1", b),
+                "invalid account event"
+            );
+            let account = b["account"].as_str().filter(|_| b["signed_in"] == true);
+            Ok(match (b["runtime"].as_str(), account) {
+                (Some(runtime), Some(account)) => {
+                    Fact::Reading(crate::allowance::account(runtime, account))
+                }
+                _ => Fact::Other,
+            })
+        }
         ("evt.forge.pr", 1) => Ok(Fact::Pull(crate::pull::Observation::read(m)?)),
         ("evt.roles.ready", 1) => {
             let a = about()?;
@@ -307,6 +416,8 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                     && a.pr != Some(0)
                     && a.pr != a.issue
                     && b["text"].as_str().is_some_and(|s| !s.is_empty())
+                    && b.get("branch")
+                        .is_none_or(|v| v.as_str().is_some_and(|s| !s.is_empty()))
                     && b.get("override")
                         .is_none_or(|id| id.as_str().is_some_and(is_id)),
                 "invalid Ready"
@@ -462,6 +573,9 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 bridge && crate::schema::accepts("evt.roles.blocked.v1", b),
                 "invalid blocked event"
             );
+            if let Some((task, said)) = Said::read(m, true)? {
+                return Ok(Fact::Said(task, Box::new(said)));
+            }
             // A control seat's own words must never be escalated back to it.
             let Some(seat @ Seat::Worker { .. }) = m.env.seat_parts.as_ref().map(|p| &p.seat)
             else {
@@ -471,13 +585,44 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             ensure!(task(about()?.issue)? == w.task, "blocked for another task");
             Ok(Fact::Blocked(w))
         }
+        ("evt.builder.not_run" | "evt.tester.not_run", 1) => {
+            let test = m.env.kind == "evt.tester.not_run";
+            let unit = if test { "tester" } else { "builder" };
+            let sender = m.env.sender.strip_prefix(unit);
+            ensure!(
+                sender.is_some_and(
+                    |rest| rest.is_empty() || rest.strip_prefix('.').is_some_and(is_host)
+                ) && crate::schema::accepts(&format!("{}.v1", m.env.kind), b),
+                "invalid report of work that was not run"
+            );
+            // A gate, a release's tests and a topic's work name no worker.
+            if b["notify_parts"]["kind"] != "worker" {
+                return Ok(Fact::Other);
+            }
+            let worker: Worker = serde_json::from_value(b["notify_parts"].clone())?;
+            let a = about()?;
+            ensure!(task(a.issue)? == worker.task, "not run for another task");
+            let text = |k: &str| b[k].as_str().map(str::to_owned);
+            Ok(Fact::NotRun(Box::new(NotRun {
+                worker,
+                test,
+                id: text("id").filter(|id| is_id(id)).context("missing id")?,
+                ask: a.ask.clone(),
+                head: a.head.clone(),
+                cause: text("not_run_cause"),
+                reason: text("reason").unwrap_or_default(),
+            })))
+        }
         ("evt.roles.done", 2) => {
             ensure!(
                 b["text"].as_str().is_some_and(|s| !s.is_empty()),
                 "missing text"
             );
             if b.get("for").is_none() && b.get("ask").is_none() {
-                return Ok(Fact::Other);
+                return Ok(match Said::read(m, false)? {
+                    Some((task, said)) => Fact::Said(task, Box::new(said)),
+                    None => Fact::Other,
+                });
             }
             let about = about()?;
             let ask = b["ask"]
@@ -496,12 +641,18 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 crate::schema::accepts("evt.coordinator.decision.v2", b),
                 "invalid decision"
             );
-            if b["rule"] == crate::wake::RULE && b["state"] == "not-acted" {
+            if crate::wake::wakes_by(&b["rule"]) && b["state"] == "not-acted" {
                 Ok(Fact::Wake(task(about()?.issue)?))
-            } else if b["rule"] == crate::again::LAND.rule && b["state"] == "not-acted" {
+            } else if [&crate::again::LAND, &crate::again::RUN]
+                .iter()
+                .any(|list| b["rule"] == list.rule)
+                && b["state"] == "not-acted"
+            {
                 Ok(Fact::Again(task(about()?.issue)?))
             } else if b["rule"] == crate::again::STEP.rule && b["state"] == "not-acted" {
                 Ok(Fact::StepAgain(task(about()?.issue)?))
+            } else if b["rule"] == crate::allowance::RULE && b["state"] == "not-acted" {
+                Ok(Fact::Allowance)
             } else {
                 Ok(Fact::Other)
             }

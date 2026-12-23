@@ -1,5 +1,6 @@
 //! The coordinator's worker pool. Only dispatch crosses the hub boundary.
 mod again;
+mod allowance;
 mod cap;
 mod class;
 mod dispatch;
@@ -21,6 +22,7 @@ pub mod step;
 mod tier;
 mod timeline;
 mod tuning;
+mod unrun;
 mod wake;
 pub mod why;
 mod worker;
@@ -32,7 +34,7 @@ pub use dispatch::*;
 pub use evt::read_history;
 pub use review::{Candidate, ReviewDecision};
 pub use rotation::*;
-pub use tier::{Assessment, Bar, LandingSettings};
+pub use tier::{Area, Assessment, Bar, LandingSettings};
 pub use tuning::{Live, Tuning};
 pub use wake::{wakes, watch};
 pub use worker::*;
