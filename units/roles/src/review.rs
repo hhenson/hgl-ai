@@ -125,6 +125,15 @@ impl Review {
         })
     }
 
+    /// Whether the author disputes findings at the head that the reviewer has seen
+    /// (hgl-ai#3082). Another stack predecessor makes it another diff.
+    pub fn dispute(&self) -> bool {
+        let stamp = &self.stamp;
+        let same_base = |scope: &Value| scope[1] == json!(stamp.review_base);
+        stamp.earlier.as_ref() == Some(&self.head)
+            && stamp.earlier_scope.as_ref().is_none_or(same_base)
+    }
+
     // tree make(at) fetches the objects without moving tracking refs.
     // Neither a writer's creation main nor a detached tree's tip is proof
     // of the requested branch at review time. Pin it once for this turn.
@@ -810,7 +819,6 @@ mod tests {
         assert!(gone.contains("is not in this checkout") && gone.contains("whole assigned diff"));
         scope.earlier_fetched = true;
         for (key, change) in [
-            ("earlier", head),
             ("earlier_scope", json!(["f".repeat(40), null])),
             ("review_base", json!("e".repeat(40))),
             ("earlier_scope", Value::Null),
@@ -823,8 +831,82 @@ mod tests {
                     && !prompt.contains("Do not review the rest")
             );
         }
+        // The same head is no delta: the author disputes findings (hgl-ai#3108). Main can
+        // have moved, but another predecessor shows another diff.
+        let mut same = j.clone();
+        same["notes"][0]["note"]["body"]["review"]["earlier"] = head;
+        for main in [scope.main.clone(), "f".repeat(40)] {
+            same["notes"][0]["note"]["body"]["review"]["earlier_scope"] = json!([main, null]);
+            let prompt = render(&same, &scope);
+            for part in [
+                "Answer each disputed finding",
+                "Report clean only if no finding stands",
+                "the author's claim",
+                "Findings receipt 41",
+            ] {
+                assert!(prompt.contains(part), "{part}: {prompt}");
+            }
+            assert!(!prompt.contains("whole assigned diff") && !prompt.contains("After round 2"));
+        }
+        same["notes"][0]["note"]["body"]["review"]["review_base"] = json!("e".repeat(40));
+        let prompt = render(&same, &scope);
+        assert!(prompt.contains("whole assigned diff") && !prompt.contains("each disputed"));
         j["notes"][0]["note"]["body"]["review"]["earlier"] = json!("abc");
         assert!(Job::parse(&j).is_err());
+    }
+
+    #[test]
+    fn a_later_round_has_the_comments_since_the_note_of_the_round_before() {
+        let mut j = request();
+        let at =
+            |id: u64, at: &str| json!({"id":id,"author":"alex","body":format!("say {id}"),"at":at});
+        let mut edited = at(3, "2026-12-19T09:00:00Z");
+        edited["revision"] =
+            json!({"updated_at":"2026-12-19T12:00:00.500Z","fingerprint":"a".repeat(64)});
+        let mut undated = at(4, "");
+        undated.as_object_mut().unwrap().remove("at");
+        j["thread"]["text"]["comments"] = json!([
+            at(1, "2026-12-19T09:00:00Z"),
+            at(2, "2026-12-19T11:00:00Z"),
+            edited,
+            undated,
+            at(5, "2026-12-19T12:00:00Z"),
+        ]);
+        let session = Job::parse(&j).unwrap().session_name();
+        j["binding"]["session"] = json!(session);
+        let note = |id: &str, kind: &str, time: &str| json!({"env":{"id":id,"kind":kind,"time":time},"body":{}});
+        // A retry's own note is not the round before, and neither is another kind.
+        let own = j["notes"][0]["note"]["env"]["id"].clone();
+        j["history"] = json!([
+            note("round-one", "note.review", "20261219T100000Z"),
+            note("round-two", "note.review", "20261219T120000Z"),
+            note("other", "note.said", "20261219T130000Z"),
+            note(own.as_str().unwrap(), "note.review", "20261219T130000Z"),
+        ]);
+        j["notes"][0]["note"]["body"]["review"] = json!({"round":3,"earlier":"d".repeat(40)});
+        let said = |j: &Value| {
+            let job = Job::parse(j).unwrap();
+            let prompt = prompt::review(&job, job.review.as_ref().unwrap(), &scope());
+            let ids = (1..=5).filter(|n| prompt.contains(&format!("say {n}\"")));
+            (ids.collect::<Vec<_>>(), prompt)
+        };
+        let (ids, prompt) = said(&j);
+        assert_eq!(ids, [3, 4, 5]);
+        assert!(!prompt.contains("Task thread") && !prompt.contains("Earlier note"));
+        let mut quiet = j.clone();
+        quiet["thread"]["text"]
+            .as_object_mut()
+            .unwrap()
+            .remove("comments");
+        assert!(said(&quiet).1.contains("No comment on the task"));
+        // Without that note every comment may be new, and a new session reads the thread.
+        let mut lost = j.clone();
+        lost.as_object_mut().unwrap().remove("history");
+        assert_eq!(said(&lost).0, [1, 2, 3, 4, 5]);
+        j["binding"].as_object_mut().unwrap().remove("session");
+        let (ids, prompt) = said(&j);
+        assert_eq!(ids, [1, 2, 3, 4, 5]);
+        assert!(prompt.contains("Task thread") && !prompt.contains("since your last round"));
     }
 
     #[test]

@@ -654,7 +654,10 @@ async fn run_held(
             (Err(e), _) => fail(j, &mut result, &e.to_string(), None),
             // The branch that `check_ready` read on the forge.
             (Ok(()), Some(branch)) => {
-                result["messages"] = json!([note_send::stamp_ready(j, pass, branch, &start)]);
+                let said = work::read_work(&ck.dir)?.ready.filter(|r| r.0 == start);
+                let said = said.as_ref().map(|r| r.1.as_str());
+                let ready = note_send::stamp_ready(j, pass, branch, &start, said);
+                result["messages"] = json!([ready]);
             }
             (Ok(()), None) => fail(j, &mut result, "the task has no branch", None),
         }
@@ -765,7 +768,7 @@ async fn run_held(
     }
     // The Ready build needs a round end that is paid and a run without a fault.
     let ready = match events.ready {
-        Some(choice)
+        Some((choice, said))
             if end["refusal"].is_null()
                 && run.error.is_none()
                 && !run.quota
@@ -773,10 +776,12 @@ async fn run_held(
         {
             let checked = control.step(ck.trees.check_ready(&ck.file, head)).await;
             Some(checked.and_then(|()| {
-                let build = choice.at(&ck.trees, head);
-                build
-                    .map(|b| note_send::ready_build(j, head, b))
-                    .map_err(|e| e.to_string())
+                let build = choice.at(&ck.trees, head).and_then(|build| {
+                    // The Ready comes in a later turn, which runs no model.
+                    ck.journal(|rec| rec.ready = Some((head.to_owned(), said)))?;
+                    Ok(note_send::ready_build(j, head, build))
+                });
+                build.map_err(|e| e.to_string())
             }))
         }
         _ => None,
