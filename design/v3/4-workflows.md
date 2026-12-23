@@ -853,6 +853,7 @@ What is stuck, and the step that gets past it:
 | An account shows as spent and is not. | `hgl-ai usage override rewrite ACCOUNT` | Rewrite |
 | A question that nothing will answer blocks a change. | `hgl-ai thread override close THREAD` | Rewrite |
 | A roll waits for a proof that cannot be given. | `hgl-ai deploy override roll UNIT VERSION` | Override |
+| A roll under way is broken on its host, or its host is gone, and no other roll starts. | `hgl-ai deploy override end FLIGHT` | Rewrite |
 | A release waits for a step that cannot pass. | `hgl-ai release override publish COMMIT`, at the owner's tag | Override |
 | The picture is behind, or wrong. | `hgl-ai state override rebuild KEY` | Rewrite |
 | The hub lacks a fact of the forge. | `hgl-ai forge override read REPO N` | Rewrite |

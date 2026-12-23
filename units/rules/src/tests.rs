@@ -337,6 +337,49 @@ async fn the_step_peaks_kept_are_set_by_host_up_to_their_bound() {
 }
 
 #[tokio::test]
+async fn a_builder_figure_is_set_only_for_a_host_name() {
+    let (_, ctx) = fixture();
+    let figure = "builder.step_backfill_seconds";
+    ok(&ctx, &set("host", &format!("{figure}.build-1"), json!(60))).await;
+    for host in ["build_1", "Build-1", "-build", "build.1"] {
+        let one = set("one", &format!("{figure}.{host}"), json!(60));
+        let refused = Rules.request(&ctx, &one).await;
+        assert!(
+            format!("{refused:?}").contains("builder.step_backfill_seconds needs a host name"),
+            "{host}: {refused:?}"
+        );
+        refuse(&ctx, &one).await;
+        let section = json!({"step_backfill_seconds":{"build-1":60,host:60}});
+        refuse(&ctx, &set("section", "builder", section)).await;
+    }
+    // A figure of a later version keeps its own keys.
+    let section = json!({"step_backfill_seconds":{"build-2":60},"step_later":{"build_1":1}});
+    ok(&ctx, &set("later", "builder", section.clone())).await;
+    assert_eq!(current(&ctx).await["builder"], section);
+}
+
+/// Earlier versions stored such keys.
+#[tokio::test]
+async fn a_stored_bad_builder_host_can_be_removed_and_blocks_no_other_edit() {
+    let (_, ctx) = fixture();
+    let stored =
+        json!({"builder":{"step_backfill_seconds":{"build-1":60,"build_1":60,"build_2":60}}});
+    ctx.hub.doc_create(RULES, stored).await.unwrap();
+    let bad = "builder.step_backfill_seconds.build_1";
+    ok(&ctx, &set("other", "tasks_in_hand", json!(2))).await;
+    refuse(&ctx, &set("change", bad, json!(90))).await;
+    ok(&ctx, &set("remove", bad, Value::Null)).await;
+    assert_eq!(
+        current(&ctx).await["builder"],
+        json!({"step_backfill_seconds":{"build-1":60,"build_2":60}})
+    );
+    refuse(&ctx, &set("again", bad, json!(60))).await;
+    let good = json!({"step_backfill_seconds":{"build-1":60}});
+    ok(&ctx, &set("section", "builder", good.clone())).await;
+    assert_eq!(current(&ctx).await["builder"], good);
+}
+
+#[tokio::test]
 async fn a_controller_revert_keeps_the_owner_fields_or_is_refused() {
     let (_, ctx) = fixture();
     let first = ok(&ctx, &set("cap", "tasks_in_hand", json!(1))).await;
