@@ -6,8 +6,7 @@ select the suites whose `on` names `nightly` on the newest artifact of
 each unit. An artifact built with an omission is passed over, and a unit
 whose packed `tests.toml` has no such suite gets no run. A recipe that
 cannot be read in time, or that names another repository or unit, does not
-cancel the night: the run ends with that reason. A host that cannot read
-the builder's contract plans nothing, and the tick is tried again.
+cancel the night: the run ends with that reason.
 The tick saves its builds and run IDs in a private hub document, and is
 then done. The worker reads the recipes beside the service, saves which
 runs remain, and queues them. So a builder that is slow or away delays the
@@ -269,7 +268,9 @@ no other takes them over. A request passed to it gets no answer until then.
 ## Running
 
 `hgl-ai-tester test serve` uses the kit hub settings and a `[tester]`
-section with `host`, `root` and `contracts`.
+section with `host` and `root`. It checks with the contracts that the
+program was built with (hgl-ai#4083) and reads no contract directory. A
+`contracts` setting, as the installer still writes it, is not read.
 `resources` and `sdk` are optional. `artifact_wait_seconds` (1 to 3600,
 default 300) is how long the builder may take to answer one read of an
 artifact or a recipe, and `artifact_tries` (1 to 100, default 3) how often

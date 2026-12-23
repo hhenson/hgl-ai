@@ -187,98 +187,6 @@ async fn an_unreadable_recipe_still_ends_its_night_in_a_reason() {
     server.abort();
 }
 
-/// A tick commits its plan for good, so one that this host cannot make yet waits.
-#[tokio::test]
-async fn a_night_waits_for_a_host_that_cannot_read_the_builders_contract() {
-    // The contract, one that it refers to, and the whole directory.
-    for lost in [
-        "contracts/builder/doc.builder.build.v2.schema.json",
-        "contracts/builder/summary.v1.schema.json",
-        "contracts",
-    ] {
-        let e = Examples::new();
-        let mut p = Player::new(&e.roots()).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let (built, server) = pack(&p).await;
-        let good = "20261219-110000-abcdef";
-        artifact(&p, &built, good, |_| {}).await;
-        let (w, mut service) = start(&p, &e, dir.path()).await;
-        let (lost, away) = (dir.path().join(lost), dir.path().join("away"));
-        std::fs::rename(&lost, &away).unwrap();
-        let tick = tick(&p);
-        let place = p.give_raw("evt.scheduler.tick.v1", &tick).unwrap();
-        let status = service
-            .wait(|s| s.stuck.is_some() || !s.handled.is_empty())
-            .await;
-        let (_, why) = status.stuck.expect("the tick waits");
-        assert!(why.starts_with("cannot check build documents"), "{why}");
-        let plan = format!("doc.tester.nightly.{}", tick["env"]["id"].as_str().unwrap());
-        let h = p.connect("tester");
-        assert!(h.doc_get(&plan).await.unwrap().is_none());
-
-        std::fs::rename(&away, &lost).unwrap();
-        p.clock.advance(chrono::Duration::minutes(1));
-        let status = service
-            .wait(|s| s.handled.iter().any(|(at, _, _)| at == &place))
-            .await;
-        assert_eq!(status.handled.last().unwrap().2, Handled::Done);
-        w.drained().await;
-        let verdicts = events(&p, "evt.tester.verdict");
-        assert_eq!(verdicts.len(), 1);
-        assert_eq!(verdicts[0].body["build"], good);
-        server.abort();
-    }
-}
-
-/// The reader is open and has judged a document when its files go.
-#[tokio::test]
-async fn a_night_waits_when_a_contract_goes_missing_after_its_first_use() {
-    for lost in [
-        "contracts/builder/doc.builder.build.v2.schema.json",
-        "contracts/builder/summary.v1.schema.json",
-        "contracts",
-    ] {
-        let e = Examples::new();
-        let mut p = Player::new(&e.roots()).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let (built, server) = pack(&p).await;
-        let good = "20261219-110000-abcdef";
-        artifact(&p, &built, good, |_| {}).await;
-        let (w, mut service) = start(&p, &e, dir.path()).await;
-        let mut tick = tick(&p);
-        deliver(&mut p, &mut service, "evt.scheduler.tick.v1", &tick).await;
-        w.drained().await;
-        let (lost, away) = (dir.path().join(lost), dir.path().join("away"));
-        std::fs::rename(&lost, &away).unwrap();
-        // One that no reader accepts, so that the open one has to answer.
-        artifact(&p, &built, "20261219-120000-000001", |d| {
-            d.as_object_mut().unwrap().remove("asked");
-        })
-        .await;
-        tick["env"]["id"] = "01K0G2PV8FB4W2D7Q9TS5XN6RD".into();
-        let before = service.wait(|_| true).await.handled.len();
-        let place = p.give_raw("evt.scheduler.tick.v1", &tick).unwrap();
-        let status = service
-            .wait(|s| s.stuck.is_some() || s.handled.len() > before)
-            .await;
-        let (_, why) = status.stuck.expect("the tick waits");
-        assert!(why.starts_with("cannot check build documents"), "{why}");
-        let plan = format!("doc.tester.nightly.{}", tick["env"]["id"].as_str().unwrap());
-        let h = p.connect("tester");
-        assert!(h.doc_get(&plan).await.unwrap().is_none());
-
-        std::fs::rename(&away, &lost).unwrap();
-        p.clock.advance(chrono::Duration::minutes(1));
-        service
-            .wait(|s| s.handled.iter().any(|(at, _, _)| at == &place))
-            .await;
-        w.drained().await;
-        let plan = h.doc_get(&plan).await.unwrap().unwrap().value;
-        assert_eq!(plan["runs"].as_array().unwrap().len(), 1);
-        server.abort();
-    }
-}
-
 /// The saved plan of `tick`, once `ready` holds for it.
 async fn plan(h: &dyn Hub, tick: &Value, ready: impl Fn(&Value) -> bool) -> Value {
     let name = format!("doc.tester.nightly.{}", tick["env"]["id"].as_str().unwrap());
@@ -386,10 +294,7 @@ async fn a_night_that_waits_for_a_recipe_holds_up_no_request_and_keeps_its_build
 }
 
 fn host_file(dir: &Path, wait: u32) -> String {
-    let contracts = dir.join("contracts");
-    format!(
-        "[tester]\nhost='test-a'\nroot={dir:?}\ncontracts={contracts:?}\nartifact_wait_seconds={wait}\n"
-    )
+    format!("[tester]\nhost='test-a'\nroot={dir:?}\nartifact_wait_seconds={wait}\n")
 }
 
 /// A worker with the settings that its host file has now.
@@ -453,7 +358,6 @@ async fn a_slow_recipe_decides_the_night_within_the_configured_wait() {
         let hub = p.connect("builder");
         let mut asked = hub.requests("builder").await.unwrap();
 
-        Examples::write(&dir.path().join("contracts"));
         let path = dir.path().join("host.toml");
         std::fs::write(&path, host_file(dir.path(), first)).unwrap();
         let w = configured(&path);
@@ -523,7 +427,7 @@ async fn a_recipe_of_another_unit_or_repository_does_not_cancel_the_night() {
 fn an_artifact_wait_out_of_range_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     for (wait, good) in [(0, false), (1, true), (3600, true), (3601, false)] {
-        let cfg = json!({"host":"test-a","root":dir.path(),"contracts":"unused",
+        let cfg = json!({"host":"test-a","root":dir.path(),
             "artifact_wait_seconds":wait});
         let lane = Lane::new(serde_json::from_value(cfg).unwrap());
         assert_eq!(lane.is_ok(), good, "{wait}");

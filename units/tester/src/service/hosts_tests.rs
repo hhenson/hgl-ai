@@ -42,8 +42,7 @@ impl Two {
             .iter()
             .map(|(host, p)| ((*host).into(), json!({"platform":p.platform,"arch":p.arch})))
             .collect();
-        let cfg =
-            json!({"host":host,"root":dir.path(),"contracts":self.e.roots()[0],"peers":peers});
+        let cfg = json!({"host":host,"root":dir.path(),"peers":peers});
         let mut lane = Lane::new(serde_json::from_value(cfg).unwrap()).unwrap();
         lane.here = here;
         self._dirs.push(dir);

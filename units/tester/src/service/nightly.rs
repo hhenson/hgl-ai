@@ -161,10 +161,8 @@ async fn select(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Vec<Value>> {
         {
             continue;
         }
-        // One bad document must not cost the other units their night. The
-        // plan is final, so a host that can check none plans nothing now,
-        // and the tick comes again.
-        if let Some(why) = lane.judge_build(&name, &build)? {
+        // One bad document must not cost the other units their night.
+        if let Some(why) = lane.judge_build(&name, &build) {
             tracing::warn!(%name, %why, "build left out of the night");
             continue;
         }
@@ -258,7 +256,7 @@ async fn a_stop_does_not_wait_for_a_night_that_has_no_answer_yet() {
     let p = Player::new(&examples.roots()).unwrap();
     let hub = p.connect("tester");
     let root = tempfile::tempdir().unwrap();
-    let cfg = json!({"host":"test-a","root":root.path(),"contracts":"unused"});
+    let cfg = json!({"host":"test-a","root":root.path()});
     let w = Worker::new(Lane::new(serde_json::from_value(cfg).unwrap()).unwrap());
     let name = format!("{PLANS}tick");
     let run = json!({"id":"20261219-090500-00000a","build":"20261219-090500-ab12cd",
