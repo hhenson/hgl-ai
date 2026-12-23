@@ -855,7 +855,7 @@ pub(super) async fn recover(bus: &Bus, doc: &Document, rules: &Value) -> Result<
     settle_answers(bus, &mut record, id).await?;
     drop(record);
     if turn["round"] != true {
-        finish(bus, doc, id, &TurnOut::failed("restart")).await?;
+        finish(bus, doc, id, &TurnOut::failed("restart"), true).await?;
     }
     Ok(())
 }
@@ -911,7 +911,14 @@ pub(super) async fn first(
 
 /// Write the handoff record, decide the end that names it, publish and mark.
 /// False: a bind decided this turn's end, so this bridge states nothing.
-pub(super) async fn finish(bus: &Bus, doc: &Document, id: &str, out: &TurnOut) -> Result<bool> {
+/// `waits`: a note for the seat waits here, or may.
+pub(super) async fn finish(
+    bus: &Bus,
+    doc: &Document,
+    id: &str,
+    out: &TurnOut,
+    waits: bool,
+) -> Result<bool> {
     let mut doc = doc.lock().await;
     doc.reload(bus).await?;
     if doc.value["turn"]["id"] != id {
@@ -944,7 +951,7 @@ pub(super) async fn finish(bus: &Bus, doc: &Document, id: &str, out: &TurnOut) -
                     stale.store(true, std::sync::atomic::Ordering::Relaxed);
                     return Ok(None);
                 }
-                Ok(Some(ended(value, out, handoff, now)?))
+                Ok(Some(ended(value, out, handoff, waits, now)?))
             })
             .await?;
         if decided {
@@ -1271,9 +1278,39 @@ pub(super) fn add(turns: &mut Vec<Value>, end: Value) -> Result<()> {
     cover(turns, held)
 }
 
+/// That a worker has nothing open after its turn, and what was refused
+/// (evt.bridge.turn.v2 `idle`). `value` is the document that the end is
+/// decided on. None: it has, or it is not known.
+fn idle(value: &Value, turn: &Value, out: &TurnOut, waits: bool) -> Option<Value> {
+    let open = waits
+        || value["seat"]["kind"] != "worker"
+        || out.outcome != "clean"
+        || out.ending.is_some()
+        || out.said.spoke
+        // A round end alone, and a close, also one run again.
+        || list(turn, "notes").is_empty()
+        || turn.get("ends_task").is_some()
+        || !list(value, "asks").is_empty();
+    let refused = &out.said.refused;
+    (!open).then(|| match refused.is_empty() {
+        true => json!({}),
+        false => json!({ "refused": refused }),
+    })
+}
+
 /// Decide one turn's end into `turns`.
-fn close(turns: &mut Vec<Value>, turn: &Value, out: &TurnOut, now: Time) -> Result<()> {
-    let mut end = row(turn, end_body(turn, out, now)?, out.model_ran);
+fn close(
+    turns: &mut Vec<Value>,
+    turn: &Value,
+    out: &TurnOut,
+    idle: Option<Value>,
+    now: Time,
+) -> Result<()> {
+    let mut body = end_body(turn, out, now)?;
+    if let Some(idle) = idle {
+        body["idle"] = idle;
+    }
+    let mut end = row(turn, body, out.model_ran);
     if end.get("owed").is_some()
         && let Some(why) = out.result["round_end"].get("refusal")
     {
@@ -1295,6 +1332,7 @@ pub(super) fn ended(
     value: &Value,
     out: &TurnOut,
     handoff: Option<Revision>,
+    waits: bool,
     now: Time,
 ) -> Result<Value> {
     let mut next = value.clone();
@@ -1307,12 +1345,12 @@ pub(super) fn ended(
     let turns = next["turns"].as_array_mut().context("invalid turns")?;
     let ran = match &first {
         Some(alone) => {
-            close(turns, &turn, &TurnOut::failed("restart"), now)?;
+            close(turns, &turn, &TurnOut::failed("restart"), None, now)?;
             alone
         }
         None => &turn,
     };
-    close(turns, ran, out, now)?;
+    close(turns, ran, out, idle(value, ran, out, waits), now)?;
     let end_id = &ran["end_id"];
     let result = &out.result;
     if let Some(revision) = handoff {
@@ -1558,6 +1596,42 @@ mod tests {
             model_ran: true,
             diagnostics: Default::default(),
             result,
+            said: Default::default(),
+        }
+    }
+
+    /// The four conditions of evt.bridge.turn.v2 `idle`, one broken at a time.
+    #[test]
+    fn a_worker_is_idle_only_where_nothing_of_it_is_open() {
+        let value = json!({"seat":{"kind":"worker"},"asks":[]});
+        let mut turn = turn();
+        turn["notes"] = json!(["n"]);
+        let clean = || {
+            let mut out = out(json!({}));
+            out.outcome = "clean".into();
+            out
+        };
+        assert_eq!(idle(&value, &turn, &clean(), false), Some(json!({})));
+        let refusal = json!({"id":"r","kind":"req.builder.run","reason":"no"});
+        let mut refused = clean();
+        refused.said.refused = vec![refusal.clone()];
+        let stated = Some(json!({ "refused": [refusal] }));
+        assert_eq!(idle(&value, &turn, &refused, false), stated);
+
+        assert_eq!(idle(&value, &turn, &refused, true), None);
+        let mut spoke = clean();
+        spoke.said.spoke = true;
+        for out in [spoke, out(json!({})), TurnOut::failed("crashed")] {
+            assert_eq!(idle(&value, &turn, &out, false), None);
+        }
+        let asks = json!({"seat":{"kind":"worker"},"asks":[{"id":"q","kind":"question"}]});
+        for other in [asks, json!({"seat":{"kind":"topic"}})] {
+            assert_eq!(idle(&other, &turn, &clean(), false), None);
+        }
+        for (key, value_of) in [("notes", json!([])), ("ends_task", json!(7))] {
+            let mut other = turn.clone();
+            other[key] = value_of;
+            assert_eq!(idle(&value, &other, &clean(), false), None, "{key}");
         }
     }
 
@@ -1732,7 +1806,7 @@ mod tests {
         let mut probe = turn();
         probe["start"]["can_write"] = json!(false);
         let mut turns = Vec::new();
-        close(&mut turns, &probe, &TurnOut::failed("restart"), now()).unwrap();
+        close(&mut turns, &probe, &TurnOut::failed("restart"), None, now()).unwrap();
         assert_eq!(turns[0]["owed"], json!({"host":"one"}));
         let body = &turns[0]["body"];
         assert!(body.get("forge_has").is_none() && body.get("owed_host").is_none());
@@ -1744,7 +1818,14 @@ mod tests {
         assert!(turns[0].get("owed").is_none());
         // A writer's is stated, and stated done.
         let mut turns = Vec::new();
-        close(&mut turns, &turn(), &TurnOut::failed("restart"), now()).unwrap();
+        close(
+            &mut turns,
+            &turn(),
+            &TurnOut::failed("restart"),
+            None,
+            now(),
+        )
+        .unwrap();
         assert_eq!(turns[0]["body"]["forge_has"], false);
         assert_eq!(turns[0]["body"]["owed_host"], "one");
         let pushed = json!({"turn":"t2-end","pushed":true,"head":H4,"committed":H4});

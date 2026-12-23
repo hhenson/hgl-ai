@@ -694,13 +694,24 @@ impl Bound {
         self.end(bus).await
     }
 
+    /// Whether a note for the worker waits here, or may: a closed inbox gave
+    /// its notes back, one just opened has not had them all again, and a held
+    /// one is not read yet.
+    fn notes_wait(&self, now: Time) -> bool {
+        self.inbox.is_none()
+            || self.owed.out(now)
+            || !self.pending.is_empty()
+            || self.settling.iter().any(|(turn, _)| turn.is_none())
+    }
+
     /// Write the end of the turn that finished. Kept, and written again at the
     /// next beat, until it is.
     async fn end(&mut self, bus: &Bus) -> Result<()> {
         let (Some(run), Some(out)) = (&self.running, &self.done) else {
             return Ok(());
         };
-        if !work::finish(bus, &self.doc, &run.id, out).await? {
+        let waits = self.notes_wait(bus.hub.clock().now());
+        if !work::finish(bus, &self.doc, &run.id, out, waits).await? {
             tracing::warn!("a bind decided the end of {}", run.id);
         }
         let run = self.running.take().unwrap();
