@@ -452,6 +452,9 @@ impl Work {
             .keys()
             .any(|key| matches!(key, Wait::Work { work, .. } if work.uses(replaced)))
     }
+    pub fn headline(&self) -> Option<&str> {
+        self.row["headline"].as_str()
+    }
     pub fn waiting_on_ask(&self, ask: &str) -> bool {
         self.waiting
             .keys()
