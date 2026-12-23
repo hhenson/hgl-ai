@@ -34,7 +34,7 @@ echo /target/ >.gitignore
 git config user.name fixture
 git config user.email fixture@example.invalid
 mkdir ci units
-cp "$root/ci/v3-gate.sh" "$root/ci/v3-hub-units.txt" "$root/ci/v3-recipe.rs" "$root/ci/v3-silence.rs" ci/
+cp "$root/ci/v3-gate.sh" "$root/ci/v3-hub-units.txt" "$root/ci/v3-recipe.rs" "$root/ci/v3-pack.rs" "$root/ci/v3-silence.rs" ci/
 ln -s "$root/kit" kit
 ln -s "$root/units/checks" units/checks
 # The runner checks repository identity. Reuse the checks unit's declaration.
@@ -506,6 +506,44 @@ for bad in x 05 100000; do
 done
 (HGL_AI_V3_TEST_SILENCE_SECONDS=0 && export HGL_AI_V3_TEST_SILENCE_SECONDS && gate first) >"$work/out"
 grep -F "no limit on a test's silence (HGL_AI_V3_TEST_SILENCE_SECONDS=0)" "$work/out"
+
+# The release tests run from the pack, with the sources and the build away (#3712).
+mkdir -p units/first/src units/first/tests contracts/first
+echo '"read"' >contracts/first/one.json
+printf '[package]\nname = "packed"\nversion = "0.1.0"\nedition = "2024"\n[workspace]\n' >units/first/Cargo.toml
+echo 'fn main() {}' >units/first/src/main.rs
+printf '%s\nunit = "first"\n[[step]]\nname = "compile"\nrun = "%s"\n' "$repo_line" \
+  '\"$REAL_CARGO\" build --release --locked --tests --message-format=json' >units/first/recipe.toml
+(cd units/first && "$REAL_CARGO" generate-lockfile --offline)
+# One test, and the line of tests.toml that runs it.
+packed() {
+  printf 'use std::{fs::read, path::Path};\n#[test] fn reads() { %s }\n' "$1" >units/first/tests/reads.rs
+  printf '%s\nunit = "first"\n[[step]]\nname = "reads"\nrun = "%s"\nparser = "cargo"\n' \
+    "$repo_line" "$2" >units/first/tests.toml
+  git add -A
+}
+embedded='let _ = (read("x"), Path::new("x")); assert!(include_str!("../../../contracts/first/one.json").contains("read"));'
+packed "$embedded" tests/reads
+gate --pack first >"$work/out" 2>&1 || { cat "$work/out"; exit 1; }
+grep -x 'v3-gate: pass: units/first' "$work/out"
+beside='let exe = std::env::current_exe().unwrap(); assert!(Path::new(&exe).parent().unwrap().with_file_name("bin").join("packed").is_file()); let _ = read("x");'
+packed "$beside" tests/reads
+gate --pack first >"$work/out" 2>&1 || { cat "$work/out"; exit 1; }
+for faulty in 'read("../../contracts/first/one.json").unwrap(); let _ = Path::new("x");' \
+  'read(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap();' \
+  'assert!(Path::new(env!("CARGO_BIN_EXE_packed")).is_file()); let _ = read("x");'; do
+  # In a checkout it passes, as in every other step.
+  packed "$faulty" tests/reads
+  (cd units/first && "$REAL_CARGO" test --quiet --locked --test reads)
+  reject 'v3-gate: FAIL units/first: test reads' --pack first
+done
+packed "$embedded" tests/unit
+reject 'v3-gate: FAIL units/first: tests.toml: reads: exit status: 127' --pack first
+packed "$embedded" 'tests/reads --format=json'
+reject 'v3-gate: FAIL units/first: tests.toml: reads: exit status: 101' --pack first
+packed "$embedded" 'tests/reads nothing'
+reject 'v3-gate: FAIL units/first: tests.toml: reads: ran no test' --pack first
+git restore --source="$good" --staged --worktree .
 
 # Repeated invocations share one Cargo manifest path.
 sort -u "$LOG.runner" >"$work/manifests"

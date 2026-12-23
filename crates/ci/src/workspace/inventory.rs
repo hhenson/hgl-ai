@@ -914,6 +914,7 @@ const NOT_TEST_STEPS: &[&str] = &[
     "v3-integration",
     "v3-hub-integration",
     "v3-landing-integration",
+    "v3-pack",
     "v3-gate-integration",
 ];
 
