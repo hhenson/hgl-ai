@@ -6,7 +6,7 @@ pub use writers::Writers;
 
 use crate::git::full_head;
 use crate::review_facts::{Carry, Change, Fact, MainFact, Proof, ProofFact, Receipt};
-use crate::review_judge::{Judgement, Outcome, Refusal};
+use crate::review_judge::{Judgement, Limits, Outcome, Refusal};
 use crate::review_policy::PolicyDoc;
 use hgl_ai_kit::{
     Message,
@@ -182,18 +182,18 @@ pub(crate) struct Reviews<'a> {
     excluded: Excluded,
 }
 
-/// Serializes as evt.lander.status.v1 body.review. The judgement supplies
-/// item 2 separately, so the coordinator never has to parse its text.
+/// Serializes as evt.lander.status.v1 body.review. The judgement's text is
+/// item 2 separately, so the coordinator never has to parse it.
 #[derive(Debug, serde::Serialize)]
 pub struct WriterConflict {
     pub wrote: Vec<String>,
     #[serde(skip)]
-    pub judgement: Judgement,
+    pub text: String,
 }
 
 impl std::fmt::Display for WriterConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.judgement, f)
+        f.write_str(&self.text)
     }
 }
 
@@ -530,6 +530,7 @@ impl<'a> Checked<'a> {
         &self,
         policy: Result<&PolicyDoc, &str>,
         mut review: Judgement,
+        limits: &Limits,
     ) -> anyhow::Result<Judgement> {
         if let Outcome::Stage { refused, .. } = &mut review.outcome
             && let Some(reason) = &self.excluded.receipt
@@ -544,11 +545,11 @@ impl<'a> Checked<'a> {
         {
             return Err(WriterConflict {
                 wrote: authors.clone(),
-                judgement: review,
+                text: review.shown(limits).to_string(),
             }
             .into());
         }
-        anyhow::ensure!(review.holds(), "{review}");
+        anyhow::ensure!(review.holds(), "{}", review.shown(limits));
         Ok(review)
     }
 

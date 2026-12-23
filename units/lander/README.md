@@ -246,11 +246,20 @@ and names them, and the ask ends `blocked`. There is no setting and no override:
 | `figures.git_seconds` | 60 | limit of one Git command |
 | `figures.attempts_counted` | 20 | how many first attempts of a repository are counted, at most 200 |
 | `figures.attempts_hub_percent` | 10 | more hub refusals than this share of them is a warning |
+| `figures.review_search_limit` | 100000 | stage assignments the review judge tries on one path, 1 to 10000000. Past it the review is `missing` and the line names the limit. A change counts from the next look. Keep it the same as `review_search_limit` in `[coordinator.tuning]`: a path that one judge proves within its limit can be missing in the other |
+| `figures.review_value_bytes` | 128 | bytes of a seat, model or other value, or a list of them, in the judge's text, 16 to 16384 |
+| `figures.review_reason_bytes` | 256 | bytes of one reason in the judge's text, 16 to 16384 |
+| `figures.policy_id_bytes` | 80 | bytes of an id quoted from review rows that are refused, 16 to 16384 |
+| `figures.policy_error_bytes` | 512 | bytes of the decoder's error for review rows it cannot read, 16 to 16384 |
 | `figures.page_bytes` | 131072 | size of an evidence page, up to the hub's limit for a document |
 
 A change acts on the running service. A bad value keeps the last good one. The
 health check `settings` shows the figures and hold labels in force and the length of each held
 lease. `hub` needs a restart.
+
+The two `figures.review_*_bytes` and the two `figures.policy_*_bytes` bound only the text
+shown. For refused review rows a `policy_*_bytes` figure cuts before `review_reason_bytes`.
+A status line has at most 512 characters, whatever these allow.
 
 ## Operator commands
 
@@ -310,7 +319,9 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   matched rule takes it by every condition that names no other stage (#3526).
   One of a writer's family must also have the stage's role (#3508), as in
   `units/coordinator/src/proof.rs`. Where only its `main` is too old, the ask
-  waits for a new review and is not refused. A review missing at a stage that refuses
+  waits for a new review and is not refused, and the status shows the receipt
+  as missing. The coordinator does not request that review yet: it tells the
+  controller, who has to get one (#3551). A review missing at a stage that refuses
   such a receipt carries the writer list for `evt.lander.status.v1` in
   `review.wrote`.
   A checkout answer keeps its first EVT place across new event IDs.

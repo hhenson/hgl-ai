@@ -126,6 +126,9 @@ struct Intent {
     rule: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     text: Option<String>,
+    // The `main` that the head conflicts with, for a send-back's note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conflict: Option<String>,
     stamp: Option<Value>,
     answered: Option<u64>,
 }
@@ -196,6 +199,7 @@ impl Intent {
             reviewer: None,
             rule: None,
             text: None,
+            conflict: None,
             stamp: None,
             answered: None,
         }
@@ -284,8 +288,11 @@ impl Order {
             return Some(self.addressed(t, note));
         }
         if i.action == "sendback" {
-            let note = Draft::new("note.sendback", json!({"text":i.text}));
-            return Some(self.addressed(t, note));
+            let mut body = json!({"text":i.text});
+            if let Some(base) = &i.conflict {
+                body["conflict"] = json!({"base":base});
+            }
+            return Some(self.addressed(t, Draft::new("note.sendback", body)));
         }
         let title = match i.action.as_str() {
             "review" => "Review",

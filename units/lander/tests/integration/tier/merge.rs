@@ -562,7 +562,13 @@ async fn a_finding_reads_the_base_of_a_later_writer_family_delta_only_to_wait() 
         peers.events.truncate(10);
         peers.events.push(own(11, role, review_base)?);
         let err = dispatch(&mut journal, &peers).await.unwrap_err();
-        assert_eq!(err.to_string(), "review findings at EVT 10", "{role}");
+        // An ask that waits first states the review that it waits for (#3551).
+        let why = if waits {
+            "missing: a clean review of the current main after the findings at EVT 10"
+        } else {
+            "review findings at EVT 10"
+        };
+        assert_eq!(err.to_string(), why, "{role}");
         // Only a refusal that ends the ask has this type.
         let ends = err.downcast_ref::<hgl_ai_lander::standing::Unmet>();
         assert_eq!(ends.is_none(), waits, "{role} {review_base}");
