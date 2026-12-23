@@ -95,6 +95,19 @@ export function step(name, reason) {
   return STEPS[name] ?? name ?? "";
 }
 
+/**
+ * The task's state. Unit state writes `for: owner` for each task that the coordinator
+ * parked, and most of them only wait for a place (hgl-ai#3888, #3886). One without a worker
+ * has nobody who could ask: it waits for a place, and `detail` has the coordinator's words.
+ */
+function stateOf(t) {
+  const parked = t.state?.name === "WAITING" && t.state.for === "owner" && !t.workers?.length;
+  return parked ? { ...t.state, for: "room" } : t.state;
+}
+
+/** Whether a person has to do something before the task goes on. */
+const person = (t) => stateOf(t)?.for === "owner";
+
 function detail(state) {
   if (!state?.detail) return "";
   return (state.for === "turn" && NOTES[state.detail]) || state.detail;
@@ -133,13 +146,13 @@ const since = (t) => time(t.state?.since) ?? 0;
 
 /** Which group a task is in, by its own fields; `null`: it is not shown. */
 function group(t, now, landedHours) {
-  const state = t.state?.name;
+  const { name: state, for: reason } = stateOf(t) ?? {};
   if (state === "DONE") {
     return t.landed && now - since(t) < landedHours * 3_600_000 ? "landed" : null;
   }
   if (t.closed_at) return null;
   // A task that only waits for a free place is in the queue: it asks nobody.
-  if (state && state !== "QUEUED" && t.state.for !== "room") return "active";
+  if (state && state !== "QUEUED" && reason !== "room") return "active";
   if (state === "WAITING") return "queue";
   return t.queue ? "queue" : "unready";
 }
@@ -161,12 +174,15 @@ export function part(state) {
   return (state.for === "turn" ? TURN[state.detail] : PART[state.for]) ?? null;
 }
 
+/** A priority in front of a title: `[P2]`, `[P2/P3]`, `P2:` or `P2 —`. Only a fault has one. */
+const PRIORITY = /^(?:\[P\d(?:\/P\d)*\]\s*|P\d\s*(?::|—)\s*)+/;
+
 /**
  * An issue's title as a sentence, and the part of the project that it names in front:
  * `[P2] v3 builder: a retry loses its error (#7)` is `A retry loses its error`, of `builder`.
  */
 export function sentence(title) {
-  const plain = title.replace(/^(?:\[P\d\]\s*|P\d:\s*)+/, "").replace(/\s*\([^()]*#\d+[^()]*\)$/, "").trim();
+  const plain = title.replace(PRIORITY, "").replace(/\s*\([^()]*#\d+[^()]*\)$/, "").trim();
   const m = /^(?:v\d\s+)?([a-z][\w-]*(?:,\s*[a-z][\w-]*)*)?\s*(?::|—)\s+(.+)$/.exec(plain);
   const [area, says] = m && m[1] !== "unit" ? [m[1] ?? "", m[2]] : ["", plain];
   // A name stays as it is written, such as `ok_value` or `isOpen`.
@@ -188,17 +204,21 @@ function rounds({ round, state }) {
 export function row(key, t, status, title = "") {
   const name = `${t.repo}#${t.issue}`;
   const { area, says } = sentence(title);
+  const state = stateOf(t);
+  const landed = t.landed && state?.name === "DONE";
+  // The title of a fault says what was wrong, so alone it reads as if that had landed.
+  const fixed = landed && PRIORITY.test(title) ? "Fixed: " : "";
   return {
     key,
     name,
     repo: t.repo,
-    title: says || name,
+    title: says ? fixed + says : name,
     area,
     issue: link(status.issue_url, t.repo, t.issue),
-    step: t.landed && t.state?.name === "DONE" ? "Landed" : step(t.state?.name ?? "QUEUED", t.state?.for),
-    part: part(t.state),
-    waits: t.state?.name === "WAITING",
-    detail: detail(t.state),
+    step: landed ? "Landed" : step(state?.name ?? "QUEUED", state?.for),
+    part: part(state),
+    waits: state?.name === "WAITING",
+    detail: detail(state),
     since: t.state?.since ?? null,
     workers: workers(t),
     round: t.round || null,
@@ -220,7 +240,7 @@ export function tasks(docs, status, now) {
     const id = group(t, now, status.landed_hours);
     if (id === "unready") unready += 1;
     if (!of[id]) continue;
-    named.set(t, { ...row(key, t, status, titled(docs, key)), person: t.state?.for === "owner" });
+    named.set(t, { ...row(key, t, status, titled(docs, key)), person: person(t) });
     of[id].push(t);
   }
   const [first, place] = [(t) => named.get(t).person, (t) => named.get(t).part ?? -1];
@@ -371,7 +391,7 @@ export function questions(docs, status) {
       options: (q.options ?? []).map((o) => ({ ...o, best: o.label === q.suggested })),
       about: repo ? { key: t ? key : null, url: link(status.issue_url, repo, n), says: sentence(titled(docs, key)).says || q.issue } : null,
       // The task itself says that it waits for an answer.
-      holds: Boolean(t && !t.closed_at && t.state?.name === "WAITING" && t.state.for === "owner"),
+      holds: Boolean(t && !t.closed_at && person(t)),
       priority: q.priority ?? "",
       seat: q.seat,
       since: q.created_at,
@@ -453,9 +473,12 @@ export function story(rows, reviews, now) {
     }
     open = null;
   };
-  let asked = false;
+  let [asked, bound] = [false, false];
   for (const r of rows) {
     const at = time(r.at);
+    // As in `stateOf`: before it had a worker, it can only have waited for a place.
+    bound ||= r.kind.startsWith("evt.bridge.") || !["QUEUED", "WAITING", undefined].includes(r.change?.from);
+    const reason = r.change?.for === "owner" && !bound ? "room" : r.change?.for;
     const [name, words, fixed] = OUTCOME[r.kind] ?? [];
     if (name) {
       const says = fixed ?? words[r.summary?.split(" ")[0]] ?? "";
@@ -470,12 +493,12 @@ export function story(rows, reviews, now) {
       } else if (says) open.outcomes.push(says);
       asked ||= name === "REVIEWING" && says === VERDICT.findings;
     }
-    if (!r.change || (open && open.name === r.change.to && open.for === r.change.for)) continue;
+    if (!r.change || (open && open.name === r.change.to && open.for === reason)) continue;
     close(at);
     const to = r.change.to;
     const next = to === "FIXING" && asked;
     if (next) asked = false;
-    open = { name: to, for: r.change.for, from: at, to: null, outcomes: [], waits: [], next };
+    open = { name: to, for: reason, from: at, to: null, outcomes: [], waits: [], next };
     if (to !== "WAITING") [open.waits, waits] = [waits, []];
     steps.push(open);
   }
@@ -548,6 +571,7 @@ export function runs(docs, status) {
     const steps = r.steps ?? [];
     const issue = p?.task.issue ?? r.issue;
     const running = steps.filter((s) => s.status === "running").map((s) => s.name);
+    const ended = steps.filter((s) => s.status !== "running" && !leftOut(s)).length;
     const key = `${p?.task.repo ?? r.repo}.${issue}`;
     const { says, area } = sentence(titled(docs, key));
     return {
@@ -563,7 +587,9 @@ export function runs(docs, status) {
       status: STATUS[r.status] ?? r.status,
       live: r.status === "running",
       reason: r.reason ?? "",
-      // No count of the steps: those that the change does not need are in it.
+      // Of those that it runs. The count in the task's progress has the others too.
+      done: r.status === "running" && r.total_steps ? `${Math.min(ended, r.total_steps)} of ${r.total_steps} steps done` : "",
+      place: r.status === "queued" ? r.queue_position ?? null : null,
       now: running.length ? running : p?.step ? [p.step] : [],
       usual: p?.usual ? length(p.usual * 1000) : "",
       usualMs: p?.usual ? p.usual * 1000 : null,
@@ -575,7 +601,7 @@ export function runs(docs, status) {
     };
   };
   return [...under(docs, BUILD).map(row("Build")), ...under(docs, RUN).map(row("Tests"))]
-    .sort((a, b) => b.live - a.live || text(a.since, b.since) || text(a.id, b.id));
+    .sort((a, b) => b.live - a.live || (a.place ?? Infinity) - (b.place ?? Infinity) || text(a.since, b.since) || text(a.id, b.id));
 }
 
 const ROUNDS = {
@@ -652,6 +678,45 @@ export function accounts(docs) {
     .sort((a, b) => text(a.runtime, b.runtime) || text(a.name, b.name) || text(a.id, b.id));
 }
 
+/** How long a window is, by its name; `null` for one whose name does not say it. */
+function span(window) {
+  const minutes = /^(\d+)m$/.exec(window)?.[1];
+  return { "5h": 5 * 3_600_000, week: 7 * 86_400_000 }[window] ?? (minutes ? minutes * 60_000 : null);
+}
+
+/**
+ * Each account in short: its longest window with the use that would last until the reset
+ * at an even pace, its other windows, the workers bound to it, and whether it is spent.
+ */
+export function allowances(docs, now) {
+  const bound = new Map();
+  for (const [, t] of under(docs, TASK)) {
+    if (t.closed_at || t.state?.name === "DONE") continue;
+    for (const w of t.workers ?? []) if (w.account) bound.set(w.account, (bound.get(w.account) ?? 0) + 1);
+  }
+  return accounts(docs).map((x) => {
+    const a = docs[ACCOUNT + x.id];
+    const windows = a.buckets.map((b, i) => ({ ...x.windows[i], scope: b.scope, long: span(b.window) }));
+    const all = windows.filter((w) => w.scope === "all");
+    const [main = null] = [...(all.length ? all : windows)].sort((p, q) => (q.long ?? Infinity) - (p.long ?? Infinity));
+    const left = main?.long && main.resets ? time(main.resets) - now : null;
+    const pace = left === null || left < 0 || left > main.long ? null : 100 * (1 - left / main.long);
+    // Spent for all its models. Of several windows the last reset counts.
+    const spent = [...all.filter((w) => w.used >= 100).map((w) => w.resets),
+      ...(a.exhaustion ?? []).filter((e) => e.scope === "all").map((e) => e.resets_at)]
+      .filter((r) => r === null || time(r) > now).sort().at(-1);
+    const soon = windows.filter((w) => w.spent && time(w.spent) > now && (!w.resets || time(w.spent) < time(w.resets))).map((w) => w.spent).sort()[0];
+    return {
+      id: x.id, name: x.name, runtime: x.runtime, read: x.read, main, pace,
+      others: windows.filter((w) => w !== main),
+      workers: bound.get(a.login) ?? 0,
+      spent: Boolean(x.limit) || spent !== undefined,
+      until: spent ?? null,
+      soon: soon ?? null,
+    };
+  });
+}
+
 /** When a time is, seen from now. */
 export function when(stamp, now) {
   const at = time(stamp);
@@ -665,5 +730,7 @@ export function clock(ms, now, locale = []) {
   const [at, today] = [new Date(ms), new Date(now)];
   const time = at.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
   if (at.toDateString() === today.toDateString()) return time;
+  // Of the days around today the weekday says enough.
+  if (Math.abs(ms - now) < 6 * 86_400_000) return `${at.toLocaleDateString(locale, { weekday: "short" })} ${time}`;
   return `${at.toLocaleDateString(locale, { dateStyle: "medium" })}, ${time}`;
 }

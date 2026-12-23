@@ -286,6 +286,7 @@ async fn stored(live: &LaidOut, name: &str) -> Vec<String> {
 
 const GATE: &str = "[github.gate.hgl-ai]\nreview_receipt = true\nlander_serves = true\n\
                     tier3_paths = [\"sensitive/\"]\n\
+                    [github.gate.hgl-ai.units.repository]\nverdicts = [\"linux-x86_64\"]\n\
                     [landing]\noverriders = []\n";
 
 /// A live hub with the other units' documents, and the program's host file.

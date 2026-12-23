@@ -7,6 +7,7 @@
 //! stops there (comment 90777, point 1) unless the document lists `unknown` for `class` or
 //! `risk`.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use hgl_ai_kit::Seat;
@@ -164,6 +165,28 @@ impl fmt::Display for Judgement {
     }
 }
 
+/// Which receipts, by EVT place, cannot take the last stage of a path: those
+/// whose request went out before the designer's read of a contract change
+/// (#2693). The policy knows nothing of that read.
+#[derive(Debug)]
+pub(crate) enum Held {
+    No,
+    Early(BTreeSet<u64>),
+    All,
+}
+
+static FREE: Held = Held::No;
+
+impl Held {
+    fn holds(&self, seq: u64) -> bool {
+        match self {
+            Self::No => false,
+            Self::Early(early) => early.contains(&seq),
+            Self::All => true,
+        }
+    }
+}
+
 /// Judge `receipts` for `change` under `policy`, the document in force (`Err`: none, with
 /// the reason; see [`crate::review_policy::PolicyDoc::retained`]). A path's search gives up
 /// as missing after `tuning.review_search_limit` stage assignments.
@@ -172,6 +195,17 @@ pub fn judge(
     change: &Change,
     receipts: &[Receipt],
     tuning: &Tuning,
+) -> Judgement {
+    judge_held(policy, change, receipts, tuning, &FREE)
+}
+
+/// As [`judge`], with the receipts that cannot take a path's last stage.
+pub(crate) fn judge_held(
+    policy: Result<&PolicyDoc, &str>,
+    change: &Change,
+    receipts: &[Receipt],
+    tuning: &Tuning,
+    held: &Held,
 ) -> Judgement {
     let judged = |revision, outcome| Judgement {
         revision,
@@ -195,7 +229,7 @@ pub fn judge(
             Outcome::Unreadable("invalid rules revision or review rows".into()),
         );
     }
-    let change = Normal::of(change, receipts, tuning);
+    let change = Normal::of(change, receipts, tuning, held);
     let mut misses = Vec::new();
     for rule in &parsed.rule {
         let outcome = match when(&rule.when, &change) {
@@ -218,7 +252,7 @@ pub fn judge(
 /// The rules that can apply to the change: the first that matches, and each before it
 /// that an unknown fact leaves open. Empty if none can.
 pub(crate) fn possible<'p>(policy: &'p Policy, change: &Change, tuning: &Tuning) -> Vec<&'p Rule> {
-    let change = Normal::of(change, &[], tuning);
+    let change = Normal::of(change, &[], tuning, &FREE);
     let mut found = Vec::new();
     for rule in &policy.rule {
         match when(&rule.when, &change) {
@@ -244,7 +278,7 @@ pub(crate) fn takes(
     tuning: &Tuning,
 ) -> bool {
     let wrote = change.authors.known().is_ok_and(|a| a.contains(&r.family));
-    let change = Normal::of(change, &[], tuning);
+    let change = Normal::of(change, &[], tuning, &FREE);
     // As in `judge`, an unknown fact ends the search without a rule.
     let matched = policy.and_then(|policy| {
         let mut rules = policy.rule.iter();
@@ -274,6 +308,7 @@ pub(crate) fn takes(
 /// is unknown, and receipts with findings move the newest finding.
 struct Normal<'a> {
     tuning: &'a Tuning,
+    held: &'a Held,
     repo: Fact<&'a str>,
     authors: Fact<&'a [String]>,
     contributors: Fact<&'a [String]>,
@@ -284,7 +319,7 @@ struct Normal<'a> {
 }
 
 impl<'a> Normal<'a> {
-    fn of(c: &'a Change, receipts: &[Receipt], tuning: &'a Tuning) -> Self {
+    fn of(c: &'a Change, receipts: &[Receipt], tuning: &'a Tuning, held: &'a Held) -> Self {
         let list = |f: &'a Fact<Vec<String>>, what: &str| match f {
             Fact::Known(v) if v.is_empty() => Fact::Unknown(format!("no {what} recorded")),
             Fact::Known(v) => Fact::Known(v.as_slice()),
@@ -297,6 +332,7 @@ impl<'a> Normal<'a> {
             .max();
         Normal {
             tuning,
+            held,
             repo: match &c.repo {
                 Fact::Known(r) => Fact::Known(r.as_str()),
                 Fact::Unknown(w) => Fact::Unknown(w.clone()),
@@ -696,6 +732,10 @@ impl<'a> Search<'a> {
         if r.verdict != "clean" {
             return Some(format!("verdict {}, needs clean", value(&r.verdict, t)));
         }
+        let last = self.path.stage.last();
+        if last.is_some_and(|s| s.id == stage.id) && self.change.held.holds(r.seq) {
+            return Some("not requested after the designer's read".into());
+        }
         let needs = stage
             .proof
             .iter()
@@ -858,6 +898,23 @@ impl<'a> Search<'a> {
     }
 }
 
+/// Whether the stage that the judge misses is the last of its path.
+pub(crate) fn misses_last(doc: &PolicyDoc, outcome: &Outcome) -> bool {
+    let Outcome::Stage {
+        rule, path, stage, ..
+    } = outcome
+    else {
+        return false;
+    };
+    let Ok(policy) = doc.rows() else {
+        return false;
+    };
+    let rule = policy.rule.iter().find(|r| r.id == *rule);
+    let path = rule.and_then(|r| r.path.iter().find(|p| p.id == *path));
+    path.and_then(|p| p.stage.last())
+        .is_some_and(|s| s.id == *stage)
+}
+
 /// Visit the judge's first miss, then the other paths in document order.
 /// Use the very same prefix assignment and refusal checks for a prospective
 /// receipt. A later stage always gets a different worker, even if the row
@@ -867,6 +924,7 @@ pub(crate) fn alternatives_for<T>(
     change: &Change,
     receipts: &[Receipt],
     judgement: &Judgement,
+    held: &Held,
     mut pick: impl FnMut(&Path, usize, &mut dyn FnMut(&Receipt) -> Option<String>) -> Result<T, String>,
 ) -> Result<T, String> {
     let Outcome::Stage { rule, path, .. } = &judgement.outcome else {
@@ -879,7 +937,7 @@ pub(crate) fn alternatives_for<T>(
         .iter()
         .find(|r| r.id == *rule)
         .ok_or("missing rule")?;
-    let change = Normal::of(change, receipts, tuning);
+    let change = Normal::of(change, receipts, tuning, held);
     let mut attempts = Vec::new();
     for p in rule
         .path

@@ -10,6 +10,19 @@ function h(tag, attributes, ...children) {
   return e;
 }
 
+const BAR = document.createElement("template");
+BAR.innerHTML = `<svg class="bar" viewBox="0 0 100 10" preserveAspectRatio="none" aria-hidden="true"><rect class="all" y="2" width="100" height="6"/><rect class="used" y="2" height="6"/><rect class="pace" width="1" height="10"/></svg>`;
+
+/** A bar of `used` percent, with a mark at `pace`. The page's policy allows no inline style. */
+function bar(used, pace, full) {
+  const e = BAR.content.firstElementChild.cloneNode(true);
+  if (full) e.classList.add("full");
+  e.querySelector(".used").setAttribute("width", Math.min(100, used));
+  if (pace === null) e.querySelector(".pace").remove();
+  else e.querySelector(".pace").setAttribute("x", Math.min(99, pace));
+  return e;
+}
+
 const state = { docs: {}, status: null, offset: 0, heard: 0, lost: null, timeline: null, words: "" };
 const now = () => Date.now() + state.offset;
 const clock = (stamp) => model.clock(typeof stamp === "number" ? stamp : model.time(stamp), now());
@@ -118,13 +131,15 @@ const activeList = (rows, kind) =>
     : h("p", { class: "empty card" }, "No task is in work.");
 
 /** No document says yet what a landing changed for its reader (hgl-ai#3881). */
-const landedNote = () => h("p", { class: "quiet" }, h("small", null, "Each line is the title of its issue: a fault that is mended now reads as the fault."));
+const landedNote = () => h("p", { class: "quiet" }, h("small", null, "Each line is the title of its issue. “Fixed” stands before a fault that is mended, where its title has a priority."));
 
 const landedList = (day, most = Infinity) =>
   h("div", { class: "card landed" }, day.projects.map((p) =>
     h("div", null, h("h3", null, p.repo, " ", h("small", null, String(p.rows.length))),
       h("ul", null, p.rows.slice(0, most).map((r) => h("li", { title: `${r.name}, ${clock(r.since)}` }, a(r.pr?.url ?? r.issue, prose(r.title)))),
         p.rows.length > most ? h("li", null, h("a", { href: "#landed" }, `${p.rows.length - most} more`)) : null))));
+
+const queued = (r) => [r.area || r.repo, r.priority && "priority", r.waits && r.step.toLowerCase()].filter(Boolean).join(", ");
 
 /** `one` or `many` with their number: `1 task`, `2 tasks`. */
 const some = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
@@ -195,6 +210,25 @@ function questionsView() {
   ];
 }
 
+const allowance = (x) =>
+  h("li", { class: "card" },
+    h("div", { class: "ends" }, h("b", null, x.name), h("strong", null, x.main ? `${Math.round(x.main.used)}%` : "")),
+    x.main ? [
+      bar(x.main.used, x.pace, x.spent),
+      h("small", null, [x.main.name, x.pace !== null && `${Math.round(x.pace)}% would last`].filter(Boolean).join(", ")),
+      h("small", null, x.main.resets ? `resets ${clock(x.main.resets)}` : "reset not stated"),
+    ] : h("small", null, "No window is stated."),
+    x.others.length ? h("small", null, x.others.map((w) => `${w.name} ${Math.round(w.used)}%`).join(", ")) : null,
+    x.spent ? h("small", { class: "bad" }, x.until ? `✕ Spent until ${clock(x.until)}` : "✕ Its limit is reached")
+      : x.soon ? h("small", { class: "warn" }, `▲ Spent by ${clock(x.soon)} at this pace`) : null,
+    h("small", null, x.workers ? some(x.workers, "worker") : "no worker"));
+
+function allowancesView() {
+  const all = model.allowances(state.docs, now());
+  return h("section", { class: "late" }, h("h2", null, "AI accounts ", h("small", null, "the line marks the use that lasts until the reset ", h("a", { href: "#accounts" }, "all windows"))),
+    all.length ? h("ul", { class: "strip" }, all.map(allowance)) : h("p", { class: "empty card" }, "No account has been read."));
+}
+
 const MOST = 5;
 
 /** A build or test run that is going: what it is for, its time against the usual one, its step. */
@@ -206,7 +240,7 @@ const runItem = (r) => {
     h("div", { class: "ends" }, h("span", null, r.key ? h("a", { href: `#task/${r.key}` }, what) : h("b", null, what), " ", h("small", null, r.title ? r.area : "")),
       h("span", { title: clock(r.since) }, model.length(ms))),
     r.usualMs ? h("progress", { max: Math.max(r.usualMs, ms), value: ms, "aria-label": "Time so far against the usual time" }) : null,
-    h("div", { class: "ends" }, h("small", null, [kind, r.host, r.now.join(", ")].filter(Boolean).join(", ")),
+    h("div", { class: "ends" }, h("small", null, [kind, r.host, r.now.join(", "), r.done].filter(Boolean).join(", ")),
       r.usual ? h("small", null, ms > r.usualMs ? `▲ longer than its usual ${r.usual}` : `usually ${r.usual}`) : null));
 };
 
@@ -217,7 +251,7 @@ function runsView() {
   return h("section", null, h("h2", null, "Builds and tests ", h("small", null, says.join(", "))),
     runs.length ? h("ul", { class: "card list runs" }, going.map(runItem),
       waiting.map((r) => h("li", null, r.key ? h("a", { href: `#task/${r.key}` }, prose(r.title || r.of)) : h("b", null, r.title ? prose(r.title) : r.of), " ",
-        h("small", null, [r.status.toLowerCase(), r.why, r.host, r.reason].filter(Boolean).join(", ")))))
+        h("small", null, [r.status.toLowerCase(), r.place && `number ${r.place} on ${r.host}`, r.why, r.place ? "" : r.host, r.reason].filter(Boolean).join(", ")))))
       : h("p", { class: "empty card" }, "No build and no test run is going."));
 }
 
@@ -237,10 +271,11 @@ function tasksView() {
       h("div", null, runsView(), h("section", null, h("h2", null, "Queue ", h("small", null, queue.length ? `${queue.length}, in the order of their turn` : "")),
         queue.length
           ? h("ol", { class: "card list queue" }, queue.slice(0, MOST).map((r) => h("li", null, h("a", { href: `#task/${r.key}` }, prose(r.title)), " ",
-            h("small", null, [r.area || r.repo, r.priority && "priority", r.waits && r.step.toLowerCase()].filter(Boolean).join(", ")))),
+            h("small", { title: r.detail || null }, queued(r)))),
           queue.length > MOST ? h("li", null, h("a", { href: "#queue" }, `Show all ${queue.length}`)) : null)
           : h("p", { class: "empty card" }, "The queue is empty."),
         unready ? h("p", { class: "quiet" }, `${some(unready, "more open issue is", "more open issues are")} not labelled ready.`) : null))),
+    allowancesView(),
     h("section", null, h("h2", null, `Landed ${day?.day ?? ""} `, h("small", null, day ? `${day.rows.length}, the newest first` : "", " ", h("a", { href: "#landed" }, "all days"))),
       day ? [landedList(day, MOST), landedNote()] : h("p", { class: "empty card" }, "Nothing has landed lately.")),
   ];
@@ -256,7 +291,7 @@ function activeView() {
 function queueView() {
   const { queue } = model.tasks(state.docs, state.status, now());
   return [back(), h("h2", null, "Queue"), h("ol", { class: "card list queue" }, queue.map((r) =>
-    h("li", null, h("a", { href: `#task/${r.key}` }, prose(r.title)), " ", h("small", null, [r.area || r.repo, r.priority && "priority"].filter(Boolean).join(", ")))))];
+    h("li", null, h("a", { href: `#task/${r.key}` }, prose(r.title)), " ", h("small", null, queued(r)), r.detail ? h("div", { class: "quiet" }, h("small", null, r.detail)) : null)))];
 }
 
 function landedView() {
@@ -357,9 +392,9 @@ const runRow = (r) =>
     cell("", null, r.kind, h("small", null, r.id)),
     cell("of", null, r.of, h("small", null, r.why)),
     cell("task", null, r.issue ? a(r.issue.url, r.issue.name) : ""),
-    cell("", null, badge(r.live ? "work" : "", r.status), r.reason ? h("small", null, r.reason) : null),
+    cell("", null, badge(r.live ? "work" : "", r.status), r.place ? h("small", null, `number ${r.place} on ${r.host}`) : null, r.reason ? h("small", null, r.reason) : null),
     cell("for", { class: "nowrap", title: clock(r.since) }, model.ago(r.since, now()), r.usual ? h("small", null, `usually ${r.usual}`) : null),
-    cell("now", null, r.now.join(", ") || (r.live ? h("span", { class: "quiet" }, "not stated") : ""),
+    cell("now", null, r.now.join(", ") || (r.live ? h("span", { class: "quiet" }, "not stated") : ""), r.done ? h("small", null, r.done) : null,
       names("Left out, not needed", r.unneeded), names("Tests left out, not needed", r.untested)),
     cell("on", null, r.host, h("small", null, r.platform)));
 

@@ -129,7 +129,9 @@ struct Row {
     #[serde(default)]
     proofs: crate::proof::Proofs,
     #[serde(default)]
-    routing: routing::Routing,
+    // On the heap: its orders are large, and a debug build copies the row in
+    // the frame of each step that takes it.
+    routing: Box<routing::Routing>,
     #[serde(default)]
     refusals: crate::refusal::Refusals,
     #[serde(default)]
@@ -1615,6 +1617,7 @@ impl Dispatch {
             }
             Fact::Turn(task) => {
                 row.routing.complete_turn(m);
+                row.routing.read_ended(m);
                 changed = row.review.writers.record(m)?;
                 let mut snapshot = Snapshot::default();
                 snapshot.record_turn(&m.body)?;
@@ -1680,6 +1683,10 @@ impl Dispatch {
             }
             Fact::NotRun(work) => {
                 Box::pin(self.not_run(hub, row, trigger, *work)).await?;
+                false
+            }
+            Fact::Said(_, said) => {
+                row.routing.said(*said, tuning.escalation_bytes);
                 false
             }
             Fact::Done(w, ask) => {

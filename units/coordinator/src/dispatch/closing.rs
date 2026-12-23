@@ -48,6 +48,9 @@ struct End {
     binds: Vec<Asked>,
     // A send-back whose note may be out with no decision that names it.
     told: Option<routing::Order>,
+    // The same of a contract read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    read: Option<Box<routing::Order>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -383,6 +386,7 @@ impl Journal {
             recipients: Vec::new(),
             binds,
             told: row.routing.told().cloned(),
+            read: row.routing.untold_read().cloned().map(Box::new),
         };
         for (key, doc) in keyed(hub, SEATS).await? {
             if let Some(seat) = in_force(&key, &doc, &task)? {
@@ -411,7 +415,7 @@ impl Journal {
         row.closing.retired.extend(old);
         row.closing.end = Some(end);
         row.review.close(by);
-        row.routing = Default::default();
+        *row.routing = Default::default();
         row.routing.land = land;
         row.refusals = Default::default();
         row.proofs = Default::default();
@@ -472,6 +476,10 @@ impl Dispatch {
         self.hand_back(hub, j, rev).await?;
         if let Some(order) = j.row.closing.end.as_mut().and_then(|e| e.told.take()) {
             self.record_told(hub, &j.row.task, &order).await?;
+            *rev = j.save(hub, Some(*rev)).await?;
+        }
+        if let Some(order) = j.row.closing.end.as_mut().and_then(|e| e.read.take()) {
+            Box::pin(self.record_told(hub, &j.row.task, &order)).await?;
             *rev = j.save(hub, Some(*rev)).await?;
         }
         self.notify(hub, j, rev).await?;

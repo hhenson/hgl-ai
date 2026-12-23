@@ -2,7 +2,7 @@
 //! and the labels and the label history of each subject. v2's `closing`,
 //! `tier_issue`, `issue_labels` and `label_history`.
 use super::{ForgejoForge, Ingress, Target, memory::Memory};
-use crate::adaptor::{normalize, record, sync};
+use crate::adaptor::{normalize, record, review, sync};
 use crate::{Error, MAX_JSON, Result, fact, invalid, resp, sha_at};
 use hgl_ai_kit::{Hub, hub::is_repo};
 use regex::Regex;
@@ -725,14 +725,15 @@ fn text(row: &Value, field: &str) -> Result<String> {
     }
 }
 
-/// Every code comment of pull request `number`, complete: each review's comments
-/// read and counted, and no comment ID repeated within or across reviews.
+/// Every code comment of pull request `number`, complete: the comments of each
+/// submitted review read and counted, and no comment ID repeated within or
+/// across reviews. The text of a draft names nothing yet.
 async fn code_comments(repo: &ForgejoForge, api: &str, number: u64) -> Result<Vec<Value>> {
     let what = "review threads";
     let path = format!("{api}/pulls/{number}/reviews");
     let mut ids = BTreeSet::new();
     let mut out = Vec::new();
-    for review in repo.list(what, &path).await? {
+    for review in review::submitted(repo, &path).await? {
         let id = review["id"]
             .as_u64()
             .ok_or_else(|| resp(what, "review without an id"))?;
