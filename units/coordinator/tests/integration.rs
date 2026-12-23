@@ -684,6 +684,70 @@ async fn the_built_program_keeps_a_landing_that_comes_before_its_merge() {
     assert!(matches!(second, Seat::Worker { issue: SECOND, .. }));
 }
 
+#[tokio::test]
+async fn the_built_program_starts_the_task_that_the_operator_names() {
+    let (live, played, dir, settings) = rig(|_| ()).await;
+    let mut binds = played.bridge.requests("bridge").await.unwrap();
+    // N is 1: the first task has its worker, and the second waits.
+    let first = played.label(FIRST).await;
+    let second = played.label(SECOND).await;
+    let hub = live.connect("coordinator", Arc::new(UtcClock)).await;
+    let ctx = Ctx {
+        unit: "coordinator".into(),
+        hub: Arc::new(hub.unwrap()),
+    };
+    let stopped = Dispatch {
+        notes: Arc::new(Inbox),
+        landing: toml::from_str(GATE).unwrap(),
+        bind_seconds: 30,
+        tuning: Default::default(),
+    };
+    for place in [first, second] {
+        let place = Place::new(EVENTS, place);
+        let label = ctx.hub.read_at(&place).await.unwrap().unwrap();
+        if place.seq == first {
+            let (done, _) = tokio::join!(stopped.handle(&ctx, &label), played.bind(&mut binds));
+            assert_eq!(done, Handled::Done);
+        } else {
+            assert_eq!(stopped.handle(&ctx, &label).await, Handled::Done);
+        }
+    }
+    drop(stopped);
+    assert_eq!(stored(&live, NOTES).await, ["note.assign"]);
+
+    let _program = Program::start(&settings);
+    let common = dir.path().join("operator.toml");
+    let credential = dir.path().join("operator-key");
+    fs::write(&credential, live.credential("operator").render()).unwrap();
+    let url = live.url();
+    let table = format!("[hub]\nurl = {url:?}\ncredential = {credential:?}\n");
+    fs::write(&common, table).unwrap();
+    let ask = async || {
+        let mut c = program();
+        c.args(["coordinator", "override", "step", "hgl-ai#2386", "assign"])
+            .args(["--reason", "first of all", "--id", "ov-1", "--host-file"])
+            .arg(&common);
+        let out = tokio::task::spawn_blocking(move || c.output().unwrap());
+        let out = out.await.unwrap();
+        let error = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(0), "{error}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let (said, seat) = tokio::join!(ask(), played.bind(&mut binds));
+    assert_eq!(said, "done ov-1\n");
+    assert!(matches!(seat, Seat::Worker { issue: SECOND, .. }));
+    let notes = played.notes(&seat, &["note.assign"]).await;
+    assert!(
+        notes[0].body["text"]
+            .as_str()
+            .unwrap()
+            .contains("first of all")
+    );
+    // The hub takes the ID once, so this is the first answer again.
+    assert_eq!(ask().await, "done ov-1\n");
+    assert_eq!(stored(&live, NOTES).await, ["note.assign", "note.assign"]);
+}
+
 /// Run `why` with the service's own host file, as the installed front does.
 fn why(settings: &Path, task: &str) -> (Option<i32>, Value) {
     let out = program()

@@ -1349,7 +1349,7 @@ async fn a_repository_whose_v2_landing_is_off_is_asked_for() {
 
 #[tokio::test]
 async fn the_wait_for_a_reply_and_the_kept_text_follow_the_host_file() {
-    let file = tuning::HostFile::new("landing");
+    let file = HostFile::new("landing");
     file.set("land_ask_seconds = 7\nlander_text_bytes = 64");
     let (p, unit, ctx, m) = setup_route(14, true, false).await;
     let _answering = p.answer_requests(&unit).await;
@@ -1385,7 +1385,7 @@ async fn the_wait_for_a_reply_and_the_kept_text_follow_the_host_file() {
 
 #[tokio::test]
 async fn the_wait_for_a_reply_is_short_and_the_ask_outlasts_it() {
-    let file = tuning::HostFile::new("landing-wait");
+    let file = HostFile::new("landing-wait");
     file.set("land_ask_seconds = 7");
     let (p, _, ctx, m) = issue_12().await;
     let d = file.start(lands());
@@ -1407,7 +1407,7 @@ async fn the_wait_for_a_reply_is_short_and_the_ask_outlasts_it() {
 /// which the hub takes an id sent again for a repeat.
 #[tokio::test]
 async fn the_life_of_an_ask_follows_the_host_file() {
-    let file = tuning::HostFile::new("landing-valid");
+    let file = HostFile::new("landing-valid");
     for (text, seconds) in [
         ("land_valid_seconds = 172800", 172_800),
         // A bad value keeps the last good one.
