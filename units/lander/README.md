@@ -235,6 +235,8 @@ lease. `hub` needs a restart.
 
 ## Operator commands
 
+`pending`, `override` and `serve` also take the leading `land` that the front
+passes on. `land` alone is refused and never starts the service.
 `override` alone lists the ways. Use `override merge REPO#PR HEAD` or
 `override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID` with the values
 from `pending`. The kit also supports `skip ID` and `unskip ID`. Each request

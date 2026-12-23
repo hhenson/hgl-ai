@@ -95,9 +95,15 @@ async fn pending_reads_the_published_queue_across_lease_takeover() -> Result<()>
     assert!(row.remove("age_seconds").unwrap().is_u64());
     assert!(row.remove("overdue").unwrap().is_boolean());
     assert_eq!(json!(row), first.queue().document()["asks"][0]);
+    // As the installed front passes it: with the group word.
+    let front = run(&["land", "pending"], 0)?;
+    assert_eq!(front.as_array().unwrap().len(), 1);
+    for field in ["repo", "pr", "head", "request", "revision"] {
+        assert_eq!(front[0][field], visible[0][field], "{field}");
+    }
     let printed = Command::new(&program)
         .env("HGL_AI_HOST_FILE", &settings)
-        .args(["pending", "demo"])
+        .args(["land", "pending", "demo"])
         .output()?;
     assert!(printed.status.success());
     let line = String::from_utf8(printed.stdout)?;
@@ -132,6 +138,7 @@ async fn pending_reads_the_published_queue_across_lease_takeover() -> Result<()>
         .arg(&settings)
         .arg("--json")
         .args([
+            "land",
             "override",
             "drop",
             "demo#34",
