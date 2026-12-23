@@ -23,6 +23,7 @@ if [ -n "$master" ]; then
   read -r _ < "$state/never"
 fi
 [ ! -e "$state/down" ] || exit 255
+case $* in *' dd if='*) [ ! -e "$state/copy-fails" ] || exit 255 ;; esac
 case $* in
   *'hgl-ai-boot '*) exit 0 ;;
   *' kill-record '*)

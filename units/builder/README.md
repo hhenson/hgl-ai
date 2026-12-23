@@ -59,6 +59,8 @@ the key and never its value.
 | `rules_retry` | `30s` | 1 s to 1 h | before the rules document is watched again after its watch ended, and between two tries to show the step figures in force |
 | `result_retry` | `15s` | 1 s to 1 h | between two tries to save the result of an ended build, to free a taken reply and to serve requests again, after the hub did not take a write, as with its storage full |
 | `reply_kept` | `30s` | 1 s to 1 h | how long a piece of an artifact that nobody said was taken stays on the hub after its asker's wait ended |
+| `artifact_copy` | `1m` | 0 s to 10 min | how long the copy of an artifact is tried again after a fault of the host, from its first fault; 0: one try |
+| `artifact_retry` | `5s` | 1 s to 60 s | between two of those tries |
 
 Each piece of an artifact is a reply that the hub would keep for the age of
 its stream. A short answer takes its place once the asker names it as
@@ -137,6 +139,12 @@ step pool, and for each step that ends after a change. A step passes only with
 every file that its `artifacts` match (#3897). One that does not fit, one past
 the 100 files of a step, and a link or a directory fail it. The reason names the
 file, its size and the limit. There is no retry, which would leave out the same.
+
+A copy that fails for a reason of the host, such as its disk or the ssh
+connection, is tried again for `waits.artifact_copy` (#4038). If it still fails, a
+step that passed ends as not run, and so does its build: that is no verdict on
+the change. The reason names the file and the fault. The same holds for the
+packing.
 
 The host file's `resources` holds the figures at the start. It is install's,
 so only the owner changes it. The owner's channels and the operator change a

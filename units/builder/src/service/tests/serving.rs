@@ -342,6 +342,27 @@ printf 'caf\351\n'
     }
 }
 
+/// hgl-ai#4038: the builder's own disk is no fault of the change.
+#[tokio::test(start_paused = true)]
+async fn a_pack_that_the_host_fails_is_not_run() {
+    use crate::build::{BuildStatus, StepStatus};
+    let site = Site::new("[[step]]\nname='check'\nrun='true'\n").await;
+    let lane = &site.fixture.lane;
+    let job = lane
+        .prepare(&site.ask(FIRST), Value::Null, &Default::default())
+        .unwrap();
+    let packs = lane.cfg.root.join("artifacts");
+    let _ = fs::remove_dir_all(&packs);
+    fs::write(&packs, "in the way").unwrap();
+    let s = lane
+        .execute_job(&job, &Cancel::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!(s.status, BuildStatus::NotRun, "{s:?}");
+    let pack = s.steps.iter().find(|s| s.name == "pack").unwrap();
+    assert_eq!(pack.status, StepStatus::NotRun);
+    assert!(s.not_run_reason().is_some());
+}
+
 /// hgl-ai#3009
 #[tokio::test(start_paused = true)]
 async fn a_retry_counts_only_the_reports_that_it_wrote() {

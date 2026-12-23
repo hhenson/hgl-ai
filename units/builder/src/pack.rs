@@ -2,7 +2,7 @@
 //! Stage the entire build privately, publish by one rename.
 use crate::{
     build::{StepStatus, StepSummary, Summary},
-    exec::{ArtifactTarget, Cancel, Collected},
+    exec::{ArtifactTarget, Cancel, Collected, Tries},
     lane::{Lane, Prepared},
 };
 use anyhow::{Context, Result, ensure};
@@ -69,9 +69,14 @@ fn why(got: &Collected) -> String {
     got.why().map(|why| format!(": {why}")).unwrap_or_default()
 }
 
+fn host_well(got: &Collected) -> Result<()> {
+    got.fault().map_or(Ok(()), |fault| Err(fault.into()))
+}
+
 pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Result<()> {
     let root = lane.cfg.root.join("artifacts");
     fs::create_dir_all(&root)?;
+    let mut tries = Tries::new(job.opts.waits.clone());
     let tmp = tempfile::tempdir_in(&root)?;
     let mut names = BTreeSet::new();
     let mut programs = BTreeMap::new();
@@ -174,9 +179,11 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
                     spent: &mut Default::default(),
                     seen: &mut BTreeSet::new(),
                     limit: job.opts.artifact_limit.get(),
+                    again: &mut tries,
                 },
                 cancel,
             );
+            host_well(&got)?;
             ensure!(
                 got.files.len() == 1,
                 "could not collect {name}{}",
@@ -254,9 +261,11 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
                     spent: &mut Default::default(),
                     seen: &mut BTreeSet::new(),
                     limit: job.opts.artifact_limit.get(),
+                    again: &mut tries,
                 },
                 cancel,
             );
+            host_well(&got)?;
             ensure!(
                 got.files.len() == patterns.len(),
                 "missing test file{}",
@@ -290,9 +299,11 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
                     spent: &mut Default::default(),
                     seen: &mut BTreeSet::new(),
                     limit: job.opts.artifact_limit.get(),
+                    again: &mut tries,
                 },
                 cancel,
             );
+            host_well(&got)?;
             let to = dest.join(name);
             ensure!(
                 got.files.len() == 1 && !to.exists(),
