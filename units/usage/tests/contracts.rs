@@ -1,36 +1,65 @@
 //! Contract tests for `units/usage/` against `contracts/`.
 
-use std::path::{Path, PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use futures::StreamExt;
 use hgl_ai_kit::{
     Hub, Reply,
     command::{WithValue, exit_code_for},
     hub::memory::MemoryHub,
-    testing::{contract, schema::Schemas},
+    testing::{contract, hub_process::OwnedDir, schema::Schemas},
 };
 use hgl_ai_usage::{UsageRecord, command, schema};
 use serde_json::Value;
 
-fn roots() -> Vec<PathBuf> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
-    ["common", "bridge", "usage"]
-        .into_iter()
-        .map(|name| root.join(name))
-        .collect()
+#[path = "support/inputs.rs"]
+mod inputs;
+use inputs::CONTRACTS;
+
+const UNITS: [&str; 3] = ["common", "bridge", "usage"];
+
+/// The kit's player reads a directory: the contracts of `UNITS` and the unit's manifest in one.
+fn staged() -> OwnedDir {
+    let dir = OwnedDir::new("usage-contracts").unwrap();
+    let of_units = |name: &str| {
+        UNITS
+            .iter()
+            .any(|unit| name.split('/').next() == Some(unit))
+    };
+    for (name, text) in CONTRACTS.iter().filter(|(name, _)| of_units(name)) {
+        let path = dir.path().join("contracts").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    fs::write(dir.path().join("unit.toml"), include_str!("../unit.toml")).unwrap();
+    dir
+}
+
+fn roots(staged: &Path) -> Vec<PathBuf> {
+    UNITS.map(|name| staged.join("contracts").join(name)).into()
 }
 
 fn example(path: &str) -> Value {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../contracts")
-        .join(path);
-    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    serde_json::from_str(&CONTRACTS[path]).unwrap()
+}
+
+/// Each example in `dir`, by its path.
+fn examples(dir: &str) -> impl Iterator<Item = (&'static String, Value)> {
+    let found = CONTRACTS
+        .iter()
+        .filter(move |(name, _)| name.starts_with(dir));
+    found.map(|(name, text)| (name, serde_json::from_str(text).unwrap()))
 }
 
 #[tokio::test]
 async fn service() {
     let reading = example("usage/doc.usage.account.v1.examples/ok/reading.json");
-    contract::service(&roots(), Path::new("unit.toml"), |hub| async move {
+    let dir = staged();
+    let unit = dir.path().join("unit.toml");
+    contract::service(&roots(dir.path()), &unit, |hub| async move {
         hub.doc_create("doc.usage.account.codex.0a1b2c3d4e5f", reading)
             .await?;
         hgl_ai_usage::start(hub).await
@@ -41,46 +70,34 @@ async fn service() {
 
 #[test]
 fn doc_usage_account_examples_round_trip_and_match_schema() {
-    let roots = roots();
-    let mut schemas = Schemas::new(&roots);
-    let schema_path = Path::new("../../contracts/usage/doc.usage.account.v1.schema.json");
-    let ok_dir = Path::new("../../contracts/usage/doc.usage.account.v1.examples/ok");
+    let dir = staged();
+    let mut schemas = Schemas::new(&roots(dir.path()));
+    let schema = dir
+        .path()
+        .join("contracts/usage/doc.usage.account.v1.schema.json");
     let mut ok_count = 0;
-    for entry in std::fs::read_dir(ok_dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_none_or(|e| e != "json") {
-            continue;
-        }
-        let val: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for (name, val) in examples("usage/doc.usage.account.v1.examples/ok/") {
         assert!(
             schema::accepts("doc.usage.account.v1", &val),
-            "schema.rs rejected {}",
-            path.display()
+            "schema.rs rejected {name}"
         );
         let rec: UsageRecord = serde_json::from_value(val).unwrap();
-        rec.validate().unwrap_or_else(|e| {
-            panic!("validate() rejected {}: {e}", path.display());
-        });
+        rec.validate()
+            .unwrap_or_else(|e| panic!("validate() rejected {name}: {e}"));
         let back = serde_json::to_value(&rec).unwrap();
-        let errors = schemas.validate(schema_path, &back);
-        assert!(errors.is_empty(), "{}: {errors:?}", path.display());
+        let errors = schemas.validate(&schema, &back);
+        assert!(errors.is_empty(), "{name}: {errors:?}");
         ok_count += 1;
     }
     assert!(ok_count > 0);
 
-    let bad_dir = Path::new("../../contracts/usage/doc.usage.account.v1.examples/bad");
     let mut bad_count = 0;
-    for entry in std::fs::read_dir(bad_dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_none_or(|e| e != "json") {
-            continue;
-        }
-        let val: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for (name, val) in examples("usage/doc.usage.account.v1.examples/bad/") {
         let accepted = schema::accepts("doc.usage.account.v1", &val)
             && serde_json::from_value::<UsageRecord>(val)
                 .ok()
                 .is_some_and(|r| r.validate().is_ok());
-        assert!(!accepted, "expected rejection for {}", path.display());
+        assert!(!accepted, "expected rejection for {name}");
         bad_count += 1;
     }
     assert!(bad_count > 0);
@@ -90,8 +107,9 @@ fn doc_usage_account_examples_round_trip_and_match_schema() {
 /// names it, with the reason, the thread and the id as typed.
 #[tokio::test]
 async fn override_requests_match_their_contracts() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
-    let mut schemas = Schemas::new(&roots());
+    let dir = staged();
+    let root = dir.path().join("contracts");
+    let mut schemas = Schemas::new(&roots(dir.path()));
     let (bus, _) = MemoryHub::scripted();
     bus.only("req.usage.override", &["operator"]);
     let (op, usage) = (bus.connect("operator"), bus.connect("usage"));
