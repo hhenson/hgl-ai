@@ -35,6 +35,21 @@ needs = ["tool:cargo", "tool:git"]
 memcap_gb = 4
 time = "10m"
 
+# v2's guard as well, while it exists (hgl-ai#3653): among its rules, no Python, Ruby or
+# Perl file outside scratch-prototypes/. It has no `paths`, since such a file can be
+# anywhere. It compares with the job's base; a build without one looks for origin/main,
+# then main.
+[[step]]
+name = "structure"
+env = { HGL_AI_REQUIRES_BASE = "fallback" }
+run = """
+[ "$HGL_AI_BASE_SHA" = none ] || export HGL_AI_STRUCTURE_BASE="$HGL_AI_BASE_SHA"
+cargo run --locked -p hgl-ai-ci -- structure
+"""
+needs = ["tool:cargo", "tool:git"]
+memcap_gb = 4
+time = "10m"
+
 # The test, the two programs that it starts, and the hub's layout, which it reads.
 [[step]]
 name = "compile"
