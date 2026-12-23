@@ -417,6 +417,15 @@ const SERVICES: [&str; 9] = [
     "forge",
 ];
 
+/// The README's first block of this language below these words.
+fn example(below: &'static str, language: &str) -> Result<&'static str> {
+    let text = include_str!("../../README.md").split_once(below);
+    text.and_then(|(_, text)| text.split_once(&format!("```{language}\n")))
+        .and_then(|(_, text)| text.split_once("```"))
+        .map(|(block, _)| block)
+        .context(below)
+}
+
 /// The programs of the other units on this installer's files. `real.sh` builds
 /// them and runs this. No unit's suite does.
 #[tokio::test]
@@ -438,10 +447,11 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
     let forge = format!(
         "url='http://127.0.0.1:{}/hook'\nevents=['pull_request','push','issues']\n\
          secret_file='{}'\ntoken_file='{}'\napi_base='http://127.0.0.1:1/api/v1'\nowner='owner'\n\
-         repositories=['demo']\nmain_branch='main'\nreview_bot='bot'\n",
+         repositories=['demo']\nmain_branch='main'\nreview_bot='bot'\n{}",
         port()?,
         private("hook.secret", word)?,
-        private("forge.token", word)?
+        private("forge.token", word)?,
+        example("**The first task.**", "toml")?
     );
     let settings = |unit: &str| -> Result<String> {
         Ok(match unit {
@@ -579,13 +589,7 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
         ("## First rules", 12, "claude-a", "claude-b"),
         ("### Later: Codex and AGY", 13, "codex-a", "agy-a"),
     ] {
-        let text = include_str!("../../README.md")
-            .split_once(heading)
-            .and_then(|(_, text)| text.split_once("```json\n"))
-            .and_then(|(_, text)| text.split_once("```"))
-            .context(heading)?
-            .0
-            .replace("\"host-a\"", "\"one\"");
+        let text = example(heading, "json")?.replace("\"host-a\"", "\"one\"");
         let rules: serde_json::Value = serde_json::from_str(&text)?;
         // In the order of the text, as the runbook says.
         let mut keys: Vec<_> = rules.as_object().context("rules")?.iter().collect();
@@ -665,20 +669,5 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
         let line = format!("demo#{} at {issue:040x} ", issue + 100);
         assert!(pending.contains(&line), "{pending}");
     }
-
-    // The first task's row comes after the first stage.
-    let row = "[[program.forge.settings.ready]]\nrepo='demo'\nissue=1\nbranch='tasks/demo-1'\n\
-        bridge='bridge.one'\nlabel='unit:demo'\npaths=['units/demo/']\nwriter_id=7\n";
-    let table = f.program("forge", &fs::read(bin.join("forge"))?, "replace=true\n")?;
-    f.stage(
-        &format!("{table}[program.forge.settings]\n{forge}{row}"),
-        false,
-    )?;
-    let (_, mut adaptor) = start("forge")?;
-    assert!(!adaptor.wait()?.success());
-    assert_eq!(
-        fs::read_to_string(log("forge"))?,
-        "Error: forge request was not sent\n"
-    );
     Ok(())
 }
