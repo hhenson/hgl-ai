@@ -23,6 +23,8 @@ mod review;
 
 #[path = "support/inputs.rs"]
 mod inputs;
+#[path = "support/service.rs"]
+mod service;
 
 /// The contract file at `path` under `contracts/`.
 fn contract(path: &str) -> Value {
@@ -317,6 +319,7 @@ impl Fixture {
         let mut j = assign();
         j["turn_id"] = json!("20261219T110000Z-host-a-impl-demo-12-1-2");
         let mut note = contract("roles/note.test.v1.examples/ok/ready-pass.json");
+        service::sent(&mut note);
         note["body"]["head"] = json!(self.head());
         note["body"]["build"] = build.clone();
         let env = note["env"].as_object_mut().unwrap();
