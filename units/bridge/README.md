@@ -6,7 +6,8 @@ Slices 1 and 2 (#2489) of #2407. Source is v2 at `9176d7662c1a0b140d9fd489eb2748
 
 `hgl-ai-bridge [serve]` serves this host's seats (`src/program.rs`). It takes no
 other words. It reads the host file, `HGL_AI_HOST_FILE` or the kit's default,
-and of it `[bridge]`, which install writes (#2412), and `[tree] work_root`:
+and of it `[bridge]`, which install writes (#2412), `[tree] work_root` and, on the
+hub's host, `[hub_store]` (see the load of the machine):
 
 - `host`, `roles`, `data_dir` and `contracts`, as below;
 - `[bridge.hub]`: `url`, and `credential`, the path of the key file of
@@ -120,6 +121,13 @@ drained seats do not stop it.
 - A write that fails is made again with the next sample, and no sample is lost.
   Health's `load` warns with the reason, and where the host file has no
   `[tree] work_root`: then no disk is reported.
+- `hub_store` (#4021) is there only with a top-level `[hub_store]` in the host file,
+  which install writes on the hub's host: `monitor`, `warn_percent` and
+  `fail_percent`. The bridge has no defaults for these and reads them again at each
+  sample. A bad value keeps the last good ones; health's `load` says why, and shows
+  those in force. The figures are of `/varz` on the monitor port, as `doctor` reads
+  them, and so is the level. Where the port gives none within `hub_store_wait_s`,
+  `hub_store` is left out, the rest is written and health's `load` warns.
 
 | Figure | Linux | macOS |
 | --- | --- | --- |
@@ -170,7 +178,8 @@ of that program.
 `late_note_s` (30), `held_notes` (64), `return_after_s` (1), `hub_retry_s` (2, at most 30), `usage_every_s` (900),
 `usage_min_s` (60), `usage_limit_s` (300), `usage_age_s` (3600), `load_every_s` (30, at
 most `load_history_every_s`), `load_history_every_s` (600), `load_history_s` (86400, at
-most 288 times `load_history_every_s`) and `host_every_s` (600). The file is
+most 288 times `load_history_every_s`), `host_every_s` (600), `hub_store_wait_s` (5, in
+force at most `load_every_s`) and `hub_store_answer_bytes` (1048576). The file is
 read again at each beat of 30 s, so a change
 needs no restart. A file that does not parse, or a value that is not valid,
 leaves the last good ones in force. The health check `settings` shows those,
