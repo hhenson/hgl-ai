@@ -1,0 +1,1495 @@
+//! Sign-in (OWN-6): passkeys (WebAuthn), with a user's first sign-in and each new
+//! device's passkey enrolled through GitHub or Sign in with Apple, or right after a sign-in
+//! by a passkey that is already known. Nothing that the network says about a request lets
+//! anyone in (hgl-ai#3857). Only `[console.sign_in] users` get in. Sessions are random ids
+//! in HMAC-signed cookies (HttpOnly, Secure, SameSite=Strict) kept in memory and, less the
+//! id, on the hub; each carries a CSRF token for its forms.
+//!
+//! The OAuth flows bind the browser that started them with a short-lived cookie that is
+//! `SameSite=None`, because Apple returns with a cross-site form POST; that cookie only
+//! ever names a pending flow, never a session.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use base64::Engine as _;
+use chrono::Duration;
+use hgl_ai_kit::{Check, Clock, Time, clock::utc_stamp};
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use webauthn_rs::prelude::{
+    CreationChallengeResponse, Passkey, PasskeyAuthentication, PasskeyRegistration,
+    PublicKeyCredential, RegisterPublicKeyCredential, RequestChallengeResponse, Url, Uuid,
+    Webauthn, WebauthnBuilder,
+};
+
+use super::{
+    jwt,
+    settings::{AppleOAuth, GithubOAuth, Identity, Person, SignIn, Unresolved},
+};
+use crate::settings::{Live, Settings};
+
+// Not v2's names: a cookie knows no port, so beside v2's console on one host name each
+// would overwrite the other's.
+pub const SESSION_COOKIE: &str = "hgl_v3_session";
+pub const FLOW_COOKIE: &str = "hgl_v3_flow";
+pub const ENROL_COOKIE: &str = "hgl_v3_enrol";
+pub const LOGIN_COOKIE: &str = "hgl_v3_login";
+
+/// [`Session::via`] of a sign-in by a passkey.
+const PASSKEY: &str = "passkey";
+
+/// The sessions on the hub, each by [`session_key`].
+pub const SESSIONS: &str = "doc.console.session.";
+
+#[derive(Debug, thiserror::Error)]
+pub enum AuthError {
+    #[error("{0}")]
+    Setup(String),
+    /// The request is not acceptable (bad state, stale flow, failed ceremony).
+    #[error("{0}")]
+    Bad(String),
+    /// The identity is not on the allow-list.
+    #[error("{0} may not sign in to this console")]
+    NotAllowed(String),
+    /// The provider failed or answered oddly.
+    #[error("{0}")]
+    Provider(String),
+}
+
+fn bad(m: impl Into<String>) -> AuthError {
+    AuthError::Bad(m.into())
+}
+
+/// 32 random bytes as hex.
+pub fn random_hex() -> String {
+    use std::io::Read as _;
+    let mut b = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .expect("reading /dev/urandom");
+    hex::encode(b)
+}
+
+fn b64(data: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data)
+}
+
+/// A signed-in user: the user's key (their email, `[console.sign_in] users`), how they
+/// signed in, the form token, and when it began and ends (UTC seconds).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    /// The id in the cookie; never stored on the hub, where a session is keyed by its
+    /// SHA-256.
+    #[serde(skip, default)]
+    pub id: String,
+    pub user: String,
+    /// `github:<login>`, `apple:<email>`, `google:<email>` or `passkey`.
+    pub via: String,
+    pub csrf: String,
+    pub began_at: i64,
+    pub expires_at: i64,
+}
+
+/// `doc.console.session.<sha256 of the id>`: a session's document on the hub.
+pub fn session_key(id: &str) -> String {
+    use sha2::Digest as _;
+    format!("{SESSIONS}{}", hex::encode(Sha256::digest(id.as_bytes())))
+}
+
+/// A write of a session to the hub, done in the background so a sign-in never waits on it.
+#[derive(Debug, Clone)]
+pub enum Persist {
+    Put(String, Session),
+    Del(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provider {
+    Github,
+    Apple,
+    Google,
+}
+
+struct Flow {
+    provider: Provider,
+    binding: String,
+    nonce: String,
+    /// PKCE `code_verifier` (Google).
+    verifier: String,
+    started: Time,
+}
+
+struct Enrolment {
+    user: String,
+    /// As [`Session::via`].
+    via: String,
+    reg: Option<PasskeyRegistration>,
+    started: Time,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredPasskey {
+    passkey: Passkey,
+    added_at: String,
+    #[serde(default)]
+    last_used: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredUser {
+    /// The user's key (email).
+    user: String,
+    uuid: Uuid,
+    passkeys: Vec<StoredPasskey>,
+}
+
+/// `<dir>/passkeys.json` (mode 0600): each user's passkeys, in v2's format.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Store {
+    users: Vec<StoredUser>,
+}
+
+/// Write `data` to `path` atomically with mode 0600.
+pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    {
+        use std::io::Write as _;
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        let mut f = o.open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+    #[cfg(unix)]
+    std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Refuse what group or others may open: who can write there lets himself in.
+fn private(path: &Path) -> Result<(), AuthError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let m = std::fs::metadata(path)
+            .map_err(|e| AuthError::Setup(format!("{}: {e}", path.display())))?
+            .permissions()
+            .mode();
+        if m & 0o077 != 0 {
+            return Err(AuthError::Setup(format!(
+                "{}: mode {:o} is open to group or others; a secret needs 0600, its directory 0700",
+                path.display(),
+                m & 0o777
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A secret file: trimmed content, refused when group or others may read it.
+pub fn read_secret(path: &Path) -> Result<String, AuthError> {
+    private(path)?;
+    let s = std::fs::read_to_string(path)
+        .map_err(|e| AuthError::Setup(format!("{}: {e}", path.display())))?;
+    let s = s.trim().to_string();
+    if s.is_empty() {
+        return Err(AuthError::Setup(format!("{} is empty", path.display())));
+    }
+    Ok(s)
+}
+
+fn expand(p: &str) -> PathBuf {
+    hgl_ai_kit::settings::expand(p).unwrap_or_else(|_| PathBuf::from(p))
+}
+
+/// What `dir` holds: the cookie key and the passkeys.
+struct Files {
+    dir: PathBuf,
+    key: Vec<u8>,
+    store: Mutex<Store>,
+}
+
+impl Files {
+    fn open(dir: &Path) -> Result<Files, AuthError> {
+        let setup = |path: &Path, e: &dyn std::fmt::Display| {
+            AuthError::Setup(format!("{}: {e}", path.display()))
+        };
+        let mut make = std::fs::DirBuilder::new();
+        make.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
+        make.create(dir).map_err(|e| setup(dir, &e))?;
+        private(dir)?;
+        let key_path = dir.join("cookie.key");
+        let key = match read_secret(&key_path) {
+            Ok(k) => hex::decode(k).map_err(|e| setup(&key_path, &e))?,
+            Err(_) if !key_path.exists() => {
+                let k = random_hex();
+                write_private(&key_path, format!("{k}\n").as_bytes())
+                    .map_err(|e| setup(&key_path, &e))?;
+                hex::decode(k).expect("hex")
+            }
+            Err(e) => return Err(e),
+        };
+        let store_path = dir.join("passkeys.json");
+        let store = if store_path.exists() {
+            let text = read_secret(&store_path)?;
+            serde_json::from_str(&text).map_err(|e| setup(&store_path, &e))?
+        } else {
+            Store::default()
+        };
+        Ok(Files {
+            dir: dir.to_owned(),
+            key,
+            store: Mutex::new(store),
+        })
+    }
+
+    fn save(&self, st: &Store) -> Result<(), AuthError> {
+        let path = self.dir.join("passkeys.json");
+        let text = serde_json::to_vec_pretty(st).map_err(|e| AuthError::Setup(e.to_string()))?;
+        write_private(&path, &text)
+            .map_err(|e| AuthError::Setup(format!("{}: {e}", path.display())))
+    }
+}
+
+/// `[console] url` as the origin that passkeys are bound to. v2's `public_origin`.
+fn public_origin(url: Option<&str>) -> Result<Url, AuthError> {
+    let error = || {
+        let why = "url in [console] must be an HTTPS origin with an optional port, and no path";
+        AuthError::Setup(why.into())
+    };
+    let url = url.ok_or_else(error)?;
+    let authority = url.strip_prefix("https://").ok_or_else(error)?;
+    if authority.contains(['/', '\\', '@', '?', '#'])
+        || url
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(error());
+    }
+    let url = Url::parse(url).map_err(|_| error())?;
+    if url.host_str().is_none() || url.port() == Some(0) {
+        return Err(error());
+    }
+    Ok(url)
+}
+
+/// The console's sign-in state. The settings are those in force at each request.
+pub struct Auth {
+    live: Arc<Live>,
+    clock: Arc<dyn Clock>,
+    /// Opened once somebody may sign in.
+    files: Mutex<Option<Arc<Files>>>,
+    /// By [`session_key`].
+    sessions: Mutex<HashMap<String, Session>>,
+    persist: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Persist>>>,
+    flows: Mutex<HashMap<String, Flow>>,
+    enrolments: Mutex<HashMap<String, Enrolment>>,
+    logins: Mutex<HashMap<String, (PasskeyAuthentication, Time)>>,
+    http: reqwest::Client,
+    jwks: jwt::JwksCache,
+}
+
+impl Auth {
+    pub fn new(live: Arc<Live>, clock: Arc<dyn Clock>) -> Result<Auth, AuthError> {
+        // TLS through ring, as everywhere in hgl-ai (no other provider is linked).
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("hgl-ai-console")
+            .build()
+            .map_err(|e| AuthError::Setup(format!("HTTP client: {e}")))?;
+        Ok(Auth {
+            live,
+            clock,
+            files: Mutex::default(),
+            sessions: Mutex::default(),
+            persist: Mutex::default(),
+            flows: Mutex::default(),
+            enrolments: Mutex::default(),
+            logins: Mutex::default(),
+            http,
+            jwks: jwt::JwksCache::default(),
+        })
+    }
+
+    fn set(&self) -> SignIn {
+        self.live.now().sign_in
+    }
+
+    fn files(&self) -> Result<Arc<Files>, AuthError> {
+        let set = self.set();
+        let missing = |what: &str| AuthError::Setup(format!("set {what} in [console.sign_in]"));
+        if set.users.is_empty() {
+            return Err(missing("users"));
+        }
+        let dir = set.dir.ok_or_else(|| missing("dir"))?;
+        let mut files = self.files.lock().expect("files");
+        match &*files {
+            Some(open) if open.dir == dir => Ok(open.clone()),
+            _ => Ok(files.insert(Arc::new(Files::open(&dir)?)).clone()),
+        }
+    }
+
+    pub fn origin(&self) -> Result<String, AuthError> {
+        let url = public_origin(self.live.now().url.as_deref())?;
+        Ok(url.origin().ascii_serialization())
+    }
+
+    /// The relying party is the host alone, so a passkey of another port of it serves too.
+    fn webauthn(&self) -> Result<Webauthn, AuthError> {
+        let url = public_origin(self.live.now().url.as_deref())?;
+        let rp_id = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
+        WebauthnBuilder::new(rp_id, &url)
+            .and_then(|b| b.rp_name("hgl-ai console").build())
+            .map_err(|e| AuthError::Setup(format!("passkeys for {url}: {e}")))
+    }
+
+    /// Whether somebody can sign in, or what is missing for it.
+    pub fn ready(&self) -> Result<(), AuthError> {
+        self.files()?;
+        self.webauthn().map(drop)
+    }
+
+    /// For the health check, which names no user.
+    pub fn check(&self) -> Check {
+        const NAME: &str = "sign-in";
+        let Settings { sign_in: set, .. } = self.live.now();
+        if set.users.is_empty() {
+            return Check::ok(NAME, "off: [console.sign_in] has no users");
+        }
+        match self.ready() {
+            Ok(()) => {
+                let files = self.files().map(|f| {
+                    let st = f.store.lock().expect("store");
+                    st.users.iter().map(|u| u.passkeys.len()).sum::<usize>()
+                });
+                let (keys, sessions) = (
+                    files.unwrap_or_default(),
+                    self.sessions.lock().expect("sessions").len(),
+                );
+                Check::ok(NAME, format!("{keys} passkeys, {sessions} sessions"))
+            }
+            Err(e) => Check::warn(
+                NAME,
+                format!("nobody can sign in: {e}"),
+                "correct [console.sign_in], or the files it names; no restart is needed",
+            ),
+        }
+    }
+
+    /// Until a failed read or write of the hub is tried again.
+    pub fn retry(&self) -> std::time::Duration {
+        self.live.now().tuning.hub_check()
+    }
+
+    pub fn has_github(&self) -> bool {
+        self.set().github.is_some()
+    }
+    pub fn has_apple(&self) -> bool {
+        self.set().apple.is_some()
+    }
+    pub fn has_google(&self) -> bool {
+        self.set().google.is_some()
+    }
+
+    fn member(&self, user: &str) -> Option<Person> {
+        self.set().member(user).cloned()
+    }
+
+    /// The handle that signs this user's words (OWN-10), if the settings give one.
+    pub fn handle_of(&self, user: &str) -> Option<String> {
+        self.member(user)?.handle
+    }
+
+    /// The user as the page's header shows them: the handle only, never the email;
+    /// `signed in` without a handle.
+    pub fn handle_only(&self, user: &str) -> String {
+        self.handle_of(user).unwrap_or_else(|| "signed in".into())
+    }
+
+    /// `This Dude (owner@example.com)`, or the key alone without a handle.
+    pub fn display(&self, user: &str) -> String {
+        match self.handle_of(user) {
+            Some(h) => format!("{h} ({user})"),
+            None => user.to_string(),
+        }
+    }
+
+    fn pending(&self, started: Time) -> bool {
+        self.clock.now() - started < self.set().figures.pending()
+    }
+
+    // ---- cookies ----
+
+    fn mac(&self, name: &str, value: &str) -> Result<String, AuthError> {
+        let files = self.files()?;
+        let mut m = <Hmac<Sha256> as Mac>::new_from_slice(&files.key).expect("any key length");
+        m.update(name.as_bytes());
+        m.update(b"=");
+        m.update(value.as_bytes());
+        Ok(hex::encode(&m.finalize().into_bytes()[..16]))
+    }
+
+    /// `<value>.<mac>`: the cookie value for `name`.
+    pub fn sign(&self, name: &str, value: &str) -> Result<String, AuthError> {
+        Ok(format!("{value}.{}", self.mac(name, value)?))
+    }
+
+    /// The value of a signed cookie, if its signature holds.
+    pub fn verify(&self, name: &str, signed: &str) -> Option<String> {
+        let (v, mac) = signed.rsplit_once('.')?;
+        let want = self.mac(name, v).ok()?;
+        // Constant time over equal lengths.
+        let ok = want.len() == mac.len()
+            && want
+                .bytes()
+                .zip(mac.bytes())
+                .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                == 0;
+        ok.then(|| v.to_string())
+    }
+
+    fn set_cookie(&self, name: &str, value: &str, max_age: Duration) -> Result<String, AuthError> {
+        let (path, same_site) = match name {
+            FLOW_COOKIE => ("/auth", "None"),
+            LOGIN_COOKIE => ("/auth", "Strict"),
+            _ => ("/", "Strict"),
+        };
+        Ok(format!(
+            "{name}={}; Path={path}; HttpOnly; Secure; SameSite={same_site}; Max-Age={}",
+            self.sign(name, value)?,
+            max_age.num_seconds()
+        ))
+    }
+
+    /// A cookie for a flow, an enrolment or a passkey challenge.
+    pub fn pending_cookie(&self, name: &str, value: &str) -> Result<String, AuthError> {
+        self.set_cookie(name, value, self.set().figures.pending())
+    }
+
+    pub fn clear_cookie(&self, name: &str) -> String {
+        let path = if matches!(name, FLOW_COOKIE | LOGIN_COOKIE) {
+            "/auth"
+        } else {
+            "/"
+        };
+        format!("{name}=; Path={path}; HttpOnly; Secure; SameSite=Strict; Max-Age=0")
+    }
+
+    /// The verified value of cookie `name` in a `Cookie` header.
+    pub fn cookie(&self, header: Option<&str>, name: &str) -> Option<String> {
+        header?
+            .split(';')
+            .filter_map(|c| c.trim().split_once('='))
+            .filter(|(k, _)| *k == name)
+            .find_map(|(_, v)| self.verify(name, v))
+    }
+
+    // ---- sessions ----
+
+    fn new_session(&self, user: String, via: String) -> Session {
+        let now = self.clock.now();
+        let s = Session {
+            id: random_hex(),
+            user,
+            via,
+            csrf: random_hex(),
+            began_at: now.timestamp(),
+            expires_at: (now + self.set().figures.session()).timestamp(),
+        };
+        let key = session_key(&s.id);
+        self.sessions
+            .lock()
+            .expect("sessions")
+            .insert(key.clone(), s.clone());
+        self.persist(Persist::Put(key, s.clone()));
+        s
+    }
+
+    /// Queue a write to the hub; nothing while the hub is not connected yet.
+    pub fn persist(&self, p: Persist) {
+        if let Some(tx) = self.persist.lock().expect("persist").as_ref() {
+            let _ = tx.send(p);
+        }
+    }
+
+    /// Take the sessions kept on the hub (a restart), then send every change there.
+    /// Sessions made before the hub answered are written now.
+    pub fn attach(
+        &self,
+        stored: Vec<(String, Session)>,
+        tx: tokio::sync::mpsc::UnboundedSender<Persist>,
+    ) {
+        let now = self.clock.now().timestamp();
+        let mut all = self.sessions.lock().expect("sessions");
+        for (key, s) in stored {
+            if s.expires_at > now && self.member(&s.user).is_some() {
+                all.entry(key).or_insert(s);
+            } else {
+                let _ = tx.send(Persist::Del(key));
+            }
+        }
+        for (key, s) in all.iter() {
+            let _ = tx.send(Persist::Put(key.clone(), s.clone()));
+        }
+        *self.persist.lock().expect("persist") = Some(tx);
+    }
+
+    /// The session cookie for a new sign-in.
+    pub fn session_cookie(&self, s: &Session) -> Result<String, AuthError> {
+        self.set_cookie(SESSION_COOKIE, &s.id, self.set().figures.session())
+    }
+
+    /// The live session a `Cookie` header names; an identity no longer on the allow-list
+    /// has none.
+    pub fn session(&self, cookie_header: Option<&str>) -> Option<Session> {
+        let id = self.cookie(cookie_header, SESSION_COOKIE)?;
+        let key = session_key(&id);
+        let mut all = self.sessions.lock().expect("sessions");
+        let mut s = all.get(&key)?.clone();
+        if s.expires_at <= self.clock.now().timestamp() || self.member(&s.user).is_none() {
+            all.remove(&key);
+            drop(all);
+            self.persist(Persist::Del(key));
+            return None;
+        }
+        s.id = id;
+        Some(s)
+    }
+
+    pub fn sign_out(&self, id: &str) {
+        let key = session_key(id);
+        self.sessions.lock().expect("sessions").remove(&key);
+        self.persist(Persist::Del(key));
+    }
+
+    fn sweep(&self) {
+        self.flows
+            .lock()
+            .expect("flows")
+            .retain(|_, f| self.pending(f.started));
+        self.enrolments
+            .lock()
+            .expect("enrolments")
+            .retain(|_, e| self.pending(e.started));
+        self.logins
+            .lock()
+            .expect("logins")
+            .retain(|_, (_, t)| self.pending(*t));
+        let now = self.clock.now().timestamp();
+        let mut gone = Vec::new();
+        self.sessions.lock().expect("sessions").retain(|k, s| {
+            let keep = s.expires_at > now;
+            if !keep {
+                gone.push(k.clone());
+            }
+            keep
+        });
+        for k in gone {
+            self.persist(Persist::Del(k));
+        }
+    }
+
+    // ---- OAuth ----
+
+    fn redirect_uri(&self, p: Provider) -> Result<String, AuthError> {
+        let provider = match p {
+            Provider::Github => "github",
+            Provider::Apple => "apple",
+            Provider::Google => "google",
+        };
+        Ok(format!("{}/auth/{provider}/callback", self.origin()?))
+    }
+
+    /// Start an OAuth flow: the provider URL to send the browser to, and the value of the
+    /// flow cookie that binds the browser.
+    pub fn oauth_start(&self, p: Provider) -> Result<(String, String), AuthError> {
+        self.ready()?;
+        self.sweep();
+        let set = self.set();
+        let state = random_hex();
+        let binding = random_hex();
+        let nonce = random_hex();
+        let verifier = b64(&hex::decode(random_hex()).expect("hex"));
+        let redirect = self.redirect_uri(p)?;
+        let url = match p {
+            Provider::Github => {
+                let g = set
+                    .github
+                    .as_ref()
+                    .ok_or_else(|| bad("GitHub sign-in is not configured"))?;
+                let mut u =
+                    Url::parse(&g.authorize_url).map_err(|e| AuthError::Setup(e.to_string()))?;
+                // `user:email`: the verified emails a user without a configured login
+                // is found by.
+                u.query_pairs_mut()
+                    .append_pair("client_id", &g.client_id)
+                    .append_pair("redirect_uri", &redirect)
+                    .append_pair("scope", "user:email")
+                    .append_pair("state", &state)
+                    .append_pair("allow_signup", "false");
+                u.to_string()
+            }
+            Provider::Apple => {
+                let a = set
+                    .apple
+                    .as_ref()
+                    .ok_or_else(|| bad("Sign in with Apple is not configured"))?;
+                let mut u =
+                    Url::parse(&a.authorize_url).map_err(|e| AuthError::Setup(e.to_string()))?;
+                u.query_pairs_mut()
+                    .append_pair("client_id", &a.client_id)
+                    .append_pair("redirect_uri", &redirect)
+                    .append_pair("response_type", "code")
+                    .append_pair("scope", "email")
+                    .append_pair("response_mode", "form_post")
+                    .append_pair("state", &state)
+                    .append_pair("nonce", &nonce);
+                u.to_string()
+            }
+            Provider::Google => {
+                let g = set
+                    .google
+                    .as_ref()
+                    .ok_or_else(|| bad("Google sign-in is not configured"))?;
+                let mut u =
+                    Url::parse(&g.authorize_url).map_err(|e| AuthError::Setup(e.to_string()))?;
+                use sha2::Digest as _;
+                let challenge = b64(&Sha256::digest(verifier.as_bytes()));
+                u.query_pairs_mut()
+                    .append_pair("client_id", &g.client_id)
+                    .append_pair("redirect_uri", &redirect)
+                    .append_pair("response_type", "code")
+                    .append_pair("scope", "openid email")
+                    .append_pair("state", &state)
+                    .append_pair("nonce", &nonce)
+                    .append_pair("code_challenge", &challenge)
+                    .append_pair("code_challenge_method", "S256")
+                    .append_pair("prompt", "select_account");
+                u.to_string()
+            }
+        };
+        self.flows.lock().expect("flows").insert(
+            state,
+            Flow {
+                provider: p,
+                binding: binding.clone(),
+                nonce,
+                verifier,
+                started: self.clock.now(),
+            },
+        );
+        Ok((url, binding))
+    }
+
+    fn take_flow(
+        &self,
+        p: Provider,
+        state: &str,
+        binding: Option<&str>,
+    ) -> Result<Flow, AuthError> {
+        let f = self
+            .flows
+            .lock()
+            .expect("flows")
+            .remove(state)
+            .ok_or_else(|| bad("this sign-in link is unknown or used; start again"))?;
+        if f.provider != p || !self.pending(f.started) {
+            return Err(bad("this sign-in expired; start again"));
+        }
+        if binding != Some(f.binding.as_str()) {
+            return Err(bad(
+                "this sign-in was started in another browser; start again",
+            ));
+        }
+        Ok(f)
+    }
+
+    /// GitHub's callback: the user behind `code`, by login or by a verified email.
+    pub async fn github_callback(
+        &self,
+        code: &str,
+        state: &str,
+        binding: Option<&str>,
+    ) -> Result<(String, Identity), AuthError> {
+        self.take_flow(Provider::Github, state, binding)?;
+        let set = self.set();
+        let g = set
+            .github
+            .as_ref()
+            .ok_or_else(|| bad("GitHub sign-in is not configured"))?;
+        let secret = read_secret(&expand(&g.secret_file))?;
+        let (login, token) = github_login(
+            &self.http,
+            g,
+            &secret,
+            code,
+            &self.redirect_uri(Provider::Github)?,
+            set.figures.provider(),
+        )
+        .await?;
+        let emails = if set.github_needs_emails(&login) {
+            github_emails(&self.http, g, &token, set.figures.provider()).await?
+        } else {
+            Vec::new()
+        };
+        self.allowed(Identity::Github(login), &emails)
+    }
+
+    /// Apple's callback (a form POST): the account email behind `code`.
+    pub async fn apple_callback(
+        &self,
+        code: &str,
+        state: &str,
+        binding: Option<&str>,
+    ) -> Result<(String, Identity), AuthError> {
+        let flow = self.take_flow(Provider::Apple, state, binding)?;
+        let set = self.set();
+        let a = set
+            .apple
+            .as_ref()
+            .ok_or_else(|| bad("Sign in with Apple is not configured"))?;
+        let key = read_secret(&expand(&a.key_file))?;
+        let secret = apple_client_secret(a, &key, self.clock.now().timestamp())?;
+        let t = token_reply(
+            self.http
+                .post(&a.token_url)
+                .timeout(set.figures.provider())
+                .header("Accept", "application/json")
+                .form(&[
+                    ("client_id", a.client_id.as_str()),
+                    ("client_secret", secret.as_str()),
+                    ("code", code),
+                    ("grant_type", "authorization_code"),
+                    ("redirect_uri", &self.redirect_uri(Provider::Apple)?),
+                ])
+                .send()
+                .await,
+            "Apple",
+        )
+        .await?;
+        let email = self
+            .id_token_email(
+                "Apple",
+                &t,
+                &a.jwks_url,
+                &[&a.issuer],
+                &a.client_id,
+                &flow.nonce,
+            )
+            .await?;
+        self.allowed(Identity::Apple(email), &[])
+    }
+
+    /// Google's callback: the account email behind `code` (OpenID Connect, PKCE).
+    pub async fn google_callback(
+        &self,
+        code: &str,
+        state: &str,
+        binding: Option<&str>,
+    ) -> Result<(String, Identity), AuthError> {
+        let flow = self.take_flow(Provider::Google, state, binding)?;
+        let set = self.set();
+        let g = set
+            .google
+            .as_ref()
+            .ok_or_else(|| bad("Google sign-in is not configured"))?;
+        let secret = read_secret(&expand(&g.secret_file))?;
+        let t = token_reply(
+            self.http
+                .post(&g.token_url)
+                .timeout(set.figures.provider())
+                .header("Accept", "application/json")
+                .form(&[
+                    ("client_id", g.client_id.as_str()),
+                    ("client_secret", secret.as_str()),
+                    ("code", code),
+                    ("code_verifier", flow.verifier.as_str()),
+                    ("grant_type", "authorization_code"),
+                    ("redirect_uri", &self.redirect_uri(Provider::Google)?),
+                ])
+                .send()
+                .await,
+            "Google",
+        )
+        .await?;
+        let bare = g.issuer.trim_start_matches("https://");
+        let email = self
+            .id_token_email(
+                "Google",
+                &t,
+                &g.jwks_url,
+                &[&g.issuer, bare],
+                &g.client_id,
+                &flow.nonce,
+            )
+            .await?;
+        self.allowed(Identity::Google(email), &[])
+    }
+
+    /// The verified email of a token reply's `id_token`: its signature against the
+    /// provider's published keys, then issuer, audience, expiry, nonce, `email_verified`.
+    async fn id_token_email(
+        &self,
+        who: &str,
+        t: &TokenReply,
+        jwks_url: &str,
+        issuers: &[&str],
+        audience: &str,
+        nonce: &str,
+    ) -> Result<String, AuthError> {
+        let idt = t
+            .id_token
+            .clone()
+            .ok_or_else(|| AuthError::Provider(format!("{who}: {}", t.failure())))?;
+        let p = |m: String| AuthError::Provider(format!("{who}: {m}"));
+        let (now, figures) = (self.clock.now(), self.set().figures);
+        let kid = jwt::kid(&idt);
+        let keys = self
+            .jwks
+            .keys(&self.http, jwks_url, kid.as_deref(), now, &figures)
+            .await
+            .map_err(p)?;
+        let claims = jwt::verify(&idt, &keys).map_err(p)?;
+        jwt::check(
+            &claims,
+            &jwt::Expect {
+                issuers,
+                audience,
+                nonce,
+                now: now.timestamp(),
+                leeway: figures.clock_leeway_seconds.into(),
+            },
+        )
+        .map_err(p)
+    }
+
+    /// The user an identity signs in as (`users`); none, or two, is refused.
+    fn allowed(
+        &self,
+        id: Identity,
+        github_emails: &[String],
+    ) -> Result<(String, Identity), AuthError> {
+        match self.set().resolve(&id, github_emails) {
+            Ok(m) => Ok((m.email, id)),
+            Err(Unresolved::NotListed) => {
+                tracing::warn!(identity = %id, "refused a sign-in not on [console.sign_in] users");
+                Err(AuthError::NotAllowed(id.to_string()))
+            }
+            Err(Unresolved::Ambiguous(users)) => {
+                tracing::warn!(identity = %id, "refused a sign-in that matches {users:?}");
+                Err(AuthError::Bad(format!(
+                    "{id} matches more than one console user; link it in [console.sign_in] users"
+                )))
+            }
+        }
+    }
+
+    // ---- passkeys ----
+
+    /// After a provider vouched for `user`: an enrolment ticket (the enrol cookie).
+    pub fn enrol_ticket(&self, user: String, via: &Identity) -> String {
+        self.ticket(user, via.to_string())
+    }
+
+    /// Whether `s` may add a passkey: it was itself begun by one just now. An older
+    /// session may not, so that a stolen cookie does not become a way in for good.
+    pub fn may_enrol(&self, s: &Session) -> bool {
+        let began = Time::from_timestamp(s.began_at, 0);
+        s.via == PASSKEY && began.is_some_and(|at| self.pending(at))
+    }
+
+    /// The ticket for one more passkey, after a sign-in by a known one.
+    pub fn enrol_known(&self, s: &Session) -> Result<String, AuthError> {
+        if !self.may_enrol(s) {
+            return Err(bad("sign out and in again with a passkey first"));
+        }
+        Ok(self.ticket(s.user.clone(), PASSKEY.into()))
+    }
+
+    fn ticket(&self, user: String, via: String) -> String {
+        let t = random_hex();
+        self.enrolments.lock().expect("enrolments").insert(
+            t.clone(),
+            Enrolment {
+                user,
+                via,
+                reg: None,
+                started: self.clock.now(),
+            },
+        );
+        t
+    }
+
+    fn enrolment_user(&self, ticket: &str) -> Option<String> {
+        let e = self.enrolments.lock().expect("enrolments");
+        e.get(ticket)
+            .filter(|e| self.pending(e.started))
+            .map(|e| e.user.clone())
+    }
+
+    /// Whom an enrolment is for and by what they proved it, while its ticket is good.
+    pub fn enrolling(&self, ticket: &str) -> Option<(String, String)> {
+        let user = self.enrolment_user(ticket)?;
+        let e = self.enrolments.lock().expect("enrolments");
+        Some((user, e.get(ticket)?.via.clone()))
+    }
+
+    pub fn register_start(&self, ticket: &str) -> Result<CreationChallengeResponse, AuthError> {
+        let user = self
+            .enrolment_user(ticket)
+            .ok_or_else(|| bad("this enrolment expired; sign in with a provider again"))?;
+        let files = self.files()?;
+        let (uuid, exclude) = {
+            let st = files.store.lock().expect("store");
+            match st.users.iter().find(|u| u.user == user) {
+                Some(u) => (
+                    u.uuid,
+                    u.passkeys
+                        .iter()
+                        .map(|p| p.passkey.cred_id().clone())
+                        .collect(),
+                ),
+                None => (Uuid::from_bytes(random_bytes16()), Vec::new()),
+            }
+        };
+        let shown = self.handle_of(&user).unwrap_or_else(|| user.clone());
+        let (ccr, reg) = self
+            .webauthn()?
+            .start_passkey_registration(uuid, &user, &shown, Some(exclude))
+            .map_err(|e| bad(format!("starting the passkey: {e}")))?;
+        let mut all = self.enrolments.lock().expect("enrolments");
+        let e = all
+            .get_mut(ticket)
+            .ok_or_else(|| bad("this enrolment expired"))?;
+        e.reg = Some(reg);
+        // Keep the user's id for finish.
+        drop(all);
+        let mut st = files.store.lock().expect("store");
+        if !st.users.iter().any(|u| u.user == user) {
+            st.users.push(StoredUser {
+                user,
+                uuid,
+                passkeys: Vec::new(),
+            });
+        }
+        Ok(ccr)
+    }
+
+    /// Store the new passkey and sign the user in.
+    pub fn register_finish(
+        &self,
+        ticket: &str,
+        cred: &RegisterPublicKeyCredential,
+    ) -> Result<Session, AuthError> {
+        let expired = || bad("this enrolment expired; sign in with a provider again");
+        let (user, via, reg) = {
+            let mut all = self.enrolments.lock().expect("enrolments");
+            let e = all.get(ticket).ok_or_else(expired)?;
+            if !self.pending(e.started) {
+                all.remove(ticket);
+                return Err(expired());
+            }
+            let reg = e
+                .reg
+                .clone()
+                .ok_or_else(|| bad("the passkey was not started"))?;
+            (e.user.clone(), e.via.clone(), reg)
+        };
+        // A failed ceremony keeps the ticket: the browser may start the passkey again.
+        let pk = self
+            .webauthn()?
+            .finish_passkey_registration(cred, &reg)
+            .map_err(|err| bad(format!("the passkey did not register: {err}")))?;
+        self.enrolments.lock().expect("enrolments").remove(ticket);
+        {
+            let files = self.files()?;
+            let mut st = files.store.lock().expect("store");
+            let u = st
+                .users
+                .iter_mut()
+                .find(|u| u.user == user)
+                .ok_or_else(|| bad("no such user"))?;
+            u.passkeys.push(StoredPasskey {
+                passkey: pk,
+                added_at: utc_stamp(self.clock.now()),
+                last_used: None,
+            });
+            files.save(&st)?;
+        }
+        tracing::info!(%user, %via, "registered a passkey");
+        Ok(self.new_session(user, via))
+    }
+
+    /// A passkey challenge over every allowed user's passkeys, and the login cookie value.
+    pub fn login_start(&self) -> Result<(RequestChallengeResponse, String), AuthError> {
+        self.sweep();
+        let set = self.set();
+        let keys: Vec<Passkey> = {
+            let files = self.files()?;
+            let st = files.store.lock().expect("store");
+            st.users
+                .iter()
+                .filter(|u| set.member(&u.user).is_some())
+                .flat_map(|u| u.passkeys.iter().map(|p| p.passkey.clone()))
+                .collect()
+        };
+        if keys.is_empty() {
+            return Err(bad(
+                "no passkey is registered yet: sign in with GitHub or Apple first",
+            ));
+        }
+        let (rcr, st) = self
+            .webauthn()?
+            .start_passkey_authentication(&keys)
+            .map_err(|e| bad(format!("starting the sign-in: {e}")))?;
+        let id = random_hex();
+        self.logins
+            .lock()
+            .expect("logins")
+            .insert(id.clone(), (st, self.clock.now()));
+        Ok((rcr, id))
+    }
+
+    pub fn login_finish(
+        &self,
+        login: &str,
+        cred: &PublicKeyCredential,
+    ) -> Result<Session, AuthError> {
+        let (st, started) = self
+            .logins
+            .lock()
+            .expect("logins")
+            .remove(login)
+            .ok_or_else(|| bad("this sign-in expired; try again"))?;
+        if !self.pending(started) {
+            return Err(bad("this sign-in expired; try again"));
+        }
+        let res = self
+            .webauthn()?
+            .finish_passkey_authentication(cred, &st)
+            .map_err(|e| bad(format!("the passkey was not accepted: {e}")))?;
+        let files = self.files()?;
+        let mut store = files.store.lock().expect("store");
+        let user = {
+            let (u, p) = store
+                .users
+                .iter_mut()
+                .find_map(|u| {
+                    let i = u
+                        .passkeys
+                        .iter()
+                        .position(|p| p.passkey.cred_id() == res.cred_id())?;
+                    Some((u, i))
+                })
+                .ok_or_else(|| bad("unknown passkey"))?;
+            let sp = &mut u.passkeys[p];
+            sp.passkey.update_credential(&res);
+            sp.last_used = Some(utc_stamp(self.clock.now()));
+            u.user.clone()
+        };
+        if self.member(&user).is_none() {
+            return Err(AuthError::NotAllowed(user));
+        }
+        files.save(&store)?;
+        drop(store);
+        Ok(self.new_session(user, PASSKEY.into()))
+    }
+}
+
+fn random_bytes16() -> [u8; 16] {
+    let h = random_hex();
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&hex::decode(&h[..32]).expect("hex"));
+    b
+}
+
+#[derive(Deserialize)]
+struct TokenReply {
+    #[serde(default)]
+    access_token: Option<String>,
+    #[serde(default)]
+    id_token: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    error_description: Option<String>,
+}
+
+impl TokenReply {
+    fn failure(&self) -> String {
+        format!(
+            "{}{}",
+            self.error.as_deref().unwrap_or("no token"),
+            self.error_description
+                .as_deref()
+                .map(|d| format!(": {d}"))
+                .unwrap_or_default()
+        )
+    }
+}
+
+async fn token_reply(
+    resp: reqwest::Result<reqwest::Response>,
+    who: &str,
+) -> Result<TokenReply, AuthError> {
+    let r = resp.map_err(|e| AuthError::Provider(format!("{who}: {}", e.without_url())))?;
+    let status = r.status();
+    let text = r
+        .text()
+        .await
+        .map_err(|e| AuthError::Provider(format!("{who}: {}", e.without_url())))?;
+    serde_json::from_str(&text)
+        .map_err(|_| AuthError::Provider(format!("{who}: unexpected answer (HTTP {status})")))
+}
+
+/// Exchange a GitHub code for the signed-in login.
+async fn github_login(
+    http: &reqwest::Client,
+    g: &GithubOAuth,
+    secret: &str,
+    code: &str,
+    redirect: &str,
+    within: std::time::Duration,
+) -> Result<(String, String), AuthError> {
+    let t = token_reply(
+        http.post(&g.token_url)
+            .timeout(within)
+            .header("Accept", "application/json")
+            .form(&[
+                ("client_id", g.client_id.as_str()),
+                ("client_secret", secret),
+                ("code", code),
+                ("redirect_uri", redirect),
+            ])
+            .send()
+            .await,
+        "GitHub",
+    )
+    .await?;
+    let token = t
+        .access_token
+        .clone()
+        .ok_or_else(|| AuthError::Provider(format!("GitHub: {}", t.failure())))?;
+    #[derive(Deserialize)]
+    struct User {
+        login: String,
+    }
+    let u: User = http
+        .get(format!("{}/user", g.api_url.trim_end_matches('/')))
+        .timeout(within)
+        .header("Accept", "application/vnd.github+json")
+        .bearer_auth(&token)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| AuthError::Provider(format!("GitHub user: {}", e.without_url())))?
+        .json()
+        .await
+        .map_err(|e| AuthError::Provider(format!("GitHub user: {}", e.without_url())))?;
+    if u.login.is_empty() {
+        return Err(AuthError::Provider("GitHub: no login".into()));
+    }
+    Ok((u.login, token))
+}
+
+/// The GitHub account's verified emails (`GET /user/emails`, scope `user:email`).
+async fn github_emails(
+    http: &reqwest::Client,
+    g: &GithubOAuth,
+    token: &str,
+    within: std::time::Duration,
+) -> Result<Vec<String>, AuthError> {
+    #[derive(Deserialize)]
+    struct Email {
+        email: String,
+        #[serde(default)]
+        verified: bool,
+    }
+    let v: Vec<Email> = http
+        .get(format!("{}/user/emails", g.api_url.trim_end_matches('/')))
+        .timeout(within)
+        .header("Accept", "application/vnd.github+json")
+        .bearer_auth(token)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| AuthError::Provider(format!("GitHub emails: {}", e.without_url())))?
+        .json()
+        .await
+        .map_err(|e| AuthError::Provider(format!("GitHub emails: {}", e.without_url())))?;
+    Ok(v.into_iter()
+        .filter(|e| e.verified)
+        .map(|e| e.email)
+        .collect())
+}
+
+/// The client secret Apple's token endpoint takes: an ES256 JWT signed with the
+/// Services ID's key, valid five minutes from `now`.
+pub fn apple_client_secret(a: &AppleOAuth, key_pem: &str, now: i64) -> Result<String, AuthError> {
+    use p256::ecdsa::signature::Signer as _;
+    use p256::pkcs8::DecodePrivateKey as _;
+    let key = p256::ecdsa::SigningKey::from_pkcs8_pem(key_pem)
+        .map_err(|e| AuthError::Setup(format!("{}: not a P-256 PKCS#8 key: {e}", a.key_file)))?;
+    let header = serde_json::json!({ "alg": "ES256", "kid": a.key_id });
+    let claims = serde_json::json!({
+        "iss": a.team_id,
+        "iat": now,
+        "exp": now + 300,
+        "aud": a.issuer,
+        "sub": a.client_id,
+    });
+    let signing_input = format!(
+        "{}.{}",
+        b64(header.to_string().as_bytes()),
+        b64(claims.to_string().as_bytes())
+    );
+    let sig: p256::ecdsa::Signature = key.sign(signing_input.as_bytes());
+    Ok(format!("{signing_input}.{}", b64(&sig.to_bytes())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::signin::settings::Person;
+    use hgl_ai_kit::ScriptedClock;
+
+    fn settings(dir: &Path) -> Settings {
+        Settings {
+            url: Some("https://console.example.com".into()),
+            sign_in: SignIn {
+                dir: Some(dir.join("own")),
+                users: vec![Person {
+                    email: "owner@example.com".into(),
+                    handle: Some("This Dude".into()),
+                    github: None,
+                    apple: None,
+                    google: None,
+                }],
+                ..SignIn::default()
+            },
+            ..Settings::default()
+        }
+    }
+
+    fn console(dir: &Path) -> (ScriptedClock, Auth) {
+        with(settings(dir))
+    }
+
+    fn with(settings: Settings) -> (ScriptedClock, Auth) {
+        let clock = ScriptedClock::at_epoch();
+        let live = Arc::new(Live::fixed(settings));
+        (clock.clone(), Auth::new(live, Arc::new(clock)).unwrap())
+    }
+
+    fn header(a: &Auth, s: &Session) -> String {
+        let signed = a.sign(SESSION_COOKIE, &s.id).unwrap();
+        format!("{SESSION_COOKIE}={signed}")
+    }
+
+    fn github() -> Identity {
+        Identity::Github("hhenson".into())
+    }
+
+    #[test]
+    fn signed_cookies() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, a) = console(d.path());
+        let v = a.sign(SESSION_COOKIE, "abc").unwrap();
+        assert_eq!(a.verify(SESSION_COOKIE, &v).as_deref(), Some("abc"));
+        assert_eq!(a.verify(ENROL_COOKIE, &v), None, "bound to its name");
+        assert_eq!(a.verify(SESSION_COOKIE, &v.replace("abc", "abd")), None);
+        let set = a
+            .set_cookie(SESSION_COOKIE, "abc", Duration::seconds(60))
+            .unwrap();
+        assert!(
+            set.contains("HttpOnly; Secure; SameSite=Strict; Max-Age=60"),
+            "{set}"
+        );
+        let header = format!("x=1; {SESSION_COOKIE}={v}");
+        assert_eq!(
+            a.cookie(Some(&header), SESSION_COOKIE).as_deref(),
+            Some("abc")
+        );
+        assert!(
+            a.pending_cookie(FLOW_COOKIE, "f")
+                .unwrap()
+                .contains("Path=/auth; HttpOnly; Secure; SameSite=None; Max-Age=600")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |p: &str| {
+                let m = std::fs::metadata(d.path().join(p)).unwrap();
+                m.permissions().mode() & 0o777
+            };
+            assert_eq!((mode("own"), mode("own/cookie.key")), (0o700, 0o600));
+        }
+        // The key survives a restart: an old cookie still verifies.
+        let (_, b) = console(d.path());
+        assert_eq!(b.verify(SESSION_COOKIE, &v).as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn sessions_follow_the_allow_list() {
+        let d = tempfile::tempdir().unwrap();
+        let (clock, a) = console(d.path());
+        let s = a.new_session("owner@example.com".into(), "passkey".into());
+        assert!(a.session(Some(&header(&a, &s))).is_some());
+        a.sign_out(&s.id);
+        assert!(a.session(Some(&header(&a, &s))).is_none());
+
+        // It ends after `session_days`.
+        let s = a.new_session("owner@example.com".into(), "passkey".into());
+        clock.advance(Duration::days(30) - Duration::seconds(1));
+        assert!(a.session(Some(&header(&a, &s))).is_some());
+        clock.advance(Duration::seconds(1));
+        assert!(a.session(Some(&header(&a, &s))).is_none(), "expired");
+
+        let mut other = settings(d.path());
+        other.sign_in.users[0].email = "other@example.com".into();
+        let (_, b) = with(other);
+        let s = b.new_session("owner@example.com".into(), "passkey".into());
+        assert!(
+            b.session(Some(&header(&b, &s))).is_none(),
+            "removed from users"
+        );
+    }
+
+    #[test]
+    fn a_restart_takes_back_the_sessions_that_still_hold() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, a) = console(d.path());
+        let live = a.new_session("owner@example.com".into(), "passkey".into());
+        let mut old = live.clone();
+        old.expires_at = 0;
+        let mut gone = live.clone();
+        gone.user = "gone@example.com".into();
+        // The hub is given no id, which is what the cookie holds.
+        let doc = serde_json::to_value(&live).unwrap();
+        assert!(!doc.to_string().contains(&live.id), "{doc}");
+
+        let (_, b) = console(d.path());
+        assert!(b.session(Some(&header(&b, &live))).is_none());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let key = session_key(&live.id);
+        let stored = vec![
+            (key.clone(), serde_json::from_value(doc).unwrap()),
+            ("old".into(), old),
+            ("gone".into(), gone),
+        ];
+        b.attach(stored, tx);
+        assert_eq!(b.session(Some(&header(&b, &live))), Some(live));
+        let mut sent = Vec::new();
+        while let Ok(p) = rx.try_recv() {
+            sent.push(match p {
+                Persist::Put(k, _) => format!("put {k}"),
+                Persist::Del(k) => format!("del {k}"),
+            });
+        }
+        assert_eq!(
+            sent,
+            ["del old".into(), "del gone".into(), format!("put {key}")]
+        );
+    }
+
+    #[test]
+    fn an_expired_enrolment_registers_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let (clock, a) = console(d.path());
+        let t = a.enrol_ticket("owner@example.com".into(), &github());
+        clock.advance(Duration::minutes(10));
+        let cred: RegisterPublicKeyCredential = serde_json::from_value(serde_json::json!({
+            "id": "AA", "rawId": "AA", "type": "public-key", "extensions": {},
+            "response": { "attestationObject": "AA", "clientDataJSON": "AA" }
+        }))
+        .unwrap();
+        let e = a.register_finish(&t, &cred).unwrap_err().to_string();
+        assert!(e.contains("expired"), "{e}");
+        assert!(a.enrolments.lock().unwrap().get(&t).is_none(), "spent");
+
+        // A failed ceremony keeps a live ticket for another try.
+        let t = a.enrol_ticket("owner@example.com".into(), &github());
+        a.register_start(&t).unwrap();
+        assert!(a.register_finish(&t, &cred).is_err());
+        assert!(a.enrolments.lock().unwrap().get(&t).is_some(), "kept");
+    }
+
+    #[test]
+    fn only_a_fresh_sign_in_by_a_passkey_adds_another() {
+        let d = tempfile::tempdir().unwrap();
+        let (clock, a) = console(d.path());
+        let s = a.new_session("owner@example.com".into(), "passkey".into());
+        let t = a.enrol_known(&s).unwrap();
+        assert_eq!(
+            a.enrolling(&t),
+            Some(("owner@example.com".into(), "passkey".into()))
+        );
+        clock.advance(Duration::minutes(10));
+        assert_eq!(a.enrolling(&t), None);
+        assert!(a.enrol_known(&s).is_err(), "no longer fresh");
+        let s = a.new_session("owner@example.com".into(), "github:hhenson".into());
+        assert!(a.enrol_known(&s).is_err(), "not by a passkey");
+    }
+
+    #[test]
+    fn it_is_off_until_it_is_set_up_and_says_what_is_missing() {
+        let d = tempfile::tempdir().unwrap();
+        type Change = fn(&mut Settings);
+        let cases: [(&str, Change); 4] = [
+            ("dir", |s| s.sign_in.dir = None),
+            ("HTTPS origin", |s| s.url = None),
+            ("HTTPS origin", |s| {
+                s.url = Some("http://console.example.com".into());
+            }),
+            ("no path", |s| {
+                s.url = Some("https://console.example.com/v3".into());
+            }),
+        ];
+        for (why, change) in cases {
+            let mut s = settings(d.path());
+            change(&mut s);
+            let (_, a) = with(s);
+            let e = a.oauth_start(Provider::Github).unwrap_err().to_string();
+            assert!(e.contains(why), "{e}");
+            assert!(a.check().detail.contains(why), "{:?}", a.check());
+        }
+        // Without users no file is made.
+        let mut s = settings(&d.path().join("none"));
+        s.sign_in.users.clear();
+        let (_, a) = with(s);
+        assert!(a.ready().is_err() && !d.path().join("none").exists());
+        assert!(a.check().detail.starts_with("off"));
+
+        let (_, a) = console(d.path());
+        assert_eq!(a.check().detail, "0 passkeys, 0 sessions");
+        // Others could add a passkey of their own there.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let own = d.path().join("own");
+            std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o770)).unwrap();
+            let (_, a) = console(d.path());
+            assert!(a.ready().unwrap_err().to_string().contains("0700"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secrets_need_mode_600() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("s");
+        std::fs::write(&p, "x\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_secret(&p).unwrap_err().to_string().contains("0600"));
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_secret(&p).unwrap(), "x");
+    }
+}

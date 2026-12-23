@@ -368,7 +368,11 @@ async fn a_retry_keeps_its_new_file_and_one_budget() {
         .execute_job(&job, &Cancel::default(), &mut |_| {})
         .unwrap();
     let step = s.steps.iter().find(|s| s.name == "check").unwrap();
-    assert!(step.flaky, "{step:?}");
+    // hgl-ai#3897: the retry passes, and what it could not keep fails the step.
+    assert_eq!((step.exit, step.flaky), (Some(0), false), "{step:?}");
+    let why = step.reason.as_deref().unwrap();
+    assert!(why.contains(": a step keeps at most 100 files"), "{why}");
+    assert!(why.ends_with("; and 18 more"), "{why}");
     let saved = job.opts.log_dir.join("artifacts/check");
     let report = fs::read_to_string(saved.join("report.txt")).unwrap();
     assert_eq!(report, "second\n");
@@ -812,6 +816,79 @@ async fn a_held_step_starts_when_the_rules_document_changes_its_figure() {
     let row = next().await;
     assert_eq!(row["in_force"]["figures"], start["in_force"]["figures"]);
     shown.0.abort();
+}
+
+/// hgl-ai#3897: also on a lane without a step pool, and for the next step that ends.
+#[tokio::test(start_paused = true)]
+async fn the_rules_document_changes_what_a_step_may_keep() {
+    let recipe = "[[step]]\nname='compile'\nartifacts=['$HGL_AI_BUILD_DIR/tests.tar']\n\
+         run='dd if=/dev/zero of=\"$HGL_AI_BUILD_DIR/tests.tar\" bs=1048576 count=2'\n";
+    let site = Site::with(recipe, |r| r.concurrency = 0).await;
+    let rules = site.memory.connect("rules");
+    let set = async |limit: Value| {
+        let name = "doc.rules.rules";
+        let value = json!({"builder":{"step_artifacts_mib":{"host-a":limit}}});
+        match rules.doc_get(name).await.unwrap() {
+            Some(d) => rules.doc_update(name, value, d.revision).await,
+            None => rules.doc_create(name, value).await,
+        }
+        .unwrap();
+    };
+    let follow = site.worker.follow_resources(site.h.clone()).await;
+    let mut rows = site
+        .h
+        .doc_watch("doc.builder.resources.host-a")
+        .await
+        .unwrap();
+    let mut next = async || rows.next().await.unwrap().unwrap().value;
+    let limit = |row: &Value| row["in_force"]["figures"]["step_artifacts_mib"].clone();
+    let row = next().await;
+    assert_eq!(
+        (limit(&row), &row["in_force"]["pool_bytes"]),
+        (json!(256), &Value::Null)
+    );
+    let lane = &site.worker.lane;
+    // Prepared once: a running build follows the figure too.
+    let job = lane
+        .prepare(&site.ask(FIRST), Value::Null, &Default::default())
+        .unwrap();
+    let compile = || {
+        let s = lane
+            .execute_job(&job, &Cancel::default(), &mut |_| {})
+            .unwrap();
+        s.steps.into_iter().find(|s| s.name == "compile").unwrap()
+    };
+    set(json!(1)).await;
+    assert_eq!(limit(&next().await), 1);
+    let step = compile();
+    let log = fs::read_to_string(job.opts.log_dir.join("compile.log")).unwrap();
+    assert_eq!(
+        (step.status, step.exit),
+        (crate::build::StepStatus::Fail, Some(0)),
+        "{log}"
+    );
+    assert_eq!(
+        step.reason.as_deref().unwrap(),
+        "artifact left out: tests.tar (2M): a step keeps 1M of artifacts (step_artifacts_mib)"
+    );
+    assert!(step.first_attempt.is_none() && step.artifacts.is_empty());
+
+    // A bad value keeps the last good one.
+    set(json!("2")).await;
+    let row = next().await;
+    assert_eq!(limit(&row), 1);
+    let why = row["refused"]["error"].as_str().unwrap();
+    assert!(
+        why.starts_with("step_artifacts_mib must be from 0 to "),
+        "{why}"
+    );
+
+    set(json!(2)).await;
+    assert_eq!(limit(&next().await), 2);
+    let step = compile();
+    assert_eq!(step.status, crate::build::StepStatus::Pass, "{step:?}");
+    assert_eq!(step.artifacts, ["artifacts/compile/tests.tar"]);
+    follow.abort();
 }
 
 /// The hub refuses a write of the row that shows the figures. The changes to the figures

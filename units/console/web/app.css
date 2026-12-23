@@ -137,7 +137,21 @@ pre { white-space: pre-wrap; font: .875rem/1.5 ui-monospace, "SF Mono", Menlo, m
 .options li { margin-top: .5rem; padding: .55rem .8rem; border: 1px solid var(--line); border-radius: .6rem; }
 .options .best { border-color: var(--accent); background: var(--accent-soft); }
 .options .best small, .options .best .quiet { color: var(--ink-1); }
-.options div { font-size: .875rem; }
+.options .more { display: block; font-size: .875rem; }
+.options label { display: block; cursor: pointer; }
+.options li:has(input:checked) { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.answer { margin-top: .75rem; }
+.field { display: block; font-size: .875rem; }
+.field textarea {
+  display: block; width: 100%; margin: .25rem 0 .75rem; padding: .5rem .6rem; resize: vertical;
+  border: 1px solid var(--line); border-radius: .5rem; background: var(--surface-1); color: var(--ink-1); font: inherit; font-size: 1rem;
+}
+.answer button {
+  min-height: 2.75rem; padding: .45rem .9rem; border: 1px solid var(--accent); border-radius: .375rem;
+  background: var(--accent); color: var(--surface-0); font: inherit; font-weight: 600; cursor: pointer;
+}
+.answer button:disabled { opacity: .6; cursor: default; }
+.answer .failed { color: var(--warning-text); }
 .became li { padding-left: 1rem; border-left: 2px solid var(--line); }
 .became .bad { color: var(--critical-text); }
 .thread li { margin-top: .5rem; padding: .4rem .75rem; border-radius: .5rem; background: var(--surface-2); }

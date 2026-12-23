@@ -145,6 +145,11 @@ test, the launcher atomically replaces the setup record. A surviving
 setup record proves the test was never authorized, so recovery can
 release the claim once cap exits. Ambiguous records still block startup.
 
+A file that `run` names and the pack does not have ends the step as not run, and
+the reason names it. A file that a step leaves and the tester does not keep is
+in the tester's log with its size and the limit, and in the step's reason where
+it was a report that the verdict needs.
+
 The first permit starts cap. Its inner launcher reports readiness and
 waits for a second permit before starting a test. Cancellation before
 readiness closes the permit pipe. Later cancellation signals cap.
@@ -236,9 +241,15 @@ default 300) is how long the builder may take to answer one read of an
 artifact or a recipe, and `artifact_tries` (1 to 100, default 3) how often
 one read is asked for before the run ends without a result. While the hub
 is full or away a read waits for it. `progress_wait_seconds` (0 to 600, default 5) is
-how long an ended run waits for its last progress events. The running
-service reads these, and `peers`, again before each use, so a change needs no
-restart. A value out of range, or a file that does not load, keeps the last
+how long an ended run waits for its last progress events.
+`step_artifacts_mib` (0 to 1048576, default 256, 0 for no limit) is what the
+files that one test step leaves may take together. `build_artifacts_gib` (1 to
+1024, default 16) is what a run takes of one build. The builder has its own
+`step_artifacts_mib` for what a build step leaves, so a build can be larger
+than a tester takes. The refusal then names the file, its size and this limit.
+The running service reads these five, and `peers`, again before each use, so a
+change needs no restart. A run keeps the `step_artifacts_mib` that it started
+with. A value out of range, or a file that does not load, keeps the last
 good ones.
 The service's own `health` shows the values in force, and the log has each
 change. `resources.step_min_jobs` (0 to 1024, default 2) is the least jobs

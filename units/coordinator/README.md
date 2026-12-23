@@ -137,6 +137,7 @@ failures (hgl-ai#3833).
 | `land_ask_seconds` | 30 | 1 to 3600 | Seconds to wait for the lander's reply to one land request |
 | `land_valid_seconds` | 1209600 | 86401 to 31536000 | Seconds for which the lander can take one land request, from each time it is sent. Longer than the day for which the hub takes a repeat for sent already, so that a later try is a new message |
 | `land_retry_seconds` | 300 | 1 to 86400 | Seconds until a land request that waits for the lander is tried again. No other land request goes out while one has had no answer for less than this. A new value counts from the next wait |
+| `not_run_tries` | 3 | 0 to 20 | How often work that was not run is asked for again before the controller is told. The wait is the rules' (see "Work that was not run") |
 | `step_tries` | 3 | 1 to 100 | Tries of one operator's step while its outcome is not known. Each can wait `bind_seconds` |
 | `step_retry_seconds` | 300 | 1 to 86400 | Seconds until an operator's step that is still open is tried again |
 | `step_reason_bytes` | 4096 | 64 to 65536 | The operator's reason in the worker's note and the decision |
@@ -451,6 +452,42 @@ the event, and the task's end takes back what is not out. The note is kept
 back, as every escalation's is, until a live service sends `note.escalate`. It
 then goes out, unless the worker's next turn has started.
 
+### Work that was not run
+
+No event follows when a builder or a tester did not run something, so the
+coordinator asks again by itself (#3908, #3729). It is one mechanism for:
+
+| Work | Said by | Asked again by |
+| --- | --- | --- |
+| the gate of a landing | `evt.lander.refused` with `build_not_run` | a new land step at the same head, with no new review |
+| a worker's own build | `evt.builder.not_run` | `req.builder.again` |
+| a worker's own test run | `evt.tester.not_run` | `req.tester.again` |
+
+The first wait is `stall_limits.not_run_wait` of the rules, or 60 seconds if
+they name none. Each later one is twice as long. After `not_run_tries` tries
+one `escalate` tells the controller which build or run it was, why it was not
+run and the command that asks for it by hand. The figures are read at each
+event, so a change needs no restart, and a wait that has begun keeps its time.
+
+`doc.coordinator.asks` (landings) and `doc.coordinator.reruns` (workers) hold
+the time of each next try. A watcher publishes a `land-again` or `run-again`
+decision at that time, which the coordinator consumes to ask. A
+`park` decision says that nothing runs and when it is asked for again, and
+`why` shows it. The health check `not-run` shows the figures in force and the tasks for
+which nothing runs. `run-asks` warns if a rerun is overdue.
+
+A gate is also asked for at once when `main` moves, which counts as a try. A
+newer Ready at the same head and the operator's `land` step do so too, and
+the count starts anew. The lander's refusal alone starts a wait.
+
+A worker's work is asked for again only while `doc.state.seat` still says that
+the seat waits for that build or run as not run, and nobody else has started
+it again. The request's ID comes from the build or run, so a restart or the
+same event again starts nothing twice. Tries count by the worker's first ask.
+An invalid request, or one that the builder or the tester refuses, goes to the
+controller at once. Work of a control seat, a gate or a release is not the
+coordinator's to repeat.
+
 ### Not ported
 
 These v2 tests are not ported:
@@ -574,7 +611,7 @@ neither mends it.
 | --- | --- |
 | status, or a refusal with `retry` | hold: the lander keeps the ask |
 | `review` refused | review, then a new step on newer evidence |
-| `build_not_run` | a new step once this refusal and the watcher's `not_run_wait` gate report of the same work are both in, in either order. The refusal names its work, so the report of an earlier attempt renews nothing. If it names none, or `doc.state.pr` does not hold it, no report can come: one `escalate` |
+| `build_not_run` | a new step when its wait is over, or at once on a newer Ready of this head, a moved `main` or the operator's word. After the last try one `escalate` (see "Work that was not run") |
 | failed gate or conflict | slice 4 sends it back; a new head asks again. If `main` moved first, nothing goes back and a new step gets a fresh gate |
 | `stacked`, `WAIT`, `BEHIND` | a new step when `main` moves, and on nothing else; if it names no `main`, one `escalate` |
 | any other refusal | one `escalate`, then a new step on newer evidence or Ready |
@@ -674,11 +711,12 @@ closed PR is not followed: the task needs a new PR.
 
 `hgl-ai coordinator override step REPO#N assign --reason TEXT [--account
 ACCOUNT [--model MODEL]]` starts one task, or gives its worker one more turn
-(#3644). It sends `override.coordinator.v2` as the operator, the one identity
+(#3644). `hgl-ai coordinator override step REPO#N land --reason TEXT` asks for
+its landing again (#3908). Each sends `override.coordinator.v2` as the operator, the one identity
 whose step is taken. `--id` names the request: the same one twice is one step.
 `--wait` is how long the command waits for the answer (300 seconds).
 
-`assign` is the one step served. Every other step, the way `unblock`, and an
+`assign` and `land` are served. Every other step, the way `unblock`, and an
 `assign` with `to`, `over`, `carried` or `wrote` are refused as not served yet.
 So `unit.toml` does not list the contract in `provides`.
 
@@ -687,6 +725,12 @@ So `unit.toml` does not list the contract in `provides`.
 | has no worker | binds one and assigns now, ahead of the tasks that wait |
 | has a worker | sends one more `note.assign` with the operator's reason. Binding, session and branch stay |
 | has a worker, and `--account` is given | binds that worker again, on this account |
+
+`land` makes a new land step at the head that state shows, with no new review.
+The review, the signoff and the lander's own gate still have to hold. It is
+refused if the task is over, the change has moved, the lander still has the
+ask, the operator dropped this head, or the review no longer holds. Its
+decision is marked `override` and names the request.
 
 Against a step that binds, these do not stand: N, the repository cap, account
 limits and usage, a hold, `start_labels`, a missing place in the queue and the
@@ -701,7 +745,7 @@ any class if `--model` names the model.
 A hold is set aside for the bind alone. The bridge starts no turn under it, so
 the note waits until the hold ends, also for a worker that is bound already.
 
-A step is refused, with what stands in the way, while a turn of the worker
+An `assign` is refused, with what stands in the way, while a turn of the worker
 runs, while its last note is not over (`doc.bridge.note.*` has no end), and
 once the task is over. A bind that the bridge refuses refuses the step too, and
 the task waits on as before.

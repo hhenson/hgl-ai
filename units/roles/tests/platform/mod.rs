@@ -1,7 +1,8 @@
 //! The unit and platform of a Ready build, and what the worker is told of it (hgl-ai#2676).
 use super::*;
 
-const READY: &str = "hgl-ai note send --kind ready --to controller --body done --json >ack";
+const READY: &str =
+    "hgl-ai note send --kind ready --headline Sooner. --to controller --body done --json >ack";
 const UNIT: &str = "coordinator";
 
 fn local() -> (&'static str, &'static str) {
@@ -46,7 +47,7 @@ fn a_ready_build_is_for_a_platform_of_the_pushed_unit() {
         ),
     ] {
         let f = agent(&format!(
-            "{}\nhgl-ai note send --kind ready --unit {UNIT} {flag} --body done --json >ack",
+            "{}\nhgl-ai note send --kind ready --headline Sooner. --unit {UNIT} {flag} --body done --json >ack",
             unit(platforms)
         ));
         let home = f.root.join("home");
@@ -90,12 +91,18 @@ fn a_bad_choice_is_refused_in_the_turn_and_can_be_corrected() {
         ("--arch x86_64", "unsupported note option"),
     ];
     let mut text = unit(r#""linux-x86_64""#);
-    let ready = format!("hgl-ai note send --kind ready --unit {UNIT} --body done");
+    let ready =
+        format!("hgl-ai note send --kind ready --headline Sooner. --unit {UNIT} --body done");
     for (i, (flags, _)) in refused.iter().enumerate() {
         text += &format!("\nif {ready} {flags} >bad-{i} 2>&1; then exit 1; fi");
     }
-    text += "\nif hgl-ai note send --kind ready --unit absent --body done >absent 2>&1; then exit 1; fi";
+    text += "\nif hgl-ai note send --kind ready --headline Sooner. --unit absent --body done >absent 2>&1; then exit 1; fi";
     text += "\nif hgl-ai note send --kind done --platform linux --body done >kind 2>&1; then exit 1; fi";
+    // Without a headline, or with one that is too long, in the same turn.
+    let bare = ready.replace(" --headline Sooner.", "");
+    text += &format!("\nif {bare} >no-headline 2>&1; then exit 1; fi");
+    let long = "x".repeat(161);
+    text += &format!("\nif {bare} --headline {long} >long 2>&1; then exit 1; fi");
     text += &format!("\n{ready} >ack");
     let f = agent(&text);
     let r = f.turn(&assign());
@@ -107,6 +114,13 @@ fn a_bad_choice_is_refused_in_the_turn_and_can_be_corrected() {
     }
     assert!(said("absent").contains("no units/absent/unit.toml"));
     assert!(said("kind").contains("for a Ready alone"));
+    for file in ["no-headline", "long"] {
+        let why = said(file);
+        assert!(
+            why.contains("--headline: one line of at most 160 characters"),
+            "{why}"
+        );
+    }
     let ack = said("ack");
     assert!(
         ack.contains("coordinator (linux, x86_64) deferred") && ack.contains("no result"),
@@ -121,7 +135,7 @@ fn a_bad_choice_is_refused_in_the_turn_and_can_be_corrected() {
 #[test]
 fn a_unit_that_lost_the_platform_by_the_round_end_gets_no_build() {
     let f = agent(&format!(
-        "{}\nhgl-ai note send --kind ready --unit {UNIT} --platform macos --body done --json >ack\n{}",
+        "{}\nhgl-ai note send --kind ready --headline Sooner. --unit {UNIT} --platform macos --body done --json >ack\n{}",
         unit(r#""macos-arm64""#),
         unit(r#""linux-x86_64""#)
     ));
@@ -137,7 +151,7 @@ fn a_unit_that_lost_the_platform_by_the_round_end_gets_no_build() {
 #[test]
 fn a_followup_names_the_unit_and_only_the_built_processor_makes_ready() {
     let f = agent(&format!(
-        "{}\nhgl-ai note send --kind ready --unit {UNIT} --body done --json >ack",
+        "{}\nhgl-ai note send --kind ready --headline Sooner. --unit {UNIT} --body done --json >ack",
         unit(r#""linux-x86_64""#)
     ));
     let first = f.turn(&assign());
@@ -174,7 +188,7 @@ fn a_followup_names_the_unit_and_only_the_built_processor_makes_ready() {
 #[test]
 fn a_refused_push_sends_no_build() {
     let f = agent(&format!(
-        "{}\nhgl-ai note send --kind ready --unit {UNIT} --body done --json >ack",
+        "{}\nhgl-ai note send --kind ready --headline Sooner. --unit {UNIT} --body done --json >ack",
         unit(r#""linux-x86_64""#)
     ));
     script(&f.forge.join("hooks/pre-receive"), "exit 1");
@@ -204,7 +218,7 @@ impl Fixture {
 
 #[test]
 fn a_repository_without_units_asks_for_repository() {
-    let ready = "hgl-ai note send --kind ready --body done";
+    let ready = "hgl-ai note send --kind ready --headline Sooner. --body done";
     for (flags, platform) in [
         ("", None),
         ("--unit repository", None),
@@ -234,7 +248,7 @@ fn a_repository_without_units_asks_for_repository() {
 
 #[test]
 fn a_change_outside_the_units_is_offered_the_build_of_the_repository() {
-    let offer = "--kind ready --unit repository --body-file -`";
+    let offer = "--headline \"TEXT\" --unit repository --body-file -`";
     for (files, offered) in [
         (&["integration/tests/a.rs"][..], true),
         (&["integration/tests/a.rs", "kit/src/a.rs"], false),
@@ -242,8 +256,8 @@ fn a_change_outside_the_units_is_offered_the_build_of_the_repository() {
         (&["integration/tests/a.rs", "units/coordinator/a.rs"], false),
     ] {
         let f = agent(
-            "if hgl-ai note send --kind ready --body done >bad 2>&1; then exit 1; fi\n\
-             hgl-ai note send --kind ready --unit repository --body done --json >ack",
+            "if hgl-ai note send --kind ready --headline Sooner. --body done >bad 2>&1; then exit 1; fi\n\
+             hgl-ai note send --kind ready --headline Sooner. --unit repository --body done --json >ack",
         );
         f.commit("units/coordinator/unit.toml", "main");
         for file in files {

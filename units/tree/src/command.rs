@@ -9,6 +9,7 @@ use hgl_ai_kit::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::path::Path;
 
 pub struct Tree;
 #[derive(Deserialize)]
@@ -163,12 +164,22 @@ impl Trees {
     }
 
     fn rows(&self, stale: Option<std::time::Duration>) -> Result<Value> {
-        let mut rows = Vec::new();
-        for t in self.list()? {
+        self.rows_measured(stale, tree_sizes)
+    }
+
+    /// Rows and users are read under each place's lock. The trees are measured
+    /// after its release, so no command waits for a walk (#3892).
+    pub(crate) fn rows_measured(
+        &self,
+        stale: Option<std::time::Duration>,
+        mut measure: impl FnMut(&Path) -> (u64, Option<u64>),
+    ) -> Result<Value> {
+        let mut found = Vec::new();
+        for t in self.unmeasured()? {
             let mut row = json!(t.record);
             row["key"] = t.record.key().into();
             row["kind"] = "task".into();
-            rows.push(row);
+            found.push((t.dir, row));
         }
         for p in self.places()? {
             let _held = self.inspect_lock(&p.root)?;
@@ -177,12 +188,12 @@ impl Trees {
                     // As in v2, keep partial trees visible with the identity
                     // from the layout when no usable record was published.
                     match tree.file(task) {
-                        Ok(f) => json!(self.record(&tree.dir, &f, dir_size(&tree.dir))),
+                        Ok(f) => json!(self.record(&tree.dir, &f, 0)),
                         Err(_) => json!({"host":self.host,"task":task,"path":tree.dir,
-                            "created_at":mtime_stamp(&tree.dir),"size_bytes":dir_size(&tree.dir)}),
+                            "created_at":mtime_stamp(&tree.dir)}),
                     }
                 } else {
-                    json!({"host":self.host,"repo":tree.repo,"path":tree.dir,"branch":"main","created_at":mtime_stamp(&tree.dir),"size_bytes":dir_size(&tree.dir)})
+                    json!({"host":self.host,"repo":tree.repo,"path":tree.dir,"branch":"main","created_at":mtime_stamp(&tree.dir)})
                 };
                 row["key"] = tree.key.into();
                 row["kind"] = tree
@@ -192,11 +203,12 @@ impl Trees {
                 if let Some(user) = place::user_at(&tree.dir)? {
                     row["user"] = json!(user);
                 }
-                rows.push(row);
+                found.push((tree.dir, row));
             }
         }
         let now = chrono::Utc::now();
-        rows.retain_mut(|row| {
+        let mut rows = Vec::new();
+        for (dir, mut row) in found {
             let age = row["created_at"]
                 .as_str()
                 .and_then(parse_stamp)
@@ -204,12 +216,20 @@ impl Trees {
             row["age_secs"] = age.map(|d| d.as_secs()).into();
             if let Some(after) = stale {
                 if !age.is_some_and(|a| a > after) {
-                    return false;
+                    continue;
                 }
                 row["stale"] = "old".into();
             }
-            true
-        });
+            let (size, build) = measure(&dir);
+            // Asked after the walk: one that a removal cut short is no figure.
+            if matches!(dir.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            {
+                continue;
+            }
+            row["size_bytes"] = size.into();
+            row["build_bytes"] = build.into();
+            rows.push(row);
+        }
         rows.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
         Ok(Value::Array(rows))
     }

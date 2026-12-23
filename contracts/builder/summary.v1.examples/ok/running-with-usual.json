@@ -1,0 +1,21 @@
+{
+  "v": 1,
+  "id": "20261223-121500-3fa9c1",
+  "repo": "hgl-ai",
+  "head": "081758b904176822cd468d609fe391b124fd07d3",
+  "host": "lab1",
+  "platform": "linux",
+  "arch": "x86_64",
+  "executor": "local",
+  "status": "running",
+  "started_at": "20261223T121500Z",
+  "usual_ms": 540000,
+  "log_dir": "",
+  "total_steps": 4,
+  "steps": [
+    {
+      "name": "compile",
+      "status": "running"
+    }
+  ]
+}

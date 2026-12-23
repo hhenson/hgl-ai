@@ -115,11 +115,10 @@ async fn an_ask_that_the_lander_took_late_needs_no_other_try() {
 async fn a_renewal_waits_for_the_ended_entry_by_the_timer() {
     let (mut p, unit, ctx, answering) = queued(carries).await;
     let first = asked(&p)[0].clone();
-    unrun(&p, 42, MAIN, Some(46)).await;
-    let no = no_gate(42, 46);
+    let no = no_gate(42);
     give(&ctx, &re(&p, no)).await;
     // The ended entry is still listed, and no event tells when it leaves.
-    give(&ctx, &stall(46)).await;
+    due(&p, &ctx, 46).await;
     assert_eq!(asked(&p).len(), 1);
     assert_eq!(health(&ctx).await.0, Level::Ok);
     queue(&p, None).await;

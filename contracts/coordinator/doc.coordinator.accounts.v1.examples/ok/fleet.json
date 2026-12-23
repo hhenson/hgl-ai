@@ -1,0 +1,90 @@
+{
+  "at": "20261223T130000Z",
+  "accounts": {
+    "claude-a": {
+      "host": "build-1",
+      "runtime": "claude",
+      "usage": "claude.0123456789ab",
+      "open": true,
+      "workers": 3,
+      "limit": 5,
+      "models": {
+        "claude-opus-5-6": {
+          "open": false,
+          "cause": "stop",
+          "until": "20261225T060000Z",
+          "detail": "all week is 66% used (rotation limit 65%)",
+          "scope": "all",
+          "window": "week",
+          "stop_at_pct": 65,
+          "workers": 2,
+          "stops": [
+            {
+              "scope": "all",
+              "window": "5h",
+              "stop_at_pct": 90
+            },
+            {
+              "scope": "all",
+              "window": "week",
+              "stop_at_pct": 65
+            }
+          ]
+        },
+        "claude-haiku-5-5": {
+          "open": true,
+          "workers": 1,
+          "limit": 2,
+          "stops": [
+            {
+              "scope": "all",
+              "window": "week",
+              "stop_at_pct": 80
+            }
+          ]
+        }
+      }
+    },
+    "codex-a": {
+      "host": "build-2",
+      "runtime": "codex",
+      "usage": "codex.123456789abc",
+      "open": false,
+      "cause": "full",
+      "detail": "account limit",
+      "workers": 4,
+      "limit": 4,
+      "models": {
+        "gpt-6.2-sol": {
+          "open": false,
+          "cause": "full",
+          "detail": "account limit",
+          "workers": 4
+        }
+      }
+    },
+    "agy-a": {
+      "host": "build-1",
+      "runtime": "agy",
+      "usage": "agy.23456789abcd",
+      "open": false,
+      "cause": "spent",
+      "until": "20261223T180000Z",
+      "detail": "account spent",
+      "scope": "gemini",
+      "window": "5h",
+      "workers": 0,
+      "models": {
+        "gemini-4-neon": {
+          "open": false,
+          "cause": "spent",
+          "until": "20261223T180000Z",
+          "detail": "account spent",
+          "scope": "gemini",
+          "window": "5h",
+          "workers": 0
+        }
+      }
+    }
+  }
+}

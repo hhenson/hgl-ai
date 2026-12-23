@@ -672,8 +672,9 @@ The reason for a refusal reaches the lander from `pre-receive`. If a change come
 after that check, it is certain only in the forge's log.
 
 Limits:
-- The hub has no `receiver` identity yet. Its contract file is a change of its
-  own, and live landing stays closed until then.
+- `contracts/receiver/hub.toml` defines the `receiver` identity and its rights. Each
+  hub must also have its key deployed (`units/install/README.md`). Live landing stays
+  closed until then.
 - Event subjects name no repository. An event of any other task on a bound
   subject refuses the attempt, and the lander tries again.
 - If a process that holds the locks is killed (SIGKILL) between the check and

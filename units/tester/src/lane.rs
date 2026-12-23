@@ -181,6 +181,21 @@ fn check_owner(recipe: &Recipe, v: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The builder may keep more than a tester takes: each has its own limit.
+fn oversized(path: &str, size: u64, most: u64, left: u64) -> String {
+    let show = crate::cap::format_size;
+    let used = match most - left {
+        0 => String::new(),
+        used => format!(", {} used", show(used)),
+    };
+    let path = crate::redact::single_line(path, 200);
+    format!(
+        "{path} ({}): this tester takes {} of one build (tester.build_artifacts_gib){used}",
+        show(size),
+        show(most)
+    )
+}
+
 // req.builder.artifact is a range request, including the mode on every reply.
 // A short read, changing length or changing mode invalidates the whole run.
 async fn fetch(
@@ -193,7 +208,8 @@ async fn fetch(
 ) -> Result<()> {
     ensure!(lane.here.runs(b), "no tester on this platform");
     let initial_files = inputs.len();
-    let mut bytes_left = 16u64 << 30;
+    let most = u64::from(lane.figures().build_artifacts_gib) << 30;
+    let mut bytes_left = most;
     let stop = Arc::new(tokio::sync::Notify::new());
     let wake = stop.clone();
     let _hook = cancel.hook(move || wake.notify_one());
@@ -225,10 +241,13 @@ async fn fetch(
                     _ = stop.notified() => bail!("ended")
                 };
                 ensure!(
-                    size <= bytes_left
-                        && mode <= 0o777
-                        && *expected.get_or_insert((size, mode)) == (size, mode),
-                    "inconsistent or oversized artifact"
+                    mode <= 0o777 && *expected.get_or_insert((size, mode)) == (size, mode),
+                    "inconsistent artifact"
+                );
+                ensure!(
+                    size <= bytes_left,
+                    "{}",
+                    oversized(path, size, most, bytes_left)
                 );
                 file.write_all(&data)?;
                 hash.update(&data);
@@ -771,6 +790,7 @@ impl Lane {
             keep_going: r["kind"] == "release"
                 || r["asked"]["request"]["body"]["keep_going"] == true,
             env,
+            artifact_limit: self.figures().step_artifacts(),
             log_dir: dir,
             ..Default::default()
         };

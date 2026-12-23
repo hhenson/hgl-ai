@@ -1217,6 +1217,15 @@
             "minimum": 0,
             "maximum": 1024
           }
+        },
+        "step_artifacts_mib": {
+          "type": "object",
+          "description": "Added (hgl-ai#3897): what the artifacts of one step may take together, in MiB. No admission rule: it holds for each step that ends after the change, also without a step pool. 0: no limit.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1048576
+          }
         }
       }
     },

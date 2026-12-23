@@ -234,14 +234,24 @@ async fn the_lander_and_the_receiver_land_two_tasks_of_two_units() {
     // The hub, with the rights that the contracts give.
     let contracts = hgl_ai_kit::testing::contract::root().join("contracts");
     let layout = Layout::read(&contracts).unwrap();
+    // The builder and the tester, on this host where each host has one.
+    let [builder, tester] = ["builder", "tester"].map(|unit| {
+        let own = layout.units.iter().find(|u| u.unit == unit).unwrap();
+        let id = own.identity.clone().unwrap();
+        if own.per_host {
+            format!("{id}.{}", peers::HOST)
+        } else {
+            id
+        }
+    });
     let identities = [
         "lander",
         "forge",
         "receiver",
         "coordinator",
         "rules",
-        "builder",
-        "tester",
+        &builder,
+        &tester,
         "state",
         "operator",
         BRIDGE,
@@ -253,7 +263,7 @@ async fn the_lander_and_the_receiver_land_two_tasks_of_two_units() {
             &hub.credential(who).render(),
         );
     }
-    let connect = async |who| hub.connect(who, Arc::new(UtcClock)).await.unwrap();
+    let connect = async |who: &str| hub.connect(who, Arc::new(UtcClock)).await.unwrap();
     let (state, bridge) = (connect("state").await, connect(BRIDGE).await);
     let operator = connect("operator").await;
     let rules = connect("rules").await;
@@ -353,7 +363,7 @@ async fn the_lander_and_the_receiver_land_two_tasks_of_two_units() {
         ),
     );
     let mut lander = start(root, "lander", &program("hgl-ai-lander"), &["serve"]);
-    let gate = peers::gate(connect("builder").await, connect("tester").await, &forge);
+    let gate = peers::gate(connect(&builder).await, connect(&tester).await, &forge);
     let mut farm = Farm {
         forge: &forge,
         events,

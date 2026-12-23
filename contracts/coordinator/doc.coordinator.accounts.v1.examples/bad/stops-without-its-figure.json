@@ -1,0 +1,23 @@
+{
+  "at": "20261223T130000Z",
+  "accounts": {
+    "claude-a": {
+      "host": "build-1",
+      "runtime": "claude",
+      "open": true,
+      "workers": 0,
+      "models": {
+        "claude-opus-5-6": {
+          "open": true,
+          "workers": 0,
+          "stops": [
+            {
+              "scope": "all",
+              "window": "week"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

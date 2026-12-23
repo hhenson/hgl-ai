@@ -21,6 +21,8 @@ use std::{
     sync::Arc,
 };
 
+mod scope;
+
 const HOST: &str = "host-a";
 /// Where a worker is bound over a turn that runs on [`HOST`].
 const OTHER: &str = "host-b";
@@ -127,7 +129,10 @@ struct Rig {
 
 impl Rig {
     async fn new() -> Self {
-        let layout = Layout::read("../../contracts".as_ref()).unwrap();
+        let dir = OwnedDir::new("bridge").unwrap();
+        let single = dir.path().join("contracts");
+        let contracts = scope::scoped("../../contracts".as_ref(), single, false);
+        let layout = Layout::read(&contracts).unwrap();
         let bridge = format!("bridge.{HOST}");
         let other = format!("bridge.{OTHER}");
         let units = [
@@ -156,7 +161,6 @@ impl Rig {
             .await
             .unwrap();
 
-        let dir = OwnedDir::new("bridge").unwrap();
         let at = dir.path().to_str().unwrap().to_owned();
         fs::create_dir(dir.path().join("bin")).unwrap();
         for (name, text) in [("roles", ROLES), ("seat-codex", ADAPTOR)] {
@@ -167,11 +171,11 @@ impl Rig {
             fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
         }
         fs::write(dir.path().join("key"), live.credential(&bridge).render()).unwrap();
-        let contracts = fs::canonicalize("../../contracts").unwrap();
         let file = format!(
             "[bridge]\nhost = '{HOST}'\nroles = '{at}/bin/roles'\ndata_dir = '{at}/bridge'\n\
              contracts = '{}'\n[bridge.hub]\nurl = '{}'\ncredential = '{at}/key'\n\
              [bridge.logins.login]\nuser = '{}'\nruntime = 'codex'\nlogin_dir = true\n\
+             [tree]\nwork_root = '{at}/work'\n\
              [install]\nbase = '{at}'\n[seat-codex]\nhost = '{HOST}'\n",
             contracts.display(),
             live.url(),
@@ -410,9 +414,21 @@ async fn the_program_answers_health_and_serves_a_bound_worker_across_a_restart()
     let health = rig.ask(&rig.operator, "req.bridge.health", json!({})).await;
     assert_eq!(health["value"]["id"], up.body["id"], "{health}");
     let checks = health["value"]["checks"].as_array().unwrap();
-    for name in ["seats", "settings", "programs", "login login"] {
+    for name in ["seats", "settings", "programs", "load", "login login"] {
         let check = checks.iter().find(|c| c["name"] == name);
         assert_eq!(check.unwrap()["level"], "ok", "{health}");
+    }
+
+    // The load of this very machine.
+    let reader = rig.connect(&format!("bridge.{HOST}")).await;
+    let mut loads = reader
+        .doc_watch(&format!("doc.bridge.load.{HOST}"))
+        .await
+        .unwrap();
+    let load = loads.next().await.unwrap().unwrap().value;
+    assert_eq!(load["host"], HOST);
+    for figure in ["cores", "load_1", "mem_used_bytes", "disk_total_bytes"] {
+        assert!(load["now"][figure].is_number(), "{figure}: {load}");
     }
 
     // One data directory has one bridge, and it does not wait for the place.

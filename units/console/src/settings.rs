@@ -13,7 +13,7 @@ use std::{
 use hgl_ai_kit::{Check, settings};
 use toml::{Table, Value};
 
-use crate::redact::single_line;
+use crate::{redact::single_line, signin::settings::SignIn};
 
 const FIX: &str = "correct [console] in the host file, no restart is needed";
 
@@ -30,6 +30,8 @@ pub struct Tuning {
     /// Seconds without a change after which the page is told that all is well. It takes
     /// the console for lost after three of them.
     pub beat_seconds: u32,
+    /// Seconds for which unit owner's reply to an answer is awaited.
+    pub answer_seconds: u32,
 }
 
 impl Default for Tuning {
@@ -39,6 +41,7 @@ impl Default for Tuning {
             hub_check_seconds: 5,
             hub_answer_seconds: 5,
             beat_seconds: 10,
+            answer_seconds: 15,
         }
     }
 }
@@ -49,7 +52,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut u32,
 }
 
-const KEYS: [Key; 4] = [
+const KEYS: [Key; 5] = [
     Key {
         name: "landed_hours",
         range: 1..=720,
@@ -69,6 +72,11 @@ const KEYS: [Key; 4] = [
         name: "beat_seconds",
         range: 1..=300,
         slot: |t| &mut t.beat_seconds,
+    },
+    Key {
+        name: "answer_seconds",
+        range: 1..=120,
+        slot: |t| &mut t.answer_seconds,
     },
 ];
 
@@ -117,6 +125,10 @@ impl Tuning {
         Duration::from_secs(self.beat_seconds.into())
     }
 
+    pub fn answer(&self) -> Duration {
+        Duration::from_secs(self.answer_seconds.into())
+    }
+
     fn shown(mut self) -> String {
         let mut default = Self::default();
         KEYS.iter()
@@ -129,7 +141,7 @@ impl Tuning {
     }
 }
 
-fn unknown(table: &Table, known: impl Fn(&str) -> bool, bad: &mut Vec<String>) {
+pub(crate) fn unknown(table: &Table, known: impl Fn(&str) -> bool, bad: &mut Vec<String>) {
     for name in table.keys().filter(|name| !known(name)) {
         bad.push(format!("unknown key {}", single_line(name, 64)));
     }
@@ -148,6 +160,8 @@ pub struct Settings {
     /// Where a pull request is read, with `{repo}` and `{n}`.
     pub pr_url: Option<String>,
     pub tuning: Tuning,
+    /// Who may sign in, and how.
+    pub sign_in: SignIn,
 }
 
 fn link(name: &str, v: &Value, holds: &[&str]) -> Result<String, String> {
@@ -186,7 +200,16 @@ impl Settings {
             }
         }
         self.tuning.apply(table.get("tuning"), &mut bad);
-        let known = ["hub", "port", "url", "issue_url", "pr_url", "tuning"];
+        self.sign_in.apply(table.get("sign_in"), &mut bad);
+        let known = [
+            "hub",
+            "port",
+            "url",
+            "issue_url",
+            "pr_url",
+            "tuning",
+            "sign_in",
+        ];
         unknown(table, |name| known.contains(&name), &mut bad);
         bad
     }
@@ -194,12 +217,13 @@ impl Settings {
     fn shown(&self) -> String {
         let url = |v: &Option<String>| v.clone().unwrap_or_else(|| "none".into());
         format!(
-            "port {}, url {}, issue_url {}, pr_url {}, {}",
+            "port {}, url {}, issue_url {}, pr_url {}, {}, {}",
             self.port.map_or("none".into(), |port| port.to_string()),
             url(&self.url),
             url(&self.issue_url),
             url(&self.pr_url),
-            self.tuning.shown()
+            self.tuning.shown(),
+            self.sign_in.shown()
         )
     }
 }

@@ -151,18 +151,19 @@ impl Row {
     }
 }
 
-impl Report {
-    fn new(
-        m: &Message,
-        worker: Worker,
-        halt: Halt,
-        doc: &Value,
-        to: Option<Seat>,
-        tuning: &Tuning,
-    ) -> Self {
+/// A worker that nothing starts again, and what is said of it.
+pub(super) struct Halted {
+    pub trigger: u64,
+    pub rule: &'static str,
+    pub worker: Worker,
+    pub head: Option<String>,
+    pub what: String,
+    pub said: Vec<(String, String)>,
+}
+
+impl Halted {
+    fn read(m: &Message, worker: Worker, halt: Halt, doc: &Value) -> Self {
         let b = &m.body;
-        let trigger = m.place.seq;
-        let Task { repo, issue } = &worker.task;
         let name = worker.seat().written();
         let turn = b["id"].as_str().unwrap_or_default();
         let mut head = b["end_head"].as_str().map(str::to_owned);
@@ -201,6 +202,28 @@ impl Report {
                 )
             }
         };
+        Self {
+            trigger: m.place.seq,
+            rule,
+            worker,
+            head,
+            what,
+            said,
+        }
+    }
+}
+
+impl Report {
+    pub(super) fn new(halted: Halted, to: Option<Seat>, tuning: &Tuning) -> Self {
+        let Halted {
+            trigger,
+            rule,
+            worker,
+            head,
+            what,
+            said,
+        } = halted;
+        let Task { repo, issue } = &worker.task;
         // Mask and cut each as a lander's line is.
         let said: Vec<_> = said
             .into_iter()
@@ -237,7 +260,7 @@ impl Report {
         }
     }
 
-    fn id(&self) -> String {
+    pub(super) fn id(&self) -> String {
         id(&self.worker.task, self.trigger)
     }
 
@@ -326,8 +349,8 @@ impl Dispatch {
         }
         let to = control(&rules(hub).await?, "controller");
         let tuning = self.tuning.get();
-        row.reports
-            .push(Report::new(m, worker, halt, &doc, to, &tuning));
+        let halted = Halted::read(m, worker, halt, &doc);
+        row.reports.push(Report::new(halted, to, &tuning));
         Ok(())
     }
 
