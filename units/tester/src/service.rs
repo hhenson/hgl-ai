@@ -231,6 +231,21 @@ impl Unit for Tester {
             lane.figures_check(),
         ]
     }
+    async fn request_host(
+        &self,
+        ctx: &Ctx,
+        m: &Message,
+    ) -> hgl_ai_kit::hub::Result<Option<String>> {
+        // A bad request is refused by `request`, here. After a failed read
+        // nobody has the request yet, and the hub gives it again.
+        if self.check(m).is_err() {
+            return Ok(None);
+        }
+        match self.jobs.route(ctx.hub.as_ref(), m).await {
+            Ok(host) => Ok(host),
+            Err(e) => e.downcast::<HubError>().map_or(Ok(None), Err),
+        }
+    }
     async fn request(&self, ctx: &Ctx, m: &Message) -> Reply {
         if let Err(e) = self.check(m) {
             return Reply::refused(self.jobs.told(m, &e));
@@ -305,6 +320,9 @@ use crate::{
     plan,
 };
 mod admission;
+mod hosts;
+#[cfg(test)]
+mod hosts_tests;
 mod nightly;
 mod progress;
 mod publish;
@@ -464,6 +482,7 @@ impl Worker {
         }
     }
     pub async fn start(&self, h: Bus) -> Result<()> {
+        self.check_identity(h.as_ref())?;
         let launcher = self.lane.launcher.clone();
         let survey = tokio::task::spawn_blocking(move || launcher.take_over()).await??;
         ensure!(
@@ -471,15 +490,17 @@ impl Worker {
             "cap takeover incomplete, retaining run claims"
         );
         let rows = records(h.as_ref()).await?;
-        for r in rows.iter().filter(|r| r["host"] == self.lane.cfg.host) {
+        for r in &rows {
             let Ok(id) = field(r, "id") else { continue };
-            if r["status"] != "queued"
+            if self.owns(r)
+                && r["status"] != "queued"
                 && let Err(e) = self.recover(h.as_ref(), id).await
             {
                 tracing::warn!(%id,%e,"run needs recovery");
                 self.retry(h.clone(), id.into(), Recovery::Run);
             }
-            if r["replacement"].is_object() {
+            // The verdict that it replaces can be a peer's.
+            if self.owns(&r["replacement"]) {
                 let next = field(&r["replacement"], "id")?;
                 self.intake.lock().await.insert(next.into());
                 self.submit_replacement(h.clone(), next, r["replacement"].clone())
@@ -488,7 +509,7 @@ impl Worker {
         }
         *self.serving.lock().unwrap() = Some(h.clone());
         for r in records(h.as_ref()).await? {
-            if r["host"] == self.lane.cfg.host && r["status"] == "queued" {
+            if self.owns(&r) && r["status"] == "queued" {
                 self.dispatch(field(&r, "id")?.into())
             }
         }
@@ -673,7 +694,7 @@ impl Worker {
             "replacement id reserved"
         );
         let queued = match h.doc_create(&key(id), r.clone()).await {
-            Ok(_) => true,
+            Ok(_) => self.owns(&r),
             // A lost create reply needs the same proof as redelivery.
             Err(e)
                 if matches!(e, HubError::Conflict { .. })
@@ -690,7 +711,7 @@ impl Worker {
                 let old = doc.value;
                 Self::check_replay(&old, &r)?;
                 reply.repeated = true;
-                old["status"] == "queued" && old["host"] == self.lane.cfg.host
+                old["status"] == "queued" && self.owns(&old)
             }
             Err(e) => return Err(e.into()),
         };
@@ -736,10 +757,9 @@ impl Worker {
     }
     async fn run_job(&self, h: Bus, id: &str, cancel: &Cancel) -> Result<()> {
         let mut d = get(h.as_ref(), id).await?;
-        if d.value["status"] != "queued" {
+        if d.value["status"] != "queued" || !self.owns(&d.value) {
             return Ok(());
         }
-        ensure!(d.value["host"] == self.lane.cfg.host, "wrong test host");
         let _live = self.lane.live.register(id, d.revision.0)?;
         let mut started = false;
         d = amend(h.as_ref(), id, |r| {
@@ -760,7 +780,7 @@ impl Worker {
         d = advance(h.as_ref(), id, |r| r["sent_start"] = true.into()).await?;
         let r = &d.value;
         ensure!(r["kind"] != "rehearsal", "rehearsals retired");
-        ensure!(lane::compatible(r), "no tester for this platform");
+        ensure!(self.lane.here.runs(r), "no tester for this platform");
         if let Some(t) = task(r) {
             ensure!(h.doc_get(&closed(&t)).await?.is_none(), "ended")
         }
@@ -770,7 +790,7 @@ impl Worker {
                 && b["repo"] == r["repo"]
                 && b["head"] == r["head"]
                 && b["base_sha"] == r["base_sha"]
-                && lane::compatible(&b),
+                && self.lane.here.runs(&b),
             "different build"
         );
         crate::asker::check_build(r, &b)?;
@@ -865,7 +885,8 @@ impl Worker {
     async fn conclude(&self, h: &dyn Hub, id: &str, result: &Result<Summary>) -> Result<bool> {
         let d = get(h, id).await?;
         let mut r = d.value;
-        if !pending(&r) {
+        // Only its owner knows how a run ended.
+        if !pending(&r) || !self.owns(&r) {
             return Ok(true);
         }
         // Order a pending outcome against the coordinator's tombstone.
@@ -958,7 +979,7 @@ impl Worker {
     async fn complete(&self, h: &dyn Hub, id: &str) -> Result<()> {
         // Closure and recovery can complete the same run at the same time.
         let mut r = get(h, id).await?.value;
-        if r["published"] == true {
+        if r["published"] == true || !self.owns(&r) {
             return Ok(());
         }
         if r["taking"] == true {
@@ -998,10 +1019,7 @@ impl Worker {
             let _ = done.wait_for(|v| *v).await;
         }
         let d = get(h, id).await?;
-        ensure!(
-            d.value["host"] == self.lane.cfg.host,
-            "only the owner can end a run"
-        );
+        ensure!(self.owns(&d.value), "only the owner can end a run");
         if pending(&d.value) {
             self.finish(h, id, &Err(anyhow::anyhow!("ended"))).await?;
             return get(h, id).await;
@@ -1029,7 +1047,7 @@ impl Worker {
                 !reserved.contains(&id) && h.doc_get(&key(&id)).await?.is_none(),
                 "replacement id taken"
             );
-            let mut r = plan::repeat(h.as_ref(), &id, old);
+            let mut r = plan::repeat(h.as_ref(), &self.lane.cfg.host, &id, old);
             r["replaces"] = leader.value["id"].clone();
             Self::check_submission(&r)?;
             leader.value["replaced"] = json!({"by":id,"override":m.env.id});
@@ -1086,6 +1104,7 @@ impl Worker {
     async fn way(&self, h: Bus, m: &Message, ov: &Override) -> Result<Changed> {
         let id = field(&m.body["item"], "id")?;
         let d = retry_unreachable(h.as_ref(), id, || get(h.as_ref(), id)).await?;
+        self.check_owner(h.as_ref(), &d.value)?;
         let before = retry_unreachable(h.as_ref(), id, || {
             override_before(h.as_ref(), &m.env.id, &d.value)
         })
@@ -1130,6 +1149,11 @@ impl Worker {
         let b = &m.body;
         match m.env.kind.as_str() {
             "evt.builder.built" if b["status"] == "pass" && b["test"].is_object() => {
+                // Every tester is given it. One that can run it takes it, and
+                // the first of those to save the run is its owner.
+                if !self.claims(h, b) {
+                    return Ok(());
+                }
                 let id = next_id(m, field(b, "id")?);
                 let r = plan::event(h, &self.lane.cfg.host, &id, m, b).map_err(refusal)?;
                 // No later try would make room for a result.
@@ -1151,10 +1175,7 @@ impl Worker {
                 let lock = self.intake.lock().await;
                 let mut ids = Vec::new();
                 for r in records(h).await? {
-                    if task(&r).as_ref() == Some(&t)
-                        && r["host"] == self.lane.cfg.host
-                        && r["gone"] != true
-                    {
+                    if task(&r).as_ref() == Some(&t) && self.owns(&r) && r["gone"] != true {
                         ids.push(field(&r, "id")?.to_owned());
                     }
                 }
@@ -1296,7 +1317,7 @@ mod tests {
                 .unwrap()
                 .value;
             let id = field(&ready, "id").unwrap();
-            let mut run = plan::repeat(hub.as_ref(), id, &ready);
+            let mut run = plan::repeat(hub.as_ref(), "test-a", id, &ready);
             run["status"] = "running".into();
             run["recipe_rev"] = ready["recipe_rev"].clone();
             run["taking"] = true.into();
@@ -1527,7 +1548,7 @@ mod tests {
             .await
             .unwrap();
         let id = "20261218-221010-eec111";
-        let mut interrupted = plan::repeat(h.as_ref(), id, &ready);
+        let mut interrupted = plan::repeat(h.as_ref(), "test-a", id, &ready);
         interrupted["status"] = "running".into();
         h.doc_create(&key(id), interrupted).await.unwrap();
         let dir = tempfile::tempdir().unwrap();
