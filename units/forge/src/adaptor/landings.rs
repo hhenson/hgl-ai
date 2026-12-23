@@ -128,7 +128,7 @@ impl std::fmt::Display for Gone {
         write!(
             f,
             "{events} events from EVT/{first} to EVT/{last} were gone before the start read \
-             them, and any landing among them is not closed"
+             them: a landing among them may not be closed"
         )
     }
 }
@@ -176,23 +176,23 @@ impl Landings {
     pub fn check(&self) -> Check {
         let (Figures { retry_s }, wrong) = self.figures.now();
         let figures = format!("retry_s {retry_s}");
+        let gone = *self.gone.lock().unwrap();
+        let told = gone.map(|gone| format!("; {gone}")).unwrap_or_default();
         match (self.due.trouble(), wrong) {
-            (None, None) => match *self.gone.lock().unwrap() {
-                None => Check::ok("landed", figures),
-                Some(gone) => Check::warn(
-                    "landed",
-                    format!("{figures}; {gone}"),
-                    "close by hand what landed then and is still open; the next start clears this",
-                ),
-            },
+            (None, None) if gone.is_none() => Check::ok("landed", figures),
+            (None, None) => Check::warn(
+                "landed",
+                format!("{figures}{told}"),
+                "close by hand what landed then and is still open; the next start clears this",
+            ),
             (Some(((pr, why), more)), _) => Check::warn(
                 "landed",
-                format!("{figures}; {pr} has landed and is not settled: {why}; {more} more"),
+                format!("{figures}; {pr} has landed and is not settled: {why}; {more} more{told}"),
                 "let the forge token comment on and close issues and pull requests, or close them by hand",
             ),
             (None, Some(why)) => Check::warn(
                 "landed",
-                format!("{figures}, as last read: {why}"),
+                format!("{figures}, as last read: {why}{told}"),
                 "correct [forge.landed] in the host file",
             ),
         }

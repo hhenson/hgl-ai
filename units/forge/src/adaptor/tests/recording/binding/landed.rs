@@ -449,6 +449,13 @@ async fn events_that_were_gone_before_a_start_are_told_until_the_next() {
     let gone = format!("1 events from EVT/{seq} to EVT/{seq} were gone");
     assert!(trouble.contains(&gone), "{trouble}");
     assert_eq!(rig.written(), Vec::<String>::new());
+    // Also beside another trouble.
+    rig.forge(|f| f.write_answers = vec![Some(503)]);
+    rig.hear(event(Some(12))).await;
+    let trouble = rig.trouble();
+    assert!(trouble.contains("demo#40 has landed"), "{trouble}");
+    assert!(trouble.contains(&gone), "{trouble}");
+    rig.later().await;
     rig.restart().await;
     assert_eq!(rig.trouble(), QUIET);
 }

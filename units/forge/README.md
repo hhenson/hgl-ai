@@ -385,10 +385,14 @@ the task waits for a new Ready.
   it as opened, and the coordinator would queue the landed task again. The scan of a
   later start still can, so close it by hand before that.
 - If EVT no longer holds some of the events that the start has to read, a landing among
-  them is never closed. The log and the health check `landed` name the places until the
-  next start: close by hand what landed then.
+  them may never be closed. The log names the places, and the health check `landed` does
+  until the next start: close by hand what landed then and is still open. The place moves
+  only with a landing or a start. So after a run without a landing for longer than EVT
+  keeps events, the start names some although the adaptor missed nothing.
 - If the document of a landing is deleted before it is settled, nothing more is closed
-  for it, and its pull request and issue are read again.
+  for it, and its pull request and issue are read again. If the issue is still open, the
+  read can report it as opened, and the coordinator would queue the landed task again. So
+  close the issue by hand before you delete the document.
 - Nothing is written where the repository has no `[[forge.ready]]` row.
 
 While something could not be done, the health check `landed` names the pull request
