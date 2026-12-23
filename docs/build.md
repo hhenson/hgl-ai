@@ -407,7 +407,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     what it started. That fails its unit as `<unit>: test <name>`, and the other units
     still run. The name is from libtest's output, which names a running test at once with
     one test thread and after 60 seconds with more: a lower limit may name the program
-    alone. All four are set in each step's `env`: a new recipe revision changes them for
+    alone. Doc tests have no such limit: with a runner, rustdoc runs all merged examples
+    in one process, and one that exits 0 hides the rest (hgl-ai#3583). All four are set in each step's `env`: a new recipe revision changes them for
     the next build. The log names the figures in force. A bad value gives the default.
     The two steps have a group each, so they overlap too.
 - `artifacts` are copied to `<log dir>/artifacts/<step>/`; `junit` and `catch2` read the

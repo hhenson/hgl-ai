@@ -36,7 +36,8 @@
 # HGL_AI_V3_RELEASE_OPT (0 to 3, default 0): the gate proves that they build, and runs none.
 # A test program that writes nothing for HGL_AI_V3_TEST_SILENCE_SECONDS (default 300, 0 for
 # no limit) is stopped by ci/v3-silence.rs. That fails its unit, by the test that was
-# running; the other units still run.
+# running; the other units still run. Doc tests have no such limit: rustdoc runs each merged
+# example in a process of its own only without a runner (hgl-ai#3583).
 # Exit 0: passed. 1: a check failed or the change is refused. 2: a usage error.
 set -u
 
@@ -452,7 +453,8 @@ run_tests() {
 watched() {
   if [ -n "$silence" ]; then
     HGL_AI_V3_SILENT_FILE=$scratch/silent-$key
-    export HGL_AI_V3_SILENT_FILE "$silence_var=$silence"
+    RUSTDOC=$scratch/rustdoc
+    export HGL_AI_V3_SILENT_FILE RUSTDOC "$silence_var=$silence"
   fi
   "$@"
 }
@@ -617,6 +619,25 @@ elif [ -n "$targets" ]; then
   rustc --edition 2024 -o "$silence" ci/v3-silence.rs || die "cannot compile ci/v3-silence.rs"
   silence_var=$(rustc -vV) || die "cannot read the host of rustc"
   silence_var=CARGO_TARGET_$(printf '%s\n' "$silence_var" | sed -n 's/^host: //p' | tr 'a-z.-' 'A-Z__')_RUNNER
+  # Cargo names the runner to rustdoc too. With one, rustdoc runs the merged doc examples in
+  # one process, and an example that exits 0 hides the rest: rustdoc never sees the runner.
+  cat >"$scratch/rustdoc" <<'RUSTDOC' && chmod +x "$scratch/rustdoc" || die "cannot write $scratch/rustdoc"
+#!/bin/sh
+runner=
+for arg in "$@"; do
+  shift
+  if [ -n "$runner" ]; then
+    runner=
+  else
+    case $arg in
+      --test-runtool | --test-runtool-arg) runner=1 ;;
+      --test-runtool=* | --test-runtool-arg=*) ;;
+      *) set -- "$@" "$arg" ;;
+    esac
+  fi
+done
+exec rustdoc "$@"
+RUSTDOC
   HGL_AI_V3_TEST_SILENCE_SECONDS=$silence_seconds
   export HGL_AI_V3_TEST_SILENCE_SECONDS
   silence_note="a test program is stopped after $silence_seconds s of silence (HGL_AI_V3_TEST_SILENCE_SECONDS)"
