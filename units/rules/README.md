@@ -47,8 +47,8 @@ be corrected or removed and blocks no other edit, hold expiry or recovery.
 `SETTERS` in `src/edit.rs` is the one table of who may set which key. A key
 without a row is open to the owner (console, slack), the operator and the
 controller. The rows for the owner and the operator alone are `runbook`,
-`seat`, `context`, `screen_rules`, `review`, `builder` (the builder's
-figures), an account's host, user or runtime, `fleet.bridge_hosts` and
+`seat`, `context`, `screen_rules`, `review`, `deputy`, `builder` (the
+builder's figures), an account's host, user or runtime, `fleet.bridge_hosts` and
 `fleet.owner_only`. To widen one, add the asker to its row. The controller
 may not name those keys. Its field edits, replacements and reverts must
 leave their effective values unchanged. Review rows compare in full because
@@ -65,6 +65,25 @@ change by compare-and-set. On restart or retry the writer finishes the
 pending document, immutable archive, event and request receipt before
 taking another edit. `doc.rules.archive.rN` retains the document and event
 beyond the bucket history. Login reports are ordered by event position.
+
+## The deputy
+
+`deputy` is optional, and the first document has none: then there is no deputy.
+Null removes it. Every edit and revert checks it against the whole document:
+
+- `default` is a row of its `models`.
+- Each model has a row in the top-level `models`, each account one in
+  `accounts`, on the deputy's `host`.
+- The accounts that the menu gives one model are all of one runtime. No row
+  states a model's runtime, so one that is wrong for all of them is not seen.
+- `name` (`deputy` if absent) is not reserved and no `seat` row has it.
+
+So an account or a model that the menu names cannot be removed, nor such an
+account moved to another host.
+
+Earlier versions stored the section unchecked. Such a one can be corrected or
+removed, and its faults block no other edit, hold expiry or recovery. A change
+of the section must leave no fault, and no other change may add one.
 
 ## Screen rules
 
