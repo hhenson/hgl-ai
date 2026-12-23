@@ -1,0 +1,41 @@
+{
+  "env": {
+    "id": "evt-3953-0004",
+    "kind": "evt.bridge.turn",
+    "v": 2,
+    "time": "20261223T160100Z",
+    "sender": "bridge.host-a"
+  },
+  "body": {
+    "phase": "started",
+    "id": "20261223T160000Z-host-a-deputy-1-1",
+    "host": "host-a",
+    "seat": {
+      "kind": "control",
+      "name": "deputy"
+    },
+    "role": "operator",
+    "runtime": "claude",
+    "family": "claude",
+    "model": "model-b",
+    "target": {
+      "kind": "inbox"
+    },
+    "started_at": "20261223T160000Z",
+    "note": {
+      "seq": 115990,
+      "kind": "said",
+      "from": "owner"
+    },
+    "notes": [
+      {
+        "id": "note-3953-0001",
+        "seq": 115990,
+        "kind": "said",
+        "from": "owner"
+      }
+    ],
+    "account": "claude-b",
+    "can_write": false
+  }
+}

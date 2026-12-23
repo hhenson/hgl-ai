@@ -1,0 +1,14 @@
+{
+  "args": [
+    "c-39530001",
+    "--body",
+    "Nothing broke: no build has failed since.",
+    "--link",
+    "=The release plan",
+    "--json"
+  ],
+  "exit": 1,
+  "result": {
+    "error": "--link \"=The release plan\": expected TO or TO=TEXT"
+  }
+}

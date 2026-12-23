@@ -1,0 +1,12 @@
+{
+  "args": [
+    "c-39530001",
+    "--body",
+    "Nothing broke: no build has failed since.",
+    "--link",
+    "demo#12",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {}
+}

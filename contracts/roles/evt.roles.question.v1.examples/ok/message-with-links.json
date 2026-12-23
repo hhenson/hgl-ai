@@ -1,0 +1,28 @@
+{
+  "env": {
+    "id": "evt-3953-0010",
+    "kind": "evt.roles.question",
+    "v": 1,
+    "time": "20261223T160100Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "ask": "c-39530001"
+    },
+    "seat": "deputy",
+    "role": "deputy"
+  },
+  "body": {
+    "type": "message",
+    "text": "Nothing broke: no build has failed since.",
+    "links": [
+      {
+        "to": "demo#12",
+        "text": "The release plan"
+      },
+      {
+        "to": "doc.state.task.demo.12"
+      }
+    ],
+    "note": "note-3953-0001"
+  }
+}
