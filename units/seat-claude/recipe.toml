@@ -19,8 +19,8 @@ time = "30m"
 
 [[step]]
 name = "compile"
-run = "cargo build --release --locked --tests --features integration --message-format=json"
+run = "sh pack.sh"
 parser = "cargo"
-needs = ["tool:cargo", "step:clippy"]
+needs = ["tool:cargo", "tool:jq", "step:clippy"]
 memcap_gb = 8
 time = "30m"

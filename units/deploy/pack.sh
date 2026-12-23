@@ -6,8 +6,21 @@ work=$(mktemp -d "$out/deploy.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 dir=$work/units/deploy
 mkdir -p "$dir/tests"
-cargo build --release --locked --tests --bin hgl-ai-deploy --features integration --message-format=json > "$work/messages" ||
-    { cat "$work/messages"; exit 1; }
+# The program is the release build. The tests have Cargo's test profile, as the gate's
+# `cargo test` has: optimised, they would hide a stack overflow (hgl-ai#3833).
+build() {
+    cargo "$@" --locked --features integration --message-format=json > "$work/built" ||
+        { cat "$work/built"; exit 1; }
+}
+build build --release --bin hgl-ai-deploy
+cat "$work/built" > "$work/messages"
+# Without debug data: with it the tests can be larger than the 256 MiB that the builder
+# keeps, and it leaves a larger file out (hgl-ai#3891).
+CARGO_PROFILE_DEV_DEBUG=false CARGO_PROFILE_TEST_DEBUG=false build test --no-run
+# Cargo also builds the program in that profile. The builder packs each program that is
+# named here, so that one is left out.
+jq -c 'select(.reason != "compiler-artifact" or .executable == null or .profile.test)' \
+    "$work/built" >> "$work/messages"
 cat "$work/messages"
 jq -r 'select(.reason == "compiler-artifact" and .executable != null)
     | [ .target.kind[0], .target.name, .profile.test, .executable ] | @tsv' "$work/messages" |
@@ -23,3 +36,16 @@ cp "$out/hgl-ai-deploy" "$dir/"
 cp -R helper unit.toml tests.toml recipe.toml "$dir/"
 cp -R ../../contracts "$work/"
 tar -cf "$out/deploy-tests.tar" -C "$work" units contracts
+size=$(wc -c < "$out/deploy-tests.tar")
+limit=${HGL_AI_PACK_LIMIT_BYTES:-220000000}
+case $limit in
+    *[!0-9]*)
+        echo "pack: HGL_AI_PACK_LIMIT_BYTES=$limit is not a number: 220000000 is used" >&2
+        limit=220000000
+        ;;
+esac
+echo "pack: deploy-tests.tar has $size bytes, limit $limit (HGL_AI_PACK_LIMIT_BYTES)" >&2
+if [ "$size" -gt "$limit" ]; then
+    echo "pack: deploy-tests.tar is too near the 256 MiB that the builder keeps" >&2
+    exit 1
+fi

@@ -84,9 +84,9 @@ fn ok_output(push: Child) {
 #[tokio::test]
 async fn an_absent_hub_or_a_late_check_refuses_both_refs() {
     let forge = Forge::start().await;
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = closed.local_addr().unwrap().port();
-    drop(closed);
+    // Bound to the end of the test, so that nobody else gets the port, and not listening.
+    let away = tokio::net::TcpSocket::new_v4().unwrap();
+    away.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     // It takes connections and never says a word.
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     for (n, (what, why)) in [
@@ -107,7 +107,7 @@ async fn an_absent_hub_or_a_late_check_refuses_both_refs() {
         let settings = std::fs::read_to_string(&file).unwrap();
         let hub = |port| settings.replace(forge.hub.url(), &format!("nats://127.0.0.1:{port}"));
         match what {
-            "away" => write(&file, &hub(port), 0o600),
+            "away" => write(&file, &hub(away.local_addr().unwrap().port()), 0o600),
             "silent" => {
                 write(&file, &hub(silent.local_addr().unwrap().port()), 0o600);
                 r.set("hub_wait = \"1s\"");

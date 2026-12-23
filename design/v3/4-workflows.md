@@ -4,6 +4,8 @@ Status: agreed by the owner, 2026-12-18. Workers that are bound to a task, in pl
 standing seats: decided by the owner, 2026-12-19 (hgl-ai#2445, decisions 1 to 15).
 Workflows 1, 2, 3, 4, 5, 9, 10 and 11 are changed to it, and workflows 12 and 13 are new.
 Workflow 14, the fleet seen by task, was asked by the owner on 2026-12-19 (hgl-ai#2449).
+Workflow 15, the chat, and the last point of workflow 8 were agreed by the owner on 2026-12-23
+(hgl-ai#3857).
 
 Each workflow shows the units it crosses and the contract at each crossing. Names are those
 of [the contracts](3-contracts.md): `evt.` is an event, `req.` a request, `note.` a note to
@@ -651,6 +653,9 @@ sequenceDiagram
   and gate settings stay in a root-owned file that the lander and the coordinator read and
   no agent can write, and changing them
   is an owner step with sudo.
+- With the chat, what the owner changes on a page goes to unit **owner**, which asks
+  **rules** for it. So `console` and `slack` in the picture become **owner**, and the
+  operator's command stays as drawn ([workflow 15](#15-the-owner-asks-in-the-chat)).
 
 ## 9. A custom test
 
@@ -1146,6 +1151,63 @@ sequenceDiagram
   status report. So the three never differ.
 - A timeline is history and no record. It is kept for as long after its task as the
   rules document says.
+
+## 15. The owner asks in the chat
+
+[Page 9](9-chat.md#one-message-from-the-owner-to-the-change) follows one message.
+This picture has every way that an act can go.
+
+```mermaid
+sequenceDiagram
+    participant Ow as Owner
+    participant P as console
+    participant O as owner
+    participant B as bridge
+    participant D as roles (the deputy)
+    participant X as the unit that the act asks
+    participant A as forge adaptor
+    Ow->>P: a message, with the model for it
+    P->>O: req.owner.answer
+    O->>B: note.deputy said
+    B->>D: runs roles turn (the base layers, the thread's record)
+    D-->>O: evt.roles.question (the answer, with its links)
+    D-->>O: evt.roles.proposed (an act, to which the bridge adds the id of the note)
+    O->>O: did that note carry the owner's words? reads the act's row in doc.rules
+    alt at once
+        O->>X: the act's request
+        X-->>O: the reply
+    else on the owner's tap
+        O->>P: doc.owner.thread (a card with the sentence, the value now and then)
+        Ow->>P: taps
+        P->>O: req.owner.answer (accept, with the passkey session)
+        O->>X: the act's request
+        X-->>O: the reply
+    else never, or no row
+        O->>O: refuses it
+    end
+    O->>P: doc.owner.thread (done with its link, or refused and why)
+    O-->>A: evt.owner.decided (where the owner decided something)
+    A->>A: writes it on its issue, the owner's message quoted
+```
+
+- Crosses: console, owner, bridge, roles, rules, forge adaptor, and the unit that the act
+  asks: rules, forge adaptor, lander, deploy, builder, tester or bridge.
+- **The deputy changes nothing itself.** Its bridge refuses it every request that writes. What
+  it wants done is a proposal, and unit **owner** makes the request.
+- **The model does not say who asked.** The bridge names the note that started the turn, and
+  **owner** finds in its own record whether that note carried the owner's words.
+- **A rule can need the tap where the table says at once.** **rules** refuses a key that it
+  keeps from the controller when the request does not say that the owner tapped. Then **owner**
+  shows a card, and the picture goes on at the tap.
+- **A landing goes through the same gate as any other** (workflow 5), and a deploy by the
+  rules of workflow 6. The tap stands for the owner's word and for no evidence.
+- **A stop loses nothing.** The request's id is made from the proposal's, so what was begun is
+  finished once, by **owner** at its start.
+- A turn of the deputy keeps no session, so a restart in the middle of a chat needs no
+  handover.
+- Later an event can start the turn as well: **notifier** sends a `wake` note for it, by a row
+  of the rules. Then no words of the owner are behind an act, and the column "on its own" of
+  the table holds.
 
 ## What a feature looks like across these workflows
 

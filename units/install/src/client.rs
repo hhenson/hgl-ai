@@ -67,7 +67,7 @@ pub struct Stage {
     tree: Option<Tree>,
     #[serde(default)]
     skills: BTreeMap<String, Policy>,
-    limits: Option<Limits>,
+    limits: Option<Figures>,
     /// The workers' forge user, from `install landing` alone.
     worker: Option<crate::worker::Worker>,
     /// The contract tree of the workers' build, in a Mac's build home.
@@ -75,11 +75,49 @@ pub struct Stage {
 }
 /// Figures of the host that the owner can stage. Each command reads those in force.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Limits {
     /// How long an adaptor's `describe` or `usage` may run. The adaptor must end its CLI itself:
     /// a CLI outlives an adaptor that is killed first, and keeps the account's login.
     pub adaptor_seconds: u32,
+    /// From how full the hub's store is doctor warns, and from where it fails. Written only
+    /// where staged, so that an installer from before them reads the rest.
+    #[serde(skip_serializing_if = "is_store_warn")]
+    pub store_warn_percent: u32,
+    #[serde(skip_serializing_if = "is_store_fail")]
+    pub store_fail_percent: u32,
+}
+const STORE_WARN_PERCENT: u32 = 60;
+const STORE_FAIL_PERCENT: u32 = 85;
+fn is_store_warn(percent: &u32) -> bool {
+    *percent == STORE_WARN_PERCENT
+}
+fn is_store_fail(percent: &u32) -> bool {
+    *percent == STORE_FAIL_PERCENT
+}
+/// `[limits]` of a stage. A figure that it does not name stays as it is.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Figures {
+    adaptor_seconds: Option<u32>,
+    store_warn_percent: Option<u32>,
+    store_fail_percent: Option<u32>,
+}
+impl Figures {
+    fn over(self, now: Limits, role: Role) -> Result<Limits> {
+        ensure!(
+            role == Role::Hub
+                || (self.store_warn_percent.is_none() && self.store_fail_percent.is_none()),
+            "limits.store_warn_percent and limits.store_fail_percent act on the hub's host alone"
+        );
+        let limits = Limits {
+            adaptor_seconds: self.adaptor_seconds.unwrap_or(now.adaptor_seconds),
+            store_warn_percent: self.store_warn_percent.unwrap_or(now.store_warn_percent),
+            store_fail_percent: self.store_fail_percent.unwrap_or(now.store_fail_percent),
+        };
+        limits.validate()?;
+        Ok(limits)
+    }
 }
 /// What a seat adaptor allows itself at most, by its own defaults: two probes of its CLI, each of
 /// 120 s, then 5 s for the CLI to go and 2 s for its output. A staged adaptor has no other
@@ -89,6 +127,8 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             adaptor_seconds: 300,
+            store_warn_percent: STORE_WARN_PERCENT,
+            store_fail_percent: STORE_FAIL_PERCENT,
         }
     }
 }
@@ -100,6 +140,11 @@ impl Limits {
         ensure!(
             self.adaptor_seconds >= ADAPTOR_SECONDS_LEAST,
             "limits.adaptor_seconds must be at least {ADAPTOR_SECONDS_LEAST}, the adaptors' own limits together"
+        );
+        let (warn, fail) = (self.store_warn_percent, self.store_fail_percent);
+        ensure!(
+            1 <= warn && warn < fail && fail <= 100,
+            "limits.store_warn_percent ({warn}) must be at least 1 and below limits.store_fail_percent ({fail}), which is at most 100"
         );
         Ok(())
     }
@@ -349,7 +394,7 @@ pub fn verify_host(managed: &Managed, base: &Path, home: &Path, text: Option<&st
     Ok(())
 }
 
-fn platform() -> &'static str {
+pub(crate) fn platform() -> &'static str {
     if cfg!(target_os = "macos") {
         "macos-arm64"
     } else if cfg!(target_arch = "aarch64") {
@@ -369,6 +414,16 @@ fn unit_manifest(text: &str) -> Result<UnitToml> {
     value
         .try_into()
         .map_err(|_| anyhow::anyhow!("invalid manifest"))
+}
+
+/// The manifest beside the program that `install console` is given.
+pub fn console_manifest(text: &str) -> Result<()> {
+    let unit = unit_manifest(text)?;
+    ensure!(
+        unit.name == crate::console::NAME && unit.platforms.iter().any(|p| p == platform()),
+        "program.manifest is not the console's for this host"
+    );
+    Ok(())
 }
 
 fn local_service<'a>(unit: &'a str, role: &'a str) -> &'a str {
@@ -637,6 +692,11 @@ impl Host {
         Ok(c)
     }
 
+    /// The public key of a service that runs under a login of its own.
+    pub fn apart(&self, role: &str) -> Result<Option<String>> {
+        crate::hub::apart(&self.managed, &self.credentials(), role)
+    }
+
     // v2 users/audit: the exact layout now comes from the contract renderer.
     // Compare the whole account block including imports, exports, placement,
     // identity marks and both directions of every user's permissions.
@@ -670,11 +730,18 @@ impl Host {
             hosts.first() == Some(&s.host),
             "wrong local bridge identity"
         );
-        let mut users = vec![];
+        let (mut users, mut apart) = (vec![], vec![]);
         for (role, id) in crate::hub::principals(&layout, &hosts)? {
-            users.push(self.credential(&role, &id)?);
+            match self.apart(&role)? {
+                Some(key) => apart.push((id, key)),
+                None => users.push(self.credential(&role, &id)?),
+            }
         }
-        let keys = crate::hub::Keys { admin, users };
+        let keys = crate::hub::Keys {
+            admin,
+            users,
+            apart,
+        };
         keys.audit(&layout, &conf)?;
         Ok((keys, hosts, name))
     }
@@ -822,8 +889,7 @@ impl Host {
             settings.landing = Some(policy);
         }
         if let Some(limits) = s.limits {
-            limits.validate()?;
-            settings.limits = limits;
+            settings.limits = limits.over(settings.limits, self.role)?;
         }
         if let Some(worker) = s.worker.clone() {
             ensure!(
@@ -931,6 +997,17 @@ impl Host {
                     crate::hub::APPLICATIONS.contains(&name),
                     "no staged launch definition"
                 );
+                if crate::hub::APART.contains(&name) {
+                    ensure!(
+                        self.apart(name)?.is_none(),
+                        "{name} has a login of its own here: install {name} FILE"
+                    );
+                    // An agent of this login could read the sign-in's keys.
+                    ensure!(
+                        !input.settings.contains_key("sign_in"),
+                        "a sign-in needs a login under which no agent runs: install {name} FILE"
+                    );
+                }
                 if self.role == Role::Hub {
                     let app = local_service(name, role);
                     crate::plan::check_app(
@@ -1100,6 +1177,52 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stage_changes_the_limits_that_it_names_and_no_others() {
+        let stage = |text: &str, now, role| {
+            toml::from_str::<Figures>(text)
+                .map_err(anyhow::Error::from)
+                .and_then(|f| f.over(now, role))
+        };
+        let first = Limits::default();
+        assert_eq!(
+            (first.store_warn_percent, first.store_fail_percent),
+            (60, 85)
+        );
+        let own = stage("adaptor_seconds=600", first, Role::Seat).unwrap();
+        let own = stage("store_warn_percent=70", own, Role::Hub).unwrap();
+        let own = stage("store_fail_percent=90", own, Role::Hub).unwrap();
+        let wanted = Limits {
+            adaptor_seconds: 600,
+            store_warn_percent: 70,
+            store_fail_percent: 90,
+        };
+        assert_eq!(own, wanted);
+        for bad in [
+            "store_warn_percent=0",
+            "store_warn_percent=90",
+            "store_fail_percent=70",
+            "store_fail_percent=101",
+            "store_fail_percent=-1",
+            "store_warn_percent='60%'",
+            "store_warn_percent=60.5",
+            "store_percent=60",
+        ] {
+            assert!(stage(bad, own, Role::Hub).is_err(), "{bad}");
+        }
+        assert!(stage("store_warn_percent=50", own, Role::Seat).is_err());
+        // What is kept, by this installer and by one from before the store's figures.
+        let kept = toml::to_string(&own).unwrap();
+        assert_eq!(toml::from_str::<Limits>(&kept).unwrap(), own);
+        let before = Limits {
+            adaptor_seconds: 600,
+            ..first
+        };
+        let old = "adaptor_seconds = 600\n";
+        assert_eq!(toml::to_string(&before).unwrap(), old);
+        assert_eq!(toml::from_str::<Limits>(old).unwrap(), before);
+    }
 
     #[test]
     fn a_secret_is_replaced_only_when_told_so() {

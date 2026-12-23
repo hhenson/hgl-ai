@@ -454,6 +454,18 @@ impl FixtureManager {
         self.starts.set(self.starts.get() + 1);
     }
 
+    /// The profile with the port that the running server chose for its monitor.
+    fn monitored(&self) -> Result<Profile> {
+        let mut profile = self.profile.clone();
+        let logs = fs::read_to_string(self.dir.join("nats-server.stderr"))?;
+        let addr = logs
+            .lines()
+            .find_map(|l| l.split_once("Starting http monitor on ").map(|(_, a)| a))
+            .context("monitor")?;
+        profile.monitor = addr.parse::<std::net::SocketAddr>()?.port();
+        Ok(profile)
+    }
+
     /// The running server reads `conf`, with what `launch` changed in its file.
     fn reload(&self, conf: &str) -> Result<()> {
         let hub = self.hub.borrow();
@@ -481,15 +493,11 @@ impl Manager for FixtureManager {
     fn url(&self) -> String {
         self.hub.borrow().as_ref().unwrap().url().into()
     }
+    fn loaded(&self) -> Result<String> {
+        crate::linux::loaded(&self.monitored()?)
+    }
     fn health(&self, paths: &Paths) -> Result<()> {
-        let mut profile = self.profile.clone();
-        let logs = fs::read_to_string(self.dir.join("nats-server.stderr"))?;
-        let addr = logs
-            .lines()
-            .find_map(|l| l.split_once("Starting http monitor on ").map(|(_, a)| a))
-            .context("monitor")?;
-        profile.monitor = addr.parse::<std::net::SocketAddr>()?.port();
-        crate::linux::health(&profile, paths)
+        crate::linux::health(&self.monitored()?, paths)
     }
     fn inspect(&self, paths: &Paths, installed: bool) -> Result<Option<u32>> {
         if installed {
@@ -788,6 +796,7 @@ async fn connection_refusal_survives_context() -> Result<()> {
     let keys = Keys {
         admin: Credential::generate("admin")?,
         users: vec![],
+        apart: vec![],
     };
     let error = keys
         .admin("nats://127.0.0.1:0")
@@ -1041,6 +1050,7 @@ async fn an_established_hub_takes_a_new_identity_and_keeps_the_rest() -> Result<
     let admin = Keys {
         admin,
         users: vec![],
+        apart: vec![],
     };
     {
         let (_, js) = admin.admin(&manager.url()).await?;
@@ -1301,5 +1311,149 @@ async fn a_new_key_reaches_a_running_hub_by_a_reload_and_no_service_is_stopped()
     let next = Plan::build(&p, &paths, &manager.server, &hub::contracts()?)?;
     assert!(!next.joins && next.config_changed);
     assert_ne!(hub::checked_name(&next.conf)?, name);
+    Ok(())
+}
+
+/// hgl-ai#3931: the console's key moves to a login of its own while the services run. It
+/// asks nothing there either, until `ASK_NOTHING` lets it.
+#[tokio::test]
+async fn the_consoles_key_goes_to_its_own_login_and_still_asks_nothing() -> Result<()> {
+    use crate::console::{self, Files, Handover};
+    let (dir, p, paths, server) = setup()?;
+    let manager = FixtureManager::new(&dir, server, &p);
+    run(&p, &manager, Mode::Apply).await?;
+    let creds = paths.root.join("credentials");
+    let earlier = Credential::load("console", &creds.join("console.cred"))?;
+    let conf = || fs::read_to_string(paths.root.join("nats.conf"));
+    let old = conf()?;
+    let clock = || std::sync::Arc::new(hgl_ai_kit::UtcClock);
+    let connect =
+        async |key: &Credential| NatsHub::connect_with(&manager.url(), key, clock()).await;
+    let ask = async |key: &Credential, name: &str| -> Result<_> {
+        let hub = connect(key).await?;
+        let draft = Draft::new(name, serde_json::json!({}));
+        Ok(hub.request(draft, hub.clock().now()).await)
+    };
+    let denied = |answer: &hgl_ai_kit::hub::Result<_>| {
+        matches!(
+            answer,
+            Err::<hgl_ai_kit::Answer, _>(HubError::Denied { .. })
+        )
+    };
+    assert!(denied(&ask(&earlier, "req.lander.land").await?));
+
+    // A service that stays connected all the while, and one that is enabled.
+    let rules = Credential::load("rules", &creds.join("rules.cred"))?;
+    let raw = async_nats::ConnectOptions::new()
+        .nkey(rules.keypair().seed()?)
+        .custom_inbox_prefix(rules.inbox_prefix())
+        .connect(manager.url())
+        .await?;
+    manager.busy.replace(vec!["rules".into()]);
+    enabled(&paths, "rules")?;
+
+    // The console's login makes its key once, and nobody else can read it.
+    let own = dir.path().join("console");
+    DirBuilder::new().mode(0o700).create(&own)?;
+    let key = console::key(&own)?;
+    assert_eq!(console::key(&own)?, key);
+    let file = own.join("console.cred");
+    assert_eq!(file.metadata()?.mode() & 0o7777, 0o600);
+    let given = Credential::load("console", &file)?;
+    assert_eq!(given.public_key(), key);
+
+    // The old console runs under the hub's login, and stops.
+    let runs = std::cell::Cell::new(true);
+    let control = |args: &[&str]| -> Result<String> {
+        Ok(match args[0] {
+            "show" if runs.get() => "active",
+            "show" => "inactive",
+            "disable" => {
+                runs.set(false);
+                ""
+            }
+            _ => "disabled",
+        }
+        .into())
+    };
+    let handover = |key: &str| Handover {
+        login: "page".into(),
+        key: key.into(),
+    };
+    {
+        let host = crate::client::Host::open_at(p.home.clone(), false)?;
+        let seed = given.keypair().seed()?;
+        assert!(console::hand_over(&host, &handover(&seed), control).is_err());
+        assert!(runs.get() && creds.join("console.cred").exists());
+        console::hand_over(&host, &handover(&key), control)?;
+        console::hand_over(&host, &handover(&key), control)?;
+    }
+    assert!(!runs.get() && !creds.join("console.cred").exists());
+
+    let (starts, pid) = (manager.starts.get(), manager.inspect(&paths, false)?);
+    run(&p, &manager, Mode::Prepare).await?;
+    manager.interrupt.set(true);
+    assert!(run(&p, &manager, Mode::Apply).await.is_err());
+    run(&p, &manager, Mode::Apply).await?;
+    run(&p, &manager, Mode::Verify).await?;
+    assert_eq!((manager.reloads.get(), manager.starts.get()), (1, starts));
+    assert_eq!(manager.inspect(&paths, true)?, pid);
+    let connects = &raw.statistics().connects;
+    assert_eq!(connects.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    // The earlier key is nobody's now. The new one reads, and asks nothing.
+    assert!(connect(&earlier).await.is_err());
+    let layout = hub::contracts()?;
+    let console = "console".to_owned();
+    let asks = layout.requests.iter();
+    let asks: Vec<_> = asks.filter(|r| r.senders.contains(&console)).collect();
+    assert!(asks.iter().any(|r| r.name == "req.owner.answer"));
+    for request in asks {
+        let answer = ask(&given, &request.name.replace('*', "rules")).await?;
+        assert!(denied(&answer), "{}: {answer:?}", request.name);
+    }
+
+    // No other line of the hub's file is another one, but its name.
+    let now = conf()?;
+    let others = |conf: &str| -> Vec<String> {
+        let lines = conf.lines().skip(1).filter(|l| !l.ends_with("  # console"));
+        lines.map(str::to_owned).collect()
+    };
+    assert_eq!(others(&now), others(&old));
+    let line = |conf: &str| {
+        conf.lines()
+            .find(|l| l.ends_with("  # console"))
+            .unwrap()
+            .to_owned()
+    };
+    assert!(!line(&now).contains("req.lander.land") && !line(&old).contains("req.lander.land"));
+
+    // Its settings, where only it reads them, and its key on the hub.
+    let files = Files {
+        url: manager.url(),
+        settings: toml::from_str("port = 900\n[sign_in]\nusers = []")?,
+    };
+    console::files(&own, &files).await?;
+    assert_eq!(own.join("host.toml").metadata()?.mode() & 0o7777, 0o600);
+    assert_eq!(own.join("sign-in").metadata()?.mode() & 0o7777, 0o700);
+
+    // The installer's other commands take the hub as it is now. A lost key is made anew.
+    {
+        let host = crate::client::Host::open_at(p.home.clone(), false)?;
+        let settings =
+            crate::client::Settings::bootstrap(&p.host, &p.account, &hub::endpoint(&now)?);
+        let (keys, _, _) = host.audit(&settings)?;
+        assert_eq!(keys.apart, [("console".to_owned(), key.clone())]);
+        assert_eq!(crate::components::apart(&host), ["console"]);
+        fs::remove_file(&file)?;
+        assert!(console::files(&own, &files).await.is_err());
+        let again = console::key(&own)?;
+        assert_ne!(again, key);
+        console::hand_over(&host, &handover(&again), control)?;
+    }
+    run(&p, &manager, Mode::Apply).await?;
+    console::files(&own, &files).await?;
+    assert!(connect(&given).await.is_err());
+    assert_eq!((manager.reloads.get(), manager.starts.get()), (2, starts));
     Ok(())
 }

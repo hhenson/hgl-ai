@@ -436,14 +436,17 @@ Before such an event is published, each document it concerns gets a new
 `refreshing`. If the hub does not take that write, the event is not
 published and the delivery fails. No result is committed until the event
 and its cursor are saved, also on recovery. A binding is held in the same
-way from before it is saved.
+way from before it is saved. If that save fails or its answer is lost, the
+next attempt asks the hub whether the binding is there, and the next Ready
+holds the document again.
 
 `through` is the tail of EVT, asked of the hub before the first read of
 the forge in each attempt.
 
 The PR is read again at the end. If its head, latest push, base branch or
 commit, revision, labels or state moved, nothing is committed and the
-attempt begins again. The visit is `unknown` if the published cursor and
+attempt begins again. So it does if the last look at the PR's timeline has a label
+record that the first had not. The visit is `unknown` if the published cursor and
 the forge's own records do not agree on it. A fork PR's visit is unknown
 too. Only the forge's `closed` closes a PR. One that is not found, or that
 names another base repository, is not readable.
@@ -463,6 +466,14 @@ partial reads, discarded attempts and restarts:
 - Every read that shows a label counts, also of the issue or PR itself.
   An event that shows a label is published only after the documents that
   name the issue have its row.
+- Label records count too from the timelines that are read for the closing set,
+  and from the PR's own at the start and the end of the attempt. Where a closing
+  issue then cannot be read, they are kept under the name that the PR gives it.
+- An issue out of the set that still shows a label is a new sighting, with an
+  order from its timeline.
+- A label that an event shows during an attempt on an issue that the attempt
+  finds only later counts too. This one is in memory alone until an attempt finds
+  the issue: no document names it before, so a stop until then loses the sighting.
 - A signed webhook of any kind counts with the labels it came with. They are
   written before the forge is read again for it, also if that read shows
   none, fails, or nothing is published. If the label went in the meantime,
@@ -499,11 +510,13 @@ attempt is made again after `retry_s`. A result that leaves less than
 16 KiB below the kit's document limit is not committed. The document stays
 `refreshing` with the previous result, and those who asked are refused. A
 row of `seen` that does not fit is left out. `whole` is then false, and
-`seen.from` is the greatest `from` left out.
+`seen.from` is the greatest `from` left out. A subject with an earlier removal by
+the owner is `unknown` in that same result.
 
 `req.forge.refresh-risk` asks for a fresh attempt. It publishes no event.
 The service goes on while the forge is read, and one attempt can answer
-several requests. Each answer is kept in `doc.forge.refreshed.<id>` until
+several requests. One whose `until` has passed is dropped and gives the PR no
+priority any more. Each answer is kept in `doc.forge.refreshed.<id>` until
 the request's `until`, and then removed. One that has no `until` is removed
 at the next start. The risk document is deleted once
 the PR is closed and the task's issue is closed or no task is bound.
@@ -512,9 +525,13 @@ the PR is closed and the task's issue is closed or no task is bound.
 [forge.risk]
 references = 64  # the most issues a PR's texts may name
 retry_s = 30     # the wait after a read that failed
+hub_retry_s = 1  # the wait before a hub call within a refresh or an answer is made again
+asks = 64        # the most requests that one refresh answers; at most 64
+result_bytes = 1097728  # the most bytes of a document with a result; at most this
 ```
 
-Both are read from the host file again at each attempt. A bad value
+A document that is larger than a new `result_bytes` can still be marked
+`refreshing`. All are read from the host file again at each attempt. A bad value
 changes nothing: the last good ones stay in force. The health check `risk`
 shows them, with what is wrong and the first PR without evidence.
 
@@ -672,8 +689,9 @@ The reason for a refusal reaches the lander from `pre-receive`. If a change come
 after that check, it is certain only in the forge's log.
 
 Limits:
-- The hub has no `receiver` identity yet. Its contract file is a change of its
-  own, and live landing stays closed until then.
+- `contracts/receiver/hub.toml` defines the `receiver` identity and its rights. Each
+  hub must also have its key deployed (`units/install/README.md`). Live landing stays
+  closed until then.
 - Event subjects name no repository. An event of any other task on a bound
   subject refuses the attempt, and the lander tries again.
 - If a process that holds the locks is killed (SIGKILL) between the check and
