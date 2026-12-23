@@ -1,0 +1,192 @@
+//! The end of a task gives its room to the ones that were refused for want
+//! of it, which have no event of their own (#3407).
+use super::*;
+
+const FIRST: u64 = 2385;
+
+/// Label another task. State has its row before the event is given.
+async fn label(p: &Player, m: &Message, seq: u64, (repo, issue): (&str, u64)) -> Message {
+    let mut m = m.clone();
+    m.place.seq = seq;
+    m.env.id = format!("labelled-{issue}");
+    m.body["number"] = json!(issue);
+    m.env.about.as_mut().unwrap().repo = Some(repo.into());
+    let state = p.connect("state");
+    let first = state.doc_get("doc.state.task.ready").await.unwrap();
+    let mut row = first.unwrap().value;
+    row["repo"] = json!(repo);
+    row["issue"] = json!(issue);
+    row["folded"] = json!({"place":seq,"id":m.env.id});
+    let key = format!("doc.state.task.{repo}.{issue}");
+    state.doc_create(&key, row).await.unwrap();
+    m
+}
+
+fn end(m: &Message, seq: u64, landed: bool) -> Message {
+    let mut end = m.clone();
+    end.place.seq = seq;
+    end.env.id = format!("end-of-first-{seq}");
+    if landed {
+        let e = example("lander/evt.lander.landed.v1.examples/ok/by-rules.json");
+        end.env.kind = "evt.lander.landed".into();
+        end.env.sender = "lander".into();
+        end.body = e["body"].clone();
+        let about = end.env.about.as_mut().unwrap();
+        about.issue = Some(FIRST);
+        about.head = Some("0e9d8c7b6a5f4e3d2c1b0a99887766554433221f".into());
+    } else {
+        end.body = json!({"kind":"issue-closed","number":FIRST,
+            "closed_at":"2026-12-18T10:00:00Z"});
+    }
+    end
+}
+
+/// The tasks that were given to a worker, in order.
+fn assigned(p: &Player) -> Vec<u64> {
+    let sent = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+    sent.filter(|m| m.env.kind == "note.assign")
+        .map(|m| m.env.about.unwrap().issue.unwrap())
+        .collect()
+}
+fn parked(p: &Player) -> usize {
+    let sent = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+    sent.filter(|m| m.body["action"] == "park").count()
+}
+
+/// N is 1: the first task has its worker, and two more were refused.
+async fn full() -> (Player, UnitToml, Ctx, Message) {
+    full_with("hgl-ai").await
+}
+
+/// The last one, 66, is of this repository.
+async fn full_with(repo: &str) -> (Player, UnitToml, Ctx, Message) {
+    let (p, unit, ctx, m) = setup().await;
+    assert_eq!(m.body["number"], FIRST);
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(1);
+        // Either family can review, so N alone is short.
+        let offers = r["mix"][0]["models"].clone();
+        for row in r["mix"].as_array_mut().unwrap() {
+            row["models"] = offers.clone();
+        }
+        r["dispatch_hold"]["holds"] = json!([]);
+        for a in r["accounts"].as_object_mut().unwrap().values_mut() {
+            a["workers"] = json!(9);
+            a.as_object_mut().unwrap().remove("models");
+        }
+    })
+    .await;
+    let answering = p.answer_requests(&unit).await;
+    let others = [
+        label(&p, &m, 2, ("hgl-ai", 77)).await,
+        label(&p, &m, 3, (repo, 66)).await,
+    ];
+    for m in [&m, &others[0], &others[1]] {
+        assert_eq!(dispatch().handle(&ctx, m).await, Handled::Done);
+    }
+    assert_eq!((assigned(&p), parked(&p)), (vec![FIRST], 2));
+    assert!(answering.findings().is_empty());
+    (p, unit, ctx, m)
+}
+
+#[tokio::test]
+async fn an_end_admits_the_task_that_has_waited_longest() {
+    for landed in [true, false] {
+        let (mut p, unit, ctx, m) = full().await;
+        let answering = p.answer_requests(&unit).await;
+        let end = end(&m, 9, landed);
+        assert_eq!(dispatch().handle(&ctx, &end).await, Handled::Done);
+        assert_eq!(assigned(&p), [FIRST, 77]);
+        // The third still waits, and its refusal is not said again.
+        let before = p.hub.stored().len();
+        assert_eq!(dispatch().handle(&ctx, &end).await, Handled::Done);
+        assert_eq!(p.hub.stored().len(), before);
+        // More room by the rules is room too.
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["tasks_in_hand"] = json!(2);
+        })
+        .await;
+        let e = example("rules/evt.rules.changed.v1.examples/ok/set.json");
+        let e = serde_json::to_vec(&e).unwrap();
+        let changed = Message::decode(&e, Place::new("EVT", 10)).unwrap();
+        assert_eq!(dispatch().handle(&ctx, &changed).await, Handled::Done);
+        assert_eq!(assigned(&p), [FIRST, 77, 66]);
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn one_end_can_admit_several_in_label_order() {
+    let (p, unit, ctx, m) = full().await;
+    let answering = p.answer_requests(&unit).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(2);
+    })
+    .await;
+    let end = end(&m, 9, true);
+    assert_eq!(dispatch().handle(&ctx, &end).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST, 77, 66]);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_cut_while_the_room_is_filled_admits_one_task_once() {
+    let mut cuts = 0;
+    for point in [
+        "doc.coordinator.pool",
+        "evt.coordinator.decision",
+        "req.bridge.bind",
+        "note.worker.impl.hgl-ai.77",
+    ] {
+        for after in 0.. {
+            let (p, unit, ctx, m) = full().await;
+            let answering = p.answer_requests(&unit).await;
+            let end = end(&m, 9, true);
+            p.hub.cut(point, after);
+            let first = dispatch().handle(&ctx, &end).await;
+            if first == Handled::Done {
+                break;
+            }
+            cuts += 1;
+            assert!(matches!(first, Handled::Stuck(_)), "{point} {after}");
+            assert_eq!(dispatch().handle(&ctx, &end).await, Handled::Done);
+            assert_eq!(assigned(&p), [FIRST, 77], "{point} {after}");
+            assert!(answering.findings().is_empty());
+        }
+    }
+    assert!(cuts >= 6, "{cuts}");
+}
+
+#[tokio::test]
+async fn a_bridge_that_refuses_the_freed_room_leaves_it_to_the_next_task() {
+    let (mut p, unit, ctx, m) = full().await;
+    p.fixtures = p
+        .fixtures
+        .reply("req.bridge.bind.v1", Reply::refused("tree in use"));
+    let answering = p.answer_requests(&unit).await;
+    let first = end(&m, 9, true);
+    assert_eq!(dispatch().handle(&ctx, &first).await, Handled::Done);
+    // Both were tried and each refusal is on record.
+    assert_eq!((assigned(&p), parked(&p)), (vec![FIRST], 4));
+    drop(answering);
+    p.fixtures = p.fixtures.reply("req.bridge.bind.v1", Reply::done());
+    let _answering = p.answer_requests(&unit).await;
+    let again = end(&m, 10, true);
+    assert_eq!(dispatch().handle(&ctx, &again).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST, 77]);
+}
+
+#[tokio::test]
+async fn the_owners_priority_goes_before_the_longest_wait() {
+    let (p, unit, ctx, m) = full_with("demo").await;
+    let answering = p.answer_requests(&unit).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["queue_priority"] = json!(["demo"]);
+    })
+    .await;
+    let end = end(&m, 9, true);
+    assert_eq!(dispatch().handle(&ctx, &end).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST, 66]);
+    assert!(answering.findings().is_empty());
+}

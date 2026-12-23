@@ -87,6 +87,20 @@ pub(crate) async fn sent_back(hub: &dyn Hub, task: &Task, ready: u64, order: &st
     once(hub, task, id, ready, "ready-review", "park", reason).await
 }
 
+/// Report a landing that the forge's own account of the PR contradicts.
+pub(crate) async fn unlanded(hub: &dyn Hub, task: &Task, place: u64, why: &str) -> Result<()> {
+    let id = format!("unlanded-{place}-{}", crate::review::scope(task));
+    let reason = format!("landing at EVT {place} does not end the task: {why}");
+    once(hub, task, id, place, "task-end", "park", reason).await
+}
+
+/// Report that the bridge refused a worker for the room that an event made.
+pub(crate) async fn unassigned(hub: &dyn Hub, task: &Task, at: u64, why: &str) -> Result<()> {
+    let id = format!("unassigned-{at}-{}", crate::review::scope(task));
+    let reason = format!("bind refused: {why}");
+    once(hub, task, id, at, "queue-assign", "park", reason).await
+}
+
 /// Report a proof that earns no credit because its history is incomplete.
 pub(crate) async fn unproved(
     hub: &dyn Hub,

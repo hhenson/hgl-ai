@@ -208,22 +208,6 @@ impl Played {
         place
     }
 
-    /// Label it once more while the program runs and nothing else happens:
-    /// the state unit's row is there before the event that it folded.
-    async fn label_again(&self, live: &LaidOut, issue: u64) {
-        let events = live.admin().get_stream(EVENTS).await.unwrap();
-        let place = events.get_info().await.unwrap().state.last_sequence + 1;
-        let id = format!("labelled-again-{issue}");
-        let key = format!("doc.state.task.hgl-ai.{issue}");
-        let mut task = self.state.doc_get(&key).await.unwrap().unwrap();
-        task.value["folded"] = json!({"place":place,"id":id});
-        self.state
-            .doc_update(&key, task.value, task.revision)
-            .await
-            .unwrap();
-        assert_eq!(self.issue(&id, labelled(issue)).await, place);
-    }
-
     async fn land(&self, id: &str) -> u64 {
         let e = example("lander/evt.lander.landed.v1.examples/ok/by-rules");
         let mut about: About = serde_json::from_value(e["env"]["about"].clone()).unwrap();
@@ -568,8 +552,8 @@ async fn the_built_program_takes_a_task_from_ready_through_a_send_back_to_its_la
     for seat in [&author, &reviewer] {
         played.notes(seat, &["note.landed"]).await;
     }
-    // Only now is there a place for the second task.
-    played.label_again(&live, SECOND).await;
+    // Only now is there a place for the second task, which has no event of
+    // its own to take it by (#3407).
     let second = played.bind(&mut binds).await;
     assert!(matches!(second, Seat::Worker { issue: SECOND, .. }));
     played.notes(&second, &["note.assign"]).await;
@@ -668,4 +652,31 @@ async fn the_built_program_goes_on_while_the_lander_does_not_answer() {
     let hub = live.connect("coordinator", clock).await.unwrap();
     let mut waits = hub.doc_watch("doc.coordinator.asks").await.unwrap();
     while waits.next().await.unwrap().unwrap().value["asks"] != json!([]) {}
+}
+
+/// The kit gives the merge only once the landing is done with, and the
+/// landing can come first (#3407).
+#[tokio::test]
+async fn the_built_program_keeps_a_landing_that_comes_before_its_merge() {
+    let (_live, played, _dir, settings) = rig(|_| ()).await;
+    let mut binds = played.bridge.requests("bridge").await.unwrap();
+    // N is 1: the second task waits for the end of the first.
+    played.label(FIRST).await;
+    played.label(SECOND).await;
+    let _program = Program::start(&settings);
+    let author = played.bind(&mut binds).await;
+    played.notes(&author, &["note.assign"]).await;
+    let forge = async |name: &str, head: &str| {
+        let body = example(&format!("forge/evt.forge.pr.v1.examples/ok/{name}"))["body"].clone();
+        let event = Draft::new("evt.forge.pr", body).id(name).about(at(head));
+        played.forge.publish(event).await.unwrap();
+    };
+    forge("opened-with-files", HEAD).await;
+    let merge = example("lander/evt.lander.landed.v1.examples/ok/by-rules")["body"].clone();
+    let landed = Draft::new("evt.lander.landed", merge).id("landed");
+    played.lander.publish(landed.about(at(NEXT))).await.unwrap();
+    forge("merged", NEXT).await;
+    played.notes(&author, &["note.landed"]).await;
+    let second = played.bind(&mut binds).await;
+    assert!(matches!(second, Seat::Worker { issue: SECOND, .. }));
 }

@@ -36,7 +36,13 @@ the change.
 An issue label change supplies the class. If the queue has folded later
 events, the coordinator checks the task timeline and reads intervening
 issue events for the latest labels. Missing evidence leaves the trigger
-for redelivery. State slots and open pull requests count toward the repository
+for redelivery.
+
+A task that is refused, as for `tasks_in_hand` or the repository cap, has no
+later event of its own. So the end of any task, and a change of the rules,
+offers the room to those that wait: by `queue_priority`, then by label place,
+until N is full (#3407). Only one that gets a worker, or that the bridge
+refuses, has a new decision. State slots and open pull requests count toward the repository
 cap. Bridge bindings and live reservations supply the pool counts.
 
 The revision of `doc.coordinator.pool` serializes admission. It holds live
@@ -257,7 +263,8 @@ topic the task is. Both get the note first, then the decision that names
 it. A control seat's topic never starts an implementor. A pin worker is
 never told. Its failure starts an implementor through the usual admission,
 where only the pin update's own PR and slot are left out. A review bind that
-is still open is settled first, so that its reviewer counts. The order is
+is still open is settled first, so that its reviewer counts. If the bridge
+wrote it, its decision goes on record, though no request follows. The order is
 bind, decision, note, and the pin's binding stays. With no room one `park`
 decision gives the reason, and each later event that routes the task tries
 again. A bind that came too late, or whose number was made void, is picked
@@ -311,12 +318,13 @@ gate do not release it.
 Save the step with its one request id, publish its decision, then ask. Check
 the rules and the row again before every request. Wait `land_ask_seconds` for
 the reply, but let the lander take the ask for 14 days. A lost reply is asked
-for again under the same id, which the lander takes once. The step never
-changes that id (#3310). The hub takes a repeat for sent already only for a
+for again under the same id, which the lander takes once. The step keeps
+that id (#3310). The hub takes a repeat for sent already only for a
 day, so a later try is a new message, and it can meet the kept refusal of an
 earlier try that came late. That refusal does not end the ask: the lander can
 still take the later try, and a second id beside it could undo a drop. Any
-other refusal goes to the controller.
+other refusal goes to the controller, unless the lander marks it to be asked
+again (below).
 
 A lander that does not answer holds back only the asks (#3407). The step
 stays at `Asking` and the event is done, so other tasks go on. The next ask
@@ -329,6 +337,13 @@ the ask is taken up when it comes. An ended ask that is still in the lander's
 queue, and the kept refusal of a late try, wait in the same list and hold back
 no other change. The health check `land-asks` warns while a lander does not
 answer, with the time since when and that of the next try.
+
+A refusal marked `"value": {"again": true}` is a fault of the lander, such as
+a write that failed, and says nothing of the change (#3407). Nobody is told.
+The ask waits in that list and holds back no other change. The lander did not
+take it and keeps its answer to the id, so the next try has a new one. A drop
+meanwhile still holds, since the lander keeps that too (#3384). From the
+second such answer in a row `land-asks` warns.
 
 If `doc.lander.queue.<repo>` already lists the change for this task, adopt
 that request in the step's first save, before anything is sent: a drop can
@@ -414,8 +429,12 @@ A task ends once, by the first of these:
   as for a merge by the owner's hand, ends the task that the PR was proved
   to belong to. One that names another task, another PR or another head than
   the forge's merge is refused. One for a head that the forge has not yet
-  stated waits for it, and so does one that names no PR and has the head of
-  a PR that gave way to another.
+  stated is kept in the row, and so is one that names no PR and has the head
+  of a PR that gave way to another. The event is done, since the kit gives the
+  forge's own only after it (#3407). The task's `park` decision says that it
+  waits, and no review or landing goes out. The forge's event then ends the
+  task by the landing at its own place. If the merge contradicts the landing,
+  one `task-end` `park` says so.
 - Its issue is closed and no landing can follow: each of its PRs, if it has
   any, closed without a merge and is not open again. While one is open or
   merged the task waits, and its `park` decision says for what. Only the

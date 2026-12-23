@@ -117,7 +117,12 @@ async fn a_pin_takeover_settles_the_reviewers_lost_bind_first() {
         let sent = binds(&p);
         assert_eq!(sent[1].body["void"], true, "won {won}");
         assert_eq!(sent[1].body["worker"], first.body["worker"]);
+        // A reviewer that is bound is on record, though it gets no request.
+        let bound = decisions(&p, "review");
+        assert_eq!(bound.len(), usize::from(won));
         if won {
+            assert_eq!(bound[0].env.id, first.body["step"]);
+            assert_eq!(bound[0].body["binding"]["worker"], first.body["worker"]);
             // Its reviewer shares the implementor's family, so nobody starts.
             assert_eq!(sent.len(), 2);
             assert_eq!(told(&p), (0, 0));

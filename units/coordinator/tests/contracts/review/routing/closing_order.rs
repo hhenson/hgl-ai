@@ -41,10 +41,7 @@ async fn both_ways(events: [Message; 2], check: impl AsyncFn(&Player, &Ctx)) {
 #[tokio::test]
 async fn only_the_landing_of_the_head_that_merged_ends_the_task() {
     let (p, _, ctx, _) = setup_route(19, true, false).await;
-    // The forge has not yet stated this head, so the record waits for it.
-    let landing = at(landed(20, Some(12), Some(40)), NEXT);
-    let early = service().handle(&ctx, &landing).await;
-    assert!(matches!(early, Handled::Stuck(_)), "{early:?}");
+    let landing = at(landed(26, Some(12), Some(40)), NEXT);
     refused(&ctx, &landed(21, Some(12), Some(77))).await;
     play(&ctx, &at(pull(22, 40, "pull-request-merged"), NEXT)).await;
     for wrong in [
@@ -59,6 +56,111 @@ async fn only_the_landing_of_the_head_that_merged_ends_the_task() {
     play(&ctx, &landing).await;
     assert!(ended(&ctx).await);
     assert_eq!(told(&p, "note.landed").len(), 1);
+}
+
+/// Why the ends of tasks were put off or refused.
+fn unlanded(p: &Player) -> Vec<String> {
+    let mut found = decisions(p, "park");
+    found.retain(|m| m.body["rule"] == "task-end");
+    let why = |m: &Message| m.body["reason"].as_str().unwrap().to_owned();
+    found.iter().map(why).collect()
+}
+
+/// The kit gives the forge's event only once the landing is done with, so
+/// the landing cannot wait for it as an error (#3407).
+#[tokio::test]
+async fn a_landing_is_kept_until_the_forge_states_its_head() {
+    let landing = at(landed(20, Some(12), Some(40)), NEXT);
+    let merged = at(pull(23, 40, "pull-request-merged"), NEXT);
+    for (states, cut) in [
+        (merged.clone(), None),
+        (pr(23, "synchronized", NEXT, Some(12)), None),
+        (merged.clone(), Some(0)),
+        (merged, Some(1)),
+    ] {
+        let (mut p, unit, ctx, m) = setup_route(19, true, false).await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &landing).await;
+        assert!(!ended(&ctx).await);
+        let why = one(&ctx).await.choice.unwrap_err();
+        assert!(why.starts_with("landed, waiting for the forge"), "{why}");
+        assert!(wait(&p).contains(&why));
+        // The row's own head has landed or never will: ask for no review.
+        play(&ctx, &m).await;
+        play(&ctx, &changed(22)).await;
+        assert!(asks(&p).is_empty());
+        if let Some(after) = cut {
+            p.hub.cut("doc.coordinator.pool", after);
+            let first = service().handle(&ctx, &states).await;
+            assert!(matches!(first, Handled::Stuck(_)), "{first:?}");
+        }
+        play(&ctx, &states).await;
+        assert!(ended(&ctx).await);
+        assert_eq!(told(&p, "note.landed").len(), 1);
+        let end = decisions(&p, "landed");
+        assert_eq!((end.len(), &end[0].body["trigger"]), (1, &json!(20)));
+        let calls = p.hub.sent_calls();
+        play(&ctx, &landing).await;
+        play(&ctx, &states).await;
+        assert_eq!(p.hub.sent_calls(), calls);
+        assert!(unlanded(&p).is_empty());
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn a_kept_landing_that_the_merge_contradicts_is_refused_and_told() {
+    let (p, _, ctx, _) = setup_route(19, true, false).await;
+    play(&ctx, &at(landed(20, Some(12), Some(40)), NEXT)).await;
+    play(&ctx, &pull(21, 40, "pull-request-merged")).await;
+    assert!(!ended(&ctx).await);
+    let why = unlanded(&p);
+    assert_eq!(why.len(), 1);
+    assert!(why[0].contains("EVT 20") && why[0].contains("another head"));
+    // The row says what it waits for now, and the right record ends it.
+    let waits = one(&ctx).await.choice.unwrap_err();
+    assert!(waits.contains("the lander's record"), "{waits}");
+    play(&ctx, &landed(22, Some(12), Some(40))).await;
+    assert!(ended(&ctx).await);
+    assert_eq!(told(&p, "note.landed").len(), 1);
+}
+
+#[tokio::test]
+async fn a_second_open_pr_can_state_the_landed_head() {
+    let (p, _, ctx, _) = setup_route(19, true, false).await;
+    refused(&ctx, &second(pr(20, "opened-with-files", HEAD, Some(12)))).await;
+    play(&ctx, &at(landed(21, Some(12), Some(41)), NEXT)).await;
+    assert!(!ended(&ctx).await);
+    // Two open PRs are refused, unless this one's landing is known.
+    play(&ctx, &second(pr(22, "synchronized", NEXT, Some(12)))).await;
+    assert!(ended(&ctx).await);
+    assert_eq!(told(&p, "note.landed").len(), 1);
+}
+
+#[tokio::test]
+async fn an_issue_opened_again_while_its_landing_was_kept_starts_anew() {
+    for cut in [None, Some(1), Some(2)] {
+        let (p, _, ctx, _) = setup_route(19, true, false).await;
+        play(&ctx, &at(landed(20, Some(12), Some(40)), NEXT)).await;
+        play(&ctx, &issue(21, "issue-closed")).await;
+        play(&ctx, &issue(22, "issue-opened")).await;
+        assert!(!ended(&ctx).await);
+        let merged = at(pull(23, 40, "pull-request-merged"), NEXT);
+        if let Some(after) = cut {
+            p.hub.cut("doc.coordinator.pool", after);
+            let first = service().handle(&ctx, &merged).await;
+            assert!(matches!(first, Handled::Stuck(_)), "{first:?}");
+        }
+        play(&ctx, &merged).await;
+        assert_eq!(told(&p, "note.landed").len(), 1);
+        assert_eq!(decisions(&p, "landed").len(), 1);
+        // The new lifetime ends by its own closure.
+        assert!(!ended(&ctx).await);
+        play(&ctx, &issue(24, "issue-closed")).await;
+        assert!(ended(&ctx).await);
+        assert_eq!(decisions(&p, "closed").len(), 1);
+    }
 }
 
 #[tokio::test]
@@ -178,14 +280,12 @@ async fn a_landing_reaches_only_the_seats_that_have_no_note_yet() {
 async fn a_landing_after_the_end_still_needs_the_head_that_merged() {
     let (p, _, ctx, _) = setup_route(19, true, false).await;
     end_closed(&ctx).await;
-    let landing = at(landed(23, Some(12), Some(40)), NEXT);
     // The forge has yet to state a merge at this head.
-    let early = service().handle(&ctx, &landing).await;
-    assert!(matches!(early, Handled::Stuck(_)), "{early:?}");
-    play(&ctx, &at(pull(22, 40, "pull-request-merged"), NEXT)).await;
-    refused(&ctx, &landed(24, Some(12), Some(40))).await;
+    play(&ctx, &at(landed(23, Some(12), Some(40)), NEXT)).await;
     assert!(decisions(&p, "landed").is_empty());
-    play(&ctx, &landing).await;
+    let other = "c".repeat(40);
+    play(&ctx, &at(landed(24, Some(12), Some(40)), &other)).await;
+    play(&ctx, &at(pull(25, 40, "pull-request-merged"), NEXT)).await;
     let said = decisions(&p, "landed");
     assert_eq!(said.len(), 1);
     let about = said[0].env.about.as_ref().unwrap();
@@ -198,8 +298,8 @@ async fn a_landing_that_names_no_pr_is_not_of_one_that_gave_way() {
     play(&ctx, &pull(20, 40, "pull-request-closed")).await;
     play(&ctx, &second(pr(21, "opened-with-files", NEXT, Some(12)))).await;
     let wrong = landed(22, Some(12), None);
-    let early = service().handle(&ctx, &wrong).await;
-    assert!(matches!(early, Handled::Stuck(_)), "{early:?}");
+    play(&ctx, &wrong).await;
+    assert!(!ended(&ctx).await);
     play(&ctx, &at(pull(23, 41, "pull-request-merged"), NEXT)).await;
     refused(&ctx, &wrong).await;
     assert!(!ended(&ctx).await);
