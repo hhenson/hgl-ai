@@ -847,7 +847,7 @@ async fn task_and_recipe_fetch_share_a_capped_tree_clone() {
     std::thread::scope(|scope| {
         let activate = scope.spawn(|| {
             start.wait();
-            lane.refresh_recipe("demo").unwrap();
+            lane.refresh_recipe("hgl-ai", "demo").unwrap();
         });
         start.wait();
         lane.take(&record, &Default::default()).unwrap();
@@ -1066,7 +1066,7 @@ async fn tree_is_not_asked_to_change_a_checkout_that_is_not_proven_free() {
     assert!(take(&record).is_err() && !asked("make"));
     list(json!([]));
     refused(take(&copy));
-    refused(lane.refresh_recipe("demo"));
+    refused(lane.refresh_recipe("hgl-ai", "demo"));
     list(json!([at]));
     refused(lane.remove_ended_place(key));
     refused(crate::service::Admin::remove_place(lane, key).map(|_| ()));

@@ -125,8 +125,12 @@ impl Admin for Played {
             "deregistered":true,"trees":[],"marked":true}),
         )
     }
-    fn refresh(&self, unit: &str) -> Result<()> {
-        ensure!(unit == "builder", "unknown unit");
+    fn refresh(&self, repo: &str, unit: &str) -> Result<()> {
+        // Every unit of these examples is the builder but the one of a whole repository.
+        ensure!(
+            (repo, unit) == ("hgl-ai", "builder") || unit == "repository",
+            "unknown unit"
+        );
         Ok(())
     }
 }

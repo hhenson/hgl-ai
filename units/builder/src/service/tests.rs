@@ -171,8 +171,8 @@ impl Admin for Activation {
     fn remove_place(&self, key: &str) -> Result<Value> {
         Ok(json!({"key":key,"marked":true}))
     }
-    fn refresh(&self, unit: &str) -> Result<()> {
-        assert_eq!(unit, "demo");
+    fn refresh(&self, repo: &str, unit: &str) -> Result<()> {
+        assert_eq!((repo, unit), ("hgl-ai", "demo"));
         Ok(())
     }
 }
@@ -454,7 +454,7 @@ async fn an_activation_during_a_main_build_leaves_its_end_answerable() {
     assert_eq!(ended["not_run_cause"], "ended", "{ended}");
     worker.drained().await;
     let done = way(activate).await.unwrap();
-    assert_eq!(done.after, Some(json!({"unit":"demo"})));
+    assert_eq!(done.after, Some(json!({"repo":"hgl-ai","unit":"demo"})));
 }
 
 #[tokio::test(start_paused = true)]

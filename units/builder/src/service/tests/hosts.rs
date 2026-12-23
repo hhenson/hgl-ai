@@ -13,6 +13,7 @@ use crate::integration::examples;
 #[path = "../../../tests/support/examples.rs"]
 mod examples;
 mod placement;
+mod repository;
 
 const RECIPE: &str = "repo='demo'\nunit='demo'\n[[step]]\nname='lint'\nrun='true'\n";
 const LINUX: &str = "host-a";
@@ -59,8 +60,8 @@ impl Site {
         .on_platform(serde_json::from_value(here["platform"].clone()).unwrap());
         lane.exec = Arc::new(local.recorded().unwrap());
         lane.arch = here["arch"].as_str().unwrap().into();
-        fs::create_dir(lane.cfg.root.join("placement")).unwrap();
-        fs::write(lane.cfg.root.join("placement/demo"), RECIPE).unwrap();
+        fs::create_dir_all(lane.cfg.installed_recipes("demo")).unwrap();
+        fs::write(lane.cfg.installed_recipes("demo").join("demo"), RECIPE).unwrap();
         sign(h.as_ref(), host).await;
         Self {
             h,
@@ -282,7 +283,7 @@ async fn placement_combines_pins_cpu_sdk_load_and_change_affinity() {
     assert_eq!(select(b.clone()).await.as_deref(), Some(MAC));
     b.as_object_mut().unwrap().remove("arch");
     fs::write(
-        worker.lane.cfg.root.join("placement/demo"),
+        worker.lane.cfg.installed_recipes("demo").join("demo"),
         format!("{RECIPE}needs=['sdk:compiler']\n"),
     )
     .unwrap();
@@ -297,7 +298,11 @@ async fn placement_combines_pins_cpu_sdk_load_and_change_affinity() {
             .is_err()
     );
     b.as_object_mut().unwrap().remove("host");
-    fs::write(worker.lane.cfg.root.join("placement/demo"), RECIPE).unwrap();
+    fs::write(
+        worker.lane.cfg.installed_recipes("demo").join("demo"),
+        RECIPE,
+    )
+    .unwrap();
     assert_eq!(select(b.clone()).await.as_deref(), Some(MAC));
     b.as_object_mut().unwrap().remove("tree");
     b.as_object_mut().unwrap().remove("platform");
@@ -561,7 +566,8 @@ async fn a_different_revision_cannot_veto_a_new_step_or_landed_platform() {
     assert_eq!(select(body.clone()).await.as_deref(), Some(LINUX));
     let placement = site.worker.lane.cfg.root.join("placement");
     let stale = format!("{RECIPE}platforms=['macos']\n");
-    fs::write(placement.join("demo"), &stale).unwrap();
+    let installed = site.worker.lane.cfg.installed_recipes("demo");
+    fs::write(installed.join("demo"), &stale).unwrap();
     let mut artifact = ready(SECOND).body;
     artifact["purpose"] = "artifact".into();
     assert_eq!(select(artifact.clone()).await.as_deref(), Some(LINUX));
@@ -631,7 +637,7 @@ async fn release_follows_complete_inputs_even_on_a_draining_peer() {
     let pair = second_linux(&other, &linux).await;
     let dir = pair.lane.cfg.root.join("placement");
     fs::write(
-        dir.join("release"),
+        pair.lane.cfg.installed_recipes("demo").join("release"),
         RECIPE.replace("unit='demo'", "unit='release'"),
     )
     .unwrap();
@@ -815,7 +821,7 @@ mod execution {
             .unwrap();
         fs::remove_dir(&local).unwrap();
         for worker in [&pair, &linux.worker] {
-            worker.lane.refresh_recipe("release").unwrap();
+            worker.lane.refresh_recipe("demo", "release").unwrap();
         }
         assert_eq!(
             pair.select(other.h.as_ref(), &b, None, None)
@@ -1334,7 +1340,15 @@ mod execution {
         let head = git(repo.path(), &["rev-parse", "HEAD"]);
         let (memory, _) = fleet();
         let site = Site::new(&memory, LINUX).await;
-        fs::write(site.worker.lane.cfg.root.join("placement/demo"), &recipe).unwrap();
+        fs::write(
+            site.worker
+                .lane
+                .cfg
+                .installed_recipes("hgl-ai")
+                .join("demo"),
+            &recipe,
+        )
+        .unwrap();
         site.checkout_for(repo.path(), "hgl-ai", false);
         let h = site.h.as_ref();
         let mut event = landed(&head);

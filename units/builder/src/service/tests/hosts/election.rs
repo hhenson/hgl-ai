@@ -208,7 +208,7 @@ async fn shared_consumer_uses_peers_exact_revision_for_sdk_placement() {
     let current = linux_worker(&b, "two", "one").await;
     a.control("draining").await;
     fs::write(
-        old.lane.cfg.root.join("placement/demo"),
+        old.lane.cfg.installed_recipes("demo").join("demo"),
         format!("{RECIPE}needs=['sdk:two']\n"),
     )
     .unwrap();

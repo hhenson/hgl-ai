@@ -4,7 +4,7 @@ use super::*;
 
 pub trait Admin: Send + Sync + 'static {
     fn remove_place(&self, key: &str) -> Result<Value>;
-    fn refresh(&self, unit: &str) -> Result<()>;
+    fn refresh(&self, repo: &str, unit: &str) -> Result<()>;
 }
 
 impl Admin for Lane {
@@ -12,8 +12,8 @@ impl Admin for Lane {
         self.settle_place(key)?;
         self.tree("remove", &[key, "--salvage"], None)
     }
-    fn refresh(&self, unit: &str) -> Result<()> {
-        self.refresh_recipe(unit)
+    fn refresh(&self, repo: &str, unit: &str) -> Result<()> {
+        self.refresh_recipe(repo, unit)
     }
 }
 
@@ -58,7 +58,7 @@ mod tests {
             assert!(matches!(key, "host-a=demo=12" | "host-a=demo"));
             Ok(json!({"key":key,"marked":true}))
         }
-        fn refresh(&self, _: &str) -> Result<()> {
+        fn refresh(&self, _: &str, _: &str) -> Result<()> {
             unreachable!()
         }
     }

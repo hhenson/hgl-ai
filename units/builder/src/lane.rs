@@ -59,6 +59,18 @@ pub struct Settings {
     #[serde(skip)]
     pub waits: crate::waits::Live,
 }
+impl Settings {
+    /// The directory of the recipes that `recipe activate` installed for `repo`. A unit
+    /// can have the same name in two repositories. `=` is in no unit's name.
+    pub(crate) fn installed_recipes(&self, repo: &str) -> PathBuf {
+        let placement = self.root.join("placement");
+        if repo == crate::unit::HOME {
+            placement
+        } else {
+            placement.join(format!("repo={repo}"))
+        }
+    }
+}
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Peer {
@@ -825,7 +837,10 @@ impl Lane {
     fn read_recipe(&self, ws: &Workspace, unit: &str, rev: &str) -> Result<Recipe> {
         let text = self.git(
             &ws.src,
-            &["show", &format!("{rev}:units/{unit}/recipe.toml")],
+            &[
+                "show",
+                &format!("{rev}:{}", crate::unit::path(unit, "recipe.toml")),
+            ],
         )?;
         let recipe = Recipe::parse(&text)?;
         ensure!(
@@ -845,7 +860,6 @@ impl Lane {
         request::check_tests(b)
             .map_err(|e| InvalidSteps(crate::recipe::RecipeError::Invalid(e.to_string())))?;
         let (ws, tree_key) = self.take(record, cancel)?;
-        let dir = format!("units/{unit}");
         let cold = b["measurement"] == true || b["cold"] == true || record["replaces"].is_string();
         let mut meta = Meta {
             slot: Some(if cold {
@@ -871,7 +885,7 @@ impl Lane {
         let tree = self.git(&ws.src, &["rev-parse", "HEAD^{tree}"])?;
         driver::verify_input(self.exec.as_ref(), &ws, &meta, &sha, &tree)
             .map_err(|_| anyhow::anyhow!("tree failed checkout proof"))?;
-        let version = self.version(&ws.src, &dir)?;
+        let version = self.version(&ws.src, &crate::unit::dir(unit))?;
         if matches!(purpose, "artifact" | "release") {
             meta.base_sha = Some(head.into());
         }
@@ -883,7 +897,7 @@ impl Lane {
         } else {
             &fetched_main
         };
-        let landed = self.landed_recipe(&ws.src, unit, main, false)?;
+        let landed = self.landed_recipe(&ws.src, repo, unit, main, false)?;
         let candidate = self.read_recipe(&ws, unit, "HEAD")?;
         ensure!(candidate.repo == repo, "wrong candidate recipe repository");
         let omissions = candidate.left_out.clone();
@@ -920,7 +934,7 @@ impl Lane {
         let custom = purpose == "custom";
         for step in &mut recipe.steps {
             ensure!(clean(Path::new(&step.cwd)), "invalid working directory");
-            step.cwd = format!("{dir}/{}", step.cwd);
+            step.cwd = crate::unit::path(unit, &step.cwd);
             step.paths = None;
         }
         if recipe.steps.is_empty() && b["steps"].is_array() {
@@ -989,8 +1003,8 @@ impl Lane {
                     "--",
                     "rust-toolchain",
                     "rust-toolchain.toml",
-                    &format!("{dir}/rust-toolchain"),
-                    &format!("{dir}/rust-toolchain.toml"),
+                    &crate::unit::path(unit, "rust-toolchain"),
+                    &crate::unit::path(unit, "rust-toolchain.toml"),
                 ],
             )?;
             let compiler = format!("{}\0{}", self.cfg.toolchain, pins);
@@ -1174,8 +1188,9 @@ impl Lane {
             .context("log unavailable")?
             .into())
     }
-    pub fn refresh_recipe(&self, unit: &str) -> Result<()> {
+    pub fn refresh_recipe(&self, repo: &str, unit: &str) -> Result<()> {
         ensure!(crate::recipe::name_ok(unit), "bad unit");
+        ensure!(hgl_ai_kit::hub::is_repo(repo), "invalid repository");
         // No build has this id. The marker keeps it until the checkout is free, also over
         // a restart.
         let id = crate::build::new_build_id();
@@ -1184,16 +1199,16 @@ impl Lane {
         let build = (|| -> Result<()> {
             let result = self.change_tree(
                 "make",
-                &format!("{}=hgl-ai", self.cfg.host),
-                json!({"user":{"kind":"build","build":id},"kind":"main","repo":"hgl-ai"}),
+                &format!("{}={repo}", self.cfg.host),
+                json!({"user":{"kind":"build","build":id},"kind":"main","repo":repo}),
             )?;
             let dir = self.checkout_dir(&result)?;
             self.settle(&dir)?;
             let src = &format!("{dir}/src");
-            self.fetch_main(src, "hgl-ai", &Cancel::default())?;
+            self.fetch_main(src, repo, &Cancel::default())?;
             let head = self.git(src, &["rev-parse", "origin/main"])?;
             crate::check_head(&head)?;
-            self.landed_recipe(src, unit, &head, true)?;
+            self.landed_recipe(src, repo, unit, &head, true)?;
             Ok(())
         })();
         if self.free_owned(&id)? {
@@ -1201,13 +1216,19 @@ impl Lane {
         }
         build
     }
-    fn landed_recipe(&self, src: &str, unit: &str, rev: &str, refresh: bool) -> Result<Recipe> {
+    fn landed_recipe(
+        &self,
+        src: &str,
+        repo: &str,
+        unit: &str,
+        rev: &str,
+        refresh: bool,
+    ) -> Result<Recipe> {
         ensure!(crate::recipe::name_ok(unit), "bad unit");
-        let object = self.git(
-            src,
-            &["rev-parse", &format!("{rev}:units/{unit}/recipe.toml")],
-        )?;
+        let file = crate::unit::path(unit, "recipe.toml");
+        let object = self.git(src, &["rev-parse", &format!("{rev}:{file}")])?;
         crate::check_head(&object)?;
+        // By Git object, so units of one name in two repositories do not meet here.
         let dir = self.cfg.root.join("recipes").join(unit);
         let text = if !refresh && let Ok(text) = fs::read_to_string(dir.join(&object)) {
             text
@@ -1219,18 +1240,15 @@ impl Lane {
         let r = Recipe::parse(&text)?;
         ensure!(r.unit.as_deref() == Some(unit), "recipe names another unit");
         if refresh {
-            let placement = self.cfg.root.join("placement");
+            ensure!(r.repo == repo, "recipe names another repository");
+            let snapshot = self.cfg.root.join("placement").join(rev);
             crate::check_head(rev)?;
             if unit == "release" {
                 let versions = self.package_versions(src, rev)?;
-                self.install(
-                    &placement.join(rev),
-                    "packages.json",
-                    &serde_json::to_vec(&versions)?,
-                )?;
+                self.install(&snapshot, "packages.json", &serde_json::to_vec(&versions)?)?;
             }
-            self.install(&placement.join(rev), unit, text.as_bytes())?;
-            self.install(&placement, unit, text.as_bytes())?;
+            self.install(&snapshot, unit, text.as_bytes())?;
+            self.install(&self.cfg.installed_recipes(repo), unit, text.as_bytes())?;
         }
         Ok(r)
     }

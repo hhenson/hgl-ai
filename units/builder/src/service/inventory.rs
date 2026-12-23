@@ -121,7 +121,7 @@ impl Worker {
         } else if let Some(src) = self.lane.cfg.placement_sources.get(repo) {
             let lane = self.lane.clone();
             let src = src.clone();
-            let path = format!("{head}:units/{unit}/recipe.toml");
+            let path = format!("{head}:{}", crate::unit::path(unit, "recipe.toml"));
             // The object store is a hint. Only checkout can reject the
             // candidate. Keep errors from activated snapshots and hub reads.
             let candidate = tokio::task::spawn_blocking(move || {
@@ -160,10 +160,11 @@ impl Worker {
         let unit = field(b, "unit")?;
         ensure!(crate::recipe::unit_ok(unit), "bad unit");
         let repo = field(b, "repo")?;
+        ensure!(hgl_ai_kit::hub::is_repo(repo), "invalid repository");
         let head = field(b, "head")?;
         crate::check_head(head)?;
         let purpose = field(b, "purpose")?;
-        let root = self.lane.cfg.root.join("placement");
+        let root = self.lane.cfg.installed_recipes(repo);
         let main = || -> Result<Option<crate::Recipe>> {
             Ok(optional(&root.join(unit))?
                 .as_deref()
