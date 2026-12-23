@@ -1,0 +1,275 @@
+#![cfg(feature = "integration")]
+//! The real program on a live JetStream hub, with the reads that its `unit.toml` gives it.
+//! The bridge, the console, slack and the rules are played from the contracts' examples.
+//! v2's `ask_answer_converse_and_refuse_forgery` (`crates/console/tests/owner_live.rs`),
+//! without the console's own parts.
+
+use std::{
+    fs,
+    path::PathBuf,
+    process::{Child, Command, Output},
+    sync::Arc,
+};
+
+use chrono::Duration;
+use futures::StreamExt;
+use hgl_ai_kit::{
+    Answer, Clock as _, Deliveries, Draft, Hub, HubError, Message, Reply, Revisions, Seat, State,
+    UtcClock,
+    hub::nats::NatsHub,
+    testing::{
+        hub_process::OwnedDir,
+        layout::{LaidOut, Layout},
+    },
+};
+use serde_json::{Value, json};
+
+#[path = "support/inputs.rs"]
+mod inputs;
+use inputs::CONTRACTS;
+
+const Q: &str = "q-0123abcd";
+
+struct Daemon(Child);
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The unit's program: in the pack's `bin/` where this test runs from its `tests/`.
+fn program() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap();
+    if dir.ends_with("tests") {
+        dir.with_file_name("bin").join("hgl-ai-owner")
+    } else {
+        env!("CARGO_BIN_EXE_hgl-ai-owner").into()
+    }
+}
+
+fn layout() -> Layout {
+    let hubs = CONTRACTS
+        .iter()
+        .filter(|(name, _)| name.ends_with("/hub.toml"))
+        .map(|(name, text)| (name.clone(), text.clone()))
+        .collect::<Vec<_>>();
+    let own = include_str!("../unit.toml").to_owned();
+    // The bridge as this test plays it: it reads its seats' notes.
+    let bridge = "name = \"bridge\"\njob = \"Played.\"\nplatforms = []\nprovides = []\n\
+                  consumes = [\"envelope.v1\"]\n";
+    let units = [
+        ("owner/unit.toml".to_owned(), own),
+        ("bridge/unit.toml".to_owned(), bridge.to_owned()),
+    ];
+    let layout = Layout::from_files(&hubs).unwrap();
+    layout.with_units(&units).unwrap()
+}
+
+/// The example `path` as its sender drafts it, under the id `id`.
+fn example(path: &str, id: &str) -> Draft {
+    let value: Value = serde_json::from_str(&CONTRACTS[path]).unwrap();
+    let env = &value["env"];
+    let mut draft = Draft::new(env["kind"].as_str().unwrap(), value["body"].clone()).id(id);
+    if !env["about"].is_null() {
+        draft = draft.about(serde_json::from_value(env["about"].clone()).unwrap());
+    }
+    if let (Some(seat), Some(role)) = (env["seat"].as_str(), env["role"].as_str()) {
+        draft = draft.from_seat(seat, role);
+    }
+    draft
+}
+
+fn question(name: &str, id: &str) -> Draft {
+    let path = format!("roles/evt.roles.question.v1.examples/ok/{name}.json");
+    example(&path, id)
+}
+
+fn words(name: &str, id: &str) -> Draft {
+    let path = format!("owner/req.owner.answer.v1.examples/ok/{name}.json");
+    example(&path, id)
+}
+
+async fn ask(hub: &NatsHub, draft: Draft) -> Reply {
+    let until = UtcClock.now() + Duration::minutes(5);
+    let Answer::Reply(m) = hub.request(draft, until).await.unwrap() else {
+        panic!("no answer")
+    };
+    Reply::of(&m.body).unwrap().1
+}
+
+fn thread_of(reply: &Reply) -> String {
+    assert_eq!(reply.state, State::Done, "{reply:?}");
+    let value = reply.value.as_ref().unwrap();
+    value["id"].as_str().unwrap().to_owned()
+}
+
+async fn until(writes: &mut Revisions, done: impl Fn(&Value) -> bool) -> Value {
+    loop {
+        let value = writes.next().await.unwrap().unwrap().value;
+        if done(&value) {
+            return value;
+        }
+    }
+}
+
+async fn note(inbox: &mut Deliveries) -> Message {
+    let delivery = inbox.next().await.unwrap().unwrap();
+    delivery.ack().await.unwrap();
+    delivery.message.unwrap()
+}
+
+fn text(out: &Output) -> String {
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout.clone()).unwrap()
+}
+
+#[tokio::test]
+async fn a_question_is_answered_once_and_its_seat_is_told() {
+    let bridge_id = "bridge.host-a";
+    let who = ["owner", bridge_id, "rules", "console", "slack", "operator"];
+    let live = LaidOut::start(&layout(), &who).await;
+    let dir = OwnedDir::new("owner").unwrap();
+    let key = |who: &str| {
+        let path = dir.path().join(who);
+        fs::write(&path, live.credential(who).render()).unwrap();
+        path
+    };
+    let settings = dir.path().join("host.toml");
+    let host = format!(
+        "[hub]\nurl = {hub:?}\ncredential = {operator:?}\n\
+         [owner.hub]\nurl = {hub:?}\ncredential = {own:?}\n",
+        hub = live.url(),
+        operator = key("operator"),
+        own = key("owner"),
+    );
+    fs::write(&settings, host).unwrap();
+    let command = |args: &[&str]| {
+        let mut c = Command::new(program());
+        c.env("HGL_AI_HOST_FILE", &settings).args(args);
+        c
+    };
+    let connect = |who: &'static str| live.connect(who, Arc::new(UtcClock));
+    let (bridge, console) = (connect(bridge_id).await, connect("console").await);
+    let (bridge, console) = (bridge.unwrap(), console.unwrap());
+    let (slack, operator) = (connect("slack").await, connect("operator").await);
+    let (slack, operator) = (slack.unwrap(), operator.unwrap());
+    let rules = json!({ "seat": [{ "name": "seat-ctl", "role": "controller" }] });
+    let writer = connect("rules").await.unwrap();
+    writer.doc_create("doc.rules.rules", rules).await.unwrap();
+    let inbox = async |name: &str| {
+        let seat = Seat::Control { name: name.into() };
+        let opened = bridge.note_inbox(name, &seat).await;
+        opened.unwrap().deliveries
+    };
+    let (mut seat, mut ctl) = (inbox("seat-a").await, inbox("seat-ctl").await);
+    let daemon = Daemon(command(&["serve"]).spawn().unwrap());
+
+    // The question becomes one thread.
+    let name = format!("doc.owner.thread.{Q}");
+    let mut record = operator.doc_watch(&name).await.unwrap();
+    bridge.publish(question("ask", "ask-1")).await.unwrap();
+    let t = until(&mut record, |t| t["state"] == "open").await;
+    assert_eq!(t["title"], "Drain wording");
+    assert_eq!(
+        operator.doc_keys("doc.owner.thread.").await.unwrap(),
+        [name.as_str()]
+    );
+
+    // A seat cannot give the owner's answer: the hub refuses its host both subjects.
+    let forged = bridge.request(words("answer-console", "forged-1"), UtcClock.now());
+    let forged = forged.await;
+    assert!(matches!(forged, Err(HubError::Denied { .. })), "{forged:?}");
+    let event = example(
+        "owner/evt.owner.answer.v1.examples/ok/accept.json",
+        "forged-2",
+    );
+    let forged = bridge.publish(event).await;
+    assert!(matches!(forged, Err(HubError::Denied { .. })), "{forged:?}");
+
+    // The answer is recorded once, and its seat has one note of it.
+    let reply = ask(&console, words("answer-console", "answer-1")).await;
+    assert_eq!(thread_of(&reply), Q);
+    let first = note(&mut seat).await;
+    assert_eq!(first.env.kind, "note.answer");
+    assert_eq!(first.env.sender, "owner");
+    assert_eq!(first.env.about.unwrap().ask.as_deref(), Some(Q));
+    let said = first.body["text"].as_str().unwrap();
+    assert!(
+        said.starts_with("[owner] Answer from owner-a: q-0123abcd Drain wording (demo#12): accept")
+            && said.contains("Use the card's (note: keep it simple)"),
+        "{said}"
+    );
+    let late = ask(&console, words("answer-console", "answer-2")).await;
+    assert_eq!(late.state, State::Refused);
+
+    // After a restart nothing is sent again: the seat's next note is the next message's.
+    drop(daemon);
+    let _daemon = Daemon(command(&["serve"]).spawn().unwrap());
+    let again = ask(&console, words("answer-console", "answer-1")).await;
+    assert_ne!(again.state, State::Refused, "{again:?}");
+    ask(&console, words("message", "message-1")).await;
+    let next = note(&mut seat).await;
+    assert_eq!(next.env.kind, "note.said");
+    assert!(
+        next.body["text"]
+            .as_str()
+            .unwrap()
+            .contains("Keep the old name as an alias.")
+    );
+
+    // A conversation from slack goes to the controller of the rules, whose reply is in it.
+    let c = thread_of(&ask(&slack, words("start-slack", "start-1")).await);
+    let begun = note(&mut ctl).await;
+    assert!(
+        begun.body["text"]
+            .as_str()
+            .unwrap()
+            .contains("Can we release weekly?")
+    );
+    let mut reply = question("message", "reply-1").from_seat("seat-ctl", "controller");
+    reply.about = Some(hgl_ai_kit::About {
+        ask: Some(c.clone()),
+        ..Default::default()
+    });
+    let mut record = operator
+        .doc_watch(&format!("doc.owner.thread.{c}"))
+        .await
+        .unwrap();
+    bridge.publish(reply).await.unwrap();
+    until(&mut record, |t| t["messages"][1]["sender"] == "seat-ctl").await;
+
+    // The operator's commands.
+    let list = text(&command(&["thread", "list"]).output().unwrap());
+    assert!(list.contains(&c) && list.contains("q-0123abcd\tanswered\tquestion\tp2\tdemo#12"));
+    let relay = [
+        "thread",
+        "say",
+        c.as_str(),
+        "--body",
+        "Do so.",
+        "--user",
+        "owner",
+    ];
+    text(&command(&relay).output().unwrap());
+    let relayed = note(&mut ctl).await;
+    let said = relayed.body["text"].as_str().unwrap();
+    assert!(
+        said.contains("from owner, relayed by the operator"),
+        "{said}"
+    );
+    let show = text(&command(&["thread", "show", &c]).output().unwrap());
+    assert!(show.contains("The card's wording is on page 3.") && show.contains("Do so."));
+    let close = ["thread", "override", "close", &c, "--reason", "a test"];
+    text(&command(&close).output().unwrap());
+    let refused = command(&["thread", "close", &c]).output().unwrap();
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let health = text(&command(&["thread", "health"]).output().unwrap());
+    assert!(health.contains("settings"), "{health}");
+    let health = ask(&operator, Draft::new("req.owner.health", json!({}))).await;
+    let checks = &health.value.unwrap()["checks"];
+    let checks = checks.as_array().unwrap().iter();
+    let bad: Vec<_> = checks.filter(|c| c["level"] != "ok").collect();
+    assert!(bad.is_empty(), "{bad:?}");
+}
