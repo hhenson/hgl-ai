@@ -41,7 +41,9 @@ fn main() -> io::Result<()> {
         "coordinator",
         "forge",
         "lander",
+        "owner",
         "roles",
+        "rules",
     ] {
         let dir = root.join(owner);
         println!("cargo:rerun-if-changed={}", dir.display());

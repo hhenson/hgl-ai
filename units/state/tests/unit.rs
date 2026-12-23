@@ -1212,6 +1212,9 @@ async fn a_refused_commit_is_shown_also_when_its_turn_ended_first() {
         let (_, c) = context();
         let p = Projector::default();
         let [taken, start, mut refused, mut end] = refused_turn();
+        // The role leaves none out before it has listed ten.
+        let hit = refused["body"]["commit_refused"]["at"][0].clone();
+        refused["body"]["commit_refused"]["at"] = json!(vec![hit; 10]);
         refused["body"]["commit_refused"]["omitted"] = json!(3);
         end["body"]["outcome"] = json!(outcome);
         if outcome == "failed" {
@@ -1225,8 +1228,8 @@ async fn a_refused_commit_is_shown_also_when_its_turn_ended_first() {
         for handler in [&p, &Projector::default()] {
             apply(handler, &c, refused.clone(), 4).await;
             let task = get(&c, "task.demo.12").await;
-            assert_waits(&task, "change", "home-path at src/report.rs:84");
-            assert_waits(&task, "change", "and 3 more");
+            let shown = "commit refused at 13 places: home-path at src/report.rs:84";
+            assert_waits(&task, "change", shown);
         }
     }
 }
@@ -1262,7 +1265,11 @@ async fn a_refused_commit_ends_its_wait_when_its_round_end_is_done() {
 #[tokio::test]
 async fn a_commit_that_was_put_off_waits_with_its_reason() {
     let why = "no commit: another git process holds the checkout";
-    for (outcome, detail) in [("busy", "commit put off"), ("failed", why)] {
+    for (outcome, error, detail) in [
+        ("busy", Some(why), why),
+        ("busy", None, "work not committed"),
+        ("failed", None, why),
+    ] {
         let (_, c) = context();
         let p = Projector::default();
         let [taken, start, _, mut end] = refused_turn();
@@ -1270,6 +1277,9 @@ async fn a_commit_that_was_put_off_waits_with_its_reason() {
         if outcome == "failed" {
             end["body"]["phase"] = json!("failed");
             end["body"]["ending"] = json!({"kind":"crashed","why":why});
+        }
+        if let Some(error) = error {
+            end["body"]["error"] = json!(error);
         }
         let mut done = example("evt.bridge.turn.v2", "round-end-done");
         done["body"]["id"] = end["body"]["id"].clone();
@@ -1282,6 +1292,89 @@ async fn a_commit_that_was_put_off_waits_with_its_reason() {
             apply(handler, &c, done.clone(), 4).await;
             assert_eq!(get(&c, "task.demo.12").await["state"]["name"], "QUEUED");
         }
+    }
+}
+
+/// The bridge runs that round end alone, and no commit was tried before.
+#[tokio::test]
+async fn a_turn_cut_short_by_a_restart_waits_for_its_push() {
+    let (_, c) = context();
+    let end = example("evt.bridge.turn.v2", "failed-restart");
+    apply(&Projector::default(), &c, end, 1).await;
+    assert_waits(&get(&c, "task.demo.17").await, "push", "round end");
+}
+
+/// The role sends no second event where the next writer meets the same refusal.
+#[tokio::test]
+async fn a_refusal_that_the_next_turn_meets_again_keeps_its_reason() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let key = "task.demo.12";
+    let first = refused_turn();
+    let mut done = example("evt.bridge.turn.v2", "round-end-done");
+    done["body"]["id"] = first[3]["body"]["id"].clone();
+    done["body"]["from_turn"] = json!("event-4");
+    let [mut taken, mut start, mut end] = worker_turn("assign", "coordinator");
+    taken["body"]["note"] = json!("note-0008-7c1e");
+    for turn in [&mut start, &mut end] {
+        turn["body"]["id"] = json!("20261219T091000Z-host-a-impl-demo-12-1-2");
+        turn["body"]["started_at"] = json!("20261219T091000Z");
+        turn["body"]["from_turn"] = json!("event-4");
+        turn["body"]["notes"][0]["id"] = json!("note-0008-7c1e");
+        turn["body"]["notes"][0]["seq"] = json!(115930);
+    }
+    start["body"]["note"]["seq"] = json!(115930);
+    end["body"]["trigger"][0]["seq"] = json!(115930);
+    end["body"]["ended_at"] = json!("20261219T091100Z");
+    end["body"]["outcome"] = json!("blocked");
+    end["body"]["error"] = json!("no commit: hygiene: home-path at src/report.rs:84");
+    for field in ["end_head", "forge_has"] {
+        end["body"].as_object_mut().unwrap().remove(field);
+    }
+    let events = first.into_iter().chain([taken, start]);
+    for (i, event) in events.enumerate() {
+        apply(&p, &c, event, i as u64 + 1).await;
+    }
+    assert_eq!(get(&c, key).await["state"]["name"], "CODING");
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, end.clone(), 7).await;
+        let task = get(&c, key).await;
+        assert_waits(&task, "change", "home-path at src/report.rs:84");
+    }
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, done.clone(), 8).await;
+        assert_eq!(get(&c, key).await["state"]["name"], "QUEUED");
+    }
+}
+
+/// The model can report a block in the turn whose commit is then refused.
+#[tokio::test]
+async fn a_refused_commit_is_shown_again_after_the_owners_answer() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let key = "task.demo.12";
+    let [taken, start, refused, end] = refused_turn();
+    let mut answer = example("evt.owner.answer.v1", "accept");
+    answer["env"]["about"] = json!({"repo":"demo","issue":12});
+    let mut blocked = example("evt.roles.blocked.v1", "blocked");
+    blocked["env"]["about"]["ask"] = answer["body"]["id"].clone();
+    let mut escalate = park();
+    escalate["body"]["action"] = json!("escalate");
+    escalate["body"]["rule"] = json!("worker-blocked");
+    escalate["body"]["trigger"] = json!(3);
+    let mut second = escalate.clone();
+    second["body"]["trigger"] = json!(4);
+    let events = [taken, start, blocked, refused, end, escalate, second];
+    for (i, event) in events.into_iter().enumerate() {
+        apply(&p, &c, event, i as u64 + 1).await;
+        if i >= 4 {
+            assert_eq!(get(&c, key).await["state"]["for"], "owner");
+        }
+    }
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, answer.clone(), 8).await;
+        let task = get(&c, key).await;
+        assert_waits(&task, "change", "home-path at src/report.rs:84");
     }
 }
 

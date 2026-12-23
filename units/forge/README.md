@@ -436,6 +436,57 @@ retry_s = 30   # the wait after a comment or closure that could not be made
 
 It works like `[forge.risk]` below. The health check `landed` shows it.
 
+## The owner's decisions and answers
+
+Each `evt.owner.decided` and `evt.owner.answer` becomes one comment on the issue that it
+states (#3968): a decision's `issue`, an answer's `about`. One that states none goes to
+`deputy.decisions_issue` of `doc.rules.rules`. The adaptor chooses none itself.
+
+- The comment has the thread's title and link, for an answer the question and the option,
+  and the owner's own words. The line of a decision stands apart, with who wrote it. If
+  that is not `owner`, it is marked as not yet confirmed by the owner.
+- A correction and a strike are a new comment with the decision's id. It goes also to the
+  issue in `was_issue`, and to the one that has the decision's last comment
+  (`doc.forge.decided.*`), if that is another: the event does not say that a decision had
+  no issue before.
+- An answer makes a decision too, and its comment has that id. The event does not state
+  it, so it is read from `decisions` in the thread's record when the event comes. If it is
+  not there, the comment has no id, and a later correction does not find the comment.
+- Every text of somebody is in a code block that nothing in it can end. So a `@name`
+  notifies nobody, and `closes #n` closes and refers to nothing. Known secrets and home
+  paths are masked first (`src/redact.rs`, as in the other units), then a long text is cut at
+  `quoted` characters, with a link to the whole.
+- The event is saved in `doc.forge.recorded.*` first, and one worker does the rest. A
+  repeat finds the comment by its marker and the author. The issues are fixed right
+  before the first comment, so a change of the rules in between makes no second one.
+  Until the issue of the rules can be written, nothing of the event is.
+- For each issue the comments are in the hub's order. An event that has several issues is
+  written on each that can be, and stays owed for the others. It holds only the later ones
+  of those issues and of its decision. So the correction of a decision whose own issue can
+  never be written waits until that decision is skipped.
+- At the start it reads the events that EVT got since the last one that it saved or the
+  last start (`doc.forge.decisions`, `doc.forge.answers`), as for a landing. The first
+  start reads all of EVT, so it also writes the answers of the last days that a seat has
+  posted by hand.
+- Nothing is written where the repository has no `[[forge.ready]]` row.
+
+What is not written yet is owed: without an issue and the rule, without a row, or while
+the forge or the hub is away. The health check `decided` names the first with the event's
+ID and the reason, and it is tried again. `override forge skip` for that ID ends it, once a
+try has failed and the hub has settled the delivery. `unskip` writes it then and there.
+If a later event of the same decision is written already, the comment says that that one
+holds, and where it is.
+
+```toml
+[forge.decided]
+retry_s = 30    # the wait after a comment that could not be written
+quoted = 4000   # the most characters of one text; at most 20000
+console_url = "https://console.example"  # no default; the link is <console_url>/t/<thread>
+```
+
+It works like `[forge.risk]` below. Without `console_url` a comment names the thread and
+has no link, and the health check warns.
+
 ## Writes on request
 
 `req.forge.write` (v1 and v2) makes one write that records no event: a new issue, a

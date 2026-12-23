@@ -47,14 +47,18 @@ A `park` that states its cause in `for` gives that word to `state.for` and to
 same events end the wait whatever its cause (hgl-ai#3880).
 
 `evt.roles.blocked` with `commit_refused` makes the task wait for `change`, with
-each rule, file and line in `state.detail` (hgl-ai#4243). The end of that turn
+the rule, file and line in `state.detail` (hgl-ai#4243). Of several it gives the
+count first, then as many as fit in the 200 bytes of the detail. The end of that turn
 starts no wait for a push, though its round end is owed: the same files would
 be refused again. Nor does the round end that the bridge then runs alone. The
-coordinator's `escalate` of that event leaves the wait as it is. The wait also
-ends when the round end of the refused turn is done.
+coordinator's `escalate` of that event leaves the wait as it is. A block for
+another cause is shown first, and the refusal again when that one ends. What
+unblocks the task ends both. The refusal's wait also ends when the round end of
+the refused turn is done.
 An owed end with no `end_head` left its work uncommitted, such as a commit that
 another Git process held up. It waits for `change` too, with the reason of its
-`ending`, until its round end is done. A block of the task is shown before it.
+`ending` or else its `error`, until its round end is done. After a restart it
+waits for `push`: the bridge runs that round end alone, and no commit was tried.
 
 `doc.state.usual.<repo>` says how long each step usually takes: the median of
 its last 50 durations, over all tasks and for each `unit:<unit>` label that the

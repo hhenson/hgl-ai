@@ -200,6 +200,12 @@ enum Wait {
         place: u64,
         ask: Option<String>,
     },
+    // A refused commit, by its turn. A block for another cause stands beside
+    // it and is shown first. What unblocks the task ends both.
+    Refused {
+        place: u64,
+        turn: String,
+    },
     Landing,
 }
 
@@ -223,8 +229,8 @@ pub(super) struct Work {
     not_run: BTreeMap<u64, Wait>,
     // The question of each evt.roles.blocked that named one, by its place.
     blocked_asks: BTreeMap<u64, String>,
-    // The turn of each refused commit, by the place of the event that said so.
-    refused_commits: BTreeMap<u64, String>,
+    // The places of the events that told of a refused commit.
+    refused_commits: BTreeSet<u64>,
     holds: BTreeSet<String>,
     had_pr: bool,
     landing: bool,
@@ -463,8 +469,7 @@ impl Work {
             let trigger = e.b["trigger"].as_u64();
             ask = trigger.and_then(|at| self.blocked_asks.get(&at).cloned());
         }
-        // A refused commit names its turn, see `refuse`.
-        if e.kind == "evt.roles.blocked" && !e.b["commit_refused"].is_object() {
+        if e.kind == "evt.roles.blocked" {
             if let Some(ask) = &ask {
                 self.blocked_asks.insert(place, ask.clone());
             }
@@ -487,24 +492,26 @@ impl Work {
         if ask.as_ref().is_some_and(closed) {
             return;
         }
-        self.unblock(place);
+        self.waiting
+            .retain(|key, _| !matches!(key, Wait::Owner { place: at, .. } if *at < place));
         self.wait(Wait::Owner { place, ask }, on, detail);
     }
     // The same tree is refused again, so only a change of the files helps.
-    fn refuse(&mut self, e: &Event, turn: &str, detail: &str, fleet: &Fleet) {
-        if let Some(active) = self.turns.get_mut(turn) {
-            active.refused = true;
-        }
-        self.refused_commits.insert(e.msg.place.seq, turn.into());
+    fn refuse(&mut self, place: u64, turn: &str, detail: &str) {
         // It says more than an earlier wait for the same work.
-        self.waiting.retain(|key, (on, _)| {
-            !matches!(key, Wait::Push { turn: id, .. } if id == turn || on == "change")
+        self.waiting.retain(|key, (on, _)| match key {
+            Wait::Push { turn: id, .. } => id != turn && on != "change",
+            Wait::Refused { .. } => false,
+            _ => true,
         });
-        self.block(e, "change", detail, fleet);
+        let turn = turn.into();
+        self.wait(Wait::Refused { place, turn }, "change", detail);
     }
     fn unblock(&mut self, origin: u64) {
-        self.waiting
-            .retain(|key, _| !matches!(key, Wait::Owner { place, .. } if *place < origin));
+        self.waiting.retain(|key, _| match key {
+            Wait::Owner { place, .. } | Wait::Refused { place, .. } => *place >= origin,
+            _ => true,
+        });
     }
     fn resolve_ask(&mut self, ask: &str, origin: u64) {
         self.waiting.retain(|key, _| {
@@ -576,7 +583,7 @@ impl Work {
             "escalate"
                 if b["trigger"]
                     .as_u64()
-                    .is_some_and(|at| self.refused_commits.contains_key(&at)) => {}
+                    .is_some_and(|at| self.refused_commits.contains(&at)) => {}
             "block" | "park" | "escalate" => {
                 // The contract has `for` on a park alone.
                 let on = b["for"].as_str().unwrap_or("owner");
@@ -739,23 +746,33 @@ impl Work {
                 let refused =
                     told || (b["outcome"] == "blocked" && (b["forge_has"] == false || stopped));
                 let owed = b["forge_has"] == false && !refused;
-                // An owed end names the head that was committed for it.
-                let push = owed && b["end_head"].is_string();
+                // An owed end names the head that was committed for it. After a
+                // restart no commit was tried yet: the bridge runs the round end.
+                let push = owed && (b["end_head"].is_string() || b["ending"]["kind"] == "restart");
+                // An end without an `ending` has its reason in `error`.
+                let why = [&b["ending"]["why"], &b["error"]]
+                    .into_iter()
+                    .find_map(|why| why.as_str().filter(|why| !why.is_empty()));
                 if refused {
                     let known = self
                         .waiting
-                        .iter()
-                        .any(|(key, (on, _))| matches!(key, Wait::Owner { .. }) && on == "change");
+                        .keys()
+                        .any(|key| matches!(key, Wait::Refused { .. }));
                     // The round end that ran alone has nothing new to say.
                     if !told && !known && !rows(&b["notes"]).is_empty() {
-                        self.refuse(e, &id, "commit refused", fleet);
+                        // The debt can be an earlier turn's, known by its end.
+                        let debt = if stopped {
+                            text(&b["from_turn"])
+                        } else {
+                            id.as_str()
+                        };
+                        self.refuse(e.msg.place.seq, debt, why.unwrap_or("commit refused"));
                     }
                 } else if owed {
                     let (on, detail) = if push {
                         ("push", "round end")
                     } else {
-                        let why = b["ending"]["why"].as_str();
-                        ("change", why.unwrap_or("commit put off"))
+                        ("change", why.unwrap_or("work not committed"))
                     };
                     self.wait(
                         Wait::Push {
@@ -900,7 +917,12 @@ impl Work {
             }
             "evt.roles.blocked" if b["commit_refused"].is_object() => {
                 let refused = &b["commit_refused"];
-                self.refuse(e, text(&refused["turn"]), &refused_commit(refused), fleet)
+                let (place, turn) = (e.msg.place.seq, text(&refused["turn"]));
+                if let Some(active) = self.turns.get_mut(turn) {
+                    active.refused = true;
+                }
+                self.refused_commits.insert(place);
+                self.refuse(place, turn, &refused_commit(refused))
             }
             "evt.roles.blocked" => self.block(e, "owner", "blocked", fleet),
             // Helper done closes the helper's assignment. The requester
@@ -1219,11 +1241,10 @@ impl Work {
                 binding: e.b["binding"].as_u64(),
             });
             // The files that were refused are committed and pushed.
-            let (id, refused) = (text(&e.b["id"]), &self.refused_commits);
-            self.waiting.retain(|key, _| {
-                !matches!(key, Wait::Owner { place, .. }
-                    if refused.get(place).is_some_and(|turn| turn == id))
-            });
+            let (id, end) = (text(&e.b["id"]), text(&e.b["from_turn"]));
+            self.waiting.retain(
+                |key, _| !matches!(key, Wait::Refused { turn, .. } if turn == id || turn == end),
+            );
         } else if running
             || completion
             || (fleet.current(e) && (current || assignment || e.kind == "evt.bridge.turn"))
@@ -1389,18 +1410,22 @@ pub fn closed_ask<'a>(e: &Event<'a>) -> Option<&'a str> {
     b["item"]["id"].as_str()
 }
 
-// What was refused, by rule, file and line (evt.roles.blocked.v1).
+// What was refused, by rule, file and line (evt.roles.blocked.v1). The count
+// comes first, since a long list is cut.
 fn refused_commit(refused: &Value) -> String {
     let at = rows(&refused["at"]).iter().map(|hit| {
         let line = hit["line"].as_u64().map(|n| format!(":{n}"));
         let (rule, path) = (text(&hit["rule"]), text(&hit["path"]));
         format!("{rule} at {path}{}", line.unwrap_or_default())
     });
-    let mut at: Vec<_> = at.collect();
-    if let Some(more) = refused["omitted"].as_u64() {
-        at.push(format!("and {more} more"));
-    }
-    format!("commit refused: {}", at.join(", "))
+    let at: Vec<_> = at.collect();
+    let count = at.len() as u64 + refused["omitted"].as_u64().unwrap_or_default();
+    let places = if count > 1 {
+        format!(" at {count} places")
+    } else {
+        String::new()
+    };
+    format!("commit refused{places}: {}", at.join(", "))
 }
 
 // A binding can arrive before the decision that names its note. The role
