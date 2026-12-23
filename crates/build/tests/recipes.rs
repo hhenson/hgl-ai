@@ -2482,6 +2482,11 @@ fn hgl_ai_v3_steps_gate_a_v3_change_alone() {
             format!("{tier} --hub landing"),
             &[Platform::Linux],
         ),
+        (
+            "v3-pack",
+            "sh ci/v3-gate.sh --pack".to_owned(),
+            &[Platform::Linux],
+        ),
         ("v3-gate-integration", proof.to_owned(), &[Platform::Linux]),
     ] {
         let step = step_of(&r, name);
@@ -2970,8 +2975,8 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
     let linux_plan = r.plan(Platform::Linux, None).unwrap();
     assert_eq!(
         linux_plan.len(),
-        79,
-        "79 Linux steps in recipes/hgl-ai.toml"
+        80,
+        "80 Linux steps in recipes/hgl-ai.toml"
     );
     let pr_applicable: Vec<_> = linux_plan
         .iter()

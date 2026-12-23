@@ -1,5 +1,6 @@
 //! Temporary full-PR plan for one already selected unit (#2653). The enclosing
 //! offline v3 step owns scheduling and limits. No fetch, artifact tester or upload.
+//! `--pack` is the release tests of units instead, from their packs (v3-pack.rs).
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
@@ -10,6 +11,9 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_checks::recipe::{Arch, Need, Platform, Recipe, Run, Step, StepTrigger};
 use regex::{Captures, Regex};
+
+#[path = "v3-pack.rs"]
+mod pack;
 
 fn run_for(step: &Step, platform: Platform, arch: Arch) -> Option<&str> {
     if step
@@ -33,8 +37,12 @@ fn run_for(step: &Step, platform: Platform, arch: Arch) -> Option<&str> {
 
 // As in builder's expand_vars, substitute known build and earlier recipe
 // variables. The shell inherits PATH at launch, outside this expansion map.
-fn environment(recipe: &Recipe, step: &Step) -> Result<BTreeMap<String, String>> {
-    let mut vars = BTreeMap::new();
+fn environment(
+    recipe: &Recipe,
+    step: &Step,
+    own: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    let mut vars = own.clone();
     for key in [
         "HGL_AI_BUILD_DIR",
         "HGL_AI_BUILD_ID",
@@ -43,7 +51,7 @@ fn environment(recipe: &Recipe, step: &Step) -> Result<BTreeMap<String, String>>
         "CARGO_TARGET_DIR",
         "CARGO_BUILD_BUILD_DIR",
     ] {
-        if let Ok(value) = env::var(key) {
+        if let (false, Ok(value)) = (vars.contains_key(key), env::var(key)) {
             vars.insert(key.to_owned(), value);
         }
     }
@@ -86,13 +94,15 @@ fn set_by_cargo_run(key: &str) -> bool {
         )
 }
 
-fn execute(
+/// The step's command in its directory. `own` are variables of this run, in place of its
+/// environment's.
+fn command(
     unit: &Path,
     recipe: &Recipe,
     step: &Step,
     script: &str,
-    passed: &BTreeSet<&str>,
-) -> Result<()> {
+    own: &BTreeMap<String, String>,
+) -> Result<Command> {
     ensure!(
         step.cxx_cache.is_none()
             && step.cargo_group.is_none()
@@ -100,13 +110,6 @@ fn execute(
             && step.macos_debug != Some(true),
         "unsupported cache, cargo group or sandbox option"
     );
-    for need in step.needs() {
-        match need {
-            Need::Step(name) => ensure!(passed.contains(name.as_str()), "unavailable step {name}"),
-            Need::Tool(name) => ensure!(has_tool(&name), "missing tool {name}"),
-            other => bail!("unsupported prerequisite {other}"),
-        }
-    }
     let cwd = fs::canonicalize(unit.join(&step.cwd)).context("step cwd")?;
     ensure!(cwd.starts_with(unit), "cwd outside unit");
     let mut command = Command::new("/bin/sh");
@@ -116,19 +119,30 @@ fn execute(
             command.env_remove(key);
         }
     }
-    let status = command.envs(environment(recipe, step)?).status()?;
+    command.envs(environment(recipe, step, own)?);
+    Ok(command)
+}
+
+fn execute(
+    unit: &Path,
+    recipe: &Recipe,
+    step: &Step,
+    script: &str,
+    passed: &BTreeSet<&str>,
+) -> Result<()> {
+    for need in step.needs() {
+        match need {
+            Need::Step(name) => ensure!(passed.contains(name.as_str()), "unavailable step {name}"),
+            Need::Tool(name) => ensure!(has_tool(&name), "missing tool {name}"),
+            other => bail!("unsupported prerequisite {other}"),
+        }
+    }
+    let status = command(unit, recipe, step, script, &BTreeMap::new())?.status()?;
     ensure!(status.success(), "{status}");
     Ok(())
 }
 
-fn main() -> Result<()> {
-    let unit = env::args().nth(1).context("expected unit")?;
-    let dir = Path::new("units").join(&unit);
-    ensure!(
-        fs::symlink_metadata(&dir)?.is_dir(),
-        "expected unit directory"
-    );
-    let dir = fs::canonicalize(dir)?;
+fn host() -> Result<(Platform, Arch)> {
     let platform = env::consts::OS
         .parse::<Platform>()
         .map_err(|_| anyhow::anyhow!("unsupported platform"))?;
@@ -137,6 +151,21 @@ fn main() -> Result<()> {
         "aarch64" => Arch::Aarch64,
         _ => bail!("unsupported architecture"),
     };
+    Ok((platform, arch))
+}
+
+fn main() -> Result<()> {
+    let unit = env::args().nth(1).context("expected unit")?;
+    if unit == "--pack" {
+        return pack::main(env::args().skip(2));
+    }
+    let dir = Path::new("units").join(&unit);
+    ensure!(
+        fs::symlink_metadata(&dir)?.is_dir(),
+        "expected unit directory"
+    );
+    let dir = fs::canonicalize(dir)?;
+    let (platform, arch) = host()?;
     let snapshot = env::args_os().nth(2).context("missing recipe snapshot")?;
     let recipe = Recipe::parse(&fs::read_to_string(snapshot)?)?;
     ensure!(

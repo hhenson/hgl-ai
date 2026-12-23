@@ -13,6 +13,9 @@
 #   sh ci/v3-gate.sh --integration --hub landing
 #                                    the real lander with the real receiver (hgl-ai#3358)
 #   sh ci/v3-gate.sh --hub landing   format and clippy of that test, which no unit holds
+#   sh ci/v3-gate.sh --pack [NAME]   the release tests of every unit, or of one, from its pack
+#                                    and with no checkout, as v3's tester runs them
+#                                    (ci/v3-pack.rs, hgl-ai#3712). It judges no change.
 #   sh ci/v3-gate-test.sh            fixture proof for unit recipes
 #
 # --hub keeps to the units of ci/v3-hub-units.txt; without it they are left out.
@@ -49,11 +52,13 @@ usage() {
 
 hub=0
 integration=0
+pack=0
 name=
 for arg in "$@"; do
   case $arg in
     --hub) hub=1 ;;
     --integration) integration=1 ;;
+    --pack) pack=1 ;;
     -*) usage "unknown option $arg" ;;
     *)
       [ -z "$name" ] || usage "name one target at most"
@@ -61,6 +66,10 @@ for arg in "$@"; do
       ;;
   esac
 done
+
+[ "$pack$hub$integration" != 110 ] && [ "$pack$integration" != 11 ] ||
+  usage "--pack takes the units of both steps, and no other option"
+case $pack$name in 1contracts | 1kit | 1landing) usage "$name has no pack" ;; esac
 
 root=$(git rev-parse --show-toplevel 2>/dev/null) || usage "not in a git checkout"
 cd "$root" || exit 2
@@ -120,6 +129,7 @@ matches -v '^#' "$list" >"$scratch/hub" || : # A list of comments only is empty.
 listed() { matches -qxF "$1" "$scratch/hub"; }
 # Whether this run gates a unit: --hub gates the listed units, no flag the rest.
 in_run() {
+  [ "$pack" = 0 ] || return 0
   if listed "$1"; then [ "$hub" = 1 ]; else [ "$hub" = 0 ]; fi
 }
 tier=
@@ -173,7 +183,7 @@ base=
 : >"$scratch/selected"
 # Once units/checks exists, it holds the change and lock rules, for every run.
 checked=
-[ "$integration" = 1 ] || [ ! -f units/checks/Cargo.toml ] || checked=1
+[ "$integration$pack" != 00 ] || [ ! -f units/checks/Cargo.toml ] || checked=1
 
 # integration/landing: the test of two units together. A run of the integration tier leaves
 # it to its own step; the gate lints it where it or what it builds against changed.
@@ -204,6 +214,9 @@ if [ -n "$name" ]; then
       ;;
   esac
   say "target $name; the change rule is not judged for a named target"
+elif [ "$pack" = 1 ]; then
+  say "the release tests of every unit, from its pack; no change is judged"
+  tree_units >"$scratch/selected" || die "cannot read the units"
 elif [ "$integration" = 1 ]; then
   say "the integration tier of every target; no change is judged"
   [ "$hub" = 1 ] || kit=1
@@ -365,7 +378,7 @@ verify_recipe() {
     die "$path: recipe changed"
 }
 for unit in $gated; do
-  if [ "$integration" = 1 ] || stub_unit "$unit"; then continue; fi
+  if [ "$integration$pack" != 00 ] || stub_unit "$unit"; then continue; fi
   recipes="$recipes $unit"
   if [ -n "$name" ]; then
     path=units/$unit/recipe.toml
@@ -389,7 +402,7 @@ if [ -n "$checked" ]; then
   fi
   checks units
   checks literals
-elif [ "$integration" = 0 ]; then
+elif [ "$integration$pack" = 00 ]; then
   locks=
   [ "$kit" = 0 ] || locks=" kit/Cargo.lock"
   for unit in $gated; do locks="$locks units/$unit/Cargo.lock"; done
@@ -730,7 +743,20 @@ export CARGO_BUILD_BUILD_DIR
 programs=$programs/v3-targets
 
 runner=
-[ -z "$recipes" ] || prepare_runner
+[ -z "$recipes" ] && [ "$pack" = 0 ] || prepare_runner
+if [ "$pack" = 1 ]; then
+  say "release builds at optimisation level $release_opt (HGL_AI_V3_RELEASE_OPT)"
+  say "tests $at_once units at once (HGL_AI_V3_AT_ONCE)$threads"
+  # No file check has run, which would have fetched the runner's packages.
+  # shellcheck disable=SC2086 # The names of units hold no spaces.
+  cargo fetch --quiet --locked --manifest-path units/checks/Cargo.toml &&
+    cargo run --quiet --offline --locked --manifest-path "$runner/Cargo.toml" --bin v3-recipe -- \
+      --pack "$programs/pack" "$scratch/pack" "$at_once" $gated || fail "the packs"
+  [ ! -f "$scratch/pack" ] || while IFS= read -r red; do fail "$red"; done <"$scratch/pack"
+  stop_on_failure
+  say "pass:$targets"
+  exit 0
+fi
 [ -z "$recipes" ] || say "release builds at optimisation level $release_opt (HGL_AI_V3_RELEASE_OPT)"
 [ -z "$targets" ] || say "runs $at_once at once (HGL_AI_V3_AT_ONCE)$threads"
 [ -z "$targets" ] || say "$silence_note"

@@ -135,6 +135,13 @@ it.
   `v3-landing-integration`) runs the real lander with the real receiver
   (`integration/landing/`). `v3-hub` lints that package when it, the kit or the
   contracts change.
+- **The release tests** (`sh ci/v3-gate.sh --pack [NAME]`, hgl-ai#3712) are not in the
+  gate either: the step `v3-pack` runs them for the nightly and the release, on Linux.
+  Each unit's `compile` step is packed as the builder packs it, the sources and the
+  build directories are moved away, and every step of `tests.toml` runs from the pack.
+  A test there embeds the contracts that it reads (`units/state/build.rs`) and starts
+  the program in the pack's `bin/`. Run it before a change to a unit's `tests.toml`,
+  or to what its tests read.
 - **The kit:** the same in `kit/`, then each unit.
 - **Side by side:** each target has its own `CARGO_TARGET_DIR`, so it never runs a
   program of the same name that another unit built (hgl-ai#3504). All share one

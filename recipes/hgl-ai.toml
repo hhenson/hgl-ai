@@ -354,6 +354,29 @@ patterns = { error = ['^v3-gate: FAIL (?P<message>.+)$'] }
 needs = ["tool:cargo", "tool:git", "tool:tar", "tool:nats-server", "tool:forgejo", "tool:sqlite3"]
 
 [[step]]
+name = "v3-pack"
+# Each unit's release tests as v3's tester runs them: by its tests.toml, from the pack of its
+# own build, with no checkout there (ci/v3-pack.rs, hgl-ai#3712). Every other step runs the
+# tests in a checkout. By hand for one unit: `sh ci/v3-gate.sh --pack NAME`.
+# HGL_AI_V3_AT_ONCE, HGL_AI_V3_TEST_SHARE and HGL_AI_V3_RELEASE_OPT are as in `v3`.
+env = { HGL_AI_V3_AT_ONCE = "4", HGL_AI_V3_TEST_SHARE = "50", HGL_AI_V3_RELEASE_OPT = "0" }
+on = ["nightly", "release"]
+run = "sh ci/v3-gate.sh --pack"
+platforms = ["linux"]
+paths = ["contracts/**", "kit/**", "units/**", "ci/v3-*"]
+# Its own Cargo outputs, so that it overlaps the other steps of v3.
+cargo_group = "v3-pack"
+parallel_safe = true
+memory_per_job_mib = 512
+job_budget_mib = 12288
+min_jobs = 8
+memcap_gb = 24
+time = "60m"
+parser = "lines"
+patterns = { error = ['^v3-gate: FAIL (?P<message>.+)$'] }
+needs = ["tool:cargo", "tool:git", "tool:nats-server"]
+
+[[step]]
 name = "v3-gate-integration"
 # The proof of ci/v3-gate.sh and its helpers, in fixture repositories. It compiles them, so
 # no step of v3 runs it: v3's tester compiles nothing. The gate runs offline, and the fetch
