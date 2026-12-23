@@ -486,7 +486,8 @@ impl Dispatch {
         Ok(())
     }
 
-    /// Record a send-back whose note is out. False if it is not.
+    /// Record a send-back or a repeated review request whose note is out.
+    /// False if it is not.
     pub(in crate::dispatch) async fn record_told(
         &self,
         hub: &dyn Hub,
@@ -495,7 +496,7 @@ impl Dispatch {
     ) -> Result<bool> {
         let note = order
             .note(task, self.notes.as_ref())
-            .context("missing send-back note")?;
+            .context("missing note of the order")?;
         let Some(seq) = published(hub, &note, order.intent.recipient.as_ref()).await? else {
             return Ok(false);
         };

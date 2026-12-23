@@ -42,7 +42,8 @@ struct End {
     recipients: Vec<Recipient>,
     // Binds asked before the end, with no known outcome.
     binds: Vec<Asked>,
-    // A send-back whose note may be out with no decision that names it.
+    // A send-back or a repeated review request whose note may be out with no
+    // decision that names it.
     told: Option<routing::Order>,
 }
 

@@ -10,6 +10,8 @@ use crate::events::AskedBy;
 pub(super) struct Again {
     by: AskedBy,
     set_aside: Vec<String>,
+    /// The request had an answer without credit when the operator asked.
+    answered: bool,
 }
 
 impl Again {
@@ -35,13 +37,13 @@ impl Again {
 }
 
 impl Order {
-    fn again(&self, by: AskedBy, set_aside: Vec<String>) -> Self {
+    fn again(&self, again: Again) -> Self {
         Self {
-            id: format!("review-{}", by.key()),
+            id: format!("review-{}", again.by.key()),
             supersedes: Some(self.id.clone()),
             bind: false,
             sent: false,
-            again: Some(Again { by, set_aside }),
+            again: Some(again),
             ..self.clone()
         }
     }
@@ -58,6 +60,16 @@ impl Row {
         order.intent.action == "review"
             && self.visits(order)
             && newest.is_some_and(|(_, head)| head == order.intent.head)
+    }
+
+    /// Whether a receipt of its reviewer answers this request, even one that
+    /// earns no credit and so leaves the request as it is.
+    pub(super) async fn answered(&self, hub: &dyn Hub, order: &Order) -> Result<bool> {
+        let Some(seat) = &order.intent.recipient else {
+            return Ok(false);
+        };
+        let note = hub.fetch(&order.note_id()).await?;
+        Ok(note.is_some_and(|n| self.proofs.answers(n.place.seq, seat)))
     }
 }
 
@@ -120,11 +132,16 @@ impl Dispatch {
             return refused(format!("a turn of {name} runs: {id}"));
         }
         let held = crate::dispatch::step::held(hub, worker, binding).await?;
-        Ok(Ok(order.again(by, held.into_iter().collect())))
+        Ok(Ok(order.again(Again {
+            by,
+            set_aside: held.into_iter().collect(),
+            answered: row.answered(hub, order).await?,
+        })))
     }
 
     /// Send such an order, or finish one that was cut. One whose note is out
-    /// is always recorded. Before that, only the request it repeats counts.
+    /// is always recorded. Before that, the request it repeats must still stand
+    /// with no answer since the operator asked.
     pub(in crate::dispatch) async fn ask_again(
         &self,
         hub: &dyn Hub,
@@ -144,6 +161,14 @@ impl Dispatch {
             }
             if !stands || !row.reviews_now(order) {
                 let why = "the review request that it repeats stands no longer";
+                return Ok(Handled::Refused(why.into()));
+            }
+            // The receipt is folded before the route that judges it.
+            if let Some(old) = old
+                && order.again.as_ref().is_some_and(|a| !a.answered)
+                && row.answered(hub, old).await?
+            {
+                let why = "the reviewer has answered the request that it repeats";
                 return Ok(Handled::Refused(why.into()));
             }
         }

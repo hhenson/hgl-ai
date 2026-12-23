@@ -3,6 +3,7 @@
 use super::*;
 use super::{
     landing::{asked, give, keeps_contracts, landed, lands, queue},
+    originals::revoke,
     report::{blocked, reviewer_failed, reviewer_idle, seated},
 };
 use crate::step::{CutNote, over, refusal, request, set_aside};
@@ -309,4 +310,58 @@ async fn a_cut_step_whose_head_has_gone_sends_nothing_and_says_so() {
     let why = refusal(take(&lands(), &ctx, &ask).await);
     assert!(why.contains(NEXT), "{why}");
     assert!(answering.findings().is_empty());
+}
+
+/// The reviewer's late receipt is folded before the step is finished.
+#[tokio::test]
+async fn a_cut_step_whose_request_is_answered_meanwhile_sends_nothing() {
+    let once = HostFile::new("ask-again-answered");
+    once.set("step_tries = 1");
+    for verdict in ["clean", "findings"] {
+        let (p, unit, ctx, first) = under_review().await;
+        let answering = p.answer_requests(&unit).await;
+        over(&p, &first).await;
+        let d = Dispatch {
+            notes: Arc::new(CutNote(false)),
+            ..once.start(lands())
+        };
+        let ask = step("ov-1", |_| ());
+        let why = refusal(take(&d, &ctx, &ask).await);
+        assert!(why.contains("no outcome after 1 tries"), "{why}");
+        let mut late = receipt(&first, 0, NEON, verdict);
+        late.env.id = "late-1".into();
+        inject(&p, &mut late);
+        for _ in 0..2 {
+            give(&ctx, &late).await;
+        }
+        assert_eq!(asks(&p).len(), 1, "{verdict}");
+        assert_eq!(decisions(&p, "review").len(), 1, "{verdict}");
+        let lands_now = usize::from(verdict == "clean");
+        assert_eq!(asked(&p).len(), lands_now, "{verdict}");
+        assert_eq!(all(&p, "note.sendback").len(), 1 - lands_now, "{verdict}");
+        let mut said = decisions(&p, "park");
+        said.retain(|m| m.body["rule"] == "override");
+        assert_eq!(said.len(), 1, "{verdict}");
+        let why = said[0].body["reason"].as_str().unwrap();
+        assert!(why.contains("has answered"), "{why}");
+        let why = refusal(take(&lands(), &ctx, &ask).await);
+        assert!(why.contains("no review request stands"), "{why}");
+        assert_eq!(asks(&p).len(), 1, "{verdict}");
+        assert!(answering.findings().is_empty());
+    }
+}
+
+/// Its sender is revoked, so the request stands and can be repeated.
+#[tokio::test]
+async fn a_request_whose_answer_earns_no_credit_can_be_repeated() {
+    let (p, _, ctx, first) = under_review().await;
+    over(&p, &first).await;
+    let mut void = receipt(&first, 0, NEON, "clean");
+    void.env.id = "void-1".into();
+    inject(&p, &mut void);
+    let d = revoke("bridge.host-b", void.place.seq);
+    assert_eq!(d.handle(&ctx, &void).await, Handled::Done);
+    assert_eq!(asks(&p).len(), 1);
+    set_aside(take(&d, &ctx, &step("ov-1", |_| ())).await);
+    assert_eq!(asks(&p).len(), 2);
 }
