@@ -61,7 +61,8 @@ build, the ask alone is ambiguous. State joins the tester's `test-<run>`
 note ID to the run start and keeps the wait without matching build evidence.
 When a topic admits a test delivered to its control inbox, the run's
 asker selects the requester. Settling a control wait this way requires
-the same task, ask and build. Typed topic waits remain independent.
+the same task, ask and build, and a delivery sent by `tester` or
+`tester.<host>`. Typed topic waits remain independent.
 A helper's done does not deliver the report to its requester. A topic
 can answer a legacy control ask when the report's bridge delivery proves
 the original inbox and the admission identifies that exact ask.
