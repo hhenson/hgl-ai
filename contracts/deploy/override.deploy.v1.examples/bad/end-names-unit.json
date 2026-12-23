@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "01JFH3Q8Z5X9K2M4N6P8R0T2XA",
+    "kind": "req.deploy.override",
+    "v": 1,
+    "time": "20261218T031000Z",
+    "sender": "operator",
+    "until": "20261218T031500Z"
+  },
+  "body": {
+    "way": "end",
+    "item": {
+      "id": "owner@0d1e2f30415263748596a7b8c9d0e1f203142536"
+    },
+    "reason": "an end names the flight, not the unit's version"
+  }
+}
