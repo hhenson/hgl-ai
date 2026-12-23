@@ -25,7 +25,8 @@ who signed in with a passkey.
   - Each account in short: its longest window, with a mark at the use that lasts until the
     reset at an even pace, the other windows, how many workers of open tasks are bound to
     it, and whether it is spent or is forecast to be.
-  - Each machine in short, from `doc.bridge.load`: CPU, memory and disk in use. The hub's
+  - Each machine in short, from `doc.bridge.load`: CPU, memory and disk in use, with a bar for
+    each volume that the bridge names (`now.volumes`), else one for the work root's. The hub's
     machine has the hub's store too (`hub_store`): used, limit, and the level as the bridge
     states it, which is `doctor`'s.
 - **Questions**, from `doc.owner.thread`: a card for each, with the options, what follows
@@ -46,7 +47,8 @@ who signed in with a passkey.
   that it runs, how many are done (`total_steps`). One that waits has its place in the line
   of its host and the reason. Then each service on each host, as it was last stated. Then
   each machine: all figures of its last sample, and CPU, memory and disk use over the time
-  that its document holds. A gap in a line is a time without a row. A machine whose last
+  that its document holds: of each named volume what is in use and how busy it was, else how
+  busy the work root's was. A gap in a line is a time without a row. A machine whose last
   sample is older than three times its `every_s` is silent: the page says since when, and
   shows none of its figures of then as those of now. Of the hub's machine the last state of
   the hub's store stays, with its time and marked as old: a hub that is full refuses the
