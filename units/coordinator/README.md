@@ -49,8 +49,10 @@ A task that is refused, as for `tasks_in_hand` or the repository cap, has no
 later event of its own. Neither has one whose first bind the bridge refuses
 while no turn runs. So the end of any task, a helper's finished ask, a change of
 the rules and an allowance that is back offer the room to those that wait: by `queue_priority`, then by label place,
-until N is full (#3407). Other rules and an allowance that is back can change
-what a task waits for, so then each is tried, also with a full N. Only one that
+until N is full (#3407). Other rules can change what a task waits for, so then
+each is tried, also with a full N. So it is at an `allowance-reset`, but with a full N
+no task is listed for one: a task that was refused for its allowance can keep that
+word until an end or other rules. Only one that
 gets a worker, that the bridge refuses, or that waits for something else than
 its last `park` says, has a new decision. State slots and open pull requests count toward the repository
 cap. A pull request that an end is known to have closed does not, even while
