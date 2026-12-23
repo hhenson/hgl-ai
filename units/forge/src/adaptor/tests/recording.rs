@@ -12,6 +12,8 @@ fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
         pulls: pulls::Pulls::new(ReadFigures::default(), None),
         tiers: tiers::Tiers::new(TierFigures::default(), None),
         ready: vec![],
+        claims: Default::default(),
+        queues: Default::default(),
         path: "/hook".into(),
         key: Hmac::new_from_slice(b"fixture").unwrap(),
         main_branch: "main".into(),

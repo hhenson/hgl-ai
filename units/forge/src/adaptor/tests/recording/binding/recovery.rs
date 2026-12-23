@@ -229,7 +229,7 @@ async fn lagging_bound_pr_retries_only_while_live_ref_matches() {
     assert_eq!(state.lock().unwrap().posts, 1);
 }
 
-fn two_repos(
+pub(super) fn two_repos(
     bus: &MemoryHub,
     demo: &Arc<StdMutex<Forge>>,
     other: &Arc<StdMutex<Forge>>,
@@ -357,7 +357,7 @@ async fn a_created_pr_closed_before_its_first_publication_is_found_by_its_claim(
         f.pulls[1]["closed_at"] = json!(DATE);
     }
     for _ in 0..2 {
-        let restarted = start(&bus, &state);
+        let restarted = unlisted(&bus, &state);
         assert!(restarted.reconcile().await.unwrap().is_empty());
         let events = bus.stored();
         assert_eq!(events.len(), 1);

@@ -266,9 +266,9 @@ impl Ingress {
     // were published. Nothing else on the hub then knows its number.
     async fn unpublished_bindings(&self, hub: &dyn Hub, repo: &ForgejoForge) -> Result<Vec<u64>> {
         let mut found = Vec::new();
-        for row in &self.ready {
+        for claim in self.claims.of(repo) {
             let unreadable = || invalid("could not read a forge binding");
-            if let Some(pr) = row.bound(hub, repo).await.map_err(|_| unreadable())?
+            if let Some(pr) = claim.bound(hub).await.map_err(|_| unreadable())?
                 && !record::closed(hub, &repo.repo, pr)
                     .await
                     .map_err(|_| unreadable())?
@@ -486,13 +486,16 @@ impl Ingress {
             && item["state"] == "open"
             && let Some(head) = crate::sha_at(&item, "/head/sha")
         {
-            let assignment = self.ready.iter().find(|row| row.tracks(repo, &item));
+            let claims = self.claims.tracking(repo, &item);
             // A scan or webhook can see the same lagging PR index as
             // Ready. Keep the exact tip and retry the entire snapshot
             // before exposing a head or a thread count for the old tip.
-            if let Some(row) = assignment {
-                row.recover_claim(hub, repo, number, &item).await?;
-                let tip = row
+            for claim in &claims {
+                claim.recover(hub, repo, number, &item).await?;
+            }
+            // They all name this branch.
+            if let Some(claim) = claims.first() {
+                let tip = claim
                     .branch_tip(repo)
                     .await
                     .map_err(|_| StatusCode::BAD_GATEWAY)?;
@@ -509,7 +512,7 @@ impl Ingress {
             }
             let observation = record::Observation::Snapshot {
                 pull: &item,
-                assigned: assignment.is_some(),
+                assigned: !claims.is_empty(),
             };
             let (_, progress) = record::observe_cursor(hub, repo, number, observation).await?;
             return Ok((item, progress.origin()));
@@ -594,10 +597,10 @@ impl Delivery {
                 if item["state"] == "closed" {
                     let hub = ingress.hub.as_ref();
                     origin = record::saved_origin(hub, repo, number).await?;
-                    if origin.empty.is_none()
-                        && let Some(row) = ingress.ready.iter().find(|row| row.tracks(repo, &item))
-                    {
-                        origin.empty = row.recover_claim(hub, repo, number, &item).await?;
+                    for claim in ingress.claims.tracking(repo, &item) {
+                        if origin.empty.is_none() {
+                            origin.empty = claim.recover(hub, repo, number, &item).await?;
+                        }
                     }
                 }
                 // Bound the timeline proof by the signed revision even if

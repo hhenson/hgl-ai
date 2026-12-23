@@ -73,7 +73,8 @@ async fn retitle(scan: bool) {
     }
     let before = bus.stored().len();
     if scan {
-        let deferred = ingress.reconcile().await.unwrap();
+        let scan = unlisted(&bus, &state);
+        let deferred = scan.reconcile().await.unwrap();
         assert_eq!(deferred.len(), 1);
     } else {
         assert!(matches!(apply(&ingress, &b).await, Handled::Stuck(_)));
@@ -88,7 +89,8 @@ async fn retitle(scan: bool) {
         f.timeline[1]["created_at"] = json!("2026-12-18T17:00:02Z");
     }
     if scan {
-        delivery(&restarted, sync_hook(&state)).await.unwrap();
+        let hooked = unlisted(&bus, &state);
+        delivery(&hooked, sync_hook(&state)).await.unwrap();
         assert_eq!(snapshots(&bus).last().unwrap().body["push"], 82);
     }
     assert_eq!(apply(&restarted, &b).await, Handled::Done);
@@ -180,7 +182,9 @@ async fn a_later_revision_cannot_be_explained_by_an_earlier_push_after_restart()
 async fn failed_opening_lookup_defers_only_the_undiscovered_pr() {
     let (bus, state, ingress) = lost_create().await;
     state.lock().unwrap().activity_unavailable = true;
-    let deferred = ingress.reconcile().await.unwrap();
+    drop(ingress);
+    let scan = unlisted(&bus, &state);
+    let deferred = scan.reconcile().await.unwrap();
     assert_eq!(deferred.len(), 1);
     assert_eq!(deferred[0].1, 40);
     assert!(bus.stored().is_empty());

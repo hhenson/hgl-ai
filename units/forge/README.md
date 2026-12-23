@@ -44,6 +44,10 @@ paths = ["units/demo/"]
 writer_id = 7
 ```
 
+The rows decide which Ready is taken. A task is in hand from its saved
+claim (`doc.forge.binding.*`) on, also after its row has left the settings:
+scans, webhooks and the start follow its branch and its pull request.
+
 The branch and issue must each be unique within the repository. A path
 ending in `/` allows a directory tree. Any other path names one file.
 Use the numeric ID of the dedicated forge writer. Its token needs to read
@@ -86,9 +90,17 @@ and comparison. A stamped PR must agree.
 
 Exhausting the page limit on a fixed commit range refuses the comparison.
 On a transient failure the adaptor saves the whole event and its place in
-`doc.forge.deferred.*` and appends its routing fields to a per-task FIFO
-in `doc.forge.retry.*` before acknowledgement. Health reports the ID at
-the front of each pending queue. Other tasks continue independently.
+`doc.forge.deferred.*` and appends its routing fields, with the repository,
+issue and branch, to a per-task FIFO in `doc.forge.retry.*` before
+acknowledgement. Each queue that holds a Ready has one worker, found from
+the slots at the start, which ends when the queue is empty. Health reports
+the ID at the front of each such queue. Other tasks continue independently.
+
+A queued Ready whose row has left the settings writes nothing. Health says
+so, and it waits until the row is back or it is skipped. A slot that cannot
+be read, such as one from before the slot named its task, holds the later
+Readies of its own task only. Health names its queue. Replace the program
+only while no `ready-*` check fails.
 
 Once the hub confirms settlement, the worker rechecks the assignment
 and live refs. A lagging PR can catch up while its branch still matches.
@@ -153,7 +165,7 @@ late. If the read limit comes before the saved place, the timeline must
 show no closure since then and no push that the feed rows do not explain.
 A PR that was bound before this place was saved needs one full read.
 
-Both histories can lag the live branch. Tracking starts on the assigned
+Both histories can lag the live branch. Tracking starts on the claimed
 branch even if a scan or hook published the opening before the first
 binding. Until the PR is verified, Ready saves exact task branch tips
 on the create claim before listing PRs, even if the create reply supplied
@@ -181,7 +193,7 @@ keeps any unverified moves pending.
 Ready checks the branch again before comparison and on the final
 check, including a tip that supersedes the request.
 
-For assigned branches, scans and webhooks also check the exact ref.
+For claimed branches, scans and webhooks also check the exact ref.
 A PR snapshot that disagrees with the ref waits for retry. A known head
 can explain a lagging index, but a newer PR revision at that same head
 can indicate a return. The adaptor saves the latest disagreeing revision

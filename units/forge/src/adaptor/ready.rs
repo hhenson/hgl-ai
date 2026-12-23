@@ -13,9 +13,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
 
+mod claims;
 mod provider;
 mod queue;
-pub(super) use queue::{checks, handle, workers};
+pub(super) use claims::Claims;
+pub(super) use queue::{Queues, checks, handle, workers};
 
 pub(super) const SUBJECT: &str = "evt.roles.ready";
 
@@ -32,24 +34,12 @@ pub struct Assignment {
     paths: Vec<String>,
     writer_id: u64,
     #[serde(skip)]
-    wake: std::sync::Arc<tokio::sync::Notify>,
-    #[serde(skip)]
     serial: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Assignment {
     pub(super) fn is_for(&self, repo: &str, issue: u64) -> bool {
         self.repo == repo && self.issue == issue
-    }
-
-    // Track moves even if a lost create response delayed the binding.
-    // The branch alone never authorizes a Ready publication.
-    pub(super) fn tracks(&self, repo: &ForgejoForge, pull: &serde_json::Value) -> bool {
-        self.repo == repo.repo
-            && pull["head"]["ref"] == self.branch
-            && pull["head"]["repo"]["full_name"]
-                .as_str()
-                .is_some_and(|name| name.eq_ignore_ascii_case(&repo.full(&self.repo)))
     }
 }
 
@@ -265,8 +255,12 @@ fn check(msg: &Message) -> Result<()> {
 
 // Keep only checked routing fields. A queued Ready must never inherit
 // authority from a replacement assignment or a different repository.
+// The task is here too: its queue is worked without the settings.
 #[derive(Serialize, Deserialize)]
 struct Work {
+    repo: String,
+    issue: u64,
+    branch: String,
     assignment: String,
     id: String,
     head: String,
@@ -318,6 +312,9 @@ fn checked<'a>(ingress: &'a Ingress, msg: &Message) -> Result<Option<(&'a Assign
     Ok(Some((
         row,
         Work {
+            repo: row.repo.clone(),
+            issue,
+            branch: row.branch.clone(),
             assignment: assignment_id(ingress, row),
             id: msg.env.id.clone(),
             head: head.to_owned(),
@@ -371,18 +368,15 @@ fn binding_key(repo: &str, issue: u64) -> String {
 /// Every verified binding: the repository's full name, the pull request and its
 /// issue. Also one whose assignment has left the settings.
 pub(super) async fn bindings(hub: &dyn Hub) -> crate::Result<Vec<(String, u64, u64)>> {
-    let unread = || invalid("could not read the task bindings");
-    let mut bound = Vec::new();
-    for key in hub.doc_keys(BINDINGS).await.map_err(|_| unread())? {
-        let Some(doc) = hub.doc_get(&key).await.map_err(|_| unread())? else {
-            continue;
-        };
-        let intent: Intent = serde_json::from_value(doc.value).map_err(|_| unread())?;
-        if let Some(pr) = intent.pr {
-            bound.push((intent.repository, pr, intent.issue));
-        }
-    }
-    Ok(bound)
+    let claims = claims::saved(hub).await?;
+    let bound = |(_, intent): (_, Intent)| Some((intent.repository, intent.pr?, intent.issue));
+    Ok(claims.into_iter().filter_map(bound).collect())
+}
+
+/// Before the first event: the tasks in hand and their queued Readies.
+pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
+    claims::load(ingress).await?;
+    queue::load(ingress).await
 }
 
 /// Whether the saved binding of this issue is verified, and with this pull request.
@@ -466,6 +460,8 @@ async fn apply(
     let (mut intent, mut revision) = match saved {
         Some(doc) => {
             let intent: Intent = serde_json::from_value(doc.value).map_err(|_| retry())?;
+            // The reply to its creation can have been lost.
+            ingress.claims.add(&key, &intent);
             if intent.refused.contains(&work.id) {
                 return Err(Handled::Refused("Ready was previously refused".into()));
             }
@@ -603,10 +599,12 @@ async fn apply(
             }
             let available = match prior {
                 Some(revision) => revision,
-                None => hub
-                    .doc_create(&key, json!(intent))
-                    .await
-                    .map_err(|_| retry())?,
+                None => {
+                    let created = hub.doc_create(&key, json!(intent)).await;
+                    let revision = created.map_err(|_| retry())?;
+                    ingress.claims.add(&key, &intent);
+                    revision
+                }
             };
             intent.unsent = false;
             let claim = hub
