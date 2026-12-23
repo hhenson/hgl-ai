@@ -158,6 +158,73 @@ pub fn readers_agree(host: &Host, s: &Settings, policy: &Policy) -> Result<()> {
     Ok(())
 }
 
+/// Whether the forge adaptor's user may merge into main of a repository that it
+/// watches: the rule there has no merge whitelist, or names it (#3689).
+fn main_rules(sys: &dyn System, host: &Host) -> Vec<Check> {
+    let read = || -> Result<(toml::Table, String)> {
+        let file = host.managed.read(&host.base.join("services/forge.toml"))?;
+        let mut file: toml::Table = toml::from_str(&file.context("missing service file")?)
+            .map_err(|_| anyhow::anyhow!("invalid service file"))?;
+        let Some(toml::Value::Table(cfg)) = file.remove("forge") else {
+            anyhow::bail!("invalid service file");
+        };
+        let path = cfg.get("token_file").and_then(|v| v.as_str());
+        let path = path.context("no token_file")?;
+        let path = match path.strip_prefix("~/") {
+            Some(rest) => host.home.join(rest),
+            None => path.into(),
+        };
+        let token = crate::client::secret(&host.home, &path)?;
+        Ok((cfg, token))
+    };
+    match read() {
+        Ok((cfg, token)) => merge_rows(sys, &cfg, &token),
+        Err(e) => vec![unknown_rule("main rule", &e)],
+    }
+}
+
+fn unknown_rule(name: &str, e: &anyhow::Error) -> Check {
+    Check::warn(
+        name,
+        format!("whether the forge adaptor may merge is not known: {e:#}"),
+        "check the forge and the adaptor's token, then run doctor again",
+    )
+}
+
+fn merge_rows(sys: &dyn System, cfg: &toml::Table, token: &str) -> Vec<Check> {
+    let word = |key: &str| cfg.get(key).and_then(|v| v.as_str()).unwrap_or_default();
+    let main = match word("main_branch") {
+        "" => "main",
+        main => main,
+    };
+    let repositories = cfg.get("repositories").and_then(|v| v.as_array());
+    let mut out = vec![];
+    for repo in repositories
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+    {
+        let repo = format!("{}/{repo}", word("owner"));
+        let name = format!("{main} rule {repo}");
+        let may = crate::access::may_merge(sys, word("api_base"), token, &repo, main);
+        out.push(match may {
+            Ok(Some(false)) => Check::ok(name, "the forge adaptor's user may not merge"),
+            Ok(Some(true)) => Check::fail(
+                name,
+                "the forge adaptor's user may merge: no merge whitelist, or one that names it",
+                "switch the merge whitelist on, without the adaptor's user",
+            ),
+            Ok(None) => Check::fail(
+                name,
+                "not protected on the forge",
+                "protect it, with a push and a merge whitelist",
+            ),
+            Err(e) => unknown_rule(&name, &e),
+        });
+    }
+    out
+}
+
 fn reader_policy(text: &str, role: &str, policy: &Policy) -> Result<()> {
     let cfg: toml::Table = toml::from_str(text)?;
     ensure!(
@@ -533,6 +600,10 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         });
     }
     checks.extend(crate::isolation::worker_checks(host, &s));
+    checks.extend(crate::tools::checks(&RealSystem, host, &s));
+    if s.program.contains_key("forge") {
+        checks.extend(main_rules(&RealSystem, host));
+    }
     checks.push(Check::ok(
         "adaptor limit",
         format!("{} s (limits.adaptor_seconds)", s.limits.adaptor_seconds),
@@ -638,6 +709,44 @@ mod tests {
         assert!(hgl_ai_kit::way::any_fail(
             &command_summary("cli", &out).unwrap()
         ));
+    }
+    #[test]
+    fn a_main_rule_that_lets_the_adaptor_merge_is_reported() {
+        struct Forge;
+        impl System for Forge {
+            fn run(&self, cmd: &Cmd) -> std::io::Result<crate::sys::Output> {
+                let crate::sys::Input::Secret(text) = &cmd.input else {
+                    panic!("no request")
+                };
+                let text = std::str::from_utf8(text).unwrap();
+                let repo = text.split("http://f/api/v1/repos/o/").nth(1).unwrap();
+                let (repo, rest) = repo.split_once('/').unwrap();
+                assert!(rest.starts_with("branches/trunk\""));
+                let (protected, may, status) = match repo {
+                    "listed" => (true, false, 200),
+                    "open" => (true, true, 200),
+                    "bare" => (false, true, 200),
+                    _ => (true, false, 500),
+                };
+                let body = serde_json::json!({"protected": protected, "user_can_merge": may});
+                Ok(crate::sys::Output::success(format!("{body}\n{status}")))
+            }
+        }
+        let cfg = toml::from_str(
+            "api_base='http://f/api/v1'\nowner='o'\nmain_branch='trunk'\n\
+             repositories=['listed','open','bare','down']",
+        )
+        .unwrap();
+        let rows = merge_rows(&Forge, &cfg, "tok9");
+        use hgl_ai_kit::Level;
+        let levels: Vec<_> = rows.iter().map(|c| c.level).collect();
+        assert_eq!(levels, [Level::Ok, Level::Fail, Level::Fail, Level::Warn]);
+        assert_eq!(rows[1].name, "trunk rule o/open");
+        assert!(
+            rows[1]
+                .detail
+                .contains("no merge whitelist, or one that names it")
+        );
     }
     #[test]
     fn only_the_effective_reader_setting_counts() {

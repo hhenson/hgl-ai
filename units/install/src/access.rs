@@ -193,7 +193,11 @@ impl Api<'_> {
 }
 
 fn names(rule: &Value) -> Vec<String> {
-    let all = rule["push_whitelist_usernames"].as_array();
+    listed(rule, "push_whitelist_usernames")
+}
+
+fn listed(rule: &Value, key: &str) -> Vec<String> {
+    let all = rule[key].as_array();
     let all = all.into_iter().flatten().filter_map(Value::as_str);
     all.map(str::to_owned).collect()
 }
@@ -204,6 +208,31 @@ fn same(a: &str, b: &str) -> bool {
 
 fn sys_ok(sys: &dyn System, cmd: &Cmd) -> Result<bool> {
     Ok(sys.run(cmd)?.ok())
+}
+
+/// Whether the user of the token `text` may merge into `main` of `repo`, or
+/// `None` where nothing protects it. The forge shows the rule itself only to who
+/// administers the repository, and this to every reader.
+pub fn may_merge(
+    sys: &dyn System,
+    base: &str,
+    text: &str,
+    repo: &str,
+    main: &str,
+) -> Result<Option<bool>> {
+    let admin = Admin {
+        name: String::new(),
+        token: token(text)?.to_owned(),
+    };
+    let api = Api { sys, base, admin };
+    let branch = api
+        .get(&format!("/repos/{repo}/branches/{main}"))?
+        .with_context(|| format!("the forge shows no {main} of {repo}"))?;
+    match (&branch["protected"], &branch["user_can_merge"]) {
+        (Value::Bool(false), _) => Ok(None),
+        (Value::Bool(true), Value::Bool(may)) => Ok(Some(*may)),
+        _ => bail!("the forge does not say who may merge into {main} of {repo}"),
+    }
 }
 
 impl Request {
@@ -467,6 +496,25 @@ impl Request {
         Ok((path, rule))
     }
 
+    /// The forge lets everyone who may write merge a pull request, unless the
+    /// rule names those who may (#3689). The adaptor's user may write.
+    fn merges(&self, repo: &str, rule: &Value) -> Result<()> {
+        let (main, adaptor) = (&self.main, &self.adaptor.name);
+        ensure!(
+            rule["enable_merge_whitelist"] == true,
+            "the protection of {main} in {repo} has no merge whitelist, so {adaptor} could merge \
+             there. Switch it on, with those who may merge"
+        );
+        ensure!(
+            !listed(rule, "merge_whitelist_usernames")
+                .iter()
+                .any(|n| same(n, adaptor)),
+            "the merge whitelist of {main} in {repo} names {adaptor}, which must not merge. Take \
+             it off"
+        );
+        Ok(())
+    }
+
     fn hooks(&self, api: &Api, repo: &str) -> Result<Option<u64>> {
         let mut found = None;
         for page in 1.. {
@@ -510,6 +558,7 @@ impl Request {
         let mut new = old.clone();
         new.retain(|n| !same(n, lander));
         if on {
+            self.merges(repo, &rule)?;
             new.push(lander.clone());
         }
         api.send("PATCH", &path, &json!({ "push_whitelist_usernames": new }))?;
@@ -545,6 +594,7 @@ impl Request {
         }
         for repo in &self.lander.repositories {
             let (_, rule) = self.rule(api, repo)?;
+            self.merges(repo, &rule)?;
             let users = names(&rule);
             if users.iter().any(|n| same(n, &self.lander.name)) {
                 report!(
@@ -559,6 +609,12 @@ impl Request {
                     users.join(", "),
                     self.lander.name
                 );
+            }
+        }
+        // The adaptor may write where v3 does not land yet.
+        for repo in &self.adaptor.writes {
+            if !self.lander.repositories.contains(repo) {
+                self.merges(repo, &self.rule(api, repo)?.1)?;
             }
         }
         for repo in &self.adaptor.repositories {
@@ -1032,6 +1088,7 @@ mod tests {
             rule: RefCell::new(json!({
                 "enable_push": true, "enable_push_whitelist": true,
                 "push_whitelist_usernames": ["v2"], "required_approvals": 1,
+                "enable_merge_whitelist": true, "merge_whitelist_usernames": ["v2"],
             })),
             hooks: RefCell::new(vec![json!({"id": 1, "config": {"url": "http://v2/hook"}})]),
             writes: Default::default(),
@@ -1108,6 +1165,72 @@ mod tests {
         assert_eq!(forge.rule.borrow()["required_approvals"], 1);
         assert_eq!(r.issue(&forge, "v3-lander", "t").unwrap(), "abc123");
         assert!(r.issue(&forge, "v2", "t").is_err());
+    }
+
+    #[test]
+    fn a_rule_that_lets_the_adaptor_merge_is_refused_but_never_stops_an_undo() {
+        let (_dir, forge, r) = setup();
+        let at = |r: &Request, step: Step| Request { step, ..r.clone() }.run(&forge);
+        at(&r, Step::Users).unwrap();
+        at(&r, Step::Allow).unwrap();
+        let mut elsewhere = r.clone();
+        elsewhere.lander.repositories.clear();
+        at(&elsewhere, Step::Check).unwrap();
+        elsewhere.adaptor.writes = vec!["o/one".into()];
+        let on = "enable_merge_whitelist";
+        for (key, value, why) in [
+            (on, json!(false), "has no merge whitelist"),
+            (on, Value::Null, "has no merge whitelist"),
+            (
+                "merge_whitelist_usernames",
+                json!(["v2", "V3-Forge"]),
+                "names v3-forge",
+            ),
+        ] {
+            let whole = forge.rule.borrow().clone();
+            forge.rule.borrow_mut()[key] = value;
+            forge.writes.take();
+            for r in [&r, &elsewhere] {
+                let e = at(r, Step::Check).unwrap_err().to_string();
+                assert!(e.contains(why) && e.contains("main in o/one"), "{e}");
+            }
+            // The right to push main is not given either, and is always taken.
+            at(&r, Step::Undo).unwrap();
+            forge.writes.take();
+            assert!(at(&r, Step::Allow).unwrap_err().to_string().contains(why));
+            assert_eq!(forge.writes.take(), Vec::<String>::new());
+            forge.rule.replace(whole);
+        }
+        at(&elsewhere, Step::Check).unwrap();
+    }
+
+    #[test]
+    fn the_adaptors_own_token_shows_whether_it_may_merge() {
+        struct Branch(Value, u16);
+        impl System for Branch {
+            fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
+                assert!(!cmd.line().contains("tok9"), "a secret on a command line");
+                let Input::Secret(text) = &cmd.input else {
+                    panic!("no request")
+                };
+                let text = std::str::from_utf8(text).unwrap();
+                assert!(text.contains("http://f/api/v1/repos/o/one/branches/main\""));
+                assert!(text.contains("request = \"GET\"") && text.contains("token tok9"));
+                Ok(Output::success(format!("{}\n{}", self.0, self.1)))
+            }
+        }
+        let ask = |value: Value, status| {
+            let forge = Branch(value, status);
+            may_merge(&forge, "http://f/api/v1", "tok9\n", "o/one", "main")
+        };
+        let says = |may: bool| json!({"protected": true, "user_can_merge": may});
+        assert_eq!(ask(says(true), 200).unwrap(), Some(true));
+        assert_eq!(ask(says(false), 200).unwrap(), Some(false));
+        let open = json!({"protected": false, "user_can_merge": true});
+        assert_eq!(ask(open, 200).unwrap(), None);
+        assert!(ask(json!({"protected": true}), 200).is_err());
+        assert!(ask(Value::Null, 404).is_err());
+        assert!(ask(Value::Null, 401).is_err());
     }
 
     #[test]
@@ -1408,6 +1531,7 @@ mod tests {
         forge.rule.replace(json!({
             "enable_push": true, "enable_push_whitelist": true,
             "push_whitelist_usernames": ["v2", "other"],
+            "enable_merge_whitelist": true, "merge_whitelist_usernames": ["v2"],
         }));
         for step in [Step::Check, Step::Pushes] {
             let r = Request { step, ..r.clone() };
