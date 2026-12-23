@@ -1,0 +1,154 @@
+// The console's page in a real browser, with a stream that the test writes. For
+// smooth.test.mjs. It waits for what the browser and the page say, and for nothing else.
+import { spawn } from "node:child_process";
+import { accessSync, constants, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+
+const NAMES = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome"];
+
+/** The browser: `HGL_AI_TEST_BROWSER`, or the first Chrome on `PATH`; `null` without one. */
+export function browser() {
+  if (process.env.HGL_AI_TEST_BROWSER) return process.env.HGL_AI_TEST_BROWSER;
+  for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+    for (const name of NAMES) {
+      try {
+        accessSync(join(dir, name), constants.X_OK);
+        return join(dir, name);
+      } catch { /* the next one */ }
+    }
+  }
+  return null;
+}
+
+const KINDS = { html: "text/html; charset=utf-8", css: "text/css; charset=utf-8", js: "text/javascript; charset=utf-8" };
+// As src/web.rs has it: the page must do with it.
+const POLICY = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+/** The page's files from `web`, and `api/live` as `say` writes it. */
+async function serve(web, session) {
+  const streams = new Set();
+  const server = createServer((request, response) => {
+    const path = new URL(request.url, "http://page").pathname;
+    if (path === "/api/live") {
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.flushHeaders();
+      streams.add(response);
+      server.emit("reader");
+      return;
+    }
+    if (path === "/api/session") {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify(session));
+      return;
+    }
+    const name = path === "/" ? "index.html" : path.slice(1);
+    if (!/^[a-z]+\.(html|css|js)$/.test(name)) return response.writeHead(404).end();
+    response.writeHead(200, { "Content-Type": KINDS[name.split(".")[1]], "Content-Security-Policy": POLICY });
+    response.end(readFileSync(join(web, name)));
+  });
+  await new Promise((listening) => { server.listen(0, "127.0.0.1", listening); });
+  return {
+    url: `http://127.0.0.1:${server.address().port}/`,
+    reader: () => new Promise((there) => { server.once("reader", there); }),
+    /** The updates, in one piece: they reach the page together. */
+    say: (...updates) => { for (const s of streams) s.write(updates.map((u) => `data: ${JSON.stringify(u)}\n\n`).join("")); },
+    close: () => { server.closeAllConnections(); server.close(); },
+  };
+}
+
+/** A browser of its own, by its debugging pipe. It ends when the pipe does. */
+export function start(program) {
+  const profile = mkdtempSync(join(tmpdir(), "browser-"));
+  const child = spawn(program, [
+    "--headless=new", "--remote-debugging-pipe", `--user-data-dir=${profile}`, "--no-first-run",
+    // It opens the test's own page alone, and a builder's container has no right to a sandbox.
+    "--no-sandbox", "--disable-gpu",
+    // It looks for a proxy for half a minute where the host names none.
+    "--no-proxy-server", "--disable-background-networking", "--disable-component-update", "--disable-sync",
+    "--disable-dev-shm-usage", "--disable-extensions", "--hide-scrollbars", "about:blank",
+  ], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
+  const [to, from] = [child.stdio[3], child.stdio[4]];
+  const [asked, heard] = [new Map(), new Set()];
+  let [id, text] = [0, ""];
+  const ended = new Promise((_, fail) => {
+    child.once("error", fail);
+    child.once("exit", (code) => fail(new Error(`the browser ended: ${code}`)));
+  });
+  ended.catch(() => {});
+  to.on("error", () => {});
+  from.setEncoding("utf8");
+  from.on("data", (more) => {
+    const parts = (text + more).split("\0");
+    text = parts.pop();
+    for (const said of parts.map((p) => JSON.parse(p))) {
+      if (!said.id) { for (const act of heard) act(said); continue; }
+      const { give, fail } = asked.get(said.id);
+      asked.delete(said.id);
+      if (said.error) fail(new Error(said.error.message));
+      else give(said.result);
+    }
+  });
+  const call = (method, params = {}, sessionId = undefined) => {
+    id += 1;
+    const answer = new Promise((give, fail) => { asked.set(id, { give, fail }); });
+    to.write(`${JSON.stringify({ id, method, params, sessionId })}\0`);
+    return Promise.race([answer, ended]);
+  };
+  return {
+    call,
+    /** Call `act` with each event, until what this gives is called. */
+    hear: (act) => { heard.add(act); return () => heard.delete(act); },
+    close: async () => {
+      // Asked to, it ends the processes that write in its profile first.
+      const over = new Promise((done) => { child.once("exit", done); });
+      if (child.exitCode === null && child.signalCode === null) { call("Browser.close").catch(() => {}); await over; }
+      rmSync(profile, { recursive: true, force: true });
+    },
+  };
+}
+
+/** The page, open in a window of `chrome` of its own and connected. `media`: the reader's settings;
+ *  `session`: what `api/session` says of who is signed in. */
+export async function open(chrome, web, { width = 1280, height = 900, media = [], session = { sign_in: false } } = {}) {
+  const site = await serve(web, session);
+  const { browserContextId } = await chrome.call("Target.createBrowserContext");
+  const { targetId } = await chrome.call("Target.createTarget", { url: "about:blank", browserContextId, newWindow: true });
+  const { sessionId } = await chrome.call("Target.attachToTarget", { targetId, flatten: true });
+  const call = (method, params) => chrome.call(method, params, sessionId);
+  const errors = [];
+  const quiet = chrome.hear((said) => {
+    const { method, params } = said;
+    if (said.sessionId !== sessionId) return;
+    if (method === "Runtime.exceptionThrown") errors.push(params.exceptionDetails.exception?.description ?? params.exceptionDetails.text);
+    if (method === "Log.entryAdded" && params.entry.level === "error" && !/favicon/.test(params.entry.url ?? "")) errors.push(params.entry.text);
+  });
+  await call("Runtime.enable");
+  await call("Log.enable");
+  await call("Page.enable");
+  await call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+  await call("Emulation.setEmulatedMedia", { features: media });
+  const there = site.reader();
+  await call("Page.navigate", { url: site.url });
+  await there;
+  /** What `act` gives in the page, with `args`, once it has it. */
+  const run = async (act, ...args) => {
+    const expression = `(${act})(...${JSON.stringify(args)})`;
+    const { result, exceptionDetails } = await call("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+    if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+    return result.value;
+  };
+  return {
+    run, errors, call,
+    say: site.say,
+    type: (text) => call("Input.insertText", { text }),
+    pointer: (x, y) => call("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }),
+    wheel: (x, y, deltaY) => call("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: 0, deltaY }),
+    close: async () => {
+      quiet();
+      await chrome.call("Target.disposeBrowserContext", { browserContextId });
+      site.close();
+    },
+  };
+}

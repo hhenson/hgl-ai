@@ -140,6 +140,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/app.css", file(css, include_str!("../web/app.css")))
         .route("/app.js", file(js, include_str!("../web/app.js")))
         .route("/model.js", file(js, include_str!("../web/model.js")))
+        .route("/smooth.js", file(js, include_str!("../web/smooth.js")))
         .route("/api/live", get(live))
         .route("/api/timeline/{key}", get(timeline))
         .route("/api/threads/{id}/answer", post(answer::answer))

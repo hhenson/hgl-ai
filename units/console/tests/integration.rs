@@ -307,6 +307,7 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
         ("/", "app.js"),
         ("/app.js", "model.js"),
         ("/model.js", "export function tasks"),
+        ("/smooth.js", "export function change"),
     ] {
         let (status, text) = body(&address, path);
         assert!(status == 200 && text.contains(holds), "{path}");
@@ -338,4 +339,39 @@ fn the_pages_own_tests() {
         .expect("node");
     let text = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "{text}");
+}
+
+/// How the page changes, in a real browser with the page's files as they are embedded. A
+/// host without one runs the rest and says so: a need of the step in `tests.toml` would leave
+/// the whole verdict open there.
+#[test]
+fn a_change_moves_the_page_smoothly() {
+    let dir = OwnedDir::new("console-smooth").unwrap();
+    fs::create_dir(dir.path().join("web")).unwrap();
+    for (name, text) in [
+        ("web/index.html", include_str!("../web/index.html")),
+        ("web/app.css", include_str!("../web/app.css")),
+        ("web/signin.css", include_str!("../web/signin.css")),
+        ("web/app.js", include_str!("../web/app.js")),
+        ("web/key.js", include_str!("../web/key.js")),
+        ("web/model.js", include_str!("../web/model.js")),
+        ("web/session.js", include_str!("../web/session.js")),
+        ("web/smooth.js", include_str!("../web/smooth.js")),
+        ("browser.mjs", include_str!("browser.mjs")),
+        ("burst.mjs", include_str!("burst.mjs")),
+        ("smooth.test.mjs", include_str!("smooth.test.mjs")),
+        ("package.json", r#"{ "type": "module" }"#),
+    ] {
+        fs::write(dir.path().join(name), text).unwrap();
+    }
+    let run = Command::new("node")
+        .args(["--test", "smooth.test.mjs"])
+        .current_dir(dir.path())
+        .output()
+        .expect("node");
+    let text = String::from_utf8_lossy(&run.stdout);
+    assert!(run.status.success(), "{text}");
+    if text.contains("# SKIP") {
+        eprintln!("not run: no Chrome on PATH and no HGL_AI_TEST_BROWSER");
+    }
 }

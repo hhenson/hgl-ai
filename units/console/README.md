@@ -88,6 +88,12 @@ change. A slow page is given the last of several changes. A beat comes where not
 
 - **The hub is lost:** the service asks it at each `hub_check_seconds`. The page says since
   when, and keeps what it had.
+- **A change moves the page smoothly** (`web/smooth.js`, hgl-ai#4072). A row is known by its
+  `data-row` and keeps its element; only what differs is written. Changes that come within
+  `draw_ms` are drawn as one, the first after a quiet time at once. What moved glides for
+  `glide_ms`; with `prefers-reduced-motion` nothing does. A reader further down stays where he
+  is. The list under the pointer, or with what he writes or has selected, keeps its rows and
+  their places until he leaves it; the header says that something waits.
 - **The console is lost:** no beat for three times `beat_seconds`, or the connection ended.
   The page says so and connects again by itself.
 
@@ -257,6 +263,8 @@ defaults in v2's `crates/config/src/console.rs`; Apple's issuer is the origin of
 | `hub_answer_seconds` | 5 | 1 to 60 | How long such a check waits for the hub's answer |
 | `beat_seconds` | 10 | 1 to 300 | Without a change until the page hears a beat |
 | `answer_seconds` | 15 | 1 to 120 | For unit owner's reply to an answer |
+| `draw_ms` | 1000 | 0 to 60000 | How long the page gathers changes before it draws again; "Live" in its header names it |
+| `glide_ms` | 300 | 0 to 2000 | How long a movement on the page takes; 0: nothing moves |
 
 | `[console.sign_in]` | Default | Range | |
 | --- | --- | --- | --- |
@@ -303,3 +311,7 @@ From units: `redact.rs` and `schema.rs` from state; `build.rs`, `way.rs` and the
 
 Run `sh ci/v3-gate.sh --hub console` on Linux, and with `--integration` for the real program
 on a live hub and the page's own tests, which need `node`.
+
+How the page moves is tested in a real Chrome, also by hand: `node --test tests/smooth.test.mjs`.
+It takes the first Chrome on `PATH`, or `HGL_AI_TEST_BROWSER`. A host without one leaves these
+tests out and says so.
