@@ -27,6 +27,8 @@ use crate::{
     http::{Http, Transport},
     invalid, private_text,
 };
+mod decisions;
+pub use decisions::Figures as DecidedFigures;
 mod due;
 mod figures;
 mod find;
@@ -85,6 +87,8 @@ pub struct Settings {
     #[serde(default)]
     pub landed: LandedFigures,
     #[serde(default)]
+    pub decided: DecidedFigures,
+    #[serde(default)]
     pub write: WriteFigures,
     #[serde(default)]
     pub receipt: ReceiptFigures,
@@ -117,6 +121,7 @@ struct Ingress {
     pulls: pulls::Pulls,
     tiers: tiers::Tiers,
     landings: landings::Landings,
+    decisions: decisions::Decisions,
     receipts: receipts::Receipts,
     find: find::Texts,
     later: later::Later,
@@ -152,8 +157,8 @@ pub struct Receiver {
 
 impl Receiver {
     /// `file` is the host file that `cfg` came from: `[[forge.ready]]`, `[forge.refused]`,
-    /// `[forge.risk]`, `[forge.read]`, `[forge.tier]`, `[forge.landed]`, `[forge.write]`,
-    /// `[forge.receipt]` and `[forge.find]` are read again there.
+    /// `[forge.risk]`, `[forge.read]`, `[forge.tier]`, `[forge.landed]`, `[forge.decided]`,
+    /// `[forge.write]`, `[forge.receipt]` and `[forge.find]` are read again there.
     pub async fn bind(cfg: &Settings, file: Option<PathBuf>, hub: Arc<dyn Hub>) -> Result<Self> {
         if hub.identity() != ROLE {
             return Err(invalid("expected the forge hub identity"));
@@ -171,6 +176,8 @@ impl Receiver {
         let pulls = pulls::Pulls::new(cfg.read.valid()?, file.clone());
         let tiers = tiers::Tiers::new(cfg.tier.valid()?, file.clone());
         let landings = landings::Landings::new(cfg.landed.valid()?, file.clone());
+        let decided = cfg.decided.clone().valid()?;
+        let decisions = decisions::Decisions::new(decided, file.clone());
         let writes = write::Writes::new(cfg.write.valid()?, file.clone());
         let receipts = receipts::Receipts::new(cfg.receipt.valid()?, file.clone());
         let texts = cfg.find.clone().valid()?;
@@ -248,6 +255,7 @@ impl Receiver {
                 pulls,
                 tiers,
                 landings,
+                decisions,
                 receipts,
                 find,
                 later: Default::default(),
@@ -267,6 +275,7 @@ impl Receiver {
         risk::load(&ingress).await?;
         tiers::load(&ingress).await?;
         landings::load(&ingress).await?;
+        decisions::load(&ingress).await?;
         receipts::load(&ingress).await?;
         let service = async move {
             // First what landed, so the scan does not report its issue as open.
@@ -281,6 +290,7 @@ impl Receiver {
             workers.spawn(pulls::work(ingress.clone()));
             workers.spawn(tiers::work(ingress.clone()));
             workers.spawn(landings::work(ingress.clone()));
+            workers.spawn(decisions::work(ingress.clone()));
             workers.spawn(receipts::work(ingress.clone()));
             workers.spawn(later::work(ingress.clone()));
             workers.spawn(find_work(ingress.clone()));
@@ -290,6 +300,8 @@ impl Receiver {
                     ready::SUBJECT,
                     tiers::SUBJECT,
                     landings::SUBJECT,
+                    decisions::DECIDED,
+                    decisions::ANSWER,
                     receipts::SUBJECT,
                 ])
                 .ways(&["read"])

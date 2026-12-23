@@ -8,6 +8,14 @@ use serde_json::json;
 const DATE: &str = "2026-12-18T17:00:00Z";
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
+/// With the console's address, as an installed adaptor has it.
+fn decided() -> DecidedFigures {
+    DecidedFigures {
+        console_url: Some("https://console.example".into()),
+        ..Default::default()
+    }
+}
+
 fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
     // No worker of the copy runs here, and nothing can be written at this place.
     let place = Some("/dev/null/copy".into());
@@ -18,6 +26,7 @@ fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
         pulls: pulls::Pulls::new(ReadFigures::default(), None),
         tiers: tiers::Tiers::new(TierFigures::default(), None),
         landings: landings::Landings::new(LandedFigures::default(), None),
+        decisions: decisions::Decisions::new(decided(), None),
         receipts: receipts::Receipts::new(ReceiptFigures::default(), None),
         find,
         later: Default::default(),
@@ -165,6 +174,7 @@ async fn contracts_for_signed_facts_and_read() {
     let bound = std::fs::read(dir.path().join(bound)).unwrap();
     let bound = serde_json::from_slice(&bound).unwrap();
     let docs = Fixtures::new().doc("doc.bridge.seat.v2", "worker.impl.demo.12", bound);
+    let docs = docs.key("doc.rules.v2", "rules");
     let roots = [dir.path().to_owned()];
     let prepare = |p: &mut hgl_ai_kit::testing::player::Player| p.fixtures = docs;
     let report = contract::service_with(&roots, &path, prepare, |hub| async move {
@@ -188,6 +198,8 @@ async fn contracts_for_signed_facts_and_read() {
                 ready::SUBJECT,
                 tiers::SUBJECT,
                 landings::SUBJECT,
+                decisions::DECIDED,
+                decisions::ANSWER,
                 receipts::SUBJECT,
             ])
             .ways(&["read"])
@@ -390,4 +402,5 @@ mod binding;
 mod issues;
 mod recovery;
 mod risk_document;
+mod words;
 mod writes;
