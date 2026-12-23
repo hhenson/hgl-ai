@@ -15,6 +15,7 @@ use hgl_ai_lander::{
 use std::sync::Mutex;
 
 mod attempt;
+mod repository;
 
 pub(super) const LANDED: &str = "evt.lander.landed";
 pub(super) const REFUSED: &str = "evt.lander.refused";
@@ -25,7 +26,7 @@ const QUEUE: &str = "doc.lander.queue.demo";
 /// No other wait of the service has this length.
 pub(super) const RETRY: u32 = 31;
 
-/// A commit of `units/demo/` with these files.
+/// A commit of `units/<dir>/` with these files, or of the root without `dir`.
 async fn unit_commit(
     ws: &GitWorkspace,
     parents: &[&str],
@@ -44,7 +45,8 @@ async fn unit_commit(
         rows += &format!("100644 blob {}\t{name}\n", blob.trim());
     }
     let mut mode = "";
-    for name in [dir, "units", ""] {
+    let up = [dir, "units", ""];
+    for name in &up[if dir.is_empty() { 2 } else { 0 }..] {
         let tree = ws
             .run_checked(&["mktree"], None, Some(format!("{mode}{rows}").as_bytes()))
             .await?;
@@ -173,12 +175,27 @@ impl Fleet {
 
     async fn new(connect: Connect, clock: ScriptedClock, work: Work) -> Result<Self> {
         let rig = unit_rig().await?;
+        let units = "[github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n";
+        Self::of(connect, clock, work, rig, units).await
+    }
+
+    /// With the owner's rows of its units.
+    fn rows(dir: &std::path::Path, units: &str) -> Result<()> {
+        let text = format!(
+            "[landing]\noverriders=['operator']\n[github.gate.demo]\ntier3_paths=[]\n{units}"
+        );
+        Ok(std::fs::write(dir.join("landing.toml"), text)?)
+    }
+
+    async fn of(
+        connect: Connect,
+        clock: ScriptedClock,
+        work: Work,
+        rig: Rig,
+        units: &str,
+    ) -> Result<Self> {
         let dir = tempfile::tempdir()?;
-        std::fs::write(
-            dir.path().join("landing.toml"),
-            "[landing]\noverriders=['operator']\n[github.gate.demo]\ntier3_paths=[]\n\
-             [github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n",
-        )?;
+        Self::rows(dir.path(), units)?;
         std::fs::write(
             dir.path().join("host.toml"),
             format!(
@@ -429,6 +446,7 @@ async fn answer_gate(
     run["id"] = json!(run_id);
     run["build"] = json!(id);
     run["asked"]["event"]["build"] = json!(id);
+    run["asked"]["event"]["unit"] = built["unit"].clone();
     run["asked"]["event"]["id"] = json!(format!("built-{id}"));
     for k in ["repo", "head", "unit", "base_sha", "tree"] {
         run[k] = built[k].clone();

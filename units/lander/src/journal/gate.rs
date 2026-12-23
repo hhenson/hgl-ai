@@ -73,6 +73,8 @@ pub struct Gate<'a> {
     /// The labels that keep a pull request from landing.
     pub hold_labels: &'a [String],
     pub unit: &'a str,
+    /// The owner's rows that chose the unit, if they did (`plan::unit_of`).
+    pub rows: Option<&'a Value>,
     pub work: &'a BTreeMap<String, Work>,
     pub revoked: &'a dyn Fn(&str, u64) -> bool,
     /// Whether an event about the change was delivered after these.
@@ -384,6 +386,13 @@ impl Gate<'_> {
         let (Some(seen), Some((settings, file))) = (seen, settings) else {
             return (st, None);
         };
+        // Under other rows the paths can need another gate.
+        if self
+            .rows
+            .is_some_and(|rows| rows != crate::plan::rows(&file, target.repo))
+        {
+            st.take::<()>(1, Err(anyhow::anyhow!("landing settings changed")));
+        }
         let after = seen.after.max(self.asked.map_or(0, |a| a.after));
         let read = risk::Read {
             events: self.events,

@@ -7,7 +7,7 @@ use crate::{
     journal::{Work, current_visit},
     landing::Staged,
     queue::LandAsk,
-    standing::{Status, blocked, ends},
+    standing::{Status, blocked, ends, fails},
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Draft, Hub, Message};
@@ -15,16 +15,77 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// One change, one unit (V6): `units/<unit>/` holds every path it touches.
-pub fn unit_of(paths: &BTreeSet<String>) -> Result<String> {
+/// The reserved unit whose directory is the root (contracts/README.md).
+pub const REPOSITORY: &str = "repository";
+/// The other names that no directory under `units/` has.
+const RESERVED: [&str; 3] = [REPOSITORY, "kit", "contracts"];
+
+/// The owner's rows that choose the gate of a path: `units` of the repository.
+pub fn rows<'a>(file: &'a Value, repo: &str) -> &'a Value {
+    &file["github"]["gate"][repo]["units"]
+}
+
+/// By the settings this repository has no `units/`.
+pub fn whole(rows: &Value) -> bool {
+    rows.as_object()
+        .is_some_and(|rows| rows.len() == 1 && rows.contains_key(REPOSITORY))
+}
+
+/// The settings say that there are no units, and git has this one.
+pub fn out_of_date(repo: &str, unit: &str) -> anyhow::Error {
+    let why = format!(
+        "the landing settings are out of date: github.gate.{repo}.units has only the row \
+         {REPOSITORY}, and {unit} exists: add a row for each unit"
+    );
+    fails(1, why)
+}
+
+/// The directory of a unit's `tests.toml`, as a prefix.
+pub fn directory(unit: &str) -> String {
+    match unit {
+        REPOSITORY => String::new(),
+        unit => format!("units/{unit}/"),
+    }
+}
+
+/// One change, one gate (V6). The owner's rows choose it, never the change.
+/// A fault of the settings leaves the ask waiting: they are read at each look.
+pub fn unit_of(repo: &str, rows: &Value, paths: &BTreeSet<String>) -> Result<String> {
+    if rows.as_object().is_none_or(|rows| rows.is_empty()) {
+        let why = format!(
+            "the landing settings have no unit for this repository: set \
+             github.gate.{repo}.units.UNIT.verdicts, with the unit {REPOSITORY} if it has no units/"
+        );
+        return Err(fails(1, why));
+    }
+    let whole = whole(rows);
+    let covered = |path: &str| {
+        rows.get(REPOSITORY).is_some_and(|row| match &row["paths"] {
+            Value::Array(listed) => listed
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|p| !p.is_empty() && path.starts_with(p)),
+            listed => listed.is_null(),
+        })
+    };
     let mut units = BTreeSet::new();
     for path in paths {
-        let unit = path
-            .strip_prefix("units/")
-            .and_then(|p| p.split_once('/'))
-            .map(|(unit, _)| unit)
-            .with_context(|| "no gate yet for a path outside units/")?;
-        units.insert(unit);
+        let unit = match path.split_once('/') {
+            _ if whole => None,
+            Some(("units", rest)) => rest.split_once('/').map(|(unit, _)| unit),
+            Some((area @ ("kit" | "contracts"), _)) => {
+                return Err(blocked(format!("no gate yet for {area}/ (#2695): {path}")));
+            }
+            _ => None,
+        };
+        units.insert(match unit {
+            Some(unit) if RESERVED.contains(&unit) => {
+                return Err(blocked(format!("units/{unit}/ has a reserved name")));
+            }
+            Some(unit) => unit,
+            None if covered(path) => REPOSITORY,
+            None => return Err(blocked(format!("no gate covers {path}"))),
+        });
     }
     let mut units = units.into_iter();
     let unit = units.next().context("the change touches no path")?;
@@ -312,19 +373,96 @@ mod tests {
         names.iter().map(|s| s.to_string()).collect()
     }
 
+    fn ends_ask(e: &anyhow::Error) -> bool {
+        e.downcast_ref::<crate::standing::Unmet>()
+            .is_some_and(|unmet| unmet.is_end())
+    }
+
     #[test]
-    fn one_change_is_one_unit() {
-        let unit = |names: &[&str]| unit_of(&paths(names)).map_err(|e| e.to_string());
-        assert_eq!(unit(&["units/tree/a", "units/tree/src/b"]).unwrap(), "tree");
+    fn the_owners_rows_choose_the_gate_of_every_path() {
+        let row = json!({"verdicts":["linux-x86_64"]});
+        let only = json!({"repository":row});
+        let units = json!({"tree":row,"cap":row});
+        let every = json!({"tree":row,"repository":row});
+        let some = json!({"tree":row,"repository":{"verdicts":["linux-x86_64"],
+            "paths":["docs/","ci/v3-","README.md","kit/","units/tree/"]}});
+        let docs = json!({"repository":{"verdicts":["linux-x86_64"],"paths":["docs/"]}});
+        let unit = |rows: &Value, names: &[&str]| unit_of("demo", rows, &paths(names));
+        for (rows, names, gate) in [
+            (&only, &["src/a"][..], "repository"),
+            // It has no units/, so none of these is another gate's.
+            (
+                &only,
+                &["kit/a", "contracts/b", "units/README.md"],
+                "repository",
+            ),
+            (&units, &["units/tree/a", "units/tree/src/b"], "tree"),
+            (&some, &["units/tree/a"], "tree"),
+            (
+                &some,
+                &["docs/a", "ci/v3-gate.sh", "README.md"],
+                "repository",
+            ),
+            (&every, &["crates/a", "units/README.md"], "repository"),
+            (&docs, &["docs/a"], "repository"),
+        ] {
+            assert_eq!(unit(rows, names).unwrap(), gate, "{names:?}");
+        }
+        for (rows, names, why) in [
+            (
+                &units,
+                &["units/tree/a", "units/cap/b"][..],
+                "crosses units",
+            ),
+            (&some, &["units/tree/a", "docs/b"], "crosses units"),
+            (
+                &units,
+                &["units/tree/a", "contracts/b"],
+                "no gate yet for contracts/",
+            ),
+            (&every, &["contracts/b"], "no gate yet for contracts/"),
+            // Whatever the row lists.
+            (&some, &["kit/src/lib.rs"], "no gate yet for kit/"),
+            (&some, &["crates/gh/a"], "no gate covers crates/gh/a"),
+            (
+                &some,
+                &["docs/a", "ci/main.sh"],
+                "no gate covers ci/main.sh",
+            ),
+            (
+                &units,
+                &["units/README.md"],
+                "no gate covers units/README.md",
+            ),
+            (&docs, &["src/a"], "no gate covers src/a"),
+            (&every, &["units/repository/a"], "reserved name"),
+            (&every, &["units/kit/a"], "reserved name"),
+        ] {
+            let e = unit(rows, names).unwrap_err();
+            assert!(e.to_string().contains(why), "{names:?}: {e}");
+            assert!(ends_ask(&e), "{names:?}");
+        }
         for (names, why) in [
-            (&["units/tree/a", "units/cap/b"][..], "crosses units"),
-            (&["units/tree/a", "contracts/b"], "outside units/"),
-            (&["units/README.md"], "outside units/"),
-            (&["units/release/a"], "release unit"),
+            (&["units/release/a"][..], "release unit"),
             (&[], "touches no path"),
         ] {
-            assert!(unit(names).unwrap_err().contains(why), "{names:?}");
+            let e = unit(&units, names).unwrap_err();
+            assert!(e.to_string().contains(why), "{names:?}: {e}");
         }
+        // The owner can still set them, so the ask waits.
+        for none in [Value::Null, json!({})] {
+            let e = unit(&none, &["src/a"]).unwrap_err();
+            assert!(e.to_string().contains("set github.gate.demo.units."), "{e}");
+            assert!(!ends_ask(&e));
+        }
+    }
+
+    #[test]
+    fn an_empty_prefix_covers_nothing() {
+        let rows = json!({"tree":{"verdicts":["linux-x86_64"]},
+            "repository":{"verdicts":["linux-x86_64"],"paths":[""]}});
+        let e = unit_of("demo", &rows, &paths(&["crates/a"])).unwrap_err();
+        assert!(e.to_string().contains("no gate covers crates/a"), "{e}");
     }
 
     #[test]

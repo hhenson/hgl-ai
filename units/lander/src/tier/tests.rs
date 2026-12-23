@@ -805,8 +805,12 @@ fn task_scope_checks_exact_files_and_directory_boundaries() {
     ] {
         assert!(check_scope(&scope, &paths([path])).is_err());
     }
-    for invalid in [&[][..], &["/"], &["units//"], &["units/demo/", "../"]] {
+    for invalid in [&[][..], &[""], &["/", "a"], &["units//"], &["a/", "../"]] {
         assert!(check_scope(invalid, &paths([])).is_err());
+    }
+    assert!(check_scope(&[WHOLE], &paths(["src/lib.rs", "a"])).is_ok());
+    for path in ["../a", "a//b", "a\\b"] {
+        assert!(check_scope(&[WHOLE], &paths([path])).is_err());
     }
 }
 

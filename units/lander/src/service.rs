@@ -5,7 +5,7 @@ use crate::{
     closing,
     count::Counted,
     evidence::{Target, complete_originals},
-    git::full_head,
+    git::{GitWorkspace, full_head},
     history::{History, View, is_fact},
     journal::{Asked, Gate, GateUnit, Journal, Work, platforms},
     landing::{MAIN, Remotes, Staged, pull_ref},
@@ -100,6 +100,8 @@ struct Judged {
     unit: Option<GateUnit>,
     staged: Option<Staged>,
     scope: String,
+    /// The owner's rows that chose the unit.
+    rows: Value,
     work: BTreeMap<String, Work>,
     /// Gate requests still to send, by platform.
     open: Vec<Draft>,
@@ -889,13 +891,21 @@ impl Lander {
             main: &main,
         };
         let paths = remotes.landing_paths(target, &staged.merge).await?;
-        let unit = plan::unit_of(&paths);
-        let Some(unit) = j.standing.take(1, unit) else {
+        let chosen = match landing_file(s) {
+            Ok(file) => choose(ws, &ask.repo, &file, &paths, [&main, &staged.merge])
+                .await?
+                .map(|unit| (unit, file)),
+            Err(e) => Err(on(5, e.to_string())),
+        };
+        let Some((unit, file)) = j.standing.take(1, chosen) else {
             return Ok(j);
         };
-        j.scope = format!("units/{unit}/");
-        let file = landing_file(s);
-        let named = file.and_then(|file| platforms(&file, &ask.repo, &unit));
+        j.scope = match unit.as_str() {
+            plan::REPOSITORY => crate::tier::WHOLE.into(),
+            unit => plan::directory(unit),
+        };
+        j.rows = plan::rows(&file, &ask.repo).clone();
+        let named = platforms(&file, &ask.repo, &unit);
         let gate = match named {
             Ok(platforms) => {
                 j.unit = Some(GateUnit {
@@ -917,6 +927,7 @@ impl Lander {
             risk_wait: seconds(s.figures.risk_seconds),
             hold_labels: &s.hold_labels,
             unit: &unit,
+            rows: Some(&j.rows),
             work: &j.work,
             revoked: &|_, _| false,
             news: &|| false,
@@ -961,7 +972,7 @@ impl Lander {
         let after = crate::tier::from_originals(target, &originals)?.after;
         let after = after.max(asked.map_or(0, |a| a.after));
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
-        let recipe = format!("{}:units/{}/tests.toml", staged.merge, unit.unit);
+        let recipe = format!("{}:{}tests.toml", staged.merge, plan::directory(&unit.unit));
         let recipe = remotes.ws.run_checked(&["show", &recipe], None, None).await;
         let recipe = recipe.ok().context("missing tests.toml in the merge")?;
         let gate = plan::Gate {
@@ -1081,6 +1092,7 @@ impl Lander {
             risk_wait: seconds(s.figures.risk_seconds),
             hold_labels: &s.hold_labels,
             unit,
+            rows: Some(&judged.rows),
             work: &judged.work,
             revoked: &|_, _| false,
             news: &|| {
@@ -1168,6 +1180,26 @@ impl Lander {
         }
         Ok(Next::Again)
     }
+}
+
+/// The gate of these paths. The outer error is git's, the inner says why
+/// there is no gate. `commits` are `main` and the merge.
+async fn choose(
+    ws: &GitWorkspace,
+    repo: &str,
+    file: &Value,
+    paths: &BTreeSet<String>,
+    commits: [&str; 2],
+) -> Result<Result<String>> {
+    let rows = plan::rows(file, repo);
+    if plan::whole(rows) {
+        for commit in commits {
+            if let Some(unit) = ws.first_unit(commit).await? {
+                return Ok(Err(plan::out_of_date(repo, &unit)));
+            }
+        }
+    }
+    Ok(plan::unit_of(repo, rows, paths))
 }
 
 /// Why the record so far ends this ask, whatever git and the gate say: the

@@ -474,6 +474,19 @@ impl GitWorkspace {
         Ok(out)
     }
 
+    /// The first `units/<unit>/unit.toml` of a commit.
+    pub async fn first_unit(&self, commit: &str) -> Result<Option<String>> {
+        check_head(commit)?;
+        let args = ["ls-tree", "-r", "-z", "--full-tree", "--name-only"];
+        let args = [&args[..], &[commit, "--", "units/"]].concat();
+        let files = self.run_checked(&args, None, None).await?;
+        let unit = |file: &&str| {
+            let mut parts = file.split('/').skip(2);
+            parts.next() == Some("unit.toml") && parts.next().is_none()
+        };
+        Ok(files.split_terminator('\0').find(unit).map(String::from))
+    }
+
     pub async fn run_checked(
         &self,
         args: &[&str],
