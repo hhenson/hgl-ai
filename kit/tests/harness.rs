@@ -766,7 +766,7 @@ impl Command for Serving {
 #[test]
 fn main_leaves_the_outputs_to_the_threads_of_a_serving_command() {
     let serving = Serving(false.into());
-    command::main(&serving);
+    let _ = command::main(&serving);
     assert!(serving.0.get());
 }
 
