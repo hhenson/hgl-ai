@@ -82,7 +82,9 @@ They are not MCP servers, so the switches above leave them (hgl-ai#3684).
 The stand-in refuses a run without the denied tools or `--agents`. `tests/seat.rs` runs the
 hooks. `tests/real/` starts the real `claude` of `PATH` with an API of its own in the
 model's place, so it needs no account and reaches no other host. It reads the CLI's debug
-log, which names each remote agent that the CLI wants (2.1.354).
+log, which names each remote agent that the CLI wants (2.1.354). The builders have no CLI,
+so the nightly leaves these tests out. Run them by hand, at least for each new CLI version:
+`cargo test --locked --features integration --test seat -- --ignored real::`
 
 ## Frame for the next adaptors
 
@@ -118,15 +120,14 @@ The eleven examples in #2500 each start with their own login and session state.
 test checks the actual absolute directory and compares its login-relative
 display name. The stand-in supports both login methods on both platforms.
 `describe` omits `proven` and `fork` from the comparison until #2450. These
-tests need no real CLI or account; `tests/real/` needs the CLI.
+tests need no real CLI or account; `tests/real/` needs the CLI and is run by hand.
 
 ## Release tests
 
 `tests.toml` runs three Cargo targets from an extracted pack: `tests/hgl_ai_seat_claude`,
 `tests/proc` and `tests/seat`, with `bin/seat-claude` beside `tests/`. The test programs
 embed the contracts (`build.rs`), `unit.toml`, the fixtures and the stand-in
-(`tests/support/mod.rs`), so they need no checkout, compiler or login. `tests/seat` needs
-`git` and the `claude` CLI on `PATH`.
+(`tests/support/mod.rs`), so they need no checkout, compiler or login.
 
 ## Moved from v2, with their tests
 

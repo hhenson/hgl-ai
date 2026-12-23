@@ -1,6 +1,6 @@
 //! The integration tier: the built `seat-claude`, with the stand-in of the `claude`
-//! CLI (`tests/stand-in/claude`). `real` alone starts the real CLI, against an API of its
-//! own. No test signs in or reads a login of the fleet. Each waits on the program's exit,
+//! CLI (`tests/stand-in/claude`). `real` alone starts the real CLI, by hand, against an
+//! API of its own. No test signs in or reads a login of the fleet. Each waits on the program's exit,
 //! never on time.
 #![cfg(feature = "integration")]
 

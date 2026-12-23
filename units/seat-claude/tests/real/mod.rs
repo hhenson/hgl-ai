@@ -3,7 +3,10 @@
 //! which plays the model. It has no account, and its proxy refuses every other address.
 //!
 //! The CLI's debug log says when it wants a remote agent and cannot have one, as here
-//! without an account. The first case checks that it still says so.
+//! without an account. The first test checks that it still says so.
+//!
+//! The builders have no CLI, so both are run by hand, at least for each new CLI version:
+//! `cargo test --locked --features integration --test seat -- --ignored real::`
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
@@ -200,6 +203,7 @@ fn call(kind: Option<&str>, isolation: Option<&str>) -> Value {
 
 /// The CLI alone, as a run would start it without the adaptor's agents and settings.
 #[test]
+#[ignore = "needs the real `claude` CLI on PATH; run by hand"]
 fn the_cli_alone_sends_a_checkouts_agent_to_the_cloud() {
     for kind in ["far", "general-purpose", "Explore"] {
         let h = Host::new();
@@ -230,6 +234,7 @@ fn the_cli_alone_sends_a_checkouts_agent_to_the_cloud() {
 }
 
 #[test]
+#[ignore = "needs the real `claude` CLI on PATH; run by hand"]
 fn no_file_of_a_checkout_sends_an_agent_of_a_run_to_the_cloud() {
     let own = Some("general-purpose");
     for (call, rewritten, runs) in [
