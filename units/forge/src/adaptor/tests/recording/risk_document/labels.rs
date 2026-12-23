@@ -448,3 +448,59 @@ async fn a_null_row_that_a_second_read_does_not_confirm_makes_the_history_unknow
         }
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_null_row_in_both_reads_leaves_the_closing_references_known() {
+    let mut closing = vec![];
+    for deleted in [false, true] {
+        let mut world = World::new();
+        if deleted {
+            world.item(41).timeline.insert(0, Value::Null);
+        }
+        let rig = Rig::unbound(world).await;
+        bind(&rig.bus, 40, 12).await;
+        let rig = rig.restarted().await;
+        let read = rig.read().await;
+        assert_eq!(read["complete"], true, "{read:#}");
+        assert_eq!(read["closing"]["state"], "known");
+        closing.push(read["closing"].clone());
+    }
+    assert_eq!(closing[0]["references"].as_array().unwrap().len(), 2);
+    assert_eq!(closing[0], closing[1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_closing_reference_that_fails_to_load_once_makes_the_set_unknown() {
+    const PAGE: &str = "issues/41/timeline?limit=50";
+    // The second read shows the reference, or fails.
+    for shows in [true, false] {
+        let mut world = World::new();
+        world.item(41).timeline[0] = Value::Null;
+        world.at(PAGE, 2, move |w| {
+            if shows {
+                w.item(41).timeline[0] = closes(241);
+            } else {
+                w.down = vec![PAGE];
+            }
+        });
+        let rig = Rig::unbound(world).await;
+        bind(&rig.bus, 40, 12).await;
+        let rig = rig.restarted().await;
+        let read = rig.read().await;
+        assert_eq!(
+            read["closing"],
+            json!({"state":"unknown",
+                "reason":"the record of a closing reference could not be read"})
+        );
+        assert_eq!(read["complete"], false);
+        rig.world(|w| {
+            w.down.clear();
+            w.item(41).timeline[0] = closes(241);
+        });
+        rig.hook("issues", "label_updated", 12).await;
+        let read = rig.current().await["read"].clone();
+        assert_eq!(read["complete"], true, "{read:#}");
+        assert_eq!(read["closing"]["state"], "known");
+        assert!(numbers(&read).contains(&(HERE.to_owned(), 41)));
+    }
+}
