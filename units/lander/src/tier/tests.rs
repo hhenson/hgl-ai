@@ -328,6 +328,39 @@ fn a_bare_opening_at_the_same_head_keeps_the_comparison() {
 }
 
 #[test]
+fn an_edit_of_the_text_alone_keeps_the_comparison_and_needs_a_new_read() {
+    let (t, events) = fixture();
+    let check = |events: &[Message]| facts::seen(t, events);
+    let edited = |changed: Option<bool>| {
+        let mut events = events.clone();
+        let edit = next(&mut events, 3);
+        edit.env.about.as_mut().unwrap().issue = None;
+        edit.body = json!({"kind":"pull-request-edited","revision":{"updated_at":"2026-12-18T17:00:00Z","fingerprint":"a".repeat(64)}});
+        if let Some(changed) = changed {
+            edit.body["base_changed"] = json!(changed);
+        }
+        assert!(schema::accepts("evt.forge.pr.v1", &edit.body));
+        events
+    };
+    let mut text = edited(Some(false));
+    let why = check(&text).unwrap_err().to_string();
+    assert_eq!(why, "missing current PR read");
+    next(&mut text, 3);
+    assert_eq!(check(&text).unwrap().stay, Stay::Opened);
+    // A title can have made it a draft.
+    next(&mut text, 3).body["draft"] = json!(true);
+    assert_eq!(check(&text).unwrap_err().to_string(), "draft PR");
+    for changed in [Some(true), None] {
+        let mut base = edited(changed);
+        next(&mut base, 3);
+        let why = check(&base).unwrap_err().to_string();
+        assert_eq!(why, "missing current PR comparison", "{changed:?}");
+        next(&mut base, 2);
+        assert!(check(&base).is_ok());
+    }
+}
+
+#[test]
 fn draft_and_binding_are_independent_current_observations() {
     let (t, mut events) = fixture();
     let check = |events: &[Message]| facts::seen(t, events);

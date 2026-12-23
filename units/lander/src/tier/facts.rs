@@ -125,6 +125,9 @@ impl<'a> Pull<'a> {
                 }
                 _ => {}
             },
+            // The paths are against the base. A title can make a draft, so
+            // each edit needs a new read (hgl-ai#3738).
+            Some("pull-request-edited") if m.body["base_changed"] == false => self.read = None,
             Some("pull-request-edited") => self.invalidate(),
             Some("pull-request-labelled") => {}
             Some("pull-request-synchronized") => {
