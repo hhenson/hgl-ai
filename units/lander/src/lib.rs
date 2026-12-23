@@ -2,6 +2,7 @@
 pub mod attempt;
 pub mod builds;
 mod closing;
+mod contract_read;
 pub mod count;
 pub mod evidence;
 pub mod git;
@@ -14,6 +15,7 @@ pub mod overrides;
 mod plan;
 pub mod queue;
 mod redact;
+mod required;
 pub mod review_facts;
 pub mod review_judge;
 pub mod review_policy;
