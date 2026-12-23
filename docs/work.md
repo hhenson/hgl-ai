@@ -26,11 +26,13 @@ preserve label history. If both names exist, resolve the collision before applyi
   - `blocked`: waits on another issue, repository or condition; the comment names it.
   - `claimed`: a seat holds it. `pr-ready`: its pull request is Ready at a head, awaiting the controller.
   - `priority`: taken before other `ready` issues.
+  - `bundled` (beside the readiness label): a member of a bundle, not assigned alone (ROLE-28).
 - **WORK-2 — Kind** (one per open issue): `wrong-acceptance`, `wrong-rejection`,
   `wrong-behaviour`, `target-gap`, `diagnostic`, `performance`, `enhancement`,
   `documentation`, `tooling`, `meta`; at most one root cause `arch-F1`..`arch-F5`.
 - **WORK-3 — Order.** Triage assigns with an `assign` note: `priority` first, then
-  the repositories of `[github] queue_priority` in its order, then oldest first. `After #N` waits until #N is closed; `Start when …` waits for that.
+  bundles before single P2 and P3 issues (ROLE-28), then the repositories of
+  `[github] queue_priority` in its order, then oldest first. `After #N` waits until #N is closed; `Start when …` waits for that.
 - **WORK-4 — Who wrote it.** Agent comments start with their runtime tag (`[codex]`,
   `[claude]`, `[agy]`) and, for a seat, its name (`[codex] (w2)`). An untagged comment
   is the owner's, and the owner's word decides. An agent quoting the owner writes the
