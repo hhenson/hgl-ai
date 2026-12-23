@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "evt-3953-0011",
+    "kind": "evt.roles.question",
+    "v": 1,
+    "time": "20261223T160100Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "ask": "c-39470001"
+    },
+    "seat": "deputy",
+    "role": "deputy"
+  },
+  "body": {
+    "type": "message",
+    "text": "I don't know: no record says so.",
+    "unknown": true,
+    "note": "note-3953-0001"
+  }
+}

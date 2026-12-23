@@ -83,12 +83,49 @@
     "reason": {
       "type": "string",
       "description": "ask (added, #3859): why `suggested` is recommended, in plain words; only beside `suggested` (reader check). withdraw: v2 Body::Withdraw.reason; may be empty."
+    },
+    "links": {
+      "type": "array",
+      "description": "message, added (hgl-ai#3953): the records that the message rests on, as doc.owner.thread has them.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "to": {
+            "type": "string",
+            "minLength": 1,
+            "description": "`repo#n`, a commit, a document's name or an address."
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "to"
+        ]
+      }
+    },
+    "unknown": {
+      "type": "boolean",
+      "description": "message, added (hgl-ai#3953): true where it says \"I don't know\". It stands in place of a link."
+    },
+    "asks_back": {
+      "type": "boolean",
+      "description": "message, added (hgl-ai#3953): true where it asks a question back. It stands in place of a link."
+    },
+    "thread_only": {
+      "type": "boolean",
+      "description": "message, added (hgl-ai#3953): true where it is for the thread alone: the owner gets no word of it elsewhere."
+    },
+    "note": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "message, added (hgl-ai#3953): the id of the note that started the turn. Only the bridge writes it, and it refuses a message in which the role wrote one."
     }
   },
   "required": [
     "type"
   ],
-  "description": "evt.roles.question: a role's words to the owner in one thread: a question (`ask`), a message in its thread, or the question withdrawn. From v2 Body (crates/owner/src/event.rs, OWN-2), the agent's variants Ask, Message and Withdraw, which v2's `hgl-ai ask`, `thread reply` and `thread withdraw` publish (crates/owner/src/lib.rs); here `hgl-ai ask`, `ask reply` and `ask withdraw` (cmd.roles.ask, cmd.roles.ask-reply, cmd.roles.ask-withdraw). The thread's id (v2 Event.id, `q-` and 8 hex) is env.about.ask; v2 Event's sender and at are env.sender and env.time, and its user and handle are the owner's, so left out. The owner unit makes it one thread. Added (#3859), each optional: an option's `consequence`, `example`, `reason` of an ask, and `outcome` of a message.",
+  "description": "evt.roles.question: a role's words to the owner in one thread: a question (`ask`), a message in its thread, or the question withdrawn. From v2 Body (crates/owner/src/event.rs, OWN-2), the agent's variants Ask, Message and Withdraw, which v2's `hgl-ai ask`, `thread reply` and `thread withdraw` publish (crates/owner/src/lib.rs); here `hgl-ai ask`, `ask reply` and `ask withdraw` (cmd.roles.ask, cmd.roles.ask-reply, cmd.roles.ask-withdraw). The thread's id (v2 Event.id, `q-` and 8 hex) is env.about.ask; v2 Event's sender and at are env.sender and env.time, and its user and handle are the owner's, so left out. The owner unit makes it one thread. Added (#3859), each optional: an option's `consequence`, `example`, `reason` of an ask, and `outcome` of a message. Added (hgl-ai#3953), each optional, on a message: `links`, `unknown`, `asks_back`, `thread_only` and `note`.",
   "oneOf": [
     {
       "properties": {
