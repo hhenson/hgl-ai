@@ -25,9 +25,10 @@
         "test-writer",
         "pin-updater",
         "screen",
-        "designer"
+        "designer",
+        "deputy"
       ],
-      "description": "v2 Role; debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408), designer (#2445: a control role of its own)."
+      "description": "v2 Role; debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408), designer (#2445: a control role of its own). deputy is added (hgl-ai#3953): the control seat that answers the owner."
     },
     "runtime": {
       "enum": [

@@ -1,0 +1,14 @@
+{
+  "args": [
+    "c-39470001",
+    "--body",
+    "I don't know: no record says so.",
+    "--unknown",
+    "--thread-only",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "id": "c-39470001"
+  }
+}

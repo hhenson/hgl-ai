@@ -3,7 +3,7 @@ use anyhow::Result;
 use futures::StreamExt;
 use hgl_ai_deploy::{
     Deploy, Host, Options, Plan, Record, Schemas,
-    local::{Helper, Image, Inspection},
+    local::{Helper, Image, Inspection, Report},
     proto::HostKeys,
     round::Store,
 };
@@ -20,10 +20,14 @@ use std::{
 
 #[path = "roll/admission.rs"]
 mod admission;
+#[path = "roll/alive.rs"]
+mod alive;
 #[path = "roll/attempts.rs"]
 mod attempts;
 #[path = "roll/cancelled.rs"]
 mod cancelled;
+#[path = "roll/ends.rs"]
+mod ends;
 #[path = "roll/evidence.rs"]
 mod evidence;
 #[path = "roll/hand_over.rs"]
@@ -560,7 +564,14 @@ impl Helper for Fake {
     async fn inspect(&self) -> Result<Inspection> {
         Ok(self.image.lock().unwrap().clone())
     }
-    async fn check(&self, _: &dyn Hub, _: &Value, main: &Image, base: &Image) -> Result<()> {
+    async fn check(
+        &self,
+        _: &dyn Hub,
+        _: &Value,
+        main: &Image,
+        base: &Image,
+        _: &mut dyn Report,
+    ) -> Result<()> {
         self.log("check");
         anyhow::ensure!(!self.refuse, "refused");
         if let Some(stage) = &self.stage {
@@ -619,7 +630,7 @@ impl Helper for Fake {
         };
         Ok(())
     }
-    async fn hand_over(&self) -> Result<()> {
+    async fn hand_over(&self, _: &mut dyn Report) -> Result<()> {
         Ok(())
     }
     async fn settle(&self, success: bool) -> Result<()> {

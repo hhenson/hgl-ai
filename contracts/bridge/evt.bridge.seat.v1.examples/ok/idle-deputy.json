@@ -1,0 +1,26 @@
+{
+  "env": {
+    "id": "evt-3953-0003",
+    "kind": "evt.bridge.seat",
+    "v": 1,
+    "time": "20261223T160100Z",
+    "sender": "bridge.host-a"
+  },
+  "body": {
+    "host": "host-a",
+    "seat": {
+      "kind": "control",
+      "name": "deputy"
+    },
+    "role": "deputy",
+    "runtime": "claude",
+    "family": "claude",
+    "model": "model-b",
+    "state": "idle",
+    "activity": {
+      "observed_since": "20261223T090000Z",
+      "last_turn_ended_at": "20261223T160100Z"
+    },
+    "account": "claude-b"
+  }
+}
