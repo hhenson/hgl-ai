@@ -241,11 +241,14 @@ impl Shown {
         }
     }
 
-    /// No reading of the login stands, for a fault that may pass.
-    fn nothing(&self, name: &str) -> bool {
+    /// No turn can start under the login before its next reading: none stands, for a
+    /// fault that may pass, or it is signed out and may be signed in again (#3803).
+    fn waits(&self, name: &str) -> bool {
         let seen = self.0.lock().unwrap();
-        seen.get(name)
-            .is_some_and(|s| s.found.is_none() && s.shared.is_empty())
+        seen.get(name).is_some_and(|s| {
+            let out = |found: &Value| found["signed_in"] == false;
+            s.found.as_ref().is_none_or(out) && s.shared.is_empty()
+        })
     }
 
     /// Something was read since this last returned.
@@ -653,11 +656,10 @@ impl Reader {
                 Err(fault) => self.fault(fault),
             }
             let ended = clock.now();
-            // No turn can start before the next reading.
-            let nothing = self.shown.nothing(&self.name);
+            let waits = self.shown.waits(&self.name);
             loop {
                 let next = pace.borrow_and_update().clone();
-                let soon = nothing || next.beside != now.beside;
+                let soon = waits || next.beside != now.beside;
                 tokio::select! {
                     biased;
                     turned = turns.changed(), if !soon => {
