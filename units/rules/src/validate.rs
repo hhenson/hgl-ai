@@ -131,7 +131,7 @@ fn deputy(doc: &Value) -> Result<()> {
     ensure!(!reserved(&seat), "deputy.name is reserved: {name}");
     ensure!(
         rows(&doc["seat"]).all(|row| row["name"] != name),
-        "deputy.name is another seat's: {name}"
+        "deputy.name is the name of another seat: {name}"
     );
     let default = text(&deputy["default"]);
     ensure!(
@@ -151,7 +151,7 @@ fn deputy(doc: &Value) -> Result<()> {
             })?;
             ensure!(
                 login["host"] == deputy["host"],
-                "deputy.models.{row} names an account that is not on the deputy's host: {account}"
+                "deputy.models.{row} names an account that is not on the host of the deputy: {account}"
             );
             let runtime = &login["runtime"];
             ensure!(

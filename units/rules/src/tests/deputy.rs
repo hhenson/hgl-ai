@@ -65,9 +65,9 @@ async fn each_check_refuses_with_its_reason() {
         (
             "/models/quick",
             offer("m", &["a", "far"]),
-            "not on the deputy's host: far",
+            "not on the host of the deputy: far",
         ),
-        ("/host", json!("host-b"), "not on the deputy's host"),
+        ("/host", json!("host-b"), "not on the host of the deputy"),
         (
             "/models/quick",
             offer("m", &["a", "x"]),
@@ -98,7 +98,7 @@ async fn each_check_refuses_with_its_reason() {
 #[tokio::test]
 async fn its_name_is_no_other_seats() {
     let ctx = farm().await;
-    let why = "deputy.name is another seat's";
+    let why = "deputy.name is the name of another seat";
     ok(&ctx, &set("seat", "seat", json!([control()]))).await;
     let mut named = section();
     named["name"] = json!("control");
@@ -154,7 +154,7 @@ async fn what_the_menu_names_stays_until_the_section_is_removed() {
     refused(
         &ctx,
         &set("move", "accounts.c", moved),
-        "not on the deputy's host: c",
+        "not on the host of the deputy: c",
     )
     .await;
     let default = set("default", "deputy.models.quick", Value::Null);
