@@ -54,7 +54,7 @@
         "turn",
         "at"
       ],
-      "description": "Added (hgl-ai#4242): the role's own word, not the model's, that the check of the commit refused what the turn left. That turn ends with `forge_has` false and outcome `blocked`, not as a crash, unless its run failed, was ended or spent its allowance: then it ends as that. The same tree is refused again, so only a change of the files helps. The files stay in the checkout and the next writer's prompt has the refusal. Sent once for each turn whose files were refused; a round end that runs again alone and is refused for the same reason sends none. `text` says the same in words, with how to write such an example. Without this field the role's model says that it is blocked."
+      "description": "Added (hgl-ai#4242): the role's own word, not the model's, that the check of the commit refused what the turn left. That turn ends with `forge_has` false and outcome `blocked`, not as a crash, unless its run failed, was ended or spent its allowance: then it ends as that. The same tree is refused again, so only a change of the files helps. The files stay in the checkout and the next writer's prompt has the refusal. Sent once for each turn whose files were refused; a round end that runs again alone and is refused for the same reason sends none. `text` says the same in words, with how to write such an example. Without this field something else blocks the task: in the model's words, or in the role's where the tries of an owed commit are over."
     }
   },
   "required": [
