@@ -76,19 +76,48 @@ at its EVT place before the event is acknowledged. No fact is
 dropped. The head names up to 16 pages. The next one moves them into the index, a tree of
 `doc.lander.evidence.index.<id>` with at most 256 rows each: the page of each fact under
 each subject, and what Forge told of each pull request. A start reads the head's pages, and
-a judgement the parts of the index and the pages with a fact of its change. A place that was never
-delivered stops every landing and fails the health check until `unskip`
-delivers it. The copy also keeps the time when the hub made `EVT`, saved before
-the first event is taken. It is compared at each start, before each judgement
-and at each reading of the tail. If `EVT` was made again, nothing lands and
-`evidence` fails until the way out of #3257 exists: do not reset the copy by
-hand. A page or fact lost after it was saved stops
+a judgement the parts of the index and the pages with a fact of its change. A place that
+was never delivered stays missing until `unskip` delivers it ([below](#a-loss)). An
+`unskip` of a message from an EVT that is gone is refused, and it stays aside. The copy
+also keeps the time when the hub made `EVT`, saved before the first event is
+taken. It is compared at each start, before each event is taken, before each
+judgement and at each reading of the tail. A page or fact lost after it was saved stops
 the lander's start while the head names its page. Later it is an error when it is read, as
 is a lost or changed part of the index: the changes that it concerns do not land.
 The health check `evidence` is ok only when the next place is empty and an own
 event of this run is within what was read; otherwise it says what is unproven.
 The place of the lander's own status event stands for the EVT tail
 until the kit reads it (#2649).
+
+### A loss
+
+A part of EVT can be gone for good (#3257, `src/loss.rs`): places that were never
+delivered, or all from before EVT was made again. It stays recorded as missing at its
+places. No setting and no command declares it empty. A change lands past it only if:
+
+1. Each turn that could write, ended or running, in the `doc.bridge.seat.*` documents of
+   the task's workers and topics has its `started` event in the copy, after the last lost
+   place. A turn that does not say that it could not write counts.
+2. The writer chain is unbroken from `main` to the head. A task that started from a
+   `carried` head waits: that head can be older than the loss.
+3. The bridge's stream is the one from before the loss. The copy keeps the time when the
+   hub made it, and how far EVT had come then. A loss that begins earlier is never got
+   past, nor is any if the time differs or was not saved. A time that could not be
+   saved at the start is tried again every `recheck_seconds`.
+
+Any other change waits. Line 1 is `missing` and names the loss and the oldest turn that
+is not proved. The way out is a new task and pull request. `evidence` is a warning that
+names the loss, and fails where point 3 does not hold: then nothing lands.
+
+**EVT made again.** The running lander takes none of the new events and ends with an
+error, for the host to start it again. The start keeps the old head whole as
+`doc.lander.evidence.before.<time>`, with its pages and index, and begins a new copy that names it.
+No old fact is judged and no old place is compared with a new one. A saved push is settled
+from Git first. A `through_seq` in `landing.revoked` is a place of the old EVT, so it shuts
+out too much: remove or renew the row. So does a drop that a lander from before #3257
+saved, which does not say of which EVT its place is: the coordinator's asks for that head
+stay refused until the new EVT is past that place. An ask from the operator admits
+the head. Do not reset the copy by hand.
 
 ### Which gate
 
@@ -436,7 +465,8 @@ of each attempt. It does not read the hub, so the tests check the bound places
 against the hub themselves. The lander is stopped at each write of a landing in
 turn: the dispatch journal, the public queue, the status, the landed event
 and the gate request. Each write of a refusal fails in turn. Interrupted
-evidence writes are unit tests of `history.rs`.
+evidence writes are unit tests of `history.rs`. `loss.rs` has the changes that land
+past a loss and those that wait.
 
 The integration tier runs isolated NATS servers and bare Git repositories.
 Played peers publish the request, gate events, work documents and rules.
@@ -515,6 +545,8 @@ both refs before the next holder reconciles the missed push.
   3. If place 1 is gone by then, nothing lands. Ask the architect. Do not
      set a place by hand.
 
-  A range lost later stops every landing (#3257).
+  A range lost later stops only the changes that it can be about ([above](#a-loss)).
+  A lost evidence head stops every landing, as the saved time of the bridge's stream is
+  lost with it.
 - Nothing writes the risk document yet (#3275). Until then every ask waits at
   line 1.

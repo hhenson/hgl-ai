@@ -15,6 +15,7 @@ use hgl_ai_lander::{
 use std::sync::Mutex;
 
 mod attempt;
+mod loss;
 mod repository;
 
 pub(super) const LANDED: &str = "evt.lander.landed";
@@ -1108,20 +1109,17 @@ async fn the_reply_names_the_entry_that_took_the_ask() -> Result<()> {
     let ask = async |who: &str, id: &str| fleet.ask(who, fleet.landing().id(id)).await;
     fleet.publish(&fleet.facts().await?).await?;
     let (_lander, running) = fleet.start(fleet.site()).await?;
-    let own = json!({"request":"operator-1","place":1,"of":1});
-    assert_eq!(
-        ask("operator", "operator-1").await?.value,
-        Some(own.clone())
-    );
+    let own = json!({"request":"console-1","place":1,"of":1});
+    assert_eq!(ask("operator", "console-1").await?.value, Some(own.clone()));
     assert_eq!(ask("coordinator", "land-34").await?.value, Some(own));
     // The second ask renewed the entry.
-    let item = json!({"repo":"demo","pr":34,"head":fleet.rig.staged.head,"at":2,"id":"operator-1"});
+    let item = json!({"repo":"demo","pr":34,"head":fleet.rig.staged.head,"at":2,"id":"console-1"});
     let body = json!({"way":"drop","item":item,"reason":"stuck"});
     let drop = Draft::new("req.lander.override", body).id("drop-1");
     assert_eq!(fleet.ask("operator", drop).await?.state, Said::Done);
     // The same request sent again, whose answer was lost.
     let again = ask("coordinator", "land-34").await?;
-    assert_eq!(again.value, Some(json!({"request":"operator-1"})));
+    assert_eq!(again.value, Some(json!({"request":"console-1"})));
     running.stop().await?;
     Ok(())
 }
@@ -1697,8 +1695,8 @@ async fn a_dropped_head_comes_back_only_by_a_person_or_a_new_push() -> Result<()
     };
     fleet.publish(&fleet.facts().await?).await?;
     let (lander, running) = fleet.start(fleet.site()).await?;
-    ask("operator", "operator-1").await?;
-    dropped(&fleet, "operator-1", "drop-1").await?;
+    ask("operator", "console-1").await?;
+    dropped(&fleet, "console-1", "drop-1").await?;
     refused(ask("coordinator", "late-1").await?);
     running.stop().await?;
     drop(lander);
@@ -1707,11 +1705,11 @@ async fn a_dropped_head_comes_back_only_by_a_person_or_a_new_push() -> Result<()
     let (_lander, running) = fleet.start(fleet.site()).await?;
     refused(ask("coordinator", "late-2").await?);
     // A person's word admits it, and theirs alone.
-    assert_eq!(ask("operator", "operator-2").await?.state, Said::Accepted);
+    assert_eq!(ask("operator", "console-2").await?.state, Said::Accepted);
     refused(ask("coordinator", "late-3").await?);
-    assert_eq!(fleet.asks().await?[0]["request"], "operator-2");
+    assert_eq!(fleet.asks().await?[0]["request"], "console-2");
     assert_eq!(fleet.asks().await?[0]["revision"], 1);
-    dropped(&fleet, "operator-2", "drop-2").await?;
+    dropped(&fleet, "console-2", "drop-2").await?;
     // The branch leaves the head and comes back.
     let forge = fleet.hub("forge");
     let push = async |n: u64, head: &str| {
@@ -2293,64 +2291,48 @@ async fn health(fleet: &Fleet) -> Result<String> {
 }
 
 const REMADE: &str = "EVT was made again at";
+const EVIDENCE: &str = "doc.lander.evidence";
 
 /// The ask lacks one fact. The EVT made again gives it at the very next
-/// place, so by the places alone the evidence would be complete.
+/// place, so by the places alone the evidence would be complete. This run
+/// takes nothing of it and ends, for the next one to begin anew (`loss.rs`).
 #[tokio::test]
-async fn nothing_lands_on_an_evt_made_again() -> Result<()> {
-    for restarted in [false, true] {
-        let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
-        let mut facts = fleet.facts().await?;
-        let last = facts.pop().unwrap();
-        fleet.publish(&facts).await?;
-        let (mut lander, mut running) = fleet.start(fleet.site()).await?;
-        fleet.ask("coordinator", fleet.landing()).await?;
-        until(&lander, &hub, |hub| !stated(hub, STATUS).is_empty()).await;
-        let through = fleet.hub("lander").events_tail().await?.seq;
-        hub.until(|hub| {
-            let mut w = hub.writes().into_iter();
-            w.any(|w| w.name == "doc.lander.evidence" && w.value["through"] == through)
-        })
-        .await;
-        assert!(!health(&fleet).await?.contains(REMADE));
+async fn a_lander_ends_once_evt_is_made_again() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    let mut facts = fleet.facts().await?;
+    let last = facts.pop().unwrap();
+    fleet.publish(&facts).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    until(&lander, &hub, |hub| !stated(hub, STATUS).is_empty()).await;
+    let through = fleet.hub("lander").events_tail().await?.seq;
+    hub.until(|hub| {
+        let mut w = hub.writes().into_iter();
+        w.any(|w| w.name == EVIDENCE && w.value["through"] == through)
+    })
+    .await;
+    assert!(!health(&fleet).await?.contains(REMADE));
+    let kept = fleet.hub("lander").doc_get(EVIDENCE).await?;
 
-        let remake = async || {
-            hub.remake_stream("EVT");
-            for _ in 0..through {
-                let filler = Draft::new("evt.forge.comment", json!({}));
-                fleet.hub("forge").publish(filler).await?;
-            }
-            let forge = fleet.hub(&last.env.sender);
-            forge.publish(jetstream::draft(&last)).await
-        };
-        if restarted {
-            running.stop().await?;
-            remake().await?;
-            // The lease of the one that stopped ends.
-            fleet.clock.advance(seconds(600));
-            (lander, running) = fleet.start(fleet.site()).await?;
-        } else {
-            remake().await?;
-        }
-        let shown = health(&fleet).await?;
-        assert!(shown.contains(REMADE), "{shown}");
-        for _ in 0..2 {
-            tokio::select! {
-                biased;
-                () = idle.notified() => {}
-                () = hub.until(|h| !stated(h, GATE).is_empty()) => panic!("a gate"),
-                ended = lander.work() => panic!("{ended:?}"),
-            }
-            fleet.clock.advance(seconds(RETRY));
-        }
-        // The remake took what was stated before. Nothing was judged since.
-        for kind in [STATUS, GATE, REFUSED, LANDED] {
-            assert!(stated(&hub, kind).is_empty(), "{kind}");
-        }
-        assert_eq!(fleet.asks().await?.as_array().unwrap().len(), 1);
-        assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
-        running.stop().await?;
+    hub.remake_stream("EVT");
+    for _ in 0..through {
+        let filler = Draft::new("evt.forge.comment", json!({}));
+        fleet.hub("forge").publish(filler).await?;
     }
+    let forge = fleet.hub(&last.env.sender);
+    forge.publish(jetstream::draft(&last)).await?;
+    let shown = health(&fleet).await?;
+    assert!(shown.contains(REMADE), "{shown}");
+    let ended = lander.work().await.unwrap_err().to_string();
+    assert!(ended.contains(REMADE), "{ended}");
+    // The remake took what was stated before. Nothing was judged since.
+    for kind in [STATUS, GATE, REFUSED, LANDED] {
+        assert!(stated(&hub, kind).is_empty(), "{kind}");
+    }
+    assert_eq!(fleet.hub("lander").doc_get(EVIDENCE).await?, kept);
+    assert_eq!(fleet.asks().await?.as_array().unwrap().len(), 1);
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+    running.stop().await?;
     Ok(())
 }
 
@@ -2378,7 +2360,10 @@ async fn an_evt_made_again_after_the_attempt_was_saved_stops_the_push() -> Resul
     tokio::select! {
         biased;
         () = act => {}
-        ended = lander.work() => panic!("{ended:?}"),
+        ended = lander.work() => {
+            let ended = ended.unwrap_err().to_string();
+            assert!(ended.contains(REMADE), "{ended}");
+        }
     }
     assert!(stated(&hub, LANDED).is_empty());
     assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
