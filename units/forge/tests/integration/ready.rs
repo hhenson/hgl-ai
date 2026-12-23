@@ -19,7 +19,23 @@ pub(super) fn routes(
     let created = pulls.clone();
     let by_branch = pulls.clone();
     let rate_limited = Arc::new(AtomicBool::new(true));
+    let comments = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let (posted, one) = (comments.clone(), comments.clone());
     router
+        .route("/api/v1/repos/owner/demo/issues/99/comments", get(move || async move {
+            let rows=comments.lock().unwrap();
+            ([("x-total-count",rows.len().to_string())],json!(*rows).to_string())
+        }).post(move |body: String| async move {
+            let input: Value=serde_json::from_str(&body).unwrap();
+            let row=json!({"id":5,"body":input["body"],"user":{"id":7},"created_at":"2026-12-18T17:00:00Z"});
+            let mut rows=posted.lock().unwrap();
+            assert!(rows.is_empty(),"a restart made the comment a second time");
+            rows.push(row.clone());
+            (axum::http::StatusCode::CREATED,row.to_string())
+        }))
+        .route("/api/v1/repos/owner/demo/issues/comments/5", get(move || async move {
+            one.lock().unwrap()[0].to_string()
+        }))
         .route("/api/v1/user",get(||async {r#"{"id":7}"#}))
         .route("/api/v1/repos/owner/demo/issues/41/timeline", get(|| async { ([("x-total-count","0")],"[]") }))
         .route("/api/v1/users/owner", get(|| async { r#"{"id":8,"login":"owner"}"# }))
@@ -268,6 +284,25 @@ pub(super) async fn owner_review(lander: &dyn Hub, forge: &dyn Hub, first: bool)
     assert_eq!(decision["review"], 10, "{read:#}");
     assert_eq!(decision["verdict"], "approved");
     assert_eq!(decision["commit"], HEAD);
+}
+
+/// One comment for its key, over the rights of the real hub: made in the first run of the
+/// program, and answered in the second one from what the first left.
+pub(super) async fn write(bridge: &dyn Hub, first: bool) {
+    let body = json!({"op":"post_comment","key":"impl-99:validation-1","repo":"demo",
+        "number":99,"body":"Validated."});
+    let id = if first { "write-1" } else { "write-2" };
+    let request = Draft::new("req.forge.write", body).id(id);
+    let until = bridge.clock().now() + chrono::Duration::minutes(5);
+    let hgl_ai_kit::Answer::Reply(reply) = bridge.request(request, until).await.unwrap() else {
+        panic!("no reply to {id}");
+    };
+    assert_eq!(reply.body["state"], "done", "{}", reply.body);
+    assert_eq!(
+        reply.body["value"],
+        json!({"op":"post_comment","key":"impl-99:validation-1","outcome":"posted",
+            "created_at":"2026-12-18T17:00:00Z"})
+    );
 }
 
 /// The coordinator's candidate, over the rights of the real hub.

@@ -227,8 +227,7 @@ async fn a_turn_ended_on_purpose_is_not_run_again_until_an_assign() {
 async fn a_review_ended_on_purpose_is_not_asked_again() {
     let (p, unit, ctx, first) = under_review().await;
     let answering = p.answer_requests(&unit).await;
-    let mut end = reviewer_failed(&p, "ended-1", &first);
-    on_purpose(&mut end);
+    let end = reviewer_turn(&p, "failed", "ended-1", &first, on_purpose);
     for _ in 0..2 {
         play(&ctx, &end).await;
         assert_eq!((asks(&p).len(), told(&p).len()), (1, 1));
