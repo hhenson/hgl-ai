@@ -487,6 +487,36 @@ impl GitWorkspace {
         Ok(files.split_terminator('\0').find(unit).map(String::from))
     }
 
+    /// The text of each `COMMIT:PATH`, in this order. `None`: there is no such file.
+    pub async fn texts(&self, names: &[String]) -> Result<Vec<Option<String>>> {
+        anyhow::ensure!(
+            names.iter().all(|name| !name.contains('\n')),
+            "invalid Git object name"
+        );
+        let asked: String = names.iter().map(|name| format!("{name}\n")).collect();
+        let args = ["cat-file", "--batch=%(objecttype) %(objectsize)"];
+        let out = self
+            .run_checked(&args, None, Some(asked.as_bytes()))
+            .await?;
+        read_batch(&out, names)
+    }
+
+    /// Run an installed program on this input, for as long as one Git command has.
+    pub(crate) async fn run_program(
+        &self,
+        program: &Path,
+        args: &[&str],
+        input: &[u8],
+    ) -> Result<Output> {
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.current_dir(self.dir.path())
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        exec_with_timeout(cmd, Some(input), "program", self.timeout).await
+    }
+
     pub async fn run_checked(
         &self,
         args: &[&str],
@@ -591,6 +621,49 @@ impl GitWorkspace {
                 .env("GIT_CONFIG_VALUE_0", format!("Authorization: {header}"));
         }
         Ok(cmd)
+    }
+}
+
+/// The answer of `cat-file --batch` with a type and a size in each header.
+fn read_batch(out: &str, names: &[String]) -> Result<Vec<Option<String>>> {
+    let bad = || invalid("incomplete Git objects");
+    let mut rest = out;
+    let mut texts = Vec::new();
+    for name in names {
+        let (header, tail) = rest.split_once('\n').ok_or_else(bad)?;
+        if header.strip_prefix(name.as_str()) == Some(" missing") {
+            texts.push(None);
+            rest = tail;
+            continue;
+        }
+        let size = header
+            .strip_prefix("blob ")
+            .and_then(|n| n.parse::<usize>().ok());
+        let (text, tail) = size
+            .and_then(|n| tail.split_at_checked(n))
+            .ok_or_else(bad)?;
+        rest = tail.strip_prefix('\n').ok_or_else(bad)?;
+        texts.push(Some(text.to_owned()));
+    }
+    anyhow::ensure!(rest.is_empty(), "unexpected Git objects");
+    Ok(texts)
+}
+
+#[cfg(test)]
+#[test]
+fn a_batch_has_one_whole_text_for_each_name() {
+    let names = ["a:x".to_owned(), "a:gone".into(), "a:y".into()];
+    let whole = "blob 4\nb\n\nc\na:gone missing\nblob 0\n\n";
+    let texts = read_batch(whole, &names).unwrap();
+    assert_eq!(texts, [Some("b\n\nc".into()), None, Some(String::new())]);
+    for bad in [
+        "",
+        "blob 4\nb\n\nc\na:gone missing\n",
+        "blob 9\nb\n\nc\na:gone missing\nblob 0\n\n",
+        "tree 4\nb\n\nc\na:gone missing\nblob 0\n\n",
+        "blob 4\nb\n\nc\na:gone missing\nblob 0\n\nmore",
+    ] {
+        assert!(read_batch(bad, &names).is_err(), "{bad:?}");
     }
 }
 

@@ -16,6 +16,7 @@ use std::sync::Mutex;
 
 mod attempt;
 mod loss;
+mod matrix;
 mod repository;
 
 pub(super) const LANDED: &str = "evt.lander.landed";
@@ -139,6 +140,10 @@ pub(super) enum Work {
     /// Passes by this plan of this `tests.toml`: each step, and whether its
     /// `on` leaves it out.
     Planned(&'static str, &'static [(&'static str, bool)]),
+    /// Passes all but this target on this system, which stays silent.
+    Without(&'static str, &'static str),
+    /// Passes, with another test recipe for this target.
+    Swapped(&'static str),
 }
 
 pub(super) type Connect = Box<dyn Fn(&str) -> Arc<dyn Hub>>;
@@ -449,7 +454,12 @@ async fn play_gate(
             .is_some();
         builder.answer(&m, reply.body(&m.env.id)).await?;
         delivery.ack().await?;
-        if !known && work != Work::Silent {
+        let silent = match work {
+            Work::Silent => true,
+            Work::Without(unit, os) => m.body["unit"] == unit && m.body["platform"] == os,
+            _ => false,
+        };
+        if !known && !silent {
             answer_gate(builder.as_ref(), tester.as_ref(), work, &m, &id, &tree).await?;
         }
     }
@@ -483,7 +493,7 @@ async fn answer_gate(
         "../../../../contracts/builder/evt.builder.built.v2.examples/ok/gate.json"
     ))?;
     let mut built = example["body"].clone();
-    for k in ["id", "repo", "head", "unit"] {
+    for k in ["id", "repo", "head", "unit", "platform", "arch"] {
         built[k] = m.body[k].clone();
     }
     built["base_sha"] = m.body["base"].clone();
@@ -538,10 +548,17 @@ async fn answer_gate(
     run["asked"]["event"]["build"] = json!(id);
     run["asked"]["event"]["unit"] = built["unit"].clone();
     run["asked"]["event"]["id"] = json!(format!("built-{id}"));
-    for k in ["repo", "head", "unit", "base_sha", "tree"] {
+    for k in [
+        "repo", "head", "unit", "base_sha", "tree", "platform", "arch",
+    ] {
         run[k] = built[k].clone();
     }
     run["recipe_rev"] = json!(recipe_rev(tests));
+    if let Work::Swapped(unit) = work
+        && run["unit"] == unit
+    {
+        run["recipe_rev"] = json!(recipe_rev("another recipe"));
+    }
     if let Some(rows) = ran {
         run["steps"] = rows;
         run["test_plan"] = built["test_plan"].clone();
@@ -1109,17 +1126,17 @@ async fn the_reply_names_the_entry_that_took_the_ask() -> Result<()> {
     let ask = async |who: &str, id: &str| fleet.ask(who, fleet.landing().id(id)).await;
     fleet.publish(&fleet.facts().await?).await?;
     let (_lander, running) = fleet.start(fleet.site()).await?;
-    let own = json!({"request":"console-1","place":1,"of":1});
-    assert_eq!(ask("operator", "console-1").await?.value, Some(own.clone()));
+    let own = json!({"request":"owner-1","place":1,"of":1});
+    assert_eq!(ask("owner", "owner-1").await?.value, Some(own.clone()));
     assert_eq!(ask("coordinator", "land-34").await?.value, Some(own));
     // The second ask renewed the entry.
-    let item = json!({"repo":"demo","pr":34,"head":fleet.rig.staged.head,"at":2,"id":"console-1"});
+    let item = json!({"repo":"demo","pr":34,"head":fleet.rig.staged.head,"at":2,"id":"owner-1"});
     let body = json!({"way":"drop","item":item,"reason":"stuck"});
     let drop = Draft::new("req.lander.override", body).id("drop-1");
     assert_eq!(fleet.ask("operator", drop).await?.state, Said::Done);
     // The same request sent again, whose answer was lost.
     let again = ask("coordinator", "land-34").await?;
-    assert_eq!(again.value, Some(json!({"request":"console-1"})));
+    assert_eq!(again.value, Some(json!({"request":"owner-1"})));
     running.stop().await?;
     Ok(())
 }
@@ -1695,8 +1712,8 @@ async fn a_dropped_head_comes_back_only_by_a_person_or_a_new_push() -> Result<()
     };
     fleet.publish(&fleet.facts().await?).await?;
     let (lander, running) = fleet.start(fleet.site()).await?;
-    ask("operator", "console-1").await?;
-    dropped(&fleet, "console-1", "drop-1").await?;
+    ask("owner", "owner-1").await?;
+    dropped(&fleet, "owner-1", "drop-1").await?;
     refused(ask("coordinator", "late-1").await?);
     running.stop().await?;
     drop(lander);
@@ -1705,11 +1722,11 @@ async fn a_dropped_head_comes_back_only_by_a_person_or_a_new_push() -> Result<()
     let (_lander, running) = fleet.start(fleet.site()).await?;
     refused(ask("coordinator", "late-2").await?);
     // A person's word admits it, and theirs alone.
-    assert_eq!(ask("operator", "console-2").await?.state, Said::Accepted);
+    assert_eq!(ask("owner", "owner-2").await?.state, Said::Accepted);
     refused(ask("coordinator", "late-3").await?);
-    assert_eq!(fleet.asks().await?[0]["request"], "console-2");
+    assert_eq!(fleet.asks().await?[0]["request"], "owner-2");
     assert_eq!(fleet.asks().await?[0]["revision"], 1);
-    dropped(&fleet, "console-2", "drop-2").await?;
+    dropped(&fleet, "owner-2", "drop-2").await?;
     // The branch leaves the head and comes back.
     let forge = fleet.hub("forge");
     let push = async |n: u64, head: &str| {
@@ -1765,7 +1782,7 @@ async fn a_drop_of_a_stale_head_keeps_the_drop_of_the_live_one() -> Result<()> {
     let (_lander, running) = fleet.start(fleet.site()).await?;
     refused(ask("coordinator", live, "live-3").await?);
     refused(ask("coordinator", stale, "stale-3").await?);
-    let reply = ask("operator", live, "live-4").await?;
+    let reply = ask("owner", live, "live-4").await?;
     assert_eq!(reply.state, Said::Accepted, "{reply:?}");
     running.stop().await?;
     Ok(())
@@ -1777,7 +1794,7 @@ async fn a_drop_for_another_task_refuses_no_ask_for_the_right_one() -> Result<()
     let (_lander, running) = fleet.start(fleet.site()).await?;
     let mut wrong = fleet.landing().id("wrong");
     wrong.about.as_mut().unwrap().issue = Some(13);
-    fleet.ask("operator", wrong).await?;
+    fleet.ask("owner", wrong).await?;
     dropped(&fleet, "wrong", "drop-1").await?;
     let reply = fleet.ask("coordinator", fleet.landing()).await?;
     assert_eq!(reply.state, Said::Accepted, "{reply:?}");
@@ -1890,9 +1907,7 @@ async fn a_drop_while_an_ask_is_judged_sends_no_build_and_no_status() -> Result<
         judging.open();
         // The next ask is judged after the dropped one is done with.
         let again = hub.gate("get:doc.rules.rules");
-        fleet
-            .ask("operator", fleet.landing().id("land-34-2"))
-            .await?;
+        fleet.ask("owner", fleet.landing().id("land-34-2")).await?;
         again.reached().await;
         Ok::<_, anyhow::Error>(())
     };

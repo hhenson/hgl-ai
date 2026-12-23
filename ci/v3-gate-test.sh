@@ -173,6 +173,34 @@ grep -x first "$LOG"
 grep -x other "$LOG"
 git restore --source="$HGL_AI_STRUCTURE_BASE" ci/v3-hub-units.txt
 
+# The tree's toolchain (hgl-ai#3907): the gate states the compiler in force and refuses
+# another, and a change of the file gates every unit. A stub states the release; the real
+# compiler and Cargo stay the installed ones.
+mkdir "$work/pin"
+cat >"$work/pin/rustc" <<'STUB'
+#!/bin/sh
+[ "$*" != -vV ] || { "$REAL_RUSTC" -vV | sed "s/^release: .*/release: $RELEASE/"; exit; }
+exec "$REAL_RUSTC" "$@"
+STUB
+chmod +x "$work/pin/rustc"
+(
+  REAL_RUSTC=$(rustup which rustc)
+  RUSTUP_TOOLCHAIN=$(rustup show active-toolchain | cut -d' ' -f1) PATH="$work/pin:$PATH" RELEASE=1.777.1
+  export REAL_RUSTC RUSTUP_TOOLCHAIN PATH RELEASE
+  printf '[toolchain]\nchannel = "1.777"\n' >rust-toolchain.toml
+  commit
+  (HGL_AI_STRUCTURE_BASE=$(git rev-parse HEAD^) gate >"$work/out" 2>&1) || { cat "$work/out"; exit 1; }
+  grep -F 'rustc 1.777.1 (rust-toolchain.toml names 1.777)' "$work/out"
+  grep -x first "$LOG"
+  grep -x other "$LOG"
+  RELEASE=1.7770.0 reject 'rustc 1.7770.0 is not the 1.777 of rust-toolchain.toml'
+  test ! -s "$LOG"
+  printf '[toolchain]\nchannel = "stable"\n' >rust-toolchain.toml
+  reject 'rust-toolchain.toml: no line channel'
+)
+git rm -qf rust-toolchain.toml
+commit
+
 # A recipe cannot turn a later unit's failing step into a pass.
 cat >>units/other/recipe.toml <<'TOML'
 [[step]]

@@ -150,6 +150,8 @@ pub struct Checked<'a> {
     pub(crate) target: Target<'a>,
     pub change: Change,
     pub receipts: Vec<Receipt>,
+    /// Those that cannot be the final review (`contract_read::early`).
+    pub(crate) early: BTreeSet<u64>,
     excluded: Excluded,
 }
 
@@ -674,6 +676,7 @@ impl<'a> Checked<'a> {
             target: t,
             change,
             receipts,
+            early: BTreeSet::new(),
             excluded: reviews.excluded,
         }
     }
