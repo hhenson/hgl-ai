@@ -88,6 +88,9 @@ pub struct Figures {
     pub attempts_counted: u32,
     /// The share of them that the hub may refuse before health warns.
     pub attempts_hub_percent: u32,
+    /// How many stage assignments the judge tries on one path of the review
+    /// policy. The key, default and range of `[coordinator.tuning]`.
+    pub review_search_limit: usize,
 }
 
 impl Default for Figures {
@@ -104,6 +107,7 @@ impl Default for Figures {
             page_bytes: 128 << 10,
             attempts_counted: 20,
             attempts_hub_percent: 10,
+            review_search_limit: crate::review_judge::SEARCH_LIMIT,
         }
     }
 }
@@ -138,6 +142,10 @@ impl Figures {
             self.attempts_hub_percent <= 100,
             "attempts_hub_percent is above 100"
         );
+        ensure!(
+            (1..=10_000_000).contains(&self.review_search_limit),
+            "review_search_limit is not from 1 to 10000000"
+        );
         Ok(())
     }
 
@@ -145,7 +153,8 @@ impl Figures {
         format!(
             "lease_seconds {}, lease_refreshes {}, lease_retries {}, retry_seconds {}, \
              recheck_seconds {}, ask_seconds {}, risk_seconds {}, git_seconds {}, \
-             page_bytes {}, attempts_counted {}, attempts_hub_percent {}",
+             page_bytes {}, attempts_counted {}, attempts_hub_percent {}, \
+             review_search_limit {}",
             self.lease_seconds,
             self.lease_refreshes,
             self.lease_retries,
@@ -156,7 +165,8 @@ impl Figures {
             self.git_seconds,
             self.page_bytes,
             self.attempts_counted,
-            self.attempts_hub_percent
+            self.attempts_hub_percent,
+            self.review_search_limit
         )
     }
 }
@@ -290,6 +300,31 @@ mod tests {
         write("[lander.figures]\nretry_seconds=9\n")?;
         assert_eq!(live.current().figures.retry_seconds, 9);
         assert!(live.shown().1.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn the_search_limit_has_the_coordinators_default_and_range() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let write = |n: &str| {
+            let figures = format!("[lander.figures]\nreview_search_limit={n}\n");
+            std::fs::write(file.path(), format!("{FILE}{figures}"))
+        };
+        std::fs::write(file.path(), FILE)?;
+        let live = Live::open(file.path())?;
+        assert_eq!(live.current().figures.review_search_limit, 100_000);
+        for good in [1, 10_000_000, 500] {
+            write(&good.to_string())?;
+            assert_eq!(live.current().figures.review_search_limit, good);
+            assert!(live.shown().1.is_none(), "{good}");
+        }
+        for bad in ["0", "-1", "10000001", "1.5", "'9'"] {
+            write(bad)?;
+            assert_eq!(live.current().figures.review_search_limit, 500, "{bad}");
+            let (line, why) = live.shown();
+            assert!(line.contains("review_search_limit 500"), "{line}");
+            assert!(why.is_some(), "{bad}");
+        }
         Ok(())
     }
 

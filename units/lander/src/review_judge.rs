@@ -16,7 +16,8 @@ use crate::redact::single_line;
 use crate::review_facts::{Carry, Change, Fact, MainFact, Proof, ProofFact, Receipt};
 use crate::review_policy::{Exclusion, MainNeed, Path, Policy, PolicyDoc, Rule, Stage, When, glob};
 
-/// The most stage assignments one path's search tries before it gives up as missing.
+/// The default of `figures.review_search_limit`: the most stage assignments one path's
+/// search tries before it gives up as missing.
 pub const SEARCH_LIMIT: usize = 100_000;
 
 /// Recorded text bound in a judgement line.
@@ -224,7 +225,8 @@ impl fmt::Display for Judgement {
 }
 
 /// Judge `receipts` for `change` under `policy`, the document in force (`Err`: none, with
-/// the reason; see [`crate::review_policy::PolicyDoc::retained`]).
+/// the reason; see [`crate::review_policy::PolicyDoc::retained`]), with the default search
+/// limit. The service judges with the limit in force.
 pub fn judge(policy: Result<&PolicyDoc, &str>, change: &Change, receipts: &[Receipt]) -> Judgement {
     judge_with(policy, change, receipts, SEARCH_LIMIT)
 }

@@ -10,7 +10,7 @@ use crate::{
     git::full_head,
     history,
     review_facts::MainFact,
-    review_judge::{Judgement, Outcome, judge},
+    review_judge::{Judgement, Outcome, judge_with},
     review_policy::PolicyDoc,
     risk,
     standing::{Broken, Standing, Status, ends, fails, on},
@@ -73,6 +73,8 @@ pub struct Gate<'a> {
     /// The labels that keep a pull request from landing, as they are in force
     /// at each call.
     pub hold_labels: &'a dyn Fn() -> Vec<String>,
+    /// How many stage assignments the judge tries on one path.
+    pub search_limit: usize,
     pub unit: &'a str,
     /// The owner's rows that chose the unit, if they did (`plan::unit_of`).
     pub rows: Option<&'a Value>,
@@ -93,16 +95,21 @@ pub(super) struct Decision {
     questions: Questions,
     risk: risk::At,
     holds: Vec<String>,
+    search_limit: usize,
 }
 
-fn judged(policy: Result<&PolicyDoc, &str>, facts: &Checked<'_>) -> Judgement {
-    judge(policy, &facts.change, &facts.receipts)
+fn judged(policy: Result<&PolicyDoc, &str>, facts: &Checked<'_>, limit: usize) -> Judgement {
+    judge_with(policy, &facts.change, &facts.receipts, limit)
 }
 
-async fn assess(hub: &dyn Hub, facts: &Checked<'_>) -> Result<(Judgement, PolicyDoc)> {
+async fn assess(
+    hub: &dyn Hub,
+    facts: &Checked<'_>,
+    limit: usize,
+) -> Result<(Judgement, PolicyDoc)> {
     let policy = PolicyDoc::read(hub).await;
     let rules = policy.as_ref().map_err(String::as_str);
-    let review = facts.require_review(rules, judged(rules, facts))?;
+    let review = facts.require_review(rules, judged(rules, facts, limit))?;
     let rules = policy.map_err(anyhow::Error::msg)?;
     require_unfrozen(&rules, facts.target.repo, hub.clock().now())?;
     Ok((review, rules))
@@ -202,7 +209,7 @@ impl Decision {
     }
 
     async fn verify_rules(&self, hub: &dyn Hub, facts: &Checked<'_>) -> Result<PolicyDoc> {
-        let (current, rules) = assess(hub, facts).await?;
+        let (current, rules) = assess(hub, facts, self.search_limit).await?;
         ensure!(
             current == self.review,
             "rules changed during gate ({current})"
@@ -443,7 +450,7 @@ impl Gate<'_> {
             let rules = policy.as_ref().map_err(String::as_str);
             // Unread labels are not `unknown`, which a rule can accept: without
             // the document the review is not judged and a finding ends nothing.
-            let judged = names.map(|_| judged(rules, facts));
+            let judged = names.map(|_| judged(rules, facts, self.search_limit));
             let open = facts.unanswered_finding(rules, judged.as_ref());
             if let Some(judged) = judged {
                 let unread = matches!(judged.outcome, Outcome::Unreadable(_))
@@ -556,6 +563,7 @@ impl Gate<'_> {
             questions,
             risk,
             holds,
+            search_limit: self.search_limit,
         };
         st.take(5, decision.verify_work(hub).await);
         let ruled = decision.verify_rules(hub, &facts).await;

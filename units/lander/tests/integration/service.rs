@@ -2014,6 +2014,45 @@ async fn a_review_under_unusable_rules_is_not_shown_as_a_missing_one() -> Result
     Ok(())
 }
 
+/// Two stages and a receipt for each need two assignments.
+#[tokio::test]
+async fn a_raised_search_limit_lets_the_running_lander_land() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    let rules = fleet.hub("rules");
+    let old = rules.doc_get("doc.rules.rules").await?.unwrap().revision;
+    let mut doc = earlier_credit_rules()?;
+    let stages = &mut doc["review"]["rule"][0]["path"][0]["stage"];
+    let mut second = stages[0].clone();
+    second["id"] = json!("second");
+    stages.as_array_mut().unwrap().push(second);
+    rules.doc_update("doc.rules.rules", doc, old).await?;
+    let mut facts = fleet.facts().await?;
+    let clean = facts.iter().find(|m| m.env.kind == "evt.roles.receipt");
+    let other = second_review(clean.unwrap(), "other-clean", 21, "clean")?;
+    facts.push(other);
+    fleet.publish(&facts).await?;
+    fleet.figures("review_search_limit=1")?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    until(&lander, &hub, |hub| {
+        let last = stated(hub, STATUS).pop();
+        last.is_some_and(|m| {
+            let (status, why) = row(&m, 2);
+            status == "missing" && why.contains("search limit of 1 assignments")
+        })
+    })
+    .await;
+    assert!(health(&fleet).await?.contains("review_search_limit 1,"));
+
+    fleet.figures("review_search_limit=2")?;
+    assert!(health(&fleet).await?.contains("review_search_limit 2,"));
+    fleet.clock.advance(seconds(40));
+    until(&lander, &hub, |hub| ended(hub) || landed(hub)).await;
+    assert!(stated(&hub, REFUSED).is_empty());
+    running.stop().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_writers_own_clean_receipt_answers_no_finding() -> Result<()> {
     let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;

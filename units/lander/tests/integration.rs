@@ -338,6 +338,7 @@ impl Peers {
             issues: &NO_ISSUES,
             risk_wait: chrono::Duration::seconds(30),
             hold_labels: &|| HOLD_LABELS.to_vec(),
+            search_limit: hgl_ai_lander::review_judge::SEARCH_LIMIT,
             unit: "demo",
             rows: None,
             work: &self.work,
