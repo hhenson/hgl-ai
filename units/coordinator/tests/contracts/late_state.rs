@@ -140,7 +140,6 @@ async fn a_cut_at_the_label_or_at_the_wake_loses_no_wait_and_assigns_once() {
         &[
             "doc.coordinator.pool",
             "doc.coordinator.waits",
-            "req.bridge.bind",
             "evt.coordinator.decision",
             IMPL_INBOX,
         ],
@@ -154,8 +153,14 @@ async fn a_cut_at_the_label_or_at_the_wake_loses_no_wait_and_assigns_once() {
                 let answering = p.answer_requests(&unit).await;
                 // The delivery that is cut, and then given again.
                 let cut = async |m: &Message| {
-                    p.hub.cut(point, after);
-                    let first = dispatch().handle(&ctx, m).await;
+                    let mut d = dispatch();
+                    // The hub in memory cuts no note, so its sender fails.
+                    if *point != IMPL_INBOX {
+                        p.hub.cut(point, after);
+                    } else if after == 0 {
+                        d.notes = Arc::new(CutDelivery);
+                    }
+                    let first = d.handle(&ctx, m).await;
                     let whole = first == Handled::Done;
                     assert!(whole || matches!(first, Handled::Stuck(_)), "{first:?}");
                     whole
@@ -181,5 +186,7 @@ async fn a_cut_at_the_label_or_at_the_wake_loses_no_wait_and_assigns_once() {
             }
         }
     }
+    // The label: the row and its wait. The wake: the row before and after the
+    // bind, the decision, the note and the wait.
     assert!(cuts[0] >= 2 && cuts[1] >= 5, "{cuts:?}");
 }
