@@ -70,8 +70,9 @@ pub struct Gate<'a> {
     pub issues: &'a risk::Issues,
     /// How long the forge has to read the risk again.
     pub risk_wait: chrono::Duration,
-    /// The labels that keep a pull request from landing.
-    pub hold_labels: &'a [String],
+    /// The labels that keep a pull request from landing, as they are in force
+    /// at each call.
+    pub hold_labels: &'a dyn Fn() -> Vec<String>,
     pub unit: &'a str,
     /// The owner's rows that chose the unit, if they did (`plan::unit_of`).
     pub rows: Option<&'a Value>,
@@ -91,6 +92,7 @@ pub(super) struct Decision {
     settings: String,
     questions: Questions,
     risk: risk::At,
+    holds: Vec<String>,
 }
 
 fn judged(policy: Result<&PolicyDoc, &str>, facts: &Checked<'_>) -> Judgement {
@@ -249,8 +251,10 @@ impl Decision {
         rules: &PolicyDoc,
         repo: &str,
         now: hgl_ai_kit::Time,
+        holds: &[String],
     ) -> Result<()> {
         require_unfrozen(rules, repo, now)?;
+        ensure!(self.holds == holds, "hold labels changed during gate");
         self.verify_settings(settings)
     }
 
@@ -401,9 +405,10 @@ impl Gate<'_> {
         };
         let risk = risk::labels(hub, target, self.full_repo, &read, proof).await;
         let risk = st.take(1, risk);
+        let holds = (self.hold_labels)();
         if let Some((at, labels)) = &risk {
             st.take(1, at.closes_only_the_task());
-            st.take(7, require_unheld(&labels.pr.current, self.hold_labels));
+            st.take(7, require_unheld(&labels.pr.current, &holds));
         }
         let names = risk.as_ref().map(|(_, labels)| &labels.issue.current[..]);
         let policy = PolicyDoc::read(hub).await;
@@ -537,6 +542,7 @@ impl Gate<'_> {
             settings,
             questions,
             risk,
+            holds,
         };
         st.take(5, decision.verify_work(hub).await);
         st.take(2, decision.verify_rules(hub, &facts).await);

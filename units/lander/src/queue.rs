@@ -50,6 +50,9 @@ struct Accepted {
     intake: Time,
     fixed: Value,
     body: Value,
+    /// The entry of an earlier ask that this one joined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    joined: Option<String>,
 }
 
 /// Private dispatch state. The public queue is a sorted projection and
@@ -297,6 +300,9 @@ impl Queue {
                     && r.fixed["about"]["repo"] == repo
                     && r.fixed["about"]["head"].as_str().is_some_and(full_head)
                     && r.seq > 0
+                    && r.joined
+                        .as_ref()
+                        .is_none_or(|e| e != id && accepted.contains_key(e))
                     && places.insert(r.seq),
                 "invalid accepted Land request"
             );
@@ -353,6 +359,13 @@ impl Queue {
             .is_some_and(|a| a.fixed == m.env.fixed() && a.body == m.body)
     }
 
+    /// The entry that took this request, by its own request, even if it has
+    /// left since.
+    pub fn entry_of<'a>(&'a self, request: &'a str) -> Option<&'a str> {
+        let a = self.accepted.get(request)?;
+        Some(a.joined.as_deref().unwrap_or(request))
+    }
+
     /// The entry whose push is not settled yet.
     pub fn active(&self) -> Option<&LandAsk> {
         self.asks.iter().find(|a| a.under_way)
@@ -395,8 +408,10 @@ impl Queue {
         if let Some(current) = self.asks.iter().find(|a| a.pr == pr) {
             ensure!(current.issue == issue, "task binding changed");
         }
+        let mut joined = None;
         if let Some(current) = self.asks.iter_mut().find(|a| a.pr == pr && a.head == *head) {
             current.bump()?;
+            joined = Some(current.request.clone());
         } else {
             self.asks.retain(|ask| ask.pr != pr);
             self.asks.push(LandAsk {
@@ -419,6 +434,7 @@ impl Queue {
                 intake,
                 fixed,
                 body: m.body.clone(),
+                joined,
             },
         );
         Ok(())

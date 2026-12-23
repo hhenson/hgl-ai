@@ -912,3 +912,29 @@ fn an_id_reused_for_another_head_is_not_the_accepted_ask() {
     assert!(q.apply(&other, intake()).is_err());
     assert!(q.accepted(&first) && !q.accepted(&other));
 }
+
+/// #3389: an ask for a head that has an entry joins it, and the queue still
+/// says which one after a restart and after that entry has left.
+#[test]
+fn a_joined_ask_keeps_the_entry_it_joined() {
+    let mut q = Queue::new("hgl-ai").unwrap();
+    let first = request();
+    q.apply(&first, intake()).unwrap();
+    let mut later = first.clone();
+    later.place.seq += 1;
+    later.env.id = "later".into();
+    q.apply(&later, intake()).unwrap();
+    q.begin(&q.asks()[0].clone()).unwrap();
+    q.settle(&q.asks()[0].clone(), true).unwrap();
+    assert!(q.asks().is_empty());
+    let q = Queue::restore("hgl-ai", &json!(q)).unwrap();
+    let own = first.env.id.as_str();
+    assert_eq!(q.entry_of(own), Some(own));
+    assert_eq!(q.entry_of("later"), Some(own));
+    assert_eq!(q.entry_of("unknown"), None);
+    for bad in ["later", "unknown"] {
+        let mut state = json!(q);
+        state["accepted"]["later"]["joined"] = json!(bad);
+        assert!(Queue::restore("hgl-ai", &state).is_err(), "{bad}");
+    }
+}
