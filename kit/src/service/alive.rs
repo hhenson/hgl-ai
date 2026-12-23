@@ -8,11 +8,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::clock::utc_stamp;
 use crate::hub::{Hub, HubError, Result, Revision};
-use crate::settings::{self, ConfigError};
+use crate::settings::Every;
 use crate::way::{Alive, Check, Up};
-
-/// The table of the host file that the kit of every unit reads.
-const TABLE: &str = "kit";
 
 /// Seconds between two beats, where the host file does not say.
 const DEFAULT: u64 = 60;
@@ -41,72 +38,6 @@ impl Trouble {
         let why = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let fix = "mend [kit] alive_every of the host file, or what the hub refuses";
         why.as_ref().map(|why| Check::warn("alive", why, fix))
-    }
-}
-
-/// A wait of `[kit]` of the host file, such as `alive_every`, read again at each use. A bad
-/// value keeps the last good one.
-pub(super) struct Every {
-    file: Option<PathBuf>,
-    key: &'static str,
-    /// In seconds, where the file does not say.
-    default: u64,
-    most: u64,
-    /// In force.
-    pub(super) secs: u64,
-}
-
-impl Every {
-    pub(super) fn new(file: Option<PathBuf>, key: &'static str, default: u64, most: u64) -> Self {
-        Self {
-            file,
-            key,
-            default,
-            most,
-            secs: default,
-        }
-    }
-
-    /// Why the file's value is not in force. It names the key and never the value.
-    pub(super) fn reread(&mut self) -> Option<String> {
-        match self.read() {
-            Ok(secs) => {
-                self.secs = secs;
-                None
-            }
-            Err(why) => Some(format!("{why}; in force: {}s", self.secs)),
-        }
-    }
-
-    /// Other keys of the table are not refused: units with newer kits read the same file.
-    fn read(&self) -> std::result::Result<u64, String> {
-        let Some(file) = &self.file else {
-            return Ok(self.default);
-        };
-        let table: toml::Table = match settings::load_from(file, TABLE) {
-            Ok(table) => table,
-            Err(ConfigError::Read { source, .. })
-                if source.kind() == std::io::ErrorKind::NotFound =>
-            {
-                return Ok(self.default);
-            }
-            // The errors' own texts quote the file.
-            Err(ConfigError::Read { source, .. }) => {
-                return Err(format!("the host file cannot be read: {}", source.kind()));
-            }
-            Err(ConfigError::Parse { .. }) => return Err("the host file is not TOML".into()),
-            Err(_) => return Err("[kit] of the host file is not a table".into()),
-        };
-        let Some(value) = table.get(self.key) else {
-            return Ok(self.default);
-        };
-        let secs = value.as_str().and_then(settings::parse_duration);
-        secs.map(|d| d.as_secs())
-            .filter(|s| (1..=self.most).contains(s))
-            .ok_or_else(|| {
-                let (key, most) = (self.key, self.most);
-                format!("[kit] {key} is not a duration from 1s to {most}s")
-            })
     }
 }
 

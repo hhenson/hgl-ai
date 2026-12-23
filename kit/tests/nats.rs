@@ -16,7 +16,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::StreamExt;
 use hgl_ai_kit::hub::cred::Credential;
-use hgl_ai_kit::hub::nats::{MAX_MESSAGE_BYTES, NatsHub, bucket, reply_subject};
+use hgl_ai_kit::hub::nats::{MAX_MESSAGE_BYTES, NatsHub, bucket, reply_subject, request_consumer};
 use hgl_ai_kit::hub::{Answer, Draft, Hub, HubError};
 use hgl_ai_kit::testing::hub_process::OwnedDir;
 use hgl_ai_kit::testing::hub_suite::{self, Fixture};
@@ -1222,6 +1222,88 @@ async fn health_names_which_of_two_live_processes_answered() {
     running.remove(0).stop().await.unwrap();
     assert_eq!(ask().await["id"], ids[1]);
     running.remove(0).stop().await.unwrap();
+}
+
+/// Holds its request until it is let go.
+#[derive(Clone, Default)]
+struct Busy {
+    began: Arc<tokio::sync::Notify>,
+    go: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl hgl_ai_kit::Unit for Busy {
+    async fn request(&self, _: &hgl_ai_kit::Ctx, _: &Message) -> Reply {
+        self.began.notify_one();
+        self.go.notified().await;
+        Reply::value(json!(null))
+    }
+}
+
+/// An event that the hub gives a service as it stops, which the service does not read, is
+/// there for the next process of the unit as soon as the service has stopped: the hub has
+/// it for a pull that does not wait (hgl-ai#4165). The service may still take the event and
+/// return it unhandled, as it did before; so several units, twice.
+#[tokio::test]
+async fn an_event_given_to_a_service_that_stops_is_there_for_the_next() {
+    let f = Nats::start().await;
+    let one = async |unit: &str, ask: &str, asker: &str| {
+        let filters = ["a", "b"].map(|e| format!("evt.{asker}.{unit}-{e}"));
+        let asker = f.connect(asker).await;
+        let publish = async |kind: &str| {
+            let sent = asker.publish(Draft::new(kind, json!({}))).await;
+            sent.unwrap().place
+        };
+        for _ in 0..2 {
+            let busy = Busy::default();
+            let mut service = hgl_ai_kit::Service::new(unit, "v1", f.connect(unit).await)
+                .boot(f.clock.now(), None)
+                .consume(&filters.each_ref().map(String::as_str))
+                .start(busy.clone())
+                .await
+                .unwrap();
+            let first = publish(&filters[0]).await;
+            service
+                .wait(|s| s.handled.iter().any(|h| h.0 == first))
+                .await;
+            let until = f.clock.now() + chrono::Duration::seconds(30);
+            let ask = asker.request(Draft::new(format!("req.{unit}.{ask}"), json!({})), until);
+            let stop = async {
+                // The service waits for an event as it works on the request, and reads none.
+                busy.began.notified().await;
+                let second = publish(&filters[1]).await;
+                let mut stop = std::pin::pin!(service.stop());
+                assert!(futures::poll!(&mut stop).is_pending());
+                busy.go.notify_one();
+                stop.await.unwrap();
+                second
+            };
+            let (answer, second) = tokio::join!(ask, stop);
+            assert!(matches!(answer, Ok(Answer::Reply(_))), "{answer:?}");
+            let events = f.hub.admin().get_stream("EVT").await.unwrap();
+            let name = format!("{unit}~{unit}");
+            // A pull of the service that the hub still has would take the next message.
+            for (stream, name) in [("EVT", &name), ("REQ", &request_consumer(unit))] {
+                let stream = f.hub.admin().get_stream(stream).await.unwrap();
+                let info = stream.consumer_info(name).await.unwrap();
+                assert_eq!(info.num_waiting, 0, "{name}: a pull is left");
+            }
+            let next: async_nats::jetstream::consumer::PullConsumer =
+                events.get_consumer(&name).await.unwrap();
+            let mut now = next.fetch().max_messages(1).messages().await.unwrap();
+            let got = now.next().await;
+            let got = got.unwrap_or_else(|| panic!("{unit}: held back"));
+            let got = got.unwrap();
+            assert_eq!(got.info().unwrap().stream_sequence, second.seq);
+            got.double_ack().await.unwrap();
+        }
+    };
+    tokio::join!(
+        one("answerer", "add", "asker"),
+        one("intake", "x", "asker"),
+        one("late", "x", "asker2"),
+        one("due", "x", "asker3"),
+    );
 }
 
 /// A reader goes on when the hub drops its consumer, as it drops an idle reader's or
