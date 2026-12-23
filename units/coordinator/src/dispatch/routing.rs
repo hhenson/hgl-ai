@@ -745,7 +745,7 @@ impl Dispatch {
                     match (next, open) {
                         // Its reviewer was not asked, so nothing goes back.
                         (None, Some(at)) if sendback.is_none() => Err(format!(
-                            "the finding at EVT {at} has no later clean receipt"
+                            "the finding at EVT {at} has no later clean receipt that counts"
                         )
                         .into()),
                         (want, _) => Ok(want),

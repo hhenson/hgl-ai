@@ -510,7 +510,8 @@ waits or escalates until a lander event names `main`. A finding from a
 reviewer that was not asked holds the ask and goes to the controller, unless
 the policy asks for another review after it. That holds at a tier that waives
 the review too, as do contradictory answers. Only a clean review of the same
-head, by a family that may review it, answers a finding at this head.
+head that a stage of the matched rule takes, by the lander's own test, answers
+a finding at this head.
 
 Not moved from v2: the tests of the forge poll, Git merge proof, train and
 Land note text. The lander owns the proof and the queue (#2410), and the
