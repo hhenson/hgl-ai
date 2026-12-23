@@ -188,7 +188,7 @@ of the dependency fetch.
   grant of the checkout, but the account's settings for the checkout and its
   branch apply. A standalone repository is fetched in its checkout.
 - A Git query reads a tree checkout and its clone, and writes neither.
-- The first hgraph SDK of a folder has two runs. The first, `provision-hgraph-deps.log`,
+- The first SDK of an empty folder is installed in two runs. The first, `provision-hgraph-deps.log`,
   has the network and writes the new dependency directory. It needs `micromamba` on the
   builder's PATH, and reads a private copy of it. The second builds the SDK, as for each
   later one, and only reads the dependencies. Both share the hour of one installation.
