@@ -9,6 +9,8 @@ use hgl_ai_kit::{
 };
 use serde_json::{Value, json};
 use std::{fs, path::Path, process::Command};
+pub(crate) mod sdk;
+
 pub(crate) fn git(src: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .args([
