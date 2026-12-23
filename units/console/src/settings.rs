@@ -13,7 +13,7 @@ use std::{
 use hgl_ai_kit::{Check, settings};
 use toml::{Table, Value};
 
-use crate::redact::single_line;
+use crate::{redact::single_line, signin::settings::SignIn};
 
 const FIX: &str = "correct [console] in the host file, no restart is needed";
 
@@ -129,7 +129,7 @@ impl Tuning {
     }
 }
 
-fn unknown(table: &Table, known: impl Fn(&str) -> bool, bad: &mut Vec<String>) {
+pub(crate) fn unknown(table: &Table, known: impl Fn(&str) -> bool, bad: &mut Vec<String>) {
     for name in table.keys().filter(|name| !known(name)) {
         bad.push(format!("unknown key {}", single_line(name, 64)));
     }
@@ -148,6 +148,8 @@ pub struct Settings {
     /// Where a pull request is read, with `{repo}` and `{n}`.
     pub pr_url: Option<String>,
     pub tuning: Tuning,
+    /// Who may sign in, and how.
+    pub sign_in: SignIn,
 }
 
 fn link(name: &str, v: &Value, holds: &[&str]) -> Result<String, String> {
@@ -186,7 +188,16 @@ impl Settings {
             }
         }
         self.tuning.apply(table.get("tuning"), &mut bad);
-        let known = ["hub", "port", "url", "issue_url", "pr_url", "tuning"];
+        self.sign_in.apply(table.get("sign_in"), &mut bad);
+        let known = [
+            "hub",
+            "port",
+            "url",
+            "issue_url",
+            "pr_url",
+            "tuning",
+            "sign_in",
+        ];
         unknown(table, |name| known.contains(&name), &mut bad);
         bad
     }
@@ -194,12 +205,13 @@ impl Settings {
     fn shown(&self) -> String {
         let url = |v: &Option<String>| v.clone().unwrap_or_else(|| "none".into());
         format!(
-            "port {}, url {}, issue_url {}, pr_url {}, {}",
+            "port {}, url {}, issue_url {}, pr_url {}, {}, {}",
             self.port.map_or("none".into(), |port| port.to_string()),
             url(&self.url),
             url(&self.issue_url),
             url(&self.pr_url),
-            self.tuning.shown()
+            self.tuning.shown(),
+            self.sign_in.shown()
         )
     }
 }

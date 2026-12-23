@@ -1,5 +1,6 @@
 //! The page and its data, over plain HTTP on loopback. A TLS proxy gives it to the private
-//! network, as it does v2's console. There is no route that writes.
+//! network, as it does v2's console. No route here writes; those of the sign-in are in
+//! `signin`.
 
 use std::{convert::Infallible, net::SocketAddr, sync::Arc};
 
@@ -19,6 +20,7 @@ use crate::{
     feed::{self, Feed},
     redact::single_line,
     settings::Live,
+    signin::{self, Auth},
 };
 
 pub struct App {
@@ -27,6 +29,7 @@ pub struct App {
     pub feed: Arc<Feed>,
     pub hub: Arc<dyn Hub>,
     pub live: Arc<Live>,
+    pub auth: Arc<Auth>,
 }
 
 /// v2's headers, for a page that loads its own files and nothing else.
@@ -43,8 +46,8 @@ const HEADERS: [(header::HeaderName, &str); 6] = [
     (header::CACHE_CONTROL, "no-store"),
 ];
 
-/// The page has no sign-in yet, so a page of another site must not reach it by a name of
-/// its own that it points at this address: the request names the console itself.
+/// The page is read without a sign-in, so a page of another site must not reach it by a
+/// name of its own that it points at this address: the request names the console itself.
 fn names_us(headers: &HeaderMap, address: SocketAddr, url: Option<&str>) -> bool {
     let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
         return false;
@@ -139,6 +142,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/live", get(live))
         .route("/api/timeline/{key}", get(timeline))
         .route("/healthz", get(|| async { "ok\n" }))
+        .merge(signin::routes())
         .fallback(|| async { (StatusCode::NOT_FOUND, "not found\n") })
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app)

@@ -24,6 +24,8 @@ use serde_json::{Map, Value, json};
 #[path = "support/inputs.rs"]
 mod inputs;
 use inputs::CONTRACTS;
+#[path = "integration/signin.rs"]
+mod signin;
 
 const GUARD: Duration = Duration::from_secs(60);
 

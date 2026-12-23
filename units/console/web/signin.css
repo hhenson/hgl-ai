@@ -1,0 +1,15 @@
+/* The sign-in pages, and who is signed in on every page. From v2's signin.css. */
+.signin main > p { max-width: 40rem; }
+.signin button, .signin .button {
+  display: inline-block; min-height: 2.75rem; padding: .45rem .9rem;
+  border: 1px solid var(--accent); border-radius: .375rem;
+  background: var(--accent); color: var(--surface-0);
+  font: inherit; font-weight: 600; text-decoration: none; cursor: pointer;
+}
+.signin button:disabled { opacity: .6; cursor: default; }
+.providers { display: grid; gap: .5rem; max-width: 20rem; padding: 0; list-style: none; }
+#who { margin: 0; font-size: .875rem; }
+#who button {
+  padding: 0; border: 0; background: none; color: var(--accent);
+  font: inherit; text-decoration: underline; cursor: pointer;
+}

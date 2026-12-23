@@ -1,0 +1,78 @@
+//! A sign-in on the real program and hub, with the rights that the contracts give it.
+
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    process::{Command, Stdio},
+    sync::Arc,
+};
+
+use hgl_ai_kit::{Hub, UtcClock, testing::layout::LaidOut};
+
+use super::{Daemon, layout, program};
+
+#[path = "../support/signin.rs"]
+mod common;
+use common::*;
+
+fn start(h: &Harness) -> (Daemon, String) {
+    let mut daemon = Daemon(
+        Command::new(program())
+            .env("HGL_AI_HOST_FILE", &h.file)
+            .args(["serve"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut said = String::new();
+    let mut stdout = BufReader::new(daemon.0.stdout.take().unwrap());
+    stdout.read_line(&mut said).unwrap();
+    let base = said
+        .trim_end()
+        .strip_prefix("the page is at ")
+        .expect(&said);
+    (daemon, base.trim_end_matches('/').to_owned())
+}
+
+#[tokio::test]
+async fn a_restart_keeps_the_sign_in_and_a_sign_out_ends_it() {
+    let live = LaidOut::start(&layout(), &["console"]).await;
+    let (pem, public) = apple_key();
+    let providers = Providers::start(public).await;
+    let keys = tempfile::tempdir().unwrap();
+    let key = keys.path().join("console.nk");
+    fs::write(&key, live.credential("console").render()).unwrap();
+    let hub = format!("hub = {{ url = {:?}, credential = {key:?} }}", live.url());
+    let h = Harness::on(&providers, &pem, &hub);
+
+    let (daemon, base) = start(&h);
+    let (mut b, mut passkey) = signed_in(&base).await;
+    // The session is a document of the console's own, without what the cookie holds.
+    let own = live.connect("console", Arc::new(UtcClock)).await.unwrap();
+    let sessions = "doc.console.session.";
+    let mut watch = own.doc_watch_all(sessions).await.unwrap();
+    let doc = futures::StreamExt::next(&mut watch).await.unwrap().unwrap();
+    assert_eq!(doc.value["user"], "owner@example.com");
+    let (id, _) = b.jar["hgl_v3_session"].split_once('.').unwrap();
+    assert!(!doc.name.contains(id) && !doc.value.to_string().contains(id));
+
+    drop(daemon);
+    let (_daemon, base) = start(&h);
+    b.base = base.clone();
+    let csrf = b.csrf().await;
+    // The passkey is known too.
+    let mut fresh = Browser::new(&base);
+    assert_eq!(sign_in(&mut fresh, &mut passkey).await.status(), 200);
+
+    let r = b
+        .post_form("/auth/signout", &[("csrf", &csrf)], Some(ORIGIN))
+        .await;
+    assert_eq!(r.status(), 303);
+    while let Some(next) = futures::StreamExt::next(&mut watch).await {
+        let next = next.unwrap();
+        if next.name == doc.name && next.is_deleted() {
+            return;
+        }
+    }
+    panic!("the watch ended");
+}
