@@ -112,7 +112,7 @@ async fn live_account_reading_rewrite_restart_and_cli() {
     assert_eq!(first.value["buckets"][0]["used_pct"], 100.0);
     assert!(usage_hub.doc_keys("doc.usage.account.").await.unwrap() == [key]);
 
-    // The list of ways and a bad figure need no settings, so no hub.
+    // The group word alone, the list of ways and a bad figure need no settings, so no hub.
     let offline = |args: &[&str]| {
         Command::new(program())
             .env("HGL_AI_HOST_FILE", dir.path().join("missing.toml"))
@@ -120,6 +120,10 @@ async fn live_account_reading_rewrite_restart_and_cli() {
             .output()
             .unwrap()
     };
+    let bare = offline(&["usage"]);
+    assert_eq!(bare.status.code(), Some(2), "{bare:?}");
+    let said = String::from_utf8(bare.stderr).unwrap();
+    assert!(said.contains("usage: hgl-ai usage <serve|"), "{said}");
     let ways = offline(&["override"]);
     assert_eq!(
         String::from_utf8(ways.stdout).unwrap(),
