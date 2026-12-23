@@ -66,18 +66,20 @@ pub struct Tuning {
     pub helper_report_s: u32,
 }
 
+const HOUR_S: u32 = 3600;
+
 impl Default for Tuning {
     fn default() -> Self {
         Self {
             close_again_s: 30,
-            debt_retry_s: 3600,
+            debt_retry_s: HOUR_S,
             quiet_beats: 10,
             late_note_s: 30,
             hub_retry_s: 2,
             usage_every_s: 900,
             usage_min_s: 60,
             usage_limit_s: 300,
-            usage_age_s: 3600,
+            usage_age_s: HOUR_S,
             held_notes: 64,
             return_after_s: 1,
             load_every_s: 30,
@@ -87,7 +89,7 @@ impl Default for Tuning {
             hub_store_wait_s: 5,
             hub_store_answer_bytes: 1 << 20,
             volume_wait_s: 5,
-            helper_report_s: 3600,
+            helper_report_s: HOUR_S,
         }
     }
 }
