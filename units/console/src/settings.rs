@@ -1,0 +1,331 @@
+//! The unit's settings: `[console]` of the host file. The file is read again at each check
+//! of the hub and each health check, so a change needs no restart, but for `port`. A bad
+//! value keeps the last good one of its own key, and the health check names both. After
+//! the notifier's `settings.rs`.
+
+use std::{
+    ops::RangeInclusive,
+    path::PathBuf,
+    sync::{Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+
+use hgl_ai_kit::{Check, settings};
+use toml::{Table, Value};
+
+use crate::redact::single_line;
+
+const FIX: &str = "correct [console] in the host file, no restart is needed";
+
+/// `[console.tuning]`, each figure with a default and a range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tuning {
+    /// Hours for which a task that landed is shown.
+    pub landed_hours: u32,
+    /// Seconds between two checks that the hub answers, and until a failed read is tried
+    /// again.
+    pub hub_check_seconds: u32,
+    /// Seconds in which the hub answers such a check. Later than that it is lost.
+    pub hub_answer_seconds: u32,
+    /// Seconds without a change after which the page is told that all is well. It takes
+    /// the console for lost after three of them.
+    pub beat_seconds: u32,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            landed_hours: 24,
+            hub_check_seconds: 5,
+            hub_answer_seconds: 5,
+            beat_seconds: 10,
+        }
+    }
+}
+
+struct Key {
+    name: &'static str,
+    range: RangeInclusive<u32>,
+    slot: fn(&mut Tuning) -> &mut u32,
+}
+
+const KEYS: [Key; 4] = [
+    Key {
+        name: "landed_hours",
+        range: 1..=720,
+        slot: |t| &mut t.landed_hours,
+    },
+    Key {
+        name: "hub_check_seconds",
+        range: 1..=300,
+        slot: |t| &mut t.hub_check_seconds,
+    },
+    Key {
+        name: "hub_answer_seconds",
+        range: 1..=60,
+        slot: |t| &mut t.hub_answer_seconds,
+    },
+    Key {
+        name: "beat_seconds",
+        range: 1..=300,
+        slot: |t| &mut t.beat_seconds,
+    },
+];
+
+impl Tuning {
+    /// Take each good value of the table, and the default of each key it leaves out.
+    fn apply(&mut self, table: Option<&Value>, bad: &mut Vec<String>) {
+        let empty = Table::new();
+        let table = match table {
+            None => &empty,
+            Some(Value::Table(t)) => t,
+            Some(_) => return bad.push("tuning is not a table".into()),
+        };
+        for Key { name, range, slot } in &KEYS {
+            let given = match table.get(*name) {
+                None => {
+                    *slot(self) = *slot(&mut Self::default());
+                    continue;
+                }
+                Some(Value::Integer(n)) => {
+                    if let Some(n) = u32::try_from(*n).ok().filter(|n| range.contains(n)) {
+                        *slot(self) = n;
+                        continue;
+                    }
+                    n.to_string()
+                }
+                Some(other) => format!("a {}", other.type_str()),
+            };
+            bad.push(format!(
+                "{name} is {given}, not an integer from {} to {}",
+                range.start(),
+                range.end()
+            ));
+        }
+        unknown(table, |name| KEYS.iter().any(|k| k.name == name), bad);
+    }
+
+    pub fn hub_check(&self) -> Duration {
+        Duration::from_secs(self.hub_check_seconds.into())
+    }
+
+    pub fn hub_answer(&self) -> Duration {
+        Duration::from_secs(self.hub_answer_seconds.into())
+    }
+
+    pub fn beat(&self) -> Duration {
+        Duration::from_secs(self.beat_seconds.into())
+    }
+
+    fn shown(mut self) -> String {
+        let mut default = Self::default();
+        KEYS.iter()
+            .map(|k| {
+                let (now, default) = (*(k.slot)(&mut self), *(k.slot)(&mut default));
+                format!("{} {now} (default {default})", k.name)
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+fn unknown(table: &Table, known: impl Fn(&str) -> bool, bad: &mut Vec<String>) {
+    for name in table.keys().filter(|name| !known(name)) {
+        bad.push(format!("unknown key {}", single_line(name, 64)));
+    }
+}
+
+/// The values in force.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Settings {
+    /// The page's port on loopback, read at the start alone. 0: the host chooses it.
+    /// Which one is free is the host's to know, so it has no default.
+    pub port: Option<u16>,
+    /// The page's origin, where a TLS proxy gives it another name than the loopback one.
+    pub url: Option<String>,
+    /// Where an issue is read, with `{repo}` and `{n}`.
+    pub issue_url: Option<String>,
+    /// Where a pull request is read, with `{repo}` and `{n}`.
+    pub pr_url: Option<String>,
+    pub tuning: Tuning,
+}
+
+fn link(name: &str, v: &Value, holds: &[&str]) -> Result<String, String> {
+    v.as_str()
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        .filter(|s| holds.iter().all(|part| s.contains(part)))
+        .map(|s| s.trim_end_matches('/').to_owned())
+        .ok_or_else(|| {
+            let holds: String = holds.iter().map(|part| format!(" with {part}")).collect();
+            format!("{name} is not an http(s) address{holds}")
+        })
+}
+
+impl Settings {
+    fn apply(&mut self, table: &Table) -> Vec<String> {
+        let mut bad = Vec::new();
+        match table.get("port") {
+            None => {
+                self.port = None;
+                bad.push("port is not set".into());
+            }
+            Some(v) => match v.as_integer().and_then(|n| u16::try_from(n).ok()) {
+                Some(port) => self.port = Some(port),
+                None => bad.push("port is not an integer from 0 to 65535".into()),
+            },
+        }
+        for (name, holds, slot) in [
+            ("url", &[][..], &mut self.url),
+            ("issue_url", &["{repo}", "{n}"][..], &mut self.issue_url),
+            ("pr_url", &["{repo}", "{n}"][..], &mut self.pr_url),
+        ] {
+            match table.get(name).map(|v| link(name, v, holds)) {
+                None => *slot = None,
+                Some(Ok(url)) => *slot = Some(url),
+                Some(Err(why)) => bad.push(why),
+            }
+        }
+        self.tuning.apply(table.get("tuning"), &mut bad);
+        let known = ["hub", "port", "url", "issue_url", "pr_url", "tuning"];
+        unknown(table, |name| known.contains(&name), &mut bad);
+        bad
+    }
+
+    fn shown(&self) -> String {
+        let url = |v: &Option<String>| v.clone().unwrap_or_else(|| "none".into());
+        format!(
+            "port {}, url {}, issue_url {}, pr_url {}, {}",
+            self.port.map_or("none".into(), |port| port.to_string()),
+            url(&self.url),
+            url(&self.issue_url),
+            url(&self.pr_url),
+            self.tuning.shown()
+        )
+    }
+}
+
+/// The settings in force, kept with the file that they come from.
+#[derive(Default)]
+pub struct Live {
+    path: Option<PathBuf>,
+    state: Mutex<InForce>,
+}
+
+#[derive(Default)]
+struct InForce {
+    settings: Settings,
+    bad: Vec<String>,
+}
+
+impl Live {
+    pub fn at(path: PathBuf) -> Self {
+        let live = Self {
+            path: Some(path),
+            ..Self::default()
+        };
+        live.refresh();
+        live
+    }
+
+    /// Without a file: for a test.
+    pub fn fixed(settings: Settings) -> Self {
+        let state = InForce {
+            settings,
+            bad: Vec::new(),
+        };
+        Self {
+            path: None,
+            state: Mutex::new(state),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, InForce> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The values in force, as the file was last read.
+    pub fn now(&self) -> Settings {
+        self.state().settings.clone()
+    }
+
+    /// Read the file again. One that cannot be read whole, such as one half written,
+    /// changes nothing.
+    pub fn refresh(&self) -> Settings {
+        let read = self
+            .path
+            .as_ref()
+            .map(|path| settings::load_from::<Table>(path, "console"));
+        let mut state = self.state();
+        match read {
+            None => {}
+            Some(Ok(table)) => state.bad = state.settings.apply(&table),
+            // The parser's error can quote the file, so it is not shown.
+            Some(Err(_)) => {
+                state.bad = vec!["the host file does not hold a readable [console]".into()];
+            }
+        }
+        state.settings.clone()
+    }
+
+    /// The values in force, and what the file asks for in vain.
+    pub fn check(&self) -> Check {
+        let shown = self.refresh().shown();
+        match &self.state().bad[..] {
+            [] => Check::ok("settings", shown),
+            bad => Check::warn(
+                "settings",
+                format!("{}; in force: {shown}", bad.join("; ")),
+                FIX,
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table(text: &str) -> Table {
+        toml::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn a_bad_value_keeps_the_last_good_one_of_its_key() {
+        let mut s = Settings::default();
+        let bad = s.apply(&table(
+            "port = 9000\nissue_url = 'https://f.example/{repo}/issues/{n}'\n\
+             [tuning]\nlanded_hours = 48\nbeat_seconds = 3",
+        ));
+        assert_eq!(bad, Vec::<String>::new());
+        let good = s.clone();
+        assert_eq!(
+            (good.tuning.landed_hours, good.tuning.beat_seconds),
+            (48, 3)
+        );
+
+        let bad = s.apply(&table(
+            "port = 90000\nissue_url = 'https://f.example/issues'\nlisten = 1\n\
+             [tuning]\nlanded_hours = 0\nbeat_seconds = 'x'",
+        ));
+        assert_eq!(s, good);
+        assert_eq!(bad.len(), 5, "{bad:?}");
+        assert_eq!(bad[2], "landed_hours is 0, not an integer from 1 to 720");
+
+        // A key that is gone has its default again.
+        assert_eq!(s.apply(&Table::new()), ["port is not set"]);
+        assert_eq!(s, Settings::default());
+    }
+
+    #[test]
+    fn the_values_in_force_are_shown_with_their_defaults() {
+        let live = Live::fixed(Settings {
+            tuning: Tuning {
+                landed_hours: 48,
+                ..Tuning::default()
+            },
+            ..Settings::default()
+        });
+        let shown = live.check().detail;
+        assert!(shown.contains("landed_hours 48 (default 24)"), "{shown}");
+    }
+}
