@@ -233,9 +233,11 @@ no other takes them over. A request passed to it gets no answer until then.
 section with `host`, `root` and `contracts`.
 `resources` and `sdk` are optional. `artifact_wait_seconds` (1 to 3600,
 default 300) is how long the builder may take to answer one read of an
-artifact or a recipe. `progress_wait_seconds` (0 to 600, default 5) is
+artifact or a recipe, and `artifact_tries` (1 to 100, default 3) how often
+one read is asked for before the run ends without a result. While the hub
+is full or away a read waits for it. `progress_wait_seconds` (0 to 600, default 5) is
 how long an ended run waits for its last progress events. The running
-service reads both, and `peers`, again before each use, so a change needs no
+service reads these, and `peers`, again before each use, so a change needs no
 restart. A value out of range, or a file that does not load, keeps the last
 good ones.
 The service's own `health` shows the values in force, and the log has each
