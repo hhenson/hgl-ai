@@ -231,6 +231,8 @@ pub(super) struct Work {
     blocked_asks: BTreeMap<u64, String>,
     // The places of the events that told of a refused commit.
     refused_commits: BTreeSet<u64>,
+    // The ends of turns that a restart cut short before any commit.
+    cut_ends: BTreeSet<String>,
     holds: BTreeSet<String>,
     had_pr: bool,
     landing: bool,
@@ -507,6 +509,21 @@ impl Work {
         let turn = turn.into();
         self.wait(Wait::Refused { place, turn }, "change", detail);
     }
+    // The turn was refused over an earlier round end that it took up. The wait
+    // is for that debt, which its end names.
+    fn owe_refused(&mut self, id: &str, debt: &str) {
+        let place = self.waiting.keys().find_map(|key| match key {
+            Wait::Refused { place, turn } if turn == id => Some(*place),
+            _ => None,
+        });
+        if let Some(place) = place {
+            let turn = id.into();
+            if let Some(wait) = self.waiting.remove(&Wait::Refused { place, turn }) {
+                let turn = debt.into();
+                self.waiting.insert(Wait::Refused { place, turn }, wait);
+            }
+        }
+    }
     fn unblock(&mut self, origin: u64) {
         self.waiting.retain(|key, _| match key {
             Wait::Owner { place, .. } | Wait::Refused { place, .. } => *place >= origin,
@@ -754,21 +771,25 @@ impl Work {
                     .into_iter()
                     .find_map(|why| why.as_str().filter(|why| !why.is_empty()));
                 if refused {
+                    // No push of the earlier round end comes before the change.
+                    let earlier = text(&b["from_turn"]);
+                    self.waiting
+                        .retain(|key, _| !matches!(key, Wait::Push { end, .. } if end == earlier));
                     let known = self
                         .waiting
                         .keys()
                         .any(|key| matches!(key, Wait::Refused { .. }));
-                    // The round end that ran alone has nothing new to say.
-                    if !told && !known && !rows(&b["notes"]).is_empty() {
+                    if told && stopped {
+                        self.owe_refused(&id, earlier);
+                    } else if !told && !known {
                         // The debt can be an earlier turn's, known by its end.
-                        let debt = if stopped {
-                            text(&b["from_turn"])
-                        } else {
-                            id.as_str()
-                        };
+                        let debt = if stopped { earlier } else { id.as_str() };
                         self.refuse(e.msg.place.seq, debt, why.unwrap_or("commit refused"));
                     }
                 } else if owed {
+                    if push && !b["end_head"].is_string() {
+                        self.cut_ends.insert(e.msg.env.id.clone());
+                    }
                     let (on, detail) = if push {
                         ("push", "round end")
                     } else {
@@ -784,6 +805,19 @@ impl Work {
                         on,
                         detail,
                     );
+                } else if stopped
+                    && b["phase"] == "failed"
+                    && b["ending"]["kind"] != "restart"
+                    && self.cut_ends.remove(text(&b["from_turn"]))
+                {
+                    // The round end after the restart was tried and made no
+                    // push. The bridge does not run it alone again.
+                    let detail = single_line(why.unwrap_or("work not committed"), 200);
+                    for (key, wait) in &mut self.waiting {
+                        if matches!(key, Wait::Push { end, .. } if end == text(&b["from_turn"])) {
+                            *wait = ("change".into(), detail.clone());
+                        }
+                    }
                 }
                 let limited = matches!(text(&b["ending"]["kind"]), "limit" | "allowance-spent");
                 if limited && !push {
