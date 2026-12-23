@@ -83,6 +83,11 @@ impl Visits {
         Ok(after)
     }
 
+    /// The pull requests with a visit.
+    pub fn pulls(&self) -> Vec<u64> {
+        self.seen.keys().copied().collect()
+    }
+
     /// Forget the pull requests that are over.
     pub async fn forget(&mut self, over: impl Fn(u64) -> bool) -> Result<()> {
         if !self.seen.keys().any(|pr| over(*pr)) {
@@ -149,36 +154,17 @@ impl Pull {
         self.task = self.task.max(other.task);
     }
 
-    fn told(&self) -> Option<Option<u64>> {
+    /// The task that was named last.
+    pub fn task(&self) -> Option<u64> {
+        self.task.map(|(_, task)| task)
+    }
+
+    /// The newest place that told of its head, `Some(None)` if it is over.
+    pub fn told(&self) -> Option<Option<u64>> {
         match self.head {
             Some((at, open)) => Some(open.then_some(at)),
             None => self.read.map(Some),
         }
-    }
-}
-
-/// Every pull request that Forge has told of.
-#[derive(Default)]
-pub struct Pulls(BTreeMap<Name, Pull>);
-
-impl Pulls {
-    pub fn add(&mut self, name: &Name, pull: &Pull) {
-        self.0.entry(name.clone()).or_default().add(pull);
-    }
-
-    /// Those of a repository, each with the newest place that told of its
-    /// head. `None`: it is over.
-    pub fn told(&self, repo: &str) -> BTreeMap<u64, Option<u64>> {
-        let from = self.0.range((repo.to_owned(), 0)..);
-        let own = from.take_while(|(name, _)| name.0 == repo);
-        own.filter_map(|(name, pull)| Some((name.1, pull.told()?)))
-            .collect()
-    }
-
-    /// The task that Forge last named for this pull request.
-    pub fn task_of(&self, repo: &str, pr: u64) -> Option<u64> {
-        let pull = self.0.get(&(repo.to_owned(), pr))?;
-        pull.task.map(|(_, task)| task)
     }
 }
 

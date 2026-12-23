@@ -65,24 +65,26 @@ a newer one keeps its place in the queue. If the newer one is for the same pull
 request, the older joins it, or is refused where it names another head or task.
 
 `doc.lander.dispatch.<repo>` holds the open asks. A request that no open entry needs
-moves, at the next write, to `doc.lander.spent.<repo>.<id>`: its place, its intake time,
-the entry that took it and a digest. `doc.lander.newest.<repo>.<pr>` has the newest one of
-a pull request. So a spent ID stays spent and the dispatch document does not grow with
-the number of asks (#3776).
+moves to `doc.lander.spent.<repo>.<id>`: its place, its intake time, the entry that took
+it and a digest. `doc.lander.place.<repo>.<seq>` has the ID that came from a REQ place, and
+`doc.lander.newest.<repo>.<pr>` the newest one of a pull request. The fence of a dropped
+head moves to `doc.lander.fence.<repo>.<pr>.<task>.<head>`. Each write moves at most 32 of
+each, so the document of an earlier lander gets smaller step by step (#3776).
 
 `doc.lander.evidence` and its pages keep every fact the judge can use, saved
-at its EVT place before the event is acknowledged. After 64 pages the head hands
-them to a `doc.lander.evidence.index.<id>`, which says what each page has. No fact is
-dropped. A start reads the index and the pages since, and a judgement reads the
-pages with a fact of its change. The last 32 pages read stay in memory. A place that was never
+at its EVT place before the event is acknowledged. No fact is
+dropped. The head names up to 16 pages. The next one moves them into the index, a tree of
+`doc.lander.evidence.index.<id>` with at most 256 rows each: the page of each fact under
+each subject, and what Forge told of each pull request. A start reads the head's pages, and
+a judgement the parts of the index and the pages with a fact of its change. A place that was never
 delivered stops every landing and fails the health check until `unskip`
 delivers it. The copy also keeps the time when the hub made `EVT`, saved before
 the first event is taken. It is compared at each start, before each judgement
 and at each reading of the tail. If `EVT` was made again, nothing lands and
 `evidence` fails until the way out of #3257 exists: do not reset the copy by
-hand. A page lost after it was saved stops the lander's start, and so does a fact lost
-from a page that is not in an index yet. One lost from an older page is an error when
-the page is read, and the changes with a fact in it do not land.
+hand. A page or fact lost after it was saved stops
+the lander's start while the head names its page. Later it is an error when it is read, as
+is a lost or changed part of the index: the changes that it concerns do not land.
 The health check `evidence` is ok only when the next place is empty and an own
 event of this run is within what was read; otherwise it says what is unproven.
 The place of the lander's own status event stands for the EVT tail
@@ -447,12 +449,9 @@ both refs before the next holder reconciles the missed push.
   shows how long its branch has been at this visit.
 - A push that failed before a restart is counted as unknown, though its reason may
   have been shown.
-- The hub keeps one small document for each spent ask and each pull request, and every
-  evidence page. Their number grows. No single document does, but for the fences of dropped
-  heads, which stay in the dispatch document until the pull request lands, and the head's
-  32-byte name of each index.
-- A new ID at the REQ place of a spent request is refused only while the dispatch
-  document still holds that request.
+- The hub keeps the documents of each spent ask, pull request and dropped head, every
+  evidence page and the index. Their number grows, but no document does. An interrupted
+  write can leave parts of the index that nothing names.
 - A forge v1 review with `owner = true` identifies the reviewer. It cannot
   show whether the approval was dismissed, superseded or deleted. Until
   #2960 and the forge publisher (#2392) supply the current decision on this

@@ -60,8 +60,8 @@ async fn a_reload_has_each_fact_once_at_its_place_over_several_pages() {
         assert_eq!((h.through(), h.missing()), (4, &[][..]));
         assert_eq!(seen(h, 1).await, (vec![1, 2, 4], vec![(3, 3)]));
         assert_eq!(seen(h, 2).await, (vec![3], vec![(1, 2), (4, 4)]));
-        assert_eq!(h.pulls().task_of("demo", 2), Some(102));
-        assert_eq!(h.pulls().task_of("other", 2), None);
+        assert_eq!(h.task_of("demo", 2).await.unwrap(), Some(102));
+        assert_eq!(h.task_of("other", 2).await.unwrap(), None);
     }
     let pages = hub.connect("lander").doc_keys(PAGES).await.unwrap();
     assert_eq!(pages.len(), 4);
@@ -275,19 +275,23 @@ async fn full_pages_are_put_away_and_every_fact_stays_at_its_place() {
     }
     assert_eq!(h.missing(), [(2, 2)]);
     h.take(&late.unwrap(), 1).await.unwrap();
-    assert!(h.head.pages.len() <= LISTED && !h.head.index.is_empty());
-    assert!(h.read.is_empty());
+    assert!(h.head.pages.len() <= LISTED && h.recent.len() <= LISTED);
+    assert_eq!(h.head.indexed + h.recent.len() as u64, count);
+    assert_eq!(h.read.len(), 0);
+    for w in hub.writes().iter().filter(|w| w.name == HEAD) {
+        assert!(w.value.to_string().len() < 2048, "{}", w.value);
+    }
     for h in [&mut h, &mut load(&hub).await] {
         assert_eq!((h.through(), h.missing()), (count, &[][..]));
         let want = (vec![1, count], vec![(2, count - 1)]);
         assert_eq!(seen(h, 1).await, want);
-        // Only the page of the first was read again, or the last one too.
-        assert!((1..=2).contains(&h.read.len()), "{}", h.read.len());
+        // Only the page of the first was read again.
+        assert_eq!(h.read.len(), 1);
         let of_2 = h.of_pull("demo", 2).await.unwrap();
         let places: Vec<_> = of_2.iter().map(|m| m.place.seq).collect();
         assert_eq!(places, (2..count).collect::<Vec<_>>());
-        assert_eq!(h.read.len(), KEPT);
-        assert_eq!(h.pulls().task_of("demo", 1), Some(101));
+        assert!(h.read.len() <= KEPT);
+        assert_eq!(h.task_of("demo", 1).await.unwrap(), Some(101));
         for seq in [1, 2, count] {
             let place = Place::new(hub::EVENTS, seq);
             let own = hub.connect("lander");
@@ -297,51 +301,158 @@ async fn full_pages_are_put_away_and_every_fact_stays_at_its_place() {
     }
 }
 
-/// The head of a copy made before there was an index names all its pages.
-#[tokio::test]
-async fn a_long_list_of_pages_is_put_away_in_documents_of_the_page_size() {
-    let (hub, _) = MemoryHub::scripted();
-    let mut h = load(&hub).await;
-    for _ in 0..LISTED {
-        let m = event(&hub, "evt.forge.pr", 1).await;
+/// Fill enough pages that all earlier facts are in the index.
+async fn put_away_all(hub: &MemoryHub, h: &mut History) {
+    for _ in 0..=LISTED {
+        let m = event(hub, "evt.forge.comment", 9).await;
         h.take(&m, 1).await.unwrap();
     }
-    assert!(h.head.index.is_empty());
-    // Two pages fit in one index document.
-    let page = serde_json::to_vec(&h.pages[LISTED - 1]).unwrap().len();
-    let ids = h.put_away(2 * (page + 1) + FRAME).await.unwrap();
-    assert_eq!(ids.len(), LISTED / 2);
+}
+
+/// The head of a copy made before there was an index names all its pages.
+#[tokio::test]
+async fn a_long_list_of_pages_is_put_away_in_steps() {
+    let (hub, _) = MemoryHub::scripted();
+    let count = 3 * LISTED as u64;
+    let mut pages = Vec::new();
     let own = hub.connect("lander");
-    for id in ids {
-        let doc = own.doc_get(&format!("{INDEX}{id}")).await.unwrap().unwrap();
-        assert_eq!(doc.value["pages"].as_array().unwrap().len(), 2);
+    for _ in 0..count {
+        let m = event(&hub, "evt.forge.pr", 1).await;
+        let id = hub::new_id();
+        let value = json!({"facts": [row(&m)]});
+        own.doc_create(&format!("{PAGES}{id}"), value)
+            .await
+            .unwrap();
+        pages.push(id);
+    }
+    let made = own.stream_state("evt.>").await.unwrap().created;
+    let head = json!({"made":made,"through":count,"missing":[],"pages":pages,"facts":count});
+    own.doc_create(HEAD, head).await.unwrap();
+    let mut h = load(&hub).await;
+    for step in 1..=3 {
+        let m = event(&hub, "evt.forge.pr", 1).await;
+        h.take(&m, 1).await.unwrap();
+        assert_eq!(h.head.indexed, step * LISTED as u64);
+        let all: Vec<_> = (1..=count + step).collect();
+        assert_eq!(seen(&mut h, 1).await, (all.clone(), vec![]));
+        h = load(&hub).await;
+        assert_eq!(seen(&mut h, 1).await, (all, vec![]));
     }
 }
 
 #[tokio::test]
-async fn a_page_that_was_put_away_and_is_lost_or_cut_is_an_error() {
-    for gone in [true, false] {
+async fn a_place_in_the_index_that_its_page_lacks_is_an_error() {
+    for case in ["gone", "empty", "twice", "changed"] {
         let (hub, _) = MemoryHub::scripted();
         let mut h = load(&hub).await;
-        for _ in 0..=LISTED {
+        for _ in 0..2 {
             let m = event(&hub, "evt.forge.review", 1).await;
-            h.take(&m, 1).await.unwrap();
+            h.take(&m, BIG).await.unwrap();
         }
+        let first = format!("{PAGES}{}", h.head.pages[0]);
+        put_away_all(&hub, &mut h).await;
+        assert!(h.head.indexed >= 2);
         let own = hub.connect("lander");
-        let first = format!("{PAGES}{}", h.pages[0].id);
-        let revision = own.doc_get(&first).await.unwrap().unwrap().revision;
-        let e = if gone {
-            own.doc_delete(&first, revision).await.unwrap();
-            History::load(Arc::new(own)).await.err().unwrap()
+        let doc = own.doc_get(&first).await.unwrap().unwrap();
+        let mut rows = doc.value["facts"].as_array().unwrap().clone();
+        match case {
+            "empty" => rows.clear(),
+            // As many rows as before, and the second place is not among them.
+            "twice" => rows[1] = rows[0].clone(),
+            "changed" => {
+                let mut other = rows[0].clone();
+                other["message"]["body"]["pr"] = json!(3);
+                rows.push(other);
+            }
+            _ => {}
+        }
+        if case == "gone" {
+            own.doc_delete(&first, doc.revision).await.unwrap();
         } else {
-            let empty = json!({"facts":[]});
-            own.doc_update(&first, empty, revision).await.unwrap();
-            // Seen once it is read, and never as a passed place.
-            let mut h = load(&hub).await;
-            h.view(target(1), Issues::new()).await.err().unwrap()
+            let value = json!({"facts": rows});
+            own.doc_update(&first, value, doc.revision).await.unwrap();
+        }
+        let mut h = load(&hub).await;
+        let e = h.view(target(1), Issues::new()).await.err().unwrap();
+        let want = match case {
+            "gone" => "lost evidence page",
+            "twice" => "lost evidence at EVT 2",
+            "changed" => "conflicting evidence at EVT 1",
+            _ => "lost evidence at EVT 1",
         };
-        assert!(e.to_string().starts_with("lost evidence"), "{e}");
+        assert!(e.to_string().starts_with(want), "{case}: {e}");
+        // Another change does not rest on that page.
+        assert!(h.view(target(5), Issues::new()).await.is_ok());
     }
+}
+
+#[tokio::test]
+async fn an_open_pull_request_is_found_in_the_index_until_it_is_over() {
+    let (hub, _) = MemoryHub::scripted();
+    let mut h = load(&hub).await;
+    let forge = hub.connect("forge");
+    let tell = async |pr: u64, kind: &str| {
+        let about = About {
+            repo: Some("demo".into()),
+            pr: Some(pr),
+            ..Default::default()
+        };
+        let draft = Draft::new("evt.forge.pr", json!({"kind":kind})).about(about);
+        let place = forge.publish(draft).await.unwrap().place;
+        forge.read_at(&place).await.unwrap().unwrap()
+    };
+    for (pr, kind) in [
+        (1, "pull-request-opened"),
+        (2, "pull-request-opened"),
+        (3, "pull-request-opened"),
+        (2, "pull-request-closed"),
+    ] {
+        h.take(&tell(pr, kind).await, 1).await.unwrap();
+    }
+    put_away_all(&hub, &mut h).await;
+    let mut h = load(&hub).await;
+    let told = h.told("demo", &[]).await.unwrap();
+    assert_eq!(told, [(1, Some(1)), (3, Some(3))].into());
+    assert!(h.told("other", &[]).await.unwrap().is_empty());
+    // A visit is still kept for the closed one, and none was told of 8.
+    let told = h.told("demo", &[2, 8]).await.unwrap();
+    assert_eq!(told, [(1, Some(1)), (2, None), (3, Some(3))].into());
+    // A late read does not open it again. A close counts at once.
+    for (pr, kind) in [(2, "pull-request-read"), (3, "pull-request-merged")] {
+        h.take(&tell(pr, kind).await, 1).await.unwrap();
+    }
+    let want: BTreeMap<_, _> = [(1, Some(1)), (2, None), (3, None)].into();
+    assert_eq!(h.told("demo", &[]).await.unwrap(), want);
+    put_away_all(&hub, &mut h).await;
+    let told = h.told("demo", &[]).await.unwrap();
+    assert_eq!(told, [(1, Some(1))].into());
+}
+
+/// An event can carry a repository name of any size, once for each number.
+#[tokio::test]
+async fn a_long_name_makes_no_large_document_of_the_index() {
+    let (hub, _) = MemoryHub::scripted();
+    let mut h = load(&hub).await;
+    let long = "x".repeat(400 << 10);
+    let body = json!({"repo":long,"number":1,"pr":2,"issue":3});
+    let forge = hub.connect("forge");
+    let place = forge.publish(Draft::new("evt.forge.pr", body)).await;
+    let place = place.unwrap().place;
+    let m = forge.read_at(&place).await.unwrap().unwrap();
+    h.take(&m, BIG).await.unwrap();
+    put_away_all(&hub, &mut h).await;
+    for w in hub.writes() {
+        if w.name.starts_with("doc.lander.evidence.index.") {
+            assert!(w.value.to_string().len() < 64 << 10);
+        }
+    }
+    let t = Target {
+        repo: &long,
+        ..target(2)
+    };
+    let mut h = load(&hub).await;
+    let v = h.view(t, Issues::new()).await.unwrap();
+    assert_eq!(v.events, [m]);
 }
 
 /// A fact can only be judged if the index leads to it.

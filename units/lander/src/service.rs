@@ -373,7 +373,8 @@ impl Lander {
             landing["github"]["gate"].get(repo).is_some(),
             "no landing settings for this repository"
         );
-        let task = self.history.lock().await.pulls().task_of(repo, pr);
+        let task = self.history.lock().await.task_of(repo, pr).await;
+        let task = task.context(NotNow("the lander cannot read its evidence"))?;
         if let Some(task) = task
             && task != about.issue.unwrap_or(pr)
         {
@@ -390,7 +391,7 @@ impl Lander {
                 if msg.env.sender == "coordinator" && journal.taken(msg).await?.is_none() {
                     let head = about.head.as_deref().unwrap_or_default();
                     let task = about.issue.unwrap_or(pr);
-                    if let Some(after) = journal.dropped_at(pr, task, head) {
+                    if let Some(after) = journal.dropped_at(pr, task, head).await? {
                         let back = self.came_back((repo, pr, head), after).await?;
                         ensure!(back, DROPPED);
                     }
@@ -701,7 +702,8 @@ impl Lander {
     /// Ask the receiver for the visit of each head that Forge has told of
     /// since the last look.
     async fn see(&self, seen: &mut Option<Visits>, repo: &str, remotes: &Remotes) -> Result<()> {
-        let pulls = self.history.lock().await.pulls().told(repo);
+        let known = self.visits(seen, repo).await?.pulls();
+        let pulls = self.history.lock().await.told(repo, &known).await?;
         let known = self.visits(seen, repo).await?;
         if let Err(e) = known.forget(|pr| pulls.get(&pr) == Some(&None)).await {
             *seen = None;
@@ -796,7 +798,7 @@ impl Lander {
         let (mut view, task) = {
             let mut history = self.history.lock().await;
             let view = history.view(target, issues).await?;
-            (view, history.pulls().task_of(&ask.repo, ask.pr))
+            (view, history.task_of(&ask.repo, ask.pr).await?)
         };
         let mut judged = self.judge(lane, s, ask, asked, &view, task).await?;
         let body = judged.status(ask, place)?;

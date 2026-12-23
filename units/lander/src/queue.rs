@@ -55,7 +55,7 @@ pub(crate) struct Accepted {
     /// The entry of an earlier ask that this one joined.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     joined: Option<String>,
-    /// That entry was a [Spent] one by then, so it is not among these.
+    /// That entry is a [Spent] one, so it is not among these.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     gone: bool,
 }
@@ -89,6 +89,8 @@ pub(crate) struct Newest {
 pub(crate) struct Past {
     pub spent: Option<Spent>,
     pub newest: Option<Newest>,
+    /// The spent request that had the REQ place of this ask.
+    pub place: Option<String>,
 }
 
 fn digest(fixed: &Value, body: &Value) -> String {
@@ -201,6 +203,10 @@ pub(crate) fn token(repo: &str) -> Result<String> {
 pub(crate) fn spent_key(repo: &str, id: &str) -> Result<String> {
     ensure!(hub::is_id(id), "invalid Land id");
     Ok(format!("doc.lander.spent.{}.{id}", token(repo)?))
+}
+
+pub(crate) fn place_key(repo: &str, seq: u64) -> Result<String> {
+    Ok(format!("doc.lander.place.{}.{seq}", token(repo)?))
 }
 
 pub(crate) fn newest_key(repo: &str, pr: u64) -> Result<String> {
@@ -456,20 +462,24 @@ impl Queue {
         self.accepted.contains_key(request)
     }
 
-    /// Take out the requests that no open entry needs. One stays until it is in
-    /// the `saved` queue: before that it was not taken. The one at `through`
-    /// stays too, so that a restart can check the position.
-    pub(crate) fn compact(&mut self, saved: &Queue) -> BTreeMap<String, Accepted> {
-        let mut keep: BTreeSet<String> = self.asks.iter().map(|a| a.request.clone()).collect();
-        for (id, a) in &self.accepted {
-            if a.seq == self.through || !saved.holds(id) {
-                keep.insert(id.clone());
-                keep.extend(a.joined.clone());
-            }
+    /// Take out requests that no open entry needs, the `most` oldest. One stays
+    /// until it is in the `saved` queue: before that it was not taken. The one at
+    /// `through` stays too, so that a restart can check the position.
+    pub(crate) fn compact(&mut self, saved: &Queue, most: usize) -> BTreeMap<String, Accepted> {
+        let open: BTreeSet<_> = self.asks.iter().map(|a| &a.request).collect();
+        let spent = self
+            .accepted
+            .iter()
+            .filter(|(id, a)| !open.contains(id) && a.seq != self.through && saved.holds(id));
+        let mut spent: Vec<_> = spent.map(|(id, a)| (a.seq, id.clone())).collect();
+        spent.sort_unstable();
+        spent.truncate(most);
+        let spent = spent.into_iter();
+        let spent = spent.filter_map(|(_, id)| self.accepted.remove_entry(&id));
+        let spent: BTreeMap<_, _> = spent.collect();
+        for a in self.accepted.values_mut() {
+            a.gone |= a.joined.as_ref().is_some_and(|e| spent.contains_key(e));
         }
-        let all = std::mem::take(&mut self.accepted);
-        let (kept, spent) = all.into_iter().partition(|(id, _)| keep.contains(id));
-        self.accepted = kept;
         spent
     }
 
@@ -509,6 +519,11 @@ impl Queue {
         ensure!(full_head(head), "invalid Land head");
         let issue = about.issue.filter(|i| *i != pr);
         ensure!(pr > 0 && issue != Some(0), "invalid task binding");
+        let seq = m.place.seq;
+        // The original of a place is known also once it is spent.
+        let mut held = self.accepted.iter();
+        let other = past.place.is_some_and(|id| id != env.id)
+            || held.any(|(id, a)| a.seq == seq && *id != env.id);
         let prior = self.accepted.get(&env.id).map(|a| a.spent(&env.id));
         if let Some(prior) = prior.or(past.spent) {
             ensure!(
@@ -516,18 +531,12 @@ impl Queue {
                 "Land ID names another request"
             );
             ensure!(
-                (m.place.seq == prior.seq && intake == prior.intake)
-                    || (m.place.seq > prior.seq
-                        && !self.accepted.values().any(|other| other.seq == m.place.seq)),
+                (m.place.seq == prior.seq && intake == prior.intake) || (seq > prior.seq && !other),
                 "conflicting REQ delivery"
             );
             return Ok(());
         }
-        let seq = m.place.seq;
-        ensure!(
-            !self.accepted.values().any(|other| other.seq == seq),
-            "conflicting REQ delivery"
-        );
+        ensure!(!other, "conflicting REQ delivery");
         // Before the ask is judged: the push can end the entry it would meet.
         ensure!(!self.asks.iter().any(|a| a.under_way), PENDING);
         if let Some(current) = self.asks.iter().find(|a| a.pr == pr) {
