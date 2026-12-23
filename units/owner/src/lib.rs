@@ -2,8 +2,10 @@
 pub mod command;
 pub mod event;
 pub mod model;
+pub mod redact;
 pub mod schema;
 pub mod service;
 pub mod settings;
 pub mod store;
+pub mod terminal;
 pub mod way;

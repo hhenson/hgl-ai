@@ -95,6 +95,8 @@ async fn the_page_has_the_documents_and_each_change_after_them() {
         let order = json!({ "queue_priority": all["queue_priority"] });
         assert_eq!(whole["docs"], json!({ TASK: building(), RULES: order }));
         assert_eq!(whole["status"]["landed_hours"], 168);
+        assert_eq!(whole["status"]["draw_ms"], 1000);
+        assert_eq!(whole["status"]["glide_ms"], 300);
 
         let mut changed = building();
         changed["round"] = json!(2);

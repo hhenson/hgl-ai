@@ -354,6 +354,9 @@ async fn hold_commands_and_review_history() {
     assert_eq!(log.as_array().unwrap().len(), 7);
     assert_eq!(log[2]["reason"], "until 20261218T170001Z");
     assert_eq!(log[3]["renumbered"], json!([{"was":1,"id":2}]));
+    assert_eq!(log[4]["keys"], json!(["dispatch_hold.2"]));
+    let line = log[4]["line"].as_str().unwrap();
+    assert!(line.contains(" rules unset dispatch_hold.2 "), "{line}");
     assert_eq!(log[6]["thread"], "q-1234abcd");
     let scoped = run(&[
         "hold",
@@ -366,6 +369,9 @@ async fn hold_commands_and_review_history() {
     assert_eq!(scoped["covers"]["role"], "impl");
     run(&["hold", "clear", "--all"]);
     assert_eq!(run(&["hold", "list"])["holds"], json!([]));
+    let cleared = run(&["rules", "show"])["revision"].clone();
+    assert_eq!(run(&["hold", "clear", "--all"]), json!([]));
+    assert_eq!(run(&["rules", "show"])["revision"], cleared);
 
     let lander = live.connect("lander", Arc::new(UtcClock)).await.unwrap();
     let coordinator = live
