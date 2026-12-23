@@ -26,8 +26,9 @@ It only reads: no button, no route that writes, and no message sent for the page
 - **Questions**, from `doc.owner.thread`: a card for each, with the options, what follows
   from each, which is recommended and why. Those that hold up a task come first, then the
   oldest; the first one stands beside the status. An answered one says who took the answer
-  and what came of it, and is found by its words. The page takes no answer: it does not know
-  yet who reads it (hgl-ai#3857, question 3).
+  and what came of it, and is found by its words. The login that gave it (`user`, `handle`)
+  is not in the page's data, since reading needs no sign-in. The page takes no answer until
+  it has one: the passkey (hgl-ai#3857, question 3).
 - **Landed**: each day in the reader's zone, by project, with a link to the pull request.
 - **A task's story**, by its link, from `doc.state.timeline.<repo>.<n>`: the rounds, newest
   first, each step with how long it took, what it waited for before, how it ended and what

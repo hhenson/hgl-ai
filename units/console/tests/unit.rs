@@ -348,3 +348,28 @@ async fn the_page_has_a_title_and_no_more_of_the_text() {
     })
     .await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_page_is_not_given_who_answered() {
+    let page = Page::new();
+    let owner = page.hub.connect("owner");
+    let name = "doc.owner.thread.q-0123abcd";
+    let mut thread = example("owner/doc.owner.thread.v1.examples/ok/question-answer-dropped.json");
+    owner.doc_create(name, thread.clone()).await.unwrap();
+    let mut reader = page.reader();
+    page.beside(async {
+        let all = reader.until(|u| u["docs"].get(name).is_some()).await;
+        // All else stays: the answer, and what each side wrote.
+        let mut named = 0;
+        let messages = thread["messages"].as_array_mut().unwrap();
+        for said in messages.iter_mut() {
+            let said = said.as_object_mut().unwrap();
+            named += usize::from(said.remove("user").is_some());
+            said.remove("handle");
+        }
+        let answer = thread["answer"].as_object_mut().unwrap();
+        assert!(named > 0 && answer.remove("user").is_some() && answer.remove("handle").is_some());
+        assert_eq!(all["docs"][name], thread);
+    })
+    .await;
+}
