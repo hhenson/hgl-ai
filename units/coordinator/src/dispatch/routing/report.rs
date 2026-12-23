@@ -127,26 +127,18 @@ impl Row {
         worker: &Worker,
         notes: &Value,
     ) -> Result<Option<String>> {
-        let Some(order) = self.routing.review.as_ref().filter(|o| {
+        // A repeat of the request can be out before it takes its place.
+        let repeat = self.stepped.as_ref().and_then(|s| s.open_review());
+        let mut orders = repeat.into_iter().chain(&self.routing.review);
+        let Some(order) = orders.find(|o| {
             let asked = o.intent.reviewer.as_ref().map(|(w, _)| w);
-            let newest = self.review.newest_ready();
-            o.intent.action == "review"
-                && asked == Some(worker)
-                && self.visits(o)
-                && newest.is_some_and(|(_, head)| head == o.intent.head)
+            let id = o.note_id();
+            let mut taken = notes.as_array().into_iter().flatten();
+            asked == Some(worker) && self.reviews_now(o) && taken.any(|n| n["id"] == *id)
         }) else {
             return Ok(None);
         };
-        let id = order.note_id();
-        let mut taken = notes.as_array().into_iter().flatten();
-        if !taken.any(|n| n["id"] == *id) {
-            return Ok(None);
-        }
-        // A receipt that earns no credit leaves the order as it is.
-        let answered = hub
-            .fetch(&id)
-            .await?
-            .is_some_and(|note| self.proofs.answers(note.place.seq, &worker.seat()));
+        let answered = self.answered(hub, order).await?;
         Ok((!answered).then(|| order.intent.head.clone()))
     }
 }

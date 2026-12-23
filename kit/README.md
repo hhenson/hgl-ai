@@ -14,10 +14,10 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `hub::relay` | The hub of a command in a control seat's turn: its bridge's relay. |
 | `lease` | One holder and fenced writes for a unit's JSON object document. |
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
-| `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`. |
-| `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record. |
+| `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`; `[kit]`, the kit's own in every unit. |
+| `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs. |
 | `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 2, 3, 10; `command::hub`, the hub of a command. |
-| `way` | The override, its record, a message set aside, the reply, health, up. |
+| `way` | The override, its record, a message set aside, the reply, health, up, alive. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
 | `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`, `relay`; `hub_process` and `layout`, a real `nats-server` with the layout of the `hub.toml` files applied. |
 
@@ -142,6 +142,29 @@ gives the files.
 The marks are read on connecting. After a change of the layout a unit connects anew.
 `fetch` by a unit that reads no note gives `None` for a note's id. Where the unit writes
 notes it is `Denied` for each id that is not an event's, as the id may be of its own note.
+
+## The sign that a service runs
+
+A service writes `doc.<unit>.alive.<host>` (`alive.v1`) as it starts and then every
+`alive_every`, from a task of its own, until it ends. It proves that the process runs and
+reaches the hub, not that its work goes on: that is `req.<unit>.health`. A reader takes it as
+silent once `at` is older than three times `every_s`. `Alive::name(unit, host)` is its name.
+
+```toml
+[kit]
+alive_every = "60s"   # the default; from 1s to 600s
+```
+
+- The table is read again at each beat, so a change needs no restart. A bad value keeps the
+  last good one. The value in force is `every_s` of the record.
+- A write that fails is logged and tried at the next beat. While one fails, or the setting is
+  refused, health has the warning `alive`.
+- Of two processes of a unit on one host both write, and the last one stands; `id` is that of
+  its `up`. A host with no name has no record.
+- A document there that is no `alive.v1` is the unit's own and is left: a builder with an
+  identity per host has one, and so no sign of the kit's.
+- A unit that consumes `alive.v1` reads `doc.*.alive.>`: these keys of each unit's bucket and
+  no other. The harness gives it the examples under the names that their values have.
 
 ## Tests from a pack
 
