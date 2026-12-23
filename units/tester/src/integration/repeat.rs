@@ -8,6 +8,7 @@ mod askers;
 mod builds;
 mod converge;
 mod errors;
+mod hosts;
 mod lineage;
 mod overrides;
 mod planned;

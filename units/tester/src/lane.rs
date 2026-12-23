@@ -2,7 +2,7 @@
 use crate::{
     build::check_build_id,
     cap::Method,
-    config::Figures,
+    config::{Figures, Peer},
     driver,
     exec::{Cancel, Workspace, launch::Launcher, local::Local},
     live::Live,
@@ -52,6 +52,8 @@ pub struct Lane {
     pub cfg: Settings,
     pub launcher: Launcher,
     pub live: Arc<Live>,
+    /// What this host runs.
+    pub(crate) here: Peer,
     admission: Option<Arc<driver::admission::Host>>,
     // Opened at the first build document. The settings name the directory.
     contracts: Mutex<Option<Contracts>>,
@@ -86,9 +88,6 @@ pub fn task(r: &Value) -> Option<Value> {
     Some(json!({"repo":r["repo"],"issue":issue}))
 }
 
-pub fn compatible(b: &Value) -> bool {
-    b["platform"] == std::env::consts::OS && b["arch"] == std::env::consts::ARCH
-}
 pub struct Prepared {
     pub exec: Local,
     pub ws: Workspace,
@@ -147,7 +146,7 @@ async fn fetch(
     cancel: &Cancel,
     lane: &Lane,
 ) -> Result<()> {
-    ensure!(compatible(b), "no tester on this platform");
+    ensure!(lane.here.runs(b), "no tester on this platform");
     let initial_files = inputs.len();
     let mut bytes_left = 16u64 << 30;
     let stop = Arc::new(tokio::sync::Notify::new());
@@ -229,6 +228,7 @@ impl Lane {
         };
         Ok(Self {
             live: Live::new(&logs),
+            here: Peer::here(),
             launcher: Launcher::recorded(records, method),
             figures: Mutex::new(InForce {
                 figures: cfg.figures.clone(),

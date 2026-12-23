@@ -193,7 +193,7 @@ pub async fn request(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Value> {
         let about = m.env.about.as_ref().and_then(|a| a.repo.as_deref());
         let repo = body["repo"].as_str().or(about).unwrap_or(&m.env.sender);
         let mut r = json!({"v":1,"id":id,"kind":kind,"repo":repo,"set":body["set"],"asked":asked,
-            "host":host,"platform":std::env::consts::OS,"arch":std::env::consts::ARCH,"executor":"local",
+            "host":host,"platform":lane.here.platform,"arch":lane.here.arch,"executor":"local",
             "started_at":utc_stamp(h.clock().now()),"log_dir":"","steps":[],"status":"queued"});
         for k in ["times", "build"] {
             if let Some(v) = body.get(k) {
@@ -235,11 +235,11 @@ pub async fn request(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Value> {
     Ok(r)
 }
 
-pub fn repeat(h: &dyn Hub, id: &str, old: &Value) -> Value {
-    let mut r = json!({"v":1,"id":id,"started_at":utc_stamp(h.clock().now()),"log_dir":"","steps":[],"status":"queued"});
+/// `old` again, on the tester of `host`.
+pub fn repeat(h: &dyn Hub, host: &str, id: &str, old: &Value) -> Value {
+    let mut r = json!({"v":1,"id":id,"host":host,"started_at":utc_stamp(h.clock().now()),"log_dir":"","steps":[],"status":"queued"});
     for k in [
         "repo",
-        "host",
         "arch",
         "platform",
         "executor",
