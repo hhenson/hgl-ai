@@ -35,6 +35,9 @@ One loop for each repository of the landing settings, beside the kit's service:
    is used again. A failed gate ends the ask, and so does one that the builder
    refuses twice. The hub keeps the first answer to an ID, so after a late answer or
    one refusal the request goes again under a new ID, not before `retry_seconds` are over.
+   Builds, verdicts and replies count from `builder` and `tester`, or from
+   `builder.<host>` and `tester.<host>`. The host of a passing build or verdict has to
+   be the one that it states (#3839).
 5. **Land.** Have the forge read the risk again (below), check the evidence,
    save the attempt, check again, push `main`
    and the mark together, mirror, publish `evt.lander.landed`, clear the entry, delete

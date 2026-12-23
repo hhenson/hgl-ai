@@ -8,7 +8,30 @@ use hgl_ai_kit::{
     testing::layout::{LaidOut, Layout},
 };
 
+/// The hosts of the played builder and tester, as their examples state them.
+const HOSTS: [(&str, &str); 2] = [("builder", "build-a"), ("tester", "test-a")];
+
+/// A `hub.toml` with one identity for the unit, or with one for each host. The
+/// tests hold for both, whichever the tree has (hgl-ai#2680).
+pub(super) fn scoped(text: &str, per_host: bool) -> String {
+    let text = text.replace("per_host = true\n", "");
+    let own = text.lines().find(|l| l.starts_with("identity = ")).unwrap();
+    text.replace(own, &format!("{own}\nper_host = {per_host}"))
+}
+
+/// What the played `unit` connects as.
+pub(super) fn identity(unit: &str, per_host: bool) -> String {
+    match HOSTS.iter().find(|(name, _)| per_host && *name == unit) {
+        Some((_, host)) => format!("{unit}.{host}"),
+        None => unit.into(),
+    }
+}
+
 pub(super) async fn start() -> Result<LaidOut> {
+    start_as(false).await
+}
+
+pub(super) async fn start_as(per_host: bool) -> Result<LaidOut> {
     macro_rules! rights {
         ($name:literal) => {
             (
@@ -17,13 +40,14 @@ pub(super) async fn start() -> Result<LaidOut> {
             )
         };
     }
+    let worker = |(name, text): (String, String)| (name, scoped(&text, per_host));
     let layout = Layout::from_files(&[
         rights!("common"),
         rights!("lander"),
         rights!("coordinator"),
         rights!("rules"),
-        rights!("builder"),
-        rights!("tester"),
+        worker(rights!("builder")),
+        worker(rights!("tester")),
         rights!("forge"),
         rights!("owner"),
         rights!("bridge"),
@@ -36,8 +60,8 @@ pub(super) async fn start() -> Result<LaidOut> {
             "operator",
             "coordinator",
             "rules",
-            "builder",
-            "tester",
+            &identity("builder", per_host),
+            &identity("tester", per_host),
             "forge",
             "owner",
             "bridge.host-a",
