@@ -16,7 +16,7 @@ const SIGNED_BYTES: f64 = 164.0;
 const ROLL_BYTES: f64 = 1024.0;
 
 /// `missing_round_seconds` is at least so much above the longest single wait of an
-/// agent and `fetch_report_seconds` together.
+/// agent and `fetch_save_seconds` together.
 const MISSING_MARGIN: Duration = Duration::from_secs(120);
 const MISSING_MOST: Duration = Duration::from_secs(86_400);
 
@@ -74,7 +74,7 @@ pub struct Limits {
     pub missing_round_seconds: u64,
     /// An agent that fetches an artifact saves its report each time that this
     /// has passed.
-    pub fetch_report_seconds: u64,
+    pub fetch_save_seconds: u64,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -93,7 +93,7 @@ impl Default for Limits {
             health_every_seconds: 2,
             health_restored_seconds: 30,
             missing_round_seconds: 900,
-            fetch_report_seconds: 60,
+            fetch_save_seconds: 60,
         }
     }
 }
@@ -143,13 +143,13 @@ impl Limits {
         );
         // An agent at work must report well within the limit, or its healthy
         // flight could be ended.
-        let (missing, fetch) = (self.missing_round_seconds, self.fetch_report_seconds);
+        let (missing, fetch) = (self.missing_round_seconds, self.fetch_save_seconds);
         let least = (local::HELPER_WAIT + MISSING_MARGIN).as_secs();
         ensure!(
             0 < fetch
                 && least.saturating_add(fetch) <= missing
                 && missing <= MISSING_MOST.as_secs(),
-            "expected fetch_report_seconds {fetch} > 0 and {least} + {fetch} <= missing_round_seconds {missing} <= {}",
+            "expected fetch_save_seconds {fetch} > 0 and {least} + {fetch} <= missing_round_seconds {missing} <= {}",
             MISSING_MOST.as_secs()
         );
         // No prune shortens these, so they must fit when they are full.
@@ -293,8 +293,8 @@ mod tests {
                 "missing_round_seconds = 90000",
                 "missing_round_seconds 90000 <= 86400",
             ),
-            ("fetch_report_seconds = 0", "fetch_report_seconds 0 > 0"),
-            ("fetch_report_seconds = 181", "720 + 181 <= "),
+            ("fetch_save_seconds = 0", "fetch_save_seconds 0 > 0"),
+            ("fetch_save_seconds = 181", "720 + 181 <= "),
         ] {
             let error = read(&format!("[deploy.limits]\n{limits}\n")).unwrap_err();
             assert!(error.to_string().contains(why), "{limits}: {error}");
@@ -309,7 +309,7 @@ mod tests {
     fn no_single_wait_of_an_agent_comes_near_a_missing_round() {
         let limits = Limits::default();
         let missing = Duration::from_secs(limits.missing_round_seconds);
-        let fetch = Duration::from_secs(limits.fetch_report_seconds);
+        let fetch = Duration::from_secs(limits.fetch_save_seconds);
         for wait in [round::INSPECT_WAIT, round::VERIFY, fetch + ASK_WAIT] {
             assert!(wait <= local::HELPER_WAIT, "{wait:?}");
         }

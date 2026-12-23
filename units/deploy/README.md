@@ -168,14 +168,14 @@ of the host file:
 | `health_every_seconds` | 2 | Between two health questions of the agent after a hand-over. |
 | `health_restored_seconds` | 30 | The least time to ask a version already put back. |
 | `missing_round_seconds` | 900 | A host whose report did not change for so long after a round is gone: health has `missing-round`, it gets no order and its flight can be ended. |
-| `fetch_report_seconds` | 60 | While it fetches an artifact, the agent saves its report each time that this has passed. |
+| `fetch_save_seconds` | 60 | While it fetches an artifact, the agent saves its report each time that this has passed. |
 
 The service and each agent read their own host's file again at each use, so a
 change needs no restart. It counts from the next event or tick. A health check
 under way ends with the figures that it began with. All the figures are
 checked together: `0 < rest < retire < warn < pressure <= 0.926`,
 `0 < health_every_seconds <= health_restored_seconds <= 300`,
-`720 + fetch_report_seconds <= missing_round_seconds <= 86400`, each count is at
+`720 + fetch_save_seconds <= missing_round_seconds <= 86400`, each count is at
 least 1, and full request histories and queues must fit below
 `warn`. If the file is refused, the last good figures stay, also over a
 restart. The set and each host report hold the figures in force under

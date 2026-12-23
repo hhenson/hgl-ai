@@ -287,7 +287,7 @@ impl Report for Deployer<'_, '_> {
         Ok(())
     }
     async fn while_waiting(&mut self) -> Result<()> {
-        let every = Duration::from_secs(self.store.host.limits.fetch_report_seconds);
+        let every = Duration::from_secs(self.store.host.limits.fetch_save_seconds);
         if self.proof.hub.clock().now() - self.store.saved_at < chrono::Duration::from_std(every)? {
             return Ok(());
         }

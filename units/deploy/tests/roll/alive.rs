@@ -59,7 +59,7 @@ impl Helper for Watched<'_> {
         self.wait("fetch").await;
         let clock = &self.fleet.memory.as_ref().unwrap().1;
         let before = revision(self.fleet).await;
-        // Two parts within `fetch_report_seconds` and one after it.
+        // Two parts within `fetch_save_seconds` and one after it.
         for (seconds, saves) in [(30, 0), (29, 0), (1, 1), (59, 1)] {
             clock.advance(chrono::Duration::seconds(seconds));
             report.while_waiting().await?;
