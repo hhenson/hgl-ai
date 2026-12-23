@@ -18,7 +18,7 @@ use super::{Config, SECRET_KEYS, UNATTENDED};
 use hgl_ai_kit::adaptor::binding::{Binding, account_ok, model_ok};
 use hgl_ai_kit::adaptor::capture::{Capture, Captured};
 use hgl_ai_kit::adaptor::login::{LoginError, binding_dir, private_dir};
-use hgl_ai_kit::adaptor::proc::{self, Ended};
+use hgl_ai_kit::adaptor::proc::{self, Ended, TreeId};
 use hgl_ai_kit::adaptor::turn::{Parsed, ended};
 
 /// The longest prompt read from stdin.
@@ -234,8 +234,13 @@ pub async fn run(
     let mut started = false;
     let mut usage = false;
     let mut limit: Option<Map<String, Value>> = None;
-    let ran = proc::run(&spec, UNATTENDED, &masker, cfg.limits, &marker, |line| {
+    let stop = tokio::sync::Notify::new();
+    let running = proc::run(&spec, UNATTENDED, &masker, cfg.limits, &marker, |line| {
         parser.line(line);
+        if parser.denied_tool.is_some() {
+            stop.notify_one();
+            return;
+        }
         super::capture::line(&mut capture, line);
         if !started && let Some(id) = parser.session_id() {
             started = true;
@@ -261,8 +266,26 @@ pub async fn run(
             }
             out(&Value::Object(m));
         }
-    })
-    .await;
+    });
+    // Dropping the run kills its processes.
+    let ran = tokio::select! {
+        biased;
+        ran = running => Some(ran),
+        () = stop.notified() => None,
+    };
+    if let Some(tool) = parser.denied_tool {
+        let mut why = format!("the CLI started with the tool {tool}, which no run may have");
+        let tree = TreeId {
+            marker: Some(marker),
+            pgid: None,
+        };
+        let grace = cfg.limits.kill_grace;
+        if !proc::reap(&tree, grace, grace).await {
+            why.push_str(". A process of the run may still be running");
+        }
+        return (false, cannot_start(&why));
+    }
+    let ran = ran.expect("only a denied tool stops a run");
 
     let version = parser.version.clone();
     let mut parsed = parser.finish(ran.ended.success(), &ran.stderr_tail);
