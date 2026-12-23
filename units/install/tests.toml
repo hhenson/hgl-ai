@@ -19,6 +19,14 @@ time = "10m"
 
 [[step]]
 name = "integration"
-run = "cd units/install && tests/unit fixtures:: requests::tests exec_input backup_copies && HGL_INSTALL_TEST_BINARY=./hgl-ai-install tests/integration"
+run = "cd units/install && tests/unit fixtures:: requests::tests exec_input backup_copies --skip worker::fixtures && HGL_INSTALL_TEST_BINARY=./hgl-ai-install tests/integration"
 needs = ["step:contracts", "tool:nats-server", "tool:sqlite3", "tool:git"]
 time = "20m"
+
+# A real Forgejo, which no Mac host has.
+[[step]]
+name = "forge-user"
+run = "cd units/install && tests/unit worker::fixtures"
+platforms = ["linux"]
+needs = ["step:contracts", "tool:forgejo", "tool:sqlite3", "tool:git", "tool:curl"]
+time = "10m"

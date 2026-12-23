@@ -51,6 +51,49 @@ fn ok(out: &Output) {
 }
 
 #[test]
+fn git_of_the_v3_user_reads_the_workers_login() {
+    let dir = OwnedDir::new("git-login").unwrap();
+    let home = dir.path().canonicalize().unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    let file = home.join(".config/hgl-v3/worker.git");
+    let ask = |user: &str, token: Option<&str>, more: &[&str]| -> Vec<String> {
+        let input = serde_json::json!({
+            "api": "http://forge.invalid/x/api/v1", "user": user, "token": token,
+        });
+        let mut args = vec!["--json", "install", "git-login", file.to_str().unwrap()];
+        args.extend(more);
+        let out = run(&home, &args, &input.to_string());
+        ok(&out);
+        let said = String::from_utf8(out.stdout).unwrap();
+        assert!(!said.contains("tok"), "{said}");
+        let said: Value = serde_json::from_str(&said).unwrap();
+        serde_json::from_value(said["messages"].clone()).unwrap()
+    };
+    assert!(ask("v3-worker", None, &[]).is_empty());
+    ask("hgl-bot", Some("tok1"), &["--keep"]);
+    assert_eq!(ask("v3-worker", None, &[]), ["hgl-bot"]);
+    ask("v3-worker", Some("tok2"), &["--keep"]);
+    assert_eq!(ask("v3-worker", None, &[]), ["v3-worker"]);
+    assert!(ask("v3-worker", None, &["--keep"]).is_empty());
+    assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+    // What Git itself sends to the forge, and to no other.
+    let sends = |url: &str| {
+        let mut git = Command::new("git");
+        git.args(["config", "--get-urlmatch", "http.extraHeader", url]);
+        git.env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin");
+        let out = git.current_dir(&home).output().unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    assert_eq!(
+        sends("http://forge.invalid/x/o/one.git"),
+        "Authorization: Basic djMtd29ya2VyOnRvazI="
+    );
+    assert_eq!(sends("http://other.invalid/x/o/one.git"), "");
+}
+
+#[test]
 fn root_steps_are_printed_not_run() {
     let dir = OwnedDir::new("owner").unwrap();
     let script = run(dir.path(), &["install", "root", "worker", "more"], "");
@@ -499,6 +542,20 @@ fn the_adaptor_limit_is_staged_alone_and_a_bad_one_keeps_the_last() {
     }
     assert!(!stage("[limits]\n").status.success());
     assert!(!stage("").status.success());
+    // Neither does a login file outside this home. A good one is recorded.
+    let worker = |file: &str| {
+        let own = format!(
+            "[limits]\nadaptor_seconds=600\n[worker]\nuser='v3-worker'\nfile='{file}'\n\
+             api='http://f/api/v1'\nmain='main'\nwrites=['o/one']\nreads=['o/two']\n"
+        );
+        stage(&own).status.success()
+    };
+    assert!(!worker("/etc/worker.git"));
+    assert_eq!(fs::read_to_string(&f.file).unwrap(), before);
+    assert!(worker(f.home.join("worker.git").to_str().unwrap()));
+    let before = fs::read_to_string(&f.file).unwrap();
+    let own: toml::Table = toml::from_str(&before).unwrap();
+    assert_eq!(own["install"]["worker"]["reads"][0].as_str(), Some("o/two"));
     // Another stage leaves it.
     f.adaptor("codex");
     assert_eq!(fs::read_to_string(&f.file).unwrap(), before);
