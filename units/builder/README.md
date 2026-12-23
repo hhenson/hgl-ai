@@ -266,7 +266,7 @@ default empty). Match the peer's actual settings. The local row comes
 from the executor. Drain is a queue fallback. Retired and handing-over
 builders take no new work.
 
-While it takes requests, a builder writes `doc.builder.alive.<host>` every
+While it takes requests, a builder writes `doc.builder.sign.<host>` every
 `waits.alive_every`, and at once when its waits or its remote executor
 change. Before it stops taking requests it withdraws the sign, so its peers take it
 as away at once. The sign says how long it holds (`waits.alive_for`) and whether the
@@ -288,6 +288,11 @@ executor still gives its logs and artifacts. The kit keeps the first
 destination of a request, so one passed on just before its builder goes down
 gets no answer: ask again under a new envelope id. Update all builders
 together, as one from before this rule gives no sign of life.
+
+The sign was at `doc.builder.alive.<host>` before, which is now the kit's
+`alive.v1` (#4020). A builder deletes its own old sign there at its start. Update
+all builders together: an older one and a new one each find no sign of the other
+that holds, take it as away and give it no work.
 
 Keep each service root outside checkouts, and checkouts outside it. On every per-host instance
 install each unit's landed recipe as `<root>/placement/<unit>` for `hgl-ai`
@@ -462,6 +467,12 @@ The build group accepts `run --request FILE`, `again ID`, `status ID`,
 `list`, `log ID`, `speed`, `resources [HOST]`, `shell ID`, `recipe FILE`, `recipe activate UNIT [--repo REPO] [--host HOST]`
 and `override WAY ITEM [STEP] --reason REASON`. The operator sends both
 override and recipe activation requests under the operator identity.
+`override fresh ID` builds again and replaces the result of `ID`. Other requests
+may have had that result as their answer. Of each asker the last such request, if
+it has asked for nothing since, is answered with the new result too (#3847). The
+override's record (`evt.builder.override`) names those builds in `after.answers`,
+and in `after.again` the old ones that this builder could not answer: run `build
+again` for each.
 Build and tree overrides follow the saved owner. Use `--host HOST` for
 recipe activation and `override recipe` on a per-host installation.
 

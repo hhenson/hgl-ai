@@ -420,7 +420,7 @@ async fn a_started_builder_gives_its_sign_of_life_again() {
     clock.advance(holds());
     let h = site.h.as_ref();
     let running = site.worker.start(site.h.clone()).await.unwrap();
-    let mut beats = h.doc_watch("doc.builder.alive.host-a").await.unwrap();
+    let mut beats = h.doc_watch("doc.builder.sign.host-a").await.unwrap();
     let old = beats.next().await.unwrap().unwrap();
     assert!(!seen(h, LINUX).await.answers, "nothing takes its requests");
     site.worker.admit();
@@ -433,6 +433,51 @@ async fn a_started_builder_gives_its_sign_of_life_again() {
     let second = beats.next().await.unwrap().unwrap();
     assert_eq!(second.created - first.created, every);
     running.abort();
+}
+
+/// hgl-ai#4020: the old name is the kit's now, which leaves a document of the builder's
+/// own there and warns.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_start_gives_the_name_of_its_old_sign_to_the_kit() {
+    const ALIVE: &str = "doc.builder.alive.host-a";
+    let (memory, clock) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    let h = site.h.as_ref();
+    let old = json!({"host":LINUX,"owner":7,"holds_secs":120,"runs":true});
+    h.doc_create(ALIVE, old).await.unwrap();
+    // It says nothing to a peer any more.
+    clock.advance(holds());
+    assert!(!seen(h, LINUX).await.answers);
+    for again in [false, true] {
+        let ownership = site.worker.start(site.h.clone()).await.unwrap();
+        // What the kit has there stays at a later start.
+        assert_eq!(h.doc_get(ALIVE).await.unwrap().is_some(), again);
+        let mut beats = h.doc_watch(ALIVE).await.unwrap();
+        let running = Builder::service(site.h.clone())
+            .boot(clock.now(), Some(LINUX))
+            .started(clock.now())
+            .start(Builder::new(
+                Contracts::open(&site.examples.roots()).unwrap(),
+                site.worker.clone(),
+            ))
+            .await
+            .unwrap();
+        site.worker.admit();
+        let mut at = Vec::new();
+        while at.len() < 2 {
+            let doc = beats.next().await.unwrap().unwrap();
+            let alive: hgl_ai_kit::way::Alive = serde_json::from_value(doc.value).unwrap();
+            if at.last() != Some(&alive.at) {
+                at.push(alive.at);
+            }
+            // The kit's task runs to its next wait.
+            tokio::task::yield_now().await;
+            clock.advance(chrono::Duration::seconds(60));
+        }
+        running.stop().await.unwrap();
+        ownership.abort();
+    }
 }
 
 /// Each builder says how long its own sign holds, whatever its peers have set.
@@ -463,7 +508,7 @@ async fn signs_of_life_go_with_admission_and_a_changed_wait_gives_one_at_once() 
     let mut cfg = site.worker.lane.cfg.clone();
     cfg.waits = waits.clone();
     let worker = Worker::new(Lane::for_shell(cfg).await.unwrap());
-    let mut signs = site.h.doc_watch("doc.builder.alive.host-a").await.unwrap();
+    let mut signs = site.h.doc_watch("doc.builder.sign.host-a").await.unwrap();
     assert_eq!(
         signs.next().await.unwrap().unwrap().value["holds_secs"],
         120
@@ -509,7 +554,7 @@ async fn a_builder_that_stops_is_away_at_once() {
     let worker = &linux.worker;
     let h = linux.h.as_ref();
     worker.admit();
-    let write = memory.gate("put:doc.builder.alive.host-a");
+    let write = memory.gate("put:doc.builder.sign.host-a");
     let beats = worker.beats(h);
     tokio::pin!(beats);
     assert!(beats.as_mut().now_or_never().is_none());
@@ -545,7 +590,7 @@ async fn a_sign_that_waits_for_the_withdrawal_is_not_given() {
     let linux = Site::new(&memory, LINUX).await;
     let (worker, h) = (&linux.worker, linux.h.as_ref());
     worker.admit();
-    let write = memory.gate("put:doc.builder.alive.host-a");
+    let write = memory.gate("put:doc.builder.sign.host-a");
     let withdrawal = worker.withdraw(h);
     tokio::pin!(withdrawal);
     assert!(withdrawal.as_mut().now_or_never().is_none());

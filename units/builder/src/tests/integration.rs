@@ -291,6 +291,17 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
     p.hub.until(|_| p.reply(&ask_id).is_some()).await;
     let (_, outcome) = Reply::of(&p.reply(&ask_id).unwrap().body).unwrap();
     assert_ne!(outcome.state, State::Refused, "{outcome:?}");
+    // The first request had another asker, whose answer is replaced too (hgl-ai#3847).
+    let record = |hub: &hgl_ai_kit::hub::memory::MemoryHub| {
+        let sent = hub.stored();
+        let mut sent = sent.iter().filter(|s| s.subject == "evt.builder.override");
+        sent.next().map(|s| s.decode().unwrap().body)
+    };
+    p.hub.until(|hub| record(hub).is_some()).await;
+    let changed = record(&p.hub).unwrap();
+    let answer = &changed["after"]["answers"][0];
+    assert!(answer.is_string(), "{changed}");
+    wait_result(&p, answer).await;
     let original = hub
         .doc_get(&format!("doc.builder.build.{}", id.as_str().unwrap()))
         .await
@@ -309,12 +320,12 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
     again["body"]["id"] = second;
     let third = ask(&mut p, &again).await["id"].clone();
     wait_result(&p, &third).await;
-    let answer = hub
+    let last = hub
         .doc_get(&format!("doc.builder.build.{}", third.as_str().unwrap()))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(&answer.value["reused"]["from"], new);
+    assert_eq!(&last.value["reused"]["from"], new);
     worker.drained().await;
     let released: Vec<Value> = fs::read_to_string(root.join("freed"))
         .unwrap()
@@ -323,7 +334,7 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
         .collect();
     assert_eq!(
         released,
-        [&id, &doc.value["id"], new, &third]
+        [&id, &doc.value["id"], new, answer, &third]
             .map(|id| json!({"key":"host-a=hgl-ai=12","user":{"kind":"build","build":id}}))
     );
     // The gate states the same work under its own commit, and may not point to

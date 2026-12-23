@@ -18,7 +18,7 @@ use hgl_ai_kit::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, Mutex},
 };
 mod admin;
@@ -1418,7 +1418,16 @@ impl Worker {
         Ok(Reply::value(json!({"data":STANDARD.encode(data)})))
     }
     async fn again(&self, h: Bus, m: &Message, old: &Value, way: &str) -> Result<Reply> {
-        let id = next_id(m, way);
+        self.again_as(h, m, old, way, next_id(m, way)).await
+    }
+    async fn again_as(
+        &self,
+        h: Bus,
+        m: &Message,
+        old: &Value,
+        way: &str,
+        id: String,
+    ) -> Result<Reply> {
         let mut r = self.initial(h.as_ref(), &id, old["asked"].clone());
         let mut leader = get(h.as_ref(), work(old)).await?;
         ensure!(
@@ -1480,10 +1489,66 @@ impl Worker {
                     && (!judged(old)
                         || old["replaced"].is_object()
                         || leader.value["replaced"].is_object()),
-                "build is still in force"
+                "build is still in force; `hgl-ai build override fresh {} --reason TEXT` replaces it",
+                field(old, "id")?
             ),
         }
         self.submit(h, r).await
+    }
+    /// After `fresh` of `old`: ask again for each other request whose answer was the result
+    /// that is now replaced, where its asker has asked nothing since (hgl-ai#3847). Each
+    /// takes over the new result. Gives the new builds, and the old ones that still need
+    /// `again`.
+    async fn answer_again(
+        &self,
+        h: &Bus,
+        m: &Message,
+        old: &Value,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let mut rows = records(h.as_ref()).await?;
+        let next = |r: &Value| next_id(m, &format!("fresh-{}", r["id"]));
+        // After a redelivery these are there already.
+        let mut own: BTreeSet<_> = rows.iter().map(next).collect();
+        own.insert(next_id(m, "fresh"));
+        rows.retain(|r| {
+            r["asked"]["request"].is_object()
+                && r["id"].as_str().is_some_and(|id| !own.contains(id))
+        });
+        // The ids begin with the time of the ask.
+        rows.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        let mut last = BTreeMap::new();
+        for r in rows {
+            let of = [
+                "repo",
+                "unit",
+                "purpose",
+                "platform",
+                "arch",
+                "notify",
+                "notify_parts",
+            ];
+            let asker = (task_issue(&r), of.map(|k| r[k].to_string()));
+            last.insert(asker, r);
+        }
+        let (mut answers, mut left) = (Vec::new(), Vec::new());
+        for r in last.into_values().filter(|r| {
+            work(r) == work(old) && r["id"] != old["id"] && judged(r) && r["gone"] != true
+        }) {
+            let id = field(&r, "id")?;
+            if r["host"] != self.lane.cfg.host {
+                left.push(id.to_owned());
+                continue;
+            }
+            let by = next(&r);
+            match self.again_as(h.clone(), m, &r, "again", by.clone()).await {
+                Ok(_) => answers.push(by),
+                Err(error) => {
+                    tracing::warn!(%id, %error, "a build is not answered again");
+                    left.push(id.to_owned());
+                }
+            }
+        }
+        Ok((answers, left))
     }
     async fn remove(&self, h: &dyn Hub, repo: &str, issue: u64) -> Result<()> {
         let rows = records(h).await?;
@@ -1696,7 +1761,21 @@ impl Worker {
                     change.revision = Some(ended.revision.0);
                     change.after = Some(ended.value);
                 } else {
-                    change.after = self.again(h, m, &d.value, way).await?.value;
+                    change.after = self.again(h.clone(), m, &d.value, way).await?.value;
+                    if way == "fresh"
+                        && let Some(after) = &mut change.after
+                    {
+                        // The replacement is made, so this does not fail the override.
+                        match self.answer_again(&h, m, &d.value).await {
+                            Ok((answers, left)) => {
+                                after["answers"] = answers.into();
+                                after["again"] = left.into();
+                            }
+                            Err(error) => {
+                                tracing::warn!(%id, %error, "who had the old result is not known");
+                            }
+                        }
+                    }
                     change.set_aside.push(if way == "fresh" {
                         "reuse".into()
                     } else {

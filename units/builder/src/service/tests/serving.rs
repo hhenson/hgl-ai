@@ -156,6 +156,79 @@ async fn a_handover_ends_while_a_build_waits_for_a_queued_fresh_build() {
     assert_eq!(follower["reused"]["from"], THIRD);
 }
 
+/// hgl-ai#3847: the worker asked again while the host was not well, and got a copy of the
+/// failure. It waits for an answer to that ask.
+#[tokio::test(start_paused = true)]
+async fn a_fresh_build_answers_the_last_ask_that_took_over_the_old_result() {
+    let host = tempfile::tempdir().unwrap();
+    let well = host.path().join("well");
+    let recipe = format!("[[step]]\nname='lint'\nrun='test -e {}'\n", well.display());
+    let site = Site::new(&recipe).await;
+    let h = site.h.as_ref();
+    for id in [FIRST, SECOND, THIRD] {
+        site.submit(id).await;
+        let row = site.ended(id).await;
+        assert_eq!(row["status"], "fail", "{row}");
+        site.worker.drained().await;
+    }
+    let third = site.saved(THIRD).await;
+    assert_eq!(third["reused"]["from"], FIRST);
+    // The same with an asker elsewhere, and one that has asked for something else since.
+    for (id, host, issue, from) in [
+        ("20261218-170000-00000a", "host-b", 13, FIRST),
+        ("20261218-170000-00000b", "host-a", 14, FIRST),
+        (
+            "20261218-170000-00000c",
+            "host-a",
+            14,
+            "20261218-170000-00000c",
+        ),
+    ] {
+        let mut r = third.clone();
+        (r["id"], r["host"]) = (id.into(), host.into());
+        r["asked"]["request"]["body"]["issue"] = issue.into();
+        r["issue"] = issue.into();
+        r["reused"]["from"] = from.into();
+        h.doc_create(&key(id), r).await.unwrap();
+    }
+    let old = site.saved(FIRST).await;
+    let ask = message(&json!({}));
+    let refused = site.worker.again(site.h.clone(), &ask, &old, "again");
+    let refused = refused.await.unwrap_err().to_string();
+    assert!(
+        refused.contains(&format!("override fresh {FIRST}")),
+        "{refused}"
+    );
+
+    fs::write(&well, "").unwrap();
+    let body = json!({"way":"fresh","item":{"id":FIRST},"reason":"the host is well"});
+    let ov = serde_json::from_value(body.clone()).unwrap();
+    let mut told = Vec::new();
+    // The second time as a redelivery.
+    for _ in 0..2 {
+        let ask = message(&body);
+        let change = site.worker.way(site.h.clone(), &ask, &ov);
+        told.push(change.await.unwrap().after.unwrap());
+        site.worker.drained().await;
+    }
+    assert_eq!(told[0], told[1]);
+    let after = &told[0];
+    assert_eq!(after["again"], json!(["20261218-170000-00000a"]), "{after}");
+    assert_eq!(after["answers"].as_array().unwrap().len(), 1, "{after}");
+    let fresh = site.saved(field(after, "id").unwrap()).await;
+    assert_eq!(
+        (&fresh["status"], &fresh["reused"]),
+        (&json!("pass"), &Value::Null)
+    );
+    let answer = site.saved(after["answers"][0].as_str().unwrap()).await;
+    assert_eq!(answer["status"], "pass", "{answer}");
+    assert_eq!(answer["reused"]["from"], fresh["id"]);
+    assert_eq!(answer["asked"], third["asked"]);
+    let told = |s: &hgl_ai_kit::hub::memory::Stored| s.subject == BUILT;
+    let sent = site.memory.stored().into_iter().filter(told).count();
+    assert_eq!(sent, 5, "three failures, the new build and the last ask");
+}
+
 /// hgl-ai#3877: all of it from the record, as the console reads it.
 #[tokio::test(start_paused = true)]
 async fn a_record_follows_its_build_from_the_queue_to_the_end() {
@@ -1169,7 +1242,7 @@ async fn an_unskipped_landing_builds_once_when_its_claim_comes_after_the_handler
             .unwrap();
         site.worker.admit();
         if per_host {
-            let alive = "doc.builder.alive.host-a";
+            let alive = "doc.builder.sign.host-a";
             let mut signs = site.h.doc_watch(alive).await.unwrap();
             signs.next().await.unwrap().unwrap();
         }
