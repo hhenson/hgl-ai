@@ -1346,6 +1346,212 @@ async fn rejects_invalid_scheduler_entries() {
     row["spec"]["not_after"] = json!(0);
     refuse(&ctx, &set("bad", "schedules.watch", row)).await;
 }
+#[tokio::test]
+async fn a_schedule_refuses_unknown_fields_at_every_level() {
+    let (_, ctx) = fixture();
+    let forms = [
+        json!({"every":{"period":300,"offset":0}}),
+        json!({"cron":{"expr":"0 2 * * *","tz":"UTC"}}),
+        json!({"at":{"at":24}}),
+        json!({"window":{"tz":"UTC","spans":[{"days":127,"start":50,"end":100}],"except":["2026-12-25"]}}),
+    ];
+    for (i, form) in forms.into_iter().enumerate() {
+        let mut row = fleet()["schedules"]["watch"].clone();
+        row["spec"]["schedule"] = form.clone();
+        ok(&ctx, &set(&format!("s{i}"), "schedules.watch", row.clone())).await;
+        let kind = form.as_object().unwrap().keys().next().unwrap();
+        let mut places = vec![
+            String::new(),
+            "/spec".into(),
+            "/spec/schedule".into(),
+            format!("/spec/schedule/{kind}"),
+        ];
+        if kind == "window" {
+            places.push("/spec/schedule/window/spans/0".into());
+        }
+        for place in places {
+            let mut extra = row.clone();
+            extra.pointer_mut(&place).unwrap()["extra"] = json!(1);
+            refuse(&ctx, &set("extra", "schedules.watch", extra)).await;
+        }
+    }
+}
+#[tokio::test]
+async fn schedule_authors_are_one_bounded_line() {
+    let (_, ctx) = fixture();
+    let mut row = fleet()["schedules"]["watch"].clone();
+    for (i, by) in ["a".repeat(64), "é".repeat(32)].into_iter().enumerate() {
+        row["by"] = json!(by);
+        ok(
+            &ctx,
+            &set(&format!("by{i}"), "schedules.watch", row.clone()),
+        )
+        .await;
+    }
+    for by in bad_lines(64) {
+        row["by"] = json!(by);
+        refuse(&ctx, &set("bad", "schedules.watch", row.clone())).await;
+    }
+}
+/// Texts that are not one line of 1 to `max` bytes; `max` is even.
+fn bad_lines(max: usize) -> Vec<String> {
+    let mut bad = ["", " ", "\t", "a\nb", "a\u{7f}", "a\u{85}b"]
+        .map(String::from)
+        .to_vec();
+    // The bound counts bytes, not characters.
+    bad.extend(["a".repeat(max + 1), "é".repeat(max / 2 + 1)]);
+    bad
+}
+#[tokio::test]
+async fn pins_name_units_and_freezes_name_repositories() {
+    let (_, ctx) = fixture();
+    let pin = fleet()["pins"]["bridge"].clone();
+    let freeze = fleet()["freezes"]["other-repo"].clone();
+    let long = "a".repeat(32);
+    for (section, row, good, bad) in [
+        (
+            "pins",
+            pin,
+            ["bridge", "seat-claude", long.as_str()],
+            vec!["Bridge", "seat_claude", "a.b", "1a", "-a", "", "a/b"],
+        ),
+        (
+            "freezes",
+            freeze,
+            ["other-repo", "Demo_1", "demo.one"],
+            vec![".demo", "o/demo", "", "a b", "é"],
+        ),
+    ] {
+        for (i, name) in good.into_iter().enumerate() {
+            let id = format!("{section}-{i}");
+            ok(&ctx, &set(&id, section, json!({name:row}))).await;
+        }
+        let over = "a".repeat(if section == "pins" { 33 } else { 101 });
+        for name in bad.into_iter().chain([over.as_str()]) {
+            refuse(&ctx, &set("bad", section, json!({name:row}))).await;
+        }
+    }
+}
+#[tokio::test]
+async fn pin_and_freeze_reasons_and_authors_are_bounded_lines() {
+    let (_, ctx) = fixture();
+    for (key, row) in [
+        ("pins.bridge", fleet()["pins"]["bridge"].clone()),
+        ("freezes.demo", fleet()["freezes"]["other-repo"].clone()),
+    ] {
+        for (field, max) in [("reason", 200), ("by", 64)] {
+            let mut edge = row.clone();
+            edge[field] = json!("a".repeat(max));
+            let id = format!("{}-{field}", key.replace('.', "-"));
+            ok(&ctx, &set(&id, key, edge.clone())).await;
+            for text in bad_lines(max) {
+                edge[field] = json!(text);
+                refuse(&ctx, &set("bad", key, edge.clone())).await;
+            }
+        }
+    }
+}
+#[tokio::test]
+async fn context_layers_are_for_defined_roles() {
+    let (_, ctx) = fixture();
+    let place = json!({"repo":"hgl-ai","path":"context/role"});
+    for role in [
+        "controller",
+        "designer",
+        "implementor",
+        "impl",
+        "review",
+        "pin",
+        "review-final",
+    ] {
+        let key = format!("context.layers.{role}");
+        ok(&ctx, &set(role, &key, place.clone())).await;
+    }
+    for role in [
+        "deputy",
+        "Impl",
+        "review-",
+        "review-Final",
+        "impl-1",
+        "core",
+        "",
+    ] {
+        refuse(&ctx, &set("bad", "context", json!({"layers":{role:place}}))).await;
+    }
+}
+/// Earlier versions stored such rows.
+#[tokio::test]
+async fn stored_rows_that_break_a_later_check_block_nothing_else() {
+    let (_, ctx) = fixture();
+    let h = ctx.hub.as_ref();
+    let pin = fleet()["pins"]["bridge"].clone();
+    let freeze = fleet()["freezes"]["other-repo"].clone();
+    let watch = fleet()["schedules"]["watch"].clone();
+    let place = json!({"repo":"hgl-ai","path":"context/role"});
+    let with = |row: &Value, field: &str, v: Value| {
+        let mut row = row.clone();
+        row[field] = v;
+        row
+    };
+    let stored = json!({
+        "pins":{"Bridge":pin, "deploy":with(&pin, "reason", json!("a".repeat(300)))},
+        "freezes":{"demo":with(&freeze, "by", json!("a".repeat(65)))},
+        "context":{"layers":{"deputy":place}},
+        "schedules":{"watch":with(&watch, "extra", json!(1))},
+        "dispatch_hold":fleet()["dispatch_hold"],
+    });
+    h.doc_create(RULES, stored.clone()).await.unwrap();
+    validate::typed(&stored).unwrap();
+
+    let kept = ok(&ctx, &set("other", "tasks_in_hand", json!(2))).await;
+    let end = hgl_ai_kit::clock::parse_stamp("20261218T180000Z").unwrap();
+    store::expire(h, end).await.unwrap();
+    let now = current(&ctx).await;
+    assert_eq!(now["dispatch_hold"]["holds"].as_array().unwrap().len(), 1);
+    for section in ["pins", "freezes", "context", "schedules"] {
+        assert_eq!(now[section], stored[section], "{section}");
+    }
+    recover_latest(&ctx).await;
+
+    // Another bad value is refused by the row's key. Each row is then settled
+    // while the rows after it are still bad.
+    let moved = json!({"repo":"hgl-ai","path":"context/other"});
+    for (i, (key, bad, good)) in [
+        (
+            "pins.Bridge",
+            with(&pin, "reason", json!("again")),
+            Value::Null,
+        ),
+        (
+            "pins.deploy",
+            with(&pin, "reason", json!("b".repeat(300))),
+            pin.clone(),
+        ),
+        (
+            "freezes.demo",
+            with(&freeze, "by", json!("b".repeat(65))),
+            freeze.clone(),
+        ),
+        ("context.layers.deputy", moved, Value::Null),
+        (
+            "schedules.watch",
+            with(&watch, "extra", json!(2)),
+            watch.clone(),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reply = Rules.request(&ctx, &set("bad", key, bad)).await;
+        assert_eq!(reply.state, State::Refused, "{key}");
+        let reason = reply.reason.unwrap();
+        assert!(reason.contains(key), "{reason}");
+        let done = ok(&ctx, &set(&format!("settle{i}"), key, good)).await;
+        assert_eq!(done["state"], "changed", "{key}");
+    }
+    // A revert may not bring the settled rows back.
+    refuse(&ctx, &revert("back", &kept["revision"])).await;
+}
 #[test]
 fn reasons_are_one_bounded_line() {
     assert!(edit::check_reason("scarcity").is_ok());
