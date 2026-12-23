@@ -21,6 +21,13 @@ The key of a `builder` figure is a host name (`build-1`, not `build_1`).
 Edits and reverts may not add or change another key. A stored one can be
 removed and blocks no other edit.
 
+A pin's key is a unit name, a freeze's a repository name. Their reasons are
+one line of 1 to 200 bytes. Their authors, and a schedule's, are one line of 1
+to 64. A key of `context.layers` is a role of a `seat` row or a worker's role
+(`impl`, `review-final`). A schedule may hold no unknown field. These hold for
+the whole document, so a stored row that breaks one refuses other edits until it
+is corrected or removed.
+
 `SETTERS` in `src/edit.rs` is the one table of who may set which key. A key
 without a row is open to the owner (console, slack), the operator and the
 controller. The rows for the owner and the operator alone are `runbook`,

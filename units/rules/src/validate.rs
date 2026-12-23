@@ -181,6 +181,24 @@ fn builder_hosts(doc: &Value, old: &Value) -> Result<()> {
     Ok(())
 }
 
+/// A unit's name, as `file.unit.v1` has it: `^[a-z][a-z0-9-]{0,31}$`.
+fn is_unit(s: &str) -> bool {
+    hub::is_host(s) && s.starts_with(|c: char| c.is_ascii_lowercase())
+}
+
+/// A role of a `seat` row, or a worker's role in `seat-parts.v1`.
+fn is_role(s: &str) -> bool {
+    let seat = &schema::sections()["seat"]["items"]["properties"]["role"]["enum"];
+    rows(seat).any(|role| role == s)
+        || hub::Seat::Worker {
+            role: s.into(),
+            repo: "any".into(),
+            issue: 1,
+        }
+        .check()
+        .is_ok()
+}
+
 pub fn typed(doc: &Value) -> Result<()> {
     ensure!(
         schema::accepts("doc.rules.v2", doc),
@@ -222,12 +240,19 @@ pub fn typed(doc: &Value) -> Result<()> {
             "invalid queue priority"
         );
     }
-    for (name, row) in map(&doc["pins"]).chain(map(&doc["freezes"])) {
+    for (role, _) in map(&doc["context"]["layers"]) {
+        ensure!(is_role(role), "undefined context layer role");
+    }
+    for (name, _) in map(&doc["pins"]) {
+        ensure!(is_unit(name), "a pin needs a unit name");
+    }
+    for (name, _) in map(&doc["freezes"]) {
+        ensure!(hub::is_repo(name), "a freeze needs a repository name");
+    }
+    for (_, row) in map(&doc["pins"]).chain(map(&doc["freezes"])) {
         ensure!(
-            hub::is_repo(name)
-                && line(text(&row["reason"]), usize::MAX)
-                && line(text(&row["by"]), usize::MAX),
-            "invalid pin or freeze"
+            line(text(&row["reason"]), 200) && line(text(&row["by"]), 64),
+            "a pin or freeze needs a one-line reason of 1 to 200 bytes and author of 1 to 64"
         );
         for stamp in ["at", "until"] {
             ensure!(

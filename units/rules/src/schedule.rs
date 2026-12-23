@@ -1,3 +1,4 @@
+use crate::edit::line;
 use chrono::NaiveDate;
 use chrono_tz::Tz;
 use hgl_ai_kit::clock::parse_stamp;
@@ -38,6 +39,7 @@ pub struct Cron {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CronSpec {
     pub expr: String,
     pub tz: String,
@@ -132,6 +134,7 @@ impl Cron {
 
 /// A day set and a time span within each of those days, in the window's zone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
+#[serde(deny_unknown_fields)]
 pub struct Span {
     /// Bit 0 is Monday, bit 6 Sunday.
     pub days: u8,
@@ -150,6 +153,7 @@ pub struct Window {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WindowSpec {
     pub tz: String,
     pub spans: Vec<Span>,
@@ -197,7 +201,7 @@ impl Window {
 }
 /// TIMER-5's schedule forms, as `def` holds them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Schedule {
     /// Fixed rate on multiples of `period` since the epoch plus `offset`.
     Every {
@@ -221,6 +225,7 @@ pub enum Schedule {
 pub const MIN_PERIOD: Secs = 10;
 /// A schedule's timing specification (ticks only: no delivery, no claims, no outcomes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
+#[serde(deny_unknown_fields)]
 pub struct ScheduleSpec {
     pub schedule: Schedule,
     /// How long a published tick remains fresh (`not_after = fired_at + not_after`).
@@ -258,6 +263,7 @@ impl ScheduleSpec {
 /// Dynamic schedule definition stored in `HGL_STATE/schedule.def.<name>` by the owner
 /// (console) or controller (`hgl-ai schedule add`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScheduleDef {
     pub name: String,
     pub spec: ScheduleSpec,
@@ -270,8 +276,8 @@ pub struct ScheduleDef {
 impl ScheduleDef {
     pub fn check(&self) -> Result<(), String> {
         self.spec.check()?;
-        if self.by.is_empty() || self.by.len() > 64 {
-            return Err("schedule author must be 1 to 64 bytes".into());
+        if !line(&self.by, 64) {
+            return Err("schedule author must be one line of 1 to 64 bytes".into());
         }
         parse_stamp(&self.at).ok_or("invalid schedule stamp")?;
         Ok(())
