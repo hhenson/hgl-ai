@@ -2,7 +2,7 @@
 # Linux runs the audits, conformance and native tests. Both platforms
 # run the script and body-checker regressions selected below.
 #
-# Compiler pin: hgl-compiler main at f9e0a70c990d8349a32fb9983ccd935799255640
+# Compiler pin: hgl-compiler main at 6e9657ea0f435fcc34cc0e3ed8b9b2c935305595
 # (2026.12.22, HGRAPH_TAG 0.9.36), so Core pull requests are gated against the
 # current compiler. Its Core spec gitlink is the core pin below.
 #
@@ -33,7 +33,7 @@ sha256 = "56e05531ee8994124eeb498d0e6a5e1c3b9d4fccbecdf555fe266631368fb55f"
 [[git]]
 name = "compiler"
 repo = "hgl-compiler"
-rev = "f9e0a70c990d8349a32fb9983ccd935799255640"
+rev = "6e9657ea0f435fcc34cc0e3ed8b9b2c935305595"
 cargo = true
 
 [[git]]
