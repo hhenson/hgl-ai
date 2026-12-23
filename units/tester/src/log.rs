@@ -190,13 +190,22 @@ fn read_in(
 // before the requested bytes. Track it while streaming complete lines.
 // A line too large to inspect safely is masked, even across buffers.
 fn redacted_reader(input: impl Read, range: Range<u64>) -> io::Result<Vec<u8>> {
+    let mut one = redacted_ranges(input, std::slice::from_ref(&range))?;
+    Ok(one.swap_remove(0))
+}
+
+/// Several ranges of one input, in one pass. Each gives at most [`MAX`] bytes.
+pub(crate) fn redacted_ranges(input: impl Read, ranges: &[Range<u64>]) -> io::Result<Vec<Vec<u8>>> {
     let mut reader = BufReader::new(input);
     let mut offset = 0u64;
-    let mut output = Vec::new();
+    let mut outputs = vec![Vec::new(); ranges.len()];
     let mut line = Vec::new();
     let mut private = false;
     let mut long = false;
-    while offset < range.end && output.len() < MAX as usize {
+    let open = |range: &Range<u64>, output: &Vec<u8>, offset: u64| {
+        offset < range.end && output.len() < MAX as usize
+    };
+    while std::iter::zip(ranges, &outputs).any(|(r, o)| open(r, o, offset)) {
         line.clear();
         let n = (&mut reader)
             .take(MAX_REDACTION_LINE)
@@ -205,8 +214,6 @@ fn redacted_reader(input: impl Read, range: Range<u64>) -> io::Result<Vec<u8>> {
             break;
         }
         let end = offset + n as u64;
-        let start = (range.start.saturating_sub(offset) as usize).min(n);
-        let stop = (range.end.min(end) - offset) as usize;
         let continued = n as u64 == MAX_REDACTION_LINE && !line.ends_with(b"\n");
         // Preserve byte offsets when a compiler emits a non-UTF-8 diagnostic.
         let mut at = 0;
@@ -234,7 +241,12 @@ fn redacted_reader(input: impl Read, range: Range<u64>) -> io::Result<Vec<u8>> {
                 private = false;
             }
         }
-        if start < stop {
+        for (range, output) in std::iter::zip(ranges, &mut outputs) {
+            let start = (range.start.saturating_sub(offset) as usize).min(n);
+            let stop = range.end.min(end).saturating_sub(offset) as usize;
+            if start >= stop || !open(range, output, offset) {
+                continue;
+            }
             if long || continued || was_private {
                 if !output.ends_with(b"[redacted]") {
                     output.extend_from_slice(b"[redacted]");
@@ -249,8 +261,10 @@ fn redacted_reader(input: impl Read, range: Range<u64>) -> io::Result<Vec<u8>> {
         long = continued;
         offset = end;
     }
-    output.truncate(MAX as usize);
-    Ok(output)
+    for output in &mut outputs {
+        output.truncate(MAX as usize);
+    }
+    Ok(outputs)
 }
 fn redacted_excerpt(source: &str, range: Range<usize>) -> Vec<u8> {
     // XML reports can be artifacts or can appear inside a step's log.

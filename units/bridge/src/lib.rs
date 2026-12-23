@@ -63,7 +63,14 @@ pub struct Options {
     pub host: String,
     pub roles: PathBuf,
     pub data_dir: PathBuf,
-    pub contracts: PathBuf,
+    /// The host file's `contracts`, which install writes and an older bridge of this
+    /// host needs. It is not read: the program carries its own (hgl-ai#4083).
+    #[serde(default, rename = "contracts")]
+    pub staged: Option<serde::de::IgnoredAny>,
+    /// For tests: a contracts directory in place of the program's own. No host file
+    /// can set it.
+    #[serde(skip)]
+    pub tree: Option<PathBuf>,
     /// Legacy family/tier pins, for a fleet row without a pinned model.
     #[serde(default)]
     pub models: BTreeMap<String, BTreeMap<String, String>>,

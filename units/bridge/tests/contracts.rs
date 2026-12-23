@@ -132,7 +132,8 @@ fn options(dir: &Path, roles: PathBuf) -> Options {
         host: PLAYED_HOST.into(),
         roles,
         data_dir: dir.into(),
-        contracts: contracts(),
+        staged: None,
+        tree: None,
         models: Default::default(),
         adaptors: Default::default(),
         tuning: Tuning {
@@ -299,7 +300,7 @@ impl H {
         .unwrap();
         roles.answer(CLEAN).unwrap();
         let mut opts = options(dir.path(), preparing(dir.path(), roles.program()));
-        opts.contracts = single;
+        opts.tree = Some(single);
         Self {
             _dir: dir,
             p,

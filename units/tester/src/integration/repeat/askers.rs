@@ -339,15 +339,6 @@ async fn an_event_must_restate_the_request_of_its_build() {
     builder.doc_delete(&name, at).await.unwrap();
     refused(&built, "unknown build").await;
     builder.doc_create(&name, good.value).await.unwrap();
-    // A host that cannot judge the record has to try again.
-    let (contracts, away) = (dir.path().join("contracts"), dir.path().join("away"));
-    std::fs::rename(&contracts, &away).unwrap();
-    let handled = tester.handle(&ctx, &message(&built)).await;
-    assert!(
-        matches!(&handled, Handled::Stuck(e) if e.starts_with("cannot check build documents")),
-        "{handled:?}"
-    );
-    std::fs::rename(&away, &contracts).unwrap();
     // v1 has no parts. A failed v2 event is not read as v1.
     let (_, bad) = p.contracts.examples(BUILT).unwrap();
     let mut wrong: Vec<_> = bad.into_iter().map(|e| e.value).collect();

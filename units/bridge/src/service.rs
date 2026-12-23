@@ -158,8 +158,14 @@ pub(super) async fn start(
     {
         return Err(kit::HubError::Invalid("wrong host identity".into()));
     }
-    let contracts =
-        Contracts::open(std::slice::from_ref(&opts.contracts)).map_err(kit::HubError::Invalid)?;
+    let (contracts, senders) = match &opts.tree {
+        Some(dir) => (
+            Contracts::open(std::slice::from_ref(dir)),
+            Senders::read(dir),
+        ),
+        None => (Contracts::built(), Senders::built()),
+    };
+    let contracts = contracts.map_err(kit::HubError::Invalid)?;
     let shown = tuning::Shown::default();
     shown.set(opts.tuning, None);
     let link = outage::Link::new(hub.clone(), shown.clone());
@@ -168,7 +174,7 @@ pub(super) async fn start(
         contracts: Arc::new(Mutex::new(contracts)),
         publications: Default::default(),
         bound: Default::default(),
-        senders: Senders::read(&opts.contracts).map_err(kit::HubError::Invalid)?,
+        senders: senders.map_err(kit::HubError::Invalid)?,
         link: Some(link.clone()),
     };
     let (requests, rx) = mpsc::channel(16);
@@ -652,7 +658,8 @@ mod tests {
             host: PLAYED_HOST.into(),
             roles: "roles".into(),
             data_dir: dir.path().into(),
-            contracts: "../../contracts".into(),
+            staged: None,
+            tree: None,
             models: Default::default(),
             adaptors: Default::default(),
             tuning: Default::default(),
@@ -661,11 +668,11 @@ mod tests {
             file: None,
             played: None,
         };
-        let p = Player::new(std::slice::from_ref(&opts.contracts)).unwrap();
+        let p = Player::new(&["../../contracts".into()]).unwrap();
         let bus = Bus {
             hub: p.connect(&p.identity("bridge")),
             contracts: Arc::new(Mutex::new(
-                Contracts::open(std::slice::from_ref(&opts.contracts)).unwrap(),
+                Contracts::open(&["../../contracts".into()]).unwrap(),
             )),
             publications: Default::default(),
             bound: Default::default(),
@@ -864,7 +871,8 @@ mod tests {
             host: host.into(),
             roles: "roles".into(),
             data_dir: dir.path().into(),
-            contracts: "../../contracts".into(),
+            staged: None,
+            tree: None,
             models: Default::default(),
             adaptors: Default::default(),
             tuning: Default::default(),
@@ -873,7 +881,7 @@ mod tests {
             file: None,
             played: None,
         };
-        let p = Player::new(std::slice::from_ref(&opts.contracts)).unwrap();
+        let p = Player::new(&["../../contracts".into()]).unwrap();
         let bus = Bus {
             hub: p.connect(&format!("bridge.{host}")),
             contracts: Arc::new(Mutex::new(p.contracts)),
@@ -1112,7 +1120,8 @@ mod tests {
             host: PLAYED_HOST.into(),
             roles: "roles".into(),
             data_dir: dir.path().into(),
-            contracts: "../../contracts".into(),
+            staged: None,
+            tree: None,
             models: Default::default(),
             adaptors: Default::default(),
             tuning: Default::default(),
@@ -1121,7 +1130,7 @@ mod tests {
             file: None,
             played: None,
         };
-        let p = Player::new(std::slice::from_ref(&opts.contracts)).unwrap();
+        let p = Player::new(&["../../contracts".into()]).unwrap();
         let hub = p.connect(&p.identity("bridge"));
         let tester = p.connect(&p.identity("tester"));
         let coordinator = p.connect("coordinator");

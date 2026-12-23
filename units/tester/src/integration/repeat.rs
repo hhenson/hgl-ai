@@ -237,7 +237,7 @@ async fn packed_gate_needs_no_tree_and_keeps_logs_until_task_close() {
     // operation is available, even during restart and task cleanup.
     let start = || async {
         let cfg = serde_json::from_value(json!({
-            "host":"test-a", "root":dir.path(), "contracts":e.roots()[0],
+            "host":"test-a", "root":dir.path(),
             "tree":dir.path().join("unavailable")
         }))
         .unwrap();

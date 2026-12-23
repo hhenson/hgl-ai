@@ -363,7 +363,10 @@ impl StepContext<'_> {
         cancel: &Cancel,
         retrying: impl FnOnce(),
     ) -> Completion {
-        let done = self.attempts(step, &spec, st, cancel, retrying);
+        let mut done = self.attempts(step, &spec, st, cancel, retrying);
+        if done.summary.status == StepStatus::Fail {
+            super::failed::tell(self.opts, &self.log(step), &mut done);
+        }
         // Without proof that the attempt ended, its workspace is still in use.
         if !done.unreachable {
             let needed = Need::Step(step.name.clone());

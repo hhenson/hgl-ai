@@ -55,7 +55,15 @@ const fn live(of: &'static str, contract: &'static str, fields: &'static [&'stat
     }
 }
 
-pub const SOURCES: [Source; 10] = [
+/// Where the services of each unit say that they run.
+const ALIVE: &[&str] = include!(concat!(env!("OUT_DIR"), "/alive.rs"));
+
+pub fn sources() -> impl Iterator<Item = Source> {
+    let alive = ALIVE.iter().map(|of| all(of, "alive.v1", &[]));
+    SOURCES.into_iter().chain(alive)
+}
+
+const SOURCES: [Source; 10] = [
     all("doc.state.task.", "doc.state.task.v1", &[]),
     // The issue's title alone, of a task's whole text.
     all(
@@ -237,7 +245,7 @@ pub struct Feed {
 
 impl Default for Feed {
     fn default() -> Self {
-        let sources = (SOURCES.iter().map(|s| s.of))
+        let sources = (sources().map(|s| s.of))
             .chain([PROBE])
             .map(|of| (of, Some("not read yet".to_owned())));
         let state = State {
@@ -513,7 +521,8 @@ async fn parts(
 
 /// Everything that keeps the feed as the hub is. It does not end.
 pub async fn run(feed: Arc<Feed>, hub: Arc<dyn Hub>, live: Arc<Live>) {
-    let sources = SOURCES.iter().map(|s| feed.follow(hub.as_ref(), &live, s));
+    let sources: Vec<Source> = sources().collect();
+    let sources = (sources.iter()).map(|s| feed.follow(hub.as_ref(), &live, s));
     tokio::join!(
         futures::future::join_all(sources),
         feed.check_hub(hub.as_ref(), &live)

@@ -112,8 +112,7 @@ pub(crate) async fn serve(
     cfg: Settings,
     mut stops: impl Stream<Item = ()> + Unpin,
 ) -> Result<Done> {
-    let contracts =
-        Contracts::open(std::slice::from_ref(&cfg.contracts)).map_err(anyhow::Error::msg)?;
+    let contracts = Contracts::built().map_err(anyhow::Error::msg)?;
     std::fs::create_dir_all(&cfg.root)?;
     let path = cfg.root.join("tester.lock");
     let mut lock = FileLock::try_lock(&path)?;

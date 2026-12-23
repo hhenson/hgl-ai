@@ -631,18 +631,24 @@ const ROUNDS = {
   broken: "Broken",
 };
 
-/** A unit on a host: what deploy (`u`) and its own start (`up`) last said of it. */
-function unitSays(u, up) {
+/** A unit on a host: what it says itself, and what deploy (`u`) and its start (`up`) last said. */
+function unitSays(u, up, alive) {
   if (ROUNDS[u?.state]) return [u.state === "broken" ? "bad" : "work", ROUNDS[u.state]];
+  if (u && !u.installed) return ["", "Not installed"];
+  if (alive) return alive.silent ? ["bad", "Silent"] : ["good", "Runs"];
   // Deploy looks at a service once, after it has installed it.
   const daemon = u?.status?.daemon;
   if (daemon) return daemon.ready ? ["good", "Started, and was ready"] : ["bad", "Started, and was not ready"];
   if (up) return ["good", "Has started"];
-  return ["", u.installed ? "Installed" : "Not installed"];
+  return ["", "Installed"];
 }
 
-/** Each unit on each host, those that need a look first. None says whether it runs now. */
-export function services(docs) {
+/**
+ * Each unit on each host, those that need a look first. A service whose last sign of life is
+ * older than three of its beats is `silent`, since that sign: it has stopped, or cannot
+ * reach the hub.
+ */
+export function services(docs, now) {
   const rows = new Map();
   const at = (host, unit) => {
     const key = `${unit} ${host}`;
@@ -655,15 +661,20 @@ export function services(docs) {
   for (const [, h] of under(docs, HOST)) {
     for (const up of h.units ?? []) at(h.host, up.unit).up = up;
   }
+  for (const [name, a] of Object.entries(docs)) {
+    if (!/^doc\.[^.]+\.alive\./.test(name)) continue;
+    at(a.host, a.unit).alive = { ...a, silent: now - time(a.at) > 3000 * a.every_s };
+  }
   const first = { bad: 0, work: 1 };
-  return [...rows.values()].map(({ unit, host, deployed: u, up }) => {
-    const [mark, says] = unitSays(u, up);
+  return [...rows.values()].map(({ unit, host, deployed: u, up, alive }) => {
+    const [mark, says] = unitSays(u, up, alive);
     const daemon = u?.status?.daemon;
     return {
       unit, host, mark, says,
       reason: u?.reason ?? "",
-      version: (up?.version ?? daemon?.running_version ?? u?.installed ?? "").slice(0, 9),
-      started: daemon?.started_at ?? null,
+      silent: says === "Silent" ? alive.at : null,
+      version: (alive?.version ?? up?.version ?? daemon?.running_version ?? u?.installed ?? "").slice(0, 9),
+      started: alive?.started_at ?? daemon?.started_at ?? null,
     };
   }).sort((a, b) => (first[a.mark] ?? 2) - (first[b.mark] ?? 2) || text(a.unit, b.unit) || text(a.host, b.host));
 }

@@ -319,9 +319,24 @@ pub fn local(s: &str, known: &[(&std::path::Path, &str)], max_bytes: usize) -> S
     single_line(&name_paths(s, known), max_bytes)
 }
 
+/// Several lines for readers on other hosts: masked as one text, and what a line would not
+/// show plainly is escaped. Quotes and backslashes stay, so doing it again changes nothing.
+pub fn lines(s: &str) -> String {
+    let masked = redact(s);
+    let plain = |line: &str| {
+        let shown = |m: &regex::Captures<'_>| escape(&m[0]);
+        UNPLAIN_RE.replace_all(line, shown).into_owned()
+    };
+    masked.split('\n').map(plain).collect::<Vec<_>>().join("\n")
+}
+
 /// Mask sensitive text, escape control characters and bound the rendered bytes.
 pub fn single_line(s: &str, max_bytes: usize) -> String {
-    let mut escaped = escape(&redact(s));
+    cut(escape(&redact(s)), max_bytes)
+}
+
+/// At most `max_bytes` of a rendered line, on a character boundary.
+pub fn cut(mut escaped: String, max_bytes: usize) -> String {
     if escaped.len() > max_bytes {
         let suffix = if max_bytes >= 3 { "…" } else { "" };
         let mut end = max_bytes - suffix.len();

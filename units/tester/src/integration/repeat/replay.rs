@@ -122,7 +122,7 @@ async fn serve_drains_then_releases_lock_and_returns_the_runner_error() {
     let (ov, record) = fresh(&p);
     p.give_raw("override.tester.v2", &ov).unwrap();
     let cfg = serde_json::from_value(json!({
-        "host": "test-a", "root": dir.path(), "contracts": e.roots()[0]
+        "host": "test-a", "root": dir.path()
     }))
     .unwrap();
     let lock = dir.path().join("tester.lock");
@@ -158,7 +158,7 @@ async fn serve_gives_the_same_host_boot_at_each_start() {
     let e = Examples::new();
     let p = Player::new(&e.roots()).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let cfg = json!({"host": "test-a", "root": dir.path(), "contracts": e.roots()[0]});
+    let cfg = json!({"host": "test-a", "root": dir.path()});
     let mut ups = p
         .connect("deploy")
         .consume("deploy", &["evt.tester.up".into()])

@@ -9,15 +9,20 @@ other words. It reads the host file, `HGL_AI_HOST_FILE` or the kit's default,
 and of it `[bridge]`, which install writes (#2412), `[tree] work_root`, `[load]` and, on
 the hub's host, `[hub_store]` (see the load of the machine):
 
-- `host`, `roles`, `data_dir` and `contracts`, as below;
+- `host`, `roles` and `data_dir`, as below;
 - `[bridge.hub]`: `url`, and `credential`, the path of the key file of
   `bridge.<host>`;
 - `[bridge.logins.<account>]`: `runtime`, `user` and `login_dir`, for the
   account report below.
 
 An unknown key is refused. The staged files are the program, that file, the key,
-the `contracts` directory, the `roles` program, and a `seat-<runtime>` on `PATH`
-for each login's runtime. `roles` and the adaptors get the program's environment.
+the `roles` program, and a `seat-<runtime>` on `PATH` for each login's runtime.
+`roles` and the adaptors get the program's environment.
+
+The bridge checks with the contracts built into its own program (kit, "The
+contracts in the program"), so an old and a new bridge on one host each read their
+own. It reads no contracts directory. The key `contracts`, which install still
+writes for an older bridge, is accepted and not read.
 
 One bridge serves from a data directory: it holds `bridge.lock` there, and a
 second one ends at once. The boot that it states is the machine's, so a restart
@@ -187,11 +192,11 @@ slow one delays no turn.
 
 `Bridge::start` takes the kit hub as `bridge.<host>`, the host boot and
 `Options`. `Bridge::serve` does the same until a stop. The kit reads the `[bridge]` table with `Options::load`.
-It names `host`, the `roles` program, `data_dir` for the local seat lock
-and activity, and the `contracts` directory for schema checks. `adaptors`
+It names `host`, the `roles` program and `data_dir` for the local seat lock
+and activity. `adaptors`
 names the seat program of a runtime where it is not `seat-<runtime>`.
-`played`, which no host file can set, answers a test's readings of a login in place
-of that program.
+No host file can set `played`, which answers a test's readings of a login in place
+of that program, or `tree`, a test's contracts directory in place of the built-in ones.
 `[bridge.tuning]` sets these figures, none of them 0:
 `close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10),
 `late_note_s` (30), `held_notes` (64), `return_after_s` (1), `hub_retry_s` (2, at most 30), `usage_every_s` (900),

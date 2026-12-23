@@ -76,6 +76,15 @@ fn main() {
         serde_json::to_vec(&files).unwrap(),
     )
     .unwrap();
+    // Each unit that is on the hub: a watch is of one unit's documents.
+    let alive: String = files
+        .iter()
+        .filter(|(name, _)| name.ends_with("/hub.toml"))
+        .map(|(_, text)| toml::from_str::<toml::Table>(text).unwrap())
+        .filter(|hub| hub.contains_key("identity"))
+        .map(|hub| format!("\"doc.{}.alive.\",", hub["unit"].as_str().unwrap()))
+        .collect();
+    fs::write(out.join("alive.rs"), format!("&[{alive}]")).unwrap();
     let mut schemas = BTreeMap::new();
     let unit: toml::Table = toml::from_str(include_str!("unit.toml")).unwrap();
     for id in ["provides", "consumes"]
