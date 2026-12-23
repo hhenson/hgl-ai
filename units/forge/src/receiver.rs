@@ -25,6 +25,8 @@ pub mod hub;
 mod record;
 mod report;
 
+use report::What;
+
 pub use attempt::{Answer, Attempt, By, Evidence, Land, Refusal, Source};
 
 pub const MARK: &str = "refs/lander/mark";
@@ -587,6 +589,8 @@ fn ended(place: &Place, all: Vec<Update>, committed: bool) -> Result<()> {
         }
         _ => Ok(()),
     };
+    let landing = mark.is_some();
+    let mut told = Vec::new();
     if let Some(mark) = mark
         && committed
         && !kept
@@ -599,17 +603,20 @@ fn ended(place: &Place, all: Vec<Update>, committed: bool) -> Result<()> {
                      Check that its source branch and its reviews did not change first",
                     l.pr, l.head
                 );
-                report::tell(place, Some((l.pr, &l.head)), &text);
+                let land = Some((l.pr, l.head.as_str()));
+                told.push(report::tell(place, What::LocksLost, land, &text));
             }
             Err(err) => {
                 let text = format!("locks may be lost, mark {} is not read: {err:#}", mark.new);
-                report::tell(place, None, &text);
+                told.push(report::tell(place, What::LocksLost, None, &text));
             }
         }
     }
     if let Err(err) = settled {
-        report::tell(place, None, &format!("{err:#}"));
+        let text = format!("{err:#}");
+        told.push(report::tell(place, What::EndUnrecorded, None, &text));
     }
+    report::send(place, told, landing);
     Ok(())
 }
 
@@ -751,7 +758,13 @@ pub fn run(args: &[impl AsRef<OsStr>]) -> Result<()> {
         (Some("hold"), []) => hold::serve(&place, &stdin()?),
         (Some("pre-receive"), []) => {
             let all = updates(&stdin()?);
-            state_refusal(&place, &all, pre_receive(&place, &all))
+            let result = state_refusal(&place, &all, pre_receive(&place, &all));
+            // Such a push ends here: a question always, a landing if it is refused.
+            let lander = |u: &Update| u.name == MARK || u.name.starts_with(PROBE);
+            if result.is_err() && all.iter().any(lander) {
+                report::send(&place, Vec::new(), true);
+            }
+            result
         }
         (Some("prepared"), []) => {
             let all = updates(&stdin()?);
