@@ -20,6 +20,8 @@ use serde_json::{Value, json};
 #[path = "support/inputs.rs"]
 mod inputs;
 use inputs::CONTRACTS;
+#[path = "support/import.rs"]
+mod import;
 #[path = "support/search.rs"]
 mod search;
 

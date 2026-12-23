@@ -5,7 +5,7 @@ recorded on it once, and its seat gets the answer as a note. Conversations too.
 
 - Provides `doc.owner.thread.v1`, `evt.owner.answer.v1`, `evt.owner.said.v1`,
   `evt.owner.decided.v1`, `req.owner.answer.v1`, `req.owner.find.v1` with its result
-  `find-result.v1`, the notes `note.answer.v1` and `note.said.v1`, the kit's `health`, and `override.owner.v1` with the way `close`.
+  `find-result.v1`, `req.owner.import.v1`, the notes `note.answer.v1` and `note.said.v1`, the kit's `health`, and `override.owner.v1` with the way `close`.
 - Consumes `evt.roles.question.v1`, `evt.bridge.note.v1` (what became of its notes),
   `evt.rules.changed.v1` (one that names a thread), `doc.rules.v2` (the controller's and the
   architect's seat), `doc.state.day.v1` (the lines of the day, for the search) and its own first two events.
@@ -134,10 +134,38 @@ paste shows as typed there, it stays off, and the operator enters decisions by c
   session's memory and goes with the next words; it is lost where the session ends before.
 - **Options** in the settings of Claude Code, `pluginConfigs` under `owner-terminal`: `command`
   (`hgl-ai`), and `undo_steps` (5000), the texts of one message for which an undo keeps the words.
-- **Tests:** `tests/terminal.mjs` plays a session, with 14 cases of the box, in the integration tier
+- **Tests:** `tests/terminal.mjs` plays a session, with 22 cases of the box, in the integration tier
   (node). The program itself is not run there. Tried by hand in 2.1.354 with a stand-in for the
   model and for `hgl-ai`: typed words, a short and a long paste, a line break, the history, a
   message that waits for a running turn, a form.
+
+## What is old comes in once
+
+`hgl-ai thread import FILE`, the operator's, brings in v2's threads and the old decisions
+(`src/import.rs`, `src/old.rs`). One request for each row, no note and no event, since each is on its
+issue already. `--dry-run` runs the same import over a hub that keeps the writes to itself
+(`src/dry.rs`), so it says of each row what the import would, and writes nothing.
+
+```
+hgl-ai thread list --json > FILE        in v2
+hgl-ai thread import FILE --dry-run
+hgl-ai thread import FILE
+```
+
+- **A row** is one JSON value: a thread as v2's `thread list --json` or `thread show --json` prints it,
+  or a decision: `{"line", "at", "by", "link", "thread" or "day"}`, and where they are known `issue`,
+  `replaces` (`{"thread", "id"}`) and `id`. With no `id` it gets one made from its thread or day, its
+  link and its line. A row that is bad is named and holds up no other; the command then exits with 1.
+- **A thread** keeps its id, times, senders and answer. Its messages get ids, the owner's a `via` (a
+  user `slack:...` is Slack, any other the page), an answer its decision, and the thread its projects.
+  A record that v2 has shortened is refused: `thread show ID --json` has it whole.
+- **An open thread stays v2's.** A message in it says so, and v3 takes no words for it. Once v2 has the
+  answer, a new file brings it in, as it does the later words of an answered thread. What was put into
+  a thread here stays. After v2 is retired, `override close` ends one that is left.
+- **A decision** goes into its thread, or into the conversation of its day, with a message that has the
+  link. The threads of a file go first, then the decisions by their time.
+- **Once:** the same row again changes nothing, also where the owner has struck the decision since. An
+  id that another thread or decision has is refused. After a stop, run the same again.
 
 ## Documents of its own
 
@@ -146,7 +174,7 @@ events for 14 days only, and `thread show` puts it together again.
 
 | Document | Holds |
 | --- | --- |
-| `doc.owner.opened.<thread>` | The seat by its parts, the task, and the question whole |
+| `doc.owner.opened.<thread>` | The seat by its parts, the task, and the question whole; of a thread of v2 the digest of what came in |
 | `doc.owner.whole.<thread>.<message id>` | A message that the record shortened or dropped |
 | `doc.owner.answered.<thread>` | An answer that the record shortened |
 | `doc.owner.decision.<thread>.<decision>` | A decision that the record dropped, and the revision that had it |
@@ -173,6 +201,7 @@ hgl-ai thread decide ID --line TEXT [--issue REPO#N] [--replaces THREAD/DECISION
 hgl-ai thread correct ID DECISION [--line TEXT] [--issue REPO#N]
 hgl-ai thread strike ID DECISION
 hgl-ai thread record --of owner|operator --body-file FILE [--day YYYY-MM-DD] [--left-out]
+hgl-ai thread import FILE [--dry-run]
 hgl-ai thread override close THREAD --reason REASON
 hgl-ai thread override skip|unskip MESSAGE --reason REASON
 hgl-ai thread serve | health
