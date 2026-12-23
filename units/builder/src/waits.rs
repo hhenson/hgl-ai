@@ -45,6 +45,14 @@ pub struct Waits {
     /// tries to show the step figures in force.
     #[serde(with = "text")]
     pub rules_retry: Duration,
+    /// Between two tries to save the result of an ended build, to free a taken reply and
+    /// to serve requests again, after the hub did not take a write.
+    #[serde(with = "text")]
+    pub result_retry: Duration,
+    /// How long the hub keeps a piece of an artifact that nobody said was taken, after
+    /// its asker's wait ended. It covers the difference between two hosts' clocks.
+    #[serde(with = "text")]
+    pub reply_kept: Duration,
 }
 
 impl Default for Waits {
@@ -61,6 +69,8 @@ impl Default for Waits {
             // Four signs: a slow hub or a short restart does not move work.
             alive_for: Duration::from_secs(120),
             rules_retry: Duration::from_secs(30),
+            result_retry: Duration::from_secs(15),
+            reply_kept: Duration::from_secs(30),
         }
     }
 }
@@ -82,6 +92,8 @@ impl Waits {
                 "alive_every" => &mut waits.alive_every,
                 "alive_for" => &mut waits.alive_for,
                 "rules_retry" => &mut waits.rules_retry,
+                "result_retry" => &mut waits.result_retry,
+                "reply_kept" => &mut waits.reply_kept,
                 _ => return Err("waits has a key that is not known".into()),
             };
             *field = value
@@ -112,6 +124,8 @@ impl Waits {
         let cap = 2 * crate::cap::CapSpec::DEFAULT_KILL_AFTER.as_secs();
         within("cap_grace", self.cap_grace, cap + 1, 300)?;
         within("rules_retry", self.rules_retry, 1, 3600)?;
+        within("result_retry", self.result_retry, 1, 3600)?;
+        within("reply_kept", self.reply_kept, 1, 3600)?;
         within("alive_every", self.alive_every, 1, 1800)?;
         // One sign may be late or lost.
         let two = 2 * self.alive_every.as_secs();
