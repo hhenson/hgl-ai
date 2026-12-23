@@ -75,6 +75,11 @@ the command line.
    the hub's store is doctor warns and fails, see "Health". They go to the
    hub's host alone, are 1 to 100, and the first is below the second. A
    figure that `[limits]` does not name stays as it is.
+   Each save on the hub's host also writes them, with the hub's monitor
+   address, to `[hub_store]` of the host file. The bridge takes them from
+   there (#4021). Set them in `[limits]` alone. A host that was staged
+   before this has the table from its next stage on: `[limits]` with one
+   figure is enough.
 4. The base is `.local/share/hgl-v3` under the Linux service home, or the
    Mac seat home. Service managers call `bin/<role>` with zero arguments.
    The Linux bridge uses `bin/bridge` for `bridge.<host>` and the bootstrap

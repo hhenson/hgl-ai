@@ -1432,9 +1432,12 @@ pub(crate) mod fixtures {
         let home = dir.path().canonicalize()?;
         fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
         let base = home.join("service");
-        for p in ["", "build", "test", "bin"] {
+        for p in ["", "build", "test", "bin", "nats"] {
             files::directory(&base.join(p), true)?;
         }
+        let conf = base.join("nats/nats.conf");
+        fs::write(&conf, "http: \"127.0.0.1:8323\"\n")?;
+        fs::set_permissions(&conf, fs::Permissions::from_mode(0o600))?;
         let host = Host {
             file: base.join("host.toml"),
             base: base.clone(),

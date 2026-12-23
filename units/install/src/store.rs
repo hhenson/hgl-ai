@@ -25,9 +25,24 @@ pub fn check(sys: &dyn System, host: &Host, limits: &Limits) -> Check {
 
 /// The monitor address and the server name of the hub that is installed here.
 fn installed(host: &Host) -> Result<(SocketAddrV4, String)> {
-    let conf = host.managed.read(&host.base.join("nats/nats.conf"))?;
-    let conf = conf.context("no hub configuration")?;
+    let conf = conf(host)?;
     Ok((monitor(&conf)?, hub::checked_name(&conf)?))
+}
+
+fn conf(host: &Host) -> Result<String> {
+    let conf = host.managed.read(&host.base.join("nats/nats.conf"))?;
+    conf.context("no hub configuration")
+}
+
+/// `[hub_store]` of the host file: where the bridge reads the store, and the figures in
+/// force, the defaults too, since it has none of its own (hgl-ai#4021). The hub's server
+/// name is not in it: it changes with every change of the hub's configuration.
+pub fn table(host: &Host, limits: &Limits) -> Result<toml::Table> {
+    let mut table = toml::Table::new();
+    table.insert("monitor".into(), monitor(&conf(host)?)?.to_string().into());
+    table.insert("warn_percent".into(), limits.store_warn_percent.into());
+    table.insert("fail_percent".into(), limits.store_fail_percent.into());
+    Ok(table)
 }
 
 fn monitor(conf: &str) -> Result<SocketAddrV4> {
