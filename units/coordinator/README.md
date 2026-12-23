@@ -62,6 +62,15 @@ before it looks for more. A refusal is saved with the end of its step, and its
 `park` follows from there. The same event does not offer that task the room
 again: only a later one does.
 
+A bind that no bridge answers holds back no other task (#4239). Its outcome is
+not known, so the step or the review order stays open and keeps its place, and
+the event goes on with the other tasks. `doc.coordinator.binds` lists the task
+with the reason. A watcher publishes a `bind-again` decision when
+`step_retry_seconds` have passed, which the coordinator consumes to ask once
+more. Until then no event of another task asks for it. The health check
+`open-binds` names each such task and the host that gave no answer, and `why`
+shows each new try.
+
 The `park` of a refusal states what the task waits for in `for` (#3886):
 
 | `for` | Cause |
@@ -181,7 +190,7 @@ failures (hgl-ai#3833).
 | `land_retry_seconds` | 300 | 1 to 86400 | Seconds until a land request that waits for the lander is tried again. No other land request goes out while one has had no answer for less than this. A new value counts from the next wait |
 | `not_run_tries` | 3 | 0 to 20 | How often work that was not run is asked for again before the controller is told. The wait is the rules' (see "Work that was not run") |
 | `step_tries` | 3 | 1 to 100 | Tries of one operator's step while its outcome is not known. Each can wait `bind_seconds` |
-| `step_retry_seconds` | 300 | 1 to 86400 | Seconds until an operator's step that is still open is tried again |
+| `step_retry_seconds` | 300 | 1 to 86400 | Seconds until an operator's step that is still open, or a bind that got no answer, is tried again |
 | `step_reason_bytes` | 4096 | 64 to 65536 | The operator's reason in the worker's note and the decision |
 
 An escalation can quote the judge's text, so its detail is cut by the two

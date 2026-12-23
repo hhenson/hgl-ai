@@ -366,3 +366,76 @@ async fn a_cut_before_a_refusal_is_on_record_asks_for_no_second_bind() {
     assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
     assert_eq!(assigned(&p), [FIRST, 77]);
 }
+
+/// The first of two tasks gets a worker whose bridge is silent (#4239).
+#[tokio::test]
+async fn a_silent_bridge_holds_back_only_the_task_that_it_was_asked_for() {
+    use hgl_ai_kit::Level;
+    let (mut p, unit, ctx, m) = full().await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(3);
+    })
+    .await;
+    let binds = || {
+        let mut all = bind_requests(&p);
+        all.retain(|b| b.body["worker"]["issue"] == 77);
+        all
+    };
+    let first = end(&m, 9, true);
+    assert_eq!(
+        with_silence(dispatch(), &p, &ctx, &first, 77).await,
+        Handled::Done
+    );
+    assert_eq!(assigned(&p), [FIRST, 66]);
+    let (level, detail) = open_binds(&ctx).await;
+    assert_eq!(level, Level::Warn);
+    let host = binds()[0].body["host"].as_str().unwrap().to_owned();
+    let why = format!("hgl-ai#77: the bridge of {host} did not answer the bind of impl");
+    assert!(detail.contains(&why), "{detail}");
+
+    // Later room asks no second time before the bind is due.
+    let next = end(&m, 10, true);
+    assert_eq!(
+        with_silence(dispatch(), &p, &ctx, &next, 77).await,
+        Handled::Done
+    );
+    assert_eq!(binds().len(), 1);
+
+    // Still silent when it is due, and then back.
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 1).await.remove(0);
+    assert_eq!(
+        with_silence(dispatch(), &p, &ctx, &due, 77).await,
+        Handled::Done
+    );
+    assert_eq!((binds().len(), assigned(&p).len()), (2, 2));
+    assert_eq!(open_binds(&ctx).await.0, Level::Warn);
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 2).await.remove(1);
+    let answering = p.answer_requests(&unit).await;
+    for _ in 0..2 {
+        assert_eq!(dispatch().handle(&ctx, &due).await, Handled::Done);
+        assert_eq!(assigned(&p), [FIRST, 66, 77]);
+    }
+    let asked = binds();
+    assert_eq!(asked.len(), 3);
+    assert!(asked.iter().all(|b| b.body == asked[0].body));
+    assert_eq!(open_binds(&ctx).await.0, Level::Ok);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// A new label's own bind has no answer. The next label is served.
+#[tokio::test]
+async fn a_label_whose_bind_has_no_answer_is_done_and_the_next_task_starts() {
+    let (p, _, ctx, m) = setup().await;
+    roomy(&p, 2).await;
+    let other = label(&p, &m, 2, ("hgl-ai", 77)).await;
+    for m in [&m, &other] {
+        assert_eq!(
+            with_silence(dispatch(), &p, &ctx, m, FIRST).await,
+            Handled::Done
+        );
+    }
+    assert_eq!(assigned(&p), [77]);
+}

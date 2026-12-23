@@ -367,7 +367,7 @@ async fn unanswered(p: &Player, ctx: &Ctx, m: &Message) -> Message {
         p.clock.set(request.env.until.unwrap());
         request
     });
-    assert!(matches!(outcome, Handled::Stuck(_)), "{outcome:?}");
+    assert_eq!(outcome, Handled::Done);
     request
 }
 
@@ -592,7 +592,7 @@ async fn an_unanswered_bind_of_a_task_opened_again_is_asked_again() {
         let request = all(&p, "req.bridge.bind").pop().unwrap();
         p.clock.set(request.env.until.unwrap());
     });
-    assert!(matches!(outcome, Handled::Stuck(_)), "{outcome:?}");
+    assert_eq!(outcome, Handled::Done);
     let answering = p.answer_requests(&unit).await;
     play(&ctx, &again).await;
     let binds = all(&p, "req.bridge.bind");

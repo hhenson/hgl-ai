@@ -9,6 +9,9 @@
 //! holds a place in N, and a request that came too late has no event. It is
 //! listed in a document of its own.
 //!
+//! A bind that no bridge answered is the same for every other task (#4239).
+//! It is listed apart, with the reason.
+//!
 //! So is a worker's build or test run that was not run (#3729). A gate that
 //! was not run waits with the land asks (#3908).
 use crate::Task;
@@ -16,7 +19,7 @@ use anyhow::Result;
 use futures::StreamExt;
 use hgl_ai_kit::{Check, Hub, HubError, Time};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 /// What waits for an answer, and how it is tried again.
 pub(crate) struct List {
@@ -47,6 +50,16 @@ pub(crate) const STEP: List = List {
     check: "open-steps",
     unanswered: "no answer to an operator's step",
     fix: "check that the bridge of the task's worker runs, and its health",
+};
+
+/// Binds of tasks and reviews that no bridge answered.
+pub(crate) const BIND: List = List {
+    doc: "doc.coordinator.binds",
+    rule: "bind-again",
+    why: "a bridge gave no answer to a bind, so it is tried again",
+    check: "open-binds",
+    unanswered: "no answer to a bind",
+    fix: "check that the named host's bridge runs, and its health",
 };
 
 /// Workers' builds and test runs that were not run.
@@ -109,6 +122,9 @@ struct Ask {
     /// Nothing runs until then.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     not_run: bool,
+    /// What gave no answer, for the health check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
 }
 
 impl Asks {
@@ -146,6 +162,7 @@ impl Asks {
             unanswered,
             failing,
             not_run: matches!(later, Later::NotRun(_)),
+            reason: None,
         };
         match old {
             Some(i) => self.asks[i] = ask,
@@ -187,6 +204,39 @@ pub(crate) async fn set(
 ) -> Result<()> {
     let now = hub.clock().now();
     update(list, hub, |asks| asks.set(task, trigger, later, now)).await
+}
+
+/// The same for a bind with no answer, with what gave none.
+pub(crate) async fn unanswered(
+    list: &List,
+    hub: &dyn Hub,
+    task: &Task,
+    trigger: u64,
+    at: Time,
+    reason: &str,
+) -> Result<()> {
+    let now = hub.clock().now();
+    update(list, hub, |asks| {
+        asks.set(task, trigger, Some(Later::Unanswered(at)), now);
+        if let Some(ask) = asks.asks.iter_mut().find(|a| a.task == *task) {
+            ask.reason = Some(reason.to_owned());
+        }
+    })
+    .await
+}
+
+/// The tasks of this list whose next try is still to come.
+pub(crate) async fn held(list: &List, hub: &dyn Hub) -> Result<BTreeSet<Task>> {
+    let (asks, _) = Asks::read(list, hub).await?;
+    let now = hub.clock().now();
+    let held = asks.asks.into_iter().filter(|a| a.at > now);
+    Ok(held.map(|a| a.task).collect())
+}
+
+/// Whether the list has an entry of this task.
+pub(crate) async fn lists(list: &List, hub: &dyn Hub, task: &Task) -> Result<bool> {
+    let (asks, _) = Asks::read(list, hub).await?;
+    Ok(asks.asks.iter().any(|a| a.task == *task))
 }
 
 /// Mark that this task's entry, if it has one, got no answer.
@@ -290,13 +340,15 @@ pub(crate) async fn check(list: &List, hub: &dyn Hub) -> Check {
     } else {
         return Check::ok(list.check, format!("{} to try again", asks.len()));
     };
-    Check::warn(
-        list.check,
-        format!(
-            "{what} since {}: {n} waiting, next try at {}",
-            since.format("%FT%TZ"),
-            at.format("%FT%TZ")
-        ),
-        list.fix,
-    )
+    let mut said = format!(
+        "{what} since {}: {n} waiting, next try at {}",
+        since.format("%FT%TZ"),
+        at.format("%FT%TZ")
+    );
+    for a in &asks {
+        if let Some(reason) = &a.reason {
+            said += &format!("; {}#{}: {reason}", a.task.repo, a.task.issue);
+        }
+    }
+    Check::warn(list.check, said, list.fix)
 }

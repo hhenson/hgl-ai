@@ -488,3 +488,54 @@ async fn an_owed_push_keeps_the_implementor_on_its_host() {
     assert_eq!(bound[0].body["account"], "codex-b");
     assert!(answering.findings().is_empty());
 }
+
+/// Each offer of room tries the stopped tasks first (#4239).
+#[tokio::test]
+async fn a_silent_bridge_leaves_the_implementor_that_ran_out_for_later() {
+    use hgl_ai_kit::Level;
+    let (mut p, unit, ctx) = writing(&["claude-a", "claude-b"]).await;
+    let end = author_ran_out(&p);
+    assert_eq!(
+        with_silence(service(), &p, &ctx, &end, 12).await,
+        Handled::Done
+    );
+    assert_eq!(binds(&p).len(), 1);
+    let (level, detail) = open_binds(&ctx).await;
+    assert_eq!(level, Level::Warn);
+    assert!(detail.contains("demo#12: the bridge of host-a"), "{detail}");
+    let offer = |id: &str| {
+        let mut m = changed(0);
+        m.env.id = id.into();
+        inject(&p, &mut m);
+        m
+    };
+    // The bind is not due yet, and then it is.
+    let early = offer("rules-early");
+    assert_eq!(
+        with_silence(service(), &p, &ctx, &early, 12).await,
+        Handled::Done
+    );
+    assert_eq!(binds(&p).len(), 1);
+    p.clock.advance(chrono::Duration::seconds(300));
+    let late = offer("rules-late");
+    assert_eq!(
+        with_silence(service(), &p, &ctx, &late, 12).await,
+        Handled::Done
+    );
+    assert_eq!(binds(&p).len(), 2);
+    assert!(all(&p, "note.assign").is_empty());
+
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 1).await.remove(0);
+    let answering = p.answer_requests(&unit).await;
+    for _ in 0..2 {
+        play(&ctx, &due).await;
+        assert_eq!(all(&p, "note.assign").len(), 1);
+    }
+    let bound = binds(&p);
+    assert_eq!(bound.len(), 3);
+    assert!(bound.iter().all(|b| b.body == bound[0].body));
+    assert_eq!(open_binds(&ctx).await.0, Level::Ok);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}

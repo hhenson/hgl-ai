@@ -599,8 +599,14 @@ impl Dispatch {
     }
 
     pub(super) async fn route(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
-        let later = Box::pin(self.routed(hub, task, trigger)).await?;
-        crate::again::set(&crate::again::LAND, hub, task, trigger, later).await
+        let later = match Box::pin(self.routed(hub, task, trigger)).await {
+            Ok(later) => later,
+            // What was asked is saved. The rest of the route follows once the
+            // bind has an outcome.
+            Err(e) => return self.bind_later(hub, task, trigger, e).await,
+        };
+        crate::again::set(&crate::again::LAND, hub, task, trigger, later).await?;
+        self.bind_over(hub, task).await
     }
 
     /// Gives when to try the land ask again, if it waits for the lander.
@@ -1180,8 +1186,11 @@ impl Dispatch {
         let mut evidence = reconcile(hub, &step, "", &mut None).await?;
         if evidence == Evidence::Unknown {
             let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
-            hub.request(step.void(), until).await?;
+            let answer = hub.request(step.void(), until).await?;
             evidence = reconcile(hub, &step, "", &mut None).await?;
+            if evidence == Evidence::Unknown && matches!(answer, Answer::NoAnswer { .. }) {
+                return Err(Unanswered::of(&step).into());
+            }
         }
         ensure!(
             evidence != Evidence::Unknown,
@@ -1234,6 +1243,7 @@ impl Dispatch {
                         let request = step.bind();
                         let id = request.id.clone().unwrap();
                         let answer = hub.request(request, until).await?;
+                        let silent = matches!(answer, Answer::NoAnswer { .. });
                         let reply = match answer {
                             Answer::Reply(answer) => {
                                 let (reply_id, reply) =
@@ -1257,7 +1267,10 @@ impl Dispatch {
                                 _ => why,
                             };
                             if evidence == Evidence::Unknown {
-                                ensure!(refusal.is_some(), "binding unanswered");
+                                if silent {
+                                    return Err(Unanswered::of(&step).into());
+                                }
+                                ensure!(refusal.is_some(), "bind not complete");
                                 if retry {
                                     // Save the wait before the void. The first bind can
                                     // still win, in which case delivery must continue.
