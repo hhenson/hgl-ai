@@ -706,7 +706,7 @@ pub(crate) struct Step {
 }
 
 /// What the implementor was asked when its turn ended on a spent allowance
-/// (#4135). Its IDs come from that end, so the request goes out again once.
+/// (#4135) or failed (#3645). Its IDs come from that end, so the request goes out again once.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Resent {
     /// The EVT place of the turn's end.
@@ -720,13 +720,25 @@ pub(crate) struct Resent {
     /// The decision that bound the worker before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersedes: Option<String>,
+    /// After a failed turn: which try in a row this is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again: Option<usize>,
 }
 
 impl Resent {
-    pub const RULE: &str = "allowance-spent";
+    pub fn rule(&self) -> &'static str {
+        match self.again {
+            Some(_) => "failed-turn-again",
+            None => "allowance-spent",
+        }
+    }
 
     fn key(&self, task: &Task) -> String {
-        format!("quota-{}-{}", self.at, crate::review::scope(task))
+        let cause = match self.again {
+            Some(_) => "failed",
+            None => "quota",
+        };
+        format!("{cause}-{}-{}", self.at, crate::review::scope(task))
     }
 
     pub fn id(&self, task: &Task) -> String {
@@ -876,7 +888,7 @@ impl Step {
             asked.mark(&mut event);
         }
         if let Some(resent) = &self.resent {
-            event["rule"] = json!(Resent::RULE);
+            event["rule"] = json!(resent.rule());
             if let Some(old) = &resent.supersedes {
                 event["supersedes"] = json!(old);
             }

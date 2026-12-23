@@ -180,10 +180,13 @@ struct Row {
     // Workers' builds and test runs that were not run, by the first ask.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     reruns: Vec<routing::Rerun>,
-    // The implementor's turn ran out of allowance, until its request is out
-    // again or another turn starts (#4135).
+    // The implementor's turn ran out of allowance or failed, until its request
+    // is out again or another turn starts (#4135, #3645).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     spent: Option<Box<routing::Spent>>,
+    // Failed turns in a row, by the worker's role.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    failures: BTreeMap<String, routing::Failures>,
 }
 
 /// Saved with the end of its step, before its park goes out.
@@ -252,6 +255,7 @@ impl Row {
             reports: Vec::new(),
             reruns: Vec::new(),
             spent: None,
+            failures: BTreeMap::new(),
         }
     }
 
@@ -284,7 +288,7 @@ impl Row {
             .filter(|_| !self.work.ended)
     }
 
-    /// Whether a request that a turn left for want of allowance is still due.
+    /// Whether a request that a spent or failed turn left is still due.
     fn stopped(&self) -> bool {
         let binds = self.pending.as_ref().is_some_and(|p| p.resent.is_some());
         !self.work.ended && (binds || self.spent.is_some() || self.routing.quota.is_some())
