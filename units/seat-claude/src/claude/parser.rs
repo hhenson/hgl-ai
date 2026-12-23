@@ -6,6 +6,8 @@ use serde_json::Value;
 use hgl_ai_kit::adaptor::turn::{Parsed, is_network, is_quota, is_rate_limit, str_at};
 use hgl_ai_kit::clock::utc_stamp;
 
+use super::command::DENIED_TOOLS;
+
 /// 9999-12-31T23:59:59Z: the last second a `YYYYMMDDTHHMMSSZ` stamp holds.
 const MAX_STAMP_SECONDS: i64 = 253_402_300_799;
 
@@ -19,6 +21,8 @@ pub struct Parser {
     resets_hint: Option<String>,
     /// The CLI's version, from its `system` line.
     pub version: Option<String>,
+    /// A tool of the start event that no run may have (hgl-ai#3686).
+    pub denied_tool: Option<&'static str>,
 }
 
 impl Parser {
@@ -77,6 +81,12 @@ impl Parser {
                     str_at(v, "claude_code_version").filter(|s| !s.trim().is_empty())
                 {
                     self.version = Some(version.to_string());
+                }
+                if let Some(tools) = v["tools"].as_array() {
+                    let denied = DENIED_TOOLS
+                        .into_iter()
+                        .find(|d| tools.iter().any(|t| t == d));
+                    self.denied_tool = self.denied_tool.or(denied);
                 }
             }
             Some("rate_limit_event") => {
@@ -195,6 +205,21 @@ mod tests {
         );
         assert!(c.success(true) && !c.quota && !c.refused);
         assert!(!c.success(false), "a non-zero exit is never a success");
+    }
+
+    /// hgl-ai#3686: the start event's own list, and no text that names the tool.
+    #[test]
+    fn a_denied_tool_is_read_from_the_start_event() {
+        for (line, denied) in [
+            (r#"{"type":"system","tools":["Bash","ListAgents"]}"#, true),
+            (r#"{"type":"system","tools":["Bash","SendMessage"]}"#, false),
+            (r#"{"type":"system"}"#, false),
+            (r#"{"type":"assistant","tools":["ListAgents"]}"#, false),
+        ] {
+            let mut p = Parser::new();
+            p.line(line);
+            assert_eq!(p.denied_tool, denied.then_some("ListAgents"), "{line}");
+        }
     }
 
     #[test]

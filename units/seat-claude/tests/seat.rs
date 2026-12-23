@@ -342,6 +342,8 @@ fn a_run_can_message_its_own_subagents_and_no_other_session() {
     let given: Value = serde_json::from_slice(&given).unwrap();
     // Else a checkout's own settings could turn the hook off.
     assert_eq!(given["disableAllHooks"], false);
+    // What other sessions send to the run (hgl-ai#3686).
+    assert_eq!(given["crossSessionInbound"], "refuse");
     let hook = &given["hooks"]["PreToolUse"][0];
     assert_eq!(hook["matcher"], "SendMessage");
     let command = hook["hooks"][0]["command"].as_str().unwrap();
@@ -377,6 +379,22 @@ fn a_run_can_message_its_own_subagents_and_no_other_session() {
         assert_eq!(out.status.code(), Some(status), "{call}: {out:?}");
         assert_eq!(out.stderr.is_empty(), status == 0, "{call}: {out:?}");
     }
+}
+
+/// hgl-ai#3686: the start event counts, not the arguments. The stand-in never ends by
+/// itself here, so the adaptor has stopped it.
+#[test]
+fn a_run_that_starts_with_a_denied_tool_is_stopped() {
+    let h = Host::new();
+    h.signed_in("claude-a");
+    let out = h.run("claude-a", 1, OPUS, None, "denied, and hang");
+    assert_eq!(kinds(&out), ["result"], "{}", out.stdout);
+    assert_eq!(out.code, 1);
+    assert_eq!(
+        out.result()["ended"],
+        json!({"kind": "cannot-start",
+               "why": "the CLI started with the tool RemoteTrigger, which no run may have"})
+    );
 }
 
 #[test]
