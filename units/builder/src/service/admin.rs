@@ -63,8 +63,7 @@ mod tests {
         }
     }
     async fn worker(root: &std::path::Path) -> Worker {
-        let cfg = serde_json::from_value(json!({"host":"host-a","root":root,"contracts":"unused",
-            "tree":root.join("tree"),"checks":"unused","toolchain":"example"}))
+        let cfg = serde_json::from_value(json!({"host":"host-a","root":root,"tree":root.join("tree"),"checks":"unused","toolchain":"example"}))
         .unwrap();
         Worker::new(Lane::new(cfg).await.unwrap())
     }

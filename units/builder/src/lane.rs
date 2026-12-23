@@ -1,6 +1,7 @@
 //! The execution half of v2 service::Lane and execute_job. The caller owns
 //! publication. A tree is taken through its command, never a second clone.
 pub(crate) mod compare;
+mod files;
 mod placement;
 mod reviewed;
 mod site;
@@ -40,7 +41,6 @@ pub struct Settings {
     #[serde(default)]
     pub peers: BTreeMap<String, Peer>,
     pub root: PathBuf,
-    pub contracts: PathBuf,
     pub tree: PathBuf,
     pub checks: PathBuf,
     pub toolchain: String,
@@ -248,6 +248,8 @@ pub struct Prepared {
     pub version: String,
     /// The commit compiled into its programs, for work that has one.
     pub stamp: Option<String>,
+    /// What the record of an artifact has of its commit (`doc.builder.build.v2`).
+    pub files: Option<BTreeMap<String, String>>,
     pub packed: Value,
     /// The plan of both recipe files, for a gate or Ready build of a whole repository.
     pub whole: Option<whole::Whole>,
@@ -919,6 +921,9 @@ impl Lane {
             self.check_target(&ws, (unit, purpose), main, &tree)?;
         }
         let version = self.version(&ws.src, &crate::unit::dir(unit))?;
+        let files = (purpose == "artifact")
+            .then(|| self.landed_files(&ws.src, unit, head))
+            .transpose()?;
         let package = crate::unit::package(unit);
         let reviewed = if self.planned_by_main(&ws.src, repo, unit, main)? {
             let plan = self.reviewed(&ws.src, repo, unit, main)?;
@@ -1117,6 +1122,7 @@ impl Lane {
             identity,
             version,
             stamp,
+            files,
             packed,
             whole,
             reviewed,

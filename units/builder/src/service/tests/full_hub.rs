@@ -179,11 +179,10 @@ async fn jetstream_keeps_one_piece_and_takes_a_result_once_it_has_room() {
 
     let file = root.path().join("host.toml");
     std::fs::write(&file, "[builder.waits]\nresult_retry = '1s'\n").unwrap();
-    let mut cfg: crate::lane::Settings = serde_json::from_value(
-        json!({"host":"host-a","root":root.path(),"contracts":"unused","tree":"unused",
-            "checks":"unused","toolchain":"example"}),
-    )
-    .unwrap();
+    let mut cfg: crate::lane::Settings =
+        serde_json::from_value(json!({"host":"host-a","root":root.path(),"tree":"unused",
+            "checks":"unused","toolchain":"example"}))
+        .unwrap();
     cfg.waits = crate::waits::Live::of(file);
     let worker = Worker::new(Lane::new(cfg).await.unwrap());
     h.doc_create(&key(SECOND), record(SECOND, "running"))
