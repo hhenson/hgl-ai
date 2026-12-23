@@ -41,7 +41,7 @@ pub const FLOW_COOKIE: &str = "hgl_v3_flow";
 pub const LOGIN_COOKIE: &str = "hgl_v3_login";
 
 /// The name under which [`Auth::page_key`] is computed. No cookie has it.
-const PAGE_KEY: &str = "hgl_v3_page_key";
+const PAGE_KEY_MAC: &str = "hgl_v3_page_key";
 
 /// [`Session::via`] of a sign-in by a passkey.
 const PASSKEY: &str = "passkey";
@@ -385,13 +385,20 @@ impl Auth {
         format!("{name}=; Path={path}; HttpOnly; Secure; SameSite=Strict; Max-Age=0")
     }
 
-    /// The verified value of cookie `name` in a `Cookie` header.
+    /// The first verified value of cookie `name` in a `Cookie` header.
     pub fn cookie(&self, header: Option<&str>, name: &str) -> Option<String> {
-        header?
+        self.cookies(header, name).next()
+    }
+
+    /// Every verified value of cookie `name`. A browser sends several of one name if their
+    /// paths differ, and a service on another port of the host name can have set one again.
+    fn cookies(&self, header: Option<&str>, name: &str) -> impl Iterator<Item = String> {
+        header
+            .unwrap_or_default()
             .split(';')
             .filter_map(|c| c.trim().split_once('='))
-            .filter(|(k, _)| *k == name)
-            .find_map(|(_, v)| self.verify(name, v))
+            .filter(move |(k, _)| *k == name)
+            .filter_map(move |(_, v)| self.verify(name, v))
     }
 
     // ---- sessions ----
@@ -461,16 +468,26 @@ impl Auth {
     /// The page key of a session: what the console's own page knows and no other port of its
     /// host name is sent. It is computed, not stored, since agents read the hub.
     pub fn page_key(&self, s: &Session) -> Result<String, AuthError> {
-        self.mac(PAGE_KEY, &s.id)
+        self.mac(PAGE_KEY_MAC, &s.id)
+    }
+
+    /// Whether `page_key` is that of the session `id`.
+    fn is_page_key(&self, id: &str, page_key: Option<&str>) -> bool {
+        let own = self.mac(PAGE_KEY_MAC, id);
+        page_key.is_some_and(|given| own.is_ok_and(|own| same(&own, given)))
     }
 
     /// The live session a `Cookie` header names, if `page_key` is its own; an identity no
     /// longer on the allow-list has none, nor has a passkey that was removed.
     pub fn session(&self, cookie_header: Option<&str>, page_key: Option<&str>) -> Option<Session> {
-        let id = self.cookie(cookie_header, SESSION_COOKIE)?;
-        if !same(&self.mac(PAGE_KEY, &id).ok()?, page_key?) {
-            return None;
-        }
+        let id = self
+            .cookies(cookie_header, SESSION_COOKIE)
+            .find(|id| self.is_page_key(id, page_key))?;
+        self.live_session(id)
+    }
+
+    /// The session `id`, unless it is over.
+    fn live_session(&self, id: String) -> Option<Session> {
         let key = session_key(&id);
         let mut all = self.sessions.lock().expect("sessions");
         let mut s = all.get(&key)?.clone();
@@ -483,6 +500,26 @@ impl Auth {
         }
         s.id = id;
         Some(s)
+    }
+
+    /// End what the browser of the new sign-in `s` was signed in with, since its cookie is
+    /// about to be replaced and no sign-out would reach it: each session of the same user
+    /// that its cookies name, and another user's only with the page key.
+    pub fn end_earlier(
+        &self,
+        s: &Session,
+        cookie_header: Option<&str>,
+        page_key: Option<&str>,
+    ) -> Result<(), AuthError> {
+        for id in self.cookies(cookie_header, SESSION_COOKIE) {
+            let with_key = self.is_page_key(&id, page_key);
+            if let Some(old) = self.live_session(id)
+                && (old.user == s.user || with_key)
+            {
+                self.sign_out(&old)?;
+            }
+        }
+        Ok(())
     }
 
     /// End a session. It stays ended after a restart that comes before the hub hears of it.

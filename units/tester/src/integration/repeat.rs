@@ -18,6 +18,7 @@ mod replay;
 mod requests;
 mod sdk;
 mod stated;
+mod stop;
 mod unskip;
 
 async fn pack(p: &Player) -> (Value, tokio::task::JoinHandle<()>) {

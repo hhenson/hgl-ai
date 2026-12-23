@@ -17,7 +17,7 @@ use axum::{
 };
 
 pub use auth::{Auth, Session};
-pub use pages::{PAGE_KEY, Refused, poster, session};
+pub use pages::{PAGE_KEY_HEADER, Refused, poster, session};
 pub(crate) use store::guarded;
 pub use store::{Known, passkeys, remove_passkey};
 
