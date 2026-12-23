@@ -1,0 +1,208 @@
+{
+  "id": "c-39640001",
+  "kind": "conversation",
+  "title": "What to do next",
+  "state": "open",
+  "seat": "deputy",
+  "created_at": "20261223T160000Z",
+  "updated_at": "20261223T160300Z",
+  "seq": 120,
+  "messages": [
+    {
+      "id": "req-3964-0001",
+      "sender": "owner",
+      "user": "github:owner-login",
+      "at": "20261223T160000Z",
+      "body": "A release every two weeks. And ask whether a date has a time zone.",
+      "via": "page"
+    }
+  ],
+  "proposals": [
+    {
+      "id": "prop-3964-task",
+      "at": "20261223T160100Z",
+      "act": "task",
+      "request": {
+        "kind": "req.forge.write",
+        "body": {
+          "op": "create_issue",
+          "key": "deputy:prop-3964-task",
+          "first_attempt": "2026-12-23T16:01:00Z",
+          "repo": "demo",
+          "title": "The builder keeps its log after a restart",
+          "body": "The log of a build is gone after the builder restarts."
+        }
+      },
+      "sentence": "File a task: the builder keeps its log after a restart.",
+      "note": "note-3964-0001",
+      "state": "done",
+      "shows": {
+        "title": "The builder keeps its log after a restart",
+        "text": "The log of a build is gone after the builder restarts."
+      },
+      "by": "table",
+      "ended_at": "20261223T160200Z",
+      "change": "chg-3964-0001"
+    },
+    {
+      "id": "prop-3964-rule",
+      "at": "20261223T160100Z",
+      "act": "rule",
+      "request": {
+        "kind": "req.rules.set",
+        "body": {
+          "key": "tasks_in_hand",
+          "value": 8,
+          "reason": "More tasks at once.",
+          "by": "deputy",
+          "thread": "c-39640001"
+        }
+      },
+      "sentence": "Work on eight tasks at once, until now six.",
+      "note": "note-3964-0001",
+      "state": "waiting",
+      "shows": {
+        "key": "tasks_in_hand",
+        "now": 6,
+        "then": 8
+      }
+    },
+    {
+      "id": "prop-3964-land",
+      "at": "20261223T160100Z",
+      "act": "land",
+      "request": {
+        "kind": "req.lander.land",
+        "body": {
+          "thread": "c-39640001"
+        },
+        "about": {
+          "repo": "demo",
+          "pr": 16,
+          "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445"
+        }
+      },
+      "sentence": "Land demo#16, the new release day.",
+      "note": "note-3964-0001",
+      "state": "refused",
+      "shows": {
+        "repo": "demo",
+        "pr": 16,
+        "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
+        "title": "The new release day"
+      },
+      "by": "tap",
+      "user": "github:owner-login",
+      "ended_at": "20261223T160300Z",
+      "reason": "The build of this head has not passed."
+    },
+    {
+      "id": "prop-3964-deploy",
+      "at": "20261223T160100Z",
+      "act": "deploy",
+      "request": {
+        "kind": "req.deploy.roll",
+        "body": {
+          "unit": "owner",
+          "version": "0d1e2f30415263748596a7b8c9d0e1f203142536"
+        }
+      },
+      "sentence": "Roll the new version of the owner unit.",
+      "note": "note-3964-0001",
+      "state": "declined",
+      "shows": {
+        "unit": "owner",
+        "now": "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432",
+        "then": "0d1e2f30415263748596a7b8c9d0e1f203142536"
+      },
+      "user": "github:owner-login",
+      "ended_at": "20261223T160300Z"
+    },
+    {
+      "id": "prop-3964-pass",
+      "at": "20261223T160100Z",
+      "act": "pass",
+      "sentence": "Ask the architect whether a date has a time zone.",
+      "to": "architect",
+      "message": "req-3964-0001",
+      "note": "note-3964-0001",
+      "state": "done",
+      "by": "table",
+      "ended_at": "20261223T160200Z",
+      "taken_by": "architect",
+      "taken_at": "20261223T160300Z"
+    },
+    {
+      "id": "prop-3964-decision",
+      "at": "20261223T160100Z",
+      "act": "decision",
+      "sentence": "Record: a release every two weeks.",
+      "message": "req-3964-0001",
+      "line": "Release every two weeks.",
+      "issue": "demo#12",
+      "instead_of": {
+        "thread": "q-0badc0de",
+        "id": "dec-3947-0001"
+      },
+      "note": "note-3964-0001",
+      "state": "done",
+      "by": "table",
+      "ended_at": "20261223T160200Z"
+    },
+    {
+      "id": "prop-3964-priority",
+      "at": "20261223T160100Z",
+      "act": "priority",
+      "request": {
+        "kind": "req.forge.write",
+        "body": {
+          "op": "add_label",
+          "key": "deputy:prop-3964-priority",
+          "repo": "demo",
+          "number": 12,
+          "label": "priority"
+        }
+      },
+      "sentence": "Put demo#12 first.",
+      "note": "note-3964-0001",
+      "state": "replaced",
+      "shows": {
+        "title": "The release plan"
+      },
+      "ended_at": "20261223T160200Z"
+    },
+    {
+      "id": "prop-3964-again",
+      "at": "20261223T160100Z",
+      "act": "again",
+      "request": {
+        "kind": "req.builder.again",
+        "body": {
+          "id": "20261223-150102-7f3a01"
+        }
+      },
+      "sentence": "Build demo#12 again: the first build was not run.",
+      "note": "note-3964-0001",
+      "state": "doing"
+    },
+    {
+      "id": "prop-3964-end_run",
+      "at": "20261223T160100Z",
+      "act": "end_run",
+      "request": {
+        "kind": "req.bridge.run",
+        "body": {
+          "turn": "20261223T150000Z-host-a-impl-demo-12-1-1",
+          "decision": {
+            "action": "end"
+          },
+          "reason": "The owner stopped it."
+        }
+      },
+      "sentence": "End the run on demo#12.",
+      "note": "note-3964-0001",
+      "state": "closed",
+      "ended_at": "20261223T160300Z"
+    }
+  ]
+}

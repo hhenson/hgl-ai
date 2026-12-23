@@ -4,6 +4,7 @@ pub mod agent;
 mod end;
 pub mod limits;
 pub mod local;
+mod marker;
 mod proof;
 pub mod proto;
 mod prune;
@@ -179,6 +180,10 @@ pub struct Host {
     /// Of the document that it was read from.
     #[serde(skip)]
     pub revision: u64,
+    /// Units that the agent's settings no longer hold, as the service reads the report.
+    /// Only their journals count: an order's sequence is above each of them.
+    #[serde(skip)]
+    pub left: Map<String, Record>,
 }
 
 impl Host {
@@ -225,6 +230,16 @@ pub struct Record {
     /// not fail.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub withdrawn: bool,
+}
+impl Record {
+    /// No order of the unit is under way, and nothing of one is still to be sent.
+    fn at_rest(&self) -> bool {
+        self.state == State::Idle && self.pending.is_none()
+    }
+    /// The agent forgot what is installed, as its settings no longer hold the unit.
+    fn left(&self) -> bool {
+        self.at_rest() && self.installed.is_none() && self.build.is_empty()
+    }
 }
 impl std::ops::Deref for Record {
     type Target = DeployRecord;

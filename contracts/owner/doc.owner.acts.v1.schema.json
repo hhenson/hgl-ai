@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.owner.acts: one document: how each act of the deputy has done by its own cards, for the page (page 9, how it becomes the operator). New in v3 (hgl-ai#3983). Unit owner counts from its own records; it changes nothing. An act that the table did at once has no card and does not count.",
+  "type": "object",
+  "required": [
+    "rows"
+  ],
+  "properties": {
+    "rows": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "act",
+          "cards",
+          "offer"
+        ],
+        "properties": {
+          "act": {
+            "description": "The act, as a row of `powers` in doc.rules names it. Each once.",
+            "type": "string",
+            "enum": [
+              "task",
+              "pass",
+              "decision",
+              "priority",
+              "rule",
+              "way",
+              "again",
+              "end_run",
+              "land",
+              "deploy"
+            ]
+          },
+          "cards": {
+            "description": "How many cards are counted: the newest, up to the number that a setting gives (20).",
+            "type": "integer",
+            "minimum": 0
+          },
+          "unchanged": {
+            "description": "Of these, taken as they were.",
+            "type": "integer",
+            "minimum": 0
+          },
+          "declined": {
+            "description": "Of these, declined.",
+            "type": "integer",
+            "minimum": 0
+          },
+          "replaced": {
+            "description": "Of these, replaced by a better proposal.",
+            "type": "integer",
+            "minimum": 0
+          },
+          "undone": {
+            "description": "Of these, taken and then undone within a week.",
+            "type": "integer",
+            "minimum": 0
+          },
+          "offer": {
+            "description": "true where the page may offer to let the deputy do the act at once. Never for an act that always waits for a tap.",
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  }
+}

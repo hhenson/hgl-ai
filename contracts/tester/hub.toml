@@ -20,9 +20,9 @@ note = "deploy for a rehearsal"
 
 [[request]]
 name = "req.tester.again"
-senders = ["coordinator", "deploy", "bridge", "operator"]
+senders = ["coordinator", "deploy", "bridge", "owner", "operator"]
 roles = ["controller"]
-note = "the coordinator by rule; deploy for a run it waits for"
+note = "the coordinator by rule; deploy for a run it waits for; owner by the table of powers or at the owner's tap"
 
 [[request]]
 name = "req.tester.log"

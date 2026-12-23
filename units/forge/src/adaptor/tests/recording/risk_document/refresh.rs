@@ -477,29 +477,26 @@ async fn the_document_goes_when_the_pull_request_is_closed_and_its_task_is_over(
 fn figures_change_without_a_restart_and_a_bad_one_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("host.toml");
-    let host = |risk: &str| {
-        let text = format!(
-            "[forge]\nurl='http://127.0.0.1:1/h'\nevents=[]\nsecret_file='s'\ntoken_file='t'\n\
-             api_base='a'\nowner='o'\nrepositories=[]\nmain_branch='main'\nreview_bot='b'\n\
-             [forge.hub]\nurl='u'\ncredential='c'\n{risk}"
-        );
-        std::fs::write(&file, text).unwrap();
-    };
+    let host = |risk: &str| host_file(&file, risk);
     host("");
     let docs = risk::Documents::new(&BTreeMap::new(), Figures::default(), Some(file.clone()));
     let risk = &docs.risk;
     let line = risk.check().line();
     assert!(line.starts_with("ok") && line.contains("references 64, retry_s 30"));
-    assert!(line.contains("hub_retry_s 1, asks 64, result_bytes 1097728"));
-    host("[forge.risk]\nreferences=2\nhub_retry_s=4\nasks=3\nresult_bytes=5000\n");
+    assert!(line.contains("hub_retry_s 1, kept_retry_s 30, asks 64, result_bytes 1097728"));
+    host("[forge.risk]\nreferences=2\nhub_retry_s=4\nkept_retry_s=7\nasks=3\nresult_bytes=5000\n");
     let line = risk.check().line();
-    assert!(line.contains("references 2, retry_s 30, hub_retry_s 4, asks 3, result_bytes 5000"));
+    assert!(line.contains("references 2, retry_s 30, hub_retry_s 4, kept_retry_s 7"));
+    assert!(line.contains("asks 3, result_bytes 5000"));
+    assert_eq!(docs.kept_retry_s(), 7);
     for bad in [
         "references=0",
         "retry_s=-1",
         "reference=3",
         "references='x'",
         "hub_retry_s=0",
+        "kept_retry_s=0",
+        "kept_retry_s='x'",
         "asks=0",
         "asks=65",
         "result_bytes=0",
@@ -509,5 +506,6 @@ fn figures_change_without_a_restart_and_a_bad_one_changes_nothing() {
         let line = risk.check().line();
         assert!(line.starts_with("warn"), "{bad}: {line}");
         assert!(line.contains("references 2, retry_s 30"), "{bad}: {line}");
+        assert_eq!(docs.kept_retry_s(), 7, "{bad}");
     }
 }

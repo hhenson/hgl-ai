@@ -174,7 +174,12 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
   the host file or its directory can be written by group or others, or belongs to a login other
   than root and the console's, it lets nobody in and reads no `[console.sign_in]` from it.
   This login is one condition of several for the right to send: see "The owner's answer".
-- The cookies have names of their own, since v2's console on the same host name gets them too.
+- **Cookies of other services** (hgl-ai#3931). On v2's host name the browser sends v2's session
+  here too: a cookie knows no port, and v2's has the path `/`. So the first thing done with a
+  request is to take off every cookie but the console's three, by name
+  (`signin::only_own_cookies`); nothing can log, keep, repeat or pass on another. A cookie with
+  a path that the console does not have, such as the forge's `/forge`, does not come at all.
+  The console's have names of their own, since v2's console gets them in turn.
 - Without `users` there is no sign-in, and no file is made. The health check `sign-in` says
   what is missing.
 

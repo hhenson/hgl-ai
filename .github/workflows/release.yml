@@ -126,6 +126,9 @@ jobs:
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET"
           rustup default "$RUST_TOOLCHAIN"
+          # A release keeps this exact version: rust-toolchain.toml, which names the
+          # gates' compiler, would otherwise take over (hgl-ai#3907).
+          echo "RUSTUP_TOOLCHAIN=$RUST_TOOLCHAIN" >>"$GITHUB_ENV"
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
       # The build, check and package commands live in the script the recipe step also

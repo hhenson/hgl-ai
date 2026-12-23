@@ -2,8 +2,9 @@
 use super::*;
 use agent::{Daemon, Status};
 use futures::StreamExt;
-use hgl_ai_kit::service::{BUILD_COMMIT, started_at};
+use hgl_ai_kit::service::{BUILD_COMMIT, started_at, tell_ready};
 use local::{Helper, Image, Inspection, Report};
+use marker::{Marker, OWN};
 use proof::{Flight, Proof};
 
 use std::time::Duration;
@@ -30,6 +31,8 @@ async fn wait_for_evidence<T, F: Future<Output = Option<T>>>(
 /// For an inspection, with its retries.
 pub(crate) const INSPECT_WAIT: Duration = Duration::from_secs(150);
 const ENDED: &str = "the order was ended";
+/// The least time for an agent to see its new program and end: a few of its looks.
+const OWN_END: Duration = Duration::from_secs(4 * upgrade::EVERY.as_secs());
 pub(crate) const ADMIT_LIMIT: usize = 1024 * 1024 - 16384;
 
 pub struct Store<'a> {
@@ -70,7 +73,18 @@ impl<'h> Store<'h> {
     ) -> Result<Option<PathBuf>> {
         if let Some((f, _)) = p.order_of(&options.host) {
             let unit = &f.op().unit;
-            let local = units(unit).context("unknown unit")?;
+            let Some(local) = units(unit) else {
+                // Its order can have ended before the settings lost the unit.
+                let record = self.host.units.get(unit);
+                let over = record.is_some_and(|r| r.completed.as_deref() == Some(f.id()));
+                ensure!(
+                    over,
+                    "unknown unit {unit}: the settings lost it while order {} is under way, \
+                     so put it back until that has ended",
+                    f.id()
+                );
+                return Ok(None);
+            };
             self.apply(p, options, schemas, local).await?;
             if self.host.units[unit].state != State::Broken {
                 return Ok(None);
@@ -106,6 +120,11 @@ impl<'h> Store<'h> {
             store: self,
             record,
             local,
+            marker: options
+                .agent
+                .as_ref()
+                .filter(|_| *unit == OWN)
+                .map(|agent| Marker::beside(&agent.lock)),
             flight: f,
             ended,
             plan: p,
@@ -194,6 +213,51 @@ fn bootstrap(record: &mut Record, inspection: Inspection) -> Result<()> {
     Ok(())
 }
 
+impl Host {
+    /// At the agent's start: the units of its settings, each with whether it is a
+    /// service. One without a version gets it from its helper.
+    pub async fn take_units(
+        &mut self,
+        units: &Map<&str, (bool, &dyn Helper)>,
+        label: &str,
+        p: &Plan,
+    ) -> Result<()> {
+        self.forget_left(|unit| units.contains_key(unit), label, p);
+        self.services.clear();
+        for (unit, (service, local)) in units {
+            if *service {
+                self.services.insert((*unit).into());
+            }
+            let r = self.units.entry((*unit).into()).or_default();
+            if r.build.is_empty() && r.at_rest() {
+                bootstrap(r, local.inspect().await?)
+                    .with_context(|| format!("cannot bootstrap {unit}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A unit that the settings no longer hold loses its version, as another can be
+    /// installed before it comes back. Its journal and what failed stay. So does all of
+    /// it while the service still has to read how its last order ended.
+    fn forget_left(&mut self, held: impl Fn(&str) -> bool, label: &str, p: &Plan) {
+        let order = p.order_of(label).map(|(f, _)| f.id());
+        for (unit, r) in &mut self.units {
+            let unread = order.is_some() && r.completed.as_deref() == order;
+            if held(unit) || !r.at_rest() || r.left() || unread {
+                continue;
+            }
+            tracing::info!(%unit, "not in the settings: its installed version is forgotten");
+            r.installed = None;
+            r.build.clear();
+            r.prior = None;
+            r.prior_build = None;
+            r.without.clear();
+            r.prior_without.clear();
+        }
+    }
+}
+
 pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> Result<()> {
     ensure!(h.identity() == "deploy", "requires deploy identity");
     let cfg = options
@@ -209,18 +273,16 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
     };
     report_body(&mut host, BUILD_COMMIT, started_at(), boot);
     host.platform = cfg.platform.clone();
-    host.services.clear();
-    for (unit, local) in &cfg.units {
-        if local.service {
-            host.services.insert(unit.clone());
-        }
-        let r = host.units.entry(unit.clone()).or_default();
-        if r.build.is_empty() && r.state == State::Idle && r.pending.is_none() {
-            bootstrap(r, local.inspect().await?)
-                .with_context(|| format!("cannot bootstrap {unit}"))?;
-        }
-    }
     let (plan, _) = Plan::load(h.as_ref()).await?;
+    let units = cfg.units.iter();
+    let units = units.map(|(unit, l)| (unit.as_str(), (l.service, l as &dyn Helper)));
+    host.take_units(&units.collect(), &options.host, &plan)
+        .await?;
+    // An older agent leaves the marker, and a crash of this one must not go by it.
+    let own = host.units.get(OWN).map(|r| r.state);
+    if own.is_none_or(|state| state.stage().is_none()) {
+        Marker::beside(&cfg.lock).remove();
+    }
     // The save below stores the limits.
     let _ = host.limits.refresh(options.file.as_deref());
     host.prune(&plan)?;
@@ -237,13 +299,23 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
     let mut feed = h.doc_watch(SET).await?;
     let mut rules = h.doc_watch(RULES).await?;
     let mut watch = upgrade::watch_binary();
+    // The report is saved: only now is this agent ready for the service manager.
+    let clock = h.clock();
+    let mut ready = std::pin::pin!(tell_ready(clock.as_ref()));
+    let mut told = false;
     loop {
         tokio::select! {
+            // In this order: a turn can take longer than a start may.
+            biased;
+            ()=&mut ready,if !told=>{told=true;continue;}
             _=upgrade::fired(&mut watch)=>return Ok(()),
             next=feed.next()=>{next.context("set watch ended")??;}
             next=rules.next()=>{next.context("rules watch ended")??;}
         }
         let (p, _) = Plan::load(h.as_ref()).await?;
+        // Each turn without an order for this host saves the report.
+        let held = |unit: &str| cfg.units.contains_key(unit);
+        store.host.forget_left(held, &options.host, &p);
         let turn = store.turn(&p, options, &schemas, |unit| {
             cfg.units.get(unit).map(|local| local as &dyn Helper)
         });
@@ -267,6 +339,8 @@ struct Deployer<'a, 'h> {
     store: &'a mut Store<'h>,
     record: Record,
     local: &'a dyn Helper,
+    /// For a roll of deploy itself.
+    marker: Option<Marker>,
     flight: &'a Flight,
     /// The service ended it while this host was gone: give it up.
     ended: bool,
@@ -335,6 +409,10 @@ impl Deployer<'_, '_> {
         }
         self.record.since_us = now;
         self.record.state = state;
+        // Before the save: a crash between the two must not undo a roll that is over.
+        if let (State::Idle | State::Broken, Some(marker)) = (state, &self.marker) {
+            marker.remove();
+        }
         self.save().await
     }
 
@@ -569,6 +647,13 @@ impl Deployer<'_, '_> {
             Ok(_) => {}
         }
         self.before_wait().await?;
+        if let Some(marker) = &self.marker
+            && let Err(e) = marker.write(&main.stamp())
+        {
+            return self
+                .cancel(&format!("cannot note the roll: {e}"), false)
+                .await;
+        }
         let _ = self.local.install().await;
         self.reconcile(true).await
     }
@@ -745,6 +830,14 @@ impl Deployer<'_, '_> {
                     }
                     self.before_wait().await?;
                     match self.healthy(&main).await {
+                        // The proof of an agent is that it starts. This one ends once it
+                        // sees the new file, and the new one goes on from here.
+                        Some(true) if self.marker.is_some() && !self.local.runs_here() => {
+                            if self.in_stage() < self.health_budget().max(OWN_END) {
+                                return self.save().await;
+                            }
+                            self.record.reason = Some("the new agent did not start".into());
+                        }
                         Some(true) => {
                             self.before_wait().await?;
                             self.local.settle(true).await?;
@@ -761,6 +854,20 @@ impl Deployer<'_, '_> {
                 installed,
                 previous,
             } if reverting && installed == base && previous.as_ref() == Some(&main) => {
+                return self.restore(true).await;
+            }
+            // The new agent did not start, and the service that reads the marker put this
+            // version back.
+            Inspection::Complete {
+                installed,
+                previous,
+            } if self.marker.is_some()
+                && self.record.state == State::Verifying
+                && installed == base
+                && previous.as_ref() == Some(&main) =>
+            {
+                self.record.reason = Some("the new agent did not start".into());
+                self.mark_failed();
                 return self.restore(true).await;
             }
             Inspection::Complete { installed, .. }

@@ -19,9 +19,9 @@ senders = ["bridge", "lander", "release", "operator"]
 
 [[request]]
 name = "req.builder.again"
-senders = ["coordinator", "deploy", "bridge", "operator"]
+senders = ["coordinator", "deploy", "bridge", "owner", "operator"]
 roles = ["controller"]
-note = "the coordinator by rule; deploy for a build it waits for"
+note = "the coordinator by rule; deploy for a build it waits for; owner by the table of powers or at the owner's tap"
 
 [[request]]
 name = "req.builder.log"

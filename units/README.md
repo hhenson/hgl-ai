@@ -64,8 +64,9 @@ and files.
    "Open" list holds what its reader could not settle from the card: the designer
    answers it on the issue before the unit starts.
 
-The rules of `AGENTS.md` on real time, sleeps, polling and time-outs in tests hold for
-v3 by review until `checks` counts them. v2's counts read `crates/` only, and
+`checks change` counts sleeps, polling loops and time-outs in the test code of the units
+and the kit (`test-sleeps`, `units/checks/README.md`); the rules of `AGENTS.md` on real
+time and real processes in tests hold for v3 by review. v2's counts read `crates/` only, and
 `structure`'s count of `FakeGh` and `deployment-literals` leave the three v3
 directories out: `checks` takes the second over (`literals`) and the first stays open.
 
@@ -84,7 +85,7 @@ refuses every other path (hgl-ai#3546, hgl-ai#3591):
 | `recipe.toml`, `tests.toml` | v2 lands them | added to the list |
 | `ci/v3-*` | v2 lands them | they go with v2 |
 | `.gitignore`, `.gitattributes`, `LICENSE` | v2 lands them | added to the list |
-| `.cargo/`, `clippy.toml` | v2 lands them | **never in the list** |
+| `.cargo/`, `clippy.toml`, `rust-toolchain.toml` | v2 lands them | **never in the list** |
 | the rest, such as `crates/`, `recipes/`, `packaging/`, the root `Cargo.toml` | v2 lands them | they go with v2, or the change that keeps one names its gate |
 
 - **An entry is a prefix** (`file.lander.landing.v1`), also one that names a file:
@@ -104,10 +105,11 @@ refuses every other path (hgl-ai#3546, hgl-ai#3591):
   counts are of `crates/` and go with v2. The change that retires v2 first moves its rule on
   Python, Ruby and Perl files and `scratch-prototypes/` to `units/checks`.
 
-Cargo and Clippy search the parent directories, so `.cargo/` and `clippy.toml` reach the
-build of every unit, and the gate of `repository` builds no unit's change. The change that
-retires v2 removes them. What a unit still needs of them moves into that unit or `kit/`
-first.
+Cargo, Clippy and rustup search the parent directories, so `.cargo/`, `clippy.toml` and
+`rust-toolchain.toml` reach the build of every unit, and the gate of `repository` builds no
+unit's change. The change that retires v2 removes them, except the toolchain file, for
+which it names its gate. What a unit still needs of the others moves into that unit or
+`kit/` first.
 
 ## What the gate runs
 
@@ -118,7 +120,9 @@ are left out. Each target that is left out is named, and so is the step that gat
 it.
 
 - **The change:** rule 1. The change that adds the script is exempt. A change to
-  `ci/v3-*` gates every target.
+  `ci/v3-*` or `rust-toolchain.toml` gates every target.
+- **The compiler:** where the tree has `rust-toolchain.toml`, the run states the `rustc` in
+  force and refuses one that is not of the series that the file names (hgl-ai#3907).
 - **Lock files:** rule 3, for each package that the run gates, by
   `hgl-ai-ci v3-locks`. A lock is read as v2's `cargo_gaps` reads one: each entry
   has a name and a version, and one with a `source` must be in the root lock with

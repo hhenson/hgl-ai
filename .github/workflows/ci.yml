@@ -22,7 +22,8 @@ env:
   CARGO_PROFILE_DEV_DEBUG: 0
   # One toolchain for every job, so a new stable release does not change the
   # lints under a pull request. The workspace's rust-version is the minimum.
-  RUST_TOOLCHAIN: 1.98.1
+  # As rust-toolchain.toml names it; quoted, or YAML reads the number 1.1.
+  RUST_TOOLCHAIN: "1.100"
   # The console's telemetry page (crates/console/web) builds with this Node.
   NODE_VERSION: 22.22.1
 

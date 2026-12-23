@@ -1,0 +1,13 @@
+{
+  "ways": {
+    "short-first": {
+      "text": "Short: the decision first, then the reason.",
+      "roles": [
+        "deputy",
+        "architect"
+      ],
+      "thread": "the chat",
+      "at": "20261223T160000Z"
+    }
+  }
+}

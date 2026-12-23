@@ -3,6 +3,7 @@
 mod launch;
 pub(crate) mod mac;
 mod pins;
+mod program;
 use crate::{
     files,
     managed::Managed,
@@ -102,6 +103,9 @@ pub struct Limits {
     pub store_warn_percent: u32,
     #[serde(skip_serializing_if = "is_store_fail")]
     pub store_fail_percent: u32,
+    /// Of the services that `install pair` writes.
+    #[serde(skip_serializing_if = "crate::pair::Limits::is_default")]
+    pub pair: crate::pair::Limits,
 }
 const LIMITS: Limits = Limits {
     adaptor_seconds: 300,
@@ -111,6 +115,7 @@ const LIMITS: Limits = Limits {
     program_mib: 512,
     store_warn_percent: 60,
     store_fail_percent: 85,
+    pair: crate::pair::Limits::DEFAULT,
 };
 fn is_command(seconds: &u32) -> bool {
     *seconds == LIMITS.command_seconds
@@ -141,6 +146,7 @@ struct Figures {
     program_mib: Option<u32>,
     store_warn_percent: Option<u32>,
     store_fail_percent: Option<u32>,
+    pair: Option<crate::pair::Figures>,
 }
 impl Figures {
     fn any(self) -> bool {
@@ -153,7 +159,7 @@ impl Figures {
             self.store_warn_percent,
             self.store_fail_percent,
         ];
-        figures.iter().any(Option::is_some)
+        figures.iter().any(Option::is_some) || self.pair.is_some()
     }
 
     fn over(self, now: Limits, role: Role) -> Result<Limits> {
@@ -163,8 +169,8 @@ impl Figures {
             self.store_fail_percent,
         ];
         ensure!(
-            role == Role::Hub || hubs.iter().all(Option::is_none),
-            "limits.health_seconds, limits.store_warn_percent and limits.store_fail_percent act on the hub's host alone"
+            role == Role::Hub || (hubs.iter().all(Option::is_none) && self.pair.is_none()),
+            "limits.health_seconds, limits.store_warn_percent, limits.store_fail_percent and limits.pair act on the hub's host alone"
         );
         let limits = Limits {
             adaptor_seconds: self.adaptor_seconds.unwrap_or(now.adaptor_seconds),
@@ -174,6 +180,7 @@ impl Figures {
             program_mib: self.program_mib.unwrap_or(now.program_mib),
             store_warn_percent: self.store_warn_percent.unwrap_or(now.store_warn_percent),
             store_fail_percent: self.store_fail_percent.unwrap_or(now.store_fail_percent),
+            pair: self.pair.map_or(now.pair, |pair| pair.over(now.pair)),
         };
         limits.validate()?;
         Ok(limits)
@@ -219,7 +226,7 @@ impl Limits {
             1 <= warn && warn < fail && fail <= 100,
             "limits.store_warn_percent ({warn}) must be at least 1 and below limits.store_fail_percent ({fail}), which is at most 100"
         );
-        Ok(())
+        self.pair.validate()
     }
 
     /// The time that a probe gives cap. The rest is cap's own, to end the step.
@@ -403,6 +410,11 @@ fn image(path: &Path, limit: Option<u32>) -> Result<Vec<u8>> {
     file.take(m.len() + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 == m.len(), "program changed");
     Ok(bytes)
+}
+
+/// A program that stage put into this home.
+pub fn installed_program(path: &Path) -> Result<Vec<u8>> {
+    image(path, None)
 }
 
 // single_user/files.rs put_file, with the bootstrap's rename-no-replace
@@ -1286,6 +1298,11 @@ impl Host {
         // A restart half way would join the old program to the new settings.
         let [programs, tables] = ready.replaced(self);
         for app in &programs {
+            ensure!(
+                self.role != Role::Hub || !crate::pair::in_use(&self.home, app),
+                "{app} runs as a pair, and deploy rolls its program. Leave it out of this stage. For other settings alone name the program that is staged: {}",
+                self.base.join("services/bin").join(app).display()
+            );
             let how = if self.role == Role::Hub {
                 format!("systemctl --user stop hgl-v3-{app}.service")
             } else {
@@ -1358,6 +1375,7 @@ mod tests {
             program_mib: 64,
             store_warn_percent: 70,
             store_fail_percent: 90,
+            ..first
         };
         assert_eq!(own, wanted);
         assert_eq!(

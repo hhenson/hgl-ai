@@ -23,6 +23,7 @@ use crate::{
     finding::{Finding, Report},
     options::Options,
     source::Input,
+    test_sleeps,
 };
 
 /// The targets that are no unit: a caller names one where it names a unit, so no
@@ -154,6 +155,14 @@ pub fn check(input: &Input) -> Result<Report> {
             paths[0],
             format!("units/{unit}: {why}"),
         ));
+    }
+    // Before the batch's members, which return early: the sum of a batch keeps it too.
+    if let Some(base) = &input.base {
+        report.extend(test_sleeps::check(
+            input.head.as_ref(),
+            base.as_ref(),
+            &diff,
+        )?);
     }
     // A batch may cross areas where each member alone keeps the rule (hgl-ai#3075), and
     // each must keep it, also where the members' sum does. A request gives trees and no

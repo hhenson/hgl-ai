@@ -7,16 +7,18 @@ use crate::{
     count::Counted,
     evidence::{Target, complete_originals},
     git::{GitWorkspace, full_head},
-    history::{History, View, is_fact},
+    history::{History, Remade, View, is_fact},
     hygiene,
-    journal::{Asked, Gate, GateUnit, Journal, Work, platforms},
+    journal::{Asked, Gate, GateUnit, Journal, Works},
     landing::{MAIN, Remotes, Staged, pull_ref},
+    loss::{self, Lost},
     plan::{self, State, Told},
     queue::{LandAsk, NotNow, Withdrawal, public_key},
     redact::redact,
+    required::Source,
     risk, schema,
     settings::{Figures, Live, Settings, seconds},
-    standing::{End, Standing, Unmet, blocked, on, refused},
+    standing::{End, Standing, Unmet, blocked, of_target, on, refused},
     visits::{self, Visits},
 };
 use anyhow::{Context, Result, ensure};
@@ -31,7 +33,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, Notify, watch};
 
 const CLOSED: &str = "override merge stays closed until the forge verifies the pull request \
                       head as it accepts a landing (hgl-ai#2962)";
@@ -108,13 +110,15 @@ const UNFENCED: &str = "the forge holds no unused mark, so no attempt can start"
 struct Judged {
     standing: Standing,
     main: Option<String>,
-    unit: Option<GateUnit>,
+    /// All that the change has to prove, the changed target first.
+    targets: Vec<GateUnit>,
     staged: Option<Staged>,
-    scope: String,
+    /// The paths that the change can have.
+    scope: Vec<String>,
     /// The owner's rows that chose the unit.
     rows: Value,
-    work: BTreeMap<String, Work>,
-    /// Gate requests still to send, by platform.
+    work: Works,
+    /// Gate requests still to send, one for each target and platform.
     open: Vec<Draft>,
     /// Why the builder did not take the last one, while the next is not due.
     held: Option<String>,
@@ -126,7 +130,7 @@ struct Judged {
 impl Judged {
     fn status(&self, ask: &LandAsk, place: (usize, usize)) -> Result<Value> {
         let main = self.main.as_deref();
-        let body = self.standing.status(ask, main, self.unit.as_ref(), place);
+        let body = self.standing.status(ask, main, &self.targets, place);
         ensure!(
             schema::accepts("evt.lander.status.v1", &body),
             "invalid land status"
@@ -152,6 +156,8 @@ pub struct Lander {
     settings: Live,
     holder: String,
     history: Mutex<History>,
+    /// EVT was made again. The next start begins a copy of the new one.
+    remade: Notify,
     repos: std::sync::Mutex<BTreeMap<String, Arc<Repo>>>,
     trouble: std::sync::Mutex<BTreeMap<String, String>>,
     /// The leases held, each with its length in seconds.
@@ -198,8 +204,8 @@ fn no(e: &anyhow::Error) -> Reply {
 
 /// Only the coordinator asks by itself. Everybody else who can ask brings the
 /// word of a person, and that is the way to admit a dropped head again.
-const DROPPED: &str = "an operator dropped this head: only the console, Slack or the operator can \
-                       ask for it again, until it is pushed anew";
+const DROPPED: &str = "an operator dropped this head: only the owner or the operator can ask for \
+                       it again, until it is pushed anew";
 
 fn wrong_task(task: u64) -> String {
     format!("Forge binds this pull request to task {task}")
@@ -224,7 +230,7 @@ async fn settle(
 impl Lander {
     pub async fn open(hub: Arc<dyn Hub>, site: Box<dyn Site>, settings: Live) -> Result<Arc<Self>> {
         ensure!(hub.identity() == "lander", "requires lander identity");
-        let history = History::load(hub.clone()).await?;
+        let history = History::open(hub.clone()).await?;
         // It runs all the same: the health check says so too, and a push made
         // before can still be settled.
         if let Err(why) = crate::history::same_evt(hub.as_ref(), history.made()).await {
@@ -232,6 +238,7 @@ impl Lander {
         }
         Ok(Arc::new(Self {
             history: Mutex::new(history),
+            remade: Notify::new(),
             // Envelopes carry whole seconds.
             started: Time::from_timestamp(hub.clock().now().timestamp(), 0).context("no time")?,
             hub,
@@ -373,7 +380,10 @@ impl Lander {
             landing["github"]["gate"].get(repo).is_some(),
             "no landing settings for this repository"
         );
-        let task = self.history.lock().await.task_of(repo, pr).await;
+        let (task, made) = {
+            let mut history = self.history.lock().await;
+            (history.task_of(repo, pr).await, history.made())
+        };
         let task = task.context(NotNow("the lander cannot read its evidence"))?;
         if let Some(task) = task
             && task != about.issue.unwrap_or(pr)
@@ -391,7 +401,7 @@ impl Lander {
                 if msg.env.sender == "coordinator" && journal.taken(msg).await?.is_none() {
                     let head = about.head.as_deref().unwrap_or_default();
                     let task = about.issue.unwrap_or(pr);
-                    if let Some(after) = journal.dropped_at(pr, task, head).await? {
+                    if let Some(after) = journal.dropped_at(pr, task, head, made).await? {
                         let back = self.came_back((repo, pr, head), after).await?;
                         ensure!(back, DROPPED);
                     }
@@ -488,8 +498,8 @@ impl Lander {
         let (ask, action) = loop {
             let tried = async {
                 let journal = self.journal(&mut slot, repo, &s.figures).await?;
-                let tail = self.hub.events_tail().await?.seq;
-                journal.drop_ask(&req.env.id, &json!(ov.item), tail).await
+                let tail = self.hub.stream_state("evt.>").await?;
+                journal.drop_ask(&req.env.id, &json!(ov.item), &tail).await
             }
             .await;
             match tried {
@@ -535,8 +545,51 @@ impl Lander {
         Ok(names)
     }
 
-    /// One loop for each repository. It ends only with an error.
+    /// It ends only with an error, as where EVT was made again: this run holds
+    /// places of the old one in many hands. The two are polled side by side: a
+    /// loop can be next in line for the history that the watch waits for.
     pub async fn work(&self) -> Result<()> {
+        tokio::select! {
+            biased;
+            ended = self.watch_evt() => ended,
+            ended = self.serve() => ended,
+        }
+    }
+
+    /// Ends once EVT was made again. What a start could not save of the
+    /// bridge's stream is tried again here, before there is a loss.
+    async fn watch_evt(&self) -> Result<()> {
+        loop {
+            if let Err(e) = self.same_evt().await
+                && e.is::<Remade>()
+            {
+                return Err(e);
+            }
+            self.save_seats().await;
+            let figures = self.settings.current().figures;
+            let again = self.now() + seconds(figures.recheck_seconds);
+            let clock = self.hub.clock();
+            tokio::select! {
+                () = self.remade.notified() => {}
+                () = clock.until(again) => {}
+            }
+        }
+    }
+
+    async fn save_seats(&self) {
+        let lacks = self.history.lock().await.lacks_seats();
+        let Some(made) = lacks else { return };
+        let Some(seats) = crate::history::seats(self.hub.as_ref(), made).await else {
+            return;
+        };
+        if let Err(e) = self.history.lock().await.save_seats(seats).await {
+            let why = redact(&e.to_string());
+            tracing::warn!(%why, "the time of the seat documents is not saved");
+        }
+    }
+
+    /// One loop for each repository.
+    async fn serve(&self) -> Result<()> {
         let mut loops = FuturesUnordered::new();
         let mut known = BTreeSet::new();
         loop {
@@ -795,9 +848,17 @@ impl Lander {
             Err(e) => Err(format!("{e:#}")),
         };
         let asked = asked.as_ref().map_err(String::as_str);
+        let lost = self.history.lock().await.lost();
+        let turns = match lost {
+            Some(lost) => {
+                let turns = loss::turns(self.hub.as_ref(), &lost, &ask.repo, ask.task()).await?;
+                Some((lost, turns))
+            }
+            None => None,
+        };
         let (mut view, task) = {
             let mut history = self.history.lock().await;
-            let view = history.view(target, issues).await?;
+            let view = history.view_past(target, issues, turns.as_ref()).await?;
             (view, history.task_of(&ask.repo, ask.pr).await?)
         };
         let mut judged = self.judge(lane, s, ask, asked, &view, task).await?;
@@ -869,7 +930,11 @@ impl Lander {
     /// The copy of the events is of the EVT that the hub has now.
     async fn same_evt(&self) -> Result<()> {
         let made = self.history.lock().await.made();
-        crate::history::same_evt(self.hub.as_ref(), made).await
+        let same = crate::history::same_evt(self.hub.as_ref(), made).await;
+        if same.as_ref().is_err_and(|e| e.is::<Remade>()) {
+            self.remade.notify_one();
+        }
+        same
     }
 
     /// The place of the status bounds what a judgement rests on. In an EVT
@@ -967,6 +1032,10 @@ impl Lander {
             j.standing.take(1, clean);
             return Ok(j);
         }
+        if let Some(why) = &view.unproved {
+            j.standing.take::<()>(1, Err(on(1, why.as_str())));
+            return Ok(j);
+        }
         let target = Target {
             repo: &ask.repo,
             issue: ask.task(),
@@ -984,28 +1053,29 @@ impl Lander {
         let Some((unit, file)) = j.standing.take(1, chosen) else {
             return Ok(j);
         };
-        j.scope = match unit.as_str() {
-            plan::REPOSITORY => crate::tier::WHOLE.into(),
-            unit => plan::directory(unit),
-        };
         j.rows = plan::rows(&file, &ask.repo).clone();
-        let named = platforms(&file, &ask.repo, &unit);
-        let gate = match named {
-            Ok(platforms) => {
-                j.unit = Some(GateUnit {
-                    unit: unit.clone(),
-                    platforms,
-                });
+        j.scope = plan::scope(&unit, &j.rows);
+        let source = Source {
+            ws,
+            file: &file,
+            repo: &ask.repo,
+            staged: &staged,
+            checks: s.checks.as_deref(),
+        };
+        let gate = match Box::pin(source.targets(&unit)).await {
+            Ok(targets) => {
+                j.targets = targets;
                 self.gate(lane, ask, asked, view, &staged, &mut j).await
             }
             Err(e) => Err(e),
         };
+        let scope: Vec<_> = j.scope.iter().map(String::as_str).collect();
         let judge = Gate {
             asked,
             events: &view.events,
             passed: &view.passed,
             settings: &s.landing,
-            scope: &[&j.scope],
+            scope: &scope,
             full_repo: &s.full(&ask.repo),
             issues: &view.issues,
             risk_wait: seconds(s.figures.risk_seconds),
@@ -1013,6 +1083,7 @@ impl Lander {
             limits: s.figures.review(),
             unit: &unit,
             rows: Some(&j.rows),
+            checks: s.checks.as_deref(),
             work: &j.work,
             revoked: &|_, _| false,
             news: &|| false,
@@ -1034,7 +1105,8 @@ impl Lander {
         Ok(j)
     }
 
-    /// Each platform's pass into `work`, and what is still to ask for.
+    /// The pass of each target on each platform into `work`, and what is still
+    /// to ask for.
     async fn gate(
         &self,
         lane: &Lane,
@@ -1044,7 +1116,8 @@ impl Lander {
         staged: &Staged,
         j: &mut Judged,
     ) -> Result<()> {
-        let unit = j.unit.as_ref().context("missing gate unit")?;
+        let targets = j.targets.clone();
+        let changed = targets.first().context("missing gate target")?;
         let target = Target {
             repo: &ask.repo,
             issue: ask.task(),
@@ -1057,53 +1130,89 @@ impl Lander {
         let after = crate::tier::from_originals(target, &originals)?.after;
         let after = after.max(asked.map_or(0, |a| a.after));
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
-        let recipe = format!("{}:{}tests.toml", staged.merge, plan::directory(&unit.unit));
-        let recipe = remotes.ws.run_checked(&["show", &recipe], None, None).await;
-        let recipe = recipe.ok().context("missing tests.toml in the merge")?;
+        let files: Vec<_> = targets
+            .iter()
+            .map(|t| plan::tests_file(&ask.repo, &t.unit, staged))
+            .collect();
+        let recipes = remotes.ws.texts(&files).await?;
         // Without it no pass of a whole repository counts, so none is asked for.
-        let change = match unit.unit.as_str() {
+        let change = match changed.unit.as_str() {
             plan::REPOSITORY => Some(Change::read(&remotes.ws, staged).await?),
             _ => None,
         };
-        let gate = plan::Gate {
-            ask,
-            staged,
-            unit: &unit.unit,
-            test_recipe: plan::recipe_rev(recipe.as_bytes()),
-            change: change.as_ref(),
-            originals: &originals,
-            after,
-            asked: &lane.asked,
-        };
-        let past = |platform: &str| {
-            let past = gate.earlier(platform);
-            past.map_or(String::new(), |why| format!(" ({why})"))
-        };
+        let many = targets.len() > 1;
         let mut waits = Vec::new();
-        for platform in &unit.platforms {
-            match gate.state(self.hub.as_ref(), platform).await? {
-                State::Pass(work) => {
-                    j.work.insert(platform.clone(), work);
-                }
-                State::Testing(id) => {
-                    j.gating = true;
-                    waits.push(format!("{platform}: tests of {id} not in"));
-                }
-                State::Building(id) => {
-                    j.gating = true;
-                    waits.push(format!("{platform}: build {id} asked{}", past(platform)));
-                }
-                State::Held(why) => {
-                    j.gating = true;
-                    j.held = Some(why);
-                    waits.push(format!("{platform}: no build yet{}", past(platform)));
-                }
-                State::Open(request) => {
-                    j.gating = true;
-                    j.open.push(*request);
-                    waits.push(format!("{platform}: no build yet{}", past(platform)));
+        for (target, recipe) in targets.iter().zip(recipes) {
+            let unit = target.unit.as_str();
+            let recipe = recipe.with_context(|| match plan::is_area(unit) {
+                true => format!("main has no reviewed plan of the tests of {unit}"),
+                false => "missing tests.toml in the merge".into(),
+            })?;
+            let gate = plan::Gate {
+                ask,
+                staged,
+                unit,
+                test_recipe: plan::recipe_rev(recipe.as_bytes()),
+                change: change.as_ref(),
+                originals: &originals,
+                after,
+                asked: &lane.asked,
+            };
+            for platform in &target.platforms {
+                let on = match many {
+                    true => format!("{unit} {platform}"),
+                    false => platform.clone(),
+                };
+                let past = || {
+                    let past = gate.earlier(platform);
+                    past.map_or(String::new(), |why| format!(" ({why})"))
+                };
+                let state = match gate.state(self.hub.as_ref(), platform).await {
+                    Ok(state) => state,
+                    Err(e) if !many => return Err(e),
+                    Err(e) => {
+                        let e = of_target(unit, e);
+                        if e.downcast_ref::<Unmet>().is_some_and(Unmet::is_end) {
+                            return Err(e);
+                        }
+                        // The other proofs are asked for and shown all the same.
+                        waits.push(e.to_string());
+                        continue;
+                    }
+                };
+                match state {
+                    State::Pass(work) => {
+                        j.work.insert((unit.to_owned(), platform.clone()), work);
+                    }
+                    State::Testing(id) => {
+                        j.gating = true;
+                        waits.push(format!("{on}: tests of {id} not in"));
+                    }
+                    State::Building(id) => {
+                        j.gating = true;
+                        waits.push(format!("{on}: build {id} asked{}", past()));
+                    }
+                    State::Held(why) => {
+                        j.gating = true;
+                        j.held = Some(why);
+                        waits.push(format!("{on}: no build yet{}", past()));
+                    }
+                    State::Open(request) => {
+                        j.gating = true;
+                        j.open.push(*request);
+                        waits.push(format!("{on}: no build yet{}", past()));
+                    }
                 }
             }
+        }
+        if many && !waits.is_empty() {
+            // The status line can cut the list, never the count.
+            let all: usize = targets.iter().map(|t| t.platforms.len()).sum();
+            anyhow::bail!(
+                "{} of {all} proofs missing: {}",
+                waits.len(),
+                waits.join("; ")
+            );
         }
         ensure!(waits.is_empty(), "{}", waits.join("; "));
         Ok(())
@@ -1181,7 +1290,8 @@ impl Lander {
         place: (usize, usize),
     ) -> Result<Next> {
         let staged = judged.staged.take().context("nothing staged")?;
-        let unit = &judged.unit.as_ref().context("no gate unit")?.unit;
+        let unit = &judged.targets.first().context("no gate target")?.unit;
+        let scope: Vec<_> = judged.scope.iter().map(String::as_str).collect();
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
         let told = Cell::new(false);
         let held = || -> LocalBoxFuture<'_, Result<()>> {
@@ -1196,7 +1306,7 @@ impl Lander {
             events: &view.events,
             passed: &view.passed,
             settings: &s.landing,
-            scope: &[&judged.scope],
+            scope: &scope,
             full_repo: &s.full(&ask.repo),
             issues: &view.issues,
             risk_wait: seconds(s.figures.risk_seconds),
@@ -1205,6 +1315,7 @@ impl Lander {
             limits: s.figures.review(),
             unit,
             rows: Some(&judged.rows),
+            checks: s.checks.as_deref(),
             work: &judged.work,
             revoked: &|_, _| false,
             news: &|| {
@@ -1345,15 +1456,16 @@ fn over(ask: &LandAsk, view: &View, task: Option<u64>) -> Option<anyhow::Error> 
 
 /// Whether every place so far was read. The tail has no reader yet (#2649):
 /// the lander's own newest event and the next place stand for it.
-async fn caught_up(hub: &dyn Hub, history: (Time, u64, Option<(u64, u64)>), tail: u64) -> Check {
-    let (made, read, missing) = history;
+async fn caught_up(hub: &dyn Hub, history: (Time, u64, Option<Lost>), tail: u64) -> Check {
+    let (made, read, lost) = history;
     if let Err(e) = crate::history::same_evt(hub, made).await {
         let why = redact(&e.to_string());
-        return match e.is::<crate::history::Remade>() {
+        return match e.is::<Remade>() {
             true => Check::fail(
                 "evidence",
                 why,
-                "ask the architect (hgl-ai#3257). Do not reset or edit the evidence by hand",
+                "wait: the lander starts again by itself, keeps this evidence and begins anew. \
+                 Do not reset or edit it by hand",
             ),
             false => Check::warn(
                 "evidence",
@@ -1363,13 +1475,31 @@ async fn caught_up(hub: &dyn Hub, history: (Time, u64, Option<(u64, u64)>), tail
         };
     }
     let through = format!("read through EVT {read}");
-    if let Some((a, b)) = missing {
-        return Check::fail(
-            "evidence",
-            format!("{through}, without {a} to {b}: nothing lands"),
-            "unskip the message set aside there",
-        );
-    }
+    // One set aside in an EVT that is gone is refused, so do not send for it.
+    let unskip = match lost.as_ref().is_some_and(|l| !l.ranges.is_empty()) {
+        true => "unskip the message if one is set aside there. Else ",
+        false => "",
+    };
+    // A change can land past it, by the rule of `loss.rs`.
+    let without = match &lost {
+        None => None,
+        Some(lost) => match loss::same_seats(hub, lost).await {
+            Ok(Ok(())) => Some(format!(
+                "{lost} is lost: a change lands only if each turn that could write it began later"
+            )),
+            Ok(Err(why)) => {
+                return Check::fail(
+                    "evidence",
+                    format!("{through}. {lost} is lost, and {why}: nothing lands"),
+                    format!("{unskip}ask the architect"),
+                );
+            }
+            Err(e) => Some(format!(
+                "{lost} is lost, and it is not known whether anything lands: {}",
+                redact(&e.to_string())
+            )),
+        },
+    };
     let next = hub.read_at(&Place::new(hub::EVENTS, read + 1)).await;
     let behind = match next {
         Err(e) => Some(format!("{through}, the next place is unread: {e}")),
@@ -1378,9 +1508,17 @@ async fn caught_up(hub: &dyn Hub, history: (Time, u64, Option<(u64, u64)>), tail
         Ok(None) if read < tail => Some(format!("{through} of at least {tail}")),
         Ok(None) => None,
     };
-    match behind {
-        None => Check::ok("evidence", format!("{through}, the newest place")),
-        Some(line) => Check::warn(
+    match (behind, without) {
+        (None, None) => Check::ok("evidence", format!("{through}, the newest place")),
+        (behind, Some(without)) => {
+            let line = behind.unwrap_or_else(|| format!("{through}, the newest place"));
+            Check::warn(
+                "evidence",
+                redact(&format!("{line}. {without}")),
+                format!("{unskip}a change from before that needs a new task and pull request"),
+            )
+        }
+        (Some(line), None) => Check::warn(
             "evidence",
             redact(&line),
             "wait for it to catch up. If the place stays, see the health of its message",
@@ -1402,8 +1540,7 @@ impl Unit for Front {
         }];
         let history = {
             let history = lander.history.lock().await;
-            let missing = history.missing().first().copied();
-            (history.made(), history.through(), missing)
+            (history.made(), history.through(), history.lost())
         };
         let tail = lander.tail.load(Ordering::Relaxed);
         checks.push(caught_up(lander.hub.as_ref(), history, tail).await);
@@ -1448,13 +1585,22 @@ impl Unit for Front {
                 }
             }
         }
+        // The hub's reader goes on in an EVT made again. Taken into this copy, or
+        // acknowledged, its event would be missing from the next one.
+        if let Err(e) = lander.same_evt().await {
+            return Handled::Stuck(redact(&e.to_string()));
+        }
         let bytes = lander.settings.current().figures.page_bytes;
         let mut history = lander.history.lock().await;
         let mut taken = history.take(msg, bytes).await;
         if taken.is_err() {
             // Another instance wrote first, or the write's outcome is lost.
             match History::load(lander.hub.clone()).await {
-                Ok(saved) => *history = saved,
+                Ok(saved) if saved.made() == history.made() => *history = saved,
+                Ok(_) => {
+                    lander.remade.notify_one();
+                    return Handled::Stuck("another lander began a new copy of the events".into());
+                }
                 Err(e) => return Handled::Stuck(redact(&e.to_string())),
             }
             taken = history.take(msg, bytes).await;

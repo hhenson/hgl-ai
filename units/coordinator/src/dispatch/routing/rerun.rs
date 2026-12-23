@@ -29,6 +29,9 @@ pub(in crate::dispatch) struct Rerun {
     reason: String,
     /// How often it was asked for again.
     done: usize,
+    /// A request for the next try went out, and no reply has counted it yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    sent: bool,
     next: Next,
 }
 
@@ -70,6 +73,18 @@ impl Rerun {
             })
     }
 
+    /// The tries so far, with one whose reply did not come in time.
+    fn tries(&self) -> usize {
+        self.done + usize::from(self.sent)
+    }
+
+    /// It runs again. A request of ours counts as a try, answered or not.
+    fn runs(&mut self) {
+        self.done = self.tries();
+        self.sent = false;
+        self.next = Next::Runs;
+    }
+
     /// Tell the controller, and ask no more.
     fn give_up(&mut self, why: &str, to: Option<Seat>, tuning: &Tuning) -> Report {
         self.next = Next::Told;
@@ -96,7 +111,7 @@ enum Wait {
     Stands,
     /// The worker no longer waits for it, or somebody asked for it again.
     Over,
-    /// State has yet to fold the event, or shows another wait first.
+    /// State has yet to fold the event.
     Hidden,
 }
 
@@ -121,7 +136,8 @@ impl Dispatch {
             }
             // After the last word to the controller, only a hand began it.
             if !matches!(r.next, Next::Told) {
-                done = r.done;
+                // It can end again before its late start was seen.
+                done = r.tries();
             }
             row.reruns.remove(old);
         }
@@ -137,6 +153,7 @@ impl Dispatch {
             head: work.head,
             reason: single_line(&work.reason, tuning.lander_text_bytes),
             done,
+            sent: false,
             next: Next::Told,
             ask: work.ask,
         };
@@ -217,7 +234,7 @@ impl Dispatch {
             Wait::Stands => (),
             Wait::Hidden => return Ok(Some(Later::Record(due()))),
             Wait::Over => {
-                j.row.reruns[i].next = Next::Runs;
+                j.row.reruns[i].runs();
                 *rev = j.save(hub, Some(*rev)).await?;
                 return Ok(None);
             }
@@ -225,10 +242,15 @@ impl Dispatch {
         if let Some(at) = again::quiet(&RUN, hub).await? {
             return Ok(Some(Later::Held(at)));
         }
+        // Saved first: the builder or the tester can take it after our wait.
+        if !j.row.reruns[i].sent {
+            j.row.reruns[i].sent = true;
+            *rev = j.save(hub, Some(*rev)).await?;
+        }
         let sent = clock.now();
         let valid = chrono::Duration::seconds(tuning.land_valid_seconds as i64);
         let wait = std::time::Duration::from_secs(tuning.land_ask_seconds as u64);
-        let request = r.request();
+        let request = j.row.reruns[i].request();
         let id = request.id.clone();
         let answer = tokio::select! {
             biased;
@@ -242,9 +264,7 @@ impl Dispatch {
         ensure!(Some(reply_id) == id, "reply to another request");
         match reply.state {
             State::Done | State::Accepted => {
-                let r = &mut j.row.reruns[i];
-                r.done += 1;
-                r.next = Next::Runs;
+                j.row.reruns[i].runs();
             }
             // It answers an earlier try. The one just sent can still be taken.
             State::Refused if reply.reason.as_deref() == Some(LATE) => {
@@ -268,48 +288,62 @@ impl Dispatch {
 }
 
 impl Rerun {
-    /// Whether the worker still waits for this very work. State shows a wait
-    /// until a result comes, so a new try that runs is in its record alone.
+    /// Whether the worker still waits for this very work. State shows one wait
+    /// of a seat, the newest that was not run, and shows it until a result
+    /// comes. So another wait there says nothing of this one, and a new try
+    /// that runs is in its record alone.
     async fn wait(&self, hub: &dyn Hub) -> Result<Wait> {
         let seat = self.worker.seat().key().map_err(anyhow::Error::msg)?;
-        let Some(doc) = hub.doc_get(&format!("doc.state.seat.{seat}")).await? else {
-            return Ok(Wait::Hidden);
-        };
-        let folded = doc.value["folded"]["place"].as_u64();
-        if folded.is_none_or(|place| place < self.trigger) {
-            return Ok(Wait::Hidden);
-        }
-        let waits = &doc.value["waits"];
-        if waits["result"] != "not-run" {
+        let doc = hub.doc_get(&format!("doc.state.seat.{seat}")).await?;
+        let folded = doc.filter(|doc| {
+            let place = doc.value["folded"]["place"].as_u64();
+            place.is_some_and(|place| place >= self.trigger)
+        });
+        if let Some(doc) = &folded
+            && doc.value["waits"]["result"] != "not-run"
+        {
             return Ok(Wait::Over);
         }
-        if waits[if self.test { "run_id" } else { "build_id" }] != self.id {
-            return Ok(Wait::Hidden);
+        if self.replaced(hub).await? {
+            return Ok(Wait::Over);
         }
-        let prefix = if self.test {
-            "doc.tester.run."
+        Ok(folded.map_or(Wait::Hidden, |_| Wait::Stands))
+    }
+
+    /// Whether the same ask has newer work on record: the same again, or for a
+    /// test run a newer build, whose own tests follow it.
+    async fn replaced(&self, hub: &dyn Hub) -> Result<bool> {
+        const BUILDS: &str = "doc.builder.build.";
+        const RUNS: &str = "doc.tester.run.";
+        let prefixes: &[&str] = if self.test {
+            &[RUNS, BUILDS]
         } else {
-            "doc.builder.build."
+            &[BUILDS]
         };
-        for key in hub.doc_keys(prefix).await? {
-            // An ID starts with the second in which it was made.
-            let id = key.strip_prefix(prefix).unwrap_or_default();
-            let newer = id != self.id && id.get(..15) >= self.id.get(..15);
-            if !newer {
-                continue;
-            }
-            let Some(doc) = hub.doc_get(&key).await? else {
-                continue;
-            };
-            let asked = &doc.value["asked"];
-            let ask = [&asked["request"]["env"]["id"], &asked["event"]["ask"]];
-            if ask
-                .iter()
-                .any(|id| id.is_string() && id.as_str() == self.ask.as_deref())
-            {
-                return Ok(Wait::Over);
+        for &prefix in prefixes {
+            let same_kind = self.test == (prefix == RUNS);
+            for key in hub.doc_keys(prefix).await? {
+                // An ID starts with the second in which it was made. A build of
+                // the run's own second can be the one that it tests.
+                let id = key.strip_prefix(prefix).unwrap_or_default();
+                let (made, ours) = (id.get(..15), self.id.get(..15));
+                let newer = made > ours || (same_kind && made == ours && id != self.id);
+                if !newer {
+                    continue;
+                }
+                let Some(doc) = hub.doc_get(&key).await? else {
+                    continue;
+                };
+                let asked = &doc.value["asked"];
+                let ask = [&asked["request"]["env"]["id"], &asked["event"]["ask"]];
+                if ask
+                    .iter()
+                    .any(|id| id.is_string() && id.as_str() == self.ask.as_deref())
+                {
+                    return Ok(true);
+                }
             }
         }
-        Ok(Wait::Stands)
+        Ok(false)
     }
 }

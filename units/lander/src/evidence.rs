@@ -30,7 +30,8 @@ pub(crate) fn originals(events: &[Message]) -> Result<Vec<&Message>, String> {
     ordered_originals(events, None)
 }
 
-/// Places read from EVT that hold nothing about the change judged.
+/// Places of EVT that hold nothing about the change judged: read, or lost and
+/// proved to be from before it (`loss.rs`).
 pub type Passed = [std::ops::RangeInclusive<u64>];
 
 /// A tier check rebuilds label history from the whole EVT prefix: each place
@@ -99,7 +100,7 @@ fn ordered_originals<'a>(
     Ok(first)
 }
 
-fn bridge(m: &Message, kind: &str) -> bool {
+pub(crate) fn bridge(m: &Message, kind: &str) -> bool {
     m.place.stream == hub::EVENTS
         && m.place.seq > 0
         && m.env.kind == kind
@@ -149,6 +150,8 @@ pub struct Checked<'a> {
     pub(crate) target: Target<'a>,
     pub change: Change,
     pub receipts: Vec<Receipt>,
+    /// Those that cannot be the final review (`contract_read::early`).
+    pub(crate) early: BTreeSet<u64>,
     excluded: Excluded,
 }
 
@@ -616,6 +619,7 @@ impl<'a> Checked<'a> {
             target: t,
             change,
             receipts,
+            early: BTreeSet::new(),
             excluded: reviews.excluded,
         }
     }

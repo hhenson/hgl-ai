@@ -1,0 +1,27 @@
+{
+  "args": [
+    "rule",
+    "--thread",
+    "c-39640001",
+    "--sentence",
+    "Work on eight tasks at once, until now six.",
+    "--key",
+    "tasks_in_hand",
+    "--value",
+    "8",
+    "--reason",
+    "More tasks at once.",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "id": "prop-3964-rule",
+    "act": "rule",
+    "state": "proposed",
+    "shows": {
+      "key": "tasks_in_hand",
+      "now": 6,
+      "then": 8
+    }
+  }
+}
