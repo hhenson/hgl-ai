@@ -472,7 +472,7 @@ pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
                 "running without a staged program",
                 "stop its launchd job",
             ),
-            (Local::Unsure, _) => {
+            (Local::Unsure | Local::Failed, _) => {
                 let why = match (job, asked) {
                     (_, None) => "its queue cannot be read",
                     (Job::Active, _) => "running without a request in its queue",

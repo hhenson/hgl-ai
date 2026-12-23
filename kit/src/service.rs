@@ -3,7 +3,8 @@
 //! (`skip`, `unskip`). Keeps `doc.<unit>.aside.<id>`, publishes `evt.<unit>.override`
 //! and records each override once for its id in `doc.<unit>.override.<id>`. Its first
 //! write for an override, before anything is done, is `doc.<unit>.override-claim.<id>`.
-//! While it runs it writes `doc.<unit>.alive.<host>` (`alive`).
+//! While it runs it writes `doc.<unit>.alive.<host>` (`alive`). It tells systemd once it is
+//! ready (`ready`).
 //!
 //! A message that the unit cannot get past stays where it is and is tried again on the
 //! hub's clock, so nothing behind it is lost; `skip` sets it aside (v2's dead-letter
@@ -11,6 +12,7 @@
 //! on. The build stamp, the start time and the stop between units of work are v2's
 //! (`crates/bus/src/upgrade.rs`).
 
+use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,6 +34,9 @@ use crate::way::{
 };
 
 mod alive;
+mod ready;
+
+pub(crate) use ready::take_socket;
 
 /// Deploy builds supply the full commit. Cargo tracks this input without consulting Git.
 pub const BUILD_COMMIT: Option<&str> = {
@@ -225,6 +230,7 @@ pub struct Service {
     retry: chrono::Duration,
     history: usize,
     host_file: Option<PathBuf>,
+    notify: Option<OsString>,
 }
 
 impl Service {
@@ -243,6 +249,7 @@ impl Service {
             retry: chrono::Duration::seconds(30),
             history: 1024,
             host_file: settings::process_path().ok(),
+            notify: ready::socket(),
         }
     }
 
@@ -306,6 +313,13 @@ impl Service {
         self
     }
 
+    /// The socket of the service manager, in place of the process's own `NOTIFY_SOCKET`. It
+    /// gets `READY=1` once the service takes its requests and no check of its health fails.
+    pub fn notify_socket(mut self, name: &OsStr) -> Self {
+        self.notify = Some(name.to_owned());
+        self
+    }
+
     /// Take the requests, publish `up` and run until stopped or the hub's streams end.
     pub async fn start<U: Unit>(self, unit: U) -> Result<Running> {
         let ctx = Ctx {
@@ -346,6 +360,9 @@ impl Service {
         let gate = Arc::new(Quiesce::default());
         let trouble = alive::Trouble::default();
         let hub = self.hub.clone();
+        let now = hub.clock().now();
+        let file = self.host_file.clone();
+        let ready = self.notify.map(|to| ready::Ready::new(to, file, now));
         let beats = alive::start(&self.unit, &up, hub, self.host_file, trouble.clone());
         let runner = Runner {
             ctx,
@@ -359,6 +376,7 @@ impl Service {
             status,
             gate: gate.clone(),
             alive: trouble,
+            ready,
         };
         let task = tokio::spawn(async move {
             let stop = async {
@@ -542,6 +560,8 @@ struct Runner<U> {
     status: watch::Sender<Status>,
     gate: Arc<Quiesce>,
     alive: alive::Trouble,
+    /// The service manager is still to be told that the unit is ready.
+    ready: Option<ready::Ready>,
 }
 
 /// Remember the first choice even if the shared delivery comes again to a
@@ -574,6 +594,18 @@ impl<U: Unit> Runner<U> {
         let clock = self.ctx.hub.clock();
         let gate = self.gate.clone();
         loop {
+            // First, and before any message: one may take the unit hours.
+            if self.ready.as_ref().is_some_and(|r| r.again <= clock.now()) {
+                let _unit = gate.unit().await;
+                self.tell_ready().await;
+            }
+            let notice = self.ready.as_ref().map(|r| r.again);
+            let notice = async {
+                match notice {
+                    Some(t) => clock.until(t).await,
+                    None => futures::future::pending().await,
+                }
+            };
             let again = self.stuck.as_ref().map(|s| s.again);
             let retry = async {
                 match again {
@@ -606,7 +638,16 @@ impl<U: Unit> Runner<U> {
                     let Stuck { delivery, message, .. } = self.stuck.take().expect("stuck");
                     self.handle(delivery, message).await?;
                 }
+                () = notice => {}
             }
+        }
+    }
+
+    async fn tell_ready(&mut self) {
+        let checks = self.checks().await;
+        let now = self.ctx.hub.clock().now();
+        if self.ready.as_mut().is_some_and(|r| r.tell(&checks, now)) {
+            self.ready = None;
         }
     }
 
@@ -1020,6 +1061,7 @@ impl<U: Unit> Runner<U> {
         }];
         checks.extend(self.unit.checks(&self.ctx).await);
         checks.extend(self.alive.check());
+        checks.extend(self.ready.as_ref().and_then(ready::Ready::check));
         checks
     }
 

@@ -164,13 +164,23 @@ fn select(holds: &Holds, pick: &Pick) -> anyhow::Result<Vec<Hold>> {
 
 use crate::{ATTEMPTS, RULES, command::ask, edit};
 use anyhow::Context;
-use hgl_ai_kit::{Doc, Hub, clock::utc_stamp, command::Done};
+use hgl_ai_kit::{Doc, Hub, clock::utc_stamp, command::Done, hub::Revision};
 use serde_json::{Value, json};
 
 const BUSY: &str = "rules kept changing, run the command again";
 
 async fn rules(h: &dyn Hub) -> anyhow::Result<Doc> {
     h.doc_get(RULES).await?.context("missing rules")
+}
+
+/// The hold `id` as rules recorded it at `revision`: its author can differ from the
+/// request's.
+async fn stored(h: &dyn Hub, id: u64, revision: &Value) -> anyhow::Result<Hold> {
+    let revision = Revision(revision.as_u64().context("missing revision")?);
+    let doc = h.doc_get_at(RULES, revision).await?;
+    let held = edit::holds(&doc.context("missing rules revision")?.value)?.holds;
+    let hold = held.into_iter().find(|h| h.id == id);
+    hold.with_context(|| format!("no hold #{id}"))
 }
 
 /// Unset `key`. The result names the revision after it, changed or not.
@@ -273,7 +283,11 @@ pub async fn run(h: &dyn Hub, cmd: Cmd) -> anyhow::Result<Done> {
                 hold.id = hs.add(hold.clone()).map_err(anyhow::Error::msg)?;
                 let body = json!({"key":format!("{}.{}", dispatch_hold::KEY, hold.id),"value":hold,
                     "if_revision":doc.revision,"by":hold.by,"reason":hold.reason});
-                if ask(h, body).await?.get("stale").is_none() {
+                let result = ask(h, body).await?;
+                if result.get("stale").is_none() {
+                    let hold = stored(h, hold.id, &result["revision"])
+                        .await
+                        .with_context(|| format!("hold #{} is set, but not read back", hold.id))?;
                     return Ok(Done::new(json!(hold), format!("held {}", hold.describe())));
                 }
             }

@@ -1,9 +1,10 @@
 use anyhow::{Context, Result};
-use hgl_ai_deploy::{Deploy, Options, command, serve, upgrade};
+use hgl_ai_deploy::{Boot, Deploy, Options, command, serve, upgrade};
 use hgl_ai_kit::{
     UtcClock,
     clock::utc_stamp,
     hub::{cred::Credential, nats::NatsHub},
+    way::boot_id,
 };
 use std::sync::Arc;
 
@@ -47,14 +48,20 @@ async fn run(options: Options, args: &[String]) -> Result<serde_json::Value> {
             let signer =
                 Credential::read(options.signer.as_deref().context("missing signer")?)?.keypair();
             let boot = hgl_ai_kit::way::boot().context("cannot read boot")?;
-            let mut running = Deploy::new(options, signer)?.start(hub, boot).await?;
+            let mut running = Deploy::new(options, signer)?
+                .start(hub, boot, boot_id().as_deref())
+                .await?;
             let mut watch = upgrade::watch_binary();
             tokio::select! {_=upgrade::fired(&mut watch)=>running.stop().await?,_=running.wait(|_|false)=>running.join().await?,}
             std::process::exit(upgrade::EXIT_RESTART);
         }
         ["agent"] => {
             let boot = hgl_ai_kit::way::boot().context("cannot read boot")?;
-            serve(hub, &options, &utc_stamp(boot)).await?;
+            let boot = Boot {
+                at: utc_stamp(boot),
+                id: boot_id(),
+            };
+            serve(hub, &options, &boot).await?;
             std::process::exit(upgrade::EXIT_RESTART);
         }
         ["deploy", "recover", id, "--reason", reason] => {

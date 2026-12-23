@@ -1,13 +1,13 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "req.owner.answer: the owner's input to a thread, from a face (console, slack) or relayed by the operator's command line. Extracted from the console's `Answer`, `Message` and `Start` forms and its `answer`, `message`, `start` and `close` handlers (crates/console/src/threads.rs), which publish v2's owner `Body` with `validate_event` (crates/owner/src/event.rs); the body is that `Event` less the envelope's `v`, `sender` and `at`. `csrf` is the console's web check and is left out. Added: `relayed`, which the operator's command line sets and a face never does; and (#3947) `decide`, `correct`, `strike`, `record` and `model`; and (hgl-ai#3964) `accept`, `decline`, `act`, `session` and `touched_at`. An accept and an act are taken from the console with a passkey session, or from the operator, relayed; never from slack. There is no `via`: the owner unit takes it from the sender that the hub proved. For `start` the owner unit makes the c- id (v2's `start_conversation`) and the reply carries it. The reply is accepted or refused with the reason (validate_event, fold).",
+  "description": "req.owner.answer: the owner's input to a thread, from a face (console, slack) or relayed by the operator's command line. Extracted from the console's `Answer`, `Message` and `Start` forms and its `answer`, `message`, `start` and `close` handlers (crates/console/src/threads.rs), which publish v2's owner `Body` with `validate_event` (crates/owner/src/event.rs); the body is that `Event` less the envelope's `v`, `sender` and `at`. `csrf` is the console's web check and is left out. Added: `relayed`, which the operator's command line sets and a face never does; and (#3947) `decide`, `correct`, `strike`, `record` and `model`. There is no `via`: the owner unit takes it from the sender that the hub proved. For `start` the owner unit makes the c- id (v2's `start_conversation`) and the reply carries it. The reply is accepted or refused with the reason (validate_event, fold).",
   "type": "object",
   "required": [
     "type"
   ],
   "properties": {
     "id": {
-      "description": "The thread's id; absent for start and record. act: the thread it belongs to; absent, it gets one of its own.",
+      "description": "The thread's id; absent for start and record.",
       "type": "string",
       "pattern": "^[qc]-[0-9a-f]{8}$"
     },
@@ -21,12 +21,9 @@
         "decide",
         "correct",
         "strike",
-        "record",
-        "accept",
-        "decline",
-        "act"
+        "record"
       ],
-      "description": "Added (#3947): `decide` records a decision of the owner in one line, `correct` changes its line or its issue, `strike` says that it does not hold; `record` keeps words for the record only, in the thread of their day, and sends no note. Added (hgl-ai#3964): `accept` and `decline`, the owner's tap on a proposal; `act`, a plain button of a page, which counts as the tap."
+      "description": "Added (#3947): `decide` records a decision of the owner in one line, `correct` changes its line or its issue, `strike` says that it does not hold; `record` keeps words for the record only, in the thread of their day, and sends no note."
     },
     "user": {
       "description": "The signed-in user at the face; the owner as the operator names them when relayed. Optional, as v2's `Event.user`.",
@@ -128,42 +125,6 @@
     "left_out": {
       "description": "Added (#3947): record: true where pasted text was left out of the words.",
       "type": "boolean"
-    },
-    "proposal": {
-      "description": "Added (hgl-ai#3964): accept, decline: the id of the proposal in the thread.",
-      "type": "string",
-      "pattern": "^[A-Za-z0-9_-]{1,160}$"
-    },
-    "shown": {
-      "description": "Added (hgl-ai#3964): accept, for a rule: the value that the key had on the card that was tapped, `shows.now`; null where it had none. If the key has another value by now, nothing is written and the card is shown again."
-    },
-    "act": {
-      "description": "Added (hgl-ai#3964): act: the act, as evt.roles.proposed has it. `pass` and `decision` have no button.",
-      "type": "string",
-      "enum": [
-        "task",
-        "priority",
-        "rule",
-        "way",
-        "again",
-        "end_run",
-        "land",
-        "deploy"
-      ]
-    },
-    "request": {
-      "description": "Added (hgl-ai#3964): act: the request that the button is for, as evt.roles.proposed has it.",
-      "$ref": "../roles/act-request.v1.schema.json"
-    },
-    "session": {
-      "description": "Added (hgl-ai#3964): the passkey session that the tap came from, by a name that opens nothing: never its cookie or its key. Taken from the sender `console` only.",
-      "type": "string",
-      "pattern": "^[A-Za-z0-9_-]{1,160}$"
-    },
-    "touched_at": {
-      "description": "Added (hgl-ai#3964): when the owner touched the passkey anew for this tap. Taken from the sender `console` only.",
-      "type": "string",
-      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
     }
   },
   "oneOf": [
@@ -286,144 +247,6 @@
         "day",
         "body",
         "of"
-      ]
-    },
-    {
-      "properties": {
-        "type": {
-          "const": "accept"
-        }
-      },
-      "required": [
-        "id",
-        "proposal"
-      ]
-    },
-    {
-      "properties": {
-        "type": {
-          "const": "decline"
-        }
-      },
-      "required": [
-        "id",
-        "proposal"
-      ]
-    },
-    {
-      "properties": {
-        "type": {
-          "const": "act"
-        }
-      },
-      "required": [
-        "act",
-        "request"
-      ],
-      "oneOf": [
-        {
-          "properties": {
-            "act": {
-              "enum": [
-                "task",
-                "priority"
-              ]
-            },
-            "request": {
-              "properties": {
-                "kind": {
-                  "const": "req.forge.write"
-                }
-              }
-            }
-          }
-        },
-        {
-          "properties": {
-            "act": {
-              "enum": [
-                "rule",
-                "way"
-              ]
-            },
-            "request": {
-              "properties": {
-                "kind": {
-                  "const": "req.rules.set"
-                }
-              }
-            }
-          }
-        },
-        {
-          "properties": {
-            "act": {
-              "const": "again"
-            },
-            "request": {
-              "properties": {
-                "kind": {
-                  "enum": [
-                    "req.builder.again",
-                    "req.tester.again"
-                  ]
-                }
-              }
-            }
-          }
-        },
-        {
-          "properties": {
-            "act": {
-              "const": "end_run"
-            },
-            "request": {
-              "properties": {
-                "kind": {
-                  "const": "req.bridge.run"
-                }
-              }
-            }
-          }
-        },
-        {
-          "properties": {
-            "act": {
-              "const": "land"
-            },
-            "request": {
-              "properties": {
-                "kind": {
-                  "const": "req.lander.land"
-                },
-                "about": {
-                  "required": [
-                    "repo",
-                    "pr",
-                    "head"
-                  ]
-                }
-              },
-              "required": [
-                "about"
-              ]
-            }
-          }
-        },
-        {
-          "properties": {
-            "act": {
-              "const": "deploy"
-            },
-            "request": {
-              "properties": {
-                "kind": {
-                  "const": "req.deploy.roll"
-                }
-              }
-            }
-          }
-        }
       ]
     }
   ]

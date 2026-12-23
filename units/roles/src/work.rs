@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use crate::redact::single_line;
 use serde::{Deserialize, Serialize};
 
+use crate::pin::Want;
 use crate::{Result, TaskFile, TreeError, Trees};
 
 /// The work record beside `task.json`.
@@ -161,6 +162,9 @@ pub struct Journal {
     /// The commit settles the index's unmerged entries, from the files of the role's merge.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub settles: bool,
+    /// A pin updater's commit, made from its parent and never from the checkout.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pins: bool,
 }
 
 /// One unmerged path of a merge.
@@ -191,6 +195,13 @@ pub struct Stamp {
     pub seat: String,
     pub family: String,
     pub model: String,
+}
+
+impl Stamp {
+    /// The pin updater, which runs no model: its commits hold pins alone (hgl-ai#3100).
+    fn pins(&self) -> bool {
+        self.model.is_empty()
+    }
 }
 
 /// What a commit must not take (`[github] hygiene_*`, `[bridge] max_file_bytes`).
@@ -463,16 +474,15 @@ fn message(text: &str, stamp: &Stamp, file: &TaskFile) -> std::result::Result<St
     if body.is_empty() {
         return Err(Refused::Message("the message is empty".into()));
     }
+    // A pin updater runs no model, and its commit names none.
+    let model = if stamp.pins() {
+        String::new()
+    } else {
+        format!("{}: {}/{}\n", TRAILERS[1], stamp.family, stamp.model)
+    };
     Ok(format!(
-        "{body}\n\n{}: {}\n{}: {}/{}\n{}: {}#{}\n",
-        TRAILERS[0],
-        stamp.seat,
-        TRAILERS[1],
-        stamp.family,
-        stamp.model,
-        TRAILERS[2],
-        file.repo,
-        file.issue
+        "{body}\n\n{}: {}\n{model}{}: {}#{}\n",
+        TRAILERS[0], stamp.seat, TRAILERS[2], file.repo, file.issue
     ))
 }
 
@@ -567,7 +577,7 @@ impl Trees {
         rules: &Rules,
         until: Until,
     ) -> Result<std::result::Result<Done, Refused>> {
-        self.tracked_step(dir, file, text, rules, until, &mut None)
+        self.tracked_step(dir, file, (text, &[]), rules, until, &mut None)
             .await
     }
 
@@ -577,7 +587,7 @@ impl Trees {
         &self,
         dir: &Path,
         file: &TaskFile,
-        text: Option<&str>,
+        what: (Option<&str>, &[Want]),
         rules: &Rules,
         until: Until,
         committed: &mut Option<String>,
@@ -585,7 +595,7 @@ impl Trees {
         let _lock = WorkLock::take(dir, LOCK_WAIT)?;
         let mut rec = read_work(dir)?;
         let out = self
-            .step_locked(dir, file, text, rules, until, &mut rec, committed)
+            .step_locked(dir, file, what, rules, until, &mut rec, committed)
             .await;
         // A test stop is a kill: nothing after it runs.
         #[cfg(test)]
@@ -626,7 +636,7 @@ impl Trees {
         &self,
         dir: &Path,
         file: &TaskFile,
-        text: Option<&str>,
+        (text, pins): (Option<&str>, &[Want]),
         rules: &Rules,
         until: Until,
         rec: &mut WorkRecord,
@@ -733,7 +743,9 @@ impl Trees {
             return Ok(Err(Refused::Blocked(why)));
         }
         let msg = match message(
-            text.map_or_else(|| wip_message(file, &stamp.seat), str::to_string)
+            text.map(str::to_string)
+                .or_else(|| crate::pin::message(pins))
+                .unwrap_or_else(|| wip_message(file, &stamp.seat))
                 .as_str(),
             &stamp,
             file,
@@ -757,6 +769,7 @@ impl Trees {
             &msg,
             rules,
             excluded,
+            stamp.pins().then_some(pins),
         );
         let journal = match prepared {
             Ok(Ok(Some(j))) => Some(Journal { settles, ..j }),
@@ -1010,7 +1023,7 @@ impl Trees {
                 j.parent
             )));
         }
-        if replay && !self.tree_holds(src, git_dir, j)? {
+        if replay && !j.pins && !self.tree_holds(src, git_dir, j)? {
             return Ok(Err("the tree no longer holds the commit's changes".into()));
         }
         // A replay staged without `HEAD.lock`: HEAD is verified now, under it.
@@ -1230,7 +1243,8 @@ impl Trees {
         })
     }
 
-    /// Stage every change in `staged`, a private copy of the index, check it, and make the
+    /// Stage every change in `staged`, a private copy of the index (or `pins` alone, on
+    /// `before`), check it, and make the
     /// commit object on `before` without moving any ref. `Ok(None)`: nothing to commit. The
     /// tree's own index is not touched; the copy is left for [`Trees::apply`].
     #[allow(clippy::too_many_arguments)]
@@ -1244,11 +1258,21 @@ impl Trees {
         msg: &str,
         rules: &Rules,
         excluded: Option<std::collections::BTreeSet<Vec<u8>>>,
+        pins: Option<&[Want]>,
     ) -> Result<std::result::Result<Option<Journal>, Refused>> {
         let index_hash = file_hash(&git_dir.join("index"))?;
-        staging_copy(git_dir, staged)?;
         let env = [("GIT_INDEX_FILE", staged.as_os_str())];
-        self.git.run_env(src, args(&["add", "--all"]), &env)?;
+        if let Some(pins) = pins {
+            if !merge.is_empty() {
+                return Ok(Err(Refused::Blocked(
+                    "a merge waits, and a pin's commit takes none".into(),
+                )));
+            }
+            self.stage_pins(before, pins, &env)?;
+        } else {
+            staging_copy(git_dir, staged)?;
+            self.git.run_env(src, args(&["add", "--all"]), &env)?;
+        }
         let repair = excluded.is_some();
         if let Some(mut paths) = excluded {
             // Keep rejected and unresolved paths out of the old snapshot.
@@ -1305,6 +1329,7 @@ impl Trees {
             merged,
             index: index_hash,
             settles: false,
+            pins: pins.is_some(),
         })))
     }
 
@@ -2335,7 +2360,7 @@ fn staging_copy(git_dir: &Path, to: &Path) -> Result<()> {
 }
 
 /// The commits `MERGE_HEAD` names; `None` with no merge in progress.
-fn merge_heads(git_dir: &Path) -> Result<Option<Vec<String>>> {
+pub(crate) fn merge_heads(git_dir: &Path) -> Result<Option<Vec<String>>> {
     let p = git_dir.join("MERGE_HEAD");
     let text = match crate::read_regular(&p) {
         Ok(t) => t,
@@ -2440,6 +2465,7 @@ fn recovery_keeps_the_journal_until_ancestry_and_the_pin_succeed() {
         merged: vec![],
         index: None,
         settles: false,
+        pins: false,
     };
     let original = WorkRecord {
         pending: Some("owed".into()),
@@ -2498,6 +2524,7 @@ fn locked_head_keeps_the_journal_and_only_the_matching_merge_is_finished() {
         merged: vec![merged.clone()],
         index: None,
         settles: false,
+        pins: false,
     };
     let mut rec = WorkRecord {
         committing: Some(j.clone()),

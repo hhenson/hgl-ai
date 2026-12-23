@@ -6,7 +6,7 @@ use note_send::Handler;
 
 const CONTRACT: &str = "cmd.bridge.prepared.v1";
 
-const OPERATIONS: [&str; 7] = [
+const OPERATIONS: [&str; 8] = [
     "prepared",
     "draft",
     "resolve_thread",
@@ -14,6 +14,7 @@ const OPERATIONS: [&str; 7] = [
     "pr_review",
     "send",
     "read",
+    "list",
 ];
 
 pub(super) enum Operation {
@@ -206,8 +207,9 @@ fn saved(
     }
     turn["prepared"] = p.clone();
     if let Some(cp) = p.get("checkpoint") {
+        let life = bindings::life(value);
         let turns = next["turns"].as_array_mut().context("no turns")?;
-        work::pay(turns, &host, cp)?;
+        work::pay(turns, life, &host, cp)?;
         let revision = handoff.context("no handoff record")?.0;
         next["handoff"] = json!({"revision":revision,"turn":cp["handoff"]["role"]["turn"]});
     }

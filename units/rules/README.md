@@ -37,6 +37,13 @@ The key of a `builder` figure is a host name (`build-1`, not `build_1`).
 Edits and reverts may not add or change another key. A stored one can be
 removed and blocks no other edit.
 
+A pin's key is a unit name, a freeze's a repository name. Their reasons are
+one line of 1 to 200 bytes. Their authors, and a schedule's, are one line of 1
+to 64. A key of `context.layers` is a role of a `seat` row or a worker's role
+(`impl`, `review-final`). A schedule may hold no unknown field. Edits and
+reverts may not add or change a row that breaks one of these. A stored one can
+be corrected or removed and blocks no other edit, hold expiry or recovery.
+
 `SETTERS` in `src/edit.rs` is the one table of who may set which key. A key
 without a row is open to the owner (console, slack), the operator and the
 controller. The rows for the owner and the operator alone are `runbook`,
@@ -48,6 +55,8 @@ leave their effective values unchanged. Review rows compare in full because
 even an empty selector can name a group. Elsewhere absent, null and empty
 maps are equal at any depth, screen rules compare with their defaults,
 bridge seats are sets, and an absent `owner_only` is the default list.
+A controller's change, and each hold it adds or restores, is recorded under
+its seat's name, whatever `by` the request gives. Holds in force keep theirs.
 Deploy can set a roll-back pin and manage its own restart holds. A bridge
 stamps the controller role. Holds expire on scheduler ticks.
 

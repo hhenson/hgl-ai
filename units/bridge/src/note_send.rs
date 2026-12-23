@@ -75,7 +75,11 @@ pub(super) fn version(role: &str, kind: &str) -> Option<u32> {
         "evt.roles.escaped" if role == "triage" => Some(1),
         "evt.roles.done" | "evt.roles.run" | "req.builder.run" => Some(2),
         "req.builder.again" if role == "controller" => Some(2),
-        "req.rules.set" | "req.bridge.run" | "req.tester.again" | "req.scheduler.trigger"
+        "req.rules.set"
+        | "req.bridge.run"
+        | "req.tester.again"
+        | "req.scheduler.trigger"
+        | "req.coordinator.again"
             if role == "controller" =>
         {
             Some(1)
@@ -84,6 +88,38 @@ pub(super) fn version(role: &str, kind: &str) -> Option<u32> {
         | "evt.roles.blocked" | "evt.roles.asked" | "evt.roles.question" => Some(1),
         _ => None,
     }
+}
+
+/// Whether a turn may read the document `name`, or every document whose name
+/// starts with it where it is a prefix, which ends with a dot.
+fn public(name: &str) -> bool {
+    name == RULES
+        || [
+            "doc.state.",
+            "doc.owner.thread.",
+            "doc.builder.build.",
+            "doc.tester.run.",
+            "doc.rules.archive.",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+/// Whether `id` names a thread that a role's words of this type may go to: a
+/// question (`q-`), or for a message also a conversation (`c-`).
+fn is_thread(id: &str, words: &Value) -> bool {
+    let token = id
+        .strip_prefix("q-")
+        .or_else(|| id.strip_prefix("c-").filter(|_| words == "message"));
+    token.is_some_and(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Whether the error of a write leaves open that the hub made it.
+fn perhaps_written(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<kit::HubError>(),
+        Some(kit::HubError::Unreachable { .. } | kit::HubError::Invalid(_))
+    )
 }
 
 impl Handler {
@@ -130,33 +166,37 @@ impl Handler {
     async fn read(&self, request: &Value) -> Result<Value> {
         let name = request["doc"].as_str().context("no document")?;
         let name = if name == "doc.rules" { RULES } else { name };
-        ensure!(
-            name == RULES
-                || [
-                    "doc.state.",
-                    "doc.owner.thread.",
-                    "doc.builder.build.",
-                    "doc.tester.run."
-                ]
-                .iter()
-                .any(|prefix| name.starts_with(prefix)),
-            "document is private"
-        );
+        ensure!(public(name), "{name} is private");
         let hub = &self.bus.hub;
         let doc = if let Some(at) = request["revision"].as_u64() {
             hub.doc_get_at(name, Revision(at)).await?
         } else {
             hub.doc_get(name).await?
-        }
-        .context("no document")?;
-        Ok(json!({"revision":doc.revision.0,"value":doc.value}))
+        };
+        Ok(match doc {
+            Some(doc) => json!({"revision":doc.revision.0,"value":doc.value}),
+            None => json!({"missing":true}),
+        })
+    }
+
+    /// The names under a prefix, where each of them may be read.
+    async fn list(&self, request: &Value) -> Result<Value> {
+        let prefix = request["prefix"].as_str().context("no prefix")?;
+        ensure!(
+            prefix.ends_with('.') && public(prefix),
+            "not every document under {prefix} may be read"
+        );
+        Ok(json!({"names":self.bus.hub.doc_keys(prefix).await?}))
     }
 
     async fn handle(&self, request: &Value) -> Result<Value> {
-        self.bus.check(
-            "cmd.bridge.relay.v2",
-            &json!({"request":request,"reply":{"error":"refused"}}),
-        )?;
+        let line = json!({"request":request,"reply":{"error":"refused"}});
+        self.bus
+            .check("cmd.bridge.relay.v2", &line)
+            .context("the request breaks the contract cmd.bridge.relay.v2")?;
+        if let Some(list) = request.get("list") {
+            return self.list(list).await;
+        }
         if let Some(read) = request.get("read") {
             return self.read(read).await;
         }
@@ -310,7 +350,15 @@ impl Handler {
     async fn send_checked(&self, message: &Value, stable: Option<String>) -> Result<Value> {
         self.current().await?;
         let kind = message["kind"].as_str().context("no kind")?;
-        let v = version(&self.cfg.role, kind).context("role may not send this kind")?;
+        let v = version(&self.cfg.role, kind).with_context(|| {
+            let role = &self.cfg.role;
+            let article = if role.starts_with(['a', 'e', 'i', 'o', 'u']) {
+                "an"
+            } else {
+                "a"
+            };
+            format!("{article} {role} may not send {kind}")
+        })?;
         let seat = seat::parts(&self.cfg.name)?;
         let worker = matches!(seat, kit::hub::Seat::Worker { .. });
         let bound = seat::is_bound(&self.cfg.name);
@@ -318,7 +366,8 @@ impl Handler {
             .get("to")
             .cloned()
             .map(serde_json::from_value)
-            .transpose()?;
+            .transpose()
+            .context("invalid addressee")?;
         ensure!(
             (worker || message.get("tree").is_none()) && to.is_some() == kind.starts_with("note."),
             "no tree or addressee"
@@ -334,7 +383,8 @@ impl Handler {
             .get("about")
             .cloned()
             .map(serde_json::from_value)
-            .transpose()?
+            .transpose()
+            .context("invalid about")?
             .unwrap_or_default();
         about.check().map_err(anyhow::Error::msg)?;
         if worker {
@@ -370,12 +420,7 @@ impl Handler {
         }
         if kind == "evt.roles.question" {
             let thread = about.ask.as_deref().context("missing thread")?;
-            ensure!(
-                thread
-                    .strip_prefix("q-")
-                    .is_some_and(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit())),
-                "invalid thread"
-            );
+            ensure!(is_thread(thread, &body["type"]), "invalid thread");
         }
         if kind == "evt.roles.run" {
             // Roles names the binding of a worker's or a topic's usage.
@@ -454,7 +499,9 @@ impl Handler {
                 "another task"
             );
         }
-        self.bus.check(&format!("{kind}.v{v}"), &body)?;
+        self.bus
+            .check(&format!("{kind}.v{v}"), &body)
+            .with_context(|| format!("the body breaks the contract {kind}.v{v}"))?;
         let row = if let Some(ask) = ask {
             let key = if ask == "question" {
                 about.ask.as_deref().context("missing thread")?
@@ -496,12 +543,17 @@ impl Handler {
             };
             return event.send(&self.bus, &self.doc, &self.cfg.name, row).await;
         }
+        let journaled = row.is_some();
         if let Some(row) = row {
             let mut doc = self.bus.record(&self.doc).await?;
             ensure!(doc.value["turn"]["id"] == self.turn, "turn ended");
             let mut next = doc.value.clone();
             Self::insert_ask(&mut next, row)?;
-            doc.save(&self.bus, next).await?;
+            if let Err(error) = doc.save(&self.bus, next).await {
+                // A draft that was saved after all is sent by a later replay.
+                ensure!(!perhaps_written(&error), requests::Unknown(id));
+                return Err(error);
+            }
         }
         let mut draft = Draft::new(kind, body).id(&id).v(v);
         if about != kit::About::default() {
@@ -515,7 +567,11 @@ impl Handler {
             _ => self.stamp(draft)?,
         };
         if kind.starts_with("req.") {
-            self.current().await?;
+            if let Err(error) = self.current().await {
+                // The saved draft goes with the seat, whose holder sends it.
+                ensure!(!journaled, requests::Unknown(id));
+                return Err(error);
+            }
             requests::submit(&self.bus, &self.doc, draft, false).await
         } else {
             if once && self.bus.hub.fetch(&id).await?.is_some() {
@@ -602,7 +658,9 @@ impl Endpoint {
             {
                 match prepared::operation(&request) {
                     prepared::Operation::Prepared => handler.prepared(&request).await,
-                    prepared::Operation::Relay => relay_reply(handler.handle(&request).await),
+                    prepared::Operation::Relay => {
+                        relay_reply(&request, handler.handle(&request).await)
+                    }
                     prepared::Operation::Mixed => json!({"error":"not one operation"}),
                 }
             }
@@ -612,12 +670,37 @@ impl Endpoint {
     }
 }
 
-fn relay_reply(result: Result<Value>) -> Value {
-    match result {
-        Ok(ok) => json!({"ok":ok}),
-        Err(e) if e.is::<requests::Unknown>() => json!({"error":e.to_string()}),
-        Err(_) => json!({"error":"command refused for this turn"}),
+fn relay_reply(request: &Value, result: Result<Value>) -> Value {
+    let error = match result {
+        Ok(ok) => return json!({"ok":ok}),
+        Err(error) => error,
+    };
+    if let Some(unknown) = error.downcast_ref::<requests::Unknown>() {
+        let mut reply = json!({"error":unknown.to_string()});
+        // Of an event the contract has no id to give.
+        let kind = request["send"]["kind"].as_str().unwrap_or_default();
+        if kind.starts_with("req.") {
+            reply["unknown"] = json!(unknown.0);
+        }
+        return reply;
     }
+    json!({"error":refusal(&error)})
+}
+
+/// Why the bridge refused, in one line. Only its own words are given: an error
+/// of the hub, or of a library, shows no detail.
+fn refusal(error: &anyhow::Error) -> String {
+    if error.chain().any(|e| e.is::<kit::HubError>()) {
+        return "the hub did not carry out the command".into();
+    }
+    let own = error
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| error.downcast_ref::<&'static str>().copied());
+    own.map_or_else(
+        || "command refused for this turn".into(),
+        |why| redact::single_line(why, 1024),
+    )
 }
 
 async fn write_reply(
@@ -708,6 +791,7 @@ mod relay_tests {
             ("req.bridge.run", 1),
             ("req.builder.again", 2),
             ("req.tester.again", 1),
+            ("req.coordinator.again", 1),
         ] {
             assert_eq!(version("controller", kind), Some(expected), "{kind}");
             assert!(version("architect", kind).is_none());
@@ -1098,6 +1182,263 @@ mod relay_tests {
         }
     }
 
+    /// Only the owner starts a conversation (`c-`): a role replies in it, and
+    /// asks and withdraws in a question alone (hgl-ai#3867).
+    #[tokio::test(start_paused = true)]
+    async fn a_message_may_name_a_conversation_and_an_ask_or_a_withdrawal_may_not() {
+        let (mut p, handler) = relay("controller");
+        let (examples, _) = p.contracts.examples("evt.roles.question.v1").unwrap();
+        for kind in ["ask", "message", "withdraw"] {
+            let body = &examples
+                .iter()
+                .find(|e| e.value["body"]["type"] == kind)
+                .unwrap()
+                .value["body"];
+            let message = |thread: &str| json!({"kind":"evt.roles.question","body":body,"about":{"ask":thread}});
+            for bad in ["c-1234abc", "c-1234abcg", "c-1234abcd5", "d-1234abcd"] {
+                let refused = handler.send(&message(bad)).await.unwrap_err();
+                assert_eq!(refused.to_string(), "invalid thread", "{kind} {bad}");
+            }
+            let sent = handler.send(&message("c-1234abcd")).await;
+            assert_eq!(sent.is_ok(), kind == "message", "{kind}");
+        }
+        let stored = p.hub.stored();
+        assert_eq!(stored.len(), 1);
+        let said = stored[0].decode().unwrap();
+        assert_eq!(said.env.about.unwrap().ask.as_deref(), Some("c-1234abcd"));
+        assert_eq!(said.body["type"], "message");
+        // It waits for nothing: no ask is open.
+        let doc = handler.doc.lock().await.value.clone();
+        assert!(bindings::list(&doc, "asks").is_empty());
+        assert!(bindings::list(&doc, "events").is_empty());
+        let errors = p.check_published(&UnitToml::load(Path::new("unit.toml")).unwrap());
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// The reply lines to `asked`, each by the contract.
+    async fn replies(p: &mut Player, handler: &Handler, asked: &[Value]) -> Vec<Value> {
+        let endpoint = Endpoint::bind().await.unwrap();
+        let (stop, rx) = watch::channel(false);
+        let client = async {
+            let mut replies = Vec::new();
+            for operation in asked {
+                let mut request = operation.clone();
+                request["token"] = json!(endpoint.token());
+                let reply = exchange(&endpoint, request.clone()).await;
+                let line = json!({"request":request,"reply":reply});
+                let errors = p.contracts.check("cmd.bridge.relay.v2", &line);
+                assert!(errors.is_empty(), "{line}: {errors:?}");
+                replies.push(reply);
+            }
+            stop.send_replace(true);
+            replies
+        };
+        tokio::join!(client, endpoint.serve(rx, handler)).0
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_listing_and_a_missing_document_are_served_within_what_may_be_read() {
+        let (mut p, handler) = relay("controller");
+        let rules = p.connect("rules");
+        rules.doc_create(RULES, json!({"n":1})).await.unwrap();
+        for n in [1, 2] {
+            let name = format!("doc.rules.archive.r{n}");
+            rules.doc_create(&name, json!({"n":n})).await.unwrap();
+        }
+        let state = p.connect("state");
+        for name in ["doc.state.task.demo.12", "doc.state.task.demo.7"] {
+            state.doc_create(name, json!({})).await.unwrap();
+        }
+        state
+            .doc_create("doc.state.pr.demo.7", json!({}))
+            .await
+            .unwrap();
+        let list = |prefix: &str| json!({"list":{"prefix":prefix}});
+        let read = |doc: &str| json!({"read":{"doc":doc}});
+        let served = [
+            (
+                list("doc.state.task."),
+                json!({"names":["doc.state.task.demo.12","doc.state.task.demo.7"]}),
+            ),
+            (list("doc.tester.run."), json!({"names":[]})),
+            (
+                list("doc.rules.archive."),
+                json!({"names":["doc.rules.archive.r1","doc.rules.archive.r2"]}),
+            ),
+            (read("doc.state.task.demo.8"), json!({"missing":true})),
+            (
+                json!({"read":{"doc":"doc.state.task.demo.7","revision":9999}}),
+                json!({"missing":true}),
+            ),
+        ];
+        let asked: Vec<_> = served.iter().map(|(asked, _)| asked.clone()).collect();
+        let replies_to = replies(&mut p, &handler, &asked).await;
+        for ((asked, ok), reply) in served.iter().zip(replies_to) {
+            assert_eq!(reply, json!({"ok":ok}), "{asked}");
+        }
+        let kept = replies(&mut p, &handler, &[read("doc.rules.archive.r2")]).await;
+        assert_eq!(kept[0]["ok"]["value"], json!({"n":2}));
+        // Above what may be read, or beside it.
+        for prefix in [
+            "doc.bridge.",
+            "doc.bridge.seat.",
+            "doc.builder.",
+            "doc.owner.",
+            "doc.rules.",
+            "doc.rules.request.",
+            "doc.rules.rules.",
+        ] {
+            let reply = replies(&mut p, &handler, &[list(prefix)]).await;
+            let why = format!("not every document under {prefix} may be read");
+            assert_eq!(reply[0], json!({"error":why}));
+        }
+        let reply = replies(&mut p, &handler, &[read("doc.rules.journal")]).await;
+        assert_eq!(reply[0], json!({"error":"doc.rules.journal is private"}));
+        // The contract has no such prefix: the bridge refuses the line itself.
+        for prefix in ["doc.", "doc.state", "doc.state.task.demo.1"] {
+            let line = json!({"token":"0","list":{"prefix":prefix}});
+            let refused = handler.handle(&line).await.unwrap_err();
+            assert_eq!(
+                refused.to_string(),
+                "the request breaks the contract cmd.bridge.relay.v2",
+                "{prefix}"
+            );
+            assert!(handler.list(&json!({"prefix":prefix})).await.is_err());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_says_why_and_an_error_of_the_hub_says_nothing_of_it() {
+        let (mut p, handler) = relay("architect");
+        let send = |kind: &str, body: Value| json!({"send":{"kind":kind,"body":body}});
+        let asked = [
+            send("req.rules.set", json!({})),
+            send("req.coordinator.again", json!({})),
+            send("evt.roles.blocked", json!({"text":7})),
+            json!({"read":{"doc":"doc.bridge.seat.control.desk"}}),
+        ];
+        let said = replies(&mut p, &handler, &asked).await;
+        for (reply, why) in said.iter().zip([
+            "an architect may not send req.rules.set",
+            "an architect may not send req.coordinator.again",
+            "the body breaks the contract evt.roles.blocked.v1",
+            "doc.bridge.seat.control.desk is private",
+        ]) {
+            assert_eq!(*reply, json!({"error":why}));
+        }
+        assert!(p.hub.stored().is_empty() && p.hub.sent_calls().is_empty());
+        // A bridge's own words are masked and cut to one line.
+        let long = format!("token=abcdef0123456789\n{}", "é".repeat(1200));
+        let reply = relay_reply(&json!({}), Err(anyhow::Error::msg(long)));
+        let line = reply["error"].as_str().unwrap();
+        assert!(line.starts_with("[redacted]\\né"), "{line}");
+        assert!(line.len() <= 1024 && !line.contains('\n'), "{line}");
+        // The hub's words are not given, whatever the bridge says of them.
+        let hub = || kit::HubError::Invalid("private detail".into());
+        for error in [
+            anyhow::Error::from(hub()),
+            anyhow::Error::from(hub()).context("with context"),
+        ] {
+            let reply = relay_reply(&json!({}), Err(error));
+            assert_eq!(reply["error"], "the hub did not carry out the command");
+        }
+        let library = serde_json::from_str::<Value>("{").unwrap_err();
+        let reply = relay_reply(&json!({}), Err(library.into()));
+        assert_eq!(reply["error"], "command refused for this turn");
+        // An event that nobody confirmed was no request: it has no `unknown`.
+        let event = json!({"send":{"kind":"evt.roles.question"}});
+        let reply = relay_reply(&event, Err(requests::Unknown("one".into()).into()));
+        assert!(reply["error"].as_str().unwrap().contains("ID one"));
+        assert!(reply.get("unknown").is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_that_has_ended_is_told_so() {
+        let (mut p, handler) = bound_relay().await;
+        let key = seat::document("worker.debug.demo.12");
+        let live = handler.bus.hub.doc_get(&key).await.unwrap().unwrap();
+        let mut moved = live.value;
+        moved["turn"]["id"] = json!("t2");
+        let hub = &handler.bus.hub;
+        hub.doc_update(&key, moved, live.revision).await.unwrap();
+        let send = json!({"send":{"kind":"evt.roles.blocked","body":{"text":"why"}}});
+        let reply = replies(&mut p, &handler, &[send]).await;
+        assert_eq!(reply[0], json!({"error":"turn ended"}));
+    }
+
+    /// The controller's requests to the units, with its seat and role on them.
+    #[tokio::test(start_paused = true)]
+    async fn a_controllers_request_leaves_with_its_seat_and_an_unanswered_one_is_unknown() {
+        let (mut p, handler) = relay("controller");
+        for (unit, kind) in [
+            ("rules", "req.rules.set"),
+            ("coordinator", "req.coordinator.again"),
+        ] {
+            let (examples, _) = p.contracts.examples(&format!("{kind}.v1")).unwrap();
+            let example = examples
+                .iter()
+                .find(|e| e.value["env"]["role"] == "controller")
+                .unwrap()
+                .value
+                .clone();
+            let mut send = json!({"send":{"kind":kind,"body":example["body"]}});
+            if example["env"]["about"].is_object() {
+                send["send"]["about"] = example["env"]["about"].clone();
+            }
+            let service = p.connect(&p.identity(unit));
+            let mut requests = service.requests(unit).await.unwrap();
+            let answer = async {
+                let d = requests.next().await.unwrap().unwrap();
+                let m = d.message.clone().unwrap();
+                assert_eq!((m.env.kind.as_str(), m.env.v), (kind, 1));
+                assert_eq!(m.env.seat.as_deref(), Some("desk"));
+                assert_eq!(m.env.role.as_deref(), Some("controller"));
+                assert_eq!(m.body, example["body"]);
+                let reply = Reply::refused("not now").body(&m.env.id);
+                service.answer(&m, reply).await.unwrap();
+                d.ack().await.unwrap();
+                m.env.id
+            };
+            let asked = [send.clone()];
+            let (reply, id) = tokio::join!(replies(&mut p, &handler, &asked), answer);
+            let ok = json!({"id":id,"state":"refused","reason":"not now"});
+            assert_eq!(reply[0], json!({"ok":ok}));
+            // The unit takes it, and never answers.
+            let silent = async {
+                let m = requests.next().await.unwrap().unwrap().message.unwrap();
+                p.clock.advance(chrono::Duration::seconds(61));
+                m
+            };
+            let mut line = send.clone();
+            line["token"] = json!("0");
+            let (result, m) = tokio::join!(handler.handle(&line), silent);
+            let reply = relay_reply(&send, result);
+            assert_eq!(reply["unknown"], json!(m.env.id));
+            assert!(reply["error"].as_str().unwrap().contains(&m.env.id));
+            assert!(reply.get("ok").is_none());
+        }
+        let errors = p.check_published(&UnitToml::load(Path::new("unit.toml")).unwrap());
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// The write that saves a run's draft can stand though its reply is lost.
+    /// A replay may send it, so the caller is not told that nothing went.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_whose_saved_draft_is_not_confirmed_is_unknown() {
+        let (p, handler) = relay("designer");
+        let name = handler.doc.lock().await.name.clone();
+        p.hub.cut(&name, 0);
+        let (examples, _) = p.contracts.examples("cmd.roles.turn.v2").unwrap();
+        let send = &examples
+            .iter()
+            .find(|e| e.file.ends_with("assign.json"))
+            .unwrap()
+            .value["result"]["messages"][0];
+        let reply = relay_reply(&json!({"send":send}), handler.send(send).await);
+        assert!(reply["unknown"].is_string(), "{reply}");
+        assert!(p.hub.sent_calls().is_empty());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_debug_or_tests_ask_requires_its_task_before_journaling() {
         let (p, handler) = relay("designer");
@@ -1147,7 +1488,7 @@ mod relay_tests {
                     "settle" => p.hub.cut(&key, 2),
                     _ => p.hub.cut(message["kind"].as_str().unwrap(), 0),
                 }
-                let reply = relay_reply(handler.send(&message).await);
+                let reply = relay_reply(&json!({"send":message}), handler.send(&message).await);
                 let staged = handler.doc.lock().await.value.clone();
                 let id = staged["events"][0]["id"].as_str().unwrap();
                 let error = reply["error"].as_str().unwrap();
@@ -1177,14 +1518,14 @@ mod relay_tests {
             if cut {
                 hub.cut(&handler.doc.lock().await.name, 2);
             }
-            let reply = relay_reply(handler.send(&question()).await);
+            let reply = relay_reply(&json!({"send":question()}), handler.send(&question()).await);
             let staged = handler.doc.lock().await.value.clone();
             if cut {
                 let id = staged["events"][0]["id"].as_str().unwrap();
                 let error = reply["error"].as_str().unwrap();
                 assert!(error.contains("unknown") && error.contains(id));
             } else {
-                assert_eq!(reply["error"], "command refused for this turn");
+                assert_eq!(reply["error"], "the hub did not carry out the command");
                 assert_eq!(staged["asks"], json!([other]));
                 assert!(staged.get("events").is_none());
             }
@@ -1233,8 +1574,8 @@ mod relay_tests {
                 assert_eq!(handler.send(&message).await.unwrap()["id"], id);
             } else {
                 assert_eq!(
-                    relay_reply(handler.send(&message).await)["error"],
-                    "command refused for this turn"
+                    relay_reply(&json!({"send":message}), handler.send(&message).await)["error"],
+                    "event publication refused"
                 );
             }
             assert!(handler.doc.lock().await.value.get("events").is_none());
@@ -1275,8 +1616,8 @@ mod relay_tests {
             () = publish.reached() => {}
         }
         assert_eq!(
-            relay_reply(handler.send(&message).await)["error"],
-            "command refused for this turn"
+            relay_reply(&json!({"send":message}), handler.send(&message).await)["error"],
+            "event publication refused"
         );
         let refused = handler.bus.hub.doc_get(&key).await.unwrap().unwrap();
         assert_eq!(refused.value["asks"], json!([]));
@@ -1374,8 +1715,8 @@ mod relay_tests {
 
         publish.open();
         assert_eq!(
-            relay_reply(replay.await)["error"],
-            "command refused for this turn"
+            relay_reply(&json!({"send":question()}), replay.await)["error"],
+            "event publication refused"
         );
         let retired = handler.bus.hub.doc_get(&key).await.unwrap().unwrap();
         assert_eq!(retired.value["asks"], json!([]));
@@ -2141,8 +2482,8 @@ mod relay_tests {
         let room = kit::hub::nats::MAX_MESSAGE_BYTES - overhead;
         message["body"]["context"] = json!("a".repeat(room + 1));
         assert_eq!(
-            relay_reply(handler.send(&message).await)["error"],
-            "command refused for this turn"
+            relay_reply(&json!({"send":message}), handler.send(&message).await)["error"],
+            "event too large"
         );
         assert!(p.hub.writes().is_empty());
         message["body"]["context"] = json!("a".repeat(room));
@@ -2344,7 +2685,7 @@ mod relay_tests {
             )
             .await
             .unwrap();
-        let reply = relay_reply(handler.send(&ask).await);
+        let reply = relay_reply(&json!({"send":ask}), handler.send(&ask).await);
         let error = reply["error"].as_str().unwrap();
         assert!(error.contains("unknown") && error.contains(id));
         assert_eq!(handler.doc.lock().await.value, staged);
@@ -2496,7 +2837,8 @@ mod relay_tests {
         ] {
             let result =
                 requests::submitted(&handler.bus, &handler.doc, &draft, false, answer).await;
-            let reply = relay_reply(result);
+            let reply = relay_reply(&json!({"send":{"kind":"req.builder.run"}}), result);
+            assert_eq!(reply["unknown"], "request-7");
             let error = reply["error"].as_str().unwrap();
             assert!(error.contains("unknown") && error.contains("request-7"));
             assert_eq!(handler.doc.lock().await.value["asks"][0]["id"], "request-7");
@@ -2518,7 +2860,7 @@ mod relay_tests {
                 .find(|e| e.file.ends_with("assign.json"))
                 .unwrap()
                 .value["result"]["messages"][0];
-            let reply = relay_reply(handler.send(send).await);
+            let reply = relay_reply(&json!({"send":send}), handler.send(send).await);
             assert_eq!(p.hub.unrouted().len(), 1);
             let saved = handler.bus.hub.doc_get(&name).await.unwrap().unwrap();
             let asks = saved.value["asks"].as_array().unwrap();
@@ -2529,7 +2871,8 @@ mod relay_tests {
                 assert_eq!(asks[0]["request"]["body"]["id"], send["body"]["id"]);
             } else {
                 assert!(asks.is_empty());
-                assert_eq!(reply["error"], "command refused for this turn");
+                assert_eq!(reply["error"], "the hub did not carry out the command");
+                assert!(reply.get("unknown").is_none());
             }
         }
     }
@@ -2559,7 +2902,9 @@ mod relay_tests {
                 msg.env.id.clone()
             };
             let (result, id) = tokio::join!(handler.send(send), answer);
-            assert!(relay_reply(result)["error"].as_str().unwrap().contains(&id));
+            let reply = relay_reply(&json!({"send":send}), result);
+            assert_eq!(reply["unknown"], id);
+            assert!(reply["error"].as_str().unwrap().contains(&id));
             assert!(
                 handler.doc.lock().await.value["asks"]
                     .as_array()

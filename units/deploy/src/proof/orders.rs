@@ -41,6 +41,10 @@ fn id(n: u64) -> String {
 
 impl E {
     fn at(self, seq: u64) -> Message {
+        self.given(seq, seq)
+    }
+    // A copy keeps the time of the first event.
+    fn given(self, seq: u64, first: u64) -> Message {
         let word = |pass| if pass { "pass" } else { "fail" };
         let result = |n, version, pass| {
             json!({"id":id(n),"repo":REPO,"purpose":"artifact","unit":"builder",
@@ -64,7 +68,8 @@ impl E {
             }
             Ask(_) => ("evt.scheduler.tick", json!({})),
         };
-        let env = json!({"id":seq.to_string(),"kind":kind,"v":1,"time":"20261218T000000Z",
+        let time = format!("20261218T00{:02}{:02}Z", first / 60, first % 60);
+        let env = json!({"id":seq.to_string(),"kind":kind,"v":1,"time":time,
             "sender":"demo","about":{"repo":REPO}});
         Message {
             env: serde_json::from_value(env).unwrap(),
@@ -164,27 +169,29 @@ async fn run(proof: &Proof<'_>, case: &Case<'_>, prune: Prune, last_first: bool)
         ..Default::default()
     };
     p.limits.values.attempts = case.attempts;
-    let mut order: Vec<(u64, E)> = Vec::new();
+    let mut order: Vec<(u64, u64, E)> = Vec::new();
     for (n, event) in case.events.iter().enumerate() {
         let change = case.changed.iter().find(|change| change.event == n);
+        let first = 10 * (n as u64 + 1);
         if change.is_none_or(|change| !change.skipped) {
-            order.push((10 * (n as u64 + 1), *event));
+            order.push((first, first, *event));
         }
         if let Some(copy) = change.and_then(|change| change.copy) {
-            order.push((copy, *event));
+            order.push((copy, first, *event));
         }
     }
-    order.sort_by_key(|(at, _)| *at);
+    order.sort_by_key(|(at, ..)| *at);
     let mut late: Vec<_> = case
         .changed
         .iter()
         .filter(|change| change.skipped)
-        .map(|change| (10 * (change.event as u64 + 1), case.events[change.event]))
+        .map(|change| (10 * (change.event as u64 + 1), change.event))
+        .map(|(first, n)| (first, first, case.events[n]))
         .collect();
     if last_first {
         late.reverse();
     }
-    for (n, (at, event)) in order.into_iter().chain(late).enumerate() {
+    for (n, (at, first, event)) in order.into_iter().chain(late).enumerate() {
         if let Some((landing, step)) = case.found
             && step == n
             && let Land(version, unit) = case.events[landing]
@@ -195,7 +202,7 @@ async fn run(proof: &Proof<'_>, case: &Case<'_>, prune: Prune, last_first: bool)
                 proof.prune(&mut p, &Map::new()).await.unwrap();
             }
         }
-        p.ingest(&event.at(at), REPO);
+        p.ingest(&event.given(at, first), REPO);
         if let Ask(version) = event {
             let ask = Roll {
                 unit: "builder".into(),
@@ -227,11 +234,7 @@ fn changes(events: &[E], most: usize) -> Vec<Vec<Change>> {
         let mut choices = vec![(true, None)];
         for copy in copies {
             choices.push((true, copy));
-            // A landing that was taken and dropped counts as a new one when
-            // it is published again (#3186).
-            if !matches!(what, Land(..)) {
-                choices.push((false, copy));
-            }
+            choices.push((false, copy));
         }
         for changed in all.clone() {
             if changed.len() == most {

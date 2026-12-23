@@ -5,7 +5,7 @@ use chrono::Local;
 use hgl_ai_kit::{Check, UtcClock, command, hub::nats::NatsHub, settings};
 use hgl_ai_owner::{
     command::{Cmd, parse, read},
-    service,
+    find, old, service,
     settings::Live,
     terminal::{Outbox, check_caller},
     way,
@@ -86,6 +86,15 @@ impl command::Command for Owner {
                 match cmd {
                     Cmd::Order(order) => {
                         order.send(hub.as_ref(), live.refresh().answer_wait()).await
+                    }
+                    Cmd::Find(order) => {
+                        let wait = live.refresh().answer_wait();
+                        order.find(hub.as_ref(), wait, find::printed).await
+                    }
+                    Cmd::Import { rows, dry } => {
+                        let tuning = live.refresh();
+                        let dry = dry.then(|| tuning.limits());
+                        old::bring(hub.as_ref(), rows, dry, tuning.answer_wait()).await
                     }
                     cmd => read(hub.as_ref(), &cmd).await,
                 }

@@ -343,6 +343,9 @@ fn valid_turn(b: &Value) -> bool {
     let notes = rows(&b["notes"]);
     // A probe has no note or trigger and emits only its end.
     if notes.is_empty() {
+        if b["phase"] == "started" {
+            return repeats_close(b);
+        }
         return b["note"].is_null()
             && rows(&b["trigger"]).is_empty()
             && matches!(text(&b["phase"]), "ended" | "failed" | "round-end-done")
@@ -351,6 +354,30 @@ fn valid_turn(b: &Value) -> bool {
     // A new note can start at the head left by an earlier turn.
     // Only the separate round-end-done record must have no admissions.
     !b["override"].is_string() && b["phase"] != "round-end-done"
+}
+
+// The start of a close that the bridge runs again. It prepared, so it is
+// stated, but the closure stays admitted by the first turn. Only a topic
+// that distils runs a model. The fold must also know the first close.
+fn repeats_close(b: &Value) -> bool {
+    b["phase"] == "started"
+        && rows(&b["notes"]).is_empty()
+        && b["can_write"] == false
+        && match text(&b["seat"]["kind"]) {
+            "worker" => b["family"].is_null(),
+            "topic" => true,
+            _ => false,
+        }
+        && b["note"].is_null()
+        && rows(&b["trigger"]).is_empty()
+        && b["override"].is_null()
+        && b["from_turn"].is_null()
+}
+
+fn admits_close(e: &Event) -> bool {
+    e.admitted
+        .iter()
+        .any(|n| matches!(text(&n["kind"]), "closed" | "landed"))
 }
 
 fn has_note_evidence(msg: &Message) -> bool {
@@ -566,6 +593,8 @@ struct Picture {
     recipients: BTreeMap<String, Recipient>,
     deliveries: BTreeMap<String, delivery::Delivery>,
     turn_starts: BTreeMap<TurnKey, tasks::Admissions>,
+    // The seats whose last admission was their task's closure.
+    closes: BTreeSet<String>,
     table: pipeline::Table,
     fleet: fleet::Fleet,
     threads: BTreeMap<Task, thread::Thread>,
@@ -580,6 +609,12 @@ impl Picture {
         if e.kind == "evt.bridge.note" {
             self.notice(e)?;
             return Some(Vec::new());
+        }
+        if e.kind == "evt.bridge.turn"
+            && repeats_close(e.b)
+            && !self.closes.contains(&fleet::address(&e.b["seat"]))
+        {
+            return None;
         }
         let task = e.task();
         let prior = task
@@ -702,6 +737,12 @@ impl Picture {
     // Retain the start for this seat and turn, including taskless inboxes.
     fn track_turn(&mut self, e: &Event) {
         let key = turn_key(e);
+        // A turn that never prepared states its closure only at its end.
+        if admits_close(e) {
+            self.closes.insert(key.0.clone());
+        } else if e.b["phase"] == "started" && !e.admitted.is_empty() {
+            self.closes.remove(&key.0);
+        }
         match text(&e.b["phase"]) {
             "started" => {
                 let mut evidence = tasks::Admissions::new();
@@ -774,9 +815,23 @@ impl Picture {
                 self.track_turn(e);
             }
         }
+        // A cleared seat has no close left to run again.
+        if e.kind == "evt.bridge.seat" && e.b["state"] == "cleared" {
+            self.closes.remove(&fleet::address(&e.b["seat"]));
+        }
         let mut tasks = self.fleet.fold(e, &mut changes);
         if let Some(t) = e.task() {
             tasks.insert(t);
+        }
+        // The record of a close names the question alone. Its tasks are those
+        // that wait on it.
+        if let Some(ask) = tasks::closed_ask(e) {
+            tasks.extend(
+                self.work
+                    .iter()
+                    .filter(|(_, work)| work.waiting_on_ask(ask))
+                    .map(|(t, _)| t.clone()),
+            );
         }
         // PR history can identify an earlier owner. A NOTE belongs only
         // to the task named by its decision, delivery or turn.

@@ -1,0 +1,163 @@
+//! A stop of the tester with runs under way (hgl-ai#4091).
+use super::stated::{CHECK, GATE_RUN, Gate, another, run_of, runs_unit, until, waits};
+use super::*;
+
+/// One run runs, one waits for its place and one for its result. After the
+/// stop the first finishes, and the next start has the two others.
+#[tokio::test]
+async fn a_stop_finishes_what_runs_and_leaves_what_waits_to_the_next_start() {
+    let e = Examples::new();
+    let manifest = UnitToml::load(&e.manifest()).unwrap();
+    let mut p = Player::new(&e.roots()).unwrap();
+    p.limit_reads(&manifest);
+    let dir = tempfile::tempdir().unwrap();
+    let mut gate = Gate::new();
+    let own = BTreeMap::from([(CHECK.to_owned(), gate.program.clone())]);
+    let (built, server) = pack_with(&p, own).await;
+    let h = p.connect("tester");
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    deliver_build(&mut p, &mut service, &built).await;
+    let first = format!("doc.tester.run.{GATE_RUN}");
+    let mut first = h.doc_watch(&first).await.unwrap();
+    until(&mut first, runs_unit).await;
+
+    let artifact = another(&p, &built, "20261219-090503-ab12cd", |b| {
+        b["purpose"] = "artifact".into();
+        b["base_sha"] = b["head"].clone();
+        b["version"] = b["head"].clone();
+    });
+    let artifact = artifact.await;
+    deliver_build(&mut p, &mut service, &artifact).await;
+    let place = "waits for a free place: test-a has 1 test run at a time";
+    let second = run_of(h.as_ref(), &artifact["body"]["id"]).await;
+    let mut second = h.doc_watch(&second).await.unwrap();
+    until(&mut second, |r| waits(r, Some(1), place)).await;
+    let of = built["body"]["id"].clone();
+    let same = another(&p, &built, "20261219-090501-ab12cd", |b| {
+        b["reused"] = json!({"from":of,"host":"host-a","how":"pass"});
+    });
+    let same = same.await;
+    deliver_build(&mut p, &mut service, &same).await;
+    let third = run_of(h.as_ref(), &same["body"]["id"]).await;
+    let mut third = h.doc_watch(&third).await.unwrap();
+    let result = format!("waits for test run {GATE_RUN} of the same build");
+    until(&mut third, |r| waits(r, None, &result)).await;
+
+    w.quiesce();
+    service.stop().await.unwrap();
+    // A place, or the result, is free for the others from here on.
+    gate.open();
+    w.drained().await;
+    let passed = until(&mut first, |r| r["status"] != "running").await;
+    assert_eq!(passed["status"], "pass", "{passed}");
+    assert_eq!(events(&p, "evt.tester.verdict").len(), 1);
+    // Its start and its end. Nothing else began, or ended.
+    assert_eq!(events(&p, "evt.tester.run").len(), 2);
+    assert!(events(&p, "evt.tester.not_run").is_empty());
+    w.shutdown().await;
+    for build in [&artifact, &same] {
+        let name = run_of(h.as_ref(), &build["body"]["id"]).await;
+        let row = h.doc_get(&name).await.unwrap().unwrap().value;
+        assert_eq!(row["status"], "queued", "{row}");
+    }
+
+    let (w, service) = start(&p, &e, dir.path()).await;
+    until(&mut second, runs_unit).await;
+    gate.open();
+    until(&mut second, |r| r["status"] == "pass").await;
+    let answered = until(&mut third, |r| r["status"] == "pass").await;
+    assert_eq!(answered["reused"]["from"], GATE_RUN);
+    w.drained().await;
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+    let errors = p.check_published(&manifest);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// The service itself: it ends with its run, or at the second signal without.
+#[tokio::test]
+async fn serve_ends_with_its_run_or_at_the_second_signal() {
+    for again in [false, true] {
+        let e = Examples::new();
+        let mut p = Player::new(&e.roots()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut gate = Gate::new();
+        let own = BTreeMap::from([(CHECK.to_owned(), gate.program.clone())]);
+        let (built, server) = pack_with(&p, own).await;
+        let h = p.connect("tester");
+        let cfg = json!({"host":"test-a","root":dir.path(),"contracts":e.roots()[0]});
+        let cfg = serde_json::from_value(cfg).unwrap();
+        let (signal, signals) = futures::channel::mpsc::unbounded();
+        let served = tokio::spawn(crate::cli::serve(h.clone(), cfg, signals));
+        let run = format!("doc.tester.run.{GATE_RUN}");
+        let mut record = h.doc_watch(&run).await.unwrap();
+        p.give_raw("evt.builder.built.v1", &built).unwrap();
+        until(&mut record, runs_unit).await;
+        // cap's double leaves the program of an ended run behind.
+        gate.reached().await;
+        signal.unbounded_send(()).unwrap();
+        if again {
+            signal.unbounded_send(()).unwrap();
+        } else {
+            gate.open();
+        }
+        let done = served.await.unwrap().unwrap();
+        assert_eq!(done.value, json!({"stopped":true}));
+        let ended = h.doc_get(&run).await.unwrap().unwrap().value;
+        assert_eq!(ended["published"], true, "{ended}");
+        if again {
+            assert_eq!(ended["status"], "not-run");
+            assert_eq!(ended["not_run_cause"], "ended");
+            assert_eq!(ended["steps"][0]["status"], "stopped");
+        } else {
+            assert_eq!(ended["status"], "pass", "{ended}");
+        }
+        server.abort();
+    }
+}
+
+/// What the kit is given while another tester has the lock, and after it.
+#[tokio::test]
+async fn a_standby_is_given_health_alone_until_it_is_opened() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (built, server) = pack(&p).await;
+    let h = p.connect("tester");
+    let (hub, open) = worker(dir.path()).standby(h.clone()).unwrap();
+    let filters = ["evt.builder.built".to_owned()];
+    let mut events = hub.consume("tester", &filters).await.unwrap();
+    let mut requests = hub.requests("tester").await.unwrap();
+
+    p.give_raw("evt.builder.built.v1", &built).unwrap();
+    let log = fixture(&p, "req.tester.log.v1", "step.json");
+    let log = p.give_raw("req.tester.log.v1", &log).unwrap();
+    let (asker, until) = (
+        p.connect("operator"),
+        h.clock().now() + chrono::Duration::minutes(5),
+    );
+    let health = hgl_ai_kit::Draft::new("req.tester.health", json!({}));
+    let asked = tokio::spawn(async move { asker.request(health, until).await });
+
+    let given = requests.next().await.unwrap().unwrap();
+    assert_eq!(given.subject, "req.tester.health");
+    given.ack().await.unwrap();
+    assert!(futures::poll!(requests.next()).is_pending());
+    assert!(futures::poll!(events.next()).is_pending());
+    // The other tester would still be given the event.
+    let mut other = h.consume("tester", &filters).await.unwrap();
+    drop(other.next().await.unwrap().unwrap());
+    drop(other);
+
+    open.send_replace(true);
+    let given = events.next().await.unwrap().unwrap();
+    assert_eq!(given.message.as_ref().unwrap().body, built["body"]);
+    // The hub has the returned request again after `standby_return_seconds`.
+    assert!(futures::poll!(requests.next()).is_pending());
+    p.clock.advance(chrono::Duration::seconds(2));
+    let given = requests.next().await.unwrap().unwrap();
+    assert_eq!((given.place(), given.delivered), (&log, 2));
+    asked.abort();
+    server.abort();
+}

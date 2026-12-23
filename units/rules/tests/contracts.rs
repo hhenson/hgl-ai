@@ -11,6 +11,10 @@ use inputs::CONTRACTS;
 fn staged() -> OwnedDir {
     let dir = OwnedDir::new("rules-contracts").unwrap();
     for (name, text) in CONTRACTS.iter() {
+        // The owner's unit is no asker yet: hgl-ai#3965.
+        if *name == "rules/req.rules.set.v1.examples/ok/tapped.json" {
+            continue;
+        }
         let path = dir.path().join("contracts").join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();

@@ -8,11 +8,17 @@ use hgl_ai_kit::hub::nats::MAX_DOC_BYTES;
 use hgl_ai_kit::settings::{ConfigError, load_from};
 use serde::de::IgnoredAny;
 use std::path::Path;
+use std::time::Duration;
 
 // The longest entry of each kind: an ID has at most 160 characters.
 const REQUEST_BYTES: f64 = 192.0;
 const SIGNED_BYTES: f64 = 164.0;
 const ROLL_BYTES: f64 = 1024.0;
+
+/// `missing_round_seconds` is at least so much above the longest single wait of an
+/// agent and `fetch_save_seconds` together.
+const MISSING_MARGIN: Duration = Duration::from_secs(120);
+const MISSING_MOST: Duration = Duration::from_secs(86_400);
 
 /// `[deploy]` of the host file. `T` requires `host`, which is in every host
 /// file: one cut short then does not count as one that asks for the defaults.
@@ -45,6 +51,12 @@ pub struct Limits {
     /// of each unit with no known landing. So many landings of a unit stay
     /// known.
     pub attempts: usize,
+    /// The last landings of each unit, and the last ones before each release
+    /// in use, that keep all their results.
+    pub landings: usize,
+    /// The last dropped landings of each unit whose places stay apart. A place
+    /// between older ones, if it becomes known late, is in doubt.
+    pub dropped: usize,
     /// Rolls that can wait, and the places more that an override has.
     pub asks: usize,
     pub overrides: usize,
@@ -60,9 +72,18 @@ pub struct Limits {
     /// Between two questions to a process that has started, until the one to
     /// verify answers.
     pub health_every_seconds: u64,
+    /// From the hand-over to a healthy answer, and from the start of a roll-back
+    /// to a restored service.
+    pub health_seconds: u64,
     /// The least time to ask a version already put back, for an agent that
     /// was away. A roll never gets more than its deadline.
     pub health_restored_seconds: u64,
+    /// A host whose report did not change for so long after a round is gone:
+    /// health has `missing-round`, it gets no order and its flight can be ended.
+    pub missing_round_seconds: u64,
+    /// An agent that fetches an artifact saves its report each time that this
+    /// has passed.
+    pub fetch_save_seconds: u64,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -72,6 +93,8 @@ impl Default for Limits {
             retire: 0.375,
             rest: 0.25,
             attempts: 8,
+            landings: 2,
+            dropped: 16,
             asks: 64,
             overrides: 64,
             requests: 512,
@@ -79,7 +102,10 @@ impl Default for Limits {
             restarts: 16,
             interruptions: 10,
             health_every_seconds: 2,
+            health_seconds: 300,
             health_restored_seconds: 30,
+            missing_round_seconds: 900,
+            fetch_save_seconds: 60,
         }
     }
 }
@@ -112,6 +138,8 @@ impl Limits {
         );
         for (key, n) in [
             ("attempts", self.attempts),
+            ("landings", self.landings),
+            ("dropped", self.dropped),
             ("asks", self.asks),
             ("overrides", self.overrides),
             ("requests", self.requests),
@@ -122,10 +150,22 @@ impl Limits {
             ensure!(n > 0, "{key} must be at least 1");
         }
         let (every, restored) = (self.health_every_seconds, self.health_restored_seconds);
-        let most = round::VERIFY.as_secs();
+        let most = self.health_seconds;
         ensure!(
             0 < every && every <= restored && restored <= most,
-            "expected 0 < health_every_seconds {every} <= health_restored_seconds {restored} <= {most}"
+            "expected 0 < health_every_seconds {every} <= health_restored_seconds {restored} <= health_seconds {most}"
+        );
+        // An agent at work must report well within the limit, or its healthy
+        // flight could be ended.
+        let (missing, fetch) = (self.missing_round_seconds, self.fetch_save_seconds);
+        let least = local::HELPER_WAIT.as_secs().max(most);
+        let least = least.saturating_add(MISSING_MARGIN.as_secs());
+        ensure!(
+            0 < fetch
+                && least.saturating_add(fetch) <= missing
+                && missing <= MISSING_MOST.as_secs(),
+            "expected fetch_save_seconds {fetch} > 0 and {least} + {fetch} <= missing_round_seconds {missing} <= {}",
+            MISSING_MOST.as_secs()
         );
         // No prune shortens these, so they must fit when they are full.
         let full = self.requests as f64 * REQUEST_BYTES
@@ -258,14 +298,44 @@ mod tests {
             ),
             (
                 "health_restored_seconds = 301",
-                "health_restored_seconds 301 <= 300",
+                "health_restored_seconds 301 <= health_seconds 300",
             ),
+            ("health_seconds = 29", "30 <= health_seconds 29"),
+            // Then it is the longest wait of the agent.
+            (
+                "health_seconds = 721",
+                "841 + 60 <= missing_round_seconds 900",
+            ),
+            (
+                "missing_round_seconds = 779",
+                "720 + 60 <= missing_round_seconds 779",
+            ),
+            (
+                "missing_round_seconds = 90000",
+                "missing_round_seconds 90000 <= 86400",
+            ),
+            ("fetch_save_seconds = 0", "fetch_save_seconds 0 > 0"),
+            ("fetch_save_seconds = 181", "720 + 181 <= "),
         ] {
             let error = read(&format!("[deploy.limits]\n{limits}\n")).unwrap_err();
             assert!(error.to_string().contains(why), "{limits}: {error}");
         }
         // Each threshold is out of place alone, and in place together.
         read("[deploy.limits]\nrest = 0.4\nretire = 0.5\nwarn = 0.6\npressure = 0.9\n").unwrap();
+    }
+
+    /// A limit of a wait that grows past this fails here, and does not make a host at
+    /// work look gone (hgl-ai#3012).
+    #[test]
+    fn no_single_wait_of_an_agent_comes_near_a_missing_round() {
+        let limits = Limits::default();
+        let missing = Duration::from_secs(limits.missing_round_seconds);
+        let fetch = Duration::from_secs(limits.fetch_save_seconds);
+        let health = Duration::from_secs(limits.health_seconds);
+        for wait in [round::INSPECT_WAIT, health, fetch + ASK_WAIT] {
+            assert!(wait <= local::HELPER_WAIT, "{wait:?}");
+        }
+        assert!(local::HELPER_WAIT + fetch + MISSING_MARGIN <= missing);
     }
 
     #[test]

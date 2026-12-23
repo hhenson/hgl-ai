@@ -4,8 +4,9 @@
 use crate::{
     client::digest,
     files,
+    limits::Limits,
     managed::Managed,
-    sys::{Cmd, RealSystem, System},
+    sys::{Cmd, System},
 };
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{
@@ -52,6 +53,8 @@ pub struct Request {
     pub credential: Option<String>,
     /// Take the hooks off instead.
     pub undo: bool,
+    #[serde(default)]
+    pub limits: Limits,
 }
 
 struct Repository {
@@ -81,7 +84,8 @@ pub fn valid_repository(name: &str) -> bool {
         .is_some_and(|(owner, repo)| part(owner) && part(repo))
 }
 
-pub fn sql(sys: &dyn System, database: &Path, query: &str) -> Result<Vec<Vec<String>>> {
+/// The rows of a query to the forge's database, `limit` bytes of them at most.
+pub fn sql(sys: &dyn System, database: &Path, query: &str, limit: u64) -> Result<Vec<Vec<String>>> {
     ensure!(
         database.is_file(),
         "the forge's database is not at {}",
@@ -93,7 +97,7 @@ pub fn sql(sys: &dyn System, database: &Path, query: &str) -> Result<Vec<Vec<Str
             .arg("\t")
             .arg(database.to_str().context("bad database path")?)
             .arg(query)
-            .bounded_output(1 << 16),
+            .bounded_output(limit),
     )?;
     ensure!(
         out.ok() && !out.stdout_invalid,
@@ -154,7 +158,10 @@ impl Request {
     }
 
     fn receive(&self, file: &Path, state: &Path, words: &[&str]) -> Result<String> {
-        let out = RealSystem.run(&self.receiver(file, state, words)?)?;
+        let out = self
+            .limits
+            .system()
+            .run(&self.receiver(file, state, words)?)?;
         ensure!(out.ok(), "the receiver refused `{}`", words.join(" "));
         Ok(out.stdout)
     }
@@ -166,7 +173,7 @@ impl Request {
             let dir = repo.dir.to_str().context("bad path")?;
             let main = format!("refs/heads/{}", self.main());
             let git = Cmd::new("git").args(["--git-dir", dir, "rev-parse", "--verify", &main]);
-            let out = RealSystem.run(&git)?;
+            let out = self.limits.system().run(&git)?;
             ensure!(out.ok(), "{} has no {}", repo.name, self.main());
             let head = out.stdout.trim();
             self.receive(file, state, &["init", &repo.id.to_string()])?;
@@ -177,7 +184,7 @@ impl Request {
                     .env("GITEA_REPO_ID", repo.id.to_string())
                     .env("GITEA_PUSHER_ID", user.to_string())
                     .secret(format!("{push}\n"));
-                Ok(RealSystem.run(&cmd)?.ok())
+                Ok(self.limits.system().run(&cmd)?.ok())
             };
             let branch = format!(
                 "{} {head} refs/heads/hgl-v3-{}",
@@ -259,6 +266,8 @@ impl Request {
     }
 
     fn facts(&self) -> Result<Facts> {
+        let (sys, answer) = (self.limits.system(), self.limits.answer());
+        let ask = |query: &str| sql(&sys, &self.database, query, answer);
         let bytes = fs::read(&self.program)
             .with_context(|| format!("cannot read {}", self.program.display()))?;
         ensure!(
@@ -275,21 +284,13 @@ impl Request {
             );
         }
         let one = |rows: Vec<Vec<String>>| rows.into_iter().next();
-        let tables = one(sql(
-            &RealSystem,
-            &self.database,
-            "select version from version",
-        )?)
-        .and_then(|r| r.first()?.parse().ok())
-        .context("the forge's tables have no version")?;
-        let user = one(sql(
-            &RealSystem,
-            &self.database,
-            &format!(
-                "select id, is_active, prohibit_login from user where lower_name = '{}'",
-                self.lander.to_lowercase()
-            ),
-        )?);
+        let tables = one(ask("select version from version")?)
+            .and_then(|r| r.first()?.parse().ok())
+            .context("the forge's tables have no version")?;
+        let user = one(ask(&format!(
+            "select id, is_active, prohibit_login from user where lower_name = '{}'",
+            self.lander.to_lowercase()
+        ))?);
         let lander = match user {
             Some(user) => {
                 ensure!(
@@ -307,21 +308,23 @@ impl Request {
             "select id from user where lower_name = '{}'",
             self.worker.to_lowercase()
         );
-        let worker = one(sql(&RealSystem, &self.database, &query)?);
+        let worker = one(ask(&query)?);
         let worker = worker.map(|row| row[0].parse()).transpose()?;
+        ensure!(
+            self.main()
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b)),
+            "invalid main branch"
+        );
         let mut repositories = Vec::new();
         for name in &self.repositories {
             ensure!(valid_repository(name), "invalid repository name {name:?}");
             let lower = name.to_lowercase();
             let (owner, repo) = lower.split_once('/').unwrap();
-            let id: u64 = one(sql(
-                &RealSystem,
-                &self.database,
-                &format!(
-                    "select r.id from repository r join user u on u.id = r.owner_id \
+            let id: u64 = one(ask(&format!(
+                "select r.id from repository r join user u on u.id = r.owner_id \
                      where u.lower_name = '{owner}' and r.lower_name = '{repo}'"
-                ),
-            )?)
+            ))?)
             .and_then(|r| r.first()?.parse().ok())
             .with_context(|| format!("the forge has no repository {name}"))?;
             let dir = self.root.join(owner).join(format!("{repo}.git"));
@@ -344,36 +347,24 @@ impl Request {
             // v2's lander pushes main with no mark, which the receiver
             // refuses from the user that it takes for the v3 lander.
             if !self.state.join(format!("{id}.id")).exists() {
-                let pushed = sql(
-                    &RealSystem,
-                    &self.database,
-                    &format!(
-                        "select 1 from action where act_user_id = {lander} and repo_id = {id} \
-                         and op_type = 5 and ref_name in ('main', 'refs/heads/main') limit 1"
-                    ),
-                )?;
+                let pushed = ask(&format!(
+                    "select 1 from action where act_user_id = {lander} and repo_id = {id} \
+                         and op_type = 5 and ref_name in ('{main}', 'refs/heads/{main}') limit 1",
+                    main = self.main()
+                ))?;
                 ensure!(
                     pushed.is_empty(),
-                    "the forge user {} already pushes to main of {name}. If that is v2's \
+                    "the forge user {} already pushes to {} of {name}. If that is v2's \
                      lander, the hook would stop its landings. Give the v3 lander its own user",
-                    self.lander
+                    self.lander,
+                    self.main()
                 );
             }
-            ensure!(
-                self.main()
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b)),
-                "invalid main branch"
-            );
-            let allowed = one(sql(
-                &RealSystem,
-                &self.database,
-                &format!(
-                    "select whitelist_user_i_ds from protected_branch where repo_id = {id} \
+            let allowed = one(ask(&format!(
+                "select whitelist_user_i_ds from protected_branch where repo_id = {id} \
                      and branch_name = '{}' and can_push = 1 and enable_whitelist = 1",
-                    self.main()
-                ),
-            )?)
+                self.main()
+            ))?)
             .and_then(|r| serde_json::from_str::<Vec<u64>>(r.first()?).ok())
             .with_context(|| {
                 format!(
@@ -660,6 +651,7 @@ esac
                 settings: toml::from_str("hub_wait = \"5s\"").unwrap(),
                 credential: None,
                 undo: false,
+                limits: Limits::default(),
             };
             Self { dir, request }
         }
@@ -811,6 +803,21 @@ esac
             .refused(|r| drop(r.settings.insert("main".into(), "other".into())))
             .await;
         assert!(why.contains("names no users who may push other"), "{why}");
+        // Its main branch may have another name, which the forge's database is asked for.
+        let trunk = |name: &'static str| {
+            move |r: &mut Request| {
+                r.lander = "v2".into();
+                r.settings.insert("main".into(), name.into());
+            }
+        };
+        let why = forge.refused(trunk("main' or 1=1 --")).await;
+        assert!(why.contains("invalid main branch"), "{why}");
+        database(
+            &forge.request.database,
+            "insert into action values (2, 11, 5, 'refs/heads/trunk')",
+        );
+        let why = forge.refused(trunk("trunk")).await;
+        assert!(why.contains("already pushes to trunk"), "{why}");
         let why = forge.refused(|r| r.lander = "gone".into()).await;
         assert!(why.contains("cannot sign in"), "{why}");
         let why = forge.refused(|r| r.lander = "x' or 1=1 --".into()).await;

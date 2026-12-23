@@ -3,7 +3,7 @@ use anyhow::Result;
 use futures::StreamExt;
 use hgl_ai_deploy::{
     Deploy, Host, Options, Plan, Record, Schemas,
-    local::{Helper, Image, Inspection},
+    local::{Helper, Image, Inspection, Report},
     proto::HostKeys,
     round::Store,
 };
@@ -20,10 +20,14 @@ use std::{
 
 #[path = "roll/admission.rs"]
 mod admission;
+#[path = "roll/alive.rs"]
+mod alive;
 #[path = "roll/attempts.rs"]
 mod attempts;
 #[path = "roll/cancelled.rs"]
 mod cancelled;
+#[path = "roll/ends.rs"]
+mod ends;
 #[path = "roll/evidence.rs"]
 mod evidence;
 #[path = "roll/hand_over.rs"]
@@ -560,7 +564,14 @@ impl Helper for Fake {
     async fn inspect(&self) -> Result<Inspection> {
         Ok(self.image.lock().unwrap().clone())
     }
-    async fn check(&self, _: &dyn Hub, _: &Value, main: &Image, base: &Image) -> Result<()> {
+    async fn check(
+        &self,
+        _: &dyn Hub,
+        _: &Value,
+        main: &Image,
+        base: &Image,
+        _: &mut dyn Report,
+    ) -> Result<()> {
         self.log("check");
         anyhow::ensure!(!self.refuse, "refused");
         if let Some(stage) = &self.stage {
@@ -619,7 +630,7 @@ impl Helper for Fake {
         };
         Ok(())
     }
-    async fn hand_over(&self) -> Result<()> {
+    async fn hand_over(&self, _: &mut dyn Report) -> Result<()> {
         Ok(())
     }
     async fn settle(&self, success: bool) -> Result<()> {
@@ -683,7 +694,11 @@ async fn signed_memory(key: &Credential) -> (Fleet, hgl_ai_kit::Running) {
     };
     let running = Deploy::new(opts, key.keypair())
         .unwrap()
-        .start(f.clients["deploy"].clone(), parse_stamp(BOOT).unwrap())
+        .start(
+            f.clients["deploy"].clone(),
+            parse_stamp(BOOT).unwrap(),
+            None,
+        )
         .await
         .unwrap();
     (f, running)
@@ -4158,18 +4173,23 @@ async fn rules_wake_a_bridgeless_agent_without_a_release_set() {
         file: None,
     };
     let mut reports = deploy.doc_watch(HOST).await.unwrap();
-    let (agent, ()) = tokio::join!(hgl_ai_deploy::serve(deploy.clone(), &opts, BOOT), async {
-        let bootstrap = reports.next().await.unwrap().unwrap();
-        assert_eq!(bootstrap.value["boot"], BOOT);
-        assert!(deploy.doc_get(SET).await.unwrap().is_none());
-        rules
-            .doc_create(
-                RULES,
-                json!({"dispatch_hold":{"holds":[{"id":0,"host":"demo","restart":true}]}}),
-            )
-            .await
-            .unwrap();
-    });
+    let booted = format!("{BOOT} its-id").into();
+    let (agent, ()) = tokio::join!(
+        hgl_ai_deploy::serve(deploy.clone(), &opts, &booted),
+        async {
+            let bootstrap = reports.next().await.unwrap().unwrap();
+            assert_eq!(bootstrap.value["boot"], BOOT);
+            assert_eq!(bootstrap.value["boot_id"], "its-id");
+            assert!(deploy.doc_get(SET).await.unwrap().is_none());
+            rules
+                .doc_create(
+                    RULES,
+                    json!({"dispatch_hold":{"holds":[{"id":0,"host":"demo","restart":true}]}}),
+                )
+                .await
+                .unwrap();
+        }
+    );
     assert!(
         agent
             .unwrap_err()

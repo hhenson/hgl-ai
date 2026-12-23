@@ -3,12 +3,14 @@
 use crate::{
     build::{check_build_id, new_build_id},
     lane::{Lane, Settings},
+    lock::FileLock,
     service::{Tester, Worker, records},
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use futures::{Stream, StreamExt, stream};
 use hgl_ai_kit::{
-    Answer, Draft, Hub, Reply, State, UtcClock,
+    Answer, Draft, Hub, Reply, Running, State, UtcClock,
     command::{Command, Ctx, Done},
     hub::nats::NatsHub,
     settings::{self, HubSettings},
@@ -16,7 +18,7 @@ use hgl_ai_kit::{
     way::{self, SKIP, UNSKIP},
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{sync::Arc, task::Poll};
 pub struct Test;
 impl Command for Test {
     fn unit(&self) -> &str {
@@ -79,7 +81,7 @@ impl Command for Test {
                     ensure!(args.is_empty(), "unexpected arguments");
                     let mut cfg: Settings = settings::load_from(&path, "tester")?;
                     cfg.host_file = Some(path);
-                    serve(hub, cfg).await
+                    serve(hub, cfg, stops()?).await
                 }
                 _ => client(hub.as_ref(), cmd, args, ctx.request.clone()).await,
             }
@@ -90,18 +92,48 @@ fn display(value: Value) -> Result<Done> {
     let text = serde_json::to_string_pretty(&value)?;
     Ok(Done::new(value, text))
 }
-pub(crate) async fn serve(h: Arc<dyn Hub>, cfg: Settings) -> Result<Done> {
+/// SIGTERM, as from the service manager, and SIGINT. Each one is a stop.
+fn stops() -> Result<impl Stream<Item = ()> + Unpin> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    Ok(stream::poll_fn(move |cx| {
+        match term.poll_recv(cx).is_ready() || int.poll_recv(cx).is_ready() {
+            true => Poll::Ready(Some(())),
+            false => Poll::Pending,
+        }
+    }))
+}
+/// Serve until the first of `stops`. Then no test starts, and those that run
+/// finish. The second one ends them. While another tester has `tester.lock`,
+/// this one is a standby.
+pub(crate) async fn serve(
+    h: Arc<dyn Hub>,
+    cfg: Settings,
+    mut stops: impl Stream<Item = ()> + Unpin,
+) -> Result<Done> {
     let contracts =
         Contracts::open(std::slice::from_ref(&cfg.contracts)).map_err(anyhow::Error::msg)?;
     std::fs::create_dir_all(&cfg.root)?;
-    let _lock = crate::lock::FileLock::try_lock(&cfg.root.join("tester.lock"))?
-        .context("already serving")?;
+    let path = cfg.root.join("tester.lock");
+    let mut lock = FileLock::try_lock(&path)?;
     let host = cfg.host.clone();
     let worker = Worker::new(Lane::new(cfg)?);
     let served: Result<()> = async {
-        worker.start(h.clone()).await?;
+        let (hub, open) = if lock.is_some() {
+            // A start waits for a cap that an earlier process left.
+            tokio::select! {
+                started = worker.start(h.clone()) => started?,
+                Some(()) = stops.next() => return Ok(()),
+            }
+            (h.clone(), None)
+        } else {
+            tracing::info!("standby: another tester has tester.lock");
+            let (hub, open) = worker.standby(h.clone())?;
+            (hub, Some(open))
+        };
         let mut service =
-            Tester::service(h.clone()).boot(way::boot().context("cannot read boot")?, Some(&host));
+            Tester::service(hub).boot(way::boot().context("cannot read boot")?, Some(&host));
         // The kit reads the id itself only where the unit gives no boot.
         if let Some(id) = way::boot_id() {
             service = service.boot_id(&id);
@@ -109,21 +141,68 @@ pub(crate) async fn serve(h: Arc<dyn Hub>, cfg: Settings) -> Result<Done> {
         let mut running = service
             .start(Tester::new(contracts, worker.clone()))
             .await?;
+        if let Some(open) = open {
+            let begin = async {
+                lock = Some(FileLock::wait(path).await?);
+                tracing::info!("the other tester has ended: taking work");
+                worker.start(h.clone()).await
+            };
+            let begun = tokio::select! {
+                begun = begin => begun,
+                _ = running.wait(|_| false) => return Ok(running.join().await?),
+                Some(()) = stops.next() => return Ok(running.stop().await?),
+            };
+            if begun.is_err() {
+                let _ = running.stop().await;
+                return begun;
+            }
+            open.send_replace(true);
+        }
         tokio::select! {
             // Closing the runner's status channel wakes this wait.
             _ = running.wait(|_| false) => running.join().await?,
-            signal = tokio::signal::ctrl_c() => {
-                running.stop().await?;
-                signal?;
-            }
+            Some(()) = stops.next() => finish(&worker, running, &mut stops).await?,
         }
         Ok(())
     }
     .await;
     // Keep tester.lock until any work dispatched before the error has ended.
     worker.shutdown().await;
+    drop(lock);
     served?;
     display(json!({"stopped":true}))
+}
+/// Take no more messages and begin no more runs, and wait for those that run.
+async fn finish(
+    worker: &Worker,
+    running: Running,
+    stops: &mut (impl Stream<Item = ()> + Unpin),
+) -> Result<()> {
+    worker.quiesce();
+    tracing::info!("stopping: no new test starts, a second signal ends those that run");
+    let again = async {
+        if stops.next().await.is_none() {
+            std::future::pending().await
+        }
+    };
+    tokio::pin!(again);
+    let Some(stopped) = running.stop_unless(&mut again).await else {
+        return Ok(());
+    };
+    // Say so now: the exit waits for the runs.
+    if let Err(error) = &stopped {
+        tracing::error!(%error, "the service failed as it stopped");
+    }
+    let left = worker.at_work();
+    if !left.is_empty() {
+        tracing::info!(runs = %left.join(" "), "the exit waits for these");
+    }
+    tokio::select! {
+        biased;
+        () = worker.drained() => {}
+        () = &mut again => tracing::warn!("stopped again: ending what still runs"),
+    }
+    Ok(stopped?)
 }
 fn override_id(value: &str) -> Result<&str> {
     ensure!(hgl_ai_kit::hub::is_id(value), "invalid request id");

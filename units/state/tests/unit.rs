@@ -509,6 +509,116 @@ async fn a_host_heartbeat_replaces_the_inventory_and_task_trees() {
     assert!(get(&c, "task.demo.7").await.get("trees").is_none());
 }
 
+fn test_tree_turn(phase: &str) -> Value {
+    let mut turn = example("evt.bridge.turn.v2", phase);
+    let env = turn["env"].as_object_mut().unwrap();
+    env.remove("seat");
+    env.remove("role");
+    env["about"]["issue"] = json!(40);
+    let b = &mut turn["body"];
+    for part in ["seat", "target", "task"] {
+        b[part]["issue"] = json!(40);
+    }
+    b["seat"]["role"] = json!("test");
+    b["role"] = json!("test-writer");
+    b["can_write"] = json!(false);
+    if phase == "ended" {
+        b["trigger"][0]["issue"] = json!(40);
+    }
+    turn
+}
+
+fn inventory_seats(host: &Value) -> Vec<(&str, &Value)> {
+    let rows = host["tree_inventory"].as_array().unwrap();
+    rows.iter()
+        .filter(|row| !row["seat"].is_null())
+        .map(|row| (row["key"].as_str().unwrap_or_default(), &row["seat"]))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_test_tree_takes_its_seat_from_its_own_turn_in_either_order() {
+    const KEY: &str = "host-a=demo=40=test";
+    let seat = json!({"kind":"worker","role":"test","repo":"demo","issue":40});
+    // The row beside it is a tree that v2 made, which states its own seat.
+    let legacy = json!("seat-b");
+    for turn_first in [false, true] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let mut host = example("evt.bridge.host.v1", "host");
+        let mut task_tree = host["body"]["trees"][0].clone();
+        task_tree["key"] = json!("host-a=demo=40");
+        task_tree["task"]["issue"] = json!(40);
+        host["body"]["trees"]
+            .as_array_mut()
+            .unwrap()
+            .push(task_tree);
+        let turn = test_tree_turn("started");
+        if turn_first {
+            apply(&p, &c, turn, 1).await;
+            assert!(get(&c, "host.host-a").await.get("tree_inventory").is_none());
+            apply(&p, &c, host.clone(), 2).await;
+        } else {
+            apply(&p, &c, host.clone(), 1).await;
+            let doc = get(&c, "host.host-a").await;
+            assert_eq!(inventory_seats(&doc), [("", &legacy)]);
+            apply(&p, &c, turn, 2).await;
+        }
+        let doc = get(&c, "host.host-a").await;
+        assert_eq!(inventory_seats(&doc), [(KEY, &seat), ("", &legacy)]);
+        // Each heartbeat keeps it, also after a restart.
+        apply(&Projector::default(), &c, host.clone(), 3).await;
+        let doc = get(&c, "host.host-a").await;
+        assert_eq!(inventory_seats(&doc), [(KEY, &seat), ("", &legacy)]);
+        let close = |phase, run, again| {
+            let mut turn = close_turn(false, "landed", phase, run, again);
+            turn["env"]["about"]["issue"] = json!(40);
+            for part in ["seat", "target", "task"] {
+                turn["body"][part]["issue"] = json!(40);
+            }
+            turn["body"]["seat"]["role"] = json!("test");
+            turn["body"]["role"] = json!("test-writer");
+            turn
+        };
+        apply(&p, &c, close("started", 1, false), 4).await;
+        let doc = get(&c, "host.host-a").await;
+        assert_eq!(inventory_seats(&doc), [(KEY, &seat), ("", &legacy)]);
+        // The close removed the tree. Neither its end nor its run again
+        // gives a seat to the tree that is made again under the same key.
+        let gone = example("evt.bridge.host.v1", "probe-failed");
+        apply(&p, &c, gone, 5).await;
+        apply(&p, &c, close("ended", 1, false), 6).await;
+        apply(&p, &c, close("started", 2, true), 7).await;
+        apply(&p, &c, close("ended", 2, true), 8).await;
+        apply(&p, &c, host, 9).await;
+        let doc = get(&c, "host.host-a").await;
+        assert_eq!(inventory_seats(&doc), [("", &legacy)]);
+        // A turn of its own gives it one again.
+        let mut turn = test_tree_turn("started");
+        turn["body"]["id"] = json!("20261219T090000Z-host-a-test-demo-40-2-1");
+        turn["body"]["note"]["seq"] = json!(115940);
+        turn["body"]["notes"][0]["id"] = json!("work-again");
+        turn["body"]["notes"][0]["seq"] = json!(115940);
+        apply(&p, &c, turn, 10).await;
+        let doc = get(&c, "host.host-a").await;
+        assert_eq!(inventory_seats(&doc), [(KEY, &seat), ("", &legacy)]);
+    }
+}
+
+#[tokio::test]
+async fn a_test_turn_leaves_the_handoff_of_the_tasks_tree_alone() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut host = example("evt.bridge.host.v1", "host");
+    host["body"]["trees"][4]["task"]["issue"] = json!(40);
+    host["body"]["trees"][4]["seat"] = json!("seat-a");
+    apply(&p, &c, host, 1).await;
+    apply(&p, &c, test_tree_turn("ended"), 2).await;
+    let task = get(&c, "task.demo.40").await;
+    assert_eq!(task["trees"][0]["seat"], "seat-a");
+    assert!(task["trees"][0].get("handoff").is_none());
+}
+
 #[tokio::test]
 async fn deleting_a_comment_clears_the_obsolete_thread_part() {
     let (_, c) = context();
@@ -925,6 +1035,152 @@ async fn owner_wait_ends_only_on_recovery_for_this_task() {
     apply(&p, &c, example("evt.roles.ready.v1", "ready"), 7).await;
     apply(&p, &c, end, 8).await;
     assert_eq!(get(&c, key).await["state"]["for"], "review");
+}
+
+fn owner_override(way: &str, item: &str, outcome: &str) -> Value {
+    let mut v = example("override-record.v1", "merge-done");
+    v["env"]["kind"] = json!("evt.owner.override");
+    v["env"]["sender"] = json!("owner");
+    v["body"] = json!({"request":"r-1","by":"operator","way":way,"item":{"id":item},
+        "reason":"asked again","outcome":outcome});
+    if outcome == "refused" {
+        v["body"]["refusal"] = json!("it is closed");
+    }
+    v
+}
+
+/// The record of a close names no task, only the question.
+#[tokio::test]
+async fn owner_wait_ends_when_the_operator_closes_its_question() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut blocked = example("evt.roles.blocked.v1", "blocked");
+    blocked["env"]["about"]["ask"] = json!("q-0123abcd");
+    apply(&p, &c, blocked, 1).await;
+    let others = [
+        owner_override("close", "q-1234abcd", "done"),
+        owner_override("close", "q-0123abcd", "refused"),
+        owner_override("skip", "q-0123abcd", "done"),
+    ];
+    for (i, other) in others.into_iter().enumerate() {
+        apply(&p, &c, other, i as u64 + 2).await;
+        assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "owner");
+    }
+    let close = owner_override("close", "q-0123abcd", "done");
+    // The same from a warm fold and from a replay.
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, close.clone(), 5).await;
+        let task = get(&c, "task.demo.12").await;
+        assert_eq!(task["state"]["name"], "QUEUED");
+        assert!(task.get("waits").is_none());
+    }
+    let history = get(&c, "timeline.demo.12").await;
+    let last = history["rows"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["kind"], "evt.owner.override");
+    assert_eq!(last["change"]["to"], "QUEUED");
+}
+
+#[tokio::test]
+async fn owner_wait_does_not_start_on_a_question_that_is_closed() {
+    for by_turn_end in [false, true] {
+        for (ask, waits) in [("q-0123abcd", false), ("q-1234abcd", true)] {
+            let (_, c) = context();
+            let p = Projector::default();
+            let [taken, start, mut end] = worker_turn("assign", "coordinator");
+            let mut blocked = example("evt.roles.blocked.v1", "blocked");
+            blocked["env"]["about"]["ask"] = json!(ask);
+            end["body"]["outcome"] = json!("blocked");
+            end["env"]["about"]["ask"] = json!(ask);
+            let close = owner_override("close", "q-0123abcd", "done");
+            let mut events = vec![taken, start, close];
+            if !by_turn_end {
+                events.push(blocked);
+            }
+            let last = events.len() as u64 + 1;
+            for (i, event) in events.into_iter().enumerate() {
+                apply(&p, &c, event, i as u64 + 1).await;
+            }
+            // The same from a warm fold and from a replay.
+            for handler in [&p, &Projector::default()] {
+                apply(handler, &c, end.clone(), last).await;
+                let task = get(&c, "task.demo.12").await;
+                if waits {
+                    assert_eq!(task["state"]["for"], "owner");
+                } else {
+                    assert_eq!(task["state"]["name"], "QUEUED");
+                    assert!(task.get("waits").is_none());
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn owner_wait_outlives_a_later_block_on_a_closed_question() {
+    let mut open = example("evt.roles.blocked.v1", "blocked");
+    open["env"]["about"]["ask"] = json!("q-1234abcd");
+    for (earlier, detail) in [(park(), "waiting for a dependency"), (open, "blocked")] {
+        for by_turn_end in [false, true] {
+            let (_, c) = context();
+            let p = Projector::default();
+            let [taken, start, mut end] = worker_turn("assign", "coordinator");
+            let mut blocked = example("evt.roles.blocked.v1", "blocked");
+            blocked["env"]["about"]["ask"] = json!("q-0123abcd");
+            end["body"]["outcome"] = json!("blocked");
+            end["env"]["about"]["ask"] = json!("q-0123abcd");
+            let close = owner_override("close", "q-0123abcd", "done");
+            let mut events = vec![taken, start, close, earlier.clone()];
+            if !by_turn_end {
+                events.push(blocked);
+            }
+            let last = events.len() as u64 + 1;
+            for (i, event) in events.into_iter().enumerate() {
+                apply(&p, &c, event, i as u64 + 1).await;
+            }
+            for handler in [&p, &Projector::default()] {
+                apply(handler, &c, end.clone(), last).await;
+                let task = get(&c, "task.demo.12").await;
+                assert_eq!(task["state"]["for"], "owner");
+                assert_eq!(task["state"]["detail"], detail);
+            }
+        }
+    }
+}
+
+/// The coordinator escalates each block of a worker, and its decision names no question.
+#[tokio::test]
+async fn owner_wait_of_an_escalated_block_ends_with_its_question() {
+    let mut blocked = example("evt.roles.blocked.v1", "blocked");
+    blocked["env"]["about"]["ask"] = json!("q-0123abcd");
+    let mut escalate = park();
+    escalate["body"]["action"] = json!("escalate");
+    escalate["body"]["rule"] = json!("worker-blocked");
+    escalate["body"]["trigger"] = json!(1);
+    let mut unrelated = escalate.clone();
+    unrelated["body"]["trigger"] = json!(88001);
+    let close = owner_override("close", "q-0123abcd", "done");
+    let mut answer = example("evt.owner.answer.v1", "accept");
+    answer["env"]["about"] = json!({"repo":"demo","issue":12});
+    for (second, third, waits) in [
+        (&escalate, &close, false),
+        (&close, &escalate, false),
+        (&escalate, &answer, false),
+        (&unrelated, &close, true),
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, blocked.clone(), 1).await;
+        apply(&p, &c, second.clone(), 2).await;
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, third.clone(), 3).await;
+            let task = get(&c, "task.demo.12").await;
+            if waits {
+                assert_eq!(task["state"]["for"], "owner");
+            } else {
+                assert_eq!(task["state"]["name"], "QUEUED");
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -6778,4 +7034,157 @@ async fn a_held_landing_goes_before_a_gate_that_was_not_run() {
     let pr = get(&c, "pr.demo.18").await;
     assert_eq!(pr["waits"]["on"], "gate");
     assert_eq!(pr["waits"]["result"], "not-run");
+}
+
+// A close as the bridge states it: the first turn admits the closure, and a
+// run again names no note in either half.
+fn close_turn(topic: bool, kind: &str, phase: &str, run: u64, again: bool) -> Value {
+    let half = if phase == "started" { phase } else { "ended" };
+    let mut turn = example("evt.bridge.turn.v2", half);
+    let env = turn["env"].as_object_mut().unwrap();
+    env.remove("seat");
+    env.remove("role");
+    let b = turn["body"].as_object_mut().unwrap();
+    b["phase"] = json!(phase);
+    for field in [
+        "note",
+        "trigger",
+        "actions",
+        "files_changed",
+        "start_head",
+        "end_head",
+        "forge_has",
+    ] {
+        b.remove(field);
+    }
+    b["id"] = json!(format!("20261219T08300{run}Z-host-a-close-{run}"));
+    b["started_at"] = json!(format!("20261219T08300{run}Z"));
+    b["can_write"] = json!(false);
+    b["notes"] = if again {
+        json!([])
+    } else {
+        json!([{"id":"closure","seq":115930,"kind":kind,"from":"coordinator"}])
+    };
+    if topic {
+        b["seat"] = json!({"kind":"topic","name":"designer","repo":"demo","issue":12});
+        b["role"] = json!("designer");
+        b["target"] = json!({"kind":"inbox"});
+    } else {
+        b["family"] = Value::Null;
+        for field in ["runtime", "model", "account"] {
+            b.remove(field);
+        }
+    }
+    match phase {
+        "ended" => b["outcome"] = json!(if again { "clean" } else { "busy" }),
+        "failed" => {
+            b["outcome"] = json!("failed");
+            b.insert("ending".into(), json!({"kind":"restart"}));
+        }
+        _ => {}
+    }
+    turn
+}
+
+async fn refuse(p: &Projector, c: &Ctx, v: Value, seq: u64, case: &str) {
+    let handled = p.handle(c, &msg(v, seq)).await;
+    assert!(
+        matches!(handled, Handled::Refused(_)),
+        "{case}: {handled:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_close_run_again_is_the_same_close_live_on_replay_and_after_a_cut() {
+    for topic in [false, true] {
+        for kind in ["landed", "closed"] {
+            let close = |phase, run, again| close_turn(topic, kind, phase, run, again);
+            let events = [
+                close("started", 1, false),
+                close("ended", 1, false),
+                // A restart cuts the first run again, and the next one ends.
+                close("started", 2, true),
+                close("failed", 2, true),
+                close("started", 3, true),
+                close("ended", 3, true),
+            ];
+            let seat = if topic {
+                "seat.topic.designer.demo.12"
+            } else {
+                "seat.worker.impl.demo.12"
+            };
+            for restart in [false, true] {
+                let (_, c) = context();
+                let mut p = Projector::default();
+                // The binding completes the worker's record.
+                let mut bound = example("evt.bridge.seat.v1", "bound");
+                bound["body"]["host"] = json!("host-a");
+                bound["body"]["binding"]["host"] = json!("host-a");
+                bound["body"]["binding"]["number"] = json!(1);
+                apply(&p, &c, bound, 1).await;
+                let mut first = Value::Null;
+                for (i, event) in events.iter().enumerate() {
+                    if restart {
+                        p = Projector::default();
+                    }
+                    apply(&p, &c, event.clone(), i as u64 + 2).await;
+                    let state = if i % 2 == 0 { "busy" } else { "idle" };
+                    assert_eq!(get(&c, seat).await["state"], state, "{kind} {i}");
+                    let task = get(&c, "task.demo.12").await;
+                    let admitted = json!([task["last"], task["seats"], task["pending"]]);
+                    if i < 2 {
+                        // The first run's two halves admit the closure.
+                        first = admitted;
+                    } else {
+                        assert_eq!(admitted, first, "{kind} {i}");
+                    }
+                }
+                let live = picture(&c).await;
+                // A cold projector folds the whole index again.
+                let last = events.len() as u64 + 1;
+                apply(&Projector::default(), &c, events[5].clone(), last).await;
+                assert_eq!(picture(&c).await, live);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_start_with_no_note_that_repeats_no_close_is_refused() {
+    for topic in [false, true] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let again = close_turn(topic, "landed", "started", 2, true);
+        refuse(&p, &c, again.clone(), 1, "no close before it").await;
+        // An admission that closes nothing.
+        let work = close_turn(topic, "answer", "started", 1, false);
+        apply(&p, &c, work, 1).await;
+        refuse(&p, &c, again.clone(), 2, "after other work").await;
+        let mut closure = close_turn(topic, "landed", "started", 3, false);
+        closure["body"]["notes"][0]["id"] = json!("closure-b");
+        closure["body"]["notes"][0]["seq"] = json!(115931);
+        apply(&p, &c, closure, 2).await;
+        for (field, value) in [
+            ("can_write", json!(true)),
+            ("override", json!("request")),
+            ("from_turn", json!("owing")),
+            (
+                "note",
+                json!({"seq":115931,"kind":"landed","from":"coordinator"}),
+            ),
+        ] {
+            let mut other = again.clone();
+            other["body"][field] = value;
+            refuse(&p, &c, other, 3, field).await;
+        }
+        // Another seat of the task has no close of its own.
+        let other = close_turn(!topic, "landed", "started", 2, true);
+        refuse(&p, &c, other, 3, "another seat").await;
+        // The end of a run again cannot admit the closure a second time.
+        apply(&p, &c, again, 3).await;
+        let mut end = close_turn(topic, "landed", "ended", 2, false);
+        end["body"]["notes"][0]["id"] = json!("closure-b");
+        end["body"]["notes"][0]["seq"] = json!(115931);
+        refuse(&p, &c, end, 4, "second admission").await;
+    }
 }

@@ -10,6 +10,7 @@ use crate::{
     soft_limit,
 };
 use anyhow::{Context, Result, bail, ensure};
+use hgl_ai_kit::hub::relay::RELAY_ENV;
 use serde_json::{Value, json};
 use std::{
     ffi::OsStr,
@@ -517,6 +518,10 @@ pub async fn launch(
     if j.review.is_none() {
         cmd.env("HGL_AI_NOTE_ROUTES_READY", "1");
     }
+    let bridge = control.bridge.clone();
+    if j.control() && bridge.is_some() {
+        cmd.env(RELAY_ENV, endpoint.address());
+    }
     idle.give(&mut cmd)?;
     let child = cmd.spawn();
     // From here only the run holds its lock.
@@ -561,7 +566,7 @@ pub async fn launch(
     };
     let ((status, written, seat, cap), end) = tokio::select! {
         done=control.beside(turn,limits,out,stop)=>done,
-        err=endpoint.serve(handler)=>{stop();child.wait().await?;err?;bail!("listener stopped");}
+        err=endpoint.serve(handler,bridge.as_ref())=>{stop();child.wait().await?;err?;bail!("listener stopped");}
     };
     if let Some(reason) = end {
         run.ending = Some(json!({"kind":"controller-ended","reason":reason}));

@@ -205,6 +205,8 @@ pub(super) struct Work {
     tests: BTreeSet<String>,
     workers: BTreeMap<String, Value>,
     waiting: BTreeMap<Wait, (String, String)>,
+    // The question of each evt.roles.blocked that named one, by its place.
+    blocked_asks: BTreeMap<u64, String>,
     holds: BTreeSet<String>,
     had_pr: bool,
     landing: bool,
@@ -404,16 +406,29 @@ impl Work {
             .keys()
             .any(|key| matches!(key, Wait::Work { work, .. } if work.uses(replaced)))
     }
+    pub fn waiting_on_ask(&self, ask: &str) -> bool {
+        self.waiting
+            .keys()
+            .any(|key| matches!(key, Wait::Owner { ask: Some(id), .. } if id == ask))
+    }
     pub fn waiting_on_pr(&self, number: u64) -> bool {
         self.waiting
             .keys()
             .any(|key| matches!(key, Wait::Work { pr: Some(n), .. } | Wait::Request { pr: Some(n), .. } if *n == number))
     }
-    fn block(&mut self, e: &Event, detail: &str) {
+    fn block(&mut self, e: &Event, detail: &str, fleet: &Fleet) {
         let place = e.msg.place.seq;
-        self.unblock(place);
-        let ask = e.about["ask"].as_str().map(str::to_owned);
+        let mut ask = e.about["ask"].as_str().map(str::to_owned);
+        if ask.is_none() && e.kind == "evt.coordinator.decision" && e.b["action"] == "escalate" {
+            // An escalated block names only its event. It waits on the same
+            // question, so what ends that wait ends this one.
+            let trigger = e.b["trigger"].as_u64();
+            ask = trigger.and_then(|at| self.blocked_asks.get(&at).cloned());
+        }
         if e.kind == "evt.roles.blocked" {
+            if let Some(ask) = &ask {
+                self.blocked_asks.insert(place, ask.clone());
+            }
             // The role event has no turn id. Match only a unique active seat.
             let env = &e.msg.env;
             let parts = env.seat_parts.as_ref().map(|s| fleet::address(&json!(s)));
@@ -427,6 +442,13 @@ impl Work {
                 turn.reported = Some(ReportedBlock { ask: ask.clone() });
             }
         }
+        // Nothing will answer a closed question, whichever event came first.
+        // It starts no wait, so it replaces none either.
+        let closed = |id: &String| fleet.closed_asks.contains(id);
+        if ask.as_ref().is_some_and(closed) {
+            return;
+        }
+        self.unblock(place);
         self.wait(Wait::Owner { place, ask }, "owner", detail);
     }
     fn unblock(&mut self, origin: u64) {
@@ -494,7 +516,7 @@ impl Work {
                 self.unblock(place);
                 self.landing = true;
             }
-            "block" | "park" | "escalate" => self.block(e, text(&b["reason"])),
+            "block" | "park" | "escalate" => self.block(e, text(&b["reason"]), fleet),
             "unblock" => self.unblock(place),
             action if directed(action) => {
                 let confirmed = current && (!self.requires_target(action) || e.head().is_some());
@@ -668,7 +690,7 @@ impl Work {
                         .keys()
                         .any(|key| matches!(key, Wait::Owner { .. }));
                     if !blocked || ask.is_some() {
-                        self.block(e, "");
+                        self.block(e, "", fleet);
                     }
                 }
             }
@@ -719,6 +741,11 @@ impl Work {
                 self.decision(e, current && self.matches_head(t, table, e.head()), fleet)
             }
             "evt.owner.answer" => self.resolve_ask(text(&b["id"]), e.msg.place.seq),
+            "evt.owner.override" => {
+                if let Some(ask) = closed_ask(e) {
+                    self.resolve_ask(ask, e.msg.place.seq);
+                }
+            }
             "evt.bridge.turn" => self.turn(t, e, current, fleet, table),
             "evt.bridge.seat" => {
                 let seat = fleet::address(&b["seat"]);
@@ -771,7 +798,7 @@ impl Work {
             "evt.roles.ready" if self.matches_head(t, table, e.head()) => {
                 self.ready(e.msg.place.seq)
             }
-            "evt.roles.blocked" => self.block(e, "blocked"),
+            "evt.roles.blocked" => self.block(e, "blocked", fleet),
             // Helper done closes the helper's assignment. The requester
             // still awaits admission of the corresponding report.
             "evt.roles.asked" => {
@@ -1202,6 +1229,15 @@ impl Work {
         }
         out.insert(key, self.first.clone());
     }
+}
+
+// The question that the operator closed with no answer (hgl-ai#3853).
+pub fn closed_ask<'a>(e: &Event<'a>) -> Option<&'a str> {
+    let b = e.b;
+    if e.kind != "evt.owner.override" || b["way"] != "close" || b["outcome"] != "done" {
+        return None;
+    }
+    b["item"]["id"].as_str()
 }
 
 // A binding can arrive before the decision that names its note. The role
