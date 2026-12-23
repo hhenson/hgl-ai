@@ -96,9 +96,8 @@ struct Gate {
     owner_bar: bool,
     bar: Bar,
     signoff_paths: Vec<String>,
-    // Read only: a followed repository is still served as any other.
-    #[serde(rename = "followed")]
-    _followed: bool,
+    /// Another lander lands there, so nothing is started or asked for.
+    followed: bool,
     #[serde(rename = "gpt_review_waiver")]
     _waiver: Option<Disabled>,
     #[serde(rename = "train_wait_minutes")]
@@ -308,6 +307,20 @@ fn classify_diff(prefixes: &[String], files: &[String], risk_high: bool) -> u8 {
 }
 
 impl LandingSettings {
+    /// Whether v3 only follows this repository. One without the line is served.
+    pub(crate) fn followed(&self, repo: &str) -> bool {
+        self.github.gate.get(repo).is_some_and(|gate| gate.followed)
+    }
+
+    /// Each repository of the settings, and whether it is followed.
+    pub(crate) fn shown(&self) -> String {
+        let each = self.github.gate.iter().map(|(repo, gate)| {
+            let how = if gate.followed { "followed" } else { "served" };
+            format!("{repo}: {how}")
+        });
+        each.collect::<Vec<_>>().join("; ")
+    }
+
     pub(crate) fn revoked(&self, sender: &str, seq: u64) -> bool {
         self._landing
             .revoked
@@ -432,7 +445,7 @@ mod tests {
             (Some(json!(false)), false),
             (Some(json!(true)), true),
         ] {
-            assert_eq!(read(followed).unwrap().github.gate["demo"]._followed, is);
+            assert_eq!(read(followed).unwrap().github.gate["demo"].followed, is);
         }
         for bad in [
             json!(null),
@@ -448,7 +461,7 @@ mod tests {
                 "[github.gate.demo]\nfollowed = {followed}\n[landing]\noverriders = []"
             ))
         };
-        assert!(toml("true").unwrap().github.gate["demo"]._followed);
+        assert!(toml("true").unwrap().github.gate["demo"].followed);
         assert!(toml("\"true\"").is_err());
     }
 

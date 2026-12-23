@@ -144,8 +144,9 @@ struct Row {
     label_id: Option<String>,
     pending: Option<Step>,
     deferred: Option<Waiting>,
-    // Refused for want of room, or held by `start_labels`. Neither has an
-    // event of its own that offers the task again.
+    // Refused for want of room, held by `start_labels`, or of a repository
+    // that is only followed. None has an event of its own that offers the task
+    // again.
     #[serde(default)]
     wants_room: bool,
     // Due a worker once state has folded the task's document through this
@@ -1146,6 +1147,11 @@ impl Dispatch {
         (trigger, freed): (u64, bool),
         s: &mut Snapshot,
     ) -> Result<Option<Step>> {
+        if self.landing.followed(&row.task.repo) {
+            // Offered with the others once the settings serve it.
+            row.wants_room = true;
+            return Ok(None);
+        }
         let mut queued = None;
         // A skipped label can occupy any place before this turn. The end of
         // another task, or a wake, is no event of this one.
@@ -1288,6 +1294,7 @@ impl Dispatch {
                     let refused = r.unassigned.as_ref();
                     !refused.is_some_and(|u| u.offered && u.at >= trigger)
                         && r.wants_room
+                        && !self.landing.followed(&r.task.repo)
                         && rules.starts(&r.task.repo, r.review.labels())
                 }
             })
@@ -2190,6 +2197,7 @@ impl Unit for Dispatch {
             check,
             Check::ok("writer-family", writers),
             Check::ok("start-labels", starts),
+            Check::ok("followed", self.landing.shown()),
             self.tuning.check(),
             crate::wake::check(ctx.hub.as_ref()).await,
             crate::again::check(&crate::again::LAND, ctx.hub.as_ref()).await,

@@ -142,6 +142,18 @@ rules do. A task in hand keeps its worker, and a pin update whose failure
 starts an implementor is in hand already. The health check `start-labels` shows
 the lists in force. An operator's step is not held to them (see below).
 
+A repository whose row in the landing settings says `followed = true` is not
+served (#3110): another lander lands there. Its events are folded, and a landing
+ends its task, but no task starts, no review, signoff or landing is asked for,
+no review input is published and an operator's step is refused. Without the line
+it is served. The health check `followed` names each repository of the settings
+as `followed` or `served`, so a mistyped line shows as `served`. The settings are
+read at the start of the service. Once they serve the repository, its waiting
+tasks are offered with the next room or change of the rules, and a change that
+is open is taken up at its next event. If they stop serving one, a bind that is
+open is still settled and a worker in hand keeps its binding until its task
+ends.
+
 Bridge bindings and live reservations supply the pool counts.
 
 The revision of `doc.coordinator.pool` serializes admission. It holds live
@@ -350,8 +362,7 @@ A landing closes its task only when its body holds against
 `evt.lander.landed.v1`. Review evidence belongs to a landing by the rules
 alone and names each original receipt's EVT place. It has at least one stage,
 and no two stages share a name or a receipt.
-The mark `followed` is read in the shape of `owner`. The line `followed` of
-a repository in the landing settings is read, and changes nothing until #3110.
+The mark `followed` is read in the shape of `owner`.
 
 Lander status and landing events supply the observed main. The lander names
 `main` only for an ask, so the first ask cannot wait for one (#3386). While

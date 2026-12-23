@@ -220,6 +220,9 @@ impl History {
         rules: &Rules,
         settings: &LandingSettings,
     ) -> Option<ReviewDecision> {
+        if settings.followed(&task.repo) {
+            return None;
+        }
         let mut step = self.step.clone()?;
         step.choice = self.plan_item(task, rules, settings).map_err(str::to_owned);
         Some(step)
@@ -536,6 +539,10 @@ impl History {
         rules: &Rules,
         settings: &LandingSettings,
     ) {
+        // Its reviews and its landing are another's (#3110).
+        if settings.followed(&task.repo) {
+            return;
+        }
         let Some(head) = self
             .pull
             .as_ref()

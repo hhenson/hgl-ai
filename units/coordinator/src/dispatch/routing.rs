@@ -683,8 +683,10 @@ impl Dispatch {
         crate::wake::set(hub, task, On::Timeline, wait).await?;
         crate::wake::set(hub, task, On::Task, j.row.awaits).await?;
         allowance::set(hub, task, j.row.waits_for_usage()).await?;
-        // A parked row makes no new order until the wake.
-        if wait.is_some() || j.row.review.step.is_none() {
+        // A parked row makes no new order until the wake, and one of a followed
+        // repository makes none at all: no review, no send-back, no land ask.
+        let followed = self.landing.followed(&task.repo);
+        if followed || wait.is_some() || j.row.review.step.is_none() {
             return Ok(None);
         }
         let rules_doc = hub.doc_get(RULES).await?.context("missing rules")?;
