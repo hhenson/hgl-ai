@@ -1,5 +1,5 @@
 import * as model from "./model.js";
-import { ask, canSignIn, onSession, signedIn } from "./session.js";
+import { canSignIn, onSession, send, signedIn } from "./session.js";
 
 /** An element. Text goes in as text, so a document's content is never read as HTML. */
 function h(tag, attributes, ...children) {
@@ -214,32 +214,25 @@ function answering(q) {
     " ", h("small", null, "It cannot be taken back."), failed);
 }
 
-async function send(id) {
+async function reply(id) {
   const q = model.questions(state.docs, state.status).open.find((x) => x.id === id);
   if (!q || tries.get(id)?.busy) return;
   const { send: said, why } = model.reply(q, drafts[id]);
   const ended = (what) => { tries.set(id, what); draw(); };
   if (why) return ended({ why });
+  const out = { why: "You are no longer signed in. What you wrote is kept in this tab." };
+  if (!signedIn()) return ended(out);
   ended({ busy: true });
   try {
-    const got = await fetch(`api/threads/${id}/answer`, {
-      method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ csrf: signedIn()?.csrf ?? "", ...said }),
-    });
-    if (got.ok) {
-      // The button stays off until the question's own record says that it is answered.
-      drafted(id);
-      state.answered = { id, asks: q.asks };
-      return draw();
-    }
-    const { error } = await got.json().catch(() => ({}));
-    if (got.status === 401) {
-      ended({ why: "You are no longer signed in. What you wrote is kept in this tab." });
-      return await ask();
-    }
-    ended({ why: error || `The console said HTTP ${got.status}.` });
+    await send(`api/threads/${id}/answer`, said);
+    // The button stays off until the question's own record says that it is answered.
+    drafted(id);
+    state.answered = { id, asks: q.asks };
+    draw();
   } catch (e) {
-    ended({ why: `The console did not reply, so it is not known whether your answer was recorded (${e.message}). If this card stays open, send it again.` });
+    if (e.status === 401) ended(out);
+    else if (e.status) ended({ why: e.message });
+    else ended({ why: `The console did not reply, so it is not known whether your answer was recorded (${e.message}). If this card stays open, send it again.` });
   }
 }
 
@@ -584,7 +577,7 @@ document.addEventListener("input", (e) => {
 });
 document.addEventListener("click", (e) => {
   const id = e.target.dataset?.send;
-  if (id) send(id);
+  if (id) reply(id);
 });
 onSession(draw);
 for (const [name, on] of [["compositionstart", true], ["compositionend", false]]) {

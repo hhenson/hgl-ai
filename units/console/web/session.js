@@ -77,7 +77,7 @@ function show() {
   }
 }
 
-export async function ask() {
+async function ask() {
   const answer = await fetch("api/session", { credentials: "same-origin" });
   info = await answer.json();
   show();
