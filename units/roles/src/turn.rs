@@ -1,4 +1,5 @@
 //! The lock, checkout, launch and completion of one task turn.
+use crate::pin::Want;
 use crate::{
     Env, Git, TaskFile, Trees, check_head,
     job::{Job, turn_id},
@@ -271,13 +272,18 @@ impl Checkout {
     }
 
     async fn round_end(&self, start: &str, until: Until) -> (Value, bool) {
+        self.round_end_with(start, until, &[]).await
+    }
+
+    /// `pins` are what a pin updater's commit sets, and all that it takes.
+    async fn round_end_with(&self, start: &str, until: Until, pins: &[Want]) -> (Value, bool) {
         let mut committed = None;
         let result = self
             .trees
             .tracked_step(
                 &self.dir,
                 &self.file,
-                None,
+                (None, pins),
                 &self.rules,
                 until,
                 &mut committed,
@@ -345,6 +351,33 @@ impl Checkout {
                 rec.wrote = Some(writer);
             }
         })
+    }
+    /// Ask the bridge for leave to write, where the turn has one, and name the writer in the
+    /// journal *before* anything is written. Some: why the turn may not.
+    async fn prepare_writer(
+        &self,
+        prepared: &Value,
+        next: &Successor,
+        control: &mut Control<'_>,
+    ) -> Result<Option<String>> {
+        if control.bridge.is_some() {
+            // The bridge can save the turn and its answer be lost, so the journal has it first.
+            self.journal(|rec| rec.successor = Some(next.clone()))?;
+            let answer = control.prepare(prepared).await;
+            if matches!(answer, Answer::Refused(_))
+                && let Err(e) = self.journal(|rec| rec.successor = None)
+            {
+                tracing::warn!("a refused writer stays in the journal: {e}");
+            }
+            if let Some(why) = answer.denied() {
+                return Ok(Some(why));
+            }
+        }
+        self.journal(|rec| {
+            rec.successor = None;
+            rec.activate(next.clone());
+        })?;
+        Ok(None)
     }
     /// `prepared.checkpoint`: the owed round end, with the handoff of the turn that owed it.
     fn checkpoint(&self, j: &Job, writer: &str, end: &Value) -> Value {
@@ -679,6 +712,9 @@ async fn run_held(
         }
     }
 
+    if !j.pins.is_empty() {
+        return pin_turn(j, &ck, (start, checkpoint), (result, draft), control).await;
+    }
     // This is a read-only turn. A stale pass must never publish edits it
     // discovered, or push a head to make its own precondition true.
     if let Some(pass) = j.pass() {
@@ -741,33 +777,18 @@ async fn run_held(
         start: start.clone(),
         stamp: stamp(j),
     };
-    if control.bridge.is_some() {
-        let mut prepared = prepared::request(
-            (&j.turn_id, j.binding.number),
-            true,
-            Some(&start),
-            session(j),
-        );
-        if let Some(checkpoint) = checkpoint {
-            prepared["checkpoint"] = checkpoint;
-        }
-        // The bridge can save the turn and its answer be lost, so the journal has it first.
-        ck.journal(|rec| rec.successor = Some(next.clone()))?;
-        let answer = control.prepare(&prepared).await;
-        if matches!(answer, Answer::Refused(_))
-            && let Err(e) = ck.journal(|rec| rec.successor = None)
-        {
-            tracing::warn!("a refused writer stays in the journal: {e}");
-        }
-        if let Some(why) = answer.denied() {
-            return Ok(ck.held_back(j, result, draft, &start, &why, control));
-        }
+    let mut prepared = prepared::request(
+        (&j.turn_id, j.binding.number),
+        true,
+        Some(&start),
+        session(j),
+    );
+    if let Some(checkpoint) = checkpoint {
+        prepared["checkpoint"] = checkpoint;
     }
-    // Persist attribution *before* allowing the model to write.
-    ck.journal(|rec| {
-        rec.successor = None;
-        rec.activate(next);
-    })?;
+    if let Some(why) = ck.prepare_writer(&prepared, &next, control).await? {
+        return Ok(ck.held_back(j, result, draft, &start, &why, control));
+    }
     let handler = TurnHandler {
         job: j,
         trees: &ck.trees,
@@ -899,6 +920,66 @@ async fn run_held(
     result["handoff"] = handoff;
     result["messages"] = json!(events.messages);
     result["record"] = draft.finish(j, &result, &start, &ck.dir, can_write.then_some(&run));
+    Ok(result)
+}
+
+/// The pin updater's turn (hgl-ai#3100): one commit that sets the pins, one push. No
+/// model runs. `at` is the start, with the checkpoint of an owed round end.
+async fn pin_turn(
+    j: &Job,
+    ck: &Checkout,
+    (start, checkpoint): (String, Option<Value>),
+    (mut result, mut draft): (Value, record::Draft),
+    control: &mut Control<'_>,
+) -> Result<Value> {
+    // Only read so far: a refusal leaves the tree as it is, and owes nothing.
+    let pins = match ck.trees.pins_to_set(&j.pins) {
+        Ok(pins) => pins,
+        Err(e) => {
+            fail(j, &mut result, &format!("no pin was set: {e}"), None);
+            if let Some(end) = result.get("owed_end") {
+                draft.round_end(end, true);
+                result["handoff"] = ck.handoff(j, end, json!(j.asked()));
+            } else if let Some(h) = &j.handoff {
+                result["handoff"] = json!({"role":h["record"]["role"]});
+            }
+            result["record"] = draft.finish(j, &result, &start, &ck.dir, None);
+            return Ok(result);
+        }
+    };
+    let next = Successor {
+        turn: j.turn_id.clone(),
+        start: start.clone(),
+        stamp: stamp(j),
+    };
+    let mut prepared =
+        prepared::request((&j.turn_id, j.binding.number), true, Some(&start), "none");
+    if let Some(checkpoint) = checkpoint {
+        prepared["checkpoint"] = checkpoint;
+    }
+    if let Some(why) = ck.prepare_writer(&prepared, &next, control).await? {
+        return Ok(ck.held_back(j, result, draft, &start, &why, control));
+    }
+    let pins = if control.ended().is_none() {
+        pins
+    } else {
+        vec![]
+    };
+    let (end, committed) = control
+        .step(ck.round_end_with(&start, Until::Push, &pins))
+        .await;
+    draft.round_end(&end, committed);
+    if end["pushed"] != true || end["head"] != start.as_str() {
+        draft.wrote(&start);
+    }
+    if let Some((why, ending)) = control.ended() {
+        fail(j, &mut result, &why, Some(ending));
+    } else if let Some(why) = end["refusal"].as_str() {
+        fail(j, &mut result, why, None);
+    }
+    result["handoff"] = ck.handoff(j, &end, json!(j.waits()));
+    result["round_end"] = end;
+    result["record"] = draft.finish(j, &result, &start, &ck.dir, None);
     Ok(result)
 }
 

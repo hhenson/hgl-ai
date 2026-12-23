@@ -14,13 +14,13 @@ const SECOND: &str = "20261219T110000Z-host-a-impl-demo-12-1-2";
 const THIRD: &str = "20261219T120000Z-host-a-impl-demo-12-1-3";
 
 /// The role that waits for its reply.
-struct Asking {
+pub struct Asking {
     pid: i32,
     stdin: ChildStdin,
 }
 
 impl Asking {
-    fn kill(&self) {
+    pub fn kill(&self) {
         // SAFETY: the child is not reaped before it is dead.
         assert_eq!(unsafe { libc::kill(self.pid, libc::SIGKILL) }, 0);
     }
@@ -85,7 +85,7 @@ impl Fixture {
 
     /// Run a turn that the bridge started. `reply` stands for the bridge while the role
     /// waits. Returns the output and what the role asked, if it did.
-    fn asked(
+    pub fn asked(
         &self,
         req: &Value,
         reply: impl FnOnce(&Value, &mut Asking) -> Option<String>,
@@ -117,7 +117,7 @@ impl Fixture {
         (done.join().unwrap(), prepared)
     }
 
-    fn bound(
+    pub fn bound(
         &self,
         req: &Value,
         reply: impl FnOnce(&Value) -> Option<String>,
@@ -140,10 +140,10 @@ impl Fixture {
     }
 
     /// The forge takes nothing until [`Fixture::open`].
-    fn shut(&self) {
+    pub fn shut(&self) {
         script(&self.forge.join("hooks/pre-receive"), "exit 1");
     }
-    fn open(&self) {
+    pub fn open(&self) {
         fs::remove_file(self.forge.join("hooks/pre-receive")).unwrap();
     }
 

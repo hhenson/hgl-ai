@@ -65,6 +65,7 @@ the bridge's endpoint or token. Without the flag nothing is asked.
 | --- | --- | --- | --- |
 | implementor | true | the locked HEAD after any recovery | `new` or `resume` |
 | review, sign-off | false | the head reviewed | `new` in a first round, else as saved |
+| pin updater | true | the locked HEAD after any recovery | `none` |
 | Ready pass | false | the head checked | `none` |
 | close | false | null | `none` |
 
@@ -86,6 +87,33 @@ one with no checkpoint, asks nothing.
 The journal names the writer before the request goes out. After an unknown
 answer the next request decides: a debt with another ID than the recovered
 one is that writer's, and otherwise the bridge kept nothing of it.
+
+## Pins
+
+A `note.pin` for worker `pin-<repo>#N` starts the pin updater's turn
+(#3100). Its binding names the host alone: one with an account, a model or
+a session is refused. No model and no seat adaptor runs. One round end
+commits the `want` paths alone and pushes. The commit names each pin and
+its source, and no model.
+
+What a path holds is read from the head commit. The pin commit is that
+commit's tree with the pins set, so a submodule's directory may be empty,
+missing or checked out anywhere. Its recovery commits nothing else either.
+
+| The head has | The turn |
+| --- | --- |
+| every `want` | `clean` with no commit; the round end is pushed at the head as it is |
+| some of them | commits the others |
+| a path at neither its `have` nor its `want` | `failed`: it moved since the note |
+| a submodule where `have` is null, not at its `want` | `failed`: it was added since the note |
+| a `want` path that is no submodule | `failed` |
+
+A tree with another change, or with a merge that waits, is `failed` too. A
+refusal comes before `prepared`, sets no pin, has no round end and leaves
+no debt. A path without a `have`, or whose `have` has no `sha`, is not
+compared. Several notes count in the order sent, each against what those
+before it leave, and one refusal refuses them all. The turn asks for no
+Ready build and sends no message yet (#3081).
 
 ## Checkout and merges
 

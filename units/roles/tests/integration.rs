@@ -18,6 +18,7 @@ mod close;
 mod conflict;
 mod ended;
 mod main_moved;
+mod pin;
 mod platform;
 mod prepared;
 mod relay;

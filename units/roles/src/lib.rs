@@ -16,6 +16,7 @@ mod launch;
 mod limits;
 mod note_checks;
 mod note_send;
+mod pin;
 mod prepared;
 mod prompt;
 mod record;

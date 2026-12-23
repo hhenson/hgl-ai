@@ -7,9 +7,14 @@ use serde_json::{Value, json};
 pub struct Binding {
     pub host: String,
     pub number: u64,
+    /// This and the next three are empty for the pin updater, whose binding has none.
+    #[serde(default)]
     pub family: String,
+    #[serde(default)]
     pub runtime: String,
+    #[serde(default)]
     pub model: String,
+    #[serde(default)]
     pub account: String,
     pub effort: Option<String>,
     pub session: Option<String>,
@@ -42,6 +47,9 @@ pub struct Job {
     pub role: String,
     #[serde(skip)]
     pub review: Option<crate::review::Review>,
+    /// Each `note.pin` of a pin updater's turn, in delivery order.
+    #[serde(skip)]
+    pub pins: Vec<crate::pin::Pin>,
     pub create: Option<Value>,
     pub notes: Option<Vec<Item>>,
     pub owed: Option<Owed>,
@@ -104,6 +112,7 @@ impl Job {
         let mut j: Self = serde_json::from_value(v.clone()).context("invalid worker request")?;
         let reviewer = j.role == "reviewer";
         let signoff = j.role == "architect";
+        let pins = j.role == "pin-updater";
         if signoff {
             j.take_topic(&v["topic"])?;
         }
@@ -112,6 +121,7 @@ impl Job {
         ensure!(
             signoff
                 || ((j.role == "implementor" && worker == "impl")
+                    || (pins && worker == "pin")
                     || (reviewer && matches(worker, r"^review(-[a-z][a-z0-9-]{0,30})?$")))
                     && j.seat["kind"] == "worker"
                     && j.seat.get("name").is_none()
@@ -126,11 +136,10 @@ impl Job {
                     && j.issue() > 0,
             "expected the worker's own task tree"
         );
-        ensure!(
-            turn_id(&j.turn_id)
-                && b.number > 0
-                && matches(&b.host, r"^[a-z0-9][a-z0-9-]{0,31}$")
-                && matches(&b.account, r"^[a-z0-9][a-z0-9_-]{0,31}$")
+        let runs = if pins {
+            crate::pin::host_alone(&v["binding"])
+        } else {
+            matches(&b.account, r"^[a-z0-9][a-z0-9_-]{0,31}$")
                 && matches(&b.family, r"^[a-z][a-z0-9-]{0,22}$")
                 && matches!(b.runtime.as_str(), "claude" | "codex" | "agy" | "kimi")
                 && (1..=128).contains(&b.model.chars().count())
@@ -142,7 +151,13 @@ impl Job {
                 && matches!(
                     b.level.as_deref(),
                     None | Some("full" | "replay" | "task-only")
-                ),
+                )
+        };
+        ensure!(
+            turn_id(&j.turn_id)
+                && b.number > 0
+                && matches(&b.host, r"^[a-z0-9][a-z0-9-]{0,31}$")
+                && runs,
             "invalid turn id or binding"
         );
         ensure!(
@@ -211,18 +226,22 @@ impl Job {
                 ensure!(
                     item.delivery > 0
                         && e["id"].as_str().is_some_and(id)
-                        && matches!(
-                            e["kind"].as_str(),
-                            Some(
-                                "note.assign"
-                                    | "note.said"
-                                    | "note.answer"
-                                    | "note.build"
-                                    | "note.test"
-                                    | "note.sendback"
-                                    | "note.report"
+                        && if pins {
+                            e["kind"] == "note.pin" && e["v"] == 1 && e["sender"] == "coordinator"
+                        } else {
+                            matches!(
+                                e["kind"].as_str(),
+                                Some(
+                                    "note.assign"
+                                        | "note.said"
+                                        | "note.answer"
+                                        | "note.build"
+                                        | "note.test"
+                                        | "note.sendback"
+                                        | "note.report"
+                                )
                             )
-                        )
+                        }
                         && about.get("repo").is_none_or(|r| r == j.repo())
                         && about.get("issue").is_none_or(|n| n == j.issue())
                         && item.note["body"].is_object(),
@@ -243,8 +262,14 @@ impl Job {
                 notes.len() == 1 || j.pass().is_none(),
                 "deliver a Ready test pass separately"
             );
+            if pins {
+                let mut sent: Vec<_> = notes.iter().collect();
+                sent.sort_by_key(|i| i.seq);
+                let parse = |i: &Item| crate::pin::Pin::parse(&i.note["body"]);
+                j.pins = sent.into_iter().map(parse).collect::<Result<_>>()?;
+            }
             ensure!(
-                j.pass().is_some() || j.resume().is_some() || j.thread.is_some(),
+                pins || j.pass().is_some() || j.resume().is_some() || j.thread.is_some(),
                 "new session needs the task thread"
             );
         } else {
@@ -461,7 +486,49 @@ mod tests {
         resume["binding"]["session"] = "continued".into();
         assert!(Job::parse(&resume).is_ok());
         assert!(Job::parse(&example("round-end-alone")).is_ok());
-        assert!(Job::parse(&example("pin-worker")).is_err());
+    }
+
+    #[test]
+    fn a_pin_updater_has_its_host_alone_and_takes_pins_alone() {
+        let v = example("pin-worker");
+        let j = Job::parse(&v).unwrap();
+        assert!(j.pins.len() == 1 && !j.takes_main() && j.pass().is_none());
+        for key in crate::pin::REFUSED_BINDING {
+            let mut bad = v.clone();
+            bad["binding"][key] = json!("claude");
+            assert!(Job::parse(&bad).is_err(), "{key}");
+        }
+        for (path, value) in [
+            ("/seat/role", json!("impl")),
+            ("/role", json!("implementor")),
+            ("/target/issue", json!(14)),
+            ("/notes/0/note/env/kind", json!("note.assign")),
+            ("/notes/0/note/env/sender", json!("bridge.host-a")),
+            ("/notes/0/note/env/about/issue", json!(14)),
+            ("/notes/0/note/body/want", json!([])),
+        ] {
+            let mut bad = v.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(Job::parse(&bad).is_err(), "{path}");
+        }
+        // No other worker takes a pin.
+        let mut other = example("assign");
+        other["notes"][0]["note"]["env"]["kind"] = "note.pin".into();
+        assert!(Job::parse(&other).is_err());
+        // Two are taken in the order that they were sent.
+        let mut two = v.clone();
+        let mut late = v["notes"][0].clone();
+        late["seq"] = json!(116300);
+        late["note"]["body"]["want"][0]["path"] = json!("vendor/late");
+        two["notes"].as_array_mut().unwrap().insert(0, late);
+        let pins = Job::parse(&two).unwrap().pins;
+        let paths: Vec<_> = pins.iter().flat_map(|p| p.paths()).collect();
+        assert_eq!(paths, ["vendor/demo", "vendor/late"]);
+        // Its debt alone is a turn, as an implementor's is.
+        let mut alone = v;
+        alone.as_object_mut().unwrap().remove("notes");
+        alone["owed"] = json!({"turn":"evt-1"});
+        assert!(Job::parse(&alone).unwrap().pins.is_empty());
     }
 
     #[test]
