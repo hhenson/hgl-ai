@@ -13,6 +13,7 @@ use std::{
     process::{Command, Stdio},
 };
 hgl_ai_kit::command_player_test!();
+mod ask;
 mod close;
 mod conflict;
 mod ended;
@@ -142,7 +143,7 @@ tree)
     else
         exec tree/program "$@"
     fi ;;
-note) exec roles "$@" ;;
+note|ask) exec roles "$@" ;;
 cap)
     # Play cap's own failures and kills, including a truncated stream.
     cap/program "$@" </dev/null >cap-record || {

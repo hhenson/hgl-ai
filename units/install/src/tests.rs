@@ -116,6 +116,24 @@ async fn isolated_jetstream() -> Result<()> {
         )
         .await;
     assert!(matches!(denied,Err(HubError::Denied{ref subject,..}) if subject=="req.lander.land"));
+    // The console's key reads, and asks for nothing that the contracts let it ask.
+    let key = Credential::load("console", &paths.root.join("credentials/console.cred"))?;
+    let console = NatsHub::connect_with(hub.url(), &key, clock.clone()).await?;
+    assert!(console.doc_get("doc.state.check").await?.is_none());
+    let may = |r: &&hgl_ai_kit::testing::layout::RequestRow| r.senders.contains(&"console".into());
+    let asks: Vec<_> = layout.requests.iter().filter(may).collect();
+    for name in ["req.rules.set", "req.lander.land", "req.deploy.roll"] {
+        assert!(asks.iter().any(|r| r.name == name), "{name}");
+    }
+    for request in asks {
+        let draft = Draft::new(request.name.replace('*', "rules"), serde_json::json!({}));
+        let answer = console.request(draft, clock.now()).await;
+        assert!(
+            matches!(answer, Err(HubError::Denied { .. })),
+            "{}: {answer:?}",
+            request.name
+        );
+    }
     assert_eq!(js.get_stream("REQ").await?.cached_info().state.messages, 0);
     let kv = js.get_key_value("doc_builder").await?;
     kv.put("keep", "data".into()).await?;
@@ -294,6 +312,7 @@ fn first_profile_keeps_credentials_out_of_worker_roots() -> Result<()> {
         [
             "bridge.one",
             "builder",
+            "console",
             "coordinator",
             "deploy",
             "deploy",
@@ -321,7 +340,7 @@ fn first_profile_keeps_credentials_out_of_worker_roots() -> Result<()> {
         .find(|l| l.ends_with("# bridge.one"))
         .unwrap();
     assert!(line.contains("req.builder.run") && !line.contains("req.lander.land"));
-    assert!(plan.conf.contains("\"console\" {\n    users: [\n    ]"));
+    assert!(plan.conf.contains("\"slack\" {\n    users: [\n    ]"));
     p.host = "other".into();
     assert!(Plan::build(&p, &paths, &server, &layout).is_err());
     p.host = "one".into();
@@ -1165,6 +1184,7 @@ async fn a_new_key_reaches_a_running_hub_by_a_reload_and_no_service_is_stopped()
     let (dir, mut p, paths, server) = setup()?;
     let manager = FixtureManager::new(&dir, server, &p);
     run(&p, &manager, Mode::Apply).await?;
+    without(&paths, "console")?;
     let old = without(&paths, "notifier")?;
     manager.launch(&old);
     let (starts, pid) = (manager.starts.get(), manager.inspect(&paths, false)?);
@@ -1213,6 +1233,7 @@ async fn a_new_key_reaches_a_running_hub_by_a_reload_and_no_service_is_stopped()
     assert_eq!(manager.reloads.get(), 0);
     assert_ne!(read()?, old);
     assert!(connect("notifier").await.is_err());
+    assert!(connect("console").await.is_err());
     assert!(run(&p, &manager, Mode::Verify).await.is_err());
     run(&p, &manager, Mode::Apply).await?;
     run(&p, &manager, Mode::Verify).await?;
@@ -1224,6 +1245,7 @@ async fn a_new_key_reaches_a_running_hub_by_a_reload_and_no_service_is_stopped()
     assert_eq!(manager.reloads.get(), 1);
 
     // The one that waited gets its request, and no connection was lost.
+    connect("console").await?;
     let notifier = connect("notifier").await?;
     notifier
         .doc_create("doc.notifier.begun", serde_json::json!({}))

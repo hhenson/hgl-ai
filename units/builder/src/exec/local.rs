@@ -108,7 +108,7 @@ impl Local {
         self
     }
 
-    /// Let steps read the directories of these programs (checks, the compiler wrapper).
+    /// Let steps read the directories of these programs (checks).
     pub(crate) fn programs(mut self, programs: impl IntoIterator<Item = PathBuf>) -> Self {
         self.programs = programs.into_iter().collect();
         self
@@ -1134,6 +1134,16 @@ fn direct_step(ws: &Workspace, step: &StepSpec) -> Command {
     let mut cmd = Command::new("/bin/sh");
     if step.env.iter().any(|(k, _)| k == ccache::TOOL_ENV) {
         ccache::clear_inherited(&mut cmd);
+    }
+    // The builder's own environment gives a step no compiler wrapper: its server
+    // would run what the step names outside the sandbox (hgl-ai#3101).
+    for key in crate::cache::RUST_WRAPPERS {
+        cmd.env_remove(key);
+    }
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(crate::cache::sets_rust_wrapper) {
+            cmd.env_remove(key);
+        }
     }
     if ws.job.is_some() {
         // An old service drop-in can pin a different release. Match the
@@ -2904,6 +2914,10 @@ touch "$TMPDIR/proof""#
             assert!(explicit.get_envs().any(
                 |(name, value)| name == key && value == Some(std::ffi::OsStr::new("selected"))
             ));
+        }
+        let cmd = direct_step(&ws, &step);
+        for key in crate::cache::RUST_WRAPPERS {
+            assert!(cmd.get_envs().any(|(k, v)| k == key && v.is_none()));
         }
         step.env.push(("CCACHE_MAXSIZE".into(), "32G".into()));
         assert!(

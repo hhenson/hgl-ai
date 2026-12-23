@@ -28,23 +28,27 @@ pub struct Draft {
     platform: Option<String>,
 }
 
-struct TurnSend<'a> {
+pub struct TurnSend<'a> {
     endpoint: &'a str,
     token: &'a str,
 }
 
 impl<'a> TurnSend<'a> {
-    fn detect(env: &'a crate::Env) -> Result<Self> {
+    pub fn detect(env: &'a crate::Env, command: &str) -> Result<Self> {
         let get = |key: &str| {
             env.get(OsStr::new(key))
                 .and_then(|s| s.to_str())
                 .filter(|s| !s.is_empty())
-                .context("note send needs a running turn")
+                .with_context(|| format!("{command} needs a running turn"))
         };
         Ok(Self {
             endpoint: get(ENDPOINT_ENV)?,
             token: get(TOKEN_ENV)?,
         })
+    }
+
+    pub async fn submit(&self, name: &str, asked: &impl Serialize) -> Result<Value> {
+        endpoint::submit(self.endpoint, self.token, name, asked).await
     }
 }
 
@@ -53,9 +57,9 @@ pub async fn send_in_turn(
     args: &[String],
     input: &mut dyn BufRead,
 ) -> Result<Done> {
-    let turn = TurnSend::detect(env)?;
+    let turn = TurnSend::detect(env, "note send")?;
     let draft = parse(args, input)?;
-    let sent = endpoint::submit(turn.endpoint, turn.token, draft).await?;
+    let sent = turn.submit("draft", &draft).await?;
     let text = if sent["deferred"] == true {
         let part = |key: &str| sent["build"][key].as_str().unwrap_or("any");
         format!(
@@ -403,7 +407,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            endpoint::submit("192.0.2.1:1", "t", d)
+            endpoint::submit("192.0.2.1:1", "t", "draft", &d)
                 .await
                 .unwrap_err()
                 .to_string()

@@ -4,6 +4,21 @@ pub mod fetch_env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+
+/// The variables that name a compiler wrapper to cargo.
+pub(crate) const RUST_WRAPPERS: [&str; 4] = [
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+];
+
+/// Whether `key` sets up a Rust compiler cache, in any case.
+pub(crate) fn sets_rust_wrapper(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    key.starts_with("SCCACHE_") || RUST_WRAPPERS.contains(&key.as_str())
+}
+
 pub fn service_home() -> io::Result<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -392,4 +407,3 @@ use std::ffi::OsStr;
 pub fn needs_profile(required: bool) -> io::Result<bool> {
     Ok(required && cfg!(target_os = "macos"))
 }
-pub mod rust;

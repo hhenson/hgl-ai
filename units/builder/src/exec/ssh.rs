@@ -3915,7 +3915,10 @@ mod tests {
             control_socket(&dir, "other", Some(&runtime)).unwrap()
         );
         assert!(control_socket(&dir, "remote", None).is_err());
-        std::os::unix::net::UnixListener::bind(&first).unwrap();
+        // A sandboxed test binds no named socket (hgl-ai#3001): the address fits, and its
+        // directory takes the file.
+        std::os::unix::net::SocketAddr::from_pathname(&first).unwrap();
+        std::fs::File::create_new(&first).unwrap();
     }
 
     #[test]

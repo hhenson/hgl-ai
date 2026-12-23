@@ -150,6 +150,36 @@ can be corrected, and at the pushed commit, which decides.
 choice is of a build. It names no host, and the lander's gates stay as
 they are.
 
+## Asking the owner
+
+Inside an implementor's turn (#3860):
+
+```
+hgl-ai ask --title T --priority p1|p2|p3 --question Q [--issue R#N]
+           [--context C | --context-file FILE] [--option LABEL:LINE]...
+           [--consequence LABEL:TEXT]... [--suggest LABEL] [--reason TEXT]
+           [--example TEXT | --example-file FILE]
+hgl-ai ask reply ID (--body TEXT | --body-file FILE) [--outcome]
+hgl-ai ask withdraw ID [--reason TEXT]
+```
+
+Each is one `evt.roles.question`. It goes to the turn's endpoint, as `note
+send` does, and the bridge publishes it after the turn. The thread's ID is
+printed at once. Without `--issue` the question names the task. The answer
+starts a later turn.
+
+A message that the bridge refuses fails the whole turn, so everything that
+can be known is checked before it is accepted: the title, the labels, and
+that `--suggest` and `--consequence` name an option. `withdraw` takes only an
+open question of this worker: one that the handoff's `asked` holds and no
+`note.answer` of this turn answers, or one asked in this turn. `reply` also
+works after the answer, where `--outcome` marks what came of it. A thread's
+ID is a question's: the bridge takes no other yet (#3867). Secrets are masked
+in every text.
+
+A reviewer and an architect at a sign-off are refused. Their turns never get
+the answer.
+
 ## Instructions
 
 The implementor's prompt says how to ask for a Ready build, for tests and

@@ -45,8 +45,6 @@ pub struct Settings {
     pub checks: PathBuf,
     pub toolchain: String,
     #[serde(default)]
-    pub sccache: Option<PathBuf>,
-    #[serde(default)]
     pub rust_default: Option<String>,
     #[serde(default)]
     pub sdk: BTreeMap<String, String>,
@@ -354,7 +352,7 @@ impl Lane {
                 .cxx_cache_gib(8)
                 .with_waits(cfg.waits.clone())
                 .rust_default(cfg.rust_default.clone())
-                .programs(std::iter::once(cfg.checks.clone()).chain(cfg.sccache.clone()))
+                .programs([cfg.checks.clone()])
                 .require_seatbelt(cfg!(target_os = "macos"));
             let local = if shell { local } else { local.recorded()? };
             if cfg.resources.concurrency > 0 {
@@ -1047,26 +1045,6 @@ impl Lane {
         }
         if cold {
             env.push(("HGL_AI_BUILD_COLD".into(), "1".into()));
-        }
-        if !cold && let Some(wrapper) = self.local_wrapper() {
-            let pins = self.git(
-                &ws.src,
-                &[
-                    "ls-tree",
-                    "HEAD",
-                    "--",
-                    "rust-toolchain",
-                    "rust-toolchain.toml",
-                    &crate::unit::path(package, "rust-toolchain"),
-                    &crate::unit::path(package, "rust-toolchain.toml"),
-                ],
-            )?;
-            let compiler = format!("{}\0{}", self.cfg.toolchain, pins);
-            let settings =
-                crate::cache::rust::wrapper(&self.cfg.root, wrapper, &compiler, &self.platform());
-            if crate::cache::rust::running(&settings) {
-                env.extend(settings);
-            }
         }
         if custom {
             let against = self

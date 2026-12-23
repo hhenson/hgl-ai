@@ -1,0 +1,12 @@
+{
+  "args": [
+    "q-0123abcd",
+    "--reason",
+    "settled on the issue",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "id": "q-0123abcd"
+  }
+}
