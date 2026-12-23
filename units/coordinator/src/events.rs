@@ -204,8 +204,15 @@ fn landed(b: &Value, about: &About) -> Result<()> {
         about.head.as_deref().is_some_and(commit),
         "invalid landed head"
     );
+    // The mark `followed` has the owner's shape: `previous_main` is optional,
+    // and an override or a review is refused.
+    let owner = (b["mark"] == "followed").then(|| {
+        let mut owner = b.clone();
+        owner["mark"] = json!("owner");
+        owner
+    });
     ensure!(
-        crate::schema::accepts("evt.lander.landed.v1", b),
+        crate::schema::accepts("evt.lander.landed.v1", owner.as_ref().unwrap_or(b)),
         "invalid landing"
     );
     Ok(())

@@ -245,6 +245,8 @@ for runtime evidence that receipt readers can authenticate.
 A landing closes its task only when its body holds against
 `evt.lander.landed.v1`. Review evidence belongs to a landing by the rules
 alone and names each original receipt's EVT place.
+The mark `followed` is read in the shape of `owner`. The line `followed` of
+a repository in the landing settings is read, and changes nothing until #3110.
 
 Lander status and landing events supply the observed main. The lander names
 `main` only for an ask, so the first ask cannot wait for one (#3386). While
