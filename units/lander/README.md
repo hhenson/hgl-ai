@@ -77,7 +77,8 @@ change cannot choose its own. The rows are read again at each check of an attemp
 | the same | any other | refused: `no gate covers PATH` |
 
 - The row covers the prefixes in its `paths`, or every path if it has no `paths`. That
-  also holds where it is the only row. An empty prefix makes the file invalid.
+  also holds where it is the only row. An empty prefix makes the file invalid. An entry
+  that names a file is a prefix too: `README.md` covers `README.md.old`.
 - A path of `units/repository/`, `units/kit/` or `units/contracts/` is refused: the names
   are reserved (`contracts/README.md`). A change that needs two gates is refused.
 - **Settings that do not fit** end no ask. Line 1 `fails` and names the setting, and the
