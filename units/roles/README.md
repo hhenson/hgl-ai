@@ -96,8 +96,9 @@ conflicted file and its kind. The round end stages what the model left and
 makes the merge commit. It refuses while a conflict marker is left. A
 conflict without markers takes the file as it stands, or its deletion.
 Hygiene and size rules skip what comes unchanged from `main`. A merge that
-no model was shown, or that a failed run left untouched, is undone. The role
-does not merge where a submodule conflicts, and the prompt says so.
+no model was shown, or that a failed run left untouched, is undone. One
+whose commit is in the journal stays, and the next step finishes that commit.
+The role does not merge where a submodule conflicts, and the prompt says so.
 
 The role also brings the branch up to date with the tip of origin's `main`
 (#3793):
