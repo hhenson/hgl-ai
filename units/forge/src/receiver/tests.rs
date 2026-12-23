@@ -134,6 +134,8 @@ fn a_pack_is_told_from_a_move() {
     // The first mark, and a forced one.
     assert!(!stands(&z, &a, "", "", false, false));
     assert!(!stands(&z, &a, &now, "", false, true));
+    // Another process packed the first mark before its `committed` hook.
+    assert!(!stands(&z, &a, &now, &packed(&a), false, true));
     assert!(!stands(&z, &b, &now, &packed(&a), false, false));
     // Deletions: of a packed ref, of one that is not packed or is out of date.
     assert!(!stands(&a, &z, &now, &packed(&a), true, false));

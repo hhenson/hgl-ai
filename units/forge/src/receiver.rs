@@ -346,13 +346,15 @@ impl Refs {
     }
 
     /// `pack-refs` first writes each ref to `packed-refs`, which looks like a
-    /// creation. Then it removes the ref's own file, which looks like a deletion.
-    /// A real deletion keeps `packed-refs` locked until it has committed.
+    /// creation. It keeps that file locked until its `committed` hook has ended,
+    /// which a creation does not. Then it removes the ref's own file, which looks
+    /// like a deletion. A real deletion keeps `packed-refs` locked until it has
+    /// committed.
     fn stands(&self, u: &Update) -> bool {
         let is = |refs: &HashMap<String, String>, oid: &String| refs.get(&u.name) == Some(oid);
         match (none(&u.old), none(&u.new), self.committed) {
             (true, false, false) => is(&self.now, &u.new),
-            (true, false, true) => is(&self.packed, &u.new),
+            (true, false, true) => self.locked && is(&self.packed, &u.new),
             (false, true, false) => !self.locked && is(&self.packed, &u.old),
             (false, true, true) => is(&self.now, &u.old),
             _ => false,
