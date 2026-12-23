@@ -630,12 +630,12 @@ impl Gate<'_> {
         .await?;
         let early = build(&on_main, &mains);
         let rule = names.map(|_| judge(policy, &early.change, &[]));
-        let usable = |any_main| {
+        let usable = |old_main| {
             rule.as_ref().map_or_else(BTreeSet::new, |rule| {
-                early.usable_by_writer_family(policy, rule, any_main)
+                early.usable_by_writer_family(policy, rule, old_main)
             })
         };
-        let own = usable(false);
+        let mut own = usable(false);
         let credible = || {
             let all = reviews.eligible.iter();
             all.filter(|r| !r.by_writer_family(&writers) || own.contains(&r.seq()))
@@ -656,7 +656,7 @@ impl Gate<'_> {
                 mains.insert(reviewed, fact);
             }
         }
-        let facts = build(&on_main, &mains);
+        let facts = build(&on_main, &mains).with_unread_bases(&own);
         let open = facts.unanswered_finding(policy, rule.as_ref());
         let Some(open) = open.filter(|open| !open.old_main) else {
             return Ok(facts);
@@ -668,6 +668,7 @@ impl Gate<'_> {
             .eligible
             .iter()
             .filter(|r| r.seq() > open.at && later.contains(&r.seq()));
+        own.extend(later.clone().map(Review::seq));
         prove_ancestors(
             remote,
             target.main,
@@ -675,7 +676,7 @@ impl Gate<'_> {
             &mut on_main,
         )
         .await?;
-        Ok(build(&on_main, &mains))
+        Ok(build(&on_main, &mains).with_unread_bases(&own))
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -966,13 +966,23 @@ fn a_writer_family_receipt_is_usable_only_by_a_stage_of_the_matched_rule() {
     let model = format!("{delta}reviewer = {{ model = [\"another\"] }}\n");
     let authors = format!("{delta}family_not_in = [\"authors\"]\n");
     // Its base and its main are not proved. The role `review-final` is no stage's.
-    let mut own = sol_or_astra(53, true, "gpt");
-    own.body["main"] = json!(BASE);
-    own.body["receipt_checkout"]["main"] = json!(BASE);
-    own.body["review_base"] = json!(HEAD);
-    let events = [writer(), sol_or_astra(41, false, "test-first"), own];
-    let facts = check(&events, false);
-    for (main, more, usable, on_any_main) in [
+    let of_role = |last: bool| {
+        let mut own = sol_or_astra(53, last, "gpt");
+        own.body["main"] = json!(BASE);
+        own.body["receipt_checkout"]["main"] = json!(BASE);
+        own.body["review_base"] = json!(HEAD);
+        check(
+            &[writer(), sol_or_astra(41, false, "test-first"), own],
+            false,
+        )
+    };
+    let (fits, other_role, mut wrote) = (of_role(false), of_role(true), of_role(false));
+    let seat = wrote.receipts[1].seat.clone();
+    let Fact::Known(seats) = &mut wrote.change.contributors else {
+        panic!("contributors");
+    };
+    seats.push(seat);
+    for (main, more, usable, but_for_main) in [
         ("disjoint", "", false, false),
         ("disjoint", counts, false, false),
         ("disjoint", &delta, true, true),
@@ -982,12 +992,20 @@ fn a_writer_family_receipt_is_usable_only_by_a_stage_of_the_matched_rule() {
         ("disjoint", &authors, false, false),
     ] {
         let doc = policy(1, &text(main, more));
-        let rule = judge(Ok(&doc), &facts.change, &[]);
-        assert_eq!(rule.rule(), Some("r"), "{rule}");
-        for (any_main, want) in [(false, usable), (true, on_any_main)] {
-            let got = facts.usable_by_writer_family(Ok(&doc), &rule, any_main);
+        // Only an answer to a finding needs the stage's role and another seat.
+        for (facts, old_main, want) in [
+            (&fits, false, usable),
+            (&other_role, false, usable),
+            (&wrote, false, usable),
+            (&fits, true, but_for_main),
+            (&other_role, true, false),
+            (&wrote, true, false),
+        ] {
+            let rule = judge(Ok(&doc), &facts.change, &[]);
+            assert_eq!(rule.rule(), Some("r"), "{rule}");
+            let got = facts.usable_by_writer_family(Ok(&doc), &rule, old_main);
             let want: BTreeSet<u64> = want.then_some(53).into_iter().collect();
-            assert_eq!(got, want, "{main} {more} {any_main}");
+            assert_eq!(got, want, "{main} {more} {old_main}");
         }
     }
 }

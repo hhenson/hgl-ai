@@ -492,3 +492,81 @@ async fn dispatch_checks_each_original_against_the_main_it_reviewed() -> Result<
     assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.merge);
     Ok(())
 }
+
+/// #3512, #3526: a writer-family delta on an older main cannot fill the stage. Its base is
+/// read only where it says whether an open finding waits for the next review.
+#[tokio::test]
+async fn a_finding_reads_the_base_of_a_later_writer_family_delta_only_to_wait() -> Result<()> {
+    let mut r = Rig::new().await?;
+    let outside = r.staged.head.clone();
+    r.staged = sibling(&r, false).await?;
+    let base = r.remote.ws.parents_of(&r.staged.head).await?.remove(0);
+    let (hub, _) = MemoryHub::scripted();
+    let (msg, _, mut peers) = dispatch_inputs(&r, &hub).await?;
+    let mut doc = earlier_credit_rules()?;
+    let stage = &mut doc["review"]["rule"][0]["path"][0]["stage"][0];
+    stage["writer_family_counts"] = json!(true);
+    stage["carry"] = json!(["delta"]);
+    hub.connect("rules")
+        .doc_create("doc.rules.rules", doc)
+        .await?;
+    let h = Arc::new(hub.connect("lander"));
+    let mut journal = Journal::acquire(h, "demo", "first", TTL).await?;
+    journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+    peers.events[2].body["files"] = json!(["units/base.rs"]);
+    // The writer starts at the staged main, so nothing else proves `base`.
+    let dispatch = async |journal: &mut Journal, peers: &Peers| {
+        let mut gate = peers.gate();
+        gate.scope = &["units/"];
+        let through = peers.events.len() as u64;
+        journal
+            .attempt(
+                &r.remote,
+                r.staged.clone(),
+                r.mark.clone(),
+                &gate,
+                async || Ok(through),
+            )
+            .await
+    };
+    let clean = peers.events[5].clone();
+    let own = |seq, role: &str, review_base: &str| -> Result<Message> {
+        let mut m = second_review(&clean, "own", 22, "clean")?;
+        m.place.seq = seq;
+        m.env.model = Some("gpt-writer".into());
+        m.body["model"] = json!("gpt-writer");
+        m.body["family"] = json!("gpt");
+        m.body["reviewer"]["role"] = json!(role);
+        m.env.seat_parts = Some(serde_json::from_value(m.body["reviewer"].clone())?);
+        m.body["main"] = json!(base);
+        m.body["receipt_checkout"]["main"] = json!(base);
+        m.body["review_base"] = json!(review_base);
+        Ok(m)
+    };
+
+    // Without a finding the base is not read, and the refusal does not call it wrong.
+    peers.events[5] = own(6, "review", &base)?;
+    let err = dispatch(&mut journal, &peers).await.unwrap_err();
+    assert!(err.to_string().contains("review base not checked"), "{err}");
+
+    peers.events[5] = clean.clone();
+    let mut finding = second_review(&clean, "finding", 21, "findings")?;
+    finding.place.seq = 10;
+    peers.events.push(finding);
+    // To read the tree as a commit would fail. No stage has the role `review-alt`.
+    for (role, review_base, waits) in [
+        ("review", &base, true),
+        ("review", &outside, false),
+        ("review-alt", &r.staged.tree, false),
+    ] {
+        peers.events.truncate(10);
+        peers.events.push(own(11, role, review_base)?);
+        let err = dispatch(&mut journal, &peers).await.unwrap_err();
+        assert_eq!(err.to_string(), "review findings at EVT 10", "{role}");
+        // Only a refusal that ends the ask has this type.
+        let ends = err.downcast_ref::<hgl_ai_lander::standing::Unmet>();
+        assert_eq!(ends.is_none(), waits, "{role} {review_base}");
+        assert!(journal.record().is_none());
+    }
+    Ok(())
+}

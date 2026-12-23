@@ -428,13 +428,13 @@ impl<'a> Checked<'a> {
     }
 
     /// The places of the writer families' receipts that could fill a stage of the rule in
-    /// `judged` if Git proved all that they name. `any_main`: also those that lack only
-    /// the `main` that the stage needs.
+    /// `judged` if Git proved all that they name. `old_main`: instead those that could
+    /// answer a finding but for the `main` they saw ([`Open::old_main`]).
     pub(crate) fn usable_by_writer_family(
         &self,
         policy: Result<&PolicyDoc, &str>,
         judged: &Judgement,
-        any_main: bool,
+        old_main: bool,
     ) -> BTreeSet<u64> {
         let own = self.receipts.iter();
         let own = own.filter(|r| r.authenticated() && self.by_writer_family(r));
@@ -444,17 +444,43 @@ impl<'a> Checked<'a> {
                     kind: Proof::Bridge,
                     note: None,
                 },
-                main: if any_main || r.main == MainFact::Current {
+                main: if old_main || r.main == MainFact::Current {
                     MainFact::Current
                 } else {
                     MainFact::Disjoint
                 },
                 ..(*r).clone()
             };
-            judged.can_fill(policy, &self.change, &proved)
+            if old_main {
+                !self.wrote(r) && judged.takes(policy, &self.change, &proved)
+            } else {
+                judged.can_fill(policy, &self.change, &proved)
+            }
         })
         .map(|r| r.seq)
         .collect()
+    }
+
+    /// Say of each writer family's receipt not in `read` that its base was not checked:
+    /// that Git did not prove it says nothing of the base.
+    pub(crate) fn with_unread_bases(mut self, read: &BTreeSet<u64>) -> Self {
+        let authors = self.change.authors.known();
+        for r in &mut self.receipts {
+            if let ProofFact::Refused(why) = &mut r.proof
+                && !r.seat.is_empty()
+                && !read.contains(&r.seq)
+                && authors.is_ok_and(|a| a.contains(&r.family))
+            {
+                *why = "review base not checked: no stage can use this review".into();
+            }
+        }
+        self
+    }
+
+    /// Whether a seat that wrote the change gave this receipt.
+    fn wrote(&self, r: &Receipt) -> bool {
+        let seats = self.change.contributors.known();
+        seats.is_ok_and(|s| s.contains(&r.seat))
     }
 
     /// The last finding at this head that no later clean review answers. A receipt that
@@ -467,10 +493,6 @@ impl<'a> Checked<'a> {
         judged: Option<&Judgement>,
     ) -> Option<Open> {
         let last = (*self.change.last_finding.known().ok()?)?;
-        let wrote = |r: &Receipt| {
-            let seats = self.change.contributors.known();
-            seats.is_ok_and(|s| s.contains(&r.seat))
-        };
         let judged = judged.filter(|j| j.rule().is_some());
         let eligible = |r: &Receipt| match judged {
             Some(j) => j.takes(policy, &self.change, r),
@@ -481,7 +503,7 @@ impl<'a> Checked<'a> {
             if r.verdict != "clean"
                 || r.seq <= last
                 || !matches!(r.proof, ProofFact::Proven { .. })
-                || wrote(r)
+                || self.wrote(r)
             {
                 continue;
             }
