@@ -135,6 +135,13 @@ impl Local {
         launch.registration = step.slice.clone();
         launch.log_budget = step.log_budget;
         launch.packed = true;
+        for name in &step.sdks {
+            // cap takes no link, and a host may configure one.
+            let dir = self.sdk.get(name).map(|dir| Path::new(dir).canonicalize());
+            let dir = dir.unwrap_or_else(|| Err(std::io::Error::other("not configured")));
+            let dir = dir.map_err(|e| std::io::Error::other(format!("needs sdk:{name}: {e}")))?;
+            launch.readable.push(dir);
+        }
         if step.sockets {
             launch.sockets = step.scratch.as_ref().map(PathBuf::from);
         }

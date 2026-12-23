@@ -252,11 +252,15 @@ impl StepContext<'_> {
                 env.push((sdk_var(&n), p));
             }
         }
+        let mut sdks = Vec::new();
         for need in step.needs() {
             match &need {
                 Need::Step(_) => {} // The coordinator checks planned prerequisites.
                 Need::Sdk(n) => match exec.sdk(n) {
-                    Some(p) => env.push((sdk_var(n), p)),
+                    Some(p) => {
+                        env.push((sdk_var(n), p));
+                        sdks.push(n.clone());
+                    }
                     None => {
                         let why = format!("needs {need}: set its prefix in [tester.sdk]");
                         return Err(HostError::Failed(why));
@@ -313,6 +317,7 @@ impl StepContext<'_> {
             time: step.time_limit(),
             address_limit: step.address_limit.unwrap_or(true),
             sockets: step.sockets,
+            sdks,
             macos_debug: step.macos_debug.unwrap_or(false),
         })
     }

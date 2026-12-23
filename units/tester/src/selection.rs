@@ -44,6 +44,17 @@ pub fn by_step(rows: &[PlanRow], steps: &[&Step]) -> Result<BTreeMap<String, Ste
             ));
         }
     }
+    // No trigger can leave out a step that names none.
+    let always = |s: &&&Step| s.on.is_none();
+    if let Some(step) = steps.iter().filter(always).find(|s| {
+        plan.get(&s.name)
+            .is_some_and(|how| how.trigger_skip.is_some())
+    }) {
+        return Err(format!(
+            "the build's test plan leaves out step {} by its trigger, but tests.toml gives it no `on`",
+            step.name
+        ));
+    }
     let here: BTreeSet<_> = steps.iter().map(|s| s.name.as_str()).collect();
     if let Some(name) = here.iter().find(|n| !plan.contains_key(**n)) {
         return Err(format!(
