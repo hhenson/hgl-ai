@@ -16,9 +16,11 @@ who signed in with a passkey.
   - The status, from the documents alone: what moves and what landed on the last day with a
     landing, by part; what waits and for what; what is next; what a person can act on
     now, each with what to do: an open question, a sign-in that ran out
-    (`doc.coordinator.accounts`, which does not tell it of an account of control seats
-    alone), a task that stopped for a person. Where there is none, the first line says so.
-    Then which services are silent.
+    (`doc.coordinator.accounts`), a task that stopped for a person. Where there is none, the
+    first line says so, or that tasks are reported as blocked. Then which services are silent.
+    That document states one cause for each account. So a sign-in that ran out is not shown
+    for an account that also has a hold with no end or a limit of 0, or that no row of the
+    mix offers, as one of control seats alone.
   - The active tasks, each with its title, its place on the way (write, build, test, review,
     land), the step in words, the round from the second on, and since when. First those that
     wait for a person, then the nearest to landing. A hold or a question does not state the
@@ -69,9 +71,10 @@ of `hgl-ai status`. A title is shown as a sentence: without its priority, its un
 issues that it names. The unit stands behind it. A landed one whose title has a priority
 (`[P2]`, `P2 —`) is a fault, and "Fixed" stands before it. `for: room` is in the queue and is
 never shown as a question to a person. Nor is `for: owner` of a task without a worker: the
-coordinator parked it, and its words stand beside it. Nor is `for: owner` with the detail
-`blocked`, alone or with issues (`blocked by #12`): that is "Blocked by other work", with those
-issues, unless a question about the task is open. Open issues that are not labelled ready are counted, not
+coordinator parked it, and its words stand beside it. `for: owner` with the
+detail `blocked` is "Reported as blocked": state writes that word for each `evt.roles.blocked`,
+without its text, so nobody can tell here whether other work or a person ends it. It is not
+counted for a person. With an open question about the task it waits for the answer. Open issues that are not labelled ready are counted, not
 listed. A state, a reason or an event that this version does not know is shown as it is
 stated. A document that is not as its contract has it is named on the page and not shown.
 Known secrets and home paths are masked.
@@ -81,14 +84,17 @@ Missing in the documents, asked for on hgl-ai#3825:
 - `doc.state.task`: `for: room` where the coordinator parked a task for want of a free
   place (hgl-ai#3888, #3886). Until then a task that a person blocked before it had a worker
   stands in the queue too.
-- `doc.state.task`: a `for` of its own for a task blocked by other work, and the issues that it
-  waits for (hgl-ai#4414). Until then its `detail` tells it, and mostly names no issue. A
-  timeline has no detail: in a story such a wait that is over is still one for a person.
+- `doc.state.task`: that a task is blocked by other work (the label `blocked`), as a `for` of
+  its own, with the issues that it waits for; and the text of a reported block (hgl-ai#4414).
+  Until then the page names no such issue and says "Blocked by other work" of no task. A
+  timeline has no detail: in a story a reported block that is over is a wait for a person.
 - How long a step usually takes, so no task is marked as late (hgl-ai#3880).
 - What a landing changed, in a sentence. Until then its issue's title (hgl-ai#3881).
   A fault without a priority in its title is not marked as fixed: no document of a landed
   task has the issue's labels, and no contract has a pull request's title.
-- Whether the coordinator gives an account work now, and why not (hgl-ai#3904).
+
+Not shown yet: whether the coordinator gives an account work now, and why not (hgl-ai#3904).
+`doc.coordinator.accounts` has it, and the page takes only the lost sign-ins from it.
 
 ## Live
 

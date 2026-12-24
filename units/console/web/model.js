@@ -39,7 +39,7 @@ const WAITS = {
   test: "Waits for a test run",
   queue: "Waits for its turn to land",
   owner: "Waits for a person",
-  blocked: "Blocked by other work",
+  blocked: "Reported as blocked",
   hold: "Held back by a hold",
   room: "Waits for a free place",
   allowance: "Waits until an account may work again",
@@ -99,29 +99,20 @@ export function step(name, reason) {
 }
 
 /**
- * The issues that a task blocked by other work waits for, as its state names them; `null` for
- * a task that is not. State writes `for: owner` for it too, with the detail `blocked`, alone or
- * with the issues. A block that is escalated has other words.
+ * Whether all that state says is that a seat reported a block: not why, and not whether other
+ * work or a person ends it. The coordinator's words replace this one where it could escalate.
  */
-function blockers({ repo, state }) {
-  if (state?.name !== "WAITING" || state.for !== "owner") return null;
-  const said = /^blocked(?:[\s:]+(?:(?:by|on)[\s:]+)?(.*))?$/is.exec(state.detail?.trim() ?? "");
-  if (!said) return null;
-  const issue = /([\w.-]+)?#(\d+)/g;
-  const names = said[1] ?? "";
-  // Any other word can name something that only a person can mend.
-  if (!/^(?:[\s,;.]|and|issues?)*$/i.test(names.replace(issue, ""))) return null;
-  return [...names.matchAll(issue)].map(([, of = repo, n]) => ({ repo: of, n }));
-}
+const reported = ({ state }) => state?.name === "WAITING" && state.for === "owner" && state.detail === "blocked";
 
 /**
- * The task's state. `asked`: a question about it is open, so it waits for the answer.
- * Unit state writes `for: owner` for each task that the coordinator
+ * The task's state. Unit state writes `for: owner` for each task that the coordinator
  * parked, and most of them only wait for a place (hgl-ai#3888, #3886). One without a worker
  * has nobody who could ask: it waits for a place, and `detail` has the coordinator's words.
+ * A reported block is no such wait. `asked`: a question about the task is open, so a block
+ * waits for the answer.
  */
 function stateOf(t, asked = false) {
-  if (!asked && blockers(t)) return { ...t.state, for: "blocked" };
+  if (reported(t)) return asked ? t.state : { ...t.state, for: "blocked" };
   const parked = t.state?.name === "WAITING" && t.state.for === "owner" && !t.workers?.length;
   return parked ? { ...t.state, for: "room" } : t.state;
 }
@@ -255,8 +246,6 @@ export function row(key, t, status, title = "", asked = false) {
     waits: state?.name === "WAITING",
     detail: blocked ? "" : detail(state),
     blocked,
-    // The issues that it waits for, where its state names them.
-    on: blocked ? blockers(t).map(({ repo, n }) => ({ name: `${repo}#${n}`, key: `${repo}.${n}`, url: link(status.issue_url, repo, n) })) : [],
     person: person(t, asked),
     act: person(t, asked) ? act(state, asked) : "",
     since: t.state?.since ?? null,
@@ -303,7 +292,7 @@ function count(names) {
 export const about = (rows) => count(rows.map((r) => r.area.split(",")[0] || r.repo));
 
 /** What the rows wait for, in the words of their steps. */
-export const waits = (rows) => count(rows.map((r) => r.step.replace(/^Waits:? /, "").replace(/^(?:Held|Blocked)/, (word) => word.toLowerCase())));
+export const waits = (rows) => count(rows.map((r) => r.step.replace(/^Waits:? /, "").replace(/^(?:Held|Reported)/, (word) => word.toLowerCase())));
 
 /** The rows by the day on which they landed, in the reader's zone, and by project. */
 export function days(rows, now, locale = []) {
@@ -487,19 +476,22 @@ const signIns = (docs) =>
 /**
  * What a person can act on now: the open questions, the sign-ins that ran out, and the tasks
  * of `active` that stopped for a person. One that waits for an answer is told by its question.
+ * Beside them `blocked`, the tasks of which nobody knows here whether they need a person.
  */
 export function forPerson(docs, active, open) {
   const asked = new Set(open.map((q) => q.about?.key));
-  return { open, signIns: signIns(docs), tasks: active.filter((r) => r.person && !asked.has(r.key)) };
+  return { open, signIns: signIns(docs), tasks: active.filter((r) => r.person && !asked.has(r.key)), blocked: active.filter((r) => r.blocked) };
 }
 
 /** `one` or `many` with their number: `1 task`, `2 tasks`. */
 export const some = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 export const list = (parts) => (parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}` : parts.join(""));
 
-/** How many wait for a person, for the line at the top. */
-export function calls({ open, signIns: ended, tasks: stopped }) {
+/** How many wait for a person, for the line at the top. A reported block is not counted as one,
+ *  but with it nobody can say that nothing waits. */
+export function calls({ open, signIns: ended, tasks: stopped, blocked }) {
   const all = [[open.length, "question"], [ended.length, "sign-in"], [stopped.length, "task"]].filter(([n]) => n);
+  if (!all.length && blocked.length) return `Nothing is known to wait for a person, but ${some(blocked.length, "task is", "tasks are")} reported as blocked.`;
   if (!all.length) return "Nothing waits for a person.";
   const one = all.length === 1 && all[0][0] === 1;
   return `${list(all.map(([n, what]) => some(n, what)))} ${one ? "waits" : "wait"} for ${all.length === 1 && open.length ? "you" : "a person"}.`;
@@ -548,7 +540,7 @@ function whole(reviews) {
  * A task's timeline as its story: the rounds, each with its steps, how long each took, what
  * it waited for before it, and what the reviews found. A round ends where the change is
  * corrected after a review that asked for it. The lengths are between the hub's own times.
- * `blocked`: other work blocks the task now, which its timeline does not tell.
+ * `blocked`: the task is reported as blocked now, which its timeline does not tell.
  */
 export function story(rows, reviews, now, blocked = false) {
   const steps = [];

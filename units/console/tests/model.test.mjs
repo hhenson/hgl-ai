@@ -93,29 +93,39 @@ test("for a person is only what one can act on now, each with what to do", () =>
   assert.equal(model.calls(forPerson(causes({ a: "signed-out" }))), "1 sign-in waits for a person.");
 });
 
-test("a task blocked by other work says so, with the issues that it names, and waits for no person", () => {
-  const all = docs(task(1, stopped("blocked"), { workers: WORKERS }), task(2, stopped("blocked by #4317 and other#43"), { workers: WORKERS }),
-    task(3, stopped("blocked")), task(4, stopped("blocked by a login, see #9"), { workers: WORKERS }));
+test("a reported block is shown as that alone, and is not counted for a person", () => {
+  const all = docs(task(1, stopped("blocked"), { workers: WORKERS }), task(2, stopped("blocked")),
+    task(3, stopped("blocked by a login, see #9"), { workers: WORKERS }));
   const rows = model.tasks(all, STATUS, NOW).active;
-  assert.deepEqual(Object.fromEntries(rows.map((r) => [r.name, [r.step, r.person, r.on.map((x) => x.name)]])), {
-    "demo#1": ["Blocked by other work", false, []],
-    "demo#2": ["Blocked by other work", false, ["demo#4317", "other#43"]],
-    "demo#3": ["Blocked by other work", false, []],
-    // Other words can name something that only a person can mend.
-    "demo#4": ["Waits for a person", true, []],
+  assert.deepEqual(Object.fromEntries(rows.map((r) => [r.name, [r.step, r.person, r.blocked, r.detail]])), {
+    // The word does not say whether other work or a person ends it.
+    "demo#1": ["Reported as blocked", false, true, ""],
+    "demo#2": ["Reported as blocked", false, true, ""],
+    // Other words are the coordinator's, for a person.
+    "demo#3": ["Waits for a person", true, false, "blocked by a login, see #9"],
   });
-  assert.equal(rows.find((r) => r.name === "demo#2").on[1].url, "https://forge.example/o/other/issues/43");
-  assert.deepEqual(forPerson(all).tasks.map((r) => r.name), ["demo#4"]);
-  assert.deepEqual(model.waits(rows.filter((r) => !r.person)), [["blocked by other work", 3]]);
+  assert.equal(model.calls(forPerson(all)), "1 task waits for a person.");
+  assert.deepEqual(model.waits(rows.filter((r) => !r.person)), [["reported as blocked", 2]]);
   // Its story says the same of the wait that goes on.
   const wait = [{ kind: "evt.roles.blocked", at: "20261223T100000Z", change: { from: "CODING", to: "WAITING", for: "owner" } }];
-  assert.equal(model.story(wait, [], NOW, true).rounds[0].steps[0].says, "Blocked by other work");
+  assert.equal(model.story(wait, [], NOW, true).rounds[0].steps[0].says, "Reported as blocked");
 });
 
-test("where nothing waits for a person, the top line says so", () => {
-  const all = { ...docs(task(1, stopped("blocked"), { workers: WORKERS }), task(2, stopped("claude-a is full"))), ...causes({ a: "spent" }), ...asks("q-1", "demo#1", "answered") };
-  assert.equal(model.calls(forPerson(all)), "Nothing waits for a person.");
+test("a blocked task with an open question waits for the answer, also without a worker", () => {
+  const all = { ...docs(task(1, stopped("blocked"))), ...asks("q-1", "demo#1") };
+  const { active, queue } = model.tasks(all, STATUS, NOW);
+  assert.deepEqual([active.map((r) => [r.name, r.step, r.act]), queue], [[["demo#1", "Waits for a person", "Answer its question"]], []]);
+  assert.equal(model.questions(all, STATUS).open[0].holds, true);
+  assert.equal(model.calls(forPerson(all)), "1 question waits for you.");
+});
+
+test("where nothing waits for a person, the top line says so, and what it does not know", () => {
+  const quiet = { ...docs(task(2, stopped("claude-a is full"))), ...causes({ a: "spent" }), ...asks("q-1", "demo#2", "answered") };
+  assert.equal(model.calls(forPerson(quiet)), "Nothing waits for a person.");
   assert.equal(model.calls(forPerson({})), "Nothing waits for a person.");
+  const blocked = (...issues) => forPerson({ ...quiet, ...docs(...issues.map((n) => task(n, stopped("blocked"), { workers: WORKERS }))) });
+  assert.equal(model.calls(blocked(1)), "Nothing is known to wait for a person, but 1 task is reported as blocked.");
+  assert.equal(model.calls(blocked(1, 3)), "Nothing is known to wait for a person, but 2 tasks are reported as blocked.");
 });
 
 test("a fault that is mended says so, by the priority in its title", () => {
