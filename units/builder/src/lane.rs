@@ -681,21 +681,13 @@ impl Lane {
             let issue = task_issue(record).context("no task")?;
             expected.push_str(&format!("={issue}"));
             let task = json!({"repo":repo,"issue":issue});
-            // Without it tree refuses a place that the end of an earlier life removed.
-            let life = &request::asked_body(&record["asked"])["life"];
-            let change = |cmd: &str, key: &str, mut request: Value| {
-                if !life.is_null() {
-                    request["life"] = life.clone();
-                }
-                self.change_tree(cmd, key, request)
-            };
             if let Some(key) = request::asked_body(&record["asked"])["tree"].as_str() {
                 let purpose = key
                     .strip_prefix(&format!("{expected}="))
                     .context("wrong task tree")?;
                 ensure!(matches!(purpose, "test" | "debug"), "invalid role tree");
                 expected = key.to_owned();
-                change(
+                self.change_tree(
                     "copy",
                     &expected,
                     json!({"task":task,"user":user,"purpose":purpose,"at":head}),
@@ -706,7 +698,7 @@ impl Lane {
                     .is_some_and(|p| p != head)
             {
                 expected.push_str("=test");
-                change(
+                self.change_tree(
                     "copy",
                     &expected,
                     json!({"task":task,"user":user,"purpose":"test","at":head}),
@@ -729,20 +721,20 @@ impl Lane {
                     });
                 if worked {
                     expected.push_str("=gate");
-                    change(
+                    self.change_tree(
                         "copy",
                         &expected,
                         json!({"task":task,"user":user,"purpose":"gate","merge":merge}),
                     )?
                 } else {
-                    change(
+                    self.change_tree(
                         "make",
                         &expected,
                         json!({"task":task,"user":user,"create":{"kind":"implement","title":""},"merge":merge}),
                     )?
                 }
             } else {
-                change(
+                self.change_tree(
                     "make",
                     &expected,
                     json!({"task":task,"user":user,"at":head}),

@@ -211,7 +211,6 @@ pub(crate) fn same_ask(a: &Value, b: &Value) -> bool {
             "keep_going",
             "cold",
             "tree",
-            "life",
             "worktree_trigger",
             "full",
             "notify",
@@ -285,7 +284,6 @@ mod tests {
             ("body", "test"),
             ("body", "head"),
             ("body", "tree"),
-            ("body", "life"),
         ] {
             let mut changed = next.clone();
             changed["request"][part][key] = "other".into();
