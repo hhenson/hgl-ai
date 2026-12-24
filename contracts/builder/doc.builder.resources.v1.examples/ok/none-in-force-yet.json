@@ -1,0 +1,11 @@
+{
+  "host": "build-1",
+  "owner": 1,
+  "in_force": null,
+  "refused": {
+    "rules_revision": null,
+    "error": "the step pool cannot be read"
+  },
+  "unknown": [],
+  "retry": "30s"
+}

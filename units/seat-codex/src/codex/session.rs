@@ -16,8 +16,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use rustix::fs::{
-    AtFlags, CWD, Dir, FileType, Mode, OFlags, chmodat, fchmod, mkdirat, openat, renameat, statat,
-    unlinkat,
+    AtFlags, CWD, Dir, FileType, Mode, OFlags, fchmod, mkdirat, openat, renameat, statat, unlinkat,
 };
 use rustix::io::Errno;
 use rustix::path::Arg;
@@ -500,10 +499,9 @@ fn ended_dir(login: &Path) -> PathBuf {
 
 /// The end of a task in a directory's name, in UTC: `20261223T153856123Z`.
 const ENDED: &str = "%Y%m%dT%H%M%S%3fZ";
-/// Ends the name of a directory that `forget` still fills. A `forget` that was cut off
-/// leaves it, and [`expire`] deletes it a day after its time.
-const FILLING: &str = ".new";
-const CUT_OFF: Duration = Duration::from_secs(86_400);
+/// Where `forget` gathers and checks the rollouts, in the binding's directory: one that is
+/// cut off leaves nothing unchecked among the ended ones, and the next goes on with it.
+const GATHERED: &str = ".hgl-ended";
 
 /// Open a directory, and not through a link.
 const DIR: OFlags = OFlags::RDONLY
@@ -515,9 +513,31 @@ fn open_dir(at: impl AsFd, name: impl Arg) -> Result<OwnedFd, Errno> {
     openat(at, name, DIR, Mode::empty())
 }
 
-/// A directory that a turn could write in, made writable; `None` where it left none.
-fn turns_dir(at: &OwnedFd, name: impl Arg) -> io::Result<Option<OwnedFd>> {
-    match open_dir(at, name) {
+/// Give the owner back the permissions `mode` of `name`, never through a link.
+fn restore(at: &OwnedFd, name: impl Arg, mode: Mode) -> Result<(), Errno> {
+    // Linux changes no mode by a name without following it, and none by such a handle
+    // but through its own name.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd as _;
+        let path = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let held = openat(at, name, path, Mode::empty())?;
+        rustix::fs::chmod(format!("/proc/self/fd/{}", held.as_raw_fd()), mode)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        rustix::fs::chmodat(at, name, mode, AtFlags::SYMLINK_NOFOLLOW)
+    }
+}
+
+/// A directory that a turn could write in, and take the owner's permissions from, made
+/// usable; `None` where there is none.
+fn turns_dir(at: &OwnedFd, name: impl Arg + Copy) -> io::Result<Option<OwnedFd>> {
+    let dir = match open_dir(at, name) {
+        Err(Errno::ACCESS) => restore(at, name, Mode::RWXU).and_then(|()| open_dir(at, name)),
+        dir => dir,
+    };
+    match dir {
         Ok(dir) => {
             fchmod(&dir, Mode::RWXU)?;
             Ok(Some(dir))
@@ -549,8 +569,7 @@ fn regular(at: &OwnedFd, name: &str) -> io::Result<bool> {
     }
 }
 
-/// Whether the file `name`, which no turn can reach any more, is the rollout of session
-/// `id`. Its owner can read it then.
+/// Whether the file `name` is the rollout of session `id`. Its owner can read it then.
 fn genuine(at: &OwnedFd, name: &str, id: &str) -> io::Result<bool> {
     if !regular(at, name)? {
         return Ok(false);
@@ -558,9 +577,8 @@ fn genuine(at: &OwnedFd, name: &str, id: &str) -> io::Result<bool> {
     let read = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let owner = Mode::RUSR | Mode::WUSR;
     let file = match openat(at, name, read, Mode::empty()) {
-        // The turn took the owner's permission: there is no handle without it.
         Err(Errno::ACCESS) => {
-            chmodat(at, name, owner, AtFlags::empty())?;
+            restore(at, name, owner)?;
             openat(at, name, read, Mode::empty())?
         }
         file => file?,
@@ -598,53 +616,55 @@ fn each_day(
     Ok(())
 }
 
-/// Move the CLI's rollouts out of the binding's directory, before that goes. A turn can
-/// write there, so each directory is held open and never reached through a link, and a
-/// file is checked where the turn cannot reach it. What is no rollout is not kept: it
-/// could be the sign-in. The date in a rollout's name is its directory's, so no two have
-/// one name here.
-fn keep(login: &Path, b: &Binding, now: DateTime<Utc>) -> io::Result<()> {
-    let sessions = open_dir(open_dir(CWD, login)?, "sessions")?;
-    let Some(home) = turns_dir(&sessions, b.key())? else {
-        return Ok(());
+/// Move the CLI's rollouts out of the binding's directory `home`, before that goes. A turn
+/// can write there, so each directory is held open and never reached through a link. What
+/// is no rollout could be the sign-in: all are checked in `home`, and only then moved, in
+/// one step. The date in a rollout's name is its directory's, so no two have one name.
+fn keep(sessions: &OwnedFd, home: &OwnedFd, b: &Binding, now: DateTime<Utc>) -> io::Result<()> {
+    let gathered = match turns_dir(home, GATHERED)? {
+        Some(dir) => dir,
+        None => {
+            remove(home, GATHERED)?;
+            mkdirat(home, GATHERED, Mode::RWXU)?;
+            open_dir(home, GATHERED)?
+        }
     };
-    let Some(rollouts) = turns_dir(&home, "sessions")? else {
+    if let Some(rollouts) = turns_dir(home, "sessions")? {
+        each_day(&rollouts, "", &mut |day, date| {
+            for name in names(day)? {
+                let Ok(name) = name.to_str() else { continue };
+                let dated = rollout(name)
+                    .is_some_and(|(stamp, _)| stamp.format("%Y/%m/%d/").to_string() == date);
+                if dated && regular(day, name)? {
+                    // A rename keeps the time of the last write, by which `usage` finds
+                    // the newest.
+                    renameat(day, name, &gathered, name)?;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    let mut any = false;
+    for name in names(&gathered)? {
+        let id = name.to_str().ok().and_then(|n| Some((n, rollout(n)?.1)));
+        if let Some((name, id)) = id
+            && genuine(&gathered, name, id)?
+        {
+            any = true;
+        } else {
+            remove(&gathered, name.as_c_str())?;
+        }
+    }
+    if !any {
         return Ok(());
-    };
-    match mkdirat(&sessions, ".ended", Mode::RWXU) {
+    }
+    match mkdirat(sessions, ".ended", Mode::RWXU) {
         Ok(()) | Err(Errno::EXIST) => {}
         Err(e) => return Err(e.into()),
     }
-    let ended = open_dir(&sessions, ".ended")?;
+    let ended = open_dir(sessions, ".ended")?;
     let name = format!("{}.{}", b.key(), now.format(ENDED));
-    let filling = format!("{name}{FILLING}");
-    mkdirat(&ended, &filling, Mode::RWXU)?;
-    let to = open_dir(&ended, &filling)?;
-    each_day(&rollouts, "", &mut |day, date| {
-        for name in names(day)? {
-            let Some((name, (stamp, id))) = name.to_str().ok().and_then(|n| Some((n, rollout(n)?)))
-            else {
-                continue;
-            };
-            if stamp.format("%Y/%m/%d/").to_string() != date || !regular(day, name)? {
-                continue;
-            }
-            // A rename keeps the time of the last write, by which `usage` finds the newest.
-            match renameat(day, name, &to, name) {
-                Err(Errno::NOENT) => continue,
-                moved => moved?,
-            }
-            if !genuine(&to, name, id)? {
-                remove(&to, name)?;
-            }
-        }
-        Ok(())
-    })?;
-    if names(&to)?.is_empty() {
-        return remove(&ended, filling.as_str());
-    }
-    // Only whole: [`expire`] deletes none that is being filled.
-    Ok(renameat(&ended, &filling, &ended, &name)?)
+    Ok(renameat(home, GATHERED, &ended, name)?)
 }
 
 /// Delete the transcripts of the tasks that ended `keep` or longer before `now`. One that
@@ -657,15 +677,10 @@ pub fn expire(login: &Path, keep: Duration, now: DateTime<Utc>) -> io::Result<()
     };
     let mut failed = Ok(());
     for entry in names(&ended)? {
-        let Ok(name) = entry.to_str() else { continue };
-        let (name, keep) = match name.strip_suffix(FILLING) {
-            Some(name) => (name, keep.saturating_add(CUT_OFF)),
-            None => (name, keep),
-        };
-        let at = name
-            .rsplit('.')
-            .next()
-            .and_then(|end| NaiveDateTime::parse_from_str(end, ENDED).ok());
+        let at = entry
+            .to_str()
+            .ok()
+            .and_then(|n| NaiveDateTime::parse_from_str(n.rsplit('.').next()?, ENDED).ok());
         // An end in the future has no age.
         let age = at.and_then(|at| (now - at.and_utc()).to_std().ok());
         if age.is_some_and(|age| age >= keep)
@@ -677,18 +692,19 @@ pub fn expire(login: &Path, keep: Duration, now: DateTime<Utc>) -> io::Result<()
     failed
 }
 
-/// Remove `name` in the open directory `at`, and what is in it, never through a link.
+/// Remove `name` in the open directory `at`, and what is in it, never through a link and
+/// whatever permissions a turn took from the owner.
 fn remove(at: &OwnedFd, name: impl Arg + Copy) -> io::Result<()> {
     let gone = match unlinkat(at, name, AtFlags::empty()) {
         // A directory: Linux and macOS say so in two ways.
-        Err(Errno::ISDIR | Errno::PERM) => match open_dir(at, name) {
-            Ok(dir) => {
+        Err(Errno::ISDIR | Errno::PERM) => match turns_dir(at, name)? {
+            Some(dir) => {
                 for inner in names(&dir)? {
                     remove(&dir, inner.as_c_str())?;
                 }
                 unlinkat(at, name, AtFlags::REMOVEDIR)
             }
-            Err(e) => Err(e),
+            None => unlinkat(at, name, AtFlags::empty()),
         },
         gone => gone,
     };
@@ -707,6 +723,12 @@ pub fn forget(login: &Path, b: &Binding, kept: bool, now: DateTime<Utc>) -> io::
     if std::fs::symlink_metadata(&dir).is_err() {
         return Ok(false);
     }
+    let sessions = open_dir(open_dir(CWD, login)?, "sessions")?;
+    let key = b.key();
+    // Usable again, before the tag in it is read.
+    let Some(home) = turns_dir(&sessions, key.as_str())? else {
+        return Ok(false);
+    };
     let tag = read_tag(&dir);
     let mark = forgotten_mark(login, b);
     if let Some(parent) = mark.parent() {
@@ -721,9 +743,9 @@ pub fn forget(login: &Path, b: &Binding, kept: bool, now: DateTime<Utc>) -> io::
         writeln!(f, "{}\n{}", tag.name, tag.id)?;
     }
     if kept {
-        keep(login, b, now)?;
+        keep(&sessions, &home, b, now)?;
     }
-    std::fs::remove_dir_all(&dir)?;
+    remove(&sessions, key.as_str())?;
     Ok(true)
 }
 
@@ -892,19 +914,84 @@ mod tests {
         assert!(!dir.exists() && kept().is_empty());
     }
 
-    /// One that is being filled is no transcript yet: also a time of zero leaves it, and
-    /// only what a cut-off `forget` left goes, a day later.
+    /// A `forget` that is cut off before its last step leaves nothing among the ended ones,
+    /// and the next one keeps the rollout and drops what is none.
     #[test]
-    fn a_transcript_that_is_being_moved_is_not_expired() {
+    fn a_cut_off_forget_leaves_nothing_unchecked_among_the_ended() {
         let root = tempfile::tempdir().unwrap();
         let login = root.path();
-        let filling = ended_dir(login).join("worker.impl.demo.12.1.20261223T000000000Z.new");
-        private_dir(&filling).unwrap();
-        fs::write(filling.join("rollout"), "x").unwrap();
-        expire(login, Duration::ZERO, at(86_399)).unwrap();
-        assert!(filling.join("rollout").exists());
-        expire(login, Duration::ZERO, at(86_400)).unwrap();
-        assert!(!filling.exists());
+        let b = binding();
+        import(
+            login,
+            &b,
+            bundle("one").as_bytes(),
+            Level::Full,
+            "m",
+            "1",
+            "m",
+        )
+        .unwrap();
+        let dir = binding_dir(login, &b);
+        let file = find(&dir, "one").unwrap();
+        let copy = file.with_file_name("rollout-2026-11-27T17-00-36-copy.jsonl");
+        fs::write(copy, r#"{"tokens":{"access_token":"x"}}"#).unwrap();
+        // A transcript of the same time stands in the way of the last step.
+        let taken = ended_dir(login).join("worker.impl.demo.12.1.20261223T000000000Z");
+        private_dir(&taken).unwrap();
+        fs::write(taken.join("other"), "x").unwrap();
+        assert!(forget(login, &b, true, at(0)).is_err());
+        assert!(dir.exists());
+        assert_eq!(ended_dir(login).read_dir().unwrap().count(), 1);
+
+        assert!(forget(login, &b, true, at(1)).unwrap());
+        assert!(!dir.exists());
+        let kept = ended_dir(login).join("worker.impl.demo.12.1.20261223T000001000Z");
+        assert_eq!(kept.read_dir().unwrap().count(), 1);
+        let text = fs::read_to_string(kept.join(file.file_name().unwrap())).unwrap();
+        assert_eq!(text, bundle("one"));
+    }
+
+    /// Whatever permissions a turn took from the owner, with a transcript kept or not.
+    #[test]
+    fn permissions_that_a_turn_took_stop_no_forget() {
+        for kept in [true, false] {
+            for mode in [0o500, 0o300, 0o000] {
+                for inner in ["", "sessions", "sessions/2026/11/27", "other"] {
+                    let case = format!("{kept} {mode:o} {inner}");
+                    let root = tempfile::tempdir().unwrap();
+                    let login = root.path();
+                    let b = binding();
+                    let text = bundle("one");
+                    import(login, &b, text.as_bytes(), Level::Full, "m", "1", "m").unwrap();
+                    let dir = binding_dir(login, &b);
+                    fs::create_dir(dir.join("other")).unwrap();
+                    fs::write(dir.join("other/file"), "x").unwrap();
+                    fs::set_permissions(dir.join(inner), fs::Permissions::from_mode(mode)).unwrap();
+                    assert!(forget(login, &b, kept, at(0)).expect(&case), "{case}");
+                    assert!(!dir.exists(), "{case}");
+                    assert!(forgotten(login, &b, "one"), "{case}");
+                    let ended = ended_dir(login).read_dir().map_or(0, |d| d.count());
+                    assert_eq!(ended, usize::from(kept), "{case}");
+                }
+            }
+        }
+    }
+
+    /// The permissions come back to the entry itself, never to what a link leads to.
+    #[test]
+    fn restored_permissions_follow_no_link() {
+        let root = tempfile::tempdir().unwrap();
+        let secret = root.path().join("secret");
+        fs::write(&secret, "x").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o400)).unwrap();
+        symlink(&secret, root.path().join("link")).unwrap();
+        // macOS gives the link itself the mode; Linux has none for it.
+        let at = open_dir(CWD, root.path()).unwrap();
+        let _ = restore(&at, "link", Mode::RWXU);
+        let mode = || secret.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(), 0o400);
+        restore(&at, "secret", Mode::RUSR | Mode::WUSR).unwrap();
+        assert_eq!(mode(), 0o600);
     }
 
     #[test]

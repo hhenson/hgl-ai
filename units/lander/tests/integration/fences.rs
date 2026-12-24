@@ -853,14 +853,18 @@ async fn an_earlier_drop_keeps_its_answer_after_a_later_one() -> Result<()> {
         journal.enqueue(ask, Time::UNIX_EPOCH).await?;
         let a = journal.queue().asks()[0].clone();
         let item = json!({"repo":a.repo,"pr":a.pr,"head":a.head,"id":a.request,"at":a.revision});
-        let dropped = journal.drop_ask(by, &item, &evt).await?;
+        let dropped = journal.drop_ask(by, &item, &evt, &|| Ok(())).await?;
         assert_eq!(dropped, Some((a, Withdrawal::Removed)));
         drops.push((by, item, dropped));
     }
     journal.release().await?;
     let mut next = Journal::acquire(h, "demo", "next", TTL).await?;
     for (by, item, dropped) in drops {
-        assert_eq!(next.drop_ask(by, &item, &evt).await?, dropped, "{by}");
+        assert_eq!(
+            next.drop_ask(by, &item, &evt, &|| Ok(())).await?,
+            dropped,
+            "{by}"
+        );
     }
     Ok(())
 }

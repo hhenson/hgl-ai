@@ -28,6 +28,7 @@ use crate::{
     figures::{Figures, Live},
     issue::{self, Issue},
     list::{Entry, List, Next, Prepare},
+    proof::Records,
     redact::line,
     reviews,
     run::{self, Run, State, StepState},
@@ -72,6 +73,7 @@ pub struct Preparer {
     /// One thing at a time: a run is read, taken on and written by one.
     busy: tokio::sync::Mutex<()>,
     wake: Notify,
+    records: Records,
     /// Why no run could be started, by repository. A run's own trouble is in its document.
     trouble: Mutex<BTreeMap<String, String>>,
 }
@@ -92,6 +94,7 @@ impl Preparer {
             github,
             busy: tokio::sync::Mutex::default(),
             wake: Notify::new(),
+            records: Records::default(),
             trouble: Mutex::default(),
         }
     }

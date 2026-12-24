@@ -51,13 +51,13 @@ still reads the limits in the kept ones.
 - `forget`, `where` and `usage` delete what ended `keep_transcripts` ago or longer. The
   bridge calls `usage` for each login that it is configured with, every `usage_every_s`
   (15m by default) or sooner where a usage guard needs it. For any other login, run
-  `seat-codex usage` or its transcripts stay.
+  `seat-codex usage --account NAME --json`, or its transcripts stay.
 - A new time holds for what is there already; `0d` keeps nothing.
 - With a bad value the last good one stays in force (`<logins>/.keep_transcripts`), and
   `health` shows both. Where that file is there and cannot be read, nothing is deleted until
   the setting is corrected.
-- `.ended/*.new` is one that `forget` still moves. One that was cut off goes a day after
-  its time.
+- `forget` checks the files in the binding's directory (`.hgl-ended`) and moves them in one
+  step. One that was cut off is finished by the next `forget` of that binding.
 - An earlier version refuses the key and deletes none of these: before a roll back, take the
   key out of the host file and remove `sessions/.ended/`.
 
