@@ -180,7 +180,9 @@ request back, for the other tester or for itself later. Once the other has ended
 however it ended, the standby takes the lock, ends the commands that were left,
 and only then takes work, first the runs that are still `queued`. In a roll the old
 tester thus sends the result of the test that it runs, and until its end the
-host starts no other. A signal ends a standby at once. A standby that cannot take
+host starts no other. A signal ends a standby at once. A tester that is
+ending the commands that were left finishes that first, and keeps the lock until then
+(hgl-ai#4642). A standby that cannot take
 over, as where a launch record proves nothing, ends with the error.
 
 A step that fails is tried once more. If a stop cuts off that retry, the step
@@ -314,7 +316,8 @@ refusal names it too. For a run that waits for another one that is the other's.
   of `health` says so. `hgl-ai restart HOST` clears that.
 - A task that is over has its runs ended. Once the coordinator gives it out again, after
   its issue was opened again, they count again: an applied `assign`, `sendback`, `review`,
-  `debug` or `write-tests` that comes after the closure lifts it.
+  `debug` or `write-tests` that comes after the closure lifts it. A closure from before the
+  latest of these changes nothing, also when `unskip` gives it late (hgl-ai#4642).
 - `override skip MESSAGE` sets aside a message that the tester cannot get past.
 
 ## The memory that a step reserves
@@ -421,7 +424,9 @@ Packed runs use a directory per run under the tester root. Task runs
 share a parent keyed by repository and issue, separate from the rolling
 log store and from review and gate checkouts. Only the local log index
 records paths. An applied close or landing drains the runs and removes
-the task directory and its index entries. The hub keeps the results.
+their directories and index entries, and the task directory once it is empty.
+A run that began after the task was given out again keeps its output
+(hgl-ai#4642). The hub keeps the results.
 
 On upgrade, keep the `tree` executable setting until all tasks with old
 runs have closed or landed. Recovery retries a busy place lock and

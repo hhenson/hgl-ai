@@ -88,7 +88,6 @@ impl Cut {
         tx
     }
 
-    #[cfg(feature = "integration")]
     pub fn exhaust_next_listing(&self, prefix: &str) {
         *self.full_list.lock().unwrap() = Some(prefix.into());
     }
