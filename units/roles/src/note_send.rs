@@ -287,7 +287,9 @@ impl TurnHandler<'_> {
 
     fn publish_for_task(&self, d: Draft) -> Result<Value> {
         let j = self.job;
-        ensure!(!j.closes(), crate::distil::NOTHING_SENT);
+        if let Some(why) = j.silent() {
+            anyhow::bail!(why);
+        }
         ensure!(!j.escalated(), crate::escalate::NO_NOTE);
         ensure!(!j.owners_words(), crate::said::NO_NOTE);
         if j.triage.is_some() {

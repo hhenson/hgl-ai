@@ -493,10 +493,12 @@ impl Proofs {
     }
 
     /// How many receipts of this reviewer answer the request NOTEs at these
-    /// places, with those that earn no credit.
-    pub fn answers(&self, requests: &[u64], reviewer: &Seat) -> usize {
+    /// places, with those that earn no credit. With `target`, only those for
+    /// that PR and head.
+    pub fn answers(&self, requests: &[u64], reviewer: &Seat, target: Option<(u64, &str)>) -> usize {
         let ours = |s: &&Seen| {
             s.reviewer.as_ref() == Some(reviewer)
+                && target.is_none_or(|t| t == (s.pr, s.head.as_str()))
                 && s.request.is_some_and(|q| requests.contains(&q))
         };
         self.seen.values().filter(ours).count()

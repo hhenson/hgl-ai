@@ -59,7 +59,8 @@ pub fn check(j: &Job) -> Result<()> {
         "the owner's words name no thread that can be replied in"
     );
     ensure!(
-        j.resume().is_none_or(|s| s == j.session_name()),
+        j.resume()
+            .is_none_or(|s| !j.inbox() && s == j.session_name()),
         "foreign control seat session"
     );
     Ok(())
@@ -154,7 +155,8 @@ mod tests {
             assert_eq!(j.serves(), role);
             assert_eq!(j.task(), Value::Null);
             let seat = json!({"kind":"control","name":role});
-            assert_eq!(j.copy(), json!({"seat":seat,"number":1}));
+            // Each note has a session directory of its own.
+            assert_eq!(j.copy(), json!({"seat":seat,"number":j.items()[0].seq}));
         }
     }
 

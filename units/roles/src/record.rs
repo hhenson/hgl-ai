@@ -146,7 +146,8 @@ pub fn capture(session: &Path, result: &Value) -> Option<Capture> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// The task and the binding's number. A turn without a task has neither.
+/// The task and the binding's number. A turn without a topic states neither, though that of
+/// [`Job::take_seat`] has a number for the seat adaptor.
 fn bound(j: &Job, record: &mut Value) {
     if !j.taskless() {
         record["task"] = j.task();

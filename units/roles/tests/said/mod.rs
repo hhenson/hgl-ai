@@ -150,7 +150,7 @@ fn a_conversation_that_names_no_task_gets_its_reply_from_the_inbox() {
         assert!(stated.get("task").is_none() && stated.get("binding").is_none());
         assert_eq!(stated["seat"], req["seat"]);
     }
-    let binding = json!({"seat":req["seat"],"number":1});
+    let binding = json!({"seat":req["seat"],"number":req["notes"][0]["seq"]});
     assert_eq!(f.location.runs()[0]["request"]["binding"], binding);
     let runs = f.run.runs();
     let args = runs[0]["args"].as_array().unwrap();
