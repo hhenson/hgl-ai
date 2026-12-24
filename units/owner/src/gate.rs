@@ -1150,7 +1150,7 @@ async fn forget(hub: &dyn Hub, name: &str) -> Result<()> {
 }
 
 /// Delete the documents of the acts of `t`, which the operator closed: each has its end. None is
-/// read, so one that cannot be read goes too.
+/// read, so one that cannot be read goes too. What a stop leaves here [`send`] clears up.
 pub(crate) async fn clear(hub: &dyn Hub, t: &Thread) -> Result<()> {
     let prefix = format!("{DOING}{}.", t.id);
     for name in hub.doc_keys(&prefix).await? {
@@ -1158,16 +1158,42 @@ pub(crate) async fn clear(hub: &dyn Hub, t: &Thread) -> Result<()> {
         match t.proposal(id) {
             // A later one, where the same close runs twice.
             Some(p) if !p.state.ended() => continue,
-            Some(_) => {}
-            None => lost(hub, t, id).await?,
+            None if !dropped(hub, &t.id, id).await? => continue,
+            _ => forget(hub, &name).await?,
         }
-        forget(hub, &name).await?;
     }
     Ok(())
 }
 
-/// The record of `t` does not have the proposal `id`: it dropped one that has its end, or lost it
-/// when it was mended. Then the end is written where a dropped one has it.
+/// Whether the record of `thread` dropped the proposal `id`, which has its end then.
+async fn dropped(hub: &dyn Hub, thread: &str, id: &str) -> Result<bool> {
+    let s = read::<Proposed>(hub, &proposed_name(thread, id)).await?;
+    Ok(s.and_then(|s| s.last).is_some_and(|p| p.state.ended()))
+}
+
+/// End each proposal that `t`, as the operator's close leaves it, does not have: it was lost when
+/// the record was mended, or is not recorded yet. This comes before the record is written. So a
+/// close that stops on its way is asked again, and once the record is there nothing brings such a
+/// proposal back or sends its act.
+pub(crate) async fn end_lost(hub: &dyn Hub, t: &Thread) -> Result<()> {
+    for prefix in [PROPOSED, DOING] {
+        let of = format!("{prefix}{}.", t.id);
+        for name in hub.doc_keys(&of).await? {
+            let id = name.strip_prefix(&of).unwrap_or_default();
+            if t.proposal(id).is_some() {
+                continue;
+            }
+            match prefix {
+                PROPOSED => lost(hub, t, id).await?,
+                _ => forget(hub, &name).await?,
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Write the end of the proposal `id`, which the record of `t` does not have, where a dropped one
+/// has it.
 async fn lost(hub: &dyn Hub, t: &Thread, id: &str) -> Result<()> {
     let s = match read::<Proposed>(hub, &proposed_name(&t.id, id)).await {
         Ok(Some(s)) => s,
@@ -1178,12 +1204,17 @@ async fn lost(hub: &dyn Hub, t: &Thread, id: &str) -> Result<()> {
     if s.last.is_some() {
         return Ok(());
     }
-    let ended = Proposal {
-        state: ProposalState::Closed,
-        ended_at: Some(t.updated_at.clone()),
-        reason: Some(ENDED.to_owned()),
+    // Without its long parts, which would stand in the document twice: [`whole`] gives them back.
+    let mut ended = Proposal {
+        request: None,
+        shows: None,
         ..s.proposal
     };
+    if !ended.state.ended() {
+        ended.state = ProposalState::Closed;
+        ended.ended_at = Some(t.updated_at.clone());
+        ended.reason = Some(ENDED.to_owned());
+    }
     keep(hub, &t.id, &ended).await
 }
 
@@ -1938,8 +1969,7 @@ async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Sent
         Ok(None) => return Ok(Sent::Ended),
         Err(e @ Error::Hub(HubError::Invalid(_))) => {
             // The record can have dropped its end.
-            let s = read::<Proposed>(hub, &proposed_name(thread, id)).await?;
-            if now.is_none() && s.and_then(|s| s.last).is_some_and(|p| p.state.ended()) {
+            if now.is_none() && dropped(hub, thread, id).await? {
                 forget(hub, &name).await?;
                 return Ok(Sent::Ended);
             }

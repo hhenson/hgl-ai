@@ -551,6 +551,9 @@ pub async fn record(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Record
         {
             plan(hub, &ev.id, &event, of).await?;
         }
+        if matches!(ev.body, Body::Closed { .. }) {
+            gate::end_lost(hub, &after).await?;
+        }
         keep(hub, &ev.thread, &after.bound(limits), revision).await?;
         let written = match revision {
             Some(r) => hub.doc_update(&name, encode(&after), r).await,

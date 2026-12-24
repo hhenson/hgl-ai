@@ -220,7 +220,7 @@ Each state in which the unit refuses, waits or stops, against the card in
 | An open thread of v2, once v2 is gone | the refusal | `close` |
 | An act that is `doing` and has no end, also in a thread that has its own | the health check `proposals`, the refusal of a tap | `close`. For a landing or a roll the owner's `decline` too |
 | An act whose document cannot be read | the health check `proposals` | `close` |
-| A thread's record that cannot be read or that its contract refuses: nothing lands, and its messages are stuck | `hgl-ai thread list`, and the health checks `messages` and, from the unit's next start or write of it, `texts` | `close`, which mends it |
+| A thread's record that cannot be read or that its contract refuses: nothing lands, and its messages are stuck | `hgl-ai thread list`, and the health checks `messages` and, from the unit's next start or write of it until it is mended, `texts` | `close`, which mends it |
 | A record under a key that is of no thread: nothing lands | as above | **none yet**: `override.owner.v1` lets no way name such a key. It needs one that removes a record by its key and revision |
 | A thread with as many open proposals as it can have | the reason of the refused one | decline one, or a new conversation |
 | A proposal that waits for a tap, or whose head or value has moved | its card | the owner's tap, or `decline`; a new proposal |
@@ -232,12 +232,14 @@ Each state in which the unit refuses, waits or stops, against the card in
 | No seat for a conversation | the health check `controller`, the refusal | `hgl-ai rules set seat`, by the owner or the operator |
 | Words for the thread of a day, or for the question of a release | the refusal | a new conversation |
 | Words of the terminal that are always refused | the health check `terminal` | nothing waits for them: move their file away |
-| A yes to a release, a tap without its passkey, a change of `powers` | the refusal | none: they are the owner's alone |
+| A yes to a release, a tap without its passkey | the refusal | none: they are the owner's alone |
+| A tap on a change of `powers` without a new touch of the passkey | the refusal | the owner touches it and taps again. Without a tap: `hgl-ai rules set powers.ACT`, by the owner or the operator |
 | A document of this unit that is not JSON at all | the log, or no start | **none yet**: the kit gives neither its bytes nor its revision |
 
 - **`close` ends the open proposals of its thread,** those on their way too. Whether such an act was
   done is not known: its request is not taken back, and what its event says later is not recorded.
-  The same tap or button again is told so.
+  The same tap or button again is told so. The end of an act that a damaged record lost is written
+  before the record is, so a close that fails on its way is asked again.
 - **How a thread ended stays.** On one that is answered, withdrawn or closed `close` ends only what is
   still open in it, or mends its record. With neither it is refused.
 - **To mend** (`src/mend.rs`) is to write the record anew from each part that can be read. The record

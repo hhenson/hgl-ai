@@ -238,7 +238,16 @@ impl Unit for Owner {
                  `hgl-ai rules set seat JSON --reason TEXT`",
             ),
         };
-        let [search, texts] = self.index.checks(self.live.refresh().slow());
+        // What was mended since is not told of any more.
+        let read = self.index.catch_up(hub).await;
+        let [search, mut texts] = self.index.checks(self.live.refresh().slow());
+        if let Err(e) = read {
+            texts = Check::warn(
+                "texts",
+                format!("a changed thread cannot be read: {e}"),
+                "ask for health again once the hub answers",
+            );
+        }
         let acts = self.work.check(hub).await;
         vec![self.live.check(), inputs, seat, acts, search, texts]
     }

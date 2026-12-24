@@ -269,6 +269,9 @@ async fn a_record_that_the_contract_refuses_is_named_and_mended() {
         assert!(hgl_ai_owner::schema::accepts("doc.owner.thread.v1", &t));
         assert_eq!(t["state"], "closed", "{change}");
         assert!(fleet.show(&["list"]).await.is_ok(), "{change}");
+        // The health check says so at once, with no search in between.
+        let (level, detail) = fleet.check("h-2", "texts").await;
+        assert_eq!(level, Level::Ok, "{change}: {detail}");
     }
 }
 
@@ -313,4 +316,100 @@ async fn a_key_of_no_thread_is_named() {
         assert!(said.contains(name) && said.contains("no command"), "{said}");
         assert!(!said.contains("override close"), "{said}");
     }
+}
+
+/// An answered question whose act is on its way after the tap `t-1`, and whose record lost the
+/// card.
+async fn with_a_lost_card(act: Value) -> Gate {
+    let mut gate = Gate::new().await;
+    gate.forge_or_not(|_| None);
+    gate.fleet.question(&mut gate.up).await;
+    gate.fleet.said("r-2", accept(Q)).await;
+    gate.thread = Q.to_owned();
+    gate.proposes(act).await;
+    let tapped = gate.accepts("t-1", "p-1").await;
+    assert_eq!(tapped.state, State::Done, "{tapped:?}");
+    gate.writes(1).await;
+    let lost = json!({ "proposals": [{ "id": "p-1", "state": "?" }] });
+    gate.fleet
+        .breaks(&format!("doc.owner.thread.{Q}"), lost)
+        .await;
+    gate
+}
+
+/// The hub goes away at each write of a close that mends a record without the card of an act. The
+/// close is asked again then, and a replay of the tap neither sends the act nor brings it back.
+#[tokio::test]
+async fn a_close_that_fails_on_its_way_is_asked_again() {
+    for kind in ["proposed", "doing", "thread"] {
+        for readable in [true, false] {
+            let gate = with_a_lost_card(task("p-1", "Slow")).await;
+            let doing = format!("doc.owner.doing.{Q}.p-1");
+            if !readable {
+                gate.fleet.breaks(&doing, json!({ "by": "?" })).await;
+            }
+            gate.fleet.bus.cut(
+                &match kind {
+                    "thread" => format!("doc.owner.thread.{Q}"),
+                    _ => format!("doc.owner.{kind}.{Q}.p-1"),
+                },
+                0,
+            );
+            let failed = gate.fleet.closes("o-1", Q).await;
+            assert!(refusal(&failed).contains("cut at"), "{kind}: {failed:?}");
+            let done = gate.fleet.closes("o-2", Q).await;
+            assert_eq!(done.state, State::Done, "{kind}: {done:?}");
+            assert!(leftovers(&gate.fleet).await.is_empty(), "{kind}");
+
+            let Err(store::Error::Refused(why)) = gate.again("t-1").await else {
+                panic!("{kind}: taken")
+            };
+            assert!(why.0.contains("whether it was done is not known"), "{why}");
+            let t = gate.fleet.thread(Q).await;
+            assert_eq!(t["state"], "answered", "{kind}");
+            assert!(t["proposals"].is_null(), "{kind}: {t}");
+            assert_eq!(gate.fleet.sent(WRITE).len(), 1, "{kind}");
+        }
+    }
+}
+
+/// Once the mended record is written, nothing is left to be done for a card that it lost: a stop
+/// right after it leaves no act behind.
+#[tokio::test]
+async fn a_lost_card_has_its_end_before_the_record_is_written() {
+    let gate = with_a_lost_card(task("p-1", "Slow")).await;
+    let hub = gate.fleet.owner();
+    let point = format!("wrote:doc.owner.thread.{Q}");
+    let held = gate.fleet.bus.gate(&point);
+    let looks = async {
+        held.reached().await;
+        assert!(leftovers(&gate.fleet).await.is_empty());
+        let name = format!("doc.owner.proposed.{Q}.p-1");
+        let last = hub.doc_get(&name).await.unwrap().unwrap().value["last"].clone();
+        assert_eq!(last["state"], "closed", "{last}");
+        held.open();
+    };
+    let (done, ()) = tokio::join!(gate.fleet.closes("o-1", Q), looks);
+    assert_eq!(done.state, State::Done, "{done:?}");
+}
+
+/// The end of a lost card is short, so that it fits beside a long request, and the thread still
+/// shows the request.
+#[tokio::test]
+async fn the_end_of_a_long_lost_card_fits() {
+    let mut long = task("p-1", "Slow");
+    // The document has it twice as it is: in the request, and in what the card shows.
+    long["request"]["body"]["body"] = json!("x".repeat(400 << 10));
+    let gate = with_a_lost_card(long.clone()).await;
+    assert_eq!(gate.fleet.closes("o-1", Q).await.state, State::Done);
+    let name = format!("doc.owner.proposed.{Q}.p-1");
+    let kept = gate.fleet.owner().doc_get(&name).await.unwrap().unwrap();
+    // The hub in memory takes a document of any size.
+    assert!(kept.value.to_string().len() < hgl_ai_kit::hub::nats::MAX_DOC_BYTES);
+    let last = &kept.value["last"];
+    assert!(last["request"].is_null() && last["shows"].is_null());
+    let shown = gate.fleet.show(&["show", Q]).await.unwrap().value;
+    let card = &shown["proposals"][0];
+    assert_eq!(card["state"], "closed");
+    assert!(card["request"] == long["request"]);
 }
