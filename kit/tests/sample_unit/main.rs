@@ -2300,19 +2300,35 @@ async fn without_a_service_manager_it_tells_no_one() {
 
 #[cfg(target_os = "linux")]
 mod ready {
-    use std::os::linux::net::SocketAddrExt as _;
-    use std::os::unix::net::{SocketAddr, UnixDatagram};
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::net::UnixDatagram;
 
     use super::*;
 
-    /// A name for the socket of a service manager, which leaves no file.
-    fn name() -> String {
-        format!("@kit-ready-{}", hgl_ai_kit::hub::new_id())
+    /// The socket of a service manager, a name below `TMPDIR` as systemd's is (an abstract
+    /// name is refused where the test runs, hgl-ai#4439). It is named by a descriptor of its
+    /// directory, which keeps the path short: a socket's address holds about 100 bytes.
+    struct Notify {
+        name: String,
+        /// The directory, and the descriptor that names it, are kept as long as the socket.
+        _open: std::fs::File,
+        _dir: hgl_ai_kit::testing::hub_process::OwnedDir,
+    }
+
+    /// A name for the socket of a service manager: nothing is bound to it yet.
+    fn name() -> Notify {
+        let dir = hgl_ai_kit::testing::hub_process::OwnedDir::new("kit-ready").unwrap();
+        let open = std::fs::File::open(dir.path()).unwrap();
+        let name = format!("/proc/self/fd/{}/notify", open.as_raw_fd());
+        Notify {
+            name,
+            _open: open,
+            _dir: dir,
+        }
     }
 
     fn manager(name: &str) -> tokio::net::UnixDatagram {
-        let at = SocketAddr::from_abstract_name(&name[1..]).unwrap();
-        let socket = UnixDatagram::bind_addr(&at).unwrap();
+        let socket = UnixDatagram::bind(name).unwrap();
         socket.set_nonblocking(true).unwrap();
         tokio::net::UnixDatagram::from_std(socket).unwrap()
     }
@@ -2334,9 +2350,9 @@ mod ready {
     async fn systemd_is_told_once_the_unit_is_healthy() {
         let mut player = Player::new(&contracts()).unwrap();
         let (name, unit) = (name(), Warming::default());
-        let manager = manager(&name);
+        let manager = manager(&name.name);
         let file = host_file("");
-        let service = warming(&player, &file).notify_socket(name.as_ref());
+        let service = warming(&player, &file).notify_socket(name.name.as_ref());
         let mut running = service.start(unit.clone()).await.unwrap();
         // The notice is tried before the first request is taken.
         let health = ask_health(&mut player, &mut running).await;
@@ -2379,12 +2395,12 @@ mod ready {
         let mut player = Player::new(&contracts()).unwrap();
         let (name, unit, file) = (name(), Warming::default(), host_file(""));
         unit.well.store(true, Ordering::SeqCst);
-        let service = warming(&player, &file).notify_socket(name.as_ref());
+        let service = warming(&player, &file).notify_socket(name.name.as_ref());
         let mut running = service.start(unit).await.unwrap();
         let health = ask_health(&mut player, &mut running).await;
         let detail = not_ready(&health).unwrap();
         assert!(detail.contains("cannot be told"), "{detail}");
-        let manager = manager(&name);
+        let manager = manager(&name.name);
         player.clock.advance(chrono::Duration::seconds(5));
         told(&manager).await;
         running.stop().await.unwrap();
