@@ -327,10 +327,15 @@ fn new_nonce() -> String {
     uuid.trim().replace('-', "")
 }
 
+/// A child writes it: one that another test forks could hold a writer of this process, and
+/// a program that is open for writing does not start (ETXTBSY).
 fn executable(path: &Path, script: &str) {
-    fs::write(path, script).unwrap();
-    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-    fs::set_permissions(path, mode).unwrap();
+    let write = r#"printf %s "$1" > "$2" && chmod 755 "$2""#;
+    let made = Command::new("/bin/sh")
+        .args(["-c", write, "sh", script])
+        .arg(path)
+        .status();
+    assert!(made.unwrap().success());
 }
 
 fn runs(nonce: &str) -> bool {

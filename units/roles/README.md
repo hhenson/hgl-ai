@@ -2,10 +2,11 @@
 
 `roles turn --request FILE --json` runs one implementor or reviewer turn, or an
 architect's turn for one sign-off, or a designer's for one read of a contract
-change, or the controller's for one escalation, or the triage seat's for one pass
-over a repository's issues, or the last turn of any of the first three control
-seats on a task. The bridge supplies the binding, deliveries and
-task context. It publishes the returned messages and merges the returned parts of the handoff. The role has no hub
+change, or for a worker's lines for a context layer, or the controller's for one
+escalation, or the triage seat's for one pass over a repository's issues, or the
+last turn of any of the first three control seats on a task. The bridge supplies
+the binding, deliveries and task context. It publishes the returned messages and
+merges the returned parts of the handoff. The role has no hub
 connection. Soft warnings go to stdout while the model runs. Decisions come
 from the bridge on stdin.
 
@@ -24,8 +25,8 @@ the adaptor's `where` under cap.
 The settings are `[roles]` of the host file, read again whenever one
 acts. A bad table is refused whole, the last good one stays in force, and
 the message of what a wait ended names the value. All are durations but
-`merge_main`, the two numbers of `bundle_*`, which triage's prompt shows, and
-`comment_bytes`, which a prompt shows where it cuts.
+`merge_main`, the two numbers of `bundle_*`, which triage's prompt shows,
+`comment_bytes`, which a prompt shows where it cuts, and `clone_url`.
 
 | Setting | Default | Range | What it is |
 | --- | --- | --- | --- |
@@ -42,6 +43,7 @@ the message of what a wait ended names the value. All are durations but
 | `bundle_least` | `4` | 2 to 50, at most `bundle_most` | the smallest usual size of a bundle, in issues |
 | `bundle_most` | `8` | 2 to 50 | the largest size of a bundle, in issues |
 | `comment_bytes` | `65536` | 1024 to 8388608 | the bytes of a task's comments that one prompt has at most |
+| `clone_url` | none | an address with `{repo}` | where the forge has a repository, to read the context layers from; it holds no credential |
 
 A journal beside the checkout records the writer and starting head before
 launch. The bridge supplies the end envelope ID in `owed.turn` to finish an
@@ -109,6 +111,8 @@ the bridge's endpoint or token. Without the flag nothing is asked.
 | close | false | null | `none` |
 | escalation | false | null | `new` or `resume` |
 | last turn of a control seat | false | null | `new` or `resume`, or `none` where no model runs |
+
+A `note.distil` names no task, so its turn has no number and no `--prepared-v1`.
 
 Only an `accepted` that repeats the request lets the turn go on. Then come
 the merge of `main`, the launch and the round end. A close sends its lines
@@ -326,13 +330,15 @@ back unchanged. The bridge checks the role again.
 | controller | yes | `req.rules.set`, `req.builder.again`, `req.tester.again`, `req.coordinator.again`, `req.builder.log`, `req.tester.log`, `req.forge.find` |
 | triage | yes | `req.builder.log`, `req.tester.log`, `req.forge.find`, and `req.forge.write` with `create_issue`, `post_comment`, `add_label`, `remove_label` or `close_issue` in the repository of its pass |
 | any other control seat | yes | `req.builder.log`, `req.tester.log`, `req.forge.find` |
+| the architect, for a layer's lines | yes | the same, and `req.forge.write` for a new issue in the layer's repository |
 | a worker | no | `req.forge.find`, `req.forge.write` |
 
 Anything else is refused here with its reason. Events go out with
 `hgl-ai note send`, and none from a controller's turn. The prompt names the
 commands of the row. The turns of a control seat so far are an architect's
-sign-off, a designer's contract read, a controller's escalation, the last turn
-of each of them on a task, and a triage pass, which has the relay without the
+sign-off and its turn for a layer's lines, a designer's contract read, a
+controller's escalation, the last turn of each of them on a task, and a triage
+pass. The turn for a layer's lines and the triage pass have the relay without the
 flag.
 
 Where the bridge gives no line within `relay_answer`:
@@ -532,7 +538,7 @@ round end runs.
 An architect's turn takes one `note.signoff.v1` from the coordinator, in the
 architect's topic of the task (#3383). The request has the control seat, its
 topic and an inbox target. The topic holds the tree, the binding and the
-session. Any other note, or another control seat's turn, is refused.
+session. Its other turn is for a layer's lines, below. Any other note is refused.
 
 The checkout, its checks and the writable session are a review's, at the
 exact head of the note. The diff is always the whole change from the merge
@@ -595,6 +601,42 @@ session, and the note. The run acts through the relay. `note send` and `ask`
 are refused: state would show the word "blocked" in place of the escalation's
 reason. Its last words are the finding, which goes out as `summary` of the
 turn's record. The turn itself returns only the run's usage.
+
+## Lines for a layer
+
+An architect's turn takes one `note.distil.v1` from a bridge (#3433): the lines
+that a worker's handoff held for a context layer. The note names no task, so the
+turn has no topic, tree, round end or handoff, and its usage and record name no
+task. It runs as an escalation does, in an empty directory and the `seat`
+profile, always in a new session. The seat adaptor needs a number to keep the
+session under: it is the note's `seq`, so each note has a directory of its own
+and a run finds nothing of another's. The bridge does not have it forgotten yet.
+
+| Layer | Its repository |
+| --- | --- |
+| project | the note's `repo` |
+| role | `context.layers.ROLE` in `doc.rules`, read through the relay before the run |
+| core | `context.core` there |
+
+Without that row, or without a bridge, the turn is `prep-failed` with the
+reason, and no model runs.
+
+The prompt has `skills/lines.md` and the note. The run proposes a change with
+`hgl-ai issue new`, or none. The endpoint passes a new issue in the layer's
+repository, without a label, and puts above the text its origin and the mark of a
+change to a layer, so that the last turn on that task proposes nothing more. It refuses every
+other write. `note send` and `ask` are refused. The turn changes no file: the
+change is made under the task that it opened.
+
+The prompt starts with the base: the core, the `AGENTS.md` of the project that
+the lines are for or else of the worker that sent them, and the architect's
+layer, then the layer that the lines are for, then the seat's open `topics`.
+Each is read from the forge at its commit in the request's `layers`, else at
+the tip of `main`. The address is `clone_url` of `[roles]` in the host file.
+The result's `layers` has the commits of the base that were read. A layer that
+the rules do not place is left out. One that has a place and cannot be read is
+named in the prompt with the reason, and the run goes on, since the note does
+not come again. No other turn loads the layers yet.
 
 ## Triage pass
 
