@@ -139,6 +139,16 @@ async fn a_topic_is_held_and_its_control_seat_goes_on() {
     h.ack(&goes).await;
     assert_eq!(h.roles.runs().len(), 1);
     assert_held(&held(&h).await, "topic.desk.demo.12", at);
+    // The end of a wait is refused with the reason, and writes nothing.
+    let body = json!({"wait":{"seat":to,"task":{"repo":"demo","issue":12},
+        "ask":"q-0123abcd"},"decision":{"action":"end"},"reason":"cancel"});
+    let id = h.p.ask("bridge", "run", body).unwrap();
+    h.p.hub.until(|_| h.p.reply(&id).is_some()).await;
+    let reply = h.p.reply(&id).unwrap().body;
+    assert_eq!(reply["state"], "refused", "{reply}");
+    assert!(reply.to_string().contains("cannot be read"), "{reply}");
+    let live = hub.doc_get(TOPIC).await.unwrap().unwrap();
+    assert_eq!(live.revision, at);
     doc["asks"] = json!([]);
     hub.doc_update(TOPIC, doc, at).await.unwrap();
     h.p.clock.advance(chrono::Duration::seconds(31));

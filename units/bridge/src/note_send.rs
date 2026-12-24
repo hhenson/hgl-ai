@@ -1145,7 +1145,7 @@ mod relay_tests {
         let key = seat::document("worker.debug.demo.12");
         let live = handler.bus.hub.doc_get(&key).await.unwrap().unwrap();
         let mut moved = live.value.clone();
-        moved["turn"]["id"] = json!("t2");
+        moved["turn"]["id"] = json!("20261219T120000Z-one-debug-demo-12-1");
         handler
             .bus
             .hub
@@ -1606,7 +1606,7 @@ mod relay_tests {
         let key = seat::document("worker.debug.demo.12");
         let live = handler.bus.hub.doc_get(&key).await.unwrap().unwrap();
         let mut moved = live.value;
-        moved["turn"]["id"] = json!("t2");
+        moved["turn"]["id"] = json!("20261219T120000Z-one-debug-demo-12-1");
         let hub = &handler.bus.hub;
         hub.doc_update(&key, moved, live.revision).await.unwrap();
         let send = json!({"send":{"kind":"evt.roles.blocked","body":{"text":"why"}}});
