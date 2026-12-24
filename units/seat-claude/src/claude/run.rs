@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use rustix::io::Errno;
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, getpgid, kill_process_group, waitid};
 use serde_json::{Map, Value, json};
 
@@ -365,11 +366,11 @@ async fn turn(
 /// checks that, and lines not yet read are lost.
 async fn stopped(running: impl Future<Output = Run>, marker: &str, grace: Duration) -> Run {
     // The marker alone does not do: the CLI's environment may not be readable.
-    if let Ok(groups) = child_groups() {
-        for group in groups {
-            // One that has just ended is no error.
-            let _ = kill_process_group(group, Signal::KILL);
-        }
+    let killed = kill_child();
+    if let Err(e) = &killed {
+        tracing::warn!("the stopped run's process group: {e}");
+    }
+    if killed.is_ok() {
         let tree = TreeId {
             marker: Some(marker.into()),
             pgid: None,
@@ -387,27 +388,51 @@ async fn stopped(running: impl Future<Output = Run>, marker: &str, grace: Durati
     }
 }
 
-/// The process groups that live children of this process lead: the run's CLI, or none once
-/// it has ended. No other child is alive during a run. The kernel answers for each child by
-/// its id, whatever else of it can be read. The error: there is a child that was not found.
-fn child_groups() -> std::io::Result<Vec<Pid>> {
-    let look = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
-    let mut found = false;
-    let mut groups = Vec::new();
+/// Kill the process group of this process's live child, the run's CLI: no other child is
+/// alive during a run. The kernel answers for a child by its id, whatever else of it can be
+/// read. `Ok`: it is killed, or known to have ended. Any doubt is an error.
+///
+/// The signal follows the look at once, since the kit collects the CLI when it ends. Its own
+/// cleanup signals the group by the same id, after that.
+fn kill_child() -> std::io::Result<()> {
+    let mut ended = false;
     for pid in candidates()?.into_iter().filter_map(Pid::from_raw) {
-        // An error: no child of this process.
-        let Ok(ended) = waitid(WaitId::Pid(pid), look) else {
-            continue;
-        };
-        found = true;
-        if ended.is_none() && getpgid(Some(pid)).is_ok_and(|group| group == pid) {
-            groups.push(pid);
+        match child_ended(WaitId::Pid(pid)) {
+            Ok(false) => {}
+            Ok(true) => {
+                ended = true;
+                continue;
+            }
+            Err(Errno::CHILD) => continue,
+            Err(e) => return Err(e.into()),
         }
+        let killed = match getpgid(Some(pid)) {
+            Ok(group) if group == pid => kill_process_group(group, Signal::KILL),
+            Ok(_) => return Err(std::io::Error::other("the CLI leads no process group")),
+            Err(e) => Err(e),
+        };
+        return match killed {
+            // It can have ended in between.
+            Err(e) if !matches!(child_ended(WaitId::Pid(pid)), Ok(true) | Err(Errno::CHILD)) => {
+                Err(e.into())
+            }
+            _ => Ok(()),
+        };
     }
-    if !found && waitid(WaitId::All, look).is_ok() {
-        return Err(std::io::ErrorKind::NotFound.into());
+    match child_ended(WaitId::All) {
+        // Collected already.
+        Err(Errno::CHILD) => Ok(()),
+        Ok(_) if ended => Ok(()),
+        Ok(_) => Err(std::io::Error::other("the CLI was not found")),
+        Err(e) => Err(e.into()),
     }
-    Ok(groups)
+}
+
+/// Whether the child has ended. It is left to be collected by the kit. `Errno::CHILD`: there
+/// is no such child.
+fn child_ended(id: WaitId<'_>) -> rustix::io::Result<bool> {
+    let look = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+    waitid(id, look).map(|ended| ended.is_some())
 }
 
 /// The ids that a child can have: on Linux those in `/proc`, elsewhere every one, since a
