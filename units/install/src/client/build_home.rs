@@ -22,6 +22,9 @@ const RUST: [&str; 6] = [
 ];
 /// What else the units with a Mac gate need, by their recipes and tests, and Cargo's linker.
 const OTHERS: [&str; 7] = ["cc", "git", "jq", "tar", "bash", "sqlite3", "nats-server"];
+/// Those that macOS has in `/usr/bin` without its command line tools too. There they only
+/// ask for the tools.
+const STAND_INS: [&str; 2] = ["cc", "git"];
 const READ_SECONDS: u32 = 30;
 /// No prompt, no settings and no key of the account.
 const SSH: &str = "ssh -F none -oBatchMode=yes -oIdentitiesOnly=yes -oIdentityFile=none \
@@ -125,8 +128,36 @@ fn launched(host: &Host, program: &str, home: &Path) -> Cmd {
         .env("CARGO_HOME", host.home.join("cargo").display().to_string())
 }
 
-/// Whether each tool is where the workers look for it.
-pub(super) fn tools(host: &Host, given: &BuildHome) -> Check {
+/// Those of `tools` that the workers find in `system`, where that has only stand-ins.
+/// They are not run: one would open a window that asks for the tools.
+fn stand_ins<'a>(
+    sys: &dyn System,
+    tools: &[&'a str],
+    dirs: &[PathBuf],
+    system: &Path,
+) -> Vec<&'a str> {
+    let mut found = tools.to_vec();
+    found.retain(|tool| {
+        let used = dirs.iter().find(|dir| has(dir, tool));
+        STAND_INS.contains(tool) && used.is_some_and(|dir| dir == system)
+    });
+    let ask = Cmd::new("/usr/bin/xcode-select")
+        .arg("-p")
+        .bounded_output(1 << 12);
+    if !found.is_empty() && sys.run(&ask).is_ok_and(|out| out.ok()) {
+        found.clear();
+    }
+    found
+}
+
+/// Whether each tool is where the workers look for it, and on macOS more than a stand-in.
+pub(super) fn tools(sys: &dyn System, host: &Host, given: &BuildHome) -> Check {
+    let system = cfg!(target_os = "macos").then(|| Path::new("/usr/bin"));
+    tools_with(sys, host, given, system)
+}
+
+/// `system` is the directory that can have stand-ins.
+fn tools_with(sys: &dyn System, host: &Host, given: &BuildHome, system: Option<&Path>) -> Check {
     let name = "build tools";
     let bin = host.home.join("toolchain/bin");
     let path = path(host);
@@ -149,6 +180,14 @@ pub(super) fn tools(host: &Host, given: &BuildHome) -> Check {
         why.push(format!("no {others} on the workers' PATH"));
         let own = host.home.join(".local/bin");
         fix.push(format!("put {others} in {}", own.display()));
+    }
+    let idle = system.map_or(vec![], |system| stand_ins(sys, &all, &dirs, system));
+    if !idle.is_empty() {
+        let idle = idle.join(", ");
+        why.push(format!(
+            "{idle} of macOS without its command line tools (xcode-select -p)"
+        ));
+        fix.push("run xcode-select --install as an administrator".into());
     }
     if why.is_empty() {
         let all = all.join(", ");
@@ -330,7 +369,7 @@ pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
         ),
     };
     let given = &s.build_home;
-    vec![rust, tools(host, given), reads(sys, host, given)]
+    vec![rust, tools(sys, host, given), reads(sys, host, given)]
 }
 
 #[cfg(test)]
@@ -403,7 +442,7 @@ mod tests {
         let home = Home::new(BUILD_DIRS)?;
         let host = home.open()?;
         let own = given("tools=['cargo','cargo-clippy','hgl-one','hgl-two']")?;
-        let line = || tools(&host, &own).line();
+        let line = || tools(&crate::sys::DryRun, &host, &own).line();
         let local = home.path.join(".local/bin");
         fs::create_dir_all(&local)?;
         // A clippy of another Rust, and a file that cannot run.
@@ -450,6 +489,45 @@ mod tests {
         );
         let all = "ok   build tools: cargo, cargo-clippy, hgl-one, hgl-two (build_home.tools)";
         assert_eq!(line(), all);
+        Ok(())
+    }
+
+    #[test]
+    fn a_compiler_of_macos_counts_only_with_the_command_line_tools() -> Result<()> {
+        /// `xcode-select`, with its answer.
+        struct Select(Option<Output>);
+        impl System for Select {
+            fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
+                assert_eq!(cmd.line(), "/usr/bin/xcode-select -p");
+                assert_eq!(cmd.limits(), (None, 1 << 12), "the host's limit");
+                Ok(self.0.clone().expect("nobody asks"))
+            }
+        }
+        let home = Home::new(BUILD_DIRS)?;
+        let host = home.open()?;
+        // It plays `/usr/bin`: of that one a test cannot say what it has.
+        let system = home.path.join("toolchain/bin");
+        put(&system.join("cc"), "", 0o755)?;
+        let line = |answer: Option<Output>, own: &str| -> Result<String> {
+            let own = given(own)?;
+            Ok(tools_with(&Select(answer), &host, &own, Some(&system)).line())
+        };
+        let own = "tools=['cargo','cc']";
+        let ok = "ok   build tools: cargo, cc (build_home.tools)";
+        assert_eq!(line(Some(Output::success("/tools\n")), own)?, ok);
+        for none in [Output::failure(2, ""), Output::expired()] {
+            assert_eq!(
+                line(Some(none), own)?,
+                "FAIL build tools: cc of macOS without its command line tools (xcode-select -p) \
+                 (build_home.tools); fix: run xcode-select --install as an administrator"
+            );
+        }
+        // Without one of the two nobody asks, nor for one that is found before macOS's.
+        line(None, "tools=['cargo']")?;
+        let first = home.path.join(".local/bin/v3/bin");
+        fs::create_dir_all(&first)?;
+        put(&first.join("cc"), "", 0o755)?;
+        assert_eq!(line(None, own)?, ok);
         Ok(())
     }
 
