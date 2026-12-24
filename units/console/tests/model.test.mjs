@@ -653,3 +653,34 @@ test("a line is one line, for somebody, and keeps the thread where it began", ()
   const none = [undefined, { text: " ", roles: ["all"] }, { text: "x", roles: [] }, { text: "x".repeat(201), roles: ["all"] }, { text: "Short.", roles: ["deputy", "architect"], shown }];
   assert.deepEqual(none.map((d) => model.way(d).why), ["Write the line first.", "Write the line first.", "Choose whom it is for.", "A line has at most 200 characters. This one has 201.", "Nothing is changed yet."]);
 });
+
+test("a tap on Send compares what is written with the line that stands", () => {
+  const old = { text: "Short.", roles: ["deputy"], thread: "c-39830001", at: "20261223T100000Z" };
+  const other = { ...old, text: "Other." };
+  const draft = { text: " Mine. ", roles: ["deputy"], shown: old };
+  const line = { text: "Mine.", roles: ["deputy"], thread: "c-39830001" };
+  assert.deepEqual(model.sending(draft, old), { line });
+  // The reply was lost, and the change was made.
+  assert.deepEqual(model.sending(draft, { ...line, at: "20261224T100000Z" }), { taken: true });
+  const after = (d, stands) => {
+    const { keep, why, ...rest } = model.sending(d, stands);
+    assert.deepEqual(rest, {});
+    return [why, model.sending({ ...d, ...keep }, stands).line];
+  };
+  const [changed, again] = after(draft, other);
+  assert.match(changed, /changed meanwhile/);
+  assert.deepEqual(again, line);
+  // Taken out meanwhile: it is added again with its thread, if there is room.
+  const [out, added] = after(draft, null);
+  assert.match(out, /taken out meanwhile/);
+  assert.deepEqual(added, line);
+  assert.match(model.sending({ ...draft, shown: null }, null, true).why, /All 60 lines are in use/);
+
+  // A new line whose first try was made, with a lost reply, and which was then corrected.
+  const stands = { text: "Mine.", roles: ["deputy"], at: "20261224T100000Z" };
+  const fresh = { id: "w-1", text: "Mine.", roles: ["deputy"], shown: null };
+  assert.deepEqual(model.sending(fresh, stands), { taken: true });
+  const [did, correct] = after({ ...fresh, text: "Mine, corrected." }, stands);
+  assert.match(did, /did add this line/);
+  assert.deepEqual(correct, { text: "Mine, corrected.", roles: ["deputy"] });
+});

@@ -286,7 +286,7 @@ test("a line is corrected, and one that somebody else changed is shown again fir
   page.say(update(ways({ short: other })));
   await page.run(() => until(() => document.querySelector('[data-row="short"] h3').textContent.startsWith("Somebody")));
   await page.run(() => tap("send-way-short"));
-  assert.match(await page.run(() => said()), /Nothing was sent: somebody changed this line/);
+  assert.match(await page.run(() => said()), /Nothing was sent: this line was changed meanwhile/);
   assert.deepEqual(page.posted, []);
 
   // Unit owner does not take it: the page says so, and keeps what was written.
@@ -331,6 +331,48 @@ test("a line is taken out, put back and added, each with a tap", options, async 
   assert.deepEqual(one, { id: one.id, shown: null, line: { text: "Ask one thing at a time.", roles: ["all"] } });
   assert.deepEqual(two, one);
   refusals(page, 504);
+});
+
+test("what is written after a try whose reply was lost is not taken for sent", options, async (t) => {
+  const page = await howYouWork(t, { short: SHORT });
+  await page.run(() => tap("new-new-way"));
+  await page.type("Ask one thing.");
+  await page.run(() => tap("deputy-new-way"));
+  page.answers.push([504, { error: "it is not known" }]);
+  await page.run(() => tap("send-new-way"));
+  await page.run(() => until(() => said()?.includes("not known")));
+  const [{ id, line }] = page.posted;
+  const stands = { ...line, at: "20261223T110000Z" };
+  page.say(update(ways({ short: SHORT, [id]: stands })));
+  await page.run((row) => until(() => document.querySelector(`[data-row="${row}"]`)), id);
+  await page.run(() => { document.getElementById("text-new-way").select(); });
+  await page.type("Ask one thing at a time.");
+  await page.run(() => tap("send-new-way"));
+  assert.match(await page.run(() => said()), /did add this line/);
+  assert.equal(page.posted.length, 1);
+  await page.run(() => tap("send-new-way"));
+  await page.run(() => until(() => said()?.includes("next turn")));
+  assert.deepEqual(page.posted[1], { id, shown: stands, line: { text: "Ask one thing at a time.", roles: ["deputy"] } });
+  refusals(page, 504);
+});
+
+test("a line that was taken out while it was corrected says so, and keeps its thread", options, async (t) => {
+  const page = await howYouWork(t, { short: SHORT });
+  await page.run(() => tap("edit-way-short"));
+  await page.run(() => { document.getElementById("text-way-short").select(); });
+  // All of a long text stays, and the page says that it is too long.
+  await page.type("x".repeat(201));
+  await page.run(() => tap("send-way-short"));
+  assert.match(await page.run(() => said()), /This one has 201/);
+  await page.run(() => { document.getElementById("text-way-short").select(); });
+  await page.type("Short, and plain.");
+  page.say(update(ways({})));
+  await page.run(() => until(() => document.querySelector('[data-part="gone"] #text-way-short')));
+  await page.run(() => tap("send-way-short"));
+  assert.match(await page.run(() => said()), /taken out meanwhile/);
+  await page.run(() => tap("send-way-short"));
+  await page.run(() => until(() => said()?.includes("next turn")));
+  assert.deepEqual(page.posted, [{ id: "short", shown: null, line: { text: "Short, and plain.", roles: ["deputy", "architect"], thread: "c-39830001" } }]);
 });
 
 test("the cap is said before a tap, and a reader who is not signed in has no button", options, async (t) => {

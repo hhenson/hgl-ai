@@ -32,7 +32,7 @@ const ARCHIVE: &str = "doc.rules.archive.r";
 const NO_CHANGE: &str = "It was not sent: this is not a line that can be kept";
 const MASKED: &str = "It was not sent: a part of this line is masked on this page, and would be \
                       lost. Give the change to the operator.";
-const MEANWHILE: &str = "Nothing was sent: somebody changed this line meanwhile. It is shown \
+const MEANWHILE: &str = "Nothing was sent: this line was changed meanwhile. It is shown \
                          again as it is now. Look at it, then try again.";
 
 const CHANGE: Words = Words {

@@ -28,14 +28,14 @@ const listOf = (at) => (at.matches(ROW) ? at.parentElement : at);
 
 /**
  * The rows and lists that must not move now: under `pointer`, where he writes, and what he has
- * selected. `null`: none. What is on its way, or was just taken (`data-free`), holds nothing, or
- * its card would stay.
+ * selected. `null`: none. What is on its way (`data-busy`), or was just taken (`data-free`), holds
+ * nothing, or its card would stay.
  */
 export function holding(main, pointer) {
   const under = pointer && document.elementFromPoint(pointer.x, pointer.y);
   const writes = document.activeElement?.matches("textarea") ? document.activeElement : null;
   const at = [under?.closest(ROW) ?? under?.closest(`:has(> ${ROW})`), writes?.closest(ROW)]
-    .filter((e) => e && main.contains(e) && !e.querySelector("[data-send]:disabled, [data-way]:disabled, [data-free]"));
+    .filter((e) => e && main.contains(e) && !e.querySelector("[data-send]:disabled, [data-busy], [data-free]"));
   const said = getSelection();
   const range = said.rangeCount && !said.isCollapsed ? said.getRangeAt(0) : null;
   const selects = range?.intersectsNode(main) ? range : null;

@@ -215,8 +215,8 @@ const pick = (q, value, ...says) => {
 };
 
 /** Its text is a property and not in the markup, so writing does not draw the page again. */
-function field(q, name, label, most = null) {
-  const box = h("textarea", { id: `${name}-${q.id}`, rows: "2", maxlength: most, "data-draft": q.id, "data-field": name });
+function field(q, name, label) {
+  const box = h("textarea", { id: `${name}-${q.id}`, rows: "2", "data-draft": q.id, "data-field": name });
   box.value = drafts[q.id]?.[name] ?? "";
   return h("label", { class: "field" }, label, box);
 }
@@ -348,27 +348,18 @@ async function changeWay(id, shown, line, key = draftOf(id)) {
   }
 }
 
-/** Send what is written. What was changed meanwhile is shown first: `shown` is what stands now. */
+/** Send what is written, or say why not. `shown`: the line as its card has it; null for none. */
 function sendWay(id, shown) {
   const key = draftOf(id);
-  const draft = drafts[key];
-  const ended = (what) => { tries.set(key, what); draw(true); };
-  if (!id) {
-    // A try whose reply was lost can have made it.
-    if (!state.docs[RULES]?.ways?.[draft.id]) return written(draft.id, null);
-    drafted(key);
-    return ended({ taken: true });
-  }
-  if (JSON.stringify(shown) !== JSON.stringify(draft.shown)) {
-    drafted(key, { shown });
-    return ended({ why: "Nothing was sent: somebody changed this line meanwhile. It is shown above as it is now. Send again if your words are to replace it." });
-  }
-  return written(id, shown);
-
-  function written(to, was) {
-    const { line, why } = model.way(draft);
-    return why ? ended({ why }) : changeWay(to, was, line, key);
-  }
+  const now = state.docs[RULES]?.ways ?? {};
+  // A line that is added has no card yet. A try whose reply was lost can have made it.
+  const stands = id ? shown : now[drafts[key].id] ?? null;
+  const { line, taken, keep, why } = model.sending(drafts[key], stands, Object.keys(now).length >= model.MOST_WAYS);
+  if (line) return changeWay(id || drafts[key].id, stands, line, key);
+  if (taken) drafted(key);
+  else if (keep) drafted(key, keep);
+  tries.set(key, taken ? { taken } : { why });
+  draw(true);
 }
 
 /** A tap on one of the page's buttons. What the card showed is what the change is made of. */
@@ -392,14 +383,14 @@ function wayTap(button) {
 }
 
 const wayButton = (id, what, label, { busy, off = false, main = false, of = "", line = null } = {}) =>
-  h("button", { type: "button", class: main ? null : "plain", id: `${what}-${draftOf(id)}${line ? `-${of}` : ""}`, "data-way": what, "data-line": line && JSON.stringify(line), disabled: busy || off ? "" : null }, label);
+  h("button", { type: "button", class: main ? null : "plain", id: `${what}-${draftOf(id)}${line ? `-${of}` : ""}`, "data-way": what, "data-line": line && JSON.stringify(line), "data-busy": busy ? "" : null, disabled: busy || off ? "" : null }, label);
 
 /** What is written of a line, and whom it is for. */
 function wayForm(id, busy) {
   const key = draftOf(id);
   const { roles } = drafts[key];
   return [
-    field({ id: key }, "text", `The line, at most ${model.MOST_CHARS} characters`, model.MOST_CHARS),
+    field({ id: key }, "text", `The line, at most ${model.MOST_CHARS} characters`),
     h("fieldset", { class: "whom" }, h("legend", null, "It is for"), model.FOR.map((role) =>
       h("label", { for: `${role}-${key}` }, h("input", { type: "checkbox", id: `${role}-${key}`, "data-draft": key, "data-role": role, checked: roles.includes(role) ? "" : null }), model.forWhom(role)))),
     wayButton(id, "send", busy ? "Sending…" : "Send", { busy, main: true }), " ", wayButton(id, "cancel", "Leave it", { busy }),

@@ -273,8 +273,10 @@ takes one out, each with one tap.
   was. `GET api/ways` has the versions, from `doc.rules.archive.r<N>`, each with the time from
   which it held. No contract describes the archive; units/rules/README.md does. What was read
   of it is kept in memory.
+- **A lost reply:** the next tap compares what is written with the line that stands. Where they
+  are the same it was taken. Else nothing is sent, and what is written becomes a correction.
 - **The caps,** 60 lines of 200 characters, are those of unit rules, and said before a tap.
-- A corrected line keeps its thread. A new one has none, since unit owner makes the act's
+- A corrected line keeps its thread, also one that is added again after somebody took it out. A new one has none, since unit owner makes the act's
   thread only when it takes it. A line with a masked part cannot be sent from here.
 
 ## Settings

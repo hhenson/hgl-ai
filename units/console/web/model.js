@@ -490,16 +490,37 @@ export function ways(docs, past = {}) {
   return { lines, gone, full: lines.length >= MOST_WAYS };
 }
 
+const plain = (words) => words.replace(/\s+/g, " ").trim();
+
 /** The line that `draft` makes of the one that was `shown`, or why it is none yet. */
-export function way({ text: own = "", roles = [], shown = null } = {}) {
-  const says = own.replace(/\s+/g, " ").trim();
+export function way({ text: own = "", roles = [], shown = null, thread = shown?.thread } = {}) {
+  const says = plain(own);
   const to = whom(roles);
   if (!says) return { why: "Write the line first." };
   if ([...says].length > MOST_CHARS) return { why: `A line has at most ${MOST_CHARS} characters. This one has ${[...says].length}.` };
   if (!to.length) return { why: "Choose whom it is for." };
   if (shown && says === shown.text && equal(to, whom(shown.roles))) return { why: "Nothing is changed yet." };
   // It stays in the thread where it began. The console states when it is said.
-  return { line: { text: says, roles: to, ...(shown?.thread && { thread: shown.thread }) } };
+  return { line: { text: says, roles: to, ...(thread && { thread }) } };
+}
+
+/**
+ * What a tap on Send does with `draft`, where `stands` is the line as it is now, null for none:
+ * `line` is sent; or it is `taken` already, as when the reply to an earlier try was lost; or `why`
+ * nothing is sent, with `keep`, what the draft is a change of from then on.
+ */
+export function sending(draft, stands, full) {
+  const was = draft.shown ?? null;
+  if (!equal(stands, was)) {
+    if (stands && plain(draft.text) === stands.text && equal(whom(draft.roles), whom(stands.roles))) return { taken: true };
+    // Its thread stays with the draft, though no line has it any more.
+    if (!stands) return { keep: { shown: null, thread: was.thread }, why: "Nothing was sent: this line was taken out meanwhile. Send again to add it with your words." };
+    const keep = { shown: stands, thread: stands.thread };
+    if (draft.id && !was) return { keep, why: "An earlier try did add this line, as it is shown above. What you changed after that was not sent. Send again to correct the line." };
+    return { keep, why: "Nothing was sent: this line was changed meanwhile. It is shown above as it is now. Send again if your words are to replace it." };
+  }
+  if (!stands && full) return { why: `All ${MOST_WAYS} lines are in use. Take one out first.` };
+  return way(draft);
 }
 
 // ---- For a person ---------------------------------------------------------------------
