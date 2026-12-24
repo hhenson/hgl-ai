@@ -424,7 +424,16 @@ fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
     };
     // The bridge calls this at its own interval, which renews an idle account's login too,
     // and deletes the transcripts whose time is up.
-    settle(cfg, &login)?;
+    // The CLI runs in the login's own directory and can renew and note there, so the lock is
+    // held until it has ended, also where settling failed: no sign-in comes in between.
+    let _held = match runtime(renewal::settle(cfg, &login, renewal::now()))? {
+        Ok(held) => held,
+        Err(e) => {
+            tracing::warn!("the login's sign-in: {e}");
+            renewal::Held::lock(&login)
+                .map_err(|e| refuse(None, format!("the lock of the login {account}: {e}")))?
+        }
+    };
     expire(cfg, &login);
     let got = runtime(crate::claude::usage::collect(&src, &cfg.host, account))?;
     match got {
