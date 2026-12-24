@@ -227,8 +227,6 @@ path = '/t/given/$1'
 sha256 = '$(sum "given/$1")'
 release = '$(release "$2")'
 FILE
-    # The programs here are scripts, which the helper refuses for a unit that hands over.
-    [ "$unit" = deploy ] || echo 'hands_over = false' >> /root/pairs.toml
     # The owner's command, as the README has it.
     sh -euc 'umask 077; dir=$(mktemp -d ~root/pairs.XXXXXXXX)
 cp -- "$1" "$dir/install"; cp -- "$2" "$dir/pairs.toml"; cd "$dir"
