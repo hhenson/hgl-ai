@@ -34,11 +34,50 @@ pub(super) fn ends_task(msg: &Message, seat: &kit::hub::Seat) -> bool {
     closes(msg) && dispatch::task(msg) == seat::task(seat)
 }
 
-/// Whether a topic's turn for this note claims the task's tree (roles, turn and
-/// close): an architect's sign-off reads it, and a closure removes it. A
-/// second claim ends busy, with its note spent.
-pub(super) fn claims(msg: &Message) -> bool {
-    msg.env.kind == "note.signoff" || closes(msg)
+/// What the answer to the coordinator's request for a contract read is about, where
+/// `msg` is one for the topic `seat` of the role `role` (hgl-ai#2691). The note has the
+/// name of its step (`note_id` in the coordinator's routing), which its answer names as
+/// its ask. None: it is another note, or one for another seat or task.
+pub(super) fn contract_read(
+    msg: &Message,
+    role: &str,
+    seat: &kit::hub::Seat,
+) -> Option<kit::About> {
+    let kit::hub::Seat::Topic { name, repo, issue } = seat else {
+        return None;
+    };
+    let env = &msg.env;
+    let about = env.about.as_ref()?;
+    let addressed = match env.recipient()? {
+        kit::hub::Seat::Control { name: to } => to == *name,
+        to => to == *seat,
+    };
+    let asked = role == "designer"
+        && env.kind == "note.assign"
+        && env.v == 1
+        && env.sender == "coordinator"
+        && addressed
+        && about.repo.as_ref() == Some(repo)
+        && about.issue == Some(*issue)
+        && about.pr.is_some_and(|pr| pr > 0)
+        && about.head.is_some()
+        && env.id == format!("note-{}", about.step.as_deref()?);
+    asked.then(|| kit::About {
+        repo: about.repo.clone(),
+        issue: about.issue,
+        pr: about.pr,
+        head: about.head.clone(),
+        step: about.step.clone(),
+        ask: Some(env.id.clone()),
+        ..Default::default()
+    })
+}
+
+/// Whether the turn of the topic `seat` for this note claims the task's tree (roles,
+/// turn and close): an architect's sign-off and a designer's contract read read it, and
+/// a closure removes it. A second claim ends busy, with its note spent.
+pub(super) fn claims(msg: &Message, role: &str, seat: &kit::hub::Seat) -> bool {
+    msg.env.kind == "note.signoff" || contract_read(msg, role, seat).is_some() || closes(msg)
 }
 
 /// A note for a worker or a topic that names another task, or a closure that
@@ -401,6 +440,9 @@ impl Order<'_> {
             request,
             delivered: false,
             ready: false,
+            read: self
+                .note
+                .and_then(|(msg, _)| contract_read(msg, &cfg.role, &seat)),
         };
         let given_up = match self.note {
             Some((msg, _)) => replies::given_up(bus, value, msg).await,
@@ -663,13 +705,14 @@ pub(super) fn run(
 ) -> RunningTurn {
     let (decision, rx) = mpsc::channel(4);
     let warning = Arc::new(Mutex::new(None));
-    let handler = note_send::Handler::new(
+    let mut handler = note_send::Handler::new(
         bus.direct(),
         cfg,
         doc,
         (turn.clone(), job.id.clone()),
         warning.clone(),
     );
+    handler.read = job.read.clone();
     let running = RunningTurn {
         id: turn,
         job: job.id.clone(),
@@ -1611,6 +1654,59 @@ mod tests {
         kit::clock::parse_stamp("20261218T000000Z").unwrap()
     }
 
+    /// The coordinator's request, to a topic by its parts or to its seat by name, is a
+    /// contract read that claims the tree. Whatever else reaches a topic is none.
+    #[test]
+    fn only_the_coordinators_request_to_the_designers_topic_is_a_contract_read() {
+        let step = "read-41-7-demo-12";
+        let topic = seat::parts("topic.designer.demo.12").unwrap();
+        let env = json!({"id":format!("note-{step}"),"kind":"note.assign","v":1,
+            "time":"20261218T000000Z","sender":"coordinator","to_parts":topic,
+            "about":{"repo":"demo","issue":12,"pr":40,"head":H1,"step":step}});
+        let note = |env: &Value| {
+            let bytes = serde_json::to_vec(&json!({"env":env,"body":{"text":"Read."}})).unwrap();
+            Message::decode(&bytes, kit::Place::new("notes", 1)).unwrap()
+        };
+        let mut about = env["about"].clone();
+        about["ask"] = env["id"].clone();
+        let mut named = env.clone();
+        named.as_object_mut().unwrap().remove("to_parts");
+        named["to"] = json!("designer");
+        for env in [&env, &named] {
+            let msg = note(env);
+            assert_eq!(
+                json!(contract_read(&msg, "designer", &topic).unwrap()),
+                about
+            );
+            assert!(claims(&msg, "designer", &topic));
+        }
+        let msg = note(&env);
+        let others = ["topic.other.demo.12", "topic.designer.demo.13", "designer"];
+        for other in others.map(|name| seat::parts(name).unwrap()) {
+            assert!(contract_read(&msg, "designer", &other).is_none());
+        }
+        assert!(!claims(&msg, "architect", &topic));
+        let elsewhere = json!({"kind":"topic","name":"other","repo":"demo","issue":12});
+        for (path, value) in [
+            ("/id", json!("note-read-40-7-demo-12")),
+            ("/kind", json!("note.said")),
+            ("/v", json!(2)),
+            ("/sender", json!("bridge.one")),
+            ("/to_parts", elsewhere),
+            ("/about/repo", json!("other")),
+            ("/about/issue", json!(13)),
+        ] {
+            let mut other = env.clone();
+            *other.pointer_mut(path).unwrap() = value;
+            assert!(!claims(&note(&other), "designer", &topic), "{path}");
+        }
+        for key in ["step", "pr", "head"] {
+            let mut other = env.clone();
+            other["about"].as_object_mut().unwrap().remove(key);
+            assert!(!claims(&note(&other), "designer", &topic), "{key}");
+        }
+    }
+
     fn note(kind: &str, sender: &str, issue: Option<u64>) -> Message {
         let about = kit::About {
             repo: issue.map(|_| "demo".into()),
@@ -2245,6 +2341,7 @@ mod tests {
         let job = Job {
             delivered: false,
             ready: false,
+            read: None,
             id: "20261218T000000Z-one-impl-1".into(),
             turn: json!({"id":"20261218T000000Z-one-impl-1","binding":1,"started_at":"20261218T000000Z",
                 "notes":[],"end_id":"t1-end","task":{"repo":"demo","issue":12},

@@ -143,7 +143,6 @@ the three times in milliseconds, which are never off.
 | `step_cpu_sample_ms` | 2000, on macOS 1000 | The shortest interval of the average reading of idle cores. |
 | `step_cpu_burst_ms` | 250 | The same for the recent reading. One longer than `step_poll_ms` makes a reading count for longer, until the next one. |
 | `step_poll_ms` | 1000 | How often a waiting build looks again for what another builder process released. |
-| `step_reprobe_heartbeats` | 32 | macOS: the longest wait between two probes of a serial pool. 0: no probe. |
 | `step_artifacts_mib` | 256 | What the artifacts of one step may take together, and each packed program or test file alone. 0: no limit. |
 | `step_wait_report_gib` | 4 | How far a memory figure of the pool moves before a waiting build writes its record again. 0: each move counts. |
 | `step_wait_report_cores` | 16 | The same for the idle cores. |
@@ -231,7 +230,7 @@ peaks and the figures at the time of each check.
 While the first ready step of a running build waits for memory, the build's
 `status.json` in its log directory has `admission`: the step, what holds it
 (`memory-pool`, `mem-available`, `backfill`, or `paused` during a handover
-or a cleanup), what it asks for and the pool's figures. A figure that was
+or after a failed check), what it asks for and the pool's figures. A figure that was
 not measured is left out. The builder logs the same as one `waiting:` line.
 Both change only when the step or the reason changes or a figure moves by
 `step_wait_report_gib` or `step_wait_report_cores`. An SDK installation that
@@ -306,6 +305,11 @@ A build of main may install a missing SDK. So may a gate or Ready build of the u
 `repository`, with the installer pins of the recipe that `recipe activate` installed
 from main. The tag is that of the job's compiler. Without an activated recipe, and for
 any other build, a missing SDK ends the build as not run.
+
+An install writes the path and size of each of its files to `.hgl-ai-files` in the SDK.
+The builder compares them at its start and when a build selects the SDK, not at each
+heartbeat. It no longer offers a damaged SDK: a lane that can install it does so again.
+An SDK without the list is served unchecked.
 
 cap grants no home, and Git stops at an account configuration it cannot read.
 Git that the builder runs gets a private copy of the system's and the
@@ -400,9 +404,21 @@ inputs can take over an unsubmitted claim. Owners record directory
 presence at completion and startup. The destination rechecks local
 directories before admission and verifies versions and files at checkout.
 
-The kit forwards a shared request once. Reads and retries follow saved
-work. For a `no-builder` result, one whose builder was away, or an
-unpinned release missing inputs, retry uses the original request and
+A landed package goes to the builder that has most of the others of its
+commit's list. Of builders with equally many, the one with more built at that
+commit comes first. A build of another commit that still waits or runs counts too,
+once its version is known from its record, a snapshot or the Git source. So the
+packages of consecutive landings meet on one host, which can pack the release.
+
+The kit forwards a shared request once. The builder that it passed an artifact
+request to looks at the packages again. If another builder has more of them by
+now, it refuses the request and names that one: ask again, with `--host HOST` to
+be sure of it. On a tie, or where the request names its builder, it stays.
+Without the recipe of the commit, only a builder with all the SDKs of this one
+counts.
+
+Reads and retries follow saved work. For a `no-builder` result, one whose
+builder was away, or an unpinned release missing inputs, retry uses the original request and
 current inventory. A worker defaults to its own installed builder, a
 tree pins its host and a custom build follows the named artifact. Each
 landed platform has one hub claim. Its revision fences reassignment,
@@ -625,7 +641,12 @@ lost stamp. It does not prove which commit `up` reports.
 
 The build record holds the stamp in `stamp`. At its start a builder replaces
 each of its host's passing `hgl-ai` artifacts without one, as `fresh` does,
-and builds it again, releases last. Deploy refuses a replaced build, also in
+and builds it again, releases last. That holds for the replacements that a
+stopped start had saved too, and a queued release waits until each record has
+been looked at. If another build has taken the ID of a replacement, also of one
+by `fresh`, the builder gives it a new one in both places. A queued release
+waits, without a checkout or a slot, for each pending build that replaces one of
+its inputs on this host, unless another package of that version is there. Deploy refuses a replaced build, also in
 a roll that has already chosen it, and rolls the new one after its tests.
 
 ## Files of the landed commit
@@ -644,6 +665,10 @@ have none, and the builder does not add it to them.
 Rust steps have no compiler cache. The builder ignores a former `sccache`
 setting and passes no `RUSTC_WRAPPER` or `SCCACHE_*` of its own environment to
 a step.
+
+A C++ step can opt into ccache. Each call is keyed on its preprocessed source, so a hit
+still runs the preprocessor. A build never waits for a lock of the store of seeds: while
+another build has it, this one goes on without a seed, or keeps no candidate.
 
 Operator rule (#3101, #3894): on a builder host, or anywhere its steps can
 reach, run no server that starts programs for a client it does not

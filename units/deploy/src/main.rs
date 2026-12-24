@@ -32,6 +32,8 @@ impl Command for Cli {
 }
 
 fn main() -> std::process::ExitCode {
+    // Before another program can have its name.
+    let _ = upgrade::own_program();
     cli::main(&Cli)
 }
 

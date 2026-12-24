@@ -154,17 +154,16 @@ async fn triage_notes_of_two_repositories_run_one_after_the_other() {
         assert!(run["request"]["binding"].get("session").is_none());
         assert!(!run["request"].to_string().contains(SESSION));
     }
+    // The seat keeps its newest end.
     let ended = h.record().await["turns"].clone();
-    assert_eq!(ended.as_array().unwrap().len(), 2);
-    // The bridge read the run that names the session.
-    assert!(
-        ended
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|t| t["model_ran"] == true)
-    );
+    assert_eq!(ended.as_array().unwrap().len(), 1);
+    assert_eq!(ended[0]["body"]["notes"][0]["id"], "two");
     for write in h.p.hub.writes() {
+        // The bridge read the run that names the session.
+        if write.name == SEAT {
+            let mut ends = write.value["turns"].as_array().into_iter().flatten();
+            assert!(ends.all(|t| t["model_ran"] == true));
+        }
         assert!(!write.value.to_string().contains(SESSION), "{}", write.name);
     }
     opened_no_topic(&h);

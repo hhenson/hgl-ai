@@ -3487,75 +3487,136 @@ async fn topic_build_wait(after_scan: bool) {
 }
 
 /// The architect's sign-off and a review of one change share the task's tree
-/// (hgl-ai#3440). The coordinator sends each once: one that ran while the
-/// other had the tree would end busy, and its proof would never come.
+/// (hgl-ai#3440), and so does the designer's read of a contract change (hgl-ai#2691).
+/// The coordinator sends each once: one that ran while the other had the tree would
+/// end busy, and its proof would never come.
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_review_waits_for_the_sign_off_that_has_the_tree() {
-    two_readers(true).await;
+    two_readers("architect", true).await;
 }
 
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_sign_off_waits_for_the_review_that_has_the_tree() {
-    two_readers(false).await;
+    two_readers("architect", false).await;
 }
 
-async fn two_readers(architect_first: bool) {
-    const ARCHITECT: &str = "doc.bridge.seat.topic.architect.demo.12";
-    const REVIEW: &str = "doc.bridge.seat.worker.review.demo.12";
-    let mut w = W::new().await;
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_review_waits_for_the_contract_read_that_has_the_tree() {
+    two_readers("designer", true).await;
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_contract_read_waits_for_the_review_that_has_the_tree() {
+    two_readers("designer", false).await;
+}
+
+/// The rules with one control seat, named as its role.
+#[cfg(feature = "integration")]
+fn control_rules(role: &str) -> Value {
     let mut config = worker_rules();
-    config["seat"] =
-        json!([{"name":"architect","role":"architect","model":"model-a","account":"login"}]);
-    w.h.change(config).await;
+    config["seat"] = json!([{"name":role,"role":role,"model":"model-a","account":"login"}]);
+    config
+}
+
+/// The coordinator's request `note-<step>` to the designer's topic, as its
+/// `contract_read.rs` writes it.
+#[cfg(feature = "integration")]
+async fn ask_read(w: &W, step: &str) -> Place {
+    let topic = Seat::Topic {
+        name: "designer".into(),
+        repo: "demo".into(),
+        issue: 12,
+    };
+    let about = kit::About {
+        step: Some(step.into()),
+        ..pull()
+    };
+    let note = Draft::new("note.assign", json!({"text":"Read the contract."}));
+    let note = note.id(format!("note-{step}")).about(about);
+    let hub = w.h.p.connect("coordinator");
+    hub.send_note_to(&topic, note).await.unwrap().place
+}
+
+/// The pull request that is read.
+#[cfg(feature = "integration")]
+fn pull() -> kit::About {
+    kit::About {
+        pr: Some(40),
+        head: Some(H1.into()),
+        ..demo()
+    }
+}
+
+#[cfg(feature = "integration")]
+async fn two_readers(control: &str, control_first: bool) {
+    const REVIEW: &str = "doc.bridge.seat.worker.review.demo.12";
+    const STEP: &str = "read-41-7-demo-12";
+    let topic = format!("doc.bridge.seat.topic.{control}.demo.12");
+    let signs = control == "architect";
+    let mut w = W::new().await;
+    w.h.change(control_rules(control)).await;
     w.roles.claims();
     w.roles.hold(1);
     let running = w.start().await;
     w.bind("review", 1).await;
     // What each reader's run answers: its verdict on the asked head.
     let about = json!({"repo":"demo","issue":12,"pr":40,"head":H1});
-    let verdict = |signs: bool| {
+    let read = {
+        let mut read = about.clone();
+        read["step"] = json!(STEP);
+        read["ask"] = json!(format!("note-{STEP}"));
+        read
+    };
+    let verdict = |of_control: bool| {
         let mut body = json!({"repo":"demo","pr":40,"head":H1,"main":H2,
             "verdict":"clean","evidence":"Read whole."});
-        let mut kind = "evt.roles.receipt";
-        if signs {
+        let (mut kind, mut of) = ("evt.roles.receipt", &about);
+        if of_control && signs {
             kind = "evt.roles.signoff";
             body["kind"] = json!("signoff");
             body["limitations"] = json!("");
+        } else if of_control {
+            (kind, of) = ("evt.roles.done", &read);
+            body = json!({"text":"The contract is right."});
         }
-        json!({"outcome":"clean","messages":[{"kind":kind,"about":about,"body":body}],
+        json!({"outcome":"clean","messages":[{"kind":kind,"about":of,"body":body}],
             "run":{"session":format!("model-a-[{kind}]"),"result_ok":true}})
     };
-    w.roles.answer(1, verdict(architect_first));
-    w.roles.answer(2, verdict(!architect_first));
-    let of = kit::About {
-        pr: Some(40),
-        head: Some(H1.into()),
-        ..demo()
+    w.roles.answer(1, verdict(control_first));
+    w.roles.answer(2, verdict(!control_first));
+    let asked = if signs {
+        "sign".to_owned()
+    } else {
+        format!("note-{STEP}")
     };
-    let ask = async |signs: bool| {
+    let ask = async |of_control: bool| {
         let hub = w.h.p.connect("coordinator");
-        if signs {
+        if of_control && signs {
             let note = Draft::new("note.signoff", json!({"text":"Sign-off asked."}));
-            let note = note.id("sign").about(of.clone());
+            let note = note.id("sign").about(pull());
             hub.send_note("architect", note).await.unwrap().place
+        } else if of_control {
+            ask_read(&w, STEP).await
         } else {
             let body = json!({"text":"Review asked.","review":{"round":1}});
-            let note = Draft::new("note.review", body).id("look").about(of.clone());
+            let note = Draft::new("note.review", body).id("look").about(pull());
             let to = worker("review");
             hub.send_note_to(&to, note).await.unwrap().place
         }
     };
-    let (first, second, waits) = if architect_first {
-        (ARCHITECT, REVIEW, "look")
+    let (first, second, waits) = if control_first {
+        (topic.as_str(), REVIEW, "look")
     } else {
-        (REVIEW, ARCHITECT, "sign")
+        (REVIEW, topic.as_str(), asked.as_str())
     };
-    let one = ask(architect_first).await;
+    let one = ask(control_first).await;
     // Prepared, so it has the tree.
     let doc = w.until(first, |d| d["turn"]["prepared"].is_object()).await;
-    let two = ask(!architect_first).await;
+    let two = ask(!control_first).await;
     w.h.p
         .hub
         .until(|hub| {
@@ -3580,12 +3641,57 @@ async fn two_readers(architect_first: bool) {
         let turns = w.h.doc(name).await["turns"].clone();
         assert_eq!(turns.as_array().unwrap().len(), 1, "{turns:#}");
     }
-    for kind in ["evt.roles.signoff", "evt.roles.receipt"] {
+    let mut kinds = vec!["evt.roles.receipt"];
+    kinds.extend(signs.then_some("evt.roles.signoff"));
+    for kind in kinds {
         let given = messages(&w.h.p.hub, kind);
         assert_eq!(given.len(), 1, "{kind}");
         assert_eq!(given[0].body["head"], H1);
         assert_eq!(given[0].body["verdict"], "clean");
     }
+    let done = messages(&w.h.p.hub, "evt.roles.done");
+    assert_eq!(done.len(), usize::from(!signs));
+    for done in done {
+        assert_eq!(json!(done.env.about), read);
+    }
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// Three reads of one topic: one whose run failed after its done, one that is blocked
+/// and one that names the read before it. Only the blocked one's word goes out.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_contract_read_says_done_only_for_its_own_request_and_a_clean_end() {
+    let mut w = W::new().await;
+    w.h.change(control_rules("designer")).await;
+    let says = |kind: &str, about: Value| json!([{"kind":kind,"about":about,"body":{"text":"The contract."}}]);
+    let ran = |messages: Value| {
+        json!({"outcome":"clean","messages":messages,
+            "run":{"session":"model-a-[designer-demo#12]","result_ok":true}})
+    };
+    let mut cut = failed(ran(json!([])));
+    cut["messages"] = says("evt.roles.done", json!({}));
+    w.roles.answer(1, cut);
+    w.roles.answer(2, ran(says("evt.roles.blocked", json!({}))));
+    let earlier = json!({"step":"read-2-7-demo-12"});
+    w.roles.answer(3, ran(says("evt.roles.done", earlier)));
+    let running = w.start().await;
+    for n in 1..=3 {
+        let place = ask_read(&w, &format!("read-{n}-7-demo-12")).await;
+        w.h.ack(&place).await;
+    }
+    assert!(w.h.events("evt.roles.done").is_empty());
+    let blocked = w.h.events("evt.roles.blocked");
+    assert_eq!(blocked.len(), 1);
+    let mut about = json!(pull());
+    about["step"] = json!("read-2-7-demo-12");
+    about["ask"] = json!("note-read-2-7-demo-12");
+    assert_eq!(json!(blocked[0].env.about), about);
+    let doc = w.h.doc("doc.bridge.seat.topic.designer.demo.12").await;
+    let turns = doc["turns"].as_array().unwrap().iter();
+    let ends: Vec<_> = turns.map(|t| t["body"]["outcome"].clone()).collect();
+    assert_eq!(ends, ["failed", "clean", "failed"]);
     running.stop().await.unwrap();
     w.check();
 }

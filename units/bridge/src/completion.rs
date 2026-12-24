@@ -44,6 +44,7 @@ impl Job {
             request,
             delivered: false,
             ready: false,
+            read: None,
         }
     }
 
@@ -469,13 +470,12 @@ async fn decide(bus: &Bus, doc: &mut Record, mut next: Value, out: &TurnOut) -> 
     let event = out.end_event(&turn, bus.hub.clock().now())?;
     bus.check("evt.bridge.turn.v2", &event)?;
     let end = json!({"id":turn["end_id"],"body":event,"model_ran":out.model_ran,"published":false});
-    next.as_object_mut()
-        .unwrap()
-        .entry("turns")
-        .or_insert(json!([]))
-        .as_array_mut()
-        .unwrap()
-        .push(end);
+    let turns = next.as_object_mut().unwrap().entry("turns");
+    let turns = turns.or_insert(json!([])).as_array_mut().unwrap();
+    // A marked end is on the hub, and a control seat needs it no more. In this
+    // write, so that the document never holds it beside the new one.
+    turns.retain(|t| t["published"] != true);
+    turns.push(end);
     doc.save(bus, next).await?;
     publish_owed(bus, doc).await
 }
