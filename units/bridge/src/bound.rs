@@ -1900,4 +1900,92 @@ mod tests {
         let word = bus.hub.doc_get("doc.bridge.note.word").await.unwrap();
         assert!(word.is_none());
     }
+
+    /// A bridge wrote the drop of a moved note and stopped before it stated it. The
+    /// `moved` note comes again, to a drained worker or to a control seat.
+    #[tokio::test(start_paused = true)]
+    async fn a_moved_notes_drop_is_stated_when_its_word_comes_again() {
+        use futures::StreamExt;
+        let contracts = std::path::PathBuf::from("../../contracts");
+        let p = kit::testing::player::Player::new(std::slice::from_ref(&contracts)).unwrap();
+        let builder = p.connect(&p.identity("builder"));
+        let bus = Bus {
+            hub: p.connect(&p.identity("bridge")),
+            contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        let worker = Seat::Worker {
+            role: "impl".into(),
+            repo: "demo".into(),
+            issue: 12,
+        };
+        let desk = Seat::Control {
+            name: "desk".into(),
+        };
+        let topic = json!({"kind":"topic","name":"desk","repo":"demo","issue":12});
+        let cleared = json!({"seat":worker,"bindings":[{"number":1,"host":bus.host().unwrap()}],
+            "cleared":true,"cleared_by":{"revision":7,"drained":true}});
+        let key = seat::document(&seat::key(&worker).unwrap());
+        bus.hub.doc_create(&key, cleared).await.unwrap();
+        let about = |note: Option<&str>| kit::About {
+            repo: Some("demo".into()),
+            issue: Some(12),
+            note: note.map(str::to_owned),
+            ..Default::default()
+        };
+        for (to, kind, first, stated) in [
+            (&worker, kit::hub::SeatKind::Worker, "one", json!(worker)),
+            (&desk, kit::hub::SeatKind::Control, "two", topic),
+        ] {
+            let note = Draft::new("note.assign", json!({"text":"work"}))
+                .id(first)
+                .about(about(None));
+            let sent = builder.send_note("elsewhere", note).await.unwrap();
+            let ended = json!({"note":first,"seat":to,"seq":sent.place.seq,
+                "end":{"kind":"drop","cleared":{"revision":7},"at":"20261218T000000Z"}});
+            let key = dispatch::note_key(first);
+            bus.hub.doc_create(&key, ended).await.unwrap();
+            let mut inbox = bus
+                .hub
+                .consume(&format!("again-{first}"), &kind.note_filters())
+                .await
+                .unwrap();
+            // However often it comes, the drop is stated once.
+            for time in ["a", "b"] {
+                let word = Draft::new(ways::MOVED, Value::Null)
+                    .id(format!("word-{first}-{time}"))
+                    .about(about(Some(first)));
+                let place = bus.hub.send_note_to(to, word).await.unwrap().place;
+                let d = loop {
+                    let d = inbox.next().await.unwrap().unwrap();
+                    if *d.place() == place {
+                        break d;
+                    }
+                    d.ack().await.unwrap();
+                };
+                if *to == worker {
+                    let again = Tuning::default().late_note();
+                    late(&bus, d, again).await.unwrap();
+                } else {
+                    let came = passed::arrived(&bus, "desk", &Default::default(), d).await;
+                    assert!(came.unwrap().is_none());
+                }
+                let acked = p.hub.events(&place).contains(&kit::hub::memory::Ev::Ack);
+                assert!(acked, "{first}");
+                let stored = p.hub.stored().into_iter();
+                let drops: Vec<_> = stored
+                    .filter(|s| s.subject == "evt.bridge.note")
+                    .map(|s| s.decode().unwrap().body)
+                    .filter(|b| b["note"] == first)
+                    .collect();
+                assert_eq!(drops.len(), 1, "{first}");
+                assert_eq!(drops[0]["end"], "drop");
+                assert_eq!(drops[0]["reason"], "cleared");
+                assert_eq!(drops[0]["seat"], stated);
+            }
+        }
+    }
 }

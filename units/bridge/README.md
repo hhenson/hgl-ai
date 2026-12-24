@@ -293,7 +293,9 @@ without its group is one of these.
   The turn claims the revision that has the row, so one that a move or a drop refused starts
   nothing.
 - `drop` keeps the whole note in `doc.bridge.aside.<id>` and writes the note's end. A
-  dropped reply ends no wait, and a dropped closure ends no topic.
+  dropped reply ends no wait, and a dropped closure ends no topic. Once a control seat has
+  begun a topic's close, its closure's document says so (`closes`) and `drop` is refused,
+  unless no bridge serves the seat.
 - `move` takes a control seat of the rules or a worker of the note's task. It sends that
   seat a `note.moved`, whose bridge fetches the first note itself. The first seat's copy is
   acknowledged once the note has its end. The ask that it answers leaves that seat's
@@ -459,7 +461,8 @@ outcome a failure left unknown is answered at its deadline from
 the document. A cleared worker keeps its inbox for ten quiet beats, then
 marks `cleared_by.drained` and closes it. The bridge's `late-notes` inbox
 naks a cleared worker's note until it drains, then drops it, and terminates
-the rest; a clearing not yet marked is naked too. A note delivered again
+the rest; a clearing not yet marked is naked too. A moved note whose drop at a clearing
+was written and not stated is stated when its `note.moved` comes again. A note delivered again
 whose turn's end is not yet published is acknowledged after it is, as is
 the note of a turn whose end a bind decided. A binding accepted at bind
 time is stated though the rules change; only a pin's host-alone rule is

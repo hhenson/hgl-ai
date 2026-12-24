@@ -2011,12 +2011,12 @@ mod tests {
         doc.save(&bus, staged(true)).await.unwrap();
         let closed = note("note.closed", "coordinator", Some(12));
         // A replay marked the send: the closing note waits for it.
-        let settled = topics::settle_parent(&bus, &mut doc, &closed).await;
+        let settled = topics::settle_parent(&bus, &mut doc, &closed, false).await;
         assert_eq!(settled.unwrap(), topics::Settled::Later);
         assert_eq!(list(&doc.value, "asks").len(), 1);
         // Not marked, the ask and its draft go together.
         doc.save(&bus, staged(false)).await.unwrap();
-        let settled = topics::settle_parent(&bus, &mut doc, &closed).await;
+        let settled = topics::settle_parent(&bus, &mut doc, &closed, false).await;
         assert_eq!(settled.unwrap(), topics::Settled::Done);
         assert!(list(&doc.value, "asks").is_empty() && doc.value.get("events").is_none());
     }

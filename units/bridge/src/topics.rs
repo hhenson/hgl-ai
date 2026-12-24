@@ -147,9 +147,56 @@ async fn overridden(bus: &Bus, seat: &str, msg: &Message) -> Result<Option<Settl
     )
 }
 
+/// The bridge's own mark in a closure's document: the close of the task has begun
+/// with the note, so no override drops it any more.
+const CLOSES: &str = "closes";
+
+pub(super) fn close_begun(note: &Value) -> bool {
+    note[CLOSES] == true
+}
+
+/// Mark the closure `msg` at the revision at which nobody has dropped it: of a drop
+/// and this, one write wins. `Done`: the close goes on.
+async fn claim_close(bus: &Bus, seat: &str, msg: &Message) -> Result<Settled> {
+    let key = dispatch::note_key(&msg.env.id);
+    loop {
+        // Read first: a change after it fails the write below.
+        let old = bus.hub.doc_get(&key).await?;
+        if let Some(over) = overridden(bus, seat, msg).await? {
+            return Ok(over);
+        }
+        let (at, mut note) = match old {
+            Some(old) => (Some(old.revision), old.value),
+            None => {
+                let to = ways::addressee(seat, msg)?;
+                let note = json!({"seat":to,"note":msg.env.id,"seq":msg.place.seq});
+                (None, note)
+            }
+        };
+        if close_begun(&note) || note.get("end").is_some() {
+            return Ok(Settled::Done);
+        }
+        note[CLOSES] = json!(true);
+        bus.check("doc.bridge.note.v1", &note)?;
+        match bus.put(&key, note, at).await {
+            Err(kit::HubError::Conflict { .. }) => continue,
+            other => {
+                other?;
+                return Ok(Settled::Done);
+            }
+        }
+    }
+}
+
 /// Retire the seat's own asks that the note closes or is proven to answer,
 /// unless a send of one is being published. The caller holds the seat's record.
-pub(super) async fn settle_parent(bus: &Bus, doc: &mut Record, msg: &Message) -> Result<Settled> {
+/// `closing`: the close of the topic follows, so the note is claimed for it first.
+pub(super) async fn settle_parent(
+    bus: &Bus,
+    doc: &mut Record,
+    msg: &Message,
+    closing: bool,
+) -> Result<Settled> {
     if let Some(over) = overridden(bus, seat::name_of(&doc.name), msg).await? {
         return Ok(over);
     }
@@ -162,6 +209,12 @@ pub(super) async fn settle_parent(bus: &Bus, doc: &mut Record, msg: &Message) ->
         && let Some(ids) = ids.as_array_mut()
     {
         ids.push(found.ask["id"].clone());
+    }
+    if closing {
+        let claimed = claim_close(bus, seat::name_of(&doc.name), msg).await?;
+        if claimed != Settled::Done {
+            return Ok(claimed);
+        }
     }
     let mut next = doc.value.clone();
     dispatch::clear(&mut next, &ids);
@@ -334,7 +387,7 @@ impl SeatRt {
     /// the operator dropped ends none.
     pub(super) async fn answered(&mut self, bus: &Bus, msg: &Message) -> Result<bool> {
         let mut doc = bus.record(&self.doc).await?;
-        Ok(settle_parent(bus, &mut doc, msg).await? != Settled::Later)
+        Ok(settle_parent(bus, &mut doc, msg, false).await? != Settled::Later)
     }
 
     /// The pending note `i` is over: it is acknowledged and out of the queue.
@@ -454,7 +507,7 @@ impl SeatRt {
                 // The seat's asks go first: a restart between the two writes
                 // then has no draft left for its replay to send.
                 let mut parent = bus.record(&self.doc).await?;
-                match settle_parent(bus, &mut parent, &msg).await? {
+                match settle_parent(bus, &mut parent, &msg, true).await? {
                     Settled::Done => {}
                     Settled::Later => return Ok(Taken::Waits),
                     Settled::Dropped => {
@@ -541,7 +594,7 @@ impl SeatRt {
         // record held through it: a replay marks under that record.
         let mut parent = bus.record(&self.doc).await?;
         if work::closes(&msg) {
-            match settle_parent(bus, &mut parent, &msg).await? {
+            match settle_parent(bus, &mut parent, &msg, true).await? {
                 Settled::Done => {}
                 Settled::Later => return Ok(Taken::Waits),
                 Settled::Dropped => {

@@ -1113,6 +1113,84 @@ async fn a_dropped_closure_ends_no_topic_and_no_wait() {
     }
 }
 
+/// The drop comes once the seat's asks are gone and before the topic's end is written.
+#[tokio::test(start_paused = true)]
+async fn a_closure_whose_close_has_begun_is_not_dropped() {
+    let mut h = H::new(json!([])).await;
+    let bridge = h.p.connect(&h.p.identity("bridge"));
+    let asks = json!([{"kind":"question","id":"q-0123abcd","task":{"repo":"demo","issue":12}}]);
+    let desk = json!({"seat":seat("desk"),"asks":asks});
+    bridge.doc_create(SEAT, desk).await.unwrap();
+    let ends = h.p.hub.gate(&format!("put:{TOPIC}"));
+    let running = h.start().await;
+    let closed = Draft::new("note.closed", json!({"text":"Closed"}))
+        .id("closed")
+        .about(demo());
+    let coordinator = h.p.connect("coordinator");
+    let place = coordinator.send_note("desk", closed).await.unwrap().place;
+    ends.reached().await;
+    let own = h.record().await;
+    assert!(own["asks"].as_array().is_none_or(Vec::is_empty), "{own}");
+    let key = note_doc("closed");
+    let now = bridge.doc_get(&key).await.unwrap().unwrap().revision.0;
+    // As the operator read it before the close began, and as it is now.
+    for (id, read) in [("r1", json!("none")), ("r2", json!(now))] {
+        let reply = ask(&h, id, override_of("drop", at("closed", read)));
+        let reply = reply.await.unwrap();
+        assert_eq!(reply["state"], "refused", "{reply}");
+        let why = reply["reason"].as_str().unwrap();
+        assert!(why.contains("has begun"), "{why}");
+    }
+    ends.open();
+    h.ack(&place).await;
+    assert!(ever(&h, TOPIC, |d| d.get("ended").is_some()));
+    let end = h.doc(&key).await["end"].clone();
+    assert!(end["cleared"].is_object(), "{end}");
+
+    // No bridge serves the seat, so nothing would end the note: a drop does.
+    let left = json!({"note":"left","seat":seat("away"),"closes":true});
+    let read = bridge.doc_create(&note_doc("left"), left).await.unwrap().0;
+    done(&h, "r3", override_of("drop", at("left", read))).await;
+    running.stop().await.unwrap();
+    h.check();
+}
+
+/// The same for a close that has a last turn.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_closure_is_not_dropped_while_its_last_turn_is_admitted() {
+    let mut w = W::new().await;
+    let mut config = worker_rules();
+    config["context"] = json!({"distil":["designer"]});
+    w.h.change(config).await;
+    w.roles.answers(json!({"outcome":"clean","messages":[],
+        "run":{"session":"model-a-[desk-demo#12]","result_ok":true}}));
+    let running = w.start().await;
+    let open = w.h.send_task("open").await;
+    w.h.ack(&open).await;
+    // The claim creates the document. The turn's admission is its first update.
+    let key = note_doc("closed");
+    let admits = w.h.p.hub.gate(&format!("put:{key}"));
+    let closed = Draft::new("note.closed", json!({"text":"Closed"}))
+        .id("closed")
+        .about(demo());
+    let coordinator = w.h.p.connect("coordinator");
+    let place = coordinator.send_note("desk", closed).await.unwrap().place;
+    admits.reached().await;
+    let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
+    let now = bridge.doc_get(&key).await.unwrap().unwrap().revision.0;
+    let reply = ask(&w.h, "r1", override_of("drop", at("closed", now)));
+    let reply = reply.await.unwrap();
+    assert_eq!(reply["state"], "refused", "{reply}");
+    admits.open();
+    w.h.ack(&place).await;
+    w.until(TOPIC, |d| d.get("cleared_by").is_some()).await;
+    assert_eq!(w.h.doc(&key).await["end"]["kind"], "turn");
+    assert_eq!(w.roles.runs().len(), 2);
+    running.stop().await.unwrap();
+    w.check();
+}
+
 /// The notice of the move goes out under the request's id, so the hub has to have no
 /// other message by it. Nothing is moved where it has.
 #[tokio::test(start_paused = true)]
