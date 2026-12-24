@@ -1,6 +1,6 @@
 import * as model from "./model.js";
 import { change, holding, pace, released } from "./smooth.js";
-import { canSignIn, onSession, send, signedIn } from "./session.js";
+import { canSignIn, onSession, onSignOut, send, signedIn } from "./session.js";
 
 /** An element. Text goes in as text, so a document's content is never read as HTML. */
 function h(tag, attributes, ...children) {
@@ -27,7 +27,9 @@ function bar(used, pace, full) {
 
 const state = { docs: {}, status: null, offset: 0, heard: 0, lost: null, timeline: null, words: "" };
 const now = () => Date.now() + state.offset;
-const clock = (stamp) => model.clock(typeof stamp === "number" ? stamp : model.time(stamp), now());
+const { list, some } = model;
+const timed = (ms, from) => model.clock(ms, from, state.status?.weekday_days ?? 6);
+const clock = (stamp) => timed(typeof stamp === "number" ? stamp : model.time(stamp), now());
 
 // ---- The connection -------------------------------------------------------------------
 
@@ -62,7 +64,7 @@ function listen() {
 }
 
 function alerts() {
-  const at = (ms) => model.clock(ms, Date.now());
+  const at = (ms) => timed(ms, Date.now());
   const { status, lost } = state;
   const out = [];
   if (lost) out.push(`Lost the console at ${at(lost)}. This is what it showed then. Trying again.`);
@@ -126,11 +128,18 @@ const way = (row) =>
   h("span", { class: "way", role: "img", "aria-label": row.part === null ? "Its place on the way is not stated" : `Part ${row.part + 1} of ${model.WAY.length}: ${model.WAY[row.part]}` },
     model.WAY.map((_, i) => h("i", { class: row.part === null || i > row.part ? null : i < row.part ? "done" : "on" })));
 
+/** What a person does about a task. Why one is blocked is in no document: its issue may say it. */
+const asksFor = (row) => [
+  row.act ? h("small", null, row.act) : null,
+  row.blocked ? h("small", null, "Why is not stated here", row.issue ? [", see ", a(row.issue, "its issue")] : "") : null,
+];
+
 const taskRow = (row) =>
   h("li", { class: row.person ? "person" : null, "data-row": row.key },
     h("div", null, h("a", { href: `#task/${row.key}` }, prose(row.title)), " ", h("small", null, row.area || row.repo)),
     h("div", null, way(row),
       figure("b", row.person ? "● " : "", row.step, row.says),
+      asksFor(row),
       row.detail ? h("small", { title: row.detail }, row.detail) : null),
     h("span", { title: clock(row.since) }, model.ago(row.since, now(), LEAST)));
 
@@ -153,9 +162,6 @@ const landedList = (day, most = Infinity) =>
 
 const queued = (r) => [r.area || r.repo, r.priority && "priority", r.waits && r.step.toLowerCase()].filter(Boolean).join(", ");
 
-/** `one` or `many` with their number: `1 task`, `2 tasks`. */
-const some = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
-const list = (parts) => (parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}` : parts.join(""));
 const links = (rows) => rows.map((r) => h("div", { "data-row": r.key }, h("a", { href: `#task/${r.key}` }, prose(r.title))));
 
 /** What the landings of the day were about, the parts with the most of them first. */
@@ -168,9 +174,8 @@ function landedSays(day, most = 5) {
 
 /** The status, from the documents alone: what moves, what waits, what is next, and you. */
 function statusView({ active, queue }, day, open) {
-  // A task that waits for the answer to a question that is shown is not named twice.
-  const asked = new Set(open.filter((q) => q.holds).map((q) => q.about.key));
-  const persons = active.filter((r) => r.person && !asked.has(r.key));
+  const calls = model.forPerson(state.docs, active, open);
+  const { signIns, tasks: persons } = calls;
   const waiting = active.filter((r) => !r.person && r.waits);
   const working = active.filter((r) => !r.person && !r.waits).length;
   const runs = model.runs(state.docs, state.status).filter((r) => r.live).length;
@@ -178,7 +183,7 @@ function statusView({ active, queue }, day, open) {
   const fact = (name, ...value) => [h("dt", null, name), h("dd", null, value)];
   return h("section", { id: "status" },
     h("h2", null, working ? "Work is moving. " : "No task is being worked on. ",
-      open.length ? `${some(open.length, "question waits", "questions wait")} for you.` : persons.length ? `${some(persons.length, "task waits", "tasks wait")} for a person.` : "Nothing waits for a person."),
+      model.calls(calls)),
     h("dl", null,
       fact("Moving", `${some(working, "task")} in work, ${some(runs, "build or test run", "builds and test runs")} going. `, day ? landedSays(day) : "Nothing has landed lately."),
       waiting.length ? fact("Waiting", `${some(waiting.length, "task")}: ${list(model.waits(waiting).map(([what, n]) => `${n} ${what}`))}.`) : null,
@@ -187,12 +192,14 @@ function statusView({ active, queue }, day, open) {
         open.some((q) => q.holds) ? `${some(open.filter((q) => q.holds).length, "of them holds", "of them hold")} up a task. ` : "",
         // Last, so that nothing stands behind a time that counts.
         `The oldest was asked ${model.when(open.map((q) => q.since).sort()[0], now())}.`) : null,
-      persons.length ? fact("For a person", links(persons.slice(0, 3)), persons.length > 3 ? `And ${persons.length - 3} more.` : "") : null,
+      signIns.length ? fact("Sign-in", signIns.map((s) => h("div", { "data-row": s.name }, `${s.act}.`))) : null,
+      persons.length ? fact("For a person", persons.slice(0, 3).map((r) => h("div", { "data-row": r.key }, h("a", { href: `#task/${r.key}` }, prose(r.title)), " ", h("small", null, r.act))), persons.length > 3 ? `And ${persons.length - 3} more.` : "") : null,
       silent.length ? fact("Silent", h("a", { href: "#health" }, some(silent.length, "service")), ": ",
         list([...silent.slice(0, 3).map((s) => `${s.unit} on ${s.host} since ${clock(s.silent)}`), ...(silent.length > 3 ? [`${silent.length - 3} more`] : [])]), ".") : null));
 }
 
-/** What the reader has chosen and written, by question. It outlives a sign-in in this tab. */
+/** What the reader has chosen and written, by question. It outlives a sign-in in this
+ *  tab, and ends with a sign-out: the next one to sign in here can be somebody else. */
 const drafts = JSON.parse(sessionStorage.getItem("drafts") ?? "{}");
 function drafted(id, change) {
   if (change) drafts[id] = { ...drafts[id], ...change };
@@ -240,7 +247,9 @@ async function reply(id) {
   if (!signedIn()) return ended(out);
   ended({ busy: true });
   try {
-    await send(`api/threads/${id}/answer`, said);
+    const { error } = await send(`api/threads/${id}/answer`, said);
+    // Taken and not recorded yet: it can still be refused, so what was written stays.
+    if (error) return ended({ why: error });
     // The button stays off until the question's own record says that it is answered.
     drafted(id);
     state.answered = { id, asks: q.asks };
@@ -299,7 +308,7 @@ const allowance = (x) =>
     h("div", { class: "ends" }, h("b", null, x.name), figure("strong", x.main ? `${Math.round(x.main.used)}%` : "")),
     x.main ? [
       bar(x.main.used, x.pace, x.spent),
-      h("small", null, [x.main.name, x.pace !== null && `${Math.round(x.pace)}% would last`].filter(Boolean).join(", ")),
+      h("small", null, [x.main.name, x.pace !== null && `${x.pace}% would last`].filter(Boolean).join(", ")),
       h("small", null, x.main.resets ? `resets ${clock(x.main.resets)}` : "reset not stated"),
     ] : h("small", null, "No window is stated."),
     x.others.length ? h("small", null, x.others.map((w) => `${w.name} ${Math.round(w.used)}%`).join(", ")) : null,
@@ -497,7 +506,7 @@ const stepView = (s) => {
   const waited = s.waits.map((w) => `${model.length(w.ms)} ${w.for}`);
   const took = s.took === null ? "" : s.now ? `for ${model.length(s.took)}` : model.length(s.took);
   return h("li", { class: s.now ? "now" : null },
-    h("time", null, model.clock(s.from, now())),
+    h("time", null, clock(s.from)),
     h("div", null, h("b", null, s.says, s.outcome ? `: ${s.outcome}` : ""),
       h("small", null, [took, waited.length && `${took ? "after" : "After"} waiting ${list(waited)}`].filter(Boolean).join(", ")),
       s.reviews.map(reviewView)));
@@ -512,8 +521,8 @@ const eventsTable = (rows) =>
       cell("", { class: "step" }, r.change ? r.change.to : ""),
       cell("from", { class: "quiet" }, r.sender))));
 
-function storyView(key, { rows, reviews, no_reviews: without }) {
-  const { rounds, spent } = model.story(rows, reviews, now());
+function storyView(key, { rows, reviews, no_reviews: without }, blocked) {
+  const { rounds, spent } = model.story(rows, reviews, now(), blocked);
   const most = Math.max(1, ...spent.map((s) => s.ms));
   return [
     without ? h("p", { class: "empty card" }, `What the reviews found cannot be shown: ${without}`) : null,
@@ -538,14 +547,14 @@ function taskView(key) {
     row ? [
       h("h2", { class: "title" }, a(row.issue, prose(row.title)), " ", h("small", null, row.title === row.name ? "" : row.name)),
       h("dl", { class: "facts" },
-        fact("Step", way(row), h("b", null, row.step), row.detail ? h("small", null, row.detail) : null),
+        fact("Step", way(row), h("b", null, row.step), asksFor(row), row.detail ? h("small", null, row.detail) : null),
         fact("Since", clock(row.since)),
         row.workers.length ? fact("Who", workers(row)) : null,
         row.round ? fact("Rounds of review", String(row.round)) : null,
         row.pr ? fact("Pull request", a(row.pr.url, row.pr.name)) : null),
     ] : h("h2", null, key),
     why ? h("p", { class: "empty card" }, `The timeline cannot be shown: ${why}`) : null,
-    told ? storyView(key, told) : null,
+    told ? storyView(key, told, row?.blocked) : null,
     !told && !why ? h("p", { class: "quiet" }, "Reading the timeline…") : null,
   ];
 }
@@ -709,6 +718,10 @@ document.addEventListener("click", (e) => {
   if (id) reply(id);
 });
 onSession(() => draw(true));
+onSignOut(() => {
+  for (const id of Object.keys(drafts)) drafted(id);
+  tries.clear();
+});
 for (const [name, on] of [["compositionstart", true], ["compositionend", false]]) {
   document.addEventListener(name, () => { composing = on; draw(); });
 }

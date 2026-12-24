@@ -47,7 +47,7 @@ export const whole = (tuning = {}) => ({
     ...["host-a", "host-b"].map((host, i) => load(host, 30 + 30 * i)),
   ),
   all: true,
-  status: { lost: null, sources: SOURCES, refused: [], landed_hours: 168, beat_seconds: 300, draw_ms: 1000, glide_ms: 300, ...tuning },
+  status: { lost: null, sources: SOURCES, refused: [], landed_hours: 168, beat_seconds: 300, draw_ms: 1000, glide_ms: 300, weekday_days: 6, ...tuning },
 });
 
 /** An open question to the owner. One about a task that waits for a person comes first. */

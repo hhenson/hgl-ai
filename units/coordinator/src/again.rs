@@ -51,7 +51,8 @@ pub(crate) const STEP: List = List {
     why: "a step that was asked for is still open, so it is tried again",
     check: "open-steps",
     unanswered: "no answer to a step that was asked for",
-    fix: "check that the bridge of the task's worker runs, and its health",
+    fix: "check that the bridge of the task's worker runs, and its health. If the host is gone: \
+          hgl-ai coordinator override step REPO#N assign --account ACCOUNT --over --reason TEXT",
 };
 
 /// Binds of tasks and reviews that no bridge answered.
@@ -61,7 +62,9 @@ pub(crate) const BIND: List = List {
     why: "a bridge gave no answer to a bind, so it is tried again",
     check: "open-binds",
     unanswered: "no answer to a bind",
-    fix: "check that the named host's bridge runs, and its health",
+    fix: "check that the named host's bridge runs, and its health. If the host of an implementor \
+          is gone: hgl-ai coordinator override step REPO#N assign --account ACCOUNT --over \
+          --reason TEXT",
 };
 
 /// Workers' builds and test runs that were not run.

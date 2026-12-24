@@ -19,6 +19,12 @@ use crate::{
 };
 
 const FIX: &str = "correct [console] in the host file, no restart is needed";
+/// While others can write the host file. What they wrote is still in it once it is closed, and
+/// who had it open can go on writing: a mode ends no open file.
+pub(crate) const OPEN_FIX: &str = "stop the console; let only root or its login write the \
+    directories that lead to the host file; put a copy in the file's place as a new file, with \
+    [console.sign_in] read and corrected; look for a strange one in `hgl-ai console passkeys`; \
+    then start the console";
 
 /// `[console.tuning]`, each figure with a default and a range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +45,9 @@ pub struct Tuning {
     pub draw_ms: u32,
     /// Milliseconds that a movement on the page takes. 0: nothing moves.
     pub glide_ms: u32,
+    /// Days from now within which a time on another day has its weekday, not its date.
+    /// At most 6: a week away the weekday is today's.
+    pub weekday_days: u32,
 }
 
 impl Default for Tuning {
@@ -51,6 +60,7 @@ impl Default for Tuning {
             answer_seconds: 15,
             draw_ms: 1000,
             glide_ms: 300,
+            weekday_days: 6,
         }
     }
 }
@@ -61,7 +71,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut u32,
 }
 
-const KEYS: [Key; 7] = [
+const KEYS: [Key; 8] = [
     Key {
         name: "landed_hours",
         range: 1..=720,
@@ -96,6 +106,11 @@ const KEYS: [Key; 7] = [
         name: "glide_ms",
         range: 0..=2000,
         slot: |t| &mut t.glide_ms,
+    },
+    Key {
+        name: "weekday_days",
+        range: 0..=6,
+        slot: |t| &mut t.weekday_days,
     },
 ];
 
@@ -263,6 +278,8 @@ pub struct Live {
 struct InForce {
     settings: Settings,
     bad: Vec<String>,
+    /// Others can write the file.
+    open: bool,
 }
 
 impl Live {
@@ -279,7 +296,7 @@ impl Live {
     pub fn fixed(settings: Settings) -> Self {
         let state = InForce {
             settings,
-            bad: Vec::new(),
+            ..InForce::default()
         };
         Self {
             path: None,
@@ -304,17 +321,21 @@ impl Live {
     /// Read the file again. One that cannot be read whole, such as one half written,
     /// changes nothing.
     pub fn refresh(&self) -> Settings {
-        // Looked at first: what others wrote is then not taken, also once it is closed.
+        // Looked at first: a file that is closed between the two is not taken yet.
         let read = self.path.as_ref().map(|path| {
-            let open = guarded(path).err().map(|e| e.to_string());
-            settings::load_from::<Table>(path, "console").map(|table| (table, open))
+            let unguarded = guarded(path).err();
+            settings::load_from::<Table>(path, "console").map(|table| (table, unguarded))
         });
         let mut state = self.state();
         match read {
             None => {}
-            Some(Ok((table, open))) => state.bad = state.settings.apply(&table, open),
+            Some(Ok((table, unguarded))) => {
+                state.open = unguarded.as_ref().is_some_and(|e| e.open);
+                state.bad = (state.settings).apply(&table, unguarded.map(|e| e.to_string()));
+            }
             // The parser's error can quote the file, so it is not shown.
             Some(Err(_)) => {
+                state.open = false;
                 state.bad = vec!["the host file does not hold a readable [console]".into()];
             }
         }
@@ -324,12 +345,13 @@ impl Live {
     /// The values in force, and what the file asks for in vain.
     pub fn check(&self) -> Check {
         let shown = self.refresh().shown();
-        match &self.state().bad[..] {
+        let state = self.state();
+        match &state.bad[..] {
             [] => Check::ok("settings", shown),
             bad => Check::warn(
                 "settings",
                 format!("{}; in force: {shown}", bad.join("; ")),
-                FIX,
+                if state.open { OPEN_FIX } else { FIX },
             ),
         }
     }

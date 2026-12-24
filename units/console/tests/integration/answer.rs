@@ -35,10 +35,13 @@ async fn a_signed_in_owners_answer_reaches_unit_owner_and_its_reply_the_page() {
     };
     let ask = given.message.as_ref().unwrap();
     assert_eq!(ask.env.sender, "console");
+    let known = fs::read_to_string(h.dir.path().join("own/passkeys.json")).unwrap();
+    let known: serde_json::Value = serde_json::from_str(&known).unwrap();
+    let user = format!("console:{}", known["users"][0]["uuid"].as_str().unwrap());
     assert_eq!(
         ask.body,
         json!({ "type": "answer", "id": "q-0123abcd", "choice": "other", "text": "Ask me later",
-            "user": "This Dude", "handle": "This Dude" })
+            "user": user, "handle": "This Dude" })
     );
     let reply = json!({ "id": ask.env.id, "state": "done", "value": { "id": "q-0123abcd" } });
     owner.answer(ask, reply).await.unwrap();
