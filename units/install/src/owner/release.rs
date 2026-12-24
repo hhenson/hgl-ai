@@ -186,6 +186,7 @@ impl Owner<'_> {
         let list_text = self.reviewed(&plan.list.path, &plan.list.sha256, "the release list")?;
         let listed = list(std::str::from_utf8(&list_text)?, &plan.forge.owner)?;
         let (own, hubs) = self.apart(login, account)?;
+        self.one_service(NAME, login, &own)?;
         self.no_way_in(login, &own, account, &plan.agents)?;
         self.protected(&own.home)?;
         self.closed_home(&own).with_context(|| {
@@ -372,6 +373,8 @@ mod tests {
         groups: Cell<&'static str>,
         sudo: Cell<&'static str>,
         home: Cell<&'static str>,
+        /// The home of the console's login.
+        page: Cell<&'static str>,
         /// The token is there, and what it lacks until it is made anew.
         token: Cell<bool>,
         lacks: Cell<bool>,
@@ -402,6 +405,13 @@ mod tests {
             } else if line == "getent passwd own" {
                 let home = self.home.get();
                 Output::success(format!("own:x:{}:{}::{home}:/bin/false\n", me.0, me.1))
+            } else if line == "getent passwd page" {
+                let home = self.page.get();
+                Output::success(format!("page:x:{}:9::{home}:/bin/false\n", me.0 + 1))
+            } else if line == "getent passwd twin" {
+                Output::success(format!("twin:x:{}:9::/var/lib/twin:/bin/false\n", me.0))
+            } else if line == "getent passwd gone" {
+                Output::failure(2, "")
             } else if line == "getent shadow own" {
                 Output::success("own:!*:20000::::::\n")
             } else if line.starts_with("id -G ") {
@@ -470,6 +480,7 @@ mod tests {
                 groups: Default::default(),
                 sudo: Default::default(),
                 home: Cell::new("/var/lib/own"),
+                page: Cell::new("/var/lib/page"),
                 token: Default::default(),
                 lacks: Default::default(),
                 key: hgl_ai_kit::hub::cred::Credential::generate(NAME)
@@ -747,6 +758,49 @@ mod tests {
             assert!(!host.file("base/usr").exists(), "{why}");
             let on = |step: &str| steps.iter().any(|s| s.ends_with(step));
             assert_eq!(on("release-forge Open"), on("release-forge Close"), "{why}");
+        }
+    }
+
+    /// The settings of the one would take the place of the other's (hgl-ai#4646).
+    #[test]
+    fn a_login_or_home_of_the_console_is_refused_before_any_change() {
+        let console = |h: &Host, user: &str| {
+            let unit = h.file("base/etc/systemd/system/hgl-v3-console.service");
+            fs::write(unit, format!("[Service]\nUser={user}\n")).unwrap();
+        };
+        type Change<'a> = &'a dyn Fn(&Host);
+        let refusals: [(Change, &str); 4] = [
+            // Of a console whose first run was cut off before its service.
+            (
+                &|h| fs::write(h.file(HOME).join("console.cred"), "").unwrap(),
+                "own is the login of the console",
+            ),
+            (&|h| console(h, "own"), "runs as own"),
+            (&|h| console(h, "twin"), "runs as twin"),
+            (
+                &|h| {
+                    console(h, "page");
+                    h.page.set("/var/lib/own");
+                },
+                "runs as page",
+            ),
+        ];
+        for (change, why) in refusals {
+            let host = Host::new();
+            change(&host);
+            let settings = host.file(HOME).join("host.toml");
+            fs::write(&settings, "[console]\n").unwrap();
+            let said = host.run().unwrap_err();
+            assert!(said.contains(why), "{why}: {said}");
+            assert!(said.contains("a home of its own"), "{said}");
+            assert_eq!(host.steps(), Vec::<String>::new(), "{why}");
+            assert_eq!(fs::read_to_string(&settings).unwrap(), "[console]\n");
+            assert!(!host.file(UNIT).exists() && !host.file(KEPT).exists());
+        }
+        for user in ["page", "gone"] {
+            let host = Host::new();
+            console(&host, user);
+            host.run().unwrap();
         }
     }
 

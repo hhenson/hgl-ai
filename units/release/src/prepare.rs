@@ -205,7 +205,12 @@ impl Preparer {
         }
         let mut changes = Vec::new();
         if let Some(last) = &view.last {
-            let new = view.up_to(view.line.len() - 1);
+            // Up to the cut, where it is known: what landed after it is not in this release.
+            let found = match landed {
+                Some(_) => view.landed(forge, r, &abandoned, None).await?,
+                None => None,
+            };
+            let new = view.up_to(found.map_or(view.line.len() - 1, |(_, at)| at));
             changes = cut::changes(forge, repo, new, &[], &figures).await?;
             doc["since"] = json!(last.since);
             doc["changes"] = json!(changes);
@@ -367,7 +372,14 @@ impl Preparer {
             return None;
         }
         let again = || Some(self.now() + figures.retry_every);
-        match self.go_on(r, &figures).await {
+        let went = match self.go_on(r, &figures).await {
+            Ok(next) => match self.say(&r.repo, &figures).await {
+                Ok(again) => Ok([next, again].into_iter().flatten().min()),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        match went {
             Ok(next) => next,
             // The hub's: nothing can be written about it either.
             Err(e) => {

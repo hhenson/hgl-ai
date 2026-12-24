@@ -196,6 +196,13 @@ fn day(t: Time) -> String {
     t.format("%Y%m%d").to_string()
 }
 
+/// What health says of a row, or of several that are counted together.
+struct Sums {
+    today: Option<u64>,
+    week: Option<u64>,
+    notes: u64,
+}
+
 /// An event as the record takes it.
 struct Event {
     subject: String,
@@ -209,6 +216,19 @@ impl Record {
     fn row(&self, day: &str, row: &Row, stage: Stage) -> Option<&Counted> {
         let mut rows = self.days.get(day)?.iter();
         rows.find(|c| c.row == *row && c.stage == stage)
+    }
+
+    /// The wakes of a row today and since the day `week`, and its notes today. `None` for
+    /// a time in which it has no count.
+    fn sums(&self, week: &str, today: &str, row: &Row, stage: Stage) -> Sums {
+        let days = self.days.range(week.to_owned()..=today.to_owned());
+        let counted = days.filter_map(|(day, _)| self.row(day, row, stage));
+        let of_today = self.row(today, row, stage);
+        Sums {
+            today: of_today.map(|c| c.wakes),
+            week: counted.map(|c| c.wakes).reduce(|a, b| a + b),
+            notes: of_today.map_or(0, |c| c.notes),
+        }
     }
 
     fn row_mut(&mut self, day: String, row: &Row, stage: Stage) -> &mut Counted {
@@ -418,7 +438,10 @@ async fn load(hub: &dyn Hub) -> hub::Result<(Record, Option<Revision>)> {
     };
     let mut record: Record = serde_json::from_value(doc.value)
         .map_err(|e| HubError::Invalid(format!("{RECORD} is not a record of wakes: {e}")))?;
-    // An earlier version wrote long rows whole.
+    // An earlier version wrote long rows and subjects whole.
+    for g in &mut record.open {
+        g.subject = short(std::mem::take(&mut g.subject));
+    }
     let counted = record.days.values_mut().flatten().map(|c| &mut c.row);
     for row in counted.chain(record.open.iter_mut().map(|g| &mut g.row)) {
         *row = row.kept();
@@ -644,21 +667,42 @@ impl Waker {
         let (today, week) = (day(now), day(now - Duration::days(6)));
         let mut bad = Vec::new();
         let mut shown = Vec::new();
+        let mut together = Vec::new();
         for r in &wakes.rows {
             let row = r.row.kept();
             let name = label(&row, r.stage);
-            let of_today = record.row(&today, &row, r.stage);
-            let (count, notes) = of_today.map_or((0, 0), |c| (c.wakes, c.notes));
-            let days = record.days.range(week.clone()..=today.clone());
-            let in_week: u64 = days
-                .filter_map(|(day, _)| record.row(day, &row, r.stage))
-                .map(|c| c.wakes)
-                .sum();
-            let mut line = format!("{name}: {count} today, {in_week} in 7 days");
+            let own = record.sums(&week, &today, &row, r.stage);
+            // Of a day that was too full the counts are no longer known by row.
+            let others = Row::others(&row.event);
+            let all = record.sums(&week, &today, &others, r.stage);
+            let count = |own: Option<u64>, all: Option<u64>| {
+                let least = if all.is_some() { "at least " } else { "" };
+                format!("{least}{}", own.unwrap_or(0))
+            };
+            let mut line = format!(
+                "{name}: {} today, {} in 7 days",
+                count(own.today, all.today),
+                count(own.week, all.week)
+            );
             if r.stage == Stage::Beside {
+                // As the limit counts them.
+                let notes = own.notes + all.notes;
                 line += &format!(", {notes} of at most {} notes today", r.per_day);
             }
             shown.push(line);
+            let name_of_all = label(&others, r.stage);
+            if let Some(in_week) = all.week
+                && !together.contains(&name_of_all)
+            {
+                let (count, notes) = (all.today.unwrap_or(0), all.notes);
+                shown.push(format!(
+                    "{name_of_all}: {count} today, {in_week} in 7 days, {notes} notes today"
+                ));
+                bad.push(format!(
+                    "{name_of_all} has the counts of several rows, as the record was full"
+                ));
+                together.push(name_of_all);
+            }
             if !reads(&r.row.event) {
                 bad.push(format!("{} is not read by this version", r.row.event));
             }
