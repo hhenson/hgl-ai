@@ -18,6 +18,7 @@ mod attempt;
 mod follow;
 mod loss;
 mod matrix;
+mod merge;
 mod renew;
 mod repository;
 
@@ -1177,7 +1178,7 @@ fn says_word(m: &Message, sender: &str) {
     let (status, record) = row(m, 8);
     assert_eq!(status, "holds");
     let word = format!(" by land-34, at the owner's word from {sender}, thread q-9c8d7e6f");
-    assert!(record.ends_with(&word), "{record}");
+    assert!(record.contains(&word), "{record}");
 }
 
 #[tokio::test]
@@ -1236,7 +1237,10 @@ async fn the_owners_ask_ends_at_a_head_that_has_moved() -> Result<()> {
     fleet.ask("owner", worded(&fleet)).await?;
     until(&lander, &hub, ended).await;
     assert_eq!(stated(&hub, REFUSED)[0].body["kind"], "BLOCKED");
-    says_word(&stated(&hub, STATUS).pop().unwrap(), "owner");
+    let last = stated(&hub, STATUS).pop().unwrap();
+    says_word(&last, "owner");
+    // It would be refused too.
+    assert!(!row(&last, 8).1.contains("override merge"), "{}", last.body);
     assert!(fleet.gates.lock().unwrap().is_empty());
     assert_eq!(fleet.on(MAIN).await?, s.main);
     running.stop().await?;
@@ -1486,7 +1490,7 @@ async fn a_late_finding_stops_the_push_and_other_work_does_not() -> Result<()> {
 }
 
 #[tokio::test]
-async fn only_a_named_overrider_drops_an_ask_and_merge_stays_closed() -> Result<()> {
+async fn only_a_named_overrider_drops_an_ask_or_merges() -> Result<()> {
     let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
     fleet.publish(&fleet.facts().await?).await?;
     let (lander, running) = fleet.start(fleet.site()).await?;
@@ -1501,14 +1505,15 @@ async fn only_a_named_overrider_drops_an_ask_and_merge_stays_closed() -> Result<
         let body = json!({"way":way,"item":item,"reason":"stuck"});
         Draft::new("req.lander.override", body).id(id)
     };
-    let merge = fleet.ask("operator", request("merge", "merge-1")).await?;
-    assert_eq!(merge.state, Said::Refused);
-    assert!(merge.reason.unwrap().contains("#2962"));
     let landing = fleet.dir.path().join("landing.toml");
     let text = std::fs::read_to_string(&landing)?;
     std::fs::write(&landing, text.replace("['operator']", "[]"))?;
-    let denied = fleet.ask("operator", request("drop", "drop-1")).await?;
-    assert_eq!(denied.state, Said::Refused);
+    for (way, id) in [("drop", "drop-1"), ("merge", "merge-1")] {
+        let denied = fleet.ask("operator", request(way, id)).await?;
+        assert_eq!(denied.state, Said::Refused);
+        assert!(denied.reason.unwrap().contains("do not name this sender"));
+    }
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
     assert_eq!(fleet.asks().await?.as_array().unwrap().len(), 1);
     std::fs::write(&landing, text)?;
     let dropped = fleet.ask("operator", request("drop", "drop-2")).await?;

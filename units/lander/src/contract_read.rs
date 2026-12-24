@@ -236,7 +236,7 @@ pub(crate) fn check(
         ended.place.seq
     );
     // A seat runs one turn at a time: what it says between the two is that turn's.
-    let began = counted.iter().any(|m| {
+    let read_only = counted.iter().any(|m| {
         m.place.seq < done
             && m.env.sender == word.m.env.sender
             && turn(m, "started", &word.seat).is_some()
@@ -245,7 +245,7 @@ pub(crate) fn check(
             && took(m, |note| asked.is_note(note))
     });
     ensure!(
-        began && ended.body["can_write"] == false,
+        read_only && ended.body["can_write"] == false,
         "missing: the designer's done in the read-only turn that took the read in"
     );
     Ok(Read {
