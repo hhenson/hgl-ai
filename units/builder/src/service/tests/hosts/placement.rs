@@ -542,7 +542,10 @@ async fn a_passed_artifact_request_goes_by_the_packages_at_its_admission() {
             let answer = worker.request(a.h.clone(), &ask).await;
             let case = format!("known={known} sdk={sdk} status={status:?} made={made}");
             if better && !sdk {
-                let why = answer.err().expect(&case).to_string();
+                let Err(why) = answer else {
+                    panic!("{case}: accepted")
+                };
+                let why = why.to_string();
                 assert!(why.contains("`--host host-b`"), "{case}: {why}");
                 assert!(h.doc_get(&key(id)).await.unwrap().is_none(), "{case}");
             } else {
