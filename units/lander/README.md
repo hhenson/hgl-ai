@@ -168,6 +168,28 @@ each ask and override, and at both checks of an attempt.
 - Settings that cannot be read leave a served repository served, where nothing can land
   without them. Else nothing is done until they can be read.
 
+### A merge by hand
+
+On a served repository each merge into `main` that `evt.forge.pr` tells of, and that this
+lander did not make, is recorded once as `evt.lander.landed` with the mark `owner` (#4328).
+The coordinator then ends the task. `doc.lander.byhand.<repo>` has the place up to which
+that is done. The first look begins at the start of EVT, so older merges are recorded too.
+
+- It is done before the landings of each round. One look reads at most 1000 events and
+  records one merge, and the next follows at once, so asks are judged in between.
+- The lander's own landing has its event under the same ID and gets no second one. If that
+  event is gone, the committer of the merge shows whose it is: the log names it, and nothing
+  is recorded.
+- `units` and `previous_main` are as [above](#a-followed-repository), with one difference: a
+  unit that has changed on `main` since the merge is left out. The deploy unit takes the last
+  landing that is stated for the newest, and would go back.
+- After a merge that is recorded late, each open ask states its status again, so that the
+  coordinator has the present `main`. Without an open ask it has it at the next landing.
+- A merge that git does not show on `main` waits, with those after it, and the health check
+  `landing` names it. It holds up no ask.
+- **The event of the merge is gone from EVT.** Have the forge adaptor read the pull request
+  again: its override `read` with `{"repo": REPO, "number": PR}` states the merge anew.
+
 ### A loss
 
 A part of EVT can be gone for good (#3257, `src/loss.rs`): places that were never
@@ -637,6 +659,7 @@ the next ask lands.
 
 `follow.rs` has a followed repository: a merge recorded once, over a restart and each write
 that fails, and asks, overrides and a line set in the middle of an attempt that move nothing.
+`byhand.rs` has merges by hand on a served one, and the lander's own landing beside them.
 
 `tests/integration/matrix.rs` does so for the kit and the contracts, with three units on two
 systems. `checks.sh` plays `hgl-ai-checks`. One result is withheld, one is of another
@@ -702,10 +725,9 @@ both refs before the next holder reconciles the missed push.
   does that of a landed one if its delete fails or the lander stops before it.
 - Revocations come from `landing.revoked`. A revoked signoff's effect on a
   landing already judged is #2972.
-- Not done: `land check`, and `evt.lander.landed` for a merge made by hand on a served
-  repository.
-- A merge on a followed repository whose event is gone from EVT before the lander read it is
-  not recorded. The log names the places.
+- Not done: `land check`.
+- A merge by another lander or by hand whose event is gone from EVT before the lander read it
+  is not recorded. The log names the places.
 - Paths outside configured prefixes currently contribute tier 2 (#2924).
   Recorded origins, new sensitive files and `tier3_new_exceptions` still need
   the rest of v2's path checks (#2929). A tier 2 waiver can be wrong for those files.

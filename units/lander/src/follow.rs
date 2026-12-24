@@ -1,11 +1,12 @@
-//! A repository that v3 follows and does not serve (hgl-ai#3111): another
-//! lander moves its `main`. This one only fetches from it, and records each
-//! merge that Forge tells of as `evt.lander.landed` with the mark `followed`.
+//! Merges that this lander did not make. It only fetches, and records each one
+//! that Forge tells of as `evt.lander.landed`. On a repository that v3 follows
+//! and does not serve (hgl-ai#3111) another lander moves `main`: the mark is
+//! `followed`. On a served one a person merged by hand (hgl-ai#4328): `owner`.
 use crate::{
     git::{GitWorkspace, full_head},
     journal::{GateUnit, landed_id},
-    landing::{MAIN, Remotes},
-    queue, required, schema,
+    landing::{MAIN, Remotes, made_here},
+    plan, queue, required, schema,
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Draft, EventStep, Hub, Message, Place, Time, hub};
@@ -18,6 +19,45 @@ const LANDED: &str = "evt.lander.landed";
 
 /// How many recorded `main`s are kept, for merges that Forge tells of late.
 const MAINS: usize = 32;
+
+/// How many events one look at a served repository reads, so that the first one,
+/// from the start of EVT, holds up no landing.
+const STEPS: usize = 1000;
+
+/// Whose merges are recorded.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum By {
+    /// Another lander's, on a followed repository.
+    Followed,
+    /// A person's, on a served one.
+    Owner,
+}
+
+impl By {
+    fn mark(self) -> &'static str {
+        match self {
+            Self::Followed => "followed",
+            Self::Owner => "owner",
+        }
+    }
+
+    fn key(self, repo: &str) -> Result<String> {
+        let name = match self {
+            Self::Followed => "follow",
+            Self::Owner => "byhand",
+        };
+        Ok(format!("doc.lander.{name}.{}", queue::token(repo)?))
+    }
+}
+
+/// What a look leaves to its caller.
+#[derive(Debug, Default)]
+pub(crate) struct Looked {
+    /// There are events that it has not read.
+    pub more: bool,
+    /// It recorded a merge that is no longer the newest `main`.
+    pub late: bool,
+}
 
 /// The answer to a land ask and to an override.
 pub(crate) const REFUSED: &str = "another lander lands this repository: the landing settings say \
@@ -38,10 +78,6 @@ struct Cursor {
     mains: Vec<String>,
 }
 
-fn key(repo: &str) -> Result<String> {
-    Ok(format!("doc.lander.follow.{}", queue::token(repo)?))
-}
-
 fn dispatch_key(repo: &str) -> Result<String> {
     Ok(format!("doc.lander.dispatch.{}", queue::token(repo)?))
 }
@@ -49,7 +85,7 @@ fn dispatch_key(repo: &str) -> Result<String> {
 /// The repository is served. What is merged from now on is no other lander's,
 /// also if it is followed again later.
 pub(crate) async fn end(hub: &dyn Hub, repo: &str) -> Result<()> {
-    let key = key(repo)?;
+    let key = By::Followed.key(repo)?;
     if let Some(doc) = hub.doc_get(&key).await? {
         hub.doc_delete(&key, doc.revision).await?;
     }
@@ -58,10 +94,17 @@ pub(crate) async fn end(hub: &dyn Hub, repo: &str) -> Result<()> {
 
 /// Record each merge since the last look, in the order of the events. The
 /// place is saved after the event, whose id is of the merge: one that was
-/// recorded before an interruption is found under it.
-pub(crate) async fn look(hub: &dyn Hub, remotes: &Remotes, file: &Value, repo: &str) -> Result<()> {
+/// recorded before an interruption is found under it. A look at a served
+/// repository ends after one new merge or [STEPS] events.
+pub(crate) async fn look(
+    hub: &dyn Hub,
+    remotes: &Remotes,
+    file: &Value,
+    repo: &str,
+    by: By,
+) -> Result<Looked> {
     let evt = hub.stream_state("evt.>").await?;
-    let key = key(repo)?;
+    let key = by.key(repo)?;
     let (mut cursor, mut revision) = match hub.doc_get(&key).await? {
         Some(doc) => {
             let cursor =
@@ -70,8 +113,8 @@ pub(crate) async fn look(hub: &dyn Hub, remotes: &Remotes, file: &Value, repo: &
         }
         None => {
             // Where this lander served the repository, the merges so far are its
-            // own or the owner's.
-            let served = hub.doc_get(&dispatch_key(repo)?).await?.is_some();
+            // own or the owner's. Those are read from the start of EVT.
+            let served = by == By::Followed && hub.doc_get(&dispatch_key(repo)?).await?.is_some();
             let cursor = Cursor {
                 made: evt.created,
                 through: if served { evt.last } else { 0 },
@@ -87,20 +130,33 @@ pub(crate) async fn look(hub: &dyn Hub, remotes: &Remotes, file: &Value, repo: &
     let pulls = [PULLS.to_owned()];
     let tail = Place::new(hub::EVENTS, evt.last);
     let mut at = Place::new(hub::EVENTS, cursor.through);
+    let mut looked = Looked::default();
+    let mut steps = 0;
     loop {
+        if by == By::Owner && steps == STEPS {
+            looked.more = true;
+            break;
+        }
+        steps += 1;
         let step = hub.event_next(&pulls, &at, &tail).await?;
         let Some(place) = step.place().cloned() else {
             break;
         };
         match step {
             EventStep::Event(m) if is_merge(&m, repo) => {
-                let main = record(hub, remotes, file, &m, &cursor.mains).await?;
+                let Recorded { main, new, late } =
+                    record(hub, remotes, file, &m, &cursor.mains, by).await?;
                 cursor.mains.retain(|known| *known != main);
                 cursor.mains.push(main);
                 let old = cursor.mains.len().saturating_sub(MAINS);
                 cursor.mains.drain(..old);
                 cursor.through = place.seq;
                 revision = hub.doc_update(&key, json!(cursor), revision).await?;
+                looked.late |= late;
+                if by == By::Owner && new {
+                    looked.more = place.seq < tail.seq;
+                    return Ok(looked);
+                }
             }
             EventStep::Gap { first, last } => {
                 let (first, last) = (first.seq, last.seq);
@@ -121,7 +177,7 @@ pub(crate) async fn look(hub: &dyn Hub, remotes: &Remotes, file: &Value, repo: &
         cursor.through = at.seq;
         hub.doc_update(&key, json!(cursor), revision).await?;
     }
-    Ok(())
+    Ok(looked)
 }
 
 /// Forge tells only of merges into `main` this way.
@@ -144,7 +200,17 @@ fn is_merge(m: &Message, repo: &str) -> bool {
     whole
 }
 
-/// State one merge, unless it is stated. Returns the `main` that it left.
+/// One merge, after [record].
+struct Recorded {
+    /// The `main` that it left.
+    main: String,
+    /// It was not stated before.
+    new: bool,
+    /// It is stated now, and `main` has moved on since.
+    late: bool,
+}
+
+/// State one merge, unless it is stated or, on a served repository, this lander's.
 /// `mains`: `main` after each of the merges recorded before it.
 async fn record(
     hub: &dyn Hub,
@@ -152,7 +218,8 @@ async fn record(
     file: &Value,
     m: &Message,
     mains: &[String],
-) -> Result<String> {
+    by: By,
+) -> Result<Recorded> {
     let about = m.env.about.as_ref().context("missing merge target")?;
     let repo = about.repo.as_deref().context("missing repository")?;
     let pr = about.pr.context("missing pull request")?;
@@ -161,12 +228,19 @@ async fn record(
     let (merge, main) = (sha("merge_commit")?, sha("resulting_main")?);
     let id = landed_id(repo, pr, merge);
     if stated(hub, &id, merge).await? {
-        return Ok(main.into());
+        return Ok(Recorded {
+            main: main.into(),
+            new: false,
+            late: false,
+        });
     }
+    let way = match by {
+        By::Followed => ": serve the repository again until it is",
+        By::Owner => "",
+    };
     ensure!(
         !own_push(hub, repo, merge).await?,
-        "#{pr} is on main by this lander's own push, which is not settled: serve the repository \
-         again until it is"
+        "#{pr} is on main by this lander's own push, which is not settled{way}"
     );
     let ws = &remotes.ws;
     let now = ws.fetch_ref_history(&remotes.forge, MAIN, "refs/hgl/main");
@@ -175,21 +249,37 @@ async fn record(
         ws.is_ancestor(main, &now).await?,
         "the merge of #{pr} is not on main: {main}"
     );
+    // Its event is gone from EVT, or an operator set the attempt aside as missed.
+    if by == By::Owner && made_here(ws, merge).await? {
+        tracing::warn!(repo, pr, merge, "a merge by the lander has no landed event");
+        return Ok(Recorded {
+            main: main.into(),
+            new: true,
+            late: false,
+        });
+    }
+    let late = by == By::Owner && main != now;
     let (base, previous) = before(ws, main, head, mains).await?;
     let paths = paths(ws, &base, main).await?;
     let mut units = required::touched(ws, file, repo, main, &paths).await?;
+    if late {
+        // A reader takes the last landing stated for the newest. A unit that has
+        // changed since would go back to this version.
+        let since = plan::units(&self::paths(ws, main, &now).await?);
+        units.retain(|unit| !since.contains(&unit.unit));
+    }
     let body = |units: &[GateUnit]| {
         let mut body = json!({
             "merge": {"merge_commit": merge, "resulting_main": main},
             "units": units,
-            "mark": "followed"
+            "mark": by.mark()
         });
         if previous {
             body["merge"]["previous_main"] = json!(base);
         }
         body
     };
-    // Its manifest is another lander's to judge. One that cannot be named does
+    // No gate of this lander judged its manifest. One that cannot be named does
     // not hold up the others.
     units.retain(|unit| {
         let named = schema::accepts("evt.lander.landed.v1", &body(std::slice::from_ref(unit)));
@@ -215,7 +305,11 @@ async fn record(
     if hub.publish(event).await?.duplicate {
         ensure!(stated(hub, &id, merge).await?, "lost event {id}");
     }
-    Ok(main.into())
+    Ok(Recorded {
+        main: main.into(),
+        new: true,
+        late,
+    })
 }
 
 /// Whether the merge is recorded, with whatever mark: a landing of this lander
@@ -274,7 +368,7 @@ async fn before(
     Ok((first.clone(), false))
 }
 
-/// The paths that differ, a rename by both names. Another lander let them in, so
+/// The paths that differ, a rename by both names. No gate of ours let them in, so
 /// one that is not UTF-8 is read as far as it can be: its unit still shows.
 async fn paths(ws: &GitWorkspace, base: &str, main: &str) -> Result<BTreeSet<String>> {
     let args = [

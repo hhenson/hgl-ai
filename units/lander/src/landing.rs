@@ -41,6 +41,15 @@ fn lander_identity() -> CommitIdentity {
         email: "lander@hgl-ai.invalid".into(),
     }
 }
+
+/// Whether the lander committed this merge. Nobody else has its address.
+pub(crate) async fn made_here(ws: &GitWorkspace, merge: &str) -> Result<bool> {
+    ensure!(full_head(merge), "invalid merge commit");
+    let args = ["show", "-s", "--format=%ce", merge];
+    let by = ws.run_checked(&args, None, None).await?;
+    Ok(by.trim() == lander_identity().email)
+}
+
 pub(crate) fn pull_ref(number: u64) -> String {
     format!("refs/pull/{number}/head")
 }
