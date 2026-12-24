@@ -35,7 +35,7 @@ pub fn valid_nonce(nonce: &str) -> bool {
 
 /// The slice this process's caps join: [`SLICE_ENV`](crate::SLICE_ENV) (a turn's), else
 /// `app.slice`, where `systemd-run --user` puts them by default.
-fn parent_slice() -> String {
+pub(crate) fn parent_slice() -> String {
     std::env::var(crate::SLICE_ENV)
         .ok()
         .filter(|s| crate::valid_slice(s))
