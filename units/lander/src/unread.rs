@@ -10,12 +10,10 @@ use std::sync::Mutex;
 const OWN: &str = "doc.lander.";
 const KEPT: &str = "doc.lander.unread.";
 
-/// Whether the hub answered, and what it holds is the fault.
+/// Whether what the hub holds was read, and is the fault. Any error of the hub is none: the
+/// kit gives a failed read and bytes that are not JSON as the same one.
 pub(crate) fn is_unreadable(e: &anyhow::Error) -> bool {
-    matches!(
-        e.downcast_ref::<HubError>(),
-        None | Some(HubError::Invalid(_))
-    )
+    !e.is::<HubError>()
 }
 
 /// Keep the value whole, under a name of its own content: a repair that was interrupted

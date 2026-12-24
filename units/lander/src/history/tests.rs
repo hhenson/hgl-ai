@@ -1,4 +1,5 @@
 use super::*;
+use futures::StreamExt;
 use hgl_ai_kit::{About, Draft, hub::memory::MemoryHub};
 
 const BIG: usize = 1 << 20;
@@ -665,14 +666,23 @@ async fn spoil(hub: &MemoryHub, name: &str, change: impl FnOnce(&mut Value)) {
 /// Places 1, 3 and 5 are facts of pull request 1, the others of no kind that counts.
 /// The hub no longer has the first two.
 async fn aged(hub: &MemoryHub) -> History {
+    aged_after(hub, 0).await
+}
+
+/// [aged], where EVT held so many of them before the lander first ran.
+async fn aged_after(hub: &MemoryHub, early: usize) -> History {
+    let kinds = ["evt.forge.pr", "evt.forge.other"].into_iter().cycle();
+    let mut kinds = kinds.take(5);
+    let mut all = Vec::new();
+    for kind in kinds.by_ref().take(early) {
+        all.push(event(hub, kind, 1).await);
+    }
     let mut h = load(hub).await;
-    for seq in 1..=5 {
-        let kind = match seq % 2 {
-            1 => "evt.forge.pr",
-            _ => "evt.forge.other",
-        };
-        let m = event(hub, kind, 1).await;
-        h.take(&m, 1).await.unwrap();
+    for kind in kinds {
+        all.push(event(hub, kind, 1).await);
+    }
+    for m in &all {
+        h.take(m, 1).await.unwrap();
     }
     for seq in 1..=2 {
         hub.remove(&Place::new(hub::EVENTS, seq));
@@ -869,4 +879,86 @@ async fn no_page_of_an_evt_that_is_gone_counts_in_a_head_made_anew() {
     assert_eq!(h.head.indexed, LISTED as u64);
     let mut h = load(&hub).await;
     assert_eq!(seen(&mut h, 2).await.0, (1..=count + 1).collect::<Vec<_>>());
+}
+
+/// The old head had read the places that are missing now. While no fact is lost with it,
+/// they held none, and a later change still lands.
+#[tokio::test]
+async fn the_time_of_the_seat_documents_holds_for_places_that_the_old_head_had_read() {
+    for (lost_page, holds) in [(None, true), (Some(1), true), (Some(0), false)] {
+        let (hub, _) = MemoryHub::scripted();
+        let old = aged_after(&hub, 2).await;
+        let seats = old.lost().is_none().then_some(old.head.seats).flatten();
+        let seats = seats.unwrap();
+        assert_eq!(seats.after, 2);
+        match lost_page {
+            None => spoil(&hub, HEAD, |head| head["pages"] = json!(1)).await,
+            Some(at) => {
+                let name = format!("{PAGES}{}", old.head.pages[at]);
+                spoil(&hub, &name, |page| page["facts"] = json!(1)).await;
+            }
+        }
+        let h = load(&hub).await;
+        assert!(h.mended().is_some());
+        let lost = h.lost().unwrap();
+        assert_eq!(*lost.ranges[0].start() == 2, holds);
+        let want = holds.then_some(seats.made);
+        assert_eq!(lost.seats, want, "{lost_page:?}");
+        // A later start and a later repair say the same.
+        assert_eq!(load(&hub).await.lost().unwrap().seats, want);
+        spoil(&hub, HEAD, |head| head["pages"] = json!(1)).await;
+        assert_eq!(load(&hub).await.lost().unwrap().seats, want);
+    }
+}
+
+#[tokio::test]
+async fn a_repair_that_stops_after_it_named_the_old_pages_ends_the_same() {
+    let (hub, _) = MemoryHub::scripted();
+    let old = aged(&hub).await;
+    spoil(&hub, HEAD, |head| head["made"] = json!(1)).await;
+    hub.cut(HEAD, 0);
+    let own = Arc::new(hub.connect("lander"));
+    assert!(History::open(own.clone()).await.is_err());
+    // As if it had stopped before it wrote any new page.
+    for name in own.doc_keys(PAGES).await.unwrap() {
+        if !old.head.pages.iter().any(|id| name.ends_with(id)) {
+            let revision = own.doc_get(&name).await.unwrap().unwrap().revision;
+            own.doc_delete(&name, revision).await.unwrap();
+        }
+    }
+    let mut h = load(&hub).await;
+    assert_eq!((h.head.before, h.head.seats), (None, old.head.seats));
+    assert_eq!(h.missing(), [(1, 2)]);
+    assert_eq!(seen(&mut h, 1).await.0, [3, 5]);
+}
+
+/// No page tells of the copy, but the hub knows what the lander acknowledged.
+#[tokio::test]
+async fn a_lost_head_without_a_page_is_no_first_start() {
+    for acknowledged in [false, true] {
+        let (hub, _) = MemoryHub::scripted();
+        event(&hub, "evt.forge.other", 1).await;
+        let own = hub.connect("lander");
+        let all = ["evt.>".to_owned()];
+        let mut given = own.consume("lander", &all).await.unwrap();
+        let first = given.next().await.unwrap().unwrap();
+        if acknowledged {
+            first.ack().await.unwrap();
+        }
+        let h = load(&hub).await;
+        assert_eq!(h.mended().is_some(), acknowledged);
+        assert_eq!(h.through(), u64::from(acknowledged));
+        assert_eq!(h.head.seats.is_some(), !acknowledged);
+    }
+}
+
+/// The kit gives a failed read as [HubError::Invalid] too.
+#[test]
+fn an_error_of_the_hub_rebuilds_nothing() {
+    let failed = anyhow::Error::from(HubError::Invalid("reading failed".into()));
+    assert!(!unread::is_unreadable(&failed));
+    assert!(!unread::is_unreadable(&failed.context("a page")));
+    assert!(unread::is_unreadable(&anyhow::anyhow!(
+        "invalid evidence head"
+    )));
 }

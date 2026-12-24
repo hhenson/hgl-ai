@@ -1,6 +1,7 @@
 //! A saved document of the lander that cannot be read (hgl-ai#4478): it keeps the old
 //! value, rebuilds the document and goes on.
 use super::follow::{merged, recorded, told};
+use super::loss::{is_turn, keep_worker, start};
 use super::repository::with_text;
 use super::skip::{COMMAND, SKIPPED, astray, shown, skip};
 use super::*;
@@ -34,22 +35,42 @@ fn passed(hub: &MemoryHub, merge: &str) -> bool {
     last.is_some_and(|w| w.value["mains"][0] == merge || w.value["mains"][1] == merge)
 }
 
+/// EVT held events before the lander first ran, and no longer has them.
 #[tokio::test]
 async fn a_change_lands_after_the_evidence_head_could_not_be_read() -> Result<()> {
     let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
-    let facts = fleet.facts().await?;
+    let mut gone = Vec::new();
+    for _ in 0..2 {
+        let filler = Draft::new("evt.coordinator.decision", json!({}));
+        gone.push(fleet.hub("coordinator").publish(filler).await?.place);
+    }
+    let mut facts = fleet.facts().await?;
+    keep_worker(&fleet, &facts).await?;
+    let at = facts.iter().position(is_turn).unwrap();
+    facts.insert(at, start(&facts));
     let (lander, mut running) = fleet.start(fleet.site()).await?;
     fleet.publish(&facts).await?;
-    running.wait(|s| s.handled.len() >= facts.len()).await;
+    running
+        .wait(|s| s.handled.len() >= gone.len() + facts.len())
+        .await;
     running.stop().await?;
     drop(lander);
     fleet.clock.advance(seconds(600));
     let doc = fleet.hub("lander").doc_get(EVIDENCE).await?.unwrap();
+    for place in &gone {
+        hub.remove(place);
+    }
     let mut old = doc.value;
+    assert!(old["seats"]["after"].as_u64() >= Some(2));
     old["pages"] = json!("unreadable");
     spoil(&fleet, EVIDENCE, &old).await?;
     let (lander, running) = fleet.start(fleet.site()).await?;
     rebuilt(&fleet, EVIDENCE, &old).await?;
+    let shown = health(&fleet).await?;
+    assert!(
+        shown.contains("EVT 1 to 2 is lost: a change lands only"),
+        "{shown}"
+    );
     fleet.ask("coordinator", fleet.landing()).await?;
     retried(&fleet, &lander, &hub, &idle, landed).await;
     let merge = stated(&hub, LANDED)[0].body["merge"]["merge_commit"].clone();

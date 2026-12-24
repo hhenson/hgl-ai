@@ -127,7 +127,7 @@ of another way, line 8 names none. `drop` stands for
 | EVT was made again | the health check `evidence` | it starts again by itself |
 | `doc.lander.dispatch` cannot be read | the health check `landing` | **none yet**: a rewrite of it needs a contract (#4370, #4371) |
 | `doc.lander.evidence` or a page that it names, `doc.lander.visits`, `doc.lander.byhand` or `doc.lander.skipped` cannot be read | the health check `documents` | none needed: the lander [rebuilds it](#a-saved-document-that-cannot-be-read) and goes on. What no longer counts is supplied again, or `merge` |
-| One of those is not JSON at all | the health check `landing`, or no start | **none yet**: the kit gives neither its bytes nor its revision |
+| One of those, a page too, is not JSON at all | the health check `landing`, or no start | **none yet**: the kit gives neither its bytes nor its revision, and the same error as for a failed read, after which nothing is rebuilt |
 | The landing file cannot be read, does not name the sender, or says `followed` | the refusal | none: it is the owner's alone |
 
 ### An override that merges
@@ -375,8 +375,14 @@ The evidence head:
   The other pages are named by `doc.lander.evidence.before.pages-<digest>`, so that none counts
   later. If `made` cannot be read and the pages do not show that EVT is the same, it counts as
   made again.
-- **`seats`**, the time of the bridge's stream, stays if it reads and is never read anew. Without
-  it nothing lands past a loss but by `merge`.
+- **`seats`**, the time of the bridge's stream, stays if it reads and is never read anew. It
+  speaks for places from before it was saved only if the old head had read them and each fact
+  that the old head counted is found again. Else, as where a page is lost whose places EVT no
+  longer has, or `made` cannot be read, a loss of such places is never got past: nothing lands
+  but by `merge`.
+- A head that is gone is told from a first start by the other evidence documents, or by the
+  events that the hub has as acknowledged by the lander. Without a page it counts as an EVT made
+  again.
 - A start that rebuilds the head reads all of EVT first, one event at a time.
 
 ### Which gate
@@ -925,7 +931,8 @@ both refs before the next holder reconciles the missed push.
 
   A range lost later stops only the changes that it can be about ([above](#a-loss)).
   An evidence head that is unreadable or gone is [made anew](#a-saved-document-that-cannot-be-read).
-  Where the saved time of the bridge's stream is lost with it, nothing lands past a loss but
-  by `merge`.
+  Where the saved time of the bridge's stream is lost with it, or facts are lost and EVT no
+  longer has the places from before that time was saved, nothing lands past the loss but by
+  `merge`.
 - Nothing writes the risk document yet (#3275). Until then every ask waits at
   line 1.

@@ -70,7 +70,7 @@ impl Request {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Pending {
     request: Request,
     wait: Value,
@@ -78,7 +78,7 @@ struct Pending {
     place: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Build {
     // Tester reports the handed-off ID. Fresh replaces the original work.
     id: String,
@@ -103,7 +103,7 @@ fn retry_wait(e: &Event) -> Value {
 // result may be published before its predecessors. Preserve every verdict
 // until explicit replacement evidence accounts for it, even if another
 // unlinked verdict arrived later.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Release {
     verdicts: BTreeMap<String, RunStart>,
     replaced: BTreeSet<String>,
@@ -111,7 +111,7 @@ struct Release {
     retry: Option<Stopped>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct RunStart {
     tester: String,
     stamp: String,
@@ -129,7 +129,7 @@ impl RunStart {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Stopped {
     wait: Value,
     start: RunStart,
@@ -212,7 +212,7 @@ impl Release {
 
 // Either producer can publish a not-run after its retry has finished.
 // Keep judged work past settlement so only a fresh replacement can reopen it.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Attempts {
     build: Option<Build>,
     replaced: BTreeSet<String>,
@@ -277,7 +277,7 @@ impl Attempts {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct TestRun {
     seat: Option<String>,
     task: Option<Task>,
@@ -285,7 +285,7 @@ struct TestRun {
     build: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct TestAdmission {
     seat: String,
     place: u64,
@@ -304,7 +304,7 @@ impl TestRun {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Requests {
     by_seat: BTreeMap<String, Vec<Pending>>,
     #[serde(with = "saved::pairs")]

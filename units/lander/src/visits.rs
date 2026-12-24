@@ -27,20 +27,36 @@ struct Seen {
     first: bool,
 }
 
+/// Rows were lost, and EVT had come this far then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Unsure {
+    made: Time,
+    after: u64,
+}
+
+impl Unsure {
+    fn at(evt: &StreamState) -> Self {
+        Self {
+            made: evt.created,
+            after: evt.last,
+        }
+    }
+}
+
 pub struct Visits {
     hub: Arc<dyn Hub>,
     name: String,
     seen: BTreeMap<u64, Seen>,
-    /// The EVT tail when rows were lost. Until the lander has looked at every pull request
-    /// told of by then, one without a row can have had an earlier visit.
-    unsure: Option<u64>,
+    /// Until the lander has looked at every pull request told of by then, one without a row
+    /// can have had an earlier visit.
+    unsure: Option<Unsure>,
     revision: Option<Revision>,
     /// What the health check says of a document that was rebuilt.
     mended: Option<String>,
 }
 
 /// The document's rows and its `unsure`. `None`: a part of it cannot be read.
-fn whole(value: &Value) -> Option<(BTreeMap<u64, Seen>, Option<u64>)> {
+fn whole(value: &Value) -> Option<(BTreeMap<u64, Seen>, Option<Unsure>)> {
     let seen = serde_json::from_value(value["seen"].clone()).ok()?;
     let unsure = serde_json::from_value(value["unsure"].clone()).ok()?;
     Some((seen, unsure))
@@ -68,7 +84,7 @@ impl Visits {
             return Ok(visits);
         }
         let kept = unread::keep(visits.hub.as_ref(), &doc).await?;
-        visits.unsure = Some(visits.evt().await?.last);
+        visits.unsure = Some(Unsure::at(&visits.evt().await?));
         let rows = doc.value["seen"].as_object().into_iter().flatten();
         let seen: BTreeMap<u64, Seen> = rows
             .filter_map(|(pr, row)| {
@@ -90,13 +106,20 @@ impl Visits {
     }
 
     /// Each open pull request that EVT told of up to `through` has its visit now. One that
-    /// comes later is new.
+    /// comes later is new. In an EVT made again since the place is another: its tail of now.
     pub async fn sure(&mut self, through: u64) -> Result<()> {
-        if self.unsure.is_some_and(|at| at <= through) {
+        let Some(at) = self.unsure else {
+            return Ok(());
+        };
+        let evt = self.evt().await?;
+        if at.made != evt.created {
+            self.unsure = Some(Unsure::at(&evt));
+        } else if at.after <= through {
             self.unsure = None;
-            self.save(self.seen.clone()).await?;
+        } else {
+            return Ok(());
         }
-        Ok(())
+        Ok(self.save(self.seen.clone()).await?)
     }
 
     /// The EVT of now: when it was made, and its last place.

@@ -203,11 +203,36 @@ async fn of_unreadable_visits_the_rows_that_read_stay_and_the_others_are_noted_a
     assert_eq!(visits.began(13), Some(4));
     // One from after all those were looked at is new.
     visits.sure(2).await?;
-    assert_eq!(visits.unsure, Some(3));
+    assert_eq!(visits.unsure.unwrap().after, 3);
     visits.sure(3).await?;
     let mut visits = Visits::load(lander, "demo").await?;
     let place = event(&hub, 14, "pull-request-opened").await?.place.seq;
     visits.note(14, "a", place).await?;
     assert_eq!((visits.began(13), visits.began(14)), (Some(4), Some(0)));
+    Ok(())
+}
+
+/// Its places are lower ones, so the old place says nothing.
+#[tokio::test(start_paused = true)]
+async fn lost_visits_hold_up_no_new_pull_request_in_an_evt_made_again() -> Result<()> {
+    let name = "doc.lander.visits.demo";
+    let (hub, _) = MemoryHub::scripted();
+    let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+    for _ in 0..5 {
+        event(&hub, 12, "pull-request-edited").await?;
+    }
+    lander.doc_create(name, json!({"seen":1})).await?;
+    let mut visits = Visits::load(lander.clone(), "demo").await?;
+    assert_eq!(visits.unsure.unwrap().after, 5);
+    hub.remake_stream("EVT");
+    event(&hub, 12, "pull-request-read").await?;
+    visits.sure(1).await?;
+    let mut visits = Visits::load(lander, "demo").await?;
+    assert_eq!(visits.unsure.unwrap().after, 1);
+    visits.note(12, "a", 1).await?;
+    visits.sure(1).await?;
+    event(&hub, 13, "pull-request-opened").await?;
+    visits.note(13, "a", 2).await?;
+    assert_eq!((visits.began(12), visits.began(13)), (Some(2), Some(0)));
     Ok(())
 }

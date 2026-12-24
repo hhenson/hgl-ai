@@ -15,7 +15,7 @@ use crate::{
     visits::{Name, Pull},
 };
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{Hub, HubError, Message, Place, Revision, Time, hub};
+use hgl_ai_kit::{EventStep, Hub, HubError, Message, Place, Revision, Time, hub};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -178,6 +178,10 @@ pub(crate) struct Seats {
     /// The EVT tail, read after that time. It says nothing of a loss that
     /// begins earlier: the bridge's stream can have been another one then.
     after: u64,
+    /// A head made anew misses places up to `after` that the old one had read, and lost no
+    /// fact. So nothing that such a place held can be about a change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    read: bool,
 }
 
 /// The copy that this one follows, of an EVT that is gone.
@@ -248,7 +252,7 @@ impl Head {
     fn seats(&self) -> Option<Time> {
         let seats = self.seats?;
         let later = self.missing.iter().all(|(a, _)| *a > seats.after);
-        later.then_some(seats.made)
+        (later || seats.read).then_some(seats.made)
     }
 
     /// The first head of a copy of the EVT made at `made`, which follows this
@@ -258,7 +262,11 @@ impl Head {
         let read = self.seats.is_some_and(|s| self.through >= s.after);
         let seats = self.seats().filter(|_| read);
         Self {
-            seats: seats.map(|made| Seats { made, after: 0 }),
+            seats: seats.map(|made| Seats {
+                made,
+                after: 0,
+                read: false,
+            }),
             before: Some(Before {
                 made: self.made,
                 through: self.through,
@@ -327,6 +335,7 @@ pub(crate) async fn seats(hub: &dyn Hub, made: Time) -> Option<Seats> {
         Ok::<_, HubError>((evt.created == made).then_some(Seats {
             made: seats.created,
             after: evt.last,
+            read: false,
         }))
     };
     read.await.unwrap_or_else(|e| {
@@ -350,6 +359,26 @@ async fn keep(hub: &dyn Hub, made: Time, head: Value) -> Result<()> {
         created => _ = created?,
     }
     Ok(())
+}
+
+/// Whether this lander has read EVT before, where its evidence has no head.
+async fn begun(hub: &dyn Hub) -> Result<bool> {
+    if !hub.doc_keys(&format!("{HEAD}.")).await?.is_empty() {
+        return Ok(true);
+    }
+    let (all, tail) = (["evt.>".to_owned()], hub.events_tail().await?);
+    let mut at = Place::new(hub::EVENTS, 0);
+    loop {
+        let step = hub.event_next(&all, &at, &tail).await?;
+        let Some(place) = step.place() else {
+            return Ok(false);
+        };
+        if !matches!(step, EventStep::Gap { .. }) {
+            // The kit reads the events under the name of the unit.
+            return Ok(hub.settled("lander", "lander", place).await?);
+        }
+        at = place.clone();
+    }
 }
 
 pub struct History {
@@ -405,8 +434,8 @@ impl History {
     pub async fn open(hub: Arc<dyn Hub>) -> Result<Self> {
         let written = match hub.doc_get(HEAD).await? {
             None => {
-                if !hub.doc_keys(PAGES).await?.is_empty() {
-                    // Only its head is lost.
+                if begun(hub.as_ref()).await? {
+                    // The head is lost, and what was acknowledged does not come again.
                     return Self::reload(hub).await;
                 }
                 let made = evt_made(hub.as_ref()).await?;
