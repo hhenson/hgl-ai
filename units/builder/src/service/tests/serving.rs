@@ -156,6 +156,41 @@ async fn a_handover_ends_while_a_build_waits_for_a_queued_fresh_build() {
     assert_eq!(follower["reused"]["from"], THIRD);
 }
 
+/// hgl-ai#4399: a builder that starts with an empty disk knows from the hub's records what
+/// the steps of former builds used.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_step_reserves_what_the_records_show_after_a_start() {
+    const MIB: u64 = 1 << 20;
+    let mut site = Site::with("[[step]]\nname='lint'\nrun='true'\n", |r| {
+        r.step_reserve_gib = Some(0);
+        r.step_unmeasured_gib = Some(1);
+    })
+    .await;
+    let lint = |row: &Value| {
+        assert_eq!(row["status"], "pass", "{row}");
+        let steps = row["steps"].as_array().unwrap();
+        steps.iter().find(|s| s["name"] == "lint").unwrap().clone()
+    };
+    site.submit(FIRST).await;
+    let first = lint(&site.ended(FIRST).await);
+    assert_eq!(first["reserved_bytes"], 1024 * MIB, "{first}");
+    // As the cap double says of each step.
+    assert_eq!(first["peak_bytes"], 64 * MIB);
+    site.worker.drained().await;
+
+    fs::remove_file(site.fixture.lane.cfg.root.join("ledger/.peaks")).unwrap();
+    site.worker = Worker::new(Lane::new(site.fixture.lane.cfg.clone()).await.unwrap());
+    site.worker.shows.send_replace(Some(1));
+    site.worker.reconcile_runs(site.h.clone()).await.unwrap();
+    let mut fresh = site.ask(SECOND);
+    fresh["replaces"] = FIRST.into();
+    site.worker.submit(site.h.clone(), fresh).await.unwrap();
+    let second = lint(&site.ended(SECOND).await);
+    assert_eq!(second["reserved_bytes"], (64 + 256) * MIB, "{second}");
+    site.worker.drained().await;
+}
+
 /// hgl-ai#3847: the worker asked again while the host was not well, and got a copy of the
 /// failure. It waits for an answer to that ask.
 #[tokio::test(start_paused = true)]
