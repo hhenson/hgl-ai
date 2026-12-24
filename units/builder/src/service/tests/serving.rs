@@ -244,7 +244,7 @@ async fn a_handover_through_serve_keeps_one_root_and_one_ledger() {
     // The pool of another lane on that root. It gives all of its memory only to a step
     // that is alone.
     let pool = site.worker.lane.pool().unwrap().clone();
-    let incoming = tokio::task::spawn_blocking(move || {
+    let mut incoming = tokio::task::spawn_blocking(move || {
         let wait = crate::exec::ResourceWait::unbounded("the test", &Cancel::default());
         let (_, all) = pool.figures();
         let admitted = pool.build().provision(all, &wait, &mut |_| ());
@@ -253,9 +253,9 @@ async fn a_handover_through_serve_keeps_one_root_and_one_ledger() {
     let pool = site.worker.lane.pool().unwrap();
     tokio::select! {
         ended = &mut outgoing => panic!("{:?}", ended.err()),
+        early = &mut incoming => panic!("not held back by the running step: {early:?}"),
         () = pool.blocked.notified() => {}
     }
-    assert!(!incoming.is_finished());
 
     go.write_all(b"go\n").unwrap();
     outgoing.await.unwrap();
