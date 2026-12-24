@@ -14,6 +14,23 @@ impl Trees {
         let but = self
             .but_unedited(&self.checkout, &behind)
             .map_err(refusal)?;
+        self.check_pushed(task, head, &but).await
+    }
+
+    /// [`Self::check_ready`] for a pin updater. Its commit moves a pin and leaves the
+    /// submodule's directory where it was, so what one holds is no change here.
+    pub async fn check_pins(&self, task: &TaskFile, head: &str) -> Result<(), String> {
+        let but = ["--ignore-submodules=all".to_owned()];
+        self.check_pushed(task, head, &but).await
+    }
+
+    /// `but` is what `git status` passes over.
+    async fn check_pushed(
+        &self,
+        task: &TaskFile,
+        head: &str,
+        but: &[String],
+    ) -> Result<(), String> {
         require_pushed(task.branch.as_deref(), head, |mut args| {
             if args[0] == "status" {
                 args.extend(but.iter().cloned());

@@ -371,3 +371,146 @@ async fn a_note_still_owed_for_replaced_work_is_withheld_after_a_restart() {
         assert_eq!(run["status"], "pass", "{run}");
     }
 }
+
+/// Replace the verdict of the run `GATE_RUN` by a new run.
+async fn fresh(p: &mut Player, service: &mut Running) {
+    let mut ov = fixture(p, "override.tester.v2", "fresh.json");
+    ov["body"]["item"]["id"] = GATE_RUN.into();
+    let reply = ask(p, service, "override.tester.v2", &ov).await;
+    assert_eq!(reply, Reply::done());
+}
+
+/// The run `GATE_RUN` passed, and the one that replaced it gave the only verdict.
+async fn check_only_successor(p: &Player) {
+    let h = p.connect("tester");
+    let name = format!("doc.tester.run.{GATE_RUN}");
+    let mut old = h.doc_watch(&name).await.unwrap();
+    let old = until(&mut old, |r| r["published"] == true).await;
+    assert_eq!(old["status"], "pass", "{old}");
+    let reason = old["reason"].as_str().unwrap();
+    assert!(reason.starts_with("withheld: the test run is"), "{reason}");
+    let verdicts = events(p, "evt.tester.verdict");
+    assert_eq!(verdicts.len(), 1, "{verdicts:?}");
+    assert_eq!(verdicts[0].body["id"], old["replaced"]["by"]);
+    assert_eq!(verdicts[0].body["replaces"], GATE_RUN);
+    assert_eq!(verdicts[0].body["status"], "pass");
+    assert!(events(p, "evt.tester.not_run").is_empty());
+}
+
+/// Its verdict is still owed when `fresh` replaces it.
+#[tokio::test]
+async fn a_saved_pass_that_fresh_replaces_leaves_the_verdict_to_its_successor() {
+    for restart in [false, true] {
+        let e = Examples::new();
+        let manifest = UnitToml::load(&e.manifest()).unwrap();
+        let mut p = Player::new(&e.roots()).unwrap();
+        p.limit_reads(&manifest);
+        let dir = tempfile::tempdir().unwrap();
+        let (built, server) = pack(&p).await;
+        let (mut w, mut service) = start(&p, &e, dir.path()).await;
+        // Both tries of the job fail.
+        p.hub.cut("evt.tester.verdict", 0);
+        p.hub.cut("evt.tester.verdict", 0);
+        deliver_build(&mut p, &mut service, &built).await;
+        w.drained().await;
+        assert!(events(&p, "evt.tester.verdict").is_empty());
+        fresh(&mut p, &mut service).await;
+        w.drained().await;
+        if restart {
+            service.stop().await.unwrap();
+            w.shutdown().await;
+            (w, service) = start(&p, &e, dir.path()).await;
+        } else {
+            p.clock.advance(chrono::Duration::seconds(1));
+        }
+        check_only_successor(&p).await;
+        service.stop().await.unwrap();
+        w.shutdown().await;
+        server.abort();
+        let errors = p.check_published(&manifest);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+}
+
+/// `fresh` comes after the record was read to be told, and before the verdict.
+#[tokio::test]
+async fn a_pass_that_fresh_replaces_as_it_is_told_gives_no_verdict() {
+    let e = Examples::new();
+    let manifest = UnitToml::load(&e.manifest()).unwrap();
+    let mut p = Player::new(&e.roots()).unwrap();
+    p.limit_reads(&manifest);
+    let dir = tempfile::tempdir().unwrap();
+    let mut gate = Gate::new();
+    let own = BTreeMap::from([(CHECK.to_owned(), gate.program.clone())]);
+    let (built, server) = pack_with(&p, own).await;
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    deliver_build(&mut p, &mut service, &built).await;
+    gate.reached().await;
+    // The build is read as the pass is saved, and again before the verdict.
+    let read = hold_run(&p, &built);
+    gate.open();
+    read.reached().await;
+    fresh(&mut p, &mut service).await;
+    read.open();
+    gate.open();
+    w.drained().await;
+    check_only_successor(&p).await;
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+    let errors = p.check_published(&manifest);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// Artifacts of two versions state the work of one gate build, which has no version.
+#[tokio::test]
+async fn a_result_answers_for_no_other_version_of_the_same_work() {
+    let e = Examples::new();
+    let manifest = UnitToml::load(&e.manifest()).unwrap();
+    let mut p = Player::new(&e.roots()).unwrap();
+    p.limit_reads(&manifest);
+    let dir = tempfile::tempdir().unwrap();
+    let (built, server) = pack(&p).await;
+    let h = p.connect("tester");
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    let from = built["body"]["id"].clone();
+    let (one, two) = ("c".repeat(40), "d".repeat(40));
+    // The last finds a result that an older tester saved, without its version.
+    for (n, version, old, reused, reads) in [
+        (1, &one, false, false, 2),
+        (2, &two, false, false, 4),
+        (3, &two, false, true, 4),
+        (4, &two, true, false, 6),
+    ] {
+        if old {
+            let leader = events(&p, "evt.tester.verdict")[1].body["id"].clone();
+            let name = format!("doc.tester.run.{}", leader.as_str().unwrap());
+            let mut doc = h.doc_get(&name).await.unwrap().unwrap();
+            let version = doc.value.as_object_mut().unwrap().remove("version");
+            assert_eq!(version, Some(json!(two)));
+            h.doc_update(&name, doc.value, doc.revision).await.unwrap();
+        }
+        let id = format!("20261219-09050{n}-ab12cd");
+        let artifact = another(&p, &built, &id, |b| {
+            b["purpose"] = "artifact".into();
+            b["base_sha"] = b["head"].clone();
+            b["version"] = version.clone().into();
+            b["reused"] = json!({"from":from,"host":"host-a","how":"pass"});
+        })
+        .await;
+        deliver_build(&mut p, &mut service, &artifact).await;
+        w.drained().await;
+        let verdicts = events(&p, "evt.tester.verdict");
+        assert_eq!(verdicts.len(), n, "{id}");
+        let verdict = &verdicts[n - 1].body;
+        assert_eq!(verdict["build"], id);
+        assert_eq!(verdict["status"], "pass");
+        assert_eq!(!verdict["reused"].is_null(), reused, "{verdict}");
+        assert_eq!(events(&p, "req.builder.artifact").len(), reads, "{id}");
+    }
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+    let errors = p.check_published(&manifest);
+    assert!(errors.is_empty(), "{errors:?}");
+}

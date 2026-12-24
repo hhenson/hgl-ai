@@ -8,6 +8,8 @@ use std::io::{Read as _, Write as _};
 /// The most that is copied of one file, and of one place.
 const FILE_BYTES: u64 = 10 << 20;
 const PLACE_BYTES: u64 = 50 << 20;
+/// The most that their names take in the removal's record, which must stay readable.
+const NAMES_BYTES: usize = 4 << 20;
 
 /// The farm's own files directly in a tree.
 const TREE_RECORDS: [&str; 8] = [
@@ -24,17 +26,16 @@ const TREE_RECORDS: [&str; 8] = [
 const PLACE_RECORDS: [&str; 2] = ["life.json", ".removal.json"];
 
 impl Trees {
-    /// Copy the files directly in the place and in its `trees` to the salvage directory.
-    /// The result names the copies, and the files that were `left` and go with the place.
-    /// `None` where there is no such file, or where all of `work` landed: the
-    /// commit that the task's tree stands at, and its local branch.
-    pub(crate) fn keep_evidence(
+    /// The files directly in the place and in its `trees` that a removal copies. None where
+    /// all of `work` landed: the commit that the task's tree stands at, and its local branch.
+    /// An error where the removal's record cannot name them all. Writes nothing.
+    pub(crate) fn loose_files(
         &self,
         p: &Place,
         trees: &[PathBuf],
         clone: &Path,
         work: &[String],
-    ) -> Result<Option<Value>> {
+    ) -> Result<Vec<PathBuf>> {
         let mut found = Vec::new();
         let places = std::iter::once((&p.root, &PLACE_RECORDS[..]));
         for (dir, records) in places.chain(trees.iter().map(|dir| (dir, &TREE_RECORDS[..]))) {
@@ -50,9 +51,22 @@ impl Trees {
         }
         // The forge is asked only where something is at stake. Without its answer, keep.
         if found.is_empty() || self.landed(clone, &p.repo, work).unwrap_or(false) {
-            return Ok(None);
+            return Ok(Vec::new());
+        }
+        let names: usize = found.iter().map(|path| name_bytes(p, path)).sum();
+        if names > NAMES_BYTES {
+            return Err(TreeError::Invalid(format!(
+                "{} files beside the checkouts are too many to list",
+                found.len()
+            )));
         }
         found.sort();
+        Ok(found)
+    }
+
+    /// Copy the files `found`, from [`Trees::loose_files`], to the salvage directory. The
+    /// result names the copies, and the files that were `left` and go with the place.
+    pub(crate) fn keep_evidence(&self, p: &Place, found: Vec<PathBuf>) -> Result<Value> {
         let salvage = self.layout.salvage_dir();
         real_dir(&salvage)?;
         mkdir(&salvage)?;
@@ -79,7 +93,7 @@ impl Trees {
         }
         // With no copy the directory goes again, and `dir` is null.
         let dir = (!files.is_empty()).then(|| to.keep());
-        Ok(Some(json!({"dir":dir,"files":files,"left":left})))
+        Ok(json!({"dir":dir,"files":files,"left":left}))
     }
 
     /// Whether `main` on the forge has all of `work` as merged work. A commit of main's own
@@ -99,6 +113,12 @@ impl Trees {
             .run(clone, ["rev-list", "--first-parent", &main, "--"])?;
         Ok(!line.lines().any(|own| work.iter().any(|w| w == own)))
     }
+}
+
+/// What the name of `path` takes in a record: a control character takes six bytes.
+fn name_bytes(p: &Place, path: &Path) -> usize {
+    let name = path.strip_prefix(&p.root).unwrap_or(path);
+    json!(name.to_string_lossy()).to_string().len() + 1
 }
 
 /// Copy a regular file of at most `limit` bytes. `None` when it is another kind of file,

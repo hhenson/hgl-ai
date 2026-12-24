@@ -42,14 +42,20 @@ pub(super) async fn why(h: &dyn Hub, r: &Value, from: &Value) -> Result<Option<S
     tested(h, &leader).await
 }
 
-/// Whether to say no more of the saved result `r`, as its work is replaced by now. The
-/// outcome stays as it was saved: its end can be told already, also where the answer to
+/// Whether to say no more of the saved result `r`, as its work, or the run itself, is
+/// replaced by now. The run that replaces it answers its asker. The outcome stays as it was saved: its end can be told already, also where the answer to
 /// that was lost, and another one would contradict it. The record says why no more came.
 pub(super) async fn withheld(h: &dyn Hub, r: &Value) -> Result<bool> {
-    let Some(why) = why(h, r, &r["reused"]["from"]).await? else {
+    let id = field(r, "id")?;
+    let mut why = why(h, r, &r["reused"]["from"]).await?;
+    if why.is_none() {
+        // Read last and anew: `fresh` can have written it since `r` was read.
+        let own = get(h, id).await?.value;
+        why = (!own["replaced"].is_null()).then(|| "the test run is replaced".into());
+    }
+    let Some(why) = why else {
         return Ok(false);
     };
-    let id = field(r, "id")?;
     tracing::info!(%id, %why, "a saved result is withheld");
     amend(h, id, |r| {
         r["reason"] = format!("withheld: {why}").into();

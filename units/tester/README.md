@@ -128,12 +128,14 @@ looks at its own builds before it fetches anything, and at each of them again be
 result is saved. It then ends as not run, with a reason that names the build. A saved
 outcome never changes, as its end can be told already. So if the work is replaced after
 that, the end is told, a verdict or a note still owed is withheld, also after a restart,
-and the record's `reason` starts with `withheld`.
+and the record's `reason` starts with `withheld`. The same goes for a run that `fresh`
+replaces before all of it is told: the run that replaces it gives the verdict.
 
 A result is reused only if its own builds are still in force and the build has the same
-`test_plan`. The build whose work is reused must be a pass of the same repository, unit,
-platform and processor, and of the same version where both name one. The version that an
-artifact's or a release's event names must be the one in the build's record.
+`test_plan`. A result of one version answers for no other version. The build whose work is
+reused must be a pass of the same repository, unit, platform and processor, and of the
+same version where both name one. The version that an artifact's or a release's event names
+must be the one in the build's record.
 
 The run's record tells where it is (hgl-ai#3878). A run is `queued` until it
 has its task and a place on this host, or another run's result. `reason` says
