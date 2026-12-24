@@ -353,11 +353,12 @@ pub(crate) async fn keep(hub: &dyn Hub, id: &str, left: &Left, of: Option<Revisi
             }
         }
     }
-    for p in &left.proposals {
-        gate::keep(hub, id, p).await?;
-    }
     if let Some(a) = &left.answer {
         create(hub, &format!("{ANSWERED}{id}"), a).await?;
+    }
+    // The last, as this is the end of an act: nothing before it can fail any more.
+    for p in &left.proposals {
+        gate::keep(hub, id, p).await?;
     }
     Ok(())
 }
@@ -522,7 +523,7 @@ struct Closing {
 pub struct Closed {
     pub before: Option<Value>,
     pub after: Thread,
-    /// `None`: it is not found any more, after later writes.
+    /// `None`: later writes have pushed it out of the hub's history, or nearly.
     pub revision: Option<u64>,
     /// The thread as it is now.
     pub now: Thread,
@@ -594,11 +595,14 @@ pub async fn close_thread(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<
     let written_down = there.revision;
     let closing: Closing = decode(there)?;
     let over = hub.doc_get(&format!("{CLOSED_OVER}{}", ev.id)).await?;
-    let mut at = (now == closing.after).then_some(revision.0);
-    if at.is_none() {
+    // The first write after the one that the close writes over is its own. That is known only
+    // while the hub still has the older one, as it drops the oldest first.
+    let name = format!("{THREAD}{}", ev.thread);
+    let mut at = None;
+    let of = hub.doc_get_at(&name, Revision(closing.of)).await?;
+    if of.is_some() {
         // The record is written right after `closing`, and the bucket counts them together. So
         // what was written in it before does not count here.
-        let name = format!("{THREAD}{}", ev.thread);
         let last = revision.0.min(written_down.0 + NEAR);
         for n in written_down.0 + 1..=last {
             if let Some(doc) = hub.doc_get_at(&name, Revision(n)).await? {
@@ -678,14 +682,14 @@ pub async fn record(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Record
         {
             plan(hub, &ev.id, &event, of).await?;
         }
-        let close = matches!(ev.body, Body::Closed { .. });
-        if close {
-            // The thread is then shown with what is beside its record.
-            let beside = gate::end_lost(hub, &after, &ev.id).await?;
-            after.cut |= beside;
-        }
+        // With every card, also one that the record drops now.
+        let all = matches!(ev.body, Body::Closed { .. }).then(|| after.clone());
         keep(hub, &ev.thread, &after.bound(limits), revision).await?;
-        if let Some(of) = revision.filter(|_| close) {
+        if let (Some(all), Some(of)) = (all, revision) {
+            // Once all else is kept: a close that is refused there has ended no act. The thread is
+            // then shown with what is beside its record.
+            let beside = gate::end_lost(hub, &all, &ev.id).await?;
+            after.cut |= beside;
             after = closing(hub, &ev.id, of, &before, after).await?;
         }
         let written = match revision {

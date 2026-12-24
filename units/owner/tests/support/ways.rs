@@ -332,7 +332,11 @@ enum Lost {
 /// An answered question whose act is on its way after the tap `t-1`, and whose record lost the
 /// card.
 async fn with_a_lost_card(act: Value, how: Lost) -> Gate {
-    let mut gate = Gate::new().await;
+    with_a_lost_card_in(Live::default(), act, how).await
+}
+
+async fn with_a_lost_card_in(live: Live, act: Value, how: Lost) -> Gate {
+    let mut gate = Gate::with(live).await;
     gate.forge_or_not(|_| None);
     gate.fleet.question(&mut gate.up).await;
     gate.fleet.said("r-2", accept(Q)).await;
@@ -487,7 +491,9 @@ async fn a_close_stopped_after_its_write_has_an_exact_record() {
         let all = [Lost::Malformed, Lost::Empty];
         all.map(|how| (lost, how))
     });
-    for (lost, how) in cases.into_iter().flatten() {
+    // What is written meanwhile is a message, or the same thread in other words.
+    let cases = cases.into_iter().flatten();
+    for ((lost, how), same) in cases.flat_map(|case| [(case, false), (case, true)]) {
         let gate = with_a_lost_card(task("p-1", "Slow"), how).await;
         let Gate { fleet, up, .. } = gate;
         let hub = fleet.owner();
@@ -511,9 +517,13 @@ async fn a_close_stopped_after_its_write_has_an_exact_record() {
             assert!(fleet.sent("evt.owner.override").is_empty(), "{lost}");
             let mended = hub.doc_get(&name).await.unwrap().unwrap();
             let mut value = mended.value.clone();
-            let mut later = value["messages"][0].clone();
-            later["id"] = json!("m-9");
-            value["messages"].as_array_mut().unwrap().push(later);
+            if same {
+                value["older"] = json!(0);
+            } else {
+                let mut later = value["messages"][0].clone();
+                later["id"] = json!("m-9");
+                value["messages"].as_array_mut().unwrap().push(later);
+            }
             hub.doc_update(&name, value, mended.revision).await.unwrap();
             (mended, fleet.start().await)
         };
@@ -547,8 +557,67 @@ async fn the_record_before_is_as_the_hub_had_it() {
     assert_eq!(fleet.sent("evt.owner.override")[0].2["before"], before);
 }
 
-/// An answered question with the act of the plain button `b-1` on its way, whose proposal is gone.
-async fn without_its_proposal(live: Live) -> Gate {
+/// The proposal `name` is deleted, or can only not be read.
+async fn loses_its_proposal(fleet: &Fleet, name: &str, deleted: bool) {
+    if !deleted {
+        return fleet.breaks(name, json!({ "event": 3 })).await;
+    }
+    let hub = fleet.owner();
+    let doc = hub.doc_get(name).await.unwrap().unwrap();
+    hub.doc_delete(name, doc.revision).await.unwrap();
+}
+
+/// A close that cannot keep what the record drops is refused for good, and has ended no act.
+#[tokio::test]
+async fn a_refused_close_ends_no_act() {
+    for proposal in [true, false] {
+        let one = Tuning {
+            messages_kept: 1,
+            ..Tuning::default()
+        };
+        let act = task("p-1", "Slow");
+        let gate = with_a_lost_card_in(Live::fixed(one), act, Lost::Absent).await;
+        let hub = gate.fleet.owner();
+        let proposed = format!("doc.owner.proposed.{Q}.p-1");
+        if !proposal {
+            loses_its_proposal(&gate.fleet, &proposed, true).await;
+        }
+        // The owner's answer makes room for the message of the close.
+        let kept = format!("doc.owner.whole.{Q}.r-2");
+        let bad = hub.doc_create(&kept, json!({ "n": "?" })).await.unwrap();
+        let before = gate.fleet.thread(Q).await;
+        let refused = gate.fleet.closes("o-1", Q).await;
+        assert!(refusal(&refused).contains(&kept), "{refused:?}");
+        assert_eq!(gate.fleet.thread(Q).await, before);
+        assert_eq!(leftovers(&gate.fleet).await.len(), 1);
+        assert!(hub.doc_keys("doc.owner.gone.").await.unwrap().is_empty());
+        if proposal {
+            let doc = hub.doc_get(&proposed).await.unwrap().unwrap();
+            assert!(doc.value["last"].is_null(), "{}", doc.value);
+        }
+
+        hub.doc_delete(&kept, bad).await.unwrap();
+        assert_eq!(gate.fleet.closes("o-2", Q).await.state, State::Done);
+        assert!(leftovers(&gate.fleet).await.is_empty());
+    }
+}
+
+/// The tap of a proposal that is gone, or cannot be read, comes again after the close.
+#[tokio::test]
+async fn a_tap_without_its_proposal_stays_ended() {
+    for deleted in [true, false] {
+        let gate = with_a_lost_card(task("p-1", "Slow"), Lost::Absent).await;
+        let proposed = format!("doc.owner.proposed.{Q}.p-1");
+        loses_its_proposal(&gate.fleet, &proposed, deleted).await;
+        assert_eq!(gate.fleet.closes("o-1", Q).await.state, State::Done);
+        stays_ended(&gate, "t-1").await;
+        assert_eq!(gate.fleet.sent(WRITE).len(), 1);
+    }
+}
+
+/// An answered question with the act of the plain button `b-1` on its way, whose proposal is gone
+/// or cannot be read.
+async fn without_its_proposal(live: Live, deleted: bool) -> Gate {
     let mut gate = Gate::with(live).await;
     gate.forge_or_not(|_| None);
     gate.fleet.question(&mut gate.up).await;
@@ -562,8 +631,7 @@ async fn without_its_proposal(live: Live) -> Gate {
     let hub = gate.fleet.owner();
     let proposed = hub.doc_keys("doc.owner.proposed.").await.unwrap();
     assert_eq!(proposed.len(), 1);
-    let doc = hub.doc_get(&proposed[0]).await.unwrap().unwrap();
-    hub.doc_delete(&proposed[0], doc.revision).await.unwrap();
+    loses_its_proposal(&gate.fleet, &proposed[0], deleted).await;
     gate
 }
 
@@ -577,9 +645,9 @@ async fn loses_its_cards(fleet: &Fleet) {
     hub.doc_update(&name, value, doc.revision).await.unwrap();
 }
 
-/// The button `b-1` comes again, and is told that nobody knows whether its act was done.
-async fn stays_ended(gate: &Gate) {
-    let Err(store::Error::Refused(why)) = gate.again("b-1").await else {
+/// The owner's request `id` comes again, and is told that nobody knows whether its act was done.
+async fn stays_ended(gate: &Gate, id: &str) {
+    let Err(store::Error::Refused(why)) = gate.again(id).await else {
         panic!("taken")
     };
     assert!(why.0.contains("whether it was done is not known"), "{why}");
@@ -589,7 +657,7 @@ async fn stays_ended(gate: &Gate) {
 /// comes again. It still knows what it ended.
 #[tokio::test]
 async fn a_close_goes_on_after_its_act_was_cleared_up() {
-    let mut gate = without_its_proposal(Live::default()).await;
+    let mut gate = without_its_proposal(Live::default(), true).await;
     loses_its_cards(&gate.fleet).await;
     let hub = gate.fleet.owner();
     let doing = leftovers(&gate.fleet).await.remove(0);
@@ -607,44 +675,46 @@ async fn a_close_goes_on_after_its_act_was_cleared_up() {
     let (done, ()) = tokio::join!(fleet.closes("o-1", Q), back);
     assert_eq!(done.state, State::Done, "{done:?}");
     assert_eq!(fleet.sent("evt.owner.override").len(), 1);
-    stays_ended(&gate).await;
+    stays_ended(&gate, "b-1").await;
     assert_eq!(gate.fleet.sent(WRITE).len(), 1);
 }
 
 /// The record still has the card at the close, and drops it for a later one.
 #[tokio::test]
 async fn an_act_without_its_proposal_stays_ended_once_its_card_is_dropped() {
-    let one = Tuning {
-        proposals_kept: 1,
-        ..Tuning::default()
-    };
-    let gate = without_its_proposal(Live::fixed(one)).await;
-    assert_eq!(gate.fleet.closes("o-1", Q).await.state, State::Done);
-    let card = |t: &Value| {
-        let all = t["proposals"].as_array().unwrap();
-        assert_eq!(all.len(), 1, "{t}");
-        all[0].clone()
-    };
-    let ended = card(&gate.fleet.thread(Q).await);
-    assert_eq!(ended["state"], "closed");
-    stays_ended(&gate).await;
+    for deleted in [true, false] {
+        let one = Tuning {
+            proposals_kept: 1,
+            ..Tuning::default()
+        };
+        let gate = without_its_proposal(Live::fixed(one), deleted).await;
+        assert_eq!(gate.fleet.closes("o-1", Q).await.state, State::Done);
+        let card = |t: &Value| {
+            let all = t["proposals"].as_array().unwrap();
+            assert_eq!(all.len(), 1, "{t}");
+            all[0].clone()
+        };
+        let ended = card(&gate.fleet.thread(Q).await);
+        assert_eq!(ended["state"], "closed");
+        stays_ended(&gate, "b-1").await;
 
-    let with = json!({ "id": Q, "session": "ses-1" });
-    let next = task("p-2", "Next");
-    let pressed = gate.presses("console", "b-2", next, with).await;
-    assert_eq!(pressed.state, State::Done, "{pressed:?}");
-    gate.writes(2).await;
-    assert_ne!(card(&gate.fleet.thread(Q).await)["id"], ended["id"]);
-    stays_ended(&gate).await;
-    assert_eq!(gate.fleet.sent(WRITE).len(), 2);
+        let with = json!({ "id": Q, "session": "ses-1" });
+        let next = task("p-2", "Next");
+        let pressed = gate.presses("console", "b-2", next, with).await;
+        assert_eq!(pressed.state, State::Done, "{pressed:?}");
+        gate.writes(2).await;
+        assert_ne!(card(&gate.fleet.thread(Q).await)["id"], ended["id"]);
+        stays_ended(&gate, "b-1").await;
+        assert_eq!(gate.fleet.sent(WRITE).len(), 2);
+    }
 }
 
 /// The card of a plain button's act and its proposal are gone, and only the act is there. After
 /// the close the button that comes again asks for nothing.
 #[tokio::test]
 async fn an_act_without_its_proposal_is_not_asked_for_again() {
-    for readable in [true, false] {
-        let gate = without_its_proposal(Live::default()).await;
+    for (readable, deleted) in [(true, true), (true, false), (false, true), (false, false)] {
+        let gate = without_its_proposal(Live::default(), deleted).await;
         loses_its_cards(&gate.fleet).await;
         if !readable {
             let doing = leftovers(&gate.fleet).await.remove(0);
@@ -659,7 +729,7 @@ async fn an_act_without_its_proposal_is_not_asked_for_again() {
         let (level, said) = gate.fleet.check("h-2", "proposals").await;
         assert_eq!(level, Level::Ok, "{said}");
 
-        stays_ended(&gate).await;
+        stays_ended(&gate, "b-1").await;
         assert_eq!(gate.fleet.sent(WRITE).len(), 1);
         assert_eq!(gate.fleet.thread(Q).await["state"], "answered");
     }

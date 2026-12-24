@@ -487,11 +487,12 @@ pub async fn proposed(
     let id = msg.body["id"].as_str().unwrap_or_default();
     let name = proposed_name(&thread, id);
     // One that comes again goes on as it was recorded, whatever the rules say by now.
+    // First, as it can also be there and not be readable.
+    not_gone(hub, &thread, id).await?;
     let there = read::<Proposed>(hub, &name).await?;
     let s = match there {
         Some(s) => s,
         None => {
-            not_gone(hub, &thread, id).await?;
             let (rules, _) = rules(hub).await?;
             let deputy = from_deputy(&rules, msg)?;
             let Some((t, _)) = thread_doc(hub, &thread).await? else {
@@ -1100,7 +1101,7 @@ async fn is_gone(hub: &dyn Hub, thread: &str, id: &str) -> Result<bool> {
     Ok(there.is_some())
 }
 
-/// Refused where the operator ended the act of the proposal `id`, which is no longer there
+/// Refused where the operator ended the act of the proposal `id`, which is gone or cannot be read
 /// ([`Gone`]).
 async fn not_gone(hub: &dyn Hub, thread: &str, id: &str) -> Result<()> {
     match is_gone(hub, thread, id).await? {
@@ -1587,10 +1588,10 @@ pub(crate) async fn may_tap(
     tap: &Tap,
     limits: &Limits,
 ) -> Result<()> {
+    not_gone(hub, thread, id).await?;
     let s = read::<Proposed>(hub, &proposed_name(thread, id)).await?;
     let t = thread_doc(hub, thread).await?.map(|(t, _)| t);
     let (Some(s), Some(t)) = (s, t) else {
-        not_gone(hub, thread, id).await?;
         return Err(refuse(format!("no proposal {id} in {thread}")).into());
     };
     let own = Some(&tap.request);
@@ -1631,6 +1632,7 @@ pub(crate) async fn tap(
     tap: &Tap,
     limits: &Limits,
 ) -> Result<bool> {
+    not_gone(hub, thread, id).await?;
     let name = proposed_name(thread, id);
     let on_its_way = !tap.accept && waits(hub, thread, id).await?;
     let (s, repeated) = loop {
@@ -1741,8 +1743,8 @@ pub(crate) async fn may_press(
     console: Option<&str>,
 ) -> Result<()> {
     let id = pressed_id(&b.request);
+    not_gone(hub, &t.id, &id).await?;
     if hub.doc_get(&proposed_name(&t.id, &id)).await?.is_none() {
-        not_gone(hub, &t.id, &id).await?;
         pressed(hub, t, b, limits, console).await?;
     }
     Ok(())
@@ -1757,13 +1759,13 @@ pub(crate) async fn press(
     console: Option<&str>,
 ) -> Result<bool> {
     let id = pressed_id(&b.request);
+    not_gone(hub, thread, &id).await?;
     let name = proposed_name(thread, &id);
     let there = read::<Proposed>(hub, &name).await?;
     let repeated = there.is_some();
     let s = match there {
         Some(s) => s,
         None => {
-            not_gone(hub, thread, &id).await?;
             let Some((t, _)) = thread_doc(hub, thread).await? else {
                 return Err(refuse(format!("no thread {thread}")).into());
             };

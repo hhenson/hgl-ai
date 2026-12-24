@@ -234,6 +234,7 @@ Each state in which the unit refuses, waits or stops, against the card in
 | Words of the terminal that are always refused | the health check `terminal` | nothing waits for them: move their file away |
 | A yes to a release, a tap without its passkey | the refusal | none: they are the owner's alone |
 | A tap on a change of `powers` without a new touch of the passkey | the refusal | the owner touches it and taps again. Without a tap: `hgl-ai rules set powers.ACT`, by the owner or the operator |
+| A message or a decision kept beside a thread's record that cannot be read, once the record has to drop that one: each write to the thread, a `close` too | the refusal, or the health check `messages` | **none yet**. A `close` that is refused so has ended no act |
 | A document of this unit that is not JSON at all | the log, or no start | **none yet**: the kit gives neither its bytes nor its revision |
 
 - **`close` ends the open proposals of its thread,** those on their way too. Whether such an act was
