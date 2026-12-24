@@ -118,6 +118,11 @@ async fn thread(hub: &dyn Hub, old: Thread) -> store::Result<Plan> {
         let whole = "it is not whole here: take it from `hgl-ai thread show ID --json`";
         return Err(refuse(whole).into());
     }
+    // The lander takes no thread whose id says another kind, and one such holds every landing.
+    if id.starts_with("q-") != (old.kind == ThreadKind::Question) {
+        let why = format!("{id} is not the id of its kind: a question has q-, a conversation c-");
+        return Err(refuse(why).into());
+    }
     let digest = derived(
         "import",
         &to_value(&old).expect("a thread is JSON").to_string(),
