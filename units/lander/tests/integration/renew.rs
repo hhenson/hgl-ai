@@ -486,23 +486,17 @@ async fn a_set_aside_moves_no_mark_once_the_repository_is_followed() -> Result<(
 }
 
 /// Hold the second call at `point`, or with `later` the next read of the journal after it,
-/// and set `followed` meanwhile. The override `id` is refused, unless it was saved by then.
-/// `true`: it was.
+/// and set `followed` meanwhile. The override `id` is refused and not saved.
 async fn followed_at(
     fleet: &Fleet,
     hub: &MemoryHub,
     (point, later): (&str, bool),
     id: &str,
     ask: impl Future<Output = Result<Reply>>,
-) -> Result<bool> {
-    let saved = || {
-        let last = hub.writes().into_iter().rfind(|w| w.name == KEY).unwrap();
-        let drops = last.value["drops"].as_array().cloned();
-        drops.is_some_and(|all| all.iter().any(|d| d["by"] == id))
-    };
+) -> Result<()> {
     let calls = [(); 2].map(|()| hub.gate(point));
     calls[0].open();
-    let (reply, by_then) = tokio::join!(ask, async {
+    let (reply, changed) = tokio::join!(ask, async {
         calls[1].reached().await;
         let mut held = calls[1].clone();
         if later {
@@ -510,24 +504,22 @@ async fn followed_at(
             calls[1].open();
             held.reached().await;
         }
-        let by_then = saved();
         let changed = super::follow::settings(fleet, "followed=true");
         held.open();
-        changed.map(|()| by_then)
+        changed
     });
-    let (reply, by_then) = (reply?, by_then?);
-    if by_then {
-        assert_eq!(reply.state, Said::Done, "{reply:?}");
-    } else {
-        let why = refusal(reply);
-        assert!(why.contains("another lander"), "{why}");
-    }
-    assert_eq!(saved(), by_then, "{point} {later}");
-    Ok(by_then)
+    changed?;
+    let why = refusal(reply?);
+    assert!(why.contains("another lander"), "{point} {later}: {why}");
+    let last = hub.writes().into_iter().rfind(|w| w.name == KEY).unwrap();
+    let drops = last.value["drops"].as_array().cloned();
+    let saved = drops.is_some_and(|all| all.iter().any(|d| d["by"] == id));
+    assert!(!saved, "{point} {later}");
+    Ok(())
 }
 
-/// The settings change at the last call of the hub before the save, or at the next read
-/// after that. No read comes between the look at the settings and the save.
+/// The settings change at the last call of the hub before the save, or while that confirms
+/// the lease.
 #[tokio::test]
 async fn a_set_aside_or_a_drop_is_not_saved_once_the_repository_is_followed() -> Result<()> {
     for later in [false, true] {
@@ -551,9 +543,8 @@ async fn followed_before_the_save(later: bool) -> Result<()> {
     // The lease is taken, and then refreshed after `main` was read.
     let ask = aside(&fleet, "aside", &over, &[]);
     let point = format!("put:{KEY}");
-    let saved = followed_at(&fleet, &hub, (point.as_str(), later), "aside", ask).await?;
-    assert_eq!(saved, later);
-    assert_eq!(attempt_of(&hub), if saved { Value::Null } else { over });
+    followed_at(&fleet, &hub, (point.as_str(), later), "aside", ask).await?;
+    assert_eq!(attempt_of(&hub), over);
     running.stop().await?;
 
     let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
@@ -568,10 +559,9 @@ async fn followed_before_the_save(later: bool) -> Result<()> {
     // An earlier drop by this request is looked for twice.
     let ask = fleet.ask("operator", request);
     let point = "get:doc.lander.dropped.demo.drop-34";
-    let saved = followed_at(&fleet, &hub, (point, later), "drop-34", ask).await?;
-    assert_eq!(saved, later);
+    followed_at(&fleet, &hub, (point, later), "drop-34", ask).await?;
     assert_eq!(asks.as_array().unwrap().len(), 1);
-    assert_eq!(fleet.asks().await?, if saved { json!([]) } else { asks });
+    assert_eq!(fleet.asks().await?, asks);
     running.stop().await?;
     Ok(())
 }

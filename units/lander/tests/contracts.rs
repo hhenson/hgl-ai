@@ -1385,3 +1385,30 @@ async fn the_fences_of_dropped_heads_leave_the_dispatch_document() -> anyhow::Re
     assert_eq!(first, Some(3));
     Ok(())
 }
+
+/// The bucket was made again, and the lease of another holder has the same revision.
+#[tokio::test]
+async fn a_drop_writes_over_no_other_lease_at_its_revision() -> anyhow::Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let h = std::sync::Arc::new(hub.connect("lander"));
+    let ttl = chrono::Duration::seconds(60);
+    let mut journal = Journal::acquire(h.clone(), "hgl-ai", "first", ttl).await?;
+    journal.enqueue(&ask(1, "ask-1", 50, "a"), intake()).await?;
+    let item = front(&journal);
+    let evt = h.stream_state("evt.>").await?;
+    let revision = journal.revision();
+    hub.remake_stream("KV_doc_lander");
+    let filler = "doc.lander.filler";
+    let mut at = h.doc_create(filler, json!({})).await?;
+    while at.0 + 1 < revision.0 {
+        at = h.doc_update(filler, json!({}), at).await?;
+    }
+    let other = Journal::acquire(h.clone(), "hgl-ai", "other", ttl).await?;
+    let before = h.doc_get(DISPATCH).await?.unwrap();
+    assert_eq!(before.revision, revision);
+    let dropped = journal.drop_ask("drop-1", &item, &evt, &|| Ok(())).await;
+    assert!(dropped.unwrap_err().is::<hgl_ai_kit::LeaseError>());
+    assert_eq!(h.doc_get(DISPATCH).await?.unwrap(), before);
+    assert!(other.release().await?);
+    Ok(())
+}

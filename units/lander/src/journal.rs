@@ -850,22 +850,30 @@ impl Journal {
     }
 
     /// [Self::save], where `allowed` is asked last before the journal is written. The kit's
-    /// fenced write reads the hub before it writes, and the settings can change during that.
-    /// So this one write saves and gives up the lease, at the revision of the lease: it
-    /// fails after a write by anyone else. Then the lease is taken again.
+    /// fenced write confirms the lease by a read of the hub, and the settings can change
+    /// during that. So the lease is confirmed here, before `allowed`. Then one write at its
+    /// revision saves and gives up the lease, which is taken again after it. What the hub's
+    /// own update reads first, and the way of the write, still come after `allowed`.
     async fn save_if(&mut self, mut kept: Kept, allowed: &Allowed<'_>) -> Result<()> {
         let value = self.document(&mut kept).await?;
         let name = self.lease.name().to_owned();
-        let holder = self.lease.record().holder.clone();
+        let record = self.lease.record().clone();
         let lost = || LeaseError::LeaseLost { name: name.clone() };
-        if self.hub.clock().now() >= self.lease.record().until {
+        let token = self.lease.revision();
+        // The revision alone does not show the lease: in a bucket that was made again another
+        // holder's can have the same one.
+        let mut held = self.lease.value().clone();
+        held["_lease"] = json!(record);
+        let doc = self.hub.doc_get(&name).await?;
+        if doc.is_none_or(|doc| doc.revision != token || doc.value != held)
+            || self.hub.clock().now() >= record.until
+        {
             return Err(lost().into());
         }
-        let token = self.lease.revision();
         allowed()?;
         self.hub.doc_update(&name, value.clone(), token).await?;
         // After an error here it is saved, and the next request finds its answer.
-        self.lease = lock_acquire(self.hub.clone(), &name, &holder, self.ttl).await?;
+        self.lease = lock_acquire(self.hub.clone(), &name, &record.holder, self.ttl).await?;
         if self.lease.value() != &value {
             // Another holder came between.
             return Err(lost().into());

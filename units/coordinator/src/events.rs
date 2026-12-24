@@ -153,6 +153,8 @@ pub(crate) enum Fact {
     BindAgain(Task),
     /// A question to the owner that held the task is over.
     Answered(Task),
+    /// A question to the owner holds the task, which has a worker.
+    Asked(Task),
     Done(Worker, String),
     Other,
 }
@@ -173,7 +175,8 @@ impl Fact {
             | Self::Again(t)
             | Self::StepAgain(t)
             | Self::BindAgain(t)
-            | Self::Answered(t) => Some(t),
+            | Self::Answered(t)
+            | Self::Asked(t) => Some(t),
             Self::Receipt(t, _) => Some(t),
             Self::Said(t, _) => Some(t),
             Self::Seat(w) | Self::Cleared(w) | Self::Blocked(w) | Self::Done(w, _) => Some(&w.task),
@@ -714,6 +717,8 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 Ok(Fact::BindAgain(task(about()?.issue)?))
             } else if b["rule"] == crate::question::OVER && b["state"] == "not-acted" {
                 Ok(Fact::Answered(task(about()?.issue)?))
+            } else if b["rule"] == crate::question::ASKED && b["state"] == "not-acted" {
+                Ok(Fact::Asked(task(about()?.issue)?))
             } else if b["rule"] == crate::allowance::RULE && b["state"] == "not-acted" {
                 Ok(Fact::Allowance)
             } else {
