@@ -88,8 +88,9 @@ was never delivered stays missing until `unskip` delivers it ([below](#a-loss)).
 `unskip` of a message from an EVT that is gone is refused, and it stays aside. The copy
 also keeps the time when the hub made `EVT`, saved before the first event is
 taken. It is compared at each start, before each event is taken, before each
-judgement and at each reading of the tail. A page or fact lost after it was saved stops
-the lander's start while the head names its page. Later it is an error when it is read, as
+judgement and at each reading of the tail. A page or fact lost after it was saved is read
+again from EVT, or is missing, while the head names its page
+([below](#a-saved-document-that-cannot-be-read)). Later it is an error when it is read, as
 is a lost or changed part of the index: the changes that it concerns do not land.
 The health check `evidence` is ok only when the next place is empty and an own
 event of this run is within what was read; otherwise it says what is unproven.
@@ -124,7 +125,9 @@ of another way, line 8 names none. `drop` stands for
 | The forge gives no new mark | line 1, and the health check `landing` | the receiver's `renew` (`units/forge/README.md`) |
 | The forge, its receiver or the second host cannot be reached | the health check `landing` | none here: `merge` needs them too |
 | EVT was made again | the health check `evidence` | it starts again by itself |
-| A saved document of the lander cannot be read: `doc.lander.dispatch`, or the head of `doc.lander.evidence` | the health check `landing`, or no start | **none yet**: a rewrite of it needs a contract, and no issue is filed for that yet |
+| `doc.lander.dispatch` cannot be read | the health check `landing` | **none yet**: a rewrite of it needs a contract (#4370, #4371) |
+| `doc.lander.evidence` or a page that it names, `doc.lander.visits`, `doc.lander.byhand` or `doc.lander.skipped` cannot be read | the health check `documents` | none needed: the lander [rebuilds it](#a-saved-document-that-cannot-be-read) and goes on. What no longer counts is supplied again, or `merge` |
+| One of those, a page too, is not JSON at all | the health check `landing`, or no start | **none yet**: the kit gives neither its bytes nor its revision, and the same error as for a failed read, after which nothing is rebuilt |
 | The landing file cannot be read, does not name the sender, or says `followed` | the refusal | none: it is the owner's alone |
 
 ### An override that merges
@@ -345,6 +348,43 @@ out too much: remove or renew the row. So does a drop that a lander from before 
 saved, which does not say of which EVT its place is: the coordinator's asks for that head
 stay refused until the new EVT is past that place. An ask from the operator admits
 the head. Do not reset the copy by hand.
+
+### A saved document that cannot be read
+
+The lander rebuilds its own document (#4370, #4478). Before that it keeps the old value whole
+as `doc.lander.unread.<name>.<digest>`. The health check `documents` is a warning that names
+both, until the lander starts again. An unreadable page is never written over, so it has no
+such copy.
+
+| Document | Rebuilt |
+| --- | --- |
+| `doc.lander.evidence`, the head | from the pages and EVT, as below. So too if it is gone, or a page that it names is unreadable or gone |
+| `doc.lander.visits.<repo>` | rows that read stay. The others are noted anew: older evidence for those pull requests no longer counts, and the visit is not taken for their first |
+| `doc.lander.byhand.<repo>` | from the start of EVT. What is stated is found under its ID |
+| `doc.lander.skipped.<repo>` | rows that read stay. For another one the health check `landing` names `skip-merge` again, once the lander stands at that event |
+
+The evidence head:
+
+- **Facts** are those of every page, except pages that a kept `doc.lander.evidence.before.*`
+  names. The new head names the pages, and they move into a new index step by step.
+- **Places.** EVT is read again from its first kept place. A place that neither EVT nor a page
+  shows is missing, as is one that the old head missed. So what the hub no longer has can count
+  as a [loss](#a-loss). Past 4096 ranges some are made one, and the facts between them are
+  given up: first the oldest from after the time in `seats` was saved, which the bridge's
+  documents cover. The earlier ones go only where they alone are 4096 or more.
+- **`made`.** If it cannot be read, or a kept `before` cannot, only what EVT still has counts.
+  The other pages are named by `doc.lander.evidence.before.pages-<digest>`, so that none counts
+  later. If `made` cannot be read and the pages do not show that EVT is the same, it counts as
+  made again.
+- **`seats`**, the time of the bridge's stream, stays if it reads and is never read anew. It
+  speaks for places from before it was saved only if the old head had read them, each fact that
+  the old head counted is found again, and none from before that time is given up. Else, as where
+  a page is lost whose places EVT no longer has, or `made` cannot be read, a loss of such places
+  is never got past: nothing lands but by `merge`.
+- A head that is gone is told from a first start by the other evidence documents, or by the
+  events that the hub has as acknowledged by the lander. Without a page it counts as an EVT made
+  again.
+- A start that rebuilds the head reads all of EVT first, one event at a time.
 
 ### Which gate
 
@@ -799,6 +839,8 @@ that fails, and asks, overrides and a line set in the middle of an attempt that 
 `byhand.rs` has merges by hand on a served one, a stack among them, and the lander's own
 landing beside them, with others that Forge names the same merge for. `skip.rs` has a merge
 that cannot be recorded, on either: the way past it, its refusals and an EVT made again.
+`unread.rs` has each saved document that the lander rebuilds, from the unreadable value to the
+work going on.
 
 `tests/integration/matrix.rs` does so for the kit and the contracts, with three units on two
 systems. `checks.sh` plays `hgl-ai-checks`. One result is withheld, one is of another
@@ -889,7 +931,9 @@ both refs before the next holder reconciles the missed push.
      set a place by hand.
 
   A range lost later stops only the changes that it can be about ([above](#a-loss)).
-  A lost evidence head stops every landing, as the saved time of the bridge's stream is
-  lost with it.
+  An evidence head that is unreadable or gone is [made anew](#a-saved-document-that-cannot-be-read).
+  Where the saved time of the bridge's stream is lost with it, or facts are lost or given up and
+  EVT no longer has the places from before that time was saved, nothing lands past the loss but by
+  `merge`.
 - Nothing writes the risk document yet (#3275). Until then every ask waits at
   line 1.

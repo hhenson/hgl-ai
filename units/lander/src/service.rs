@@ -21,6 +21,7 @@ use crate::{
     risk, schema,
     settings::{Figures, Live, Settings, seconds},
     standing::{End, LINE, Standing, Unmet, blocked, gone, of_target, on, refused, way_past},
+    unread::Mended,
     visits::{self, Visits},
 };
 use anyhow::{Context, Result, ensure};
@@ -189,6 +190,8 @@ pub struct Lander {
     remade: Notify,
     repos: std::sync::Mutex<BTreeMap<String, Arc<Repo>>>,
     trouble: std::sync::Mutex<BTreeMap<String, String>>,
+    /// The saved documents that this run could not read and rebuilt.
+    mended: Mended,
     /// The leases held, each with its length in seconds.
     leases: std::sync::Mutex<BTreeMap<String, u32>>,
     /// The newest EVT place known to be the lander's own, from this run. The
@@ -297,6 +300,10 @@ impl Lander {
     pub async fn open(hub: Arc<dyn Hub>, site: Box<dyn Site>, settings: Live) -> Result<Arc<Self>> {
         ensure!(hub.identity() == "lander", "requires lander identity");
         let history = History::open(hub.clone()).await?;
+        let mended = Mended::default();
+        if let Some((name, how)) = history.mended() {
+            mended.add(name, how);
+        }
         // It runs all the same: the health check says so too, and a push made
         // before can still be settled.
         if let Err(why) = crate::history::same_evt(hub.as_ref(), history.made()).await {
@@ -317,6 +324,7 @@ impl Lander {
             holder: hub::new_id(),
             repos: Default::default(),
             trouble: Default::default(),
+            mended,
             leases: Default::default(),
             tail: AtomicU64::new(0),
             counted: Default::default(),
@@ -767,7 +775,8 @@ impl Lander {
             }
             // No question to the receiver and no mark either: both are pushes.
             let by = follow::By::Followed;
-            let look = follow::look(self.hub.as_ref(), remotes, &file, &lane.repo, by);
+            let hub = self.hub.as_ref();
+            let look = follow::look(hub, remotes, &file, &lane.repo, by, &self.mended);
             Box::pin(look).await?;
             return Ok((false, None));
         }
@@ -928,7 +937,8 @@ impl Lander {
         // No override lands between the look at `main` and the record that names it.
         let r = self.repo(repo);
         let _slot = r.slot.lock().await;
-        let look = follow::look(self.hub.as_ref(), remotes, file, repo, follow::By::Owner);
+        let (hub, by) = (self.hub.as_ref(), follow::By::Owner);
+        let look = follow::look(hub, remotes, file, repo, by, &self.mended);
         Box::pin(look).await
     }
 
@@ -955,7 +965,10 @@ impl Lander {
     /// since the last look.
     async fn see(&self, seen: &mut Option<Visits>, repo: &str, remotes: &Remotes) -> Result<()> {
         let known = self.visits(seen, repo).await?.pulls();
-        let pulls = self.history.lock().await.told(repo, &known).await?;
+        let (pulls, through) = {
+            let mut history = self.history.lock().await;
+            (history.told(repo, &known).await?, history.through())
+        };
         let known = self.visits(seen, repo).await?;
         if let Err(e) = known.forget(|pr| pulls.get(&pr) == Some(&None)).await {
             *seen = None;
@@ -974,12 +987,21 @@ impl Lander {
                 unseen = Err(e.context(format!("the visit of #{pr} is not known")));
             }
         }
-        unseen
+        unseen?;
+        if let Err(e) = self.visits(seen, repo).await?.sure(through).await {
+            *seen = None;
+            return Err(e);
+        }
+        Ok(())
     }
 
     async fn visits<'a>(&self, seen: &'a mut Option<Visits>, repo: &str) -> Result<&'a mut Visits> {
         if seen.is_none() {
-            *seen = Some(Visits::load(self.hub.clone(), repo).await?);
+            let visits = Visits::load(self.hub.clone(), repo).await?;
+            if let Some((name, how)) = visits.mended() {
+                self.mended.add(name, how);
+            }
+            *seen = Some(visits);
         }
         Ok(seen.as_mut().expect("visits"))
     }
@@ -1807,6 +1829,19 @@ fn deferred(trouble: &BTreeMap<String, String>) -> Check {
     Check::warn("landing", all, "see hgl-ai land pending")
 }
 
+/// The health check `documents`: the own documents that this run could not read.
+fn rebuilt(lines: &[String]) -> Check {
+    if lines.is_empty() {
+        return Check::ok("documents", "no saved document had to be rebuilt");
+    }
+    Check::warn(
+        "documents",
+        redact(&lines.join(" | ")),
+        "nothing: the lander goes on by itself. A change whose evidence no longer counts needs \
+         it again, or merge",
+    )
+}
+
 #[async_trait]
 impl Unit for Front {
     async fn checks(&self, _: &Ctx) -> Vec<Check> {
@@ -1846,6 +1881,7 @@ impl Unit for Front {
         });
         let trouble = lander.trouble.lock().expect("trouble");
         checks.push(deferred(&trouble));
+        checks.push(rebuilt(&lander.mended.lines()));
         checks
     }
 
@@ -1869,8 +1905,13 @@ impl Unit for Front {
         let mut taken = history.take(msg, bytes).await;
         if taken.is_err() {
             // Another instance wrote first, or the write's outcome is lost.
-            match History::load(lander.hub.clone()).await {
-                Ok(saved) if saved.made() == history.made() => *history = saved,
+            match History::reload(lander.hub.clone()).await {
+                Ok(saved) if saved.made() == history.made() => {
+                    if let Some((name, how)) = saved.mended() {
+                        lander.mended.add(name, how);
+                    }
+                    *history = saved;
+                }
                 Ok(_) => {
                     lander.remade.notify_one();
                     return Handled::Stuck("another lander began a new copy of the events".into());

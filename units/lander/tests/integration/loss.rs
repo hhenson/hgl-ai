@@ -18,12 +18,12 @@ enum Turn {
 
 const CONTROL: &str = "20261219T070000Z-host-a-controller-demo-12-1-1";
 
-fn is_turn(m: &Message) -> bool {
+pub(super) fn is_turn(m: &Message) -> bool {
     m.env.kind == "evt.bridge.turn"
 }
 
 /// The start of the turn whose end is among the facts.
-fn start(facts: &[Message]) -> Message {
+pub(super) fn start(facts: &[Message]) -> Message {
     let mut m = facts.iter().find(|m| is_turn(m)).unwrap().clone();
     m.env.id = "turn-started".into();
     let body = m.body.as_object_mut().unwrap();
@@ -56,7 +56,7 @@ async fn keep_seat(fleet: &Fleet, key: &str, seat: &Value, turns: Value) -> Resu
 }
 
 /// The bridge's document of the change's worker.
-async fn keep_worker(fleet: &Fleet, facts: &[Message]) -> Result<()> {
+pub(super) async fn keep_worker(fleet: &Fleet, facts: &[Message]) -> Result<()> {
     let end = facts.iter().find(|m| is_turn(m)).unwrap();
     let turns = json!([row(end)]);
     keep_seat(fleet, "worker.impl.demo.12", &end.body["seat"], turns).await
