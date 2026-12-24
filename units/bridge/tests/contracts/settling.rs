@@ -147,7 +147,7 @@ impl Hub for Lossy {
 
 impl W {
     async fn start_on(&self, hub: Arc<Lossy>, opts: Options) -> Running {
-        Bridge::start(hub, opts, self.h.p.clock.now())
+        Bridge::start(hub, opts, self.h.p.clock.now(), None)
             .await
             .unwrap()
     }

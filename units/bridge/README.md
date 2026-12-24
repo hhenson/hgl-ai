@@ -27,7 +27,9 @@ writes for an older bridge, is accepted and not read.
 
 One bridge serves from a data directory: it holds `bridge.lock` there, and a
 second one ends at once. The boot that it states is the machine's, so a restart
-of the program is not a new boot, and a stopped drain stays stopped.
+of the program is not a new boot, and a stopped drain stays stopped, also where the
+clock was set in between: a boot is known by its id, and by its time only where the
+host or the stored answer has no id.
 
 SIGTERM or SIGINT ends it with exit 0. Running turns are cut short, as by a
 crash, and the next start recovers them. It ends with an error, for its service
@@ -193,8 +195,8 @@ slow one delays no turn.
 
 ## The library
 
-`Bridge::start` takes the kit hub as `bridge.<host>`, the host boot and
-`Options`. `Bridge::serve` does the same until a stop. The kit reads the `[bridge]` table with `Options::load`.
+`Bridge::start` takes the kit hub as `bridge.<host>`, the host boot, its
+id (`way::boot_id`) and `Options`. `Bridge::serve` does the same until a stop. The kit reads the `[bridge]` table with `Options::load`.
 It names `host`, the `roles` program and `data_dir` for the local seat lock
 and activity. `adaptors`
 names the seat program of a runtime where it is not `seat-<runtime>`.
@@ -693,9 +695,8 @@ draft remains pending until its holder and sender support the same replay
 protocol. Upgrade a legacy holder before resuming that seat's replay.
 
 The contract tests use the kit command player and memory hub. The
-manifest names the note kinds and role events read by ID. The kit
-player only recognizes static filters (#2540). The tests check its
-diagnostics and exercise both the dynamic inbox and event recovery
+manifest names the note kinds and role events read by ID. The kit player
+gives notes to the inboxes that the bridge opens. The tests exercise both the dynamic inbox and event recovery
 under manifest read limits. `tests/contracts/workers.rs` runs one or two
 bridges with a scripted `roles` and seat adaptor. Live delivery order and seat history are
 tracked in #2538 and #2539.

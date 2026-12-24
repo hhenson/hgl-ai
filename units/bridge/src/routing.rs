@@ -212,7 +212,7 @@ mod tests {
             played: None,
             played_tree: None,
         };
-        let running = Bridge::start(owner.clone(), opts, p.clock.now())
+        let running = Bridge::start(owner.clone(), opts, p.clock.now(), None)
             .await
             .unwrap();
         gate.reached().await;
