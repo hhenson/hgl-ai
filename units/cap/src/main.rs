@@ -124,11 +124,11 @@ fn admit(bytes: u64) -> std::io::Result<Admission> {
     if var(POOLED_ENV).is_some() {
         return Ok(Admission::Exempt);
     }
-    let (share, slice) = (var(SHARE_ENV), var(SLICE_ENV));
     if admission::confined() {
-        admission::in_sandbox(share.as_deref())?;
+        admission::in_sandbox()?;
         return Ok(Admission::Inside { _share: None });
     }
+    let (share, slice) = (var(SHARE_ENV), var(SLICE_ENV));
     let file = hgl_ai_kit::settings::default_path().ok();
     let (default, read) = admission::host_settings(file);
     let host = Host::native(default, read)?;

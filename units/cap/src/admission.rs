@@ -18,8 +18,8 @@
 //!
 //! A cap in another cap's sandbox can take no name ([`confined`]) and no way out of the
 //! outer one, which stops all that is in it before it ends. So it takes no share and holds
-//! none ([`in_sandbox`]). Where the outer one has no slice it is refused, as it would need
-//! a share.
+//! none ([`in_sandbox`]). Where it is in no slice of a cap with a share it is refused, as
+//! it would need one.
 //!
 //! It fails closed: a figure that cannot be read is an error, never a free host. A signal
 //! to this process ends a wait ([`crate::catch_signals`]).
@@ -583,47 +583,29 @@ pub fn confined() -> bool {
             .is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
 }
 
-/// Whether a [`confined`] cap may run: `share` is its [`crate::SHARE_ENV`]. It needs no
-/// [`crate::SLICE_ENV`], as nothing in a sandbox can leave the slice it is in. Without
-/// `share` the environment was cleared on the way, the outer cap is itself in a sandbox or
-/// of a version without shares, or the filter is not a cap's: then the scope this process
-/// is in must have a memory limit, which holds this cap with the rest.
-pub fn in_sandbox(share: Option<&str>) -> io::Result<()> {
-    let Some(share) = share else {
-        let group = crate::cgroup_of("self").unwrap_or_default();
-        let max = crate::read_limited(
-            format!("/sys/fs/cgroup{group}/memory.max"),
-            crate::SMALL_READ,
-        );
-        return if limited(&group, &max.unwrap_or_default()) {
-            Ok(())
-        } else {
-            Err(io::Error::other(
-                "in this sandbox a cap can take no share, and no scope with a memory limit holds it",
-            ))
-        };
-    };
+/// Whether a [`confined`] cap may run: only in the slice of a cap that has a share of the
+/// host. Its cgroup tells, as nothing in a sandbox can leave that one, whatever became of
+/// the environment. A memory limit alone does not count: nobody has counted it for the host.
+pub fn in_sandbox() -> io::Result<()> {
+    let group = crate::cgroup_of("self").unwrap_or_default();
     let table = std::fs::read("/proc/net/unix")?;
-    held(share, &entries(parse_sockets(&table, PREFIX))?)
-}
-
-/// Whether cgroup `group`, whose `memory.max` is `max`, is a scope with a limit. A slice
-/// does not count: one with a limit can hold all of a user's processes.
-fn limited(group: &str, max: &str) -> bool {
-    group.ends_with(".scope") && max.trim().parse::<u64>().is_ok()
-}
-
-fn held(share: &str, running: &[Entry]) -> io::Result<()> {
-    let sliced = share.strip_suffix(SLICED);
-    let outer = Entry::parse(sliced.unwrap_or(share)).filter(|e| e.running);
-    let why = if outer.is_none_or(|outer| !running.contains(&outer)) {
-        "the cap this one is in has no share of the host"
-    } else if sliced.is_none() {
-        "the cap this one is in has no slice, and in its sandbox this one cannot take a share"
-    } else {
+    if held(&group, &entries(parse_sockets(&table, PREFIX))?) {
         return Ok(());
-    };
-    Err(io::Error::other(why))
+    }
+    Err(io::Error::other(
+        "in this sandbox a cap can take no share of the host, and it has no slice of a cap with one around it",
+    ))
+}
+
+/// Whether the cgroup path `group` is in the slice of one of the `running` caps.
+fn held(group: &str, running: &[Entry]) -> bool {
+    let slices = group
+        .split('/')
+        .filter_map(|dir| dir.strip_suffix(".slice"));
+    let levels: Vec<&str> = slices.flat_map(|slice| slice.split('-')).collect();
+    running
+        .iter()
+        .any(|e| e.running && levels.contains(&cap_level(&e.id()).as_str()))
 }
 
 /// Starts the names of this host's caps, v2's too.
@@ -1244,41 +1226,34 @@ mod tests {
     }
 
     #[test]
-    fn a_sandbox_without_a_share_needs_a_scope_with_a_limit() {
-        let scope = "/user.slice/app.slice/run-u1.scope";
-        assert!(limited(scope, "1073741824\n"));
-        assert!(!limited(scope, "max\n"));
-        assert!(!limited(scope, ""));
-        assert!(!limited("/user.slice/user-1.slice", "1073741824\n"));
-        assert!(!limited("", "1073741824\n"));
-    }
-
-    #[test]
-    fn a_cap_in_a_sandbox_is_held_by_the_outer_ones_slice_or_refused() {
+    fn a_cap_in_a_sandbox_needs_the_slice_of_a_cap_with_a_share_around_it() {
         let lab = Lab::new();
         let outer = lab.never().admit(60 * G, silent).unwrap();
         let running = lab.never().entries().unwrap();
-        let (sliced, _) = names(&outer);
-        let loose = outer.admitted().share;
-        held(&sliced, &running).unwrap();
-        let refused = |share: &str, running: &[Entry]| {
-            let e = held(share, running).unwrap_err().to_string();
-            e.split(',').next().unwrap().to_owned()
-        };
-        assert_eq!(
-            refused(&loose, &running),
-            "the cap this one is in has no slice"
-        );
-        for share in [&sliced, &loose] {
-            assert_eq!(
-                refused(share, &[]),
-                "the cap this one is in has no share of the host"
-            );
+        let level = cap_level(&outer.admitted().id);
+        let own = format!("/user.slice/app.slice/app-{level}.slice");
+        let inside = [
+            format!("{own}/run-u1.scope"),
+            format!("{own}/app-{level}-hgl_ai_rec_0.slice/run-u2.scope"),
+        ];
+        for group in &inside {
+            assert!(held(group, &running), "{group}");
+            // The slice outlived its cap, and its share is free.
+            assert!(!held(group, &[]), "{group}");
         }
-        assert_eq!(
-            refused("nonsense/slice", &running),
-            "the cap this one is in has no share of the host"
-        );
+        // A scope may have a limit of its own; the host's sum does not have it.
+        for group in [
+            "",
+            "/user.slice/app.slice/run-u1.scope",
+            &format!("/user.slice/app-{level}1.slice/run-u1.scope"),
+            &format!("/user.slice/{level}.scope"),
+        ] {
+            assert!(!held(group, &running), "{group}");
+        }
+        // A cap that still waits has no share.
+        let waiter = lab.waiter(60, Duration::from_secs(1));
+        let group = format!("/app-{}.slice/a.scope", cap_level(&waiter.admitted().id));
+        assert!(!held(&group, &lab.never().entries().unwrap()));
     }
 
     #[test]

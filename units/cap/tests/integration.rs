@@ -26,8 +26,24 @@ fn err(out: &Output) -> String {
 }
 
 fn cap(args: &[&str]) -> Command {
-    let mut cmd = Command::new(binary());
+    let mut cmd = in_step(Command::new(binary()));
     cmd.arg("cap").args(args);
+    cmd
+}
+
+/// `cmd` in the step that runs this test. In a sandbox its caps can take no share, and the
+/// cap of the step, which holds them, may be of a version without shares. So they run as in
+/// a step that was admitted. The cases of the admission itself skip themselves there.
+#[cfg(target_os = "linux")]
+fn in_step(mut cmd: Command) -> Command {
+    if hgl_ai_cap::admission::confined() {
+        cmd.env(hgl_ai_cap::POOLED_ENV, "1");
+    }
+    cmd
+}
+
+#[cfg(not(target_os = "linux"))]
+fn in_step(cmd: Command) -> Command {
     cmd
 }
 
@@ -77,7 +93,7 @@ fn check(args: &[&str], out: &Output) -> Value {
 fn a_cap_child_argument_that_is_not_utf8_still_runs() {
     use std::os::unix::ffi::OsStrExt as _;
     let arg = std::ffi::OsStr::from_bytes(b"a\xffb");
-    let out = std::process::Command::new(binary())
+    let out = in_step(Command::new(binary()))
         .args(["cap", "1G", "--time", "20s", "--", "/bin/echo"])
         .arg(arg)
         .output()
@@ -92,7 +108,7 @@ fn a_cap_child_argument_that_is_not_utf8_still_runs() {
 #[test]
 fn cap_passes_status_and_reports_limits() {
     let cap = |args: &[&str]| {
-        Command::new(binary())
+        in_step(Command::new(binary()))
             .arg("cap")
             .args(args)
             .output()
@@ -299,7 +315,7 @@ fn a_command_that_loses_the_scope_report_runs_once() {
 #[cfg(target_os = "linux")]
 fn an_unwritable_scope_report_falls_back_before_the_command_runs() {
     let args = ["512M", "--", "sh", "-c", "echo ran; exit 5"];
-    let out = Command::new("sh")
+    let out = in_step(Command::new("sh"))
         .args(["-c", r#"trap '' XFSZ; ulimit -f 0; exec "$@""#, "sh"])
         .arg(binary())
         .arg("cap")
@@ -2326,15 +2342,20 @@ fn a_cap_inside_a_sandboxed_run_falls_back() {
         work,
     ];
     // Without a slice the outer cap does not hold this one's share, and the sandbox lets it
-    // take none. A step that runs this test has given the outer cap no share either.
-    let loose = !hgl_ai_cap::admission::confined() && method() == "rlimit";
-    let out = outermost(cap(&args)).output().unwrap();
+    // take none. In a sandbox both are in the step that runs this test.
+    let confined = hgl_ai_cap::admission::confined();
+    let loose = !confined && method() == "rlimit";
+    let mut cmd = cap(&args);
+    if !confined {
+        cmd = outermost(cmd);
+    }
+    let out = cmd.output().unwrap();
     let record = check(&args, &out);
     let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
     if loose {
         assert!(out.stdout.is_empty(), "{record}");
         assert_eq!(record["exit"], 125, "{record}");
-        assert!(log.contains("has no slice"), "{log}");
+        assert!(log.contains("no slice of a cap with one"), "{log}");
         return;
     }
     assert_eq!(out.stdout, b"ran\n", "{record}");

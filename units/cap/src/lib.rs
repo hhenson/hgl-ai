@@ -417,34 +417,37 @@ fn run_quiet(cmd: &mut Command, wait: Duration) -> bool {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
-    child.is_ok_and(|mut child| succeeds(&mut child, wait))
+    child.is_ok_and(|mut child| succeeds(&mut child, after(wait)))
 }
 
-/// The output, of at most a pipe's size, of a helper that succeeds within `wait`.
-fn output_within(cmd: &mut Command, wait: Duration) -> Option<String> {
-    use std::io::Read as _;
+/// What a helper has written, up to [`SMALL_READ`], when it succeeds before `expired`. It
+/// writes to a file: a pipe has no end while a process that the helper left holds it.
+fn output_before(cmd: &mut Command, expired: impl FnMut() -> bool) -> Option<String> {
+    let out = tempfile::NamedTempFile::new().ok()?;
     let mut child = cmd
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(out.reopen().ok()?)
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    if !succeeds(&mut child, wait) {
+    if !succeeds(&mut child, expired) {
         return None;
     }
-    let mut out = String::new();
-    let pipe = child.stdout.take()?;
-    pipe.take(SMALL_READ).read_to_string(&mut out).ok()?;
-    Some(out)
+    read_limited(out.path(), SMALL_READ).ok()
 }
 
-/// Whether a helper ends with success within `wait`. One that still runs then is killed.
-fn succeeds(child: &mut std::process::Child, wait: Duration) -> bool {
+/// Whether `wait` from now is over.
+fn after(wait: Duration) -> impl FnMut() -> bool {
     let deadline = Instant::now() + wait;
+    move || Instant::now() >= deadline
+}
+
+/// Whether a helper ends with success before `expired`. One that still runs then is killed.
+fn succeeds(child: &mut std::process::Child, mut expired: impl FnMut() -> bool) -> bool {
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL),
+            Ok(None) if !expired() => std::thread::sleep(POLL),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -512,11 +515,11 @@ fn make_cap_slice(id: &str, spec: &CapSpec) -> Option<String> {
 
 /// The cgroup of slice `name`; `Some(None)` when it has none, `None` when that is not known.
 fn slice_group(name: &str) -> Option<Option<PathBuf>> {
-    let group = output_within(
+    let group = output_before(
         Command::new("systemctl")
             .args(["--user", "show", "--property=ControlGroup", "--value", name])
             .env("XDG_RUNTIME_DIR", runtime_dir()),
-        SYSTEMCTL_WAIT,
+        after(SYSTEMCTL_WAIT),
     )?;
     let group = group.trim();
     Some((!group.is_empty()).then(|| PathBuf::from(format!("/sys/fs/cgroup{group}"))))
@@ -2878,10 +2881,28 @@ mod tests {
         }
 
         #[test]
-        fn a_helper_that_does_not_end_in_time_is_killed_and_gives_nothing() {
-            let mut endless = Command::new("tail");
-            endless.args(["-f", "/dev/null"]);
-            assert_eq!(output_within(&mut endless, Duration::ZERO), None);
+        fn a_helper_whose_time_is_over_is_killed_and_reaped() {
+            // Only a signal ends it: its input stays open.
+            let mut child = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+            let input = child.stdin.take();
+            assert!(!succeeds(&mut child, || true));
+            // Its status was collected: the kernel has no such child any more.
+            let pid = child.id() as libc::pid_t;
+            // SAFETY: no status is asked for.
+            let left = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+            assert_eq!(left, -1);
+            assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+            drop(input);
+        }
+
+        #[test]
+        fn a_process_that_a_helper_leaves_does_not_hold_up_its_output() {
+            let mut helper = Command::new("sh");
+            helper.args(["-c", "tail -f /dev/null & echo $!"]);
+            let out = output_before(&mut helper, || false).unwrap();
+            let left: libc::pid_t = out.trim().parse().unwrap();
+            // SAFETY: the process still runs, as only a signal ends it.
+            assert_eq!(unsafe { libc::kill(left, libc::SIGKILL) }, 0);
         }
 
         #[cfg(target_os = "linux")]

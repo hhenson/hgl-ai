@@ -21,7 +21,6 @@ A cap that can never fit, a host that cannot be read and a signal during the wai
 status 125 and an error line; nothing ran (`cmd.cap.run.v2`).
 A cap inside a cap takes no share: the outer one's slice, which has its limit, holds them
 all. Where the outer one has no slice, the inner one takes a share at once or is refused
-(125). In a sandbox it can take none, so there it is refused. One in a sandbox that cannot
-tell its outer cap, as after `env -i`, runs only in a scope with a memory limit, which then
-holds it. A step that the pool of v2's builder admitted (`HGL_AI_STEP_POOLED`) asks for
-nothing, as in v2.
+(125). In a sandbox it can take none: it runs only if its cgroup is in the slice of a cap
+with a share, else it is refused, also where some other memory limit holds it. A step that
+the pool of v2's builder admitted (`HGL_AI_STEP_POOLED`) asks for nothing, as in v2.
