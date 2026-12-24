@@ -33,7 +33,8 @@ fn put(rules: &mut Value, key: &str, value: Value) {
     match key.splitn(3, '.').collect::<Vec<_>>()[..] {
         ["dispatch_hold", id] if value.is_null() => {
             let holds = rules["dispatch_hold"]["holds"].as_array_mut().unwrap();
-            holds.retain(|hold| hold["id"].to_string() != id);
+            let id = id.parse::<u64>().ok();
+            holds.retain(|hold| hold["id"].as_u64() != id);
         }
         ["dispatch_hold", _] => {
             let holds = &mut rules["dispatch_hold"];
