@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::record::{
     Runtime, UsageBucket, UsageLabel, UsageRecord, check_account, check_label, forgotten_doc_name,
-    label_doc_name, usage_doc_name, usage_key,
+    label_doc_name, usage_doc_name,
 };
 use crate::way;
 
@@ -281,9 +281,12 @@ pub async fn forget_account(hub: &dyn Hub, account: &str) -> Result<Vec<String>>
         let Some(doc) = hub.doc_get(&name).await? else {
             continue;
         };
-        let Ok(record) = parse_record(&name, doc.value) else {
+        let Ok(record) = serde_json::from_value::<UsageRecord>(doc.value) else {
             continue;
         };
+        if record.account != account {
+            continue;
+        }
         let unfinished = pending.get(&name).cloned().unwrap_or_default();
         if is_record_forgotten(&record, &existing) && unfinished.is_subset(&existing.requests) {
             continue;
@@ -312,34 +315,6 @@ pub async fn forget_account(hub: &dyn Hub, account: &str) -> Result<Vec<String>>
     })
     .await?;
     Ok(gone)
-}
-
-/// Delete each record of `account` that cannot be read, with all that it held. Its next
-/// reading, also one that is stuck on it now, starts it anew. Returns what each held, by
-/// `<runtime>.<account>`.
-pub(crate) async fn drop_unreadable(
-    hub: &dyn Hub,
-    account: &str,
-) -> Result<BTreeMap<String, Value>> {
-    check_account(account)?;
-    let mut dropped = BTreeMap::new();
-    for runtime in runtimes_of(hub, account).await? {
-        let name = usage_doc_name(runtime, account);
-        while let Some(doc) = hub.doc_get(&name).await? {
-            if parse_record(&name, doc.value.clone()).is_ok() {
-                break;
-            }
-            match hub.doc_delete(&name, doc.revision).await {
-                Ok(()) => {
-                    dropped.insert(usage_key(runtime, account), doc.value);
-                    break;
-                }
-                Err(HubError::Conflict { .. }) => continue,
-                Err(e) => return Err(e.into()),
-            }
-        }
-    }
-    Ok(dropped)
 }
 
 /// Load one `doc.usage.account.*` document if present and valid.

@@ -2907,10 +2907,10 @@ async fn a_rewrite_mends_a_record_and_keeps_the_other_holds() {
     }
 }
 
-/// hgl-ai#4778: where a rewrite cannot tell what else holds the account it is refused, changes
-/// nothing and names `forget`, which drops the record. The reading that was stuck goes on.
+/// hgl-ai#4778: where a rewrite cannot tell what else holds the account it is refused, and
+/// says what is left. Neither it nor `forget` changes the record.
 #[tokio::test]
-async fn forget_gets_past_a_record_that_no_rewrite_can_mend() {
+async fn a_record_that_no_rewrite_can_mend_is_left_as_it_is() {
     let other = record_from(&reading("host-1", "other", "20261218T160000Z"), 1);
     for (n, junk) in [
         json!("junk"),
@@ -2930,17 +2930,12 @@ async fn forget_gets_past_a_record_that_no_rewrite_can_mend() {
         let hgl_ai_kit::WayOutcome::Refused(why) = svc.way(&ctx, &req, &ov).await else {
             panic!("case {n}: the rewrite was not refused");
         };
-        let command = format!("`hgl-ai usage forget {}`", r.account);
-        assert!(why.contains(&command), "{why}");
+        assert!(why.contains("no way drops the record yet"), "{why}");
+        assert!(why.contains("hgl-ai usage override skip MESSAGE"), "{why}");
+        let forget = ["forget".into(), r.account.clone()];
+        command::run(&hub, &forget).await.unwrap_err();
         let name = usage_doc_name(r.runtime, &r.account);
         assert_eq!(hub.doc_get(&name).await.unwrap().unwrap().value, junk);
-
-        let done = command::run(&hub, &["forget".into(), r.account.clone()])
-            .await
-            .unwrap();
-        assert_eq!(done.value["dropped"][format!("codex.{}", r.account)], junk);
-        assert_eq!(svc.handle(&ctx, &held_up).await, hgl_ai_kit::Handled::Done);
-        assert_eq!(stored(&hub, &r).await.buckets[0].used_pct, 20.0);
     }
 }
 

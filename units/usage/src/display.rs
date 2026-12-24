@@ -100,7 +100,7 @@ fn spent(r: &UsageRecord, now: Time) -> Vec<String> {
     for b in r.buckets.iter().filter(|b| b.used_pct >= 100.0) {
         let line = match &b.resets_at {
             Some(end) if !open(end) => format!(
-                "{} {}: its reset {end} has passed, with no reading since",
+                "{} {}: its reset {end} has passed, and its last figure is still full",
                 b.scope, b.window
             ),
             Some(end) => format!("{} {} until {end}", b.scope, b.window),

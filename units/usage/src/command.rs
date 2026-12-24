@@ -102,9 +102,7 @@ async fn set_label(hub: &dyn Hub, account: &str, raw_label: &str) -> Result<Done
 
 async fn forget(hub: &dyn Hub, account: &str) -> Result<Done> {
     check_account(account)?;
-    let mut gone = store::forget_account(hub, account).await?;
-    let dropped = store::drop_unreadable(hub, account).await?;
-    gone.extend(dropped.keys().cloned());
+    let gone = store::forget_account(hub, account).await?;
     if gone.is_empty() {
         let text = format!("no usage record of {account}\n");
         let value = json!({ "account": account, "forgotten": [] });
@@ -115,10 +113,8 @@ async fn forget(hub: &dyn Hub, account: &str) -> Result<Done> {
         );
     }
     let text = format!("{account} forgotten: {}\n", gone.join(", "));
-    let mut value = json!({ "account": account, "forgotten": gone });
-    if !dropped.is_empty() {
-        // Nothing else keeps what an unreadable record held.
-        value["dropped"] = json!(dropped);
-    }
-    Ok(Done::new(value, text))
+    Ok(Done::new(
+        json!({ "account": account, "forgotten": gone }),
+        text,
+    ))
 }

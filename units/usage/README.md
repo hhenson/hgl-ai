@@ -44,7 +44,8 @@ five minutes the outcome is not known: ask again with the `--id` it prints.
 | State | Way |
 | --- | --- |
 | A figure, a reset time, an exhaustion or a reached limit that is wrong. `usage show` names each one that keeps work off. | `rewrite` |
-| A record that cannot be read: each reading of the account is stuck. | `rewrite`, where the fault is in the windows that it names, or in the label, plan, forecast, reached limit or unparsed lines. Every other hold and spent window stays. Else it is refused, since what holds the account is not known: `hgl-ai usage forget ACCOUNT` deletes the record with its holds (`--json` prints it), and the reading that was stuck starts it anew. |
+| A record that cannot be read, with the fault in one window, or in the label, plan, forecast, reached limit or unparsed lines: each reading of the account is stuck. | `rewrite`, naming that window. Every other hold and spent window stays. |
+| A record that cannot be read in any other part, so that what holds the account is not known. | **None yet.** `rewrite` is refused and changes nothing. `skip` sets one reading aside, so that other accounts go on; the next one is stuck again. It needs a way in `override.usage` that drops one record at its revision (hgl-ai#4778). |
 | An unfinished `rewrite` of such a record at the start. | None needed: the start finishes or refuses it. |
 | A login whose clock ran ahead reported a shared account, and another login's readings do not count. | `hgl-ai usage forget ACCOUNT`, as `usage show` says |
 | A label or forgotten marker that cannot be read. | None needed: it counts as none, with a warning. `usage label` or `usage forget` sets it again. |
@@ -147,7 +148,7 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
   journal), keeps `place` on the `EVT` scale (`prev.place`), and `handle` lifts
   `doc.place` and matching `operator.{windows,limit_reached}` entries when
   `evt.usage.override` arrives on `EVT`.
-- Only a record that cannot be read is deleted, by `usage forget`. `usage label` stores `None` in
+- Usage deletes no document: `usage label` stores `None` in
   `doc.usage.label.<account>` and clears `label` on matching account records,
   and `usage forget` writes a private tombstone in `doc.usage.forgotten.<account>`
   hiding the record from `usage show`/`usage forget` until a newer event lifts

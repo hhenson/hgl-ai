@@ -34,13 +34,12 @@ pub(crate) fn rewrite_command(key: &str) -> String {
     )
 }
 
-/// The commands past the record of `key` where it cannot be read.
+/// What gets past the record of `key` where it cannot be read.
 pub(crate) fn past_unreadable(key: &str) -> String {
-    let account = key.rsplit('.').next().unwrap_or(key);
     format!(
-        "{} mends the windows that it names and keeps the rest. Where the rest cannot be read, \
-         `hgl-ai usage forget {account}` drops the record with its holds, and the next reading \
-         starts it anew",
+        "{} mends the windows that it names and keeps the rest. Where the rest cannot be read \
+         it is refused, and no way drops the record yet: `hgl-ai usage override skip MESSAGE \
+         --reason REASON` sets one reading aside, so that other accounts go on",
         rewrite_command(key)
     )
 }
