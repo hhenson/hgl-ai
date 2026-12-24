@@ -29,8 +29,10 @@ pub fn check(j: &Job) -> Result<()> {
     let of_task = if j.inbox() {
         about.get("repo").is_none() || about.get("issue").is_none()
     } else {
-        about.get("repo").is_none_or(|r| r == j.repo())
-            && about.get("issue").is_none_or(|n| n == j.issue())
+        // The bridge finds the topic by the task, but where the note is for the topic itself.
+        let own = env.get("to_parts") == Some(&j.seat);
+        let is = |key: &str, of: Value| about.get(key).map_or(own, |v| *v == of);
+        is("repo", j.repo().into()) && is("issue", j.issue().into())
     };
     ensure!(
         j.create.is_none()
@@ -47,8 +49,13 @@ pub fn check(j: &Job) -> Result<()> {
                 .is_some_and(|s| !s.trim().is_empty()),
         "bad or foreign words of the owner"
     );
+    let named = match thread(j) {
+        Some(id) if answers(j) => ask::names_question(id),
+        Some(id) => ask::names_thread(id),
+        None => !answers(j),
+    };
     ensure!(
-        thread(j).map_or(!answers(j), ask::names_thread),
+        named,
         "the owner's words name no thread that can be replied in"
     );
     ensure!(
@@ -65,20 +72,28 @@ pub fn answers(j: &Job) -> bool {
         .is_some_and(|i| i.note["env"]["kind"] == "note.answer")
 }
 
-/// The thread of the owner's words. A message can be in none.
+/// The thread of the owner's words. A message can be in none. The question that an answer
+/// ends is `about.ask` alone, as for the owner unit and the bridge.
 pub fn thread(j: &Job) -> Option<&str> {
     let note = &j.items().first()?.note;
-    let said: Option<&Value> = note["body"].get("thread");
-    said.or(note["env"]["about"].get("ask"))?.as_str()
+    let asked = note["env"]["about"].get("ask");
+    let said = note["body"].get("thread").filter(|_| !answers(j));
+    said.or(asked)?.as_str()
 }
 
-/// The thread of a message that `messages` do not reply to. An answer needs no reply: it
-/// ended the question.
-pub fn unanswered<'a>(j: &'a Job, messages: &[Value]) -> Option<&'a str> {
-    if !j.owners_words() || answers(j) {
+/// What `messages` still owe the owner: a reply to a message in its thread, or the outcome
+/// of an answer in its question's.
+pub fn owes(j: &Job, messages: &[Value]) -> Option<String> {
+    let id = thread(j).filter(|_| j.owners_words())?;
+    let outcome = answers(j);
+    if ask::replied(messages, id, outcome) {
         return None;
     }
-    thread(j).filter(|id| !ask::replied(messages, id))
+    Some(if outcome {
+        format!("the owner's answer to {id} got no outcome")
+    } else {
+        format!("the owner's message in {id} got no reply")
+    })
 }
 
 #[cfg(test)]
@@ -173,6 +188,18 @@ mod tests {
             (&topic, "/notes/0/note/env/about/issue", json!(40)),
             (&topic, "/notes/0/note/env/about/ask", json!("evt-1")),
             (&topic, "/notes/0/note/env/about/ask", Value::Null),
+            (&topic, "/notes/0/note/env/about/ask", json!("c-39470001")),
+            // Addressed by the seat's name, with no task or half of one.
+            (
+                &topic,
+                "/notes/0/note/env/about",
+                json!({"ask":"q-0123abcd"}),
+            ),
+            (
+                &topic,
+                "/notes/0/note/env/about",
+                json!({"repo":"demo","ask":"q-0123abcd"}),
+            ),
             (&inbox, "/binding/number", json!(1)),
             (&inbox, "/binding/session", json!("saved")),
             (
@@ -199,19 +226,64 @@ mod tests {
     }
 
     #[test]
-    fn only_a_message_in_a_thread_needs_a_reply_there() {
+    fn only_a_note_for_the_topic_itself_may_leave_its_task_out() {
+        for kind in ["answer", "said"] {
+            let v = in_topic(kind, "designer");
+            for (parts, bare) in [(&v["topic"]["seat"], true), (&v["seat"], false)] {
+                let mut by_parts = v.clone();
+                let env = by_parts["notes"][0]["note"]["env"].as_object_mut().unwrap();
+                env.remove("to");
+                env.insert("to_parts".into(), parts.clone());
+                assert!(Job::parse(&by_parts).is_ok(), "{kind} {parts}");
+                by_parts["notes"][0]["note"]["env"]["about"] = json!({"ask":"q-0123abcd"});
+                assert_eq!(Job::parse(&by_parts).is_ok(), bare, "{kind} {parts}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_is_to_the_question_that_its_envelope_names() {
+        let mut v = in_topic("answer", "designer");
+        v["notes"][0]["note"]["body"]["thread"] = json!("c-39470001");
+        assert_eq!(thread(&Job::parse(&v).unwrap()), Some("q-0123abcd"));
+        let env = &mut v["notes"][0]["note"]["env"];
+        env["about"].as_object_mut().unwrap().remove("ask");
+        assert!(Job::parse(&v).is_err());
+    }
+
+    #[test]
+    fn a_message_needs_a_reply_in_its_thread_and_an_answer_an_outcome() {
         let reply = |id: &str, kind: &str| json!({"kind":"evt.roles.question","about":{"ask":id},"body":{"type":kind}});
+        let outcome = |id: &str, is: bool| {
+            let mut message = reply(id, "message");
+            message["body"]["outcome"] = json!(is);
+            message
+        };
         let v = from_inbox("architect");
         let j = Job::parse(&v).unwrap();
         let id = v["notes"][0]["note"]["body"]["thread"].as_str().unwrap();
-        assert_eq!(unanswered(&j, &[]), Some(id));
-        assert_eq!(unanswered(&j, &[reply("q-0123abcd", "message")]), Some(id));
-        assert_eq!(unanswered(&j, &[reply("q-0123abcd", "ask")]), Some(id));
-        assert_eq!(unanswered(&j, &[reply(id, "message")]), None);
-        for kind in ["answer", "said"] {
-            let j = Job::parse(&in_topic(kind, "architect")).unwrap();
-            assert_eq!(unanswered(&j, &[]), None, "{kind}");
+        for other in [reply("q-0123abcd", "message"), reply("q-0123abcd", "ask")] {
+            assert!(owes(&j, &[other]).unwrap().contains(id));
         }
+        assert!(owes(&j, &[]).unwrap().contains("got no reply"));
+        assert_eq!(owes(&j, &[reply(id, "message")]), None);
+
+        let j = Job::parse(&in_topic("answer", "architect")).unwrap();
+        let id = "q-0123abcd";
+        for short in [
+            vec![],
+            vec![reply(id, "message")],
+            vec![outcome(id, false)],
+            vec![reply(id, "withdraw")],
+            vec![outcome("q-89ab4567", true)],
+        ] {
+            let why = owes(&j, &short).unwrap();
+            assert!(why.contains(id) && why.contains("no outcome"), "{why}");
+        }
+        assert_eq!(owes(&j, &[reply(id, "message"), outcome(id, true)]), None);
+        // Words in no thread have none to reply in.
+        let j = Job::parse(&in_topic("said", "architect")).unwrap();
+        assert_eq!(owes(&j, &[]), None);
     }
 
     #[test]

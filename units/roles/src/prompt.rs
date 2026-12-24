@@ -441,7 +441,7 @@ pub fn said(j: &Job, limits: &Limits, relay: bool) -> String {
     let _ = match crate::said::thread(j) {
         Some(id) if crate::said::answers(j) => writeln!(
             s,
-            "It answers your question {id}. Act on it as far as this turn can. Then say what changed, or that nothing did, with `hgl-ai ask reply {id} --outcome --body-file -`, the body on stdin."
+            "It answers your question {id}. Act on it as far as this turn can. Then say what changed, or that nothing did, with `hgl-ai ask reply {id} --outcome --body-file -`, the body on stdin. Without that outcome the turn counts as failed."
         ),
         Some(id) => writeln!(
             s,

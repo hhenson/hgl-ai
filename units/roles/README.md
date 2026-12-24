@@ -560,7 +560,7 @@ is refused, as it is for every note.
 
 | The note | The turn |
 | --- | --- |
-| names a task | in the seat's topic of it, with the topic's binding and session |
+| names a task, or is addressed to the topic itself | in the seat's topic of it, with the topic's binding and session |
 | names none | from the seat's inbox: no topic, no number of a binding, no relay, and a new session each time |
 
 It runs as an escalation does: no tree, no round end, no handoff, an empty
@@ -570,7 +570,7 @@ binding. `note send` is refused.
 
 | The words | What the prompt asks for |
 | --- | --- |
-| an answer to the seat's question | `ask reply ID --outcome` |
+| an answer to the seat's question (`about.ask`) | `ask reply ID --outcome`. Without an outcome there the turn fails |
 | a message in a thread (`body.thread`, else `about.ask`) | `ask reply ID`. Without a reply there the turn fails |
 | a message in no thread | nothing: there is no thread to reply in |
 

@@ -184,6 +184,21 @@ fn a_message_of_the_owner_without_a_reply_fails_the_turn() {
 }
 
 #[test]
+fn an_answer_without_its_outcome_fails_the_turn() {
+    let f = Fixture::control("designer");
+    let req = f.in_topic("designer", answer(EARLIER));
+    let plain = format!("hgl-ai ask reply {EARLIER} --body 'Which one?' >sent\n");
+    for (text, sent) in [("", &[USAGE][..]), (&plain, &[QUESTION, USAGE])] {
+        f.agent(text);
+        let r = f.turn(&req);
+        assert_eq!(r["outcome"], "failed", "{r}");
+        let why = r["failure"]["why"].as_str().unwrap();
+        assert!(why.contains(EARLIER) && why.contains("no outcome"), "{why}");
+        assert_eq!(kinds(&r), sent);
+    }
+}
+
+#[test]
 fn a_question_beside_a_signoff_goes_out_and_is_no_answer_to_it() {
     let f = Fixture::architect();
     let req = f.signoff();

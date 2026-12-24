@@ -305,11 +305,20 @@ fn said(out: &Outbox, thread: &str, kind: &str) -> bool {
         .any(|m| m["kind"] == KIND && m["about"]["ask"] == *thread && m["body"]["type"] == kind)
 }
 
-/// Whether `messages` reply to the owner in `thread`.
-pub fn replied(messages: &[Value], thread: &str) -> bool {
-    messages
-        .iter()
-        .any(|m| is_words(m) && m["about"]["ask"] == *thread && m["body"]["type"] == "message")
+/// Whether `messages` reply to the owner in `thread`, and with an `outcome` where that is
+/// asked for.
+pub fn replied(messages: &[Value], thread: &str, outcome: bool) -> bool {
+    messages.iter().any(|m| {
+        is_words(m)
+            && m["about"]["ask"] == *thread
+            && m["body"]["type"] == "message"
+            && (!outcome || m["body"]["outcome"] == true)
+    })
+}
+
+/// Whether `id` is a question's.
+pub fn names_question(id: &str) -> bool {
+    is_thread(id, "q-")
 }
 
 /// Whether `id` is a thread's: a question's, or a conversation's that the owner began.

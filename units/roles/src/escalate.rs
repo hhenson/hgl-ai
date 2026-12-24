@@ -127,8 +127,7 @@ pub async fn turn(
     } else if run.quota {
         result["outcome"] = json!("quota");
         result["why"] = json!("allowance spent");
-    } else if let Some(thread) = crate::said::unanswered(j, &messages) {
-        let why = format!("the owner's message in {thread} got no reply");
+    } else if let Some(why) = crate::said::owes(j, &messages) {
         fail(j, &mut result, &why, None);
     }
     if let Some(proof) = run.proof.take() {
