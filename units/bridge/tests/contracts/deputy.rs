@@ -651,6 +651,32 @@ async fn a_stop_during_a_retirement_leaves_nothing_open() {
     }
 }
 
+/// Another seat's document is under the deputy's key. Its session is not ended in the
+/// deputy's name, until the document is repaired.
+#[tokio::test(start_paused = true)]
+async fn another_seats_document_ends_no_session() {
+    let mut w = chat(worker_rules()).await;
+    let session = json!({"host":PLAYED_HOST,"account":"login","runtime":"codex"});
+    let other = json!({"kind":"control","name":"other"});
+    let value = json!({"seat":other,"asks":[],"topics":[],"turns":[],"sessions":[session]});
+    let writer = w.h.p.connect(&w.h.p.identity("bridge"));
+    writer.doc_create(DEPUTY, value.clone()).await.unwrap();
+    let running = w.start().await;
+    w.beats(2).await;
+    assert!(w.adaptor.runs().is_empty());
+    assert_eq!(w.h.doc(DEPUTY).await, value);
+
+    let seat = json!({"kind":"control","name":"deputy"});
+    w.amend(PLAYED_HOST, DEPUTY, |d| d["seat"] = seat.clone())
+        .await;
+    w.beats(1).await;
+    w.until(DEPUTY, |d| d.get("sessions").is_none()).await;
+    let forgotten = json!({"account":"login","binding":{"seat":seat,"number":1}});
+    assert_eq!(w.adaptor.runs(), [forgotten]);
+    running.stop().await.unwrap();
+    w.check();
+}
+
 /// Without the section there is no seat, and taking it out ends the one there is.
 #[tokio::test(start_paused = true)]
 async fn rules_without_the_section_start_no_seat() {

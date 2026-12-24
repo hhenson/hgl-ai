@@ -846,6 +846,13 @@ impl Bridge {
                 self.state.left_behind.insert(key);
                 continue;
             };
+            // The session is named by the seat, so another seat's document under this key
+            // would end a session that is none of its own.
+            if let Err(error) = seat::check(&self.bus, &name, Some(doc.revision), &doc.value) {
+                tracing::warn!("the sessions of {name} here wait: {error:#}");
+                self.state.left_behind.insert(key);
+                continue;
+            }
             let sessions = sessions_on(&doc.value, &self.opts.host);
             if sessions.is_empty() {
                 continue;

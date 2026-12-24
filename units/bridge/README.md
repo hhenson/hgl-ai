@@ -423,7 +423,8 @@ and writes no handoff.
   more than `usage_limit_s`, is asked again at the next beat. Until it is done that account
   takes no turn, which would be in the same session; the others do. Where the seat is served
   here no more, this host still ends the sessions that it has, and takes them out of the
-  document unless another host serves it.
+  document unless another host serves it. A document that cannot be read, or is another
+  seat's, ends none until it is repaired.
 - **The request** has `owner_thread`, read just before the admission, and `since`, the start of
   the turn before. A thread that is not there, or is not by its contract, is left out.
 - **A turn that dies** has any outcome but `clean`, unless a person ended it. Where it had
