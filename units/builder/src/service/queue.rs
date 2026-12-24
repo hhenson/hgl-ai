@@ -40,8 +40,8 @@ impl Held {
     /// The builds that wait, in the order in which they start, with what each waits for.
     /// One whose checkout is in use cannot start, so it changes the order of no other.
     fn order(&self) -> Vec<(u64, For)> {
-        let line = |keep: &dyn Fn(u64, &Ask) -> bool| {
-            let kept = self.line.iter().filter(|(n, (_, ask))| keep(**n, ask));
+        let line = |keep: &dyn Fn(&Ask) -> bool| {
+            let kept = self.line.iter().filter(|(_, (_, ask))| keep(ask));
             gates_first(kept.collect::<Vec<_>>(), |(_, (turn, _))| *turn)
         };
         let can_start = |ask: &Ask| match ask {
@@ -52,7 +52,7 @@ impl Held {
         };
         let mut order = Vec::new();
         let mut taken = BTreeSet::new();
-        for (n, (_, ask)) in line(&|_, ask| can_start(ask)) {
+        for (n, (_, ask)) in line(&can_start) {
             // The first of those that need the same checkout keeps it from the others.
             let first = match ask {
                 Ask::Build(tree) => taken.insert(tree),
@@ -63,12 +63,28 @@ impl Held {
             }
         }
         let starts: BTreeSet<_> = order.iter().map(|(n, _)| *n).collect();
-        for what in [For::Tree, For::Resume] {
-            let rest = line(&|n, ask| {
-                matches!(ask, Ask::Resume) == (what == For::Resume) && !starts.contains(&n)
-            });
-            order.extend(rest.into_iter().map(|(n, _)| (*n, what)));
+        // The others keep the order asked. A gate goes first only among those that wait
+        // for the same checkout.
+        let mut waits = Vec::new();
+        let mut same: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for (n, (turn, ask)) in &self.line {
+            if let Ask::Build(tree) = ask
+                && !starts.contains(n)
+            {
+                waits.push(tree);
+                same.entry(tree).or_default().push((*n, *turn));
+            }
         }
+        let mut same: BTreeMap<_, _> = same
+            .into_iter()
+            .map(|(tree, line)| (tree, gates_first(line, |w| w.1).into_iter()))
+            .collect();
+        for tree in waits {
+            let next = same.get_mut(tree).and_then(|line| line.next());
+            order.extend(next.map(|(n, _)| (n, For::Tree)));
+        }
+        let drained = line(&|ask| matches!(ask, Ask::Resume));
+        order.extend(drained.into_iter().map(|(n, _)| (*n, For::Resume)));
         order
     }
 }

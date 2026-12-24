@@ -1063,6 +1063,58 @@ async fn a_gate_whose_checkout_is_in_use_moves_no_other_build() {
     assert!(gate.await.is_ok());
 }
 
+/// hgl-ai#3139: a gate goes first only among the builds that wait for its checkout.
+#[tokio::test(start_paused = true)]
+async fn a_gate_that_waits_for_a_checkout_is_shown_before_the_builds_of_its_task() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let mut worker = worker(root.path()).await;
+    worker.slots = queue::Places::new(3);
+    let end = Cancel::default();
+    let task = |n: u64| Some(("demo".to_owned(), n));
+    let mut running = Vec::new();
+    for (asked, tree) in [(1, task(1)), (2, None), (3, task(2))] {
+        let build = worker.slots.both(asked, Turn::Asked, tree, &end);
+        running.push(build.await.unwrap());
+    }
+    // An artifact build takes the checkout of main.
+    let asked = [
+        (FIRST, "iterate", 1),
+        (SECOND, "artifact", 9),
+        (THIRD, "gate", 2),
+        ("20261218-163500-4c2a22", "gate", 1),
+    ];
+    let mut docs = Vec::new();
+    for (id, purpose, issue) in asked {
+        let mut r = record(id, "queued");
+        r["asked"] = json!({"request":{"env":{"about":{"repo":"demo","issue":issue}}}});
+        r["purpose"] = purpose.into();
+        h.doc_create(&key(id), r).await.unwrap();
+        docs.push(get(h.as_ref(), id).await.unwrap());
+    }
+    let mut claims = Vec::new();
+    for (n, d) in (4..).zip(&mut docs) {
+        claims.push(Box::pin(worker.claim_as(h.as_ref(), d, &end, n)));
+    }
+    let mut shown = async |waiting: usize| {
+        // The first look joins the line, and the second sees all that have joined.
+        for _ in 0..2 {
+            for claim in &mut claims[..waiting] {
+                assert!(claim.as_mut().now_or_never().is_none());
+            }
+        }
+        let mut positions = Vec::new();
+        for (id, ..) in &asked[..waiting] {
+            let r = get(h.as_ref(), id).await.unwrap().value;
+            positions.push(r["queue_position"].as_u64().unwrap());
+        }
+        positions
+    };
+    assert_eq!(shown(2).await, [1, 2]);
+    assert_eq!(shown(3).await, [1, 2, 3]);
+    assert_eq!(shown(4).await, [4, 2, 3, 1]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn mains_checkout_is_lent_only_while_no_build_has_it_or_waits_for_it() {
     let places = queue::Places::new(1);
