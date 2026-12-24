@@ -1553,14 +1553,14 @@ async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Sent
 }
 
 /// Write down that the request of `doing` was answered and left the outcome open, before the
-/// next one goes; that one of a rule is at `revision`. Where this fails the same answer is
+/// next one goes; that one of a rule is at the revision `rules`. Where this fails the same answer is
 /// read again, and it is done then.
 async fn next_try(
     hub: &dyn Hub,
     thread: &str,
     id: &str,
     doing: &Doing,
-    revision: Option<u64>,
+    rules: Option<u64>,
 ) -> Result<()> {
     let name = doing_name(thread, id);
     while let Some(doc) = hub.doc_get(&name).await? {
@@ -1570,8 +1570,8 @@ async fn next_try(
             break;
         }
         now.tries += 1;
-        if let (Out::Rule { body }, Some(revision)) = (&mut now.out, revision) {
-            body["if_revision"] = json!(revision);
+        if let (Out::Rule { body }, Some(rules)) = (&mut now.out, rules) {
+            body["if_revision"] = json!(rules);
         }
         if written(hub.doc_update(&name, encode(&now), revision).await)? {
             break;
