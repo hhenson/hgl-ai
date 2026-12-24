@@ -49,10 +49,15 @@ pub(super) struct Bound {
     activity: Activity,
     /// What the open inbox had given before it opened.
     owed: held::Owed,
+    /// Its inbox was closed by a failure, or never opened for one: notes can have come
+    /// meanwhile that are not here.
+    aside: bool,
     pending: VecDeque<Delivery>,
     known: passed::Known,
     /// Why the seat was set aside, for health, until a step of it goes well.
     wrong: Option<String>,
+    /// Its document cannot be read: `seen` is the last one that could.
+    pub unread: Option<seat::Unread>,
     /// The waits that a note taken here ends, as last judged.
     ended: Vec<Value>,
     /// Those of them that an `assign` ends, their work being over with no result.
@@ -226,7 +231,7 @@ impl Admission {
             // An idle topic follows its desk at its next note only: until
             // then another host holds it, and its waits count as they are.
             let read = if all {
-                record.reload(bus).await
+                seat::read(bus, &mut record).await
             } else {
                 record.reconcile(bus).await
             };
@@ -320,9 +325,11 @@ impl Bound {
             _lock: None,
             activity: Activity::load(path, bus.hub.clock().now()),
             owed: Default::default(),
+            aside: false,
             pending: VecDeque::new(),
             known: Default::default(),
             wrong: None,
+            unread: None,
             settling: Vec::new(),
             ended: Vec::new(),
             given_up: Vec::new(),
@@ -346,13 +353,14 @@ impl Bound {
     }
 
     /// The notes of a worker served here that wait for its turn, once all that
-    /// were given before a restart came again. None: another host's, or too soon.
+    /// were given before a restart, or came while it was set aside, are here. None:
+    /// another host's, or too soon.
     pub(super) fn asks_here(
         &self,
         host: &str,
         now: Time,
     ) -> Option<std::collections::vec_deque::Iter<'_, Delivery>> {
-        (self.worker() && self.serves(host) && !self.owed.out(now)).then(|| self.pending.iter())
+        (self.worker() && self.serves(host) && self.owed.current(now)).then(|| self.pending.iter())
     }
 
     fn cleared(&self) -> bool {
@@ -369,6 +377,7 @@ impl Bound {
     fn kept(&self, host: &str) -> bool {
         let here = self.here(host);
         self.running.is_some()
+            || self.unread.is_some()
             // Each host's durable has its own copy of a note: this one's is
             // acknowledged here, once the turn's end is out.
             || !self.settling.is_empty()
@@ -390,10 +399,14 @@ impl Bound {
     async fn set_aside(&mut self, error: &anyhow::Error) {
         tracing::warn!("{} is set aside until the next beat: {error:#}", self.name);
         self.wrong = Some(format!("{error:#}"));
+        if let Some(unread) = seat::Unread::of(error) {
+            self.unread = Some(unread.clone());
+        }
         for d in self.pending.drain(..) {
             let _ = d.nak(std::time::Duration::ZERO).await;
         }
         self.inbox = None;
+        self.aside = true;
         self.watch = None;
         if self.running.is_none() {
             self._lock = None;
@@ -472,7 +485,7 @@ impl Bound {
         }
         {
             let mut doc = self.doc.lock().await;
-            doc.reload(bus).await?;
+            seat::read(bus, &mut doc).await?;
             work::publish_ends(bus, &mut doc).await?;
         }
         self.look(bus).await?;
@@ -546,6 +559,9 @@ impl Bound {
         let durable = format!("seat-{:x}", Sha256::digest(&self.name));
         let inbox = bus.hub.note_inbox(&durable, &self.seat).await?;
         self.owed = held::Owed::open(&inbox, bus.hub.clock().now());
+        if std::mem::take(&mut self.aside) {
+            self.owed.resumed(bus.hub.clock().now());
+        }
         self.inbox = Some(inbox.deliveries);
         self._lock = Some(lock);
         self.quiet = 0;
@@ -557,14 +573,17 @@ impl Bound {
         let mut doc = self.doc.lock().await;
         doc.reload(bus).await?;
         if let Some(at) = doc.revision.filter(|at| *at > self.at) {
+            seat::check(bus, &self.name, Some(at), &doc.value)?;
             self.at = at;
             self.seen = doc.value.clone();
         }
+        self.unread = None;
         Ok(())
     }
 
     async fn changed(&mut self, bus: &Bus, host: &str, doc: Doc) -> Result<()> {
         if doc.revision > self.at {
+            seat::check(bus, &self.name, Some(doc.revision), &doc.value)?;
             self.at = doc.revision;
             self.seen = doc.value;
         }
@@ -750,7 +769,8 @@ impl Bound {
             .and_then(|cfg| passed::held_back(state, &cfg, &task, now));
         let mut rows = self.known.list(&self.name, &self.pending, |_| held.clone());
         if self.worker() && !self.over() {
-            let wrong = self.wrong.as_ref();
+            // The check of the seats' documents names one that cannot be read.
+            let wrong = self.wrong.as_ref().filter(|_| self.unread.is_none());
             rows.extend(wrong.map(|why| format!("{}: {why}", self.name)));
         }
         rows
@@ -799,8 +819,15 @@ impl Bound {
             return Ok(());
         };
         let waits = self.notes_wait(bus.hub.clock().now());
-        if !work::finish(bus, &self.doc, &run.id, out, waits).await? {
-            tracing::warn!("a bind decided the end of {}", run.id);
+        let decided = work::finish(bus, &self.doc, &run.id, out, waits).await;
+        match decided {
+            Ok(true) => {}
+            Ok(false) => tracing::warn!("a bind decided the end of {}", run.id),
+            Err(error) => {
+                // Where the document cannot be read, that is why.
+                self.look(bus).await?;
+                return Err(error);
+            }
         }
         let run = self.running.take().unwrap();
         self.done = None;
@@ -1216,6 +1243,7 @@ impl Bound {
     pub(super) fn settled_for_drain(&self, host: &str, rules: &Value) -> bool {
         !self.here(host)
             || self.over()
+            || (self.running.is_none() && self.unread.is_some())
             || (self.running.is_none()
                 && !rules.is_null()
                 && work::config(&self.name, &self.seen, rules, None).is_err())
@@ -1231,6 +1259,7 @@ impl Bound {
         let here = self.here(host);
         let waits = here && self.awaits();
         if self.running.is_some()
+            || self.unread.is_some()
             || (here && self.seen.get("turn").is_some())
             || (!self.cleared() && waits)
         {
@@ -1341,6 +1370,17 @@ pub(super) async fn next(bound: &mut BTreeMap<String, Bound>) -> (String, Result
     }
 }
 
+/// The live document of the seat `name`, where it can be read.
+pub(super) async fn readable(bus: &Bus, name: &str) -> Result<Option<Doc>> {
+    let key = seat::document(name);
+    let live = bus.hub.doc_get(&key).await;
+    let live = live.map_err(|e| seat::Unread::undecoded(&key, e))?;
+    if let Some(doc) = &live {
+        seat::check(bus, name, Some(doc.revision), &doc.value)?;
+    }
+    Ok(live)
+}
+
 /// A note for a worker that this host cleared after the worker's own inbox
 /// closed is dropped. Every other note is its worker's own inbox's: this
 /// inbox ends it for itself alone. `again`: when to look once more at one
@@ -1351,7 +1391,16 @@ pub(super) async fn late(bus: &Bus, d: Delivery, again: std::time::Duration) -> 
     };
     if let Some(seat @ Seat::Worker { .. }) = msg.env.recipient() {
         let name = seat::key(&seat)?;
-        if let Some(doc) = bus.hub.doc_get(&seat::document(&name)).await?
+        let live = match readable(bus, &name).await {
+            Ok(live) => live,
+            // Only a document that can be read says that the worker is cleared.
+            Err(error) if seat::Unread::of(&error).is_some() => {
+                d.nak(again).await?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some(doc) = live
             && bindings::host(&doc.value) == Some(bus.host()?)
             && doc.value["cleared"] == true
         {
@@ -1396,21 +1445,47 @@ impl Bridge {
             self.astray.insert(name.to_owned());
             if let Some(bound) = self.bound.get_mut(name) {
                 bound.set_aside(&error).await;
+            } else if let Some(unread) = seat::Unread::of(&error) {
+                self.state.unread.insert(name.into(), unread.clone());
             }
         }
     }
 
+    /// Look at a seat that nobody follows here, where `error` says that its document
+    /// cannot be read: health then names it.
+    pub(super) async fn track_unread(&mut self, error: &anyhow::Error) {
+        if let Some(unread) = seat::Unread::of(error)
+            && !self.bound.contains_key(&unread.name)
+            && !self.astray.contains(&unread.name)
+        {
+            self.track(&unread.name).await;
+        }
+    }
+
     async fn try_track(&mut self, name: &str) -> Result<()> {
-        self.astray.remove(name);
+        // Each failed look leaves the name there, whatever its error was.
+        let failed = self.astray.remove(name);
+        self.state.unread.remove(name);
         if !self.bound.contains_key(name) {
-            let doc = self.bus.hub.doc_get(&seat::document(name)).await?;
+            let worker = matches!(seat::parts(name)?, Seat::Worker { .. });
+            let key = seat::document(name);
+            let doc = self.bus.hub.doc_get(&key).await;
+            let doc = doc.map_err(|e| seat::Unread::undecoded(&key, e))?;
+            let read = doc.as_ref().map_or(Ok(()), |d| {
+                seat::check(&self.bus, name, Some(d.revision), &d.value)
+            });
             let (seen, at) = doc.map_or((Value::Null, Revision(0)), |d| (d.value, d.revision));
-            let seat = seat::parts(name)?;
-            ensure!(seen.is_null() || seen["seat"] == json!(seat), "wrong seat");
-            let bound = Bound::open(&self.bus, name, seen, at, &self.opts);
-            if !bound.kept(&self.opts.host) && !self.listed().contains(name) {
+            // A worker whose document does not say whose it is may have run here, and
+            // one of this host is held whatever else it says. A topic is its control
+            // seat's.
+            let ours = bindings::host(&seen).is_none_or(|host| host == self.opts.host);
+            let held = worker && read.is_err() && ours;
+            let mut bound = Bound::open(&self.bus, name, seen, at, &self.opts);
+            bound.aside = failed;
+            if !held && !bound.kept(&self.opts.host) && !self.listed().contains(name) {
                 return Ok(());
             }
+            read?;
             self.bound.insert(name.into(), bound);
         }
         let bound = self.bound.get_mut(name).unwrap();
@@ -1426,7 +1501,7 @@ impl Bridge {
     }
 
     pub(super) async fn beat_bound(&mut self) {
-        for name in std::mem::take(&mut self.astray) {
+        for name in self.astray.clone() {
             self.track(&name).await;
         }
         let (bus, opts, rules) = (&self.bus, &self.opts, &self.state.rules);
@@ -1511,7 +1586,11 @@ impl Bridge {
         }
         for (name, seat) in &self.seats {
             // A sign-off or a close of one of its topics runs there.
-            if let Some(tree) = seat.running.as_ref().and_then(|r| r.claims.clone()) {
+            let runs = seat
+                .running
+                .iter()
+                .chain(seat.ends.values().map(|(run, _)| run));
+            for tree in runs.filter_map(|run| run.claims.clone()) {
                 trees.add(tree, name, Tree::Busy);
             }
             match seat.doc.try_lock() {
@@ -1553,7 +1632,8 @@ impl Bridge {
         let host = self.opts.host.clone();
         let listed = self.listed();
         for name in &listed {
-            if !self.bound.contains_key(name) {
+            // One that cannot be read is looked at again at the next beat.
+            if !self.bound.contains_key(name) && !self.state.unread.contains_key(name) {
                 self.track(name).await;
             }
         }
@@ -1598,7 +1678,8 @@ impl Bridge {
             {
                 entry.1 = now;
             }
-            if !self.state.stopped {
+            let read = bound.unread.is_none();
+            if read && !self.state.stopped {
                 self.start_chore(&name);
             }
         }
@@ -1630,6 +1711,19 @@ impl Bridge {
     /// Decide a bind. An error leaves its outcome unknown: the caller asks the
     /// document again, and only a write that is there is done.
     pub(super) async fn bind(&mut self, msg: &Message) -> Result<Reply> {
+        let decided = self.try_bind(msg).await;
+        // The worker is held here, also where nothing of it was followed yet.
+        if let Some(unread) = decided.as_ref().err().and_then(seat::Unread::of)
+            && !self.bound.contains_key(&unread.name)
+        {
+            let (name, unread) = (unread.name.clone(), unread.clone());
+            self.astray.insert(name.clone());
+            self.state.unread.insert(name, unread);
+        }
+        decided
+    }
+
+    async fn try_bind(&mut self, msg: &Message) -> Result<Reply> {
         if let Err(why) = self.bind_fits(msg) {
             return Ok(Reply::refused(why));
         }
@@ -1650,7 +1744,7 @@ impl Bridge {
             // stated, and the notes that came for it here are dropped.
             {
                 let mut doc = record.lock().await;
-                doc.reload(&self.bus).await?;
+                seat::read(&self.bus, &mut doc).await?;
                 let rules = &self.state.rules;
                 chores::state_clearing(&self.bus, &name, &mut doc, rules).await?;
             }
@@ -1662,7 +1756,7 @@ impl Bridge {
         {
             let mut doc = record.lock().await;
             loop {
-                doc.reload(&self.bus).await?;
+                seat::read(&self.bus, &mut doc).await?;
                 let mut old = doc.revision.is_some().then(|| doc.value.clone());
                 // A turn that `--over` writes over is settled first: its note
                 // is fenced, and the start of one that ran is published.
@@ -1871,7 +1965,8 @@ mod tests {
         };
         let name = seat::key(&seat).unwrap();
         // Cleared, and stopped before it marked the clearing.
-        let value = json!({"seat":seat,"bindings":[{"number":1,"host":host}],"cleared":true});
+        let value = json!({"seat":seat,"repo":"demo","issue":12,
+            "bindings":[{"number":1,"host":host}],"cleared":true});
         let at = bus
             .hub
             .doc_create(&seat::document(&name), value.clone())

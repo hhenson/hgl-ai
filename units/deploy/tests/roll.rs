@@ -554,10 +554,14 @@ struct Fake {
     replaced: bool,
     // For each removal of the marker, if the disk then fails to take it. Later ones work.
     unsynced: Mutex<Vec<bool>>,
+    // The agent is killed right after a removal of the marker.
+    killed: bool,
     // The install gives up halfway.
     halfway: bool,
     // How often the service cannot be put back.
     unsettled: Mutex<usize>,
+    // The health command of MAIN: it was asked, and it answers.
+    answer: Option<[tokio::sync::Notify; 2]>,
 }
 impl Fake {
     fn new(fail: bool) -> Self {
@@ -584,8 +588,10 @@ impl Fake {
             unavailable: Mutex::new((0, false)),
             replaced: false,
             unsynced: Mutex::new(vec![]),
+            killed: false,
             halfway: false,
             unsettled: Mutex::new(0),
+            answer: None,
         }
     }
     fn log(&self, what: &'static str) {
@@ -669,10 +675,13 @@ impl Helper for Fake {
         !self.replaced
     }
     fn unmark(&self, marker: &std::path::Path) -> Result<()> {
-        match std::fs::remove_file(marker) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
-        }
+        // What an agent does: this helper only adds what goes wrong.
+        let real: hgl_ai_deploy::local::Local = serde_json::from_value(json!({
+            "helper": "none", "stage": "none", "binary": "none",
+            "artifact": "none", "service": true,
+        }))?;
+        real.unmark(marker)?;
+        assert!(!self.killed, "killed once the marker is gone");
         let mut plan = self.unsynced.lock().unwrap();
         anyhow::ensure!(plan.is_empty() || !plan.remove(0), "not synced");
         Ok(())
@@ -723,6 +732,10 @@ impl Helper for Fake {
         let Inspection::Complete { installed, .. } = self.inspect().await? else {
             unreachable!()
         };
+        if let Some([asked, answers]) = self.answer.as_ref().filter(|_| installed.version == MAIN) {
+            asked.notify_one();
+            answers.notified().await;
+        }
         let name = if self.fail && installed.version == MAIN {
             "a-failed-check"
         } else {

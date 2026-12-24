@@ -3030,8 +3030,7 @@ impl Executor for Ssh {
                 match copied {
                     Ok(Some(n)) => {
                         target.again.copied();
-                        target.spent.files += 1;
-                        target.spent.bytes += n;
+                        target.spent.add(n);
                         out.files.push(to);
                     }
                     _ if cancel.is_cancelled() => return out,

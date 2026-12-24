@@ -1142,6 +1142,19 @@ async fn ready_is_refused_for_another_pull_request_or_head_and_where_no_turn_can
     h.check();
 }
 
+/// The implementor's document cannot be read, so nothing is written on it.
+#[tokio::test(start_paused = true)]
+async fn ready_is_refused_where_the_implementors_document_cannot_be_read() {
+    let h = H::new(json!([])).await;
+    implementor(&h, "host-a", json!([{"id":"q-0123abcd"}])).await;
+    let running = h.start().await;
+    let why = refused(&h, "r1", ready_at(H1, None)).await;
+    assert!(why.contains("cannot be read"), "{why}");
+    assert!(why.contains("`seat-documents`"), "{why}");
+    assert!(!ever(&h, DOC, |d| d.get("overrides").is_some()));
+    running.stop().await.unwrap();
+}
+
 /// The task's closure waits under the hold. A `ready` that comes after it is refused, and
 /// opens the hold for neither.
 #[tokio::test(start_paused = true)]

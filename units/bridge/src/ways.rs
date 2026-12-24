@@ -864,7 +864,7 @@ impl Ways {
             let record = self.bus.bound.open(name);
             let mut record = record.lock().await;
             loop {
-                record.reload(&self.bus).await?;
+                seat::read(&self.bus, &mut record).await?;
                 match release(&self.bus, &key, &record.value, msg).await? {
                     Release::Nothing => return Ok(true),
                     Release::Later => return Ok(false),
@@ -884,6 +884,7 @@ impl Ways {
         let Some(doc) = self.bus.hub.doc_get(&key).await? else {
             return Ok(true);
         };
+        seat::check(&self.bus, name, Some(doc.revision), &doc.value)?;
         let (next, found) = match release(&self.bus, &key, &doc.value, msg).await? {
             Release::Nothing => return Ok(true),
             Release::Later => return Ok(false),
@@ -939,6 +940,14 @@ impl Ways {
                 }
                 read = true;
                 continue;
+            }
+            // No write goes on a document that cannot be read (hgl-ai#4393).
+            if let at @ Some(_) = record.revision
+                && let Err(unread) = seat::check(&self.bus, &name, at, &record.value)
+            {
+                return refused(format!(
+                    "{unread}: the check `seat-documents` names the way past it"
+                ));
             }
             if let Some(why) = not_ready(&record.value, &name, &task) {
                 return refused(why);

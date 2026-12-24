@@ -44,6 +44,8 @@ impl Trees {
         let mut copies = Vec::new();
         let mut unpublished = Vec::new();
         let mut patches = BTreeMap::new();
+        // The mark names each file of the salvage: the first can be moved away alone.
+        let mut files = Vec::new();
         for tree in trees {
             if tree.suffix.is_some() {
                 copies.push(tree.key.clone())
@@ -131,7 +133,7 @@ impl Trees {
                     .into_iter()
                     .collect::<Vec<_>>();
                 let who = Seat::new(tree.suffix.unwrap_or("task"))?;
-                let patch = self
+                let (patch, staged) = self
                     .salvage_tree(
                         &src,
                         &who,
@@ -141,6 +143,10 @@ impl Trees {
                         SalvageOrigin::Advertised(tips),
                     )?
                     .ok_or_else(|| invalid("could not save unpublished work"))?;
+                let bundle = patch.with_extension("bundle");
+                files.push(patch.clone());
+                files.extend(bundle.is_file().then_some(bundle));
+                files.extend(staged);
                 patches.insert(tree.key, patch);
             }
         }
@@ -170,7 +176,8 @@ impl Trees {
         };
         publish(
             &journal,
-            &json!({"result":receipt,"old":old,"life":life.life,"opened":life.opened}),
+            &json!({"result":receipt,"old":old,"saved":files,"life":life.life,
+                "opened":life.opened}),
         )?;
         std::fs::rename(&p.root, p.retired()).map_err(|e| TreeError::io(&p.root, e))?;
         self.finish_place(&p)
