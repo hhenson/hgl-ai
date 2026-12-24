@@ -1818,7 +1818,7 @@ mod tests {
     #[cfg(feature = "integration")]
     #[test]
     fn a_piped_step_has_its_whole_log_and_waits_for_no_descendant() {
-        use std::io::Write as _;
+        use std::io::{BufRead as _, Write as _};
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("step.log");
         let (never, hold) = fifo(dir.path(), "never");
@@ -1845,17 +1845,27 @@ mod tests {
         drop(hold);
 
         // A log that opens and takes no write: a pipe whose reader leaves before the step
-        // writes. The sandbox of a release's test run refuses `/dev/full`.
-        let ((lost, held), (go, mut release)) = (fifo(dir.path(), "lost"), fifo(dir.path(), "go"));
-        drop(held);
+        // writes. The sandbox of a release's test run refuses `/dev/full`. No open waits
+        // for another end: `held` has both until the step runs, and so has its log.
+        let ((lost, held), (up, told), (go, mut release)) = (
+            fifo(dir.path(), "lost"),
+            fifo(dir.path(), "up"),
+            fifo(dir.path(), "go"),
+        );
+        let mut full = std::fs::File::options().write(true).open(&lost).unwrap();
+        let mut told = io::BufReader::new(told);
         let ran = std::thread::scope(|scope| {
-            let script = format!("read -r _ < '{go}'; echo lost");
-            let (run, log) = (&run, Path::new(&lost));
-            let step = scope.spawn(move || run(&script, log));
-            // Each end's open waits for the other's.
-            let reader = std::fs::File::open(log).unwrap();
-            let mut full = std::fs::File::options().write(true).open(log).unwrap();
-            drop(reader);
+            let step = scope.spawn(|| {
+                let script = format!("echo up > '{up}'; read -r _ < '{go}'; echo lost");
+                let ran = run(&script, Path::new(&lost));
+                // A step that did not start fails the test, and does not hang it.
+                std::fs::write(&up, "ended\n").unwrap();
+                ran
+            });
+            let mut line = String::new();
+            told.read_line(&mut line).unwrap();
+            assert_eq!(line, "up\n");
+            drop(held);
             // It ends when no reader is left: a child of another test can hold a copy of
             // the end until it execs.
             io::copy(&mut io::repeat(0), &mut full).unwrap_err();
