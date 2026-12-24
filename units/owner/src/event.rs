@@ -223,6 +223,10 @@ pub struct Signed {
     /// Never read from a body: the hub's sender says it.
     #[serde(skip)]
     pub via: Option<Via>,
+    /// The page's session, which a passkey opened. Never read with the rest of a body: the
+    /// unit takes it from the page alone.
+    #[serde(skip)]
+    pub session: Option<String>,
 }
 
 impl Signed {
@@ -787,6 +791,7 @@ mod tests {
             handle: Some("HPH".into()),
             relayed: false,
             via: None,
+            session: None,
         }
     }
 
