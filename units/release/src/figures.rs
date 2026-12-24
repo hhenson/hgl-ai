@@ -1,7 +1,7 @@
-//! `[release.prepare]` of the service's host file: whose releases the unit prepares, and
-//! every figure it goes by. It is read again at each use, so a change needs no restart. A
-//! table that cannot be taken changes nothing: the last good one stays in force, and
-//! `health` says so with what is in force.
+//! The tables of `[release]` that are read again at each use, so that a change needs no
+//! restart ([`Live`]): `prepare` here, whose releases the unit prepares and every figure it
+//! goes by, and `public` in [`crate::github::figures`]. A table that cannot be taken changes
+//! nothing: the last good one stays in force, and `health` says so with what is in force.
 
 use std::{
     collections::BTreeMap,
@@ -77,21 +77,53 @@ impl Default for Figures {
     }
 }
 
-impl Figures {
-    fn of(table: Table, list: &List) -> Result<Self> {
-        let wait = |key: &str, value: Option<String>, default: Duration| match value {
-            None => Ok(default),
-            Some(text) => parse_duration(&text)
-                .filter(|d| !d.is_zero())
-                .and_then(|d| Duration::from_std(d).ok())
-                .filter(|d| *d <= Duration::days(30))
-                .with_context(|| format!("{key} is not a duration of at most 30 days")),
-        };
-        let count = |key: &str, value: Option<usize>, default: usize, most: usize| {
-            let value = value.unwrap_or(default);
-            ensure!((1..=most).contains(&value), "{key} is not from 1 to {most}");
-            Ok(value)
-        };
+/// A table that [`Live`] keeps. Its default is in force until one was taken.
+pub trait Kept: Clone + Default {
+    /// Its key in `[release]`, and the name of its check in `health`.
+    const NAME: &'static str;
+
+    /// From the whole of `[release]`. No error shows a value.
+    fn of(release: &mut toml::Table, list: &List) -> Result<Self>;
+
+    /// What is in force, in one line.
+    fn line(&self, list: &List) -> String;
+}
+
+/// Take one table of `[release]`. Without it, each key of it is left out.
+pub(crate) fn table<T: Default + serde::de::DeserializeOwned>(
+    release: &mut toml::Table,
+    key: &str,
+) -> Result<T> {
+    match release.remove(key) {
+        None => Ok(T::default()),
+        Some(table) => table
+            .try_into()
+            .map_err(|e: toml::de::Error| anyhow!("{}", e.message())),
+    }
+}
+
+pub(crate) fn wait(key: &str, value: Option<String>, default: Duration) -> Result<Duration> {
+    match value {
+        None => Ok(default),
+        Some(text) => parse_duration(&text)
+            .filter(|d| !d.is_zero())
+            .and_then(|d| Duration::from_std(d).ok())
+            .filter(|d| *d <= Duration::days(30))
+            .with_context(|| format!("{key} is not a duration of at most 30 days")),
+    }
+}
+
+pub(crate) fn count(key: &str, value: Option<usize>, default: usize, most: usize) -> Result<usize> {
+    let value = value.unwrap_or(default);
+    ensure!((1..=most).contains(&value), "{key} is not from 1 to {most}");
+    Ok(value)
+}
+
+impl Kept for Figures {
+    const NAME: &'static str = "prepare";
+
+    fn of(release: &mut toml::Table, list: &List) -> Result<Self> {
+        let table: Table = table(release, Self::NAME)?;
         for repo in table.serves.iter().chain(table.timeout.keys()) {
             ensure!(
                 list.release(repo).is_some(),
@@ -138,29 +170,6 @@ impl Figures {
         })
     }
 
-    pub fn serves(&self, repo: &str) -> bool {
-        self.serves.iter().any(|r| r == repo)
-    }
-
-    /// Every how many days a release is prepared: the setting, or else the list's figure.
-    pub fn every_days(&self, r: &Entry) -> Option<u64> {
-        match r.prepare {
-            Some(Prepare::EveryDays(days)) => {
-                Some(self.every_days.get(&r.repo).copied().unwrap_or(days))
-            }
-            _ => None,
-        }
-    }
-
-    /// The limit of the release's workflows: the setting, or else the list's figure.
-    pub fn timeout<'a>(&'a self, r: &'a Entry) -> Option<&'a str> {
-        self.timeout
-            .get(&r.repo)
-            .map(String::as_str)
-            .or_else(|| r.how.timeout())
-    }
-
-    /// What is in force, in one line.
     fn line(&self, list: &List) -> String {
         let serves = match self.serves.is_empty() {
             true => "no repository ([release.prepare] serves)".into(),
@@ -189,15 +198,39 @@ impl Figures {
     }
 }
 
-/// The figures of one host file.
-pub struct Live {
-    file: Option<PathBuf>,
-    /// The last good ones, and why the file's are not in force.
-    held: Mutex<(Figures, Option<String>)>,
+impl Figures {
+    pub fn serves(&self, repo: &str) -> bool {
+        self.serves.iter().any(|r| r == repo)
+    }
+
+    /// Every how many days a release is prepared: the setting, or else the list's figure.
+    pub fn every_days(&self, r: &Entry) -> Option<u64> {
+        match r.prepare {
+            Some(Prepare::EveryDays(days)) => {
+                Some(self.every_days.get(&r.repo).copied().unwrap_or(days))
+            }
+            _ => None,
+        }
+    }
+
+    /// The limit of the release's workflows: the setting, or else the list's figure.
+    pub fn timeout<'a>(&'a self, r: &'a Entry) -> Option<&'a str> {
+        self.timeout
+            .get(&r.repo)
+            .map(String::as_str)
+            .or_else(|| r.how.timeout())
+    }
 }
 
-impl Live {
-    /// `None`: the defaults, with no repository served.
+/// One table of one host file.
+pub struct Live<T = Figures> {
+    file: Option<PathBuf>,
+    /// The last good one, and why the file's is not in force.
+    held: Mutex<(T, Option<String>)>,
+}
+
+impl<T: Kept> Live<T> {
+    /// `None`: the default, for [`Figures`] with no repository served.
     pub fn new(file: Option<PathBuf>) -> Self {
         Self {
             file,
@@ -206,7 +239,7 @@ impl Live {
     }
 
     /// Read again.
-    pub fn now(&self, list: &List) -> Figures {
+    pub fn now(&self, list: &List) -> T {
         let read = self.read(list);
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         let refused = match read {
@@ -218,28 +251,22 @@ impl Live {
         };
         if held.1 != refused {
             match &refused {
-                Some(why) => tracing::warn!(%why, "[release.prepare] is not taken"),
-                None => tracing::info!("[release.prepare] is taken again"),
+                Some(why) => tracing::warn!(%why, "[release.{}] is not taken", T::NAME),
+                None => tracing::info!("[release.{}] is taken again", T::NAME),
             }
             held.1 = refused;
         }
         held.0.clone()
     }
 
-    fn read(&self, list: &List) -> Result<Figures> {
+    fn read(&self, list: &List) -> Result<T> {
         let Some(file) = &self.file else {
-            return Ok(Figures::default());
+            return Ok(T::default());
         };
         // The errors' own texts quote the file, which names more than these figures.
         let mut table: toml::Table = settings::load_from(file, "release")
             .map_err(|_| anyhow!("the host file cannot be read as TOML"))?;
-        let table = match table.remove("prepare") {
-            None => Table::default(),
-            Some(table) => table
-                .try_into()
-                .map_err(|e: toml::de::Error| anyhow!("{}", e.message()))?,
-        };
-        Figures::of(table, list)
+        T::of(&mut table, list)
     }
 
     /// What is in force, for `health`.
@@ -247,11 +274,17 @@ impl Live {
         let line = self.now(list).line(list);
         let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         match &held.1 {
-            None => Check::ok("prepare", line),
+            None => Check::ok(T::NAME, line),
             Some(why) => Check::warn(
-                "prepare",
-                format!("[release.prepare] is not taken: {why}. In force: {line}"),
-                "mend [release.prepare] of the host file; it needs no restart",
+                T::NAME,
+                format!(
+                    "[release.{}] is not taken: {why}. In force: {line}",
+                    T::NAME
+                ),
+                format!(
+                    "mend [release.{}] of the host file; it needs no restart",
+                    T::NAME
+                ),
             ),
         }
     }
