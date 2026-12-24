@@ -21,7 +21,7 @@ pub async fn rules(hub: &dyn Hub, name: &str) -> Result<Option<Value>> {
     };
     ensure!(
         schema::accepts("doc.rules.v2", &doc.value),
-        "invalid rules document"
+        "invalid rules document: `hgl-ai rules revert N --reason TEXT` takes a change back"
     );
     Ok(Some(doc.value))
 }
@@ -52,9 +52,18 @@ fn check_unit_part(first: &Value, part: &Value, n: u64) -> Result<()> {
             && part["folded"] == first["folded"]
             && first["set_id"].is_string()
             && part["set_id"] == first["set_id"],
-        "unit parts changed"
+        parts_differ(text(&first["unit"]))
     );
     Ok(())
+}
+
+// Also seen while state writes them. After a rebuild the next event folds all.
+fn parts_differ(unit: &str) -> String {
+    format!(
+        "the parts of a unit's document do not fit together: read again, and if that stays, \
+         `hgl-ai state override rebuild unit.{} --reason TEXT` has them folded again",
+        token(unit)
+    )
 }
 
 /// Why an ended task's timeline is no longer shown, in words for a person.
@@ -77,7 +86,8 @@ pub(crate) async fn expired(hub: &dyn Hub, first: &Value) -> Result<Option<Strin
         None => "the rules set no time to keep it after a task ends (timeline_kept)".into(),
     };
     Ok(Some(format!(
-        "the timeline of {}#{} is no longer kept: the task ended at {} and {rule}",
+        "the timeline of {}#{} is no longer kept: the task ended at {} and {rule}; \
+         `hgl-ai rules set timeline_kept VALUE --reason TEXT` changes that",
         single_line(text(&first["repo"]), 128),
         first["issue"],
         text(&first["done_at"]),
@@ -168,7 +178,7 @@ async fn all(hub: &dyn Hub, kind: &str) -> Result<Vec<Value>> {
                     let part = hub
                         .doc_get(&format!("{name}.{n}"))
                         .await?
-                        .context("missing unit part")?
+                        .with_context(|| parts_differ(text(&values[index]["unit"])))?
                         .value;
                     check_unit_part(&values[index], &part, n)?;
                     values.push(part);
@@ -233,9 +243,16 @@ fn override_request(args: &[&str]) -> Result<Draft> {
     let version = [1, 2]
         .into_iter()
         .find(|v| schema::accepts(&format!("override.state.v{v}"), &body));
+    // The request has no such key yet, but any rebuild makes the next read a full one.
+    let other = if id.starts_with("doc.state.usual.") || id.starts_with("doc.state.day.") {
+        " by its key: `hgl-ai state override rebuild` of another document, such as a task's, \
+         has the next event fold this one again too, but no day that began more than 14 days ago"
+    } else {
+        ""
+    };
     ensure!(
         !WAYS.contains(way) || version.is_some(),
-        "{} is no document that state can rebuild",
+        "{} is no document that state can rebuild{other}",
         single_line(&id, 256)
     );
     let draft = Draft::new("req.state.override", body).v(version.unwrap_or(1));

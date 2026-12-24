@@ -1,5 +1,6 @@
 //! `rebuild` of a thread or a timeline. It restores all the parts, and each case
 //! compares them with a fresh fold of the same events.
+//! At the end, `rebuild` and a start where a fault left a document or a record.
 use super::*;
 use hgl_ai_kit::{Hub, WayOutcome, hub::nats::MAX_MESSAGE_BYTES};
 
@@ -343,4 +344,146 @@ async fn a_key_of_a_part_or_with_no_event_is_refused() {
     old["env"]["v"] = json!(1);
     let refused = ask(&p, &c, &old).await;
     assert_eq!(refused, WayOutcome::Refused("invalid rebuild".into()));
+}
+
+fn labelled(issue: u64) -> Value {
+    let mut v = example("evt.forge.issue.v1", "labelled");
+    v["body"]["number"] = json!(issue);
+    v
+}
+
+/// A row that names an event which state never had.
+async fn misplace(c: &Ctx, key: &str) -> Value {
+    let good = c.hub.doc_get(key).await.unwrap().unwrap().value;
+    let mut bad = good.clone();
+    bad["folded"]["place"] = json!(900);
+    bad["priority"] = json!("of a fault");
+    put(c, key, bad).await;
+    good
+}
+
+#[tokio::test]
+async fn a_row_that_names_an_unknown_later_event_stops_no_rebuild_start_or_event() {
+    let key = "doc.state.task.hgl-ai.2399";
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, labelled(2399), 1).await;
+
+    let good = misplace(&c, key).await;
+    let change = rebuild(&p, &c, key, "misplaced").await;
+    assert_eq!(change.before.unwrap()["folded"]["place"], 900);
+    assert_eq!(parts(&c, key).await[key], good);
+
+    misplace(&c, key).await;
+    let service = hgl_ai_state::start(c.hub.clone()).await.unwrap();
+    service.stop().await.unwrap();
+    assert_eq!(parts(&c, key).await[key], good);
+
+    let p = Projector::default();
+    apply(&p, &c, labelled(2400), 2).await;
+    misplace(&c, key).await;
+    apply(&p, &c, labelled(2399), 3).await;
+    let row = &parts(&c, key).await[key];
+    assert_eq!(row["folded"]["place"], 3);
+    assert_ne!(row["priority"], "of a fault");
+}
+
+#[tokio::test]
+async fn a_row_with_no_event_is_withdrawn_by_a_rebuild_and_can_come_back() {
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, labelled(2399), 1).await;
+    let stray = "doc.state.task.hgl-ai.77";
+    let mut row = get(&c, "task.hgl-ai.2399").await;
+    row["issue"] = json!(77);
+    row["folded"] = json!({"id":"gone","place":900});
+    c.hub.doc_create(stray, row.clone()).await.unwrap();
+    let listed = async || {
+        let shown = command::run(c.hub.as_ref(), &args(&["status"]))
+            .await
+            .unwrap();
+        let tasks = shown.value["tasks"].as_array().unwrap().clone();
+        tasks.iter().any(|t| t["issue"] == 77)
+    };
+    assert!(listed().await);
+
+    let change = rebuild(&p, &c, stray, "stray").await;
+    assert_eq!(change.before, Some(row));
+    assert!(!listed().await);
+    let left = parts(&c, stray).await[stray].clone();
+    assert_eq!(left["withdrawn"], true);
+    assert_eq!(left["folded"], json!({"id":"event-1","place":1}));
+    assert_eq!(rebuild(&p, &c, stray, "stray").await.after, Some(left));
+
+    apply(&p, &c, labelled(77), 2).await;
+    assert!(listed().await);
+}
+
+#[tokio::test]
+async fn a_thread_with_no_event_is_withdrawn_with_all_its_parts() {
+    let (_, c) = context();
+    let p = Projector::default();
+    for (seq, v) in numbered((1..=5).map(comment)) {
+        apply(&p, &c, v, seq).await;
+    }
+    let good = parts(&c, THREAD).await;
+    let stray = "doc.state.thread.demo.99";
+    for (name, value) in &good {
+        let mut value = value.clone();
+        value["issue"] = json!(99);
+        value["folded"] = json!({"id":"gone","place":900});
+        let name = name.replacen(THREAD, stray, 1);
+        c.hub.doc_create(&name, value).await.unwrap();
+    }
+    let change = rebuild(&p, &c, stray, "stray").await;
+    assert!(change.revision.is_some());
+    let left = parts(&c, stray).await;
+    assert_eq!(left.len(), good.len());
+    assert!(left.values().all(|v| v["withdrawn"] == true));
+    assert!(parts(&c, THREAD).await == good);
+    assert_eq!(rebuild(&p, &c, stray, "stray").await, change);
+    let refused = ask(&p, &c, &request(stray, "again")).await;
+    assert_eq!(
+        refused,
+        WayOutcome::Refused("no events for that key".into())
+    );
+}
+
+#[tokio::test]
+async fn a_rebuild_whose_journal_is_lost_stops_neither_a_start_nor_an_event() {
+    let (_, c) = context();
+    apply(&Projector::default(), &c, labelled(2399), 1).await;
+    let key = "doc.state.task.hgl-ai.2399";
+    let good = parts(&c, key).await;
+    let cut_short = json!({"rebuild":"lost","reject":false});
+
+    put(&c, "doc.state.event.writer", cut_short.clone()).await;
+    put(&c, key, json!({"damaged":true})).await;
+    let service = hgl_ai_state::start(c.hub.clone()).await.unwrap();
+    service.stop().await.unwrap();
+    assert_eq!(parts(&c, key).await, good);
+
+    put(&c, "doc.state.event.writer", cut_short).await;
+    apply(&Projector::default(), &c, labelled(2400), 2).await;
+    assert_eq!(get(&c, "task.hgl-ai.2400").await["issue"], 2400);
+}
+
+#[tokio::test]
+async fn a_stall_names_the_command_that_gets_past_it() {
+    let (bus, c) = context();
+    let p = Projector::default();
+    bus.cut("doc.state.task.hgl-ai.2399", 0);
+    let Handled::Stuck(why) = p.handle(&c, &msg(labelled(2399), 1)).await else {
+        panic!("the write was cut")
+    };
+    assert!(
+        why.contains("`hgl-ai state override skip event-1 "),
+        "{why}"
+    );
+    for key in ["usual.hgl-ai", "day.2026-12-22"] {
+        let line = args(&["state", "override", "rebuild", key, "--reason", "x"]);
+        let why = command::run(c.hub.as_ref(), &line).await.unwrap_err();
+        let why = why.to_string();
+        assert!(why.contains("`hgl-ai state override rebuild` of"), "{why}");
+    }
 }

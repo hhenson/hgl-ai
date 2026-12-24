@@ -6,6 +6,12 @@ use hgl_ai_kit::{Doc, Revision};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+const NO_EVENTS: &str = "no events for that key";
+// A rebuild drops the picture and the saved one, also where it refuses. So the
+// next event folds everything, and corrects a document too large for a record.
+const TOO_LARGE: &str = "so this document is left to the next event or start, \
+    which folds every document again";
+
 // Service::record writes the full before/after pair to KV and publishes
 // that same record inside an EVT envelope. Both must fit before the CAS.
 fn check_rebuild_record(
@@ -33,7 +39,7 @@ fn check_rebuild_record(
     let body = serde_json::to_value(&record)?;
     ensure!(
         serde_json::to_vec(&body)?.len() <= MAX_DOC_BYTES,
-        "rebuild record exceeds the document limit"
+        "rebuild record exceeds the document limit, {TOO_LARGE}"
     );
     // The kit chooses the claim's event id. Reserve the full id allowed
     // by envelope.v1 and the widest possible revision.
@@ -48,7 +54,7 @@ fn check_rebuild_record(
     };
     ensure!(
         event.encode().len() <= MAX_MESSAGE_BYTES,
-        "rebuild record exceeds the event limit"
+        "rebuild record exceeds the event limit, {TOO_LARGE}"
     );
     Ok(record.changed)
 }
@@ -88,14 +94,21 @@ impl Repair {
             "{}",
             days::left_alone(key)
         );
-        let value: &Value = picture.docs.get(key).context("no events for that key")?;
         let old = hub.doc_get(key).await?;
-        ensure!(
-            old.as_ref()
-                .and_then(|d| d.value["folded"]["place"].as_u64())
-                <= Some(picture.through),
-            "newer fold already published"
-        );
+        let value = match (picture.docs.get(key), &old) {
+            (Some(v), _) => Value::clone(v),
+            // No event gives it, so a fault left it.
+            (None, Some(old)) if old.value["withdrawn"] != true => {
+                withdrawn(kind(key), &old.value, picture.last().context(NO_EVENTS)?)
+            }
+            _ => anyhow::bail!(NO_EVENTS),
+        };
+        if let Some(old) = &old {
+            ensure!(
+                !newer_fold(hub, &old.value, picture.through).await?,
+                "newer fold already published"
+            );
+        }
         let expected = old.as_ref().map(|d| d.revision);
         let mut change = check_rebuild_record(
             hub,
@@ -103,7 +116,7 @@ impl Repair {
             ov,
             Changed {
                 before: old.map(|d| d.value),
-                after: Some(value.clone()),
+                after: Some(value),
                 revision: Some(u64::MAX),
                 ..Default::default()
             },
@@ -130,9 +143,15 @@ impl Repair {
         picture: &Picture,
         stored: &BTreeMap<u64, Doc>,
     ) -> Result<Self> {
+        let first = picture.docs.get(key).filter(|v| v["withdrawn"] != true);
+        ensure!(
+            first.is_some() || stored.values().any(|d| d.value["withdrawn"] != true),
+            NO_EVENTS
+        );
         let parts = folded_parts(key, picture, stored)?;
         if key.starts_with(TIMELINE)
-            && let Some(why) = command::expired(hub, &picture.docs[key]).await?
+            && let Some(first) = first
+            && let Some(why) = command::expired(hub, first).await?
         {
             anyhow::bail!(why);
         }
@@ -241,6 +260,10 @@ fn in_parts(key: &str) -> bool {
     key.starts_with("doc.state.thread.") || key.starts_with(TIMELINE)
 }
 
+fn kind(key: &str) -> &str {
+    key.split('.').nth(2).unwrap_or_default()
+}
+
 // The number of the part that `name` is of `key`, whose own document is the first.
 fn part_of(key: &str, name: &str) -> Option<u64> {
     match name.strip_prefix(key)? {
@@ -269,17 +292,13 @@ async fn stored_parts(hub: &dyn Hub, key: &str) -> Result<BTreeMap<u64, Doc>> {
 }
 
 // The parts as the fold gives them. A stored one that it does not know is
-// withdrawn, as `repair_partial` does.
+// withdrawn, as `repair_partial` does. With no event for the key that is all.
 fn folded_parts(
     key: &str,
     picture: &Picture,
     stored: &BTreeMap<u64, Doc>,
 ) -> Result<BTreeMap<u64, (String, Value)>> {
-    let first = picture
-        .docs
-        .get(key)
-        .filter(|v| v["withdrawn"] != true)
-        .context("no events for that key")?;
+    let first = picture.docs.get(key).filter(|v| v["withdrawn"] != true);
     let mut parts: BTreeMap<_, _> = picture
         .docs
         .iter()
@@ -289,15 +308,19 @@ fn folded_parts(
         if parts.contains_key(&n) {
             continue;
         }
-        let mut v = doc.value.clone();
-        if v["withdrawn"] != true {
-            v = pick(first, &["repo", "issue", "folded"]);
-            v["part"] = json!(n);
-            v["withdrawn"] = json!(true);
-            if key.starts_with(TIMELINE) {
-                v["rows"] = json!([]);
+        let v = match first {
+            _ if doc.value["withdrawn"] == true => doc.value.clone(),
+            Some(first) => {
+                let mut v = pick(first, &["repo", "issue", "folded"]);
+                v["part"] = json!(n);
+                v["withdrawn"] = json!(true);
+                if key.starts_with(TIMELINE) {
+                    v["rows"] = json!([]);
+                }
+                v
             }
-        }
+            None => withdrawn(kind(key), &doc.value, picture.last().context(NO_EVENTS)?),
+        };
         parts.insert(n, (doc.name.clone(), v));
     }
     Ok(parts)
@@ -411,7 +434,7 @@ async fn attempt_parts(
         return Err(moved_on(writer));
     }
     repair.change.after = Some(listed_docs(key, &after));
-    repair.change.revision = after.get(&1).map(|doc| doc.revision.0);
+    repair.change.revision = after.values().next().map(|doc| doc.revision.0);
     hub.doc_update(name, serde_json::to_value(&repair)?, at)
         .await?;
     Ok(repair)
@@ -447,12 +470,15 @@ pub(super) async fn claim_writer(hub: &dyn Hub, preparing: bool) -> Result<Revis
     let claimed = hub
         .doc_update(WRITER, writer.value, writer.revision)
         .await?;
-    let saved = hub
-        .doc_get(&name)
-        .await?
-        .context("missing rebuild journal")?;
-    let repair: Repair = serde_json::from_value(saved.value)?;
-    repair.finish(hub, &name, saved.revision, reject).await?;
+    // It is written before the writer names it. If it is lost there is nothing
+    // to finish, and a full read corrects the document.
+    if let Some(saved) = hub.doc_get(&name).await? {
+        let repair: Repair = serde_json::from_value(saved.value)?;
+        repair.finish(hub, &name, saved.revision, reject).await?;
+    } else {
+        tracing::warn!(%name, "the journal of an unfinished rebuild is lost");
+        saved::discard(hub).await?;
+    }
     Ok(hub.doc_update(WRITER, next, claimed).await?)
 }
 
@@ -545,7 +571,12 @@ async fn attempt(
     // A late event-index commit can give two readers of one generation
     // different pictures. A mismatch must exclude an older install, just
     // as a successful install must exclude a competing refusal.
-    let reject = picture.docs.get(key).map(Arc::as_ref) != repair.change.after.as_ref();
+    let after = repair.change.after.as_ref();
+    let reject = match picture.docs.get(key).map(Arc::as_ref) {
+        Some(v) => Some(v) != after,
+        // Withdrawn, since no event gives it.
+        None => after.is_none_or(|v| v["withdrawn"] != true),
+    };
     let decision = json!({"rebuild": req.env.id, "reject": reject});
     hub.doc_update(WRITER, decision, writer).await?;
     repair.finish(hub, name, at, reject).await

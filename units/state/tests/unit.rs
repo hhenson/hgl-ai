@@ -4203,7 +4203,9 @@ async fn interrupted_unskip_cannot_mix_unit_parts_at_the_same_last_place() {
         get(&c, "unit.lander").await["folded"],
         get(&c, "unit.lander.2").await["folded"]
     );
-    assert!(command::run(c.hub.as_ref(), &args).await.is_err());
+    let why = command::run(c.hub.as_ref(), &args).await.unwrap_err();
+    let way = "`hgl-ai state override rebuild unit.lander ";
+    assert!(why.to_string().contains(way), "{why}");
     assert!(
         command::run(c.hub.as_ref(), &["get".into(), "unit.lander.2".into()])
             .await

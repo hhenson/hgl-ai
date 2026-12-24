@@ -1345,31 +1345,53 @@ impl Picture {
             .or(self.last_excluded.as_ref())
             .unwrap_or(&old["folded"])
             .clone();
-        let mut v = pick(
-            old,
-            match kind {
-                "host" => &["host"],
-                "unit" => &["unit"],
-                "usual" => &["repo"],
-                "day" => &["day"],
-                "pr" => &["repo", "number", "head"],
-                "seat" => &[
-                    "parts", "role", "runtime", "model", "family", "binding", "task",
-                ],
-                _ => &["repo", "issue", "part"],
-            },
-        );
-        match kind {
-            "timeline" | "usual" => v["rows"] = json!([]),
-            "day" => v["lines"] = json!([]),
-            "pr" => v["closed"] = json!(true),
-            "seat" => v["state"] = json!("cleared"),
-            _ => {}
-        }
-        v["withdrawn"] = json!(true);
-        v["folded"] = folded;
-        self.publish(key, v);
+        self.publish(key, withdrawn(kind, old, folded));
     }
+    // The last event of the picture, as a document names it.
+    fn last(&self) -> Option<Value> {
+        let (id, place) = self.ids.iter().max_by_key(|(_, place)| **place)?;
+        Some(json!({"id":id,"place":place}))
+    }
+}
+fn withdrawn(kind: &str, old: &Value, folded: Value) -> Value {
+    let mut v = pick(
+        old,
+        match kind {
+            "host" => &["host"],
+            "unit" => &["unit"],
+            "usual" => &["repo"],
+            "day" => &["day"],
+            "pr" => &["repo", "number", "head"],
+            "seat" => &[
+                "parts", "role", "runtime", "model", "family", "binding", "task",
+            ],
+            _ => &["repo", "issue", "part"],
+        },
+    );
+    match kind {
+        "timeline" | "usual" => v["rows"] = json!([]),
+        "day" => v["lines"] = json!([]),
+        "pr" => v["closed"] = json!(true),
+        "seat" => v["state"] = json!("cleared"),
+        _ => {}
+    }
+    v["withdrawn"] = json!(true);
+    v["folded"] = folded;
+    v
+}
+
+// Whether `old` is of a later event than `through`. A writer indexes an event
+// before it writes a document of it. So a place that the index does not have is
+// a fault in the document, and the fold replaces it.
+async fn newer_fold(hub: &dyn Hub, old: &Value, through: u64) -> Result<bool> {
+    let Some(place) = old["folded"]["place"].as_u64().filter(|&p| p > through) else {
+        return Ok(false);
+    };
+    let known = hub.doc_get(&entry_key(place)).await?.is_some();
+    if !known {
+        tracing::warn!(place, "a document names an event that state does not have");
+    }
+    Ok(known)
 }
 
 // v2 tasks::keep and coord::publish. Publish the timeline before its task,
@@ -1399,7 +1421,7 @@ async fn publish(hub: &dyn Hub, picture: &mut Picture, reading: &Reading) -> Res
             }
             Some(old) => {
                 ensure!(
-                    old.value["folded"]["place"].as_u64() <= Some(picture.through),
+                    !newer_fold(hub, &old.value, picture.through).await?,
                     "newer fold already published"
                 );
                 hub.doc_update(k, Value::clone(new), old.revision).await?;
@@ -1515,7 +1537,13 @@ impl Projector {
     async fn take(&self, hub: &dyn Hub, msg: &Message) -> Handled {
         let done = self.apply(hub, msg).await;
         self.0.reading.folded();
-        done.unwrap_or_else(|e| Handled::Stuck(e.to_string()))
+        done.unwrap_or_else(|e| {
+            Handled::Stuck(format!(
+                "{e}; it is tried again, and `hgl-ai state override skip {} --reason TEXT` \
+                 goes on without it",
+                msg.env.id
+            ))
+        })
     }
 
     async fn apply(&self, hub: &dyn Hub, msg: &Message) -> Result<Handled> {
@@ -1642,7 +1670,11 @@ impl Unit for Projector {
         // Events wait for the end of the reading, so this is an unskip. To
         // wait for it here would keep health from its answer.
         if self.0.reading.busy() {
-            return Handled::Stuck("state still reads its history: ask again later".into());
+            return Handled::Stuck(format!(
+                "state still reads its history: once its health has no warning of `picture`, \
+                 ask again with `hgl-ai state override unskip {} --reason TEXT`",
+                msg.env.id
+            ));
         }
         if !Event::new(msg, String::new()).valid() {
             return Handled::Refused("invalid event".into());

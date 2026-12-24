@@ -292,6 +292,33 @@ For the other targets rebuild refuses before replacing the target
 if the complete before/after record or its event envelope would exceed
 the kit limits. Recording larger repairs is tracked on #2391.
 
+Such a refusal still has the next event, or start, fold every document again,
+and that corrects the target.
+
+A document that no event gives, and that a fault left, is withdrawn by `rebuild` of
+its key (hgl-ai#4777). If instead the index lost the events, the record's `before`
+has the only copy (for a thread or a timeline only its digest). A document can name
+a later event than state has. If the index has no such event, that is a fault: a
+`rebuild`, a start or the next event of that document replaces it, and the log says
+so. If the journal of an unfinished rebuild is lost, the next writer goes on
+without it and reads everything.
+
+### Ways past a stall
+
+| State | Way |
+| --- | --- |
+| An event that state cannot get past | `hgl-ai state override skip ID`, later `unskip ID` |
+| An `unskip` while state reads its history | the same command, once `picture` in health is ok |
+| A document that is behind, wrong, or that no event gives | `hgl-ai state override rebuild KEY` |
+| A `usual` or `day` document that is wrong | `rebuild` of any other key: the next event folds all |
+| A rebuild whose record is too large | none needed: the next event folds all |
+| Parts of a unit's document that do not fit together | `hgl-ai state override rebuild unit.UNIT` |
+| An ended task's timeline that is not shown | `hgl-ai rules set timeline_kept VALUE` |
+| A rules document that state cannot read | `hgl-ai rules revert N` |
+| A build that cannot fold the history, so its start fails | `deploy` keeps or rolls back to the version before |
+| An event that state refused, so it is in no document | the unit that wrote the fact states it again |
+| An index entry that cannot be read | no way yet: every full read and start fails (hgl-ai#4777) |
+
 Preserve the index and rebuild journals with the durable consumer.
 The index grows with history. Each entry
 keeps the time at which the hub took the event. An entry that an earlier
