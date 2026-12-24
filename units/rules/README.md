@@ -136,10 +136,10 @@ one decision. No v3 document counts decisions, so neither is checked.
 
 ## Urgent events
 
-The first document sends the owner v2's urgent events, and three that v3 adds: the
-coordinator's escalations, a roll-back and a report of the forge's receiver (#2400,
-#3329). A hub that has a document keeps its own rows. `rules set urgent` replaces the
-whole list, so send every row.
+The first document sends the owner v2's urgent events, and four that v3 adds: the
+coordinator's escalations, a roll-back, a report of the forge's receiver and a fault that
+the builder finds in main (#2400, #3329, #4563). A hub that has a document keeps its own
+rows. `rules set urgent` replaces the whole list, so send every row.
 
 ## Review history
 

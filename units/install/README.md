@@ -376,8 +376,9 @@ refused, and the health check `ready` says why.
 
 **The owner's notices.** The notifier (units/notifier) sends what the rules'
 `urgent` names: a `p1` question, an escalation, a roll-back, a landing that a
-person must look at. One runs in the fleet, on the hub's host. Its settings name
-at least one channel, tried in their order:
+person must look at, a fault that the builder finds in main. One runs in the
+fleet, on the hub's host. Its settings name at least one channel, tried in their
+order:
 
 ```toml
 [program.notifier.settings]
@@ -392,7 +393,8 @@ Without one the notifier runs, and its health rows `settings`, `channels` and
 `delivery` say what is missing. It reads its settings again for each notice, so a
 channel changed by a stage with `replace = true` needs no restart.
 
-A hub from before #3782 keeps its rules, which send no escalation. `set` replaces
+A hub from before #3782 keeps its rules, which send no escalation, and one from
+before #4563 sends no fault of the builder's checks. `set` replaces
 the whole list, so give every row. First compare `rules show`: a row of your own
 there has to be in the list too.
 
@@ -403,8 +405,9 @@ HGL_AI_HOST_FILE=$v3/operator.toml $v3/bin/hgl-ai rules set urgent '[
   {"event": "evt.watcher.stall", "when": {"kind": ["ready_stalled"], "on": ["landing"]}},
   {"event": "evt.coordinator.decision", "when": {"action": ["escalate"], "state": ["applied"]}},
   {"event": "evt.deploy.rolled_back"},
-  {"event": "evt.receiver.report"}
-]' --reason 'escalations, roll-backs and receiver reports reach the owner (#3782)'
+  {"event": "evt.receiver.report"},
+  {"event": "evt.builder.fault"}
+]' --reason 'escalations, roll-backs, receiver reports and faults in main reach the owner (#3782, #4563)'
 ```
 
 **The owner's page.** The console (units/console) shows the tasks, the health and the
