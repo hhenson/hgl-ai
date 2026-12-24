@@ -729,7 +729,7 @@ fn renew(place: &Place, repo: u64, reason: &str) -> Result<()> {
 }
 
 /// What stalls repository `repo`, and the way past it. It changes nothing.
-fn state(place: &Place, repo: u64) -> Result<()> {
+fn tell_state(place: &Place, repo: u64) -> Result<()> {
     let cfg = place.config()?;
     let dir = facts::repository(&mut facts::Database::open(&cfg, "BEGIN")?, &cfg, repo)?;
     let record = record::Record::open(place, repo)?;
@@ -769,7 +769,9 @@ pub fn run(args: &[impl AsRef<OsStr>]) -> Result<()> {
     };
     match (phase.to_str(), rest) {
         (Some("init"), [repo]) => init(&place, repo.to_str().context("repository ID")?.parse()?),
-        (Some("state"), [repo]) => state(&place, repo.to_str().context("repository ID")?.parse()?),
+        (Some("state"), [repo]) => {
+            tell_state(&place, repo.to_str().context("repository ID")?.parse()?)
+        }
         (Some("renew"), [repo, more @ ..]) => {
             let reason = match more {
                 [] => "no reason given",
