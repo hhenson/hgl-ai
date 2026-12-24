@@ -18,6 +18,7 @@ mod attempt;
 mod follow;
 mod loss;
 mod matrix;
+mod renew;
 mod repository;
 
 pub(super) const LANDED: &str = "evt.lander.landed";

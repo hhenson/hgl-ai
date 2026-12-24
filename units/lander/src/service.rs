@@ -10,9 +10,10 @@ use crate::{
     git::{GitWorkspace, full_head},
     history::{History, Remade, View, is_fact},
     hygiene,
-    journal::{Asked, Gate, GateUnit, Journal, Works},
+    journal::{Asked, Foreign, Gate, GateUnit, Journal, Works},
     landing::{MAIN, Remotes, Staged, pull_ref},
     loss::{self, Lost},
+    overrides::Renewed,
     plan::{self, State, Told},
     queue::{LandAsk, NotNow, Withdrawal, public_key},
     redact::redact,
@@ -496,6 +497,16 @@ impl Lander {
         ensure!(ov.way == "drop", CLOSED);
         let repo = ov.item.repo.as_deref().context("missing repository")?;
         ensure!(!follow::is_followed(&file, repo), follow::REFUSED);
+        let renewed = match Renewed::of(&ov.item)? {
+            Some(named) => {
+                let remotes = self.site.remotes(repo, &s, None).await?;
+                let mut remotes = remotes.context("no Git remotes")?;
+                let limit = std::time::Duration::from_secs(s.figures.git_seconds.into());
+                remotes.ws.set_timeout(limit);
+                Some((named, remotes))
+            }
+            None => None,
+        };
         let r = self.repo(repo);
         let mut slot = r.slot.lock().await;
         // The kit records this answer for good, so give it only once the
@@ -504,7 +515,14 @@ impl Lander {
             let tried = async {
                 let journal = self.journal(&mut slot, repo, &s.figures).await?;
                 let tail = self.hub.stream_state("evt.>").await?;
-                journal.drop_ask(&req.env.id, &json!(ov.item), &tail).await
+                let (by, item) = (&req.env.id, json!(ov.item));
+                match &renewed {
+                    Some((named, remotes)) => {
+                        let dropped = journal.drop_renewed(by, &item, &tail, remotes, named);
+                        dropped.await
+                    }
+                    None => journal.drop_ask(by, &item, &tail).await,
+                }
             }
             .await;
             match tried {
@@ -521,6 +539,8 @@ impl Lander {
                 Err(e) => return Err(e),
             }
         };
+        // The mark has moved.
+        slot.fenced &= renewed.is_none();
         r.news.send_modify(|n| *n += 1);
         Ok(Changed {
             before: Some(json!(ask)),
@@ -721,6 +741,13 @@ impl Lander {
                     trouble = Some(format!("{e:#}"));
                 }
                 Err(e) => {
+                    // It stays until the operator acts, and holds up every ask.
+                    if e.is::<Foreign>()
+                        && let Err(untold) = self.tell_all(&mut lane.told, &asks, &e).await
+                    {
+                        let why = redact(&untold.to_string());
+                        tracing::warn!(repo = lane.repo, %why, "status not sent");
+                    }
                     self.let_go(&lane.repo, &mut slot).await;
                     return Err(e);
                 }
@@ -977,6 +1004,24 @@ impl Lander {
         self.same_evt().await?;
         self.tail.fetch_max(place, Ordering::Relaxed);
         Ok(place)
+    }
+
+    /// Each ask waits for the same reason, before any of it is judged.
+    async fn tell_all(
+        &self,
+        told: &mut BTreeMap<String, Value>,
+        asks: &[LandAsk],
+        why: &anyhow::Error,
+    ) -> Result<()> {
+        for (i, ask) in asks.iter().enumerate() {
+            let place = (i + 1, asks.len());
+            let body = Judged::default().unproven(ask, place, &format!("{why:#}"))?;
+            if told.get(&ask.request) != Some(&body) {
+                self.tell(ask, &body).await?;
+                told.insert(ask.request.clone(), body);
+            }
+        }
+        Ok(())
     }
 
     /// Whether the entry stands under a lease that is still ours.
@@ -1416,9 +1461,13 @@ impl Lander {
                     lane.unproven.insert(ask.request.clone(), unmet.to_string());
                     unmet.to_string()
                 }
-                _ => {
+                unmet => {
                     lane.unproven.remove(&ask.request);
-                    UNPROVEN.into()
+                    match unmet {
+                        // The next look shows it on its own line.
+                        Some(_) => UNPROVEN.into(),
+                        None => format!("the last attempt did not land: {e:#}"),
+                    }
                 }
             };
             // What the forge showed for this attempt alone, such as a hold.

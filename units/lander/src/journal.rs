@@ -4,6 +4,7 @@ use crate::{
     attempt::{self, Attempt, By, Land},
     count::{Counted, Fate},
     landing::{Remotes, Staged},
+    overrides::Renewed,
     queue::{self, Accepted, LandAsk, Newest, NotNow, Past, Queue, Spent, Withdrawal},
     review_judge::{Judgement, Outcome},
     review_policy::{MAX_STAGES, is_id},
@@ -149,6 +150,31 @@ pub(crate) use gate::{current_visit, platforms};
 pub(crate) use landed::landed_id;
 
 const OTHER_PRIMARY: &str = "attempt is not bound to this primary";
+
+/// The attempt is not over, and the forge has another identity: it was renewed,
+/// or this is a copy. Only the operator can tell (#4297).
+#[derive(Debug)]
+pub struct Foreign(String);
+
+impl Foreign {
+    fn new(record: &Record, now: &str) -> Self {
+        let a = &record.ask;
+        Self(format!(
+            "{OTHER_PRIMARY}: it names receiver {}, the forge has another. If the repository \
+             was renewed and is no copy: hgl-ai land override drop {}#{} {} --at {} --ask-id {} \
+             --attempt {} --receiver {now} --reason TEXT",
+            record.primary, a.repo, a.pr, a.head, a.revision, a.request, record.nonce
+        ))
+    }
+}
+
+impl std::fmt::Display for Foreign {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Foreign {}
 
 /// The last entry an override dropped. The kit can run the way again.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -604,6 +630,51 @@ impl Journal {
         item: &Value,
         tail: &hub::StreamState,
     ) -> Result<Option<(LandAsk, Withdrawal)>> {
+        self.drop_entry(by, item, tail, None).await
+    }
+
+    /// [Self::drop_ask] of an entry whose attempt names the identity that the
+    /// repository had before `renew`. The operator vouches that it is no copy.
+    /// The same write binds the attempt to the new identity, and Git then says
+    /// whether it landed. No push of it can still arrive: `renew` voids it.
+    pub async fn drop_renewed(
+        &mut self,
+        by: &str,
+        item: &Value,
+        tail: &hub::StreamState,
+        remote: &Remotes,
+        named: &Renewed,
+    ) -> Result<Option<(LandAsk, Withdrawal)>> {
+        if self.kept.dropped.as_ref().is_some_and(|d| d.by == by) {
+            return self.drop_entry(by, item, tail, None).await;
+        }
+        let record = self
+            .record()
+            .filter(|r| r.outstanding() && r.nonce == named.attempt && r.ask.matches_item(item))
+            .context("the entry has no such attempt that is not over")?;
+        ensure!(
+            record.primary != named.receiver,
+            "the attempt names that receiver already, so the lander settles it"
+        );
+        ensure!(
+            remote.identity().await? == named.receiver,
+            "the forge does not have that receiver now"
+        );
+        // A backup can lack the mark of the attempt, so it gets one that is there.
+        let mark = remote.advance_mark().await?;
+        self.refresh().await?;
+        let bound = Some((named.receiver.clone(), mark));
+        self.drop_entry(by, item, tail, bound).await
+    }
+
+    /// `bound`: the identity and the mark that the attempt gets.
+    async fn drop_entry(
+        &mut self,
+        by: &str,
+        item: &Value,
+        tail: &hub::StreamState,
+        bound: Option<(String, String)>,
+    ) -> Result<Option<(LandAsk, Withdrawal)>> {
         if let Some(done) = self.kept.dropped.clone().filter(|d| d.by == by) {
             let action = match self.queue().asks().contains(&done.ask) {
                 true => Withdrawal::Reconcile,
@@ -617,6 +688,12 @@ impl Journal {
         };
         let mut kept = self.kept.clone();
         let action = kept.queue.withdraw(item)?;
+        if let Some((primary, mark)) = bound {
+            let record = kept.attempt.as_mut().context("missing attempt")?;
+            (record.primary, record.mark) = (primary, mark);
+            // Also one that was seen on main: a backup can have undone it.
+            record.state = State::Dispatched;
+        }
         kept.dropped = Some(Dropped {
             by: by.into(),
             ask: ask.clone(),
@@ -707,11 +784,19 @@ impl Journal {
         read: impl Fn() -> u64,
     ) -> Result<()> {
         self.sent = Sent::No;
-        // Before any write. Later attempts stay on the original primary.
+        // Before any write. The receiver that answered for the change takes it.
         let primary = remote.identity().await?;
+        if let Ok(asked) = gate.asked {
+            ensure!(asked.receiver == primary, OTHER_PRIMARY);
+        }
+        // An attempt that is over binds none to its identity, which `renew`
+        // replaces (#4297). A backup need not have its mark then.
         if let Some(old) = &self.kept.attempt {
-            ensure!(old.primary == primary, OTHER_PRIMARY);
-            remote.bound(&old.mark).await?;
+            if old.primary == primary {
+                remote.bound(&old.mark).await?;
+            } else if old.outstanding() {
+                return Err(Foreign::new(old, &primary).into());
+            }
         }
         self.refresh().await?;
         let mut kept = self.kept.clone();
@@ -740,7 +825,6 @@ impl Journal {
             )
             .await?;
         let asked = gate.asked.map_err(|why| anyhow::anyhow!("{why}"))?;
-        ensure!(asked.receiver == primary, OTHER_PRIMARY);
         let before = decision.before(self.hub.as_ref()).await?;
         if let Some(old) = &self.kept.attempt {
             ensure!(old.mark != mark, "spent mark");
@@ -848,7 +932,10 @@ impl Journal {
         // Another primary, even a copy holding the saved mark and old
         // main, cannot establish a miss. Leave the journal untouched.
         if let Some(record) = self.record().filter(|r| r.outstanding()) {
-            remote.require(&record.primary).await?;
+            let now = remote.identity().await?;
+            if now != record.primary {
+                return Err(Foreign::new(record, &now).into());
+            }
         }
         self.refresh().await?;
         let Some(mut record) = self.kept.attempt.clone() else {

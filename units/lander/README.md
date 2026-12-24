@@ -47,7 +47,8 @@ One loop for each repository of the landing settings, beside the kit's service:
    refuses both refs if any of it has changed.
    An attempt needs an unused mark on the forge. Without one a ready ask waits
    `retry_seconds` between looks, line 1 is `missing`, and the health check
-   `landing` names the error.
+   `landing` names the error. If an attempt fails, line 1 says why until the next one.
+   The summary repeats line 1 where it is unmet.
 6. **Restart.** Settle the saved attempt from Git before anything else. A push
    is never repeated and its outcome is stated under one event ID. Only `main`
    says whether an attempt landed, never the exit status or a refusal line.
@@ -89,6 +90,25 @@ The health check `evidence` is ok only when the next place is empty and an own
 event of this run is within what was read; otherwise it says what is unproven.
 The place of the lander's own status event stands for the EVT tail
 until the kit reads it (#2649).
+
+### After the forge's `renew`
+
+`renew N` (`units/forge/README.md`) gives the repository another identity (#4297).
+
+- **The last attempt is over** (landed and stated, or missed): nothing to do. The next
+  attempt names the new identity.
+- **It is not over:** it stays pending and nothing lands, as a copy of the repository
+  has another identity too and must not settle it. Line 1 of each open ask and the
+  health check `landing` give the command:
+  1. See that the forge's address leads to the renewed repository and not to a copy.
+  2. Run `hgl-ai land override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID
+     --attempt NONCE --receiver ID --reason TEXT` as line 1 has it. `ID` is the new
+     identity, and the lander asks the forge for it again.
+  3. The lander then reads `main`. If the merge is there, it states the landing. If not,
+     the ask is dropped, and the owner or the operator can ask for that head again.
+
+  `evt.lander.override` keeps the attempt, the new identity, the sender and the reason.
+  A `drop` without the two options leaves the attempt pending.
 
 ### A followed repository
 
@@ -436,7 +456,8 @@ A status line has at most 512 characters, whatever these allow.
 passes on. `land` alone is refused and never starts the service.
 `override` alone lists the ways. Use `override merge REPO#PR HEAD` or
 `override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID` with the values
-from `pending`. The kit also supports `skip ID` and `unskip ID`. Each request
+from `pending`. `--attempt NONCE --receiver ID` settle an attempt from before the forge's
+[`renew`](#after-the-forges-renew). The kit also supports `skip ID` and `unskip ID`. Each request
 takes `--reason TEXT` and optionally `--thread ID`. Alternatively supply the
 whole body with `override --request FILE`. If the outcome is unknown, repeat
 the same request with `--id ID` using the override ID in the diagnostic.
@@ -537,7 +558,8 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   runs, stops the push even without its event. The receiver refuses what is
   written later. The freeze time, the landing file and then the lease
   deadline are checked, with no further await, before submission.
-  Recovery and retry first require the saved primary identity.
+  Recovery first requires the saved primary identity. A new attempt does so only
+  while the last one is not over (#4297).
   Recovery publishes the original review and task (#2607) with v2's
   merge event ID before settling the queue. A conflicting event blocks
   settlement.
@@ -580,6 +602,9 @@ turn: the dispatch journal, the public queue, the status, the landed event
 and the gate request. Each write of a refusal fails in turn. Interrupted
 evidence writes are unit tests of `history.rs`. `loss.rs` has the changes that land
 past a loss and those that wait.
+
+`renew.rs` gives the played receiver another identity after a landing, and while an attempt
+is not over.
 
 `follow.rs` has a followed repository: a merge recorded once, over a restart and each write
 that fails, and asks, overrides and a line set in the middle of an attempt that move nothing.

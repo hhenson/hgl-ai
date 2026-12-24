@@ -5,11 +5,36 @@ use hgl_ai_kit::{
     Answer, Draft, Hub, Reply, State,
     command::{Done, WithValue},
     hub,
-    way::{Override, SKIP, UNSKIP},
+    way::{Item, Override, SKIP, UNSKIP},
 };
 use serde_json::{Value, json};
 
 pub const WAYS: [&str; 4] = ["merge", "drop", SKIP, UNSKIP];
+
+/// What `drop` also names where the forge's `renew` came before an attempt was
+/// over (#4297): that attempt, and the identity that the repository has now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Renewed {
+    pub attempt: String,
+    pub receiver: String,
+}
+
+impl Renewed {
+    pub(crate) fn of(item: &Item) -> Result<Option<Self>> {
+        let named = ["attempt", "receiver"].map(|k| item.extra.get(k));
+        if named == [None, None] {
+            return Ok(None);
+        }
+        let ids = named.map(|v| v.and_then(Value::as_str).filter(|id| hub::is_id(id)));
+        let [Some(attempt), Some(receiver)] = ids else {
+            bail!("name both the attempt and the receiver, each by its ID");
+        };
+        Ok(Some(Self {
+            attempt: attempt.into(),
+            receiver: receiver.into(),
+        }))
+    }
+}
 
 fn number(s: &str) -> Result<u64> {
     s.parse::<u64>()
@@ -56,6 +81,12 @@ pub fn draft(args: &[String], request: Option<&Value>) -> Result<Draft> {
             "--ask-id" if body["way"] == "drop" && body["item"].get("id").is_none() => {
                 body["item"]["id"] = json!(value)
             }
+            "--attempt" if body["way"] == "drop" && body["item"].get("attempt").is_none() => {
+                body["item"]["attempt"] = json!(value)
+            }
+            "--receiver" if body["way"] == "drop" && body["item"].get("receiver").is_none() => {
+                body["item"]["receiver"] = json!(value)
+            }
             _ => bail!("invalid or repeated override option"),
         }
     }
@@ -75,6 +106,9 @@ pub fn draft(args: &[String], request: Option<&Value>) -> Result<Draft> {
                     && ov.item.head.as_deref().is_some_and(full_head),
                 "expected REPO#PR HEAD and, for drop, --at REVISION --ask-id LAND_ID"
             );
+            if ov.way == "drop" {
+                Renewed::of(&ov.item)?;
+            }
         }
         SKIP | UNSKIP => ensure!(
             ov.item.id.as_deref().is_some_and(hub::is_id),
@@ -226,6 +260,31 @@ mod tests {
                 json!({"way":way,"item":{"id":"event-1"},"reason":"why"})
             );
         }
+    }
+
+    #[test]
+    fn a_drop_names_a_renewed_attempt_whole_or_not_at_all() -> Result<()> {
+        let base = format!(
+            "drop demo#34 {} --at 2 --ask-id old --reason renewed",
+            "a".repeat(40)
+        );
+        let of = |tail: &str| draft(&args(&format!("{base} {tail}")), None);
+        let body = of("--attempt n-1 --receiver r-2")?.body;
+        let ov: Override = serde_json::from_value(body.clone())?;
+        let named = Renewed::of(&ov.item)?.unwrap();
+        assert_eq!((&*named.attempt, &*named.receiver), ("n-1", "r-2"));
+        assert_eq!(draft(&[], Some(&body))?.body, body);
+        let plain: Override = serde_json::from_value(of("")?.body)?;
+        assert_eq!(Renewed::of(&plain.item)?, None);
+        for tail in [
+            "--attempt n-1",
+            "--receiver r-2",
+            "--attempt n/1 --receiver r-2",
+            "--attempt n-1 --receiver r-2 --receiver r-3",
+        ] {
+            assert!(of(tail).is_err(), "{tail}");
+        }
+        Ok(())
     }
 
     #[test]

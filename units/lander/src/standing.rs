@@ -311,6 +311,11 @@ impl Standing {
             (true, false) => ("not_ready", format!("missing: {missing}")),
             (true, true) => ("ready", "all hold; land singly".into()),
         };
+        // Its name alone hides why the ask waits.
+        let said = match &rows[0] {
+            first if first.status == Status::Holds => said,
+            first => format!("{said} ({})", first.record),
+        };
         let lines: Vec<_> = rows
             .iter()
             .enumerate()
