@@ -78,6 +78,7 @@ the controller (#4258):
 | --- | --- |
 | a turn that asked for a Ready build, or said nothing | `failed`. The journal keeps the Ready |
 | a turn that said something else and asked for no Ready | `busy` |
+| a pin updater's turn | `failed`: only its note names the pins |
 | a turn that meets an older owed round end | `failed`: nothing was done with its note |
 | a round end alone | `failed`. It has no note, so the controller is told |
 
@@ -165,6 +166,10 @@ Hygiene and size rules skip what comes unchanged from `main`. A merge that
 no model was shown, or that a failed run left untouched, is undone. One
 whose commit is in the journal stays, and the next step finishes that commit.
 The role does not merge where a submodule conflicts, and the prompt says so.
+Where a merge moves a submodule's pin, the directory stays at the old commit
+until the next `tree make`. The journal names it, and while it stands there each
+commit keeps the merged pin (#4661). A directory at any other commit is a
+change, and is committed.
 
 A worker that spoiled the merge asks for it afresh from its turn (#4572):
 
