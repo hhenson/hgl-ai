@@ -3,8 +3,9 @@ use end::EndState;
 use hgl_ai_kit::{Changed, Ctx, Handled, Override, Running, Service, Unit, WayOutcome};
 use limits::{Limits, Live};
 use nkeys::KeyPair;
-use proof::{Cancelled, Flight, Proof, Replaced, Roll, Unprovided};
+use proof::{Cancelled, Flight, Proof, Replaced, Roll, Spoilt, Unprovided};
 use rights::{Installer, Program};
+use ways::{Fit, Refused};
 
 pub(crate) type Hosts = Map<String, Host>;
 
@@ -338,6 +339,11 @@ impl Deploy {
                 r.recover(&mut p);
             }
             p.blocked = Some(e.to_string());
+            p.put_back_override();
+        }
+        if round {
+            let fits = self.proof(h).fitting(&mut p).await;
+            p.name_ways(&fits);
         }
         self.proof(h).relieve(&mut p).await?;
         p.save(h, rev).await?;
@@ -380,6 +386,10 @@ impl Deploy {
             p.take_settings(path);
         }
         let proof = self.proof(h);
+        p.ways.clear();
+        p.no_way.clear();
+        p.turn = None;
+        p.targets.clear();
         p.last_round = stamp(h);
         let mut hosts = Hosts::new();
         let mut unreadable = Vec::new();
@@ -401,21 +411,98 @@ impl Deploy {
         // First of all: what stops the round below can be the flight's own host.
         p.decide_end(&hosts, &unreadable, h.clock().now());
         p.settle_ended(&hosts, &unreadable);
+        p.take_lost(&hosts, &stamp(h));
         p.drop_ends(h).await?;
         ensure!(
             unreadable.is_empty(),
             "unreadable host reports for {}",
             unreadable.join(", ")
         );
+        for host in hosts.values() {
+            for unit in host.units.keys() {
+                let platforms = p.targets.entry(unit.clone()).or_default();
+                platforms.insert(host.platform.clone());
+            }
+        }
         proof.prune(p, &hosts).await?;
+        let newest = prune::newest_order(&hosts);
+        if newest > p.orders {
+            p.drop_old_overrides(newest, &stamp(h));
+        }
+        let flight = p.flight.as_ref().map(|f| f.id());
+        let restored = flight.is_some() && flight == p.old_flight.as_deref();
+        if !restored {
+            p.old_flight = None;
+        }
         if let Some(f) = &p.flight {
             let op = f.op();
-            let r = hosts
-                .get(&op.host)
-                .and_then(|v| v.units.get(&op.unit))
-                .context("missing host")?;
-            ensure!(r.state != State::Broken, "{} broken", op.unit);
-            if r.completed.as_deref() != Some(f.id()) {
+            let end = ways::end(f.id());
+            let host = hosts.get(&op.host);
+            let r = host.and_then(|v| v.units.get(&op.unit));
+            let (Some(host), Some(r)) = (host, r) else {
+                p.ways.insert(op.unit.clone(), end.clone());
+                bail!(
+                    "missing host: {} has no report of {}, `{end}` ends its order",
+                    op.host,
+                    op.unit
+                );
+            };
+            // The set is older than the report, as after it was restored. Where the order
+            // never began there, the hosts have had later orders all the same.
+            let past = host.past(&op.unit, f.id()) || restored && !r.open(f.id());
+            // Also where it is the last one of this host: a later one of another host shows
+            // that its request went on from here.
+            let later = restored || r.completed.as_deref() != Some(f.id());
+            let spent = (past && later).then(|| {
+                format!(
+                    "order {} for {} is from before the set was restored",
+                    f.id(),
+                    op.host
+                )
+            });
+            if let Some(why) = &spent
+                && r.build != op.build
+            {
+                let request = f.request.clone();
+                p.flight = None;
+                p.unprovided.clear();
+                p.blocked = None;
+                // Or the next round would give the same order again.
+                if let Some(id) = request {
+                    p.close(&id, why, &stamp(h));
+                }
+                return Ok(());
+            }
+            if !past && p.ended.contains_key(&op.host) {
+                p.blocked = p.away(&op.host);
+                return Ok(());
+            }
+            if !past && r.state == State::Broken {
+                p.ways.insert(op.unit.clone(), end.clone());
+                bail!(
+                    "{} broken on {}: {}. Repair it there, then `{end}`",
+                    op.unit,
+                    op.host,
+                    r.reason.as_deref().unwrap_or("no reason")
+                );
+            }
+            if !past {
+                p.blocked = None;
+                if p.health.missing(&op.host) {
+                    p.blocked = Some(format!(
+                        "{} does not report, `{end}` ends its order for {}",
+                        op.host, op.unit
+                    ));
+                    p.ways.insert(op.unit.clone(), end);
+                } else if r.pending.is_some() && r.refused_pins > 0 {
+                    // The agent takes a pin that somebody else set since the roll-back.
+                    let pin = ways::pin(&op.unit, &op.prior, &f.prior_build, &stamp(h));
+                    p.blocked = Some(format!(
+                        "{} was rolled back on {}, and rules refuse its pin. `{pin}` sets it",
+                        op.unit, op.host
+                    ));
+                    p.ways.insert(op.unit.clone(), pin);
+                }
                 return Ok(());
             }
             let request = f.request.clone();
@@ -445,6 +532,11 @@ impl Deploy {
             }
             p.cancelled.remove(&op.unit);
             p.rolled(&op, request.as_deref(), &hosts, &stamp(h));
+            // It was carried out before, also on the other hosts. What they have now came
+            // after it.
+            if let (Some(why), Some(id)) = (spent, request) {
+                p.close(&id, &why, &stamp(h));
+            }
         }
         p.close_requests(&hosts, h.clock().now());
         let mut selected = proof.refresh_waits(p).await;
@@ -464,7 +556,8 @@ impl Deploy {
                         .is_none_or(|s| pinned(&s.order.operation.build, true))
             })
             .collect();
-        waiting.sort_by_key(|(_, r)| r.force.is_none());
+        // One that could not go lets the other overrides go first.
+        waiting.sort_by_key(|(_, r)| (r.force.is_none(), r.put_back));
         // An ordinary request has done its part once it has set the target. While
         // that has no proof it gives no order, so the next request goes first.
         let mut first = 0;
@@ -488,6 +581,10 @@ impl Deploy {
             .map(|(_, r)| r)
             .filter(|r| r.force.is_some());
         let forced = override_roll.is_some();
+        p.turn = request
+            .as_ref()
+            .filter(|_| forced)
+            .map(|(id, _)| id.clone());
         let signed_target = request
             .as_ref()
             .and_then(|(_, r)| r.signed.as_ref())
@@ -685,6 +782,15 @@ impl Deploy {
                 }
                 if let Some(why) = p.away(name) {
                     p.stalled.entry(unit.clone()).or_insert_with(|| why.clone());
+                    p.no_way.insert(unit.clone());
+                    away = Some(why);
+                    continue;
+                }
+                // No order is under way, so nothing here ends this. It holds its own host.
+                if let Some(why) = host.busy(name) {
+                    p.stalled.insert(unit.clone(), why.clone());
+                    p.no_way.insert(unit.clone());
+                    stalled.get_or_insert_with(|| anyhow::anyhow!(why.clone()));
                     away = Some(why);
                     continue;
                 }
@@ -714,10 +820,6 @@ impl Deploy {
                         }
                     }
                 }
-                ensure!(
-                    r.state == State::Idle && host.blocked.is_none(),
-                    "host {name} not idle"
-                );
                 ensure!(
                     build_id(&r.build),
                     "unknown prior build for {unit} on {name}"
@@ -940,10 +1042,12 @@ impl Proof<'_> {
             let reply = request_reply(self.hub, p.limits.ask_wait(), draft).await?;
             if reply.state == hgl_ai_kit::State::Refused {
                 p.refused_retries.insert(id.clone(), refused + 1);
-                if matches!(
-                    reply.reason.as_deref(),
-                    Some("build is still in force" | "run is still in force")
-                ) {
+                // Each producer adds its own command after these words.
+                let current = |why: &str| {
+                    why.starts_with("build is still in force")
+                        || why.starts_with("run is still in force")
+                };
+                if reply.reason.as_deref().is_some_and(current) {
                     p.retries.remove(&id);
                     // A legacy selection can still point at the start of
                     // the chain. It must yield on the same refusal.
@@ -1016,6 +1120,138 @@ impl Proof<'_> {
             "unsupported platform {platform} for {unit} {version}"
         );
         Ok(manifest)
+    }
+
+    /// The stalled units whose wanted version can be installed on each host that runs them.
+    /// Each with what an override takes now: the set does not see that a build was replaced.
+    async fn fitting(&self, plan: &mut Plan) -> Map<String, Fit> {
+        let mut fits = Map::new();
+        let stalled: Vec<_> = plan.stalled.keys().cloned().collect();
+        for unit in &stalled {
+            let (Some(version), Some(platforms)) = (plan.wanted.get(unit), plan.targets.get(unit))
+            else {
+                continue;
+            };
+            let (version, platforms) = (&version.clone(), &platforms.clone());
+            let mut all = true;
+            for platform in platforms {
+                let target = self.target_manifest(plan, unit, version, platform).await;
+                all &= target.is_ok();
+            }
+            if !all {
+                continue;
+            }
+            let passed = plan.builds.iter().filter(|(_, a)| {
+                a.passed
+                    && !a.without.is_empty()
+                    && (&a.unit, &a.version) == (unit, version)
+                    && platforms.contains(&a.platform)
+            });
+            let mut passed: Set<_> = passed.map(|(id, _)| id.clone()).collect();
+            for platform in platforms {
+                let last = plan.latest_attempt(unit, version, platform, None);
+                passed.extend(last.filter(|(_, a)| a.passed).map(|(id, _)| id.clone()));
+            }
+            if unit == "release" {
+                self.find_origins(plan, &passed).await;
+            }
+            let plan = &*plan;
+            let (mut marked, mut refused) = (Set::new(), Map::new());
+            for id in &passed {
+                let a = &plan.builds[id];
+                let op = Operation {
+                    unit: unit.clone(),
+                    version: version.clone(),
+                    build: id.clone(),
+                    host: String::new(),
+                    prior: String::new(),
+                };
+                match self.build(plan, &op, &a.platform, &a.without).await {
+                    Ok(_) if a.without.is_empty() => {}
+                    Ok(_) => {
+                        marked.insert(id.clone());
+                    }
+                    Err(e) => {
+                        let replaced = e.downcast_ref::<Replaced>().filter(|r| r.retry());
+                        let why = if let Some(r) = replaced {
+                            Refused::Replaced(r.id.clone())
+                        } else if let Some(r) = e.downcast_ref::<Spoilt>() {
+                            Refused::Spoilt(r.id.clone())
+                        } else {
+                            Refused::Other
+                        };
+                        refused.insert(id.clone(), why);
+                    }
+                }
+            }
+            let of = (unit.as_str(), version.as_str());
+            let fit = self.select(plan, of, platforms, &marked, refused);
+            fits.insert(unit.clone(), fit.await);
+        }
+        fits
+    }
+
+    /// The build of each platform that an override can select now: the complete one before the
+    /// marked ones, and of these the newest first. Packages must come from one tree.
+    async fn select(
+        &self,
+        plan: &Plan,
+        (unit, version): (&str, &str),
+        platforms: &Set<String>,
+        marked: &Set<String>,
+        refused: Map<String, Refused>,
+    ) -> Fit {
+        let mut together = true;
+        // Each tree that the packages so far can come from, with the first ones from it.
+        let mut trees = vec![(Map::<String, String>::new(), Map::<String, String>::new())];
+        for platform in platforms {
+            let last = plan.latest_attempt(unit, version, platform, None);
+            let complete = last.filter(|(id, a)| a.passed && !refused.contains_key(*id));
+            let complete = complete.map(|(id, _)| id);
+            let mut ids: Vec<_> = marked
+                .iter()
+                .map(|id| (&plan.builds[id], id))
+                .filter(|(a, _)| a.platform == *platform)
+                .map(|(a, id)| (a.seq, id))
+                .collect();
+            ids.sort_unstable();
+            let ids = ids.into_iter().rev().map(|(_, id)| id);
+            let ids: Vec<_> = complete.into_iter().chain(ids).collect();
+            // Builder has the way of this platform, or makes its complete build again.
+            if ids.is_empty() {
+                together = false;
+                continue;
+            }
+            let mut packages = Vec::new();
+            for id in ids {
+                if let Ok(package) = self.packed_versions(id).await {
+                    packages.push((id, package));
+                }
+            }
+            let mut longer: Vec<(Map<String, String>, Map<String, String>)> = Vec::new();
+            for (tree, chosen) in &trees {
+                for (id, package) in &packages {
+                    let mut held = package.iter();
+                    if held.any(|(unit, v)| tree.get(unit).is_some_and(|other| other != v)) {
+                        continue;
+                    }
+                    let mut tree = tree.clone();
+                    tree.extend(package.clone());
+                    if longer.iter().all(|(known, _)| *known != tree) {
+                        let mut chosen = chosen.clone();
+                        chosen.insert(platform.clone(), (*id).clone());
+                        longer.push((tree, chosen));
+                    }
+                }
+            }
+            trees = longer;
+        }
+        together &= !trees.is_empty();
+        Fit {
+            chosen: trees.into_iter().next().unwrap_or_default().1,
+            refused,
+            together,
+        }
     }
 
     /// The contracts that the target consumes and no other unit is known to
@@ -1216,7 +1452,7 @@ impl Unit for Deploy {
                 checks.push(Check::warn(
                     format!("{host}-{condition}"),
                     format!("deployment on {host} needs attention"),
-                    "check deploy status",
+                    "hgl-ai deploy status: `ways` names the command",
                 ));
             }
         }
@@ -1397,7 +1633,10 @@ pub async fn command(h: &dyn Hub, args: &[String]) -> Result<Value> {
         ["deploy","status"]=>{
             let mut hosts=Map::new();
             for name in h.doc_keys("doc.deploy.host.").await?{hosts.insert(name.clone(),h.doc_get(&name).await?.context("host missing")?.value);}
-            Ok(json!({"set":h.doc_get(SET).await?.map(|d|d.value),"hosts":hosts}))
+            // Not every reader of the status can read the rules.
+            let rules=h.doc_get(RULES).await.ok().flatten().map(|d|d.value).unwrap_or_default();
+            let restarts=ways::restarts(&rules,&hosts);
+            Ok(json!({"set":h.doc_get(SET).await?.map(|d|d.value),"hosts":hosts,"restarts":restarts}))
         }
         ["deploy","rollback",unit]=>{
             let mut pair=None;
@@ -1409,7 +1648,7 @@ pub async fn command(h: &dyn Hub, args: &[String]) -> Result<Value> {
                 let left=!r.is_null() && serde_json::from_value::<Record>(r.clone())?.left();
                 if !r.is_null() && !left{
                     let body=json!({"unit":unit,"version":r["prior"].as_str().context("no previous version")?,"prior":r["installed"].as_str().context("unknown installed version")?});
-                    ensure!(pair.as_ref().is_none_or(|p|*p==body),"hosts disagree on rollback");
+                    ensure!(pair.as_ref().is_none_or(|p|*p==body),"hosts disagree on rollback, `hgl-ai deploy override roll {unit}@VERSION --reason TEXT` names one version for all");
                     pair=Some(body);
                 }
             }

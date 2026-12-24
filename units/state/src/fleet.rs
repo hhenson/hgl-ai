@@ -130,6 +130,17 @@ impl Fleet {
         aside.push(json!({"message":wire,"place":Place::new(EVENTS,seq),"since":e.msg.place,"skip":e.b["request"]}));
         v["aside"] = json!(aside);
     }
+    /// Whether the bridge calls the seat with this note address `waiting`. A
+    /// topic's notes come to its control seat's address. That seat's own asks
+    /// can be of another task, so they do not count.
+    pub fn awaits(&self, t: &Task, address: &str) -> bool {
+        let topic = address
+            .strip_prefix("control.")
+            .map(|name| format!("topic.{name}.{}", t.key()));
+        self.seats
+            .get(topic.as_deref().unwrap_or(address))
+            .is_some_and(|s| s["state"] == "waiting")
+    }
     pub fn binding(&self, parts: &Value) -> Option<&Binding> {
         self.bindings.get(&address(parts))
     }
@@ -489,6 +500,10 @@ impl Fleet {
                 self.active_turns.insert(key.clone(), text(&b["id"]).into());
                 s["turn"] = pick(b, &["started_at", "task", "runbook"]);
                 s["state"] = json!("busy");
+                if parts["kind"] == "worker" {
+                    let assign = e.admitted.iter().any(|n| n["kind"] == "assign");
+                    self.requests.turn(&key, text(&b["id"]), assign);
+                }
             } else if s["turn"].is_object()
                 && s["turn"]["started_at"].is_string()
                 && s["turn"]["started_at"] == b["started_at"]
@@ -497,6 +512,12 @@ impl Fleet {
                 self.active_turns.remove(&key);
                 remove(s, &["turn"]);
                 s["state"] = json!("idle");
+            }
+            // Not each end: only one that says so, which `valid_turn` checked.
+            // The seat's own state can come before it, or be another than
+            // `idle` for another cause.
+            if b["idle"].is_object() {
+                self.requests.ended_idle(&key, text(&b["id"]));
             }
             self.requests.admit(&key, e);
         } else {
@@ -537,6 +558,7 @@ impl Fleet {
             } else {
                 self.bridge_waits.remove(&key);
             }
+            self.requests.stated(&key, state);
             if state == "cleared" {
                 self.requests.clear(&key);
             } else if state == "bound" {
