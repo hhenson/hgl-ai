@@ -62,6 +62,8 @@ pub struct Job {
     #[serde(skip)]
     pub pins: Vec<crate::pin::Pin>,
     pub create: Option<Value>,
+    /// The EVT place at which the task's issue was opened again. Absent: its first life.
+    pub life: Option<u64>,
     pub notes: Option<Vec<Item>>,
     pub owed: Option<Owed>,
     /// The turn makes the Ready at its head, and nothing else (hgl-ai#4378).
@@ -177,6 +179,11 @@ impl Job {
         ensure!(
             v["probe"].is_null() && (control || v["topic"].is_null()) && v["set_trees"].is_null(),
             "expected a task turn"
+        );
+        ensure!(
+            v.get("life")
+                .is_none_or(|l| l.as_u64().is_some_and(|n| n > 0)),
+            "invalid life"
         );
         if let Some(o) = &j.ready {
             ensure!(
@@ -462,7 +469,15 @@ impl Job {
             }
         })
     }
+    /// The request to `tree make`. Without its `life`, tree refuses a reopened task's place.
     pub fn make(&self) -> Value {
+        let mut ask = self.place();
+        if let Some(life) = self.life {
+            ask["life"] = life.into();
+        }
+        ask
+    }
+    fn place(&self) -> Value {
         let user = json!({"kind":"turn","seat":self.seat,"turn":self.turn_id});
         if let Some(review) = &self.review {
             return json!({"task":self.task(),"user":user,"at":review.head});
@@ -531,6 +546,23 @@ mod tests {
         resume["binding"]["session"] = "continued".into();
         assert!(Job::parse(&resume).is_ok());
         assert!(Job::parse(&example("round-end-alone")).is_ok());
+    }
+
+    #[test]
+    fn a_reopened_tasks_life_goes_to_tree_make_and_a_first_life_names_none() {
+        let mut v = example("assign");
+        let first = Job::parse(&v).unwrap().make();
+        assert!(first.get("life").is_none());
+        v["life"] = json!(118204);
+        let mut make = Job::parse(&v).unwrap().make();
+        assert_eq!(make["life"], 118204);
+        make.as_object_mut().unwrap().remove("life");
+        assert_eq!(make, first);
+        for life in [json!(0), json!(-1), json!("118204"), Value::Null] {
+            let mut bad = v.clone();
+            bad["life"] = life.clone();
+            assert!(Job::parse(&bad).is_err(), "{life}");
+        }
     }
 
     #[test]
