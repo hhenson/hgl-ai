@@ -142,6 +142,97 @@ fn markers_left_in_a_file_hold_the_merge_until_a_later_turn_settles_them() {
     assert!(f.rev("HEAD^1:other").is_none() && f.rev("HEAD^1:gone").is_none());
 }
 
+/// hgl-ai#4572: the worker has no Git, so the role brings back what it spoiled.
+#[test]
+fn a_spoiled_merge_is_offered_afresh_as_a_file_or_whole() {
+    let f = Fixture::new();
+    let main = f.conflicting();
+    let before = f.head();
+    let said = |file: &str| fs::read_to_string(f.root.join(file)).unwrap();
+    let whole = |file: &str| {
+        let text = said(file);
+        for part in [
+            "<<<<<<< ",
+            "\ntask\n||||||| ",
+            "\nbase\n=======\nmain\n>>>>>>> ",
+        ] {
+            assert!(text.contains(part), "{file}: {part}: {text}");
+        }
+    };
+    let held = |r: &Value| {
+        let why = r["round_end"]["refusal"].as_str().unwrap_or_default();
+        assert!(why.contains("unresolved conflict: both:"), "{r}");
+        why.to_owned()
+    };
+    let later = |n: u32, refusal: &str| {
+        let mut j = assign();
+        j["owed"] = json!({"turn":format!("evt-{n}"),"refusal":refusal});
+        j["turn_id"] = json!(format!("20261219T1{n}0000Z-host-a-impl-demo-12-1-{n}"));
+        j
+    };
+
+    // One turn empties the file and asks for it: the next one finds it whole.
+    f.model(": >both; test ! -s both; hgl-ai roles merge-again --file both >../../../first");
+    let why = held(&f.turn(&sent_back(&main)));
+
+    // That one loses it, and a marker holds the merge.
+    f.model("cp both ../../../next; echo '<<<<<<< lost' >both");
+    let why = held(&f.turn(&later(2, &why)));
+    whole("next");
+
+    // A later one gets the file back too, and nothing else is touched.
+    f.model(
+        "if hgl-ai roles merge-again --file nothing >../../../none 2>&1; then exit 1; fi; \
+         rm both gone; mkdir both; echo mine >both/new; \
+         if hgl-ai roles merge-again --file both >../../../way 2>&1; then exit 1; fi; \
+         mv both/new ../../../new; rmdir both; \
+         hgl-ai roles merge-again --file both >../../../one; \
+         test ! -e gone; cp both ../../../file",
+    );
+    let why = held(&f.turn(&later(3, &why)));
+    whole("file");
+    assert_eq!(said("new"), "mine\n");
+    assert!(
+        said("way").contains("both is in the way"),
+        "{}",
+        said("way")
+    );
+    assert!(said("none").contains("the merge left no file nothing"));
+    let one = said("one");
+    assert!(one.contains("- both: both sides changed it\n"), "{one}");
+    assert!(f.prompt().contains("hgl-ai roles merge-again --file FILE"));
+
+    // Then the whole merge begins again, without what was done to it.
+    f.model(
+        ": >both; echo mine >other; echo new >own; hgl-ai roles merge-again >../../../all; \
+         test ! -e own; cp gone other ../../..",
+    );
+    let why = held(&f.turn(&later(4, &why)));
+    assert_eq!(said("gone"), "main\n");
+    assert_eq!(said("other"), f.show(&format!("{main}:other")));
+    assert!(said("all").contains("The merge began again."));
+
+    // The turn after it finds the file whole, and settles the same merge.
+    f.model("cp both ../../../found; echo settled >both");
+    let r = f.turn(&later(5, &why));
+    whole("found");
+    assert_eq!(r["outcome"], "clean", "{r}");
+    f.pushed(&r);
+    assert_eq!(
+        (f.rev("HEAD^1"), f.rev("HEAD^2")),
+        (Some(before), Some(main))
+    );
+    assert_eq!(f.show("HEAD:both"), "settled\n");
+    assert!(f.rev("HEAD:own").is_none());
+
+    // No merge waits any more.
+    f.model("if hgl-ai roles merge-again >../../../none 2>&1; then exit 1; fi");
+    let mut j = assign();
+    j["turn_id"] = json!("20261219T160000Z-host-a-impl-demo-12-1-6");
+    f.pushed(&f.turn(&j));
+    assert!(said("none").contains("no merge of the role waits"));
+}
+
 #[test]
 fn a_run_that_never_looked_leaves_no_merge() {
     let f = Fixture::new();

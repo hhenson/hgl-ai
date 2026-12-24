@@ -50,20 +50,33 @@ to be bound, with a turn running or not, until the task ends or the worker is
 cleared. So a blocked task with a bound implementor holds its place, but for
 one that waits for the owner (below). A task that a control seat works holds
 one only while it has a worker other than the pin updater's. No control holds a
-place without a worker, also not during a push. The refusal, which `why` shows,
+place without a worker, also not during a push. A control seat works a task if
+its topic wrote the change of the open pull request, as the turns show, and no
+implementor is bound. While the issue is open, the task stays that seat's after
+its pull request is closed: it is then the seat whose topic wrote last. Such a
+task gets no implementor, also not by an operator's `assign` (hgl-ai#4571). The refusal, which `why` shows,
 names the tasks that it counted.
 
 A task that waits for the owner's answer gives up its place until a turn takes
 the answer (the owner, 2026-12-24, hgl-ai#4401). For this case that replaces the
 rule of 2026-12-19 (hgl-ai#2452), by which a started task holds its place until
 it ends. It waits if the seat document of one of its workers has an open
-`question` while no worker of the task runs a turn, waits for a build, a test
-run or a helper, or is about to be bound. The end of the turn that leaves it so
-offers the room to the tasks that wait. The task keeps its worker, that worker's
+`question`, or if a question of any seat holds it (next section, hgl-ai#4570),
+while no worker of the task runs a turn, waits for a build, a test run or a
+helper, or is about to be bound. The end of the turn that leaves it so offers the
+room to the tasks that wait. So does a question that comes while the task is
+idle: the watcher publishes an `owner-question-asked` decision for each hold of a
+task with a worker, also for one that began with another event, such as a pull
+request that became the task's. A question that is taken out of the text and named
+again is a new hold, and so is each edit of a text that names one, since the edits
+before it can have ended the hold. The task keeps its worker, that worker's
 place on the account and its pull request's place in the repository cap. The
 bridge starts the turn of the answer at once, without asking the coordinator. The
 task then counts again, so more tasks than N can be in hand for a time, and no
-new one starts until the count is below N.
+new one starts until the count is below N. The same holds for the next step of a
+task whose last question is over, and for a step that the operator takes under
+the hold: the task counts while that step's worker is about to be bound or at
+work.
 
 ### A question to the owner
 
@@ -87,7 +100,7 @@ still told of a worker that stands still. What came meanwhile is kept, and count
 after the answer.
 
 `doc.coordinator.held` lists the tasks that are held. The watcher follows it, the
-questions and the texts that name one, and publishes an `owner-question-over`
+questions and the texts of the issues, and publishes an `owner-question-over`
 decision when a question of a task is over. The coordinator then looks again. If
 none is left, work in hand goes on, and a task that has yet to start is offered
 room with the others, in the usual order.
@@ -163,7 +176,8 @@ the task needs it, the task is listed in `doc.coordinator.binds` and tried again
 as above until it can be read, and `open-binds` names the document and the fault.
 A document whose seat is not the one that its key names is such a fault too.
 An event that is judged by the worker's document, as the end of a turn that ran
-out, is kept in the task's row and judged then, in order. The health check
+out or the builder's refusal of a Ready, is kept in the task's row and judged
+then, in order. The health check
 `seat-documents` names every such document at once, also one of no task.
 
 The `park` of a refusal states what the task waits for in `for` (#3886):
@@ -217,7 +231,7 @@ reviews and offers the room, as an allowance that is back does.
 Usage reads the same event and can be behind. A review or a task that is refused
 by the old figures is listed as above, and the `allowance-reset` sends it.
 
-A turn can end on a spent allowance (`evt.bridge.turn` with outcome `quota`)
+A turn can end on a spent allowance (`evt.bridge.turn` `ended`, outcome `quota`)
 before a reading shows it, and the bridge ends its note with it (#4135). From
 then on its account counts as spent, for every task, until a reading collected
 after the turn's end: the bridge holds the login back by the same rule. The list
@@ -306,6 +320,51 @@ The service in it is the release build. The tests are built in Cargo's test
 profile, as the gate builds them, so that v3's tester and the gate see the same
 failures (hgl-ai#3833).
 
+## Triage passes
+
+The coordinator starts each pass of the triage seat over the open issues of one
+repository (#4061, #4553; `src/dispatch/triage.rs`). It sends `note.triage` to the
+one control seat of the rules with the role `triage`. A pass is no task: it binds no
+worker, takes no place of N, and has no row and no decision.
+
+`doc.rules` `triage` names the repositories (`repos`), the count (`new_issues`, 10)
+and the schedule (`schedule`, `triage`). It is read at each event. With no
+repository there nothing starts and nothing is counted. A pass starts
+
+- at an `evt.scheduler.tick` of that schedule, one for each repository. A tick
+  after its `not_after` is dropped; or
+- once `new_issues` issues that were opened since the last pass are still open. An
+  issue is new if the coordinator has heard of no earlier opening or closure of it,
+  since the forge states an issue that is opened again as `issue-opened` too. One
+  that was made before the last pass started is not new either: that pass reads all
+  that are open. Before the first pass, the time when the count began stands in for
+  it: when the rules that first named the repository were written.
+
+One pass of a repository runs at a time. It ends when a turn that names its note
+ends or fails (`evt.bridge.turn`), or when the note is dropped (`evt.bridge.note`). A
+note that is moved still waits. Issues that are opened meanwhile count for the next
+pass, and if there are enough, the end of this one starts it. A tick meanwhile
+starts nothing and is not kept. A pass that failed is not tried again: the next
+cause starts another.
+
+`doc.coordinator.triage.<repo>` holds the last pass and the issues that count. It is
+written before the note goes out. The note's ID is made from the ID of the event that
+started the pass and the repository, so a redelivery sends the same note once, also
+if the rules have changed since.
+
+`doc.coordinator.counting` keeps when the count of each repository began: the time of
+the rules that first named it, from their `evt.rules.changed`. No later rules or
+restart move it. If an opened issue of the repository is read before that event, it
+sets the time of the rules in force, for its own repository alone, and the event then
+puts in the earlier time. That time stays if the event never comes or the hub no longer
+keeps those rules.
+
+The health check `triage` shows the seat, the figures and each repository's pass. It
+warns if no seat or more than one has the role: then nothing is sent, and what
+was counted is kept. If a pass does not end,
+`hgl-ai bridge override drop NOTE --at REVISION|none --reason TEXT` ends it (Ways out
+in the bridge's README).
+
 ## The state of each account
 
 `doc.coordinator.accounts` says for each account of the rules, and each model
@@ -360,6 +419,7 @@ up a decision.
 | `failed_turn_tries` | 3 | 0 to 20 | How often in a row a worker's failed turn is run again before the controller is told (see "A turn that failed") |
 | `accounts_look_seconds` | 5 | 1 to 3600 | Seconds from one look at the accounts' state to the next, at least (see "The state of each account") |
 | `forge_conflicts` | 0 | 0 to 1 | 1: the forge's word that a head does not merge sends it back by itself. Only with an adaptor that says so after the forge's check alone (see "Send-backs") |
+| `seat_repeat_s` | 300 | 0 to 86400 | Seconds for which a reviewer's stated state stands for each repeat of it, by the events' own times. The next repeat routes the task again; 0 lets each one (see "A seat's state that comes again") |
 | `step_tries` | 3 | 1 to 100 | Tries of one step of the operator or the controller while its outcome is not known. Each can wait `bind_seconds` |
 | `step_retry_seconds` | 300 | 1 to 86400 | Seconds until such a step that is still open, or a bind that got no answer, is tried again |
 | `step_reason_bytes` | 4096 | 64 to 65536 | The operator's reason in the worker's note and the decision |
@@ -522,6 +582,20 @@ each ask against the real `main`, and its word replaces the checkout's. A
 review that it did not count gives no such baseline. Only the lander proves
 Git carry. A configured architect
 outside the contributors can sign the current visit independently.
+
+### A seat's state that comes again
+
+A bridge states what each seat does now (`idle`, `busy`, `held`, `limited` and so
+on) over and over (#4679). Of a seat that is no reviewer such an `evt.bridge.seat`
+is done at once. For a reviewer it routes the task when it says something new: a
+state, a hold, a binding number, a host, an account or a model. The times of its
+turns are nothing new. A repeat can find that what stood in the way of a review or
+of a closing note is gone, though no event says so. So it routes too, but only
+once the last statement that was taken up is `seat_repeat_s` old, by the times of
+the two events. Any other repeat costs one read. `doc.coordinator.seat.<seat>`
+holds that last statement. It is saved after the route, so one that was cut is
+taken up when it comes again. A binding that is written, cleared or released is
+always taken up, and `cleared` removes the record.
 
 ### The designer's read of a contract
 

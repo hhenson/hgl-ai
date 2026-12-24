@@ -105,6 +105,8 @@ impl Followed {
 pub struct Lane {
     pub cfg: Settings,
     pub launcher: Launcher,
+    /// Held while a run's directory is made, and while a task's empty one is removed.
+    task_dirs: Mutex<()>,
     pub live: Arc<Live>,
     /// What this host runs.
     pub(crate) here: Peer,
@@ -126,19 +128,23 @@ pub fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
 pub fn digest(input: &[u8]) -> u64 {
     u64::from_be_bytes(Sha256::digest(input)[..8].try_into().unwrap()) >> 1
 }
-/// The task a run is for, by the issue it names. A pull request's number is no
-/// issue. An artifact, release or nightly run and a rehearsal are for no task,
-/// whatever their build says about its origin.
-pub fn task(r: &Value) -> Option<Value> {
-    let shared = match r["kind"].as_str() {
+/// Whether a run is shared work: an artifact, release or nightly run and a
+/// rehearsal are for no task, whatever their build says about its origin. A
+/// custom request for the same artifact is its asker's own.
+pub fn shared(r: &Value) -> bool {
+    match r["kind"].as_str() {
         Some("custom") => false,
         Some("rehearsal") => true,
         _ => matches!(
             r["purpose"].as_str(),
             Some("artifact" | "release" | "nightly")
         ),
-    };
-    let issue = r["about"]["issue"].as_u64().filter(|_| !shared)?;
+    }
+}
+/// The task a run is for, by the issue it names. A pull request's number is no
+/// issue. Shared work is for no task ([`shared`]).
+pub fn task(r: &Value) -> Option<Value> {
+    let issue = r["about"]["issue"].as_u64().filter(|_| !shared(r))?;
     Some(json!({"repo":r["repo"],"issue":issue}))
 }
 
@@ -379,6 +385,7 @@ impl Lane {
             live: Live::new(&logs),
             here: Peer::here(),
             launcher: Launcher::recorded(records, method),
+            task_dirs: Mutex::default(),
             followed,
             cfg,
             admission,
@@ -506,6 +513,7 @@ impl Lane {
         } else {
             self.cfg.root.join("logs")
         };
+        let making = self.task_dirs.lock().unwrap();
         fs::create_dir_all(&root)?;
         ensure!(
             root.symlink_metadata()?.is_dir(),
@@ -513,6 +521,7 @@ impl Lane {
         );
         let dir = root.canonicalize()?.join(id);
         fs::create_dir(&dir)?;
+        drop(making);
         let index = self.cfg.root.join("index");
         fs::create_dir_all(&index)?;
         // A recovering owner must see either a complete directory name or
@@ -579,14 +588,8 @@ impl Lane {
     }
     pub fn log(&self, id: &str, body: &Value) -> Result<Vec<u8>> {
         let dir = self.indexed(id)?.context("missing run directory")?;
-        crate::log::saved_redacted(
-            &dir,
-            id,
-            &self.cfg.host,
-            body["step"].as_str(),
-            body["bytes"].as_str(),
-        )
-        .map_err(anyhow::Error::msg)
+        let (host, step) = (&self.cfg.host, body["step"].as_str());
+        crate::log::saved_redacted(&dir, id, host, step, body["bytes"].as_str())
     }
     fn legacy_key(&self, t: &Value) -> Result<String> {
         let repo = field(t, "repo")?;
@@ -694,7 +697,20 @@ impl Lane {
         if !legacy.is_empty() {
             self.remove_legacy(t, legacy)?;
         }
-        cleanup::task(&self.task_root(t)?)?;
+        // The task can be open again by now, with output of new runs (hgl-ai#4642).
+        let root = self.task_root(t)?;
+        cleanup::runs(&root, ids)?;
+        {
+            let _making = self.task_dirs.lock().unwrap();
+            if let Err(e) = fs::remove_dir(&root)
+                && !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                )
+            {
+                return Err(e.into());
+            }
+        }
         let index = self.cfg.root.join("index");
         if !index.try_exists()? {
             return Ok(());
@@ -912,7 +928,11 @@ fn only_an_issue_on_task_work_names_a_task() {
         assert_eq!(of("release", purpose, both.clone()), None);
         // A role can ask for its own tests of such a build.
         assert_eq!(of("custom", purpose, both.clone()), bound);
+        // The envelopes of a run follow the same rule (hgl-ai#3215).
+        assert!(shared(&json!({"kind":"release","purpose":purpose})));
+        assert!(!shared(&json!({"kind":"custom","purpose":purpose})));
     }
+    assert!(!shared(&json!({"kind":"release","purpose":"gate"})));
     assert_eq!(of("rehearsal", "custom", both), None);
 }
 
@@ -988,9 +1008,12 @@ fn task_cleanup_is_scoped_even_with_a_missing_or_misdirected_index() {
     fs::remove_file(index.join(&ids[0])).unwrap();
     fs::write(index.join(&ids[1]), serde_json::to_vec(&other).unwrap()).unwrap();
     let task = task(&first).unwrap();
+    // A run that is not named keeps its output.
+    lane.remove(&task, &ids[..1], &[]).unwrap();
+    assert!(!dir.exists() && second.exists());
     for _ in 0..2 {
         lane.remove(&task, &ids, &[]).unwrap();
-        assert!(!dir.exists() && !second.exists());
+        assert!(!second.exists() && !second.parent().unwrap().exists());
         assert!(other.exists());
         assert!(index.join(other.file_name().unwrap()).is_file());
     }

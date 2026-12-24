@@ -129,7 +129,7 @@
       "pattern": "^[a-z0-9_-]{1,24}$"
     },
     "full": {
-      "description": "v2 `VerdictValue.full`: the build tested ran every step, none left out by path.",
+      "description": "v2 `VerdictValue.full`: true only for a release run of a build with nothing `without` and no step left out by path in its `test_plan`. Steps left out only by their `on` do not make it false.",
       "type": "boolean"
     },
     "kind": {

@@ -180,7 +180,9 @@ request back, for the other tester or for itself later. Once the other has ended
 however it ended, the standby takes the lock, ends the commands that were left,
 and only then takes work, first the runs that are still `queued`. In a roll the old
 tester thus sends the result of the test that it runs, and until its end the
-host starts no other. A signal ends a standby at once. A standby that cannot take
+host starts no other. A signal ends a standby at once. A tester that is
+ending the commands that were left finishes that first, and keeps the lock until then
+(hgl-ai#4642). A standby that cannot take
 over, as where a launch record proves nothing, ends with the error.
 
 A step that fails is tried once more. If a stop cuts off that retry, the step
@@ -243,6 +245,19 @@ from a separate index when status exceeds 4 MiB. Shared diagnostics use
 a short reference for report paths that would be clipped or redacted.
 Pass the published source unchanged to `hgl-ai test log --step`.
 
+## In a seat's turn
+
+Each command but `serve`, `recipe` and `health` takes its hub from the kit
+(hgl-ai#3675): in a turn that is the turn's relay, and no host file is read. Roles decides
+what a turn may send. An `again` without an answer says that its outcome is unknown and
+names the request.
+
+A worker reads the logs of its own task alone (hgl-ai#4334): the run that it names must be
+of its task. A reused result is read under the ID of the task's own run. An artifact,
+release, nightly or rehearsal run is of no task. A control seat, a topic and the operator
+read any log. A `log` for a step that has none is refused with the names of the steps that
+have one. `hgl-ai test --help` prints the commands and reads no settings.
+
 ## A tester on each host
 
 Each host can have a tester with a hub identity of its own, `tester.<host>`
@@ -301,7 +316,8 @@ refusal names it too. For a run that waits for another one that is the other's.
   of `health` says so. `hgl-ai restart HOST` clears that.
 - A task that is over has its runs ended. Once the coordinator gives it out again, after
   its issue was opened again, they count again: an applied `assign`, `sendback`, `review`,
-  `debug` or `write-tests` that comes after the closure lifts it.
+  `debug` or `write-tests` that comes after the closure lifts it. A closure from before the
+  latest of these changes nothing, also when `unskip` gives it late (hgl-ai#4642).
 - `override skip MESSAGE` sets aside a message that the tester cannot get past.
 
 ## The memory that a step reserves
@@ -369,7 +385,8 @@ tester's own environment, and `rustup_home` (an absolute path, default none) is 
 The running service reads these eleven, and `peers`, again before each use, so a
 change needs no restart. A run keeps the `step_artifacts_mib` and the `failed_`
 figures that it started with. A value out of range, or a file that does not load, keeps the last
-good ones.
+good ones; a tester that starts has none, so a bad value, a `step_env` that names
+`CARGO_HOME` among them, stops its start.
 The service's own `health` shows the values in force, and the log has each
 change. `resources.step_min_jobs` (0 to 1024, default 2) is the least jobs
 of a step whose recipe sets no `min_jobs`, while memory allows. A value out
@@ -407,7 +424,9 @@ Packed runs use a directory per run under the tester root. Task runs
 share a parent keyed by repository and issue, separate from the rolling
 log store and from review and gate checkouts. Only the local log index
 records paths. An applied close or landing drains the runs and removes
-the task directory and its index entries. The hub keeps the results.
+their directories and index entries, and the task directory once it is empty.
+A run that began after the task was given out again keeps its output
+(hgl-ai#4642). The hub keeps the results.
 
 On upgrade, keep the `tree` executable setting until all tasks with old
 runs have closed or landed. Recovery retries a busy place lock and

@@ -12,7 +12,14 @@ use hgl_ai_kit::{
     way::Check,
 };
 use hgl_ai_release::{
-    List, command, figures::Live, prepare::Preparer, run::Run, service, sources::Absent,
+    List, command,
+    figures::Live,
+    installed::Installed,
+    prepare::Preparer,
+    revoked::{self, Rules},
+    run::Run,
+    service,
+    sources::Absent,
     sync::Syncer,
 };
 use serde_json::Value;
@@ -22,7 +29,18 @@ mod inputs;
 use inputs::CONTRACTS;
 
 /// The units whose contracts the player reads: this one's, and what it consumes.
-const UNITS: [&str; 5] = ["common", "release", "scheduler", "lander", "forge"];
+const UNITS: [&str; 10] = [
+    "common",
+    "release",
+    "scheduler",
+    "lander",
+    "forge",
+    "roles",
+    "bridge",
+    "builder",
+    "tester",
+    "coordinator",
+];
 
 /// The kit's player reads a directory: the contracts of `UNITS` and the unit's manifest.
 fn staged() -> OwnedDir {
@@ -55,8 +73,8 @@ async fn the_service() {
         let figures = Arc::new(Live::new(None));
         let synced = Arc::new(Live::new(None));
         let syncer = Syncer::new(hub.clone(), list.clone(), synced, none(), none());
-        let preparer = Preparer::new(hub.clone(), list, figures, none(), none());
-        service::start(hub, preparer, syncer)
+        let preparer = Preparer::new(hub.clone(), list, figures, none(), none(), Rules::new(None));
+        service::start(hub, preparer, syncer, Installed::new(None))
     })
     .await
     .assert_clean();
@@ -86,8 +104,12 @@ fn the_health_of_the_command() {
 
 /// Each example of `id`: `read` takes the good ones and refuses the bad ones.
 fn examples(id: &str, read: impl Fn(&Value) -> anyhow::Result<()>) {
+    examples_of("release", id, read);
+}
+
+fn examples_of(unit: &str, id: &str, read: impl Fn(&Value) -> anyhow::Result<()>) {
     for (kind, good) in [("ok", true), ("bad", false)] {
-        let dir = format!("release/{id}.examples/{kind}/");
+        let dir = format!("{unit}/{id}.examples/{kind}/");
         let of_kind: Vec<_> = CONTRACTS
             .iter()
             .filter(|(name, _)| name.starts_with(&dir))
@@ -111,5 +133,13 @@ fn every_example_of_the_list_is_read_as_the_contract_says() {
 fn every_example_of_a_run_is_read_as_the_contract_says() {
     examples("doc.release.run.v1", |value| {
         Run::read(value.clone()).map(drop)
+    });
+}
+
+#[test]
+fn every_example_of_the_landers_settings_is_read_as_the_contract_says() {
+    examples_of("lander", "file.lander.landing.v1", |value| {
+        // TOML has no null, so an example with one is no such file.
+        revoked::read(&toml::to_string(value)?).map(drop)
     });
 }

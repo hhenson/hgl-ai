@@ -54,6 +54,11 @@ if [ "$1" = inside ]; then
     cp /usr/bin/systemctl t/real/
     cat > t/systemctl <<'SCRIPT'
 #!/bin/sh
+# The wait for a slot ends when the case says so, and the slot is not ready.
+case "$*" in
+    *'--no-pager start hgl-v3-bridge-b.service')
+        if [ -e /t/home/late ]; then read -r end < /t/home/late; exit 1; fi ;;
+esac
 case $1 in
     --system) [ "$*" = "--system is-active --quiet user@1.service" ] ;;
     *) exec /t/real/systemctl "$@" ;;
@@ -159,17 +164,21 @@ refuse() {
     grep -F -- "$words" out || fail "not refused with: $words"
 }
 # A program that says when it starts. `bad` never gets ready in a pair. `work` has work there,
-# and ends it when it is asked to stop. The others end with the number that they are given.
+# and ends it when it is asked to stop. So does `slow`, which never gets ready. The others end with the number that they are given.
 image() {
     cat > "given/$1" <<PROGRAM
 #!/bin/sh
 echo $1 > "\$HOME/ran"
 [ $1 != bad ] || [ -z "\${NOTIFY_SOCKET:-}" ] || exit 1
 [ -n "\${NOTIFY_SOCKET:-}" ] || exec tail -f /dev/null
-[ $1 != work ] || exec systemd-notify --ready --exec ';' -- sh -c '
+case $1 in
+    work) set -- systemd-notify --ready --exec ';' -- ;;
+    slow) set -- ;;
+    *) exec systemd-notify --ready --exec ';' -- sh -c 'read -r end < "\$HOME/end"; exit "\$end"' ;;
+esac
+exec "\$@" sh -c '
     trap "echo asked > \$HOME/ran; read -r end < \$HOME/end; echo done > \$HOME/ran; exit" TERM
     echo works > "\$HOME/ran"; tail -f /dev/null & wait'
-exec systemd-notify --ready --exec ';' -- sh -c 'read -r end < "\$HOME/end"; exit "\$end"'
 PROGRAM
 }
 sum() { sha256sum "$1" | cut -d' ' -f1; }
@@ -227,7 +236,7 @@ chmod 700 install; ./install install pairs pairs.toml' pairs hgl-ai-install /roo
     cat said
 }
 
-for version in one two three bad work; do image $version; done
+for version in one two three bad work slow; do image $version; done
 mkfifo home/ran home/end
 chown 1 home/ran home/end
 exec 5<> home/ran 6<> home/end
@@ -310,7 +319,7 @@ bridge)
     [ "$(ctl show -P MainPID $a)" = "$was" ]
     # Or it has both sides enabled still. The whole command that was cut off ends it.
     ctl enable $single
-    refuse 'runs as a pair already' install pair bridge --release "$(release 2)"
+    refuse "is not over, and it has $(release 1)" install pair bridge --release "$(release 2)"
     install pair bridge --release "$(release 1)"
     runs $a
     rests $single
@@ -367,6 +376,33 @@ bridge)
     if wait $move; then fail 'the move did not fail'; fi
     grep -F 'the single service runs again' <&7
     rm home/verify
+    runs $single
+    rests $b
+
+    # One that never got ready can have work too, and ends it as well (hgl-ai#4304).
+    ctl stop $single
+    stage slow replace
+    ctl start $single
+    next slow
+    mkfifo home/late
+    chown 1 home/late
+    install pair bridge --release "$(release 9)" > moved 2>&1 &
+    move=$!
+    exec 7< moved
+    next slow
+    next works
+    echo over > home/late
+    next asked
+    while read -r said <&7; do
+        case $said in *'did not get ready. It may end its work within 3600 s'*) break ;; esac
+    done
+    [ -n "$said" ] || fail 'the command does not wait for the work'
+    echo 0 >&6
+    next done
+    next slow
+    if wait $move; then fail 'the move did not fail'; fi
+    grep -F 'the single service runs again' <&7
+    rm home/late
     runs $single
     rests $b
 

@@ -1,10 +1,16 @@
 // Who is signed in, in the page's header. The page is read without a sign-in.
-import { dropPageKey, keepTicket, withPageKey } from "./key.js";
+import { keepTicket, pageKey, withPageKey } from "./key.js";
 import { prove } from "./proof.js";
 
 let info = null;
+/** The page key that `info` was read with. What is sent has this one, so the console refuses it
+ *  once the browser is signed in otherwise. */
+let bound = null;
+/** Why the last press of a button in the header did nothing. */
+let failed = "";
 
-/** The signed-in user, or null: `user` is their handle. */
+/** The signed-in user, or null: `user` is what the header calls them, and `id` alone says who
+ *  they are. Two can have one name. */
 export const signedIn = () => (info?.user ? info : null);
 
 /** Whether someone could sign in: not where no sign-in is set up. */
@@ -25,31 +31,53 @@ const leavers = [];
  *  them. A sign-in that ended by itself calls nothing. */
 export const onSignOut = (act) => leavers.push(act);
 
-/** Act for the signed-in user: post `said` as JSON, and give the JSON of the answer. A
- *  refusal is an Error with the console's words. */
-export async function send(path, said) {
-  if (!signedIn()) throw new Error("not signed in");
+/** Act for `who`, whom `signedIn` gave when they decided: post `said` as JSON, and give the
+ *  JSON of the answer. A refusal is an Error with the console's words. Where another user is
+ *  signed in by now nothing is done, and the Error has the status 409 and `changed`. */
+export async function send(path, said, who = signedIn()) {
+  const answer = await act(path, who, {
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(said),
+  });
+  return await answer.json();
+}
+
+/** Refuse what `who` decided, unless they are the one who is signed in. */
+function mustBe(who) {
+  const is = signedIn();
+  if (!is || !who) throw Object.assign(new Error("not signed in"), { status: 401 });
+  if (is.id === who.id) return;
+  const now = is.user === who.user ? "another user of that name" : is.user;
+  throw Object.assign(new Error(`Nothing was done: this page showed ${who.user}, and now ${now} is signed in. Decide again.`), { status: 409, changed: true });
+}
+
+async function act(path, who, request) {
+  mustBe(who);
+  // Another tab has signed in or out. The same user goes on.
+  if (pageKey() !== bound) {
+    await ask();
+    mustBe(who);
+  }
   try {
-    const answer = await post(path, {
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(said),
-    });
-    return await answer.json();
+    return await post(path, request);
   } catch (e) {
-    // The sign-in has ended.
-    if (e.status === 401 || e.status === 403) await ask().catch(() => {});
+    if (e.status === 401 || e.status === 403) {
+      // The sign-in has ended, or became another one just now.
+      await ask().catch(() => {});
+      if (signedIn()) mustBe(who);
+    }
     throw e;
   }
 }
 
-/** Have the signed-in user touch the passkey anew. What a tap brings along as its proof. */
-export async function touch() {
-  const { started, publicKey } = await send("auth/passkey/touch/start", {});
+/** Have `who` touch the passkey anew. What a tap brings along as its proof. */
+export async function touch(who = signedIn()) {
+  const { started, publicKey } = await send("auth/passkey/touch/start", {}, who);
   return { started, credential: await prove(publicKey) };
 }
 
 async function post(path, { headers, body } = {}) {
-  const request = { method: "POST", credentials: "same-origin", headers: withPageKey(headers), body };
+  const request = { method: "POST", credentials: "same-origin", headers: withPageKey(headers, bound), body };
   const answer = await fetch(path, request);
   if (answer.ok) return answer;
   const { error } = await answer.json().catch(() => ({}));
@@ -62,7 +90,8 @@ function button(label, act) {
   b.textContent = label;
   b.addEventListener("click", () => {
     b.disabled = true;
-    act().catch((e) => { b.textContent = `${label}: ${e.message}`; b.disabled = false; });
+    // The header can have been drawn anew by then, without this button.
+    act().catch((e) => { failed = `${label}: ${e.message}`; show(); });
   });
   return b;
 }
@@ -77,19 +106,26 @@ function link(label, href) {
 function show() {
   const who = document.getElementById("who");
   if (signedIn()) {
-    who.replaceChildren(info.user, " ");
+    const me = info;
+    who.replaceChildren(me.user, " ");
     if (info.may_enrol) {
       who.append(button("Add a passkey for this device", async () => {
-        const { redirect, ticket } = await (await post("auth/passkey/enrol")).json();
+        const answer = await act("auth/passkey/enrol", me);
+        const { redirect, ticket } = await answer.json();
         keepTicket(ticket);
         location.assign(redirect);
       }), " ");
     }
     who.append(link("Passkeys", "auth/passkeys"), " ");
     who.append(button("Sign out", async () => {
-      await post("auth/signout");
-      dropPageKey();
-      for (const act of leavers) act();
+      try {
+        await act("auth/signout", me);
+      } catch (e) {
+        // One that is over already leaves nothing here either.
+        if (signedIn()) throw e;
+      }
+      // Meanwhile the page can have become another user's.
+      if (!signedIn() || signedIn().id === me.id) for (const act of leavers) act();
       await ask();
     }));
   } else if (info?.sign_in) {
@@ -97,11 +133,24 @@ function show() {
   } else {
     who.replaceChildren();
   }
+  if (failed) {
+    const why = document.createElement("span");
+    why.className = "failed";
+    why.setAttribute("role", "alert");
+    why.textContent = failed;
+    who.append(" ", why);
+  }
 }
 
 async function ask() {
-  const answer = await fetch("api/session", { credentials: "same-origin", headers: withPageKey() });
-  info = await answer.json();
+  const key = pageKey();
+  const answer = await fetch("api/session", { credentials: "same-origin", headers: withPageKey({}, key) });
+  const said = await answer.json();
+  // Another tab has signed in or out since: this answer is of before.
+  if (pageKey() !== key) return ask();
+  // Only a 401 says that nobody is signed in.
+  if (!answer.ok && answer.status !== 401) throw Object.assign(new Error(said.error || `HTTP ${answer.status}`), { status: answer.status });
+  [info, bound, failed] = [said, key, ""];
   show();
   for (const act of watchers) act();
 }

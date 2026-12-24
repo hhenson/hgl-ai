@@ -137,8 +137,8 @@ impl Role {
     pub(super) fn inputs(self, s: &Stage) -> Result<()> {
         if self != Role::Build {
             ensure!(
-                s.contracts.is_none(),
-                "[contracts] is for the home of the build role"
+                s.contracts.is_none() && s.build_home.is_none(),
+                "[contracts] and [build_home] are for the home of the build role"
             );
             return Ok(());
         }
@@ -147,9 +147,10 @@ impl Role {
                 && s.skills.is_empty()
                 && s.manifests.is_empty()
                 && s.limits.is_none()
+                && s.load.is_none()
                 && s.worker.is_none()
                 && s.tree.as_ref().is_none_or(|t| !t.shared_places),
-            "landing, the workers' login, skills, manifests, limits and shared places do not belong in the home of the build role"
+            "landing, the workers' login, skills, manifests, limits, load and shared places do not belong in the home of the build role"
         );
         let mut units = s.program.keys().filter_map(|role| role.split('.').next());
         ensure!(
@@ -439,17 +440,10 @@ pub(super) fn stopped(sys: &dyn System, host: &Host, app: &str) -> bool {
     identity("id", "-un").is_ok_and(|user| local(sys, host, &user, app).2 == Local::Stopped)
 }
 
-/// Doctor's rows of the build role. The hub's own checks need the operator's
+/// Doctor's rows of the build role's services. The hub's own checks need the operator's
 /// key, which stays on the hub.
 pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
-    let mut out = vec![match toolchain(host) {
-        Ok(()) => Check::ok("toolchain", "cargo and rustc of the build home"),
-        Err(e) => Check::fail(
-            "toolchain",
-            format!("{e:#}"),
-            "stage the offline toolchain again, see packaging/v3-macos",
-        ),
-    }];
+    let mut out = vec![];
     for app in WORKERS {
         let (job, asked, state) = local(sys, host, &s.user, app);
         let name = format!("{app} service");
@@ -688,19 +682,19 @@ mod tests {
         let levels = |rows: &[Check]| rows.iter().map(|r| r.level).collect::<Vec<_>>();
 
         let out = look(&s, dormant("builder"), Output::failure(113, ""));
-        assert_eq!(levels(&out), [Level::Ok, Level::Ok, Level::Fail]);
-        assert!(out[2].detail.contains("not registered"), "{out:?}");
+        assert_eq!(levels(&out), [Level::Ok, Level::Fail]);
+        assert!(out[1].detail.contains("not registered"), "{out:?}");
         for app in WORKERS {
             s.program.insert(app.into(), "0".into());
         }
         let out = look(&s, dormant("builder"), dormant("tester"));
-        assert_eq!(levels(&out), [Level::Ok, Level::Warn, Level::Warn]);
-        assert!(out[1].detail.starts_with("inactive"), "{out:?}");
+        assert_eq!(levels(&out), [Level::Warn, Level::Warn]);
+        assert!(out[0].detail.starts_with("inactive"), "{out:?}");
 
         // It runs with a request, and then answers for itself.
         put(&home.path.join("queue-tester/ready"), "", 0o600)?;
         let out = look(&s, dormant("builder"), running("tester"));
-        let lines: Vec<_> = out[2..].iter().map(|r| r.name.as_str()).collect();
+        let lines: Vec<_> = out[1..].iter().map(|r| r.name.as_str()).collect();
         assert_eq!(lines, ["tester service", "tester", "tester root"]);
         assert!(!hgl_ai_kit::way::any_fail(&out), "{out:?}");
 
@@ -715,20 +709,12 @@ mod tests {
             (Output::success(""), said("builder", "running")),
         ] {
             let out = look(&s, builder.clone(), tester.clone());
-            assert_eq!(
-                levels(&out),
-                [Level::Ok, Level::Fail, Level::Fail],
-                "{out:?}"
-            );
+            assert_eq!(levels(&out), [Level::Fail, Level::Fail], "{out:?}");
             let mac = Mac([("builder", builder), ("tester", tester)].into());
             for app in WORKERS {
                 assert_eq!(local(&mac, &host, "_v3b", app).2, Local::Unsure);
             }
         }
-        fs::remove_file(home.path.join("toolchain/bin/rustc"))?;
-        let out = look(&s, dormant("builder"), running("tester"));
-        assert_eq!(out[0].level, Level::Fail);
-        assert!(out[0].detail.contains("no rustc"), "{out:?}");
         Ok(())
     }
 }
@@ -992,6 +978,34 @@ echo confined
     }
 
     #[test]
+    fn a_missing_tool_is_a_warning_of_the_stage_and_its_list_is_a_setting() -> Result<()> {
+        let f = Fixture::new(BUILD_DIRS)?;
+        let layout = crate::hub::workers(true)?;
+        let stage = |tables: &str| -> Result<String> {
+            crate::MESSAGES.set(Some(vec![]));
+            let done = f.stage(&layout, tables, true);
+            let said = crate::MESSAGES.take().unwrap_or_default().join("\n");
+            done.map(|()| said)
+        };
+        let own = "[build_home]\ntools=['cargo','hgl-absent']\n";
+        let said = stage(&(f.tools()? + own))?;
+        assert!(
+            said.contains("WARNING: build tools: no hgl-absent on the workers' PATH"),
+            "{said}"
+        );
+        // A bad value is refused and leaves the last one, which a later stage keeps.
+        let state = f.state()?;
+        f.refused(&layout, "[build_home]\ntools=[]\n", "build_home.tools")?;
+        f.refused(&layout, "[build_home]\n", "no reviewed programs")?;
+        assert_eq!(f.state()?, state);
+        assert!(stage(&f.tools()?)?.contains("hgl-absent"));
+        // It can be staged alone.
+        let said = stage("[build_home]\ntools=['cargo']\n")?;
+        assert!(!said.contains("WARNING"), "{said}");
+        Ok(())
+    }
+
+    #[test]
     fn neither_home_takes_what_belongs_to_the_other() -> Result<()> {
         let (build, seat) = (Fixture::new(BUILD_DIRS)?, Fixture::new(SEAT_DIRS)?);
         let layout = crate::hub::workers(true)?;
@@ -1038,7 +1052,9 @@ echo confined
         seat.refused(&layout, &table, "need host-specific issuance")?;
         assert!(!seat.home.path.join("host.toml").exists());
         let shared = seat.tools()? + &seat.shared()?;
-        seat.refused(&layout, &shared, "is for the home of the build role")?;
+        seat.refused(&layout, &shared, "are for the home of the build role")?;
+        let own = seat.tools()? + "[build_home]\ntools=['jq']\n";
+        seat.refused(&layout, &own, "are for the home of the build role")?;
 
         // A staged home does not change its role.
         build.stage(&layout, &(tools + &workers), true)?;

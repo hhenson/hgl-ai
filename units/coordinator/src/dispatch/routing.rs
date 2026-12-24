@@ -238,7 +238,7 @@ pub(super) struct Order {
     by: Option<Box<crate::events::AskedBy>>,
 }
 
-fn control(rules: &Rules, role: &str) -> Option<Seat> {
+pub(super) fn control(rules: &Rules, role: &str) -> Option<Seat> {
     let mut seats = rules
         .seat
         .iter()
@@ -900,7 +900,7 @@ impl Dispatch {
         {
             let by = (&rules, rules_doc.revision);
             let back = Box::pin(self.unstick(hub, &mut j, c, by, (known, newer))).await?;
-            (sendback, snapshot) = back;
+            (sendback, snapshot, spent) = back;
         }
         if let Some(c) = &mut candidate {
             c.writers.extend(j.row.routing.wrote(visit.as_ref()));

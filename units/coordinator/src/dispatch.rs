@@ -7,10 +7,12 @@ use crate::{
     again::{self, BIND},
     allowance::{self, Short},
     events::{Bind, Fact, Step, fact},
+    question::AHEAD,
     wake::On,
 };
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
+use futures::{StreamExt, TryStreamExt};
 use hgl_ai_kit::{
     Answer, Check, Ctx, Handled, Hub, HubError, Message, Reply, Revision, Running, Service, State,
     Unit,
@@ -24,7 +26,9 @@ use std::collections::{BTreeMap, BTreeSet};
 mod closing;
 mod landing;
 mod routing;
+mod seats;
 mod step;
+mod triage;
 use closing::Lands;
 
 pub(crate) const KEY: &str = "doc.coordinator.pool";
@@ -368,8 +372,35 @@ impl Row {
         if self.work.ended {
             return Ok(Vec::new());
         }
+        let open = crate::question::all(hub).await?;
+        self.asks_of(hub, &open).await
+    }
+
+    /// Those of these open questions that hold this task.
+    async fn asks_of(
+        &self,
+        hub: &dyn Hub,
+        open: &[Value],
+    ) -> Result<Vec<crate::question::Question>> {
+        if self.work.ended {
+            return Ok(Vec::new());
+        }
         let pulls: Vec<_> = self.review.numbers().collect();
-        crate::question::open(hub, &self.task, &pulls).await
+        crate::question::of(hub, open, &self.task, &pulls).await
+    }
+
+    /// The control seat that works the task itself: its topic wrote the change,
+    /// and no implementor is bound or about to be. It stays that seat's while its
+    /// pull request is closed and the issue is not.
+    fn control(&self, s: &Snapshot) -> Option<String> {
+        if s.bindings(&self.task.worker("impl")).next().is_some() {
+            return None;
+        }
+        // A push alone, with no pull request yet, does not claim the task.
+        self.review.numbers().next()?;
+        let now = self.review.visit();
+        let head = now.as_ref().map(|v| v.head.as_str());
+        self.review.writers.control(head)
     }
 
     /// Whether an earlier lifetime of the task ended before this one.
@@ -388,11 +419,19 @@ impl Row {
         }
     }
 
-    /// The task's newest saved row, which the pool can still hold.
+    /// The task's row outside the pool. This only reads: the parts that a cut
+    /// left are collected where the row is loaded for a change.
+    async fn look(hub: &dyn Hub, task: &Task) -> Result<Self> {
+        let saved = beside::<Archive>(hub, &Self::key(task)).await?;
+        Ok(saved.map_or_else(|| Self::new(task), |saved| saved.row))
+    }
+
+    /// The task's newest saved row, which the pool can still hold. This only
+    /// reads too.
     async fn newest(hub: &dyn Hub, task: &Task) -> Result<Self> {
-        match crate::evidence::recover::<Journal>(hub, KEY).await? {
-            Some((journal, _)) if journal.row.task == *task => Ok(journal.row),
-            _ => Self::read(hub, task).await,
+        match beside::<Journal>(hub, KEY).await? {
+            Some(journal) if journal.row.task == *task => Ok(journal.row),
+            _ => Self::look(hub, task).await,
         }
     }
 
@@ -469,8 +508,34 @@ impl Journal {
         s.unread.get(&self.row.task).cloned().map(Unreadable)
     }
 
-    /// The places taken, also by the workers whose documents cannot be read.
+    /// The places taken, also by the workers whose documents cannot be read,
+    /// with the tasks that a question to the owner holds.
     async fn taken(&mut self, hub: &dyn Hub) -> Result<Snapshot> {
+        let mut s = self.bound(hub).await?;
+        let open = crate::question::all(hub).await?;
+        if open.is_empty() {
+            return Ok(s);
+        }
+        let bound = s.workers.iter().filter(|(_, h)| !h.cleared);
+        let mut tasks: BTreeSet<_> = bound.map(|(w, _)| w.task.clone()).collect();
+        if tasks.remove(&self.row.task) && !self.row.asks_of(hub, &open).await?.is_empty() {
+            s.asked.insert(self.row.task.clone());
+        }
+        let open = open.as_slice();
+        let mut others = futures::stream::iter(tasks)
+            .map(|task| async move {
+                let held = Row::look(hub, &task).await?.asks_of(hub, open).await?;
+                anyhow::Ok((!held.is_empty()).then_some(task))
+            })
+            .buffered(AHEAD);
+        while let Some(held) = others.next().await {
+            s.asked.extend(held?);
+        }
+        Ok(s)
+    }
+
+    /// The places taken, whether the owner is asked or not. This only reads.
+    async fn bound(&mut self, hub: &dyn Hub) -> Result<Snapshot> {
         let mut s = seats(hub).await?;
         // Only a bind is settled by the bridge consuming its number. A worker
         // can still show as cleared while its next lifetime's bind is open.
@@ -487,6 +552,7 @@ impl Journal {
             self.row.work.writers.extend(history.writers);
         }
         s.set_aside(&self.row.task, &self.row.work.prior, self.row.reopened());
+        self.row.work.control = self.row.control(&s);
         s.silent = again::silent_hosts(hub, Some(&self.row.task)).await?;
         // A pick that is out already stands. Another needs its void first.
         for (bind, _) in self.row.routing.asked(&self.row.task) {
@@ -543,6 +609,7 @@ async fn unread_worker(hub: &dyn Hub, w: &Worker) -> Result<Option<Unreadable>> 
 async fn unread_by(hub: &dyn Hub, m: &Message) -> Result<Option<Unreadable>> {
     let seat = match &m.env.seat_parts {
         Some(parts) if m.env.kind == "evt.roles.blocked" => serde_json::to_value(&parts.seat)?,
+        _ if m.env.kind == "evt.builder.not_run" => m.body["notify_parts"].clone(),
         _ => m.body["seat"].clone(),
     };
     match serde_json::from_value::<Worker>(seat) {
@@ -557,13 +624,16 @@ async fn documents(hub: &dyn Hub, prefix: &str) -> Result<Vec<Value>> {
 }
 
 async fn keyed(hub: &dyn Hub, prefix: &str) -> Result<Vec<(String, Value)>> {
-    let mut docs = Vec::new();
-    for name in hub.doc_keys(prefix).await? {
-        let doc = hub.doc_get(&name).await?;
-        let value = doc.context("document moved during admission")?.value;
-        docs.push((name, value));
-    }
-    Ok(docs)
+    // One after the other, each would cost a round trip to the hub (#4679).
+    futures::stream::iter(hub.doc_keys(prefix).await?)
+        .map(|name| async move {
+            let doc = hub.doc_get(&name).await?;
+            let value = doc.context("document moved during admission")?.value;
+            anyhow::Ok((name, value))
+        })
+        .buffered(AHEAD)
+        .try_collect()
+        .await
 }
 
 pub(crate) async fn rules(hub: &dyn Hub) -> Result<Rules> {
@@ -660,7 +730,7 @@ pub(crate) async fn places(hub: &dyn Hub) -> Result<Snapshot> {
         return seats(hub).await;
     };
     let mut journal: Journal = crate::evidence::decode(hub, doc.value).await?;
-    let mut s = journal.taken(hub).await?;
+    let mut s = journal.bound(hub).await?;
     let own = &journal.row.task;
     let bound = s.workers.iter().filter(|(_, h)| !h.cleared);
     let bound = bound.map(|(w, _)| w).chain(s.pending.keys());
@@ -674,13 +744,58 @@ pub(crate) async fn places(hub: &dyn Hub) -> Result<Snapshot> {
         let Some(doc) = hub.doc_get(&Row::key(&task)).await? else {
             continue;
         };
-        let row = crate::evidence::decode::<Archive>(hub, doc.value)
+        let mut row = crate::evidence::decode::<Archive>(hub, doc.value)
             .await?
             .row;
         s.set_aside(&task, &row.work.prior, row.reopened());
+        row.work.control = row.control(&s);
         s.tasks.insert(task, row.work);
     }
     Ok(s)
+}
+
+/// Read a record of the coordinator beside the steps that write it. A write can
+/// collect the parts of the revision that is read here: then read the next one.
+async fn beside<T: serde::de::DeserializeOwned>(hub: &dyn Hub, key: &str) -> Result<Option<T>> {
+    loop {
+        let Some(doc) = hub.doc_get(key).await? else {
+            return Ok(None);
+        };
+        match crate::evidence::decode(hub, doc.value).await {
+            Ok(record) => return Ok(Some(record)),
+            Err(e) => {
+                let now = hub.doc_get(key).await?;
+                if now.is_none_or(|now| now.revision == doc.revision) {
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
+/// Those of these open questions that hold each of these tasks, by every pull
+/// request that the coordinator knows of it. This only reads.
+pub(crate) async fn holding(
+    hub: &dyn Hub,
+    open: &[Value],
+    tasks: BTreeSet<Task>,
+) -> Result<Vec<(Task, Vec<crate::question::Question>)>> {
+    let mut found = Vec::new();
+    if tasks.is_empty() {
+        return Ok(found);
+    }
+    let pool = beside::<Journal>(hub, KEY).await?.map(|j| j.row);
+    for task in tasks {
+        let questions = match &pool {
+            Some(row) if row.task == task => row.asks_of(hub, open).await?,
+            _ => {
+                let row = Row::look(hub, &task).await?;
+                row.asks_of(hub, open).await?
+            }
+        };
+        found.push((task, questions));
+    }
+    Ok(found)
 }
 
 /// A bridge gave no answer to a bind, or to its void. The outcome is not known,
@@ -746,17 +861,27 @@ fn moved(m: &Message) -> bool {
         && b["binding"]["number"].as_u64().is_some_and(|n| n > 1)
 }
 
-/// Whether the end of this turn leaves its task waiting for the owner, which
-/// frees the task's place in `tasks_in_hand`.
+/// Whether the end of this turn, or this new question, leaves its task waiting
+/// for the owner, which frees the task's place in `tasks_in_hand`.
 async fn left_to_owner(hub: &dyn Hub, m: &Message) -> Result<bool> {
     let b = &m.body;
-    if m.env.kind != "evt.bridge.turn" || b["phase"] == "started" || b["seat"]["kind"] != "worker" {
-        return Ok(false);
-    }
-    let Ok(w) = Worker::deserialize(&b["seat"]) else {
+    let task = if let Some(task) = crate::question::asked(m) {
+        task
+    } else if m.env.kind == "evt.bridge.turn"
+        && b["phase"] != "started"
+        && b["seat"]["kind"] == "worker"
+        && let Ok(w) = Worker::deserialize(&b["seat"])
+    {
+        w.task
+    } else {
         return Ok(false);
     };
-    Ok(seats(hub).await?.waits_for_owner(&w.task))
+    let mut s = seats(hub).await?;
+    let row = Box::pin(Row::newest(hub, &task)).await?;
+    if !row.asks_owner(hub).await?.is_empty() {
+        s.asked.insert(task.clone());
+    }
+    Ok(s.waits_for_owner(&task))
 }
 
 /// A concurrent rotation invalidates a read of all rows.
@@ -825,6 +950,8 @@ impl Dispatch {
                         "evt.rules.changed",
                         "evt.coordinator.decision",
                         "evt.bridge.account",
+                        "evt.bridge.note",
+                        "evt.scheduler.tick",
                     ],
                 ]
                 .concat(),
@@ -945,6 +1072,12 @@ impl Dispatch {
                 observed.seat(d.value)?;
             }
             row.proofs.seat(m, &w, observed.workers.get(&w));
+            return Ok(());
+        }
+        if m.env.kind == "evt.builder.not_run" {
+            if let Fact::NotRun(work) = fact(m)? {
+                Box::pin(self.not_run(hub, row, m.place.seq, *work)).await?;
+            }
             return Ok(());
         }
         self.halted(hub, row, m).await?;
@@ -1396,18 +1529,20 @@ impl Dispatch {
             .chain(&s.slots)
             .cloned()
             .collect();
-        for task in tasks {
-            if task != *current {
-                let row = Row::read(hub, &task).await?;
-                let again = row.reopened();
-                ends.insert(task.clone(), row.closing);
-                let mut work = row.work;
-                if let Some(history) = s.tasks.remove(&task) {
-                    work.writers.extend(history.writers);
-                }
-                s.set_aside(&task, &work.prior, again);
-                s.tasks.insert(task, work);
+        let others = tasks.into_iter().filter(|task| task != current);
+        let mut rows = futures::stream::iter(others)
+            .map(|task| async move { Row::look(hub, &task).await })
+            .buffered(AHEAD);
+        while let Some(row) = rows.next().await {
+            let mut row = row?;
+            let task = row.task.clone();
+            if let Some(history) = s.tasks.remove(&task) {
+                row.work.writers.extend(history.writers);
             }
+            s.set_aside(&task, &row.work.prior, row.reopened());
+            row.work.control = row.control(s);
+            ends.insert(task.clone(), row.closing);
+            s.tasks.insert(task, row.work);
         }
         for pr in documents(hub, "doc.state.pr.").await? {
             if pr["closed"] == true || pr.get("landed").is_some() {
@@ -1922,6 +2057,7 @@ impl Dispatch {
         if m.env.kind == "evt.bridge.turn" {
             allowance::ran_out(hub, &m.body).await?;
         }
+        Box::pin(self.triage(hub, m)).await?;
         if let Fact::StepAgain(task) = &fact {
             Box::pin(self.step_again(hub, task, m.place.seq)).await?;
             return Ok(Handled::Done);
@@ -1939,6 +2075,12 @@ impl Dispatch {
             // turn among those that wait.
             Box::pin(self.route(hub, task, m.place.seq)).await?;
             Box::pin(self.fill_room(hub, m.place.seq, true)).await?;
+            return Ok(Handled::Done);
+        }
+        if let Fact::Asked(task) = &fact {
+            // The hold goes on record. If the task gives up its place, `handle`
+            // offers the room.
+            Box::pin(self.route(hub, task, m.place.seq)).await?;
             return Ok(Handled::Done);
         }
         // A review that waits for the login alone is not listed, so the sign-in
@@ -2372,6 +2514,11 @@ impl Dispatch {
                 self.judge_or_keep(hub, row, m).await?;
                 false
             }
+            // It goes back to its worker, whose document has to show it bound.
+            Fact::NotRun(work) if work.refused_change() => {
+                self.judge_or_keep(hub, row, m).await?;
+                false
+            }
             Fact::NotRun(work) => {
                 Box::pin(self.not_run(hub, row, trigger, *work)).await?;
                 false
@@ -2445,7 +2592,8 @@ impl Dispatch {
             | Fact::Bound(..)
             | Fact::StepAgain(_)
             | Fact::BindAgain(_)
-            | Fact::Answered(_) => {
+            | Fact::Answered(_)
+            | Fact::Asked(_) => {
                 return Ok(Handled::Done);
             }
         };
@@ -2530,6 +2678,7 @@ impl Unit for Dispatch {
         let hub = ctx.hub.as_ref();
         let documents = self.seat_documents(hub).await;
         let not_run = crate::unrun::check(hub, rules.as_ref().ok(), &self.tuning.get()).await;
+        let triage = triage::check(hub, rules.as_ref().ok()).await;
         let check = match rules {
             Ok(r)
                 if r.tasks_in_hand.is_some()
@@ -2563,6 +2712,7 @@ impl Unit for Dispatch {
             documents,
             crate::again::check(&crate::again::RUN, ctx.hub.as_ref()).await,
             not_run,
+            triage,
         ]
     }
     async fn way(&self, ctx: &Ctx, req: &Message, ov: &Override) -> WayOutcome {
@@ -2576,6 +2726,11 @@ impl Unit for Dispatch {
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
         self.tuning.refresh();
         let hub = ctx.hub.as_ref();
+        match seats::repeated(hub, m, self.tuning.get().seat_repeat_s).await {
+            Ok(false) => (),
+            Ok(true) => return Handled::Done,
+            Err(e) => return Handled::Stuck(e.to_string()),
+        }
         let facts = match self.read(hub, m).await {
             Ok(facts) => facts,
             Err(outcome) => return outcome,
@@ -2592,6 +2747,9 @@ impl Unit for Dispatch {
                     if (left || moved(&m))
                         && let Err(e) = Box::pin(self.fill_moved(hub, m.place.seq, left)).await
                     {
+                        return Handled::Stuck(e.to_string());
+                    }
+                    if let Err(e) = seats::taken_up(hub, &m).await {
                         return Handled::Stuck(e.to_string());
                     }
                 }

@@ -223,7 +223,7 @@
             }
           },
           "rehearsal": {
-            "description": "Added (hgl-ai#4343): how the workflows of `trigger` are tried without publishing. `branch`: on the branch `release/<version>`, before the owner is asked. `tag`: on the tag, after the yes, since the workflow needs one. `none`: there is no workflow to try. Absent: `branch` where `trigger` names a workflow, else `none`.",
+            "description": "Added (hgl-ai#4343): how the workflows of `trigger` are tried without publishing. `branch`: on the branch `release/<version>`, before the owner is asked. `tag`: on the tag, since the workflow needs one. `none`: there is no workflow to try. Absent: `branch` where `trigger` names a workflow, else `none`.",
             "type": "string",
             "enum": [
               "branch",
@@ -276,7 +276,7 @@
               "required": ["kind", "name"],
               "properties": {
                 "kind": { "description": "`Target`; `jetbrains-marketplace` and `script` only in an `AdapterRelease` (`AdapterTargetKind`).", "type": "string", "enum": ["github-release", "homebrew-tap", "jetbrains-marketplace", "script"] },
-                "name": { "type": "string" }
+                "name": { "description": "Its check after publication is the step `check-<name>` of `doc.release.run`, which `settle` and `evt.release.published` name too, so the name fits all three (reader check, hgl-ai#4665): 1 to 94 letters, digits, `.`, `_` and `-`, the first a letter or a digit. No two targets of an entry have one name, and none is `pypi` where the entry has `pypi`, whose check is `check-pypi`.", "type": "string" }
               }
             }
           },

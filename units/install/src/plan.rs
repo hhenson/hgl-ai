@@ -489,11 +489,6 @@ impl Plan {
         ] {
             managed.destination(dest)?;
         }
-        ensure!(
-            managed.dir(root)?.metadata()?.dev()
-                == managed.dir(root.parent().unwrap())?.metadata()?.dev(),
-            "admin staging and NATS root require the same filesystem"
-        );
         let marker = root.join("admin.cred");
         let binding = format!(
             "# hgl-v3 {} {} {} {} {} {} {} {}\n",
@@ -525,10 +520,23 @@ impl Plan {
             );
             key
         } else {
+            let empty = fs::read_dir(root)?.next().is_none();
             ensure!(
-                fs::read_dir(root)?.next().is_none(),
-                "refusing existing data"
+                !empty || !present(&paths.unit(HUB))?,
+                "{} is empty, and this login has a hub's service. If the folder is a filesystem \
+                 of its own, mount it first",
+                root.display()
             );
+            // The first key is staged beside the folder, so that a torn write leaves it empty.
+            // No file moves from one filesystem to another in one step.
+            let base = root.parent().unwrap();
+            ensure!(
+                managed.dir(root)?.metadata()?.dev() == managed.dir(base)?.metadata()?.dev(),
+                "{} is a filesystem of its own, and a new hub cannot begin there. Unmount it, run \
+                 install apply, and move the hub's folder there then, as the README says",
+                root.display()
+            );
+            ensure!(empty, "refusing existing data");
             let admin = Credential::generate("admin")?;
             files.push((marker, binding + &admin.render()));
             admin
@@ -715,7 +723,15 @@ impl Plan {
                 }
                 key
             } else {
-                ensure!(prior.is_empty(), "missing issued key, restore it");
+                // Root took it away again (hgl-ai#4193). Such a key asks nothing.
+                let back = hub::APART.contains(&&*principal);
+                ensure!(prior.is_empty() || back, "missing issued key, restore it");
+                if !prior.is_empty() {
+                    report!(
+                        "{principal} has no key here, and root keeps none for this hub: it gets \
+                         a new one of this login. The earlier key ends"
+                    );
+                }
                 let c = Credential::generate(&id)?;
                 files.push((file, format!("{origin}{}", c.render())));
                 c
@@ -838,13 +854,9 @@ impl Plan {
 
     /// Whether the server that runs as `running` still has to read its
     /// configuration again. A server of this name was started with the file, or
-    /// with one that had less. The journal then names it twice, until it has read
-    /// the file and shown that it knows every key.
+    /// with one that had less, which the journal shows ([`unread`]).
     fn reloads(&self, running: Option<&str>, name: &str) -> bool {
-        let unread = || {
-            let names = self.journal.as_deref().unwrap_or_default();
-            names.lines().eq([name, name])
-        };
+        let unread = || unread(self.journal.as_deref().unwrap_or_default(), name);
         running == Some(name) && (self.config_changed || unread())
     }
 
@@ -949,6 +961,16 @@ impl Plan {
         }
         Ok(())
     }
+}
+
+/// Whether the server `name` may not have read the file of its name. The journal names it
+/// twice from before the file changes until the server has read it and shown that it knows
+/// every key. A later change to another name that is cut off takes the place of that record.
+/// The file then still has this name, and the journal no longer ends with it: what the server
+/// has read is not known, so it reads the file again (hgl-ai#4646).
+fn unread(journal: &str, name: &str) -> bool {
+    let mut names = journal.lines().rev();
+    names.next() != Some(name) || names.any(|n| n == name)
 }
 
 pub fn per_host_workers(layout: &Layout) -> bool {
@@ -1255,6 +1277,26 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
         crate::requests::retire(&js, &req).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_a_journal_that_ends_with_the_name_once_says_that_the_file_was_read() {
+        for (journal, unread) in [
+            ("a", false),
+            // Started anew under this name.
+            ("b\na", false),
+            ("c\nb\na", false),
+            ("a\na", true),
+            ("b\na\na", true),
+            // Another change was cut off before its file.
+            ("a\nb", true),
+            ("b\na\nc", true),
+        ] {
+            assert_eq!(super::unread(journal, "a"), unread, "{journal:?}");
+        }
+    }
 }
 
 #[cfg(all(test, feature = "integration"))]

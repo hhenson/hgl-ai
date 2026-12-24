@@ -61,6 +61,8 @@ impl std::error::Error for Foreign {}
 pub struct Landing {
     pub commit: String,
     pub tree: String,
+    /// The second parent of a merge: the head that was merged.
+    pub second: Option<String>,
     pub subject: String,
 }
 
@@ -102,6 +104,7 @@ pub trait Forge: Send + Sync {
 pub struct Tagged {
     pub commit: String,
     pub tree: String,
+    pub parents: Vec<String>,
     /// When the commit was made.
     pub at: Time,
 }
@@ -117,6 +120,11 @@ pub trait Github: Send + Sync {
 
     /// Whether GitHub's `main` holds the commit.
     async fn on_main(&self, repo: &str, commit: &str) -> Result<bool>;
+
+    /// Whether GitHub's `main` holds `main`, the forge's as [`Forge::look`] saw it, so that a
+    /// sync has nothing to do. [`Wrong`]: it holds it and has another tree, or there is no
+    /// `main` on GitHub.
+    async fn is_synced(&self, repo: &str, main: &str) -> Result<bool>;
 
     /// Bring GitHub's `main` up to `main`, the forge's as [`Forge::look`] saw it, by one
     /// commit of `by` that has its tree. It gives the commit where GitHub's is then.
@@ -170,6 +178,9 @@ impl Github for Absent {
         bail!(self.0)
     }
     async fn on_main(&self, _: &str, _: &str) -> Result<bool> {
+        bail!(self.0)
+    }
+    async fn is_synced(&self, _: &str, _: &str) -> Result<bool> {
         bail!(self.0)
     }
     async fn bring_up(&self, _: &str, _: &str, _: &str) -> Result<String> {

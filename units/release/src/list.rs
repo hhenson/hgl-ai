@@ -157,6 +157,20 @@ struct File {
     release: Vec<toml::Table>,
 }
 
+/// Whether the text of a list says the same as [`OWN`]. Comments and the order of the keys
+/// say nothing.
+pub fn is_own(text: &str) -> Result<bool> {
+    // The parser's own error quotes the text.
+    let table = |text: &str| toml::from_str::<toml::Table>(text).map_err(|_| anyhow!("not TOML"));
+    Ok(table(text)? == table(OWN)?)
+}
+
+/// How much it has, for `health`.
+pub fn count(list: &List) -> String {
+    let (released, synced) = (list.releases.len(), list.sync.len());
+    format!("{released} released, {synced} only synced")
+}
+
 impl List {
     /// The list of this version of the unit.
     pub fn own() -> Result<Self> {
@@ -307,6 +321,10 @@ impl Entry {
         ensure!(
             self.rehearsal == Rehearsal::None || !self.how.workflows().is_empty(),
             "there is no workflow to rehearse"
+        );
+        ensure!(
+            self.pypi.is_empty() || !self.how.target_names().contains(&"pypi"),
+            "a target is named `pypi`, as the check of the PyPI packages is"
         );
         if let Some(note) = &self.note {
             ensure!(
@@ -493,7 +511,7 @@ impl Release {
         self.trigger.validate()?;
         unique(
             self.targets.iter().map(Target::name),
-            component,
+            target_name,
             "publish target names",
         )?;
         self.targets.iter().try_for_each(Target::validate)
@@ -704,6 +722,13 @@ impl How {
         }
     }
 
+    fn target_names(&self) -> Vec<&str> {
+        match self {
+            Self::Sources(r) => r.targets.iter().map(Target::name).collect(),
+            Self::Adapter(r) => r.target.iter().map(|t| t.name.as_str()).collect(),
+        }
+    }
+
     pub fn next(&self) -> Next {
         match self {
             Self::Sources(r) => r.version.next,
@@ -818,7 +843,7 @@ impl How {
         );
         unique(
             r.target.iter().map(|t| t.name.as_str()),
-            component,
+            target_name,
             "publish target names",
         )
     }
@@ -928,6 +953,12 @@ fn component(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
         && !s.ends_with('.')
         && !s.contains("..")
+}
+
+/// A target's name, so that `check-` and it is a step that the run, `settle` and the
+/// published event can all hold (`file.release.release.v1`).
+fn target_name(s: &str) -> bool {
+    component(s) && s.len() <= 94 && !s.starts_with('_')
 }
 
 fn dotted(key: &str) -> bool {

@@ -92,6 +92,20 @@ the command line.
    there (#4021). Set them in `[limits]` alone. A host that was staged
    before this has the table from its next stage on: `[limits]` with one
    figure is enough.
+
+   `[load]` names the volumes that this host's bridge reports (units/bridge,
+   `now.volumes`), on the hub's host and in a seat home:
+
+   ```toml
+   [load]
+   volumes = [{ name = "system", path = "/" }, { name = "builds", path = "/srv/builds" }]
+   ```
+
+   At most 8. A name is 1 to 32 of `a-z`, `0-9` and `-`, a path is absolute or
+   starts with `~/`. It can be staged alone, replaces the whole list and needs no
+   restart: the bridge reads it at each sample, and its health row `load` shows
+   the list in force. A stage without the table keeps the list, `volumes = []`
+   empties it, and a refused one leaves the last.
 4. The base is `.local/share/hgl-v3` under the Linux service home, or the
    Mac seat home. Service managers call `bin/<role>` with zero arguments.
    The Linux bridge uses `bin/bridge` for `bridge.<host>` and the bootstrap
@@ -248,7 +262,7 @@ directories of both is refused, and so is a host file of the other role.
 | --- | --- | --- |
 | Services | `bridge.<host>` | `builder.<host>`, `tester.<host>` |
 | Others | roles, seat adaptors, commands | `cap`, `tree`, `checks`, `cli`, `install` |
-| Refused | builder, tester, `[contracts]` | logins, `[landing]`, `[skills]`, `[manifests]`, `[limits]`, `tree.shared_places` |
+| Refused | builder, tester, `[contracts]`, `[build_home]` | logins, `[landing]`, `[skills]`, `[manifests]`, `[limits]`, `[load]`, `tree.shared_places` |
 
 Run `install stage` and `doctor` as the build user, with its `HOME`.
 
@@ -274,7 +288,30 @@ Run `install stage` and `doctor` as the build user, with its `HOME`.
 - The launchers take the Git directory from launchd's `PATH`. The toolchain
   (`toolchain/bin`) and `CARGO_HOME` (`cargo`) are always the home's own.
 
-Doctor has a `toolchain` row and a `<worker> service` row. `inactive` with a
+**What the operator puts there** before the first gate, as the build user. Neither
+the bootstrap nor stage does it, and what is missing ends each build as not run
+(#4556):
+
+| What | Where | Doctor's row |
+| --- | --- | --- |
+| The whole Rust distribution of the series in `rust-toolchain.toml`, with `cargo`, `rustc`, `cargo-clippy`, `clippy-driver`, `cargo-fmt` and `rustfmt` | `toolchain`. No rustup is there to raise it: after a change of the series put the new one in its place, then stage the builder with its fingerprint | `toolchain`: its version, and a failure if it is not of the series that this release of `install` was built with |
+| `cc`, `git`, `jq`, `tar`, `bash`, `sqlite3`, `nats-server` | macOS and its command line tools have most of them. Put the others in `.local/bin`: the launchers do not look in `/usr/local/bin` or `/opt/homebrew/bin` | `build tools`: each that the launchers' `PATH` does not have. Those of Rust count in `toolchain/bin` alone |
+| The login that reads the forge: `http.<url>.extraHeader` | A 0600 file that the global Git configuration includes (`include.path`). Not a credential helper, nor a key file in the home: the builder's Git cannot use them | `forge read`: a `git ls-remote` as the builder's Git asks, with a copy of the Git configuration and an empty home, without a prompt or a helper. So a login in `.netrc` does not count. It says `can read` or `cannot read`, and nothing of Git's answer |
+
+`build tools` looks whether a program is there, not whether it works: without the
+command line tools macOS has a `cc` and a `git` that only ask for them. Stage looks
+for the same tools, warns and goes on. The table `[build_home]` of a stage has the
+settings. It can be staged alone, acts from the next command, and keeps each key that
+it does not name. A refused value leaves the last one in force, which doctor shows:
+
+```toml
+[build_home]
+tools = ["cargo", "jq"]             # the whole list in place of the default, all of the above
+repository = "demo"                 # asked of the forge. Default: the one install was built from
+read_seconds = 30                   # the default limit of that question
+```
+
+Doctor also has a `<worker> service` row. `inactive` with a
 warning is right after staging: the job is dormant and its queue is empty. Leave
 it so until the operator's switch, after the proofs of #2677, #2678 and #2680. A
 worker that runs also reports on its own settings. Its health on the hub is
@@ -469,19 +506,25 @@ proxy are yours to check before the command, which cannot see them (#4030):
   alone may. Else take it away with `tailscale set --operator=`. A sudo rule for `tailscale`
   is among the commands as root that the command prints.
 
-- **It checks first.** The login has no further group and its home is its own. sudo lets none
+- **It checks first.** The login has no further group, no login shell and no usable password,
+  as the `useradd` above makes it, and its home is its own, with mode 0700. sudo lets none
   of the logins with agents run commands as it: the hub's, those in `agents`, and each user
   as whom one of these may run any. The command reads their lists of rules. It refuses a rule
-  for all users, one whose users it cannot tell, such as an alias or a group, and an answer
-  of sudo that is not clear. It prints each command that one of them may run as root: judge
+  for all users, one whose users it cannot tell, such as an alias or a group, defaults with
+  `runas_default`, and an answer of sudo that is not clear. It says so if there is no sudo. It
+  prints each command that one of them may run as root: judge
   those yourself. A refusal has changed nothing.
 - **The key** is made by the console's login and never leaves it. Root keeps the public half
   in `/etc/hgl-v3/console-key.toml`, with the hub's login and its home. The installer takes
   the console's key from there alone, so no file of the hub's login says whose it is, and
   only for that home: another v3 home of this host keeps its own console. The host has one
-  `hgl-v3-console.service`, so the command refuses to take it over for another hub: to
-  move it, remove that file first. The hub's login gives up its earlier key.
-  The hub takes the change by a reload, so no v3 service stops.
+  `hgl-v3-console.service`, so the command refuses to take it over for another hub. The hub's
+  login gives up its earlier key. The hub takes the change by a reload, so no v3 service stops.
+- **To move it to another hub:** `systemctl disable --now hgl-v3-console`, remove that file, and
+  run the command for the other hub. The next `install apply` of the hub that it leaves gives
+  the console a new key in that hub's login, by a reload. That key asks nothing, as at the
+  first start, and the earlier one ends. Do not remove the file for less: a console that still
+  runs loses its hub with that apply, until `install console FILE` runs again.
 - **The console sends no request yet**, whatever the contracts say (`ASK_NOTHING` in
   `src/hub.rs`), until the corrections to its sign-in are read again (#3931). After that only
   a key under its own login may, and the command puts none there without a user in
@@ -493,15 +536,19 @@ proxy are yours to check before the command, which cannot see them (#4030):
 - **On v2's host name the browser sends v2's session cookie to the console.** So the proxy
   never gives that name to a console under the hub's login, where agents run. The console
   takes other services' cookies off each request before it reads one.
+- **One service for each login:** the command refuses the login or the home of the release, and
+  `install release` those of the console, before any change (#4646). Each would write its own
+  `host.toml` over the other's.
 - **The service** is the host's own, `hgl-v3-console.service`: `systemctl status`, and its
   log with `journalctl -u`. Doctor has the rows `console service` and `console login`. The
   second fails if the hub's login can open the console's files.
 - **Again** for a new program or other settings, with the whole file. It restarts the
   console, and nobody has to sign in again. After a failure run it again too.
 - For GitHub, Apple or Google, put the secret in the login's home, 0600 and its own, before
-  the run that names it, and enter `<url>/auth/<provider>/callback` at the provider.
+  the run that names it. A file elsewhere, a link or one that others may read is refused. Enter `<url>/auth/<provider>/callback` at the provider.
 - `install login` and `install root` refuse the login of the console, and of the release, for
-  an agent.
+  an agent. `install start console` refuses too: it would start the old service of the hub's
+  login.
 
 **Whoever the network lets reach the page reads it, without a sign-in.** Never give it to
 `tailscale funnel`. `install stage` still takes the console, under the hub's login and
@@ -578,8 +625,16 @@ key is this App's: the unit's own proof is #4349.
 - **Release tags:** on the forge only `user` and `owner` may make, move or delete a tag that
   begins with a digit, with `v` and a digit, or with the list's own prefix and a digit. The
   forge takes a tag if **one** matching rule allows it. So the command refuses another tag rule
-  that names someone else, unless its pattern begins with a letter that no release tag has. A
+  that names someone else, unless its pattern begins with a letter that no release tag has, and
+  a second rule with the pattern of its own. A
   tag that v2 or a person pushes there must come from `owner` from then on.
+- **A forge user of its own.** Each user that `install release` and `install landing` make has
+  its role in its email address, `NAME@ROLE.v3.invalid`. Both refuse a user of another role
+  before any change, since who has its token would get the new rights (#4646). A user of an
+  earlier version has `NAME@v3.invalid`. `install release` refuses that: name another user, or,
+  if it is the release's alone, set the address to `NAME@release.v3.invalid` on the forge.
+  `install landing` takes it, unless a tag protection names it or the forge does not show the
+  tag protections of each repository that it sees.
 - **No other `main`:** the `main` of every repository where the user may write must be protected
   with a push and a merge whitelist, and only the tap's names it. After the right to write the
   command asks the forge, as this user, whether it could move `main`. If so it takes the right
@@ -613,8 +668,16 @@ key is this App's: the unit's own proof is #4349.
   `operator.toml`, see "The operator's commands". The stage also works before the first
   `install release FILE`. No other home takes it. Doctor's row `release command` warns if the
   service starts another build, and names this stage. The older command still reads meanwhile.
-- **To take it away:** `systemctl disable --now hgl-v3-release`, then delete the user
-  `v3-release` on the forge, and the App's key. The tag rules may stay.
+  In a home whose hub has no release it compares nothing.
+- **To take it away:**
+  1. As root: `systemctl disable --now hgl-v3-release`. Delete the user `v3-release` on the
+     forge, and the App's key on GitHub. The tag rules may stay.
+  2. As root, remove `/etc/hgl-v3/release-key.toml`. While it is there, doctor has a failed row
+     `release service` and the hub keeps the key.
+  3. Stop and disable the v3 services, since a key goes. Then apply the hub's own profile
+     again (`install profile`, `install apply`), which restarts the hub, and start them.
+  4. Remove the unit's login with its home, or `release.cred`, `forge.token` and the App's key
+     in it. A `forge.token` without its user on the forge stops the next `install release`.
 
 `sh real.sh` starts the real programs of this checkout from a stage on a hub of
 their own, with the row above, doctor, the operator's commands, a first review by
@@ -1125,7 +1188,36 @@ It waits `reload_seconds` of the profile for that, 30 if not set, asks every
 `reload_check_ms`, 100 if not set, and prints both.
 If it is interrupted, or the hub refuses the reload, repeat it.
 
-The console's key may also change, or go to a login of its own, this way.
+The console's key may also change, or go to a login of its own and back, this way. The console
+and the release under their own logins count as services that run: prepare and apply name them
+with the others.
+
+### The hub's folder on a filesystem of its own
+
+`.local/share/hgl-v3/nats` may be a mount, such as a dataset of its own (#4200). Its `store`
+stays in it: on a third filesystem it is refused. A new hub begins without the mount, and moves
+there after its first `install apply`:
+
+1. Stop and disable the v3 services, then `install hub stop`.
+2. Make the filesystem, owned by the service login and with mode 0700. Copy the whole folder
+   with its owners and modes: `cp -a nats/. NEW/`. Keep the old one, without the name `nats`,
+   until step 4 has passed.
+3. Mount it at `nats`, and let the host mount it at each boot.
+4. `install hub start`, then `install verify` with the hub's profile (`install profile`). Then
+   start the services.
+
+**The hub must not start without the mount.** It would find an empty folder, and no
+configuration: the start fails, and `install prepare` and `apply` refuse to begin a second hub
+there. So that a boot waits for the mount, root puts this on the login's whole user manager,
+`/etc/systemd/system/user@UID.service.d/hgl-v3-nats.conf`, with the login's UID and home:
+
+```ini
+[Unit]
+RequiresMountsFor=HOME/.local/share/hgl-v3/nats
+```
+
+It cannot be on `hgl-v3-nats.service` itself: the installer refuses a hub's service with a
+drop-in, since it could change anything there.
 
 ## A service and its pair
 
@@ -1184,10 +1276,22 @@ on them: the single service ends its work with systemd's own limit.
    its `--release COMMIT.BUILD` and gives it to the helper while the single service runs on.
    Then one request to systemd stops that one and starts the selected slot, and the helper is
    asked for `ready to roll`. A slot that is not ready within `wait_seconds`, or that ended
-   since, is stopped, and the single service runs again. A slot that got ready before a later
-   check failed ends its work first, which has no limit but `stop_seconds`. The single service
+   since, is asked to stop, and the single service runs again. **The slot may end its work
+   first**, also one that never got ready: it takes requests while a check of its health still
+   fails (#4304). Neither side takes new work meanwhile, and the command waits.
+
+   | The slot | How long its end may take |
+   | --- | --- |
+   | of bridge, builder, tester, or one with `hands_over` | `stop_seconds`, by default without a limit |
+   | of another unit | 90 s, systemd's default |
+   | deploy's agent | `agent_back_seconds` |
+   | any that did not get ready | also `unready_seconds` at most. Then it is killed |
+
+   To end one that hangs, from another shell: `systemctl --user kill --signal=SIGKILL
+   --kill-whom=all hgl-v3-UNIT-SLOT.service`. Its work is lost. The single service
    stays enabled until the slot has proved itself, so a boot in the middle has a service. If the
-   command is cut off, repeat it as it was. Only a slot that does not get ready while nobody
+   command is cut off, repeat it as it was: a move that is not over takes no other release, and
+   says which one it has. Only a slot that does not get ready while nobody
    waits for it leaves nothing running, until that or a boot.
 2. Then add the unit to the staged agent, not before, and restart it. The agent reads the
    journal of each unit that it has, and would roll a unit that is no pair:
@@ -1228,12 +1332,13 @@ within `agent_start_seconds`, or fails, its own service (`ExecStopPost`) puts th
 back, before systemd starts it again. If that is cut off, the next failure repeats it. A run that
 began with the program before says nothing of the new one, so its failure puts nothing back. It acts
 only while the helper has the version that the agent noted beside its lock (`LOCK.rolling`)
-before it installed it. Its first program here must say `READY=1` and note that version (#4088,
-PR #4194): an older one notes nothing, so nothing is put back if the next version does not
+before it installed it. Its first program here must say `READY=1` and write that marker
+(#4088, PR #4194). One that does not write it ends the order before the new agent runs, and
+ends broken on a version that was put back: nothing is put back if the next version does not
 start. Nor does an older one remove the file, so do not roll to one later without watching it.
 
 `[limits.pair]` of a stage has the figures. They go into the services with the next `install
-pair`, and doctor shows them:
+pair`, which also takes its own two, the last ones, from there. Doctor shows them:
 
 | Figure | Default | Of |
 | --- | --- | --- |
@@ -1242,6 +1347,7 @@ pair`, and doctor shows them:
 | `agent_start_seconds` | 300 | How long deploy's agent, or its `serve`, may take to get ready. No helper starts them. |
 | `agent_back_seconds` | 300 | How long putting the agent's version before back may take, and the agent's own end when it is stopped. |
 | `wait_seconds` | 120 | How long `install pair` waits for the slot that it starts. |
+| `unready_seconds` | 3600 | How long a slot that did not get ready may take to end its work. Then `install pair` kills it. |
 
 Two things stay as they were staged: the commands that a unit has in `.local/bin/v3`, and
 the agent's `reboot` helper, which nothing here supplies.

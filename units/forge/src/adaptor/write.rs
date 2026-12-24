@@ -83,6 +83,9 @@ struct Record {
     /// None: nothing is on the forge by this document.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sent: Option<Sent>,
+    /// Of a close: the comment is on the forge, and `sent` is of the close itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    commented: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     settled: Option<Settled>,
 }
@@ -271,6 +274,7 @@ async fn bind(hub: &dyn Hub, asked: &Asked, in_time: bool) -> Result<(), String>
                     op: asked.op_name().to_owned(),
                     at: hub.clock().now(),
                     sent: None,
+                    commented: false,
                     settled: None,
                 };
                 match hub.doc_create(&name, json!(record)).await {
@@ -382,6 +386,7 @@ async fn attempt(
         repo,
         asked,
         writer: 0,
+        hub,
     };
     if let Some(settled) = &saved.record.settled {
         return repeat(&target, settled).await;
@@ -410,6 +415,13 @@ async fn attempt(
                 });
                 saved.save().await?;
                 return Err(Stop::Refused(why));
+            }
+            Look::Commented => {
+                saved.record.commented = true;
+                saved.record.sent = None;
+                saved.save().await?;
+                *wrote = false;
+                continue;
             }
             Look::Absent(plan) => plan,
         };
@@ -454,7 +466,7 @@ async fn attempt(
             }
         };
         *wrote = true;
-        let made = target.made(&answer);
+        let made = target.made(&plan, &answer);
         if let Some(sent) = &mut saved.record.sent {
             sent.answered = true;
             sent.made = made;
@@ -475,6 +487,7 @@ async fn repeat(target: &Target<'_>, settled: &Settled) -> Result<Reply, Stop> {
     match asked.op {
         Op::Wait { .. } => value = json!({"present":target.waits().await?}),
         Op::Issue { .. } if !first => value["created"] = json!(false),
+        Op::Close { .. } if !first => value["closed"] = json!(false),
         _ => (),
     }
     let reply = Reply::value(asked.value(&value));

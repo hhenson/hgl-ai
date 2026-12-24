@@ -17,7 +17,9 @@ use hgl_ai_release::{
     forge::{self, Fleet},
     git::{Copies, Shelf},
     github::{Client, http::Http, proof::prove},
+    installed::Installed,
     prepare::Preparer,
+    revoked::Rules,
     service,
     sources::{Absent, Forge},
     sync::Syncer,
@@ -129,7 +131,7 @@ async fn serve(host_file: PathBuf) -> Result<command::Done> {
     let (url, credential) = (&settings.hub.url, settings.hub.credential_path()?);
     let hub = NatsHub::connect(url, &credential, Arc::new(UtcClock)).await?;
     let hub: Arc<dyn Hub> = Arc::new(hub);
-    let synced = Arc::new(Live::new(Some(host_file)));
+    let synced = Arc::new(Live::new(Some(host_file.clone())));
     let syncer = Syncer::new(
         hub.clone(),
         list.clone(),
@@ -137,8 +139,17 @@ async fn serve(host_file: PathBuf) -> Result<command::Done> {
         forge.clone(),
         github.clone(),
     );
-    let preparer = Preparer::new(hub.clone(), list, figures, forge, github);
-    service::start(hub, preparer, syncer).await?.join().await?;
+    let preparer = Preparer::new(
+        hub.clone(),
+        list,
+        figures,
+        forge,
+        github,
+        Rules::new(Some(host_file.clone())),
+    );
+    let installed = Installed::new(Some(host_file));
+    let running = service::start(hub, preparer, syncer, installed).await?;
+    running.join().await?;
     Ok(command::Done::new(serde_json::Value::Null, ""))
 }
 

@@ -21,12 +21,13 @@ use std::{
     sync::Arc,
 };
 
-mod scope;
-
 const HOST: &str = "host-a";
 /// Where a worker is bound over a turn that runs on [`HOST`].
 const OTHER: &str = "host-b";
 const DOC: &str = "doc.bridge.seat.worker.impl.demo.12";
+/// The builder and the tester of the host `build-a`, as the hub knows them.
+const BUILDER: &str = "builder.build-a";
+const TESTER: &str = "tester.build-a";
 /// The build that the note `asks` makes the worker ask for, and its head.
 const BUILD: &str = "20261217-000000-aaaaaa";
 /// The release tests of that build, where the note `ships` asked for it.
@@ -167,18 +168,17 @@ struct Rig {
 impl Rig {
     async fn new() -> Self {
         let dir = OwnedDir::new("bridge").unwrap();
-        let single = dir.path().join("hub-contracts");
-        let contracts = scope::scoped("../../contracts".as_ref(), single, false);
-        let layout = Layout::read(&contracts).unwrap();
+        // The program judges a sender by the contracts built into it (#4603).
+        let layout = Layout::built().unwrap();
         let bridge = format!("bridge.{HOST}");
         let other = format!("bridge.{OTHER}");
         let units = [
-            "builder",
+            BUILDER,
             "coordinator",
             "operator",
             "rules",
             "state",
-            "tester",
+            TESTER,
             &bridge,
             &other,
         ];
@@ -606,7 +606,7 @@ async fn built(builder: &NatsHub, request: &Message) -> Value {
 #[tokio::test]
 async fn an_open_ask_survives_a_restart_and_its_reply_is_admitted_once() {
     let rig = Rig::new().await;
-    let builder = rig.connect("builder").await;
+    let builder = rig.connect(BUILDER).await;
     let bridge = rig.connect(&format!("bridge.{HOST}")).await;
     let mut requests = builder.requests("builder").await.unwrap();
     let mut ups = rig.events("ups", "evt.bridge.up").await;
@@ -750,7 +750,7 @@ async fn a_release_pass_passes_the_notes_that_wait_and_they_follow_in_order() {
     let file = rig.dir.path().join("host.toml");
     let text = fs::read_to_string(&file).unwrap();
     fs::write(&file, format!("{text}[bridge.tuning]\nheld_notes = 1\n")).unwrap();
-    let (builder, tester) = (rig.connect("builder").await, rig.connect("tester").await);
+    let (builder, tester) = (rig.connect(BUILDER).await, rig.connect(TESTER).await);
     let mut requests = builder.requests("builder").await.unwrap();
     let mut ups = rig.events("ups", "evt.bridge.up").await;
     let mut turns = rig.events("turns", "evt.bridge.turn").await;
@@ -862,7 +862,7 @@ async fn hold(rules: &NatsHub, holds: Value) {
 #[tokio::test]
 async fn a_hold_stops_the_reply_and_a_closure_passes_the_notes_that_wait() {
     let rig = Rig::new().await;
-    let (builder, rules) = (rig.connect("builder").await, rig.connect("rules").await);
+    let (builder, rules) = (rig.connect(BUILDER).await, rig.connect("rules").await);
     let mut requests = builder.requests("builder").await.unwrap();
     let mut ups = rig.events("ups", "evt.bridge.up").await;
     let mut turns = rig.events("turns", "evt.bridge.turn").await;
@@ -920,7 +920,7 @@ async fn a_hold_stops_the_reply_and_a_closure_passes_the_notes_that_wait() {
 #[tokio::test]
 async fn an_operator_takes_notes_past_a_hold_by_the_command() {
     let rig = Rig::new().await;
-    let (rules, builder) = (rig.connect("rules").await, rig.connect("builder").await);
+    let (rules, builder) = (rig.connect("rules").await, rig.connect(BUILDER).await);
     let doc = rules.doc_get("doc.rules.rules").await.unwrap().unwrap();
     let mut value = doc.value;
     value["seat"] = json!([{"name":"desk","role":"designer","model":"model-a","account":"login"}]);
@@ -1029,7 +1029,7 @@ async fn a_reply_reaches_a_control_seats_topic_past_the_notes_that_wait() {
         .doc_update("doc.rules.rules", value, doc.revision)
         .await
         .unwrap();
-    let builder = rig.connect("builder").await;
+    let builder = rig.connect(BUILDER).await;
     let mut requests = builder.requests("builder").await.unwrap();
     let mut ups = rig.events("ups", "evt.bridge.up").await;
     let mut turns = rig.events("turns", "evt.bridge.turn").await;

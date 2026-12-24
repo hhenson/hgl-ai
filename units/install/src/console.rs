@@ -127,14 +127,15 @@ fn settings(home: &Path, given: &Files) -> Result<toml::Table> {
     let mut table = given.settings.clone();
     // Its key is the one that may ask, once it is let (`hub::ASK_NOTHING`).
     let users = table.get("sign_in").and_then(|s| s.get("users"));
+    let email = |user: &toml::Value| Some(user.get("email")?.as_str()?.to_owned());
     ensure!(
         users.and_then(|u| u.as_array()).is_some_and(|all| {
             !all.is_empty()
                 && all
                     .iter()
-                    .all(|u| u.get("email").is_some_and(|e| e.is_str()))
+                    .all(|u| email(u).is_some_and(|e| !e.trim().is_empty()))
         }),
-        "settings.sign_in names no user: under a login of its own the console has a sign-in. \
+        "settings.sign_in names no user, or one without an email: under a login of its own the console has a sign-in. \
          For a page that is only read, install stage takes it under the hub's login"
     );
     let mut hub = toml::Table::new();
@@ -212,7 +213,7 @@ pub fn login(name: &str) -> Result<Option<String>> {
     }
 }
 
-fn user_of(unit: &str) -> Option<String> {
+pub fn user_of(unit: &str) -> Option<String> {
     let user = unit.lines().find_map(|l| l.strip_prefix("User="));
     user.map(str::to_owned)
 }
@@ -296,6 +297,8 @@ mod tests {
             "sign_in = 1",
             "sign_in = { users = [] }",
             "sign_in = { users = [{ handle = 'x' }] }",
+            "sign_in = { users = [{ email = '' }] }",
+            "sign_in = { users = [{ email = 'o@example.com' }, { email = ' ' }] }",
         ] {
             assert!(check(home, &files(bad)).is_err(), "{bad}");
         }
@@ -317,6 +320,14 @@ mod tests {
         let made = OwnedDir::new("console-login").unwrap();
         let of = |name: &str| made.path().join(name).to_str().unwrap().to_owned();
         let (open, shut) = (of("open"), of("shut"));
+        // Else nothing could remove it, also after a failed assertion.
+        struct Opened<'a>(&'a str);
+        impl Drop for Opened<'_> {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+        let _opened = Opened(&shut);
         for (dir, mode) in [(&open, 0o700), (&shut, 0o000)] {
             fs::create_dir(dir).unwrap();
             fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();

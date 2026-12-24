@@ -11,7 +11,7 @@ use crate::{
     list::{Cut, Entry, How, List, Names, Scheme, Source},
     redact::line,
     run::{Change, Need, Run, Since},
-    sources::{Forge, Github, Landing, Seen, wrong},
+    sources::{Forge, Github, Landing, Seen, Tagged, wrong},
 };
 
 /// The last release: the highest tag on GitHub that was not abandoned.
@@ -21,7 +21,7 @@ pub struct Last {
     pub since: Since,
     pub at: hgl_ai_kit::Time,
     /// Its place on the forge's line. v2 tagged a sync commit that only GitHub has: that
-    /// stands for the last landing with its tree.
+    /// stands for the landing that it brought there.
     base: usize,
 }
 
@@ -77,15 +77,7 @@ pub async fn view(
                 .tagged(&r.repo, &tag)
                 .await
                 .with_context(|| format!("GitHub's tag {tag} cannot be read"))?;
-            let base = line
-                .iter()
-                .position(|l| l.commit == on.commit)
-                .or_else(|| line.iter().rposition(|l| l.tree == on.tree))
-                .ok_or_else(|| {
-                    wrong(format!(
-                        "GitHub's tag {tag} is at a commit that the forge's main never had"
-                    ))
-                })?;
+            let base = base(&line, &tag, &on)?;
             Some(Last {
                 version,
                 since: Since {
@@ -107,6 +99,33 @@ pub async fn view(
     })
 }
 
+/// The landing that a tag of GitHub stands for: its commit, or the second parent of a sync
+/// commit, which is the forge's side and has its tree. The first is what GitHub had before,
+/// and says nothing. A tree alone can be of several landings, as after a revert. None of
+/// those is guessed: what is taken for released is never reviewed.
+fn base(line: &[Landing], tag: &str, on: &Tagged) -> Result<usize> {
+    if let Some(at) = line.iter().position(|l| l.commit == on.commit) {
+        return Ok(at);
+    }
+    let like = line.iter().enumerate().filter(|(_, l)| l.tree == on.tree);
+    let like: Vec<_> = like.collect();
+    let parent = on.parents.get(1);
+    let parent = like.iter().find(|(_, l)| Some(&l.commit) == parent);
+    match (parent, &like[..]) {
+        (Some((at, _)), _) | (None, [(at, _)]) => Ok(*at),
+        (None, []) => Err(wrong(format!(
+            "GitHub's tag {tag} is at a commit that the forge's main never had"
+        ))),
+        (None, several) => {
+            let (n, first) = (several.len(), &several[0].1.commit);
+            Err(wrong(format!(
+                "GitHub's tag {tag} is at a commit of its own, and {n} landings of the forge's \
+                 main have its tree, the first {first}: which one was released is not known"
+            )))
+        }
+    }
+}
+
 impl View {
     pub fn version(&self) -> Option<&str> {
         self.last.as_ref().map(|l| l.version.as_str())
@@ -120,6 +139,11 @@ impl View {
     /// The landings after the last release, up to `cut` and with it.
     pub fn up_to(&self, cut: usize) -> &[Landing] {
         self.line.get(self.from()..=cut).unwrap_or_default()
+    }
+
+    /// What is out: the line up to the last release.
+    pub fn released(&self) -> &[Landing] {
+        &self.line[..self.from()]
     }
 
     /// Whether something landed since. A release that is cut before its version landing
@@ -146,12 +170,14 @@ impl View {
     }
 
     /// The version that has landed and is to be released, with the place of its cut on the
-    /// line. `None`: it has not landed, or not whole.
+    /// line. `None`: it has not landed, or not whole. `after`: the place that a new cut has
+    /// to be at or after, and the first one there counts.
     pub async fn landed(
         &self,
         forge: &dyn Forge,
         r: &Entry,
         abandoned: &[String],
+        after: Option<usize>,
     ) -> Result<Option<(String, usize)>> {
         let scheme = scheme(r)?;
         let free = |v: &str| scheme.after(self.version(), v) && !abandoned.iter().any(|a| a == v);
@@ -159,8 +185,13 @@ impl View {
         let from = self.from().saturating_sub(1);
         let line: Vec<&Landing> = self.line[from..].iter().collect();
         let versions = first_file(forge, r, &line).await?;
+        let min = after.unwrap_or_default();
         if r.cut == Cut::BeforeVersionLanding {
-            for at in (1..line.len()).rev() {
+            let mut places: Vec<_> = (1..line.len()).filter(|at| from + at > min).collect();
+            if after.is_none() {
+                places.reverse();
+            }
+            for at in places {
                 let (Some(version), Some(next)) = (&versions[at - 1], &versions[at]) else {
                     continue;
                 };
@@ -181,7 +212,7 @@ impl View {
         let same = versions.iter().rev();
         let same = same.take_while(|v| v.as_ref() == Some(version)).count();
         for (at, landing) in line.iter().enumerate().skip(line.len() - same) {
-            if whole(forge, r, &landing.commit, version).await? {
+            if from + at >= min && whole(forge, r, &landing.commit, version).await? {
                 return Ok(Some((version.clone(), from + at)));
             }
         }
@@ -272,7 +303,7 @@ pub async fn changes(
 
 /// The words of a landing's subject, and its pull request. v3's lander writes only
 /// `Merge pull request #N`: the words are then the pull request's title.
-fn headline(subject: &str) -> (Option<&str>, Option<u64>) {
+pub(crate) fn headline(subject: &str) -> (Option<&str>, Option<u64>) {
     if let Some(rest) = subject.strip_prefix("Merge pull request #") {
         let number = rest.split(' ').next().and_then(|n| n.parse().ok());
         if number.is_some() {

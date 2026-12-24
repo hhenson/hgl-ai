@@ -17,7 +17,9 @@ arguments it lists the ways. The hub takes the request from the operator's
 identity alone. If no answer comes, ask again with the printed ID.
 
 A task is in the queue only with the label `ready`. `priority` only orders it
-(hgl-ai#3604); in v2 it was enough alone. A stored row changes at the task's
+(hgl-ai#3604); in v2 it was enough alone. `claimed`, `blocked`, `needs-owner`,
+`pr-ready` or `bundled` keeps it out: a bundle's member is worked in the bundle
+(hgl-ai#4551). A stored row changes at the task's
 next label event, or by `override rebuild`. A reopened issue is queued by the
 labels it kept, since the forge sends no label event for them (hgl-ai#3651).
 The reopen also removes `landed`, which tells of the task's present lifetime
@@ -73,7 +75,10 @@ If that run is refused or fails, the task waits for `change` with its reason.
 its last 50 durations, over all tasks and for each `unit:<unit>` label that the
 issue has when the step ends. A new detail alone ends no step. A duration is
 between the times at which the hub took two events. The index keeps them, so a
-backlog or a replay gives the same figures. Read it with
+backlog or a replay gives the same figures. Past 512 KiB the rows of units whose
+last duration is the oldest are left out first, and of those that one event gave,
+the first by step and unit name. A row left out is kept, and a new duration makes
+it one of the newest. The rows over all tasks always stay. Read it with
 `hgl-ai state get usual.REPO`. `override.state` does not take this key for
 `rebuild`: a full read folds it again.
 
@@ -212,7 +217,7 @@ and the event that caused it.
 
 The service answers `health` while it starts. It publishes `up` only once the
 start is done, so `deploy` waits for that and takes no version that cannot
-restore its picture. The check `picture` fails until then. Its detail counts,
+restore its picture or open its consumer of the events. The check `picture` fails until then. Its detail counts,
 as `picture: reads its history: 12800 of 72007 events read`, and gives the reason
 of a full read. A start that works
 gives another detail from one ask to a later one, and one that hangs gives the

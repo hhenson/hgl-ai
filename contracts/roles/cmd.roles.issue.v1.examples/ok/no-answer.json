@@ -1,0 +1,15 @@
+{
+  "args": [
+    "--title",
+    "The builder keeps its log after a restart",
+    "--body",
+    "Seen in the work on demo#12: the log of a build is gone after the builder restarts.",
+    "--unit",
+    "builder",
+    "--json"
+  ],
+  "exit": 10,
+  "result": {
+    "error": "no answer came from the forge adaptor: run the same command again"
+  }
+}

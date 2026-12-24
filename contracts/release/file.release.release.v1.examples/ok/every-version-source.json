@@ -1,0 +1,284 @@
+{
+  "sync": [
+    {
+      "repo": "hgl_spec"
+    },
+    {
+      "repo": "hgl_core",
+      "from": "forge"
+    },
+    {
+      "repo": "homebrew-hgraph",
+      "from": "github"
+    }
+  ],
+  "release": [
+    {
+      "repo": "hgraph",
+      "cut": "main",
+      "prepare": {
+        "every_days": 7
+      },
+      "proof": [
+        {
+          "platform": "macos-arm64"
+        },
+        {
+          "platform": "windows-x86_64",
+          "status": "windows"
+        }
+      ],
+      "rehearsal": "branch",
+      "pypi": [
+        "hgraph",
+        "hgraph-analytics",
+        "hgraph-kafka",
+        "hgraph-persistence",
+        "hgraph-web"
+      ],
+      "version": {
+        "scheme": "semver",
+        "tag": "{version}",
+        "next": "tag",
+        "sources": []
+      },
+      "trigger": {
+        "kind": "tag",
+        "workflows": [
+          "Build, test, and publish Python distributions"
+        ],
+        "timeout": "180m"
+      }
+    },
+    {
+      "repo": "hgl-compiler",
+      "cut": "version-landing",
+      "note": "docs/releases/{version}.md",
+      "needs": [
+        {
+          "repo": "hgraph",
+          "path": "HGRAPH_TAG",
+          "names": "release"
+        }
+      ],
+      "prepare": {
+        "after": "hgraph"
+      },
+      "rehearsal": "branch",
+      "version": {
+        "scheme": "year.month.count",
+        "tag": "{version}",
+        "next": "file",
+        "sources": [
+          {
+            "kind": "cargo-workspace",
+            "path": "Cargo.toml"
+          }
+        ]
+      },
+      "trigger": {
+        "kind": "tag",
+        "workflows": [
+          "Release bundles"
+        ],
+        "timeout": "180m"
+      },
+      "target": [
+        {
+          "name": "assets",
+          "kind": "github-release",
+          "assets": [
+            "hgl-{version}-{target}.tar.gz",
+            "hgl-debug-{version}-{target}.tar.gz"
+          ],
+          "targets": [
+            "macos-arm64",
+            "linux-x86_64"
+          ],
+          "checksums": "sha256"
+        },
+        {
+          "name": "tap-hgl",
+          "kind": "homebrew-tap",
+          "repo": "homebrew-hgraph",
+          "formula": "hgl",
+          "flow": "workflow-pr",
+          "merge": true
+        },
+        {
+          "name": "tap-hgl-debug",
+          "kind": "homebrew-tap",
+          "repo": "homebrew-hgraph",
+          "formula": "hgl-debug",
+          "flow": "workflow-pr",
+          "merge": true
+        }
+      ]
+    },
+    {
+      "repo": "hgl_jetbrains_plugin",
+      "cut": "before-version-landing",
+      "note": "docs/release-notes/{version}.md",
+      "needs": [
+        {
+          "repo": "hgl-compiler",
+          "path": "tools/test-compiler.pin",
+          "names": "commit"
+        }
+      ],
+      "prepare": {
+        "after": "hgl-compiler"
+      },
+      "rehearsal": "tag",
+      "github_release": true,
+      "version": {
+        "source": "gradle-properties",
+        "scheme": "year.month.count",
+        "tag": "{version}",
+        "path": "gradle.properties",
+        "key": "pluginVersion"
+      },
+      "trigger": {
+        "kind": "none",
+        "workflows": [
+          "Marketplace release"
+        ],
+        "timeout": "45m"
+      },
+      "target": [
+        {
+          "name": "assets",
+          "kind": "github-release",
+          "assets": [
+            "hgl-jetbrains-plugin-{version}.zip"
+          ],
+          "checksums": "sha256"
+        },
+        {
+          "name": "marketplace",
+          "kind": "jetbrains-marketplace"
+        }
+      ]
+    },
+    {
+      "repo": "hgl_std",
+      "cut": "main",
+      "needs": [
+        {
+          "repo": "hgl-compiler",
+          "path": "hgl.toml",
+          "key": "library.compiler",
+          "names": "release"
+        }
+      ],
+      "prepare": {
+        "after": "hgl-compiler"
+      },
+      "rehearsal": "none",
+      "version": {
+        "scheme": "year.month.count",
+        "tag": "{version}",
+        "next": "tag",
+        "sources": []
+      },
+      "trigger": {
+        "kind": "none",
+        "timeout": "10m"
+      }
+    },
+    {
+      "repo": "hgl-ai",
+      "cut": "version-landing",
+      "prepare": {
+        "every_days": 7
+      },
+      "proof": [
+        {
+          "platform": "linux-arm64"
+        }
+      ],
+      "rehearsal": "branch",
+      "version": {
+        "scheme": "year.month.count",
+        "tag": "{version}",
+        "next": "file",
+        "sources": [
+          {
+            "kind": "cargo-workspace",
+            "path": "Cargo.toml"
+          },
+          {
+            "kind": "cargo-lock",
+            "path": "Cargo.lock",
+            "packages": [
+              "hgl-ai",
+              "hgl-ai-bridge",
+              "hgl-ai-build",
+              "hgl-ai-build-client",
+              "hgl-ai-bus",
+              "hgl-ai-cap",
+              "hgl-ai-ci",
+              "hgl-ai-config",
+              "hgl-ai-console",
+              "hgl-ai-forge",
+              "hgl-ai-gh",
+              "hgl-ai-install",
+              "hgl-ai-lan",
+              "hgl-ai-notify",
+              "hgl-ai-output",
+              "hgl-ai-owner",
+              "hgl-ai-proto",
+              "hgl-ai-release",
+              "hgl-ai-roles",
+              "hgl-ai-slack",
+              "hgl-ai-seatbelt",
+              "hgl-ai-seats",
+              "hgl-ai-test-hub",
+              "hgl-ai-tree",
+              "hgl-ai-usage",
+              "hgl-ai-watchers"
+            ]
+          },
+          {
+            "kind": "toml-key",
+            "path": "containers/versions.toml",
+            "key": "hgl_ai"
+          }
+        ]
+      },
+      "trigger": {
+        "kind": "tag",
+        "workflows": [
+          "Release"
+        ],
+        "timeout": "110m"
+      },
+      "target": [
+        {
+          "name": "assets",
+          "kind": "github-release",
+          "assets": [
+            "hgl-ai-{version}-{target}.tar.gz"
+          ],
+          "targets": [
+            "x86_64-unknown-linux-musl",
+            "aarch64-unknown-linux-musl",
+            "aarch64-apple-darwin"
+          ],
+          "checksums": "sha256",
+          "companions": [
+            "sigstore.json"
+          ]
+        },
+        {
+          "name": "tap-hgl-ai",
+          "kind": "homebrew-tap",
+          "repo": "homebrew-hgraph",
+          "formula": "hgl-ai",
+          "flow": "workflow-pr",
+          "merge": true
+        }
+      ]
+    }
+  ]
+}

@@ -67,6 +67,8 @@ pub(super) struct Bound {
     replays: requests::Replays,
     pub chore: chores::Chore,
     said: Value,
+    /// The beats since it was stated.
+    unchanged: u32,
     /// The binding whose statement as bound is on the hub.
     /// The bindings whose statement this bridge has made or found.
     stated: std::collections::BTreeSet<u64>,
@@ -329,6 +331,7 @@ impl Bound {
             replays: requests::Replays::new(),
             chore: Default::default(),
             said: Value::Null,
+            unchanged: 0,
             stated: Default::default(),
             quiet: 0,
         }
@@ -417,6 +420,12 @@ impl Bound {
                     self.known.read(bus, &self.name, &msg.env.id, note.as_ref());
                     let note = note.filter(|n| passed::readable(bus, &msg.env.id, &n.value));
                     match note.as_ref().and_then(|n| n.value.get("end")) {
+                        // Of the seat that it was moved to, whose end is durable.
+                        Some(_) if self.known.away(msg) => {
+                            d.ack().await?;
+                            self.settling.remove(i);
+                            continue;
+                        }
                         Some(end) if end["kind"] == "turn" => end["turn"].clone(),
                         Some(end) => {
                             if end["kind"] == "drop" && end.get("cleared").is_some() {
@@ -606,7 +615,7 @@ impl Bound {
         requests::resume(bus, &self.name, &self.doc, running, &mut self.replays).await
     }
 
-    async fn beat(&mut self, bus: &Bus, quiet: u32) -> Result<()> {
+    async fn beat(&mut self, bus: &Bus, tuning: &Tuning) -> Result<()> {
         for d in self
             .pending
             .iter()
@@ -627,9 +636,12 @@ impl Bound {
         }
         if self.serves(bus.host()?) {
             self.activity.serving(bus.hub.clock().now());
-            self.said = Value::Null;
+            self.unchanged += 1;
+            if self.unchanged >= tuning.state_beats {
+                self.said = Value::Null;
+            }
             self.resume(bus).await?;
-            self.close_drained(bus, quiet).await?;
+            self.close_drained(bus, tuning.quiet_beats).await?;
         }
         Ok(())
     }
@@ -1089,7 +1101,7 @@ impl Bound {
                 .any(|a| dispatch::waiting(a) && !self.ended.contains(&a["id"]))
     }
 
-    /// Published on a change, and with the bridge's own beat.
+    /// Published on a change, and again after `state_beats` without one.
     pub(super) async fn advertise(&mut self, bus: &Bus, state: &RunState) -> Result<()> {
         if !self.serves(bus.host()?) || self.cleared() {
             return Ok(());
@@ -1151,6 +1163,7 @@ impl Bound {
                 .publish(Draft::new("evt.bridge.seat", body.clone()))
                 .await?;
             self.said = body;
+            self.unchanged = 0;
         }
         Ok(())
     }
@@ -1311,6 +1324,11 @@ pub(super) async fn late(bus: &Bus, d: Delivery, again: std::time::Duration) -> 
                 // the drain could have come.
                 return Ok(d.nak(again).await?);
             };
+            // The clearing is of the note itself, not of the word that it was moved.
+            let Some((d, _)) = passed::arrived(bus, &name, &Default::default(), d).await? else {
+                return Ok(());
+            };
+            let msg = d.message.as_ref().ok().context("no message")?;
             if !drop_note(bus, &name, at, msg).await? {
                 return Ok(d.nak(again).await?);
             }
@@ -1374,10 +1392,10 @@ impl Bridge {
             self.track(&name).await;
         }
         let (bus, opts, rules) = (&self.bus, &self.opts, &self.state.rules);
-        let quiet = self.state.tuning.quiet_beats;
+        let tuning = &self.state.tuning;
         for bound in self.bound.values_mut() {
             let step = async {
-                bound.beat(bus, quiet).await?;
+                bound.beat(bus, tuning).await?;
                 bound.take(bus, opts, rules).await
             };
             if let Err(error) = step.await {
@@ -1632,7 +1650,7 @@ impl Bridge {
                 match bindings::bind(old.as_ref(), body, &msg.env.id, host, admitted, now)? {
                     bindings::Bind::Done => break,
                     bindings::Bind::Refused(why) => return Ok(Reply::refused(why)),
-                    bindings::Bind::Write(mut next) => {
+                    bindings::Bind::Write(next) => {
                         if !void {
                             if self.state.invalid || self.state.rules.is_null() {
                                 return Ok(Reply::refused("the rules could not be read"));
@@ -1640,13 +1658,6 @@ impl Bridge {
                             if let Err(why) = bindings::fits(&self.state.rules, body, host) {
                                 return Ok(Reply::refused(why));
                             }
-                        }
-                        if displaces
-                            && admitted
-                            && let Some(value) = &old
-                            && let Some(revision) = work::relisted(&self.bus, &doc, value).await?
-                        {
-                            next["handoff"]["revision"] = json!(revision.0);
                         }
                         if doc.save_if_current(&self.bus, next).await? {
                             break;
@@ -1805,6 +1816,7 @@ mod tests {
         let contracts = std::path::PathBuf::from("../../contracts");
         let p = kit::testing::player::Player::new(std::slice::from_ref(&contracts)).unwrap();
         let coordinator = p.connect("coordinator");
+        let builder = p.connect(&p.identity("builder"));
         let bus = Bus {
             hub: p.connect(&p.identity("bridge")),
             contracts: Arc::new(Mutex::new(p.contracts)),
@@ -1867,5 +1879,25 @@ mod tests {
             .unwrap()
             .value["end"];
         assert_eq!(end["kind"], "drop");
+        // A note that was moved here ends itself, and not the word of its move.
+        let first = Draft::new("note.assign", json!({"text":"work"})).id("first");
+        let first = builder.send_note("desk", first).await.unwrap();
+        let moved = json!({"note":"first","seat":seat,"seq":first.place.seq});
+        let key = "doc.bridge.note.first";
+        bus.hub.doc_create(key, moved).await.unwrap();
+        let word = Draft::new(ways::MOVED, Value::Null)
+            .id("word")
+            .about(kit::About {
+                note: Some("first".into()),
+                ..Default::default()
+            });
+        let place = bus.hub.send_note_to(&seat, word).await.unwrap().place;
+        let d = late_inbox.next().await.unwrap().unwrap();
+        late(&bus, d, again).await.unwrap();
+        assert!(p.hub.events(&place).contains(&kit::hub::memory::Ev::Ack));
+        let end = &bus.hub.doc_get(key).await.unwrap().unwrap().value["end"];
+        assert_eq!(end["cleared"]["revision"], at.0);
+        let word = bus.hub.doc_get("doc.bridge.note.word").await.unwrap();
+        assert!(word.is_none());
     }
 }

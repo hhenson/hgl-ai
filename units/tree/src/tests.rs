@@ -7,6 +7,8 @@ use super::*;
 #[cfg(target_os = "linux")]
 #[path = "tests/podman.rs"]
 mod podman;
+#[path = "tests/submodules.rs"]
+mod submodules;
 
 struct Env {
     _dir: tempfile::TempDir,

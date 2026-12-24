@@ -32,8 +32,6 @@ async fn wait_for_evidence<T, F: Future<Output = Option<T>>>(
 pub(crate) const INSPECT_WAIT: Duration = Duration::from_secs(150);
 const ENDED: &str = "the order was ended";
 const CUT_OFF: &str = "interrupted install";
-/// The least time for an agent to see its new program and end: a few of its looks.
-const OWN_END: Duration = Duration::from_secs(4 * upgrade::EVERY.as_secs());
 pub(crate) const ADMIT_LIMIT: usize = 1024 * 1024 - 16384;
 
 pub struct Store<'a> {
@@ -129,6 +127,7 @@ impl<'h> Store<'h> {
             flight: f,
             ended,
             plan: p,
+            authorised_until: None,
             proof: Proof {
                 hub,
                 schemas,
@@ -355,6 +354,8 @@ struct Deployer<'a, 'h> {
     /// The service ended it while this host was gone: give it up.
     ended: bool,
     plan: &'a Plan,
+    /// When the look at the set that the hand-over rests on stops authorising a start.
+    authorised_until: Option<hgl_ai_kit::Time>,
     proof: Proof<'a>,
 }
 
@@ -368,6 +369,28 @@ impl Report for Deployer<'_, '_> {
         }
         self.store.saved = false;
         Ok(())
+    }
+    async fn before_start(&mut self) -> Result<()> {
+        // From before the save: all that follows must start within `authorisation_seconds`.
+        let most = Duration::from_secs(self.store.host.limits.authorisation_seconds);
+        self.authorised_until =
+            Some(self.proof.hub.clock().now() + chrono::Duration::from_std(most)?);
+        self.before_wait().await?;
+        // The end of a flight changes no report, so only the set says so.
+        // A failed read says nothing of the flight: look again at the next pass, with no
+        // failure pin on the build.
+        match self.ended_meanwhile().await {
+            Ok(true) => Err(local::Withdrawn.into()),
+            Ok(false) => Ok(()),
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot read the set before the hand-over");
+                Err(local::Deferred.into())
+            }
+        }
+    }
+    fn authority(&self) -> Result<local::Authority> {
+        let until = self.authorised_until.context("no look at the set")?;
+        Ok(local::Authority::new(until, self.proof.hub.clock()))
     }
     async fn while_waiting(&mut self) -> Result<()> {
         let every = Duration::from_secs(self.store.host.limits.fetch_save_seconds);
@@ -389,6 +412,16 @@ impl Deployer<'_, '_> {
     }
     fn health_budget(&self) -> Duration {
         Duration::from_secs(self.store.host.limits.health_seconds)
+    }
+    /// The set now no longer has this flight under way on this host.
+    async fn ended_meanwhile(&self) -> Result<bool> {
+        let (live, _) = Plan::load(self.proof.hub).await?;
+        let live = live.order_of(&self.flight.op().host);
+        Ok(!live.is_some_and(|(f, ended)| !ended && f.id() == self.flight.id()))
+    }
+    /// The least time for an agent to see its new program and end.
+    fn own_end(&self) -> Duration {
+        Duration::from_secs(self.store.host.limits.own_end_seconds)
     }
     async fn save(&mut self) -> Result<()> {
         let unit = &self.flight.op().unit;
@@ -863,6 +896,13 @@ impl Deployer<'_, '_> {
                         std::mem::replace(&mut self.record.without, self.flight.without.clone());
                     self.record.build = main.build.clone();
                 }
+                // `ended` is from the start of the pass, and the operator can have ended the
+                // flight since: ending it changes no report, so no save notices. Look at
+                // the set again, saved just before, so that no hand-over follows an end.
+                if !self.ended && !reverting && self.record.state != State::Verifying {
+                    self.before_wait().await?;
+                    self.ended = self.ended_meanwhile().await?;
+                }
                 if self.ended && !reverting && self.record.state != State::Verifying {
                     self.record.withdrawn = true;
                     self.record.reason = Some(ENDED.into());
@@ -874,6 +914,17 @@ impl Deployer<'_, '_> {
                             if self.store.lost {
                                 return Err(e);
                             }
+                            // Suspended since the look at the set, and nothing started: look again.
+                            if e.is::<local::Deferred>() {
+                                return self.save().await;
+                            }
+                            // Ended while it waited, and nothing started: no failure.
+                            if e.is::<local::Withdrawn>() {
+                                self.ended = true;
+                                self.record.withdrawn = true;
+                                self.record.reason = Some(ENDED.into());
+                                return self.restore(false).await;
+                            }
                             self.record.reason = Some("incoming service failed".into());
                             return self.restore(false).await;
                         }
@@ -884,7 +935,7 @@ impl Deployer<'_, '_> {
                         // The proof of an agent is that it starts. This one ends once it
                         // sees the new file, and the new one goes on from here.
                         Some(true) if self.marker.is_some() && !self.local.runs_here() => {
-                            if self.in_stage() < self.health_budget().max(OWN_END) {
+                            if self.in_stage() < self.health_budget().max(self.own_end()) {
                                 return self.save().await;
                             }
                             self.record.reason = Some("the new agent did not start".into());

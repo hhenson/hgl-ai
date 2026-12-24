@@ -558,15 +558,16 @@ has no link, and the health check warns.
 
 ## Writes on request
 
-`req.forge.write` (v1 and v2) makes one write that records no event: a new issue, a
-comment, a label added, taken off or renamed, and in v2 a dependency set or removed.
-The answer is `done` with `forge-write-result.v1` once the write was read back, or
-`refused`. There is no `accepted` before it.
+`req.forge.write` (v1 to v3) makes one write that records no event: a new issue, a
+comment, a label added, taken off or renamed, in v2 a dependency set or removed, and in v3
+an issue closed with its reason. The answer is `done` with `forge-write-result.v1` (for v3
+with v2 of it) once the write was read back, or `refused`. There is no `accepted` before it.
 
 **Who.** The sender is the one that the hub proved, checked before the key is looked up.
 
 - A bridge, release and the operator may ask for all but the dependencies, which are the
-  operator's alone.
+  operator's alone, and the close.
+- The operator closes an issue, and a bridge where the role that it stamped is `triage`.
 - Owner has three: a new issue without `ready` and `priority`, a comment, and `priority`
   set or taken off.
 - What lowers a risk names the owner's `thread`: to add `risk:low`, or to take off
@@ -582,7 +583,13 @@ issue is written.
 `doc.forge.write.*`. It stays bound: that document is never removed. The same again is the
 same write, under any request id. Anything else under the key is refused.
 
-**Once.** A new issue and a comment end with the line `<!-- hgl-ai-key:KEY -->`. They are
+**Once.** A new issue and a comment end with the line `<!-- hgl-ai-key:KEY -->`. For a
+key that looks like a secret, or that begins with `sha256:`, it is
+`<!-- hgl-ai-key-sha256:DIGEST -->`, so no two keys have one line (#4633). The old
+line `<!-- hgl-ai-key:sha256:... -->` still counts. Where it can be of two keys, a
+masked one and `sha256:` with that one's digest, the write is refused and not made again:
+look at what the answer names, and take a new key if it is another write. Only a comment
+that the forge named in its answer to the other key is passed over. Both are
 found again by that last line and the account, a new issue among those updated since its
 `first_attempt`. A change of a label or a dependency is found by the state of the issue
 and, if somebody changed it back since, by the account's own row in the timeline, which is
@@ -595,12 +602,19 @@ again. A write that the forge said it made is never made again. A request ends w
 `until`. It is then refused with the reason, and the same key asked again goes on from
 there.
 
+**A close** is two writes under one key: the reason as a comment, and once that was read back
+the close. An issue that was closed before the first attempt is `done` with `closed: false`
+and gets no comment. The number of a pull request is refused. If somebody opens the issue
+again it is not closed again: a new close takes a new key. If the forge refuses the close
+after the comment, as with HTTP 412 for an issue that waits on an open one, the answer says
+so, and the same key goes on from there.
+
 **Order.** The writes on one issue go one after another, in the order of the requests.
 While one waits for the forge, those behind it wait too, and no others: each new issue
 stands alone, and so do the renamings in one repository. The health check `write` names
 one that waits.
 
-**Text.** Titles and bodies are masked by the shared rule (`src/redact.rs`) before they
+**Text.** Titles, bodies and reasons are masked by the shared rule (`src/redact.rs`) before they
 are sent. A key that looks like a secret stands in the marker as its digest.
 
 A comment that the account may not make (HTTP 401, 403, 404 or 423) is `done` with
@@ -622,6 +636,18 @@ limit_s = 300   # the time of a request that names no `until`
 ```
 
 It works like `[forge.risk]` below. The health check `write` shows it.
+
+```
+hgl-ai issues new --repo R --title T --body-file F [--label L] [--key K] [--json]
+hgl-ai issues comment REPO#N --body-file F [--key K] [--json]
+hgl-ai issues label REPO#N add|remove NAME [--thread ID] [--key K] [--json]
+hgl-ai issues close REPO#N --reason-file F [--key K] [--json]
+```
+
+They ask in v3, and in a seat's turn in the version that the bridge gives. `-` is standard
+input. Each run makes a new key and prints it on standard error before the write is sent, so
+that it is known also where the run is stopped: the same command with `--key` asks for the
+same write. The command waits `limit_s` of its own host.
 
 ## Review receipt
 
@@ -895,6 +921,8 @@ comes first and refuses both refs, or follows both.
   `STATE/N.refs.unread` and starts a new one. If a landing may still be under way,
   it refuses and names the process. It cannot see a fence or an owner's merge that
   was accepted and has not ended: see that no push runs before you renew.
+  The file stays in place until the new identity is stored. If `renew` is
+  interrupted, run it again.
 - **Renewal:** `renew N` and the check of an attempt take turns. An attempt that
   the hook has not accepted yet is then refused, because it names the old
   identity. One that it has accepted can still commit, and Git cannot be told
@@ -1029,9 +1057,23 @@ phrase; case, accents and line breaks do not count. The newest change stands fir
 
 ```
 hgl-ai issues find WORDS... [--repo R] [--open] [--from D] [--to D] [--limit N] [--after NEXT] [--json]
+hgl-ai issues list --repo R [--open|--closed] [--label L] [--without L] [--from D] [--to D] [--limit N] [--after NEXT] [--json]
+hgl-ai issues show REPO#N [--after NEXT] [--json]
 ```
 
-The command connects with `[hub]` of the host file, and in a seat's turn by the turn's relay.
+Version 2 of the request (hgl-ai#4550) has two more forms, and gives the labels:
+
+- **A list** (`list`) by repository, state and labels, without words. It has no pull request
+  and is in the order of the repositories asked for and then of the numbers, so an issue that
+  changes between two answers is not passed over. The command lists the open issues unless
+  `--closed` is given.
+- **One issue whole** (`show`; `src/adaptor/find/whole.rs`), or one pull request: its text and
+  its comments, oldest first. What one answer does not hold comes in parts by `next`. If a
+  text that was already given, or begun, has changed since, `after` is refused and the reader
+  starts again.
+
+The command sets each line of others' text in and prints nothing of it that steers a terminal.
+It connects with `[hub]` of the host file, and in a seat's turn by the turn's relay.
 The bridge must let the role send `req.forge.find` for that.
 
 - **The copy** is one file for each item, private to the adaptor's user. The folded text is
@@ -1047,6 +1089,8 @@ The bridge must let the role send `req.forge.find` for that.
 - **`as_of`** is now, or the time of the first webhook whose item is still to be read. After a
   start it is the last full read, until the first one of this start has ended. It cannot know of
   a webhook that the forge never sent.
+- **A copy from before version 2** has no labels, so the first start with it fills the copy
+  anew.
 - **While the copy is filled the first time** the answer has `filling: true`, and `as_of` is
   1970, since the copy is complete to no time yet.
 - **Private repositories:** no rule says yet which role may read which repository. So the text
@@ -1058,7 +1102,8 @@ The bridge must let the role send `req.forge.find` for that.
 - **Bounds:** a hit has at most 1000 characters.
 - **Not searched:** the text of reviews and their inline comments.
 
-`filling` and `withheld` are not in `forge-find-result.v1` yet, whose readers ignore them.
+`filling` and `withheld` are in `forge-find-result.v2`. Version 1 gets them too, and its
+readers ignore them.
 
 ```toml
 [forge.find]
@@ -1111,7 +1156,10 @@ on closed items. Open and reopen deliveries include current labels in the
 same batch when the corresponding label subscription is enabled.
 An open item that is read, at the start or later, also states the plain comments
 that it has already, oldest first and before its labels (#4079): each creation
-that is not published yet, and the last edit if that is not. An explicit `read`
+that is not published yet, and the last edit if that is not. An edit in the second of
+the creation shows in no time of the forge, so the text is compared with the last one
+published, by the digest in the creation's receipt (#4633). For a receipt from before
+that, which has no digest, EVT must still hold the creation. An explicit `read`
 repeats none. A reopening webhook does the same when the
 corresponding comment subscription is enabled. If it cannot read them, the
 item is read again. A comment that was deleted while the adaptor was down gets no
@@ -1199,6 +1247,6 @@ remain on #2392.
 `--features integration` the integration binary also tests the HTTP transport
 on loopback and runs the program against JetStream and a loopback API
 fixture, including restart and redelivery, and a worker's issue search and new issue
-as its bridge asks for them. The receiver tests start a real Forgejo
+as its bridge asks for them, and a triage seat's list, `show` and `close`. The receiver tests start a real Forgejo
 with a protected `main` and play the lander. The release test binaries embed
 the contract fixtures and hub layout for use outside a checkout.

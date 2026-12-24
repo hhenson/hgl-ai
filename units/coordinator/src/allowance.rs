@@ -168,12 +168,18 @@ pub(crate) async fn signed_out(hub: &dyn Hub) -> Result<BTreeSet<Login>> {
     Ok(Known::read(hub).await?.0.signed_out())
 }
 
+/// Whether this turn is over and its allowance ran out. The bridge states it as
+/// `ended`: only an outcome `failed` has the phase of that name.
+pub(crate) fn spent_by(turn: &serde_json::Value) -> bool {
+    matches!(turn["phase"].as_str(), Some("ended" | "failed")) && turn["outcome"] == "quota"
+}
+
 /// Record that this turn of any seat ended on a spent allowance, if it did.
 pub(crate) async fn ran_out(hub: &dyn Hub, turn: &serde_json::Value) -> Result<()> {
     let (Some(login), Some(ended)) = (turn["account"].as_str(), turn["ended_at"].as_str()) else {
         return Ok(());
     };
-    if turn["phase"] != "failed" || turn["outcome"] != "quota" || parse_stamp(ended).is_none() {
+    if !spent_by(turn) || parse_stamp(ended).is_none() {
         return Ok(());
     }
     update(hub, |known| {

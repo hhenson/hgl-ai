@@ -14,7 +14,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Duration;
 use hgl_ai_kit::{Clock, ScriptedClock, Time};
 use hgl_ai_release::{
-    git::{Git, Remote},
+    git::{Git, Refused, Remote},
     github::{
         app::Rights,
         http::{Method, Reply, Request, Transport},
@@ -36,6 +36,9 @@ pub trait Store: Send {
     /// Merge `head` into `main`, and give the new commit.
     fn merge(&mut self, head: &str) -> String;
     fn tree(&self, commit: &str) -> String;
+    fn parents(&self, _commit: &str) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Commits as a graph alone.
@@ -105,6 +108,10 @@ impl Store for Memory {
         let own = || format!("ee{}", &commit[2..]);
         self.trees.get(commit).cloned().unwrap_or_else(own)
     }
+
+    fn parents(&self, commit: &str) -> Vec<String> {
+        self.parents.get(commit).cloned().unwrap_or_default()
+    }
 }
 
 pub struct Pull {
@@ -145,6 +152,12 @@ pub struct State<S> {
     pub lose: Option<usize>,
     /// An answer in place of the next one.
     pub next: Option<Reply>,
+    /// How often a read of this path still answers 404 once there is something.
+    pub unseen: BTreeMap<String, usize>,
+    /// Whether a push of a commit that `main` has needs the right to workflows too.
+    pub guarded: bool,
+    /// A token makes a tag whatever its rights are.
+    pub loose: bool,
     /// A sync commit gets a tree of its own, as a fault of the unit would give it.
     pub another_tree: bool,
 }
@@ -227,6 +240,9 @@ impl<S: Store> GitHub<S> {
             annotated: BTreeMap::new(),
             lose: None,
             next: None,
+            unseen: BTreeMap::new(),
+            guarded: true,
+            loose: false,
             another_tree: false,
         };
         Self {
@@ -309,12 +325,21 @@ impl<S: Store> GitHub<S> {
             _ => "contents",
         };
         let may = if write { "write" } else { "read" };
-        if of != "metadata" && !self.may(authorization, repo, of, may) {
+        let loose = write && path == ["git", "refs"] && self.state().loose;
+        if of != "metadata" && !loose && !self.may(authorization, repo, of, may) {
             return Ok(refuse(403, "Resource not accessible by integration"));
         }
         let reply = self.route(method, repo, path, query, body);
         if write && reply.status < 300 && self.lost() {
             bail!("GitHub's answer broke off");
+        }
+        if !write
+            && reply.status == 200
+            && let Some(n) = self.state().unseen.get_mut(&path.join("/"))
+            && *n > 0
+        {
+            *n -= 1;
+            return Ok(refuse(404, "Not Found"));
         }
         Ok(reply)
     }
@@ -396,6 +421,27 @@ impl<S: Store> GitHub<S> {
         tags.chain(started).enumerate().map(run).collect()
     }
 
+    /// One page of a list, and where the next one is.
+    fn part(
+        &self,
+        repo: &str,
+        what: &str,
+        all: &[Value],
+        asked: &dyn Fn(&str) -> Option<String>,
+    ) -> Reply {
+        let size: usize = asked("per_page").unwrap().parse().unwrap();
+        let page: usize = asked("page").map_or(1, |p| p.parse().unwrap());
+        let from = (page - 1) * size;
+        let part: Vec<_> = all.iter().skip(from).take(size).cloned().collect();
+        let mut reply = answer(200, json!(part));
+        if from + size < all.len() {
+            let url = format!("{}/repos/{OWNER}/{repo}/{what}?per_page={size}", self.api);
+            let next = format!("<{url}&page={}>; rel=\"next\"", page + 1);
+            reply.links.push(Some(next));
+        }
+        reply
+    }
+
     fn route(
         &self,
         method: &Method,
@@ -430,9 +476,15 @@ impl<S: Store> GitHub<S> {
                 None => none(),
             },
             ("GET", ["git", "commits", id]) => {
-                let tree = self.state().store.tree(id);
+                let state = self.state();
+                let tree = json!({ "sha": state.store.tree(id) });
+                let parents = state.store.parents(id).into_iter();
+                let parents: Vec<_> = parents.map(|p| json!({ "sha": p })).collect();
                 let at = json!({ "date": "2026-12-01T10:00:00Z" });
-                answer(200, json!({ "tree": { "sha": tree }, "committer": at }))
+                answer(
+                    200,
+                    json!({ "tree": tree, "parents": parents, "committer": at }),
+                )
             }
             ("POST", ["git", "refs"]) => {
                 self.state().store.set(&word("ref"), Some(&word("sha")));
@@ -440,7 +492,13 @@ impl<S: Store> GitHub<S> {
             }
             ("DELETE", ["git", "refs", name @ ..]) => {
                 let name = format!("refs/{}", name.join("/"));
-                self.state().store.set(&name, None);
+                let mut state = self.state();
+                let at = state.store.refs().remove(&name);
+                // The pull request of a branch that is gone is closed.
+                for pull in &mut state.pulls {
+                    pull.open &= Some(&pull.head) != at.as_ref();
+                }
+                state.store.set(&name, None);
                 answer(204, Value::Null)
             }
             ("GET", ["tags"]) => {
@@ -449,17 +507,7 @@ impl<S: Store> GitHub<S> {
                     .keys()
                     .filter_map(|name| name.strip_prefix("refs/tags/"));
                 let tags: Vec<_> = tags.map(|name| json!({ "name": name })).collect();
-                let size: usize = asked("per_page").unwrap().parse().unwrap();
-                let page: usize = asked("page").map_or(1, |p| p.parse().unwrap());
-                let from = (page - 1) * size;
-                let part: Vec<_> = tags.iter().skip(from).take(size).cloned().collect();
-                let mut reply = answer(200, json!(part));
-                if from + size < tags.len() {
-                    let url = format!("{}/repos/{OWNER}/{repo}/tags?per_page={size}", self.api);
-                    let next = format!("<{url}&page={}>; rel=\"next\"", page + 1);
-                    reply.links.push(Some(next));
-                }
-                reply
+                self.part(repo, "tags", &tags, &asked)
             }
             ("GET", ["compare", range]) => {
                 let (main, commit) = range.split_once("...").unwrap();
@@ -503,9 +551,14 @@ impl<S: Store> GitHub<S> {
                 answer(200, json!({ "total_count": 1, "check_runs": runs }))
             }
             ("GET", ["releases", "tags", tag]) => match self.state().pages.get(*tag) {
-                Some(page) => answer(200, page.clone()),
-                None => none(),
+                // It has no draft.
+                Some(page) if page["draft"] != true => answer(200, page.clone()),
+                _ => none(),
             },
+            ("GET", ["releases"]) => {
+                let pages: Vec<_> = self.state().pages.clone().into_values().collect();
+                self.part(repo, "releases", &pages, &asked)
+            }
             ("POST", ["releases"]) => {
                 let mut state = self.state();
                 let mut page = body.clone();
@@ -644,13 +697,19 @@ impl Git for GitHub {
         assert_eq!(remote.url, format!("{WEB}/{OWNER}/{repo}.git"));
         self.state().calls.push(format!("push {name}"));
         let who = remote.authorization.as_deref().unwrap();
-        let workflow = self.state().store.workflows.contains(commit);
+        let workflow = {
+            let state = self.state();
+            let main = state.store.refs().remove("refs/heads/main");
+            let known = main.and_then(|main| state.store.holds(&main, commit)) == Some(true);
+            state.store.workflows.contains(commit) && (state.guarded || !known)
+        };
         let may = self.may(who, repo, "contents", "write")
             && (!workflow || self.may(who, repo, "workflows", "write"));
-        ensure!(
-            may,
-            "git push failed: [remote rejected] (refusing to allow a GitHub App)"
-        );
+        if !may {
+            let why = "[remote rejected] (refusing to allow a GitHub App to create or update \
+                       workflow `.github/workflows/a.yml` without `workflows` permission)";
+            return Err(Refused(why.into()).into());
+        }
         {
             let mut state = self.state();
             let closed = name == "refs/heads/main" && !state.rules.is_empty() && !state.bypass;

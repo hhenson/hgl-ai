@@ -20,8 +20,10 @@ use hgl_ai_kit::{
 use hgl_ai_release::{
     List,
     figures::Live,
+    installed::Installed,
     prepare::{Preparer, Started},
-    run,
+    revoked::Rules,
+    run, schema,
     sources::{Extra, Foreign, Forge, Github, Landing, Pin, Seen, Tagged},
     sync::Syncer,
 };
@@ -49,6 +51,8 @@ struct Repo {
     own: Option<String>,
     /// Where GitHub's `main` is, of what changes there first.
     first: Option<String>,
+    /// When that commit was made. `None`: long ago.
+    own_at: Option<Time>,
     /// Why a sync of this repository fails, while it does.
     down: Option<String>,
 }
@@ -82,6 +86,7 @@ impl World {
         let landing = Landing {
             commit: commit.clone(),
             tree: format!("{:040x}", 0xa000_0000 + state.count),
+            second: None,
             subject: subject.into(),
         };
         let line = &mut state.repos.entry(repo.into()).or_default().line;
@@ -96,6 +101,13 @@ impl World {
             pins,
         });
         commit
+    }
+
+    /// The last landing is a merge of `head`.
+    pub fn merged(&self, repo: &str, head: &str) {
+        let mut state = self.lock();
+        let line = &mut state.repos.get_mut(repo).unwrap().line;
+        line.last_mut().unwrap().landing.second = Some(head.into());
     }
 
     /// Give the last landing a submodule.
@@ -116,7 +128,13 @@ impl World {
         let on = repo.line.iter().find(|c| c.landing.commit == commit);
         let tree = on.unwrap().landing.tree.clone();
         let commit = commit.into();
-        repo.public.insert(tag.into(), Tagged { commit, tree, at });
+        let tagged = Tagged {
+            commit,
+            tree,
+            at,
+            parents: Vec::new(),
+        };
+        repo.public.insert(tag.into(), tagged);
     }
 
     /// The forge never had the commit.
@@ -132,6 +150,23 @@ impl World {
         let mut state = self.lock();
         let public = &mut state.repos.get_mut(repo).unwrap().public;
         public.get_mut(tag).unwrap().commit = "f".repeat(40);
+    }
+
+    /// The commit that the tag is on names these parents.
+    pub fn parents(&self, repo: &str, tag: &str, parents: &[&str]) {
+        let mut state = self.lock();
+        let public = &mut state.repos.get_mut(repo).unwrap().public;
+        let parents = parents.iter().map(|p| (*p).to_owned()).collect();
+        public.get_mut(tag).unwrap().parents = parents;
+    }
+
+    /// The last landing has the tree of `of`, as a revert to it has.
+    pub fn like(&self, repo: &str, of: &str) {
+        let mut state = self.lock();
+        let line = &mut state.repos.get_mut(repo).unwrap().line;
+        let tree = line.iter().find(|c| c.landing.commit == of);
+        let tree = tree.unwrap().landing.tree.clone();
+        line.last_mut().unwrap().landing.tree = tree;
     }
 
     /// The forge gets the tag: the release is out.
@@ -163,6 +198,11 @@ impl World {
         let mut state = self.lock();
         let repo = state.repos.get_mut(repo).unwrap();
         repo.own = commit.map(str::to_owned);
+    }
+
+    /// The time of that commit.
+    pub fn own_at(&self, repo: &str, at: Time) {
+        self.lock().repos.get_mut(repo).unwrap().own_at = Some(at);
     }
 
     /// GitHub's `main` of what changes there first is at a new commit.
@@ -297,12 +337,15 @@ impl Github for World {
     async fn on_main(&self, repo: &str, commit: &str) -> anyhow::Result<bool> {
         self.of(repo, |r| r.pushed.contains(commit))
     }
+    async fn is_synced(&self, repo: &str, main: &str) -> anyhow::Result<bool> {
+        self.on_main(repo, main).await
+    }
     async fn bring_up(&self, repo: &str, main: &str, _: &str) -> anyhow::Result<String> {
         self.up(repo)?;
         let mut state = self.lock();
         let of = state.repos.get_mut(repo).unwrap();
         if let Some(commit) = of.own.clone() {
-            let at = Time::UNIX_EPOCH;
+            let at = of.own_at.unwrap_or(Time::UNIX_EPOCH);
             return Err(Foreign { commit, at }.into());
         }
         let line = of.line.iter().map(|c| c.landing.commit.clone());
@@ -319,21 +362,100 @@ impl Github for World {
 
 /// The forge adaptor: it makes one issue for a key, as `req.forge.write.v2` says.
 #[derive(Clone, Default)]
-pub struct Issues(Arc<Mutex<Vec<Value>>>);
+pub struct Issues(Arc<Mutex<Vec<Value>>>, Arc<Mutex<Vec<Value>>>);
 
 impl Issues {
     pub fn all(&self) -> Vec<Value> {
         self.0.lock().unwrap().clone()
     }
+
+    /// The comments, each as it was asked.
+    pub fn comments(&self) -> Vec<Value> {
+        self.1.lock().unwrap().clone()
+    }
 }
 
-struct Adaptor(Issues, Option<String>);
+/// What `req.forge.read` answers from: the open issues with their labels, and the statuses
+/// of each commit.
+#[derive(Default)]
+pub struct Board {
+    pub open: BTreeMap<u64, (String, Vec<String>)>,
+    /// Each as the contract has it, by commit.
+    pub statuses: BTreeMap<String, Vec<Value>>,
+    /// The statuses cannot be read, while this holds.
+    pub no_statuses: bool,
+    /// No comment is answered with what came of it, while this holds.
+    pub no_comments: bool,
+    /// Every comment is refused with this reason, while there is one.
+    pub refuses_comments: Option<String>,
+    /// The forge declines a new comment, while this holds.
+    pub declines_comments: bool,
+    /// An issue is filed and the reply is lost, while this holds.
+    pub no_number: bool,
+    /// The labels that the repository does not have.
+    pub no_label: Vec<String>,
+}
+
+struct Adaptor(Issues, Option<String>, Arc<Mutex<Board>>);
+
+impl Adaptor {
+    fn read(&self, body: &Value) -> Reply {
+        let board = self.2.lock().unwrap();
+        let mut value = json!({ "repo": body["repo"], "as_of": "20261224T060000Z" });
+        if body["op"] == "commit_statuses" && board.no_statuses {
+            return Reply::refused("the forge did not answer");
+        }
+        if body["op"] == "commit_statuses" {
+            let commit = body["commit"].as_str().unwrap();
+            value["commit"] = json!(commit);
+            value["statuses"] = json!(board.statuses.get(commit).cloned().unwrap_or_default());
+            return Reply::value(value);
+        }
+        let label = body["label"].as_str().unwrap();
+        if board.no_label.iter().any(|l| l == label) {
+            return Reply::refused(format!("the repository has no label {label}"));
+        }
+        let open = board.open.iter();
+        let open = open.filter(|(_, (_, labels))| labels.iter().any(|l| l == label));
+        let row = |(n, (title, labels)): (&u64, &(String, Vec<String>))| {
+            json!({
+                "issue": n, "title": title, "labels": labels,
+                "updated_at": "20261224T041000Z",
+            })
+        };
+        value["label"] = json!(label);
+        value["issues"] = open.map(row).collect();
+        Reply::value(value)
+    }
+}
 
 #[async_trait]
 impl Unit for Adaptor {
     async fn request(&self, _ctx: &Ctx, msg: &Message) -> Reply {
         if let Some(why) = &self.1 {
             return Reply::refused(why.clone());
+        }
+        if msg.env.kind == "req.forge.read" {
+            return self.read(&msg.body);
+        }
+        if msg.body["op"] == "post_comment" {
+            let board = self.2.lock().unwrap();
+            if board.no_comments {
+                return Reply::accepted();
+            }
+            if let Some(why) = &board.refuses_comments {
+                return Reply::refused(why.clone());
+            }
+            let outcome = match board.declines_comments {
+                true => "declined",
+                false => "posted",
+            };
+            if outcome == "posted" {
+                self.0.1.lock().unwrap().push(msg.body.clone());
+            }
+            return Reply::value(json!({
+                "op": "post_comment", "key": msg.body["key"], "outcome": outcome,
+            }));
         }
         let mut issues = self.0.0.lock().unwrap();
         let known = issues.iter().position(|i| i["key"] == msg.body["key"]);
@@ -344,10 +466,77 @@ impl Unit for Adaptor {
         if msg.env.v != 2 || issues[at] != msg.body {
             return Reply::refused("the key names another write");
         }
+        if self.2.lock().unwrap().no_number {
+            return Reply::accepted();
+        }
         Reply::value(json!({
             "op": "create_issue", "key": msg.body["key"], "number": 800 + at,
             "created": known.is_none(),
         }))
+    }
+}
+
+/// What the coordinator says to a new request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Says {
+    Asked,
+    NotYet,
+    Refused,
+    /// It is a version that does not serve the request.
+    NotServed,
+}
+
+/// The coordinator, as far as `req.coordinator.review` goes: an id gets its first answer
+/// again, unless the kit refused it.
+#[derive(Clone)]
+pub struct Reviews {
+    pub says: Arc<Mutex<Says>>,
+    /// Each request that was taken: its id, its `about` and its body.
+    taken: Arc<Mutex<Vec<(String, Value, Value)>>>,
+    /// What each id was answered.
+    answers: Arc<Mutex<BTreeMap<String, Reply>>>,
+}
+
+impl Reviews {
+    pub fn taken(&self) -> Vec<(String, Value, Value)> {
+        self.taken.lock().unwrap().clone()
+    }
+
+    pub fn say(&self, says: Says) {
+        *self.says.lock().unwrap() = says;
+    }
+}
+
+#[async_trait]
+impl Unit for Reviews {
+    async fn request(&self, _ctx: &Ctx, msg: &Message) -> Reply {
+        let says = *self.says.lock().unwrap();
+        if says == Says::NotServed {
+            return Reply::refused("req.coordinator.review does not match a contract here");
+        }
+        let body = &msg.body;
+        assert!(schema::accepts("req.coordinator.review.v1", body), "{body}");
+        let about = json!(msg.env.about);
+        let mut answers = self.answers.lock().unwrap();
+        if let Some(first) = answers.get(&msg.env.id) {
+            return first.clone();
+        }
+        let mut taken = self.taken.lock().unwrap();
+        taken.push((msg.env.id.clone(), about, body.clone()));
+        let refused = |why: &str, again: bool| Reply {
+            value: Some(json!({ "again": again })),
+            ..Reply::refused(why)
+        };
+        let answer = match says {
+            Says::Asked => Reply {
+                value: Some(json!({ "id": format!("review-{}", taken.len()) })),
+                ..Reply::accepted()
+            },
+            Says::NotYet => refused("no reviewer is free", true),
+            _ => refused("the writers of the pull request are not known", false),
+        };
+        answers.insert(msg.env.id.clone(), answer.clone());
+        answer
     }
 }
 
@@ -356,7 +545,9 @@ pub struct Bench {
     pub clock: ScriptedClock,
     pub world: World,
     pub issues: Issues,
+    pub board: Arc<Mutex<Board>>,
     pub list: Arc<List>,
+    pub reviews: Reviews,
     dir: OwnedDir,
 }
 
@@ -379,10 +570,17 @@ impl Bench {
             clock,
             world: World::default(),
             issues: Issues::default(),
+            board: Arc::default(),
             list: Arc::new(list),
+            reviews: Reviews {
+                says: Arc::new(Mutex::new(Says::Asked)),
+                taken: Arc::default(),
+                answers: Arc::default(),
+            },
             dir: OwnedDir::new("release-prepare").unwrap(),
         };
         bench.settings("");
+        bench.revoked("");
         bench
     }
 
@@ -393,8 +591,22 @@ impl Bench {
     /// `[release.prepare]` with every release served, and `more`.
     pub fn settings(&self, more: &str) {
         let served: Vec<_> = self.list.releases.iter().map(|r| r.repo.clone()).collect();
-        let text = format!("[release.prepare]\nserves = {served:?}\n{more}\n");
+        let landing = self.landing();
+        let text = format!(
+            "[release]\nlanding = {landing:?}\n[release.prepare]\nserves = {served:?}\n{more}\n"
+        );
         fs::write(self.file(), text).unwrap();
+    }
+
+    /// The lander's settings.
+    pub fn landing(&self) -> PathBuf {
+        self.dir.path().join("landing.toml")
+    }
+
+    /// The lander's settings with these rows of `landing.revoked`.
+    pub fn revoked(&self, rows: &str) {
+        let text = format!("[github.gate]\n[landing]\noverriders = []\nrevoked = [{rows}]\n");
+        fs::write(self.landing(), text).unwrap();
     }
 
     pub fn now(&self) -> Time {
@@ -417,6 +629,7 @@ impl Bench {
             Arc::new(Live::new(Some(self.file()))),
             Arc::new(self.world.clone()),
             Arc::new(self.world.clone()),
+            Rules::new(Some(self.file())),
         )
     }
 
@@ -431,6 +644,10 @@ impl Bench {
         )
     }
 
+    pub fn installed(&self) -> Installed {
+        Installed::new(Some(self.file()))
+    }
+
     /// `[release.sync]` alone, with these repositories and `more`.
     pub fn sync_settings(&self, serves: &[&str], more: &str) {
         let text = format!("[release.sync]\nserves = {serves:?}\n{more}\n");
@@ -439,12 +656,20 @@ impl Bench {
 
     /// Serve the forge adaptor; with `refuses` it refuses every write.
     pub async fn adaptor(&self, refuses: Option<&str>) -> Running {
-        let unit = Adaptor(self.issues.clone(), refuses.map(str::to_owned));
+        let refuses = refuses.map(str::to_owned);
+        let unit = Adaptor(self.issues.clone(), refuses, self.board.clone());
         let hub = Arc::new(self.bus.connect("forge"));
         Service::new("forge", "0.1.0", hub)
             .start(unit)
             .await
             .unwrap()
+    }
+
+    /// Serve the coordinator.
+    pub async fn coordinator(&self) -> Running {
+        let hub = Arc::new(self.bus.connect("coordinator"));
+        let service = Service::new("coordinator", "0.1.0", hub);
+        service.start(self.reviews.clone()).await.unwrap()
     }
 
     /// The operator's `prepare REPO`, and the run as far as it goes.

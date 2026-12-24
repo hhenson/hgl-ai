@@ -13,13 +13,25 @@ use hgl_ai_kit::{
 use serde_json::{Value, json};
 
 use super::{Client, Method, Put, Session, Step, app::Rights};
-use crate::redact::line;
+use crate::{git::Refused, redact::line};
 
 const WORKFLOW: &str = "hgl-ai-proof.yml";
 
 /// To open the pull request that `tap` merges. In the tap a workflow opens it, so no step
 /// of the unit has this right.
 const OPEN: &[(&str, &str)] = &[("contents", "read"), ("pull_requests", "write")];
+
+/// The rights of `branch` and `tag` without the one that they are given on a guess.
+const ALONE: &[(&str, &str)] = &[("contents", "write")];
+
+/// What the proof makes beside `main`, each with the stamp of the run after it.
+const BRANCH: &str = "release/proof";
+const TAG: &str = "proof";
+/// Like [`TAG`], but no tag that starts the workflow.
+const TAG_NARROW: &str = "narrow";
+const BRANCH_ALONE: &str = "release/alone";
+const TAG_ALONE: &str = "alone";
+const BRANCH_TAP: &str = "proof-tap";
 
 /// What came of one part.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,6 +109,20 @@ impl Proof<'_> {
         self.client.step(self.repo, step).await
     }
 
+    /// The name of this run for one of the names above.
+    fn named(&self, what: &str) -> String {
+        format!("{what}-{}", self.stamp)
+    }
+
+    /// Every ref that a run makes beside `main`.
+    fn refs(&self) -> Vec<String> {
+        let branches = [BRANCH, BRANCH_ALONE, BRANCH_TAP].map(|b| ("heads", b));
+        let tags = [TAG, TAG_ALONE, TAG_NARROW].map(|t| ("tags", t));
+        let refs = branches.into_iter().chain(tags);
+        refs.map(|(kind, what)| format!("{kind}/{}", self.named(what)))
+            .collect()
+    }
+
     async fn rights(&self) -> Result<((), String)> {
         let held = self.client.installed(self.repo).await?.permissions;
         let needed = needed();
@@ -117,7 +143,12 @@ impl Proof<'_> {
         let more: Vec<_> = more.map(|(name, may)| format!("{name} {may}")).collect();
         let more = match more.is_empty() {
             true => "and nothing more".into(),
-            false => format!("and more than the unit uses: {}", list(more)),
+            false => {
+                // GitHub gave their names.
+                let figures = self.client.figures.now(&self.client.list);
+                let more = super::shown(&list(more), &figures);
+                format!("and more than the unit uses: {more}")
+            }
         };
         let all = needed.iter().map(|(name, may)| format!("{name} {may}"));
         Ok(((), format!("the App has {}, {more}", list(all.collect()))))
@@ -144,7 +175,7 @@ impl Proof<'_> {
     /// A token has no more than its step: that of `read` makes no tag.
     async fn narrow(&self, main: &str) -> Result<((), String)> {
         let read = self.step(Step::Read).await?;
-        let name = format!("refs/tags/narrow-{}", self.stamp);
+        let name = format!("refs/tags/{}", self.named(TAG_NARROW));
         let url = read.url(&["git", "refs"], &[])?;
         let body = json!({ "ref": name, "sha": main });
         let reply = read.send(Method::POST, &url, Some(&body)).await?;
@@ -205,7 +236,7 @@ impl Proof<'_> {
     }
 
     async fn branch(&self, commit: &str) -> Result<(String, String)> {
-        let name = format!("release/proof-{}", self.stamp);
+        let name = self.named(BRANCH);
         let branch = self.step(Step::Branch).await?;
         branch.put(&format!("heads/{name}"), commit, None).await?;
         let text = format!("{name} is at {commit}");
@@ -238,7 +269,7 @@ impl Proof<'_> {
     }
 
     async fn tag(&self, commit: &str) -> Result<(String, String)> {
-        let name = format!("proof-{}", self.stamp);
+        let name = self.named(TAG);
         let whole = format!("tags/{name}");
         let tag = self.step(Step::Tag).await?;
         tag.put(&whole, commit, None).await?;
@@ -270,8 +301,32 @@ impl Proof<'_> {
         Ok(((), format!("{tag} has a release page")))
     }
 
-    async fn tap(&self, main: &str) -> Result<(String, String)> {
-        let name = format!("proof-tap-{}", self.stamp);
+    /// Whether `step`, which puts `name` on a commit that `main` has, needs `workflows write`:
+    /// the same push without it. Either answer is a proof; which one it was, the text says.
+    async fn alone(&self, step: Step, name: &str, commit: &str) -> Result<((), String)> {
+        let word = "a push with `contents write` alone";
+        let alone = self.client.apart(self.repo, word, ALONE).await?;
+        let step = step.word();
+        match alone.put(name, commit, None).await {
+            Ok(_) => Ok((
+                (),
+                format!("{word} was taken: `{step}` does not need `workflows write`"),
+            )),
+            // GitHub names the right that is missing. Any other failure says nothing of it.
+            Err(e) => match e.downcast_ref::<Refused>() {
+                Some(refused) if refused.0.contains("workflow") => {
+                    let why = super::shown(&refused.to_string(), &alone.figures);
+                    let text =
+                        format!("{word} was refused: `{step}` needs `workflows write` ({why})");
+                    Ok(((), text))
+                }
+                _ => Err(e),
+            },
+        }
+    }
+
+    async fn tap(&self, main: &str) -> Result<((), String)> {
+        let name = self.named(BRANCH_TAP);
         let tap = self.step(Step::Tap).await?;
         let files = [("proof.txt", &*format!("{}\n", self.stamp))];
         let git = &self.client.git;
@@ -286,7 +341,7 @@ impl Proof<'_> {
         let number = number.context("GitHub gave a pull request without a number")?;
         tap.checks(&head).await?;
         tap.merge(number, &head).await?;
-        Ok((name, format!("pull request {number} was merged at {head}")))
+        Ok(((), format!("pull request {number} was merged at {head}")))
     }
 
     async fn issue(&self) -> Result<((), String)> {
@@ -304,35 +359,56 @@ impl Proof<'_> {
         Ok(((), format!("issue {number} was opened and closed")))
     }
 
-    /// Take away what the proof made beside `main`. What is not there is gone.
-    async fn clean(&self, tag: Option<&str>, branches: &[String]) -> Result<((), String)> {
-        let page = self.step(Step::Page).await?;
-        if let Some(tag) = tag
-            && let Some(made) = page.get(&["releases", "tags", tag], &[]).await?
-        {
-            let id = made["id"].as_u64().context("a release page has no id")?;
-            page.write(Method::DELETE, &["releases", &id.to_string()], &Value::Null)
-                .await?;
+    /// Take away what the proof may have made beside `main`, by the names that it uses: also
+    /// what a part made that then failed. What is not there is gone, and one that cannot be
+    /// taken away does not keep the others.
+    async fn clean(&self) -> Result<((), String)> {
+        let mut left = Vec::new();
+        if let Err(e) = self.clean_page().await {
+            left.push(format!("the release page may be left: {e:#}"));
         }
-        let tags = self.step(Step::Tag).await?;
-        let names = branches.iter().map(|b| format!("heads/{b}"));
-        let names: Vec<_> = names.chain(tag.map(|t| format!("tags/{t}"))).collect();
-        for name in &names {
-            if tags.at(name).await?.is_some() {
-                let path = [&["git", "refs"][..], &super::ref_parts(name)?].concat();
-                tags.write(Method::DELETE, &path, &Value::Null).await?;
+        match self.step(Step::Tag).await {
+            Ok(tags) => {
+                for name in self.refs() {
+                    if let Err(e) = Self::clean_ref(&tags, &name).await {
+                        left.push(format!("{name} may be left: {e:#}"));
+                    }
+                }
+            }
+            Err(e) => {
+                left.push(format!("{} may be left: {e:#}", self.refs().join(", ")));
             }
         }
-        Ok(((), "the branches, the tag and its page are gone".into()))
+        ensure!(left.is_empty(), "{}", left.join("; "));
+        Ok(((), "the branches, the tags and the page are gone".into()))
+    }
+
+    async fn clean_page(&self) -> Result<()> {
+        let page = self.step(Step::Page).await?;
+        let tag = self.named(TAG);
+        let Some(made) = page.get(&["releases", "tags", &tag], &[]).await? else {
+            return Ok(());
+        };
+        let id = made["id"].as_u64().context("a release page has no id")?;
+        let path = ["releases", &id.to_string()];
+        page.write(Method::DELETE, &path, &Value::Null).await?;
+        Ok(())
+    }
+
+    async fn clean_ref(tags: &Session<'_>, name: &str) -> Result<()> {
+        if tags.at(name).await?.is_some() {
+            let path = [&["git", "refs"][..], &super::ref_parts(name)?].concat();
+            tags.write(Method::DELETE, &path, &Value::Null).await?;
+        }
+        Ok(())
     }
 
     async fn run(&mut self) {
         let end = self.rights().await;
         self.note("rights", end);
         let end = self.read().await;
-        let after_read = [
-            "narrow",
-            "sync",
+        // The parts that need the commit of `sync`.
+        let after_sync = [
             "bypass",
             "branch",
             "start",
@@ -340,17 +416,19 @@ impl Proof<'_> {
             "tag",
             "tag starts",
             "page",
+            "branch alone",
+            "tag alone",
             "tap",
-            "issue",
         ];
         let Some(main) = self.note("read", end) else {
-            return self.open(&after_read, "`read` failed");
+            let why = "`read` failed";
+            self.open(&["narrow", "sync"], why);
+            self.open(&after_sync, why);
+            return self.open(&["issue"], why);
         };
         let end = self.narrow(&main).await;
         self.note("narrow", end);
         let end = self.sync(&main).await;
-        let mut branches = Vec::new();
-        let mut made = None;
         if let Some(commit) = self.note("sync", end) {
             self.bypass().await;
             let end = self.branch(&commit).await;
@@ -363,28 +441,32 @@ impl Proof<'_> {
                         self.note("watch", end);
                     }
                 }
-                branches.push(branch);
             } else {
                 self.open(&["start", "watch"], "`branch` failed");
             }
             let end = self.tag(&commit).await;
-            made = self.note("tag", end);
-            if let Some(tag) = &made {
-                let end = self.tag_starts(tag, &commit).await;
+            if let Some(tag) = self.note("tag", end) {
+                let end = self.tag_starts(&tag, &commit).await;
                 self.note("tag starts", end);
-                let end = self.page(tag, &commit).await;
+                let end = self.page(&tag, &commit).await;
                 self.note("page", end);
             } else {
                 self.open(&["tag starts", "page"], "`tag` failed");
             }
+            let name = format!("heads/{}", self.named(BRANCH_ALONE));
+            let end = self.alone(Step::Branch, &name, &commit).await;
+            self.note("branch alone", end);
+            let name = format!("tags/{}", self.named(TAG_ALONE));
+            let end = self.alone(Step::Tag, &name, &commit).await;
+            self.note("tag alone", end);
             let end = self.tap(&commit).await;
-            branches.extend(self.note("tap", end));
+            self.note("tap", end);
         } else {
-            self.open(&after_read[2..10], "`sync` failed");
+            self.open(&after_sync, "`sync` failed");
         }
         let end = self.issue().await;
         self.note("issue", end);
-        let end = self.clean(made.as_deref(), &branches).await;
+        let end = self.clean().await;
         self.note("clean", end);
     }
 }

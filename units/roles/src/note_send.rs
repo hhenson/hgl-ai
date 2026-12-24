@@ -243,6 +243,8 @@ pub struct Outbox {
 pub struct TurnHandler<'a> {
     pub job: &'a Job,
     pub trees: &'a Trees,
+    /// Where the journal is.
+    pub dir: &'a std::path::Path,
     pub scope: Option<&'a crate::review::Scope>,
     /// The journal as the turn began.
     pub kept: &'a crate::work::WorkRecord,

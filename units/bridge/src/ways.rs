@@ -23,6 +23,8 @@ pub(super) const TREE_REMOVE: &str = "tree-remove";
 pub(super) const TREE_SET_BRANCH: &str = "tree-set-branch";
 pub(super) const TURNS: &str = "turns";
 const ASIDE: &str = "doc.bridge.aside.";
+/// A note's document as it was before the write of an override, by its request.
+const BEFORE: &str = "doc.bridge.before.";
 pub(super) const WAYS: [&str; 7] = [
     DELIVER,
     READY,
@@ -114,8 +116,9 @@ pub(super) enum Release {
     Nothing,
     /// Not known yet, or a send of the ask is being published.
     Later,
-    /// The document without that wait, and the ask's id.
-    Ends(Value, Value),
+    /// The document without that wait, and the wait as it was proven. The work can be
+    /// replaced from here on: [`replies::stands`] is asked right before the write.
+    Ends(Value, replies::Match),
 }
 
 /// Judge the waits of the seat document `name` by the note `msg`, which went to
@@ -127,22 +130,26 @@ pub(super) async fn release(
     msg: &Message,
 ) -> Result<Release> {
     for ask in list(value, "asks") {
-        match replies::prove(bus, value, ask, msg).await {
+        let proven = match replies::prove(bus, value, ask, msg).await {
             Ok(None) => continue,
-            Ok(Some(_)) => {}
+            Ok(Some(proven)) => proven,
             Err(error) => {
                 tracing::warn!("a moved reply to {name} is not proven: {error:#}");
                 return Ok(Release::Later);
             }
-        }
+        };
         let journal = dispatch::journal(bus, name, value).await?;
         if dispatch::publishing(&bus.senders, value, &journal, msg) {
             return Ok(Release::Later);
         }
-        let (mut next, id) = (value.clone(), ask["id"].clone());
+        let mut next = value.clone();
         // The reply is there, so the ask of a turn that still runs is over too.
-        dispatch::retire(&mut next, |a| a["id"] == id);
-        return Ok(Release::Ends(next, id));
+        dispatch::retire(&mut next, |a| a["id"] == ask["id"]);
+        let found = replies::Match {
+            ask: proven,
+            source: name.into(),
+        };
+        return Ok(Release::Ends(next, found));
     }
     Ok(Release::Nothing)
 }
@@ -288,11 +295,25 @@ impl Ways {
                 Err(why) => return refused(why),
             };
             self.bus.check("doc.bridge.note.v1", &next)?;
+            if let Some(doc) = &found.doc {
+                // Every try has the revision that the operator read, so one value.
+                self.keep(&format!("{BEFORE}{request}"), doc.value.clone())
+                    .await?;
+            }
             match self.bus.put(&found.key, next, found.at()).await {
                 // Read again: the revision that the operator named is gone.
                 Err(HubError::Conflict { .. }) | Ok(_) => continue,
                 Err(e) => return Err(e.into()),
             }
+        }
+    }
+
+    /// Write a document once. One that is there is of a try before this.
+    async fn keep(&self, name: &str, value: Value) -> Result<bool> {
+        match self.bus.hub.doc_create(name, value).await {
+            Ok(_) => Ok(true),
+            Err(HubError::Conflict { .. }) => Ok(false),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -409,16 +430,7 @@ impl Ways {
                 extra,
             };
             let name = format!("{ASIDE}{}", found.id);
-            match self
-                .bus
-                .hub
-                .doc_create(&name, serde_json::to_value(aside)?)
-                .await
-            {
-                // From a try before this one: the note is the same.
-                Ok(_) | Err(HubError::Conflict { .. }) => {}
-                Err(e) => return Err(e.into()),
-            }
+            self.keep(&name, serde_json::to_value(aside)?).await?;
             next["end"]["aside"] = json!(found.id);
         }
         push(
@@ -472,6 +484,14 @@ impl Ways {
             }
             _ => {}
         }
+        // Before the move, which would stand with no seat told of it.
+        if let Some(sent) = self.bus.hub.fetch(request).await?
+            && !tells(&sent, id, &to)
+        {
+            return Ok(Err(format!(
+                "the request's id {request} is another message's: ask with a new --id"
+            )));
+        }
         let mut next = found.value()?;
         settle(&mut next, "refused");
         next["seat"] = json!(to);
@@ -498,7 +518,15 @@ impl Ways {
     ) -> Result<Option<WayOutcome>> {
         let request = req.env.id.as_str();
         let doc = found.doc.as_ref().context("no document")?;
-        let (before, after) = change(&doc.value, request, ov.item.at);
+        let after = after(&doc.value, request);
+        let before = match ov.item.at {
+            Some(At::None) => Value::Null,
+            _ => {
+                let kept = self.bus.hub.doc_get(&format!("{BEFORE}{request}")).await?;
+                // A bridge from before this kept none. Then the item names its revision.
+                kept.map_or_else(|| json!(ov.item), |kept| kept.value)
+            }
+        };
         let last = list(&doc.value, "overrides")
             .last()
             .is_some_and(|r| r["request"] == request);
@@ -537,12 +565,6 @@ impl Ways {
                 completion::given_up(&self.bus, (&found.id, msg), seat, request, &ov.reason)
                     .await?;
                 changed.aside = doc.value["end"]["aside"].as_str().map(str::to_owned);
-                if let Some(aside) = &changed.aside {
-                    let kept = self.bus.hub.doc_get(&format!("{ASIDE}{aside}")).await?;
-                    if let Some(was) = kept.as_ref().and_then(|k| k.value.get("document")) {
-                        changed.before = Some(was.clone());
-                    }
-                }
                 done(changed)
             }
             _ => {
@@ -568,9 +590,10 @@ impl Ways {
 
     /// Send the `moved` note, once for the request.
     async fn tell(&self, request: &str, msg: &Message, to: &Value) -> Result<()> {
+        let to: Seat = serde_json::from_value(to.clone())?;
         if let Some(sent) = self.bus.hub.fetch(request).await? {
             ensure!(
-                sent.env.kind == MOVED,
+                tells(&sent, &msg.env.id, &to),
                 "the request's id is another message's"
             );
             return Ok(());
@@ -582,7 +605,6 @@ impl Ways {
             note: Some(msg.env.id.clone()),
             ..Default::default()
         });
-        let to: Seat = serde_json::from_value(to.clone())?;
         self.bus.hub.send_note_to(&to, draft).await?;
         Ok(())
     }
@@ -631,15 +653,7 @@ impl Ways {
     /// [`Ways::release`] in the document of one seat. False: not yet.
     async fn release_at(&self, mark: &str, name: &str, msg: &Message) -> Result<bool> {
         let key = seat::document(name);
-        let marked = async |ask: &Value| match self
-            .bus
-            .hub
-            .doc_create(mark, json!({"ask":ask,"seat":name}))
-            .await
-        {
-            Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
-            Err(e) => Err(e),
-        };
+        let marked = |ask: &Value| self.keep(mark, json!({"ask":ask,"seat":name}));
         if seat::is_bound(name) {
             // Any bridge may write these, at the revision that it read.
             let record = self.bus.bound.open(name);
@@ -649,8 +663,12 @@ impl Ways {
                 match release(&self.bus, &key, &record.value, msg).await? {
                     Release::Nothing => return Ok(true),
                     Release::Later => return Ok(false),
-                    Release::Ends(next, ask) => {
-                        marked(&ask).await?;
+                    Release::Ends(next, found) => {
+                        marked(&found.ask["id"]).await?;
+                        let of = (key.as_str(), &record.value);
+                        if !replies::stands(&self.bus, of, None, msg, &found).await? {
+                            return Ok(false);
+                        }
                         if record.save_if_current(&self.bus, next).await? {
                             return Ok(true);
                         }
@@ -661,12 +679,12 @@ impl Ways {
         let Some(doc) = self.bus.hub.doc_get(&key).await? else {
             return Ok(true);
         };
-        let (next, ask) = match release(&self.bus, &key, &doc.value, msg).await? {
+        let (next, found) = match release(&self.bus, &key, &doc.value, msg).await? {
             Release::Nothing => return Ok(true),
             Release::Later => return Ok(false),
-            Release::Ends(next, ask) => (next, ask),
+            Release::Ends(next, found) => (next, found),
         };
-        marked(&ask).await?;
+        marked(&found.ask["id"]).await?;
         // The bridge that holds the lease is the one writer. It ends the wait as
         // it finds the note moved ([`SeatRt::released`]).
         let now = self.bus.hub.clock().now();
@@ -674,6 +692,9 @@ impl Ways {
             return Ok(false);
         }
         self.bus.check("doc.bridge.seat.v2", &next)?;
+        if !replies::stands(&self.bus, (&key, &doc.value), None, msg, &found).await? {
+            return Ok(false);
+        }
         self.bus.hub.doc_update(&key, next, doc.revision).await?;
         Ok(true)
     }
@@ -701,18 +722,16 @@ impl Ways {
         // What a try cut short did is not known: then a tree that is gone was
         // removed by it.
         let mark = format!("doc.bridge.tree-way.{}", req.env.id);
-        let again = match self
-            .bus
-            .hub
-            .doc_create(&mark, json!({"way":ov.way,"tree":key}))
-            .await
-        {
-            Ok(_) => false,
-            Err(HubError::Conflict { .. }) => true,
-            Err(e) => return Err(e.into()),
-        };
+        let again = !self.keep(&mark, json!({"way":ov.way,"tree":key})).await?;
         let words = match ov.way.as_str() {
-            TREE_REMOVE => vec!["remove", key, "--salvage", "--json"],
+            TREE_REMOVE => match legacy(key) {
+                // It saves the work in every case, and takes no `--salvage`.
+                Some([seat, repo, issue, ""]) => vec!["remove", seat, repo, issue, "--json"],
+                Some([seat, repo, issue, review]) => {
+                    vec!["remove", seat, repo, issue, review, "--json"]
+                }
+                None => vec!["remove", key, "--salvage", "--json"],
+            },
             _ => {
                 let branch = ov.value.as_ref().and_then(Value::as_str);
                 let branch = branch.context("no branch")?;
@@ -779,36 +798,60 @@ impl Ways {
         Ok(None)
     }
 
-    /// Publish the task's writing ends again, each as it is in its document.
+    /// Publish the task's writing ends again, each as it is in its document. A row
+    /// that is not an end of its seat and task is left out, and the record says so.
     async fn turns(&self, ov: &Override) -> Result<Option<WayOutcome>> {
         let task = json!({"repo":ov.item.repo,"issue":ov.item.extra["issue"]});
         let mut found: Vec<(String, String, Value)> = Vec::new();
+        let mut left_out = Vec::new();
         for name in self.bus.hub.doc_keys(seat::SEATS).await? {
-            let of = seat::parts(seat::name_of(&name)).map(|seat| seat::task(&seat));
-            if of.ok().as_ref() != Some(&task) {
+            let Some(seat) = seat::parts(seat::name_of(&name))
+                .ok()
+                .filter(|seat| seat::task(seat) == task)
+            else {
                 continue;
-            }
+            };
             let Some(doc) = self.bus.hub.doc_get(&name).await? else {
                 continue;
             };
+            if doc.value["seat"] != json!(seat)
+                || self.bus.check("doc.bridge.seat.v2", &doc.value).is_err()
+            {
+                left_out.push(name);
+                continue;
+            }
             for turn in list(&doc.value, "turns") {
                 if turn["body"]["can_write"] != true {
                     continue;
                 }
-                for part in [Some(turn), turn["owed"].get("done")].into_iter().flatten() {
+                let at = turn["body"]["started_at"].as_str().unwrap_or_default();
+                for (part, done) in [(Some(turn), false), (turn["owed"].get("done"), true)] {
+                    let Some(part) = part else { continue };
                     let id = part["id"].as_str().context("no end id")?;
-                    let at = turn["body"]["started_at"].as_str().unwrap_or_default();
-                    self.bus.check("evt.bridge.turn.v2", &part["body"])?;
-                    found.push((at.into(), id.into(), part["body"].clone()));
+                    if is_end(&seat, turn, &part["body"], done) {
+                        found.push((at.into(), id.into(), part["body"].clone()));
+                    } else {
+                        left_out.push(format!("{id} of {name}"));
+                    }
                 }
             }
         }
+        if !left_out.is_empty() {
+            tracing::warn!(
+                "no ends of {task}, so not published: {}",
+                left_out.join(", ")
+            );
+        }
         if found.is_empty() {
-            return refused(format!(
+            let mut why = format!(
                 "no worker or topic of {}#{} has the end of a turn that could write",
                 ov.item.repo.as_deref().unwrap_or_default(),
                 task["issue"]
-            ));
+            );
+            if !left_out.is_empty() {
+                why += &format!("; not of that seat and task: {}", left_out.join(", "));
+            }
+            return refused(why);
         }
         // Stable: a round end that was paid follows the end that owed it.
         found.sort_by(|a, b| a.0.cmp(&b.0));
@@ -818,55 +861,73 @@ impl Ways {
             self.bus.hub.publish(draft).await?;
             ids.push(id);
         }
+        let mut after = json!({"task":task,"published":ids});
+        if !left_out.is_empty() {
+            after["left_out"] = json!(left_out);
+        }
         done(Changed {
             before: Some(json!({"task":task})),
-            after: Some(json!({"task":task,"published":ids})),
+            after: Some(after),
             ..Default::default()
         })
     }
 }
 
-/// A note's document before and after the write of `request`, which later
-/// writes may have followed.
-fn change(now: &Value, request: &str, at: Option<At>) -> (Value, Value) {
-    let through = |value: &mut Value, field: &str, own: bool| {
-        let rows = list(value, field);
-        let Some(i) = rows.iter().position(|r| r["request"] == request) else {
-            return;
-        };
-        let kept = rows[..i + usize::from(own)].to_vec();
-        if kept.is_empty() {
-            value.as_object_mut().unwrap().remove(field);
-        } else {
-            value[field] = json!(kept);
+/// Whether `sent` is the notice that the note `id` was moved to `to`.
+fn tells(sent: &Message, id: &str, to: &Seat) -> bool {
+    let of = sent.env.about.as_ref().and_then(|a| a.note.as_deref());
+    sent.env.kind == MOVED && of == Some(id) && sent.env.recipient().as_ref() == Some(to)
+}
+
+/// The words of tree's command for a tree that v2 made, by its key
+/// `<host>.<seat>.<repo>-<issue>[-review]`: the seat, the repository, the issue and
+/// `--review` or nothing. A host and a seat hold no dot. None: it is no such key.
+fn legacy(key: &str) -> Option<[&str; 4]> {
+    if key.contains('=') {
+        return None;
+    }
+    let (_, rest) = key.split_once('.')?;
+    let (seat, task) = rest.split_once('.')?;
+    let (task, review) = match task.strip_suffix("-review") {
+        Some(task) => (task, "--review"),
+        None => (task, ""),
+    };
+    let (repo, issue) = task.rsplit_once('-')?;
+    Some([seat, repo, issue, review])
+}
+
+/// Whether `body` is the end of a turn of `seat`, or, where `done`, says that the
+/// round end which the end `turn` owed is done.
+fn is_end(seat: &Seat, turn: &Value, body: &Value, done: bool) -> bool {
+    let phase = match body["phase"].as_str() {
+        Some("ended" | "failed") => !done,
+        Some("round-end-done") => {
+            done && body["from_turn"] == turn["id"] && body["id"] == turn["body"]["id"]
+        }
+        _ => false,
+    };
+    phase && body["seat"] == json!(seat) && body["task"] == seat::task(seat)
+}
+
+/// A note's document after the write of `request`, without the later writes that
+/// may have followed.
+fn after(now: &Value, request: &str) -> Value {
+    let of = |row: &Value| row["request"] == request;
+    let through = |value: &mut Value, field: &str| {
+        if let Some(i) = list(value, field).iter().position(of) {
+            value[field] = json!(list(value, field)[..=i]);
         }
     };
     let mut after = now.clone();
-    let of = |field: &str, key: &str| {
-        list(now, field)
-            .iter()
-            .find(|m| m["request"] == request)
-            .map(|m| m[key].clone())
-    };
     // The way of the row says which later writes there can be: none after a
     // drop, and after a deliver that is done the turn, which it started.
-    if let Some(to) = of("moves", "to") {
-        after["seat"] = to;
+    if let Some(row) = list(now, "moves").iter().find(|row| of(row)) {
+        after["seat"] = row["to"].clone();
         after.as_object_mut().unwrap().remove("end");
-        through(&mut after, "moves", true);
+        through(&mut after, "moves");
     }
-    through(&mut after, "overrides", true);
-    if matches!(at, Some(At::None)) {
-        return (Value::Null, after);
-    }
-    let mut before = after.clone();
-    before.as_object_mut().unwrap().remove("end");
-    if let Some(from) = of("moves", "from") {
-        before["seat"] = from;
-    }
-    through(&mut before, "moves", false);
-    through(&mut before, "overrides", false);
-    (before, after)
+    through(&mut after, "overrides");
+    after
 }
 
 #[cfg(test)]
@@ -899,7 +960,7 @@ mod tests {
     }
 
     #[test]
-    fn a_record_tells_its_own_write_from_those_before_and_after() {
+    fn a_record_tells_its_own_write_from_those_after() {
         let seat = |name: &str| json!({"kind":"control","name":name});
         let row = |id: &str, way: &str| json!({"request":id,"way":way,"outcome":"done"});
         let now = json!({"note":"n","seat":seat("c"),
@@ -907,14 +968,478 @@ mod tests {
                 {"from":seat("b"),"to":seat("c"),"request":"r2"}],
             "overrides":[row("r1", MOVE), row("r2", MOVE)],
             "end":{"kind":"turn","turn":"20261219T120000Z-x"}});
-        let (before, after) = change(&now, "r1", Some(At::None));
-        assert_eq!(before, Value::Null);
-        assert_eq!(after["seat"], seat("b"));
-        assert!(after.get("end").is_none());
-        assert_eq!(list(&after, "moves").len(), 1);
-        let (before, last) = change(&now, "r2", Some(At::Revision(4)));
-        assert_eq!(before, after);
+        let first = after(&now, "r1");
+        assert_eq!(first["seat"], seat("b"));
+        assert!(first.get("end").is_none());
+        assert_eq!(list(&first, "moves").len(), 1);
+        assert_eq!(list(&first, "overrides").len(), 1);
+        let last = after(&now, "r2");
         assert_eq!(last["seat"], seat("c"));
         assert_eq!(list(&last, "overrides").len(), 2);
+    }
+
+    const NAME: &str = "worker.impl.demo.12";
+    const TOPIC: &str = "topic.desk.demo.12";
+
+    fn build_of(n: usize) -> String {
+        format!("20261217-000000-00000{n}")
+    }
+
+    fn record_of(n: usize) -> String {
+        format!("doc.builder.build.{}", build_of(n))
+    }
+
+    /// A seat that waits for builds, the reply to each, and a bridge to move each.
+    struct Moves {
+        name: &'static str,
+        hub: kit::hub::memory::MemoryHub,
+        bridge: kit::hub::memory::MemoryClient,
+        builder: kit::hub::memory::MemoryClient,
+        replies: Vec<Message>,
+        ways: Vec<Arc<Ways>>,
+    }
+
+    impl Moves {
+        async fn new(count: usize) -> Self {
+            Self::of(NAME, count, 0).await
+        }
+
+        /// The seat `name` waits for `count` builds, and its control seat for `older` more.
+        async fn of(name: &'static str, count: usize, older: usize) -> Self {
+            let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+            let contracts = Arc::new(Mutex::new(p.contracts));
+            let connect = |unit: &str| p.hub.connect(unit);
+            let (bridge, builder) = (connect("bridge.first"), connect("builder.build-a"));
+            let own = json!(seat::parts(name).unwrap());
+            let desk = json!({"kind":"control","name":"desk"});
+            let (mut asks, mut ids, mut replies) = (Vec::new(), Vec::new(), Vec::new());
+            for n in 0..count + older {
+                let to = if n < count { &own } else { &desk };
+                let seat: Seat = serde_json::from_value(to.clone()).unwrap();
+                let (ask, id) = (format!("ask-{n}"), build_of(n));
+                let head = "1111111111111111111111111111111111111111";
+                let summary = json!({"v":1,"id":id,"repo":"demo","head":head,"host":"build-a",
+                "platform":"linux","arch":"x86_64","executor":"local","status":"pass",
+                "steps":[{"name":"compile","status":"pass"}],
+                "started_at":"20261217T000000Z","log_dir":""});
+                let mut record = summary.clone();
+                for (field, value) in [
+                    ("purpose", json!("iterate")),
+                    ("unit", json!("demo")),
+                    ("notify_parts", to.clone()),
+                    (
+                        "asked",
+                        json!({"request":{
+                    "env":{"id":ask,"kind":"req.builder.run","v":2,"time":"20261217T000000Z",
+                        "sender":"bridge.first","about":{"repo":"demo","issue":12},
+                        "role":"implementor","seat_parts":to,
+                        "reply":"_INBOX.bridge.first.ask","until":"20261217T000500Z"},
+                    "body":{"id":id,"repo":"demo","issue":12,"head":head,
+                        "purpose":"iterate","unit":"demo"}}}),
+                    ),
+                ] {
+                    record[field] = value;
+                }
+                if n >= count {
+                    // A control seat is addressed by its name.
+                    let named = |row: &mut Value, parts: &str, key: &str| {
+                        row.as_object_mut().unwrap().remove(parts);
+                        row[key] = desk["name"].clone();
+                    };
+                    named(&mut record, "notify_parts", "notify");
+                    named(&mut record["asked"]["request"]["env"], "seat_parts", "seat");
+                }
+                builder.doc_create(&record_of(n), record).await.unwrap();
+                asks.push(json!({"kind":"build","id":ask,"ref":id,"purpose":"iterate",
+                "expected":"build","turn":"20261217T000000Z-gone",
+                "task":{"repo":"demo","issue":12}}));
+                ids.push(json!(ask));
+                let about = json!({"repo":"demo","issue":12,"ask":ask});
+                let reply = Draft::new("note.build", summary)
+                    .id(format!("built-{n}"))
+                    .about(serde_json::from_value(about).unwrap());
+                builder.send_note_to(&seat, reply).await.unwrap();
+                replies.push(bridge.fetch(&format!("built-{n}")).await.unwrap().unwrap());
+            }
+            let mut handed: Value = serde_json::from_str(include_str!(
+                "../../../contracts/bridge/doc.bridge.handoff.v1.examples/ok/record.json"
+            ))
+            .unwrap();
+            let olds = asks.split_off(count);
+            ids.truncate(count);
+            handed["role"]["asked"] = json!(ids);
+            let turn = handed["role"]["turn"].clone();
+            let handoff = work::handoff_doc(name);
+            let first = bridge.doc_create(&handoff, handed).await.unwrap();
+            let away = json!({"seat":own,"repo":"demo","issue":12,"asks":asks,"bindings":[],
+            "turns":[],"handoff":{"revision":first.0,"turn":turn}});
+            bridge
+                .doc_create(&seat::document(name), away)
+                .await
+                .unwrap();
+            if older > 0 {
+                let value = json!({"seat":desk,"asks":olds,"topics":[own]});
+                let key = seat::document("desk");
+                bridge.doc_create(&key, value).await.unwrap();
+            }
+            let senders = replies::Senders::built().unwrap();
+            // Each bridge is a process of its own: it shares no lock with another.
+            let ways = (0..count + older)
+                .map(|n| {
+                    Arc::new(Ways {
+                        bus: Bus {
+                            hub: Arc::new(connect(&format!("bridge.host-{n}"))),
+                            contracts: contracts.clone(),
+                            publications: Default::default(),
+                            bound: Default::default(),
+                            senders: senders.clone(),
+                            link: None,
+                        },
+                        tree: Box::new(ScriptedTree(Arc::new(|_| (0, Value::Null)))),
+                        shown: Default::default(),
+                    })
+                })
+                .collect();
+            Self {
+                name,
+                hub: p.hub.clone(),
+                bridge,
+                builder,
+                replies,
+                ways,
+            }
+        }
+
+        async fn seat(&self) -> Doc {
+            let key = seat::document(self.name);
+            self.bridge.doc_get(&key).await.unwrap().unwrap()
+        }
+
+        async fn moves(&self, n: usize) -> bool {
+            self.starts(n).await.unwrap()
+        }
+
+        /// The bridge `n` moves the reply `n`, on its own.
+        fn starts(&self, n: usize) -> tokio::task::JoinHandle<bool> {
+            let (ways, msg) = (self.ways[n].clone(), self.replies[n].clone());
+            let (mark, name) = (format!("doc.bridge.move-way.r{n}"), self.name);
+            tokio::spawn(async move { ways.release_at(&mark, name, &msg).await.unwrap() })
+        }
+
+        /// [`Self::starts`], held as it has proven its reply and read the seat.
+        async fn held(&self, n: usize) -> (kit::hub::memory::Gate, tokio::task::JoinHandle<bool>) {
+            let gate = self.hub.gate(&format!("create:doc.bridge.move-way.r{n}"));
+            let run = self.starts(n);
+            gate.reached().await;
+            (gate, run)
+        }
+
+        /// What `fresh` does to every build, or as it was before.
+        async fn replace(&self, by: Option<Value>) {
+            for n in 0..self.replies.len() {
+                let doc = self.builder.doc_get(&record_of(n)).await.unwrap().unwrap();
+                let mut next = doc.value;
+                match &by {
+                    Some(by) => next["replaced"] = by.clone(),
+                    None => drop(next.as_object_mut().unwrap().remove("replaced")),
+                }
+                let at = doc.revision;
+                self.builder
+                    .doc_update(&record_of(n), next, at)
+                    .await
+                    .unwrap();
+            }
+        }
+
+        async fn bind(&self, more: impl FnOnce(&mut Value)) {
+            let doc = self.seat().await;
+            let mut next = doc.value;
+            next["bindings"] = json!([{"number":1,"host":"host-0","account":"login",
+                "model":"model-a","level":"task-only","proven":true,"step":"seeded"}]);
+            more(&mut next);
+            let key = seat::document(self.name);
+            self.bridge
+                .doc_update(&key, next, doc.revision)
+                .await
+                .unwrap();
+        }
+
+        /// The revisions of the handoff after the one that the seat names.
+        async fn since(&self) -> usize {
+            let doc = self.seat().await;
+            let named = doc.value["handoff"]["revision"].as_u64().unwrap();
+            self.after(named)
+        }
+
+        fn after(&self, revision: u64) -> usize {
+            let (writes, handoff) = (self.hub.writes(), work::handoff_doc(self.name));
+            let of = writes.iter().filter(|w| w.name == handoff);
+            of.filter(|w| w.revision.0 > revision).count()
+        }
+
+        async fn handoff(&self) -> Doc {
+            let key = work::handoff_doc(self.name);
+            self.bridge.doc_get(&key).await.unwrap().unwrap()
+        }
+
+        /// The document of the seat, as a bridge opens it.
+        fn document(&self) -> Document {
+            Arc::new(tokio::sync::Mutex::new(Record {
+                name: seat::document(self.name),
+                revision: None,
+                value: Value::Null,
+                writing: None,
+            }))
+        }
+
+        /// What starts a turn: the rules in force.
+        async fn rules(&self) -> u64 {
+            let rules = self.hub.connect("rules");
+            rules.doc_create(RULES, json!({})).await.unwrap().0
+        }
+
+        /// Every reply was moved: no wait is left, and the handoff is as it was.
+        async fn over(&self, handoff: &Value) {
+            let doc = self.seat().await.value;
+            assert_eq!(doc["asks"], json!([]));
+            assert_eq!(doc["handoff"], *handoff);
+            assert_eq!(self.since().await, 0);
+        }
+    }
+
+    /// Five bridges move a reply each of one worker, and none of their last looks holds.
+    /// They write no handoff, now or as they are tried again.
+    #[tokio::test(start_paused = true)]
+    async fn bridges_that_move_replies_of_one_worker_write_no_handoff() {
+        let m = Moves::new(5).await;
+        let handoff = m.seat().await.value["handoff"].clone();
+        for _ in 0..2 {
+            let mut tries = Vec::new();
+            for n in 0..5 {
+                tries.push(m.held(n).await);
+            }
+            let by = json!({"by":"20261217-030000-bbbbbb","override":"override-1"});
+            m.replace(Some(by)).await;
+            for (gate, run) in tries {
+                gate.open();
+                assert!(!run.await.unwrap());
+            }
+            assert_eq!(m.since().await, 0);
+            m.replace(None).await;
+        }
+        for n in 0..5 {
+            assert!(m.moves(n).await);
+        }
+        m.over(&handoff).await;
+    }
+
+    /// Bridges that read the seat before, between and after two other moves go on once a
+    /// bind has written it again: what they read is old, and none restores a handoff.
+    #[tokio::test(start_paused = true)]
+    async fn bridges_that_read_the_worker_before_other_moves_restore_no_handoff() {
+        let m = Moves::new(7).await;
+        let handoff = m.seat().await.value["handoff"].clone();
+        let mut tries = vec![m.held(0).await, m.held(2).await];
+        assert!(m.moves(5).await);
+        tries.push(m.held(1).await);
+        tries.push(m.held(3).await);
+        assert!(m.moves(6).await);
+        tries.push(m.held(4).await);
+        m.bind(|_| {}).await;
+        // By what each read of the two moves: none, one, none, one, both.
+        tries.swap(1, 2);
+        for (gate, _) in &tries {
+            gate.open();
+        }
+        for (_, run) in tries {
+            assert!(run.await.unwrap());
+        }
+        m.over(&handoff).await;
+    }
+
+    const TURN: &str = "20261219T120000Z-host-0-impl-demo-12-1-1";
+
+    /// The worker runs a turn. Its end, with a handoff that has no model's part.
+    async fn runs(m: &Moves) -> TurnOut {
+        m.bind(|seat| {
+            seat["turn"] = json!({"id":TURN,"started_at":"20261219T120000Z",
+                "notes":["note-1"],"end_id":"evt-1","binding":1,
+                "start":{"phase":"started","id":TURN,"host":"host-0","seat":seat["seat"],
+                    "role":"implementor","family":"claude","started_at":"20261219T120000Z",
+                    "can_write":false,"notes":[{"id":"note-1"}],
+                    "task":{"repo":"demo","issue":12},"binding":1}});
+        })
+        .await;
+        let mut out = TurnOut::failed("crashed");
+        let head = "2222222222222222222222222222222222222222";
+        out.result = json!({"handoff":{"role":{"turn":TURN,"head":head,"asked":[]}}});
+        out
+    }
+
+    fn config(name: &str, role: &str) -> SeatConfig {
+        SeatConfig {
+            name: name.into(),
+            role: role.into(),
+            binding: json!({"number":1,"host":"host-0"}),
+            text: String::new(),
+        }
+    }
+
+    /// The asks that the turn is told of.
+    fn told(job: &Job) -> Value {
+        job.request["handoff"]["record"]["role"]["asked"].clone()
+    }
+
+    /// The turn that ended names the one handoff that it wrote after `first`.
+    async fn wrote_one(m: &Moves, first: &Value) {
+        let doc = m.seat().await.value;
+        assert!(doc.get("turn").is_none());
+        assert_eq!(doc["handoff"]["turn"], TURN);
+        assert_eq!(m.since().await, 0);
+        let live = m.handoff().await;
+        assert_eq!(live.revision.0, doc["handoff"]["revision"]);
+        assert_eq!(live.value["role"]["turn"], TURN);
+        assert_eq!(live.value["model"]["next"], "Ready build.");
+        assert_eq!(m.after(first["revision"].as_u64().unwrap()), 1);
+    }
+
+    /// A turn has written its handoff and not named it yet, and five replies are moved.
+    /// Its end finds another list of asks, and names the handoff that it wrote.
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_that_ends_while_replies_move_writes_its_handoff_once() {
+        let m = Moves::new(5).await;
+        let first = m.seat().await.value["handoff"].clone();
+        let out = runs(&m).await;
+        let wrote = m.hub.gate(&format!("wrote:{}", work::handoff_doc(NAME)));
+        let (bus, doc) = (m.ways[0].bus.clone(), m.document());
+        let ending = tokio::spawn(async move { work::finish(&bus, &doc, TURN, &out, true).await });
+        wrote.reached().await;
+        for n in 0..5 {
+            assert!(m.moves(n).await);
+        }
+        assert_eq!(m.since().await, 1);
+        wrote.open();
+        assert!(ending.await.unwrap().unwrap());
+        assert_eq!(m.seat().await.value["asks"], json!([]));
+        wrote_one(&m, &first).await;
+    }
+
+    /// The hub goes away between the turn's handoff and its end, again and again.
+    #[tokio::test(start_paused = true)]
+    async fn an_end_that_is_tried_again_writes_its_handoff_once() {
+        let m = Moves::new(1).await;
+        let first = m.seat().await.value["handoff"].clone();
+        let out = runs(&m).await;
+        let (bus, doc) = (&m.ways[0].bus, m.document());
+        for _ in 0..5 {
+            m.hub.cut(&seat::document(NAME), 0);
+            assert!(work::finish(bus, &doc, TURN, &out, true).await.is_err());
+            assert_eq!(m.since().await, 1);
+        }
+        assert!(work::finish(bus, &doc, TURN, &out, true).await.unwrap());
+        wrote_one(&m, &first).await;
+    }
+
+    /// The stored handoff lists each wait that a move ended. A turn is told of those
+    /// that the seat's document has as the turn starts.
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_is_told_of_no_wait_that_a_move_ended() {
+        let m = Moves::new(5).await;
+        m.bind(|_| {}).await;
+        let rules = m.rules().await;
+        assert!(m.moves(0).await);
+        let cfg = config(NAME, "implementor");
+        let value = m.seat().await.value;
+        let order = work::Order {
+            cfg: &cfg,
+            value: &value,
+            control: None,
+            note: Some((&m.replies[2], 1)),
+            owing: None,
+            again: false,
+            rules,
+        };
+        let bus = &m.ways[0].bus;
+        let mut job = order.job(bus).await.unwrap().unwrap();
+        assert_eq!(told(&job), json!(["ask-1", "ask-2", "ask-3", "ask-4"]));
+        // This one lands between the two.
+        assert!(m.moves(1).await);
+        let msg = Some(&m.replies[2]);
+        let begun = work::begin(bus, &m.document(), &mut job, msg, rules, None).await;
+        assert!(matches!(begun.unwrap(), work::Begun::Started));
+        assert_eq!(told(&job), json!(["ask-2", "ask-3", "ask-4"]));
+        assert_eq!(m.since().await, 0);
+        let stored = m.handoff().await.value;
+        let all = json!(["ask-0", "ask-1", "ask-2", "ask-3", "ask-4"]);
+        assert_eq!(stored["role"]["asked"], all);
+    }
+
+    /// Replies to two older asks of the control seat take turns to start its topic's turn,
+    /// and each start loses its save to a move of a reply of the topic's own. No start
+    /// writes a handoff: neither those, nor the one that goes through.
+    #[tokio::test(start_paused = true)]
+    async fn starts_that_lose_to_moves_write_no_handoff() {
+        let m = Moves::of(TOPIC, 5, 2).await;
+        // The bridge of the topic is none of those that move.
+        m.bind(|seat| seat["bindings"][0]["host"] = json!("host-5"))
+            .await;
+        let handoff = m.seat().await.value["handoff"].clone();
+        let rules = m.rules().await;
+        let (desk, mut cfg) = (config("desk", "designer"), config(TOPIC, "designer"));
+        cfg.binding["host"] = json!("host-5");
+        let key = seat::document("desk");
+        let own = m.bridge.doc_get(&key).await.unwrap().unwrap().value;
+        let parent = Some((key.as_str(), &own));
+        let (bus, doc) = (&m.ways[5].bus, m.document());
+        let start = async |reply: usize| {
+            let (value, msg) = (m.seat().await.value, &m.replies[reply]);
+            let order = work::Order {
+                cfg: &cfg,
+                value: &value,
+                control: Some((&desk, own["topics"].clone())),
+                note: Some((msg, 1)),
+                owing: None,
+                again: false,
+                rules,
+            };
+            let mut job = order.job(bus).await.unwrap().unwrap();
+            let begun = work::begin(bus, &doc, &mut job, Some(msg), rules, parent).await;
+            (begun.unwrap(), told(&job))
+        };
+        for (n, reply) in [5, 6, 5, 6, 5].into_iter().enumerate() {
+            let save = m.hub.gate(&format!("put:{}", seat::document(TOPIC)));
+            let mut starting = std::pin::pin!(start(reply));
+            tokio::select! {
+                () = save.reached() => {}
+                _ = &mut starting => panic!("start {n} saves nothing"),
+            }
+            assert!(m.moves(n).await);
+            save.open();
+            let (begun, asked) = starting.await;
+            assert!(matches!(begun, work::Begun::Not));
+            let left = (n..5).chain([reply]).map(|n| format!("ask-{n}"));
+            assert_eq!(asked, left.collect::<Value>());
+        }
+        assert_eq!(m.since().await, 0);
+        let (begun, asked) = start(6).await;
+        assert!(matches!(begun, work::Begun::Started));
+        assert_eq!(asked, json!(["ask-6"]));
+        m.over(&handoff).await;
+    }
+
+    #[test]
+    fn a_v2_trees_key_gives_the_words_of_its_removal() {
+        for (key, words) in [
+            ("host-a.desk.demo-12", Some(["desk", "demo", "12", ""])),
+            (
+                "a.r_1.my.repo-x-9-review",
+                Some(["r_1", "my.repo-x", "9", "--review"]),
+            ),
+            ("a.w1.x-review-9", Some(["w1", "x-review", "9", ""])),
+            ("host-a=demo=12", None),
+            ("host-a=my.big.repo-2=12", None),
+        ] {
+            assert_eq!(legacy(key), words, "{key}");
+        }
     }
 }

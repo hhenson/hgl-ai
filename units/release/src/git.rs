@@ -38,6 +38,18 @@ const CHANGE: &str = "refs/release/change";
 /// Who makes a commit of the proof.
 const PROVER: &str = "hgl-ai release <release@example.invalid>";
 
+/// The server did not take a push, in its words for the ref.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "git push failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// Where a repository is fetched from, with the value of its `Authorization` header.
 pub struct Remote {
     pub url: String,
@@ -259,7 +271,7 @@ impl Copy {
     pub async fn line(&self, upto: &str) -> Result<Vec<Landing>> {
         let _shared = self.lock.read().await;
         ensure!(is_head(upto), "not a commit");
-        let format = "--format=%H %T %s";
+        let format = "--format=%H %T %P%x00%s";
         let log = ["log", "--first-parent", "--reverse", format, upto, "--"];
         let out = self.raw(&log, None, None).await?;
         ensure!(out.status.success(), "git log failed");
@@ -267,12 +279,14 @@ impl Copy {
         let text = String::from_utf8_lossy(&out.stdout);
         text.lines()
             .map(|line| {
-                let mut parts = line.splitn(3, ' ');
-                let mut next = || parts.next().unwrap_or_default().to_owned();
+                let (ids, subject) = line.split_once('\0').unwrap_or_default();
+                let mut ids = ids.split(' ').map(str::to_owned);
                 let landing = Landing {
-                    commit: next(),
-                    tree: next(),
-                    subject: next(),
+                    commit: ids.next().unwrap_or_default(),
+                    tree: ids.next().unwrap_or_default(),
+                    // The first parent is the landing before.
+                    second: ids.nth(1),
+                    subject: subject.to_owned(),
                 };
                 let whole = is_head(&landing.commit) && is_head(&landing.tree);
                 whole.then_some(landing).context("git log gave no commit")
@@ -499,8 +513,7 @@ impl Copy {
             let line = line.strip_prefix("!\t")?;
             line.split_once('\t').map(|(_, why)| why)
         });
-        let why = line(why.unwrap_or("no reason was given"));
-        Err(anyhow!("git push failed: {why}"))
+        Err(Refused(line(why.unwrap_or("no reason was given"))).into())
     }
 
     async fn checked(

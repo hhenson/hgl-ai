@@ -9,6 +9,8 @@ use std::{
 };
 
 pub const ARG: &str = "--tester-exec-packed";
+/// The program that unpacks a packed step's tests: no search of `PATH` finds it.
+pub const TAR: &str = "/usr/bin/tar";
 pub(super) const EXIT: &str = "tester-packed-exit=";
 /// Why no program ran to its end, on one line.
 pub(super) const REFUSED: &str = "tester-packed-refused=";
@@ -281,7 +283,7 @@ fn execute() -> io::Result<u8> {
             "tar" => {
                 boundary.named(&cwd, &command[2])?;
                 boundary.check_links()?;
-                PathBuf::from("/usr/bin/tar")
+                PathBuf::from(TAR)
             }
             path => {
                 // Keep the name given: a program can go by its own link.
@@ -531,7 +533,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_child_holds_no_written_program_when_it_execs() {
-        use super::super::{let_go_of_writers, start_child};
+        use super::super::{STARTING, let_go_of_writers, start_child};
         use std::{io::Read, os::unix::process::CommandExt};
         let p = Pack::new();
         let program = p.root.join("units/demo/tests/check");
@@ -550,9 +552,13 @@ mod tests {
             });
         }
         std::thread::scope(|s| {
-            // It stays between its last step and its exec until told.
+            // It stays between its last step and its exec until told. Until then it has a
+            // copy of each file open at its fork. A start in flight would wait for its
+            // own pipe to close there, and the start below for that one, without end.
+            let alone = STARTING.write().unwrap_or_else(|e| e.into_inner());
             let held = s.spawn(move || child.spawn().unwrap().wait().unwrap());
             forked.read_exact(&mut [0]).unwrap();
+            drop(alone);
             drop(writer);
             let mut run = Command::new(&program);
             let started = start_child(run.current_dir(&p.outside)).and_then(|mut c| c.wait());

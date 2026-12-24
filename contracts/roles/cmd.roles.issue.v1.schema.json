@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The arguments after the command's name, `issue new`."
+    },
+    "exit": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255
+    }
+  },
+  "required": [
+    "args",
+    "exit"
+  ],
+  "description": "cmd.roles.issue: `hgl-ai issue new --title T (--body TEXT | --body-file FILE) [--unit NAME] [--json]`, in a worker's turn: it proposes a follow-up issue (hgl-ai#4454). New in v3. The issue is filed in the repository of the turn's own task, and no flag names another. `--unit NAME` gives it the one label `unit:NAME`; without it the issue has no label. The command sets no other label: triage does. It sends req.forge.write with `op` `create_issue` through the turn's relay (cmd.bridge.relay), since a worker's turn has no credential for the hub. The write's `key` is made from the turn and the text, and its `first_attempt` is the same at each try, such as the turn's start, since the forge adaptor binds the key to the whole body. So the same command again in the turn makes no second issue and gives the same number. Without `--json` it prints the number for a person.",
+  "oneOf": [
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            0
+          ]
+        },
+        "result": {
+          "type": "object",
+          "description": "The adaptor's answer: `CreatedIssue` of forge-write-result.v1.",
+          "properties": {
+            "op": {
+              "const": "create_issue"
+            },
+            "key": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._:/-]{1,128}$",
+              "description": "The write's key, as asked."
+            },
+            "number": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The issue, in the repository of the turn's task."
+            },
+            "created": {
+              "type": "boolean",
+              "description": "false: an earlier try had made it, and nothing was written now."
+            }
+          },
+          "required": [
+            "number"
+          ]
+        }
+      },
+      "required": [
+        "result"
+      ]
+    },
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            1,
+            10
+          ]
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "error": {
+              "type": "string",
+              "minLength": 1
+            },
+            "code": {
+              "type": "string",
+              "minLength": 1,
+              "description": "A short stable reason, such as `in-use`."
+            },
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$",
+              "description": "An id (v2 Event::check, as envelope.v1 id): one item, never a second."
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "description": "What went wrong, for a person and a reader. Exit 1: the forge adaptor refused, and `error` has its reason whole. That does not say that no issue was made: the reason can be that the issue was made without its label, and then names it, or that the write was not confirmed in time. Exit 10: no answer came, and whether the issue was made is not known. After either the same command again in the turn never makes a second issue, so do not file it again in other words."
+        }
+      }
+    }
+  ]
+}

@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use anyhow::{Context as _, Result, anyhow, ensure};
+use anyhow::{Context as _, Result, anyhow, bail};
 
 use super::{Client, Session, Step};
 use crate::sources::{Extra, Foreign, wrong};
@@ -43,16 +43,49 @@ impl Session<'_> {
         })
     }
 
-    /// Whether what GitHub has as `commit` has the tree that the copy has under `main`.
-    async fn same_tree(&self, commit: &str, main: &str) -> Result<bool> {
-        let held = self.get(&["git", "commits", commit], &[]).await?;
+    /// GitHub's `main`, at `at`, has to have the tree that the copy has under the forge's
+    /// `main`. Trying again does not mend one that has not, unless it is the merge of a later
+    /// commit than that `main`: then another sync brought it there, and the forge has to be
+    /// looked at again.
+    async fn same_tree(&self, at: &str, main: &str) -> Result<()> {
+        let held = self.get(&["git", "commits", at], &[]).await?;
         let held = held.context("GitHub does not have the commit of its main")?;
         let ours = self.client.git.tree(&self.repo, main).await?;
-        Ok(held["tree"]["sha"] == ours.as_str())
+        if held["tree"]["sha"] == ours.as_str() {
+            return Ok(());
+        }
+        let why = format!(
+            "GitHub's main of {} is at {at}, and its tree is not that of the forge's {main}",
+            self.repo
+        );
+        if let Some(second) = super::parents(&held).get(1)
+            && second != main
+            && self.behind(second, main).await?
+        {
+            bail!(
+                "{why}: it brings in {second}, which follows that, so the forge is looked at again"
+            );
+        }
+        Err(wrong(format!(
+            "{why}: a sync went wrong, or somebody pushed there"
+        )))
     }
 }
 
 impl Client {
+    /// See [`crate::sources::Github::is_synced`].
+    pub(super) async fn synced(&self, repo: &str, main: &str) -> Result<bool> {
+        let read = self.step(repo, Step::Read).await?;
+        let there = read.main_at().await?;
+        if !read.behind(&there, main).await? {
+            return Ok(false);
+        }
+        if there != main {
+            read.same_tree(&there, main).await?;
+        }
+        Ok(true)
+    }
+
     pub(super) async fn sync(&self, repo: &str, main: &str, by: &str) -> Result<String> {
         let sync = self.step(repo, Step::Sync).await?;
         let git = &self.git;
@@ -70,10 +103,7 @@ impl Client {
         let commit = git.join(repo, &seen, main, by, &message(main)).await?;
         sync.put("heads/main", &commit, Some(&seen)).await?;
         let there = sync.main_at().await?;
-        ensure!(
-            sync.same_tree(&there, main).await?,
-            "GitHub's main of {repo} is at {there}, and its tree is not that of the forge's {main}"
-        );
+        sync.same_tree(&there, main).await?;
         Ok(there)
     }
 

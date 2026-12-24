@@ -52,11 +52,38 @@ fn elsewhere(other: &str, prefix: &str) -> bool {
     first.is_ascii_alphabetic() && first != 'v' && !prefix.starts_with(first)
 }
 
-struct Rule {
+pub(super) struct Rule {
     id: u64,
-    pattern: String,
-    users: Vec<String>,
+    pub(super) pattern: String,
+    pub(super) users: Vec<String>,
     teams: Vec<String>,
+}
+
+impl Api<'_> {
+    /// Who may make which tags of `repo`. An answer that does not say it is an error, and
+    /// never no rule: rights are given by what is not in here.
+    pub(super) fn tag_rules(&self, repo: &str) -> Result<Vec<Rule>> {
+        let rules = self.get(&format!("/repos/{repo}/tag_protections"))?;
+        let rules = rules.with_context(|| {
+            format!("the forge has no {repo}, or it is too old to protect tags by its API")
+        })?;
+        let read = |rule: &Value| {
+            let names = |key: &str| -> Option<Vec<String>> {
+                let all = rule[key].as_array()?.iter();
+                all.map(|n| n.as_str().map(str::to_owned)).collect()
+            };
+            Some(Rule {
+                id: rule["id"].as_u64()?,
+                pattern: rule["name_pattern"].as_str()?.into(),
+                users: names("whitelist_usernames")?,
+                teams: names("whitelist_teams")?,
+            })
+        };
+        let rules = rules.as_array().map(|all| all.iter().map(read).collect());
+        rules.flatten().with_context(|| {
+            format!("the forge shows the tag protections of {repo} in an unknown form")
+        })
+    }
 }
 
 impl Request {
@@ -68,19 +95,16 @@ impl Request {
     /// push a tag that one of several matching rules allows it, so any other rule that could
     /// cover a release tag may name no further user.
     fn tag_rule(&self, api: &Api, repo: &str, prefix: &str) -> Result<Option<Rule>> {
-        let rules = api.get(&format!("/repos/{repo}/tag_protections"))?;
-        let rules = rules.with_context(|| {
-            format!("the forge has no {repo}, or it is too old to protect tags by its API")
-        })?;
         let mut own = None;
-        for rule in rules.as_array().context("the forge lists no rules")? {
-            let rule = Rule {
-                id: rule["id"].as_u64().context("a protection has no id")?,
-                pattern: rule["name_pattern"].as_str().unwrap_or_default().into(),
-                users: listed(rule, "whitelist_usernames"),
-                teams: listed(rule, "whitelist_teams"),
-            };
+        for rule in api.tag_rules(repo)? {
             if rule.pattern == pattern(prefix) {
+                // One that matches is enough for the forge, so the other could let in more.
+                ensure!(
+                    own.is_none(),
+                    "{repo} has two tag protections {:?}, and either one alone lets its users \
+                     make release tags. Remove one of them on the forge",
+                    rule.pattern
+                );
                 own = Some(rule);
                 continue;
             }
@@ -136,7 +160,7 @@ impl Request {
         );
         let owner = api.get(&format!("/users/{}", self.owner))?;
         owner.with_context(|| format!("the forge has no user {}", self.owner))?;
-        let there = api.made(&self.user, false)?;
+        let there = api.made(&self.user, Role::Release, false)?;
         report!(
             "forge user {name}: {}",
             match (there, self.user.has_token) {
@@ -255,8 +279,8 @@ impl Request {
 
     fn grant(&self, sys: &dyn System, api: &Api) -> Result<()> {
         let name = &self.user.name;
-        if !api.made(&self.user, false)? {
-            self.door.make(sys, name)?;
+        if !api.made(&self.user, Role::Release, false)? {
+            self.door.make(sys, name, Role::Release)?;
         }
         for repo in self.too_much(api)? {
             api.permission(&repo, name, "read")?;
@@ -470,7 +494,8 @@ mod tests {
                         ("GET", []) => {
                             // It names only those who can read the repository.
                             let mut shown = rules.clone();
-                            for rule in &mut shown {
+                            let whole = |r: &&mut Value| r["whitelist_usernames"].is_array();
+                            for rule in shown.iter_mut().filter(whole) {
                                 let mut users = listed(rule, "whitelist_usernames");
                                 users.retain(|u| u == "owner" || !self.may(&repo, u).is_empty());
                                 rule["whitelist_usernames"] = json!(users);
@@ -525,7 +550,8 @@ mod tests {
                 } else {
                     assert!(line.contains(" --restricted"), "{line}");
                     let name = name.unwrap();
-                    let user = json!({"email": format!("{name}@v3.invalid"),
+                    let at = cmd.args.iter().position(|a| a == "--email").unwrap();
+                    let user = json!({"email": cmd.args[at + 1],
                         "is_admin": false, "restricted": true});
                     self.users.borrow_mut().insert(name, user);
                     String::new()
@@ -625,6 +651,36 @@ mod tests {
         assert!(forge.admins.borrow().is_empty() && !r.door.admin_token.exists());
     }
 
+    /// The credentials of the workers would push release tags and the tap (hgl-ai#4646).
+    #[test]
+    fn a_user_of_the_workers_gets_and_loses_nothing() {
+        for (mail, why) in [
+            ("v3-worker@worker.v3.invalid", "is v3's worker, so"),
+            ("v3-worker@lander.v3.invalid", "is v3's lander, so"),
+            // An earlier version marked all alike.
+            ("v3-worker@v3.invalid", "does not say what it was made for"),
+        ] {
+            let (_dir, forge, mut r) = setup();
+            r.user.name = "v3-worker".into();
+            let user = json!({"email": mail, "is_admin": false, "restricted": true});
+            forge.users.borrow_mut().insert("v3-worker".into(), user);
+            let own = [(("o/work".into(), "v3-worker".into()), "write".into())];
+            forge.members.replace(own.clone().into());
+            for at in [Step::Check, Step::Grant] {
+                let said = step(&forge, &r, at).unwrap_err();
+                assert!(said.contains(why), "{said}");
+                assert!(forge.writes.borrow().is_empty(), "{said}");
+            }
+            assert_eq!(*forge.members.borrow(), own.into());
+        }
+        // Once it says that it is the release's, the run goes on.
+        let (_dir, forge, r) = setup();
+        let user = json!({"email": "v3-release@release.v3.invalid", "restricted": true});
+        forge.users.borrow_mut().insert("v3-release".into(), user);
+        step(&forge, &r, Step::Check).unwrap();
+        step(&forge, &r, Step::Grant).unwrap();
+    }
+
     #[test]
     fn a_run_that_stops_after_any_change_is_ended_by_the_next() {
         for stop in [
@@ -681,8 +737,44 @@ mod tests {
                 assert_ne!(forge.may("o/one", "v3-release"), "write");
             }
         }
+        // Either one of two with the own pattern lets its users make the tags, in any order.
+        let own = |id: u64, users: &[&str]| {
+            json!({"id": id, "name_pattern": pattern(""), "whitelist_usernames": users,
+                "whitelist_teams": []})
+        };
+        let exact = ["owner", "v3-release"];
+        for users in [[&["agent"][..], &exact], [&exact, &["agent"]]] {
+            let (_dir, forge, r) = setup();
+            let rules = vec![own(1, users[0]), own(2, users[1])];
+            forge.tags.borrow_mut().insert("o/one".into(), rules);
+            let why = step(&forge, &r, Step::Check).unwrap_err();
+            assert!(why.contains("two tag protections"), "{why}");
+            assert!(forge.writes.borrow().is_empty());
+        }
         // `rel-` is the beginning of the second one's tags.
         assert!(elsewhere("rel*", "") && !elsewhere("rel*", "rel-") && !elsewhere("", ""));
+    }
+
+    #[test]
+    fn a_rule_that_the_forge_does_not_show_whole_is_no_rule_of_nobody() {
+        let whole = json!({"id": 1, "name_pattern": "v*", "whitelist_usernames": [],
+            "whitelist_teams": []});
+        for key in [
+            "id",
+            "name_pattern",
+            "whitelist_usernames",
+            "whitelist_teams",
+        ] {
+            let (_dir, forge, r) = setup();
+            let mut rule = whole.clone();
+            rule[key] = json!({});
+            forge.tags.borrow_mut().insert("o/tap".into(), vec![rule]);
+            let mut r = r.clone();
+            r.tags.insert("o/tap".into(), "".into());
+            let why = step(&forge, &r, Step::Check).unwrap_err();
+            assert!(why.contains("of o/tap in an unknown form"), "{key}: {why}");
+            assert!(forge.writes.borrow().is_empty());
+        }
     }
 
     #[test]

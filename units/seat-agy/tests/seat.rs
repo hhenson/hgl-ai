@@ -1065,6 +1065,79 @@ fn forget_reports_an_inaccessible_binding_and_can_be_retried() {
     assert!(!dir.exists());
 }
 
+/// #4655: the transcript of an ended task can still be read, until its time is up.
+#[test]
+fn forget_keeps_the_transcript_for_the_time_that_is_set() {
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let text = fs::read_to_string(&h.host_file).unwrap();
+    let set = |time: &str| {
+        let text = format!("{text}keep_transcripts = \"{time}\"\n");
+        fs::write(&h.host_file, text).unwrap();
+    };
+    let dir = h.where_("agy-a", 1);
+    assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
+    let said = fs::read(dir.join(NATIVE).join("conversations/C1.pb")).unwrap();
+    let req = json!({"account":"agy-a","binding":binding(1)});
+    assert_eq!(h.request("forget", req).result()["forgotten"], true);
+    assert!(!dir.exists());
+    let list = || {
+        let ended = dir.parent().unwrap().join(".ended");
+        let dirs = fs::read_dir(ended).unwrap();
+        dirs.map(|e| e.unwrap().path()).collect::<Vec<_>>()
+    };
+    let kept = list();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].read_dir().unwrap().count(), 1);
+    assert_eq!(fs::read(kept[0].join("C1.pb")).unwrap(), said);
+
+    // A bad time deletes nothing, and health shows it with the one in force.
+    let health = || h.call(&["health", "--json"], b"").stdout;
+    assert!(health().contains("keep_transcripts 14d"), "{}", health());
+    set("soon");
+    h.where_("agy-a", 2);
+    assert_eq!(list(), kept);
+    let shown = health();
+    for part in ["keep_transcripts: not a duration", "keep_transcripts 14d"] {
+        assert!(shown.contains(part), "{shown}");
+    }
+    // Nor does a good one that cannot be kept, and health says so.
+    let file = h.root.join("logins").join(hgl_ai_seat_agy::agy::kept::FILE);
+    fs::create_dir(&file).unwrap();
+    set("0d");
+    h.where_("agy-a", 2);
+    assert_eq!(list(), kept);
+    let shown = health();
+    assert!(
+        shown.contains("no transcript of an ended task is deleted"),
+        "{shown}"
+    );
+    fs::remove_dir(&file).unwrap();
+    h.where_("agy-a", 2);
+    assert!(list().is_empty());
+}
+
+/// #4655: forget works after the native login is removed, and so what it kept has to go
+/// then too.
+#[test]
+fn a_transcript_goes_in_time_without_a_native_login() {
+    let h = Host::new();
+    let native = h.signed_in("agy-a");
+    let dir = h.where_("agy-a", 1);
+    fs::remove_dir_all(&native).unwrap();
+    let ended = dir.parent().unwrap().join(".ended");
+    let old = ended.join("worker.impl.demo.12.1.20200101T000000000Z");
+    let refused = |out: Out| {
+        assert_eq!(out.result()["code"], "no-login", "{}", out.stdout);
+        assert!(!old.exists());
+    };
+    private_dir(&old).unwrap();
+    refused(h.call(&["usage", "--account", "agy-a"], b""));
+    private_dir(&old).unwrap();
+    let req = json!({"account":"agy-a","binding":binding(1)});
+    refused(h.request("where", req));
+}
+
 #[test]
 fn forget_clears_the_store_after_native_login_removal() {
     let h = Host::new();

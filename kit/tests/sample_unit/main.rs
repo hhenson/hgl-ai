@@ -173,7 +173,9 @@ async fn its_up_says_which_boot_it_is_whatever_the_clock_says() {
     let id = "7f7c1d5e-2f0b-4a7e-9d0a-3f3f1f0c2b11";
     for (seconds, id) in [(0, Some(id)), (40, Some(id)), (0, None)] {
         let boot = chrono::DateTime::from_timestamp(seconds, 0).unwrap();
-        let service = Service::new("sample", "v1", player.connect("sample")).boot(boot, None);
+        let service = Service::new("sample", "v1", player.connect("sample"))
+            .boot(boot, None)
+            .started(player.clock.now());
         let service = match id {
             Some(id) => service.boot_id(id),
             None => service,
@@ -734,10 +736,15 @@ impl Raced {
 
     /// Store the request again, under no id that the hub knows a repeat by.
     fn ask(&self, n: u64) -> hgl_ai_kit::Place {
+        self.ask_on(&format!("_INBOX.operator.{n}"))
+    }
+
+    /// The same, on the reply subject `reply`: one asker, asking again.
+    fn ask_on(&self, reply: &str) -> hgl_ai_kit::Place {
         let until = self.player.clock.now() + chrono::Duration::hours(1);
         let env = json!({ "id": "r1", "kind": "req.sample.work", "v": 1, "sender": "operator",
             "time": "20261218T000000Z", "until": hgl_ai_kit::clock::utc_stamp(until),
-            "reply": format!("_INBOX.operator.{n}") });
+            "reply": reply });
         let bytes = serde_json::to_vec(&json!({ "env": env, "body": {} })).unwrap();
         self.player.hub.inject("req.sample.work", bytes)
     }
@@ -775,7 +782,8 @@ async fn a_refusal_as_late_stops_the_delivery_that_was_in_time() {
     assert_eq!(r.ended(), (vec![late.clone()], 0));
     held.open();
     settled(&mut first, &place).await;
-    assert_eq!(r.ended(), (vec![late.clone(), late], 0));
+    // Its own refusal is the same, and the reply that is there is kept.
+    assert_eq!(r.ended(), (vec![late], 0));
 }
 
 /// PC-11: the other order: claimed in time first, the late delivery has the unit asked
@@ -833,6 +841,31 @@ async fn a_request_refused_as_late_is_taken_when_it_is_asked_again() {
         assert_eq!(r.ended().1, asked);
     }
     assert_eq!(r.ended().0.last(), Some(&Reply::value(json!("did"))));
+}
+
+/// PC-11/PC-22 (hgl-ai#3236): a request taken late, whose refusal is held before it is
+/// stored while the asker asks again under the same id and key, and the later record is
+/// taken in time and answered. The held refusal does not replace that answer. Without the
+/// check at the hub, the reply subject ends as `late`, and the next retry reads it.
+#[tokio::test]
+async fn a_late_refusal_held_back_does_not_replace_a_later_answer() {
+    const REPLY: &str = "_INBOX.operator.again";
+    let r = Raced::new();
+    let earlier = r.ask_on(REPLY);
+    r.late();
+    let held = r.player.hub.gate(&format!("answer:{REPLY}"));
+    let mut first = r.start().await;
+    held.reached().await;
+    // The ask again is a later record, with a deadline of its own.
+    let later = r.ask_on(REPLY);
+    assert!(later > earlier);
+    let mut second = r.start().await;
+    settled(&mut second, &later).await;
+    let did = Reply::value(json!("did"));
+    assert_eq!(r.ended(), (vec![did.clone()], 1));
+    held.open();
+    settled(&mut first, &earlier).await;
+    assert_eq!(r.ended(), (vec![did], 1));
 }
 
 /// Asked again under its id with other content, it is refused with why.
@@ -2267,19 +2300,35 @@ async fn without_a_service_manager_it_tells_no_one() {
 
 #[cfg(target_os = "linux")]
 mod ready {
-    use std::os::linux::net::SocketAddrExt as _;
-    use std::os::unix::net::{SocketAddr, UnixDatagram};
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::net::UnixDatagram;
 
     use super::*;
 
-    /// A name for the socket of a service manager, which leaves no file.
-    fn name() -> String {
-        format!("@kit-ready-{}", hgl_ai_kit::hub::new_id())
+    /// The socket of a service manager, a name below `TMPDIR` as systemd's is (an abstract
+    /// name is refused where the test runs, hgl-ai#4439). It is named by a descriptor of its
+    /// directory, which keeps the path short: a socket's address holds about 100 bytes.
+    struct Notify {
+        name: String,
+        /// The directory, and the descriptor that names it, are kept as long as the socket.
+        _open: std::fs::File,
+        _dir: hgl_ai_kit::testing::hub_process::OwnedDir,
+    }
+
+    /// A name for the socket of a service manager: nothing is bound to it yet.
+    fn name() -> Notify {
+        let dir = hgl_ai_kit::testing::hub_process::OwnedDir::new("kit-ready").unwrap();
+        let open = std::fs::File::open(dir.path()).unwrap();
+        let name = format!("/proc/self/fd/{}/notify", open.as_raw_fd());
+        Notify {
+            name,
+            _open: open,
+            _dir: dir,
+        }
     }
 
     fn manager(name: &str) -> tokio::net::UnixDatagram {
-        let at = SocketAddr::from_abstract_name(&name[1..]).unwrap();
-        let socket = UnixDatagram::bind_addr(&at).unwrap();
+        let socket = UnixDatagram::bind(name).unwrap();
         socket.set_nonblocking(true).unwrap();
         tokio::net::UnixDatagram::from_std(socket).unwrap()
     }
@@ -2301,9 +2350,9 @@ mod ready {
     async fn systemd_is_told_once_the_unit_is_healthy() {
         let mut player = Player::new(&contracts()).unwrap();
         let (name, unit) = (name(), Warming::default());
-        let manager = manager(&name);
+        let manager = manager(&name.name);
         let file = host_file("");
-        let service = warming(&player, &file).notify_socket(name.as_ref());
+        let service = warming(&player, &file).notify_socket(name.name.as_ref());
         let mut running = service.start(unit.clone()).await.unwrap();
         // The notice is tried before the first request is taken.
         let health = ask_health(&mut player, &mut running).await;
@@ -2340,18 +2389,135 @@ mod ready {
         running.stop().await.unwrap();
     }
 
+    /// [`Warming`], whose message and whose way read `doc.sample.slow`, where a test holds them.
+    struct Long(Warming);
+
+    #[async_trait::async_trait]
+    impl Unit for Long {
+        async fn checks(&self, ctx: &Ctx) -> Vec<hgl_ai_kit::Check> {
+            self.0.checks(ctx).await
+        }
+
+        async fn handle(&self, ctx: &Ctx, _: &Message) -> Handled {
+            drop(ctx.hub.doc_get("doc.sample.slow").await);
+            Handled::Done
+        }
+
+        async fn way(
+            &self,
+            ctx: &Ctx,
+            _: &Message,
+            _: &hgl_ai_kit::Override,
+        ) -> hgl_ai_kit::WayOutcome {
+            drop(ctx.hub.doc_get("doc.sample.slow").await);
+            hgl_ai_kit::WayOutcome::Done(hgl_ai_kit::Changed::default())
+        }
+    }
+
+    /// PC-22: a unit that gets well during a long message or request is said to be ready
+    /// then, and not once it is through: systemd would have ended it (hgl-ai#4669).
+    #[tokio::test]
+    async fn systemd_is_told_while_a_long_piece_of_work_runs() {
+        for request in [false, true] {
+            let mut player = Player::new(&contracts()).unwrap();
+            let slow = player.hub.gate("get:doc.sample.slow");
+            let (name, unit, file) = (name(), Warming::default(), host_file(""));
+            let manager = manager(&name.name);
+            let mut running = warming(&player, &file)
+                .notify_socket(name.name.as_ref())
+                .consume(&["evt.feed.say"])
+                .ways(&["loosen"])
+                .start(Long(unit.clone()))
+                .await
+                .unwrap();
+            if request {
+                let body = json!({ "way": "loosen", "item": { "id": "m9" }, "reason": "r" });
+                let request = override_request("l1", "20261218T010000Z", body);
+                player.hub.inject("req.sample.override", request);
+            } else {
+                say(&mut player, "long");
+            }
+            slow.reached().await;
+            let mut asked = unit.asked.subscribe();
+            player.clock.advance(chrono::Duration::seconds(5));
+            asked.changed().await.unwrap();
+            silent(&manager);
+            unit.well.store(true, Ordering::SeqCst);
+            player.clock.advance(chrono::Duration::seconds(5));
+            told(&manager).await;
+            let status = running.status();
+            assert!(status.handled.is_empty() && status.answered.is_empty());
+            slow.open();
+            running
+                .wait(|s| s.handled.len() + s.answered.len() == 1)
+                .await;
+            running.stop().await.unwrap();
+            silent(&manager);
+        }
+    }
+
+    /// Its checks read `doc.sample.slow` once it is well, where a test holds them; it cannot
+    /// get past a message.
+    struct Jams(Warming);
+
+    #[async_trait::async_trait]
+    impl Unit for Jams {
+        async fn checks(&self, ctx: &Ctx) -> Vec<hgl_ai_kit::Check> {
+            let checks = self.0.checks(ctx).await;
+            if self.0.well.load(Ordering::SeqCst) {
+                drop(ctx.hub.doc_get("doc.sample.slow").await);
+            }
+            checks
+        }
+
+        async fn handle(&self, _: &Ctx, _: &Message) -> Handled {
+            Handled::Stuck("jammed".into())
+        }
+    }
+
+    /// PC-11: a message that gets stuck while the unit's checks run holds the notice up, though
+    /// each of those passes (review 13397).
+    #[tokio::test]
+    async fn systemd_is_not_told_where_a_message_gets_stuck_during_the_checks() {
+        let mut player = Player::new(&contracts()).unwrap();
+        let (name, unit, file) = (name(), Warming::default(), host_file(""));
+        let manager = manager(&name.name);
+        let mut running = warming(&player, &file)
+            .notify_socket(name.name.as_ref())
+            .consume(&["evt.feed.say"])
+            .start(Jams(unit.clone()))
+            .await
+            .unwrap();
+        // Past the first try, which fails.
+        ask_health(&mut player, &mut running).await;
+        let slow = player.hub.gate("get:doc.sample.slow");
+        unit.well.store(true, Ordering::SeqCst);
+        player.clock.advance(chrono::Duration::seconds(5));
+        slow.reached().await;
+        say(&mut player, "jam");
+        running.wait(|s| s.stuck.is_some()).await;
+        slow.open();
+        let health = ask_health(&mut player, &mut running).await;
+        assert_eq!(
+            not_ready(&health),
+            Some("not ready, as these fail: messages; tried again every 5s")
+        );
+        silent(&manager);
+        running.stop().await.unwrap();
+    }
+
     /// A notice that does not arrive stops nothing and is sent again.
     #[tokio::test]
     async fn a_notice_that_cannot_be_sent_is_tried_again() {
         let mut player = Player::new(&contracts()).unwrap();
         let (name, unit, file) = (name(), Warming::default(), host_file(""));
         unit.well.store(true, Ordering::SeqCst);
-        let service = warming(&player, &file).notify_socket(name.as_ref());
+        let service = warming(&player, &file).notify_socket(name.name.as_ref());
         let mut running = service.start(unit).await.unwrap();
         let health = ask_health(&mut player, &mut running).await;
         let detail = not_ready(&health).unwrap();
         assert!(detail.contains("cannot be told"), "{detail}");
-        let manager = manager(&name);
+        let manager = manager(&name.name);
         player.clock.advance(chrono::Duration::seconds(5));
         told(&manager).await;
         running.stop().await.unwrap();

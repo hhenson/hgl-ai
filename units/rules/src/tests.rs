@@ -2,6 +2,8 @@
 mod deputy;
 #[path = "../tests/support/fault.rs"]
 mod fault;
+#[path = "../tests/support/inputs.rs"]
+mod inputs;
 mod lifecycle;
 mod relay;
 mod review;
@@ -795,6 +797,56 @@ async fn deploy_can_only_manage_its_restart_hold_and_set_a_pin() {
     refuse(&ctx, &deploy("ordinary", "dispatch_hold.2", hold.clone())).await;
     ok(&ctx, &set("regular", "dispatch_hold.2", hold)).await;
     refuse(&ctx, &deploy("clear", "dispatch_hold.2", Value::Null)).await;
+}
+
+/// Deploy clears only a restart hold of its own name: one that comes back under the
+/// controller's would hold the host for good.
+#[tokio::test]
+async fn a_controller_neither_adds_nor_brings_back_a_restart_hold() {
+    let (_, ctx) = fixture();
+    let deploy = |id: &str, key: &str, value: Value| {
+        message(
+            "deploy",
+            id,
+            json!({"by":"deploy","reason":"reboot","key":key,"value":value}),
+        )
+    };
+    let mut hold = fleet()["dispatch_hold"]["holds"][1].clone();
+    hold["id"] = json!(1);
+    let held = ok(&ctx, &deploy("restart", "dispatch_hold.1", hold.clone())).await;
+
+    // One in force stays through a controller's other changes and its revert.
+    ok(&ctx, &controller(set("cap", "tasks_in_hand", json!(2)))).await;
+    ok(&ctx, &controller(revert("calm", &held["revision"]))).await;
+    assert_eq!(actors(&ctx).await.1, json!([[1, "deploy"]]));
+    let mut moved = hold.clone();
+    moved["host"] = json!("build-2");
+    let moved = json!({"next":2,"holds":[moved]});
+    refuse_intact(&ctx, &controller(set("move", "dispatch_hold", moved))).await;
+
+    ok(&ctx, &deploy("end", "dispatch_hold.1", Value::Null)).await;
+    let undo = revert("undo", &held["revision"]);
+    let mut next = hold.clone();
+    next["id"] = json!(2);
+    for m in [
+        undo.clone(),
+        set("one", "dispatch_hold.2", next),
+        set("all", "dispatch_hold", json!({"next":2,"holds":[hold]})),
+    ] {
+        let asked = controller(m.clone());
+        let refused = format!("{:?}", Rules.request(&ctx, &asked).await);
+        let why = "only the owner and the operator may set a restart hold";
+        assert!(refused.contains(why), "{refused}");
+        refuse_intact(&ctx, &asked).await;
+        // Unit owner without a tap has the controller's rights.
+        refuse_intact(&ctx, &from("owner", m)).await;
+    }
+
+    // The operator's revert keeps deploy's name, so deploy can clear it.
+    ok(&ctx, &undo).await;
+    assert_eq!(actors(&ctx).await.1, json!([[2, "deploy"]]));
+    ok(&ctx, &deploy("end2", "dispatch_hold.2", Value::Null)).await;
+    assert_eq!(actors(&ctx).await.1, json!([]));
 }
 
 async fn hold_command(h: &dyn Hub, args: &[&str]) -> anyhow::Result<Value> {
@@ -1956,4 +2008,38 @@ async fn recovery_keeps_an_account_even_without_a_live_login() {
     recover_latest(&ctx).await;
     refuse(&ctx, &set("again", "accounts.a", row)).await;
     ok(&ctx, &set("remove", "accounts.a", Value::Null)).await;
+}
+
+/// The build lists the folder of examples, so one that is added later is tested too.
+#[test]
+fn every_mix_example_is_accepted_but_the_one_without_models() {
+    // From before the document had `models`. An example is never changed, readers still
+    // accept its shape, and rules never infers a model's family (hgl-ai#3117).
+    const WITHOUT_MODELS: &str = "rules/doc.rules.v2.examples/ok/v3-accounts-mix-and-holds.json";
+    let mut old = None;
+    let mut passed = 0;
+    for (name, text) in inputs::CONTRACTS
+        .iter()
+        .filter(|(name, _)| name.starts_with("rules/doc.rules.v2.examples/ok/"))
+    {
+        let doc: Value = serde_json::from_str(text).unwrap();
+        if doc.get("mix").is_none() {
+            continue;
+        }
+        assert!(schema::accepts("doc.rules.v2", &doc), "{name}");
+        if name == WITHOUT_MODELS {
+            old = Some(doc);
+            continue;
+        }
+        validate::typed(&doc).unwrap_or_else(|e| panic!("{name}: {e}"));
+        passed += 1;
+    }
+    assert!(passed > 0);
+
+    let mut old = old.expect(WITHOUT_MODELS);
+    let refused = |doc: &Value| validate::typed(doc).unwrap_err().to_string();
+    // Its control seats are checked before its mix.
+    assert_eq!(refused(&old), "missing model or mismatched family");
+    old.as_object_mut().unwrap().remove("seat").unwrap();
+    assert_eq!(refused(&old), "unknown mix model");
 }

@@ -12,10 +12,10 @@ const failure = (status, message) => Object.assign(new Error(message), { status 
 
 /** One page with one card: what the console answers, and what it was asked. */
 function page(first = card()) {
-  const p = { card: first, user: { user: "Owner" }, asked: [], touches: 0, answer: async () => ({}), touch: async () => ({ started: "s1" }) };
+  const p = { card: first, user: { id: "a", user: "Owner" }, asked: [], by: [], touches: 0, answer: async () => ({}), touch: async () => ({ started: "s1" }) };
   const taps = tapping({
-    send: (path, said) => { p.asked.push([path, said]); return p.answer(); },
-    touch: () => { p.touches += 1; return p.touch(); },
+    send: (path, said, who) => { p.asked.push([path, said]); p.by.push(who); return p.answer(); },
+    touch: (who) => { p.touches += 1; return p.touch(who); },
     signedIn: () => p.user,
     find: (row) => (p.card?.row === row ? p.card : undefined),
     draw: () => {},
@@ -112,6 +112,59 @@ test("the table of powers asks for a new touch first, and to leave it for none",
   const other = page(card({ touch: true }));
   await other.tap("decline");
   assert.deepEqual([other.asked[0][1], other.touches], [{ seen: card().saw }, 0]);
+});
+
+test("a tap stays the user's who began it, also over the touch", async () => {
+  const p = page(card({ touch: true }));
+  const touched = [];
+  p.touch = async (who) => { touched.push(who); p.user = { id: "b", user: "Owner" }; return { started: "s1" }; };
+  p.answer = async () => { throw failure(409, "Nothing was done: Other is signed in"); };
+  await p.tap("accept");
+  assert.deepEqual([touched, p.by].map((all) => all.map((who) => who.id)), [["a"], ["a"]]);
+  assert.deepEqual([p.says().why, p.says().off], ["Nothing was done: Other is signed in", false]);
+  p.touch = async () => { throw failure(409, "Nothing was done: Owner is signed in"); };
+  await p.tap("accept");
+  assert.deepEqual([p.by.length, p.says().why], [1, "Nothing was done: Owner is signed in"]);
+});
+
+test("a reply that comes after the user changed says nothing on the next one's card", async () => {
+  for (const end of [(give) => give({}), (give) => give({ error: "It is not recorded yet" }), (_, fail) => fail(failure(409, "It is done.")), (_, fail) => fail(new Error("gone"))]) {
+    const p = page();
+    let settle;
+    p.answer = () => new Promise((give, fail) => { settle = () => end(give, fail); });
+    const first = p.tap("accept");
+    p.taps.clear();
+    settle();
+    await first;
+    assert.deepEqual([p.says().busy, p.says().off, p.says().why, p.says().at], ["", false, "", null]);
+  }
+});
+
+test("a refusal since the user changed is said, but not over the next one's tap", async () => {
+  const changed = Object.assign(failure(409, "Nothing was done: Other is signed in"), { changed: true });
+  const p = page();
+  p.answer = async () => { p.taps.clear(); throw changed; };
+  await p.tap("accept");
+  assert.equal(p.says().why, changed.message);
+
+  const busy = page();
+  let refuse;
+  busy.answer = () => new Promise((_, fail) => { refuse = () => fail(changed); });
+  const first = busy.tap("accept");
+  busy.taps.clear();
+  busy.answer = () => new Promise(() => {});
+  busy.tap("accept");
+  refuse();
+  await first;
+  assert.deepEqual([busy.says().busy, busy.says().why], ["Sending…", ""]);
+});
+
+test("a touch that ends after the user changed sends nothing", async () => {
+  const p = page(card({ touch: true }));
+  p.touch = async () => { p.taps.clear(); return { started: "s1" }; };
+  await p.tap("accept");
+  assert.deepEqual([p.asked.length, p.says().off], [0, false]);
+  assert.match(p.says().why, /the sign-in has changed/);
 });
 
 test("a session that ended does nothing and says so", async () => {
