@@ -1,12 +1,18 @@
 //! `[cap]` of the host file. `cap` has no service to tell it of a change, so a run
 //! reads the file again whenever the setting decides something (hgl-ai#3182).
-use hgl_ai_kit::settings::{ConfigError, parse_at, parse_duration};
+#[cfg(any(target_os = "macos", test))]
+use hgl_ai_kit::settings::parse_duration;
+use hgl_ai_kit::settings::{ConfigError, parse_at};
 use serde::Deserialize;
 use std::io::{self, Read};
+use std::num::NonZeroU32;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "macos", test))]
 use std::time::Duration;
 
+// Each system reads its own settings only.
+#[allow(dead_code)]
 #[derive(Default, Deserialize)]
 struct Settings {
     /// How long a sandboxed macOS command may run without one complete process count
@@ -14,9 +20,86 @@ struct Settings {
     census_limit: Option<String>,
     /// How many incomplete counts in a row are repeated at once.
     census_retries: Option<u32>,
+    /// How many socket calls of a Linux run with `--sockets` cap holds at once.
+    socket_calls: Option<NonZeroU32>,
+}
+
+/// `[cap]` as the file has it now. No file is an empty one.
+fn load(file: Option<&Path>) -> Result<Settings, String> {
+    let Some(file) = file else {
+        return Ok(Settings::default());
+    };
+    match read_regular(file) {
+        Ok(text) => parse_at(&text, file, "cap"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
+        Err(source) => Err(ConfigError::Read {
+            path: file.into(),
+            source,
+        }),
+    }
+    .map_err(|e| e.to_string())
+}
+
+/// What to add to the values in force when the file was refused.
+fn last_good(refused: Option<&str>) -> String {
+    refused.map_or_else(String::new, |why| {
+        // Only the first line: the rest of a parse error quotes the file.
+        let why = why.lines().next().unwrap_or_default();
+        format!(", the last good values; the host file is refused: {why}")
+    })
+}
+
+/// The `socket_calls` setting in force: the last good one.
+#[cfg(target_os = "linux")]
+pub(crate) struct SocketCalls {
+    file: Option<PathBuf>,
+    limit: u32,
+    refused: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+impl SocketCalls {
+    const DEFAULT: u32 = 128;
+
+    pub fn new(file: Option<PathBuf>) -> Self {
+        let mut new = Self {
+            file,
+            limit: Self::DEFAULT,
+            refused: None,
+        };
+        new.read();
+        new
+    }
+
+    fn read(&mut self) {
+        match load(self.file.as_deref()) {
+            Ok(set) => {
+                self.limit = set.socket_calls.map_or(Self::DEFAULT, NonZeroU32::get);
+                self.refused = None;
+            }
+            Err(why) => self.refused = Some(why),
+        }
+    }
+
+    /// Whether one more call may be held beside `held`. Reads the file again only when
+    /// the limit it knows is reached: a file read for each call would slow them all.
+    pub fn allows(&mut self, held: usize) -> bool {
+        if held < self.limit as usize {
+            return true;
+        }
+        self.read();
+        held < self.limit as usize
+    }
+
+    /// The value in force, for the result of a run that reached it.
+    pub fn text(&self) -> String {
+        let refused = last_good(self.refused.as_deref());
+        format!("[cap] socket_calls is {}{refused}", self.limit)
+    }
 }
 
 /// The `census_*` settings in force: the last good ones.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) struct Census {
     file: Option<PathBuf>,
     limit: Duration,
@@ -39,6 +122,7 @@ fn read_regular(path: &Path) -> io::Result<String> {
     Ok(text)
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl Census {
     pub fn new(file: Option<PathBuf>) -> Self {
         Self {
@@ -65,18 +149,7 @@ impl Census {
 
     fn load(&self) -> Result<(Duration, u32), String> {
         let default = Self::new(None);
-        let Some(file) = &self.file else {
-            return Ok((default.limit, default.retries));
-        };
-        let set: Settings = match read_regular(file) {
-            Ok(text) => parse_at(&text, file, "cap"),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
-            Err(source) => Err(ConfigError::Read {
-                path: file.clone(),
-                source,
-            }),
-        }
-        .map_err(|e| e.to_string())?;
+        let set = load(self.file.as_deref())?;
         let limit = match set.census_limit {
             None => default.limit,
             Some(s) => {
@@ -89,19 +162,35 @@ impl Census {
     /// The values in force, for the message of a run that reached it.
     pub fn text(&self) -> String {
         let (limit, retries) = (self.limit.as_secs(), self.retries);
-        let mut text = format!("[cap] census_limit is {limit}s, census_retries {retries}");
-        if let Some(why) = &self.refused {
-            // Only the first line: the rest of a parse error quotes the file.
-            let why = why.lines().next().unwrap_or_default();
-            text += &format!(", the last good values; the host file is refused: {why}");
-        }
-        text
+        let refused = last_good(self.refused.as_deref());
+        format!("[cap] census_limit is {limit}s, census_retries {retries}{refused}")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_changed_socket_limit_holds_once_the_old_one_is_reached() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let mut calls = SocketCalls::new(Some(file.clone()));
+        assert!(calls.allows(127) && !calls.allows(128));
+        assert_eq!(calls.text(), "[cap] socket_calls is 128");
+        std::fs::write(&file, "[cap]\nsocket_calls = 200\n").unwrap();
+        assert!(calls.allows(128) && !calls.allows(200));
+        for bad in ["0", "-1", "\"many\"", "["] {
+            std::fs::write(&file, format!("[cap]\nsocket_calls = {bad}\n")).unwrap();
+            assert!(calls.allows(199) && !calls.allows(200), "{bad}");
+            let text = calls.text();
+            let refused = "[cap] socket_calls is 200, the last good values; the host file";
+            assert!(text.starts_with(refused) && !text.contains('\n'), "{text}");
+        }
+        std::fs::write(&file, "[cap]\nsocket_calls = 2\n").unwrap();
+        assert!(!calls.allows(200) && !calls.allows(2) && calls.allows(1));
+    }
 
     #[test]
     fn changed_settings_hold_at_the_next_count_and_bad_ones_change_nothing() {

@@ -1686,6 +1686,32 @@ fn asked_sockets_helper() {
     let made = UnixStream::connect("absent").map(drop).map_err(code);
     assert_eq!(made, Err(libc::ENOENT));
 
+    // With such an option on, the kernel names an unnamed socket when it connects or sends.
+    let set = |socket: &UnixDatagram, name, on: libc::c_int| {
+        // SAFETY: the kernel reads one live integer of the size given.
+        let done = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                name,
+                (&raw const on).cast(),
+                size_of_val(&on) as libc::socklen_t,
+            )
+        };
+        errno(done.into())
+    };
+    let unnamed = UnixDatagram::unbound().unwrap();
+    // The second is SO_PASSPIDFD.
+    for name in [libc::SO_PASSCRED, 76] {
+        assert_eq!(set(&unnamed, name, 1), libc::EACCES, "{name}");
+        assert_eq!(set(&unnamed, name, 0), 0, "{name}");
+        assert_eq!(set(&ready, name, 1), 0, "{name}");
+    }
+    assert_eq!(set(&unnamed, libc::SO_RCVBUF, 4096), 0);
+    unnamed.connect("ready").unwrap();
+    unnamed.send(b"x").unwrap();
+    assert!(unnamed.local_addr().unwrap().is_unnamed());
+
     let none = std::ptr::null::<libc::c_void>();
     // SAFETY: the filter refuses each before the kernel looks at the null pointer.
     let [message, messages, listener] = unsafe {
@@ -1710,6 +1736,8 @@ fn asked_sockets_helper() {
         (369, [0; 3]),
         (370, [0; 3]),
         (345, [0; 3]),
+        (366, [0, libc::SOL_SOCKET, libc::SO_PASSCRED]),
+        (366, [0, libc::SOL_SOCKET, 76]),
         (102, [1, 0, 0]),
     ] {
         assert_eq!(call32(nr, args), -libc::EACCES, "{nr}");
@@ -1823,6 +1851,81 @@ fn a_run_that_asks_has_named_sockets_below_one_directory_only() {
             "a socket outside the directory was reached"
         );
     }
+}
+
+/// Runs only as the command of the test below, in the directory it asked for, where cap
+/// holds two calls at once.
+#[test]
+#[cfg(target_os = "linux")]
+fn held_calls_helper() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let Some(work) = std::env::var_os("CAP_HELD_CALLS").map(PathBuf::from) else {
+        return;
+    };
+    let path = work.join("full");
+    let listener = UnixListener::bind(&path).unwrap();
+    // Room for one connection. The next ones wait until it is accepted.
+    // SAFETY: the call takes two integers.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    let _first = UnixStream::connect(&path).unwrap();
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            let (tell, path) = (tell.clone(), &path);
+            scope.spawn(move || tell.send(UnixStream::connect(path)).unwrap());
+        }
+        // Two wait, so the first to end is the one that was refused.
+        let refused = told.recv().unwrap().unwrap_err();
+        assert_eq!(refused.raw_os_error(), Some(libc::EAGAIN));
+        for _ in 0..3 {
+            listener.accept().unwrap();
+        }
+        for _ in 0..2 {
+            told.recv().unwrap().unwrap();
+        }
+    });
+    // Their places are free again.
+    UnixStream::connect(&path).unwrap();
+}
+
+/// A call that waits is held outside the run's memory limit, so there is a limit on them.
+#[test]
+#[cfg(target_os = "linux")]
+fn socket_calls_over_the_limit_are_refused_and_the_result_names_the_setting() {
+    if std::os::unix::net::UnixDatagram::unbound().is_err() {
+        return; // An outer sandbox without sockets: a run inside it gets none.
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (work, host) = (root.join("in"), root.join("host.toml"));
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(&host, "[cap]\nsocket_calls = 2\n").unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let args = [
+        "1G",
+        "--profile",
+        "test",
+        "--writable",
+        work.to_str().unwrap(),
+        "--sockets",
+        work.to_str().unwrap(),
+        "--",
+        exe.to_str().unwrap(),
+        "--exact",
+        "held_calls_helper",
+    ];
+    let out = cap(&args)
+        .env("CAP_HELD_CALLS", &work)
+        .env("HGL_AI_HOST_FILE", &host)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("1 passed"), "{out:?}");
+    let record = check(&args, &out);
+    let text = record["result"]["text"].as_str().unwrap();
+    let want = "1 socket call(s) refused, too many were waiting at once: [cap] socket_calls is 2";
+    assert!(text.ends_with(want), "{text}");
 }
 
 #[test]

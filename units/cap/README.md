@@ -89,10 +89,21 @@ are made the same way, unchecked. In such a run:
 - `sendmsg` and `sendmmsg` are refused on every socket, since their address is out of
   the filter's reach. The C library's resolver uses `sendmmsg`: names outside
   `/etc/hosts` may not resolve.
-- 32-bit programs still have no named socket.
+- 32-bit programs still have no named socket, and `bind`, `connect` and `sendto` are
+  refused to them on every socket, network ones included: cap serves native calls only.
+- `SO_PASSCRED` and `SO_PASSPIDFD` can be turned on only for a Unix socket that has a
+  name. For an unnamed one the kernel would pick an abstract name.
 - `getsockname` of a bound socket gives the last part of its path, and the peer of a
   connection sees cap's process number.
 - A cap inside it can start no run that asks.
+- A call that waits, such as a `connect` to a full listener, holds a thread of cap and up
+  to the socket's send buffer, outside the run's memory limit. `socket_calls` (128) in
+  `[cap]` of the host file is how many cap holds at once. One more fails with `EAGAIN`,
+  and the `text` of the result gives the count of such calls and the value in force. The
+  file is read at the start and again whenever the known limit is reached, so a lower
+  value holds in a running run only from then on. A bad value keeps the last good one.
+
+The flag needs Linux 6.9. On an older kernel the command does not start.
 
 The directory should be new and the run's own: a socket that another process put there
 can be reached. A move within the run's writable directories can bring one there too.
