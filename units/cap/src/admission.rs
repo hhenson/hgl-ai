@@ -490,8 +490,9 @@ impl Host {
                 crate::POLL
             } else {
                 // A line that is due before the next check brings the check forward, so
-                // that it says what holds then.
-                let left = waiting.left(now, settings.report_every);
+                // that it says what holds then. The clock is read again, as whoever reads
+                // the last line may have been slow.
+                let left = waiting.left((self.now)(), settings.report_every);
                 settings.recheck.min(left.max(crate::POLL))
             };
             self.rest(pause)?;
@@ -929,6 +930,40 @@ mod tests {
             );
         }
         assert!(said[3].contains("; waited 3m, "), "{said:?}");
+    }
+
+    #[test]
+    fn a_slow_reader_does_not_put_off_the_next_report() {
+        let lab = Lab::new();
+        let first = lab.never().admit(70 * G, silent).unwrap();
+        let first = RefCell::new(Some(first));
+        let host = lab.host(move |n| {
+            assert!(n <= 3);
+            if n == 3 {
+                first.borrow_mut().take();
+            }
+        });
+        host.settings.set(Settings {
+            recheck: Duration::from_secs(300),
+            ..SETTINGS
+        });
+        // Seconds until each line is read: less than `report_every`, then more.
+        let mut slow = [30, 90].into_iter();
+        let mut said = Vec::new();
+        host.admit(10 * G, |line| {
+            lab.now.set(lab.now.get() + slow.next().unwrap_or(0) * 1000);
+            said.push(line);
+        })
+        .unwrap();
+        assert_eq!(said.len(), 4, "{said:?}");
+        // The third is overdue when the second is read, and comes at once.
+        for (line, waited) in said.iter().zip(["0s", "1m", "150s"]) {
+            assert!(
+                line.starts_with(&format!("waiting for memory for {waited}: ")),
+                "{said:?}"
+            );
+        }
+        assert!(said[3].contains("; waited 210s, "), "{said:?}");
     }
 
     #[test]
