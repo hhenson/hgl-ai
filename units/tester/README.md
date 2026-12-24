@@ -277,6 +277,40 @@ does not name is unknown there: that host would end its artifacts as not run.
 A tester that is down keeps the runs that it owns until it starts again, and
 no other takes them over. A request passed to it gets no answer until then.
 
+## The memory that a step reserves
+
+With `[tester.resources] concurrency` set, a step reserves memory in the host's pool
+before it starts (hgl-ai#4398). That is what the step was measured to use: the highest
+`peak_bytes` of its last runs and a margin, but no more than its limit or the pool. The
+runs that count are those of the same repository, unit, step and purpose on this
+platform and processor, passed or failed. A step that was stopped does not count.
+
+- Before its first measured run a step reserves its recipe's `memcap_gb`, and without
+  one `step_unmeasured_gib`. If the recipe has `memory_per_job_mib`, that times the
+  jobs is reserved instead (Linux).
+- The limit that ends a step stays `memcap_gb` (32 GiB without it). A step that uses
+  more than it reserved goes on, and its new peak counts from the next run.
+- The peaks come from the hub's records of the runs, read at the start, and then from
+  each step that ends. So a restart or a closed task loses none.
+
+The run's record has both for each step, `reserved_bytes` and `peak_bytes`, and `test
+status` shows them as `reserved` and `peak`, the latter with the limit.
+
+| Figure in `[tester.resources]` | Default | Range | |
+| --- | --- | --- | --- |
+| `step_peak_runs` | 10 | 0 to 1000 | How many of the last measured runs count. A very high peak drops out after that many. 0: each step reserves as before its first run. |
+| `step_peak_margin_percent` | 10 | 0 to 1000 | The margin, in percent of the peak. |
+| `step_peak_margin_mib` | 256 | 0 to 1048576 | The least margin. |
+| `step_unmeasured_gib` | 32 | 1 to 32 | See above. |
+
+The running service reads these four as it does those under Running, also for a step that
+waits already. `health` shows them.
+
+Steps that wait for memory stand in one line. A smaller one that fits passes a larger one
+that does not, until the larger one has waited `step_backfill_seconds` (default 120, read
+at the start). From then on none passes it. This is on purpose: otherwise small steps
+could keep the pool too full for the large one for ever.
+
 ## Running
 
 `hgl-ai-tester test serve` uses the kit hub settings and a `[tester]`

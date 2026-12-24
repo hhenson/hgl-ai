@@ -13,7 +13,7 @@ done
 shift
 result() {
   trap '' TERM
-  printf '{"cap":"result","status":%s,"command_status":%s,"memory_limit":false,"time_limit":false,"stopped":%s}\n' "$1" "$1" "$2" >&2
+  printf '{"cap":"result","status":%s,"command_status":%s,"memory_limit":false,"time_limit":false,"stopped":%s,"peak_bytes":67108864}\n' "$1" "$1" "$2" >&2
   exit "$1"
 }
 trap 'kill "$child" 2>/dev/null; wait "$child"; result 143 true' TERM
