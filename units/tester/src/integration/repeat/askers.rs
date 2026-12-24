@@ -1002,7 +1002,7 @@ parser='cargo'
 #[tokio::test(start_paused = true)]
 async fn a_result_after_a_restart_names_the_seat_that_its_record_has_in_asked_alone() {
     let e = Examples::new();
-    let p = Player::new(&e.roots()).unwrap();
+    let mut p = Player::new(&e.roots()).unwrap();
     let h = p.connect("tester");
     let mut runs = Vec::new();
     for (n, file) in ["ready-worker.json", "ready-control.json"]
