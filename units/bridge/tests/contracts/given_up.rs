@@ -191,3 +191,111 @@ async fn an_assign_ends_no_wait_that_can_still_have_its_reply() {
         w.check();
     }
 }
+
+/// The work passed, and a `fresh` replaced that result (hgl-ai#4635). The wait
+/// stays until the attempt that takes over for this ask is there and has ended.
+/// The records have the fields that the builder and the tester write.
+#[tokio::test(start_paused = true)]
+async fn an_assign_ends_the_wait_for_work_whose_result_was_replaced() {
+    const OTHER: &str = "20261217-000000-00000a";
+    /// A second try at the worker's work with the same result. The builder asks
+    /// again only for the last of the two, which is BUILD.
+    const TWIN: &str = "20261217-000000-00000c";
+    /// Asked before the override, by a clock that is ahead of the override's.
+    const BEFORE: &str = "20261217-030001-000001";
+    /// What the builder's `answer_again` asks for BUILD after `override-1`.
+    const ANSWER: &str = "20261217-030000-ffeb22";
+    /// Runs asked for by hand after the override, in its second and by a clock
+    /// that is behind.
+    const SAME: &str = "20261217-030000-000004";
+    const BEHIND: &str = "20261217-025900-000005";
+    // Whether the worker's work reused the other asker's or the reverse, whether
+    // the `fresh` is of the worker's own work, whether a second try had the same
+    // result, and the attempt that takes over.
+    for (of, reused, own, twin, next) in [
+        (Of::Build, true, true, false, AGAIN),
+        (Of::Build, true, false, false, ANSWER),
+        (Of::Build, true, false, true, ANSWER),
+        (Of::Build, false, false, false, ANSWER),
+        (Of::Build, false, false, true, ANSWER),
+        (Of::Tests, true, true, false, AGAIN),
+        (Of::Tests, true, false, false, SAME),
+        (Of::Tests, true, false, true, SAME),
+        (Of::Tests, true, false, false, BEHIND),
+        (Of::Tests, false, false, false, SAME),
+        (Of::Tests, false, false, false, BEHIND),
+    ] {
+        let case = format!("{of:?}, reused {reused}, own {own}, twin {twin}, {next}");
+        let mut w = W::new().await;
+        let (running, first) = waits(&w, of, "pass").await;
+        let unit = of.unit();
+        let others = |r: &mut Value| {
+            if of == Of::Build {
+                r["asked"]["request"]["env"]["id"] = json!("ask-other");
+                r["asked"]["request"]["body"]["id"] = json!(OTHER);
+            } else {
+                r["asked"]["event"]["ask"] = json!("ask-other");
+            }
+        };
+        // An earlier try, which was stopped, is not the one that takes over.
+        let stopped = |r: &mut Value| r["status"] = json!("stopped");
+        replies::copy(&w.h, unit, &first, BEFORE, stopped).await;
+        replies::copy(&w.h, unit, &first, OTHER, others).await;
+        if of == Of::Tests {
+            let retry = |r: &mut Value| r["retry_of"] = json!(BEFORE);
+            replies::amend(&w.h, unit, &of.doc(&first), retry).await;
+        }
+        let (alias, source) = if reused {
+            (first.as_str(), OTHER)
+        } else {
+            (OTHER, first.as_str())
+        };
+        let reuses = |r: &mut Value| {
+            r["reused"] = json!({"from":source,"host":"build-a","how":"pass"});
+        };
+        replies::amend(&w.h, unit, &of.doc(alias), reuses).await;
+        if twin {
+            replies::copy(&w.h, unit, &first, TWIN, reuses).await;
+        }
+        let place = w.assign("override").await;
+        w.beats(2).await;
+        assert!(w.roles.runs().is_empty(), "in force: {case}");
+        replies::amend(&w.h, unit, &of.doc(source), |r| {
+            r["replaced"] = json!({"by":AGAIN,"override":"override-1"});
+        })
+        .await;
+        w.beats(2).await;
+        assert!(w.roles.runs().is_empty(), "nothing written: {case}");
+        let fresh = |r: &mut Value| {
+            for key in ["reused", "replaced", "retry_of"] {
+                r.as_object_mut().unwrap().remove(key);
+            }
+            r["status"] = json!("running");
+        };
+        if !own {
+            // The other asker's new work has ended. No reply to the worker is of it.
+            replies::copy(&w.h, unit, OTHER, AGAIN, |r| {
+                fresh(r);
+                r["status"] = json!("stopped");
+            })
+            .await;
+            w.beats(2).await;
+            assert!(w.roles.runs().is_empty(), "no answer yet: {case}");
+        }
+        replies::copy(&w.h, unit, &first, next, |r| {
+            fresh(r);
+            if of == Of::Tests && !own {
+                r["retry_of"] = json!(first);
+            }
+        })
+        .await;
+        w.beats(2).await;
+        assert!(w.roles.runs().is_empty(), "under way: {case}");
+        assert_eq!(w.h.doc(DOC).await["asks"][0]["id"], ASK);
+        end(&w, of, next, "stopped").await;
+        w.beats(1).await;
+        assigned(&w, &place, "override").await;
+        running.stop().await.unwrap();
+        w.check();
+    }
+}

@@ -410,7 +410,8 @@ impl Checkout {
         if waits || j.items().len() != 1 || j.order()? != unsent.order {
             return None;
         }
-        let checked = self.trees.check_ready(&self.file, head).await;
+        let check = self.trees.check_ready(&self.dir, &self.file, head);
+        let checked = check.await;
         let build = checked.and_then(|()| {
             let build = unsent.build.at(&self.trees, head);
             build.map_err(|e| e.to_string())
@@ -498,7 +499,7 @@ fn unpaid(start: &str, why: &str) -> (Value, bool) {
     (end, false)
 }
 
-fn session(j: &Job) -> &'static str {
+pub(crate) fn session(j: &Job) -> &'static str {
     if j.resume().is_some() {
         "resume"
     } else {
@@ -518,7 +519,7 @@ fn unpaid_end(j: &Job, result: &mut Value, why: &str, unmade: Option<&Unmade>) {
     result["why"] = json!(single_line(why, 512));
 }
 
-fn fail(j: &Job, result: &mut Value, why: &str, ending: Option<Value>) {
+pub(crate) fn fail(j: &Job, result: &mut Value, why: &str, ending: Option<Value>) {
     let why = single_line(why, 512);
     result["outcome"] = "failed".into();
     let ending = ending.unwrap_or_else(|| json!({"kind":"crashed","why":why}));
@@ -549,6 +550,9 @@ async fn execute(
     out: &mut dyn Write,
     control: &mut Control<'_>,
 ) -> Result<Value> {
+    if j.escalated() {
+        return crate::escalate::turn(env, j, out, control).await;
+    }
     let key = format!("{}={}={}", j.binding.host, j.repo(), j.issue());
     let _claim = claim_lock(env, &key)?;
     // A role can be killed while its run goes on. End that run before tree
@@ -829,10 +833,14 @@ async fn run_held(
     if let Some(cause) = j.pass().map(Cause::Pass).or(over) {
         let pushed = match &j.ready {
             Some(o) => {
-                let check = ck.trees.check_override(&ck.file, &o.head, kept.pr);
+                let trees = &ck.trees;
+                let check = trees.check_override(&ck.dir, &ck.file, &o.head, kept.pr);
                 control.step(check).await
             }
-            None => control.step(ck.trees.check_ready(&ck.file, &start)).await,
+            None => {
+                let check = ck.trees.check_ready(&ck.dir, &ck.file, &start);
+                control.step(check).await
+            }
         };
         let failed = match (control.ended(), pushed) {
             (Some((why, ending)), _) => Some((why, Some(ending))),
@@ -1022,7 +1030,8 @@ async fn run_held(
             None
         }
         Some((choice, said)) if end["refusal"].is_null() => {
-            let checked = control.step(ck.trees.check_ready(&ck.file, head)).await;
+            let check = ck.trees.check_ready(&ck.dir, &ck.file, head);
+            let checked = control.step(check).await;
             Some(checked.and_then(|()| {
                 let build = choice.at(&ck.trees, head);
                 let asked = build.and_then(|build| ck.ask_build(j, head, build, said));
@@ -1153,7 +1162,15 @@ async fn pin_turn(
     if let Some((why, ending)) = control.ended() {
         fail(j, &mut result, &why, Some(ending));
     } else if let Some(why) = end["refusal"].as_str() {
-        unpaid_end(j, &mut result, why, ck.unmade.take().as_ref());
+        match ck.unmade.take() {
+            // The round end that pays this one has no note, so it sets no pin. A failed
+            // turn's request comes again (hgl-ai#4661).
+            Some(Unmade::Busy) => {
+                let why = format!("the pins are not committed and pushed: {why}");
+                fail(j, &mut result, &why, None);
+            }
+            unmade => unpaid_end(j, &mut result, why, unmade.as_ref()),
+        }
     }
     result["handoff"] = ck.handoff(j, &end, json!(j.waits()));
     result["round_end"] = end;

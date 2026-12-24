@@ -1354,7 +1354,9 @@ the agent's `reboot` helper, which nothing here supplies.
 
 ## Host changes
 
-List other host labels in `other_hosts`. To revoke one, remove it from
+List other host labels in `other_hosts`. A label has at most 24 characters,
+as each host gets a builder and a tester identity and the lander takes no
+result with a longer host. Install refuses a longer one. To revoke one, remove it from
 that list and include it in `remove_hosts`. Quiesce senders, drain the
 host's deliveries and stop its readers. Keep the hub running. Apply checks
 the host's readers before recording removal and again before restart.

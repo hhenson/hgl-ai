@@ -120,7 +120,6 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
         "closed",
         "ended_by",
         "kept",
-        "retry_of",
         "retry_request",
         "flakes",
         "sent_end",
@@ -128,11 +127,6 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
         "published",
     ] {
         body.as_object_mut().unwrap().remove(k);
-    }
-    if !plan::is_replacement(r) {
-        // Readers take a second result that replaces the same run for a
-        // repeat of the first, and would drop this one (hgl-ai#2887).
-        body.as_object_mut().unwrap().remove("replaces");
     }
     let about = change(r, asker.as_ref());
     // A run that did not run ends in evt.tester.not_run alone.
@@ -172,6 +166,12 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
             mark(h, id, "sent_verdict").await?;
         }
         if let Some(asker) = &asker {
+            // The events alone tell how a retry follows the earlier runs (hgl-ai#2887).
+            if !plan::is_replacement(r) {
+                let note = body.as_object_mut().unwrap();
+                note.remove("replaces");
+                note.remove("retry_of");
+            }
             let note = Draft::new("note.test", body)
                 .id(format!("test-{id}"))
                 .about(about);

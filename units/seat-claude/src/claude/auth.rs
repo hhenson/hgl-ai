@@ -6,7 +6,7 @@
 //! credential in the adaptor's environment (v2 `ProbeCredentials::login`).
 
 use std::fs::OpenOptions;
-use std::io::Read as _;
+use std::io::{self, Read as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
@@ -16,7 +16,7 @@ use serde_json::Value;
 /// The CLI's saved login in its configuration directory.
 pub(super) const FILE: &str = ".credentials.json";
 /// The CLI's own settings and notes there.
-const NOTES: &str = ".claude.json";
+pub(super) const NOTES: &str = ".claude.json";
 
 /// Whether the login's directory holds a saved Claude login.
 pub fn present(dir: &Path) -> bool {
@@ -33,15 +33,29 @@ fn token(v: &Value) -> bool {
 /// and write its answer there; `claude auth status` only reads it (2.1.354). The ids are
 /// the vendor's, so another email address of the account changes nothing.
 pub(super) fn account(dir: &Path) -> Option<String> {
-    const LIMIT: u64 = 16 << 20;
-    let bytes = read_most(&dir.join(NOTES), libc::O_NOFOLLOW, LIMIT)?;
-    let notes: Value = serde_json::from_slice(&bytes).ok()?;
+    let notes = notes(dir).ok()??;
+    let named = notes.get("oauthAccount")?;
     let id = |key: &str| {
-        let id = &notes["oauthAccount"][key];
+        let id = &named[key];
         token(id).then(|| id.as_str().unwrap_or_default().trim().to_owned())
     };
     let (organization, account) = (id("organizationUuid")?, id("accountUuid")?);
     Some(account_fingerprint(&format!("{organization}/{account}")))
+}
+
+/// The CLI's notes in `dir`; `None` where there are none. Notes that are there and cannot be
+/// read are an error: they may name an account.
+pub(super) fn notes(dir: &Path) -> io::Result<Option<serde_json::Map<String, Value>>> {
+    const LIMIT: u64 = 16 << 20;
+    let path = dir.join(NOTES);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        there => there?,
+    };
+    read_most(&path, libc::O_NOFOLLOW, LIMIT)
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .map(Some)
+        .ok_or_else(|| io::Error::other(format!("{NOTES} is there and cannot be read")))
 }
 
 fn json(path: &Path) -> Value {

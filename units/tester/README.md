@@ -70,6 +70,11 @@ sends `note.test` once, as `test-RUN` with the original ask in
 `about.ask`, also after reuse,
 `again`, `fresh` or a restart. A run that did not run sends no note.
 
+The result event of an `again` names the run that it retries in `retry_of`. If
+that run came from `fresh`, or retries one that did, `replaces` names the
+verdict that `fresh` put out of force. `note.test` has no `retry_of`, and has
+`replaces` only for `fresh` itself.
+
 The `fresh` override commits when the leader records both the replacement
 ID and its frozen submission. If the write acknowledgement is lost, the
 tester reserves the ID and retries reading the leader on the hub clock

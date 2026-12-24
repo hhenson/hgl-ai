@@ -29,7 +29,7 @@ pub(super) struct Plan {
     method: Method,
     path: String,
     body: Option<Value>,
-    /// The last record in the issue's timeline before it.
+    /// The last record in the issue's timeline before it, or 0 where none is recent.
     pub after: u64,
     /// The label that is renamed.
     pub label: Option<u64>,
@@ -61,6 +61,8 @@ pub(super) struct Target<'a> {
     pub asked: &'a Asked,
     /// The account of the adaptor's token.
     pub writer: u64,
+    /// When this attempt began: before it sends anything.
+    pub begun: Time,
     pub hub: &'a dyn Hub,
 }
 
@@ -83,8 +85,15 @@ pub(super) async fn writer(repo: &ForgejoForge) -> std::result::Result<u64, Stop
 }
 
 // A little before, whatever the clocks say.
+fn before(at: Time) -> Time {
+    at - chrono::Duration::minutes(10)
+}
+
 fn since(at: Time) -> String {
-    let at = at - chrono::Duration::minutes(10);
+    whole_second(before(at))
+}
+
+fn whole_second(at: Time) -> String {
     at.format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
@@ -562,19 +571,59 @@ impl Target<'_> {
 
     /// The last record in the issue's timeline, and whether it has this account's own of
     /// the change since the write was sent.
+    ///
+    /// Only the records from a little before the write on are read: the whole timeline has no
+    /// greatest size, and one too large for an answer would hold the write back for good.
+    /// With none in that time the last is 0. That is enough: once the write is sent, the
+    /// time that is read begins no earlier, so no older record is taken for it.
+    ///
+    /// A write can be looked for long after it was sent. Where the records since are too
+    /// large for one answer, they are read in spans of time, each in an answer of its own.
+    /// The last span has no end, so the forge's clock can be ahead.
     async fn recorded(
         &self,
         number: u64,
         sent: Option<&Sent>,
     ) -> std::result::Result<(u64, bool), Stop> {
-        let rows = self.timeline(number).await?;
-        let last = rows.iter().filter_map(|row| row["id"].as_u64()).max();
-        let made = sent.is_some_and(|sent| {
-            let later = |row: &&Value| row["id"].as_u64().is_some_and(|id| id > sent.after);
-            let mut later = rows.iter().filter(later);
-            later.any(|row| self.mine(row) && self.is_change(row))
-        });
-        Ok((last.unwrap_or(0), made))
+        let issue = format!("{}/issues/{number}", self.api()?);
+        let mut from = before(sent.map_or(self.begun, |sent| sent.at));
+        // In seconds. None: up to the end.
+        let mut span: Option<i64> = None;
+        let mut last = 0;
+        loop {
+            let to = span.map(|s| from + chrono::Duration::seconds(s));
+            let to = to.filter(|to| *to < self.begun);
+            let (first, end) = (whole_second(from), to.map(whole_second));
+            let rows = self.repo.timeline_between(&issue, &first, end.as_deref());
+            let rows = match rows.await {
+                Ok(rows) => rows,
+                Err(Error::ResponseTooLarge) => {
+                    let half = (to.unwrap_or(self.begun) - from).num_seconds() / 2;
+                    if half < 1 {
+                        return Err(unread(Error::ResponseTooLarge));
+                    }
+                    span = Some(half);
+                    continue;
+                }
+                Err(error) => return Err(unread(error)),
+            };
+            for row in &rows {
+                let Some(id) = row["id"].as_u64() else {
+                    continue;
+                };
+                last = last.max(id);
+                let later = sent.is_some_and(|sent| id > sent.after);
+                if later && self.mine(row) && self.is_change(row) {
+                    return Ok((last, true));
+                }
+            }
+            let Some(to) = to else {
+                return Ok((last, false));
+            };
+            // The next one begins with the second that this one ended with.
+            from = to;
+            span = span.map(|s| s.saturating_mul(2));
+        }
     }
 
     fn is_change(&self, row: &Value) -> bool {

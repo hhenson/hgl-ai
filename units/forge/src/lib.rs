@@ -286,7 +286,28 @@ impl ForgejoForge {
     /// than a page, and is taken as whole. Forgejo 15 does not cut page zero, and to ask
     /// for the next page of every short timeline would double the reads of nearly all.
     async fn timeline_opt(&self, issue: &str) -> Result<Option<Vec<Value>>> {
-        let whole = format!("{issue}/timeline?page=0");
+        self.timeline_part(issue, "").await
+    }
+
+    /// The records of [`Self::timeline`] that were made or changed from `since` on, and up to
+    /// `before`, both included. In one answer too: pages would shift where a record is
+    /// deleted between two reads.
+    async fn timeline_between(
+        &self,
+        issue: &str,
+        since: &str,
+        before: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        let mut filter = format!("&since={since}");
+        if let Some(before) = before {
+            filter = format!("{filter}&before={before}");
+        }
+        let rows = self.timeline_part(issue, &filter).await?;
+        rows.ok_or_else(|| not_found(TIMELINE))
+    }
+
+    async fn timeline_part(&self, issue: &str, filter: &str) -> Result<Option<Vec<Value>>> {
+        let whole = format!("{issue}/timeline?page=0{filter}");
         let Some(rows) = self.timeline_rows(&whole).await? else {
             return Ok(None);
         };
@@ -295,7 +316,7 @@ impl ForgejoForge {
             return Ok(Some(rows));
         }
         let changed = || Error::ListingChanged(TIMELINE.into());
-        let next = format!("{issue}/timeline?limit={size}&page=2");
+        let next = format!("{issue}/timeline?limit={size}&page=2{filter}");
         let next = self.timeline_rows(&next).await?.ok_or_else(changed)?;
         let has_next = |rows: &[Value]| {
             let mut next = next.iter().filter(|row| !row.is_null());
