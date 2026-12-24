@@ -86,7 +86,7 @@ async fn the_hub_is_given_every_version_in_use_before_each_order() {
         "in_use": {"builder": [OLD, MAIN, KEPT]},
         "files": {"builder": {MAIN: text}},
     });
-    assert_eq!(*hub.asked.lock().unwrap(), [request.clone()]);
+    assert_eq!(*hub.asked.lock().unwrap(), std::slice::from_ref(&request));
     f.apply(&p, &Fake::new(false)).await.unwrap();
     // No answer is kept: a right can have gone since.
     let p = f.tick().await;
