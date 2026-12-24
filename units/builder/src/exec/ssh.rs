@@ -2354,6 +2354,24 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         }
     }
 
+    /// Git in `cwd`, which may write `roots`, for as long as a fetch of main may take.
+    fn fetch_until(
+        &self,
+        cwd: &str,
+        args: &[&str],
+        roots: &[String],
+        cancel: &Cancel,
+    ) -> Result<Out, HostError> {
+        let script = self.dialect.git(cwd, args);
+        let limit = self.waits.get().fetch_main;
+        let out = self.exec_until("git", roots, &script, limit, cancel);
+        if cancel.is_cancelled() {
+            // The caller can hold the lock of the fetch until this returns.
+            self.settle(Some(cwd))?;
+        }
+        out
+    }
+
     fn is_absolute(&self, p: &str) -> bool {
         p.starts_with('/') || p.starts_with('\\') || p.as_bytes().get(1) == Some(&b':')
     }
@@ -2472,15 +2490,25 @@ impl Executor for Ssh {
     }
 
     fn git_until(&self, cwd: &str, args: &[&str], cancel: &Cancel) -> Result<Out, HostError> {
-        let roots = [cwd.to_owned()];
-        let script = self.dialect.git(cwd, args);
-        let limit = self.waits.get().fetch_main;
-        let out = self.exec_until("git", &roots, &script, limit, cancel);
-        if cancel.is_cancelled() {
-            // The caller can hold the lock of the fetch until this returns.
-            self.settle(Some(cwd))?;
+        self.fetch_until(cwd, args, &[cwd.to_owned()], cancel)
+    }
+
+    fn fetch_main(&self, src: &str, _repo: &str, cancel: &Cancel) -> Result<(), HostError> {
+        let find = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+        let found = self.git(src, &find)?;
+        let clone = found.stdout.trim_end();
+        if !found.ok || clone.is_empty() {
+            return Err(HostError::Failed("cannot find the shared clone".into()));
         }
-        out
+        // A lost fetch in another worktree writes the same refs, and its caller has given
+        // the lock of the fetch back.
+        self.settle(Some(clone))?;
+        let roots = [src.to_owned(), clone.to_owned()];
+        if self.fetch_until(src, super::FETCH_MAIN, &roots, cancel)?.ok {
+            Ok(())
+        } else {
+            Err(HostError::Failed("cannot fetch origin/main".into()))
+        }
     }
 
     fn prepare(&self, _: &Checkout) -> Result<Workspace, Prep> {
@@ -3069,6 +3097,10 @@ impl Executor for Ssh {
         self.settle_those(|orphan| orphan.leaves(others))
     }
 
+    fn settle_tree(&self) -> Result<(), HostError> {
+        self.settle_those(|orphan| matches!(orphan, Orphan::Recorded { roots: None, .. }))
+    }
+
     fn unsettled(&self) -> bool {
         !self.orphans().is_empty()
     }
@@ -3081,6 +3113,20 @@ impl Executor for Ssh {
         *rec.owner.lock().unwrap_or_else(|e| e.into_inner()) = Some(marker);
         rec.superseded.store(false, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn last_owner(&self) -> Result<Option<u128>, HostError> {
+        if self.recorded.is_none() {
+            return Ok(None);
+        }
+        self.reachable()?;
+        let step = "reading the last remote owner";
+        let cmd = remote_owner::highest_owner(self.dialect, &self.work_dir);
+        let out = self.exec_owner_step(step, cmd, SHORT)?;
+        if !out.ok {
+            return Err(HostError::Failed(format!("{step}: {}", failure(&out))));
+        }
+        Ok(OwnerMarker::parse(out.stdout.trim()).map(|marker| marker.locks))
     }
 
     fn superseded(&self) -> bool {

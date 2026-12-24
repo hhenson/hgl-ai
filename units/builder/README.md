@@ -267,7 +267,8 @@ of the dependency fetch.
   settings and registry credentials do not apply.
 - The fetch of main runs in the shared clone and writes only that. It gets no
   grant of the checkout, but the account's settings for the checkout and its
-  branch apply. A standalone repository is fetched in its checkout.
+  branch apply. A standalone repository is fetched in its checkout. On a remote, a lost
+  fetch ends before the next fetch of the same clone starts, from whatever checkout.
 - On macOS the dependency fetch of a unit reads the whole checkout, but no `.git` in it,
   as the unit's manifest names packages beside the unit. It also reads the rustup home.
   Where the Cargo on `PATH` is no rustup proxy, it reads that Cargo's distribution

@@ -554,15 +554,23 @@ if [ -e \"$rec.cancel.part\" ]; then\n\
 fi\n\
 /bin/sh -c \"$1\"\n\
 rc=$?\n\
-\"$7\" {ARG} drain \"$$\" {grace_secs} >/dev/null 2>&1 || exit {UNPROVEN_EXIT}\n\
+\"$7\" {ARG} drain \"$$\" {grace_secs} \"$4\" >/dev/null 2>&1 || exit {UNPROVEN_EXIT}\n\
 rm -f \"$rec\"\n\
 exit $rc\n"
             );
+            // The limit is on the payload alone, so that a longer wrapper refuses no recipe
+            // that ran before. A POSIX system takes far more in one argument.
+            let payload = dialect.quote(payload);
+            if payload.len() > MAX_COMMAND {
+                return Err(format!(
+                    "the command is {} bytes for the remote shell; the limit is {MAX_COMMAND}",
+                    payload.len()
+                ));
+            }
             let cmdline = format!(
-                "{} {ARG} session {nonce} /bin/sh -c {} hgl {} {} {} {} {} {} {}",
+                "{} {ARG} session {nonce} /bin/sh -c {} hgl {payload} {} {} {} {} {} {}",
                 dialect.quote(helper),
                 dialect.quote(&inner),
-                dialect.quote(payload),
                 dialect.quote(work_dir),
                 dialect.quote(&own),
                 dialect.quote(nonce),
@@ -570,7 +578,10 @@ exit $rc\n"
                 dialect.quote(&roots_json),
                 dialect.quote(helper),
             );
-            posix_checked(cmdline)
+            Ok(RemoteCmd {
+                cmdline,
+                stdin: None,
+            })
         }
         Dialect::PowerShell => {
             let job_name = format!("{JOB_OBJECT_PREFIX}{nonce}");
@@ -645,6 +656,20 @@ exit $rc\n",
             );
             ps_stdin_cmd(script)
         }
+    }
+}
+
+/// Print the highest owner marker in `work_dir/owner`, or nothing without one. It needs no
+/// marker of its own.
+pub fn highest_owner(dialect: Dialect, work_dir: &str) -> Result<RemoteCmd, String> {
+    let odir = dialect.quote(&format!("{work_dir}/owner"));
+    match dialect {
+        Dialect::Posix => {
+            posix_checked(dialect.command(&format!("{POSIX_HIGHEST_FN}hgl_hi {odir}\n"))?)
+        }
+        Dialect::PowerShell => ps_stdin_cmd(format!(
+            "{PS_HIGHEST_FN}Write-Output (Get-HglHighestOwner {odir})\nexit 0\n"
+        )),
     }
 }
 
@@ -1090,6 +1115,34 @@ mod tests {
         assert!(cmd.cmdline.ends_with(&format!(" '{HELPER}'")));
     }
 
+    /// hgl-ai#3209: neither the wrapper nor a long path takes room from the payload.
+    #[test]
+    fn a_posix_payload_has_the_whole_limit() {
+        let own = OwnerMarker {
+            locks: u128::MAX,
+            generation: u64::MAX,
+        };
+        let work = format!("/{}", "w".repeat(1000));
+        let command = |payload: &str| {
+            recorded_command(
+                Dialect::Posix,
+                &work,
+                own,
+                Some(HELPER),
+                NONCE,
+                "step",
+                std::slice::from_ref(&work),
+                payload,
+                GRACE_SECS,
+            )
+        };
+        // Two quotes around it.
+        let most = "x".repeat(MAX_COMMAND - 2);
+        assert!(command(&most).unwrap().cmdline.contains(&most));
+        let why = command(&format!("{most}x")).unwrap_err();
+        assert!(why.contains("the limit is 8000"), "{why}");
+    }
+
     /// hgl-ai#1445: no POSIX command needs Perl or Python on the remote, and none is
     /// built before the helper is staged.
     #[test]
@@ -1329,6 +1382,7 @@ mod tests {
                 .unwrap(),
                 guarded_script(d, work, own, "exit 0").unwrap(),
                 guarded_kill_own_record(d, work, own, Some(HELPER), NONCE, GRACE_SECS).unwrap(),
+                highest_owner(d, work).unwrap(),
                 list_records(d, work, own).unwrap(),
                 read_record_file(
                     d,

@@ -6,6 +6,7 @@ mod faults;
 mod files;
 pub(crate) mod pins;
 mod placement;
+mod releases;
 mod reviewed;
 mod site;
 mod whole;
@@ -134,8 +135,8 @@ pub struct Lane {
     /// The builds that asked tree for a checkout and have not given it back. tree can
     /// give one that the build then has no workspace for.
     taking: std::sync::Mutex<std::collections::BTreeSet<String>>,
-    /// One for each checkout that was given back: see [`Lane::free_at`].
-    releases: std::sync::Mutex<BTreeMap<String, Arc<std::sync::Mutex<()>>>>,
+    /// See [`Lane::free_at`].
+    releases: releases::Releases,
     admission: Option<Arc<driver::admission::Host>>,
     pub(crate) artifact_limit: crate::exec::ArtifactLimit,
 }
@@ -520,19 +521,29 @@ impl Lane {
     /// Give the tree back. `false`: a command of this build may still write in it, so it
     /// stays the build's. The caller tries again later.
     pub fn free(&self, key: &str, id: &str) -> Result<bool> {
-        self.free_at(key, id, None)
+        self.free_at(key, id, None, || ())
+    }
+
+    /// [`Lane::free`], which calls `waits` once it finds another release of `key` under way
+    /// (tests).
+    #[doc(hidden)]
+    pub fn free_told(&self, key: &str, id: &str, waits: impl FnOnce()) -> Result<bool> {
+        self.free_at(key, id, None, waits)
     }
 
     // Without a workspace the build failed while it took the tree, or before a restart.
     // If `dir` is not known either, a command in any checkout counts.
-    fn free_at(&self, key: &str, id: &str, dir: Option<String>) -> Result<bool> {
+    fn free_at(
+        &self,
+        key: &str,
+        id: &str,
+        dir: Option<String>,
+        waits: impl FnOnce(),
+    ) -> Result<bool> {
         // One at a time from the cleanup to the release. Else a second call for the same
         // build could still clean when the next build has the checkout.
-        let release = {
-            let mut releases = self.releases.lock().unwrap();
-            releases.entry(key.to_owned()).or_default().clone()
-        };
-        let _one = release.lock().unwrap_or_else(|e| e.into_inner());
+        let turn = self.releases.turn(key);
+        let _one = turn.wait(waits);
         let workspace = self.workspaces.lock().unwrap().get(id).cloned();
         let dir = workspace.as_ref().and_then(|ws| ws.job.clone()).or(dir);
         let settled = || {
@@ -597,6 +608,11 @@ impl Lane {
     // Recovery also covers a lost make/copy reply. Never give back a
     // different user's tree (including a later user of this same key).
     pub fn free_owned(&self, id: &str) -> Result<bool> {
+        // A make or copy whose reply was lost may write its row after this list.
+        if let Err(error) = self.exec.settle_tree() {
+            tracing::warn!(%id, ?error, "a lost command of tree may still take a checkout");
+            return Ok(false);
+        }
         let mut freed = true;
         let rows = self.tree("list", &[], None)?;
         for row in rows.as_array().context("invalid tree list")? {
@@ -605,7 +621,7 @@ impl Lane {
                 && row["user"]["build"] == id
             {
                 let dir = self.checkout_dir(&json!({"dir":row["path"]})).ok();
-                freed &= self.free_at(field(row, "key")?, id, dir)?;
+                freed &= self.free_at(field(row, "key")?, id, dir, || ())?;
             }
         }
         if freed {
