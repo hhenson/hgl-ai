@@ -2589,6 +2589,43 @@ fn faulty_trees(e: &Env) -> (Trees, PathBuf) {
     (trees, marker)
 }
 
+/// Git, or a wrapper of it, can say more on stderr than a pipe holds before it answers.
+#[test]
+fn a_talkative_git_does_not_stop_a_locked_removal() {
+    let e = env();
+    let (trees, _) = faulty_trees(&e);
+    let made = e
+        .trees
+        .create(&seat("w1"), &task(84), &implement("Talk"))
+        .unwrap();
+    let src = made.dir.join("src");
+    let head = e.git.run(&src, ["rev-parse", "HEAD"]).unwrap();
+    let head = head.trim();
+    let wrapper = e.root.join("git-faulty");
+    let script = "#!/bin/sh\nhead -c 300000 /dev/zero | tr '\\0' x >&2\nexec git \"$@\"\n";
+    // Written by another process, as in `faulty_trees`: this one never has it open to write.
+    let written = std::process::Command::new("sh")
+        .args(["-c", r#"printf %s "$1" >"$2""#, "sh", script])
+        .arg(&wrapper)
+        .status()
+        .unwrap();
+    assert!(written.success());
+    let clone = e.root.join("work/clones/demo");
+    let name = "refs/hgl-ai/probe";
+    let exists = || e.git.check(&clone, ["show-ref", "--exists", name]).unwrap();
+    e.git.run(&clone, ["update-ref", name, head]).unwrap();
+    let delete = |held: Result<()>| {
+        trees
+            .git
+            .delete_ref_holding(&clone, name, head, || held)
+            .is_ok()
+    };
+    assert!(!delete(Err(TreeError::Invalid("stop".into()))));
+    assert!(exists(), "an error while the lock is held keeps the ref");
+    assert!(delete(Ok(())));
+    assert!(!exists());
+}
+
 /// r6's finding 1 at ba5640e0: whichever ref read fails (exit 128), a create never resets
 /// a leftover branch's private commit unsalvaged. It fails, leaving the branch as it was,
 /// or it salvages first; once git works again the commit is salvaged.

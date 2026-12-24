@@ -171,17 +171,23 @@ impl Trees {
     }
 }
 
-/// The commits of a reflog. An error where it cannot be read to its end as one.
+/// The commits of a reflog. An error where it cannot be read to its end as one: each line
+/// is whole, `<old> <new> <name> <<email>> <time> <zone>` and perhaps a tab and a message.
 fn logged(mut log: impl Read) -> std::io::Result<Vec<String>> {
     let mut text = Vec::new();
     log.read_to_end(&mut text)?;
-    String::from_utf8_lossy(&text)
-        .lines()
+    let text = String::from_utf8_lossy(&text);
+    let entry = regex::Regex::new(
+        r"^[0-9a-f]{40} ([0-9a-f]{40}) [^\t<>]*<[^\t<>]*> [0-9]+ [+-][0-9]{4}(?:\t.*)?\n$",
+    )
+    .expect("the form of a log entry");
+    text.split_inclusive('\n')
         .map(|line| {
-            line.split(' ')
-                .nth(1)
-                .filter(|oid| check_head(oid).is_ok())
-                .map(str::to_owned)
+            entry
+                .captures(line)
+                .map(|found| found[1].to_owned())
+                // Git takes a commit of zeros for a removal.
+                .filter(|oid| oid.bytes().any(|b| b != b'0'))
                 .ok_or_else(|| std::io::Error::other("not a log of refs"))
         })
         .collect()
@@ -314,8 +320,24 @@ mod tests {
     fn a_log_that_is_not_read_to_its_end_is_an_error() {
         let (old, new) = ("0".repeat(40), "a".repeat(40));
         let line = format!("{old} {new} t <t@example.invalid> 1 +0000\tone\n");
-        assert_eq!(logged(line.as_bytes()).unwrap(), [new]);
+        let bare = format!("{old} {new} t <t@example.invalid> 1 +0000\n");
+        for whole in [&line, &bare] {
+            assert_eq!(logged(whole.as_bytes()).unwrap(), [new.as_str()]);
+        }
+        assert!(logged(&b""[..]).unwrap().is_empty());
         assert!(logged(line.as_bytes().chain(Broken)).is_err());
-        assert!(logged(format!("{line}garbage\n").as_bytes()).is_err());
+        for bad in [
+            format!("{old} {new}\n"),
+            format!("{old} {new}"),
+            format!("garbage {new} t <t@example.invalid> 1 +0000\tone\n"),
+            format!("{old} {new} t <t@example.invalid> 1\n"),
+            format!("{old} {old} t <t@example.invalid> 1 +0000\tone\n"),
+            // Cut off in the message.
+            line.trim_end().to_owned(),
+            "\n".to_owned(),
+        ] {
+            let log = format!("{line}{bad}");
+            assert!(logged(log.as_bytes()).is_err(), "{bad:?}");
+        }
     }
 }

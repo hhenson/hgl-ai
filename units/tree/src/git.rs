@@ -339,7 +339,7 @@ impl TreeGit {
         old: &str,
         held: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+        use std::io::{BufRead as _, BufReader, Read as _, Seek as _, Write as _};
         let args = ["-c", "core.hooksPath=/dev/null", "update-ref", "--stdin"];
         let (args, vars) = self.args_env(cwd, args, &[])?;
         let vars: Vec<_> = vars
@@ -347,17 +347,18 @@ impl TreeGit {
             .map(|(k, v)| (k.as_str(), v.as_os_str()))
             .collect();
         let failed = |e| TreeError::io(&self.git.program, e);
+        // A file, not a pipe: Git never waits for someone to read what it has to say.
+        let mut errors = tempfile::tempfile().map_err(failed)?;
         let mut child = self
             .git
             .command(cwd, &args, &vars)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(errors.try_clone().map_err(failed)?)
             .spawn()
             .map_err(failed)?;
         let mut input = child.stdin.take().expect("a piped stdin");
         let mut answers = BufReader::new(child.stdout.take().expect("a piped stdout"));
-        let mut errors = child.stderr.take().expect("a piped stderr");
         // A Git that stopped closes its end: its answer is missing, and stderr says why.
         let mut ask = |lines: &str, answer: &str| -> bool {
             let mut line = String::new();
@@ -380,13 +381,15 @@ impl TreeGit {
         let deleted = locked && done.is_ok() && ask("commit\n", "commit: ok");
         // Without a commit, the end of its input makes Git give the lock back.
         drop(input);
-        let mut why = String::new();
-        let _ = errors.read_to_string(&mut why);
+        drop(answers);
         let status = child.wait().map_err(failed)?;
         done?;
         if deleted && status.success() {
             return Ok(());
         }
+        let mut why = Vec::new();
+        let _ = errors.rewind().and_then(|()| errors.read_to_end(&mut why));
+        let why = String::from_utf8_lossy(&why);
         Err(TreeError::Git {
             args: format!("update-ref --stdin: delete {name}"),
             code: status.code(),
