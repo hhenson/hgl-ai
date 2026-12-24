@@ -164,8 +164,8 @@ pub struct Launch {
     config_dir: Option<PathBuf>,
     diagnostics: Option<PathBuf>,
     pub(super) registration: Option<crate::driver::SliceRegistration>,
-    /// As the launcher has it.
-    cgroups: Option<PathBuf>,
+    /// Where the launcher has its cgroups and its records.
+    places: Option<(PathBuf, PathBuf)>,
 }
 /// What a takeover found in the records of former holders.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -264,7 +264,10 @@ impl Launcher {
             config_dir: None,
             diagnostics: None,
             registration: None,
-            cgroups: self.recorder.as_ref().and_then(|r| r.cgroups.clone()),
+            places: self.recorder.as_ref().and_then(|r| {
+                let cgroups = r.cgroups.clone()?;
+                Some((cgroups, r.records.dir().to_owned()))
+            }),
             profile: match what {
                 "fetch" | "toolchain" => Profile::Fetch,
                 "source" => Profile::Source,
@@ -678,8 +681,9 @@ impl Launch {
     /// Samples a step of the pool, where it has cgroups.
     fn sampler(&self) -> Option<Sampler> {
         self.registration.as_ref()?;
-        let root = self.cgroups.clone()?;
-        Sampler::start(Groups::new(root, self.slice()?, self.nonce()?))
+        let (root, records) = self.places.clone()?;
+        let groups = Groups::new(root, self.slice()?, self.nonce()?, records);
+        Sampler::start(groups)
     }
 
     /// `cmd` carrying the nonce, and the slice for a cap: in its environment, and as the first assignment of an

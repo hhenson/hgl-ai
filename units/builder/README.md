@@ -141,6 +141,8 @@ the three times in milliseconds, which are never off.
 | `step_poll_ms` | 1000 | How often a waiting build looks again for what another builder process released. |
 | `step_reprobe_heartbeats` | 32 | macOS: the longest wait between two probes of a serial pool. 0: no probe. |
 | `step_artifacts_mib` | 256 | What the artifacts of one step may take together, and each packed program or test file alone. 0: no limit. |
+| `step_wait_report_gib` | 4 | How far a memory figure of the pool moves before a waiting build writes its record again. 0: each move counts. |
+| `step_wait_report_cores` | 16 | The same for the idle cores. |
 
 With a step pool a step reserves what it was measured to use (hgl-ai#4399): the highest
 peak of its recent runs and the margin, but no more than its limit or the pool.
@@ -149,8 +151,9 @@ purpose on this host, passed or failed. A step that was stopped does not count.
 
 - On Linux that peak is the anonymous and shared memory (tmpfs files too) of the step's
   cgroups, read every 0.5 s (hgl-ai#3068). The page cache is not in it, as the kernel
-  takes that back. A step with fewer than four readings, one that its memory limit ended,
-  and one known only from a build's record count with `peak_bytes`, which has the cache in it.
+  takes that back. `peak_bytes`, which has the cache in it, counts for a step with fewer
+  than four readings, one that its memory limit ended, one with a cgroup that may be its
+  own but shows no nonce of the builder's commands, and one known only from a build's record.
 - Before its first measured run a step reserves its recipe's `memcap_gb`, and without
   one `step_unmeasured_gib`. If the recipe has `memory_per_job_mib`, that times the
   jobs is reserved instead.
@@ -227,7 +230,9 @@ While the first ready step of a running build waits for memory, the build's
 or a cleanup), what it asks for and the pool's figures. A figure that was
 not measured is left out. The builder logs the same as one `waiting:` line.
 Both change only when the step or the reason changes or a figure moves by
-4 GiB or 16 cores. `build status` reads the hub's record, which has no live
+`step_wait_report_gib` or `step_wait_report_cores`. An SDK installation that
+waits for memory before the first step shows the same, as the step
+`SDK installation`. `build status` reads the hub's record, which has no live
 step state, so it does not show the wait.
 
 ## What a pending record states

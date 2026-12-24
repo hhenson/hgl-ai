@@ -91,11 +91,10 @@ pub fn nonce_carriers(nonce: &str) -> Vec<Process> {
         .collect()
 }
 
-/// Whether this process carries the nonce. False where that cannot be read.
-pub(crate) fn carries(pid: u32, nonce: &str) -> bool {
-    Process::open(pid)
-        .and_then(|p| p.carries(NONCE_ENV, nonce))
-        .unwrap_or(false)
+/// Which of `nonces` this process carries. `None` too where that cannot be read.
+pub(crate) fn carried(pid: u32, nonces: &[&str]) -> Option<usize> {
+    let process = Process::open(pid).ok()?;
+    process.carried(NONCE_ENV, nonces).ok()?
 }
 
 /// KILL to every [`nonce_carriers`] until none is left (bounded). How many were
