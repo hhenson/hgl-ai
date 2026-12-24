@@ -5,11 +5,13 @@
 //! reverse.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
+use crate::ask;
 use crate::model::{
-    Answer, Choice, Decision, DecisionRef, Fate, Link, Message, OPERATOR, OWNER, Priority, QOption,
-    Speaker, Thread, ThreadKind, ThreadState, Via, check_id, clipped, day_title, decision_id,
-    decision_line, issue_ref, quote_date, valid_label,
+    Act, Answer, Choice, Decision, DecisionRef, Fate, Link, Message, OPERATOR, OWNER, Priority,
+    QOption, Speaker, Thread, ThreadKind, ThreadState, Via, check_id, clipped, day_title,
+    decision_id, decision_line, issue_ref, quote_date, valid_label,
 };
 
 /// Characters of a title at most, as `evt.roles.question.v1` has it.
@@ -66,7 +68,7 @@ fn check_title(title: &str) -> Result<(), String> {
 }
 
 /// The words of one message. An agent's: `ask`, `message`, `withdraw`. The owner's:
-/// `answer`, `owner_message`, `start`, `close`, `accept`, `decline`, `decide`, `correct`, `strike`. The operator's way
+/// `answer`, `owner_message`, `start`, `close`, `accept`, `decline`, `act`, `decide`, `correct`, `strike`. The operator's way
 /// out: `Closed`. `record` has the words of either.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -126,9 +128,20 @@ pub enum Body {
     /// The owner's tap on a proposal ([`crate::gate`]): no message of the thread.
     Accept {
         proposal: String,
+        /// A rule's: the value that the card had, null too.
+        #[serde(default, deserialize_with = "present")]
+        shown: Option<serde_json::Value>,
+        /// When the passkey was touched anew for this tap.
+        #[serde(default)]
+        touched_at: Option<String>,
     },
     Decline {
         proposal: String,
+    },
+    /// A plain button of a page, which counts as the tap: no message of the thread either.
+    Act {
+        act: Act,
+        request: Value,
     },
     /// A decision of the owner in one line.
     Decide {
@@ -167,6 +180,11 @@ pub enum Body {
     Closed {
         reason: String,
     },
+}
+
+/// A field that is there, also where it is null.
+fn present<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(de).map(Some)
 }
 
 /// Whose words a message carries.
@@ -458,6 +476,11 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
                     ..opened(ThreadKind::Conversation, seat, title, issue)
                 })
             }
+            (Body::Act { act, request }, _) => {
+                let said = ask::sentence(*act, request);
+                let title: String = said.chars().take(TITLE_MAX).collect();
+                Ok(opened(ThreadKind::Conversation, seat, &title, &None))
+            }
             (Body::Record { day, .. }, _) => {
                 let title = day_title(day).ok_or_else(|| refuse(format!("no day {day:?}")))?;
                 let new = Thread {
@@ -611,7 +634,7 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
             t.close_proposals(&ev.at);
             t.messages.push(message("closed".into()));
         }
-        Body::Accept { .. } | Body::Decline { .. } => {
+        Body::Accept { .. } | Body::Decline { .. } | Body::Act { .. } => {
             return Err(refuse("a tap is no message of the thread"));
         }
         Body::Decide {

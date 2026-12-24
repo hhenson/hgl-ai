@@ -58,6 +58,21 @@ export const question = (id, minutes, issue) => ({
   },
 });
 
+/** The rules with these ways of working, by their ids. */
+export const ways = (lines) => ({ "doc.rules.rules": { ways: lines } });
+
+/** A conversation with one proposal of the deputy, to change a rule. */
+export const proposal = (id, minutes, more = {}) => ({
+  [`doc.owner.thread.${id}`]: {
+    id, kind: "conversation", state: "open", title: id, seat: "deputy", created_at: stamp(minutes), updated_at: stamp(minutes),
+    proposals: [{
+      id: "p1", at: stamp(minutes), act: "rule", note: "n1", sentence: "Work on eight tasks at once.", state: "waiting",
+      request: { kind: "req.rules.set", body: { key: "tasks_in_hand", value: 8 } },
+      shows: { key: "tasks_in_hand", now: 6, then: 8 }, ...more,
+    }],
+  },
+});
+
 /** The messages, in their order. The last one alone gives task 60 a place. */
 export const burst = () => [
   update(task(1, "BUILDING", 0)),

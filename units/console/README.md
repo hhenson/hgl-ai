@@ -1,8 +1,9 @@
 # Console
 
 One page on which the owner sees what v3 does. First slice of hgl-ai#2403 (hgl-ai#3825).
-Everybody who reaches it reads it. It sends one thing, the answer to a question, for an owner
-who signed in with a passkey.
+Everybody who reaches it reads it. For an owner who signed in with a passkey it sends the answer
+to a question, the tap on a proposal, and a change of a way of working. For any reader it sends
+a search of the threads, which changes nothing.
 
 - Provides nothing of its own; the kit's `health`, and `override` with `skip` and `unskip`.
 - Consumes the documents in `unit.toml`. Of all but tasks and timelines the page is given
@@ -41,6 +42,15 @@ who signed in with a passkey.
   and what came of it, and is found by its words. The login that gave it (`user`, `handle`)
   is not in the page's data, since reading needs no sign-in. A signed-in reader answers an
   open one on its card (below).
+- **Proposals**, on the first screen beside the open questions, from the `proposals` of every
+  `doc.owner.thread`: a card for each that waits for a tap, the oldest first, then those under way,
+  then the newest that ended within a day; older ones of that day are folded. A card has the
+  deputy's sentence and under it what unit owner read itself (`shows`), with the request's target.
+  It says what became of it: done with a link to what was changed, refused and why, or still under
+  way. What the table of powers let through at once has the same card, marked as the deputy's. The
+  record does not say when an act began: "since" is there only for a tap in this tab, else the
+  card has the time of the proposal. A signed-in reader decides on the card (below).
+- **Threads**, `#threads`: every question and conversation, and what happened beside them (below).
 - **Landed**: each day in the reader's zone, by project, with a link to the pull request.
 - **A task's story**, by its link, from `doc.state.timeline.<repo>.<n>`: the rounds, newest
   first, each step with how long it took, what it waited for before, how it ended and what
@@ -63,6 +73,7 @@ who signed in with a passkey.
   shows none of its figures of then as those of now. Of the hub's machine the last state of
   the hub's store stays, with its time and marked as old: a hub that is full refuses the
   record that would say so. A machine that states no `hub_store` has none shown.
+- **How you work**, `#ways`: the owner's ways of working (below).
 - **Accounts**, `#accounts`: each window of each account, how much is used, when it resets
   and when it is forecast to be spent.
 
@@ -96,6 +107,41 @@ Missing in the documents, asked for on hgl-ai#3825:
 
 Not shown yet: whether the coordinator gives an account work now, and why not (hgl-ai#3904).
 `doc.coordinator.accounts` has it, and the page takes only the lost sign-ins from it.
+
+## The threads
+
+`#threads` is the list of `req.owner.find` (hgl-ai#3952; `design/v3/9-chat.md`, "Search"), and
+`#thread/<id>/<message>` one thread, at a message. Unit owner searches; the page shows its rows.
+
+- **The list** goes by day in the reader's zone, the newest first. The lines of the day stand
+  between the threads. The landings of a day are one row, which opens. The result comes in parts, and
+  the next one is read when the reader is at the end. The list stays as it was read: the page says when
+  a thread has changed since.
+- **The box** is read with Enter or "Find". The first time in it (of two that begin together the longer) becomes a filter of dates in the
+  reader's zone: today, yesterday, a weekday, "3 days ago", "last 7 days", this or last week (from
+  Monday), month or year, "22 Dec", "22 Dec 2025", "2026-12-22", "Dec 2025" and "in December". Without a
+  year it is the last one that has begun. All else are words, and so is a time in quotes.
+- **Filters** by project, by what was changed, and decisions only. They combine, and each in force
+  can be removed. A tap on a line of the day takes all of them off and shows the list around its time.
+- **Only the last search counts:** a later answer to an older one is dropped. One that fails says why,
+  and the list before it stays. Where unit owner has started again, the list begins anew.
+- **A thread stands** where the search found it. The result does not state that time, only when the
+  thread last changed. So the page looks the time up in the thread's document, by unit owner's rule.
+  Where the document no longer has the message, the row stands with its neighbour in the list, and
+  never outside the days that were asked for.
+- **A thread** opens at the hit. Older messages are read as the reader goes back. One that
+  could not be read can be tried again.
+- `POST api/find` takes the body of the request and gives the result, without a sign-in, as all that is
+  read. Who a login is (`user`, `handle`) is left out and secrets are masked.
+- **A hit is given only as its whole message, masked, has it,** since a part of a secret has no shape
+  to know it by. The message is taken from the thread's document, and an older one is asked of unit
+  owner, within `answer_seconds` for all. One request serves the hits of a thread that are near each
+  other, and a search sends at most 20. Where the sentence does not stand in its message, or that did
+  not come or was not asked for, the page says that the text is not shown. Unit owner searches the text as it is: a search for a part
+  of a secret still finds its thread.
+- **The right to send it** is withheld with that for an answer (`ASK_NOTHING`, hgl-ai#3931). Until then
+  the page says that the console may not search yet. Threads that are linked from elsewhere open, with
+  the messages that their documents have.
 
 ## Live
 
@@ -219,9 +265,8 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
 
 ## The owner's answer
 
-`POST api/threads/<id>/answer`, for a session that a passkey opened (`signin::poster`). It is
-the one thing that the page sends: `req.owner.answer` to unit owner, which checks and records
-it. The card then shows the record.
+`POST api/threads/<id>/answer`, for a session that a passkey opened (`signin::poster`):
+`req.owner.answer` to unit owner, which checks and records it. The card then shows the record.
 
 - **What was tapped is what is sent:** the option by its label, also the recommended one;
   none of them; or the owner's own words. A note can go with the first two. An answer is
@@ -252,6 +297,57 @@ it. The card then shows the record.
 
   `hgl-ai install console` sets up 1 and 5, the console itself does 2 to 4 and 6 ("Sign-in"),
   and the operator sees to 7. Until then each answer fails as "not sent".
+
+## How you work
+
+`#ways` has every line of `ways` in `doc.rules`, each with the roles that it is for and the
+thread in which the owner said it (hgl-ai#3987). A signed-in owner corrects a line, adds one or
+takes one out, each with one tap.
+
+- **`POST api/ways/<id>`** has the line as it stood on the page (`shown`) and the new one, or
+  null to take it out. It goes to unit owner as `req.owner.answer.v2`, type `act`, act `way`,
+  with the `req.rules.set` for `ways.<id>`. It holds from each role's next turn.
+- **Nobody's change is lost:** a line that is no longer as it was shown is not sent, but shown
+  again. The request has the revision that was looked at (`if_revision`), so rules refuses it
+  if anything in the rules changed after that. Then the same tap can be tried again.
+- **"Taken" is only unit owner's `done`.** Until it takes a plain act (hgl-ai#3974) it refuses
+  each one, and the page says that the change was not taken. The right to send is the same as
+  for an answer, and is withheld in the same way.
+- **Taking a change back** is a change like any other: an earlier version is put back as it
+  was. `GET api/ways` has the versions, from `doc.rules.archive.r<N>`, each with the time from
+  which it held. No contract describes the archive; units/rules/README.md does. What was read
+  of it is kept in memory.
+- **A lost reply:** the next tap compares what is written with the line that stands. Where they
+  are the same it was taken. Else nothing is sent, and what is written becomes a correction.
+- **The caps,** 60 lines of 200 characters, are those of unit rules, and said before a tap.
+- A corrected line keeps its thread, also one that is added again after somebody took it out. A
+  new one has none, since unit owner makes the act's thread only when it takes it. A line with a
+  masked part cannot be sent from here.
+
+## The owner's tap
+
+`POST api/threads/<id>/proposals/<proposal>/accept`, `decline` or `back`, as an answer goes, but in
+`req.owner.answer.v2` (`src/tap.rs`, `web/tap.js`).
+
+- **What was seen is what is let through.** The tap says what the card had. The page compares it
+  with its documents and the console with the hub's record. Where they differ, or the proposal no
+  longer waits, nothing is sent, and the card says what differs.
+- **For a rule** it has `shown`, the value that the key had on the card. It is read from the
+  record, since the page's text is masked. Unit owner compares it with the rules.
+- **`session`** is the last part of the name of the session's document, a hash: it opens nothing.
+- **A change of `powers`** needs a new touch of a passkey of the same user first
+  (`auth/passkey/touch/start`). Its proof goes with the tap, counts once and in that session
+  alone, and gives `touched_at`. To leave such a card needs none.
+- **"Take it back"** is on a rule that was set, the last change of its key, within that day. It
+  sends `act` with the key's earlier value, never a `revert`. The console looks into the rules
+  first: where the key no longer has what the card gave it, nothing is sent and the card says what
+  it has. The request names the revision that was read (`if_revision`), so a change in between, or
+  a second tap, is refused by unit rules. Unit owner refuses `act` until hgl-ai#3974, and the card
+  says so.
+- **A card with selected text** changes only as a whole, once the selection is over, so its
+  buttons never say more than its text (`data-whole`).
+- **Once:** the buttons are off from the tap until the record goes on, and unit owner takes one
+  tap on a proposal.
 
 ## Settings
 
@@ -307,7 +403,7 @@ defaults in v2's `crates/config/src/console.rs`; Apple's issuer is the origin of
 | `hub_check_seconds` | 5 | 1 to 300 | Between two checks of the hub, and before a failed read is tried again |
 | `hub_answer_seconds` | 5 | 1 to 60 | How long such a check waits for the hub's answer |
 | `beat_seconds` | 10 | 1 to 300 | Without a change until the page hears a beat |
-| `answer_seconds` | 15 | 1 to 120 | For unit owner's reply to an answer |
+| `answer_seconds` | 15 | 1 to 120 | For unit owner's reply to an answer, a tap, a change or a search |
 | `draw_ms` | 1000 | 0 to 60000 | How long the page gathers changes before it draws again; "Live" in its header names it |
 | `glide_ms` | 300 | 0 to 2000 | How long a movement on the page takes; 0: nothing moves |
 | `weekday_days` | 6 | 0 to 6 | Within how many days from now a time on another day has its weekday, not its date; 0: always the date |
@@ -358,8 +454,11 @@ From units: `redact.rs` and `schema.rs` from state; `build.rs`, `way.rs` and the
 Run `sh ci/v3-gate.sh --hub console` on Linux, and with `--integration` for the real program
 on a live hub and the page's own tests, which need `node`.
 
-How the page moves is tested in a real Chrome, also by hand: `node --test tests/smooth.test.mjs`.
+How the page moves, and the list of threads, are tested in a real Chrome, also by hand:
+`node --test tests/smooth.test.mjs tests/threads.test.mjs`. With `HGL_AI_TEST_PICTURES=DIR` they
+write pictures there, light, dark and on a phone, with invented text: the first of "How you
+work", the second of the list and of a thread.
 It takes the first Chrome on `PATH` that it may open, or `HGL_AI_TEST_BROWSER`. A host without
 one leaves these tests out and says so. A step of the browser that does not end is stopped
-after a minute and named. **v3's tester does not run them** (hgl-ai#4314): cap's sandbox on
-Linux does not open `/opt`, where Chrome is.
+after a minute and named. **v3's tester does not run them** (hgl-ai#4314): cap's
+sandbox on Linux does not open `/opt`, where Chrome is.

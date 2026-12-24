@@ -25,8 +25,9 @@ use serde_json::{Value, json};
 mod inputs;
 use inputs::CONTRACTS;
 
-const UNITS: [&str; 9] = [
-    "common", "owner", "roles", "release", "rules", "bridge", "state", "forge", "usage",
+const UNITS: [&str; 13] = [
+    "common", "owner", "roles", "release", "rules", "bridge", "state", "forge", "usage", "lander",
+    "deploy", "builder", "tester",
 ];
 const WITHDRAW: &str = "roles/evt.roles.question.v1.examples/ok/withdraw.json";
 /// Both units' examples open one thread, and both versions' answer it: each has a run.
@@ -38,16 +39,9 @@ const V2: &str = "owner/req.owner.answer.v2.examples/ok/";
 /// tests go on with a search.
 const NEXT: &str = "owner/req.owner.find.v1.examples/ok/decisions-next.json";
 
-/// The good examples of what the unit does not do yet: a plain button (hgl-ai#3974), and the
-/// tap on a proposal of a rule, a landing or a roll, which it refuses as it comes. The unit
-/// tests decline one that waits.
-const LATER: [&str; 5] = [
-    "act-land-in-a-thread",
-    "act-rule",
-    "accept",
-    "accept-a-rule",
-    "decline",
-];
+/// The good example of what the unit does not do yet: a button for a rule, which it refuses as
+/// it comes.
+const LATER: [&str; 1] = ["act-rule"];
 
 fn is_later(name: &str) -> bool {
     let example = name.strip_prefix(V2);
@@ -157,16 +151,30 @@ async fn play(dir: &OwnedDir) {
                 { "name": "architect", "role": "architect", "account": "claude-a",
                     "model": "model-b" }],
             // A decision waits: done, it would replace the one that another example replaces.
-            "powers": { "task": tap, "priority": tap, "decision": tap,
+            "powers": { "task": tap, "priority": tap, "decision": tap, "rule": tap, "again": tap,
+                "end_run": tap, "land": tap, "deploy": tap,
                 "pass": { "asked": "at_once", "alone": "at_once" } },
+            // As the example of a tap has it on the card.
+            "tasks_in_hand": 6,
             // The examples of the owner's words choose of this menu.
             "deputy": { "host": "host-a", "default": "quick", "models": {
                 "quick": { "model": "model-a", "accounts": ["claude-a"] },
                 "deep": { "model": "model-b", "accounts": ["claude-a"] } } } });
         let filed = json!({ "op": "create_issue", "key": "k", "number": 40, "created": true });
+        let set = json!({ "state": "changed", "revision": 7 });
+        // What the examples of a landing and of a roll name.
+        let pull = json!({ "repo": "demo", "number": 16, "folded": { "place": 1, "id": "evt-1" },
+            "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445" });
+        let host = json!({ "running_version": "1", "updated_at": "20261218T031000Z",
+            "units": { "owner": { "installed": "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432",
+                "last_round": "", "state": "idle", "failed": {}, "seconds": {},
+                "since_us": 0 } } });
         player.fixtures = Fixtures::new()
             .doc("doc.rules.v2", "rules", rules)
-            .reply("req.forge.write.v2", Reply::value(filed));
+            .doc("doc.state.pr.v1", "demo.16", pull)
+            .doc("doc.deploy.host.v1", "host-a", host)
+            .reply("req.forge.write.v2", Reply::value(filed))
+            .reply("req.rules.set.v1", Reply::value(set));
     };
     let start = |hub: Arc<dyn Hub>| async move {
         seed(hub.as_ref()).await;
@@ -400,6 +408,19 @@ fn the_taps_match_their_contract() {
         let errors = schemas.validate(&schema, order.body());
         assert!(errors.is_empty(), "{verb}: {errors:?}");
         assert!(command::parse(&["thread", verb, "c-89ab4567"]).is_err());
+        // The value that the card showed goes with an accept alone, and null is one.
+        for (shown, value) in [("null", Value::Null), ("6", json!(6))] {
+            let args = [&args[..], &["--shown", shown]].concat();
+            match command::parse(&args) {
+                Ok(Cmd::Order(order)) if verb == "accept" => {
+                    assert_eq!(order.body().get("shown"), Some(&value));
+                    let errors = schemas.validate(&schema, order.body());
+                    assert!(errors.is_empty(), "{shown}: {errors:?}");
+                }
+                other => assert!(verb == "decline" && other.is_err(), "{other:?}"),
+            }
+        }
+        assert!(command::parse(&[&args[..], &["--shown", "six"]].concat()).is_err());
     }
 }
 

@@ -211,6 +211,13 @@ pub struct Auth {
     jwks: jwt::JwksCache,
 }
 
+impl Session {
+    /// Its name for others, which opens nothing: the last part of its document's.
+    pub fn name(&self) -> String {
+        session_key(&self.id).split_off(SESSIONS.len())
+    }
+}
+
 impl Auth {
     pub fn new(live: Arc<Live>, clock: Arc<dyn Clock>) -> Result<Auth, AuthError> {
         // TLS through ring, as everywhere in hgl-ai (no other provider is linked).
@@ -1088,13 +1095,54 @@ impl Auth {
     /// A passkey challenge over every allowed user's passkeys, and what the browser keeps
     /// of it.
     pub fn login_start(&self) -> Result<(RequestChallengeResponse, Login), AuthError> {
+        self.challenge(random_hex(), |_| true)
+    }
+
+    /// A challenge for a new touch of a passkey by the user of `s`, and what the page sends
+    /// back with its answer. It counts in that session alone, and once.
+    pub fn touch_start(
+        &self,
+        s: &Session,
+    ) -> Result<(RequestChallengeResponse, String), AuthError> {
+        let nonce = random_hex();
+        let (asks, login) = self.challenge(touch_id(s, &nonce), |user| user == s.user)?;
+        Ok((asks, format!("{nonce}.{}", login.sealed)))
+    }
+
+    /// When the user of `s` touched the passkey that [`Self::touch_start`] asked for: now.
+    pub fn touch_finish(
+        &self,
+        s: &Session,
+        started: &str,
+        cred: &PublicKeyCredential,
+    ) -> Result<Time, AuthError> {
+        let (nonce, sealed) = started
+            .split_once('.')
+            .ok_or_else(|| bad("this is no started touch"))?;
+        let login = Login {
+            id: touch_id(s, nonce),
+            sealed: sealed.to_owned(),
+        };
+        let (user, _) = self.proved(&login, cred)?;
+        if user != s.user {
+            return Err(bad("this passkey is another user's"));
+        }
+        Ok(self.clock.now())
+    }
+
+    /// A challenge over the passkeys of the allowed users that `of` takes, sealed under `id`.
+    fn challenge(
+        &self,
+        id: String,
+        of: impl Fn(&str) -> bool,
+    ) -> Result<(RequestChallengeResponse, Login), AuthError> {
         self.sweep();
         let set = self.set();
         let keys: Vec<Passkey> = {
             let st = self.files()?.store()?;
             st.users
                 .iter()
-                .filter(|u| set.member(&u.user).is_some())
+                .filter(|u| of(&u.user) && set.member(&u.user).is_some())
                 .flat_map(|u| u.passkeys.iter().map(|p| p.passkey.clone()))
                 .collect()
         };
@@ -1107,7 +1155,6 @@ impl Auth {
             .webauthn()?
             .start_passkey_authentication(&keys)
             .map_err(|e| bad(format!("starting the sign-in: {e}")))?;
-        let id = random_hex();
         let mut text = serde_json::to_vec(&(self.end(), st))
             .map_err(|e| bad(format!("starting the sign-in: {e}")))?;
         let nonce = Nonce::assume_unique_for_key([0; NONCE_LEN]);
@@ -1137,7 +1184,17 @@ impl Auth {
         login: &Login,
         cred: &PublicKeyCredential,
     ) -> Result<Session, AuthError> {
-        let expired = || bad("this sign-in expired; try again");
+        let (user, passkey) = self.proved(login, cred)?;
+        Ok(self.new_session(user, PASSKEY.into(), passkey))
+    }
+
+    /// Whose passkey answered the challenge `login`, once, and its short name.
+    fn proved(
+        &self,
+        login: &Login,
+        cred: &PublicKeyCredential,
+    ) -> Result<(String, String), AuthError> {
+        let expired = || bad("this passkey was asked for too long ago, or twice; try again");
         let (st, end) = self.unseal(login).ok_or_else(expired)?;
         let res = self
             .webauthn()?
@@ -1161,9 +1218,13 @@ impl Auth {
             own.last_used = Some(utc_stamp(self.clock.now()));
             Ok(user.to_owned())
         })?;
-        let id = passkey_id(res.cred_id());
-        Ok(self.new_session(user, PASSKEY.into(), id))
+        Ok((user, passkey_id(res.cred_id())))
     }
+}
+
+/// Under what a started touch is sealed. No page can make it for another session.
+fn touch_id(s: &Session, nonce: &str) -> String {
+    format!("touch.{}.{nonce}", s.id)
 }
 
 fn random_bytes16() -> [u8; 16] {

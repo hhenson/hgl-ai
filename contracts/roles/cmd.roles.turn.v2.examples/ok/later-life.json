@@ -1,0 +1,146 @@
+{
+  "args": [
+    "--request",
+    "turn.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "turn_id": "20261219T083000Z-host-a-impl-demo-12-1-1",
+    "notes_stream": 1734500000000000000,
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 12
+    },
+    "role": "implementor",
+    "binding": {
+      "index": 0,
+      "runtime": "claude",
+      "family": "claude",
+      "model": "claude-opus-5-5",
+      "number": 1,
+      "host": "host-a",
+      "account": "claude-a"
+    },
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 12
+    },
+    "create": {
+      "kind": "implement",
+      "title": "Fix drain",
+      "delivery": {
+        "stream_created": 1734500000000000000,
+        "seq": 115923
+      }
+    },
+    "life": 118204,
+    "notes": [
+      {
+        "seq": 115923,
+        "delivery": 1,
+        "note": {
+          "env": {
+            "id": "note-0007-7c1e",
+            "kind": "note.assign",
+            "v": 1,
+            "time": "20261219T082900Z",
+            "sender": "coordinator",
+            "about": {
+              "repo": "demo",
+              "issue": 12
+            },
+            "to": "seat-a"
+          },
+          "body": {
+            "text": "Read the issue body in full.\n",
+            "class": "complex"
+          }
+        }
+      }
+    ],
+    "thread": {
+      "revision": 3,
+      "text": {
+        "issue": {
+          "title": "Fix drain"
+        }
+      }
+    },
+    "layers": {
+      "core": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+      "project": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e",
+      "role": "3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f"
+    }
+  },
+  "result": {
+    "outcome": "clean",
+    "messages": [
+      {
+        "kind": "req.builder.run",
+        "body": {
+          "id": "20261219-085000-4c2a19",
+          "repo": "demo",
+          "issue": 12,
+          "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+          "purpose": "ready",
+          "unit": "demo",
+          "test": {
+            "release": true
+          }
+        },
+        "about": {
+          "repo": "demo",
+          "issue": 12,
+          "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"
+        }
+      }
+    ],
+    "handoff": {
+      "model": {
+        "turn": "20261219T083000Z-host-a-impl-demo-12-1-1",
+        "done": "Drain answers once; test added.",
+        "next": "Ready build.",
+        "open": "",
+        "found": "The ack path had no retry.",
+        "layer": [
+          {
+            "layer": "project",
+            "line": "Drain: ack after publish, key by id.",
+            "rests_on": "demo#12"
+          }
+        ]
+      },
+      "role": {
+        "turn": "20261219T083000Z-host-a-impl-demo-12-1-1",
+        "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+        "commits": [
+          "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"
+        ],
+        "asked": [
+          "req-0104-7c1e"
+        ]
+      }
+    },
+    "round_end": {
+      "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+      "branch": "task",
+      "pushed": true,
+      "commits": [
+        "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"
+      ]
+    },
+    "layers": {
+      "core": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+      "project": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e",
+      "role": "3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f"
+    },
+    "run": {
+      "session": "claude-opus-5-5-[impl-demo#12]",
+      "result_ok": true
+    }
+  }
+}

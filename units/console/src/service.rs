@@ -11,6 +11,7 @@ use crate::{
     feed::{self, Feed},
     settings::Live,
     signin::{Auth, keep},
+    ways::Past,
     web::{self, App},
 };
 
@@ -55,6 +56,7 @@ pub async fn start(
         hub,
         live,
         auth,
+        past: Past::default(),
     });
     Ok((running, Page { app }))
 }
