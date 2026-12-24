@@ -272,13 +272,15 @@ fn a_role_killed_with_an_untouched_merge_commits_it_only_after_a_run_that_ended_
     for ran in [false, true] {
         let f = Fixture::new();
         let main = f.conflicting();
-        let before = f.only_gone();
+        f.only_gone();
         if ran {
             f.model("");
             f.git_at("commit-tree", 1, "kill -9 $PPID");
         } else {
             // The role asks the adaptor where the seat is, and dies before the launch.
-            script(&f.root.join("bin/seat-claude"), "kill -9 $PPID");
+            // Somebody's own change is no resolution.
+            let own = format!("echo own >'{}'\nkill -9 $PPID", f.src.join("own").display());
+            script(&f.root.join("bin/seat-claude"), &own);
         }
         let output = f.command(&f.sent_back(&main)).output().unwrap();
         assert!(!output.status.success(), "{output:?}");
@@ -300,10 +302,39 @@ fn a_role_killed_with_an_untouched_merge_commits_it_only_after_a_run_that_ended_
             assert_eq!(f.rev("HEAD^2"), Some(main));
             assert_eq!(f.show("HEAD:gone"), "main\n");
         } else {
-            assert_eq!(f.head(), before);
+            assert_eq!(
+                (f.rev("HEAD^2"), f.show("HEAD:own")),
+                (None, "own\n".into())
+            );
             assert!(!f.src.join("gone").exists());
         }
     }
+}
+
+/// hgl-ai#4879: cap that starts no adaptor shows nobody the merge, whatever else changed.
+#[test]
+fn a_run_that_never_started_was_not_shown_the_merge() {
+    let f = Fixture::new();
+    let main = f.conflicting();
+    f.only_gone();
+    let own = f.src.join("own");
+    script(
+        &f.root.join("bin/seat-claude"),
+        &format!(
+            "echo own >'{}'\nexec location/program \"$@\"",
+            own.display()
+        ),
+    );
+    f.cap.answer("not-found.json").unwrap();
+    let r = f.turn(&f.sent_back(&main));
+    assert_eq!(r["failure"]["ending"]["kind"], "start-failed", "{r}");
+    f.pushed(&r);
+    assert_eq!(
+        (f.rev("HEAD^2"), f.show("HEAD:own")),
+        (None, "own\n".into())
+    );
+    assert_eq!(f.rev("MERGE_HEAD"), None);
+    assert!(!f.src.join("gone").exists());
 }
 
 /// hgl-ai#4879: the branch moved between the refusal and the note's turn.

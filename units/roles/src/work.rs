@@ -180,7 +180,8 @@ pub struct Merging {
     /// The work tree as the merge left it; none while the merge runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<String>,
-    /// Set before a launch. Until then nobody else wrote: the merge can be undone.
+    /// Set when a started run is given its prompt ([`Trees::mark_merge`]). Until then no
+    /// model wrote: the merge can be undone.
     #[serde(default)]
     pub shown: bool,
     /// The last run that was shown the merge ended well. Until then a work tree as the merge
@@ -2232,7 +2233,28 @@ impl Trees {
         Ok(sizes)
     }
 
-    /// Undo the role's merge where nobody has worked on it: before a launch showed it, or
+    /// Record whether a model was shown the waiting merge, and whether its run ended well.
+    /// Returns what was recorded before.
+    pub(crate) fn mark_merge(
+        &self,
+        dir: &Path,
+        (shown, accepted): (bool, bool),
+    ) -> Result<(bool, bool)> {
+        if read_work(dir)?.merging.is_none() {
+            return Ok((false, false));
+        }
+        let _lock = WorkLock::take(dir, LOCK_WAIT)?;
+        let mut rec = read_work(dir)?;
+        let Some(m) = &mut rec.merging else {
+            return Ok((false, false));
+        };
+        let before = (m.shown, m.accepted);
+        (m.shown, m.accepted) = (shown, accepted);
+        write_work(dir, &rec)?;
+        Ok(before)
+    }
+
+    /// Undo the role's merge where nobody has worked on it: before a run was shown it, or
     /// with the work tree as the merge left it and no run that accepted that. A merge
     /// whose commit is in the journal stays: the next step finishes that commit, and can do
     /// so only in this merge ([`Trees::finish_journal`]).
@@ -2422,8 +2444,13 @@ impl Trees {
 
     /// Put back what the merge of `base` onto HEAD changes, and nothing else. A file of it
     /// that is neither as HEAD has it nor as the merge wrote it, in the checkout or in the
-    /// index, is somebody's: then nothing is changed.
+    /// index, is somebody's, and so is one where a file to put back belongs: then nothing is
+    /// changed. The index is locked from the first check until the new one is in its place.
     fn undo_files(&self, src: &Path, git_dir: &Path, base: &str, behind: &Behind) -> Result<()> {
+        let Some(_index) = MarkedLock::take(git_dir, "index.lock")? else {
+            let why = "the index is locked by a running git; the merge of main was not undone";
+            return Err(TreeError::Busy(why.into()));
+        };
         let merged = self.merged_tree(src, git_dir, base)?;
         // `<mode> <object> <stage>\t<path>`
         let stages = self
@@ -2457,6 +2484,38 @@ impl Trees {
                 .filter(|p| touched.contains(*p))
                 .cloned(),
         );
+        // What HEAD has of the merge's files: `<mode> <type> <object>\t<path>`.
+        let mut home = BTreeMap::new();
+        let listed = args(&["ls-tree", "-r", "-z", "HEAD"]);
+        let listed = self.git.run_bytes_env(src, listed, &[])?;
+        for entry in crate::nul_paths(&listed) {
+            let mut parts = entry.splitn(2, |b| *b == b'\t');
+            let (Some(what), Some(path)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            if touched.contains(path) {
+                let what = String::from_utf8_lossy(what);
+                let what: Vec<_> = what.split(' ').collect();
+                let [mode, _, object] = what[..] else {
+                    return Err(TreeError::Invalid("git listed no tree of HEAD".into()));
+                };
+                home.insert(path.to_vec(), format!("{mode},{object},"));
+            }
+        }
+        // Another file can stand where a directory of theirs belongs, or under their name.
+        let dirs: BTreeSet<_> = home.keys().flat_map(|p| parents(p)).collect();
+        for listed in [
+            args(&["ls-files", "-z"]),
+            args(&["ls-tree", "-r", "--name-only", "-z", &now]),
+        ] {
+            let listed = self.git.run_bytes_env(src, listed, &[])?;
+            edited.extend(
+                crate::nul_paths(&listed)
+                    .filter(|p| !touched.contains(*p))
+                    .filter(|p| dirs.contains(p) || parents(p).any(|dir| home.contains_key(dir)))
+                    .map(<[u8]>::to_vec),
+            );
+        }
         if !edited.is_empty() {
             let mut names = Named::default();
             for p in &edited {
@@ -2467,25 +2526,57 @@ impl Trees {
             )));
         }
 
+        let new = private_index(git_dir, "undo");
+        let undone = staging_copy(git_dir, &new)
+            .and_then(|()| self.put_home(src, &new, &now, &touched, &changed, &home))
+            .and_then(|()| {
+                let index = git_dir.join("index");
+                std::fs::rename(&new, &index).map_err(|e| TreeError::io(&index, e))
+            });
+        if undone.is_err() {
+            let _ = std::fs::remove_file(&new);
+        }
+        undone
+    }
+
+    /// [`Trees::undo_files`] once nothing stands against it: `touched` as HEAD has it (`home`)
+    /// in the private index `index`, path by path, and in the checkout, where the files are
+    /// tree `now` and differ from HEAD in `changed`.
+    fn put_home(
+        &self,
+        src: &Path,
+        index: &Path,
+        now: &str,
+        touched: &BTreeSet<Vec<u8>>,
+        changed: &BTreeSet<Vec<u8>>,
+        home: &BTreeMap<Vec<u8>, String>,
+    ) -> Result<()> {
+        let env = [("GIT_INDEX_FILE", index.as_os_str())];
         let git = |words: &[&str], paths: &[&Vec<u8>]| -> Result<()> {
             for chunk in paths.chunks(100) {
                 let mut a: Vec<std::ffi::OsString> =
                     args(words).into_iter().map(Into::into).collect();
                 a.extend(chunk.iter().map(|p| os_path(p).into_os_string()));
-                self.git.run(src, a)?;
+                self.git.run_env(src, a, &env)?;
             }
             Ok(())
         };
         let all: Vec<_> = touched.iter().collect();
-        git(
-            &["--literal-pathspecs", "reset", "--quiet", "HEAD", "--"],
-            &all,
-        )?;
-        let added = self.changed_paths(src, &["--diff-filter=A", "HEAD", &now])?;
+        git(&["update-index", "--force-remove", "--"], &all)?;
+        for chunk in home.iter().collect::<Vec<_>>().chunks(100) {
+            let mut a: Vec<std::ffi::OsString> = vec!["update-index".into(), "--add".into()];
+            for (path, what) in chunk {
+                let mut entry = std::ffi::OsString::from(what);
+                entry.push(os_path(path));
+                a.extend(["--cacheinfo".into(), entry]);
+            }
+            self.git.run_env(src, a, &env)?;
+        }
+        let added = self.changed_paths(src, &["--diff-filter=A", "HEAD", now])?;
         for p in changed.intersection(&added) {
             remove_with_parents(src, &os_path(p))?;
         }
-        let files = self.changed_paths(src, &["--ignore-submodules=all", "HEAD", &now])?;
+        let files = self.changed_paths(src, &["--ignore-submodules=all", "HEAD", now])?;
         let mut back = vec![];
         for p in changed.difference(&added) {
             let path = os_path(p);
@@ -3156,6 +3247,12 @@ fn still(wanted: impl Fn() -> bool) -> Result<()> {
     Err(TreeError::Invalid(
         "the command that asked is gone, and nothing was changed".into(),
     ))
+}
+
+/// The directories of `path`, as Git names them.
+fn parents(path: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let ends = path.iter().enumerate().filter(|(_, b)| **b == b'/');
+    ends.map(move |(at, _)| &path[..at])
 }
 
 /// Remove the file at `path`, or a submodule's empty directory, and each directory above it

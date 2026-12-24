@@ -2,6 +2,7 @@
 //! views read the published documents, so they agree with other readers.
 use super::*;
 use crate::redact::{escape_json, redact, single_line};
+use crate::tasks::HELD_ASSIGN;
 use anyhow::bail;
 use hgl_ai_kit::{
     Answer, Draft, Reply, State,
@@ -426,14 +427,16 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
                 } else {
                     workers
                 };
+                let held = t["waits"]["detail"] == HELD_ASSIGN;
                 writeln!(
                     lines,
-                    "{}#{} {} {} {} {}",
+                    "{}#{} {} {} {}{} {}",
                     text(&t["repo"]),
                     t["issue"],
                     text(&t["state"]["name"]),
                     text(&t["state"]["since"]),
                     text(&t["state"]["for"]),
+                    if held { " (assign waits)" } else { "" },
                     single_line(&workers, 1024)
                 )?;
             }

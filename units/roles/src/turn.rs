@@ -207,7 +207,7 @@ impl Checkout {
     }
 
     /// Merge the main of a conflict sent back, or bring the branch up to date where the
-    /// turn begins or repairs the work. From here a run can have seen the merge.
+    /// turn begins or repairs the work.
     async fn merge(&self, env: &Env, j: &Job) -> Result<Option<prompt::Merge>> {
         let not = if let Some(base) = j.conflict() {
             let stale = |head: &str| j.stale_conflict(head);
@@ -229,12 +229,6 @@ impl Checkout {
             }
             None => not,
         };
-        self.journal(|rec| {
-            if let Some(merging) = &mut rec.merging {
-                merging.shown = true;
-                merging.accepted = false;
-            }
-        })?;
         Ok(merge)
     }
 

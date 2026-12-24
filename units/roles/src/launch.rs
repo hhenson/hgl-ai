@@ -350,6 +350,11 @@ impl Run {
         self.ending = Some(json!({"kind":"start-failed","why":why}));
         bail!("{why}");
     }
+    /// Cap ran no adaptor: nobody read the prompt.
+    fn not_started(&self) -> bool {
+        let ending = self.ending.as_ref();
+        ending.is_some_and(|ending| ending["kind"] == "start-failed")
+    }
     fn validate_adaptor(&mut self, code: i32) -> Result<()> {
         let r = &self.result;
         ensure!(r["line"] == "result", "missing adaptor result");
@@ -555,8 +560,17 @@ pub async fn launch(
     let mut cap_result = Value::Null;
     let mut diagnostic = None;
     let (tx, limits) = mpsc::channel(8);
+    let marked = std::cell::Cell::new(None);
+    let marks = &marked;
     let turn = async {
-        let write = async move { stdin.write_all(prompt.as_bytes()).await };
+        let write = async move {
+            // Only the prompt shows a model the merge. Without the mark it gets none.
+            if j.writes() {
+                marks.set(Some(handler.trees.mark_merge(dir, (true, false))?));
+            }
+            stdin.write_all(prompt.as_bytes()).await?;
+            anyhow::Ok(())
+        };
         let seat = lines(stdout, |line| run.seat_line(line));
         let cap = lines(stderr, |line| {
             let Some(bytes) = line else { return Ok(()) };
@@ -595,7 +609,11 @@ pub async fn launch(
     // Reject duplicate cap results before interpreting a single one.
     cap?;
     // A hard limit can truncate the adaptor stream.
-    let code = run.complete_cap(status?.code(), cap_result, diagnostic)?;
+    let code = run.complete_cap(status?.code(), cap_result, diagnostic);
+    if let (true, Some(before)) = (run.not_started(), marked.get()) {
+        handler.trees.mark_merge(dir, before)?;
+    }
+    let code = code?;
     seat?;
     run.validate_adaptor(code)?;
     // A model can give a result and then exit unsuccessfully.

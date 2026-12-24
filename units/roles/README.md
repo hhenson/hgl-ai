@@ -184,11 +184,13 @@ file that `.gitattributes` gives no text diff. A
 conflict without markers takes the file as it stands, or its deletion.
 Hygiene and size rules skip what comes unchanged from `main`. A merge that
 no model was shown is undone, and so is an untouched one unless the last run
-that was shown it ended well, which the journal records. Undoing it puts
-back the files of the merge alone, and any other change in the checkout stays.
-Where somebody changed a file of the merge, in the checkout or in the index, or
-the branch moved in a merge that no model was shown, nothing is undone, and the
-turn fails with the operator's way. One
+that was shown it ended well, which the journal records. A model is shown it
+when its started run is given the prompt. Undoing it puts back the files of the
+merge alone, and any other change in the checkout stays. The role holds Git's
+`index.lock` from the checks until the new index is in place. Where somebody
+changed a file of the merge, in the checkout or in the index, or put another in
+the way of one, or the branch moved in a merge that no model was shown, nothing
+is undone, and the turn fails with the operator's way. One
 whose commit is in the journal stays, and the next step finishes that commit.
 The role does not merge where a submodule conflicts, and the prompt says so.
 Where a merge moves a submodule's pin, the directory stays at the old commit
