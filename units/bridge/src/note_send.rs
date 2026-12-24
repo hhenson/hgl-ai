@@ -67,6 +67,8 @@ pub(super) fn version(role: &str, kind: &str) -> Option<u32> {
         "implementor" | "reviewer" | "debugger" | "test-writer" | "pin-updater"
     );
     match kind {
+        // What the deputy wants done goes through unit owner's gate.
+        "req.forge.write" | "req.builder.run" | "req.tester.run" if role == deputy::ROLE => None,
         "evt.roles.ready" if matches!(role, "implementor" | "pin-updater") => Some(1),
         "evt.roles.receipt" if role == "reviewer" => Some(2),
         "note.report" if matches!(role, "debugger" | "test-writer") => Some(1),
@@ -113,7 +115,7 @@ fn public(name: &str) -> bool {
 
 /// Whether `id` names a thread that a role's words of this type may go to: a
 /// question (`q-`), or for a message also a conversation (`c-`).
-fn is_thread(id: &str, words: &Value) -> bool {
+pub(super) fn is_thread(id: &str, words: &Value) -> bool {
     let token = id
         .strip_prefix("q-")
         .or_else(|| id.strip_prefix("c-").filter(|_| words == "message"));
@@ -369,6 +371,19 @@ impl Handler {
         Ok(())
     }
 
+    /// Note in the deputy's turn that words of it go out, before they do: once they may
+    /// have, a turn that dies does not run again.
+    async fn speaks(&self) -> Result<()> {
+        let mut doc = self.bus.record(&self.doc).await?;
+        ensure!(doc.value["turn"]["id"] == self.turn, "turn ended");
+        if doc.value["turn"]["spoke"] == true {
+            return Ok(());
+        }
+        let mut next = doc.value.clone();
+        next["turn"]["spoke"] = json!(true);
+        doc.save(&self.bus, next).await
+    }
+
     pub(super) fn insert_ask(next: &mut Value, ask: Value) -> Result<()> {
         let asks = next
             .as_object_mut()
@@ -550,6 +565,10 @@ impl Handler {
         self.bus
             .check(&format!("{kind}.v{v}"), &body)
             .with_context(|| format!("the body breaks the contract {kind}.v{v}"))?;
+        // Usage says nothing to anybody.
+        if deputy::is(&self.cfg) && kind.starts_with("evt.roles.") && kind != "evt.roles.run" {
+            self.speaks().await?;
+        }
         let row = if let Some(ask) = ask {
             let key = if ask == "question" {
                 about.ask.as_deref().context("missing thread")?
@@ -871,6 +890,10 @@ mod relay_tests {
         }
         assert_eq!(version("triage", "req.forge.find"), Some(2));
         assert_eq!(version("triage", "req.forge.write"), Some(3));
+        for kind in ["req.forge.write", "req.builder.run", "req.tester.run"] {
+            assert_eq!(version(deputy::ROLE, kind), None, "{kind}");
+        }
+        assert_eq!(version(deputy::ROLE, "req.forge.find"), Some(1));
     }
 
     fn relay(role: &str) -> (Player, Handler) {

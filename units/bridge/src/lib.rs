@@ -9,6 +9,7 @@ mod bound;
 mod chores;
 mod command;
 mod completion;
+mod deputy;
 mod dispatch;
 mod dispatch_hold;
 mod events;
@@ -409,6 +410,8 @@ struct SeatRt {
     owed: held::Owed,
     pending: VecDeque<Delivery>,
     known: passed::Known,
+    /// The deputy's alone ([`deputy`]).
+    desk: deputy::Desk,
     running: Option<RunningTurn>,
     /// The result of the running turn, whose end is still to be written.
     done: Option<TurnOut>,
@@ -666,7 +669,9 @@ impl Bridge {
     /// Bound what the queued notes hold in memory.
     fn trim(&mut self) {
         let window = self.state.tuning.held_notes;
-        for seat in self.seats.values_mut() {
+        // The deputy's few notes are the owner's words. Each body says the model and the
+        // thread, which decide at each look whether the note waits.
+        for seat in self.seats.values_mut().filter(|s| !deputy::is(&s.cfg)) {
             held::trim(&mut seat.pending, window);
         }
         for bound in self.bound.values_mut() {
@@ -702,7 +707,10 @@ impl Bridge {
             .bound
             .get(name)
             .and_then(|b| bindings::in_force(&b.seen));
-        let binding = bound.or_else(|| self.seats.get(name).map(|s| &s.cfg.binding));
+        let binding = bound.or_else(|| {
+            let seat = self.seats.get(name)?;
+            Some(seat.desk.running.as_ref().unwrap_or(&seat.cfg.binding))
+        });
         binding.map_or(Value::Null, |b| b["account"].clone())
     }
 

@@ -1,0 +1,450 @@
+//! The deputy's seat: the section of the rules makes it, each turn has a binding and a
+//! session of its own, and a note with no account waits. Scripts play `roles` and the seat
+//! adaptors, and [`reads`] and the coordinator's document play the accounts.
+use super::*;
+use hgl_ai_kit::Hub;
+
+const DEPUTY: &str = "doc.bridge.seat.control.deputy";
+const ACCOUNTS: &str = "doc.coordinator.accounts";
+const CHAT: &str = "c-39590001";
+const OTHER: &str = "c-39590002";
+
+/// Two codex accounts for the model of the default, and a claude one for the other.
+fn chat_rules() -> Value {
+    let mut rules = rules(json!([]));
+    for (name, runtime) in [("spare", "codex"), ("other", "claude")] {
+        rules["accounts"][name] = json!({"host":PLAYED_HOST,"user":own(),"runtime":runtime});
+    }
+    rules["models"]["model-b"] = json!({"family":"claude"});
+    rules["deputy"] = json!({"host":PLAYED_HOST,"default":"quick","models":{
+        "quick":{"model":"model-a","accounts":["login","spare"]},
+        "deep":{"model":"model-b","accounts":["other"],"effort":"high"}}});
+    rules
+}
+
+async fn chat(rules: Value) -> W {
+    let mut w = W::new().await;
+    let spare = w.h.opts.logins["login"].clone();
+    w.h.opts.logins.insert("spare".into(), spare);
+    w.h.change(rules).await;
+    w.roles.answers(quiet());
+    w
+}
+
+fn thread_record(id: &str) -> Value {
+    json!({"id":id,"kind":"conversation","title":"The cadence","state":"open","seat":"deputy",
+        "created_at":"20261217T090000Z","updated_at":"20261217T090000Z","seq":1,
+        "messages":[{"sender":"owner","at":"20261217T090000Z","body":"Go on?"}]})
+}
+
+/// A message of the deputy in the thread, as `roles` gives it.
+fn message(text: &str) -> Value {
+    json!({"kind":"evt.roles.question","about":{"ask":CHAT},
+        "body":{"type":"message","text":text}})
+}
+
+fn dies() -> Value {
+    failed(json!({}))
+}
+
+/// The accounts that the coordinator says are spent, each with when that ends.
+fn spent(accounts: &[(&str, &str, &str)]) -> Value {
+    let rows: serde_json::Map<String, Value> = accounts
+        .iter()
+        .map(|(name, model, until)| {
+            let said = json!({"open":false,"cause":"spent","until":until,
+                "detail":"all week is spent","workers":0});
+            let mut row = said.clone();
+            row["host"] = json!(PLAYED_HOST);
+            row["runtime"] = json!("codex");
+            row["models"] = json!({*model:said});
+            ((*name).to_owned(), row)
+        })
+        .collect();
+    json!({"at":"20261217T000000Z","accounts":rows})
+}
+
+impl W {
+    /// The owner's words in a thread, with the row of the menu where one was picked.
+    async fn said(&self, id: &str, thread: &str, model: Option<&str>) -> Place {
+        let mut body = json!({"text":"[owner] Go on?","thread":thread,"message":id});
+        if let Some(model) = model {
+            body["model"] = json!(model);
+        }
+        let about = kit::About {
+            ask: Some(thread.into()),
+            ..demo()
+        };
+        let note = Draft::new("note.said", body).id(id).about(about);
+        let hub = self.h.p.connect("owner");
+        hub.send_note("deputy", note).await.unwrap().place
+    }
+
+    async fn accounts(&self, value: Value) {
+        let hub = self.h.p.connect("coordinator");
+        match hub.doc_get(ACCOUNTS).await.unwrap() {
+            Some(doc) => hub.doc_update(ACCOUNTS, value, doc.revision).await,
+            None => hub.doc_create(ACCOUNTS, value).await,
+        }
+        .unwrap();
+    }
+
+    fn acked(&self, place: &Place) -> bool {
+        self.h.p.hub.events(place).contains(&Ev::Ack)
+    }
+
+    /// A stamp some hours from now.
+    fn hours(&self, n: i64) -> String {
+        kit::clock::utc_stamp(self.h.p.clock.now() + chrono::Duration::hours(n))
+    }
+
+    /// The seat's document lists what these notes wait for.
+    async fn waits(&self, notes: &[&str]) -> Value {
+        let doc = self
+            .until(DEPUTY, |d| d["waits"][0]["notes"] == json!(notes))
+            .await;
+        doc["waits"][0].clone()
+    }
+
+    async fn seat_is(&self, state: &str) {
+        self.h
+            .p
+            .hub
+            .until(|hub| {
+                let seats = messages(hub, "evt.bridge.seat");
+                let last = seats.iter().rev().find(|m| m.body["role"] == "deputy");
+                last.is_some_and(|m| m.body["state"] == state)
+            })
+            .await;
+    }
+
+    /// The statements that a note of the deputy is over unanswered.
+    fn unanswered(&self) -> Vec<Value> {
+        let notes = self.h.events("evt.bridge.note").into_iter();
+        let of_turn = notes.filter(|m| m.body["end"] == "turn");
+        of_turn
+            .filter(|m| m.body.get("reason").is_some())
+            .map(|m| m.body)
+            .collect()
+    }
+
+    /// Stop the bridge while run 1 is held, and start it again.
+    async fn cut(&self, running: Running) -> Running {
+        running.stop().await.unwrap();
+        // The command may not have taken its slot before the stop.
+        std::fs::write(self.roles.0.join("run.1"), "{}").unwrap();
+        std::fs::remove_file(self.roles.0.join("hold.1")).unwrap();
+        self.start().await
+    }
+}
+
+/// Point 1, 2, 3, 5 and 7, with a change of the menu between two notes.
+#[tokio::test(start_paused = true)]
+async fn each_note_has_a_turn_with_its_own_binding_and_session() {
+    let mut w = chat(chat_rules()).await;
+    let owner = w.h.p.connect("owner");
+    let name = format!("doc.owner.thread.{CHAT}");
+    let record = thread_record(CHAT);
+    let revision = owner.doc_create(&name, record.clone()).await.unwrap();
+    let running = w.start().await;
+    let first = w.said("first", CHAT, None).await;
+    w.h.ack(&first).await;
+    let second = w.said("second", CHAT, Some("deep")).await;
+    w.h.ack(&second).await;
+    // The menu loses that row, and its default has another account first.
+    let mut changed = chat_rules();
+    changed["deputy"]["models"] = json!({"quick":{"model":"model-a","accounts":["spare"]}});
+    w.h.change(changed).await;
+    let third = w.said("third", OTHER, Some("deep")).await;
+    w.h.ack(&third).await;
+    w.until(DEPUTY, |d| {
+        d["turns"].as_array().is_some_and(|t| t.len() == 3)
+            && d.get("turn").is_none()
+            && d.get("sessions").is_none()
+    })
+    .await;
+
+    let runs = w.roles.runs();
+    assert_eq!(notes_of(&runs), ["first", "second", "third"]);
+    let of = |run: &Value| {
+        let b = &run["binding"];
+        ["account", "model", "family", "effort"].map(|key| b[key].clone())
+    };
+    let row = |a: &str, m: &str, f: &str| [json!(a), json!(m), json!(f), Value::Null];
+    assert_eq!(of(&runs[0]), row("login", "model-a", "gpt"));
+    let [account, model, family, _] = row("other", "model-b", "claude");
+    assert_eq!(of(&runs[1]), [account, model, family, json!("high")]);
+    assert_eq!(of(&runs[2]), row("spare", "model-a", "gpt"));
+    for run in &runs {
+        assert_eq!(run["seat"], json!({"kind":"control","name":"deputy"}));
+        assert_eq!(run["role"], "deputy");
+        for absent in ["topic", "topics", "handoff", "thread", "history"] {
+            assert!(run.get(absent).is_none(), "{absent}");
+        }
+        assert!(run["binding"].get("session").is_none());
+    }
+    assert_eq!(
+        runs[0]["owner_thread"],
+        json!({"revision":revision.0,"record":record})
+    );
+    // Its thread has no record here.
+    assert!(runs[2].get("owner_thread").is_none());
+    let doc = w.h.doc(DEPUTY).await;
+    assert!(runs[0].get("since").is_none());
+    for n in [1, 2] {
+        assert_eq!(runs[n]["since"], doc["turns"][n - 1]["body"]["started_at"]);
+    }
+
+    // One turn at a time, and each session is forgotten before the next one.
+    let deputy: Vec<_> =
+        w.h.events("evt.bridge.turn")
+            .into_iter()
+            .map(|m| m.body)
+            .collect();
+    let phases: Vec<_> = deputy.iter().map(|b| b["phase"].clone()).collect();
+    assert_eq!(phases, ["started", "ended"].repeat(3));
+    let accounts: Vec<_> = deputy.iter().map(|b| b["account"].clone()).collect();
+    assert_eq!(
+        accounts,
+        ["login", "login", "other", "other", "spare", "spare"]
+    );
+    let forgotten: Vec<_> = w.adaptor.runs();
+    let seat = json!({"kind":"control","name":"deputy"});
+    let expected = ["login", "other", "spare"]
+        .map(|account| json!({"account":account,"binding":{"seat":seat,"number":1}}));
+    assert_eq!(forgotten, expected);
+    let writes = w.h.p.hub.writes();
+    assert!(!writes.iter().any(|write| {
+        write.name.contains("topic.deputy") || write.name.contains("handoff.control.deputy")
+    }));
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// Points 3 and 4: the first account is spent and the second free, then none is.
+#[tokio::test(start_paused = true)]
+async fn a_note_takes_the_next_account_and_waits_where_none_is_free() {
+    let mut w = chat(chat_rules()).await;
+    let (soon, late) = (w.hours(2), w.hours(5));
+    w.accounts(spent(&[("login", "model-a", &*late)])).await;
+    let running = w.start().await;
+    let first = w.said("first", CHAT, None).await;
+    w.h.ack(&first).await;
+    assert_eq!(w.roles.runs()[0]["binding"]["account"], "spare");
+
+    let both = [("login", "model-a", &*late), ("spare", "model-a", &*soon)];
+    w.accounts(spent(&both)).await;
+    let waits = w.said("waits", CHAT, None).await;
+    let row = w.waits(&["waits"]).await;
+    assert_eq!(row["model"], "quick");
+    assert_eq!(row["until"], soon.as_str());
+    let why = row["for"].as_str().unwrap();
+    assert!(why.contains("login login: ") && why.contains("login spare: "));
+    w.seat_is("limited").await;
+    // Another thread's note has an account, and does not wait behind it.
+    let passes = w.said("passes", OTHER, Some("deep")).await;
+    w.h.ack(&passes).await;
+    assert!(!w.acked(&waits));
+
+    // It goes on by itself.
+    w.accounts(spent(&[("login", "model-a", &*late)])).await;
+    w.beats(1).await;
+    w.h.ack(&waits).await;
+    let runs = w.roles.runs();
+    assert_eq!(notes_of(&runs), ["first", "passes", "waits"]);
+    assert_eq!(runs[2]["binding"]["account"], "spare");
+    w.until(DEPUTY, |d| d.get("waits").is_none()).await;
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The later note names a model that is free: its thread's notes run in their order.
+#[tokio::test(start_paused = true)]
+async fn a_waiting_note_goes_on_with_the_model_of_a_later_one_in_its_thread() {
+    let mut w = chat(chat_rules()).await;
+    let late = w.hours(5);
+    let both = [("login", "model-a", &*late), ("spare", "model-a", &*late)];
+    w.accounts(spent(&both)).await;
+    let running = w.start().await;
+    let first = w.said("first", CHAT, Some("quick")).await;
+    w.waits(&["first"]).await;
+    let second = w.said("second", CHAT, Some("deep")).await;
+    w.h.ack(&first).await;
+    w.h.ack(&second).await;
+    let runs = w.roles.runs();
+    assert_eq!(notes_of(&runs), ["first", "second"]);
+    for run in &runs {
+        assert_eq!(run["binding"]["account"], "other");
+    }
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The bridge's own reading counts too, with no word of the coordinator.
+#[tokio::test(start_paused = true)]
+async fn an_account_that_is_signed_out_is_passed_over() {
+    let mut w = chat(chat_rules()).await;
+    let signed_out = json!({"error":"private words","code":"not-signed-in"});
+    let file = w.h.opts.data_dir.join("usage.login");
+    std::fs::write(file, signed_out.to_string()).unwrap();
+    let running = w.start().await;
+    let first = w.said("first", CHAT, None).await;
+    w.h.ack(&first).await;
+    assert_eq!(w.roles.runs()[0]["binding"]["account"], "spare");
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// Point 6.
+#[tokio::test(start_paused = true)]
+async fn a_fleet_hold_leaves_the_deputy_and_one_that_names_it_does_not() {
+    let hold = |covers: Value| {
+        let mut rules = chat_rules();
+        rules["dispatch_hold"]["holds"] = json!([{"id":7,"by":"operator","reason":"maintenance",
+            "at":"20261217T000000Z","covers":covers}]);
+        rules
+    };
+    let mut w = chat(hold(json!({"kind":"fleet"}))).await;
+    let running = w.start().await;
+    let desk = w.h.send("desk").await;
+    let first = w.said("first", CHAT, None).await;
+    w.h.ack(&first).await;
+    assert!(!w.acked(&desk));
+
+    let seat = json!({"kind":"control","name":"deputy"});
+    w.h.change(hold(json!({"kind":"seat","seat":seat}))).await;
+    w.h.ack(&desk).await;
+    let held = w.said("held", CHAT, None).await;
+    let row = w.waits(&["held"]).await;
+    assert_eq!(row["for"], "held by hold 7 (maintenance)");
+    w.seat_is("held").await;
+    assert!(!w.acked(&held));
+    w.h.change(chat_rules()).await;
+    w.h.ack(&held).await;
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// Point 8: it had published nothing.
+#[tokio::test(start_paused = true)]
+async fn a_turn_that_dies_in_silence_runs_once_more() {
+    let mut w = chat(chat_rules()).await;
+    w.roles.answer(1, dies());
+    let running = w.start().await;
+    let first = w.said("first", CHAT, None).await;
+    w.h.ack(&first).await;
+    let runs = w.roles.runs();
+    assert_eq!(notes_of(&runs), ["first", "first"]);
+    assert_ne!(runs[0]["turn_id"], runs[1]["turn_id"]);
+    assert_eq!((w.turns("failed").len(), w.turns("ended").len()), (1, 1));
+    // The note has the one end that its first turn wrote.
+    let note = w.h.doc("doc.bridge.note.first").await;
+    assert_eq!(note["end"]["turn"], runs[0]["turn_id"]);
+    let doc = w.h.doc(DEPUTY).await;
+    assert!(doc.get("again").is_none() && w.unanswered().is_empty());
+    running.stop().await.unwrap();
+    w.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_turn_that_dies_twice_or_after_it_spoke_is_stated() {
+    for (answers, runs, why) in [
+        (dies(), 2, "died twice"),
+        (
+            {
+                let mut spoke = dies();
+                spoke["messages"] = json!([message("Yes.")]);
+                spoke
+            },
+            1,
+            "after it had published",
+        ),
+    ] {
+        let mut w = chat(chat_rules()).await;
+        w.roles.answers(answers);
+        let running = w.start().await;
+        let first = w.said("first", CHAT, None).await;
+        w.h.ack(&first).await;
+        assert_eq!(w.roles.runs().len(), runs, "{why}");
+        let stated = w.unanswered();
+        assert_eq!(stated.len(), 1, "{why}");
+        assert_eq!(stated[0]["note"], "first");
+        assert!(stated[0]["reason"].as_str().unwrap().contains(why));
+        let doc = w.h.doc(DEPUTY).await;
+        assert_eq!(doc["turns"][runs - 1]["died"], stated[0]);
+        assert!(doc.get("again").is_none());
+        // The seat goes on with the next note.
+        w.roles.answers(quiet());
+        let next = w.said("next", CHAT, None).await;
+        w.h.ack(&next).await;
+        running.stop().await.unwrap();
+        w.check();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_before_the_turn_spoke_runs_it_again() {
+    let mut w = chat(chat_rules()).await;
+    w.roles.hold(1);
+    let running = w.start().await;
+    let first = w.said("first", CHAT, None).await;
+    w.h.p
+        .hub
+        .until(|hub| !messages(hub, "evt.bridge.turn").is_empty())
+        .await;
+    let running = w.cut(running).await;
+    w.h.ack(&first).await;
+    let failed = w.turns("failed");
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].body["ending"], json!({"kind":"restart"}));
+    let ended = w.turns("ended");
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].body["notes"][0]["id"], "first");
+    assert!(w.unanswered().is_empty());
+    // The session of the turn that was cut is forgotten before the next one.
+    assert!(!w.adaptor.runs().is_empty());
+    running.stop().await.unwrap();
+    w.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_after_the_turn_spoke_ends_its_note() {
+    let mut w = chat(chat_rules()).await;
+    w.roles.hold(1);
+    w.roles.sends(1, message("Yes."));
+    let running = w.start().await;
+    let first = w.said("first", CHAT, None).await;
+    w.h.p
+        .hub
+        .until(|hub| !messages(hub, "evt.roles.question").is_empty())
+        .await;
+    let running = w.cut(running).await;
+    w.h.ack(&first).await;
+    assert!(w.turns("ended").is_empty());
+    assert_eq!(w.turns("failed").len(), 1);
+    assert_eq!(w.h.events("evt.roles.question").len(), 1);
+    let stated = w.unanswered();
+    assert_eq!(stated.len(), 1);
+    let why = stated[0]["reason"].as_str().unwrap();
+    assert!(why.contains("after it had published"), "{why}");
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// Without the section there is no seat, and taking it out ends the one there is.
+#[tokio::test(start_paused = true)]
+async fn rules_without_the_section_start_no_seat() {
+    let mut w = chat(worker_rules()).await;
+    let running = w.start().await;
+    let desk = w.h.send("desk").await;
+    w.h.ack(&desk).await;
+    let written = |w: &W| w.h.p.hub.writes().iter().any(|x| x.name == DEPUTY);
+    assert!(!written(&w));
+    w.h.change(chat_rules()).await;
+    w.seat_is("idle").await;
+    w.h.change(worker_rules()).await;
+    w.seat_is("off").await;
+    w.until(DEPUTY, |d| d.get("serving").is_none()).await;
+    running.stop().await.unwrap();
+    w.check();
+}

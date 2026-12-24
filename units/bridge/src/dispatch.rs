@@ -530,6 +530,7 @@ impl SeatRt {
             owed,
             pending: VecDeque::new(),
             known: Default::default(),
+            desk: Default::default(),
             running: None,
             done: None,
             retiring: false,
@@ -621,7 +622,12 @@ impl SeatRt {
                     return Ok(());
                 }
                 if let Some(end) = existing.value.get("end") {
-                    let topic = topics::name(&self.cfg.name, msg)?;
+                    // Its turn died, and a stop came before the next one.
+                    if end["kind"] == "turn" && self.runs_again(&id).await {
+                        held::queue(&mut self.pending, d);
+                        return Ok(());
+                    }
+                    let topic = self.topic_of(msg)?;
                     // A drop at a topic's clearing is stated before the note goes.
                     if end["kind"] == "drop" && end.get("cleared").is_some() {
                         let name = topic.as_deref().unwrap_or(&self.cfg.name);
@@ -656,7 +662,7 @@ impl SeatRt {
         let record = bus.record(&self.doc).await?;
         let mut body = json!({"seat":self.cfg.seat(),"role":self.cfg.role,
             "activity":self.activity.advertise()});
-        self.cfg.stamp_binding(&mut body);
+        self.bound().stamp_binding(&mut body);
         if let Some(profile) = self.cfg.binding.get("profile") {
             body["profile"] = profile.clone();
         }
@@ -671,6 +677,10 @@ impl SeatRt {
                 turn.remove("question_receipts");
                 turn.remove("answers");
                 turn.remove("claim");
+                // The deputy's, for what follows its turn.
+                turn.remove("spoke");
+                turn.remove("again");
+                turn.remove("since");
             }
             "busy"
         } else if self.retiring {
@@ -681,6 +691,12 @@ impl SeatRt {
             body["held"] =
                 json!({"reason":"the rules could not be read","queued":self.pending.len()});
             "held"
+        } else if deputy::is(&self.cfg) {
+            let (status, held) = self.desk.status(state, &self.cfg, self.pending.len());
+            if let Some(held) = held {
+                body["held"] = held;
+            }
+            status
         } else if let Some(h) = state.holding(&self.cfg, &Value::Null).or_else(|| {
             self.pending
                 .iter()
@@ -717,7 +733,11 @@ impl SeatRt {
         turns: &mut Turns,
         trees: &bound::Trees,
     ) -> Result<()> {
-        if self.retiring || self.running.is_some() {
+        let deputy = deputy::is(&self.cfg);
+        if deputy && !self.retiring {
+            self.choose(bus, state).await?;
+        }
+        if self.retiring || self.running.is_some() || self.desk.forgetting {
             return Ok(());
         }
         if self.close_again(bus, state, opts, turns).await? {
@@ -739,13 +759,19 @@ impl SeatRt {
                 return Ok(());
             };
             let msg = d.message.as_ref().unwrap();
-            let topic = topics::name(&self.cfg.name, msg)?;
-            let kept = state.holding(&self.cfg, &task(msg)).is_some()
-                || (topic.is_none()
-                    && state
-                        .barred(&self.cfg, &task(msg), bus.hub.clock().now())
-                        .is_some());
-            if self.owed.holds(msg, bus.hub.clock().now())
+            let topic = self.topic_of(msg)?;
+            let offer = self.desk.offer(&msg.env.id);
+            let kept = if deputy {
+                !offer.free
+            } else {
+                state.holding(&self.cfg, &task(msg)).is_some()
+                    || (topic.is_none()
+                        && state
+                            .barred(&self.cfg, &task(msg), bus.hub.clock().now())
+                            .is_some())
+            };
+            if (deputy && offer.cfg.is_none())
+                || self.owed.holds(msg, bus.hub.clock().now())
                 || self.known.stays(msg)
                 || (kept && !self.known.delivers(msg))
                 || publishing(&bus.senders, &own, &seat_journal, msg)
@@ -808,7 +834,8 @@ impl SeatRt {
                     i += 1;
                     continue;
                 }
-                if old.value.get("end").is_some() {
+                let again = deputy && own["again"]["note"] == msg.env.id;
+                if old.value.get("end").is_some() && !again {
                     d.ack().await?;
                     self.pending.remove(i);
                     continue;
@@ -838,16 +865,24 @@ impl SeatRt {
         };
         d.message = Ok(whole);
         let msg = d.message.as_ref().unwrap();
-        let mut job = Job::new(
-            &self.cfg,
-            &doc.value["topics"],
-            state.revision,
-            msg,
-            d.delivered,
-            bus.hub.clock().now(),
-        );
         let before = doc.value.clone();
         let mut next = before.clone();
+        // The deputy has a binding for each turn, and no topics.
+        let offered = self.desk.offer(&msg.env.id).cfg.filter(|_| deputy);
+        let cfg = offered.unwrap_or_else(|| self.cfg.clone());
+        let none = Value::Null;
+        let topics = if deputy { &none } else { &before["topics"] };
+        let now = bus.hub.clock().now();
+        let mut job = Job::new(&cfg, topics, state.revision, msg, d.delivered, now);
+        let again = before.get("again").filter(|row| row["note"] == msg.env.id);
+        if deputy {
+            deputy::complete(bus, &mut job, msg, &before, again).await?;
+            deputy::leaves(&mut next, &cfg.binding);
+        }
+        let again = again.is_some();
+        if again {
+            next.as_object_mut().context("no seat")?.remove("again");
+        }
         next["turn"] = job.turn.clone();
         next["turn"]["answers"] = replies::ends(&doc.name, &before, msg, found.as_ref());
         if let Some(found) = &found {
@@ -870,16 +905,19 @@ impl SeatRt {
             self.pending.insert(i, d);
             return Ok(());
         }
-        match bus.put(&key, note, old).await {
-            Err(kit::HubError::Conflict { .. }) => {
-                doc.save(bus, before).await?;
-                drop(doc);
-                return self.take_in(bus, d, None).await;
-            }
-            // An unknown outcome must be resolved by recovery, never by
-            // guessing that the note write failed.
-            other => {
-                other?;
+        // A note that runs again keeps the end that its first turn wrote.
+        if !again {
+            match bus.put(&key, note, old).await {
+                Err(kit::HubError::Conflict { .. }) => {
+                    doc.save(bus, before).await?;
+                    drop(doc);
+                    return self.take_in(bus, d, None).await;
+                }
+                // An unknown outcome must be resolved by recovery, never by
+                // guessing that the note write failed.
+                other => {
+                    other?;
+                }
             }
         }
         replies::commit(&doc.name, &mut next);
@@ -893,7 +931,7 @@ impl SeatRt {
         let warning = Arc::new(Mutex::new(None));
         let relay = crate::note_send::Handler::new(
             bus.direct(),
-            self.cfg.clone(),
+            cfg.clone(),
             self.doc.clone(),
             (job.id.clone(), job.id.clone()),
             warning.clone(),
@@ -908,6 +946,9 @@ impl SeatRt {
             warning,
             ending: false,
         });
+        if deputy {
+            self.desk.started(&cfg.binding);
+        }
         let name = self.cfg.name.clone();
         let program = opts.roles.clone();
         turns.spawn(async move { (name, role_service::turn(program, job, relay, rx).await) });

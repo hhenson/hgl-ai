@@ -396,6 +396,7 @@ impl Bridge {
         let bus = self.bus.waiting();
         self.remember_holds().await?;
         let current = !self.state.invalid && dispatch::current(&bus, self.state.revision).await?;
+        self.forget_sessions().await;
         let retiring: Vec<_> = self
             .seats
             .values()

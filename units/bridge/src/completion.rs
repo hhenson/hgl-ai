@@ -207,7 +207,7 @@ pub(super) async fn publish_start(bus: &Bus, turn: &Value) -> Result<()> {
 }
 
 /// The statement that the turn's note is over, where the turn keeps a notice.
-fn ended_notice(turn: &Value) -> Result<Option<Value>> {
+pub(super) fn ended_notice(turn: &Value) -> Result<Option<Value>> {
     let id = turn["id"].as_str().context("missing turn id")?;
     let Some(body) = turn.get("notice") else {
         return Ok(None);
@@ -254,7 +254,9 @@ pub(super) async fn admission(bus: &Bus, value: &Value) -> Result<Option<Doc>> {
     Ok(note.filter(|n| {
         // A topic's note is for its control seat. The turn id is enough there.
         n.value["end"]["kind"] == "turn"
-            && n.value["end"]["turn"] == turn["id"]
+            && (n.value["end"]["turn"] == turn["id"]
+                // The note's end stays the turn that died, and this one runs it again.
+                || (turn["again"].is_object() && n.value["end"]["turn"] == turn["again"]["turn"]))
             && (turn["binding"].is_u64() || n.value["seat"] == value["seat"])
     }))
 }
@@ -378,12 +380,19 @@ impl SeatRt {
             publish_owed(bus, &mut doc).await?;
         }
         let sends = doc.value.get("events").is_some();
+        let again = doc.value["again"]["note"].clone();
         drop(doc);
         self.done = None;
         self.renewed = false;
         let run = self.running.take().context("no running turn")?;
         self.activity.turn_ended(bus.hub.clock().now());
-        run.delivery.context("no note")?.ack().await?;
+        self.desk.running = None;
+        let delivery = run.delivery.context("no note")?;
+        if delivery.message.as_ref().is_ok_and(|m| again == m.env.id) {
+            held::queue(&mut self.pending, delivery);
+        } else {
+            delivery.ack().await?;
+        }
         if !sends {
             return Ok(());
         }
@@ -442,7 +451,16 @@ async fn decide(bus: &Bus, doc: &mut Record, mut next: Value, out: &TurnOut) -> 
         .context("no turn")?;
     let event = out.end_event(&turn, bus.hub.clock().now())?;
     bus.check("evt.bridge.turn.v2", &event)?;
-    let end = json!({"id":turn["end_id"],"body":event,"model_ran":out.model_ran,"published":false});
+    let mut end =
+        json!({"id":turn["end_id"],"body":event,"model_ran":out.model_ran,"published":false});
+    match deputy::died(&turn, out)? {
+        Some(deputy::Died::Again(row)) => next["again"] = row,
+        Some(deputy::Died::Over(notice)) => {
+            bus.check("evt.bridge.note.v1", &notice)?;
+            end["died"] = notice;
+        }
+        None => {}
+    }
     next.as_object_mut()
         .unwrap()
         .entry("turns")
@@ -465,7 +483,11 @@ pub(super) fn readable(bus: &Bus, value: &Value) -> bool {
     let turns = list(value, "turns").iter();
     let mut owed = turns.filter(|end| end["published"] == false);
     let stated = |body: &Value| own(value, body) && bus.check("evt.bridge.turn.v2", body).is_ok();
-    owed.all(|end| stated(&end["body"]))
+    let told = |end: &Value| {
+        let notice = end.get("died");
+        notice.is_none_or(|notice| bus.check("evt.bridge.note.v1", notice).is_ok())
+    };
+    owed.all(|end| stated(&end["body"]) && told(end))
         && value.get("turn").is_none_or(|turn| {
             list(turn, "notes").len() == 1
                 && dated(turn)
@@ -490,6 +512,10 @@ pub(super) async fn publish_owed(bus: &Bus, doc: &mut Record) -> Result<()> {
         ensure!(own(&doc.value, &end["body"]), "foreign turn");
         bus.publish_once("evt.bridge.turn", 2, id, &end["body"])
             .await?;
+        if let Some(notice) = end.get("died") {
+            let id = format!("died-{:x}", Sha256::digest(id));
+            bus.publish_once("evt.bridge.note", 1, &id, notice).await?;
+        }
         next["turns"][i]["published"] = json!(true);
     }
     if next != doc.value {

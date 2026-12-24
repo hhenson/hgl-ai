@@ -270,6 +270,24 @@ impl Shown {
         bar.err().map(|bar| bar.of(name))
     }
 
+    /// When the last spent window of all models or of `model` under the login is over.
+    /// None: none is spent, or one of them states no end.
+    pub fn resets(&self, login: &str, model: &Value, now: Time) -> Option<Time> {
+        let seen = self.0.lock().unwrap();
+        let found = seen.get(login)?.found.as_ref()?;
+        let left = Left { found, now };
+        let full = bindings::list(found, "buckets")
+            .iter()
+            .filter(|b| b["used_pct"].as_f64() >= Some(100.0));
+        let mut last: Option<Time> = None;
+        for row in full.chain(bindings::list(found, "exhaustion")) {
+            if (row["scope"] == "all" || row["scope"] == *model) && !left.over(row) {
+                last = last.max(Some(row["resets_at"].as_str().and_then(parse_stamp)?));
+            }
+        }
+        last
+    }
+
     pub fn checks(&self) -> Vec<Check> {
         let seen = self.0.lock().unwrap();
         seen.iter().map(|(name, seen)| seen.check(name)).collect()
