@@ -1,7 +1,7 @@
 //! What root keeps for the hub of one home, beside another home of the same host
 //! (hgl-ai#4054). In a mount namespace of rootless podman this user is root, and `/etc` is
-//! the test's own. A module of its own: `tests.toml` runs it as a Linux step that needs
-//! `tool:podman`.
+//! the test's own. A module of its own: Podman cannot start in the profile that the tester
+//! gives a step (hgl-ai#3921), so `tests.toml` leaves it out.
 use super::*;
 
 /// The built program, where root's directory is under `etc`.
