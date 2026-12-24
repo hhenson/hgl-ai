@@ -196,13 +196,16 @@ mod tests {
     fn a_reference_of_each_form_is_followed() {
         let seat = json!({ "kind": "control", "name": "triage" });
         let nameless = json!({ "kind": "control" });
+        // The decision takes a worker only. That one needs a task is the further file's rule.
+        let worker = json!({ "kind": "worker", "role": "impl", "repo": "r", "issue": 1 });
+        let taskless = json!({ "kind": "worker", "role": "impl" });
         let file = "../bridge/seat-parts.v1.schema.json";
         let part = "../bridge/seat-parts.v1.schema.json#/properties/issue";
         let further = "evt.coordinator.decision.v2.schema.json#/properties/worker";
         for (r, good, bad) in [
             (file, &seat, &nameless),
             (part, &json!(1), &json!(0)),
-            (further, &seat, &nameless),
+            (further, &worker, &taskless),
             ("#/$defs/word", &json!("a"), &json!(1)),
         ] {
             let schema = json!({ "$ref": r, "$defs": { "word": { "type": "string" } } });
