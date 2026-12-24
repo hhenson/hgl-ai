@@ -754,8 +754,11 @@ impl Lane {
                 && b["host"] == r["builder"],
             "build changed"
         );
-        // The steps follow the plan of this read, and the run holds the one of its start.
+        // The steps and the result follow this read, not the one before admission.
+        // So what that one was held to holds for this one, before anything is fetched.
+        crate::asker::check_build(r, &b)?;
         crate::plan::same_plan(r, &b)?;
+        crate::plan::check_plan(r, &b)?;
         let root = dir.join("work");
         let mut inputs = BTreeMap::new();
         fetch(h, &b, &root, &mut inputs, cancel, self).await?;

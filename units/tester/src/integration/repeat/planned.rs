@@ -230,32 +230,44 @@ async fn a_restart_and_a_retry_follow_the_same_plan() {
 
 /// hgl-ai#3685: the steps follow the read that comes with the artifacts, not the first one.
 #[tokio::test]
-async fn a_plan_that_changes_after_the_first_read_is_not_run() {
-    let e = Examples::new();
-    let mut p = Player::new(&e.roots()).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let (built, server) = repository(&p, &by_path()).await;
-    let (w, mut service) = start(&p, &e, dir.path()).await;
-    let build = built["body"]["id"].as_str().unwrap();
-    let first = p.hub.gate(&format!("get:doc.builder.build.{build}"));
-    deliver(&mut p, &mut service, BUILT, &built).await;
-    // The held read has the record as it was.
-    first.reached().await;
-    record(&p, &built, |doc| {
-        doc["test_plan"][1] = json!({"name":"docs","trigger_skip":"main-only"});
-    })
-    .await;
-    first.open();
-    w.drained().await;
-    assert!(events(&p, "evt.tester.verdict").is_empty());
-    let ended = events(&p, "evt.tester.not_run");
-    assert_eq!(ended.len(), 1);
-    let reason = ended[0].body["reason"].as_str().unwrap();
-    assert!(reason.contains("build leaves out other steps"), "{reason}");
-    // The first read was in order, so the run had started.
-    assert_eq!(events(&p, "evt.tester.run")[0].body["event"], "started");
-    assert!(events(&p, "req.builder.artifact").is_empty());
-    service.stop().await.unwrap();
-    w.shutdown().await;
-    server.abort();
+async fn a_record_that_changes_after_the_first_read_is_not_run() {
+    let changes: [(&str, fn(&mut Value)); 3] = [
+        ("build leaves out other steps", |doc| {
+            doc["test_plan"][1] = json!({"name":"docs","trigger_skip":"main-only"});
+        }),
+        ("names no compared commit", |doc| {
+            doc.as_object_mut().unwrap().remove("compared").unwrap();
+        }),
+        ("build is of another tree", |doc| {
+            doc.as_object_mut().unwrap().remove("tree").unwrap();
+        }),
+    ];
+    for (why, change) in changes {
+        let e = Examples::new();
+        let mut p = Player::new(&e.roots()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut built, server) = repository(&p, &by_path()).await;
+        built["body"]["tree"] = "d".repeat(40).into();
+        record(&p, &built, |_| {}).await;
+        let (w, mut service) = start(&p, &e, dir.path()).await;
+        let build = built["body"]["id"].as_str().unwrap();
+        let first = p.hub.gate(&format!("get:doc.builder.build.{build}"));
+        deliver(&mut p, &mut service, BUILT, &built).await;
+        // The held read has the record as it was.
+        first.reached().await;
+        record(&p, &built, change).await;
+        first.open();
+        w.drained().await;
+        assert!(events(&p, "evt.tester.verdict").is_empty(), "{why}");
+        let ended = events(&p, "evt.tester.not_run");
+        assert_eq!(ended.len(), 1, "{why}");
+        let reason = ended[0].body["reason"].as_str().unwrap();
+        assert!(reason.contains(why), "{reason}");
+        // The first read was in order, so the run had started.
+        assert_eq!(events(&p, "evt.tester.run")[0].body["event"], "started");
+        assert!(events(&p, "req.builder.artifact").is_empty(), "{why}");
+        service.stop().await.unwrap();
+        w.shutdown().await;
+        server.abort();
+    }
 }

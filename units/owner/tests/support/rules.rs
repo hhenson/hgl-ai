@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use futures::StreamExt as _;
-use hgl_ai_kit::{Message, clock::utc_stamp};
+use hgl_ai_kit::{Message, clock::utc_stamp, hub::memory::Stored};
 
 use super::{
     gate::{Gate, leftovers, of, why},
@@ -12,7 +12,7 @@ use super::{
 
 const SET: &str = "req.rules.set";
 
-fn set(id: &str, key: &str, value: Value) -> Value {
+pub(super) fn set(id: &str, key: &str, value: Value) -> Value {
     let act = if key.starts_with("ways") {
         "way"
     } else {
@@ -53,18 +53,24 @@ async fn answer(hub: &dyn Hub, m: &Message) -> Reply {
     let b = &m.body;
     let key = b["key"].as_str().unwrap();
     let mut rules = hub.doc_get(RULES).await.unwrap().unwrap();
-    if key.starts_with("powers") && b["tapped"] != true {
-        let mut reply = Reply::refused("powers needs a tap by the owner");
+    let host = |account: &Value| account["host"].clone();
+    let kept = match key.split_once('.') {
+        Some(("accounts", name)) => host(&b["value"]) != host(&rules.value["accounts"][name]),
+        _ => key.starts_with("powers") || key == "review",
+    };
+    if kept && b["tapped"] != true {
+        let mut reply = Reply::refused(format!("{key} needs a tap by the owner"));
         reply.value = Some(json!({ "needs": "tap" }));
         return reply;
     }
-    if b["if_revision"] != rules.revision.0 {
+    let before = rules.value.clone();
+    put(&mut rules.value, key, b["value"].clone());
+    let there = rules.value == before;
+    if b["if_revision"] != rules.revision.0 && !there {
         let stale = json!({ "expected": b["if_revision"], "current": rules.revision });
         return Reply::value(json!({ "state": "stale", "stale": stale }));
     }
-    let before = rules.value.clone();
-    put(&mut rules.value, key, b["value"].clone());
-    if rules.value == before {
+    if there {
         return Reply::value(json!({ "state": "unchanged", "revision": rules.revision }));
     }
     let done = hub.doc_update(RULES, rules.value, rules.revision).await;
@@ -79,7 +85,7 @@ async fn answer(hub: &dyn Hub, m: &Message) -> Reply {
 
 impl Gate {
     /// The rules let the deputy change them as `leave` says, where the owner asked.
-    async fn ruled(leave: &str) -> Self {
+    pub(super) async fn ruled(leave: &str) -> Self {
         let gate = Gate::new().await;
         let row = json!({ "asked": leave, "alone": "tap" });
         gate.fleet.table(json!({ "rule": row, "way": row })).await;
@@ -95,7 +101,7 @@ impl Gate {
     }
 
     /// Another changes the rules, and names no thread.
-    async fn changes(&self, key: &str, value: Value) {
+    pub(super) async fn changes(&self, key: &str, value: Value) {
         let hub = self.fleet.bus.connect("rules");
         let mut rules = hub.doc_get(RULES).await.unwrap().unwrap().value;
         put(&mut rules, key, value);
@@ -104,13 +110,22 @@ impl Gate {
 
     /// Unit rules answers from here on, also what waits. It answers an id once: the hub gives a
     /// request that is settled to it again, and then its receipt says what was done.
-    fn rules(&self) {
+    pub(super) fn rules(&self) {
+        self.rules_to(|_| true);
+    }
+
+    /// The same, and the requests that `hears` does not take get no reply.
+    pub(super) fn rules_to(&self, hears: impl Fn(&Message) -> bool + Send + 'static) {
         let hub = self.fleet.bus.connect("rules");
         tokio::spawn(async move {
             let mut asked = hub.requests("rules").await.unwrap();
             let mut receipts = HashMap::<String, Reply>::new();
             while let Some(Ok(d)) = asked.next().await {
                 let m = d.message.clone().unwrap();
+                if !hears(&m) {
+                    d.ack().await.unwrap();
+                    continue;
+                }
                 let reply = match receipts.get(&m.env.id) {
                     Some(reply) => reply.clone().repeated(),
                     None => answer(&hub, &m).await,
@@ -126,15 +141,27 @@ impl Gate {
     }
 
     /// The owner's tap on a card that shows `now`.
-    async fn taps_on(&self, id: &str, proposal: &str, now: Value) -> Reply {
+    pub(super) async fn taps_on(&self, id: &str, proposal: &str, now: Value) -> Reply {
         let with = json!({ "session": "ses-1", "shown": now });
         self.taps("console", id, "accept", proposal, with).await
     }
 
+    /// Once `n` requests that can change the rules are out.
     async fn asks(&self, n: usize) -> Vec<(String, Value, Value)> {
-        let count = |h: &MemoryHub| h.stored().iter().filter(|m| m.subject == SET).count();
+        let sets = |m: &&Stored| {
+            let own = |m: Message| !m.env.id.ends_with("-untapped");
+            m.subject == SET && m.decode().is_ok_and(own)
+        };
+        let count = |h: &MemoryHub| h.stored().iter().filter(sets).count();
         self.fleet.bus.until(|h| count(h) >= n).await;
-        self.fleet.sent(SET)
+        self.sets()
+    }
+
+    /// The requests that can change the rules: not those that only ask whether a tap is needed.
+    pub(super) fn sets(&self) -> Vec<(String, Value, Value)> {
+        let mut all = self.fleet.sent(SET);
+        all.retain(|(_, env, _)| !env["id"].as_str().unwrap().ends_with("-untapped"));
+        all
     }
 
     async fn value(&self, key: &str) -> Value {
@@ -144,7 +171,7 @@ impl Gate {
 
     /// The changes of the thread, once the unit has read every event of the rules: they are
     /// read in order, and this one more names another thread.
-    async fn changed(&mut self) -> Vec<Value> {
+    pub(super) async fn changed(&mut self) -> Vec<Value> {
         let id = format!("mark-{}", self.fleet.bus.stored().len());
         let mark = rule("c-ffffffff", json!(["fleet"]));
         self.fleet.rule_changed(&mut self.up, &id, mark).await;
@@ -153,7 +180,7 @@ impl Gate {
     }
 
     /// The proposal waits, and its card shows `now`.
-    async fn waits(&self, id: &str, now: Value) {
+    pub(super) async fn waits(&self, id: &str, now: Value) {
         let p = self.proposal(id).await;
         assert_eq!((&p["state"], &p["shows"]["now"]), (&json!("waiting"), &now));
         assert!(p["ended_at"].is_null() && p["by"].is_null(), "{p}");
@@ -192,7 +219,7 @@ async fn a_rule_is_set_on_the_value_that_the_card_showed() {
     let p = gate.becomes("p-1", "done").await;
     assert_eq!((&p["by"], &p["shows"]["now"]), (&json!("tap"), &json!(6)));
     assert_eq!(gate.value("tasks_in_hand").await, 8);
-    let asks = gate.fleet.sent(SET);
+    let asks = gate.sets();
     assert_eq!(asks.len(), 1);
     assert_eq!(
         asks[0].2,
@@ -227,7 +254,7 @@ async fn another_value_shows_the_card_again() {
     gate.waits("p-1", json!(7)).await;
     gate.taps_on("t-2", "p-1", json!(6)).await;
     gate.waits("p-1", json!(7)).await;
-    assert!(gate.fleet.sent(SET).is_empty());
+    assert!(gate.sets().is_empty());
 
     gate.taps_on("t-3", "p-1", json!(7)).await;
     gate.becomes("p-1", "done").await;
@@ -283,7 +310,7 @@ async fn an_entry_is_the_deputys() {
         gate.proposes(set(id, key, value)).await;
         assert!(why(&gate.proposal(id).await).contains("propose one entry"));
     }
-    assert_eq!(gate.fleet.sent(SET).len(), 1);
+    assert_eq!(gate.sets().len(), 1);
 }
 
 /// Another hold took the id, before the tap or while the request was out, and can be cleared
@@ -312,7 +339,7 @@ async fn a_hold_whose_id_is_taken_ends() {
             }
             let p = gate.becomes("p-2", "refused").await;
             assert!(why(&p).contains("dispatch_hold.8"), "{p}");
-            assert_eq!(gate.fleet.sent(SET).len(), usize::from(out));
+            assert_eq!(gate.sets().len(), usize::from(out));
             assert!(gate.changed().await.is_empty());
         }
     }
@@ -340,7 +367,7 @@ async fn a_tap_says_which_value_it_saw() {
         .await;
     assert!(refusal(&refused).contains("--shown"), "{refused:?}");
     gate.waits("p-1", json!(7)).await;
-    assert!(gate.fleet.sent(SET).is_empty());
+    assert!(gate.sets().is_empty());
 
     relayed["shown"] = json!(7);
     gate.taps("operator", "t-5", "accept", "p-1", relayed).await;
@@ -363,7 +390,7 @@ async fn a_button_changes_no_rule() {
     }
     let t = gate.fleet.thread(&gate.thread).await;
     assert!(t["proposals"].as_array().is_none_or(Vec::is_empty), "{t}");
-    assert!(gate.fleet.sent(SET).is_empty());
+    assert!(gate.sets().is_empty());
 }
 
 /// The table let it through, and wants a tap by the time that unit rules answers `stale`: it
@@ -386,7 +413,7 @@ async fn the_table_can_want_a_tap_by_then() {
     gate.rules();
     gate.becomes("p-1", "waiting").await;
     gate.waits("p-1", json!(6)).await;
-    assert_eq!(gate.fleet.sent(SET).len(), 1);
+    assert_eq!(gate.sets().len(), 1);
     assert_eq!(count(&gate).await, json!([]));
 
     // The one of the day is free for another, and the next waits.
@@ -418,12 +445,12 @@ async fn a_stale_revision_is_tried_anew() {
         if key == "tasks_in_hand" {
             gate.becomes("p-1", "waiting").await;
             gate.waits("p-1", value).await;
-            assert_eq!(gate.fleet.sent(SET).len(), 1);
+            assert_eq!(gate.sets().len(), 1);
             assert!(gate.changed().await.is_empty());
             gate.taps_on("t-2", "p-1", json!(7)).await;
         }
         gate.becomes("p-1", "done").await;
-        let asks = gate.fleet.sent(SET);
+        let asks = gate.sets();
         assert_eq!(asks.len(), 2, "{key}");
         assert_ne!(asks[0].1["id"], asks[1].1["id"], "{key}");
         assert_ne!(asks[0].2["if_revision"], asks[1].2["if_revision"], "{key}");
@@ -443,7 +470,7 @@ async fn powers_needs_a_tap_and_a_new_touch() {
         .await;
     let p = gate.becomes("p-1", "done").await;
     assert_eq!(p["by"], "table");
-    assert!(gate.fleet.sent(SET)[0].2["tapped"].is_null());
+    assert!(gate.sets()[0].2["tapped"].is_null());
 
     let row = json!({ "asked": "at_once", "alone": "tap" });
     for (id, key) in [("p-2", "powers.task"), ("p-3", "powers.land")] {
@@ -529,7 +556,7 @@ async fn a_way_is_no_rule() {
         gate.proposes(body).await;
         assert!(why(&gate.proposal(id).await).contains("not a key of the act"));
     }
-    assert_eq!(gate.fleet.sent(SET).len(), 1);
+    assert_eq!(gate.sets().len(), 1);
 }
 
 /// A stop before the request, and one between the reply of rules and the record of it: the
@@ -581,7 +608,7 @@ async fn a_stop_leaves_no_rule_half_set() {
             gate.rules();
         }
         gate.becomes("p-1", "done").await;
-        let asks = gate.fleet.sent(SET);
+        let asks = gate.sets();
         for ask in &asks {
             assert_eq!((&ask.1["id"], &ask.2), (&asks[0].1["id"], &asks[0].2));
         }
@@ -618,7 +645,7 @@ async fn a_stop_leaves_no_card_half_shown() {
     gate.waits("p-1", json!(7)).await;
     gate.taps_on("t-2", "p-1", json!(7)).await;
     gate.becomes("p-1", "done").await;
-    let asks = gate.fleet.sent(SET);
+    let asks = gate.sets();
     assert_eq!(asks.len(), 2);
     assert_ne!(asks[0].1["id"], asks[1].1["id"]);
     assert_eq!(gate.value("tasks_in_hand").await, 8);
