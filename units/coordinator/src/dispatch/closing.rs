@@ -3,7 +3,7 @@
 //! every limit are free before any note is sent. Delivery then resumes from
 //! that record. The bridge clears each worker, and roles owns its last turn.
 use super::*;
-use crate::events::Landing;
+use crate::events::{AskedBy, Landing};
 use futures::future::BoxFuture;
 use hgl_ai_kit::{About, Draft, EventStep, Place, Seat, hub::EVENTS};
 use serde_json::json;
@@ -56,6 +56,34 @@ struct End {
     // The same of a contract read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     read: Option<Box<routing::Order>>,
+    // The operator ended it by `step TASK closed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    word: Option<Box<Word>>,
+}
+
+/// The operator's word that ends a task, and the merged PRs that the lander
+/// had no record of then.
+#[derive(Serialize, Deserialize)]
+struct Word {
+    by: AskedBy,
+    merged: Vec<u64>,
+}
+
+impl Word {
+    fn pulls(&self) -> String {
+        let all: Vec<_> = self.merged.iter().map(|n| format!("#{n}")).collect();
+        all.join(", ")
+    }
+
+    fn set_aside(&self) -> Vec<String> {
+        if self.merged.is_empty() {
+            return Vec::new();
+        }
+        vec![format!(
+            "the lander has no record of the merge of {}",
+            self.pulls()
+        )]
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -99,6 +127,7 @@ impl Asked {
             worker: &self.worker,
             binding: &self.binding,
             again: false,
+            over: false,
         }
     }
 }
@@ -109,7 +138,16 @@ fn digest(s: &str) -> String {
 
 impl End {
     fn id(&self, task: &Task) -> String {
-        format!("end-{}-{}", self.trigger, crate::review::scope(task))
+        let scope = crate::review::scope(task);
+        match self.word() {
+            Some(word) => format!("end-{}-{scope}", word.by.key()),
+            None => format!("end-{}-{scope}", self.trigger),
+        }
+    }
+
+    /// The operator's word, until the lander's record corrects the end.
+    fn word(&self) -> Option<&Word> {
+        self.word.as_deref().filter(|_| self.landing.is_none())
     }
 
     fn add(&mut self, seat: Seat) {
@@ -148,7 +186,19 @@ impl End {
                     &l.base[..8]
                 )
             }
-            None => format!("Closed {repo}#{issue}: the issue was closed with no landing."),
+            None => match self.word() {
+                Some(word) if word.merged.is_empty() => format!(
+                    "Closed {repo}#{issue} with no landing, by the operator's word: {}",
+                    word.by.reason
+                ),
+                Some(word) => format!(
+                    "Closed {repo}#{issue} by the operator's word. {} was merged, and the lander \
+                     has no record of a landing: {}",
+                    word.pulls(),
+                    word.by.reason
+                ),
+                None => format!("Closed {repo}#{issue}: the issue was closed with no landing."),
+            },
         }
     }
 
@@ -157,6 +207,11 @@ impl End {
             "state":"applied","to":null,"candidates":[],"reason":self.text(task)});
         if let Some(old) = &self.supersedes {
             body["supersedes"] = json!(old);
+        }
+        if let Some(word) = self.word() {
+            // It answers no event.
+            body["trigger"] = json!(0);
+            word.by.mark(&mut body);
         }
         Draft::new("evt.coordinator.decision", body)
             .v(2)
@@ -423,6 +478,7 @@ impl Journal {
                 .or_else(|| row.stepped.as_ref()?.open_review())
                 .cloned(),
             read: row.routing.untold_read().cloned().map(Box::new),
+            word: None,
         };
         for (key, doc) in keyed(hub, SEATS).await? {
             if let Some(seat) = in_force(&key, &doc, &task) {
@@ -502,6 +558,78 @@ impl Journal {
 }
 
 impl Dispatch {
+    /// `step TASK closed`: end a task whose issue is closed and whose merge the
+    /// lander does not record. It states no landing. If the lander records one
+    /// after all, that corrects this end as it does any other without one.
+    pub(super) async fn close_by_word(
+        &self,
+        hub: &dyn Hub,
+        task: &Task,
+        asked: AskedBy,
+    ) -> Result<Result<Vec<String>, String>> {
+        let refused = |why: String| Ok(Err(why));
+        let Task { repo, issue } = task;
+        let reads = self.tuning.get().history_reads;
+        let (mut j, rev) = Journal::load(hub, task, None, reads).await?;
+        let Some(mut rev) = rev else {
+            return refused("the coordinator has no such task".into());
+        };
+        if !j.row.work.ended {
+            if j.row.closing.replay.is_some() {
+                return refused(
+                    "the issue was opened again and its events are still being read".into(),
+                );
+            }
+            // Of an open issue the next lifetime would start at once.
+            if !j.row.review.issue_state.closed() {
+                return refused(format!(
+                    "no event says that the issue is closed: close it first. If it is closed on \
+                     the forge: hgl-ai forge override read {repo} {issue} --reason TEXT"
+                ));
+            }
+            j.row.reconcile_pulls(hub).await?;
+            if let Some(n) = j.row.review.open_pull() {
+                return refused(format!(
+                    "pull request #{n} is open: close it, and the task ends by itself. If it is \
+                     closed or merged on the forge: hgl-ai forge override read {repo} {n} \
+                     --reason TEXT"
+                ));
+            }
+            let at = hub.events_tail().await?.seq;
+            let word = Word {
+                by: asked.clone(),
+                merged: j.row.review.unrecorded(),
+            };
+            j.end(hub, (at, at), None).await?;
+            let end = j.row.closing.end.as_mut().context("no end")?;
+            end.word = Some(Box::new(word));
+            // The place is not this step's own, so its ID needs more.
+            if let Some(step) = &mut j.row.review.step {
+                step.scope = Some(format!("closed-{}", crate::review::scope(task)));
+            }
+            rev = j.save(hub, Some(rev)).await?;
+        }
+        // What the end owes goes out for any request, also after a cut.
+        Self::publish_review(hub, &j.row).await?;
+        let silent = self.close_out(hub, &mut j, &mut rev).await?;
+        let end = j.row.closing.end.as_ref().context("no end")?;
+        let own = end.word.as_ref();
+        let Some(word) = own.filter(|w| w.by.request == asked.request) else {
+            return refused("the task is over".into());
+        };
+        let set_aside = word.set_aside();
+        let decision = hub.fetch(&end.id(task)).await?;
+        let at = decision.context("the end is not on record")?.place.seq;
+        // As after any end: its place is offered to what waits for one.
+        Box::pin(self.route(hub, task, at)).await?;
+        if let Some(silent) = silent {
+            self.bind_later(hub, task, at, silent.into()).await?;
+        }
+        self.route_reviews(hub, at, None, None, None).await?;
+        Box::pin(self.fill_room(hub, at, false)).await?;
+        Ok(Ok(set_aside))
+    }
+
     /// Send what the end still owes. Each note is recorded once it is sent,
     /// and its ID finds one whose answer was lost.
     pub(super) async fn close_out(

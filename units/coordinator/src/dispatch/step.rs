@@ -1,8 +1,9 @@
 //! An operator's step (#3644). `override step TASK assign` starts a named task
 //! now, or gives the worker that a task has one more turn. `override step TASK
 //! land` asks for the landing once more at the same head (#3908). `override step
-//! TASK review` asks the reviewer of a change again (#3722). The step is saved in
-//! the task's row before anything goes out, under IDs made from its request, so a
+//! TASK review` asks the reviewer of a change again (#3722). `override step TASK
+//! closed` ends a task whose merge the lander never records (#4308, closing.rs).
+//! The step is saved in the task's row before anything goes out, under IDs made from its request, so a
 //! cut one is finished and never taken twice.
 use super::*;
 use crate::{
@@ -76,6 +77,10 @@ struct Ask {
     land: Option<(u64, String)>,
     /// The change whose reviewer is asked again: its PR and head.
     review: Option<(u64, String)>,
+    /// The task is to end.
+    closes: bool,
+    /// The bridge of the worker's host does not answer.
+    over: bool,
 }
 
 fn read(req: &Message) -> Result<Ask, String> {
@@ -92,8 +97,8 @@ fn read(req: &Message) -> Result<Ask, String> {
     let value = &b["value"];
     let step = value["step"].as_str().unwrap_or_default();
     let others = match step {
-        "assign" => &["to", "over", "carried", "wrote"][..],
-        "land" | "review" => &["to", "over", "carried", "wrote", "account", "model"],
+        "assign" => &["to", "carried", "wrote"][..],
+        "land" | "review" | "closed" => &["to", "over", "carried", "wrote", "account", "model"],
         _ => return Err(format!("the step {step:?} is not served yet")),
     };
     for part in others {
@@ -114,10 +119,16 @@ fn read(req: &Message) -> Result<Ask, String> {
             (None, Some(change))
         }
         _ if item.get("pr").is_some() || item.get("head").is_some() => {
-            return Err("an assign acts on no change: name no pull request and no head".into());
+            return Err(format!(
+                "the step {step:?} acts on no change: name no pull request and no head"
+            ));
         }
         _ => (None, None),
     };
+    let over = value["over"] == true;
+    if over && value.get("account").is_none() {
+        return Err("--over needs --account: one on a host whose bridge answers".into());
+    }
     Ok(Ask {
         task: serde_json::from_value(json!({"repo":item["repo"],"issue":item["issue"]}))
             .map_err(|_| "it names no task")?,
@@ -126,7 +137,21 @@ fn read(req: &Message) -> Result<Ask, String> {
         reason: text(&b["reason"]).unwrap_or_default(),
         land,
         review,
+        closes: step == "closed",
+        over,
     })
+}
+
+/// The operator as the one who asks for it.
+fn asked_by(request: &str, ask: &Ask, max_bytes: usize) -> AskedBy {
+    AskedBy {
+        request: request.into(),
+        reason: single_line(&ask.reason, max_bytes),
+        seat: None,
+        supersedes: None,
+        conflict: None,
+        over: ask.over,
+    }
 }
 
 /// Why state leaves an issue with these labels out of the queue.
@@ -181,11 +206,13 @@ pub(super) async fn note_open(hub: &dyn Hub, id: &str) -> Result<bool> {
 }
 
 /// The bridge's document of the task's implementor, or what stands in the way
-/// of one more note to it.
+/// of one more note to it. With `over` a turn does not: it is on a host that
+/// does not answer, and the bind is written over it.
 pub(super) async fn at_rest(
     hub: &dyn Hub,
     row: &Row,
     worker: &Worker,
+    over: bool,
 ) -> Result<Result<Value, String>> {
     // Read the note before the turn: one that starts in between is then seen
     // by either.
@@ -199,8 +226,11 @@ pub(super) async fn at_rest(
     if doc["cleared"] == true || doc.get("ended").is_some() {
         return Ok(Err("the task is over".into()));
     }
-    if let Some(id) = doc["turn"]["id"].as_str() {
-        return Ok(Err(format!("a turn of its worker runs: {id}")));
+    if let Some(id) = doc["turn"]["id"].as_str().filter(|_| !over) {
+        return Ok(Err(format!(
+            "a turn of its worker runs: {id}. If its host does not answer, --over with --account \
+             binds the worker on another host"
+        )));
     }
     Ok(Ok(doc))
 }
@@ -227,13 +257,18 @@ impl Dispatch {
             Ok(ask) => ask,
             Err(why) => return WayOutcome::Refused(why),
         };
-        if let Some(why) = self.not_served(&ask.task) {
+        // An end starts and lands nothing, so it is taken for any repository.
+        if let Some(why) = self.not_served(&ask.task).filter(|_| !ask.closes) {
             return WayOutcome::Refused(why);
         }
         let tuning = self.tuning.get();
         let mut last = String::new();
         for _ in 0..tuning.step_tries {
             let outcome = match &ask.land {
+                _ if ask.closes => {
+                    let asked = asked_by(&req.env.id, &ask, tuning.step_reason_bytes);
+                    Box::pin(self.close_by_word(hub, &ask.task, asked)).await
+                }
                 Some(change) => Box::pin(self.land_again(hub, &req.env.id, &ask, change)).await,
                 None => Box::pin(self.step(hub, &req.env.id, &ask)).await,
             };
@@ -250,7 +285,7 @@ impl Dispatch {
                 Err(e) => last = e.to_string(),
             }
         }
-        if ask.land.is_some() {
+        if ask.land.is_some() || ask.closes {
             return WayOutcome::Refused(format!(
                 "no outcome after {} tries: {}",
                 tuning.step_tries,
@@ -319,13 +354,7 @@ impl Dispatch {
             ));
         }
         if !j.row.routing.lands_by(request) {
-            let asked = AskedBy {
-                request: request.into(),
-                reason: single_line(&ask.reason, tuning.step_reason_bytes),
-                seat: None,
-                supersedes: None,
-                conflict: None,
-            };
+            let asked = asked_by(request, ask, tuning.step_reason_bytes);
             let dropped = !j.row.refusals.drops(&now, task.issue).is_empty();
             if let Err(why) = j.row.routing.want_landing(&now, dropped, asked) {
                 return refused(why.into());
@@ -428,6 +457,13 @@ impl Dispatch {
         if let Some((true, set_aside)) = mine {
             return Ok(Ok(set_aside));
         }
+        let mut set_aside = Vec::new();
+        if ask.over && mine.is_none() {
+            match Box::pin(self.void_elsewhere(hub, &mut j, &mut rev, ask)).await? {
+                Ok(voided) => set_aside.extend(voided),
+                Err(why) => return refused(why),
+            }
+        }
         // Finish what is open first: this step, or what stands before it.
         if j.row.pending.is_some() || j.row.stepped.as_ref().is_some_and(|s| !s.done) {
             let assigns = j.row.pending.as_ref().is_none_or(|p| p.choice.is_ok());
@@ -477,13 +513,7 @@ impl Dispatch {
         if state.get("closed_at").is_some() || state.get("landed").is_some() {
             return refused("the task is over".into());
         }
-        let mut asked = AskedBy {
-            request: request.into(),
-            reason: single_line(&ask.reason, tuning.step_reason_bytes),
-            seat: None,
-            supersedes: None,
-            conflict: None,
-        };
+        let mut asked = asked_by(request, ask, tuning.step_reason_bytes);
         if let Some((pr, head)) = &ask.review {
             let change = (*pr, head.as_str());
             let order = Box::pin(self.again(hub, &j.row, &s, change, asked.clone())).await?;
@@ -517,16 +547,21 @@ impl Dispatch {
         let history = history.filter(|h| !h.cleared);
         let bound = history.is_some_and(|h| h.current.is_some());
         if bound {
-            let doc = match at_rest(hub, &j.row, &worker).await? {
+            let doc = match at_rest(hub, &j.row, &worker, ask.over).await? {
                 Ok(doc) => doc,
                 Err(why) => return refused(why),
             };
+            if let Some(id) = doc["turn"]["id"].as_str() {
+                set_aside.push(format!(
+                    "the turn {id}, on a host that does not answer: until that turn ends there it \
+                     can still push"
+                ));
+            }
             if ask.account.is_some() {
                 asked.supersedes = bound_by(&doc).map(str::to_owned);
             }
         }
         let class = j.row.work.class;
-        let mut set_aside = Vec::new();
         if ask.account.is_none()
             && let Some(b) = history.and_then(|h| h.current.as_ref())
         {
@@ -560,6 +595,7 @@ impl Dispatch {
             let named = Named {
                 account: ask.account.as_deref(),
                 model: ask.model.as_deref(),
+                over: ask.over,
             };
             let (mut pick, stood) = match pool.step(&worker, class, named) {
                 Ok(found) => found,
@@ -595,6 +631,79 @@ impl Dispatch {
             done: false,
         };
         Box::pin(self.take_up(hub, j, rev, step)).await
+    }
+
+    /// `--over`, where a bind of the worker is open on a host whose bridge does
+    /// not answer: the bridge of the account's host makes its number void, so
+    /// that it binds nothing if it still arrives. Gives what that set aside.
+    async fn void_elsewhere(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+        ask: &Ask,
+    ) -> Result<Result<Option<String>, String>> {
+        let Some(step) = &j.row.pending else {
+            return Ok(Ok(None));
+        };
+        let Ok(pick) = &step.choice else {
+            return Ok(Ok(None));
+        };
+        let rules = rules(hub).await?;
+        let account = ask.account.as_deref().unwrap_or_default();
+        let Some(host) = rules.accounts.get(account).map(|a| a.host.as_str()) else {
+            return Ok(Err(format!("the rules have no account {account}")));
+        };
+        // One on this host is finished by its own bridge, and so is one whose
+        // decision is out.
+        if pick.binding.host == host || hub.fetch(&step.id()).await?.is_some() {
+            return Ok(Ok(None));
+        }
+        let bind = step.request().again(j.row.reopened());
+        let mut evidence = reconcile(hub, &bind, "", &mut None).await?;
+        if evidence == Evidence::Unknown {
+            let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
+            let answer = hub.request(bind.void_at(host), until).await?;
+            evidence = reconcile(hub, &bind, "", &mut None).await?;
+            ensure!(
+                evidence != Evidence::Unknown || !matches!(answer, Answer::NoAnswer { .. }),
+                "the bridge of {host} did not answer"
+            );
+        }
+        match evidence {
+            Evidence::Unknown => bail!("the bridge of {host} did not make the open bind void"),
+            // It was written after all. On record, it is finished as any other.
+            Evidence::Written => {
+                hub.publish(step.decision_event()).await?;
+                return Ok(Ok(None));
+            }
+            Evidence::Voided => (),
+        }
+        let (worker, binding) = (step.worker.clone(), pick.binding.clone());
+        let (asked, resent) = (step.asked.is_some(), step.resent.is_some());
+        let incomplete = step.incomplete_labels && !resent;
+        j.reservations
+            .retain(|(w, b)| *w != worker || *b != binding);
+        if incomplete {
+            j.row.work.class = None;
+        }
+        if !asked && !resent {
+            // If this step is refused, the task waits on for a place.
+            j.row.wants_room = true;
+        }
+        j.row.pending = None;
+        j.row.deferred = None;
+        if asked {
+            j.row.stepped = None;
+        }
+        *rev = j.save(hub, Some(*rev)).await?;
+        let task = &j.row.task;
+        again::set(&STEP, hub, task, 0, None).await?;
+        self.bind_over(hub, task).await?;
+        Ok(Ok(Some(format!(
+            "the open bind {} on {}, whose bridge does not answer: its number is void",
+            binding.number, binding.host
+        ))))
     }
 
     /// Save a new step, then carry it out.

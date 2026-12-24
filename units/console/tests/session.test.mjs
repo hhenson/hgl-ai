@@ -121,14 +121,19 @@ test("the header's buttons send the page key, and a sign-out deletes it", async 
   assert.deepEqual([asked.at(-1)[0], keyOf()], ["auth/passkey/enrol", "three"]);
   assert.deepEqual([gone, keptTicket()], [["/auth/device"], "t1"]);
 
-  // One that fails leaves the sign-in as it is.
+  // One that fails leaves the sign-in as it is, and what was written.
+  const left = [];
+  page.onSignOut(() => left.push(asked.at(-1)[0]));
   answers.push([500, {}]);
   await press("Sign out");
   assert.equal(localStorage.getItem("hgl_v3_page_key"), "three");
+  assert.deepEqual(left, []);
   who.parts.find((p) => p.textContent?.startsWith("Sign out")).textContent = "Sign out";
   answers.push([200, {}], OUT);
   await press("Sign out");
   assert.deepEqual(asked.slice(-2).map(([path]) => path), ["auth/signout", "api/session"]);
+  // Before the page is drawn anew.
+  assert.deepEqual(left, ["auth/signout"]);
   assert.deepEqual([keyOf(-2), keyOf()], ["three", undefined]);
   assert.deepEqual([page.signedIn(), header()], [null, "Sign in"]);
 });

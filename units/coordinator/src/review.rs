@@ -306,6 +306,19 @@ impl History {
         self.issue_state.closed() && self.pulls().all(Pull::gone)
     }
 
+    /// A PR that can still land, as far as the forge has said.
+    pub fn open_pull(&self) -> Option<u64> {
+        let mut open = self.pulls().filter(|p| p.merged.is_none() && !p.gone());
+        open.next().map(|p| p.number)
+    }
+
+    /// The PRs of this lifetime that merged. While the task goes on, the lander
+    /// has no landing on record for them.
+    pub fn unrecorded(&self) -> Vec<u64> {
+        let merged = self.pulls().filter(|p| p.merged.is_some());
+        merged.map(|p| p.number).collect()
+    }
+
     /// Whether the landing is of this task's PR, at the head that merged.
     /// False if the forge has not yet stated that head.
     pub fn lands(&self, l: &Landing) -> Result<bool, &'static str> {
@@ -506,13 +519,17 @@ impl History {
         let merged = self.pulls().any(|p| p.merged.is_some());
         if self.issue_state.closed() {
             return Err(if merged {
-                "issue closed, waiting for the lander's record of the merge"
+                "issue closed, waiting for the lander's record of the merge. If none comes: \
+                 hgl-ai coordinator override step REPO#N closed --reason TEXT"
             } else {
                 "issue closed, waiting for the PR to close or land"
             });
         }
         if merged {
-            return Err("PR merged, waiting for the lander's record");
+            return Err(
+                "PR merged, waiting for the lander's record. If none comes, close the issue, then: \
+                 hgl-ai coordinator override step REPO#N closed --reason TEXT",
+            );
         }
         if pull.closed {
             return Err("PR closed");

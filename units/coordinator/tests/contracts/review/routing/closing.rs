@@ -227,6 +227,58 @@ async fn a_merge_waits_for_the_landers_record_in_any_order() {
     }
 }
 
+async fn close_by_word(ctx: &Ctx, id: &str) -> hgl_ai_kit::way::WayOutcome {
+    let mut ask = crate::step::request(id, 12, json!({"step":"closed"}));
+    ask.body["item"]["repo"] = json!("demo");
+    let ov = serde_json::from_value(ask.body.clone()).unwrap();
+    service().way(ctx, &ask, &ov).await
+}
+
+/// With a cut, the same request finishes what its first try began (#4308).
+#[tokio::test]
+async fn the_operator_ends_a_task_whose_merge_has_no_record_once() {
+    for cut in [
+        None,
+        Some(("doc.coordinator.pool", 0)),
+        Some(("doc.coordinator.pool", 1)),
+        Some(("doc.coordinator.pool", 2)),
+        Some(("evt.coordinator.decision", 0)),
+        Some(("evt.coordinator.decision", 1)),
+    ] {
+        let (mut p, unit, ctx, _) = setup_route(19, true, false).await;
+        seats(&p).await;
+        play(&ctx, &pull(20, 40, "pull-request-merged")).await;
+        play(&ctx, &issue(21, "issue-closed")).await;
+        assert!(!ended(&ctx).await);
+        // What it waits for names the way past it.
+        let why = wait(&p);
+        assert!(why.contains("override step REPO#N closed"), "{why}");
+        if let Some((point, after)) = cut {
+            p.hub.cut(point, after);
+        }
+        let aside = crate::step::set_aside(close_by_word(&ctx, "ov-1").await);
+        assert_eq!(aside, ["the lander has no record of the merge of #40"]);
+        assert!(ended(&ctx).await, "{cut:?}");
+        assert_eq!(told(&p, "note.closed"), sorted(&own()), "{cut:?}");
+        assert!(all(&p, "note.landed").is_empty());
+        let closed = decisions(&p, "closed");
+        assert_eq!(closed.len(), 1, "{cut:?}");
+        assert_eq!(closed[0].body["state"], "applied");
+        assert_eq!(closed[0].body["override"], json!({"request":"ov-1"}));
+
+        // The lander records it after all: that corrects the end, and no seat
+        // hears of it twice.
+        play(&ctx, &landed(25, Some(12), Some(40))).await;
+        let landed = decisions(&p, "landed");
+        assert_eq!(landed.len(), 1, "{cut:?}");
+        assert_eq!(landed[0].body["supersedes"], closed[0].env.id);
+        assert_eq!(landed[0].body["rule"], "task-end");
+        assert_eq!(told(&p, "note.closed"), sorted(&own()), "{cut:?}");
+        assert!(all(&p, "note.landed").is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
 #[tokio::test]
 async fn an_issue_closed_with_no_landing_ends_once_its_pr_is_closed() {
     for pull_first in [true, false] {

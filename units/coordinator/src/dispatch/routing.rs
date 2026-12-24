@@ -314,6 +314,7 @@ impl Order {
             worker,
             binding,
             again: false,
+            over: false,
         })
     }
     fn about(&self, t: &Task) -> About {
