@@ -473,7 +473,6 @@ dependencies = [
  "hex",
  "hgl-ai-kit",
  "libc",
- "regex",
  "serde",
  "serde_json",
  "sha2",

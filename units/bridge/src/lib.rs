@@ -24,7 +24,6 @@ mod passed;
 mod prepared;
 mod program;
 mod recovery;
-mod redact;
 mod replies;
 mod requests;
 mod role_service;
@@ -45,7 +44,7 @@ use dispatch_hold::{Hold, SeatConfig};
 use futures::{StreamExt, stream::FuturesUnordered};
 use hgl_ai_kit::{
     self as kit, Delivery, Doc, Draft, Hub, Message, Reply, Revision, Time, clock::utc_stamp,
-    hub::new_id, testing::player::Contracts,
+    hub::new_id, redact, testing::player::Contracts,
 };
 use lock::FileLock;
 pub use program::Program;
