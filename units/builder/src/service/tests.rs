@@ -940,7 +940,7 @@ async fn queued_records_say_what_they_wait_for() {
     let mut three = Box::pin(worker.claim_as(h.as_ref(), third, &ends[2], 13));
     assert!(one.as_mut().now_or_never().is_none());
     assert!(two.as_mut().now_or_never().is_none());
-    let tree = "waits for the checkout of demo#12, which an earlier build has: \
+    let tree = "waits for the checkout of demo#12, which another build has or gets first: \
                 `hgl-ai build list` shows it";
     assert_eq!(says(SECOND).await, (Some(2), tree.into()));
     // THIRD came last, but its checkout is free. The hub loses the reply to nothing here: it
@@ -1007,6 +1007,9 @@ async fn a_gate_gets_the_first_free_place() {
         assert!(claims[i].as_mut().now_or_never().is_none());
         let r = get(h.as_ref(), asked[i].0).await.unwrap().value;
         assert_eq!(r["queue_position"], position);
+        // No build has the checkout yet. THIRD asked later, but gets it first.
+        let reason = r["reason"].as_str().unwrap();
+        assert_eq!(reason.contains("has or gets first"), i == 0, "{reason}");
     }
     drop(busy);
     let order = [2, 3, 0, 1];
@@ -1032,7 +1035,38 @@ async fn a_gate_whose_checkout_is_in_use_holds_up_no_other_build() {
     drop(other);
     drop(first);
     assert!(gate.await.is_ok());
-    // Main's checkout is lent only while no build has it or waits for it.
+}
+
+/// hgl-ai#3139: a gate that cannot start changes the order of no other build.
+#[tokio::test(start_paused = true)]
+async fn a_gate_whose_checkout_is_in_use_moves_no_other_build() {
+    let places = queue::Places::new(2);
+    let end = Cancel::default();
+    let task = |n: u64| Some(("demo".to_owned(), n));
+    let running = places.both(1, Turn::Yields, task(1), &end).await.unwrap();
+    let busy = places.acquire().await.unwrap();
+    let mut iterate = Box::pin(places.both(2, Turn::Yields, task(2), &end));
+    let mut artifact = Box::pin(places.both(3, Turn::Asked, None, &end));
+    let mut gate = Box::pin(places.both(4, Turn::Gate, task(1), &end));
+    assert!(iterate.as_mut().now_or_never().is_none());
+    assert!(artifact.as_mut().now_or_never().is_none());
+    assert!(gate.as_mut().now_or_never().is_none());
+    drop(busy);
+    assert!(gate.as_mut().now_or_never().is_none());
+    assert!(artifact.as_mut().now_or_never().is_none());
+    let started = iterate.await.unwrap();
+    // The artifact build asked before the gate, which does not pass it.
+    drop(running);
+    drop(started);
+    assert!(gate.as_mut().now_or_never().is_none());
+    assert!(artifact.await.is_ok());
+    assert!(gate.await.is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn mains_checkout_is_lent_only_while_no_build_has_it_or_waits_for_it() {
+    let places = queue::Places::new(1);
+    let end = Cancel::default();
     let lent = places.try_main().unwrap();
     assert!(places.try_main().is_none());
     let mut waits = Box::pin(places.both(4, Turn::Asked, None, &end));

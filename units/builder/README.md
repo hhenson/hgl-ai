@@ -244,10 +244,11 @@ step state, so it does not show the wait.
 A build gets its checkout and its place on the host together, so a waiting build holds
 neither. The next free place goes to the first waiting build whose checkout is free: a
 build with purpose `gate` before those with purpose `iterate`, `custom` or `ready`
-(#3139), and else in the order asked. The steps of a gate go before theirs in the pool
-in the same way, over both builders of a handover, but not before a step that has waited
-for `step_backfill_seconds`. Gates keep the order in which they were asked, and a gate
-passes no `artifact` or `release` build. No running build is stopped for one.
+(#3139), and else in the order asked. A gate whose checkout is in use changes the order
+of no other build. The steps of a gate go before theirs in the pool in the same way, over
+both builders of a handover, but not before a step that has waited for
+`step_backfill_seconds`. Gates keep the order in which they were asked, and a gate passes
+no `artifact` or `release` build. No running build is stopped for one.
 
 ## What a pending record states
 

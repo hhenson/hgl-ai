@@ -6,7 +6,7 @@ use std::pin::pin;
 use tokio::sync::watch;
 
 /// What a queued build waits for. Those that need only a place start first.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum For {
     Slot,
     Tree,
@@ -38,22 +38,37 @@ struct Held {
 
 impl Held {
     /// The builds that wait, in the order in which they start, with what each waits for.
+    /// One whose checkout is in use cannot start, so it changes the order of no other.
     fn order(&self) -> Vec<(u64, For)> {
-        let mut taken = self.trees.clone();
-        let line = gates_first(self.line.iter().collect(), |(_, (turn, _))| *turn);
-        let mut order: Vec<_> = line
-            .into_iter()
-            .map(|(asked, (_, ask))| {
-                let what = match ask {
-                    Ask::Resume => For::Resume,
-                    // The first in line for a checkout keeps it from those behind.
-                    Ask::Build(tree) if !taken.insert(tree.clone()) => For::Tree,
-                    _ => For::Slot,
-                };
-                (*asked, what)
-            })
-            .collect();
-        order.sort_by_key(|(_, what)| *what);
+        let line = |keep: &dyn Fn(u64, &Ask) -> bool| {
+            let kept = self.line.iter().filter(|(n, (_, ask))| keep(**n, ask));
+            gates_first(kept.collect::<Vec<_>>(), |(_, (turn, _))| *turn)
+        };
+        let can_start = |ask: &Ask| match ask {
+            Ask::Build(tree) => !self.trees.contains(tree),
+            Ask::Resume => false,
+            #[cfg(test)]
+            Ask::Slot => true,
+        };
+        let mut order = Vec::new();
+        let mut taken = BTreeSet::new();
+        for (n, (_, ask)) in line(&|_, ask| can_start(ask)) {
+            // The first of those that need the same checkout keeps it from the others.
+            let first = match ask {
+                Ask::Build(tree) => taken.insert(tree),
+                _ => true,
+            };
+            if first {
+                order.push((*n, For::Slot));
+            }
+        }
+        let starts: BTreeSet<_> = order.iter().map(|(n, _)| *n).collect();
+        for what in [For::Tree, For::Resume] {
+            let rest = line(&|n, ask| {
+                matches!(ask, Ask::Resume) == (what == For::Resume) && !starts.contains(&n)
+            });
+            order.extend(rest.into_iter().map(|(n, _)| (*n, what)));
+        }
         order
     }
 }
@@ -300,7 +315,7 @@ impl Worker {
                  `hgl-ai build override resume {host} --reason TEXT` ends that"
             ),
             (For::Tree, _) => format!(
-                "waits for the checkout of {in_tree}, which an earlier build has: \
+                "waits for the checkout of {in_tree}, which another build has or gets first: \
                  `hgl-ai build list` shows it"
             ),
             (For::Slot, 1) => {
