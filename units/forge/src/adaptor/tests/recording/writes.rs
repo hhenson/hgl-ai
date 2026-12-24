@@ -44,6 +44,8 @@ pub(super) struct Board {
     faults: VecDeque<Fault>,
     /// Reads of what starts so fail.
     down: Option<&'static str>,
+    /// A timeline answer with more rows than this is too large.
+    largest: usize,
     /// The account may not set labels on a new issue.
     unlabelled: bool,
 }
@@ -76,6 +78,7 @@ impl Board {
             writes: vec![],
             faults: VecDeque::new(),
             down: None,
+            largest: usize::MAX,
             unlabelled: false,
         }))
     }
@@ -151,13 +154,13 @@ impl Board {
                 rows(self.comments.get(&number(n)).cloned().unwrap_or_default())
             }
             ["issues", n, "timeline"] => {
-                // A row with no time is of now.
-                let since = query
-                    .split('&')
-                    .find_map(|part| part.strip_prefix("since="));
+                // A row with no time is of now, and so after each `before`.
+                let field = |name: &str| query.split('&').find_map(|part| part.strip_prefix(name));
+                let (since, before) = (field("since="), field("before="));
                 let recent = |row: &&Value| {
                     let at = row["updated_at"].as_str();
                     at.zip(since).is_none_or(|(at, since)| at >= since)
+                        && before.is_none_or(|before| at.is_some_and(|at| at <= before))
                 };
                 let all = self.timeline.get(&number(n)).into_iter().flatten();
                 timeline_page(&all.filter(recent).cloned().collect::<Vec<_>>(), query)
@@ -312,7 +315,15 @@ pub(super) fn repository(name: &str, board: &Shared) -> ForgejoForge {
             });
         };
         match req.method {
-            Method::Get => Ok(board.read(path)),
+            Method::Get => {
+                let reply = board.read(path);
+                let rows = reply.header("x-total-count").map(|n| n.parse::<usize>());
+                let rows = rows.map_or(0, |n| n.unwrap());
+                if path.contains("/timeline?") && rows > board.largest {
+                    return Err(crate::Error::ResponseTooLarge);
+                }
+                Ok(reply)
+            }
             method => board.write(method, path, req.body.cloned().unwrap_or_default()),
         }
     });

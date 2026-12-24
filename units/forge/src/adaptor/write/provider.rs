@@ -84,8 +84,15 @@ pub(super) async fn writer(repo: &ForgejoForge) -> std::result::Result<u64, Stop
 }
 
 // A little before, whatever the clocks say.
+fn before(at: Time) -> Time {
+    at - chrono::Duration::minutes(10)
+}
+
 fn since(at: Time) -> String {
-    let at = at - chrono::Duration::minutes(10);
+    whole_second(before(at))
+}
+
+fn whole_second(at: Time) -> String {
     at.format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
@@ -530,22 +537,54 @@ impl Target<'_> {
     /// greatest size, and one too large for an answer would hold the write back for good.
     /// With none in that time the last is 0. That is enough: once the write is sent, the
     /// time that is read begins no earlier, so no older record is taken for it.
+    ///
+    /// A write can be looked for long after it was sent. Where the records since are too
+    /// large for one answer, they are read in spans of time, each in an answer of its own.
+    /// The last span has no end, so the forge's clock can be ahead.
     async fn recorded(
         &self,
         number: u64,
         sent: Option<&Sent>,
     ) -> std::result::Result<(u64, bool), Stop> {
         let issue = format!("{}/issues/{number}", self.api()?);
-        let from = since(sent.map_or(self.begun, |sent| sent.at));
-        let rows = self.repo.timeline_since(&issue, &from).await;
-        let rows = rows.map_err(unread)?;
-        let last = rows.iter().filter_map(|row| row["id"].as_u64()).max();
-        let made = sent.is_some_and(|sent| {
-            let later = |row: &&Value| row["id"].as_u64().is_some_and(|id| id > sent.after);
-            let mut later = rows.iter().filter(later);
-            later.any(|row| self.mine(row) && self.is_change(row))
-        });
-        Ok((last.unwrap_or(0), made))
+        let mut from = before(sent.map_or(self.begun, |sent| sent.at));
+        // In seconds. None: up to the end.
+        let mut span: Option<i64> = None;
+        let mut last = 0;
+        loop {
+            let to = span.map(|s| from + chrono::Duration::seconds(s));
+            let to = to.filter(|to| *to < self.begun);
+            let (first, end) = (whole_second(from), to.map(whole_second));
+            let rows = self.repo.timeline_between(&issue, &first, end.as_deref());
+            let rows = match rows.await {
+                Ok(rows) => rows,
+                Err(Error::ResponseTooLarge) => {
+                    let half = (to.unwrap_or(self.begun) - from).num_seconds() / 2;
+                    if half < 1 {
+                        return Err(unread(Error::ResponseTooLarge));
+                    }
+                    span = Some(half);
+                    continue;
+                }
+                Err(error) => return Err(unread(error)),
+            };
+            for row in &rows {
+                let Some(id) = row["id"].as_u64() else {
+                    continue;
+                };
+                last = last.max(id);
+                let later = sent.is_some_and(|sent| id > sent.after);
+                if later && self.mine(row) && self.is_change(row) {
+                    return Ok((last, true));
+                }
+            }
+            let Some(to) = to else {
+                return Ok((last, false));
+            };
+            // The next one begins with the second that this one ended with.
+            from = to;
+            span = span.map(|s| s.saturating_mul(2));
+        }
     }
 
     fn is_change(&self, row: &Value) -> bool {

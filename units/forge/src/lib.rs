@@ -289,12 +289,20 @@ impl ForgejoForge {
         self.timeline_part(issue, "").await
     }
 
-    /// The records of [`Self::timeline`] that were made or changed at `since` or later, in one
-    /// answer too: pages would shift where a record is deleted between two reads.
-    async fn timeline_since(&self, issue: &str, since: &str) -> Result<Vec<Value>> {
-        let rows = self
-            .timeline_part(issue, &format!("&since={since}"))
-            .await?;
+    /// The records of [`Self::timeline`] that were made or changed from `since` on, and up to
+    /// `before`, both included. In one answer too: pages would shift where a record is
+    /// deleted between two reads.
+    async fn timeline_between(
+        &self,
+        issue: &str,
+        since: &str,
+        before: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        let mut filter = format!("&since={since}");
+        if let Some(before) = before {
+            filter = format!("{filter}&before={before}");
+        }
+        let rows = self.timeline_part(issue, &filter).await?;
         rows.ok_or_else(|| not_found(TIMELINE))
     }
 
