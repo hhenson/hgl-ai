@@ -398,8 +398,11 @@ async fn a_late_refusal_is_given_after_the_wait_for_another_override() -> Result
     let (lander, mut running) = fleet.start(fleet.site()).await?;
     let (ws, s) = (&fleet.rig.primary, &fleet.rig.staged);
     let point = async |to: &str| {
-        ws.run_checked(&["update-ref", SOURCE, to], None, None)
-            .await
+        for name in [SOURCE, "refs/pull/34/head"] {
+            ws.run_checked(&["update-ref", name, to], None, None)
+                .await?;
+        }
+        Ok::<_, anyhow::Error>(())
     };
     let other = [("a", "1\n"), ("b", "other\n"), ("tests.toml", TESTS)];
     let other = unit_commit(ws, &[&s.main], "demo", &other).await?;
