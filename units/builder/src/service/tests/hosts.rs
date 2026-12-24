@@ -1339,7 +1339,7 @@ mod execution {
         origin(repo.path());
         let recipe = RECIPE.replace("repo='demo'", "repo='hgl-ai'").replace(
             "true",
-            "echo $HGL_AI_BUILD_COMMIT >> $HGL_AI_BUILD_DIR/stamps",
+            "printenv HGL_AI_BUILD_\"\"COMMIT >> $HGL_AI_BUILD_DIR/stamps",
         );
         fs::write(repo.path().join("units/demo/recipe.toml"), &recipe).unwrap();
         git(repo.path(), &["commit", "-am", "recipe"]);

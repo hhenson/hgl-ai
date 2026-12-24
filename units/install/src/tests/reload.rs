@@ -4,6 +4,9 @@ use super::*;
 use crate::managed::CUT;
 use std::sync::{Arc, atomic::Ordering};
 
+#[path = "rights.rs"]
+mod rights_given;
+
 const HEALTH: &str = "req.*.health";
 
 /// The contracts without the forge's receiver, and without the operator's right to ask for

@@ -1453,6 +1453,122 @@ if (echo no > "$(dirname "$HGL_AI_CHECKS")/new") 2>/dev/null; then exit 11; fi
     }
 }
 
+/// hgl-ai#3522: a script can set the stamp for its own children. Deploy could not verify
+/// the service that this makes, so the artifact fails. A command has no commit to verify.
+#[tokio::test]
+async fn an_artifact_whose_script_replaced_the_stamp_of_a_service_fails() {
+    use crate::build::{BuildStatus, StepStatus};
+    // A script that has the name whole is refused before it runs.
+    let other = format!("export HGL_AI_BUILD_\"\"COMMIT={}", "f".repeat(40));
+    let other = other.as_str();
+    let service = "unit = 'demo'\nidentity = 'demo'\n";
+    // As Cargo's messages name the program, and as the step declares it.
+    let cargo = "parser='cargo'";
+    let declared = "artifacts=['$HGL_AI_BUILD_DIR/hgl-ai-demo']";
+    for (made, script, hub, passes) in [
+        (cargo, "", service, true),
+        (cargo, other, service, false),
+        (cargo, "unset HGL_AI_BUILD_\"\"COMMIT", service, false),
+        (cargo, other, "unit = 'demo'\n", true),
+        (declared, "", service, true),
+        (declared, other, service, false),
+        (declared, other, "unit = 'demo'\n", true),
+    ] {
+        let recipe = r#"repo='hgl-ai'
+unit='demo'
+[[step]]
+name='compile'
+MADE
+run='''
+SCRIPT
+program="$HGL_AI_BUILD_DIR/hgl-ai-demo"
+echo "program $(printenv HGL_AI_BUILD_""COMMIT) end" > "$program"
+printf '{"reason":"compiler-artifact","target":{"name":"hgl-ai-demo","kind":["bin"]},"profile":{"test":false},"executable":"%s"}\n' "$program"
+'''
+"#
+        .replace("MADE", made)
+        .replace("SCRIPT", script);
+        let fixture = LinkedFixture::with_recipe(&recipe).await;
+        let origin = fixture.root.join("origin");
+        fs::create_dir_all(origin.join("contracts/demo")).unwrap();
+        fs::write(origin.join("contracts/demo/hub.toml"), hub).unwrap();
+        git(&origin, &["add", "."]);
+        git(&origin, &["commit", "-m", "rights"]);
+        let head = git(&origin, &["rev-parse", "HEAD"]);
+        let fetch = ["-c", "fetch.unpackLimit=100", "fetch", "origin"];
+        git(&fixture.common, &fetch);
+        let main = fixture.linked("main", ".main/hgl-ai", &head);
+        fixture.play("make", "host-a=hgl-ai", &main);
+        let id = "20261218-163500-4c2a42";
+        let record = json!({"id":id,"repo":"hgl-ai","head":head,"unit":"demo",
+            "purpose":"artifact","asked":{"request":{"body":{"id":id,"repo":"hgl-ai",
+            "head":head,"unit":"demo","purpose":"artifact"}}}});
+        let lane = &fixture.lane;
+        let job = lane.prepare(&record, &[], &Default::default()).unwrap();
+        assert!(job.stamp.is_some());
+        let s = lane
+            .execute_job(&job, &crate::exec::Cancel::default(), &mut |_| {})
+            .unwrap();
+        let kept = fixture.root.join("service/artifacts").join(id);
+        assert_eq!(kept.exists(), passes, "{made} {script}: {s:?}");
+        if passes {
+            assert_eq!(s.status, BuildStatus::Pass, "{made} {script}: {s:?}");
+            continue;
+        }
+        assert_eq!(s.status, BuildStatus::Fail, "{made} {script}: {s:?}");
+        let pack = s.steps.iter().find(|s| s.name == "pack").unwrap();
+        assert_eq!(pack.status, StepStatus::Fail, "{made} {script}: {s:?}");
+        let why = pack.reason.as_deref().unwrap();
+        let start = "hgl-ai-demo was not compiled with HGL_AI_BUILD_COMMIT=";
+        assert!(why.starts_with(start), "{why}");
+    }
+}
+
+/// hgl-ai#3522: whatever the program is called and whatever else is in it.
+#[tokio::test]
+async fn a_unit_whose_scripts_name_the_stamp_is_refused_before_it_runs() {
+    let named = "HGL_AI_BUILD_COMMIT=1 cargo build";
+    let head = "repo='hgl-ai'\nunit='demo'\n[[step]]\nname='compile'\n";
+    let one = format!("{head}run='{named}'\n");
+    let other = format!("{head}run={{default='true',windows='{named}'}}\n");
+    let file = format!("{head}run='sh tools/pack.sh'\n");
+    for (recipe, by) in [
+        (&one, "the script of step compile"),
+        (&other, "the script of step compile"),
+        (&file, "units/demo/tools/pack.sh"),
+    ] {
+        for purpose in ["artifact", "ready"] {
+            let mut fixture = LinkedFixture::with_recipe(recipe).await;
+            let origin = fixture.root.join("origin");
+            if recipe == &file {
+                fs::create_dir_all(origin.join("units/demo/tools")).unwrap();
+                fs::write(origin.join("units/demo/tools/pack.sh"), named).unwrap();
+                git(&origin, &["add", "."]);
+                git(&origin, &["commit", "-m", "script"]);
+            }
+            // The change is a branch from main, and an artifact is of main itself.
+            let main = git(&origin, &["rev-parse", "HEAD"]);
+            fixture.change();
+            let (at, dir, key) = match purpose {
+                "ready" => (&fixture.head, ".tasks/hgl-ai#12", "host-a=hgl-ai=12"),
+                _ => (&main, ".main/hgl-ai", "host-a=hgl-ai"),
+            };
+            let src = fixture.linked("work", dir, at);
+            fixture.play("make", key, &src);
+            let id = "20261218-163500-4c2a43";
+            let record = json!({"id":id,"repo":"hgl-ai","issue":12,"head":at,"unit":"demo",
+                "purpose":purpose,"asked":{"request":{"body":{"id":id,"issue":12,
+                "repo":"hgl-ai","head":at,"unit":"demo","purpose":purpose}}}});
+            let job = fixture.lane.prepare(&record, &[], &Default::default());
+            let error = job.err().expect("the unit is refused");
+            assert!(error.is::<crate::lane::InvalidSteps>(), "{error}");
+            let why = error.to_string();
+            let says = format!("{by} names HGL_AI_BUILD_COMMIT");
+            assert!(why.contains(&says), "{purpose}: {why}");
+        }
+    }
+}
+
 /// hgl-ai#3101: a compiler cache's server runs outside the sandbox and starts what its
 /// client names. A step gets no wrapper, also where the former setting names one and a
 /// server listens where the builder looked for it.
