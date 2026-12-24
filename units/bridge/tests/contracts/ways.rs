@@ -363,6 +363,11 @@ async fn move_gives_a_note_and_the_wait_it_answers_to_another_control_seat() {
     while !h.p.hub.events(&place).contains(&Ev::Ack) {
         beat(&h).await;
     }
+    // The played roles is a process of its own: its run is written by the time that the
+    // copy of the turn is settled, at the turn's end.
+    let copies = messages(&h.p.hub, "note.control.deputy");
+    assert_eq!(copies.len(), 1);
+    h.ack(&copies[0].place).await;
     let runs = h.roles.runs();
     assert_eq!(runs.len(), 1);
     let request = &runs[0]["request"];
@@ -372,7 +377,6 @@ async fn move_gives_a_note_and_the_wait_it_answers_to_another_control_seat() {
     assert_eq!(doc["seat"], json!(seat("deputy")));
     assert_eq!(doc["moves"][0]["request"], "r1");
     assert_eq!(h.record().await["asks"], json!([]));
-    assert_eq!(messages(&h.p.hub, "note.control.deputy").len(), 1);
     body["value"] = json!(seat("nobody"));
     let why = refused(&h, "r2", body).await;
     assert!(why.contains("waits no longer"), "{why}");
