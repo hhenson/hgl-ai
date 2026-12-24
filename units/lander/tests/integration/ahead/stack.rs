@@ -339,11 +339,9 @@ async fn nothing_new_is_asked_for_past_a_figure_that_fell() -> Result<()> {
 fn moved(run: &Run) -> Vec<Vec<[String; 3]>> {
     let file = run.fleet.rig.primary.path().join("hooks/ahead");
     let text = std::fs::read_to_string(file).unwrap_or_default();
-    let words = |line: &str| -> Vec<String> { line.split(' ').skip(1).map(String::from).collect() };
-    let row = |line| {
-        let words = words(line);
-        let moves = words.chunks_exact(3);
-        moves.map(|m| [0, 1, 2].map(|n| m[n].clone())).collect()
+    let row = |line: &str| {
+        let words: Vec<_> = line.split(' ').skip(1).map(String::from).collect();
+        words.as_chunks::<3>().0.to_vec()
     };
     text.lines().map(row).collect()
 }
