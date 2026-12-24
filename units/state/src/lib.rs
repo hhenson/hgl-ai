@@ -350,6 +350,15 @@ fn valid_tree(host: &str, tree: &Value) -> bool {
 }
 fn valid_turn(b: &Value) -> bool {
     let notes = rows(&b["notes"]);
+    // The contract's reader check of `idle`. The schema does not make it.
+    if b.get("idle").is_some()
+        && !(b["phase"] == "ended"
+            && b["outcome"] == "clean"
+            && b["seat"]["kind"] == "worker"
+            && !notes.is_empty())
+    {
+        return false;
+    }
     // A probe has no note or trigger and emits only its end.
     if notes.is_empty() {
         if b["phase"] == "started" {

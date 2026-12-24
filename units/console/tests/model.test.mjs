@@ -777,3 +777,94 @@ test("only the last change of a rule is taken back", () => {
   assert.notEqual(marks(), marks(ruled("back", 8, 6, ended("20261223T113000Z", { state: "refused" }))));
   assert.deepEqual(back(proposed("six", "task", ended("20261223T100000Z", { shows: { title: "t" } }))), []);
 });
+
+const deputyWith = (rules, rows, days) => ({ "doc.rules.rules": rules, ...(rows && { "doc.owner.acts": { rows } }), ...(days && { "doc.usage.seat.control.deputy": { days } }) });
+const enough = (act) => ({ act, cards: 20, unchanged: 20, declined: 0, replaced: 0, undone: 0, offer: true });
+
+test("the table of powers is in words, and an act without a row is never done", () => {
+  const powers = { task: { asked: "at_once", alone: "tap" }, pass: { asked: "at_once", alone: "at_once" }, way: { asked: "at_once", alone: "tap" }, rule: { asked: "at_once", alone: "tap" } };
+  const { acts } = model.deputy(deputyWith({ powers, deputy: { limits: { task: 20, pass: 0 } } }));
+  const row = (act) => { const { asked, alone, cards, note } = acts.find((r) => r.act === act); return [asked, alone, cards, note]; };
+  assert.deepEqual(acts.map((r) => r.act), Object.keys(model.POWERS));
+  assert.deepEqual(row("task"), ["at once, up to 20 a day", "on your tap", "not counted yet", ""]);
+  // With a limit of 0 none is done at once.
+  assert.deepEqual(row("pass"), ["on your tap", "on your tap", "not counted yet", ""]);
+  assert.deepEqual(row("way"), ["on your tap, always", "on your tap, always", "not counted yet", ""]);
+  assert.deepEqual(row("rule"), ["at once", "on your tap", "not counted yet", "Some rules always wait for your tap."]);
+  assert.deepEqual(row("land"), ["never", "never", "not counted yet", ""]);
+  assert.equal(model.deputy({}).powers, false);
+});
+
+test("a row has enough where its cards say so and a tap is still needed", () => {
+  const ready = (row, cards = enough("task")) => model.deputy(deputyWith({ powers: { task: row } }, [cards])).acts[0].ready;
+  assert.equal(ready({ asked: "at_once", alone: "tap" }), true);
+  assert.equal(ready({ asked: "at_once", alone: "at_once" }), false);
+  // What waits only when it was asked for is no act of its own.
+  assert.equal(ready({ asked: "tap", alone: "never" }), false);
+  assert.equal(ready({ asked: "tap", alone: "at_once" }), false);
+  const limited = (task) => model.deputy(deputyWith({ powers: { task: { asked: "tap", alone: "tap" } }, deputy: { limits: { task } } }, [enough("task")])).acts[0].ready;
+  assert.deepEqual([limited(0), limited(1)], [false, true]);
+  assert.equal(ready({ asked: "never", alone: "never" }), false);
+  assert.equal(ready({ asked: "tap", alone: "tap" }, { ...enough("task"), offer: false }), false);
+  assert.equal(ready({ asked: "tap", alone: "tap" }, enough("rule")), false);
+  const [task, pass] = model.deputy(deputyWith({ powers: {} }, [{ act: "task", cards: 1, offer: false }])).acts;
+  assert.deepEqual([task.cards, pass.cards], ["1 card", "no card yet"]);
+});
+
+test("the deputy's turns are summed by day, with what is known of their cost", () => {
+  const said = { day: "2026-12-24", for: "said", model: "a", turns: 3, cost: { input_tokens: 410000, output_tokens: 9200, cost: 1.84, currency: "USD" } };
+  const of = (...days) => model.deputy(deputyWith({}, null, days), "en-GB").days;
+  assert.deepEqual(of(
+    { day: "2026-12-23", for: "answer", model: "a", turns: 2, cost: { input_tokens: 98000, output_tokens: 2400 } },
+    said,
+    { day: "2026-12-24", for: "said", model: "b", turns: 1, unknown: 1 },
+    { day: "2026-12-24", for: "wake", turns: 1 },
+  ), [
+    { day: "2026-12-24", said: 4, woken: 1, other: 0, turns: 5, cost: { says: "at least 1.84 USD", tokens: "410,000 tokens in, 9,200 out, 1 turn without a full figure" } },
+    { day: "2026-12-23", said: 0, woken: 0, other: 2, turns: 2, cost: { says: "not stated", tokens: "98,000 tokens in, 2,400 out" } },
+  ]);
+  assert.equal(of(said)[0].cost.says, "1.84 USD");
+  assert.deepEqual(of({ day: "2026-12-24", for: "wake", turns: 1 })[0].cost, { says: "none", tokens: "" });
+  assert.deepEqual(of(), []);
+});
+
+test("the deputy's turns are found by its name as the hub's key has it", () => {
+  const days = [{ day: "2026-12-24", for: "said", turns: 1 }];
+  for (const [name, key] of [[undefined, "deputy"], ["seat_a", "seat_5fa"], ["aide-2", "aide-2"]]) {
+    const all = { "doc.rules.rules": { deputy: { host: "host-a", name } }, [`doc.usage.seat.control.${key}`]: { days } };
+    assert.equal(model.deputy(all).days.length, 1, key);
+  }
+});
+
+test("a change of the table is asked of the deputy only where it can propose one", () => {
+  const asks = (rules) => { const { there, asks } = model.deputy(deputyWith(rules)); return [there, asks]; };
+  const [host, tap] = [{ host: "host-a" }, { rule: { asked: "tap", alone: "never" } }];
+  assert.deepEqual(asks({ deputy: host, powers: tap }), [true, true]);
+  assert.deepEqual(asks({ deputy: host, powers: { rule: { asked: "never", alone: "never" } } }), [true, false]);
+  assert.deepEqual(asks({ deputy: host }), [true, false]);
+  assert.deepEqual(asks({ powers: tap }), [false, false]);
+});
+
+test("the cards of an act are shown without a table of powers", () => {
+  const [task] = model.deputy(deputyWith({}, [enough("task")])).acts;
+  assert.deepEqual([task.asked, task.alone, task.cards, task.ready], ["never", "never", "20 cards: 20 taken unchanged", false]);
+});
+
+test("each row of what wakes the deputy is in words", () => {
+  const rows = [
+    { event: "evt.a.b", stage: "count" },
+    { event: "evt.c.d", when: { kind: ["x", "y"], host: ["h"] }, stage: "beside", per_day: 10 },
+    { event: "evt.a.b", stage: "instead", minutes: 9, per_day: 1 },
+  ];
+  const { wakes, gather } = model.deputy(deputyWith({ wakes: { rows } }));
+  assert.equal(gather, 5);
+  assert.equal(model.deputy(deputyWith({ wakes: { rows, gather_minutes: 0 } })).gather, 0);
+  // Notifier takes a day at most.
+  const long = model.deputy(deputyWith({ wakes: { rows: [{ ...rows[2], minutes: 2880 }], gather_minutes: 2880 } }));
+  assert.equal(long.gather, 1440);
+  assert.match(long.wakes[0].does, /waits up to 1440 min/);
+  assert.deepEqual(wakes.map((w) => w.when), ["", "kind is x or y, and host is h", ""]);
+  assert.match(wakes[0].does, /starts nothing/);
+  assert.match(wakes[1].does, /Can send the deputy a note for a wake, at most 10 notes a day/);
+  assert.match(wakes[2].does, /at most 1 note a day\. Where it sends the note, .*waits up to 9 min.*P1 never waits/);
+});

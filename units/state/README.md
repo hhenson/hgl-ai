@@ -60,7 +60,8 @@ bridge admits one only when no ask can still have an answer. It judges by the
 records of the work, so the first report of such an ask can come later, and no
 event names the ask. After such a turn the bridge's `idle` ends each wait of the
 worker, since an idle worker awaits no work: the state of its seat, or `idle` in
-the end of its last turn. A report then starts no wait until the bridge says
+the end of its last turn. As the contract asks, a turn event with `idle` that is
+no worker's clean end with a note is refused. A report then starts no wait until the bridge says
 `busy` or `waiting`, or a turn starts. `limited`, `held` and `stopped` say
 nothing of asks and change nothing here. One gap is left: a late report starts a
 wait while the worker awaits another ask, until the next `idle`. To close it the

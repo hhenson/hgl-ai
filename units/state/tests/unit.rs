@@ -7982,6 +7982,44 @@ async fn an_ask_of_the_turn_that_an_assign_began_waits_for_its_answer() {
     }
 }
 
+// The contract has a reader refuse `idle` on any turn but a worker's clean end
+// that names a note.
+#[tokio::test]
+async fn an_idle_that_a_turn_cannot_state_is_refused_and_ends_no_wait() {
+    let [start, end] = assign_turn_seven();
+    let with = |event: &Value, field: &str, value: Value| {
+        let mut v = event.clone();
+        v["body"]["idle"] = json!({});
+        v["body"][field] = value;
+        v
+    };
+    let mut no_note = with(&end, "notes", json!([]));
+    no_note["body"]["trigger"] = json!([]);
+    let topic = json!({"kind":"topic","name":"designer","repo":"demo","issue":7});
+    for (case, bad) in [
+        ("blocked", with(&end, "outcome", json!("blocked"))),
+        ("failed", with(&end, "phase", json!("failed"))),
+        ("started", with(&start, "phase", json!("started"))),
+        ("topic", with(&end, "seat", topic)),
+        ("no note", no_note),
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let report = report_seven("test", "20261219-083000-ab0003", "asked-in-the-turn");
+        apply(&p, &c, assign_seven("impl", "assign-more", 122), 1).await;
+        apply(&p, &c, start.clone(), 2).await;
+        apply(&p, &c, report, 3).await;
+        let mut bad = bad;
+        bad["env"]["id"] = json!("bad-idle");
+        refuse(&p, &c, bad, 4, case).await;
+        apply(&p, &c, end.clone(), 5).await;
+        apply(&p, &c, bridge_seven("waiting"), 6).await;
+        let task = get(&c, "task.demo.7").await;
+        assert_eq!(task["state"]["for"], "test", "{case}: {}", task["state"]);
+        assert_eq!(task["state"]["detail"], "no room", "{case}");
+    }
+}
+
 #[tokio::test]
 async fn a_reason_with_the_words_of_the_marker_neither_shows_nor_hides_it() {
     for reason in [
