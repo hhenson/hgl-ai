@@ -1036,6 +1036,19 @@ fn ready_at(head: &str, pr: Option<u64>) -> Value {
     override_of("ready", item)
 }
 
+/// Ask for a `ready` at H1, and wait until the turn that it starts has ended. The turn is a
+/// real process: beats that go on meanwhile can use up the hour that the request waits.
+#[cfg(feature = "integration")]
+async fn ready_ran(w: &W, id: &str) -> Value {
+    let asked = ask(&w.h, id, ready_at(H1, Some(44)));
+    let decided = |doc: &Value| {
+        let mut rows = doc["overrides"].as_array().into_iter().flatten();
+        rows.any(|row| row["request"] == id && row["outcome"].is_string())
+    };
+    w.until(DOC, decided).await;
+    answer(&w.h, asked).await
+}
+
 /// The document of the task's implementor, bound to `host`.
 async fn implementor(h: &H, host: &str, asks: Value) {
     let doc = json!({"seat":worker("impl"),"repo":"demo","issue":12,"asks":asks,
@@ -1060,7 +1073,9 @@ async fn ready_publishes_the_ready_that_a_test_holds_back_under_a_hold() {
     w.h.state("held", None).await;
     // The first try finds the tree elsewhere, and its reason is the refusal.
     w.roles.answer(2, failed(quiet()));
-    let why = refused(&w.h, "r1", ready_at(H1, Some(44))).await;
+    let reply = ready_ran(&w, "r1").await;
+    assert_eq!(reply["state"], "refused", "{reply}");
+    let why = reply["reason"].as_str().unwrap();
     assert!(why.contains("made no Ready: push refused"), "{why}");
     assert!(w.h.events("evt.roles.ready").is_empty());
 
@@ -1070,7 +1085,9 @@ async fn ready_publishes_the_ready_that_a_test_holds_back_under_a_hold() {
     let ready = json!({"kind":"evt.roles.ready","about":about,"body":body});
     w.roles
         .answer(3, json!({"outcome":"clean","messages":[ready]}));
-    let changed = done(&w.h, "r2", ready_at(H1, Some(44))).await;
+    let reply = ready_ran(&w, "r2").await;
+    assert_eq!(reply["state"], "done", "{reply}");
+    let changed = record(&w.h, "r2").await;
     let sent = w.h.events("evt.roles.ready");
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].body, body);
