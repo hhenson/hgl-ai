@@ -3,7 +3,7 @@
 //! `#n` as a reference, so it notifies nobody and closes nothing, and the words stay as
 //! they were written.
 use super::{Entry, Figures, Issue};
-use crate::redact::redact;
+use hgl_ai_kit::redact::redact;
 use serde_json::Value;
 
 /// The most characters of a title or of an option.
