@@ -7,6 +7,7 @@
 //! bind, the decision with the binding, then the note.
 use super::*;
 use crate::{
+    allowance::Offered,
     dispatch::step::note_open,
     proof::Objection,
     redact::quoted,
@@ -517,7 +518,8 @@ impl Order {
 
 impl Dispatch {
     /// Send back a Ready that the forge cannot confirm, since its head does not
-    /// merge. Gives also the places that the pick went by.
+    /// merge. Gives also the places that the pick went by, and what usage holds
+    /// back while nobody can be picked.
     pub(super) async fn unstick(
         &self,
         hub: &dyn Hub,
@@ -525,7 +527,7 @@ impl Dispatch {
         c: &Candidate,
         (rules, at): (&Rules, Revision),
         entry: (Option<(u64, &str)>, Option<&str>),
-    ) -> Result<(Option<Intent>, Snapshot)> {
+    ) -> Result<(Option<Intent>, Snapshot, BTreeSet<Offered>)> {
         let task = j.row.task.clone();
         let mut snapshot = j.snapshot(hub).await?;
         j.row.proofs.restore(&mut snapshot);
@@ -543,7 +545,12 @@ impl Dispatch {
         let tuning = self.tuning.get();
         let want = correct(hub, &j.row, c, &pool, &[], entry, &tuning).await?;
         let want = j.row.or_told(want, c, rules, at, &tuning);
-        Ok((want, snapshot))
+        // By the same readings as the pick, so that none falls between them.
+        let spent = match &want {
+            Some(i) if i.waits.is_some() => rules.spent(&usage, &signed_out, pool.now),
+            _ => BTreeSet::new(),
+        };
+        Ok((want, snapshot, spent))
     }
 
     /// The send-back in force for the current visit. Once its note or its

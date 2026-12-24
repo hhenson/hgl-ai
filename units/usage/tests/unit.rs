@@ -2865,11 +2865,11 @@ fn exhaustion_ends_with_the_plan_or_the_window_it_was_of() {
             true,
         ),
         (
-            "plan changed, a line unread",
+            "plan changed, the window's line unread",
             Some("max"),
             vec![week()],
             Some(unread),
-            false,
+            true,
         ),
     ];
     for (name, plan, buckets, line, stands) in cases {
@@ -2909,130 +2909,139 @@ fn exhaustion_ends_with_the_plan_or_the_window_it_was_of() {
     assert_eq!(after.exhaustion, next.exhaustion);
 }
 
-/// hgl-ai#4622: a codex reading is of one limit, so of one scope. Readings of another
-/// scope in between do not end an exhaustion; one of its own scope without the window does.
+/// hgl-ai#4622: an exhaustion is an entry of its own for each scope, window, plan as read
+/// and reset. None is merged with another, and each ends at its own reset, or with a
+/// reading of its scope and window that names another plan than its known one.
 #[test]
-fn a_reading_of_another_scope_ends_no_exhaustion() {
-    let bucket = |scope: &str, window: &str, used_pct: f64| UsageBucket {
-        scope: scope.into(),
-        window: window.into(),
-        used_pct,
-        resets_at: Some("20261218T200000Z".into()),
-    };
-    let mut rec: Option<UsageRecord> = None;
-    let steps = [
-        ("20261218T160000Z", bucket("all", "5h", 100.0), vec![]),
-        (
-            "20261218T160500Z",
-            bucket("spark", "week", 100.0),
-            vec!["all"],
-        ),
-        (
-            "20261218T161000Z",
-            bucket("all", "5h", 10.0),
-            vec!["all", "spark"],
-        ),
-        (
-            "20261218T161500Z",
-            bucket("spark", "week", 5.0),
-            vec!["all", "spark"],
-        ),
-        (
-            "20261218T162000Z",
-            bucket("all", "week", 5.0),
-            vec!["spark"],
-        ),
-        ("20261218T162500Z", bucket("spark", "5h", 5.0), vec![]),
-    ];
-    for (place, (at, bucket, spent)) in (1..).zip(steps) {
-        let mut next = reading("host-1", "scopes", at);
-        next.buckets = vec![bucket];
-        let after = match fold_reading(rec.as_ref(), &next, place, None).unwrap() {
-            FoldOutcome::Write(rec) => *rec,
-            other => panic!("{other:?}"),
-        };
-        let scopes: Vec<_> = after.exhaustion.iter().map(|e| e.scope.as_str()).collect();
-        assert_eq!(scopes, spent, "{at}");
-        rec = Some(after);
-    }
-}
-
-/// hgl-ai#4622: each exhaustion ends with a change of the plan that it was observed
-/// under. A reading without a plan neither hides a change nor lends its windows a plan.
-#[test]
-fn each_exhaustion_ends_with_a_change_of_its_own_plan() {
-    type Step<'a> = (
-        Option<&'a str>,
-        &'a str,
-        f64,
-        Vec<(&'a str, Option<&'a str>)>,
-    );
+fn each_exhaustion_stands_and_ends_by_itself() {
+    // An entry left after a step: scope, plan, hour of the reset.
+    type Entry<'a> = (&'a str, Option<&'a str>, u32);
+    // Time, plan, scope, percent used, hour of the reset, entries after it.
+    type Step<'a> = (&'a str, Option<&'a str>, &'a str, f64, u32, Vec<Entry<'a>>);
     let (pro, max) = (Some("pro"), Some("max"));
-    let cases: [(&str, Vec<Step>); 5] = [
+    let cases: [(&str, Vec<Step>); 7] = [
         (
-            "changed after readings without a plan",
+            "review 1: readings of another scope in between",
             vec![
-                (pro, "all", 100.0, vec![]),
-                (None, "all", 10.0, vec![("all", pro)]),
-                (None, "all", 10.0, vec![("all", pro)]),
-                (max, "all", 10.0, vec![]),
+                ("1600", pro, "all", 100.0, 20, vec![]),
+                ("1605", pro, "spark", 5.0, 20, vec![("all", pro, 20)]),
+                ("1610", pro, "all", 10.0, 20, vec![("all", pro, 20)]),
+                ("1615", pro, "spark", 5.0, 20, vec![("all", pro, 20)]),
+                ("2000", pro, "all", 10.0, 23, vec![]),
             ],
         ),
         (
-            "the same plan after a reading without one",
+            "review 1: a change after readings without a plan",
             vec![
-                (pro, "all", 100.0, vec![]),
-                (None, "all", 10.0, vec![("all", pro)]),
-                (pro, "all", 10.0, vec![("all", pro)]),
+                ("1600", pro, "all", 100.0, 20, vec![]),
+                ("1605", None, "all", 10.0, 20, vec![("all", pro, 20)]),
+                ("1610", None, "all", 10.0, 20, vec![("all", pro, 20)]),
+                ("1615", max, "all", 10.0, 20, vec![]),
             ],
         ),
         (
-            "another window spent under an unknown plan",
+            "review 2: another scope spent under an unknown plan",
             vec![
-                (pro, "all", 100.0, vec![]),
-                (None, "spark", 100.0, vec![("all", pro)]),
-                (max, "spark", 10.0, vec![("spark", None)]),
-                (max, "all", 10.0, vec![("spark", None)]),
+                ("1600", pro, "all", 100.0, 20, vec![]),
+                ("1605", None, "spark", 100.0, 20, vec![("all", pro, 20)]),
+                (
+                    "1610",
+                    max,
+                    "spark",
+                    10.0,
+                    20,
+                    vec![("all", pro, 20), ("spark", None, 20)],
+                ),
+                ("1615", max, "all", 10.0, 20, vec![("spark", None, 20)]),
+                ("2000", max, "spark", 10.0, 23, vec![]),
             ],
         ),
         (
-            "the plan known only at the second look",
+            "review 3: an unknown plan with an earlier reset",
             vec![
-                (None, "all", 100.0, vec![]),
-                (pro, "all", 100.0, vec![("all", None)]),
-                (None, "all", 10.0, vec![("all", pro)]),
-                (max, "all", 10.0, vec![]),
+                ("1600", pro, "all", 100.0, 20, vec![]),
+                ("1605", None, "all", 100.0, 19, vec![("all", pro, 20)]),
+                (
+                    "1610",
+                    None,
+                    "all",
+                    10.0,
+                    19,
+                    vec![("all", None, 19), ("all", pro, 20)],
+                ),
+                ("1615", max, "all", 10.0, 19, vec![("all", None, 19)]),
+                ("1900", max, "all", 10.0, 23, vec![]),
+            ],
+        ),
+        (
+            "an unknown plan with the same reset",
+            vec![
+                ("1600", None, "all", 100.0, 20, vec![]),
+                ("1605", pro, "all", 100.0, 20, vec![("all", None, 20)]),
+                (
+                    "1610",
+                    pro,
+                    "all",
+                    10.0,
+                    20,
+                    vec![("all", None, 20), ("all", pro, 20)],
+                ),
+                ("1615", max, "all", 10.0, 20, vec![("all", None, 20)]),
+            ],
+        ),
+        (
+            "one plan with two resets, and the same one read twice",
+            vec![
+                ("1600", pro, "all", 100.0, 19, vec![]),
+                ("1605", pro, "all", 100.0, 19, vec![("all", pro, 19)]),
+                ("1610", pro, "all", 100.0, 20, vec![("all", pro, 19)]),
+                (
+                    "1615",
+                    pro,
+                    "all",
+                    10.0,
+                    20,
+                    vec![("all", pro, 19), ("all", pro, 20)],
+                ),
+                ("1900", pro, "all", 10.0, 20, vec![("all", pro, 20)]),
             ],
         ),
         (
             "spent again under the new plan",
             vec![
-                (pro, "all", 100.0, vec![]),
-                (max, "all", 100.0, vec![]),
-                (max, "all", 10.0, vec![("all", max)]),
+                ("1600", pro, "all", 100.0, 20, vec![]),
+                ("1605", max, "all", 100.0, 20, vec![]),
+                ("1610", max, "all", 10.0, 20, vec![("all", max, 20)]),
             ],
         ),
     ];
     for (name, steps) in cases {
         let mut rec: Option<UsageRecord> = None;
-        for (place, (plan, scope, used_pct, spent)) in (1..).zip(steps) {
-            let at = format!("20261218T16{:02}00Z", place * 5);
-            let mut next = reading("host-1", "plans", &at);
+        for (place, (at, plan, scope, used_pct, reset, entries)) in (1..).zip(steps) {
+            let mut next = reading("host-1", "entries", &format!("20261218T{at}00Z"));
             next.plan = plan.map(Into::into);
             next.buckets[0].scope = scope.into();
             next.buckets[0].used_pct = used_pct;
+            next.buckets[0].resets_at = Some(format!("20261218T{reset}0000Z"));
             let after = match fold_reading(rec.as_ref(), &next, place, None).unwrap() {
                 FoldOutcome::Write(rec) => *rec,
                 other => panic!("{other:?}"),
             };
             // The record's own plan is always the reading's.
             assert_eq!(after.plan.as_deref(), plan, "{name}, {at}");
-            let held: Vec<_> = after
+            let left: Vec<_> = after
                 .exhaustion
                 .iter()
-                .map(|e| (e.scope.as_str(), e.plan.as_deref()))
+                .map(|e| (e.scope.clone(), e.plan.clone(), e.resets_at.clone()))
                 .collect();
-            assert_eq!(held, spent, "{name}, {at}");
+            let wanted: Vec<_> = entries
+                .into_iter()
+                .map(|(scope, plan, reset)| {
+                    let reset = format!("20261218T{reset}0000Z");
+                    (scope.to_owned(), plan.map(str::to_owned), reset)
+                })
+                .collect();
+            assert_eq!(left, wanted, "{name}, {at}");
             rec = Some(after);
         }
     }

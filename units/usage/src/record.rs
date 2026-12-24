@@ -176,27 +176,27 @@ pub struct UsageExhaustion {
     pub plan: Option<String>,
 }
 
-/// One entry for each window whose reset is after `observed`: the one with the latest
-/// reset. Of the same reset the first stands, with the first plan that is known.
+/// The entries whose own reset is after `observed`, each one once. An entry is its scope,
+/// window, plan and reset: two that differ in any of them are never made one, since each
+/// ends by itself (hgl-ai#4622).
 pub(crate) fn pending_exhaustion(
     entries: impl IntoIterator<Item = UsageExhaustion>,
     observed: &str,
 ) -> Vec<UsageExhaustion> {
     let observed = parse_stamp(observed);
-    let mut pending = BTreeMap::<(String, String), UsageExhaustion>::new();
+    let mut pending = BTreeMap::new();
     for spent in entries {
-        if parse_stamp(&spent.resets_at) <= observed {
-            continue;
-        }
-        let key = (spent.scope.clone(), spent.window.clone());
-        match pending.get_mut(&key) {
-            Some(held) if held.resets_at > spent.resets_at => {}
-            Some(held) if held.resets_at == spent.resets_at => {
-                held.plan = held.plan.take().or(spent.plan);
-            }
-            _ => {
-                pending.insert(key, spent);
-            }
+        if parse_stamp(&spent.resets_at) > observed {
+            let UsageExhaustion {
+                scope,
+                window,
+                plan,
+                resets_at,
+                ..
+            } = spent.clone();
+            pending
+                .entry((scope, window, plan, resets_at))
+                .or_insert(spent);
         }
     }
     pending.into_values().collect()

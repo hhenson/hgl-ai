@@ -102,12 +102,12 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
   idle account's old log can set back or ahead. Two logins of one vendor account
   still share one document, so between logins a reading must also have the newer
   `observed_at`.
-- An exhaustion that is carried over ends at its reset, or before it with a counted
-  reading of another plan, or with a complete one that names its scope and not its window
-  (`#4622`). A reading with an `unparsed` line is not complete, and one of another scope
-  alone ends nothing. Each entry has the `plan` that it was observed under, so a reading
-  without a plan does not hide a change. An unknown plan, of the entry or of the reading,
-  is not another plan.
+- An exhaustion is an entry of its own for each scope, window, `plan` as read and reset
+  time, and entries that differ are never merged (`#4622`). A window is closed while any
+  entry of it stands. An entry ends at its own reset; with a reading of the same scope and
+  window that names another plan than the entry's known one; or with a complete reading
+  that names its scope and not its window. A reading with an `unparsed` line is not
+  complete. An unknown plan, of the entry or of the reading, is not another plan.
 - Readings and `rewrite` overrides are ordered on `EVT` stream `place`:
   `rewrite` records `doc.usage.rewrite.<request>` (idempotency and restart
   journal), keeps `place` on the `EVT` scale (`prev.place`), and `handle` lifts

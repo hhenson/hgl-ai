@@ -204,10 +204,14 @@ pub fn fold_reading(
     Ok(FoldOutcome::Write(Box::new(next)))
 }
 
-/// The account has another plan than the one that this window was spent under: that says
-/// nothing of the new plan (hgl-ai#4622). An unknown plan, on either side, is no other plan.
+/// The reading names this window, and another plan than the known one that it was spent
+/// under (hgl-ai#4622). An unknown plan, on either side, is no other plan.
 fn plan_changed(reading: &AccountReading, spent: &UsageExhaustion) -> bool {
     matches!((&spent.plan, &reading.plan), (Some(old), Some(new)) if old != new)
+        && reading
+            .buckets
+            .iter()
+            .any(|b| b.scope == spent.scope && b.window == spent.window)
 }
 
 /// The account no longer has this window: a complete reading covers its scope and does
