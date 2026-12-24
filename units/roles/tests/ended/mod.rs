@@ -2,14 +2,15 @@
 use super::*;
 
 /// The shell line of a stand-in: at the word in `hold-on`, once, say so and wait. The
-/// waiting child and its parent keep `started` open, so its end is the whole group's.
+/// waiting child and its parent keep `started` open, so its end is the whole group's. The
+/// child opens `hold` for both, which waits for nobody, and ends at a line.
 pub const HOLD: &str = r#"
 if [ -f "$root/hold-on" ]; then
     word=$(cat "$root/hold-on")
     case " $* " in *" $word "*)
         rm "$root/hold-on"
         exec 3>"$root/started"
-        cat "$root/hold" &
+        head -n 1 <>"$root/hold" >/dev/null &
         echo held >&3
         wait ;;
     esac

@@ -86,7 +86,12 @@ async fn fetch(home: &Home, row: &Value) -> tempfile::TempDir {
             let value = reply.await.unwrap().value.unwrap();
             held.extend(STANDARD.decode(value["data"].as_str().unwrap()).unwrap());
             if held.len() as u64 == value["size"].as_u64().unwrap() {
-                fs::write(&to, &held).unwrap();
+                // A child writes it. One that another test forks could hold a writer of this
+                // process, and a program that is open for writing does not start (ETXTBSY).
+                let staged = tempfile::NamedTempFile::new().unwrap();
+                fs::write(staged.path(), &held).unwrap();
+                let copied = Command::new("cp").arg(staged.path()).arg(&to).status();
+                assert!(copied.unwrap().success());
                 let mode = value["mode"].as_u64().unwrap() as u32;
                 fs::set_permissions(&to, fs::Permissions::from_mode(mode)).unwrap();
                 break;

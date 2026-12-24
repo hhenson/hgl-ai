@@ -27,7 +27,9 @@ writes for an older bridge, is accepted and not read.
 
 One bridge serves from a data directory: it holds `bridge.lock` there, and a
 second one ends at once. The boot that it states is the machine's, so a restart
-of the program is not a new boot, and a stopped drain stays stopped.
+of the program is not a new boot, and a stopped drain stays stopped, also where the
+clock was set in between: a boot is known by its id, and by its time only where the
+host or the stored answer has no id.
 
 SIGTERM or SIGINT ends it with exit 0. Running turns are cut short, as by a
 crash, and the next start recovers them. It ends with an error, for its service
@@ -193,8 +195,8 @@ slow one delays no turn.
 
 ## The library
 
-`Bridge::start` takes the kit hub as `bridge.<host>`, the host boot and
-`Options`. `Bridge::serve` does the same until a stop. The kit reads the `[bridge]` table with `Options::load`.
+`Bridge::start` takes the kit hub as `bridge.<host>`, the host boot, its
+id (`way::boot_id`) and `Options`. `Bridge::serve` does the same until a stop. The kit reads the `[bridge]` table with `Options::load`.
 It names `host`, the `roles` program and `data_dir` for the local seat lock
 and activity. `adaptors`
 names the seat program of a runtime where it is not `seat-<runtime>`.
@@ -564,7 +566,7 @@ carries `idle` where the worker has nothing open (#3641): the turn sent no role
 event but `run` and `limit`, the document lists no ask, no note waits here, and
 the turn did not end the task. `idle.refused` has each build or test request that
 its service refused, by the relay or from the result, with the reason masked and
-cut (`redact.rs`, as in the other units). It is decided in the write that ends
+cut (the kit's `redact`). It is decided in the write that ends
 the turn, so a restart states the same end. A refused ask is not kept or sent
 again. No `idle` is stated where a role event may have gone out, or where the
 notes are not all known: the inbox is closed, or was just opened and has not
@@ -704,9 +706,8 @@ draft remains pending until its holder and sender support the same replay
 protocol. Upgrade a legacy holder before resuming that seat's replay.
 
 The contract tests use the kit command player and memory hub. The
-manifest names the note kinds and role events read by ID. The kit
-player only recognizes static filters (#2540). The tests check its
-diagnostics and exercise both the dynamic inbox and event recovery
+manifest names the note kinds and role events read by ID. The kit player
+gives notes to the inboxes that the bridge opens. The tests exercise both the dynamic inbox and event recovery
 under manifest read limits. `tests/contracts/workers.rs` runs one or two
 bridges with a scripted `roles` and seat adaptor. Live delivery order is
 tracked in #2538.
@@ -769,6 +770,24 @@ The coordinator's `note.report.v3`, its refusal of the ask, ends the wait at onc
 
 Where a turn's events need a sender's seat name, a note from no seat under an
 identity with a dot (per host) is named by its unit (`seat-ref.v1`).
+
+## Contract reads and the target of a reply
+
+A contract read (#2691) is the coordinator's `note.assign` to the designer's topic, whose
+ID is `note-` and its step. It reads the tree under the claim that a review and a sign-off
+take. Its done or blocked goes out with the turn's result, once, under the binding that
+took the note. The bridge fills `about` (task, pull request, head, step, and the note as
+`ask`) and refuses any other. A done of a turn that did not end clean is not sent. In any
+other turn a designer's done or blocked names no step and no ask.
+
+A `note.build` states no unit and no purpose, so the build's record has to be of the
+repository, head, unit, purpose, platform, CPU and host that its request names. That
+request has to be the one that the wait's row keeps: its draft until the builder or the
+tester takes it, and its task and scope, with the private `unit` and `host`, after that. An
+automatic test ends a wait only for a build that passed, from the host that the run names.
+One that was asked for again also needs the run that it took over from: a retry, one of the
+same event without a result in force; a `fresh` run, the one whose record commits it, with
+its ID, build and event.
 
 ## v2 tests
 

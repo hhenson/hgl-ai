@@ -70,7 +70,7 @@ impl Row {
     }
 }
 
-impl Dispatch {
+impl Handling<'_> {
     /// Keep the request of this failed turn, to send it again. False if the
     /// controller has to know of the turn instead. The caller saves the row.
     pub(super) async fn turn_again(

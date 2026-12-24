@@ -14,7 +14,7 @@ provides = [
   "evt.roles.limit.v2", "evt.roles.run.v2"
 ]
 # Roles receives whole notes. These kinds are used by the seat loop to
-# recognize answers and task closures by envelope (kit issue #2540).
+# recognize answers and task closures by envelope.
 consumes = [
   "note.build.v1", "note.test.v1", "note.answer.v1", "note.report.v1", "note.report.v2", "note.report.v3",
   "note.closed.v1", "note.landed.v1", "note.moved.v1",

@@ -114,6 +114,7 @@ fn dispatch() -> Dispatch {
         .unwrap(),
         bind_seconds: 30,
         tuning: Default::default(),
+        kept: Default::default(),
     }
 }
 
@@ -1877,6 +1878,8 @@ mod landing;
 mod late_state;
 #[path = "contracts/question.rs"]
 mod question;
+#[path = "contracts/reads.rs"]
+mod reads;
 #[path = "contracts/review.rs"]
 mod review;
 #[path = "contracts/room.rs"]

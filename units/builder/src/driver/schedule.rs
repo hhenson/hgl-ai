@@ -221,7 +221,6 @@ impl<'a> Schedule<'a> {
             st.reserved_bytes = Some(permit.reserved);
             st.cmake_jobs = (cmake < permit.jobs).then_some(cmake);
             spec.mem_bytes = permit.session_limit(spec.mem_bytes);
-            // Preparation can predate a lane's switch to serial steps.
             spec.track_profile = permit.track_profile;
             spec.slice = Some(permit.registration());
         }

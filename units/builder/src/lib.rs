@@ -10,6 +10,7 @@ pub mod client {
 pub mod config;
 pub mod container;
 pub mod driver;
+mod durable;
 pub mod exec;
 pub mod git;
 pub mod lan;
@@ -20,7 +21,6 @@ pub mod parse;
 pub mod placement;
 pub mod procs;
 pub mod recipe;
-pub mod redact;
 pub mod render;
 pub mod request;
 pub mod selection;
@@ -30,6 +30,7 @@ mod turn;
 pub mod waits;
 pub use build::ProtoError;
 pub use hgl_ai_kit::clock::parse_stamp;
+pub use hgl_ai_kit::redact;
 pub use recipe::{Need, ParserKind, Recipe, RecipeError, Step, StepTrigger};
 pub fn utc_now_stamp() -> String {
     hgl_ai_kit::clock::utc_stamp(chrono::Utc::now())

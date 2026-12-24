@@ -10,6 +10,7 @@ use tokio::sync::watch;
 enum For {
     Slot,
     Tree,
+    Inputs,
     Resume,
 }
 
@@ -19,7 +20,9 @@ pub(super) type Tree = Option<(String, u64)>;
 /// What a build asks for.
 enum Ask {
     Build(Tree),
-    /// The end of a drain, which nothing here gives.
+    /// The end of a build that replaces an input. Like the next, nothing here gives it.
+    Inputs,
+    /// The end of a drain.
     Resume,
     /// A place alone.
     #[cfg(test)]
@@ -46,7 +49,7 @@ impl Held {
         };
         let can_start = |ask: &Ask| match ask {
             Ask::Build(tree) => !self.trees.contains(tree),
-            Ask::Resume => false,
+            Ask::Inputs | Ask::Resume => false,
             #[cfg(test)]
             Ask::Slot => true,
         };
@@ -83,6 +86,8 @@ impl Held {
             let next = same.get_mut(tree).and_then(|line| line.next());
             order.extend(next.map(|(n, _)| (n, For::Tree)));
         }
+        let inputs = line(&|ask| matches!(ask, Ask::Inputs));
+        order.extend(inputs.into_iter().map(|(n, _)| (*n, For::Inputs)));
         let drained = line(&|ask| matches!(ask, Ask::Resume));
         order.extend(drained.into_iter().map(|(n, _)| (*n, For::Resume)));
         order
@@ -325,10 +330,15 @@ impl Worker {
             Some((repo, n)) => format!("{repo}#{n}"),
             None => "main".into(),
         };
-        let why = |what| match (what, self.lane.cfg.resources.concurrency.max(1)) {
+        // `input` is the build that replaces an input, if it waits for that.
+        let why = |what, input: &str| match (what, self.lane.cfg.resources.concurrency.max(1)) {
             (For::Resume, _) => format!(
                 "waits until {host} starts builds again: it is drained, and \
                  `hgl-ai build override resume {host} --reason TEXT` ends that"
+            ),
+            (For::Inputs, _) => format!(
+                "waits for build {input}, which replaces one of its inputs: \
+                 `hgl-ai build list` shows it"
             ),
             (For::Tree, _) => format!(
                 "waits for the checkout of {in_tree}, which another build has or gets first: \
@@ -365,20 +375,53 @@ impl Worker {
                             }
                         };
                         let asker = self.slots.ask(asked, turn, Ask::Resume);
-                        self.wait_for(h, &mut row, &asker, why, resumed).await?;
+                        self.wait_for(h, &mut row, &asker, |what| why(what, ""), resumed)
+                            .await?;
                         continue;
                     }
                     Some("handover" | "retired") => return Ok(None),
                     _ => bail!("unknown builder state"),
                 }
             }
+            // A producer needs the checkout and a slot too, so wait without them.
+            if row.doc.value["unit"] == "release"
+                && let Some(input) = self.replaced_input(h, &row.doc.value).await?
+            {
+                let mut updates = h.doc_watch(&key(&input)).await?;
+                let ended = async {
+                    loop {
+                        tokio::select! {
+                            () = stop.notified() => return Ok(()),
+                            row = updates.next() => {
+                                if !pending(&row.context("build stream ended")??.value) {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                };
+                let asker = self.slots.ask(asked, turn, Ask::Inputs);
+                let why = |what| why(what, &input);
+                self.wait_for(h, &mut row, &asker, why, ended).await?;
+                continue;
+            }
             // All the units of a landing use the same main tree. A build that waits for
             // it takes no place on the host.
             let asker = self.slots.ask(asked, turn, Ask::Build(tree.clone()));
             let taken = asker.taken(cancel);
-            let (tree, slot) = self.wait_for(h, &mut row, &asker, why, taken).await?;
+            let (tree, slot) = self
+                .wait_for(h, &mut row, &asker, |what| why(what, ""), taken)
+                .await?;
             if self.shutdown.is_cancelled() {
                 return Ok(None);
+            }
+            // An input can have been replaced while this waited, and its new build needs
+            // both of these.
+            if row.doc.value["unit"] == "release"
+                && self.replaced_input(h, &row.doc.value).await?.is_some()
+            {
+                drop((tree, slot));
+                continue;
             }
             self.settle(h, &mut row).await?;
             waits_no_more(&mut row.doc.value);

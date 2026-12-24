@@ -22,8 +22,133 @@ fn kept(f: &Fixture, key: &str) -> PathBuf {
     let note: Value = serde_json::from_slice(&fs::read(note).unwrap()).unwrap();
     assert_eq!(note["key"], key);
     assert!(!note["why"].as_str().unwrap().is_empty());
-    f.err(&["remove", key, "--salvage"], Value::Null, "gone");
+    assert_eq!(asked_again(f, key), gone);
     kept
+}
+
+/// The receipt that comes with the `gone` of a place that an earlier removal took. The error
+/// names the saved work too, for a service that records the text alone.
+fn asked_again(f: &Fixture, key: &str) -> Value {
+    let (code, mut v) = f.call(&["remove", key, "--salvage"], Value::Null);
+    assert_eq!(code, 1, "{v}");
+    let receipt = v.as_object_mut().unwrap();
+    assert_eq!(receipt.remove("code"), Some(json!("gone")));
+    let why = receipt.remove("error").unwrap();
+    let mut named = 0;
+    for path in [&v["salvage"], &v["rest"], &v["kept"]["dir"]] {
+        let Some(path) = path.as_str() else { continue };
+        let path = Path::new(path).strip_prefix(f.root.join("work"));
+        let path = path.unwrap().to_str().unwrap();
+        assert!(why.as_str().unwrap().contains(path), "{why}");
+        named += 1;
+    }
+    let none = why.as_str().unwrap().contains("saved no work");
+    assert_eq!(none, named == 0, "{why}");
+    v
+}
+
+/// The bridge stops after the removal and before it has the answer (hgl-ai#4950).
+fn unheard(f: &Fixture, key: &str) {
+    let mut cmd = f.command(&["remove", key, "--salvage"]);
+    let cmd = cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    assert!(cmd.status().unwrap().success());
+}
+
+#[test]
+fn a_lost_answer_is_told_again() {
+    const MAIN: &str = "host-a=demo";
+    for (key, whole) in [(KEY, false), (KEY, true), (MAIN, true)] {
+        let f = Fixture::new();
+        let main = json!({"kind":"main","repo":"demo","user":build()});
+        let (ask, user) = if key == MAIN {
+            (main, build())
+        } else {
+            (make(), turn("impl"))
+        };
+        let tree = dir(&f.ok(&["make"], ask.clone()));
+        fs::write(tree.join("src/draft"), "draft").unwrap();
+        if whole && key == KEY {
+            // No patch holds an ignored file.
+            fs::write(tree.join("src/.gitignore"), "ignored\n").unwrap();
+            fs::write(tree.join("src/ignored"), "ignored").unwrap();
+        }
+        f.free(key, user);
+        unheard(&f, key);
+        assert!(!tree.exists());
+        let told = asked_again(&f, key);
+        assert_eq!(told["key"], key);
+        assert!(told["freed_bytes"].is_u64(), "{told}");
+        let salvage = Path::new(told["salvage"].as_str().unwrap());
+        assert_eq!(salvage.is_dir(), whole);
+        let draft = match (whole, key) {
+            (false, _) => salvage.to_owned(),
+            (true, MAIN) => salvage.join("src/draft"),
+            (true, _) => salvage.join("demo#12/src/draft"),
+        };
+        assert!(fs::read_to_string(draft).unwrap().contains("draft"));
+        // A request at a task's end hears of no saved work, and changes no answer.
+        let (code, plain) = f.call(&["remove", key], Value::Null);
+        assert_eq!((code, &plain["code"]), (1, &json!("gone")));
+        assert!(plain.get("salvage").is_none(), "{plain}");
+        assert_eq!(asked_again(&f, key), told);
+        if key == KEY {
+            f.err(&["make"], ask, "removed");
+            continue;
+        }
+        // A stop just before the end leaves main's journal. What tells the answer holds no
+        // later main tree, and the next removal has its own.
+        let places = tree.parent().unwrap();
+        fs::copy(places.join(".gone-demo"), places.join(".removed-demo")).unwrap();
+        assert_eq!(asked_again(&f, key), told);
+        assert_eq!(f.ok(&["make"], ask)["reused"], false);
+        f.free(key, build());
+        let next = f.ok(&["remove", key], Value::Null);
+        assert!(next["salvage"].is_null(), "{next}");
+        assert_eq!(asked_again(&f, key), next);
+    }
+}
+
+/// Copies of files beside a clean checkout are saved work too.
+#[test]
+fn a_lost_answer_with_copies_alone_names_them() {
+    let f = Fixture::new();
+    let tree = dir(&f.ok(&["make"], make()));
+    fs::write(tree.join("measured.txt"), "42 ms").unwrap();
+    f.free(KEY, turn("impl"));
+    unheard(&f, KEY);
+    let told = asked_again(&f, KEY);
+    assert!(told["salvage"].is_null(), "{told}");
+    assert_eq!(told["kept"]["files"], json!(["demo#12/measured.txt"]));
+    let copy = dir(&told["kept"]).join("demo#12/measured.txt");
+    assert_eq!(fs::read_to_string(copy).unwrap(), "42 ms");
+}
+
+/// The bridge stops before the command: the retry is the first that asks tree. Its mark
+/// makes no removed place of one that was never there.
+#[test]
+fn a_place_that_was_never_there_is_not_gone() {
+    for key in [KEY, "host-a=demo"] {
+        for plain in [false, true] {
+            let f = Fixture::new();
+            if plain {
+                // Whoever ends a task needs no more than that no place is there.
+                f.err(&["remove", key], Value::Null, "gone");
+            }
+            for _ in 0..2 {
+                f.err(&["remove", key, "--salvage"], Value::Null, "no-place");
+            }
+            f.err(&["remove", key], Value::Null, "gone");
+            if key != KEY {
+                continue;
+            }
+            f.err(&["make"], make(), "removed");
+            // Once a later life had a place, its removal is told.
+            f.ok(&["make"], of(70));
+            f.free(KEY, turn("impl"));
+            let first = f.ok(&SALVAGE, Value::Null);
+            assert_eq!(asked_again(&f, KEY), first);
+        }
+    }
 }
 
 /// The issue was closed and opened again: the task goes on in a new place.
@@ -462,6 +587,12 @@ fn a_long_record_loses_no_saved_work() {
     assert_eq!(gone["kept"]["files"], json!(["demo#12/measured.txt"]));
     assert_eq!(gone["kept"]["left"].as_array().unwrap().len(), 800);
     assert!(gone.get("rest").is_none(), "the place was kept");
+    // Told again it names the same places, and fits in what the bridge reads of an answer.
+    let told = asked_again(&f, KEY);
+    assert!(told.to_string().len() < 64 << 10);
+    let mut short = gone.clone();
+    short["kept"] = json!({"dir":gone["kept"]["dir"]});
+    assert_eq!(told, short);
     let patch = Path::new(gone["salvage"].as_str().unwrap());
     let text = fs::read_to_string(patch).unwrap();
     let mut lines = text.lines();

@@ -284,7 +284,7 @@ impl Pass {
     }
 }
 
-impl Dispatch {
+impl Handling<'_> {
     /// What this event means for the passes. It comes before the event is
     /// folded into the row of its task, which shows if the issue is known.
     pub(super) async fn triage(&self, hub: &dyn Hub, m: &Message) -> Result<()> {

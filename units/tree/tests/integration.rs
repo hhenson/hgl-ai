@@ -86,16 +86,19 @@ impl Fixture {
             head,
         }
     }
-    fn call(&self, args: &[&str], request: Value) -> (i32, Value) {
+    fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(binary());
         cmd.env("HGL_AI_HOST_FILE", self.root.join("host.toml"))
             .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .arg("tree")
             .args(args)
-            .arg("--json")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .arg("--json");
+        cmd
+    }
+    fn call(&self, args: &[&str], request: Value) -> (i32, Value) {
+        let mut cmd = self.command(args);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         if !request.is_null() {
             cmd.args(["--request", "-"]).stdin(Stdio::piped());
         }
