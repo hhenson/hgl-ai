@@ -24,7 +24,7 @@ use crate::{
     list::{Cut, Entry, Next},
     proof::{self, Judged},
     redact::line,
-    reviews::{self, Closed},
+    reviews::{self, Closed, Review},
     run::{Proof, ProofState, Run, State, StepState},
     sources::{Landing, wrong},
     waits::{self, Asked, Cause, Ended, How, Note, Waits},
@@ -54,6 +54,8 @@ struct Missing {
     title: String,
     /// What the issue says beside its cause.
     body: String,
+    /// Nothing that an agent does brings it.
+    never: bool,
 }
 
 /// What became of an ended issue.
@@ -144,7 +146,7 @@ impl Preparer {
         }
 
         *step = "reviews";
-        let mut missing = self.unreviewed(&held.run).await?;
+        let mut missing = self.unreviewed(&held.run, &w.waits, &main).await?;
         let reviewed = missing.is_empty();
         *step = "proof";
         let mut next = None;
@@ -167,6 +169,7 @@ impl Preparer {
                 issue: Some(*number),
                 title: String::new(),
                 body: String::new(),
+                never: false,
             });
         }
 
@@ -196,32 +199,39 @@ impl Preparer {
                 continue;
             };
             let found = self.closer(repo, &main[at + 1..], issue, &ended, figures);
-            match found.await? {
+            let found = found.await?;
+            if cause.step == "reviews" && !matches!(found, Closer::Until(_)) {
+                // The landing has this one issue, so its cause stays until it is reviewed.
+                cause.ended = Some(Ended {
+                    how: How::Settled,
+                    ..ended.clone()
+                });
+                w.waits.causes.push(cause.clone());
+            }
+            match found {
                 Closer::At(n) => closer = closer.max(Some(at + 1 + n)),
                 Closer::Until(until) => {
                     earlier(&mut next, until);
                     w.waits.causes.push(cause);
                 }
-                Closer::Nothing if blocks => {}
+                Closer::Nothing if cause.step != "proof" => {}
                 Closer::Nothing => {
                     let row = proofs
                         .iter_mut()
                         .find(|p| cause.key == format!("proof:{}", p.platform));
-                    let wait = match row {
-                        Some(row) if row.status.is_none() => {
-                            // Closed with no change: the same commit is built again, unless
-                            // someone has begun that.
-                            if here.is_some() {
-                                self.anew(repo, &cut, row);
-                                missing.retain(|m| m.key != cause.key);
-                            }
-                            continue;
+                    if let Some(row) = row
+                        && row.status.is_none()
+                    {
+                        // Closed with no change: the same commit is built again, unless
+                        // someone has begun that.
+                        if here.is_some() {
+                            self.anew(repo, &cut, row);
+                            missing.retain(|m| m.key != cause.key);
                         }
-                        Some(_) => figures.status_wait,
-                        None => figures.landed_wait,
-                    };
-                    // What it asked for may still be on its way. Then it is asked for again.
-                    let until = parse_stamp(&ended.at).map(|at| at + wait);
+                        continue;
+                    }
+                    // The status may still be on its way. Then it is asked for again.
+                    let until = parse_stamp(&ended.at).map(|at| at + figures.status_wait);
                     match until.filter(|until| *until > self.now()) {
                         Some(until) => earlier(&mut next, until),
                         None => (cause.issue, cause.asked, cause.ended) = (None, None, None),
@@ -244,7 +254,9 @@ impl Preparer {
                     what: m.what.clone(),
                     issue: m.issue,
                     asked: None,
-                    ended: None,
+                    // One of a review that is known was closed, for all that is known here.
+                    ended: (m.step == "reviews" && m.issue.is_some())
+                        .then(|| self.ended(How::Settled)),
                 });
             }
         }
@@ -323,11 +335,22 @@ impl Preparer {
     }
 
     /// Each landing of the range that has no review.
-    async fn unreviewed(&self, run: &Run) -> Result<Vec<Missing>> {
+    async fn unreviewed(&self, run: &Run, waits: &Waits, main: &[Landing]) -> Result<Vec<Missing>> {
         let (hub, repo) = (self.hub.as_ref(), run.repo.as_str());
         let mut missing = Vec::new();
         for change in &run.changes {
-            if reviews::reviewed(hub, repo, change.pr, &change.commit).await? {
+            let landing = main.iter().find(|l| l.commit == change.commit);
+            let landing = landing.ok_or_else(|| wrong("a landing is not on the forge's main"))?;
+            let key = format!("review:{}", change.commit);
+            // It has no second one, also where the first is closed.
+            let issue = waits.reviews.get(&key).copied();
+            let review = reviews::review(hub, repo, change.pr, landing).await?;
+            if review == Review::Clean {
+                continue;
+            }
+            if let (Review::Findings(_, at), Some(issue)) = (&review, issue)
+                && reviews::mended(hub, repo, &run.changes, issue, *at).await?
+            {
                 continue;
             }
             let commit = short(&change.commit);
@@ -335,24 +358,45 @@ impl Preparer {
                 Some(pr) => format!("{repo}#{pr} ({commit})"),
                 None => format!("the commit {commit}, which has no pull request,"),
             };
+            let mut what = format!("{named} landed without a clean review of its head");
+            let (title, body) = match (&review, change.pr) {
+                (Review::Findings(head, _) | Review::Missing(head), Some(pr)) => {
+                    if matches!(review, Review::Findings(..)) {
+                        what.push_str(", and its newest receipt has findings");
+                    }
+                    let title = format!("review #{pr}, which landed without one");
+                    let body = format!(
+                        "Wanted: a reviewer's clean receipt for the head of #{pr} that landed, \
+                         {head}. It counts also after this issue is closed.\n\nWhere the review \
+                         finds something, send the receipt with the findings first. Then land \
+                         the change that mends them, reviewed as any other, with this issue as \
+                         its task: the two together stand for the clean receipt.\n\nNo other \
+                         issue is filed for this landing."
+                    );
+                    (title, body)
+                }
+                _ => {
+                    what.push_str(
+                        ", and no receipt can name that: only `override publish` passes it",
+                    );
+                    let title = format!("the landing {commit} can have no review");
+                    let body = "No agent can bring what is missing. Only the operator's `hgl-ai \
+                                release override publish` passes it, which asks the owner \
+                                without it. For their decision, read the change and say here \
+                                what you find. Then close this issue: no other is filed for \
+                                this landing."
+                        .to_owned();
+                    (title, body)
+                }
+            };
             missing.push(Missing {
-                key: format!("review:{}", change.commit),
+                never: !matches!(review, Review::Findings(..) | Review::Missing(_)),
+                key,
                 step: "reviews",
-                what: format!("{named} landed without a clean review of its head"),
-                issue: None,
-                title: match change.pr {
-                    Some(pr) => format!("review #{pr}, which landed without one"),
-                    None => format!("review the commit {commit}, which landed without one"),
-                },
-                body: match change.pr {
-                    Some(pr) => format!(
-                        "Wanted: a clean receipt for the head of #{pr} that landed. Where the \
-                         review finds something, land the change with this issue as its task."
-                    ),
-                    None => "No receipt can name it. Review it, and land what it needs, or its \
-                             revert and a pull request, with this issue as the task."
-                        .into(),
-                },
+                what,
+                issue,
+                title,
+                body,
             });
         }
         Ok(missing)
@@ -411,12 +455,15 @@ impl Preparer {
                              then built and tested again.",
                             logs(row)
                         ),
+                        never: false,
                     }),
                     _ => open.push(key),
                 }
                 continue;
             };
             let Some(statuses) = &statuses else {
+                // What it was at the last look is not what it is now.
+                row.state = ProofState::Open;
                 open.push(key);
                 continue;
             };
@@ -443,6 +490,7 @@ impl Preparer {
                             "Wanted: the commit status `{context}` with `success` on that commit. \
                              Where a change is needed, land it with this issue as its task."
                         ),
+                        never: false,
                     });
                 }
                 _ => {
@@ -490,7 +538,8 @@ impl Preparer {
         if let Some(at) = closed {
             return Ok(Closer::At(at));
         }
-        let Some(maybe) = maybe.filter(|_| ended.how != How::Unlabelled) else {
+        let known = matches!(ended.how, How::Unlabelled | How::Settled);
+        let Some(maybe) = maybe.filter(|_| !known) else {
             return Ok(Closer::Nothing);
         };
         let until = parse_stamp(&ended.at).map(|at| at + figures.landed_wait);
@@ -513,7 +562,8 @@ impl Preparer {
         let started = parse_stamp(&run.started_at).context("the run has no start")?;
         for at in 0..w.waits.causes.len() {
             let causes = w.waits.causes.iter();
-            let filed = causes.filter(|c| c.step != "blockers" && c.issue.is_some());
+            let open = |c: &&Cause| c.issue.is_some() && c.ended.is_none();
+            let filed = causes.filter(|c| c.step != "blockers").filter(open);
             let full = filed.count() >= figures.max_issues;
             let cause = &mut w.waits.causes[at];
             let Some(m) = missing.iter().find(|m| m.key == cause.key) else {
@@ -544,6 +594,9 @@ impl Preparer {
             };
             let number = issue::file(self.hub.as_ref(), &issue, figures.ask_wait).await?;
             w.waits.causes[at].issue = Some(number);
+            if m.step == "reviews" {
+                w.waits.reviews.insert(m.key.clone(), number);
+            }
             w.save(self.hub.as_ref()).await?;
         }
         Ok(())
@@ -664,6 +717,8 @@ impl Preparer {
             if cause.issue.is_some() && cause.issue == body["number"].as_u64() && counts {
                 told = true;
                 match &mut cause.ended {
+                    // It was opened again since.
+                    Some(ended) if ended.how == How::Settled => *ended = self.ended(how),
                     Some(ended) if ended.how != How::Closed => ended.how = how,
                     Some(_) => {}
                     None => cause.ended = Some(self.ended(how)),
@@ -717,10 +772,16 @@ fn words(run: &Run, m: &Missing, key: String) -> Asked {
     let commit = run.commit.as_deref().unwrap_or_default();
     let repo = &run.repo;
     let title = format!("Release {version}: {}", m.title);
+    let goes_on = match m.never {
+        true => "",
+        false => {
+            "The unit goes on by itself. Once what is missing is there, the release stays at \
+             that commit. "
+        }
+    };
     let body = format!(
         "The release unit prepares {repo} {version} at {commit}, and waits: {}.\n\n{}\n\n\
-         The unit goes on by itself. Once what is missing is there, the release stays at that \
-         commit. A landing that closes this issue is a change: the release is then cut there or \
+         {goes_on}A landing that closes this issue is a change: the release is then cut there or \
          later, and proven from the start. Closing it does not set the check aside. How it \
          stands: `hgl-ai release status`.\n",
         plain(&m.what),

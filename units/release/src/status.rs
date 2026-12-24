@@ -142,7 +142,11 @@ pub fn stalls(run: &Run, waits: &Waits, list: &List) -> Vec<Stall> {
                     let n = cause.issue.unwrap_or_default();
                     format!(" It is {}#{n}.", run.repo)
                 }
-                _ => issue_of(&cause.key).unwrap_or_default(),
+                // It may be closed, and it has no second one.
+                _ => {
+                    let n = cause.issue.unwrap_or_default();
+                    format!(" Its issue is {}#{n}.", run.repo)
+                }
             };
             let what = format!(
                 "{}.{issue} The command asks the owner without it.",

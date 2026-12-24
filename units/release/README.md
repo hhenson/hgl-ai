@@ -73,7 +73,7 @@ Once the needs are there, all three are looked at together, at each event and ev
 | Step | Holds when |
 | --- | --- |
 | `proof` | On each platform of `gate.REPO` and each that the list adds, a release build of the cut and its whole tests passed. The unit asks for the build; the tester runs the tests by itself. Where the list names a commit status in its place, the cut has it with `success`, set by a login of `status_by` |
-| `reviews` | Each landing since the last release landed on its review, or the newest receipt for the head that landed is clean. A landing without a pull request cannot have one. A first release has no such range |
+| `reviews` | Each landing since the last release landed on its review, or the newest receipt for the head that landed is clean, or a later landing mended what that receipt found. A first release has no such range |
 | `blockers` | No issue of the repository is open with the label `release-blocker`, nor one with the label `bug` whose title starts with `P1` or `[P1]` |
 
 - **What is built** is the unit `repository`, for hgl-ai too: its units come with hgl-ai#4358.
@@ -88,7 +88,13 @@ Once the needs are there, all three are looked at together, at each event and ev
   run* gets none, but its command in `status`.
 - **The same cut goes on** when what was missing is there, when a blocker loses its label, or
   when an issue is closed with no change. Closing one sets no check aside: a failed build is
-  made again, and what is still missing later gets another issue.
+  made again, and a commit status that is still missing after `status_wait` gets another issue.
+- **A landing without a review has one issue** in a run, also once that is closed. A clean
+  receipt for its head passes it. So does a receipt with findings and then a landing with that
+  issue as its task, which is reviewed as any other. The head is the lander's, or without its
+  word, as of a landing from before the unit kept its rows, the merge's second parent. A
+  landing with no pull request, or with neither, can have no receipt: its issue and `status`
+  say that only `override publish` passes it.
 - **A new cut** comes when a landing after the cut closed the issue, which is the landing's
   task. It is at that landing, or with a version file at the first one from there that has the
   version whole; if there is none, an issue asks for the version. Everything is proven anew.
@@ -100,8 +106,7 @@ Once the needs are there, all three are looked at together, at each event and ev
 The hub keeps events for 14 days, so the unit keeps what it needs of them in documents of its
 own, which no other unit reads: `doc.release.landing.REPO.PR`, what a pull request landed as
 and the newest receipt of each head; and `doc.release.waits.REPO`, the causes of the run with
-their issues. A landing from before the unit kept them counts as not reviewed. The start of a
-run takes away the rows of what is out.
+their issues. The start of a run takes away the rows of what is out.
 
 ### Settings
 

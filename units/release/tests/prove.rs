@@ -142,6 +142,12 @@ impl Case {
         self.fleet.asked.lock().unwrap().len()
     }
 
+    /// Those of them that are about a review.
+    fn reviews(&self) -> Vec<String> {
+        let filed = self.filed().into_iter();
+        filed.filter(|title| title.contains("review")).collect()
+    }
+
     /// The titles of the issues that were filed.
     fn filed(&self) -> Vec<String> {
         let all = self.bench.issues.all();
@@ -444,6 +450,32 @@ async fn a_commit_status_counts_by_who_set_it_and_is_asked_for_when_it_is_late()
     assert_eq!(states(&case.all_pass().await), DONE);
 }
 
+/// A status that cannot be read now is not what it was at the last look.
+#[tokio::test]
+async fn a_commit_status_that_cannot_be_read_is_not_passed() {
+    let case = unreviewed().await;
+    let run = case.all_pass().await;
+    assert_eq!(states(&run), ["done", "open", "done"]);
+    let commit = run["commit"].as_str().unwrap().to_owned();
+    // It fails since, and the last receipt comes while the forge does not answer.
+    case.windows(&commit, "failure", "windows-check");
+    case.bench.board.lock().unwrap().no_statuses = true;
+    case.receipt(receipt(4, &head(4), "clean")).await;
+    let run = case.look().await;
+    assert_eq!(states(&run), ["open", "done", "done"]);
+    assert_eq!(row(&run, "windows-x86_64")["state"], "open");
+    let text = case.status().await;
+    assert!(
+        text.contains("commit statuses of the cut are not known"),
+        "{text}"
+    );
+    case.bench.board.lock().unwrap().no_statuses = false;
+    let run = case.look().await;
+    assert_eq!(row(&run, "windows-x86_64")["state"], "failed");
+    case.windows(&commit, "success", "windows-check");
+    assert_eq!(states(&case.look().await), DONE);
+}
+
 /// hgl-ai#3802: the failing check on Windows files its own issue, which is then the one.
 #[tokio::test]
 async fn a_failed_commit_status_with_a_p1_of_its_own_gets_no_second_issue() {
@@ -644,21 +676,140 @@ async fn an_older_receipt_does_not_take_the_place_of_a_newer_one() {
     assert_eq!(states(&case.prepare().await)[1], "open");
 }
 
-/// A landing with no pull request has no head that a receipt could name.
+/// One from before the unit kept its rows: the lander said nothing of it here. The merge has
+/// the head, so a receipt can still name it.
 #[tokio::test]
-async fn a_landing_without_a_pull_request_is_not_reviewed() {
+async fn a_landing_from_before_the_rows_is_passed_by_a_receipt() {
     let case = Case::new().await;
-    case.bench.world.land("hgraph", "By hand", &[]);
+    case.bench.world.land("hgraph", "Older (#4)", &[]);
+    case.bench.world.merged("hgraph", &head(4));
     let run = case.prepare().await;
     assert_eq!(states(&run)[1], "open");
-    assert!(case.filed()[0].contains("review the commit"));
-    // Its issue is closed with no change: that is no review, and it is asked for again.
+    assert_eq!(
+        case.filed(),
+        ["Release 0.9.42: review #4, which landed without one"]
+    );
+    let body = case.bench.issues.all()[0]["body"].to_string();
+    assert!(body.contains(&head(4)), "{body}");
+    // Closing it is no review, and there is no second one, however long that takes.
     case.close(800).await;
     case.look().await;
-    assert_eq!(case.filed().len(), 1);
-    case.bench.clock.advance(Duration::minutes(15));
-    case.look().await;
-    assert_eq!(case.filed().len(), 2);
+    case.bench.clock.advance(Duration::days(1));
+    assert_eq!(states(&case.look().await)[1], "open");
+    case.receipt(receipt(4, &head(5), "clean")).await;
+    assert_eq!(states(&case.look().await)[1], "open");
+    let text = case.status().await;
+    assert!(text.contains("Its issue is hgraph#800"), "{text}");
+    case.receipt(receipt(4, &head(4), "clean")).await;
+    assert_eq!(states(&case.look().await)[1], "done");
+    assert_eq!(states(&case.all_pass().await), DONE);
+    assert_eq!(case.reviews().len(), 1);
+}
+
+/// With no pull request, or no head that is known, no receipt can name what landed. The issue
+/// and `status` say what passes it, once.
+#[tokio::test]
+async fn a_landing_that_no_receipt_can_name_is_passed_by_the_override_only() {
+    for subject in ["By hand", "Squashed (#4)"] {
+        let case = Case::new().await;
+        case.bench.world.land("hgraph", subject, &[]);
+        assert_eq!(states(&case.prepare().await)[1], "open");
+        assert!(case.filed()[0].ends_with("can have no review"));
+        let body = case.bench.issues.all()[0]["body"].to_string();
+        assert!(
+            body.contains("Only the operator's `hgl-ai release override publish`")
+                && !body.contains("goes on by itself"),
+            "{body}"
+        );
+        case.receipt(receipt(4, &head(4), "clean")).await;
+        case.close(800).await;
+        for _ in 0..2 {
+            assert_eq!(states(&case.look().await)[1], "open");
+            case.bench.clock.advance(Duration::days(1));
+        }
+        assert_eq!(case.reviews().len(), 1);
+        let text = case.status().await;
+        let command = format!(
+            "override publish hgraph {} --reason",
+            case.bench.run("hgraph").await["commit"].as_str().unwrap()
+        );
+        assert!(
+            text.contains("only `override publish` passes it. Its issue is hgraph#800")
+                && text.contains(&command),
+            "{text}"
+        );
+    }
+}
+
+/// #4 landed without a review, and its issue is 800.
+async fn unreviewed() -> Case {
+    let case = Case::new().await;
+    case.bench.world.land("hgraph", "Change (#4)", &[]);
+    case.bench.world.merged("hgraph", &head(4));
+    case.prepare().await;
+    assert_eq!(case.reviews().len(), 1);
+    case
+}
+
+/// The review finds something: the landing that mends it, with the issue as its task, stands
+/// with that receipt for the clean one.
+#[tokio::test]
+async fn what_a_review_found_is_mended_by_a_landing_that_closes_its_issue() {
+    let case = unreviewed().await;
+    case.receipt(receipt(4, &head(4), "findings")).await;
+    assert_eq!(states(&case.look().await)[1], "open");
+    assert!(
+        case.status()
+            .await
+            .contains("its newest receipt has findings")
+    );
+    let mend = case.fix(5, Some(800)).await;
+    case.close(800).await;
+    case.bench.clock.advance(Duration::minutes(1));
+    let run = case.look().await;
+    assert_eq!(run["commit"], json!(mend));
+    assert_eq!(states(&run)[1], "done");
+    assert_eq!(states(&case.all_pass().await), DONE);
+    assert_eq!(case.reviews().len(), 1);
+    // A later receipt that finds more is not mended by an earlier landing.
+    case.receipt(receipt(4, &head(4), "findings")).await;
+    case.bench
+        .change("hgraph", |run| {
+            let steps = run["steps"].as_array_mut().unwrap();
+            let reviews = steps.iter_mut().find(|s| s["name"] == "reviews");
+            reviews.unwrap()["state"] = json!("open");
+        })
+        .await;
+    assert_eq!(states(&case.look().await)[1], "open");
+    // It has its issue, which another landing can close.
+    assert_eq!(case.reviews().len(), 1);
+    let more = case.fix(6, Some(800)).await;
+    let run = case.look().await;
+    assert_eq!(run["commit"], json!(more));
+    assert_eq!(states(&run)[1], "done");
+}
+
+/// A landing alone, with no review that found something, stands for none. The cut moves once
+/// for it, and not for each landing after it.
+#[tokio::test]
+async fn a_landing_that_closes_the_issue_without_a_review_does_not_pass_it() {
+    let case = unreviewed().await;
+    let mend = case.fix(5, Some(800)).await;
+    case.close(800).await;
+    case.bench.clock.advance(Duration::minutes(1));
+    let run = case.look().await;
+    assert_eq!(run["commit"], json!(mend));
+    assert_eq!(states(&run)[1], "open");
+    case.bench.world.land("hgraph", "By hand", &[]);
+    case.bench.clock.advance(Duration::days(1));
+    assert_eq!(case.look().await["commit"], json!(mend));
+    // The review came after it, so it mended nothing that was found.
+    case.receipt(receipt(4, &head(4), "findings")).await;
+    assert_eq!(states(&case.look().await)[1], "open");
+    case.receipt(receipt(4, &head(4), "clean")).await;
+    let run = case.look().await;
+    assert_eq!((states(&run)[1], &run["commit"]), ("done", &json!(mend)));
+    assert_eq!(case.reviews().len(), 1);
 }
 
 #[tokio::test]

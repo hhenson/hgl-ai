@@ -27,6 +27,10 @@ pub struct Waits {
     pub causes: Vec<Cause>,
     /// How many issues each cause has had, by its key.
     pub filed: BTreeMap<String, u64>,
+    /// The issue of each landing that had no review, by the key of its cause. It has no
+    /// second one, whatever becomes of the first.
+    #[serde(default)]
+    pub reviews: BTreeMap<String, u64>,
     pub notes: Vec<Note>,
 }
 
@@ -69,6 +73,9 @@ pub enum How {
     Unlabelled,
     /// It is not in the forge's answer, and no event has said why yet.
     Gone,
+    /// Of a review, which has no second issue: its closing was looked into. From then on
+    /// only a landing that closed it by the lander's word is a change.
+    Settled,
 }
 
 /// What only a person can put right, such as a setting.
