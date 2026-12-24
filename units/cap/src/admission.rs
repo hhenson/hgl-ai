@@ -51,7 +51,7 @@ pub struct Settings {
     pub start_percent: u32,
     /// How long a waiting cap keeps later ones from starting; zero: not at all.
     pub block_for: Duration,
-    /// Time between two checks of a waiting cap.
+    /// Time between two checks of a waiting cap, at most: it also checks before each line.
     pub recheck: Duration,
     /// How often a waiting cap says what it waits for.
     pub report_every: Duration,
@@ -63,7 +63,7 @@ pub struct Settings {
 impl Settings {
     /// What must be available for a cap of this size to start.
     fn needs(&self, bytes: u64) -> u64 {
-        let start = u128::from(bytes) * u128::from(self.start_percent) / 100;
+        let start = (u128::from(bytes) * u128::from(self.start_percent)).div_ceil(100);
         self.reserve
             .saturating_add(u64::try_from(start).unwrap_or(u64::MAX))
     }
@@ -72,10 +72,25 @@ impl Settings {
     fn needed(&self, bytes: u64) -> String {
         format!(
             "{} available ({} cap.reserve_gib and {}% cap.start_percent)",
-            format_size(self.needs(bytes)),
+            tenths(self.needs(bytes), true),
             format_size(self.reserve),
             self.start_percent
         )
+    }
+}
+
+/// `bytes` with at most one decimal, rounded up or down. With what is needed rounded up
+/// and what there is rounded down, a message never shows a shortfall as two equal sizes.
+fn tenths(bytes: u64, up: bool) -> String {
+    let units = [(50, "P"), (40, "T"), (30, "G"), (20, "M"), (10, "K")];
+    let Some((shift, unit)) = units.into_iter().find(|(shift, _)| bytes >> shift != 0) else {
+        return bytes.to_string();
+    };
+    let (ten, one) = (u128::from(bytes) * 10, 1u128 << shift);
+    let n = if up { ten.div_ceil(one) } else { ten / one };
+    match n % 10 {
+        0 => format!("{}{unit}", n / 10),
+        tenth => format!("{}.{tenth}{unit}", n / 10),
     }
 }
 
@@ -209,12 +224,13 @@ impl<F: FnMut(String)> Waiting<F> {
     /// Whether to say it now. Another cap's check takes milliseconds: worth a line only if
     /// it lasts.
     fn due(&self, now: u64, busy: bool, every: Duration) -> bool {
-        let last = match self.said {
-            None if !busy => return true,
-            None => self.start,
-            Some(at) => at,
-        };
-        now.saturating_sub(last) >= every.as_millis() as u64
+        (self.said.is_none() && !busy) || self.left(now, every).is_zero()
+    }
+
+    /// Time until the next line, counted from the last one or else from the start.
+    fn left(&self, now: u64, every: Duration) -> Duration {
+        let since = now.saturating_sub(self.said.unwrap_or(self.start));
+        Duration::from_millis((every.as_millis() as u64).saturating_sub(since))
     }
 
     fn say(&mut self, now: u64, why: &str, settings: &Settings) {
@@ -434,7 +450,7 @@ impl Host {
                 let total = format_size(settings.total);
                 Some(format!("all caps together have {total} (cap.total_gib)"))
             } else if settings.needs(bytes) > self.ram {
-                let (needed, ram) = (settings.needed(bytes), format_size(self.ram));
+                let (needed, ram) = (settings.needed(bytes), tenths(self.ram, false));
                 Some(format!("it needs {needed} and the host has {ram}"))
             } else {
                 None
@@ -447,6 +463,9 @@ impl Host {
             }
             let why = match self.check(entry)? {
                 Ok(share) => {
+                    // Whoever reads the last line may be slow, and must not keep this cap
+                    // in the queue, where it holds up later ones.
+                    drop(queued.take());
                     self.go_on()?;
                     waiting.over((self.now)(), "the host has room");
                     return Ok(share);
@@ -467,7 +486,15 @@ impl Host {
             if waiting.due(now, busy, settings.report_every) {
                 waiting.say(now, &self.explain(&entry, &why, now), &settings);
             }
-            self.rest(if busy { crate::POLL } else { settings.recheck })?;
+            let pause = if busy {
+                crate::POLL
+            } else {
+                // A line that is due before the next check brings the check forward, so
+                // that it says what holds then.
+                let left = waiting.left(now, settings.report_every);
+                settings.recheck.min(left.max(crate::POLL))
+            };
+            self.rest(pause)?;
         }
     }
 
@@ -530,9 +557,10 @@ impl Host {
                 )
             }
             Wait::Memory(available) => format!(
-                "a cap of {size} needs {} and the host has {}",
+                "a cap of {} needs {} and the host has {}",
+                tenths(me.bytes, true),
                 settings.needed(me.bytes),
-                format_size(*available),
+                tenths(*available, false),
             ),
         }
     }
@@ -839,11 +867,93 @@ mod tests {
         let mut said = Vec::new();
         let _first = host.admit(40 * G, |l| said.push(l)).unwrap();
         assert!(
-            said[0].contains("a cap of 40G needs 30G available (20G cap.reserve_gib and 25% cap.start_percent) and the host has 30G"),
+            said[0].contains("a cap of 40G needs 30G available (20G cap.reserve_gib and 25% cap.start_percent) and the host has 29.9G"),
             "{said:?}"
         );
         // What the first may still take is not held back.
         let _second = lab.never().admit(30 * G, silent).unwrap();
+    }
+
+    #[test]
+    fn a_shortfall_shows_in_the_message_and_a_part_of_a_byte_counts() {
+        let lab = Lab::new();
+        let refused = |bytes, available| {
+            lab.available.set(available);
+            let refused = lab.never().admit_now(bytes, silent);
+            refused.unwrap_err().to_string()
+        };
+        let said = refused(40 * G, 59 * G / 2);
+        assert!(
+            said.starts_with("a cap of 40G needs 30G available ")
+                && said.contains(" and the host has 29.5G;"),
+            "{said}"
+        );
+        // A quarter of this is 10 GiB and a quarter of a byte.
+        assert_eq!(SETTINGS.needs(40 * G + 1), 30 * G + 1);
+        let said = refused(40 * G + 1, 30 * G);
+        assert!(
+            said.starts_with("a cap of 40.1G needs 30.1G available ")
+                && said.contains(" and the host has 30G;"),
+            "{said}"
+        );
+        lab.available.set(30 * G + 1);
+        lab.never().admit(40 * G + 1, silent).unwrap();
+        assert_eq!(tenths(1023, true), "1023");
+        assert_eq!(tenths(G - 1, false), "1023.9M");
+        assert_eq!(tenths(G - 1, true), "1024M");
+        assert_eq!(tenths(u64::MAX, false), "16383.9P");
+    }
+
+    #[test]
+    fn a_waiting_cap_reports_on_time_when_checks_are_further_apart() {
+        let lab = Lab::new();
+        let first = lab.never().admit(70 * G, silent).unwrap();
+        let first = RefCell::new(Some(first));
+        let host = lab.host(move |n| {
+            assert!(n <= 3);
+            if n == 3 {
+                first.borrow_mut().take();
+            }
+        });
+        host.settings.set(Settings {
+            recheck: Duration::from_secs(300),
+            ..SETTINGS
+        });
+        let mut said = Vec::new();
+        host.admit(10 * G, |line| said.push(line)).unwrap();
+        assert_eq!(said.len(), 4, "{said:?}");
+        for (line, waited) in said.iter().zip(["0s", "1m", "2m"]) {
+            assert!(
+                line.starts_with(&format!("waiting for memory for {waited}: ")),
+                "{said:?}"
+            );
+        }
+        assert!(said[3].contains("; waited 3m, "), "{said:?}");
+    }
+
+    #[test]
+    fn an_admitted_cap_leaves_the_queue_before_it_says_so() {
+        let lab = Lab::new();
+        let first = lab.never().admit(70 * G, silent).unwrap();
+        let first = RefCell::new(Some(first));
+        let host = lab.host(move |n| {
+            assert_eq!(n, 1);
+            first.borrow_mut().take();
+        });
+        let mut later = None;
+        let _second = host
+            .admit(10 * G, |line| {
+                if line.starts_with("the host has room") {
+                    let entries = lab.never().entries().unwrap();
+                    assert!(entries.iter().all(|e| e.running), "{entries:?}");
+                    // The clock stands still, so the later one asks after the second.
+                    lab.now.set(lab.now.get() + 1);
+                    later = Some(lab.never().admit(10 * G, silent).unwrap());
+                }
+            })
+            .unwrap();
+        assert!(later.is_some());
+        assert_eq!(lab.never().entries().unwrap().len(), 2);
     }
 
     #[test]
@@ -870,7 +980,7 @@ mod tests {
         assert_eq!(said.len(), 4, "{said:?}");
         assert!(said[0].contains("of 70G (cap.total_gib)"), "{said:?}");
         assert!(said[0].contains("recheck 2s"), "{said:?}");
-        for (line, waited) in said[1..3].iter().zip(["20s", "34s"]) {
+        for (line, waited) in said[1..3].iter().zip(["14s", "28s"]) {
             assert!(line.contains(&format!("for {waited}: ")), "{said:?}");
             assert!(line.contains("of 80G (cap.total_gib)"), "{said:?}");
             assert!(line.contains("recheck 7s, report_every 14s"), "{said:?}");
