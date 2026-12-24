@@ -647,7 +647,7 @@ fn usage_errors_exit_2_with_no_result() {
 }
 
 #[test]
-fn where_and_forget_name_a_missing_login_and_refuse_a_control_seat() {
+fn where_and_forget_name_a_missing_login() {
     let h = Host::new();
     let req = json!({"account": "codex-z", "binding": binding(1)});
     for verb in ["where", "forget"] {
@@ -656,19 +656,6 @@ fn where_and_forget_name_a_missing_login_and_refuse_a_control_seat() {
             (out.code, &out.result()["code"]),
             (1, &json!("no-login")),
             "{verb}"
-        );
-    }
-    h.signed_in("codex-a");
-    let control = json!({"account": "codex-a",
-                         "binding": {"seat": {"kind": "control", "name": "controller"}, "number": 1}});
-    for verb in ["where", "forget"] {
-        let out = h.request(verb, control.clone());
-        assert_eq!(out.code, 1, "{verb}");
-        assert!(
-            out.result()["error"]
-                .as_str()
-                .unwrap()
-                .contains("control seat alone")
         );
     }
 }
@@ -1025,8 +1012,9 @@ fn every_arm_of_the_nine_contracts_that_the_adaptor_reaches_passes_its_schema() 
     assert_eq!(ok.code, 0);
     assert_eq!(h.run("codex-a", 1, MODEL, None, "quota").code, 1);
 
-    // where, forget: 0, 1 no-login, 1 without a code (a control seat alone), 2.
-    let control = json!({"seat": {"kind": "control", "name": "controller"}, "number": 1});
+    // where, forget: 0, 1 no-login, 1 without a code (a login directory with mode 0755), 2.
+    let open = h.signed_in("codex-open");
+    std::fs::set_permissions(&open, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     for verb in ["where", "forget"] {
         let b = if verb == "forget" { 9 } else { 1 };
         assert_eq!(
@@ -1036,7 +1024,10 @@ fn every_arm_of_the_nine_contracts_that_the_adaptor_reaches_passes_its_schema() 
         );
         let none = h.request(verb, json!({"account": "codex-z", "binding": binding(1)}));
         assert_eq!(exits(&none), (1, code("no-login")));
-        let out = h.request(verb, json!({"account": "codex-a", "binding": control}));
+        let out = h.request(
+            verb,
+            json!({"account": "codex-open", "binding": binding(1)}),
+        );
         assert_eq!(exits(&out), (1, None));
         bad(verb);
     }

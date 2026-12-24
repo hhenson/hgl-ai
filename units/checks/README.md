@@ -36,8 +36,9 @@ error in the integration tests would land (hgl-ai#4320).
 and in no other file (hgl-ai#4348). Every other literal there is a finding.
 
 A new `oneOf` that only rules out values with a new field passes, where no caller of the
-schema can have known that field. A link under `contracts/`, or a changed file without the
-schema suffix that a schema refers to, leaves that open, so there it is `stricter`.
+schema can have known that field. That stays open, and the `oneOf` is `stricter`, where there
+is a link under `contracts/`, or where a file without the schema suffix that a schema refers
+to gains a reference that leads to the changed schema.
 
 `one-area.tsv` lists paths that may change together across areas. A change under
 `recipes/` may include its pin tests and builder recipe examples. The `contracts`

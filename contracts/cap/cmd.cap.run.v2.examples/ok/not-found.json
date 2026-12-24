@@ -1,0 +1,10 @@
+{
+  "args": [
+    "512MiB",
+    "--",
+    "nosuch"
+  ],
+  "exit": 127,
+  "lines": [],
+  "error": "hgl-ai cap: nosuch: command not found"
+}
