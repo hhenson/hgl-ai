@@ -162,6 +162,11 @@ and the error of a stopped command names the values in force.
 Once the command itself has exited, its result is lost only when at least eight counts
 in a row were incomplete and 15 s have passed since the exit or the last complete count.
 
+A process list that fails is an error, never an empty list, and sends no signal of its
+own. While a session drains it is read again for up to 2 s. If the last list fails, so
+that it cannot show the processes gone, the wait for the command is an error. So it is
+when a process of the session is still there 2 s after KILL.
+
 Run `sh ci/v3-gate.sh cap` from the repository root. The integration tier
 checks actual stderr against the schema, releases a blocked child after its
 warnings, checks tree shutdown and tries forbidden writes. Scope tests require

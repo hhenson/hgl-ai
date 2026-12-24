@@ -118,7 +118,7 @@ struct Lane {
     mirrored: Option<String>,
     /// The `main`s that Forge has told of.
     mains: follow::Mains,
-    /// A refusal of this round waits until all of them are read.
+    /// They are not all read. The next round reads on at once.
     unread: bool,
     /// The last settings that could be read serve the repository.
     served: bool,
@@ -165,6 +165,9 @@ fn older_main(main: &str, newer: &str) -> String {
     )
 }
 
+/// Line 1 while a merge that Forge has told of can still be unread (#4815).
+const UNREAD: &str = "the merges that Forge has told of are still read: the change is judged \
+                      against main once they are";
 /// Line 1 until the forge has read the risk again for the attempt.
 const UNPROVEN: &str = "the forge is to read the risk again for the landing";
 /// Line 1 while no attempt can start. The reason can be another at each look, so the
@@ -1213,8 +1216,13 @@ impl Lander {
             (Some(why), Some(merge)) => Some(beside(&why, &merge)),
             (why, merge) => why.or(merge),
         };
+        // The asks wait for it, whatever else is wrong. Each round reads on, so this ends.
+        if lane.unread {
+            self.note(&lane.repo, trouble.clone());
+            return Ok((true, trouble));
+        }
         // After an error the rest is read at the next look.
-        let more = (more || lane.unread) && trouble.is_none();
+        let more = more && trouble.is_none();
         if more {
             // `keep` runs the next round at once and does not say that this one was well.
             self.note(&lane.repo, None);
@@ -1403,6 +1411,7 @@ impl Lander {
         };
         let read = lane.mains.read(self.hub.as_ref(), &lane.repo, &self.mended);
         Box::pin(read).await?;
+        lane.unread |= !lane.mains.whole();
         let said = asked.as_ref().map_err(String::as_str);
         let judged = self.judge(lane, s, ask, said, &view, task).await?;
         Ok((asked, view, judged))
@@ -1420,18 +1429,23 @@ impl Lander {
             return Ok(None);
         }
         let main = judged.main.as_deref().context("missing main")?;
-        let read = lane.mains.read(self.hub.as_ref(), &lane.repo, &self.mended);
-        Box::pin(read).await?;
-        if !lane.mains.whole() {
-            lane.unread = true;
-            let why = "the merges that Forge has told of are still read: the change is judged \
-                       against main once they are";
-            return Ok(Some(why.into()));
+        loop {
+            let read = lane.mains.read(self.hub.as_ref(), &lane.repo, &self.mended);
+            Box::pin(read).await?;
+            if !lane.mains.whole() {
+                lane.unread = true;
+                return Ok(Some(UNREAD.into()));
+            }
+            let remotes = lane.remotes.as_ref().context("no Git remotes")?;
+            let known = lane.known_mains();
+            if let Some(newer) = remotes.newer_main(main, &ask.head, &known).await? {
+                return Ok(Some(older_main(main, &newer)));
+            }
+            // What came during the read or the comparison is read too.
+            if self.newest().await? <= lane.mains.through() {
+                return Ok(None);
+            }
         }
-        let remotes = lane.remotes.as_ref().context("no Git remotes")?;
-        let known = lane.known_mains();
-        let newer = remotes.newer_main(main, &ask.head, &known).await?;
-        Ok(newer.map(|newer| older_main(main, &newer)))
     }
 
     async fn consider(
@@ -1664,6 +1678,11 @@ impl Lander {
             if let Some(newer) = remotes.newer_main(&main, &ask.head, &known).await? {
                 let why = older_main(&main, &newer);
                 j.standing.take::<()>(1, Err(on(1, why)));
+                return Ok(j);
+            }
+            // Nor is a gate asked for or a merge staged on one that can be older.
+            if !lane.mains.whole() {
+                j.standing.take::<()>(1, Err(on(1, UNREAD)));
                 return Ok(j);
             }
         }

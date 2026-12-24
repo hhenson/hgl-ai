@@ -30,7 +30,7 @@ const MAINS: usize = 32;
 const TOLD: usize = 256;
 
 /// How many events one look at a served repository reads, so that the first one,
-/// from the start of EVT, holds up no landing.
+/// from the start of EVT, outlasts no lease. Nothing lands before all are read.
 const STEPS: usize = 1000;
 
 /// Whose merges are recorded.
@@ -501,6 +501,11 @@ impl Mains {
         let told = self.told.iter().filter(|(_, id, _)| !self.skips.has(id));
         let told = told.map(|(.., main)| main.as_str());
         self.recorded.iter().map(String::as_str).chain(told)
+    }
+
+    /// The place up to which it was read.
+    pub(crate) fn through(&self) -> u64 {
+        self.through
     }
 
     /// Whether the last [Self::read] came to the end of EVT.

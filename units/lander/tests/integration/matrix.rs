@@ -689,7 +689,7 @@ async fn on_main(rig: &mut Rig, main: &str, head: &str) -> Result<()> {
     Ok(())
 }
 
-/// A change of `demo` whose head merged a newer `main`, on which `next` landed by `by`.
+/// A change of `demo` whose head merged a newer `main`, on which `unit` landed by `by`.
 struct Newer {
     rig: Rig,
     old: String,
@@ -697,11 +697,11 @@ struct Newer {
     main: String,
 }
 
-async fn newer(by: CommitIdentity, squashed: bool) -> Result<Newer> {
+async fn newer(by: CommitIdentity, squashed: bool, unit: &str) -> Result<Newer> {
     let mut rig = rig(&["units/demo/src/a"]).await?;
     let ws = rig.primary.clone();
     let (old, own) = (rig.staged.main.clone(), rig.staged.head.clone());
-    let next = with_text(&ws, &old, "units/next/src/a", "3\n").await?;
+    let next = with_text(&ws, &old, &format!("units/{unit}/src/c"), "3\n").await?;
     let tree = ws.tree_of(&next).await?;
     let parents = [old.as_str(), &next];
     let parents = &parents[..if squashed { 1 } else { 2 }];
@@ -733,7 +733,7 @@ async fn a_head_with_a_newer_main_than_the_one_read_waits_for_that_main() -> Res
             old,
             next,
             main,
-        } = newer(by, squashed).await?;
+        } = newer(by, squashed, "next").await?;
         // The forge does not show it at first.
         let (fleet, hub) = set_up(rig, &rows(""), Work::Pass).await?;
         moved(&fleet, &old).await?;
@@ -775,17 +775,17 @@ async fn a_head_with_a_newer_main_than_the_one_read_waits_for_that_main() -> Res
 }
 
 /// Forge tells of that merge only once the lander has read what it told of, or has judged
-/// the change and read that again.
+/// the change and read that again, or is about to refuse it.
 #[tokio::test]
 async fn a_merge_told_of_while_the_change_is_judged_stops_the_refusal() -> Result<()> {
-    for reads in [2, 3] {
+    for reads in [2, 3, 4] {
         let by = who("owner", "owner@example.invalid");
         let Newer {
             rig,
             old,
             next,
             main,
-        } = newer(by, false).await?;
+        } = newer(by, false, "next").await?;
         let (fleet, hub) = set_up(rig, &rows(""), Work::Pass).await?;
         moved(&fleet, &old).await?;
         install_checks(&fleet)?;
@@ -817,6 +817,52 @@ async fn a_merge_told_of_while_the_change_is_judged_stops_the_refusal() -> Resul
         assert!(asked(&fleet).is_empty(), "{reads}");
         running.stop().await?;
     }
+    Ok(())
+}
+
+/// The record waits at a merge that is not on `main`, and more events than one look reads
+/// are before the merge that the head holds. Both changes are of one unit, so nothing but
+/// that merge shows that `main` is older.
+#[tokio::test]
+async fn nothing_is_asked_for_on_a_main_while_merges_are_unread() -> Result<()> {
+    let by = who("owner", "owner@example.invalid");
+    let Newer {
+        rig,
+        old,
+        next,
+        main,
+    } = newer(by, false, "demo").await?;
+    let (fleet, hub) = set_up(rig, &rows(""), Work::Pass).await?;
+    moved(&fleet, &old).await?;
+    install_checks(&fleet)?;
+    told(&fleet, "pr-36", 36, &"e".repeat(40), &"d".repeat(40)).await?;
+    let coordinator = fleet.hub("coordinator");
+    for _ in 0..1000 {
+        let other = Draft::new("evt.coordinator.decision", json!({})).v(2);
+        coordinator.publish(other).await?;
+    }
+    told(&fleet, "pr-35", 35, &next, &main).await?;
+    let (lander, running) = begin(&fleet).await?;
+    // The clock stands still, so the next round comes by itself.
+    let why = format!("holds {main}, which a merge left as main");
+    // Only what the lander states is decoded, as this is asked at each of many events.
+    let done = |hub: &MemoryHub| {
+        let all = hub.stored();
+        let mut of = all
+            .iter()
+            .filter(|m| [STATUS, LANDED, REFUSED].contains(&&*m.subject));
+        of.any(|m| m.subject != STATUS || row(&m.decode().unwrap(), 1).1.contains(&why))
+            || !fleet.gates.lock().unwrap().is_empty()
+    };
+    until(&lander, &hub, done).await;
+    assert!(says(&hub, 1, &why));
+    assert!(says(&hub, 1, "are still read"));
+    assert!(!landed(&hub) && stated(&hub, REFUSED).is_empty());
+    assert!(asked(&fleet).is_empty());
+    let r = &fleet.rig;
+    let there = r.remote.ws.remote_ref(&r.remote.mirror, "refs/landing/34");
+    assert_eq!(there.await?.as_ref(), Some(&r.staged.merge));
+    running.stop().await?;
     Ok(())
 }
 
