@@ -73,6 +73,9 @@ pub enum TreeError {
     MissingCommit(String),
     #[error("{0}")]
     BranchBlocked(String),
+    /// An earlier removal took the place. With the receipt of that removal, for the operator.
+    #[error("{0}")]
+    Gone(String, Box<serde_json::Value>),
     /// An error of a task's place, and the way past it.
     #[error("{0}")]
     Stalled(Box<TreeError>, String),
