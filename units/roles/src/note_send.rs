@@ -1,10 +1,11 @@
 //! Inside a task turn the endpoint owns every header. It checks a review
-//! receipt or a sign-off here, and a Ready request at the writer's round end.
+//! receipt or a control seat's answer here, and a Ready request at the writer's round end.
 use crate::{
     Trees,
     endpoint::{self, ENDPOINT_ENV, TOKEN_ENV},
     job::{Job, build_id},
     redact::redact,
+    review::Kind,
     target::Choice,
     utc_now_stamp,
 };
@@ -160,16 +161,19 @@ fn check_target(d: &Draft, review: Option<&crate::review::Review>) -> Result<()>
         "--headline is for a Ready alone"
     );
     if let Some(review) = review {
-        let (kinds, expected): (&[&str], _) = if review.signoff {
-            (
+        let (kinds, expected): (&[&str], _) = match review.kind {
+            Kind::Signoff => (
                 &["signoff", "blocked"],
                 "expected a sign-off or a blocked note for the coordinator",
-            )
-        } else {
-            (
+            ),
+            Kind::Read => (
+                &["done", "blocked"],
+                "expected a done or a blocked note for the coordinator",
+            ),
+            Kind::Review => (
                 &["receipt"],
                 "expected a reviewer receipt for the coordinator",
-            )
+            ),
         };
         ensure!(
             kinds.contains(&d.kind.as_str())
@@ -269,7 +273,7 @@ impl TurnHandler<'_> {
             let scope = self.scope.context("no review checkout")?;
             ensure!(out.messages.is_empty(), "already answered the request");
             scope.check(self.trees, review)?;
-            about["pr"] = json!(review.pr);
+            about = review.about.clone();
             if d.kind != "blocked" {
                 body = scope.receipt(j, review, &d.body)?;
             }

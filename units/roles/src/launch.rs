@@ -118,11 +118,7 @@ pub fn task_dir(value: &Value) -> Result<PathBuf> {
 fn cap(env: &Env, j: &Job, cwd: &Path, session: &Path, binding: &Path) -> Result<Command> {
     let b = &j.binding;
     // Cap names no control role. Its seat profile is the reviewer's sandbox.
-    let profile = if j.role == "architect" {
-        "seat"
-    } else {
-        &j.role
-    };
+    let profile = if j.control() { "seat" } else { &j.role };
     let mut cmd = command(env, "hgl-ai")?;
     cmd.args([
         "cap",
