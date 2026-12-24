@@ -403,9 +403,12 @@ async fn an_open_step_is_finished_before_a_task_with_priority() {
     let (p, unit, ctx, m) = full().await;
     let answering = p.answer_requests(&unit).await;
     let end = end(&m, 9, true);
-    p.hub.cut("req.bridge.bind", 0);
+    // The end's own decision goes out, and that of the bind of 77 does not.
+    p.hub.cut("evt.coordinator.decision", 1);
     let cut = dispatch().handle(&ctx, &end).await;
     assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
+    let open = bind_requests(&p).pop().unwrap();
+    assert_eq!(open.body["worker"]["issue"], 77);
     let urgent = relabel(&p, &m, 10, 66, &["priority"]).await;
     assert_eq!(dispatch().handle(&ctx, &urgent).await, Handled::Done);
     assert_eq!(assigned(&p), [FIRST]);

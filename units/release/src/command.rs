@@ -1,6 +1,6 @@
-//! `hgl-ai release status`, `plan REPO`, `prepare REPO [VERSION]` and `github-proof REPO`.
-//! The first two only read; the third asks the service; the last runs in the unit's login,
-//! which has the App's key ([`crate::github::proof`]).
+//! `hgl-ai release status`, `plan REPO`, `prepare REPO [VERSION]`, `sync REPO` and
+//! `github-proof REPO`. The first two only read; the next two ask the service; the last runs
+//! in the unit's login, which has the App's key ([`crate::github::proof`]).
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use chrono::Duration;
@@ -16,18 +16,26 @@ use serde_json::json;
 
 use crate::{list::List, plan, status};
 
-const TEXT: &str = "usage: hgl-ai release <serve|status|plan REPO|prepare REPO [VERSION] [--wait 15m]\
-     |github-proof SCRATCH_REPO>";
+const TEXT: &str = "usage: hgl-ai release <serve|status [--wait 10s]|plan REPO\
+     |prepare REPO [VERSION] [--wait 15m]|sync REPO [--wait 15m]|github-proof SCRATCH_REPO>";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cmd {
     Serve,
-    Status,
+    Status {
+        /// How long the service has to say how the sync stands.
+        wait: Duration,
+    },
     Plan(String),
     Prepare {
         repo: String,
         version: Option<String>,
         /// How long the service has to answer. The first run of a repository copies it.
+        wait: Duration,
+    },
+    Sync {
+        repo: String,
+        /// How long the service has to answer: a request before it can take its time.
         wait: Duration,
     },
     /// Try the App's rights on a scratch repository.
@@ -45,11 +53,21 @@ pub fn parse(ctx: &Ctx) -> Result<Cmd> {
     match args.strip_prefix(&["release"]).unwrap_or(&args) {
         [] if args.is_empty() => Ok(Cmd::Serve),
         ["serve"] => Ok(Cmd::Serve),
-        ["status"] => Ok(Cmd::Status),
+        ["status", rest @ ..] => match words(rest, Duration::seconds(10)).map_err(usage)? {
+            (names, wait) if names.is_empty() => Ok(Cmd::Status { wait }),
+            _ => Err(usage("status takes no name".into())),
+        },
         ["plan", repo] if is_repo(repo) => Ok(Cmd::Plan((*repo).to_owned())),
         ["plan", _] => Err(usage("REPO is not a repository name".into())),
         ["plan"] => Err(usage("plan needs a repository".into())),
         ["prepare", rest @ ..] => prepare_words(rest).map_err(usage),
+        ["sync", rest @ ..] => match words(rest, Duration::minutes(15)).map_err(usage)? {
+            (names, wait) if names.len() == 1 && is_repo(names[0]) => {
+                let repo = names[0].to_owned();
+                Ok(Cmd::Sync { repo, wait })
+            }
+            _ => Err(usage("sync needs one repository".into())),
+        },
         ["github-proof", repo] if is_repo(repo) => Ok(Cmd::GithubProof((*repo).to_owned())),
         ["github-proof", ..] => Err(usage("github-proof needs a scratch repository".into())),
         [] => Err(usage("release needs a command".into())),
@@ -57,8 +75,9 @@ pub fn parse(ctx: &Ctx) -> Result<Cmd> {
     }
 }
 
-fn prepare_words(words: &[&str]) -> Result<Cmd, String> {
-    let mut wait = Duration::minutes(15);
+/// The names among the words, and `--wait` or else its default.
+fn words<'a>(words: &[&'a str], wait: Duration) -> Result<(Vec<&'a str>, Duration), String> {
+    let mut wait = wait;
     let mut names = Vec::new();
     let mut words = words.iter();
     while let Some(word) = words.next() {
@@ -74,6 +93,11 @@ fn prepare_words(words: &[&str]) -> Result<Cmd, String> {
             names.push(*word);
         }
     }
+    Ok((names, wait))
+}
+
+fn prepare_words(rest: &[&str]) -> Result<Cmd, String> {
+    let (names, wait) = words(rest, Duration::minutes(15))?;
     let (repo, version) = match names[..] {
         [repo] => (repo, None),
         [repo, version] => (repo, Some(version.to_owned())),
@@ -101,11 +125,23 @@ pub async fn prepare(
     if let Some(version) = version {
         body["version"] = json!(version);
     }
+    ask(hub, body, wait, "a run is prepared").await
+}
+
+/// Ask the service to sync a repository now. It changes nothing but `main` on one side.
+pub async fn sync(hub: &dyn Hub, repo: &str, wait: Duration) -> Result<Done> {
+    let body = json!({ "action": "sync", "repo": repo });
+    ask(hub, body, wait, "the sync has started").await
+}
+
+/// One `req.release.run`, with what its `accepted` means.
+async fn ask(hub: &dyn Hub, body: serde_json::Value, wait: Duration, means: &str) -> Result<Done> {
+    let repo = body["repo"].as_str().unwrap_or_default().to_owned();
     let until = whole_second_up(hub.clock().now() + wait);
     let answer = hub.request(Draft::new("req.release.run", body), until);
     let Answer::Reply(m) = answer.await? else {
         bail!(
-            "no answer in {}s; `hgl-ai release status` says whether a run has started",
+            "no answer in {}s; `hgl-ai release status` says what has started",
             wait.num_seconds()
         );
     };
@@ -113,7 +149,7 @@ pub async fn prepare(
     if reply.state == State::Refused {
         bail!("refused: {}", reply.reason.unwrap_or_default());
     }
-    let text = format!("{repo}: a run is prepared; `hgl-ai release status` shows it\n");
+    let text = format!("{repo}: {means}; `hgl-ai release status` shows it\n");
     Ok(Done::new(
         json!({ "repo": repo, "state": reply.state }),
         text,
@@ -128,6 +164,9 @@ pub fn plan(list: &List, repo: &str) -> Result<Done> {
     Ok(Done::new(value, text))
 }
 
-pub async fn status(hub: &dyn Hub, list: &List) -> Result<Done> {
-    status::status(hub, list).await
+/// The runs are on the hub. How the sync stands only the service knows, so it is asked, and
+/// the runs are shown also where it does not answer.
+pub async fn status(hub: &dyn Hub, list: &List, wait: Duration) -> Result<Done> {
+    let synced = status::synced(hub, wait).await;
+    status::status(hub, list, &synced).await
 }

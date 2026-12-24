@@ -17,7 +17,7 @@ use hgl_ai_release::{
     List,
     figures::Live,
     github::{Client, Put, Step, http::Reply, proof::prove},
-    sources::{Github, Wrong},
+    sources::{Foreign, Github, Wrong},
 };
 use serde_json::Value;
 
@@ -680,4 +680,125 @@ async fn the_proof_takes_no_repository_of_the_list() {
     let w = World::scratch();
     assert!(w.client.step(REPO, Step::Read).await.is_err());
     assert!(w.hub.state().minted.is_empty());
+}
+
+// --- The sync ----------------------------------------------------------------------------
+
+/// A landing on the forge, on top of `on`.
+fn landed(w: &World, on: &str) -> String {
+    w.hub.state().store.commit(&[on])
+}
+
+fn pushes(calls: &[String]) -> usize {
+    calls.iter().filter(|c| c.starts_with("push")).count()
+}
+
+const BY: &str = "Test <test@example.invalid>";
+
+#[tokio::test]
+async fn a_sync_is_one_commit_with_both_parents_and_the_forges_tree() {
+    use github::Store as _;
+    let w = World::new();
+    let mut public = w.main();
+    let mut main = public.clone();
+    // Day after day, each on top of the sync commit before.
+    for _ in 0..3 {
+        main = landed(&w, &main);
+        let made = w.client.bring_up(REPO, &main, BY).await.unwrap();
+        assert_eq!(made, w.main());
+        {
+            let state = w.hub.state();
+            assert_eq!(state.store.parents(&made), [public, main.clone()]);
+            assert_eq!(state.store.tree(&made), state.store.tree(&main));
+        }
+        assert!(w.client.on_main(REPO, &main).await.unwrap());
+        public = made;
+    }
+    assert_eq!(pushes(&w.calls()), 3);
+    // It is there: also where the forge's was read before a later one was synced.
+    let older = w.hub.state().store.parents(&main)[0].clone();
+    for main in [&main, &older] {
+        assert_eq!(w.client.bring_up(REPO, main, BY).await.unwrap(), public);
+    }
+    assert_eq!((pushes(&w.calls()), w.main()), (0, public));
+}
+
+#[tokio::test]
+async fn a_commit_of_githubs_own_is_never_pushed_over() {
+    let w = World::new();
+    let start = w.main();
+    let main = landed(&w, &start);
+    let synced = w.client.bring_up(REPO, &main, BY).await.unwrap();
+    let main = landed(&w, &main);
+    // On top of a sync commit: an ordinary one, and a merge of the forge's with a tree of
+    // its own.
+    let (plain, merge) = {
+        let store = &mut w.hub.state().store;
+        (store.commit(&[&synced]), store.commit(&[&synced, &main]))
+    };
+    w.calls();
+    for own in [plain, merge] {
+        w.set("refs/heads/main", &own);
+        let next = landed(&w, &main);
+        let e = error(w.client.bring_up(REPO, &next, BY).await);
+        let foreign = e.downcast_ref::<Foreign>().unwrap();
+        assert_eq!((&foreign.commit, w.main()), (&own, own.clone()));
+        // The forge gets it as an ordinary change, and the next one passes.
+        let brought = w.hub.state().store.commit(&[&next, &own]);
+        w.client.bring_up(REPO, &brought, BY).await.unwrap();
+        assert!(w.client.on_main(REPO, &brought).await.unwrap());
+    }
+    assert_eq!(pushes(&w.calls()), 2);
+}
+
+#[tokio::test]
+async fn a_repository_that_is_not_there_or_has_no_main_is_not_made() {
+    use github::Store as _;
+    let w = World::new();
+    let main = landed(&w, &w.main());
+    w.hub.state().store.set("refs/heads/main", None);
+    let e = error(w.client.bring_up(REPO, &main, BY).await);
+    assert!(is_wrong(&e) && e.to_string().contains("no main"), "{e}");
+    w.hub.state().installed = None;
+    assert!(w.client.bring_up(REPO, &main, BY).await.is_err());
+    // It asked, and wrote nothing.
+    assert_eq!(w.calls(), ["GET git/ref/heads/main"]);
+    assert!(w.hub.state().store.refs().is_empty());
+    // The tap is not brought up from here.
+    assert!(w.client.bring_up(TAP, &main, BY).await.is_err());
+}
+
+#[tokio::test]
+async fn a_sync_that_was_cut_off_or_overtaken_is_right_after_the_next() {
+    let w = World::new();
+    let main = landed(&w, &w.main());
+    // The answer to the push is lost.
+    w.hub.state().lose = Some(0);
+    let made = w.client.bring_up(REPO, &main, BY).await.unwrap();
+    assert_eq!(made, w.main());
+    // Stopped before the push: the commit is in the copy alone, and is made again.
+    let next = landed(&w, &main);
+    w.hub.state().store.commit_like(&[&made, &next], &next);
+    w.calls();
+    w.client.bring_up(REPO, &next, BY).await.unwrap();
+    assert_eq!(pushes(&w.calls()), 1);
+    // What GitHub has then is compared, whatever was pushed.
+    let main = landed(&w, &next);
+    w.hub.state().another_tree = true;
+    let e = error(w.client.bring_up(REPO, &main, BY).await).to_string();
+    assert!(e.contains("its tree is not that"), "{e}");
+    let next = main;
+    // A rule of GitHub's stops the push, and nothing moves.
+    let (held, later) = (w.main(), landed(&w, &next));
+    w.hub.state().bypass = false;
+    assert!(w.client.bring_up(REPO, &later, BY).await.is_err());
+    assert_eq!(w.main(), held);
+}
+
+#[tokio::test]
+async fn the_tap_is_read_with_a_token_that_only_reads() {
+    let w = World::new();
+    assert_eq!(w.client.take_main(TAP).await.unwrap(), w.main());
+    let minted = w.hub.state().minted.clone();
+    assert_eq!(minted, [(TAP.to_owned(), Step::Read.rights())]);
 }

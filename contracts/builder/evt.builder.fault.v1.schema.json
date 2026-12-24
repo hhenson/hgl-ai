@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "evt.builder.fault: a built-in check of the builder finds something in main that no change is to blame for (hgl-ai#4453). It is a fault of main or of the rules, the build goes on without it, and the operator has to look. New: v2 has no such event. The builder sends one for a fault and not one for each build that meets it. The envelope's about names the repository alone, since the fault is of no task. An event sent again keeps its id.",
+  "properties": {
+    "step": {
+      "type": "string",
+      "pattern": "^checks-[a-z][a-z0-9-]*$",
+      "description": "The built-in check, by the name of its step in `summary.v1`."
+    },
+    "main": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "The commit of main on which the same check finds the same."
+    },
+    "build": {
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+      "description": "The build that met it first. Its log of the step `<step>@main` has the whole."
+    },
+    "program": {
+      "type": "object",
+      "description": "The checks program that judged: `version` and `build` of a landed artifact of `units/checks`. Absent: the installed program.",
+      "properties": {
+        "version": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "The commit of main that last changed the unit."
+        },
+        "build": {
+          "type": "string",
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+          "description": "The build that packed it."
+        }
+      },
+      "required": [
+        "version",
+        "build"
+      ]
+    },
+    "findings": {
+      "type": "array",
+      "description": "What it found, never empty, as `cmd.checks.*.v1` gives it. The builder can leave out the rest of a long list: `total` counts all.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "rule": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]*$"
+          },
+          "file": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The file, relative to the repository root."
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "message": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "rule",
+          "file",
+          "message"
+        ]
+      }
+    },
+    "total": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "How many findings there are."
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The sentence for the person: what was found, by which program, and what to check."
+    }
+  },
+  "required": [
+    "step",
+    "main",
+    "build",
+    "findings",
+    "total",
+    "text"
+  ]
+}

@@ -162,7 +162,7 @@ impl Proof<'_> {
         let sync = self.step(Step::Sync).await?;
         let git = &self.client.git;
         let seen = git.fetch(self.repo, &sync.remote().await?).await?;
-        ensure!(seen.main == main, "main moved while the proof ran");
+        ensure!(seen == main, "main moved while the proof ran");
         let path = format!(".github/workflows/{WORKFLOW}");
         let files = [(path.as_str(), &*workflow(&self.stamp))];
         let subject = format!("Proof {}", self.stamp);

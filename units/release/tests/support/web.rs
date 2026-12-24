@@ -1,11 +1,11 @@
 //! A forge of one's own on the loopback address: Git's files as they lie there, and the
-//! title of one pull request. Each answer wants the token, which is no real one.
+//! title of one pull request. It takes a push. Each answer wants the token, which is no real one.
 use std::{
     fs,
-    io::{BufRead as _, BufReader, Write as _},
+    io::{BufRead as _, BufReader, Read as _, Write as _},
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 pub const TOKEN: &str = "scripted-token";
@@ -70,7 +70,12 @@ impl Web {
         git(&work, &["init", "--quiet", "--initial-branch=main"]);
         let bare = self.root.join(owner).join(format!("{name}.git"));
         fs::create_dir_all(&bare).unwrap();
-        git(&bare, &["init", "--quiet", "--bare"]);
+        git(
+            &bare,
+            &["init", "--quiet", "--bare", "--initial-branch=main"],
+        );
+        // What is pushed is served as files, as the rest is.
+        git(&bare, &["config", "receive.updateServerInfo", "true"]);
         Repo { work, bare }
     }
 
@@ -96,8 +101,45 @@ impl Repo {
     }
 }
 
+/// `git http-backend` on the repositories below `root`: the status, its headers, the body.
+pub fn backend(
+    root: &Path,
+    method: &str,
+    target: &str,
+    header: &dyn Fn(&str) -> String,
+    body: &[u8],
+) -> (u16, String, Vec<u8>) {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let mut child = Command::new("git")
+        .arg("http-backend")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_PROJECT_ROOT", root)
+        .env("GIT_HTTP_EXPORT_ALL", "1")
+        .env("REMOTE_USER", "app")
+        .env("REQUEST_METHOD", method)
+        .env("PATH_INFO", path)
+        .env("QUERY_STRING", query)
+        .env("CONTENT_TYPE", header("content-type"))
+        .env("CONTENT_LENGTH", body.len().to_string())
+        .env("HTTP_CONTENT_ENCODING", header("content-encoding"))
+        .env("GIT_PROTOCOL", header("git-protocol"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(body).unwrap();
+    let out = child.wait_with_output().unwrap().stdout;
+    let end = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8(out[..end + 2].to_vec()).unwrap();
+    let status = head.lines().find_map(|l| l.strip_prefix("Status: "));
+    let status = status.map_or(200, |s| s[..3].parse().unwrap());
+    (status, head, out[end + 4..].to_vec())
+}
+
 fn answer(mut stream: TcpStream, root: &Path) {
-    let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut lines = reader.by_ref().lines();
     let Some(Ok(first)) = lines.next() else {
         return;
     };
@@ -107,8 +149,27 @@ fn answer(mut stream: TcpStream, root: &Path) {
         .collect();
     let wanted = format!("authorization: token {TOKEN}");
     let known = headers.iter().any(|h| h.eq_ignore_ascii_case(&wanted));
-    let path = first.split(' ').nth(1).unwrap_or_default();
-    let path = path.split('?').next().unwrap_or_default();
+    let mut words = first.split(' ');
+    let method = words.next().unwrap_or_default();
+    let target = words.next().unwrap_or_default();
+    let path = target.split('?').next().unwrap_or_default();
+    if known && target.contains("git-receive-pack") {
+        let header = |name: &str| {
+            let mut pairs = headers.iter().filter_map(|h| h.split_once(':'));
+            let pair = pairs.find(|(n, _)| n.eq_ignore_ascii_case(name));
+            pair.map_or_else(String::new, |(_, value)| value.trim().to_owned())
+        };
+        let mut body = vec![0; header("content-length").parse().unwrap_or(0)];
+        reader.read_exact(&mut body).unwrap();
+        let (status, fields, body) = backend(root, method, target, &header, &body);
+        let length = body.len();
+        let head = format!(
+            "HTTP/1.1 {status} X\r\n{fields}content-length: {length}\r\nconnection: close\r\n\r\n"
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(&body);
+        return;
+    }
     let (status, body) = if !known {
         ("401 Unauthorized", Vec::new())
     } else if path == "/api/v1/repos/some/hgraph/pulls/7" {
