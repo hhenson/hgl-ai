@@ -53,13 +53,13 @@ pub const THREAD: &str = "doc.owner.thread.";
 /// How a thread was opened ([`Opened`]). This one and the seven below are the unit's own.
 pub const OPENED: &str = "doc.owner.opened.";
 /// `<thread>.<message id>`: a message that the record has shortened or dropped ([`Whole`]).
-const WHOLE: &str = "doc.owner.whole.";
+pub(crate) const WHOLE: &str = "doc.owner.whole.";
 /// An answer that the record has shortened.
-const ANSWERED: &str = "doc.owner.answered.";
+pub(crate) const ANSWERED: &str = "doc.owner.answered.";
 /// `<thread>.<decision>`: a decision that the record has dropped ([`Dropped`]).
-const DECISION: &str = "doc.owner.decision.";
+pub(crate) const DECISION: &str = "doc.owner.decision.";
 /// `<thread>.<change>`: a change that the record has dropped.
-const CHANGE: &str = "doc.owner.change.";
+pub(crate) const CHANGE: &str = "doc.owner.change.";
 const PENDING: &str = "doc.owner.pending.";
 /// `<note>`: whose words a note of the unit carries ([`Carried`]).
 pub(crate) const NOTE: &str = "doc.owner.note.";
@@ -105,19 +105,19 @@ pub struct Opened {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct Whole {
-    message: model::Message,
+pub(crate) struct Whole {
+    pub message: model::Message,
     /// Its number in the thread, once the record has dropped it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    n: Option<u64>,
+    pub n: Option<u64>,
 }
 
 /// A decision as the record had it last.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct Dropped {
-    decision: Decision,
+pub(crate) struct Dropped {
+    pub decision: Decision,
     /// The record's revision that had it: a later one is newer.
-    of: u64,
+    pub of: u64,
 }
 
 /// The owner's words that a note carries: the bridge says what became of it by its id.
@@ -150,6 +150,8 @@ pub(crate) fn decode<T: serde::de::DeserializeOwned>(doc: Doc) -> Result<T> {
                 Ok(()) => format!("{why} ({} mends it)", close(id)),
                 Err(_) => no_key(id),
             };
+        } else if let Some(id) = mend::beside(&name) {
+            why = format!("{why} ({} mends it)", close(id));
         }
         HubError::Invalid(why).into()
     })
@@ -521,8 +523,10 @@ struct Closing {
 
 /// What the operator's close changed.
 pub struct Closed {
+    /// The records before and after, as the override's record has them: each with what was mended
+    /// beside it, where something was ([`mend::changed`]).
     pub before: Option<Value>,
-    pub after: Thread,
+    pub after: Value,
     /// `None`: later writes have pushed it out of the hub's history, or nearly.
     pub revision: Option<u64>,
     /// The thread as it is now.
@@ -530,7 +534,7 @@ pub struct Closed {
 }
 
 /// Write `value` as the document `name`, whatever is there.
-async fn write_down(hub: &dyn Hub, name: &str, value: &Value) -> Result<()> {
+pub(crate) async fn write_down(hub: &dyn Hub, name: &str, value: &Value) -> Result<()> {
     loop {
         let done = match hub.doc_get(name).await? {
             Some(there) if there.value == *value => return Ok(()),
@@ -585,15 +589,17 @@ pub async fn close_thread(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<
         None => hub.doc_get(&format!("{CLOSING}{}", ev.id)).await?,
     };
     let Some(there) = there else {
+        let (before, after) = mend::changed(hub, &ev.id, before, encode(&now)).await?;
         return Ok(Closed {
             before,
-            after: now.clone(),
+            after,
             revision: Some(revision.0),
             now,
         });
     };
     let written_down = there.revision;
     let closing: Closing = decode(there)?;
+    let after = encode(&closing.after);
     let over = hub.doc_get(&format!("{CLOSED_OVER}{}", ev.id)).await?;
     // The first write after the one that the close writes over is its own. That is known only
     // while the hub still has the older one, as it drops the oldest first.
@@ -606,14 +612,16 @@ pub async fn close_thread(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<
         let last = revision.0.min(written_down.0 + NEAR);
         for n in written_down.0 + 1..=last {
             if let Some(doc) = hub.doc_get_at(&name, Revision(n)).await? {
-                at = (doc.value == encode(&closing.after)).then_some(n);
+                at = (doc.value == after).then_some(n);
                 break;
             }
         }
     }
+    let before = over.map(|doc| doc.value);
+    let (before, after) = mend::changed(hub, &ev.id, before, after).await?;
     Ok(Closed {
-        before: over.map(|doc| doc.value),
-        after: closing.after,
+        before,
+        after,
         revision: at,
         now,
     })
@@ -640,8 +648,12 @@ pub async fn record(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Record
             raw = there;
             (t, revision)
         });
+        let mut unread = Vec::new();
         if let Body::Closed { mended, .. } = &mut ev.body {
-            let broken = raw.as_ref().is_some_and(|raw| raw.broken);
+            unread = mend::unread(hub, &ev.thread).await?;
+            // Also what this close mended before it was stopped.
+            let beside = !unread.is_empty() || mend::has_mended(hub, &ev.id).await?;
+            let broken = beside || raw.as_ref().is_some_and(|raw| raw.broken);
             *mended = match &old {
                 Some((t, _)) if !broken => gate::has_lost(hub, t, &ev.id).await?,
                 _ => broken,
@@ -682,6 +694,8 @@ pub async fn record(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Record
         {
             plan(hub, &ev.id, &event, of).await?;
         }
+        // Before `keep`, which reads what is there. The close has a record to end by now.
+        mend::anew(hub, &ev.id, &unread).await?;
         // With every card, also one that the record drops now.
         let all = matches!(ev.body, Body::Closed { .. }).then(|| after.clone());
         keep(hub, &ev.thread, &after.bound(limits), revision).await?;

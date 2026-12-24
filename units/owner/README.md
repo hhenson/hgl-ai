@@ -234,7 +234,7 @@ Each state in which the unit refuses, waits or stops, against the card in
 | Words of the terminal that are always refused | the health check `terminal` | nothing waits for them: move their file away |
 | A yes to a release, a tap without its passkey | the refusal | none: they are the owner's alone |
 | A tap on a change of `powers` without a new touch of the passkey | the refusal | the owner touches it and taps again. Without a tap: `hgl-ai rules set powers.ACT`, by the owner or the operator |
-| A message or a decision kept beside a thread's record that cannot be read, once the record has to drop that one: each write to the thread, a `close` too | the refusal, or the health check `messages` | **none yet**. A `close` that is refused so has ended no act |
+| A message, a decision, a change or an answer kept beside a thread's record that cannot be read: a write that has to use it | the refusal, or the health check `messages` or `inputs` | `close`, which mends it, also in a thread that has its end |
 | A document of this unit that is not JSON at all | the log, or no start | **none yet**: the kit gives neither its bytes nor its revision |
 
 - **`close` ends the open proposals of its thread,** those on their way too. Whether such an act was
@@ -250,6 +250,11 @@ Each state in which the unit refuses, waits or stops, against the card in
 - **To mend** (`src/mend.rs`) is to write the record anew from each part that can be read. The record
   of the override has the one before. A record that names another thread gives nothing: the question
   comes from `doc.owner.opened`, and no word of the owner is moved.
+- **To mend what is beside a record** is to keep a message or a decision that can be read whole, and
+  to remove anything else: a part of it could say something else. The thread then has what its
+  record still holds of it. The document as it was stays as `doc.owner.unread.<request>.<key>`. In
+  the override's record `before` and `after` are then `{"record", "beside"}`, with these documents
+  by name, or `{"kept": NAME}` for one that has no room there.
 
 ## The words of the terminal
 
@@ -399,6 +404,7 @@ events for 14 days only, and `thread show` puts it together again.
 | `doc.owner.gone.<thread>.<proposal>` | The end that a `close` gave to an act whose proposal is gone or cannot be read, so that it is not asked for anew |
 | `doc.owner.closing.<request>` | The record that a `close` writes, and the revision that it writes over |
 | `doc.owner.closed-over.<request>` | The thread's record before that `close`, as the hub had it |
+| `doc.owner.unread.<request>.<key>` | `doc.owner.<key>` as it was before that `close` mended it, as it could not be read. It stays |
 | `doc.owner.count.<act>` | What was done at once on the last day that had such an act |
 
 A question's `consequence`, `reason` and `example`, and a message's `outcome`, are kept as the

@@ -567,39 +567,139 @@ async fn loses_its_proposal(fleet: &Fleet, name: &str, deleted: bool) {
     hub.doc_delete(name, doc.revision).await.unwrap();
 }
 
-/// A close that cannot keep what the record drops is refused for good, and has ended no act.
+/// The hub goes away while a close keeps what the record drops: by then it has ended no act.
 #[tokio::test]
-async fn a_refused_close_ends_no_act() {
+async fn a_close_ends_no_act_before_the_rest_is_kept() {
     for proposal in [true, false] {
         let one = Tuning {
             messages_kept: 1,
             ..Tuning::default()
         };
         let act = task("p-1", "Slow");
-        let gate = with_a_lost_card_in(Live::fixed(one), act, Lost::Absent).await;
+        let mut gate = with_a_lost_card_in(Live::fixed(one), act, Lost::Absent).await;
         let hub = gate.fleet.owner();
         let proposed = format!("doc.owner.proposed.{Q}.p-1");
         if !proposal {
             loses_its_proposal(&gate.fleet, &proposed, true).await;
         }
-        // The owner's answer makes room for the message of the close.
-        let kept = format!("doc.owner.whole.{Q}.r-2");
-        let bad = hub.doc_create(&kept, json!({ "n": "?" })).await.unwrap();
         let before = gate.fleet.thread(Q).await;
-        let refused = gate.fleet.closes("o-1", Q).await;
-        assert!(refusal(&refused).contains(&kept), "{refused:?}");
-        assert_eq!(gate.fleet.thread(Q).await, before);
-        assert_eq!(leftovers(&gate.fleet).await.len(), 1);
-        assert!(hub.doc_keys("doc.owner.gone.").await.unwrap().is_empty());
-        if proposal {
-            let doc = hub.doc_get(&proposed).await.unwrap().unwrap();
-            assert!(doc.value["last"].is_null(), "{}", doc.value);
-        }
-
-        hub.doc_delete(&kept, bad).await.unwrap();
-        assert_eq!(gate.fleet.closes("o-2", Q).await.state, State::Done);
+        // The owner's answer makes room for the message of the close.
+        gate.fleet.bus.cut(&format!("doc.owner.whole.{Q}.r-2"), 0);
+        let (fleet, up) = (&gate.fleet, &mut gate.up);
+        let back = async {
+            up.wait(|s| s.deferred.iter().any(|id| id == "o-1")).await;
+            assert_eq!(fleet.thread(Q).await, before);
+            assert_eq!(leftovers(fleet).await.len(), 1);
+            assert!(hub.doc_keys("doc.owner.gone.").await.unwrap().is_empty());
+            if proposal {
+                let doc = hub.doc_get(&proposed).await.unwrap().unwrap();
+                assert!(doc.value["last"].is_null(), "{}", doc.value);
+            }
+            fleet.clock.advance(Duration::seconds(30));
+        };
+        let (done, ()) = tokio::join!(fleet.closes("o-1", Q), back);
+        assert_eq!(done.state, State::Done, "{done:?}");
         assert!(leftovers(&gate.fleet).await.is_empty());
     }
+}
+
+/// A message kept beside the record cannot be read, so the next one is stuck. The text names the
+/// close, which mends it, also where the hub goes away after that, and the message is taken.
+#[tokio::test]
+async fn a_message_beside_the_record_is_mended() {
+    for readable in [false, true] {
+        let fleet = Fleet::new().await;
+        let one = Tuning {
+            messages_kept: 1,
+            ..Tuning::default()
+        };
+        let started = service::start(fleet.owner(), Arc::new(Live::fixed(one))).await;
+        let mut up = started.unwrap();
+        fleet.question(&mut up).await;
+        fleet.said("r-2", accept(Q)).await;
+        let kept = format!("doc.owner.whole.{Q}.r-2");
+        let message = fleet.thread(Q).await["messages"][0].clone();
+        assert_eq!(message["id"], "r-2");
+        let bad = match readable {
+            true => json!({ "message": message, "n": "?" }),
+            false => json!({ "n": "?" }),
+        };
+        let hub = fleet.owner();
+        hub.doc_create(&kept, bad.clone()).await.unwrap();
+
+        let words = json!({ "type": "message", "text": "It is urgent." });
+        fleet.seat_says(worker(), Q, "m-1", words).await;
+        let (id, why) = up.wait(|s| s.stuck.is_some()).await.stuck.unwrap();
+        assert_eq!(id, "m-1");
+        let way = format!("hgl-ai thread override close {Q}");
+        assert!(why.contains(&way) && why.contains(&kept), "{why}");
+
+        fleet.bus.cut(&format!("doc.owner.thread.{Q}"), 0);
+        let back = async {
+            up.wait(|s| s.deferred.iter().any(|id| id == "o-1")).await;
+            fleet.clock.advance(Duration::seconds(30));
+        };
+        let (done, ()) = tokio::join!(fleet.closes("o-1", Q), back);
+        assert_eq!(done.state, State::Done, "{done:?}");
+        let records = fleet.sent("evt.owner.override");
+        assert_eq!(records.len(), 1);
+        let record = &records[0].2;
+        assert_eq!(record["before"]["beside"], json!({ &kept: bad }));
+        let new = match readable {
+            true => json!({ "message": message }),
+            false => Value::Null,
+        };
+        assert_eq!(record["after"]["beside"], json!({ &kept: new }));
+        assert_eq!(record["before"]["record"]["state"], "answered");
+        assert_eq!(record["after"]["record"]["state"], "answered");
+        let copy = format!("doc.owner.unread.o-1.whole.{Q}.r-2");
+        assert_eq!(hub.doc_get(&copy).await.unwrap().unwrap().value, bad);
+
+        fleet.clock.advance(Duration::seconds(30));
+        up.wait(|s| {
+            let mut all = s.handled.iter();
+            all.any(|(_, id, how)| id == "m-1" && *how == Handled::Done)
+        })
+        .await;
+        let shown = fleet.show(&["show", Q]).await.unwrap().value;
+        let all = shown["messages"].as_array().unwrap();
+        for id in ["r-2", "o-1", "m-1"] {
+            assert!(all.iter().any(|m| m["id"] == id), "{id}: {shown}");
+        }
+    }
+}
+
+/// A decision kept beside the record cannot be read, so the next one waits. After the close it
+/// is recorded, and so is another.
+#[tokio::test]
+async fn a_decision_beside_the_record_is_mended() {
+    let fleet = Fleet::new().await;
+    let one = Tuning {
+        decisions_kept: 1,
+        ..Tuning::default()
+    };
+    let started = service::start(fleet.owner(), Arc::new(Live::fixed(one))).await;
+    let mut up = started.unwrap();
+    fleet.question(&mut up).await;
+    let first = fleet.decides("r-1", decide(Q, "One")).await;
+    let kept = format!("doc.owner.decision.{Q}.{first}");
+    let bad = json!({ "of": "?" });
+    let hub = fleet.owner();
+    hub.doc_create(&kept, bad.clone()).await.unwrap();
+    let waits = fleet.owner_says("console", "r-2", decide(Q, "Two")).await;
+    assert_eq!(waits.state, State::Accepted, "{waits:?}");
+    assert_eq!(fleet.pending().await.len(), 1);
+
+    assert_eq!(fleet.closes("o-1", Q).await.state, State::Done);
+    let record = &fleet.sent("evt.owner.override")[0].2;
+    assert_eq!(record["before"]["beside"], json!({ &kept: bad }));
+    fleet.decides("r-3", decide(Q, "Three")).await;
+    assert!(fleet.pending().await.is_empty());
+    let shown = fleet.show(&["show", Q]).await.unwrap().value;
+    let all = shown["decisions"].as_array().unwrap().iter();
+    let mut lines: Vec<_> = all.map(|d| d["line"].as_str().unwrap()).collect();
+    lines.sort_unstable();
+    assert_eq!(lines, ["One", "Three", "Two"]);
 }
 
 /// The tap of a proposal that is gone, or cannot be read, comes again after the close.

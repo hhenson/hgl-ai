@@ -14,7 +14,7 @@ use hgl_ai_kit::{
     Changed, Check, Ctx, Handled, Hub, HubError, Message, Override, Reply, Running, Service, Unit,
     WayOutcome, clock::utc_stamp, hub,
 };
-use serde_json::{Value, json, to_value};
+use serde_json::{Value, json};
 
 use crate::{
     ask::{LANDED, NOT_LANDED, ROLLED, ROLLED_BACK},
@@ -368,7 +368,7 @@ impl Unit for Owner {
                 self.unfinished.store(true, Ordering::Relaxed);
                 WayOutcome::Done(Changed {
                     before: r.before,
-                    after: to_value(&r.after).ok(),
+                    after: Some(r.after),
                     revision: r.revision,
                     ..Changed::default()
                 })
