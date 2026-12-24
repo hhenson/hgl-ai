@@ -202,12 +202,16 @@ function statusView({ active, queue }, day, open, proposed) {
 }
 
 /** What the reader has chosen and written, by question. It outlives a sign-in in this
- *  tab, and ends with a sign-out: the next one to sign in here can be somebody else. */
-const drafts = JSON.parse(sessionStorage.getItem("drafts") ?? "{}");
+ *  tab, and ends with a sign-out: the next one to sign in here can be somebody else. A browser
+ *  that keeps no site data has it until the page is left. */
+const drafts = keptDrafts();
+function keptDrafts() {
+  try { return JSON.parse(sessionStorage.getItem("drafts") ?? "{}"); } catch { return {}; }
+}
 function drafted(id, change) {
   if (change) drafts[id] = { ...drafts[id], ...change };
   else delete drafts[id];
-  sessionStorage.setItem("drafts", JSON.stringify(drafts));
+  try { sessionStorage.setItem("drafts", JSON.stringify(drafts)); } catch { /* They stay in memory. */ }
 }
 /** What became of the last try, by question: `busy`, or `why` it failed. */
 const tries = new Map();

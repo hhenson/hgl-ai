@@ -7,8 +7,9 @@ const LATE = "Your tap did nothing: this card no longer waits for it.";
 const CHANGED = "Your tap did nothing: the card has changed since you saw it. Look at it again.";
 
 /**
- * `send`, `touch` and `signedIn` are the session's. `find` gives a card by its row as the
- * documents have it now, `draw` draws the page and `now` is the hub's time.
+ * `send`, `touch` and `signedIn` are the session's: a tap is of the user it began with. `find`
+ * gives a card by its row as the documents have it now, `draw` draws the page and `now` is the
+ * hub's time.
  */
 export function tapping({ send, touch, signedIn, find, draw, now }) {
   /** The last tap on each card, and each thing that a card has shown, as text. */
@@ -47,19 +48,21 @@ export function tapping({ send, touch, signedIn, find, draw, now }) {
     const say = (t) => { taps.set(row, { state: card.state, ...t }); draw(); };
     if (!(what === "back" ? card.back : card.state === "waiting")) return say({ why: LATE, stays: true });
     if (differs(seen, card).length) return say({ why: CHANGED, saw: seen });
-    if (!signedIn()) return say({ why: OUT });
+    const who = signedIn()?.user;
+    if (!who) return say({ why: OUT });
     const said = { seen };
     if (card.touch && what !== "decline") {
       say({ busy: "Waiting for your passkey…" });
       try {
-        said.touch = await touch();
+        said.touch = await touch(who);
       } catch (e) {
+        if (e.status === 409) return say({ why: e.message });
         return say({ why: e.status === 401 ? OUT : `Nothing was done, since your passkey was not touched: ${e.message}` });
       }
     }
     say({ busy: "Sending…" });
     try {
-      const { error } = await send(`api/threads/${card.thread}/proposals/${encodeURIComponent(card.id)}/${what}`, said);
+      const { error } = await send(`api/threads/${card.thread}/proposals/${encodeURIComponent(card.id)}/${what}`, said, who);
       // Taken and not recorded yet: it can still be refused.
       if (error) return say({ why: error });
       // The buttons stay off until the proposal's own record goes on.

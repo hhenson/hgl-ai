@@ -226,6 +226,10 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
   refuses: without the cookie and its page key, or another page's request. One that only reads
   for the user calls `signin::session`. The page sends with `send(path, said)` of `session.js`,
   which adds the key, and hears by `onSession(act)` when a sign-in is known or has ended.
+- **What is sent is of the user that the page shows** (hgl-ai#4654). It has the page key that the
+  header was read with, not the newest. After a sign-in in another tab the page reads who it is
+  first: the same user goes on; for another one nothing is sent, the drafts go, and the page asks
+  for a new decision.
 - **What is kept:** the passkeys and the cookie key in `dir`; the sessions on the hub as
   `doc.console.session.<hash>`, without what the cookie holds and without the page key, which
   is computed from it with the cookie key. So a restart keeps them. A
@@ -279,7 +283,9 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
 - **Recorded** is only what unit owner replied `done` to. After `accepted` it has the answer
   and can still refuse it, and the card says so.
 - **A failure stays on the card** with its reason, and what was written stays in the tab, also
-  over a sign-in. The button "Sign out" deletes it. An answer that the hub's largest message
+  over a sign-in. The button "Sign out" deletes it, and so does another user's sign-in that the
+  open page finds. A browser that keeps no site data has it until the page is left. An answer that
+  the hub's largest message
   (1 MiB) does not hold is not sent, and the card says that.
 - **The right to send it** is in the contracts, but a session speaks for the owner. So
   `units/install` withholds it from the console's key (`ASK_NOTHING`) until a security read
@@ -346,7 +352,8 @@ takes one out, each with one tap.
   says so.
 - **A card with selected text** changes only as a whole, once the selection is over, so its
   buttons never say more than its text (`data-whole`).
-- **Once:** the buttons are off from the tap until the record goes on, and unit owner takes one
+- **Once:** the buttons are off from the tap until the record goes on or the card shows something
+  else, and unit owner takes one
   tap on a proposal.
 
 ## Settings

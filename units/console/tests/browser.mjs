@@ -198,7 +198,7 @@ export function start(program) {
 
 /** The page, open in a window of `chrome` of its own and connected. `media`: the reader's settings;
  *  `session`: what `api/session` says of who is signed in; `past`: the versions of each line;
- *  `find`: what answers a search. */
+ *  `find`: what answers a search; `first`: what runs in the page before its own scripts. */
 export async function open(chrome, web, { session = { sign_in: false }, past = {}, find = () => [503, { error: "no hub" }], ...settings } = {}) {
   const site = await serve(web, session, past, find);
   try {
@@ -210,7 +210,7 @@ export async function open(chrome, web, { session = { sign_in: false }, past = {
   }
 }
 
-async function show(chrome, site, { width = 1280, height = 900, media = [] }) {
+async function show(chrome, site, { width = 1280, height = 900, media = [], first = null }) {
   const { browserContextId } = await chrome.call("Target.createBrowserContext");
   const { targetId } = await chrome.call("Target.createTarget", { url: "about:blank", browserContextId, newWindow: true });
   const { sessionId } = await chrome.call("Target.attachToTarget", { targetId, flatten: true });
@@ -227,6 +227,7 @@ async function show(chrome, site, { width = 1280, height = 900, media = [] }) {
   await call("Page.enable");
   await call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
   await call("Emulation.setEmulatedMedia", { features: media });
+  if (first) await call("Page.addScriptToEvaluateOnNewDocument", { source: `(${first})()` });
   const there = site.reader();
   await call("Page.navigate", { url: site.url });
   await chrome.wait("the page asks for api/live", there);
