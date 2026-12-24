@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::{
     list::{List, Names},
     redact::line,
-    run::{self, ProofState, Run, State, StepState},
+    run::{self, Doc, ProofState, Run, State, StepState},
 };
 
 /// What keeps a run from going on.
@@ -47,12 +47,8 @@ pub fn stalls(run: &Run, list: &List) -> Vec<Stall> {
     if let Some(stop) = &run.stop {
         out.push(Stall::new(&stop.step, &stop.reason, stop.command.clone()));
     }
-    let done = |name: &str| {
-        run.step(name)
-            .is_some_and(|s| matches!(s.state, StepState::Done | StepState::SetAside))
-    };
     if let Some(issue) = run.issue
-        && !done("version")
+        && !run.done("version")
         && run.state == State::Preparing
     {
         out.push(Stall::new(
@@ -64,8 +60,8 @@ pub fn stalls(run: &Run, list: &List) -> Vec<Stall> {
             Some(format!("hgl-ai release withdraw {}", run.repo)),
         ));
     }
-    if !done("needs") {
-        out.extend(run.needs.iter().filter(|n| !n.met).map(|need| {
+    if !run.done("needs") {
+        out.extend(run.needs.iter().flatten().filter(|n| !n.met).map(|need| {
             let (repo, value) = (&need.repo, &need.value);
             let (what, verb, listed) = match need.names {
                 Names::Release => (
@@ -88,7 +84,7 @@ pub fn stalls(run: &Run, list: &List) -> Vec<Stall> {
             }
         }));
     }
-    if run.state == State::Preparing && !done("proof") {
+    if run.state == State::Preparing && !run.done("proof") {
         out.extend(run.proofs.iter().filter_map(|proof| {
             let on = &proof.platform;
             let (reason, command) = match proof.state {
@@ -141,6 +137,11 @@ fn describe(run: &Run) -> String {
     text.push('\n');
     if run.state.over() {
         return text;
+    }
+    if let Some(since) = &run.since {
+        let (tag, n) = (line(&since.tag), run.changes.len());
+        let landings = if n == 1 { "landing" } else { "landings" };
+        writeln!(text, "  since {tag}: {n} {landings}").unwrap();
     }
     if let Some(step) = run.steps.iter().find(|s| s.state == StepState::Open) {
         write!(text, "  at step {}", line(&step.name)).unwrap();
@@ -214,14 +215,18 @@ pub async fn status(hub: &dyn Hub, list: &List) -> Result<Done> {
         }
         match run::of(hub, &repo).await? {
             None => text.push_str("no run yet\n"),
-            Some((value, Ok(run))) => {
+            Some(Doc {
+                value,
+                run: Ok(run),
+                ..
+            }) => {
                 let stops = stalls(&run, list);
                 text.push_str(&describe(&run));
                 text.push_str(&render(&stops));
                 row["run"] = value;
                 row["stops"] = json!(stops);
             }
-            Some((_, Err(e))) => {
+            Some(Doc { run: Err(e), .. }) => {
                 writeln!(text, "the run cannot be read: {e:#}").unwrap();
                 row["error"] = json!(format!("{e:#}"));
                 unread.push(repo);

@@ -518,6 +518,54 @@ impl Source {
             | Self::File { path } => path,
         }
     }
+
+    /// Read one source adapter at an immutable commit. Errors never include file contents.
+    pub fn read(&self, text: &str) -> Result<String> {
+        let failed = || anyhow!("cannot read a consistent version from {}", self.path());
+        match self {
+            Self::CargoWorkspace { .. } => {
+                toml_version(text, "workspace.package.version").ok_or_else(failed)
+            }
+            Self::TomlKey { key, .. } => toml_version(text, key).ok_or_else(failed),
+            Self::File { .. } => Ok(text.trim().to_string()),
+            Self::CargoLock { packages, .. } => {
+                #[derive(Deserialize)]
+                struct Lock {
+                    package: Vec<Package>,
+                }
+
+                #[derive(Deserialize)]
+                struct Package {
+                    name: String,
+                    version: String,
+                    source: Option<String>,
+                }
+
+                let lock: Lock = toml::from_str(text).map_err(|_| failed())?;
+                let mut version = None;
+                for name in packages {
+                    let mut local = lock
+                        .package
+                        .iter()
+                        .filter(|p| p.source.is_none() && p.name == *name);
+                    let entry = local.next().ok_or_else(failed)?;
+                    if local.next().is_some() || version.is_some_and(|v| v != &entry.version) {
+                        return Err(failed());
+                    }
+                    version = Some(&entry.version);
+                }
+                version.cloned().ok_or_else(failed)
+            }
+        }
+    }
+}
+
+fn toml_version(text: &str, key: &str) -> Option<String> {
+    let value = text.parse::<toml::Value>().ok()?;
+    let value = key
+        .split('.')
+        .try_fold(&value, |value, key| value.get(key))?;
+    value.as_str().map(str::to_string)
 }
 
 impl Trigger {
@@ -679,6 +727,49 @@ impl How {
         }
     }
 
+    /// The scheme that numbers are counted by. `None`: a script's, which this unit does not
+    /// know.
+    pub fn counted(&self) -> Option<Scheme> {
+        match self {
+            Self::Sources(r) => Some(r.version.scheme),
+            Self::Adapter(r) => match r.version.scheme {
+                AdapterScheme::YearMonthCount => Some(Scheme::Calendar),
+                AdapterScheme::Semver => Some(Scheme::Semver),
+                AdapterScheme::Script => None,
+            },
+        }
+    }
+
+    /// The tag of `version`.
+    pub fn tag_of(&self, version: &str) -> String {
+        self.tag().replace("{version}", version)
+    }
+
+    /// The version that `tag` names, where it is a tag of this release.
+    pub fn version_of<'a>(&self, tag: &'a str) -> Option<&'a str> {
+        let (prefix, suffix) = self.tag().split_once("{version}")?;
+        tag.strip_prefix(prefix)?.strip_suffix(suffix)
+    }
+
+    /// The limit of its workflows, as the list has it.
+    pub fn timeout(&self) -> Option<&str> {
+        match self {
+            Self::Sources(r) => Some(&r.trigger.timeout),
+            Self::Adapter(r) => r.trigger.inputs.get("timeout")?.as_str(),
+        }
+    }
+
+    /// The version in the text of the `at`-th of [`Self::files`]. An error quotes no text.
+    pub fn read(&self, at: usize, text: &str) -> Result<String> {
+        match self {
+            Self::Sources(r) => {
+                let source = r.version.sources.get(at).context("no such version file")?;
+                source.read(text)
+            }
+            Self::Adapter(r) => r.version.read(text),
+        }
+    }
+
     /// The files that hold the version, the first being the one it is read from.
     pub fn files(&self) -> Vec<&str> {
         match self {
@@ -753,6 +844,33 @@ pub struct AdapterVersion {
     // Adapter-specific inputs are checked when the adapter is selected for execution.
     #[serde(flatten)]
     inputs: toml::Table,
+}
+
+impl AdapterVersion {
+    /// The adapters that a listed repository uses. Another is named and not guessed at.
+    fn read(&self, text: &str) -> Result<String> {
+        let input = |key: &str| self.inputs.get(key).and_then(toml::Value::as_str);
+        match self.source {
+            AdapterSource::CargoWorkspace => toml_version(text, "workspace.package.version"),
+            AdapterSource::File => Some(text.trim().to_owned()),
+            AdapterSource::GradleProperties => {
+                let key = input("key").context("the adapter gradle-properties needs a `key`")?;
+                let mut values = text.lines().filter_map(|line| {
+                    let (name, value) = line.split_once('=')?;
+                    (name.trim() == key).then(|| value.trim().to_owned())
+                });
+                // Set twice, it is not known which one counts.
+                values.next().filter(|_| values.next().is_none())
+            }
+            AdapterSource::PluginXml | AdapterSource::Script => {
+                bail!("the unit does not read a version by this adapter")
+            }
+        }
+        .with_context(|| {
+            let path = input("path").unwrap_or("its file");
+            format!("cannot read a consistent version from {path}")
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
