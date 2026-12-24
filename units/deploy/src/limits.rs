@@ -81,6 +81,9 @@ pub struct Limits {
     /// The least time for an agent to see its new program and end: a few of its
     /// looks. A roll waits this long, or `health_seconds` if that is more.
     pub own_end_seconds: u64,
+    /// How old the last look at the set may be when the incoming slot starts. An agent
+    /// that was suspended meanwhile looks again, and no build is marked failed.
+    pub authorisation_seconds: u64,
     /// A host whose report did not change for so long after a round is gone:
     /// health has `missing-round`, it gets no order and its flight can be ended.
     pub missing_round_seconds: u64,
@@ -108,6 +111,7 @@ impl Default for Limits {
             health_seconds: 300,
             health_restored_seconds: 30,
             own_end_seconds: 120,
+            authorisation_seconds: 30,
             missing_round_seconds: 900,
             fetch_save_seconds: 60,
         }
@@ -164,6 +168,11 @@ impl Limits {
         ensure!(
             0 < own && own <= wait,
             "expected 0 < own_end_seconds {own} <= {wait}"
+        );
+        let fresh = self.authorisation_seconds;
+        ensure!(
+            0 < fresh && fresh <= wait,
+            "expected 0 < authorisation_seconds {fresh} <= {wait}"
         );
         // An agent at work must report well within the limit, or its healthy
         // flight could be ended.
@@ -326,6 +335,14 @@ mod tests {
             ),
             ("own_end_seconds = 0", "0 < own_end_seconds 0 <= 600"),
             ("own_end_seconds = 601", "0 < own_end_seconds 601 <= 600"),
+            (
+                "authorisation_seconds = 0",
+                "0 < authorisation_seconds 0 <= 600",
+            ),
+            (
+                "authorisation_seconds = 601",
+                "0 < authorisation_seconds 601 <= 600",
+            ),
             ("fetch_save_seconds = 0", "fetch_save_seconds 0 > 0"),
             ("fetch_save_seconds = 181", "720 + 181 <= "),
         ] {

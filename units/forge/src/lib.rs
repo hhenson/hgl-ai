@@ -286,7 +286,20 @@ impl ForgejoForge {
     /// than a page, and is taken as whole. Forgejo 15 does not cut page zero, and to ask
     /// for the next page of every short timeline would double the reads of nearly all.
     async fn timeline_opt(&self, issue: &str) -> Result<Option<Vec<Value>>> {
-        let whole = format!("{issue}/timeline?page=0");
+        self.timeline_part(issue, "").await
+    }
+
+    /// The records of [`Self::timeline`] that were made or changed at `since` or later, in one
+    /// answer too: pages would shift where a record is deleted between two reads.
+    async fn timeline_since(&self, issue: &str, since: &str) -> Result<Vec<Value>> {
+        let rows = self
+            .timeline_part(issue, &format!("&since={since}"))
+            .await?;
+        rows.ok_or_else(|| not_found(TIMELINE))
+    }
+
+    async fn timeline_part(&self, issue: &str, filter: &str) -> Result<Option<Vec<Value>>> {
+        let whole = format!("{issue}/timeline?page=0{filter}");
         let Some(rows) = self.timeline_rows(&whole).await? else {
             return Ok(None);
         };
@@ -295,7 +308,7 @@ impl ForgejoForge {
             return Ok(Some(rows));
         }
         let changed = || Error::ListingChanged(TIMELINE.into());
-        let next = format!("{issue}/timeline?limit={size}&page=2");
+        let next = format!("{issue}/timeline?limit={size}&page=2{filter}");
         let next = self.timeline_rows(&next).await?.ok_or_else(changed)?;
         let has_next = |rows: &[Value]| {
             let mut next = next.iter().filter(|row| !row.is_null());
@@ -310,15 +323,6 @@ impl ForgejoForge {
             return Err(resp(TIMELINE, "the forge gave only a part of it"));
         }
         Ok(Some(rows))
-    }
-
-    /// One page of the timeline, from 1 on, for a reader that does not need all of it at
-    /// once. Only an empty page is the end: hidden rows are left out after the pages are cut,
-    /// and the forge can have a smaller page. So a full page of hidden rows looks like the end.
-    async fn timeline_page(&self, issue: &str, page: usize) -> Result<Vec<Value>> {
-        let path = format!("{issue}/timeline?limit={PAGE_LIMIT}&page={page}");
-        let rows = self.timeline_rows(&path).await?;
-        rows.ok_or_else(|| not_found(TIMELINE))
     }
 
     async fn timeline_rows(&self, relative: &str) -> Result<Option<Vec<Value>>> {

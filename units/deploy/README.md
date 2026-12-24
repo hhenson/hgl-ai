@@ -184,6 +184,7 @@ of the host file:
 | `health_seconds` | 300 | From a hand-over to a healthy answer, and from the start of a roll-back to a restored service. |
 | `health_restored_seconds` | 30 | The least time to ask a version already put back. |
 | `own_end_seconds` | 120 | The least time a roll of `deploy` waits for the old agent to see its new program and end. `health_seconds` if that is more. |
+| `authorisation_seconds` | 30 | How long the agent's last look at the set authorises the start of the incoming slot of a hand-over, counted from before its save. The agent looks again at its next pass, with no build marked failed, if the start has not reached its worker by then. An end decided after that look counts as an end after the hand-over: the slot is then judged by its health. |
 | `missing_round_seconds` | 900 | A host whose report did not change for so long after a round is gone: health has `missing-round`, it gets no order and its flight can be ended. |
 | `fetch_save_seconds` | 60 | While it fetches an artifact, the agent saves its report each time that this has passed. |
 
@@ -193,6 +194,7 @@ under way ends with the figures that it began with. All the figures are
 checked together: `0 < rest < retire < warn < pressure <= 0.926`,
 `0 < health_every_seconds <= health_restored_seconds <= health_seconds`,
 `0 < own_end_seconds <= 600`,
+`0 < authorisation_seconds <= 600`,
 `max(600, health_seconds) + 120 + fetch_save_seconds <= missing_round_seconds <= 86400`,
 each count is at
 least 1, and full request histories and queues must fit below

@@ -151,8 +151,16 @@ impl Board {
                 rows(self.comments.get(&number(n)).cloned().unwrap_or_default())
             }
             ["issues", n, "timeline"] => {
-                let all = self.timeline.get(&number(n));
-                timeline_page(all.map_or(&[][..], Vec::as_slice), query)
+                // A row with no time is of now.
+                let since = query
+                    .split('&')
+                    .find_map(|part| part.strip_prefix("since="));
+                let recent = |row: &&Value| {
+                    let at = row["updated_at"].as_str();
+                    at.zip(since).is_none_or(|(at, since)| at >= since)
+                };
+                let all = self.timeline.get(&number(n)).into_iter().flatten();
+                timeline_page(&all.filter(recent).cloned().collect::<Vec<_>>(), query)
             }
             // As Forgejo: no count, and an empty page at the end.
             ["issues", n, "dependencies"] => dependencies(
