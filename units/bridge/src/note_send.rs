@@ -1971,6 +1971,7 @@ mod relay_tests {
             renewed: false,
             done: None,
             known: Default::default(),
+            desk: Default::default(),
             cfg: handler.cfg.clone(),
             _lock: FileLock::try_exclusive(&dir.path().join("desk.lock"))
                 .unwrap()
@@ -2086,6 +2087,7 @@ mod relay_tests {
             renewed: false,
             done: None,
             known: Default::default(),
+            desk: Default::default(),
             cfg: handler.cfg.clone(),
             _lock: FileLock::try_exclusive(&dir.path().join("desk.lock"))
                 .unwrap()
@@ -2294,6 +2296,7 @@ mod relay_tests {
                     renewed: false,
                     done: None,
                     known: Default::default(),
+                    desk: Default::default(),
                     cfg: handler.cfg.clone(),
                     _lock: FileLock::try_exclusive(&dir.path().join("desk.lock"))
                         .unwrap()

@@ -2,7 +2,6 @@
 //! session of its own, and a note with no account waits. Scripts play `roles` and the seat
 //! adaptors, and [`reads`] and the coordinator's document play the accounts.
 use super::*;
-use hgl_ai_kit::Hub;
 
 const DEPUTY: &str = "doc.bridge.seat.control.deputy";
 const ACCOUNTS: &str = "doc.coordinator.accounts";
@@ -226,13 +225,17 @@ async fn each_note_has_a_turn_with_its_own_binding_and_session() {
 async fn a_note_takes_the_next_account_and_waits_where_none_is_free() {
     let mut w = chat(chat_rules()).await;
     let (soon, late) = (w.hours(2), w.hours(5));
-    w.accounts(spent(&[("login", "model-a", &*late)])).await;
+    w.accounts(spent(&[("login", "model-a", late.as_str())]))
+        .await;
     let running = w.start().await;
     let first = w.said("first", CHAT, None).await;
     w.h.ack(&first).await;
     assert_eq!(w.roles.runs()[0]["binding"]["account"], "spare");
 
-    let both = [("login", "model-a", &*late), ("spare", "model-a", &*soon)];
+    let both = [
+        ("login", "model-a", late.as_str()),
+        ("spare", "model-a", soon.as_str()),
+    ];
     w.accounts(spent(&both)).await;
     let waits = w.said("waits", CHAT, None).await;
     let row = w.waits(&["waits"]).await;
@@ -247,7 +250,8 @@ async fn a_note_takes_the_next_account_and_waits_where_none_is_free() {
     assert!(!w.acked(&waits));
 
     // It goes on by itself.
-    w.accounts(spent(&[("login", "model-a", &*late)])).await;
+    w.accounts(spent(&[("login", "model-a", late.as_str())]))
+        .await;
     w.beats(1).await;
     w.h.ack(&waits).await;
     let runs = w.roles.runs();
@@ -263,7 +267,10 @@ async fn a_note_takes_the_next_account_and_waits_where_none_is_free() {
 async fn a_waiting_note_goes_on_with_the_model_of_a_later_one_in_its_thread() {
     let mut w = chat(chat_rules()).await;
     let late = w.hours(5);
-    let both = [("login", "model-a", &*late), ("spare", "model-a", &*late)];
+    let both = [
+        ("login", "model-a", late.as_str()),
+        ("spare", "model-a", late.as_str()),
+    ];
     w.accounts(spent(&both)).await;
     let running = w.start().await;
     let first = w.said("first", CHAT, Some("quick")).await;
