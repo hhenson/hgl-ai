@@ -92,7 +92,7 @@ async fn a_tag_release_is_cut_at_main_and_noted_by_its_headlines() {
     );
     let note = format!("## 0.9.42\n\n- Keep the order\n- {title}\n- By hand\n");
     assert_eq!(run["note"], json!(note));
-    // It needs nothing, and stays there: the proofs are the next piece's.
+    // It needs nothing, and stays there: no setting says where it is proven.
     assert_eq!(run["needs"], json!([]));
     assert_eq!(step(&run, "version")["state"], "done");
     assert_eq!(step(&run, "needs")["state"], "done");
@@ -870,6 +870,26 @@ async fn the_settings_change_without_a_restart_and_a_bad_one_changes_nothing() {
         (
             "[release.prepare.timeout]\nhgraph = \"soon\"\n",
             "timeout.hgraph is not a duration",
+        ),
+        (
+            "[release.prepare.gate]\nelsewhere = [\"linux-x86_64\"]\n",
+            "gate.elsewhere: not a released",
+        ),
+        (
+            "[release.prepare.gate]\nhgraph = [\"linux\"]\n",
+            "gate.hgraph is not a list of platforms",
+        ),
+        (
+            "[release.prepare.gate]\nhgraph = []\n",
+            "gate.hgraph is not a list of platforms",
+        ),
+        (
+            "[release.prepare]\nstatus_by = [\"\"]\n",
+            "status_by is not a list of forge logins",
+        ),
+        (
+            "[release.prepare]\nmax_issues = 0\n",
+            "max_issues is not from 1 to 1000",
         ),
     ] {
         std::fs::write(bench.file(), bad).unwrap();

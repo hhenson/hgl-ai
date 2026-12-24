@@ -22,7 +22,17 @@ mod inputs;
 use inputs::CONTRACTS;
 
 /// The units whose contracts the player reads: this one's, and what it consumes.
-const UNITS: [&str; 5] = ["common", "release", "scheduler", "lander", "forge"];
+const UNITS: [&str; 9] = [
+    "common",
+    "release",
+    "scheduler",
+    "lander",
+    "forge",
+    "roles",
+    "bridge",
+    "builder",
+    "tester",
+];
 
 /// The kit's player reads a directory: the contracts of `UNITS` and the unit's manifest.
 fn staged() -> OwnedDir {

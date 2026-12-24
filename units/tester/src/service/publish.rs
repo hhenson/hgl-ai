@@ -12,6 +12,12 @@ fn change(r: &Value, asker: Option<&Asker>) -> About {
     };
     let mut a: About = serde_json::from_value(about.clone()).unwrap_or_default();
     a.repo = Some(r["repo"].as_str().unwrap_or_default().into());
+    // Shared work is on no task: the issue that its build or request names
+    // would put the run on that issue (`repo`, `head` and `ask` still match
+    // a result to its ask).
+    if lane::shared(r) {
+        a.issue = None;
+    }
     a.head = r["head"].as_str().map(String::from);
     if let Some(asker) = asker {
         a.ask = Some(asker.ask.clone());

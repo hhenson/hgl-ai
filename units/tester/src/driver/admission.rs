@@ -43,6 +43,20 @@ fn host_reserve(ram: u64, configured: Option<u32>, linux: bool) -> u64 {
     }
 }
 
+/// The start log's line for `resources.step_min_jobs`, with where it applies. A
+/// session share (`session`: the host's cores over its builds, not on Linux, and
+/// not where steps are sized from idle cores) takes no floor: only a step that
+/// has the whole pool to itself does.
+fn min_jobs_text(min_jobs: u32, session: Option<usize>, profiles: bool) -> String {
+    let applies = match session.filter(|_| !profiles) {
+        Some(share) => format!(
+            "only to a step that has the pool to itself; a step takes the session share of {share} jobs"
+        ),
+        None => "to the jobs that a step gets from idle cores".into(),
+    };
+    format!("resources.step_min_jobs in force: {min_jobs}, applies {applies}")
+}
+
 pub(crate) fn cores_per_build(cores: usize, slots: u32) -> usize {
     (cores / slots as usize).max(1)
 }
@@ -399,7 +413,7 @@ impl Host {
         host.session_jobs = session;
         host.reserve = Box::new(figures);
         host.min_jobs = min_jobs as usize;
-        tracing::info!("resources.step_min_jobs in force: {min_jobs}");
+        tracing::info!("{}", min_jobs_text(min_jobs, session, profiles));
         host.backfill = Duration::from_secs(cfg.step_backfill_seconds.unwrap_or(120).into());
         Ok(pool)
     }
@@ -707,6 +721,17 @@ impl Host {
         since: Option<Duration>,
         now: Duration,
     ) -> std::io::Result<Capacity> {
+        self.free_in_pool(state, since, now).map(|(free, _)| free)
+    }
+
+    /// [`Host::free`], and with it what is left of the pool after the steps that
+    /// hold some of it, here and in the peers' ledgers.
+    fn free_in_pool(
+        &self,
+        state: &State,
+        since: Option<Duration>,
+        now: Duration,
+    ) -> std::io::Result<(Capacity, u64)> {
         let mut pool = self.total;
         let mut running: Vec<_> = state.running.values().cloned().collect();
         let peers = match &self.ledger {
@@ -755,8 +780,9 @@ impl Host {
                 }
             }
         }
+        let left = pool;
         free.bytes = free.bytes.min(pool);
-        Ok(free)
+        Ok((free, left))
     }
 
     /// Whether a waiting build must look again on its own: another process's release
@@ -1088,9 +1114,8 @@ impl Client {
                     if exclusive {
                         free.jobs(step, 1, least).min(most)
                     } else {
-                        step.job_budget_mib.map_or(most, |mib| {
-                            most.min(((u64::from(mib) << 20) / step.job_bytes()) as usize)
-                        })
+                        // The step's job budget, else its cap, bounds the share.
+                        step.memory_jobs().map_or(most, |n| most.min(n))
                     }
                 }
                 None if self.profiling() => {
@@ -1225,12 +1250,18 @@ impl Client {
             l.publish_state(state)?;
         }
         let since = state.queue.iter().find(|w| w.key == key).map(|w| w.since);
-        let free = self.host.free(state, since, now)?;
+        let (free, left) = self.host.free_in_pool(state, since, now)?;
         #[cfg(target_os = "macos")]
         if self.host.census_holds.load(Ordering::SeqCst) != 0 {
             return Ok(None);
         }
-        if minimum > free.bytes
+        // A step that asks for the whole pool, with no step in it, has what is free
+        // (hgl-ai#4528): where the sample is of memory that is available (Linux), it
+        // is less than the pool even when nothing runs, and the step would wait for
+        // good. Measured peaks above the pool ask for it all.
+        let whole = minimum >= self.host.total && left >= self.host.total && free.bytes > 0;
+        let needed = if whole { 0 } else { minimum };
+        if needed > free.bytes
             || state
                 .eligible()
                 .take_while(|w| w.key != key)
@@ -1238,7 +1269,16 @@ impl Client {
         {
             return Ok(None);
         }
-        let (jobs, bytes) = size(free);
+        // Jobs are sized by the pool that it asked for, and the grant is cut to what is free.
+        let sized = match whole {
+            true => Capacity {
+                bytes: self.host.total,
+                ..free
+            },
+            false => free,
+        };
+        let (jobs, bytes) = size(sized);
+        let bytes = if whole { bytes.min(free.bytes) } else { bytes };
         if bytes > free.bytes {
             return Ok(None);
         }
@@ -1922,6 +1962,42 @@ mod tests {
         assert!(b.take(11 << 30, false).is_none());
         drop(large);
         assert!(b.take(32 << 30, false).is_some());
+    }
+
+    /// hgl-ai#4528: on Linux what is free (MemAvailable less the reserve) is below
+    /// the pool even when no step runs, so a step that asks for all of the pool
+    /// never started.
+    #[test]
+    fn a_step_that_asks_for_the_whole_pool_has_what_is_free_when_it_is_alone() {
+        let host = Host::with_ledger(
+            32 << 30,
+            || {
+                Ok(Capacity {
+                    since: None,
+                    bytes: 30 << 30,
+                    cores: 32,
+                })
+            },
+            true,
+            None,
+        );
+        let a = host.build().client(|| {});
+        let step = step("memory_per_job_mib=1024");
+        // A peak above the pool, with its margin, asks for the pool.
+        let mut passed = crate::build::StepSummary::new("compile", crate::build::StepStatus::Pass);
+        (passed.peak_bytes, passed.jobs) = (Some(40 << 30), Some(16));
+        host.record("demo", "run", &passed);
+        // It waits for the steps that hold some of the pool ...
+        let small = a.take(1 << 30, false).unwrap();
+        assert!(a.admit(1, "demo", &step, 1).unwrap().is_none());
+        drop(small);
+        // ... and then has what is free, and the pool to itself.
+        let whole = a.admit(1, "demo", &step, 1).unwrap().unwrap();
+        assert_eq!(host.state.lock().unwrap().reserved, 30 << 30);
+        assert!(a.take(1 << 30, false).is_none());
+        drop(whole);
+        assert_eq!(host.state.lock().unwrap().reserved, 0);
+        assert!(a.take(1 << 30, false).is_some());
     }
 
     #[test]
@@ -2656,6 +2732,13 @@ mod tests {
             .unwrap();
         assert_eq!(limited.jobs, 2);
         drop(limited);
+        // hgl-ai#3204: with an estimate and no job budget the step's cap bounds the
+        // share: 1 GiB holds two jobs of 512 MiB, not eight.
+        let mut small = step("memory_per_job_mib=512");
+        small.memcap_gb = Some(1);
+        let capped = b.admit(0, "demo", &small, 1).unwrap().unwrap();
+        assert_eq!(capped.jobs, 2);
+        drop(capped);
         // The recipe's floor holds above the share, and memory still bounds it.
         let floored = |total: u64, fields: &str| {
             let mut host = Host::new(total << 30, 2, false);
@@ -2674,6 +2757,22 @@ mod tests {
         let c = cold.build().client(|| {});
         let _held = c.admit(0, "demo", &step(""), 1).unwrap().unwrap();
         assert_eq!(cold.state.lock().unwrap().reserved, 40 << 30);
+    }
+
+    /// hgl-ai#3204: the start log says where the floor applies.
+    #[test]
+    fn the_log_of_the_job_floor_says_where_it_applies() {
+        let idle = "applies to the jobs that a step gets from idle cores";
+        for (session, profiles) in [(None, false), (None, true), (Some(8), true)] {
+            let text = min_jobs_text(4, session, profiles);
+            assert_eq!(text, format!("resources.step_min_jobs in force: 4, {idle}"));
+        }
+        let text = min_jobs_text(4, Some(8), false);
+        assert!(
+            text.contains("only to a step that has the pool to itself"),
+            "{text}"
+        );
+        assert!(text.contains("session share of 8 jobs"), "{text}");
     }
 
     #[test]

@@ -368,7 +368,7 @@ impl Unit for Tester {
 struct Refusal(String);
 
 fn refusal(e: anyhow::Error) -> anyhow::Error {
-    Refusal(e.to_string()).into()
+    Refusal(crate::recipe::told(&e)).into()
 }
 
 async fn cancelled(cancel: &Cancel) {
@@ -769,7 +769,7 @@ impl Worker {
     fn told(&self, m: &Message, e: &anyhow::Error) -> String {
         let (error, cause) = self.logged(e);
         tracing::warn!(id = %m.env.id, kind = %m.env.kind, %error, %cause, "refused");
-        self.shared(&e.to_string(), HUB_MESSAGE)
+        self.shared(&crate::recipe::told(e), HUB_MESSAGE)
     }
     /// An error and its first cause for this host's log.
     fn logged(&self, e: &anyhow::Error) -> (String, String) {
@@ -1136,7 +1136,7 @@ impl Worker {
                 tracing::warn!(%id, %error, %cause, "run ends without a result");
                 // The error itself tells the cause, not what is left to share.
                 let whole = e.to_string();
-                let reason = self.shared(&whole, 240);
+                let reason = self.shared(&crate::recipe::told(e), 240);
                 let cause = match whole.as_str() {
                     "ended" | "tester restarted" => Some("ended"),
                     "no tester for this platform" => Some("no-tester"),

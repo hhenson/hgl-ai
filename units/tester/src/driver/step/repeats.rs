@@ -123,3 +123,80 @@ exit 1
     // The repetition without evidence still ends the run.
     assert_eq!(done.parsed.tests.len(), 1);
 }
+
+const INCOMPLETE: &str = "incomplete XML reports for verdict";
+
+/// `script` for `times` repetitions of a step that a run selected.
+fn selected(parser: &str, script: &str, times: u32) -> (tempfile::TempDir, Completion) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let budget = crate::exec::launch::PIPED_LOG_BYTES;
+    let only = Some(vec!["suite".to_owned()]);
+    let done = packed_selected(root, &recipe(parser), script, times, budget, only);
+    (dir, done)
+}
+
+/// hgl-ai#3184: what the first repetition did not write, a later one did.
+#[test]
+fn a_first_repetition_without_a_report_that_a_later_one_wrote_is_not_a_pass() {
+    for parser in ["junit", "catch2"] {
+        let script = format!("#!/bin/sh\nmkdir $MARK && exit 0\necho '{XML}' >report.xml\n");
+        let (_dir, done) = run(parser, &script);
+        assert_eq!(done.summary.status, StepStatus::NotRun, "{parser}");
+        assert_eq!(done.summary.reason.as_deref(), Some(INCOMPLETE));
+        assert_eq!(done.parsed.tests.len(), 2);
+    }
+}
+
+/// hgl-ai#3184: a selected step gets a pass for an attempt that shows no test. An
+/// attempt that is not a pass adds none, in either order.
+#[test]
+fn a_repetition_that_is_not_a_pass_adds_no_pass_to_a_selected_step() {
+    for parser in ["junit", "catch2"] {
+        for (name, silent) in [("first", "&& exit 0"), ("last", "|| exit 0")] {
+            let script = format!("#!/bin/sh\nmkdir $MARK {silent}\necho '{XML}' >report.xml\n");
+            let (_dir, done) = selected(parser, &script, 2);
+            assert_eq!(done.summary.status, StepStatus::NotRun, "{parser} {name}");
+            assert_eq!(done.summary.reason.as_deref(), Some(INCOMPLETE));
+            assert_eq!(done.parsed.tests.len(), 1, "{parser} {name}");
+            assert_eq!(done.parsed.unnamed, (0, 0, 0), "{parser} {name}");
+        }
+        // Where no repetition has a report, each is a pass as before.
+        let (_dir, done) = selected(parser, "#!/bin/sh\nexit 0\n", 2);
+        assert_eq!(done.summary.status, StepStatus::Pass, "{parser}");
+        assert_eq!(done.parsed.unnamed, (2, 0, 0), "{parser}");
+    }
+}
+
+/// `first` and then `second` as the output of two repetitions of a step.
+fn repeated_output(parser: &str, first: &str, second: &str) -> Completion {
+    let script = format!("#!/bin/sh\nif mkdir $MARK 2>/dev/null; then\n{first}else\n{second}fi\n");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let budget = crate::exec::launch::PIPED_LOG_BYTES;
+    packed_completion(root, &recipe(parser), &script, 2, budget)
+}
+
+/// hgl-ai#3184: each standalone suite of the log is a report, beside the saved files.
+#[test]
+fn each_inline_suite_counts_as_a_report_of_its_own() {
+    let suite = |name: &str| format!(r#"echo '<testsuite><testcase name="{name}"/></testsuite>'"#);
+    let (a, b) = (suite("a"), suite("b"));
+    let (one, two) = (format!("{a}\n"), format!("{a}\n{b}\n"));
+    let saved = format!("echo '{XML}' >report.xml\n");
+    for parser in ["junit", "catch2"] {
+        for (first, second) in [
+            (&two, &one),
+            (&one, &two),
+            (&format!("{saved}{two}"), &format!("{saved}{one}")),
+        ] {
+            let done = repeated_output(parser, first, second);
+            assert_eq!(done.summary.status, StepStatus::NotRun, "{parser}: {first}");
+            assert_eq!(done.summary.reason.as_deref(), Some(INCOMPLETE));
+        }
+        // The same suites in each repetition are all there is to ask.
+        let done = repeated_output(parser, &two, &two);
+        assert_eq!(done.summary.status, StepStatus::Pass, "{parser}");
+        assert_eq!(done.parsed.tests.len(), 4, "{parser}");
+    }
+}

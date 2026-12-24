@@ -266,7 +266,7 @@ mod tests {
         let plain = step("memory_per_job_mib=512\njob_budget_mib=6144");
         let long = step("memory_per_job_mib=512\njob_budget_mib=6144\nmin_jobs=8");
         for (cores, starting, before, after) in [
-            (17, 8, 2, 8),    // the measured mac192 gate
+            (17, 8, 2, 8),    // a measured Mac gate
             (0, 1, 2, 8),     // no idle core at all
             (80, 8, 10, 10),  // the idle share is already larger
             (128, 1, 12, 12), // the job budget still bounds it
