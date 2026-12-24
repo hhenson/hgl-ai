@@ -180,3 +180,30 @@ async fn a_skip_waits_for_the_outcome_of_a_create() {
     running.stop().await.unwrap();
     drop(workers);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_skip_waits_for_the_event_of_a_refusal() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = unavailable(&bus);
+    let ingress = start(&bus, &state);
+    let hub = ingress.hub.clone();
+    let running = deferred(&bus, &ingress, &["blocked"]).await;
+    {
+        let mut f = state.lock().unwrap();
+        f.unavailable = false;
+        f.issue["labels"] = json!([]);
+    }
+    let saving = bus.gate("create:doc.forge.refused.blocked");
+    let workers = ready::workers(&ingress);
+    saving.reached().await;
+    // A skip here would let an unskip publish the Ready before its refusal.
+    assert_eq!(hold(&hub, "blocked").await, "trying");
+    let mut held = hub.doc_watch("doc.forge.stuck.blocked").await.unwrap();
+    held.next().await;
+    saving.open();
+    assert_eq!(held.next().await.unwrap().unwrap().value["hold"], "past");
+    assert_eq!(super::super::refused::events(&bus).len(), 1);
+    assert_eq!(ask(&bus, "skip").await["state"], "refused");
+    running.stop().await.unwrap();
+    drop(workers);
+}
