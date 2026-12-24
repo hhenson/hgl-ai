@@ -7889,51 +7889,81 @@ async fn an_admitted_assign_ends_the_asks_that_can_have_no_answer() {
     }
 }
 
-// The bridge reads the record of the work, which is final before its event.
+/// A report of demo#7 with an ID of its own for the event, the work and the ask.
+fn report_seven(on: &str, work: &str, ask: &str) -> Value {
+    let mut v = not_run_seven(on, "no room");
+    v["env"]["id"] = json!(format!("report-{work}"));
+    v["env"]["about"]["ask"] = json!(ask);
+    v["body"]["id"] = json!(work);
+    v
+}
+
+// The bridge reads the record of the work, which is final before its event. The
+// time in an ID proves nothing: one is of the second in which the turn starts,
+// and the retry, which does not name what it retries, is from after it.
 #[tokio::test]
 async fn a_report_after_the_turn_that_ended_its_ask_starts_no_wait() {
-    // The turn starts at 08:30:00.
-    let old = "20261219-082959-ab0001";
-    let new = "20261219-083001-ab0002";
+    let key = "task.demo.7";
     for on in ["test", "build"] {
-        for during in [false, true] {
+        let first = report_seven(on, "20261219-083000-ab0001", "ended-ask");
+        let again = report_seven(on, "20261219-083001-ab0002", "ended-ask");
+        for reports in [[&first, &again], [&again, &first]] {
+            // How many of the reports come before the bridge says `idle`.
+            for early in 0..=2 {
+                let (_, c) = context();
+                let p = Projector::default();
+                let [start, end] = assign_turn_seven();
+                let mut events = vec![
+                    bridge_seven("waiting"),
+                    assign_seven("impl", "assign-more", 122),
+                    start,
+                    end,
+                ];
+                events.extend(reports[..early].iter().map(|v| (*v).clone()));
+                events.push(bridge_seven("idle"));
+                events.extend(reports[early..].iter().map(|v| (*v).clone()));
+                let mut seq = 0;
+                for event in events {
+                    seq += 1;
+                    apply(&p, &c, event, seq).await;
+                }
+                let task = get(&c, key).await;
+                assert_eq!(task["state"]["name"], "QUEUED", "{}", task["state"]);
+                assert!(task.get("waits").is_none(), "{}", task["waits"]);
+                // The next assign inherits nothing, also after a restart.
+                let next = assign_seven("impl", "assign-again", 123);
+                apply(&Projector::default(), &c, next, seq + 1).await;
+                let task = get(&c, key).await;
+                assert_eq!(task["state"]["for"], "turn");
+                assert_eq!(task["waits"]["detail"], "assign");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_ask_of_the_turn_that_an_assign_began_waits_for_its_answer() {
+    for on in ["test", "build"] {
+        // Its report comes during the turn, before the bridge says `waiting`,
+        // or after that.
+        for at in 3..=5 {
             let (_, c) = context();
             let p = Projector::default();
-            let key = "task.demo.7";
             let [start, end] = assign_turn_seven();
-            let mut late = not_run_seven(on, "ended by operator");
-            late["body"]["id"] = json!(old);
-            apply(&p, &c, bridge_seven("waiting"), 1).await;
-            apply(&p, &c, assign_seven("impl", "assign-more", 122), 2).await;
-            apply(&p, &c, start, 3).await;
-            let last = if during { [late, end] } else { [end, late] };
-            for (seq, event) in (4..).zip(last) {
+            let mut events = vec![
+                bridge_seven("idle"),
+                assign_seven("impl", "assign-more", 122),
+                start,
+                end,
+                bridge_seven("waiting"),
+            ];
+            let report = report_seven(on, "20261219-083000-ab0003", "asked-in-the-turn");
+            events.insert(at, report);
+            for (seq, event) in (1..).zip(events) {
                 apply(&p, &c, event, seq).await;
             }
-            let task = get(&c, key).await;
-            assert_eq!(task["state"]["name"], "QUEUED", "{}", task["state"]);
-            // Nor does a retry of that work, whenever it was made.
-            if on == "test" {
-                let mut retry = not_run_seven(on, "no room");
-                retry["env"]["id"] = json!("retry-of-ended");
-                retry["body"]["id"] = json!(new);
-                retry["body"]["retry_of"] = json!(old);
-                apply(&Projector::default(), &c, retry, 6).await;
-                assert_eq!(get(&c, key).await["state"]["name"], "QUEUED");
-            }
-            // The next assign inherits nothing.
-            apply(&p, &c, bridge_seven("idle"), 7).await;
-            apply(&p, &c, assign_seven("impl", "assign-again", 123), 8).await;
-            let task = get(&c, key).await;
-            assert_eq!(task["state"]["for"], "turn");
-            assert_eq!(task["waits"]["detail"], "assign");
-            // An ask of the turn itself still waits for its answer.
-            let mut asked = not_run_seven(on, "no room");
-            asked["env"]["id"] = json!("asked-in-the-turn");
-            asked["env"]["about"]["ask"] = json!("asked-in-the-turn");
-            asked["body"]["id"] = json!("20261219-083002-ab0003");
-            apply(&Projector::default(), &c, asked, 9).await;
-            let task = get(&c, key).await;
+            let task = get(&c, "task.demo.7").await;
+            assert_eq!(task["state"]["name"], "WAITING");
             assert_eq!(task["state"]["for"], on);
             assert_eq!(task["state"]["detail"], "no room");
         }

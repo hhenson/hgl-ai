@@ -395,17 +395,9 @@ pub(super) struct Requests {
     attempts: BTreeMap<Request, Attempts>,
     test_notes: BTreeMap<String, TestRun>,
     admissions: BTreeMap<String, TestAdmission>,
-    // When each worker's last turn that an `assign` began was started.
-    assigned: BTreeMap<String, String>,
-}
-
-/// Whether the work `id` was asked before `stamp`. Both begin with their time,
-/// to the second: `YYYYMMDD-HHMMSS` and `YYYYMMDDTHHMMSS`.
-fn asked_before(id: &str, stamp: &str) -> bool {
-    let time = |s: &str| Some((s.get(..8)?.to_owned(), s.get(9..15)?.to_owned()));
-    time(id)
-        .zip(time(stamp))
-        .is_some_and(|(id, stamp)| id < stamp)
+    // The workers that had a turn that an `assign` began, and whether the
+    // bridge has called the worker `idle` with nothing of it since.
+    assigned: BTreeMap<String, bool>,
 }
 
 impl Requests {
@@ -430,27 +422,38 @@ impl Requests {
 
     pub fn clear(&mut self, seat: &str) {
         self.by_seat.remove(seat);
+        self.assigned.remove(seat);
     }
 
-    /// A turn that an `assign` began, at `stamp`, ended every ask of `seat`.
-    pub fn end(&mut self, seat: &str, stamp: &str) {
+    fn end(&mut self, seat: &str) {
         for pending in self.by_seat.remove(seat).unwrap_or_default() {
             self.attempts.entry(pending.request).or_default().over = true;
         }
-        self.assigned.insert(seat.into(), stamp.into());
     }
 
-    // The bridge reads the records of the work, which are final before their
-    // events. So the first report of an ask can come after the turn that ended
-    // it. The asker chose the ID of the work: one from before that turn is of
-    // such an ask, and so is each retry of it.
-    fn is_over(&self, request: &Request, e: &Event) -> bool {
-        self.attempts.get(request).is_some_and(|a| a.over)
-            || self.assigned.get(&request.seat).is_some_and(|stamp| {
-                [&e.b["id"], &e.b["retry_of"]]
-                    .into_iter()
-                    .any(|id| asked_before(text(id), stamp))
-            })
+    /// A turn of `worker` started. The bridge admits an `assign` to a worker
+    /// only when each of its asks has an answer or can have none, and then
+    /// ends them all (hgl-ai#4213).
+    pub fn turn(&mut self, worker: &str, assign: bool) {
+        if assign {
+            self.end(worker);
+            self.assigned.insert(worker.into(), false);
+        } else if let Some(idle) = self.assigned.get_mut(worker) {
+            *idle = false;
+        }
+    }
+
+    /// The bridge stated the state of `worker`. It judges by the records of
+    /// the work, which are final before their events, so an ask that an
+    /// `assign` ended can have its first report later. No event names that
+    /// ask, but an `idle` worker awaits no build and no test run at all.
+    pub fn stated(&mut self, worker: &str, state: &str) {
+        if let Some(idle) = self.assigned.get_mut(worker) {
+            *idle = state == "idle";
+            if *idle {
+                self.end(worker);
+            }
+        }
     }
 
     pub fn started(&mut self, e: &Event) {
@@ -560,13 +563,11 @@ impl Requests {
 
     pub fn result(&mut self, request: Request, e: &Event) -> bool {
         let b = e.b;
-        if self.is_over(&request, e) {
-            let waits = self.by_seat.entry(request.seat.clone()).or_default();
-            let before = waits.len();
-            waits.retain(|p| p.request != request);
-            let changed = waits.len() != before;
-            self.attempts.entry(request).or_default().over = true;
-            return changed;
+        if self.assigned.get(&request.seat) == Some(&true) {
+            self.attempts.entry(request.clone()).or_default().over = true;
+        }
+        if self.attempts.get(&request).is_some_and(|a| a.over) {
+            return false;
         }
         let waits = self.by_seat.entry(request.seat.clone()).or_default();
         let previous = waits.iter().position(|p| p.request == request);

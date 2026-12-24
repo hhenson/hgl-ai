@@ -500,11 +500,9 @@ impl Fleet {
                 self.active_turns.insert(key.clone(), text(&b["id"]).into());
                 s["turn"] = pick(b, &["started_at", "task", "runbook"]);
                 s["state"] = json!("busy");
-                // The bridge admits an `assign` to a worker only when each of
-                // its asks has an answer or can have none, and then ends them
-                // all (hgl-ai#4213).
-                if parts["kind"] == "worker" && e.admitted.iter().any(|n| n["kind"] == "assign") {
-                    self.requests.end(&key, text(&b["started_at"]));
+                if parts["kind"] == "worker" {
+                    let assign = e.admitted.iter().any(|n| n["kind"] == "assign");
+                    self.requests.turn(&key, assign);
                 }
             } else if s["turn"].is_object()
                 && s["turn"]["started_at"].is_string()
@@ -554,6 +552,7 @@ impl Fleet {
             } else {
                 self.bridge_waits.remove(&key);
             }
+            self.requests.stated(&key, state);
             if state == "cleared" {
                 self.requests.clear(&key);
             } else if state == "bound" {

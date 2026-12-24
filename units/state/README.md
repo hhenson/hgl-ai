@@ -57,12 +57,14 @@ which ask it is, so with no report of the work `state.for` is `turn`. An `assign
 that binds the worker again gives no note ID in its decision, so it is not shown.
 The start of a worker's turn with an `assign` ends the waits of its asks: the
 bridge admits one only when no ask can still have an answer. It judges by the
-records of the work, so a report can come after that start. A report starts no
-wait if the ID of its work, or of the run that it retries, has a time before the
-turn's `started_at`: the asker chose that ID, so the ask is an ended one. The
-description of
-`waits` in `doc.state.seat.v2` does not yet name that end: a follow-up in a
-contracts change of its own.
+records of the work, so the first report of such an ask can come later, and no
+event names the ask. After such a turn the bridge's `idle` ends each wait of the
+worker, since an idle worker awaits no work, and a report starts none until the
+bridge says otherwise or a turn starts. One gap is left: a late report starts a
+wait while the worker awaits another ask, until the next `idle`. To close it the
+bridge has to send the IDs of the asks that an `assign` ended. The description of
+`waits` in `doc.state.seat.v2` does not yet name these ends. Both are follow-ups
+that begin with a contracts change.
 
 When a landing is refused for a clash with main (kind `CONFLICT`),
 `state.detail` is the refusal's `line`. Any other refusal but `build_not_run`
