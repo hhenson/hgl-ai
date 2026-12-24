@@ -13,8 +13,9 @@ mod sample;
 
 use std::sync::Arc;
 
+use async_nats::jetstream::consumer::DeliverPolicy;
 use async_trait::async_trait;
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use hgl_ai_kit::hub::cred::Credential;
 use hgl_ai_kit::hub::nats::{MAX_MESSAGE_BYTES, NatsHub, bucket, reply_subject, request_consumer};
 use hgl_ai_kit::hub::{Answer, Draft, Hub, HubError};
@@ -223,6 +224,118 @@ async fn a_bounded_read_makes_no_consumer() {
         .unwrap();
     assert_eq!(step.place(), Some(&through));
     assert_eq!(state().await, before);
+}
+
+/// A fetch reads each header of a stream once: one of an id that is known makes no reader,
+/// nor does one of an unknown id while nothing is new. The first message of an id counts,
+/// and one that is gone, or whose stream was made again, is not found (hgl-ai#4308).
+#[tokio::test]
+async fn a_fetch_reads_a_stream_from_its_start_only_once() {
+    let f = Nats::start().await;
+    let hub = f.connect("fetch").await;
+    let sent = async |id: &str| {
+        let event = Draft::new("evt.fetch.x", json!({})).id(id);
+        hub.publish(event).await.unwrap().place
+    };
+    let readers = async || {
+        let mut stream = f.hub.admin().get_stream("EVT").await.unwrap();
+        stream.info().await.unwrap().state.consumer_count
+    };
+    let place = async |id: &str| hub.fetch(id).await.unwrap().map(|m| m.place.seq);
+    let (a, b) = (sent("a").await, sent("b").await);
+    assert_eq!(place("b").await, Some(b.seq));
+    let before = readers().await;
+    for _ in 0..3 {
+        assert_eq!(place("a").await, Some(a.seq));
+        assert_eq!(place("none").await, None);
+    }
+    assert!(readers().await <= before);
+    // What came later is found, and does not take the place of an earlier one.
+    let c = sent("c").await;
+    let raw = f.hub.admin().get_stream("EVT").await.unwrap();
+    let raw = raw.get_raw_message(a.seq).await.unwrap();
+    let mut again = async_nats::HeaderMap::new();
+    again.insert("Nats-Msg-Id", "d");
+    let subject = "evt.fetch.x".to_owned();
+    let copy = f
+        .hub
+        .admin()
+        .publish_with_headers(subject, again, raw.payload);
+    let d = copy.await.unwrap().await.unwrap().sequence;
+    assert_eq!(place("c").await, Some(c.seq));
+    assert_eq!(place("d").await, Some(d));
+    // Deleted, the last one too.
+    f.remove(&b).await;
+    f.remove(&Place::new("EVT", d)).await;
+    assert_eq!(place("b").await, None);
+    assert_eq!(place("d").await, None);
+    assert_eq!(place("a").await, Some(a.seq));
+    // Other messages at the same places.
+    f.remake("EVT").await;
+    let c = sent("c").await;
+    assert_eq!(c.seq, a.seq);
+    assert_eq!(place("a").await, None);
+    assert_eq!(place("c").await, Some(c.seq));
+}
+
+/// A later fetch reads on after the last message read. Of two messages of one id the first
+/// is found, whether they are read by one fetch or by two (hgl-ai#4308).
+#[tokio::test]
+async fn a_later_fetch_reads_only_what_is_new() {
+    let f = Nats::start().await;
+    let js = f.hub.admin();
+    // The hub refuses a second message of an id only for the shortest time it allows.
+    let old = js.get_stream("EVT").await.unwrap();
+    let mut config = old.cached_info().config.clone();
+    config.duplicate_window = std::time::Duration::from_millis(100);
+    js.delete_stream("EVT").await.unwrap();
+    let stream = js.create_stream(config).await.unwrap();
+    let hub = f.connect("fetch").await;
+    let sent = async |id: &str| {
+        let event = Draft::new("evt.fetch.x", json!({})).id(id);
+        hub.publish(event).await.unwrap().place.seq
+    };
+    let place = async |hub: &Arc<dyn Hub>, id: &str| {
+        let found = hub.fetch(id).await.unwrap();
+        found.map(|m| m.place.seq)
+    };
+    let starts = async || -> Vec<DeliverPolicy> {
+        let all: Vec<_> = stream.consumers().try_collect().await.unwrap();
+        let mut all: Vec<_> = all
+            .iter()
+            .map(|c| (c.created, c.config.deliver_policy))
+            .collect();
+        all.sort_by_key(|(created, _)| *created);
+        all.into_iter().map(|(_, from)| from).collect()
+    };
+    let a = sent("a").await;
+    let b = sent("b").await;
+    assert_eq!(place(&hub, "b").await, Some(b));
+    let first = starts().await;
+    assert_eq!(first.last(), Some(&DeliverPolicy::All));
+    let bytes = stream.get_raw_message(a).await.unwrap().payload;
+    let copy = loop {
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert("Nats-Msg-Id", "a");
+        let copy = js.publish_with_headers("evt.fetch.x", headers, bytes.clone());
+        let ack = copy.await.unwrap().await.unwrap();
+        if !ack.duplicate {
+            break ack.sequence;
+        }
+    };
+    assert_eq!(copy, b + 1);
+    let c = sent("c").await;
+    assert_eq!(place(&hub, "c").await, Some(c));
+    let then = starts().await;
+    let start_sequence = b + 1;
+    assert_eq!(then.len(), first.len() + 1);
+    assert_eq!(
+        then.last(),
+        Some(&DeliverPolicy::ByStartSequence { start_sequence })
+    );
+    assert_eq!(place(&hub, "a").await, Some(a));
+    // One that has read nothing yet meets both in one read.
+    assert_eq!(place(&f.connect("fetch").await, "a").await, Some(a));
 }
 
 /// The hub's own text of the time, to the nanosecond, and never what a kept handle of

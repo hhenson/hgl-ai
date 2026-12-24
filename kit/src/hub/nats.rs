@@ -44,6 +44,7 @@ use async_nats::jetstream::{
     consumer::{AckPolicy, DeliverPolicy, FromConsumer, PullConsumer, pull},
     context::Publish,
     kv,
+    message::StreamMessage,
     stream::{
         ConsumerCreateStrictErrorKind, ConsumerError, ConsumerErrorKind, ConsumerUpdateErrorKind,
     },
@@ -163,6 +164,20 @@ pub struct NatsHub {
     nkey: String,
     clock: Arc<dyn Clock>,
     stores: tokio::sync::Mutex<HashMap<String, kv::Store>>,
+    /// What [`NatsHub::find`] has read of [`EVENTS`] and of [`NOTES`].
+    ids: [tokio::sync::Mutex<Ids>; 2],
+}
+
+/// The message ids of a stream, read once: a stream of many messages is not read from
+/// its start for each fetch (hgl-ai#4308).
+#[derive(Default)]
+struct Ids {
+    /// When the stream was made: one made again has other messages at its places.
+    made: Option<time::OffsetDateTime>,
+    /// Every message through this sequence has been read.
+    through: u64,
+    /// The first place of each id.
+    first: HashMap<String, u64>,
 }
 
 impl std::fmt::Debug for NatsHub {
@@ -516,6 +531,7 @@ impl NatsHub {
             nkey: cred.public_key(),
             clock,
             stores: tokio::sync::Mutex::default(),
+            ids: Default::default(),
         })
     }
 
@@ -730,36 +746,94 @@ impl NatsHub {
         conn.guarded(&subject, read).await
     }
 
-    /// The message of `stream` whose `Nats-Msg-Id` is `id`: every header read, the first
-    /// that matches fetched whole (`event_find`). One whose subject the key does not read is
-    /// refused.
+    /// The first message of `stream` whose `Nats-Msg-Id` is `id`, fetched whole
+    /// (`event_find`). Each header is read once and its id kept. One whose subject the key
+    /// does not read is refused.
     async fn find(&self, stream: &str, id: &str) -> Result<Option<Message>> {
+        let mut ids = self.ids[usize::from(stream == NOTES)].lock().await;
+        // An id that is known has its first place, whatever came later.
+        if let Some(&seq) = ids.first.get(id) {
+            if let Some(raw) = self.raw(stream, seq).await?
+                && msg_id(&raw.headers) == Some(id)
+            {
+                return self.found(stream, raw);
+            }
+            // It was deleted, or the stream was made again: read all again.
+            *ids = Ids::default();
+        }
+        self.read_ids(stream, &mut ids).await?;
+        let Some(&seq) = ids.first.get(id) else {
+            return Ok(None);
+        };
+        match self.raw(stream, seq).await? {
+            Some(raw) if msg_id(&raw.headers) == Some(id) => self.found(stream, raw),
+            _ => Err(HubError::Invalid(format!(
+                "reading {stream}/{seq}: it went while it was read"
+            ))),
+        }
+    }
+
+    fn found(&self, stream: &str, raw: StreamMessage) -> Result<Option<Message>> {
+        self.conn.check_read(raw.subject.as_str())?;
+        let place = stored_place(stream, raw.sequence, raw.time)?;
+        Ok(Message::decode_on(raw.subject.as_str(), &raw.payload, place).ok())
+    }
+
+    async fn raw(&self, stream: &str, seq: u64) -> Result<Option<StreamMessage>> {
+        let conn = &self.conn;
+        let from = conn.stream(stream).await?;
+        let subject = format!("{API_PREFIX}.STREAM.MSG.GET.{stream}");
+        let read = async {
+            match from.get_raw_message(seq).await {
+                Ok(raw) => Ok(Some(raw)),
+                Err(e) if e.kind() == jetstream::stream::RawMessageErrorKind::NoMessageFound => {
+                    Ok(None)
+                }
+                Err(e) => Err(conn.failed(&format!("reading {stream}/{seq}"), e)),
+            }
+        };
+        conn.guarded(&subject, read).await
+    }
+
+    /// Read the headers of `stream` that came after those in `ids`, through its last one.
+    async fn read_ids(&self, stream: &str, ids: &mut Ids) -> Result<()> {
+        let info = self.conn.stream_info(stream).await?;
+        let last = info.state.last_sequence;
+        if ids.made != Some(info.created) || last < ids.through {
+            *ids = Ids {
+                made: Some(info.created),
+                ..Ids::default()
+            };
+        }
+        // No reader where nothing is new: the hub keeps each one a while.
+        if last == ids.through {
+            return Ok(());
+        }
         let config = pull::Config {
-            deliver_policy: DeliverPolicy::All,
+            deliver_policy: match ids.through {
+                0 => DeliverPolicy::All,
+                n => DeliverPolicy::ByStartSequence {
+                    start_sequence: n + 1,
+                },
+            },
             headers_only: true,
             ..Default::default()
         };
         let reader = self.conn.open(stream, config).await?;
-        let mut found = None;
+        if reader.cached_info().num_pending == 0 {
+            // Those through `last` are deleted.
+            ids.through = last;
+            return Ok(());
+        }
         self.read_to_end(&reader, stream, &format!("reading {stream}"), |m| {
-            let msg_id = m
-                .headers
-                .as_ref()
-                .and_then(|h| h.get(async_nats::header::NATS_MESSAGE_ID));
-            if msg_id.is_some_and(|v| v.as_str() == id) {
-                found = m.info().ok().map(|i| i.stream_sequence);
+            let Ok(i) = m.info() else { return false };
+            if let Some(id) = m.headers.as_ref().and_then(msg_id) {
+                ids.first.entry(id.to_owned()).or_insert(i.stream_sequence);
             }
-            found.is_some()
+            ids.through = i.stream_sequence;
+            false
         })
-        .await?;
-        let Some(seq) = found else {
-            return Ok(None);
-        };
-        let raw = self.conn.stream(stream).await?.get_raw_message(seq).await;
-        let raw = raw.map_err(|e| self.conn.failed(&format!("reading {stream}/{seq}"), e))?;
-        self.conn.check_read(raw.subject.as_str())?;
-        let place = stored_place(stream, seq, raw.time)?;
-        Ok(Message::decode_on(raw.subject.as_str(), &raw.payload, place).ok())
+        .await
     }
 
     async fn write(&self, name: &str, change: DocWrite) -> Result<Revision> {
@@ -1478,6 +1552,11 @@ fn at_limit(e: &ConsumerError) -> bool {
     )
 }
 
+fn msg_id(headers: &async_nats::HeaderMap) -> Option<&str> {
+    let id = headers.get(async_nats::header::NATS_MESSAGE_ID)?;
+    Some(id.as_str())
+}
+
 /// A KV message that holds a value, not a delete or a purge (`kv_read::is_put`).
 fn is_put(headers: Option<&async_nats::HeaderMap>) -> bool {
     let Some(headers) = headers else { return true };
@@ -1740,22 +1819,10 @@ impl Hub for NatsHub {
         if seq == 0 {
             return Ok(None);
         }
-        let conn = &self.conn;
-        let from = conn.stream(stream).await?;
-        let subject = format!("{API_PREFIX}.STREAM.MSG.GET.{stream}");
-        let raw = conn.guarded(&subject, async {
-            match from.get_raw_message(seq).await {
-                Ok(raw) => Ok(Some(raw)),
-                Err(e) if e.kind() == jetstream::stream::RawMessageErrorKind::NoMessageFound => {
-                    Ok(None)
-                }
-                Err(e) => Err(conn.failed(&format!("reading {stream}/{seq}"), e)),
-            }
-        });
-        let Some(raw) = raw.await? else {
+        let Some(raw) = self.raw(stream, seq).await? else {
             return Ok(None);
         };
-        conn.check_read(raw.subject.as_str())?;
+        self.conn.check_read(raw.subject.as_str())?;
         // The caller's place names the record. Its time is the stored one.
         let place = stored_place(stream, seq, raw.time)?;
         Ok(Message::decode_on(raw.subject.as_str(), &raw.payload, place).ok())
