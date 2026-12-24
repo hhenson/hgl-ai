@@ -37,8 +37,12 @@ impl Fixture {
     /// Run `req`, end it once its stand-in has started, and check that nothing of the
     /// stand-in is left.
     pub fn end_when_started(&self, req: &Value) -> Value {
-        let mut child = self
-            .command(req)
+        self.end_command(req, self.command(req))
+    }
+
+    /// The same with the command `turn` of `req`.
+    pub fn end_command(&self, req: &Value, mut turn: Command) -> Value {
+        let mut child = turn
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
