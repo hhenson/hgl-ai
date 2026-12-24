@@ -1084,9 +1084,14 @@ impl Journal {
         open.is_some_and(|r| r.ask.request == request)
     }
 
-    /// Spend an override that has no push to settle: a later run of it gives this
-    /// answer.
-    pub async fn refuse_merge(&self, request: &str, why: String) -> Result<()> {
+    /// Spend an override that has not ended and has no push to settle: a later run
+    /// of it gives this answer. Without the lease nothing is written: another
+    /// lander can be pushing it.
+    pub async fn refuse_merge(&mut self, request: &str, why: String) -> Result<()> {
+        self.refresh().await?;
+        if self.merged(request).await?.is_some() {
+            return Ok(());
+        }
         let ended = json!(Merged::Refused(why));
         write_once(self.hub.as_ref(), &merged_key(request)?, ended).await
     }

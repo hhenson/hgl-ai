@@ -679,16 +679,14 @@ impl Lander {
             }
         };
         // While its push is not settled it can have landed: that is no refusal.
-        let Some(journal) = slot.journal.as_ref().filter(|j| !j.merging(id)) else {
+        let Some(journal) = slot.journal.as_mut().filter(|j| !j.merging(id)) else {
             return;
         };
-        let kept = match journal.merged(id).await {
-            Ok(Some(_)) => Ok(()),
-            Ok(None) => journal.refuse_merge(id, redact(&why)).await,
-            Err(e) => Err(e),
-        };
-        if let Err(e) = kept {
+        if let Err(e) = journal.refuse_merge(id, redact(&why)).await {
             self.note(repo, Some(format!("override {id}: {e:#}")));
+            if lease_lost(&e) {
+                self.let_go(repo, &mut slot).await;
+            }
         }
     }
 
@@ -841,6 +839,8 @@ impl Lander {
         let remotes = match (&looked, lane.remotes.take()) {
             (Some(_), Some(remotes)) => remotes,
             _ => {
+                // The judging took up to a share of the lease.
+                journal.refresh().await?;
                 let mut restaged = Box::pin(async {
                     let remotes = self.own_remotes(&ask.repo, s).await?;
                     let main = &staged.main;

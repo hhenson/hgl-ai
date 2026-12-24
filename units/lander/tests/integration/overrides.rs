@@ -194,48 +194,52 @@ impl Site for Slow {
 }
 
 /// The hub does not answer a read of the judgement, and the next workspace takes longer
-/// than a lease. The unit still answers others, and the override keeps its lease.
+/// than a lease. The unit still answers others, and the override keeps its lease, also
+/// with the fewest refreshes that the settings allow.
 #[tokio::test]
 async fn an_override_lands_what_cannot_be_judged_in_time() -> Result<()> {
-    let (fleet, hub) = changed(&["units/demo/b"]).await?;
-    told(&fleet).await?;
-    let gated = Arc::new(Gated::default());
-    let site = Box::new(Slow(fleet.site(), gated.clone()));
-    let (lander, mut running) = fleet.start(site).await?;
-    let judging = hub.gate(&format!("get:{}", adaptor::key(34)));
-    let held = async {
-        judging.reached().await;
-        health(&fleet).await?;
-        gated.armed.store(true, Ordering::SeqCst);
-        // A third of the lease is over.
-        fleet.clock.advance(seconds(40));
-        gated.called.notified().await;
-        let refreshed = |hub: &MemoryHub| hub.writes().iter().filter(|w| w.name == KEY).count();
-        for _ in 0..3 {
-            let before = refreshed(&hub);
-            fleet.clock.advance(seconds(40));
-            hub.until(|hub| refreshed(hub) > before).await;
-        }
-        health(&fleet).await?;
-        gated.go.notify_one();
-        Ok::<_, anyhow::Error>(())
-    };
-    let reply = beside(&lander, async {
-        let asked = merged(&fleet, &hub, &mut running, "over-1");
-        let (reply, held) = tokio::join!(asked, held);
-        held?;
-        reply
-    })
-    .await?;
-    assert_eq!(reply.state, Said::Done, "{reply:?}");
-    let all = stated(&hub, LANDED);
-    assert_eq!(all.len(), 1);
-    let said = all[0].body["override"]["unmet"].to_string();
-    assert!(said.contains("not judged in time"), "{said}");
-    let status = stated(&hub, STATUS).pop().unwrap();
-    assert_eq!(row(&status, 1), ("missing", "not judged in time"));
-    assert_eq!(attempts(&fleet.rig.primary).len(), 1);
-    running.stop().await?;
+    for refreshes in [3, 2] {
+        let (fleet, hub) = changed(&["units/demo/b"]).await?;
+        told(&fleet).await?;
+        fleet.figures(&format!("lease_seconds=120\nlease_refreshes={refreshes}"))?;
+        let share = seconds(120 / refreshes);
+        let gated = Arc::new(Gated::default());
+        let site = Box::new(Slow(fleet.site(), gated.clone()));
+        let (lander, mut running) = fleet.start(site).await?;
+        let judging = hub.gate(&format!("get:{}", adaptor::key(34)));
+        let held = async {
+            judging.reached().await;
+            health(&fleet).await?;
+            gated.armed.store(true, Ordering::SeqCst);
+            fleet.clock.advance(share);
+            gated.called.notified().await;
+            let refreshed = |hub: &MemoryHub| hub.writes().iter().filter(|w| w.name == KEY).count();
+            for _ in 0..3 {
+                let before = refreshed(&hub);
+                fleet.clock.advance(share);
+                hub.until(|hub| refreshed(hub) > before).await;
+            }
+            health(&fleet).await?;
+            gated.go.notify_one();
+            Ok::<_, anyhow::Error>(())
+        };
+        let reply = beside(&lander, async {
+            let asked = merged(&fleet, &hub, &mut running, "over-1");
+            let (reply, held) = tokio::join!(asked, held);
+            held?;
+            reply
+        })
+        .await?;
+        assert_eq!(reply.state, Said::Done, "{reply:?}");
+        let all = stated(&hub, LANDED);
+        assert_eq!(all.len(), 1);
+        let said = all[0].body["override"]["unmet"].to_string();
+        assert!(said.contains("not judged in time"), "{said}");
+        let status = stated(&hub, STATUS).pop().unwrap();
+        assert_eq!(row(&status, 1), ("missing", "not judged in time"));
+        assert_eq!(attempts(&fleet.rig.primary).len(), 1);
+        running.stop().await?;
+    }
     Ok(())
 }
 

@@ -702,6 +702,25 @@ async fn replay_and_restart_repair_publication_without_renewing_an_ask() -> anyh
 }
 
 #[tokio::test]
+async fn only_the_lease_holder_refuses_an_override_for_good() -> anyhow::Result<()> {
+    let (hub, clock) = MemoryHub::scripted();
+    let h = std::sync::Arc::new(hub.connect("lander"));
+    let ttl = chrono::Duration::seconds(30);
+    let mut first = Journal::acquire(h.clone(), "hgl-ai", "first", ttl).await?;
+    clock.advance(ttl);
+    let mut next = Journal::acquire(h.clone(), "hgl-ai", "second", ttl).await?;
+    // The second can be pushing it by now.
+    assert!(first.refuse_merge("over-1", "late".into()).await.is_err());
+    assert!(next.merged("over-1").await?.is_none());
+    next.refuse_merge("over-1", "moved".into()).await?;
+    // The first end stands.
+    next.refuse_merge("over-1", "other".into()).await?;
+    let end = Journal::merge_ended(h.as_ref(), "over-1").await?;
+    assert_eq!(json!(end), json!({"refused":"moved"}));
+    Ok(())
+}
+
+#[tokio::test]
 async fn takeover_fences_a_delayed_public_write() -> anyhow::Result<()> {
     let (hub, clock) = MemoryHub::scripted();
     let h = std::sync::Arc::new(hub.connect("lander"));
