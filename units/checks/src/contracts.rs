@@ -130,58 +130,6 @@ fn aliases(
     Ok(Some(found))
 }
 
-/// Each `$ref` in a schema, with the JSON pointer to where it stands.
-fn references(value: &Value, at: &str, out: &mut BTreeSet<(String, String)>) {
-    match value {
-        Value::Object(map) => {
-            if let Some(reference) = map.get("$ref").and_then(Value::as_str) {
-                out.insert((at.to_owned(), reference.to_owned()));
-            }
-            for (key, value) in map {
-                let key = key.replace('~', "~0").replace('/', "~1");
-                references(value, &format!("{at}/{key}"), out);
-            }
-        }
-        Value::Array(values) => {
-            for (i, value) in values.iter().enumerate() {
-                references(value, &format!("{at}/{i}"), out);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// The files that an alias of the base leads to by a reference that it did not have there.
-/// No comparison reads an alias, and the old tree does not say what a caller knew by it
-/// about its new target. A reference that stays is in both trees, with its callers.
-fn redirected<'a>(
-    aliases: impl Iterator<Item = &'a (String, Value)>,
-    new_schemas: &BTreeMap<&str, &Value>,
-) -> BTreeSet<String> {
-    let mut pending = Vec::new();
-    for (path, was) in aliases {
-        let Some(now) = new_schemas.get(path.as_str()) else {
-            continue;
-        };
-        let (mut before, mut after) = (BTreeSet::new(), BTreeSet::new());
-        references(was, "", &mut before);
-        references(now, "", &mut after);
-        for (_, reference) in after.difference(&before) {
-            let file = reference.split('#').next().unwrap_or_default();
-            pending.push(schema::target_path(path, file));
-        }
-    }
-    let mut found = BTreeSet::new();
-    while let Some(path) = pending.pop() {
-        if found.insert(path.clone())
-            && let Some(schema) = new_schemas.get(path.as_str())
-        {
-            schema::referenced_files(&path, schema, &mut pending);
-        }
-    }
-    found
-}
-
 /// What is in the first list and not in the second, what is in the second and not in the
 /// first, and what both have: `compare_tests::compare`, for any names (a name twice is
 /// kept as often as both have it).
@@ -379,13 +327,19 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
     for (path, value) in head_aliases.iter().flatten() {
         new_schemas.insert(path, value);
     }
-    let redirected = redirected(base_aliases.iter().flatten(), &new_schemas);
     // A caller can start to constrain its target in this change.
     let mut shared = schema::shared_targets(&old_schemas);
     shared.extend(schema::shared_targets(&new_schemas));
-    let callers = (!unresolved).then(|| Callers {
-        old: Tree::new(&old_schemas),
-        new: Tree::new(&new_schemas),
+    let callers = (!unresolved).then(|| {
+        let old = Tree::new(&old_schemas);
+        let mut new = Tree::new(&new_schemas);
+        // No comparison reads an alias, so one can lead its callers elsewhere.
+        for (path, was) in base_aliases.iter().flatten() {
+            if let Some(now) = new_schemas.get(path.as_str()) {
+                shared.extend(new.redirect(was, now));
+            }
+        }
+        Callers { old, new }
     });
     for path in touched {
         if !present.contains(path) || !was.contains(path) {
@@ -401,10 +355,8 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
                 && old != new
             {
                 // An unresolved edge could lead to any target in its tree.
-                let open = unresolved || redirected.contains(path);
-                let shared = open || shared.contains(path);
-                let callers = callers.as_ref().filter(|_| !open);
-                let found = schema::compare_in_context(old, new, shared, callers);
+                let shared = unresolved || shared.contains(path);
+                let found = schema::compare_in_context(old, new, shared, callers.as_ref());
                 changed_schema(&mut report, found, path, &id, &new_examples);
             }
         } else if base.read(path)? != head.read(path)? {
@@ -1152,6 +1104,11 @@ mod tests {
         let redirect = r#"{"$ref":"evt.demo.done.v1.schema.json"}"#;
         let documented = r#"{"$ref":"evt.demo.done.v1.schema.json","description":"doc"}"#;
         let described = r#"{"type":"object","properties":{"a":{}},"description":"doc"}"#;
+        let literal = r#"{"enum":[{},{"$ref":"evt.demo.done.v1.schema.json"}]}"#;
+        let elsewhere = r#"{"properties":{"x":{},"y":{"$ref":"evt.demo.done.v1.schema.json"}}}"#;
+        let x = r#"{"$ref":"elsewhere#/properties/x"}"#;
+        let y = r#"{"$ref":"elsewhere#/properties/y"}"#;
+        let part = r#"{"$ref":"evt.demo.done.v1.schema.json#/properties/a"}"#;
         let spaced = old.replace(':', ": ");
         let constrained = r#"{"$ref":"../demo/alias","required":["b"]}"#;
         let bare = r#"{"$ref":"../demo/alias"}"#;
@@ -1170,13 +1127,12 @@ mod tests {
                 vec!["stricter"],
             ),
             (constrained, old, described, exclusion, vec![]),
-            (
-                constrained,
-                old,
-                r#"{"$ref":"elsewhere"}"#,
-                exclusion,
-                vec![],
-            ),
+            // A value in a literal is no reference.
+            (bare, r#"{"enum":[{}]}"#, literal, exclusion, vec![]),
+            // Only what a pointer names is reached.
+            (bare, grown, x, exclusion, vec![]),
+            (bare, grown, y, exclusion, vec!["stricter"]),
+            (bare, grown, part, exclusion, vec![]),
             (constrained, old, old, exclusion, vec![]),
             (constrained, old, spaced.as_str(), exclusion, vec![]),
         ] {
@@ -1188,7 +1144,7 @@ mod tests {
                     .map(|(path, text)| (path.replace(ID, "contracts/other/caller.v1"), text)),
             );
             base.push((alias.into(), was.into()));
-            base.push(("contracts/demo/elsewhere".into(), "{}".into()));
+            base.push(("contracts/demo/elsewhere".into(), elsewhere.into()));
             let head = with(base.clone(), &format!("{ID}.schema.json"), target);
             let head = with(head, alias, now);
             let head = with(head, &format!("{ID}.examples/ok/two.json"), r#"{"b":"y"}"#);
