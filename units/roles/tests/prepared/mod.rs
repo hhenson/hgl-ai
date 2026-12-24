@@ -2,9 +2,12 @@
 //! before its `accepted`, and no answer in between loses whose work is whose.
 use super::*;
 use std::{
+    io::Read as _,
     net::{TcpListener, TcpStream},
     process::{Child, ChildStdin},
+    sync::mpsc::{self, RecvTimeoutError},
     thread,
+    time::Duration,
 };
 
 pub const TOKEN: &str = "0123456789abcdef";
@@ -435,6 +438,27 @@ fn a_hygiene_refusal_that_only_a_round_end_meets_is_the_reason_of_its_failure() 
     );
 }
 
+/// Longer than any wait on a loaded host, and shorter than the silence that ends the whole
+/// test program without a word of where it stood.
+const HANG: Duration = Duration::from_secs(120);
+
+/// What `wait` gives. One that never ends fails the test by its name, `what`.
+fn within<T: Send + 'static>(what: &str, wait: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, ended) = mpsc::channel();
+    let waiting = thread::spawn(move || {
+        let _ = done.send(wait());
+    });
+    // test-sleeps: exception: a hang guard around an event wait, to name the one that hangs
+    match ended.recv_timeout(HANG) {
+        Ok(got) => got,
+        Err(RecvTimeoutError::Timeout) => panic!("still waiting after {HANG:?}: {what}"),
+        // It panicked: its own words are the failure.
+        Err(RecvTimeoutError::Disconnected) => {
+            std::panic::resume_unwind(waiting.join().unwrap_err())
+        }
+    }
+}
+
 /// Killed after its push, before its result: only the journal has its turn id.
 #[test]
 fn a_writer_that_died_after_its_push_is_still_named() {
@@ -443,6 +467,14 @@ fn a_writer_that_died_after_its_push_is_still_named() {
         f.fifo(name);
     }
     fs::write(f.root.join("hold-on"), "free").unwrap();
+    // Open for both, so that neither end of a pipe waits for the other to open.
+    let open = |name: &str| {
+        let mut both = fs::File::options();
+        both.read(true).write(true);
+        both.open(f.root.join(name)).unwrap()
+    };
+    let (mut hold, both) = (open("hold"), open("started"));
+    let mut started = BufReader::new(fs::File::open(f.root.join("started")).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut cmd = f.bound_command(&turn(FIRST, None), &listener);
     let mut role = cmd
@@ -450,17 +482,32 @@ fn a_writer_that_died_after_its_push_is_still_named() {
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
-    serve(&listener, accept).unwrap();
-    let mut started = BufReader::new(fs::File::open(f.root.join("started")).unwrap());
-    let mut line = String::new();
-    started.read_line(&mut line).unwrap();
+    within("the first role asks the bridge", move || {
+        serve(&listener, accept).unwrap()
+    });
+    let mut started = within("the first role starts `tree free`", move || {
+        let mut line = String::new();
+        started.read_line(&mut line).unwrap();
+        assert_eq!(line, "held\n");
+        started
+    });
     role.kill().unwrap();
-    role.wait().unwrap();
-    // Let the orphaned `tree free` end before the next turn.
-    fs::write(f.root.join("hold"), "").unwrap();
-    while started.read_line(&mut line).unwrap() > 0 {}
+    within("the killed role ends", move || role.wait().unwrap());
+    // Let the orphaned `tree free` end before the next turn. From here on it alone has
+    // `started` open for writing; `hold` stays open here, so that the line is not lost.
+    drop(both);
+    hold.write_all(b"go\n").unwrap();
+    within("the orphaned `tree free` ends", move || {
+        let mut rest = String::new();
+        started.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "");
+    });
+    drop(hold);
     let head = f.head();
-    let (r, p) = f.accepted(&turn(SECOND, Some(json!({"turn":"evt-first"}))));
+    let (f, r, p) = within("the second turn ends", move || {
+        let (r, p) = f.accepted(&turn(SECOND, Some(json!({"turn":"evt-first"}))));
+        (f, r, p)
+    });
     f.pushed(&r);
     let cp = &p["checkpoint"];
     assert_eq!(
