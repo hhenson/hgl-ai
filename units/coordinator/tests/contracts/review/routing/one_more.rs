@@ -1,0 +1,595 @@
+//! `req.coordinator.again`: the controller gives a worker that stands still
+//! one more turn (#3683).
+use super::*;
+use crate::review::routing::followed::follows;
+use crate::step::{CutNote, assign, over, request, set_aside, take};
+use futures::StreamExt;
+use hgl_ai_coordinator::one_more;
+use hgl_ai_kit::{State, command, testing::relay::PlayedRelay};
+
+const WHY: &str = "the builder is back";
+
+fn again(id: &str, escalation: &str) -> Message {
+    let e = json!({
+        "env":{"id":id,"kind":"req.coordinator.again","v":1,"time":"20261223T170000Z",
+            "sender":"bridge.host-a","about":{"repo":"demo","issue":12},
+            "seat":"controller","role":"controller","until":"20261223T170500Z"},
+        "body":{"escalation":escalation,"reason":WHY}
+    });
+    Message::decode(&serde_json::to_vec(&e).unwrap(), Place::new("REQ", 1)).unwrap()
+}
+
+/// The decision that gives the turn, and whether it was given before.
+async fn given(ctx: &Ctx, m: &Message) -> (String, bool) {
+    let reply = service().request(ctx, m).await;
+    assert_eq!(reply.state, State::Accepted, "{reply:?}");
+    let id = reply.value.unwrap()["id"].as_str().unwrap().to_owned();
+    (id, reply.repeated)
+}
+
+async fn refused(d: &Dispatch, ctx: &Ctx, m: &Message) -> String {
+    let reply = d.request(ctx, m).await;
+    assert_eq!(reply.state, State::Refused, "{reply:?}");
+    reply.reason.unwrap()
+}
+
+fn assigns(p: &Player) -> Vec<Message> {
+    all(p, "note.assign")
+}
+
+/// The ID of the last escalation of a worker.
+fn last(p: &Player) -> String {
+    told(p).pop().unwrap().env.id
+}
+
+/// The worker's turn on this note ended, and nothing is open.
+fn idle_on(p: &Player, id: &str, note: &Message, head: &str) -> Message {
+    idle(p, id, |m| {
+        m.body["notes"] = json!([{"id":note.env.id,"kind":"assign"}]);
+        m.body["end_head"] = json!(head);
+    })
+}
+
+/// The decision names the request, the seat, the worker and the note.
+fn names_all(decision: &Message, by: &str, escalation: &str, note: &Message) {
+    let b = &decision.body;
+    let seat = json!({"kind":"control","name":"controller"});
+    assert_eq!(b["rule"], "asked");
+    assert_eq!(b["asked"], json!({"request":by,"seat":seat}));
+    assert_eq!(b["supersedes"], escalation);
+    assert_eq!(b["worker"], json!(note.env.recipient()));
+    assert_eq!(b["note"]["id"], note.env.id);
+    assert_eq!(b["note"]["seq"], note.place.seq);
+    assert!(b.get("binding").is_none() && b.get("override").is_none());
+    assert!(reason(decision).ends_with(&format!("the controller: {WHY}")));
+    let step = &note.env.about.as_ref().unwrap().step;
+    assert_eq!(step.as_ref(), Some(&decision.env.id));
+    let text = note.body["text"].as_str().unwrap();
+    assert!(text.contains("the controller's word") && text.contains(WHY));
+}
+
+#[tokio::test]
+async fn each_escalation_of_an_implementor_is_answered_once_in_its_binding() {
+    for how in ["idle", "failed", "blocked"] {
+        let (mut p, unit, ctx) = coding().await;
+        let stop = match how {
+            "idle" => idle(&p, "stop-1", |_| ()),
+            // Of a binding that is not in force, so it is not run again.
+            "failed" => failed(&p, "stop-1", |m| m.body["binding"] = json!(9)),
+            _ => blocked(&p, "stop-1", worker()),
+        };
+        play(&ctx, &stop).await;
+        let escalation = last(&p);
+        let ask = again("ask-1", &escalation);
+        let (decision, before) = given(&ctx, &ask).await;
+        assert!(!before);
+        assert_eq!(given(&ctx, &ask).await, (decision.clone(), true));
+
+        let notes = assigns(&p);
+        assert_eq!(notes.len(), 1, "{how}");
+        assert_eq!(json!(notes[0].env.recipient()), worker().unwrap());
+        let steps = decisions(&p, "assign");
+        assert_eq!(steps.len(), 1, "{how}");
+        assert_eq!(steps[0].env.id, decision);
+        names_all(&steps[0], "ask-1", &escalation, &notes[0]);
+        assert!(all(&p, "req.bridge.bind").is_empty());
+
+        let why = refused(&service(), &ctx, &again("ask-2", &escalation)).await;
+        assert!(why.contains("answered before"), "{how}: {why}");
+        assert_eq!(assigns(&p).len(), 1);
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn each_escalation_of_a_reviewer_repeats_its_request_once() {
+    for how in ["idle", "failed", "blocked"] {
+        let (mut p, unit, ctx, first) = under_review().await;
+        let answering = p.answer_requests(&unit).await;
+        let stop = match how {
+            "idle" => reviewer_idle(&p, "stop-1", &first),
+            "failed" => reviewer_turn(&p, "failed", "stop-1", &first, |m| {
+                m.body["ending"] = json!({"kind":"controller-ended"});
+            }),
+            _ => blocked(&p, "stop-1", Some(json!(first.env.recipient().unwrap()))),
+        };
+        play(&ctx, &stop).await;
+        over(&p, &first).await;
+        let escalation = last(&p);
+        let ask = again("ask-1", &escalation);
+        let (decision, _) = given(&ctx, &ask).await;
+        assert_eq!(given(&ctx, &ask).await, (decision.clone(), true));
+
+        let notes = asks(&p);
+        assert_eq!(notes.len(), 2, "{how}");
+        let second = &notes[1];
+        assert_ne!(second.env.id, first.env.id);
+        assert_eq!(second.env.recipient(), first.env.recipient());
+        assert_eq!(second.body["review"], first.body["review"]);
+        assert_eq!(second.env.about.as_ref().unwrap().head, Some(HEAD.into()));
+        let steps = decisions(&p, "review");
+        assert_eq!(steps.len(), 2, "{how}");
+        assert_eq!(steps[1].env.id, decision);
+        names_all(&steps[1], "ask-1", &escalation, second);
+        assert_eq!(all(&p, "req.bridge.bind").len(), 1);
+        assert!(assigns(&p).is_empty());
+
+        // It stands still again at this head.
+        over(&p, second).await;
+        play(&ctx, &reviewer_idle(&p, "stop-2", second)).await;
+        let said = told(&p).pop().unwrap();
+        assert_ne!(said.env.id, escalation);
+        is_the_owners(&said);
+        let why = refused(&service(), &ctx, &again("ask-2", &said.env.id)).await;
+        assert!(why.contains("the owner decides"), "{why}");
+        assert_eq!(asks(&p).len(), 2);
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+/// Applied, so that state shows the task as waiting for the owner.
+fn is_the_owners(m: &Message) {
+    assert_eq!(m.body["to"], Value::Null);
+    assert_eq!(m.body["state"], "applied");
+    let start = "the one more turn at this head is used, so the owner decides";
+    assert!(reason(m).starts_with(start), "{}", reason(m));
+}
+
+#[tokio::test]
+async fn a_second_stall_at_the_same_head_is_the_owners_and_a_push_the_controllers() {
+    let (p, _, ctx) = coding().await;
+    let play = async |m: &Message| {
+        assert_eq!(played(false).handle(&ctx, m).await, Handled::Done);
+    };
+    play(&idle(&p, "stop-1", |_| ())).await;
+    let first = last(&p);
+    let notes = all(&p, "note.escalate");
+    assert_eq!(notes.len(), 1);
+    let command = format!("hgl-ai coordinator again {first} --reason TEXT");
+    let text = notes[0].body["text"].as_str().unwrap();
+    assert!(text.contains(&command), "{text}");
+    given(&ctx, &again("ask-1", &first)).await;
+    let note = assigns(&p).pop().unwrap();
+    over(&p, &note).await;
+    play(&turn(&p, "started", "turn-2", |_| ())).await;
+    play(&idle_on(&p, "stop-2", &note, HEAD)).await;
+
+    let said = told(&p);
+    assert_eq!(said.len(), 2);
+    is_the_owners(&said[1]);
+    assert!(reason(&said[1]).contains("stop-2"));
+    assert_eq!(all(&p, "note.escalate").len(), 1);
+    let why = refused(&service(), &ctx, &again("ask-2", &said[1].env.id)).await;
+    assert!(why.contains("the owner decides"), "{why}");
+    assert_eq!(assigns(&p).len(), 1);
+
+    // A head that cannot be read counts as the same one.
+    let unread = idle(&p, "stop-3", |m| {
+        m.body["notes"] = json!([{"id":note.env.id,"kind":"assign"}]);
+        m.body.as_object_mut().unwrap().remove("end_head");
+    });
+    play(&unread).await;
+    is_the_owners(&told(&p)[2]);
+
+    play(&idle_on(&p, "stop-4", &note, NEXT)).await;
+    let said = told(&p).pop().unwrap();
+    assert_eq!(said.body["to"], "controller");
+    assert_eq!(all(&p, "note.escalate").len(), 2);
+    given(&ctx, &again("ask-3", &said.env.id)).await;
+    assert_eq!(assigns(&p).len(), 2);
+}
+
+/// It speaks while its turn runs, so only the turn's end gives the head.
+#[tokio::test]
+async fn a_blocked_worker_is_judged_at_the_head_where_its_turn_ends() {
+    for end in ["same", "new", "lost", "task over"] {
+        let (p, _, ctx) = coding().await;
+        let play = async |m: &Message| {
+            assert_eq!(played(false).handle(&ctx, m).await, Handled::Done);
+        };
+        play(&idle(&p, "stop-1", |_| ())).await;
+        given(&ctx, &again("ask-1", &last(&p))).await;
+        let note = assigns(&p).pop().unwrap();
+        over(&p, &note).await;
+        let started = turn(&p, "started", "turn-2", |_| ());
+        play(&started).await;
+        let id = started.body["id"].clone();
+        revise(&p, "bridge.host-a", IMPL, |d| {
+            d["turn"] = json!({"id":id,"started_at":"20261218T160000Z",
+                "notes":[note.env.id],"end_id":"e","binding":1});
+        })
+        .await;
+        let spoke = blocked(&p, "spoke-1", worker());
+        for _ in 0..2 {
+            play(&spoke).await;
+            assert_eq!(told(&p).len(), 1, "{end}");
+        }
+        revise(&p, "bridge.host-a", IMPL, |d| {
+            d.as_object_mut().unwrap().remove("turn");
+        })
+        .await;
+        let next = match end {
+            "task over" => {
+                close(&p, &ctx).await;
+                assert_eq!(told(&p).len(), 1);
+                continue;
+            }
+            "lost" => turn(&p, "started", "turn-3", |_| ()),
+            _ => turn(&p, "ended", "turn-2-end", |m| {
+                m.body["id"] = id.clone();
+                m.body["end_head"] = json!(if end == "new" { NEXT } else { HEAD });
+            }),
+        };
+        for _ in 0..2 {
+            play(&next).await;
+        }
+        let said = told(&p);
+        assert_eq!(said.len(), 2, "{end}");
+        assert_eq!(said[1].body["trigger"], spoke.place.seq);
+        let notes = all(&p, "note.escalate");
+        if end != "new" {
+            is_the_owners(&said[1]);
+            assert_eq!(notes.len(), 1, "{end}");
+            continue;
+        }
+        assert_eq!(said[1].body["to"], "controller");
+        assert_eq!(notes.len(), 2);
+        let text = notes[1].body["text"].as_str().unwrap();
+        let command = format!("hgl-ai coordinator again {}", said[1].env.id);
+        assert!(text.contains(&command), "{text}");
+        given(&ctx, &again("ask-2", &said[1].env.id)).await;
+        assert_eq!(assigns(&p).len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_turn_given_at_an_unread_head_counts_at_the_head_where_it_starts() {
+    let (p, _, ctx) = coding().await;
+    let unread = idle(&p, "stop-1", |m| {
+        m.body.as_object_mut().unwrap().remove("end_head");
+    });
+    play(&ctx, &unread).await;
+    given(&ctx, &again("ask-1", &last(&p))).await;
+    let note = assigns(&p).pop().unwrap();
+    over(&p, &note).await;
+    play(&ctx, &turn(&p, "started", "turn-2", |_| ())).await;
+    play(&ctx, &idle_on(&p, "stop-2", &note, HEAD)).await;
+    is_the_owners(&told(&p)[1]);
+    play(&ctx, &idle_on(&p, "stop-3", &note, NEXT)).await;
+    let said = told(&p).pop().unwrap();
+    assert_eq!(said.body["to"], "controller");
+    given(&ctx, &again("ask-2", &said.env.id)).await;
+}
+
+/// The settings only follow the repository (#3110).
+#[tokio::test]
+async fn no_turn_is_given_in_a_followed_repository() {
+    let (p, _, ctx) = coding().await;
+    let stop = idle(&p, "stop-1", |_| ());
+    assert_eq!(follows().handle(&ctx, &stop).await, Handled::Done);
+    assert_eq!(told(&p)[0].body["to"], "controller");
+    let note = all(&p, "note.escalate").pop().unwrap();
+    let text = note.body["text"].as_str().unwrap();
+    assert!(!text.contains("coordinator again"), "{text}");
+    let ask = again("ask-1", &last(&p));
+    let why = refused(&follows(), &ctx, &ask).await;
+    assert!(why.contains("demo is followed"), "{why}");
+    assert!(assigns(&p).is_empty());
+    // Once it is served, the escalation still stands.
+    given(&ctx, &ask).await;
+}
+
+#[tokio::test]
+async fn an_operators_step_does_not_count_and_is_not_refused() {
+    let (p, _, ctx) = coding().await;
+    let step = async |id: &str| {
+        let mut ask = request(id, 12, assign());
+        ask.body["item"]["repo"] = json!("demo");
+        set_aside(take(&ctx, &ask).await);
+        assigns(&p).pop().unwrap()
+    };
+    play(&ctx, &idle(&p, "stop-1", |_| ())).await;
+    let note = step("ov-1").await;
+    // The escalation stands until the turn starts, and its note is out.
+    let why = refused(&service(), &ctx, &again("ask-1", &last(&p))).await;
+    assert!(why.contains(&note.env.id), "{why}");
+    over(&p, &note).await;
+    play(&ctx, &turn(&p, "started", "turn-2", |_| ())).await;
+    play(&ctx, &idle_on(&p, "stop-2", &note, HEAD)).await;
+    let said = told(&p).pop().unwrap();
+    assert_eq!(said.body["to"], "controller");
+    given(&ctx, &again("ask-2", &said.env.id)).await;
+    let note = assigns(&p).pop().unwrap();
+    over(&p, &note).await;
+    play(&ctx, &idle_on(&p, "stop-3", &note, HEAD)).await;
+    is_the_owners(&told(&p)[2]);
+    step("ov-2").await;
+    assert_eq!(assigns(&p).len(), 3);
+}
+
+#[tokio::test]
+async fn what_the_controller_cannot_answer_is_refused_with_the_reason() {
+    let (p, _, ctx) = coding().await;
+    play(&ctx, &idle(&p, "stop-1", |_| ())).await;
+    let id = last(&p);
+    let route = json!({"trigger":1,"rule":"ready-review","action":"escalate","to":"controller",
+        "reason":"no candidate","candidates":[],"state":"applied"});
+    let route = Draft::new("evt.coordinator.decision", route)
+        .v(2)
+        .id("review-route-1")
+        .about(hgl_ai_kit::About {
+            repo: Some("demo".into()),
+            issue: Some(12),
+            ..Default::default()
+        });
+    ctx.hub.publish(route).await.unwrap();
+    for (edit, part) in [
+        (
+            (|m: &mut Message| m.body["escalation"] = json!("halted-1-none")) as fn(&mut Message),
+            "there is no escalation halted-1-none",
+        ),
+        (
+            |m| m.body["escalation"] = json!("review-route-1"),
+            "its rule is ready-review",
+        ),
+        (
+            |m| m.env.about.as_mut().unwrap().issue = Some(13),
+            "of another task",
+        ),
+        (|m| m.env.about = None, "names no task"),
+        (
+            |m| m.body["account"] = json!("claude-a"),
+            "not a req.coordinator.again.v1",
+        ),
+        (|m| m.body["reason"] = json!(" "), "no reason"),
+        (
+            |m| m.env.role = Some("architect".into()),
+            "only the controller",
+        ),
+        (|m| m.env.sender = "operator".into(), "only the controller"),
+        (
+            |m| m.env.kind = "req.coordinator.other".into(),
+            "not a request",
+        ),
+    ] {
+        let mut m = again("ask-1", &id);
+        edit(&mut m);
+        let why = refused(&service(), &ctx, &m).await;
+        assert!(why.contains(part), "{part}: {why}");
+    }
+
+    let bridge = async |edit: fn(&mut Value)| revise(&p, "bridge.host-a", IMPL, edit).await;
+    let ask = again("ask-1", &id);
+    bridge(|d| d["turn"] = json!({"id":"20261223T160000Z-host-a-now"})).await;
+    let why = refused(&service(), &ctx, &ask).await;
+    assert!(why.contains("20261223T160000Z-host-a-now"), "{why}");
+    bridge(|d| {
+        d.as_object_mut().unwrap().remove("turn");
+    })
+    .await;
+    bridge(|d| {
+        let mut b = d["bindings"][0].clone();
+        b["number"] = json!(2);
+        d["bindings"].as_array_mut().unwrap().push(b);
+    })
+    .await;
+    let why = refused(&service(), &ctx, &ask).await;
+    assert!(why.contains("bound again"), "{why}");
+    bridge(|d| {
+        d["bindings"].as_array_mut().unwrap().pop();
+    })
+    .await;
+
+    // A round end alone is no later turn. A turn for a note is.
+    let alone = turn(&p, "started", "alone", |m| m.body["notes"] = json!([]));
+    play(&ctx, &alone).await;
+    let started = turn(&p, "started", "turn-2", |_| ());
+    play(&ctx, &started).await;
+    let why = refused(&service(), &ctx, &ask).await;
+    assert!(
+        why.contains("a later turn of its worker has started"),
+        "{why}"
+    );
+
+    play(&ctx, &idle(&p, "stop-2", |_| ())).await;
+    let next = again("ask-2", &last(&p));
+    close(&p, &ctx).await;
+    let why = refused(&service(), &ctx, &next).await;
+    assert!(why.contains("the task is over"), "{why}");
+    assert!(assigns(&p).is_empty());
+}
+
+#[tokio::test]
+async fn a_replaced_review_and_an_escalation_to_nobody_are_refused() {
+    let (p, unit, ctx, first) = under_review().await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &reviewer_idle(&p, "stop-1", &first)).await;
+    over(&p, &first).await;
+    let mut push = pr(0, "synchronized-with-files", NEXT, Some(12));
+    push.env.id = "push-1".into();
+    push.body["push"] = json!(1);
+    inject(&p, &mut push);
+    play(&ctx, &push).await;
+    let why = refused(&service(), &ctx, &again("ask-1", &last(&p))).await;
+    assert!(why.contains("has been replaced"), "{why}");
+    assert_eq!(asks(&p).len(), 1);
+    assert!(answering.findings().is_empty());
+
+    let (p, _, ctx) = coding().await;
+    revise(&p, "rules", "doc.rules.rules", |r| r["seat"] = json!([])).await;
+    play(&ctx, &idle(&p, "stop-1", |_| ())).await;
+    let why = refused(&service(), &ctx, &again("ask-1", &last(&p))).await;
+    assert!(why.contains("the owner decides"), "{why}");
+    assert!(assigns(&p).is_empty());
+}
+
+/// Stop at each write in turn, then take the same request again.
+#[tokio::test]
+async fn a_restart_at_any_write_gives_one_note_and_one_decision() {
+    let once = HostFile::new("one-more");
+    once.set("step_tries = 1");
+    for reviewer in [false, true] {
+        for (point, after) in [
+            ("doc.coordinator.steps", 0),
+            ("doc.coordinator.steps", 1),
+            ("doc.coordinator.pool", 0),
+            ("doc.coordinator.pool", 1),
+            ("note", 0),
+            ("note", 1),
+            ("evt.coordinator.decision", 0),
+        ] {
+            let at = format!("{reviewer} {point} {after}");
+            let (p, ctx) = if reviewer {
+                let (p, _, ctx, first) = under_review().await;
+                play(&ctx, &reviewer_idle(&p, "stop-1", &first)).await;
+                over(&p, &first).await;
+                (p, ctx)
+            } else {
+                let (p, _, ctx) = coding().await;
+                play(&ctx, &idle(&p, "stop-1", |_| ())).await;
+                (p, ctx)
+            };
+            let (kind, action) = match reviewer {
+                true => ("note.review", "review"),
+                false => ("note.assign", "assign"),
+            };
+            let counts = || (all(&p, kind).len(), decisions(&p, action).len());
+            let (notes, steps) = counts();
+            let mut d = once.start(service());
+            if point == "note" {
+                d.notes = Arc::new(CutNote(after == 1));
+            } else {
+                p.hub.cut(point, after);
+            }
+            let ask = again("ask-1", &last(&p));
+            let why = refused(&d, &ctx, &ask).await;
+            assert!(why.contains("no outcome after 1 tries"), "{at}: {why}");
+            for _ in 0..2 {
+                given(&ctx, &ask).await;
+            }
+            assert_eq!(counts(), (notes + 1, steps + 1), "{at}");
+        }
+    }
+}
+
+/// The worker goes on before the note is out, so none is sent.
+#[tokio::test]
+async fn a_cut_turn_whose_worker_went_on_sends_nothing() {
+    let once = HostFile::new("one-more-gone");
+    once.set("step_tries = 1");
+    let (p, _, ctx) = coding().await;
+    play(&ctx, &idle(&p, "stop-1", |_| ())).await;
+    let d = Dispatch {
+        notes: Arc::new(CutNote(false)),
+        ..once.start(service())
+    };
+    let ask = again("ask-1", &last(&p));
+    let why = refused(&d, &ctx, &ask).await;
+    assert!(why.contains("no outcome after 1 tries"), "{why}");
+    play(&ctx, &turn(&p, "started", "turn-2", |_| ())).await;
+    for _ in 0..2 {
+        let why = refused(&service(), &ctx, &ask).await;
+        assert!(
+            why.contains("a later turn of its worker has started"),
+            "{why}"
+        );
+    }
+    assert!(assigns(&p).is_empty());
+    // No turn was given, so the next escalation is still the controller's.
+    play(&ctx, &idle(&p, "stop-2", |_| ())).await;
+    assert_eq!(told(&p).pop().unwrap().body["to"], "controller");
+}
+
+/// The command in the controller's turn. The relay reads no event, so the
+/// task comes from the escalation's ID.
+#[tokio::test]
+async fn the_command_asks_by_the_relay_of_the_turn() {
+    let (p, _, ctx) = coding().await;
+    play(&ctx, &idle(&p, "stop-1", |_| ())).await;
+    let id = last(&p);
+    let id = id.as_str();
+    let state = p.connect("state");
+    let row = state.doc_get("doc.state.task.ready").await.unwrap();
+    let key = "doc.state.task.demo.12";
+    state.doc_create(key, row.unwrap().value).await.unwrap();
+
+    let sends = [("req.coordinator.again", 1)];
+    let bridge = p.connect("bridge.host-a");
+    let relay = PlayedRelay::serve(bridge, "controller", "controller", &sends);
+    let relay = relay.await.unwrap();
+    let run = async |args: &[&str]| -> anyhow::Result<command::Done> {
+        let turn = command::Ctx {
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+            env: relay.env(),
+            ..Default::default()
+        };
+        let asked = one_more::asked(&turn)?.expect("a turn to ask for");
+        let hub = command::hub(&turn, || anyhow::bail!("a turn reads no host file")).await?;
+        one_more::send(hub.as_ref(), asked).await
+    };
+    let mut requests = ctx.hub.requests("coordinator").await.unwrap();
+    let serve = async {
+        for _ in 0..2 {
+            let d = requests.next().await.unwrap().unwrap();
+            let m = d.message.clone().unwrap();
+            let reply = service().request(&ctx, &m).await;
+            ctx.hub.answer(&m, reply.body(&m.env.id)).await.unwrap();
+            d.ack().await.unwrap();
+        }
+    };
+    let ask = ["coordinator", "again", id, "--reason", WHY];
+    let asked = async { (run(&ask).await, run(&ask[1..]).await) };
+    let ((first, second), ()) = tokio::join!(asked, serve);
+    let decision = decisions(&p, "assign").pop().unwrap();
+    let said = format!(
+        "one more turn for the worker of demo#12: {}\n",
+        decision.env.id
+    );
+    assert_eq!(first.unwrap().text, said);
+    let why = second.unwrap_err().to_string();
+    assert!(why.contains("answered before"), "{why}");
+    assert_eq!(assigns(&p).len(), 1);
+
+    let sent = relay.exchanges().len();
+    for args in [
+        &["again"][..],
+        &["again", id],
+        &["again", id, "--reason"],
+        &["again", id, "--reason", " "],
+        &["again", "no id", "--reason", WHY],
+        &["again", id, "--reason", WHY, "--account"],
+    ] {
+        let why = run(args).await.unwrap_err();
+        assert_eq!(
+            command::exit_code_for(&why),
+            command::EXIT_USAGE,
+            "{args:?}"
+        );
+        assert!(why.to_string().contains("ESCALATION --reason TEXT"));
+    }
+    assert_eq!(relay.exchanges().len(), sent);
+    let why = run(&["again", "halted-1-none", "--reason", WHY]).await;
+    let why = why.unwrap_err().to_string();
+    assert!(why.contains("no escalation of a worker"), "{why}");
+}

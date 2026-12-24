@@ -142,7 +142,7 @@ pub(crate) enum Fact {
     Allowance,
     /// A bridge read an account. Usage keeps the reading in this document.
     Reading(String),
-    /// An operator's step is still open.
+    /// A step of the operator or the controller is still open.
     StepAgain(Task),
     /// A bind that no bridge answered is due again.
     BindAgain(Task),
@@ -780,13 +780,19 @@ impl Resent {
     }
 }
 
-/// The request of an operator's step, `override step TASK assign` or `review`.
+/// The request of an operator's step, `override step TASK assign` or `review`,
+/// or of the controller's one more turn (#3683).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct AskedBy {
     pub request: String,
-    /// The operator's reason, masked and cut.
+    /// The asker's reason, masked and cut.
     pub reason: String,
-    /// The decision that bound the worker before.
+    /// The control seat that asked by `req.coordinator.again`. None is the
+    /// operator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat: Option<Seat>,
+    /// The decision that bound the worker before, or the escalation that the
+    /// controller answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersedes: Option<String>,
     /// The conflict that an `assign` sends back to the worker. Saved with the
@@ -801,13 +807,32 @@ impl AskedBy {
     pub fn key(&self) -> String {
         use sha2::{Digest, Sha256};
         let digest = format!("{:x}", Sha256::digest(&self.request));
-        format!("override-{}", &digest[..32])
+        let by = match self.seat {
+            Some(_) => "asked",
+            None => "override",
+        };
+        format!("{by}-{}", &digest[..32])
+    }
+
+    pub fn who(&self) -> &'static str {
+        match self.seat {
+            Some(_) => "the controller",
+            None => "the operator",
+        }
     }
 
     /// Mark a decision as this request's.
     pub fn mark(&self, body: &mut Value) {
-        body["rule"] = json!("override");
-        body["override"] = json!({"request":self.request});
+        match &self.seat {
+            Some(seat) => {
+                body["rule"] = json!("asked");
+                body["asked"] = json!({"request":self.request,"seat":seat});
+            }
+            None => {
+                body["rule"] = json!("override");
+                body["override"] = json!({"request":self.request});
+            }
+        }
         if let Some(old) = &self.supersedes {
             body["supersedes"] = json!(old);
         }
@@ -830,8 +855,11 @@ impl AskedBy {
             }
             None => {
                 let text = format!(
-                    "[coord] Assign {}#{}, by the operator's word: {}",
-                    task.repo, task.issue, self.reason
+                    "[coord] Assign {}#{}, by {}'s word: {}",
+                    task.repo,
+                    task.issue,
+                    self.who(),
+                    self.reason
                 );
                 ("note.assign", json!({"text":text}))
             }
