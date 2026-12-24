@@ -2714,7 +2714,7 @@ impl Unit for Dispatch {
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
         self.tuning.refresh();
         let hub = ctx.hub.as_ref();
-        match seats::repeated(hub, m).await {
+        match seats::repeated(hub, m, self.tuning.get().seat_repeat_s).await {
             Ok(false) => (),
             Ok(true) => return Handled::Done,
             Err(e) => return Handled::Stuck(e.to_string()),

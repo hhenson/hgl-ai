@@ -26,12 +26,18 @@ async fn cost(ctx: &Ctx, m: &Message) -> Vec<String> {
     std::mem::take(&mut *calls)
 }
 
+/// The same statement, made so many seconds after the first of a test.
+fn at(mut m: Message, seconds: i64) -> Message {
+    m.env.time += chrono::Duration::seconds(seconds);
+    m
+}
+
 async fn routes(ctx: &Ctx, m: &Message) -> bool {
     cost(ctx, m).await.iter().any(|call| call == POOL)
 }
 
 #[tokio::test]
-async fn a_statement_that_a_bridge_repeats_costs_two_reads() {
+async fn a_statement_that_a_bridge_repeats_costs_one_read() {
     let (p, unit, ctx, m) = setup_route(14, false, false).await;
     let answering = p.answer_requests(&unit).await;
     play(&ctx, &m).await;
@@ -43,10 +49,7 @@ async fn a_statement_that_a_bridge_repeats_costs_two_reads() {
     // Its turns' times say nothing of the task.
     again.body["activity"]["last_turn_ended_at"] = json!("20261219T085000Z");
     for m in [&again, &again, &now(42, "idle")] {
-        let mut calls = cost(&ctx, m).await;
-        calls.sort();
-        let binds = "doc_get doc.coordinator.binds";
-        assert_eq!(calls, [binds, &format!("doc_get {SEEN}")], "{first:?}");
+        assert_eq!(cost(&ctx, m).await, [format!("doc_get {SEEN}")]);
     }
     assert_eq!(p.hub.writes().len(), writes);
     assert!(answering.findings().is_empty());
@@ -128,7 +131,112 @@ async fn a_statement_that_was_cut_is_taken_up_when_it_comes_again() {
     assert!(answering.findings().is_empty());
 }
 
-/// The task waits for the seat's document. The next beat after that can be read
+/// The beats of twenty minutes are read late, in one go.
+#[tokio::test]
+async fn a_backlog_of_repeats_routes_once_for_each_wait() {
+    let (p, unit, ctx, m) = setup_route(14, false, false).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    bound_astra(&p).await;
+    let mut routed = Vec::new();
+    for beat in 0..40 {
+        let seconds = 30 * beat;
+        if routes(&ctx, &at(now(40 + beat as u64, "idle"), seconds)).await {
+            routed.push(seconds);
+        }
+    }
+    assert_eq!(routed, [0, 300, 600, 900]);
+    // A bridge whose clock was ahead is not passed over until that time.
+    assert!(routes(&ctx, &at(now(90, "idle"), 60)).await);
+    assert!(!routes(&ctx, &at(now(91, "idle"), 90)).await);
+    assert!(answering.findings().is_empty());
+}
+
+/// The bridge has yet to read the rules that offer the final reviewer, so it
+/// refuses the bind. No event says when it has.
+#[tokio::test]
+async fn a_repeat_asks_again_for_a_review_that_a_bridge_refused() {
+    let (p, unit, ctx, m) = setup_route(19, true, false).await;
+    let mut offers = Value::Null;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        offers = std::mem::replace(&mut r["mix"][1]["models"], json!([]));
+    })
+    .await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    let first = all(&p, "req.bridge.bind")[0].clone();
+    bridge_wrote(&p, &first).await;
+    play(&ctx, &receipt(&asks(&p)[0], 41, NEON, "clean")).await;
+    let idle = |seq, seconds| {
+        let mut m = at(now(seq, "idle"), seconds);
+        for (key, value) in [
+            ("seat", &first.body["worker"]),
+            ("model", &first.body["model"]),
+        ] {
+            m.body[key] = value.clone();
+        }
+        m
+    };
+    play(&ctx, &idle(42, 0)).await;
+    assert!(answering.findings().is_empty());
+    drop(answering);
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["mix"][1]["models"] = offers
+    })
+    .await;
+    let binds = all(&p, "req.bridge.bind").len();
+    let changed = changed(43);
+    tokio::join!(play(&ctx, &changed), async {
+        p.hub
+            .until(|_| all(&p, "req.bridge.bind").len() > binds)
+            .await;
+        let req = all(&p, "req.bridge.bind").pop().unwrap();
+        let reply = Reply::refused("the mix gives review-final no such model");
+        let bridge = p.connect("bridge.host-b");
+        bridge.answer(&req, reply.body(&req.env.id)).await.unwrap();
+    });
+    let answering = p.answer_requests(&unit).await;
+    assert_eq!(asks(&p).len(), 1);
+    play(&ctx, &idle(44, 30)).await;
+    assert_eq!(asks(&p).len(), 1);
+    play(&ctx, &idle(45, 300)).await;
+    assert_eq!(asks(&p).len(), 2);
+    assert!(answering.findings().is_empty());
+}
+
+/// At the end of the task the reviewer's document named another issue, so it
+/// got no note. It is put right with the same binding, and no event says so.
+#[tokio::test]
+async fn a_repeat_brings_the_closing_note_to_a_seat_that_was_put_right() {
+    let (p, unit, ctx, m) = setup_route(14, false, false).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    bound_astra(&p).await;
+    play(&ctx, &now(40, "idle")).await;
+    revise(&p, "bridge.host-b", SEAT, |d| d["issue"] = json!(13)).await;
+    let mut landed = event("lander/evt.lander.landed.v1.examples/ok/by-rules", 41);
+    let about = landed.env.about.as_mut().unwrap();
+    about.repo = Some("demo".into());
+    (about.issue, about.pr) = (Some(12), Some(40));
+    about.head = Some(HEAD.into());
+    play(&ctx, &landed).await;
+    let told = || {
+        let mut notes = all(&p, "note.landed");
+        notes.retain(|m| m.env.recipient().unwrap().key().unwrap() == SEAT[16..]);
+        notes.len()
+    };
+    assert_eq!(told(), 0);
+    revise(&p, "bridge.host-b", SEAT, |d| d["issue"] = json!(12)).await;
+    play(&ctx, &at(now(42, "idle"), 30)).await;
+    assert_eq!(told(), 0);
+    for (seq, seconds) in [(43, 300), (44, 600)] {
+        play(&ctx, &at(now(seq, "idle"), seconds)).await;
+        assert_eq!(told(), 1);
+    }
+    assert!(answering.findings().is_empty());
+}
+
+/// The task waits for the seat's document. A repeat after that can be read
 /// takes the task up, though the bridge says what it said before.
 #[tokio::test]
 async fn a_repeated_statement_wakes_a_task_that_waits_for_the_seat() {
@@ -147,10 +255,10 @@ async fn a_repeated_statement_wakes_a_task_that_waits_for_the_seat() {
         pool.unwrap().value["row"].get("unjudged").is_some()
     };
     assert!(unjudged().await);
-    play(&ctx, &now(43, "idle")).await;
+    play(&ctx, &at(now(43, "idle"), 300)).await;
     assert!(unjudged().await);
     revise(&p, "bridge.host-b", SEAT, |d| d["voided"] = json!([])).await;
-    play(&ctx, &now(44, "idle")).await;
+    play(&ctx, &at(now(44, "idle"), 600)).await;
     assert!(!unjudged().await);
     assert!(answering.findings().is_empty());
 }

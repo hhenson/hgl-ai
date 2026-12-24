@@ -1,12 +1,13 @@
 //! What a bridge says again of a seat (#4679). It states what each seat does
-//! now, over and over. A statement that says nothing new for its task changes
-//! no proof and routes nothing, so it costs one look at two documents.
+//! now, over and over. A route tries again what an earlier one could not do,
+//! so a repeat still routes its task, but once in `seat_repeat_s` and not at
+//! each beat. Any other costs one read.
 //!
 //! `doc.coordinator.seat.<seat>` holds the last statement of a reviewer that
 //! was taken up whole. It is saved after the route, so a cut, a restart or a
 //! redelivery takes the statement up again.
 use super::*;
-use serde_json::json;
+use hgl_ai_kit::Time;
 
 const SEEN: &str = "doc.coordinator.seat.";
 
@@ -14,6 +15,8 @@ const SEEN: &str = "doc.coordinator.seat.";
 struct Seen {
     /// The EVT place of the statement.
     at: u64,
+    /// The time of the statement.
+    time: Time,
     says: Value,
 }
 
@@ -46,9 +49,10 @@ async fn seen(hub: &dyn Hub, w: &Worker) -> Result<Option<(Seen, Revision)>> {
     })
 }
 
-/// Whether this event says nothing new for its task. A task whose bind waits
-/// for a bridge, or for a document that can be read, takes up each statement.
-pub(super) async fn repeated(hub: &dyn Hub, m: &Message) -> Result<bool> {
+/// Whether this event repeats a statement that was taken up less than so many
+/// `seconds` before it. The two events' own times count and no clock does, so
+/// a backlog of repeats is as cheap as they are when they come in time.
+pub(super) async fn repeated(hub: &dyn Hub, m: &Message, seconds: usize) -> Result<bool> {
     if !of_now(m) {
         return Ok(false);
     }
@@ -59,8 +63,11 @@ pub(super) async fn repeated(hub: &dyn Hub, m: &Message) -> Result<bool> {
         // It is refused as any event is.
         Err(_) => return Ok(false),
     };
-    let (seen, waits) = futures::try_join!(seen(hub, &w), again::lists(&BIND, hub, &w.task))?;
-    Ok(!waits && seen.is_some_and(|(seen, _)| seen.says == says(m)))
+    Ok(seen(hub, &w).await?.is_some_and(|(seen, _)| {
+        // One from before the record's shows a clock that was put right.
+        let age = (m.env.time - seen.time).num_seconds();
+        (0..seconds as i64).contains(&age) && seen.says == says(m)
+    }))
 }
 
 /// Keep this statement, now that all that it causes is done. The end of its
@@ -78,7 +85,12 @@ pub(super) async fn taken_up(hub: &dyn Hub, m: &Message) -> Result<()> {
     if old.as_ref().is_some_and(|(old, _)| old.at >= m.place.seq) {
         return Ok(());
     }
-    let (key, now) = (key(&w)?, json!({"at":m.place.seq,"says":says(m)}));
+    let now = Seen {
+        at: m.place.seq,
+        time: m.env.time,
+        says: says(m),
+    };
+    let (key, now) = (key(&w)?, serde_json::to_value(now)?);
     match old {
         Some((_, r)) if cleared => hub.doc_delete(&key, r).await?,
         None if cleared => (),
