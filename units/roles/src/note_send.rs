@@ -290,6 +290,8 @@ impl TurnHandler<'_> {
         if let Some(why) = j.silent() {
             anyhow::bail!(why);
         }
+        ensure!(!j.escalated(), crate::escalate::NO_NOTE);
+        ensure!(!j.owners_words(), crate::said::NO_NOTE);
         if j.triage.is_some() {
             return self.count(d);
         }
@@ -304,7 +306,10 @@ impl TurnHandler<'_> {
         let mut build = Value::Null;
         if let Some(review) = &j.review {
             let scope = self.scope.context("no review checkout")?;
-            ensure!(out.messages.is_empty(), "already answered the request");
+            ensure!(
+                out.messages.iter().all(crate::ask::is_words),
+                "already answered the request"
+            );
             scope.check(self.trees, review)?;
             about = review.about.clone();
             if d.kind != "blocked" {

@@ -84,7 +84,7 @@ async fn a_pass_on_top_of_another_lands_without_a_new_gate() -> Result<()> {
         );
         is_on(&run, &base, &main, 34).await?;
         // Both are there when the request leaves.
-        assert_eq!(kept(&run).await?, [base.clone()]);
+        assert_eq!(kept(&run).await?, [base.as_str()]);
         let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
         let rows = saved["gates"].as_array().unwrap();
         let row = rows.iter().find(|row| row["request"] == "land-35").unwrap();
