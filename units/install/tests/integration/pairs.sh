@@ -355,7 +355,10 @@ bridge)
     ctl reset-failed $single
     stage two replace
     ctl start $single
-    next two
+    # `install pair` asks for the slot, then waits for it by a second request. That one starts
+    # the slot again if it has failed by then, so `bad` can have started once more.
+    while read -r ran <&5 && [ "$ran" = bad ]; do :; done
+    [ "$ran" = two ] || fail "$ran started, not two"
     install pair bridge --release "$(release 5)"
     next two
     runs $b
