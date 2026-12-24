@@ -9,6 +9,7 @@ use hgl_ai_kit::hub::memory::MemoryHub;
 use hgl_ai_kit::{Ctx, Draft, Handled, Hub, Message, ScriptedClock, Unit};
 use hgl_ai_usage::{UsageService, schema};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::tasks::inputs;
 
@@ -465,14 +466,53 @@ async fn a_runs_model_stands_in_for_the_ends() {
     }
 }
 
+/// How a model of over 128 characters is shown.
+fn cut(model: &str) -> String {
+    let digest = format!("{:x}", Sha256::digest(model));
+    let shown = format!("{}…{}", &model[..111], &digest[..16]);
+    assert_eq!(shown.chars().count(), 128);
+    shown
+}
+
+/// Two long names that differ only at their end are two rows.
+#[tokio::test]
+async fn long_models_with_one_beginning_stay_apart() {
+    let at = "20261223T120200Z";
+    let models = ["AA", "AB"].map(|last| format!("{}{last}", "m".repeat(127)));
+    let mut events = Vec::new();
+    for (n, model) in (1..).zip(&models) {
+        let id = turn_id(23, n);
+        let mut silent = end(&id, &["wake"]);
+        silent.as_object_mut().unwrap().remove("model");
+        let mut long = run(Some(&id), json!(100 * n), json!(n));
+        long["model"] = json!(model);
+        events.push((format!("e{n}"), silent));
+        events.push((format!("r{n}"), long));
+    }
+    let mut rows =
+        [(&models[0], tokens(100, 1)), (&models[1], tokens(200, 2))].map(|(model, cost)| {
+            json!({"day": "2026-12-23", "for": "wake", "model": cut(model), "turns": 1,
+                "cost": cost})
+        });
+    rows.sort_by_key(|row| row["model"].as_str().unwrap().to_owned());
+    for _ in 0..2 {
+        let b = bench();
+        for (name, body) in &events {
+            b.give(name, at, body.clone()).await;
+        }
+        assert_eq!(b.deputy().await["days"], json!(rows));
+        events.reverse();
+    }
+}
+
 /// A run's model can be longer than the document takes. It is cut, and its turn is not
 /// among those that ran none.
 #[tokio::test]
 async fn a_model_too_long_for_the_row_is_cut_and_not_dropped() {
     let id = turn_id(23, 1);
     let at = "20261223T120200Z";
-    let cut = format!("{}…", "m".repeat(127));
-    for (length, shown) in [(128, "m".repeat(128)), (129, cut)] {
+    let long = cut(&"m".repeat(129));
+    for (length, shown) in [(128, "m".repeat(128)), (129, long)] {
         for (output, figure) in [
             (json!(10), json!({"cost": tokens(100, 10)})),
             (Value::Null, json!({"unknown": 1})),

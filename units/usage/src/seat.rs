@@ -18,6 +18,7 @@ use hgl_ai_kit::{Doc, Hub, HubError, Message, Seat, key_token};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::run::{ProviderTurnUsage, RunSeat};
 use crate::schema;
@@ -297,8 +298,8 @@ fn read_run(msg: &Message) -> Result<Option<(String, Change)>, String> {
 }
 
 /// `model` as `doc.usage.seat.v1` takes it. A run's name has no limit in its contract: a
-/// longer one is cut and ends in `…`. Without a name its turn would be shown as one that
-/// ran no model.
+/// longer one is cut and ends in `…` and 16 hex digits of the whole name's SHA-256, so two
+/// models stay two rows. Without a name its turn would be shown as one that ran no model.
 fn short_model(model: String, id: &str) -> String {
     if model.chars().count() <= MODEL_CHARS {
         return model;
@@ -307,7 +308,10 @@ fn short_model(model: String, id: &str) -> String {
         id,
         "a run's model has over {MODEL_CHARS} characters: it is cut"
     );
-    model.chars().take(MODEL_CHARS - 1).chain(['…']).collect()
+    let digest = format!("{:x}", Sha256::digest(&model));
+    let end = format!("…{}", &digest[..16]);
+    let kept = MODEL_CHARS - end.chars().count();
+    model.chars().take(kept).chain(end.chars()).collect()
 }
 
 fn read_end(msg: &Message) -> Result<Option<(String, Change)>, String> {
