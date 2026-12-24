@@ -116,8 +116,9 @@ pub(super) enum Release {
     Nothing,
     /// Not known yet, or a send of the ask is being published.
     Later,
-    /// The document without that wait, and the ask's id.
-    Ends(Value, Value),
+    /// The document without that wait, and the wait as it was proven. The work can be
+    /// replaced from here on: [`replies::stands`] is asked right before the write.
+    Ends(Value, replies::Match),
 }
 
 /// Judge the waits of the seat document `name` by the note `msg`, which went to
@@ -129,22 +130,26 @@ pub(super) async fn release(
     msg: &Message,
 ) -> Result<Release> {
     for ask in list(value, "asks") {
-        match replies::prove(bus, value, ask, msg).await {
+        let proven = match replies::prove(bus, value, ask, msg).await {
             Ok(None) => continue,
-            Ok(Some(_)) => {}
+            Ok(Some(proven)) => proven,
             Err(error) => {
                 tracing::warn!("a moved reply to {name} is not proven: {error:#}");
                 return Ok(Release::Later);
             }
-        }
+        };
         let journal = dispatch::journal(bus, name, value).await?;
         if dispatch::publishing(&bus.senders, value, &journal, msg) {
             return Ok(Release::Later);
         }
-        let (mut next, id) = (value.clone(), ask["id"].clone());
+        let mut next = value.clone();
         // The reply is there, so the ask of a turn that still runs is over too.
-        dispatch::retire(&mut next, |a| a["id"] == id);
-        return Ok(Release::Ends(next, id));
+        dispatch::retire(&mut next, |a| a["id"] == ask["id"]);
+        let found = replies::Match {
+            ask: proven,
+            source: name.into(),
+        };
+        return Ok(Release::Ends(next, found));
     }
     Ok(Release::Nothing)
 }
@@ -658,9 +663,16 @@ impl Ways {
                 match release(&self.bus, &key, &record.value, msg).await? {
                     Release::Nothing => return Ok(true),
                     Release::Later => return Ok(false),
-                    Release::Ends(mut next, ask) => {
-                        marked(&ask).await?;
-                        if !work::unlist(&self.bus, &record, &mut next, &ask).await? {
+                    Release::Ends(mut next, found) => {
+                        let ask = &found.ask["id"];
+                        marked(ask).await?;
+                        if !work::unlist(&self.bus, &record, &mut next, ask).await? {
+                            continue;
+                        }
+                        // The document names its handoff by revision, so one that was
+                        // written for a wait that goes on after all is read by nobody.
+                        let of = (key.as_str(), &record.value);
+                        if !replies::stands(&self.bus, of, None, msg, &found).await? {
                             continue;
                         }
                         if record.save_if_current(&self.bus, next).await? {
@@ -673,12 +685,12 @@ impl Ways {
         let Some(doc) = self.bus.hub.doc_get(&key).await? else {
             return Ok(true);
         };
-        let (next, ask) = match release(&self.bus, &key, &doc.value, msg).await? {
+        let (next, found) = match release(&self.bus, &key, &doc.value, msg).await? {
             Release::Nothing => return Ok(true),
             Release::Later => return Ok(false),
-            Release::Ends(next, ask) => (next, ask),
+            Release::Ends(next, found) => (next, found),
         };
-        marked(&ask).await?;
+        marked(&found.ask["id"]).await?;
         // The bridge that holds the lease is the one writer. It ends the wait as
         // it finds the note moved ([`SeatRt::released`]).
         let now = self.bus.hub.clock().now();
@@ -686,6 +698,9 @@ impl Ways {
             return Ok(false);
         }
         self.bus.check("doc.bridge.seat.v2", &next)?;
+        if !replies::stands(&self.bus, (&key, &doc.value), None, msg, &found).await? {
+            return Ok(false);
+        }
         self.bus.hub.doc_update(&key, next, doc.revision).await?;
         Ok(true)
     }

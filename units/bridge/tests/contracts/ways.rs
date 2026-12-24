@@ -519,6 +519,145 @@ async fn move_ends_the_wait_that_its_note_is_proven_to_answer_and_no_other() {
     }
 }
 
+/// `fresh` replaces the build while the move ends its wait: after the proof, before or
+/// after the handoff is written. The wait is the new build's now, so it stays.
+#[tokio::test(start_paused = true)]
+async fn a_build_replaced_while_a_move_ends_its_wait_keeps_the_wait() {
+    const BUILD: &str = "20261217-000000-aaaaaa";
+    const HANDOFF: &str = "doc.bridge.handoff.worker.impl.demo.18";
+    const MARK: &str = "create:doc.bridge.move-way.r1";
+    let worker = "doc.bridge.seat.worker.impl.demo.18";
+    let control = "doc.bridge.seat.control.gone";
+    let put = format!("put:{HANDOFF}");
+    for (name, point) in [(worker, MARK), (worker, &put), (control, MARK)] {
+        let mut h = H::new(json!([hold_all()])).await;
+        let bridge = h.p.connect(&h.p.identity("bridge"));
+        let mut row = json!({"kind":"build","id":ASK,"ref":BUILD,"purpose":"iterate",
+            "expected":"build","turn":"20261217T000000Z-gone"});
+        let mut about = json!({"ask":ASK});
+        // No bridge serves either seat.
+        let mut away = json!({"seat":seat("gone")});
+        if name == worker {
+            away = seeded().remove(1).1;
+            row["task"] = json!({"repo":"demo","issue":18});
+            about = json!({"repo":"demo","issue":18,"ask":ASK});
+            let file = "bridge/doc.bridge.handoff.v1.examples/ok/record.json";
+            let text = std::fs::read(contracts().join(file)).unwrap();
+            let mut handed: Value = serde_json::from_slice(&text).unwrap();
+            handed["role"]["asked"] = json!([ASK]);
+            let kept = bridge.doc_create(HANDOFF, handed.clone()).await.unwrap();
+            away["handoff"] = json!({"revision":kept.0,"turn":handed["role"]["turn"]});
+        }
+        away["asks"] = json!([row]);
+        let to = away["seat"].clone();
+        bridge.doc_create(name, away.clone()).await.unwrap();
+        let built = builder_wrote(&h.p, &to, ASK, &row, "pass").await;
+        let running = h.start().await;
+        h.state("held", None).await;
+        let reply = Draft::new("note.build", built)
+            .id("built")
+            .about(serde_json::from_value(about).unwrap());
+        let builder = h.p.connect(&h.p.identity("builder"));
+        let to: Seat = serde_json::from_value(to).unwrap();
+        builder.send_note_to(&to, reply).await.unwrap();
+        let gate = h.p.hub.gate(point);
+        let mut body = override_of("move", at("built", "none"));
+        body["value"] = json!(seat("desk"));
+        let asked = ask(&h, "r1", body);
+        gate.reached().await;
+        let next = "20261217-030000-bbbbbb";
+        replies::copy(&h, "builder", BUILD, next, |b| {
+            b["status"] = json!("running");
+        })
+        .await;
+        let record = format!("doc.builder.build.{BUILD}");
+        replies::amend(&h, "builder", &record, |b| {
+            b["replaced"] = json!({"by":next,"override":"override-1"})
+        })
+        .await;
+        gate.open();
+        let reply = answer(&h, asked).await;
+        assert_eq!(reply["state"], "done", "{reply}");
+        // The handoff that the document names lists the ask as before.
+        assert_eq!(h.doc(name).await, away, "{point}");
+        let said = self::record(&h, "r1").await;
+        assert!(said.get("set_aside").is_none(), "{said}");
+        running.stop().await.unwrap();
+        h.check();
+    }
+}
+
+/// The other seat has its turn for the moved reply, or the operator dropped it there,
+/// and the first seat's hold ends before its next beat: the wait that the reply
+/// answers is over there too.
+#[tokio::test(start_paused = true)]
+async fn a_moved_reply_with_an_end_ends_its_wait_at_the_seat_whose_hold_ends() {
+    let task = || Some(json!({"repo":"demo","issue":12}));
+    for (task, end) in [
+        (None, "turn"),
+        (task(), "turn"),
+        (None, "drop"),
+        (task(), "drop"),
+    ] {
+        let mut h = H::new(json!([])).await;
+        let held = match end {
+            "turn" => hold_of(json!(seat("desk"))),
+            _ => hold_all(),
+        };
+        h.change(with_deputy(json!([held]))).await;
+        // Of the seat's own document, as one from before its topics is.
+        let mut row = json!({"kind":"build","id":ASK,"ref":"20261217-000000-aaaaaa",
+            "purpose":"iterate","expected":"build","turn":"20261217T000000Z-gone"});
+        let mut about = json!({"ask":ASK});
+        if let Some(task) = &task {
+            row["task"] = task.clone();
+            about = json!({"repo":"demo","issue":12,"ask":ASK});
+        }
+        let bridge = h.p.connect(&h.p.identity("bridge"));
+        let desk = json!({"seat":seat("desk"),"asks":[row]});
+        bridge.doc_create(SEAT, desk).await.unwrap();
+        let built = builder_wrote(&h.p, &json!(seat("desk")), ASK, &row, "pass").await;
+        let running = h.start().await;
+        h.state("held", None).await;
+        let reply = Draft::new("note.build", built)
+            .id("built")
+            .about(serde_json::from_value(about).unwrap());
+        let builder = h.p.connect(&h.p.identity("builder"));
+        let place = builder
+            .send_note_to(&seat("desk"), reply)
+            .await
+            .unwrap()
+            .place;
+        h.state("held", Some(1)).await;
+        let mut body = override_of("move", at("built", "none"));
+        body["value"] = json!(seat("deputy"));
+        let asked = ask(&h, "r1", body);
+        let note = note_doc("built");
+        if end == "drop" {
+            wrote_doc(&h, &note, |d| d["moves"][0]["request"] == "r1").await;
+            let now = bridge.doc_get(&note).await.unwrap().unwrap().revision.0;
+            let dropped = ask(&h, "r2", override_of("drop", at("built", now)));
+            let reply = dropped.await.unwrap();
+            assert_eq!(reply["state"], "done", "{reply}");
+        }
+        wrote_doc(&h, &note, |d| d["end"]["kind"] == end).await;
+        // No beat has come since the move.
+        h.change(with_deputy(json!([]))).await;
+        h.state("waiting", None).await;
+        beat(&h).await;
+        h.ack(&place).await;
+        beat(&h).await;
+        assert_eq!(h.record().await["asks"], json!([]), "{task:?} {end}");
+        let reply = answer(&h, asked).await;
+        assert_eq!(reply["state"], "done", "{reply}");
+        // What waited behind it goes on.
+        let next = h.send("next").await;
+        h.ack(&next).await;
+        running.stop().await.unwrap();
+        h.check();
+    }
+}
+
 /// The move refused the `deliver`. The seat was busy and had read it, and the
 /// note came back before its next beat: it waits for the hold as any other.
 #[cfg(feature = "integration")]

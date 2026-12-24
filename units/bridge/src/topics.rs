@@ -130,20 +130,21 @@ pub(super) enum Settled {
 }
 
 /// Whether the operator dropped the note, or moved it from `seat`, as its document
-/// says now. A drop at a clearing is no such drop.
+/// says now. A drop at a clearing is no such drop. One that was moved is `Later`,
+/// whatever its end: the seat's next beat ends the wait that it answers there.
 async fn overridden(bus: &Bus, seat: &str, msg: &Message) -> Result<Option<Settled>> {
     let id = &msg.env.id;
     let Some(note) = bus.hub.doc_get(&dispatch::note_key(id)).await? else {
         return Ok(None);
     };
     let (note, end) = (&note.value, &note.value["end"]);
-    Ok(if !passed::readable(bus, id, note) {
-        Some(Settled::Later)
-    } else if end["kind"] == "drop" && end.get("cleared").is_none() {
-        Some(Settled::Dropped)
-    } else {
-        (!ways::ours(seat, &note["seat"])).then_some(Settled::Later)
-    })
+    Ok(
+        if !passed::readable(bus, id, note) || !ways::ours(seat, &note["seat"]) {
+            Some(Settled::Later)
+        } else {
+            (end["kind"] == "drop" && end.get("cleared").is_none()).then_some(Settled::Dropped)
+        },
+    )
 }
 
 /// Retire the seat's own asks that the note closes or is proven to answer,
@@ -359,9 +360,13 @@ impl SeatRt {
             match ways::release(bus, &doc.name, &doc.value, msg).await? {
                 ways::Release::Nothing => true,
                 ways::Release::Later => false,
-                ways::Release::Ends(next, _) => {
-                    doc.save(bus, next).await?;
-                    true
+                ways::Release::Ends(next, found) => {
+                    let of = (doc.name.as_str(), &doc.value);
+                    let stands = replies::stands(bus, of, None, msg, &found).await?;
+                    if stands {
+                        doc.save(bus, next).await?;
+                    }
+                    stands
                 }
             },
         )
@@ -573,6 +578,8 @@ impl SeatRt {
         self.settle_claim(bus, &doc).await?;
         match begun {
             work::Begun::Not => Ok(Taken::Waits),
+            // The seat's own wait that the note answers is over before the note is.
+            work::Begun::Over if !self.answered(bus, &msg).await? => Ok(Taken::Waits),
             work::Begun::Over => self.over(i).await,
             work::Begun::Started => {
                 let control = self.cfg.name.clone();
