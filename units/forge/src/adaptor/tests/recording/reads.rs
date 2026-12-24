@@ -206,7 +206,7 @@ async fn a_list_that_changes_is_read_once_more() {
 
 #[tokio::test(start_paused = true)]
 async fn no_issue_is_said_only_of_a_label_that_is_there() {
-    let label = |name: &str| json!({"id":3,"name":name});
+    let label = |name: &str| json!({"id":name.len(),"name":name});
     let none = || list(new(), LABELLED, &[]);
     let script = list(none(), LABELS, &[label("P1"), label("release-blocker")]);
     let given = value(script, of_label("release-blocker")).await;
