@@ -73,6 +73,10 @@ directory and leaves its state files there. Where it gives no answer, `usage` ta
 newest applicable rate limits across this login's rollouts, at their own time, and the
 log says why.
 
+It too gets `--disable apps` and `--disable plugins` (#3687). `app-server` does not take
+`--ignore-user-config` (codex-cli 0.177.4), so it still reads a `config.toml` in the
+login's directory.
+
 ## Sources
 
 Copied from `3ad794f3b9aeb4e8bd601d1fae9444c0cd456b8e` with the Codex tests and fixtures.
