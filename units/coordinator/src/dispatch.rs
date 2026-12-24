@@ -2331,7 +2331,7 @@ impl Dispatch {
             };
             let issue = &mut journal.row.review.issue_state;
             let newer = match fact {
-                Fact::Closed(_, None) => issue.close(trigger),
+                Fact::Closed(_, None) => issue.close(trigger, &m.body["closed_at"]),
                 Fact::Reopened(_) => issue.open(trigger),
                 _ => false,
             };
@@ -2520,7 +2520,7 @@ impl Dispatch {
                 false
             }
             Fact::Closed(_, None) => {
-                changed = row.review.issue_state.close(trigger);
+                changed = row.review.issue_state.close(trigger, &m.body["closed_at"]);
                 if row.review.over() {
                     changed |= row.reconcile_pulls(hub).await?;
                 }

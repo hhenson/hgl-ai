@@ -14,12 +14,21 @@ const CLOSED_AT: &str = "2026-12-20T09:00:00Z";
 /// demo#40 of the task demo#12 has landed at HEAD, and U is open. A family of
 /// gpt wrote the change.
 async fn setup_landed() -> (Player, UnitToml, Ctx) {
-    let (p, unit, ctx, _) = setup_route(14, true, false).await;
+    setup_with(14, Vec::new()).await
+}
+
+/// The same, with events of demo#12 from before the turn that wrote the head.
+async fn setup_with(day: u8, mut before: Vec<Message>) -> (Player, UnitToml, Ctx) {
+    let (p, unit, ctx, _) = setup_route(day, true, false).await;
     upgrade(&p, 20);
+    for m in &mut before {
+        inject(&p, m);
+    }
     let wrote = wrote(&p);
     let landing = landing(&p);
     play(&ctx, &landing).await;
-    timeline(&p, &[&wrote, &landing]).await;
+    let events: Vec<_> = before.iter().chain([&wrote, &landing]).collect();
+    timeline(&p, &events).await;
     play(&ctx, &issue(&p, "issue-opened")).await;
     (p, unit, ctx)
 }
@@ -60,6 +69,39 @@ async fn timeline(p: &Player, events: &[&Message]) {
     let state = p.connect("state");
     let key = "doc.state.timeline.demo.12";
     state.doc_create(key, doc).await.unwrap();
+}
+
+/// Another turn of the implementor of demo#12, with these heads.
+fn turn_between(id: &str, start: &str, end: &str) -> Message {
+    let mut m = writer(0);
+    m.env.id = id.into();
+    m.body["id"] = json!(format!("{id}-turn"));
+    m.body["family"] = json!("gpt");
+    m.body["start_head"] = json!(start);
+    m.body["end_head"] = json!(end);
+    m
+}
+
+/// Take a model from those that the rules offer for a review.
+async fn withdraw(p: &Player, model: &str) {
+    revise(p, "rules", "doc.rules.rules", |r| {
+        let models = r["mix"][0]["models"].as_array_mut().unwrap();
+        models.retain(|m| m["model"] != model);
+    })
+    .await;
+}
+
+/// Do this, and let the time of the bind that it asks for run out.
+async fn unanswered<T>(p: &Player, work: impl Future<Output = T>) -> (T, Message) {
+    let old = binds(p).len();
+    tokio::join!(work, async {
+        let is_bind = |s: &&Stored| s.decode().unwrap().env.kind == "req.bridge.bind";
+        let asked = |s: &[Stored]| s.iter().filter(is_bind).count() > old;
+        p.hub.until(|h| asked(&h.stored())).await;
+        let request = binds(p).pop().unwrap();
+        p.clock.set(request.env.until.unwrap());
+        request
+    })
 }
 
 /// The forge's word on U.
@@ -248,8 +290,17 @@ async fn a_review_waits_for_a_reviewer_that_is_free() {
 async fn only_what_waiting_does_not_mend_is_refused_for_good() {
     let (p, unit, ctx) = setup_landed().await;
     let answering = p.answer_requests(&unit).await;
-    // Nothing proves whose pull request 41 is.
-    let other = wanted("rel-1", |e| e["env"]["about"]["pr"] = json!(41));
+    // Nothing proves yet whose pull request 41 is.
+    let other = |id: &str| wanted(id, |e| e["env"]["about"]["pr"] = json!(41));
+    let why = of_refused(reply(&ctx, &other("rel-0")).await, true);
+    assert!(why.contains("proved to be of no task yet"), "{why}");
+    // It has merged, so nothing proves it any more.
+    let mut merged = pr(0, "merged", HEAD, None);
+    merged.env.id = "merged-41".into();
+    merged.env.about.as_mut().unwrap().pr = Some(41);
+    inject(&p, &mut merged);
+    play(&ctx, &merged).await;
+    let other = other("rel-1");
     for repeated in [false, true] {
         let reply = reply(&ctx, &other).await;
         assert_eq!(reply.repeated, repeated);
@@ -537,4 +588,177 @@ async fn a_bind_with_no_answer_is_not_yet_and_is_finished_later() {
     assert_eq!(request.body["step"], *id);
     assert_eq!((asks(&p).len(), binds(&p).len()), (1, 1));
     assert_eq!(not_yet(&ctx, "rel-1").await, why);
+}
+
+/// The turns that are left have no gap, and yet do not show every writer.
+#[tokio::test]
+async fn a_lost_turn_leaves_the_writers_unknown() {
+    let start = writer(0).body["start_head"].as_str().unwrap().to_owned();
+    let (p, unit, ctx) = setup_with(14, vec![turn_between("first-40", MAIN, &start)]).await;
+    let answering = p.answer_requests(&unit).await;
+    let first = all(&p, "evt.bridge.turn").remove(0);
+    assert_eq!(first.env.id, "first-40");
+    let lost = expire(&ctx, [first.place.seq]);
+    let why = of_refused(reply(&lost, &wanted("rel-1", |_| ())).await, false);
+    assert!(why.contains("no longer holds each turn"), "{why}");
+    assert!(asks(&p).is_empty());
+    accepted(&ctx, "rel-2").await;
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_family_that_signed_the_head_off_does_not_review_it() {
+    for (head, free) in [(HEAD, false), (MAIN, true)] {
+        let mut signed = arch(0, head);
+        signed.env.id = "signed-40".into();
+        signed.body["family"] = json!("independent");
+        let (p, unit, ctx) = setup_with(19, vec![signed]).await;
+        let answering = p.answer_requests(&unit).await;
+        // Of the policy, the rule for any other family alone.
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["review"]["rule"].as_array_mut().unwrap().remove(0);
+        })
+        .await;
+        if free {
+            accepted(&ctx, "rel-1").await;
+        } else {
+            let why = not_yet(&ctx, "rel-1").await;
+            assert!(why.contains("no reviewer is free"), "{why}");
+        }
+        assert_eq!(asks(&p).len(), usize::from(free));
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn what_the_task_did_after_the_landing_is_no_part_of_the_change() {
+    let (p, unit, ctx) = setup_landed().await;
+    let answering = p.answer_requests(&unit).await;
+    // It leads to the same head from another one.
+    let mut late = turn_between("late-40", MAIN, HEAD);
+    inject(&p, &mut late);
+    revise(&p, "state", "doc.state.timeline.demo.12", |d| {
+        let row = rows(&[&late])[0].clone();
+        d["rows"].as_array_mut().unwrap().push(row);
+        d["folded"] = json!({"place":late.place.seq,"id":late.env.id});
+    })
+    .await;
+    accepted(&ctx, "rel-1").await;
+    assert_eq!(asks(&p).len(), 1);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_timeline_that_is_not_whole_is_not_yet() {
+    let (p, unit, ctx) = setup_landed().await;
+    let answering = p.answer_requests(&unit).await;
+    let key = "doc.state.timeline.demo.12";
+    revise(&p, "state", key, |d| d["parts"] = json!(2)).await;
+    let why = not_yet(&ctx, "rel-1").await;
+    assert!(why.contains("yet to write the timeline"), "{why}");
+    revise(&p, "state", key, |d| d["parts"] = json!(1)).await;
+    accepted(&ctx, "rel-2").await;
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn the_forge_has_to_show_the_issue_open_after_the_closing_that_is_named() {
+    let (p, unit, ctx) = setup_landed().await;
+    let answering = p.answer_requests(&unit).await;
+    let other = wanted("rel-1", |e| e["env"]["about"]["issue"] = json!(74));
+    let why = of_refused(reply(&ctx, &other).await, true);
+    assert!(why.contains("the opening of demo#74 is not read"), "{why}");
+
+    play(&ctx, &issue(&p, "issue-closed")).await;
+    play(&ctx, &issue(&p, "issue-opened")).await;
+    // The request names a later closing than the one that was read.
+    let after = |id: &str, at: &str| {
+        wanted(id, |e| {
+            e["body"]["findings"] = json!([999_999]);
+            e["body"]["closing"] = json!({"closed_at":at});
+        })
+    };
+    let later = after("rel-2", "2026-12-20T09:00:01Z");
+    let why = of_refused(reply(&ctx, &later).await, true);
+    assert!(why.contains("are not read yet"), "{why}");
+    assert!(asks(&p).is_empty());
+    of_accepted(&reply(&ctx, &after("rel-3", CLOSED_AT)).await);
+    assert_eq!(asks(&p).len(), 1);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_receipt_for_another_head_does_not_answer_the_review() {
+    let (p, unit, ctx) = setup_landed().await;
+    let answering = p.answer_requests(&unit).await;
+    let first = accepted(&ctx, "rel-1").await;
+    bridge_wrote(&p, &binds(&p)[0]).await;
+    let mut wrong = receipt(&asks(&p)[0], 0, NEON, "clean");
+    wrong.env.id = "receipt-wrong".into();
+    wrong.env.about.as_mut().unwrap().head = Some(MAIN.into());
+    wrong.body["head"] = json!(MAIN);
+    inject(&p, &mut wrong);
+    play(&ctx, &wrong).await;
+    assert_eq!(accepted(&ctx, "rel-2").await, first);
+    play(&ctx, &answers(&p, &asks(&p)[0], "clean")).await;
+    assert_ne!(accepted(&ctx, "rel-3").await, first);
+    assert_eq!(asks(&p).len(), 2);
+    assert!(answering.findings().is_empty());
+}
+
+/// The rules change while the bind has no answer. The reviewer that they no
+/// longer offer gets no note.
+#[tokio::test]
+async fn a_pick_that_was_not_sent_is_made_again_under_new_rules() {
+    let (p, unit, ctx) = setup_landed().await;
+    let m = wanted("rel-1", |_| ());
+    let (first, request) = unanswered(&p, reply(&ctx, &m)).await;
+    of_refused(first, true);
+    assert_eq!(request.body["model"], NEON);
+    withdraw(&p, NEON).await;
+    // The bridge made its number void.
+    bridge_wrote(&p, &request).await;
+    let key = format!("doc.bridge.seat.worker.review.demo.{U}");
+    let void = |d: &mut Value| d["bindings"][0]["void"] = json!(true);
+    revise(&p, "bridge.host-b", &key, void).await;
+
+    let answering = p.answer_requests(&unit).await;
+    let id = accepted(&ctx, "rel-2").await;
+    let steps = decisions(&p, "review");
+    assert_eq!((steps.len(), asks(&p).len()), (1, 1));
+    assert_eq!(steps[0].env.id, id);
+    assert_ne!(steps[0].body["binding"]["model"], NEON);
+    assert!(answering.findings().is_empty());
+}
+
+/// A receipt for the first note comes while the bind of another reviewer has no
+/// answer. That bind is settled, so it holds back no later one.
+#[tokio::test]
+async fn a_late_receipt_settles_the_bind_that_was_to_replace_its_reviewer() {
+    let (p, unit, ctx) = setup_landed().await;
+    let answering = p.answer_requests(&unit).await;
+    let first = accepted(&ctx, "rel-1").await;
+    bridge_wrote(&p, &binds(&p)[0]).await;
+    drop(answering);
+    withdraw(&p, NEON).await;
+    let ask = asks(&p).remove(0);
+    let crash = turn_of(&p, "failed", "crash-1", &ask);
+    let ((), request) = unanswered(&p, play(&ctx, &crash)).await;
+    assert_ne!(request.body["model"], NEON);
+    assert_eq!((binds(&p).len(), asks(&p).len()), (2, 1));
+
+    let mut binding = request.body.clone();
+    binding.as_object_mut().unwrap().remove("worker");
+    binding["void"] = json!(true);
+    let key = format!("doc.bridge.seat.worker.review.demo.{U}");
+    revise(&p, "bridge.host-b", &key, |d| {
+        d["bindings"].as_array_mut().unwrap().push(binding);
+    })
+    .await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &answers(&p, &ask, "clean")).await;
+    assert_eq!(asks(&p).len(), 1);
+    assert_ne!(accepted(&ctx, "rel-2").await, first);
+    assert_eq!((binds(&p).len(), asks(&p).len()), (3, 2));
+    assert!(answering.findings().is_empty());
 }

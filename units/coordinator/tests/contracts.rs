@@ -191,8 +191,8 @@ async fn play_examples(roots: &[PathBuf]) -> contract::Report {
     // review of a landed head name. review/routing/landed.rs plays those in full.
     let good = "req.coordinator.review.v1.examples/ok/";
     let right = [
-        "are not known: it is proved to be of no task",
-        "are not read yet",
+        "are not known: it is proved to be of no task yet",
+        "not read yet",
     ];
     let all = report.findings.len();
     report

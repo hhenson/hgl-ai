@@ -81,7 +81,10 @@ impl Row {
             return Ok(false);
         };
         let note = hub.fetch(&order.note_id()).await?;
-        Ok(note.is_some_and(|n| self.proofs.answers(&[n.place.seq], seat) > 0))
+        // The review of a landed change ends by a receipt for that change alone.
+        let i = &order.intent;
+        let target = self.routing.landed.is_some().then_some((i.pr, &*i.head));
+        Ok(note.is_some_and(|n| self.proofs.answers(&[n.place.seq], seat, target) > 0))
     }
 }
 
@@ -255,7 +258,7 @@ impl Dispatch {
         Ok(Ok(order.again(Again {
             by,
             set_aside: held.into_iter().chain(waits).collect(),
-            answers: row.proofs.answers(&notes, &worker.seat()),
+            answers: row.proofs.answers(&notes, &worker.seat(), None),
             notes,
         })))
     }
@@ -291,7 +294,7 @@ impl Dispatch {
             }
             // The receipt is folded before the route that judges it.
             if let (Some(a), Some(seat)) = (&order.again, &i.recipient)
-                && row.proofs.answers(&a.notes, seat) > a.answers
+                && row.proofs.answers(&a.notes, seat, None) > a.answers
             {
                 let why = "the reviewer has answered the request that it repeats";
                 return Ok(Handled::Refused(why.into()));
