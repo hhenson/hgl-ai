@@ -223,7 +223,12 @@ an otherwise passing attempt inconclusive. If the joined output of a repeated
 step cannot be saved, its row names no log and its ranges into it are 0-0. The same applies to JUnit
 and Catch2 when a matching XML report is missing during collection,
 unreadable or truncated. A flaky pass requires complete evidence from
-both attempts and a fresh pass for each failed XML case. Matching uses
+both attempts and a fresh pass for each failed XML case. A report that
+an attempt finds in its workspace, from the pack or a prerequisite, and
+does not write again judges no attempt. One that could not be read before
+the attempt makes its evidence incomplete, unless the attempt replaces it. A step gets the changes of its
+prerequisites in this run: one that `--steps` leaves out hands nothing on,
+not even from the steps that it needs. Matching uses
 suite, class and case names with XML attribute whitespace normalized
 before character references are decoded. Anonymous `<testsuites>`
 wrappers leave the suite identity unchanged. Each failed case needs a
@@ -257,6 +262,7 @@ needs its own matching close.
 The host keeps the full report inventory and streams individual entries
 from a separate index when status exceeds 4 MiB. Shared diagnostics use
 a short reference for report paths that would be clipped or redacted.
+No shared text names the tester's root, and a reason names no path of the host.
 Pass the published source unchanged to `hgl-ai test log --step`.
 
 ## In a seat's turn
@@ -270,7 +276,8 @@ A worker reads the logs of its own task alone (hgl-ai#4334): the run that it nam
 of its task. A reused result is read under the ID of the task's own run. An artifact,
 release, nightly or rehearsal run is of no task. A control seat, a topic and the operator
 read any log. A `log` for a step that has none is refused with the names of the steps that
-have one. `hgl-ai test --help` prints the commands and reads no settings.
+have one. Once a task is closed, a log that is removed already is answered as gone with
+its task, also while other files of the run are left. `hgl-ai test --help` prints the commands and reads no settings.
 
 ## A tester on each host
 
@@ -305,7 +312,9 @@ does not name is unknown there: that host would end its artifacts as not run.
   not pass an override on. One sent without a host can reach another tester,
   which refuses it and changes nothing of the run, unless that one is gone
   ([Past a stall](#past-a-stall)).
-- The builder finds an artifact's owner itself, so reads name no host.
+- Each read of an artifact names the host that did the build's work, also for a
+  build that reuses another's (hgl-ai#4855). So no builder passes it on, and the
+  hub keeps no `request-host` document for it.
 
 A tester that is down keeps the runs that it owns until it starts again, and
 no other takes them over by itself. A request passed to it gets no answer until then.
@@ -453,6 +462,9 @@ records paths. An applied close or landing drains the runs and removes
 their directories and index entries, and the task directory once it is empty.
 A run that began after the task was given out again keeps its output
 (hgl-ai#4642). The hub keeps the results.
+Of the runs outside a task the last 100 that passed keep their logs. One that ages out
+is renamed to `RUN.pruned` first, so that the next prune can finish a removal that a
+stop cut short. A start removes the lock files that no process holds.
 
 On upgrade, keep the `tree` executable setting until all tasks with old
 runs have closed or landed. Recovery retries a busy place lock and

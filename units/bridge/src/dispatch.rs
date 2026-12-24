@@ -777,7 +777,8 @@ impl SeatRt {
                 || (kept && !self.known.delivers(msg))
                 || publishing(&bus.senders, &own, &seat_journal, msg)
             {
-                behind |= !self.known.stays(msg);
+                // One that was moved is another seat's.
+                behind |= !self.known.away(msg);
                 i += 1;
                 continue;
             }
@@ -828,6 +829,7 @@ impl SeatRt {
             }
             if let Some(old) = &old {
                 if !passed::readable(bus, &msg.env.id, &old.value) {
+                    behind = true;
                     i += 1;
                     continue;
                 }

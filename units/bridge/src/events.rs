@@ -289,8 +289,8 @@ impl Event {
         if events.is_empty() {
             next.as_object_mut().unwrap().remove("events");
         }
-        if refused && next["turn"]["id"] == self.turn {
-            deputy::unsaid(&mut next["turn"], &self.id);
+        if refused {
+            deputy::unsaid(&mut next, &self.turn, &self.id);
         }
         let remove = match (self.kind.as_str(), self.body["type"].as_str(), refused) {
             ("evt.roles.question", Some("withdraw"), false)

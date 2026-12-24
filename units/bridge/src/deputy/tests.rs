@@ -106,13 +106,48 @@ fn each_note_that_is_to_run_again_keeps_its_own_row() {
 
 #[test]
 fn an_event_that_the_hub_refused_was_not_said() {
-    let mut turn = json!({});
-    unsaid(&mut turn, "one");
-    assert_eq!(turn, json!({}));
-    says(&mut turn, "one");
-    says(&mut turn, "two");
-    unsaid(&mut turn, "one");
-    assert_eq!(turn["spoke"], json!(["two"]));
+    let mut doc = json!({});
+    unsaid(&mut doc, "turn", "one");
+    assert_eq!(doc, json!({}));
+    doc["turn"] = json!({"id":"turn"});
+    says(&mut doc["turn"], "one");
+    says(&mut doc["turn"], "two");
+    unsaid(&mut doc, "other", "one");
+    assert_eq!(doc["turn"]["spoke"], json!(["one", "two"]));
+    unsaid(&mut doc, "turn", "one");
+    assert_eq!(doc["turn"]["spoke"], json!(["two"]));
+}
+
+#[test]
+fn a_turn_in_doubt_is_decided_by_what_became_of_its_drafts() {
+    let doc = || {
+        let mut doc = json!({"events":[{"id":"one"},{"id":"two"}],
+            "turns":[{"body":{"id":"turn"},"published":true}]});
+        let row = json!({"note":"note","turn":"turn","events":["one","two"],
+            "notice":{"reason":"why"}});
+        doubt(&mut doc, row);
+        doc
+    };
+    let mut open = doc();
+    assert!(resolve(&mut open).is_empty() && open == doc() && keeps(&open, "note"));
+
+    // Both are refused: nobody heard anything, so the note runs again.
+    let mut refused = doc();
+    for id in ["one", "two"] {
+        unsaid(&mut refused, "turn", id);
+    }
+    assert!(resolve(&mut refused).is_empty());
+    assert_eq!(owed(&refused, "note").unwrap()["turn"], "turn");
+    assert!(refused.get("undecided").is_none());
+
+    // One is out: the note is over, and that is still to be told.
+    let mut out = doc();
+    out["events"] = json!([]);
+    unsaid(&mut out, "turn", "one");
+    assert_eq!(resolve(&mut out), ["note"]);
+    assert!(!keeps(&out, "note"));
+    assert_eq!(out["turns"][0]["died"], json!({"reason":"why"}));
+    assert_eq!(out["turns"][0]["untold"], true);
 }
 
 #[test]
@@ -162,7 +197,8 @@ fn a_turn_that_dies_runs_again_once_and_only_where_it_said_nothing() {
         turn
     };
     let crashed = TurnOut::failed("crashed");
-    let Some(Died::Again(row)) = died(&turn(json!({})), &crashed).unwrap() else {
+    let none = json!({});
+    let Some(Died::Again(row)) = died(&none, &turn(json!({})), &crashed).unwrap() else {
         panic!("not again")
     };
     assert_eq!(row, json!({"note":"note","turn":id}));
@@ -170,25 +206,32 @@ fn a_turn_that_dies_runs_again_once_and_only_where_it_said_nothing() {
         (json!({"spoke":["event"]}), "after it had published"),
         (json!({"again":row}), "died twice"),
     ] {
-        let Some(Died::Over(notice)) = died(&turn(extra), &crashed).unwrap() else {
+        let Some(Died::Over(notice)) = died(&none, &turn(extra), &crashed).unwrap() else {
             panic!("not over")
         };
         assert!(notice["reason"].as_str().unwrap().contains(why));
         assert_eq!(notice["state"], "ended");
         assert_eq!(notice["turn"], id);
     }
+    // What it said is a draft yet, and the hub can refuse it.
+    let drafts = json!({"events":[{"id":"event"}]});
+    let spoke = turn(json!({"spoke":["event"]}));
+    let Some(Died::Unsure(row)) = died(&drafts, &spoke, &crashed).unwrap() else {
+        panic!("decided")
+    };
+    assert_eq!(row["events"], json!(["event"]));
     // A spent allowance answered nobody either.
     let mut out = TurnOut::failed("crashed");
     out.outcome = "quota".into();
     out.ending = None;
-    assert!(died(&turn(json!({})), &out).unwrap().is_some());
+    assert!(died(&none, &turn(json!({})), &out).unwrap().is_some());
     out.outcome = "clean".into();
-    assert!(died(&turn(json!({})), &out).unwrap().is_none());
+    assert!(died(&none, &turn(json!({})), &out).unwrap().is_none());
     let ended = TurnOut::failed("controller-ended");
-    assert!(died(&turn(json!({})), &ended).unwrap().is_none());
+    assert!(died(&none, &turn(json!({})), &ended).unwrap().is_none());
     // No other control seat runs a note again.
     let desk = turn(json!({"start":{"role":"designer","seat":seat}}));
-    assert!(died(&desk, &crashed).unwrap().is_none());
+    assert!(died(&none, &desk, &crashed).unwrap().is_none());
 }
 
 #[test]

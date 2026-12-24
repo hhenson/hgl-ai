@@ -83,17 +83,43 @@ pub(super) async fn taken(bus: &Bus, name: &str, msg: &Message) -> Result<()> {
     bus.publish_once("evt.bridge.note", 1, &id, &body).await
 }
 
-/// State the drop of a note whose seat is cleared.
-pub(super) async fn dropped(bus: &Bus, name: &str, msg: &Message) -> Result<()> {
-    let mut body = notice(&json!(seat::parts(name)?), msg);
+fn cleared_id(name: &str, note: &str) -> String {
+    format!("drop-{:x}", Sha256::digest(format!("{name}\0{note}")))
+}
+
+fn cleared(mut body: Value) -> Value {
     body["state"] = json!("ended");
     body["end"] = json!("drop");
     body["reason"] = json!("cleared");
-    let id = format!(
-        "drop-{:x}",
-        Sha256::digest(format!("{name}\0{}", msg.env.id))
-    );
+    body
+}
+
+/// State the drop of a note whose seat is cleared.
+pub(super) async fn dropped(bus: &Bus, name: &str, msg: &Message) -> Result<()> {
+    let body = cleared(notice(&json!(seat::parts(name)?), msg));
+    let id = cleared_id(name, &msg.env.id);
     bus.publish_once("evt.bridge.note", 1, &id, &body).await
+}
+
+/// The same for the note `id`, which the hub holds no longer, so its kind and its
+/// sender are not known. Its task is that of `word`, which says that it was moved.
+pub(super) async fn dropped_gone(bus: &Bus, name: &str, id: &str, word: &Message) -> Result<()> {
+    let event = cleared_id(name, id);
+    // One that was stated while the hub had the note says more, and stands.
+    if let Some(stated) = bus.hub.fetch(&event).await? {
+        ensure!(
+            stated.env.kind == "evt.bridge.note" && stated.body["note"] == id,
+            "event id already used"
+        );
+        return Ok(());
+    }
+    let mut body = json!({"note":id,"seat":seat::parts(name)?});
+    let task = dispatch::task(word);
+    if !task.is_null() {
+        body["task"] = task;
+    }
+    bus.publish_once("evt.bridge.note", 1, &event, &cleared(body))
+        .await
 }
 
 /// State the drop of the note `id` by the override `request`. `msg` is the note
@@ -381,7 +407,7 @@ impl SeatRt {
         }
         let sends = doc.value.get("events").is_some();
         let note = run.delivery.as_ref().and_then(|d| d.message.as_ref().ok());
-        let again = note.is_some_and(|msg| deputy::owed(&doc.value, &msg.env.id).is_some());
+        let kept = note.is_some_and(|msg| deputy::keeps(&doc.value, &msg.env.id));
         drop(doc);
         self.done = None;
         self.renewed = false;
@@ -389,7 +415,7 @@ impl SeatRt {
         self.activity.turn_ended(bus.hub.clock().now());
         self.desk.running = None;
         let delivery = run.delivery.context("no note")?;
-        if again {
+        if kept {
             held::queue(&mut self.pending, delivery);
         } else {
             delivery.ack().await?;
@@ -454,8 +480,12 @@ async fn decide(bus: &Bus, doc: &mut Record, mut next: Value, out: &TurnOut) -> 
     bus.check("evt.bridge.turn.v2", &event)?;
     let mut end =
         json!({"id":turn["end_id"],"body":event,"model_ran":out.model_ran,"published":false});
-    match deputy::died(&turn, out)? {
+    match deputy::died(&next, &turn, out)? {
         Some(deputy::Died::Again(row)) => deputy::owe(&mut next, row),
+        Some(deputy::Died::Unsure(row)) => {
+            bus.check("evt.bridge.note.v1", &row["notice"])?;
+            deputy::doubt(&mut next, row);
+        }
         Some(deputy::Died::Over(notice)) => {
             bus.check("evt.bridge.note.v1", &notice)?;
             end["died"] = notice;
@@ -478,11 +508,16 @@ fn own(value: &Value, body: &Value) -> bool {
     body["seat"] == value["seat"] && body["can_write"] == false && body.get("binding").is_none()
 }
 
+/// Whether a decided end, or what became of its note since, is still to be published.
+fn unstated(end: &Value) -> bool {
+    end["published"] == false || end["untold"] == true
+}
+
 /// Whether the turns in a control seat's document can be recovered from it: what
 /// [`recover`] would refuse is found before the claim is written.
 pub(super) fn readable(bus: &Bus, value: &Value) -> bool {
     let turns = list(value, "turns").iter();
-    let mut owed = turns.filter(|end| end["published"] == false);
+    let mut owed = turns.filter(|end| unstated(end));
     let stated = |body: &Value| own(value, body) && bus.check("evt.bridge.turn.v2", body).is_ok();
     let told = |end: &Value| {
         let notice = end.get("died");
@@ -504,11 +539,7 @@ pub(super) async fn publish_owed(bus: &Bus, doc: &mut Record) -> Result<()> {
         return Ok(());
     };
     let mut next = doc.value.clone();
-    for (i, end) in ends
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| e["published"] == false)
-    {
+    for (i, end) in ends.iter().enumerate().filter(|(_, e)| unstated(e)) {
         let id = end["id"].as_str().context("no end id")?;
         ensure!(own(&doc.value, &end["body"]), "foreign turn");
         bus.publish_once("evt.bridge.turn", 2, id, &end["body"])
@@ -518,6 +549,9 @@ pub(super) async fn publish_owed(bus: &Bus, doc: &mut Record) -> Result<()> {
             bus.publish_once("evt.bridge.note", 1, &id, notice).await?;
         }
         next["turns"][i]["published"] = json!(true);
+        if let Some(end) = next["turns"][i].as_object_mut() {
+            end.remove("untold");
+        }
     }
     if next != doc.value {
         doc.save(bus, next).await?;

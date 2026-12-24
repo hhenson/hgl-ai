@@ -1852,6 +1852,75 @@ mod relay_tests {
         assert_eq!(hub.stored()[0].decode().unwrap().body["note"], "one");
     }
 
+    /// A stop came between the draft of the only message and its publication. What follows
+    /// the turn is decided once a replay has sent the draft, or the hub has refused it.
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_decides_a_deputys_death_after_its_drafts_are_settled() {
+        for published in [false, true] {
+            let (_, mut handler) = relay(deputy::ROLE);
+            let (hub, _) = MemoryHub::scripted();
+            hub.unit("bridge", "bridge", true);
+            handler.bus.hub = Arc::new(hub.connect("bridge.first"));
+            let (seat, id) = (handler.cfg.seat(), handler.turn.clone());
+            let key = {
+                let mut doc = handler.doc.lock().await;
+                doc.value["serving"] = json!("first");
+                let turn = &mut doc.value["turn"];
+                let at = turn["started_at"].clone();
+                turn["answers"] = json!([]);
+                turn["start"] = json!({"phase":"started","id":id,"host":"first","seat":seat,
+                    "role":deputy::ROLE,"started_at":at,"can_write":false,
+                    "notes":[{"id":"one"}]});
+                turn["notice"] = json!({"note":"one","seat":seat,"kind":"note.said",
+                    "sender":"owner","state":"taken"});
+                doc.name.clone()
+            };
+            let end = json!({"kind":"turn","turn":id});
+            let note = json!({"note":"one","seat":seat,"end":end});
+            let writer = &handler.bus.hub;
+            writer
+                .doc_create("doc.bridge.note.one", note)
+                .await
+                .unwrap();
+            hub.cut(&key, 1); // The draft is written, and nothing after it.
+            let mut message = question();
+            message["body"] = json!({"type":"message","text":"Yes."});
+            let error = handler.send(&message).await.unwrap_err();
+            assert!(error.is::<requests::Unknown>());
+
+            let mut doc = handler.bus.record(&handler.doc).await.unwrap();
+            let mut activity = Activity::default();
+            let done = completion::recover(&handler.bus, &mut doc, None, &mut activity, None).await;
+            assert!(done.unwrap());
+            assert!(doc.value.get("turn").is_none() && doc.value.get("again").is_none());
+            assert!(doc.value["turns"][0].get("died").is_none());
+            assert!(deputy::keeps(&doc.value, "one"));
+            let event = events::pending(&doc.value).unwrap().remove(0);
+            drop(doc);
+
+            if published {
+                hub.grant("bridge", "evt.roles.>");
+            }
+            let name = &handler.cfg.name;
+            let replay = event.replay(&handler.bus, &handler.doc, name).await;
+            let refused = matches!(replay.unwrap(), events::Replay::Refused);
+            assert_eq!(refused, !published);
+            let mut doc = handler.doc.lock().await;
+            let mut next = doc.value.clone();
+            let over = deputy::resolve(&mut next);
+            assert_eq!(over.len(), usize::from(published));
+            assert_eq!(deputy::owed(&next, "one").is_some(), !published);
+            doc.save(&handler.bus, next).await.unwrap();
+            completion::publish_owed(&handler.bus, &mut doc)
+                .await
+                .unwrap();
+            let told = hub.stored().into_iter().map(|s| s.decode().unwrap());
+            let told: Vec<_> = told.filter(|m| m.body.get("reason").is_some()).collect();
+            assert_eq!(told.len(), usize::from(published));
+            assert!(doc.value["turns"][0].get("untold").is_none());
+        }
+    }
+
     async fn interrupted_refusal() -> (MemoryHub, Handler, String, String) {
         let (_, mut handler) = relay("designer");
         let (hub, _) = MemoryHub::scripted();

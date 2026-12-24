@@ -264,8 +264,8 @@ async fn a_note_takes_the_next_account_and_waits_where_none_is_free() {
     w.check();
 }
 
-/// The last later note that names a model decides, of whatever thread, and the notes run in
-/// their order. A later note that names none picks nothing.
+/// The last later note of its thread that names a model decides, and the notes run in their
+/// order. One that names none picks nothing, and neither does one of another thread.
 #[tokio::test(start_paused = true)]
 async fn a_waiting_note_goes_on_with_the_model_that_a_later_one_names() {
     let mut w = chat(chat_rules()).await;
@@ -278,11 +278,17 @@ async fn a_waiting_note_goes_on_with_the_model_that_a_later_one_names() {
     let running = w.start().await;
     let first = w.said("first", CHAT, Some("quick")).await;
     w.waits(&["first"]).await;
-    let second = w.said("second", OTHER, Some("deep")).await;
+    let behind = |d: &Value| d["waits"][1]["notes"] == json!(["other"]);
+    let other = w.said("other", OTHER, Some("deep")).await;
+    w.until(DEPUTY, behind).await;
+    w.beats(1).await;
+    assert!(!w.acked(&first) && !w.acked(&other));
+    let second = w.said("second", CHAT, Some("deep")).await;
     w.h.ack(&first).await;
+    w.h.ack(&other).await;
     w.h.ack(&second).await;
     let runs = w.roles.runs();
-    assert_eq!(notes_of(&runs), ["first", "second"]);
+    assert_eq!(notes_of(&runs), ["first", "other", "second"]);
     for run in &runs {
         assert_eq!(run["binding"]["account"], "other");
     }
@@ -303,10 +309,45 @@ async fn a_waiting_note_goes_on_with_the_model_that_a_later_one_names() {
         w.h.ack(place).await;
     }
     let runs = w.roles.runs();
-    assert_eq!(notes_of(&runs)[2..], ["third", "fourth", "fifth"]);
-    assert_eq!(runs[2]["binding"]["account"], "login");
+    assert_eq!(notes_of(&runs)[3..], ["third", "fourth", "fifth"]);
+    assert_eq!(runs[3]["binding"]["account"], "login");
     running.stop().await.unwrap();
     w.check();
+}
+
+/// A note whose document cannot be read keeps its place until that is repaired, or until the
+/// note is dropped.
+#[tokio::test(start_paused = true)]
+async fn the_notes_behind_one_that_cannot_be_read_wait_for_it() {
+    let w = chat(chat_rules()).await;
+    let writer = w.h.p.connect(&w.h.p.identity("bridge"));
+    let running = w.start().await;
+    let seat = json!({"kind":"control","name":"deputy"});
+    let dropped = json!({"kind":"drop","request":"drop-it"});
+    for (one, two, end) in [("bad", "good", None), ("gone", "last", Some(dropped))] {
+        let name = format!("doc.bridge.note.{one}");
+        writer.doc_create(&name, json!({"note":one})).await.unwrap();
+        let first = w.said(one, CHAT, None).await;
+        let row = w.waits(&[one]).await;
+        assert!(row["for"].as_str().unwrap().contains("cannot be read"));
+        let second = w.said(two, OTHER, None).await;
+        let behind = |d: &Value| d["waits"][1]["notes"] == json!([two]);
+        w.until(DEPUTY, behind).await;
+        w.beats(1).await;
+        assert!(!w.acked(&first) && !w.acked(&second));
+        let mut mended = json!({"note":one,"seat":seat});
+        if let Some(end) = end {
+            mended["end"] = end;
+        }
+        w.amend(PLAYED_HOST, &name, |d| *d = mended).await;
+        w.beats(1).await;
+        w.h.ack(&first).await;
+        w.h.ack(&second).await;
+    }
+    assert_eq!(notes_of(&w.roles.runs()), ["bad", "good", "last"]);
+    running.stop().await.unwrap();
+    // The contract refuses the documents that the test wrote, so only the turns are checked.
+    w.check_turns();
 }
 
 /// The bridge's own reading counts too, with no word of the coordinator.

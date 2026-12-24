@@ -235,6 +235,17 @@ fn offer(look: &Look, cfg: &SeatConfig, row: &str) -> Offer {
     found
 }
 
+/// A note that waits here, as [`SeatRt::choose`] looks at it.
+struct Queued {
+    id: String,
+    thread: Option<String>,
+    row: String,
+    /// It names the row itself.
+    picked: bool,
+    /// Why no turn may start for it, whatever accounts there are.
+    stuck: Option<&'static str>,
+}
+
 /// The notes of one row of the menu that wait for one cause.
 struct Wait {
     row: String,
@@ -346,15 +357,25 @@ impl SeatRt {
 
     /// Look which notes have an account now, and state in the seat's document what the
     /// others wait for. A note that has none goes on with the model that the last later note
-    /// names, of whatever thread: so the notes keep their order, and one that waits holds up
-    /// the others only while the owner has picked no other model.
+    /// of its thread names: the owner has picked another for the thread since. So the notes
+    /// keep their order.
     pub(super) async fn choose(&mut self, bus: &Bus, state: &RunState) -> Result<()> {
+        let undecided = self.settle_deaths(bus).await?;
         let messages = self.pending.iter().filter_map(|d| d.message.as_ref().ok());
         let notes: Vec<_> = messages
-            .filter(|msg| !self.known.stays(msg))
-            .map(|msg| {
-                let picked = named(&state.rules, msg).is_some();
-                (msg.env.id.clone(), row_of(&state.rules, msg), picked)
+            .filter(|msg| !self.known.away(msg))
+            .map(|msg| Queued {
+                id: msg.env.id.clone(),
+                thread: thread_of(msg).map(str::to_owned),
+                row: row_of(&state.rules, msg),
+                picked: named(&state.rules, msg).is_some(),
+                stuck: if self.known.unread(msg) {
+                    Some(passed::UNREAD)
+                } else if undecided.iter().any(|id| *id == msg.env.id) {
+                    Some("whether its last turn published is not known yet")
+                } else {
+                    None
+                },
             })
             .collect();
         let accounts = if notes.is_empty() {
@@ -369,18 +390,24 @@ impl SeatRt {
             now: bus.hub.clock().now(),
         };
         let mut rows = BTreeMap::new();
-        for (_, row, _) in &notes {
-            rows.entry(row.as_str())
-                .or_insert_with(|| offer(&look, &self.cfg, row));
+        for note in &notes {
+            rows.entry(note.row.as_str())
+                .or_insert_with(|| offer(&look, &self.cfg, &note.row));
         }
         let mut waits: Vec<Wait> = Vec::new();
         let mut offers = BTreeMap::new();
-        for (i, (id, row, _)) in notes.iter().enumerate() {
-            let mut offer = &rows[row.as_str()];
+        for (i, note) in notes.iter().enumerate() {
+            let (id, row) = (&note.id, &note.row);
+            let stuck = note.stuck.map(|why| Offer {
+                why: Some(why.into()),
+                ..Default::default()
+            });
+            let mut offer = stuck.as_ref().unwrap_or(&rows[row.as_str()]);
             // Not while the first reading of its own account is out.
-            if !offer.free && offer.why.is_some() {
-                let last = notes[i + 1..].iter().rev().find(|(_, _, picked)| *picked);
-                let other = last.map(|(_, row, _)| &rows[row.as_str()]);
+            if stuck.is_none() && !offer.free && offer.why.is_some() && note.thread.is_some() {
+                let mut later = notes[i + 1..].iter().rev();
+                let last = later.find(|n| n.picked && n.thread == note.thread);
+                let other = last.map(|n| &rows[n.row.as_str()]);
                 offer = other.filter(|other| other.free).unwrap_or(offer);
             }
             offers.insert(id.clone(), offer.clone());
@@ -439,9 +466,36 @@ impl SeatRt {
             .collect()
     }
 
-    /// Whether the note runs again: its first turn died and had published nothing.
+    /// Whether the note is not over though its turn is: that died, and the note runs again
+    /// or may.
     pub(super) async fn runs_again(&mut self, note: &str) -> bool {
-        is(&self.cfg) && owed(&self.doc.lock().await.value, note).is_some()
+        is(&self.cfg) && keeps(&self.doc.lock().await.value, note)
+    }
+
+    /// Settle what follows the turns that died in doubt, as far as their drafts are settled.
+    /// Gives the notes of the others.
+    async fn settle_deaths(&mut self, bus: &Bus) -> Result<Vec<Value>> {
+        let mut doc = bus.record(&self.doc).await?;
+        if list(&doc.value, "undecided").is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut next = doc.value.clone();
+        let over = resolve(&mut next);
+        if next != doc.value {
+            doc.save(bus, next).await?;
+        }
+        completion::publish_owed(bus, &mut doc).await?;
+        let rows = list(&doc.value, "undecided").iter();
+        let left = rows.map(|row| row["note"].clone()).collect();
+        drop(doc);
+        for note in over {
+            let is = |d: &Delivery| d.message.as_ref().is_ok_and(|m| m.env.id == note);
+            if let Some(i) = self.pending.iter().position(is) {
+                self.pending[i].ack().await?;
+                self.pending.remove(i);
+            }
+        }
+        Ok(left)
     }
 }
 
@@ -490,11 +544,67 @@ pub(super) fn says(turn: &mut Value, id: &str) {
     turn["spoke"] = json!(said);
 }
 
-/// The hub refused the event `id`, so it never goes out.
-pub(super) fn unsaid(turn: &mut Value, id: &str) {
-    if let Some(said) = turn.get_mut("spoke").and_then(Value::as_array_mut) {
-        said.retain(|event| event != id);
+/// The hub refused the event `id` of the turn `turn`, so it never goes out. The turn runs
+/// still, or it died and what follows rests on this.
+pub(super) fn unsaid(next: &mut Value, turn: &str, id: &str) {
+    let forget = |of: &mut Value, field: &str| {
+        if let Some(said) = of.get_mut(field).and_then(Value::as_array_mut) {
+            said.retain(|event| event != id);
+        }
+    };
+    if let Some(runs) = next.get_mut("turn").filter(|runs| runs["id"] == turn) {
+        forget(runs, "spoke");
     }
+    let rows = next.get_mut("undecided").and_then(Value::as_array_mut);
+    for row in rows.into_iter().flatten() {
+        forget(row, "events");
+    }
+}
+
+/// Keep the row of a turn that died while nobody knows whether its words go out.
+pub(super) fn doubt(next: &mut Value, row: Value) {
+    let mut rows = list(next, "undecided").to_vec();
+    rows.push(row);
+    next["undecided"] = json!(rows);
+}
+
+/// Whether the note is not over though its turn is: it runs again, or may.
+pub(super) fn keeps(value: &Value, note: &str) -> bool {
+    owed(value, note).is_some() || list(value, "undecided").iter().any(|r| r["note"] == note)
+}
+
+/// Whether the event `id` is a draft that a replay still sends.
+fn drafted(value: &Value, id: &Value) -> bool {
+    list(value, "events").iter().any(|event| event["id"] == *id)
+}
+
+/// Decide what follows each turn in doubt whose drafts are settled: with every one refused
+/// its note runs again, else the note is over. Gives the notes that are over.
+pub(super) fn resolve(next: &mut Value) -> Vec<String> {
+    let mut over = Vec::new();
+    let mut left = Vec::new();
+    for row in list(next, "undecided").to_vec() {
+        let events = list(&row, "events");
+        if events.is_empty() {
+            owe(next, json!({"note":row["note"],"turn":row["turn"]}));
+        } else if events.iter().all(|id| drafted(next, id)) {
+            left.push(row);
+        } else {
+            let ends = next.get_mut("turns").and_then(Value::as_array_mut);
+            let mut ends = ends.into_iter().flatten();
+            if let Some(end) = ends.find(|end| end["body"]["id"] == row["turn"]) {
+                end["died"] = row["notice"].clone();
+                end["untold"] = json!(true);
+            }
+            over.extend(row["note"].as_str().map(str::to_owned));
+        }
+    }
+    if !left.is_empty() {
+        next["undecided"] = json!(left);
+    } else if let Some(fields) = next.as_object_mut() {
+        fields.remove("undecided");
+    }
+    over
 }
 
 /// Give the turn on `msg` the thread's record as it is now, and when the seat's last turn
@@ -538,11 +648,15 @@ pub(super) enum Died {
     Again(Value),
     /// The note is over, unanswered. The statement of that.
     Over(Value),
+    /// All that it said is still a draft, which the hub can refuse. The row has those
+    /// events, and the statement for where one goes out ([`resolve`]).
+    Unsure(Value),
 }
 
 /// Whether `turn` died by its result `out`, and what follows. One that a person ended did
-/// not. `spoke` has the events of the turn that are out or still go.
-pub(super) fn died(turn: &Value, out: &TurnOut) -> Result<Option<Died>> {
+/// not. `spoke` has the events of the turn that are out or still go, and `value`, the seat's
+/// document, the drafts among them.
+pub(super) fn died(value: &Value, turn: &Value, out: &TurnOut) -> Result<Option<Died>> {
     let ended = out
         .ending
         .as_ref()
@@ -550,17 +664,25 @@ pub(super) fn died(turn: &Value, out: &TurnOut) -> Result<Option<Died>> {
     if turn["start"]["role"] != ROLE || out.outcome == "clean" || ended {
         return Ok(None);
     }
-    let spoke = !list(turn, "spoke").is_empty();
-    if !spoke && turn.get("again").is_none() {
+    let said = list(turn, "spoke");
+    let spoke = said.iter().any(|id| !drafted(value, id));
+    let second = turn.get("again").is_some();
+    if said.is_empty() && !second {
         let row = json!({"note":turn["notes"][0],"turn":turn["id"]});
         return Ok(Some(Died::Again(row)));
     }
     let mut notice = completion::ended_notice(turn)?.context("no notice")?;
-    notice["reason"] = json!(if spoke {
+    let unsure = !spoke && !second;
+    notice["reason"] = json!(if spoke || unsure {
         "its turn died after it had published, so it does not run again: ask again"
     } else {
         "its turn died twice, so it does not run again: ask again"
     });
+    if unsure {
+        let row = json!({"note":turn["notes"][0],"turn":turn["id"],"events":said,
+            "notice":notice});
+        return Ok(Some(Died::Unsure(row)));
+    }
     Ok(Some(Died::Over(notice)))
 }
 

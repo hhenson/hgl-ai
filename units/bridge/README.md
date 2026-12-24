@@ -275,7 +275,7 @@ without its group is one of these.
 | The rules cannot be read | `held`, `notes` | Correct them: `hgl-ai rules`. No note passes them |
 | A note whose turn can never start, or would be a wrong one | `notes`, or its refusal | `drop`, or `move` |
 | A note's document cannot be read | `notes` | `drop`. The document is kept with the note |
-| The seat's bridge is away, or no bridge serves the seat | the host's last `evt.bridge.host`; its notes are listed nowhere yet (hgl-ai#4379) | `drop` or `move`, by any bridge |
+| The seat's bridge is away, or no bridge serves the seat | the host's last `evt.bridge.host`; its notes are listed nowhere yet (hgl-ai#4379) | `drop` or `move`, by any bridge. A closure whose close has begun: serve the seat again |
 | A worker with no binding that can run | `notes` | The coordinator binds it again, or `move` |
 | The task's text or the handoff is missing or wrong | `notes` | `hgl-ai state override rebuild` |
 | A wait for a build or a test run | `evt.bridge.seat` `waiting` | Its reply; an `assign` once no try can give a result; else `req.bridge.run`, which no command sends yet (hgl-ai#4388) |
@@ -295,7 +295,9 @@ without its group is one of these.
   The turn claims the revision that has the row, so one that a move or a drop refused starts
   nothing.
 - `drop` keeps the whole note in `doc.bridge.aside.<id>` and writes the note's end. A
-  dropped reply ends no wait, and a dropped closure ends no topic.
+  dropped reply ends no wait, and a dropped closure ends no topic. Once a control seat has
+  begun a topic's close, its closure's document says so (`closes`) and `drop` is refused,
+  also while no bridge serves the seat: the next one that does ends the note.
 - `move` takes a control seat of the rules or a worker of the note's task. It sends that
   seat a `note.moved`, whose bridge fetches the first note itself. The first seat's copy is
   acknowledged once the note has its end. The ask that it answers leaves that seat's
@@ -406,9 +408,9 @@ and writes no handoff.
   passes. That document's other causes are of a worker's place, or are looked at here (holds,
   the age of a reading). Without the document the bridge's own readings decide.
 - **With no free account the note waits,** and the notes after it wait behind it, over all
-  threads. The last later note that names a model (of whatever thread, and not by the default)
-  picks for it: where that row is free, the note goes on with it. An operator's `deliver` alone
-  passes it. The seat's document says so in `waits`, the first note's cause first: `model` (the
+  threads. The last later note of its own thread that names a model picks for it: where that
+  row is free, the note goes on with it. An operator's `deliver` alone passes it. A note whose
+  document cannot be read keeps its place too, until that is repaired or the note is dropped. The seat's document says so in `waits`, the first note's cause first: `model` (the
   row), `notes`, `for`, and `until` where it is known. The seat is `limited` where the first
   one waits for spent allowances alone, else `held`. It is looked at again at each step of
   the loop, so at the latest at the next beat.
@@ -424,10 +426,13 @@ and writes no handoff.
   the turn before. A thread that is not there, or is not by its contract, is left out.
 - **A turn that dies** has any outcome but `clean`, unless a person ended it. Where it had
   published nothing, its end leaves a row for the note in `again` of the document, and the
-  note has one more turn, in its place. The note's own end stays the first turn. Otherwise the row of the end has
-  `died`, an `evt.bridge.note` that is published with it: `ended` by that turn, with a `reason`.
+  note has one more turn, in its place. The note's own end stays the first turn. Otherwise
+  the row of the end has `died`, an `evt.bridge.note` that is published with it: `ended` by that turn, with a `reason`.
   `spoke` in the turn has the ids of its events that are out or still go: each is written with
-  the event's draft, which a restart sends, and taken out if the hub refuses the event.
+  the event's draft, which a restart sends, and taken out if the hub refuses the event. A
+  turn that dies while all of them are drafts leaves a row in `undecided`: its note waits until
+  the drafts are settled. With every one refused the note runs again; else the end gets its
+  `died`, and `untold` until that is published.
 - **It may send** `evt.roles.question`, `evt.roles.run`, `req.forge.find` and the two requests
   for a log, and nothing else. The bridge writes the id of the turn's note into each of its
   messages, and refuses one of any role in which the role wrote an id.
@@ -514,7 +519,9 @@ outcome a failure left unknown is answered at its deadline from
 the document. A cleared worker keeps its inbox for ten quiet beats, then
 marks `cleared_by.drained` and closes it. The bridge's `late-notes` inbox
 naks a cleared worker's note until it drains, then drops it, and terminates
-the rest; a clearing not yet marked is naked too. A note delivered again
+the rest; a clearing not yet marked is naked too. A moved note whose drop at a clearing
+was written and not stated is stated when its `note.moved`
+comes again, with no kind or sender where the hub holds the note no longer. A note delivered again
 whose turn's end is not yet published is acknowledged after it is, as is
 the note of a turn whose end a bind decided. A binding accepted at bind
 time is stated though the rules change; only a pin's host-alone rule is
@@ -551,8 +558,8 @@ Private fields: in a running turn `round`, `owed`, `ends_task`, `start`,
 `proved` (the forge has its start head) and `retained` (its start was found
 published); in a decided one `prepared` and, until it is published, `began`,
 its start; `closing.message`; `cleared_by.revision`, the clearing that is
-published, and `cleared_by.drained`. The deputy's: `waits`, `sessions`, `again`, in a turn
-`spoke` and `again`, and in a decided one `died`.
+published, and `cleared_by.drained`. The deputy's: `waits`, `sessions`, `again`,
+`undecided`, in a turn `spoke` and `again`, and in a decided one `died` and `untold`.
 
 Not here yet: `full` and `replay`, `bridge status` (hgl-ai#4379).
 

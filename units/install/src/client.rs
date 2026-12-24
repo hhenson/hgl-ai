@@ -896,6 +896,7 @@ impl Host {
         let admin = Credential::parse(&read("admin.cred")?)
             .map_err(|_| anyhow::anyhow!("invalid administrator"))?;
         ensure!(admin.identity == "admin", "wrong admin");
+        let layout = &crate::rights::in_force(&self.managed, &root, &admin.public_key(), layout)?;
         let hosts: Vec<_> = conf
             .lines()
             .filter_map(|line| line.split_once("  # bridge.").map(|(_, h)| h.to_owned()))
