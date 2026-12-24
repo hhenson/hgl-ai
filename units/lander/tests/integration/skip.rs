@@ -115,7 +115,11 @@ async fn a_merge_that_can_be_recorded_is_not_set_aside() -> Result<()> {
     told(&fleet, "pr-36", 36, &head, &merge).await?;
     let args = ["update-ref", MAIN, &s.main];
     ws.run_checked(&args, None, None).await?;
-    let (lander, running) = fleet.start(fleet.site()).await?;
+    let (lander, mut running) = fleet.start(fleet.site()).await?;
+    // Taken later, the event would wake the loop, which can record the merge before the
+    // operator's request comes.
+    let taken = |s: &hgl_ai_kit::Status| s.handled.iter().any(|(_, id, _)| id == "pr-36");
+    running.wait(taken).await;
     let act = async {
         shown(&fleet, &idle, COMMAND).await?;
         let args = ["update-ref", MAIN, &merge];

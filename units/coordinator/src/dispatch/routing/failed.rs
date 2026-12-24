@@ -3,6 +3,9 @@
 //! to the binding that the worker has, up to `failed_turn_tries` times in a
 //! row. After the last try the controller is told (report.rs).
 //!
+//! A turn that ended `prep-failed` (#4419) did not run either. It goes out
+//! once more, and the controller is told of the second one in a row.
+//!
 //! An implementor's request is kept in the row and sent as one that ran out of
 //! allowance is (quota.rs). A reviewer's is planned again by the route.
 //!
@@ -18,6 +21,18 @@ pub(in crate::dispatch) struct Failures {
     at: u64,
     /// How often its request went out again.
     pub(super) tries: usize,
+    /// How many of the last ones in a row ended `prep-failed`.
+    #[serde(default)]
+    pub(super) unprepared: usize,
+}
+
+/// How many turns in a row that end `prep-failed` are reported.
+const UNPREPARED: usize = 2;
+
+/// Whether this turn was not prepared, so that nothing of it ran. The bridge
+/// states it as `ended`, with no `idle`.
+pub(super) fn prep_failed(b: &Value) -> bool {
+    b["outcome"] == "prep-failed"
 }
 
 /// Whether a person or the controller ended this turn on purpose. The bridge
@@ -47,7 +62,7 @@ impl Row {
             if last.at < m.place.seq {
                 *last = Failures {
                     at: m.place.seq,
-                    tries: 0,
+                    ..Failures::default()
                 };
             }
         }
@@ -73,6 +88,12 @@ impl Dispatch {
         }
         last.at = at;
         let tries = last.tries + 1;
+        last.unprepared = if prep_failed(&m.body) {
+            last.unprepared + 1
+        } else {
+            0
+        };
+        let unprepared = last.unprepared;
         let author = worker.role == "impl";
         let settled = m.body["outcome"] == "displaced" || ended_on_purpose(&m.body);
         if author && row.commit_refused(&m.body["id"]) {
@@ -87,7 +108,7 @@ impl Dispatch {
             self.finish_repeat(hub, row).await?;
         }
         let limit = self.tuning.get().failed_turn_tries;
-        if settled || tries > limit {
+        if settled || tries > limit || unprepared >= UNPREPARED {
             return Ok(false);
         }
         // A row that was made anew does not know that the controller was told.
