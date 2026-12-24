@@ -148,6 +148,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/app.js", file(js, include_str!("../web/app.js")))
         .route("/model.js", file(js, include_str!("../web/model.js")))
         .route("/find.js", file(js, include_str!("../web/find.js")))
+        .route("/drafts.js", file(js, include_str!("../web/drafts.js")))
         .route("/smooth.js", file(js, include_str!("../web/smooth.js")))
         .route("/tap.js", file(js, include_str!("../web/tap.js")))
         .route("/api/live", get(live))

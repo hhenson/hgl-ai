@@ -1216,9 +1216,9 @@ impl Trees {
     /// Move the task branch from `j`'s parent to `j`, with both locks held: refused
     /// (`Ok(Err)`, nothing changed) with unmerged entries, a merge state other than exactly
     /// `j`'s, the branch no longer at `j`'s parent, or (`replay`, a recovery,
-    /// with the submodules that are behind) a tree that no longer holds every path `j` changed. `HEAD.lock` is let go for the compare-and-set
-    /// and taken again; HEAD no longer on the task branch then, or its lock busy, fails the
-    /// step with the journal kept.
+    /// with the submodules that are behind) a tree that no longer holds every path `j`
+    /// changed. `HEAD.lock` is let go for the compare-and-set and taken again; HEAD no
+    /// longer on the task branch then, or its lock busy, fails the step with the journal kept.
     #[allow(clippy::too_many_arguments)]
     fn move_branch(
         &self,
@@ -2803,16 +2803,30 @@ fn is_marker(text: &str, size: usize) -> bool {
     })
 }
 
-/// `git` arguments with the write-safety settings first.
-/// The pathspecs of everything but `paths`; nothing where there are none.
+/// The pathspecs of everything but `paths`, for the end of a command; nothing where there
+/// are none.
 fn all_but<'a>(paths: impl Iterator<Item = &'a String>) -> Vec<String> {
-    let mut specs = args(&["--", ":/"]);
-    specs.extend(paths.map(|p| format!(":(top,exclude,literal){p}")));
-    if specs.len() == 2 {
-        specs.clear();
+    let but: Vec<_> = paths
+        .map(|p| format!(":(top,exclude,literal){p}"))
+        .collect();
+    if but.is_empty() {
+        return but;
     }
-    specs
+    let all = ["--", ":/"].map(str::to_owned);
+    all.into_iter().chain(but).collect()
 }
+
+#[cfg(test)]
+#[test]
+fn pathspecs_follow_a_command_only_where_a_path_is_left_out() {
+    assert!(all_but([].iter()).is_empty());
+    assert_eq!(
+        all_but(["dep".to_owned()].iter()),
+        ["--", ":/", ":(top,exclude,literal)dep"]
+    );
+}
+
+/// `git` arguments with the write-safety settings first.
 
 fn args(rest: &[&str]) -> Vec<String> {
     SAFE.iter().chain(rest).map(|s| s.to_string()).collect()

@@ -615,6 +615,8 @@ const ofPowers = (key) => key === "powers" || Boolean(key?.startsWith("powers.")
  */
 export function proposals(docs, status, now) {
   const rows = under(docs, ASKED).flatMap(([, t]) => (t.proposals ?? []).map((p) => {
+    // What a tap says that the card had.
+    const saw = { sentence: p.sentence, shows: p.shows ?? null };
     const key = p.request?.body?.key ?? p.shows?.key;
     return {
       row: `${t.id}/${p.id}`,
@@ -623,8 +625,7 @@ export function proposals(docs, status, now) {
       state: p.state,
       act: ACTS[p.act] ?? p.act,
       sentence: p.sentence,
-      // What a tap says that the card had.
-      saw: { sentence: p.sentence, shows: p.shows ?? null },
+      saw,
       // Without a note it began with a button of the owner's own.
       deputy: Boolean(p.note),
       by: p.by ?? "",
@@ -638,8 +639,9 @@ export function proposals(docs, status, now) {
       rule: p.act === "rule" || p.act === "way" ? key : null,
       had: ["key", "now", "then"].every((part) => part in (p.shows ?? {})),
       back: false,
-      // It is another one once something came of a tap.
-      mark: p.state,
+      // It is another one once something came of a tap, or once a waiting one shows something
+      // else: the tap was on what it showed before.
+      mark: p.state === "waiting" ? `${p.state} ${JSON.stringify(saw)}` : p.state,
     };
   }));
   // Only the last change of a key is taken back: before an older one it had another value. A
