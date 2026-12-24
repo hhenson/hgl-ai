@@ -17,7 +17,7 @@ no code, and ends a run as `spawn-failed` (#3031).
 Optional settings are `program` (default `agy` on PATH), `host` (hostname),
 `max_line` (16 MiB), `usage_timeout` (2m), `cleanup_timeout` (5s, for the CLI’s
 killed process group to go), `drain_timeout` (2s, for output still open after the
-CLI’s exit), `home` (the user’s absolute home, default `$HOME`) and `logins` (the
+CLI’s exit), `keep_transcripts` (14d, see below), `home` (the user’s absolute home, default `$HOME`) and `logins` (the
 binding root, the home’s `.config/hgl-ai/seat-agy/logins`). The native login
 stays under the home’s `.gemini/antigravity-cli`. `~/`, Cargo’s path and the
 default `RUSTUP_HOME` follow the home (an inherited absolute `CARGO_HOME` or
@@ -62,6 +62,22 @@ and the result gives its path. Export and forget can reach the configured
 account’s existing sessions after the native login is removed.
 Cargo’s executable path and the Rust toolchain stay available. Cargo state,
 Git configuration and GitHub CLI configuration follow the binding home.
+
+## The transcript of an ended task
+
+`forget` moves the conversations of the binding (`<id>.pb`) to
+`<login>/sessions/.ended/<binding>.<end, UTC>/` and deletes the rest of the
+directory, the login names too (#4655). A person reads them there. No run
+continues them. Links, files with a second name and anything else there go.
+
+- `forget`, `where` and `usage` delete what ended `keep_transcripts` ago or
+  longer (default `14d`). The bridge calls `usage` at its own interval. A new
+  time holds for what is there already; `0d` keeps nothing.
+- With a bad value the last good one stays in force, as for the two waits above,
+  and `health` shows both. If the last good values cannot be read or kept,
+  nothing is deleted.
+- An earlier version refuses the key and deletes none of these: before a roll
+  back, take the key out of the host file and remove `sessions/.ended/`.
 
 ## Known limit: a checkout's MCP servers
 

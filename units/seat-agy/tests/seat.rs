@@ -1065,6 +1065,47 @@ fn forget_reports_an_inaccessible_binding_and_can_be_retried() {
     assert!(!dir.exists());
 }
 
+/// #4655: the transcript of an ended task can still be read, until its time is up.
+#[test]
+fn forget_keeps_the_transcript_for_the_time_that_is_set() {
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let text = fs::read_to_string(&h.host_file).unwrap();
+    let set = |time: &str| {
+        let text = format!("{text}keep_transcripts = \"{time}\"\n");
+        fs::write(&h.host_file, text).unwrap();
+    };
+    let dir = h.where_("agy-a", 1);
+    assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
+    let said = fs::read(dir.join(NATIVE).join("conversations/C1.pb")).unwrap();
+    let req = json!({"account":"agy-a","binding":binding(1)});
+    assert_eq!(h.request("forget", req).result()["forgotten"], true);
+    assert!(!dir.exists());
+    let list = || {
+        let ended = dir.parent().unwrap().join(".ended");
+        let dirs = fs::read_dir(ended).unwrap();
+        dirs.map(|e| e.unwrap().path()).collect::<Vec<_>>()
+    };
+    let kept = list();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].read_dir().unwrap().count(), 1);
+    assert_eq!(fs::read(kept[0].join("C1.pb")).unwrap(), said);
+
+    // A bad time deletes nothing, and health shows it with the one in force.
+    let health = || h.call(&["health", "--json"], b"").stdout;
+    assert!(health().contains("keep_transcripts 14d"), "{}", health());
+    set("soon");
+    h.where_("agy-a", 2);
+    assert_eq!(list(), kept);
+    let shown = health();
+    for part in ["keep_transcripts: not a duration", "keep_transcripts 14d"] {
+        assert!(shown.contains(part), "{shown}");
+    }
+    set("0d");
+    h.where_("agy-a", 2);
+    assert!(list().is_empty());
+}
+
 #[test]
 fn forget_clears_the_store_after_native_login_removal() {
     let h = Host::new();
