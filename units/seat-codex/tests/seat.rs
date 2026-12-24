@@ -86,6 +86,12 @@ impl Host {
         std::fs::write(&self.host_file, text).unwrap();
     }
 
+    /// Add `line` to the adaptor's table of the host file.
+    fn set(&self, line: &str) {
+        let text = std::fs::read_to_string(&self.host_file).unwrap();
+        std::fs::write(&self.host_file, format!("{text}{line}\n")).unwrap();
+    }
+
     /// Run the program with `args`, `input` on stdin, and wait for its exit.
     fn call(&self, args: &[&str], input: &[u8]) -> Out {
         let mut child = Command::new(binary())
@@ -418,6 +424,23 @@ fn two_bindings_keep_two_copies_and_forgetting_one_keeps_the_other() {
     let kept = h.run("codex-a", 2, MODEL, Some(&id2), "go on");
     assert_eq!(kept.result()["session_id"], id2.as_str());
     assert_eq!(kept.code, 0);
+
+    // hgl-ai#4125: its transcript can still be read, until its time is up.
+    let ended = h.root.join("logins/codex-a/sessions/.ended");
+    let list = || {
+        std::fs::read_dir(&ended)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+    };
+    let transcript = list()
+        .next()
+        .unwrap()
+        .join(file(&d1, &id1).file_name().unwrap());
+    let text = std::fs::read_to_string(transcript).unwrap();
+    assert!(text.contains(&id1), "{text}");
+    h.set("keep_transcripts = \"0d\"");
+    h.where_("codex-a", 2);
+    assert_eq!(list().count(), 0);
 }
 
 #[test]
@@ -829,6 +852,14 @@ fn describe_and_health_read_the_cli() {
     let health = h.call(&["health", "--json"], b"");
     assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
     assert_eq!(health.result()["unit"], "seat-codex");
+    // hgl-ai#4125: the time in force is shown, and a bad one stops nothing.
+    let shown = "the transcript of an ended task is kept for 14d";
+    assert!(health.stdout.contains(shown), "{}", health.stdout);
+    h.set("keep_transcripts = \"soon\"");
+    let health = h.call(&["health", "--json"], b"");
+    assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
+    let shown = format!("{shown}: keep_transcripts is not a duration");
+    assert!(health.stdout.contains(&shown), "{}", health.stdout);
 }
 
 #[test]
