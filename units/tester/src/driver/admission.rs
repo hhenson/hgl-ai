@@ -137,6 +137,28 @@ impl Reserves {
     }
 }
 
+/// What a step waits for.
+#[derive(Clone, Copy)]
+struct Need {
+    /// What it reserves with one job.
+    minimum: u64,
+    /// The most that it was measured to use, or the estimate for one job. 0: not known.
+    peak: u64,
+}
+
+impl Need {
+    /// What it waits for when it is alone in the pool, where `reach` comes free: its peak
+    /// if that comes free, and else an eighth less than `reach`, as the samples vary.
+    fn alone(&self, reach: u64) -> u64 {
+        let near = reach - reach / 8;
+        let enough = match self.peak <= reach {
+            true => near.max(self.peak),
+            false => near,
+        };
+        self.minimum.min(enough)
+    }
+}
+
 type Deadline = (Duration, Duration);
 
 #[derive(PartialEq, serde::Serialize, serde::Deserialize)]
@@ -183,8 +205,7 @@ impl State {
     }
 
     /// Take in what is free with no step in the pool, as the step `key` sees it, and
-    /// return the most that a step waits for then. That is an eighth below the most that
-    /// comes free, as the samples vary.
+    /// return the most that comes free.
     fn watch(&mut self, key: (u64, usize), free: u64, total: u64, now: Duration) -> u64 {
         let mut reach = self.reach.unwrap_or(total).max(free);
         if let Some(w) = self.queue.iter_mut().find(|w| w.key == key) {
@@ -192,13 +213,15 @@ impl State {
             let most = most.max(free);
             w.watch = Some((since, most));
             if now.saturating_sub(since) >= REACH_WATCH {
-                // With less than half of the pool, the memory is in use, however long.
+                // With less than half of the pool, the host's memory is in use, and the
+                // step does not run in what is left. Nor does it hold up the line for ever.
                 reach = most.max(total / 2);
                 w.watch = Some((now, free));
+                w.starved = (w.need.alone(reach) > free && most < total / 2).then_some(most);
             }
         }
         self.reach = Some(reach);
-        reach - reach / 8
+        reach
     }
 
     fn eligible(&self) -> impl Iterator<Item = &Waiting> {
@@ -250,12 +273,14 @@ impl WaitTime {
 
 struct Waiting {
     key: (u64, usize),
-    minimum: u64,
+    need: Need,
     since: Duration,
     suspended_at: Option<Duration>,
     prior: WaitTime,
     /// Since when it has seen no step in the pool, and the most that was free since.
     watch: Option<(Duration, u64)>,
+    /// The most that was free in a whole watch, where that is too little to run in.
+    starved: Option<u64>,
 }
 
 impl Waiting {
@@ -1134,6 +1159,10 @@ impl Client {
             _ => Reserves::fixed(reserve.unmeasured(step)),
         };
         let minimum = reserves.with(1);
+        let peak = match measured.iter().map(|&(peak, _)| peak).max() {
+            Some(peak) => peak,
+            None => job.map_or(0, |_| minimum),
+        };
         // Once queued, retries already include time spent taking the lock.
         let key = (self.id, index);
         if !state.queue.iter().any(|w| w.key == key) {
@@ -1149,7 +1178,8 @@ impl Client {
                 self.host.total
             )));
         }
-        let permit = self.request(&mut state, index, minimum, monotonic, true, |free| {
+        let need = Need { minimum, peak };
+        let permit = self.seek(&mut state, index, need, monotonic, true, |free| {
             let least = self.host.min_jobs;
             // A pool that can profile sizes serial steps from idle cores too.
             let jobs = match self.host.session_jobs.filter(|_| !self.host.profiles) {
@@ -1185,6 +1215,14 @@ impl Client {
             };
             reserves.within(jobs, free.bytes)
         });
+        let starved = (state.queue.iter().find(|w| w.key == key)).and_then(|w| w.starved);
+        if let Some(most) = starved {
+            self.host.remove_waiters(&mut state, |k| k == key);
+            return Err(HostError::Failed(format!(
+                "requests {minimum} bytes, and with no step in the pool the host had at most {most} bytes free for {} minutes",
+                REACH_WATCH.as_secs() / 60
+            )));
+        }
         drop(state);
         match self.host.fence.get() {
             Some(reason) => Err(HostError::Unreachable(reason.clone())),
@@ -1204,13 +1242,27 @@ impl Client {
         )
     }
 
-    /// Keep one queue entry per waiting step, including siblings in a busy
-    /// build. A successful backfill removes only its own entry.
+    #[cfg(test)]
     fn request(
         &self,
         state: &mut State,
         index: usize,
         minimum: u64,
+        clock: impl Fn() -> Duration,
+        queue: bool,
+        size: impl FnOnce(Capacity) -> (usize, u64),
+    ) -> Option<Permit> {
+        let need = Need { minimum, peak: 0 };
+        self.seek(state, index, need, clock, queue, size)
+    }
+
+    /// Keep one queue entry per waiting step, including siblings in a busy
+    /// build. A successful backfill removes only its own entry.
+    fn seek(
+        &self,
+        state: &mut State,
+        index: usize,
+        need: Need,
         clock: impl Fn() -> Duration,
         queue: bool,
         size: impl FnOnce(Capacity) -> (usize, u64),
@@ -1223,7 +1275,7 @@ impl Client {
         let gate = ledger.map(Ledger::gate).transpose();
         let mut permit = match &gate {
             Ok(_) => self
-                .reserve(state, key, minimum, clock(), size)
+                .reserve(state, key, need, clock(), size)
                 .unwrap_or_else(|e| {
                     tracing::warn!("step admission unavailable: {e}");
                     None
@@ -1254,15 +1306,16 @@ impl Client {
             #[cfg(feature = "integration")]
             self.host.blocked.notify_one();
             if let Some(waiter) = state.queue.iter_mut().find(|w| w.key == key) {
-                waiter.minimum = minimum;
+                waiter.need = need;
             } else if queue {
                 state.queue.push_back(Waiting {
                     key,
-                    minimum,
+                    need,
                     since: requested,
                     prior: state.paused.remove(&key).unwrap_or_default(),
                     suspended_at: None,
                     watch: None,
+                    starved: None,
                 });
                 #[cfg(test)]
                 self.host.queued.notify_all();
@@ -1285,7 +1338,7 @@ impl Client {
         &self,
         state: &mut State,
         key: (u64, usize),
-        minimum: u64,
+        need: Need,
         now: Duration,
         size: impl FnOnce(Capacity) -> (usize, u64),
     ) -> std::io::Result<Option<Permit>> {
@@ -1305,29 +1358,32 @@ impl Client {
         // pool even when nothing runs, and a step that asks for more would wait for good
         // (hgl-ai#4528). With no step in the pool it waits for no more than comes free
         // (hgl-ai#4604), and has what is free.
-        let enough = if left >= self.host.total {
-            state.watch(key, free.bytes, self.host.total, now)
+        let reach = if left >= self.host.total {
+            Some(state.watch(key, free.bytes, self.host.total, now))
         } else {
             if let Some(w) = state.queue.iter_mut().find(|w| w.key == key) {
                 w.watch = None;
             }
-            u64::MAX
+            None
         };
-        if minimum.min(enough) > free.bytes
-            || state.eligible().take_while(|w| w.key != key).any(|w| {
-                w.minimum.min(enough) <= free.bytes || w.elapsed(now).queued >= self.host.backfill
-            })
+        let fits = |n: &Need| reach.map_or(n.minimum, |reach| n.alone(reach)) <= free.bytes;
+        if !fits(&need)
+            || state
+                .eligible()
+                .take_while(|w| w.key != key)
+                .any(|w| fits(&w.need) || w.elapsed(now).queued >= self.host.backfill)
         {
             return Ok(None);
         }
-        // The jobs are sized by what is free, and so is the grant of a step that asked for more.
-        let (jobs, bytes) = size(free);
-        let bytes = if minimum > free.bytes {
-            bytes.min(free.bytes)
-        } else {
-            bytes
+        // The jobs are sized by what is free, and so is the grant of a step that asked for
+        // more. It may still use more than that, so it holds the whole pool: what comes
+        // free while it runs is for no other step, here or in a peer.
+        let (jobs, granted) = size(free);
+        let (granted, bytes) = match need.minimum > free.bytes {
+            true => (granted.min(free.bytes), self.host.total),
+            false => (granted, granted),
         };
-        if bytes > free.bytes {
+        if granted > free.bytes {
             return Ok(None);
         }
         let id = state.next_id;
@@ -1368,7 +1424,7 @@ impl Client {
             host: self.host.clone(),
             id,
             jobs,
-            reserved: bytes,
+            reserved: granted,
             track_profile: self.profiling(),
             #[cfg(target_os = "macos")]
             census: Arc::default(),
@@ -2041,7 +2097,8 @@ mod tests {
         drop(small);
         // ... and then has what is free, and the pool to itself.
         let whole = a.admit(1, "demo", &step, 1).unwrap().unwrap();
-        assert_eq!(host.state.lock().unwrap().reserved, 30 << 30);
+        assert_eq!(whole.reserved, 30 << 30);
+        assert_eq!(host.state.lock().unwrap().reserved, 32 << 30);
         // Its 16 jobs asked for 44 GiB, so 30 GiB are for 10.
         assert_eq!(whole.jobs, 10);
         assert!(a.take(1 << 30, false).is_none());
@@ -2105,7 +2162,7 @@ mod tests {
     }
 
     /// hgl-ai#4604: a pool set too high for its host still runs its largest steps, once
-    /// a watch without a break showed what comes free. A nearly full host is no such pool.
+    /// a watch without a break showed what comes free.
     #[test]
     fn what_comes_free_is_learnt_from_a_watch_of_the_empty_pool() {
         let (host, at, free) = sampled(32);
@@ -2143,12 +2200,88 @@ mod tests {
         // More that comes free counts at once.
         free(32);
         assert_eq!(ask(), Some(32));
-        free(1);
+    }
+
+    fn measured(host: &Host, peak: u64, jobs: usize) {
+        let mut passed = crate::build::StepSummary::new("compile", crate::build::StepStatus::Pass);
+        (passed.peak_bytes, passed.jobs) = (Some(peak << 30), Some(jobs));
+        host.record("demo", "run", &passed);
+    }
+
+    /// Fewer jobs do not make a peak of one job smaller, so the step waits for it until a
+    /// watch showed that it does not come free.
+    #[test]
+    fn a_step_waits_for_its_measured_peak_while_that_may_come_free() {
+        let (host, at, free) = sampled(32);
+        measured(&host, 31, 1);
+        let a = host.build().client(|| {});
+        let step = step("memory_per_job_mib=1024");
+        let ask = || {
+            let permit = a.admit(0, "demo", &step, 1).unwrap();
+            permit.map(|p| (p.jobs, p.reserved >> 30))
+        };
+        free(28);
         assert_eq!((ask(), ask()), (None, None));
-        at(4 * watch);
+        free(30);
         assert_eq!(ask(), None);
-        free(14);
-        assert_eq!(ask(), Some(14));
+        free(31);
+        assert_eq!(ask(), Some((1, 31)));
+        free(28);
+        assert_eq!((ask(), ask()), (None, None));
+        at(REACH_WATCH.as_secs());
+        assert_eq!(ask(), Some((1, 28)));
+    }
+
+    /// Each watch of a nearly full host ends in a result, and the line goes on.
+    #[test]
+    fn a_step_does_not_run_where_less_than_half_of_the_pool_comes_free() {
+        let (host, at, free) = sampled(32);
+        measured(&host, 30, 1);
+        let (a, b) = (host.build().client(|| {}), host.build().client(|| {}));
+        let step = step("memory_per_job_mib=1024");
+        let watch = REACH_WATCH.as_secs();
+        free(13);
+        for round in 0..3 {
+            at(round * watch);
+            for _ in 0..2 {
+                assert!(a.admit(0, "demo", &step, 1).unwrap().is_none());
+            }
+            at((round + 1) * watch - 1);
+            assert!(a.admit(0, "demo", &step, 1).unwrap().is_none());
+            assert!(b.take(1 << 30, false).is_none());
+            at((round + 1) * watch);
+            let Err(HostError::Failed(why)) = a.admit(0, "demo", &step, 1) else {
+                panic!("round {round} has no result");
+            };
+            assert!(why.contains("for 30 minutes"), "{why}");
+            assert!(a.end_wait(0).is_some());
+            assert!(b.take(1 << 30, false).is_some());
+        }
+    }
+
+    /// What comes free beside a step that got less than it asked for is still its own.
+    #[test]
+    fn a_reduced_grant_keeps_the_pool_when_more_comes_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, _at, free) = sampled(32);
+        let mut peer = Host::new(32 << 30, 32, true);
+        for pool in [&mut host, &mut peer] {
+            let ledger = Ledger::open(dir.path()).unwrap();
+            Arc::get_mut(pool).unwrap().ledger = Some(ledger);
+        }
+        measured(&host, 40, 16);
+        let (a, b) = (host.build().client(|| {}), host.build().client(|| {}));
+        let other = peer.build().client(|| {});
+        free(28);
+        let step = step("memory_per_job_mib=1024");
+        let held = a.admit(0, "demo", &step, 1).unwrap().unwrap();
+        assert_eq!(held.reserved, 28 << 30);
+        free(32);
+        assert!(b.take(1, false).is_none());
+        assert!(other.take(1, false).is_none());
+        drop(held);
+        assert!(b.take(1, false).is_some());
+        assert!(other.take(1, false).is_some());
     }
 
     #[test]
