@@ -29,7 +29,7 @@ pub(super) fn late_doc(host: &str) -> String {
     format!("doc.builder.late.{host}")
 }
 
-fn owner_doc(host: &str) -> String {
+pub(super) fn owner_doc(host: &str) -> String {
     format!("doc.builder.owner.{host}")
 }
 

@@ -28,6 +28,7 @@ fn note(title: &str, priority: Priority) -> Notification {
         title: title.into(),
         priority,
         link: LINK.into(),
+        said: None,
     }
 }
 
@@ -345,6 +346,25 @@ async fn ntfy_request_shape() {
         String::from_utf8(r.body.clone()).unwrap(),
         format!("{title}\n{LINK}\n")
     );
+}
+
+/// The deputy's message goes above the event. The header is the event's own title.
+#[tokio::test]
+async fn what_the_deputy_said_stands_above_the_title() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeHttp::start(200, "ok").await;
+    let hook = secret_file(dir.path(), "slack.url", &fake.url(HOOK_PATH), 0o600);
+    let mut n = note("It was rolled back", Priority::Urgent);
+    n.said = Some("Harmless.\nDo nothing.".into());
+    for channel in [ntfy(fake.url("/t"), None), slack(hook)] {
+        notifier_of(vec![channel]).unwrap().send(&n).await.unwrap();
+    }
+    let reqs = fake.requests();
+    let text = format!("Harmless.\nDo nothing.\n\nIt was rolled back\n{LINK}");
+    assert_eq!(reqs[0].header("title"), Some("It was rolled back"));
+    assert_eq!(reqs[0].body, format!("{text}\n").into_bytes());
+    let body: serde_json::Value = serde_json::from_slice(&reqs[1].body).unwrap();
+    assert_eq!(body["text"], text);
 }
 
 #[tokio::test]

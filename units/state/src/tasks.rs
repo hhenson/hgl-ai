@@ -920,6 +920,9 @@ impl Work {
                             .any(has);
                     self.claimable = claimable
                         .then(|| json!({"priority":priority,"created_at":b["created_at"]}));
+                    if let Some(queue) = self.claimable.as_mut().filter(|_| has("bundle")) {
+                        queue["bundle"] = json!(true);
+                    }
                     match &self.claimable {
                         Some(queue) if !self.done => self.row["queue"] = queue.clone(),
                         _ => remove(&mut self.row, &["queue"]),

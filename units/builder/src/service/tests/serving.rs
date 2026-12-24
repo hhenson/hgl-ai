@@ -905,6 +905,107 @@ async fn a_stop_does_not_wait_for_a_command_that_may_never_end() {
     ownership.abort();
 }
 
+async fn over(site: &Site, id: &str, body: Value) -> Result<Changed> {
+    let ov = serde_json::from_value(body.clone()).unwrap();
+    let mut ask = message(&body);
+    ask.env.id = id.into();
+    site.worker.way(site.h.clone(), &ask, &ov).await
+}
+
+/// hgl-ai#4390: from the start that keeps the checkout to a build in it.
+#[tokio::test(start_paused = true)]
+async fn a_checkout_that_a_former_command_keeps_is_built_in_after_a_settle() {
+    use crate::exec::record::{Container, Record, Records};
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let root = site.fixture.root.clone();
+    let lane = site.worker.lane.clone();
+    let made = fs::read(root.join("make-response.json")).unwrap();
+    let made: Value = serde_json::from_slice(&made).unwrap();
+    let dir = made["dir"].as_str().unwrap();
+    let row = json!([{"host":"host-a","key":PLACE,"path":dir,"kind":"task","user":null}]);
+    fs::write(root.join("list.json"), row.to_string()).unwrap();
+    let records = Records::new(lane.cfg.root.join("records"));
+    // cap was killed. The second command wrote elsewhere.
+    let elsewhere = root.join("elsewhere").display().to_string();
+    let [first, second] = [('a', format!("{dir}/build")), ('b', elsewhere)].map(|(c, place)| {
+        let nonce = c.to_string().repeat(32);
+        let record = Record {
+            nonce: nonce.clone(),
+            what: "step".into(),
+            owner: 1,
+            container: Container::Session {
+                sid: Some(std::process::id()),
+                leader: Some(1),
+            },
+            roots: vec![place],
+            boot: crate::procs::boot_id(),
+            slice: None,
+        };
+        drop(records.create(record).unwrap());
+        nonce
+    });
+    lane.exec.take_over(&Cancel::default()).unwrap();
+
+    site.submit(FIRST).await;
+    let row = site.ended(FIRST).await;
+    site.worker.drained().await;
+    assert_eq!(row["status"], "not-run", "{row}");
+    let why = row["reason"].as_str().unwrap();
+    let way = format!("`hgl-ai build override settle {first} --host host-a --reason TEXT`");
+    assert!(why.contains(&way) && why.contains("make sure"), "{why}");
+
+    let settle = |nonce: &str, host: &str| {
+        let item = json!({"id":nonce,"host":host});
+        json!({"way":"settle","item":item,"reason":"it is gone"})
+    };
+    over(&site, "r1", settle(&first, "host-b"))
+        .await
+        .unwrap_err();
+    let unknown = over(&site, "r2", settle(&"c".repeat(32), "host-a")).await;
+    let unknown = unknown.unwrap_err().to_string();
+    assert!(unknown.contains("keeps no record"), "{unknown}");
+    let done = over(&site, "o1", settle(&first, "host-a")).await.unwrap();
+    assert!(done.set_aside[0].contains(&first), "{done:?}");
+    // Given again after a stop, before the kit had its record; and asked by another.
+    let again = over(&site, "o1", settle(&first, "host-a")).await.unwrap();
+    assert_eq!(again, done);
+    over(&site, "r3", settle(&first, "host-a"))
+        .await
+        .unwrap_err();
+    assert!(lane.exec.keeps(&second).unwrap());
+
+    site.submit(SECOND).await;
+    let row = site.ended(SECOND).await;
+    assert_eq!(row["status"], "pass", "{row}");
+    site.worker.drained().await;
+}
+
+/// hgl-ai#4390: from the drain to the build that waited for its end.
+#[tokio::test(start_paused = true)]
+async fn a_build_that_waits_on_a_drained_builder_runs_after_a_resume() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let control = "doc.builder.control.host-a";
+    let drained = json!({"state":"draining"});
+    site.h.doc_create(control, drained.clone()).await.unwrap();
+    let mut rows = site.h.doc_watch(&key(FIRST)).await.unwrap();
+    site.submit(FIRST).await;
+    let why = loop {
+        let row = rows.next().await.unwrap().unwrap().value;
+        assert_eq!(row["status"], "queued", "{row}");
+        if let Some(why) = row["reason"].as_str() {
+            break why.to_owned();
+        }
+    };
+    let way = "`hgl-ai build override resume host-a --reason TEXT`";
+    assert!(why.contains(way), "{why}");
+    let body = json!({"way":"resume","item":{"id":"host-a"},"reason":"its disk is replaced"});
+    let done = over(&site, "o1", body).await.unwrap();
+    assert_eq!(done.before, Some(drained));
+    let row = site.ended(FIRST).await;
+    assert_eq!(row["status"], "pass", "{row}");
+    site.worker.drained().await;
+}
+
 /// hgl-ai#3028, item 2: the same request comes to the successor while it takes over what
 /// the former builder accepted.
 #[tokio::test]

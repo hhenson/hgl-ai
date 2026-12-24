@@ -13,10 +13,10 @@ use hgl_ai_kit::{Check, Hub, HubError, Time};
 use serde_json::to_value;
 
 use crate::{
-    item::{Failed, Item, ItemState},
+    item::{Failed, Item, ItemState, Said},
     notify::{self, Notification, Notifier},
     settings::{Live, Settings},
-    wake::Waker,
+    wake::{Hold, Waker},
 };
 
 /// A document of an item that waits for a channel.
@@ -29,8 +29,24 @@ struct Entry {
     tried: u32,
     title: String,
     why: String,
-    /// The channel that took it, and when, until the document says so.
-    took: Option<(&'static str, Time)>,
+    /// The `wake` note whose answer it waits for, up to `next_at`.
+    held: Option<String>,
+    /// The channel that took it, until the document says so.
+    took: Option<Took>,
+}
+
+impl Entry {
+    fn waits(&self, now: Time) -> bool {
+        self.held.is_some() && self.next_at > now
+    }
+}
+
+/// What a channel took: when, and the deputy's message where it went with it.
+#[derive(Clone, Debug)]
+struct Took {
+    channel: &'static str,
+    at: Time,
+    said: Option<Said>,
 }
 
 /// The items that no channel has taken yet, by the names of their documents.
@@ -45,14 +61,17 @@ impl Queue {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Take an unsent item in, once, and wake the sender.
-    pub fn add(&self, item: &Item, now: Time) {
+    /// Take an unsent item in, once, and wake the sender. It waits for the deputy where its
+    /// first attempt is still to come at the end of `hold`.
+    pub fn add(&self, item: &Item, now: Time, hold: Option<&Hold>) {
+        let hold = hold.filter(|h| item.untried(h.until));
         self.entries().entry(item.name()).or_insert_with(|| Entry {
             seq: item.source.as_ref().and_then(|s| s.seq).unwrap_or(0),
             next_at: item.next_at.unwrap_or(now),
             tried: 0,
             title: item.notification().headline().to_owned(),
             why: String::new(),
+            held: hold.map(|h| h.note.clone()),
             took: None,
         });
         self.wake.notify_one();
@@ -64,6 +83,20 @@ impl Queue {
 
     pub fn names(&self) -> Vec<String> {
         self.entries().keys().cloned().collect()
+    }
+
+    /// The items that still wait for an answer to the `wake` note `note`.
+    pub(crate) fn held(&self, note: &str, now: Time) -> Vec<String> {
+        let entries = self.entries();
+        let of = |e: &Entry| e.held.as_deref() == Some(note) && e.waits(now);
+        let held = entries.iter().filter(|(_, e)| of(e));
+        held.map(|(name, _)| name.clone()).collect()
+    }
+
+    /// The deputy has answered: it waits no longer.
+    pub(crate) fn release(&self, name: &str, now: Time) {
+        self.change(name, |e| (e.held, e.next_at) = (None, now));
+        self.wake.notify_one();
     }
 
     /// The item to try now. One that failed less often goes first, so a new one waits for
@@ -86,26 +119,32 @@ impl Queue {
         }
     }
 
-    /// Try all of them now, as new ones: the channels have changed.
+    /// Try them now, as new ones: the channels have changed. What waits for the deputy
+    /// waits for no channel.
     fn hurry(&self, now: Time) {
-        for e in self.entries().values_mut() {
+        for e in self.entries().values_mut().filter(|e| !e.waits(now)) {
             (e.next_at, e.tried) = (now, 0);
         }
     }
 
     /// What v2's console showed while a notification was undelivered.
-    pub fn check(&self) -> Check {
+    pub fn check(&self, now: Time) -> Check {
         // The sender reads the settings again too: new channels are used at once.
         self.wake.notify_one();
         let entries = self.entries();
-        let waiting: Vec<_> = entries.values().filter(|e| e.took.is_none()).collect();
+        let waiting = entries.values().filter(|e| e.took.is_none());
+        let (held, waiting): (Vec<_>, Vec<_>) = waiting.partition(|e| e.waits(now));
+        let held = match held.len() {
+            0 => String::new(),
+            n => format!("; {n} held for the deputy's message"),
+        };
         let Some(oldest) = waiting.iter().min_by_key(|e| e.seq) else {
-            return Check::ok("delivery", "no item waits");
+            return Check::ok("delivery", format!("no item waits{held}"));
         };
         Check::warn(
             "delivery",
             format!(
-                "{} not delivered yet and tried again; the oldest: {} ({})",
+                "{} not delivered yet and tried again; the oldest: {} ({}){held}",
                 waiting.len(),
                 oldest.title,
                 match oldest.why.as_str() {
@@ -201,6 +240,8 @@ impl Sender {
         settings: &Settings,
     ) -> Result<(), HubError> {
         let mut took = entry.took;
+        // Its time is over: from here on no message of the deputy joins it.
+        self.queue.change(name, |e| e.held = None);
         loop {
             let Some(doc) = self.hub.doc_get(name).await? else {
                 self.queue.remove(name);
@@ -227,9 +268,13 @@ impl Sender {
                 match sent {
                     Ok(kind) => {
                         tracing::info!(channel = kind, item = name, "notified");
-                        took = Some((kind, now));
+                        took = Some(Took {
+                            channel: kind,
+                            at: now,
+                            said: item.said.clone(),
+                        });
                         // Kept: where the write below fails, it is not sent once more.
-                        self.queue.change(name, |e| e.took = took);
+                        self.queue.change(name, |e| e.took = took.clone());
                     }
                     Err(e) => {
                         tracing::warn!(item = name, "notifying the owner failed: {e}");
@@ -262,10 +307,12 @@ impl Sender {
                     }
                 }
             }
-            let (kind, at) = took.expect("a channel took it");
+            let sent = took.as_ref().expect("a channel took it");
             item.state = ItemState::Sent;
-            item.channel = Some(kind.into());
-            item.sent_at = Some(at);
+            item.channel = Some(sent.channel.into());
+            item.sent_at = Some(sent.at);
+            // As it went: a message written meanwhile did not go with it.
+            item.said = sent.said.clone();
             item.next_at = None;
             item.failures.clear();
             let value = to_value(&item).expect("an item is JSON");

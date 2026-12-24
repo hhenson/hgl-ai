@@ -36,7 +36,7 @@ use crate::{
     git::{Git, Remote},
     list::{From, List},
     redact::line,
-    sources::{Github, Tagged, wrong},
+    sources::{Answered, Github, Tagged, wrong},
 };
 
 /// What a token is for. The rights are those that GitHub's documentation names for the
@@ -325,8 +325,14 @@ impl Client {
         let installed: Installed = match reply.status {
             200 => serde_json::from_str(&reply.body)
                 .map_err(|_| anyhow!("GitHub's answer is no installation"))?,
-            404 => bail!("the release App is not installed on {repo}"),
-            _ => bail!("{}", said(&reply, figures, "the App's installation")),
+            404 => {
+                let why = format!("the release App is not installed on {repo}");
+                return Err(answered(&reply, why));
+            }
+            _ => {
+                let why = said(&reply, figures, "the App's installation");
+                return Err(answered(&reply, why));
+            }
         };
         ensure!(
             installed.suspended_at.is_none(),
@@ -352,7 +358,9 @@ impl Client {
             .as_app(figures, Method::POST, &url, Some(&wanted))
             .await?;
         let what = format!("a token for {word} on {repo}");
-        ensure!(reply.status == 201, "{}", said(&reply, figures, &what));
+        if reply.status != 201 {
+            return Err(answered(&reply, said(&reply, figures, &what)));
+        }
         app::token(figures, &reply.body, owner, repo, rights, self.now())
     }
 
@@ -439,9 +447,22 @@ fn shown(words: &str, figures: &Public) -> String {
     line(words).chars().take(figures.max_message).collect()
 }
 
+fn is_limit(reply: &Reply) -> bool {
+    reply.status == 429 || (reply.status == 403 && reply.spent)
+}
+
+/// The error of an answer, which has its status unless only the limit of requests is reached.
+fn answered(reply: &Reply, why: String) -> anyhow::Error {
+    let status = reply.status;
+    match is_limit(reply) {
+        true => anyhow!(why),
+        false => Answered { status, why }.into(),
+    }
+}
+
 /// GitHub's refusal in one line, with its own words where it gave some.
 fn said(reply: &Reply, figures: &Public, what: &str) -> String {
-    if reply.status == 429 || (reply.status == 403 && reply.spent) {
+    if is_limit(reply) {
         return format!("GitHub's limit of requests is reached ({what})");
     }
     let body: Option<Value> = serde_json::from_str(&reply.body).ok();
@@ -517,7 +538,8 @@ impl Session<'_> {
 
     fn refused(&self, reply: &Reply, what: &str) -> anyhow::Error {
         let step = self.grant.word;
-        anyhow!("{} [step {step}]", said(reply, &self.figures, what))
+        let why = format!("{} [step {step}]", said(reply, &self.figures, what));
+        answered(reply, why)
     }
 
     /// `None`: there is no such thing.
