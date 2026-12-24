@@ -976,7 +976,13 @@ impl Host {
             sha256: r.now.clone(),
         };
         crate::doctor::landing(&policy, &self.home)?;
-        crate::doctor::readers_agree(self, &settings, &policy)?;
+        // One that reads another file, or none, would go on by other rules than the rest.
+        crate::doctor::readers_agree(self, &settings, &policy).map_err(|e| {
+            anyhow::anyhow!(
+                "a staged reader does not name this landing policy: {e:#}. Stage it again with \
+                 replace = true"
+            )
+        })?;
         if r.write && *pin != policy {
             settings.landing = Some(policy);
             self.save(&settings)?;
@@ -1394,7 +1400,7 @@ impl Host {
         }
         // The operator can add a tool later, so a missing one refuses nothing.
         if self.role == Role::Build {
-            let tools = build_home::tools(self, &settings.build_home);
+            let tools = build_home::tools(&self.system(), self, &settings.build_home);
             if let Some(fix) = tools.fix {
                 report!("WARNING: {}: {}. To do: {fix}", tools.name, tools.detail);
             }

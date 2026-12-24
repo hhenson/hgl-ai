@@ -108,6 +108,11 @@ pub fn send(kind: &str) -> Value {
 impl Fixture {
     /// Run the bound turn `req`, and `test` while its run waits.
     pub fn while_held(&self, req: &Value, test: impl FnOnce(Held)) -> Value {
+        self.held(req, &ARGS, test)
+    }
+
+    /// The same with the arguments `args`. Only a bound turn prepares.
+    pub fn held(&self, req: &Value, args: &[&str], test: impl FnOnce(Held)) -> Value {
         for name in ["held", "go"] {
             self.fifo(name);
         }
@@ -125,7 +130,7 @@ impl Fixture {
         let bridge = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = bridge.local_addr().unwrap();
         let role = self
-            .bound_command(req, &bridge)
+            .bridged(req, &bridge, args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -138,7 +143,9 @@ impl Fixture {
             drop(TcpStream::connect(address));
             output
         });
-        assert!(serve(&bridge, accept).is_some());
+        if args == ARGS {
+            assert!(serve(&bridge, accept).is_some());
+        }
         let mut line = String::new();
         BufReader::new(held).read_line(&mut line).unwrap();
         if line == "held\n" {
@@ -155,7 +162,7 @@ impl Fixture {
             });
             go.write_all(b"go\n").unwrap();
         }
-        self.checked(req, &ARGS, done.join().unwrap())
+        self.checked(req, args, done.join().unwrap())
     }
 }
 

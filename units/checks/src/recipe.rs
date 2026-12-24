@@ -11,7 +11,7 @@
 //! a step's `min_jobs` (hgl-ai#3076) is v2's too, with its check;
 //! `tests.toml` is read as `file.tester.tests.v1`: the same, with `unit` and none of
 //! `inert`, `source`, `git`, `generated`, `release` and `left_out`. Not carried: what
-//! plans or runs a build (`plan`, `run_for`, `time_limit`, `budget`, `memcap_bytes`,
+//! plans or runs a build (`plan`, `time_limit`, `budget`, `memcap_bytes`,
 //! `job_bytes`, `named_patterns`, `unnamed_files_args`, `hgraph_repo`'s use by the
 //! builder): checks never builds a unit.
 
@@ -475,6 +475,10 @@ pub struct Step {
     /// `hgl-ai cap --sockets`). Without it a step has none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sockets: bool,
+    /// The step may open a pseudo-terminal (Linux, `hgl-ai cap --terminal`).
+    /// Without it a step there has none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal: bool,
     /// Allow a debugger to access processes in the same macOS builder-step sandbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macos_debug: Option<bool>,
@@ -574,18 +578,29 @@ fn generated_path_ok(path: &str) -> bool {
 }
 
 impl Step {
-    /// Runs on `p`: listed (or no list) and a command for it (v2's `applies`).
-    fn applies(&self, p: Platform) -> bool {
+    /// The command on `p`, if the step has one there (v2's `run_for`).
+    fn run_for(&self, p: Platform) -> Option<&str> {
         let name = match p {
             Platform::Linux => "linux",
             Platform::Macos => "macos",
             Platform::Windows => "windows",
         };
-        self.platforms.as_ref().is_none_or(|ps| ps.contains(&p))
-            && match &self.run {
-                Run::One(_) => true,
-                Run::PerPlatform(m) => m.contains_key(name) || m.contains_key("default"),
-            }
+        match &self.run {
+            Run::One(run) => Some(run),
+            Run::PerPlatform(m) => m.get(name).or_else(|| m.get("default")),
+        }
+        .map(String::as_str)
+    }
+
+    /// Runs on `p`: listed (or no list) and a command for it (v2's `applies`).
+    fn applies(&self, p: Platform) -> bool {
+        self.platforms.as_ref().is_none_or(|ps| ps.contains(&p)) && self.run_for(p).is_some()
+    }
+
+    /// The command that a builder of `p` and `arch` runs, if the step runs there.
+    pub fn run_on(&self, p: Platform, arch: Arch) -> Option<&str> {
+        let here = self.applies(p) && self.arch.as_ref().is_none_or(|a| a.contains(&arch));
+        here.then(|| self.run_for(p)).flatten()
     }
 
     pub fn needs(&self) -> Vec<Need> {
@@ -943,6 +958,10 @@ time = "40m"
         assert!(!r.steps[1].sockets);
         let asks = "repo = \"x\"\n[[step]]\nname = \"a\"\nrun = \"x\"\nsockets = true\n";
         assert!(Recipe::parse(asks).unwrap().steps[0].sockets);
+        assert!(!r.steps[1].terminal);
+        let asks = asks.replace("sockets", "terminal");
+        let asks = Recipe::parse(&asks).unwrap();
+        assert!(asks.steps[0].terminal && !asks.steps[0].sockets);
         assert_eq!(
             r.steps[1].needs(),
             [
