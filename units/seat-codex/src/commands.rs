@@ -385,6 +385,8 @@ fn str_of<'a>(req: &'a Value, k: &str) -> &'a str {
 
 fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
     let login = login_of(cfg, account, Some("no-login"))?;
+    // The bridge calls this at its own interval, for a signed-out login too.
+    expire(cfg, &login);
     if !crate::codex::auth::present(&login)
         .map_err(|e| refuse(None, format!("reading auth.json: {e}")))?
     {
@@ -396,6 +398,18 @@ fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
     match runtime(crate::codex::usage::collect(cfg, &login, account))? {
         Ok(record) => Ok(serde_json::to_value(record)?),
         Err(why) => Err(refuse(None, why)),
+    }
+}
+
+/// Delete the transcripts of ended tasks whose time is up; nothing waits for it.
+fn expire(cfg: &Config, login: &Path) {
+    let keep = &cfg.keep_transcripts;
+    let gone = keep.note().and_then(|()| match keep.time {
+        Some(time) => session::expire(login, time, chrono::Utc::now()),
+        None => Ok(()),
+    });
+    if let Err(e) = gone {
+        tracing::warn!("deleting the old transcripts: {e}");
     }
 }
 
@@ -502,14 +516,17 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let dir = session::prepare(&login, &b)
         .map_err(|e| refuse(None, format!("the binding's directory: {e}")))?;
     debug_assert_eq!(dir, binding_dir(&login, &b));
+    expire(cfg, &login);
     Ok(json!({ "dir": dir.to_string_lossy() }))
 }
 
 fn forget(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let b = binding_of(req)?;
     let login = login_of(cfg, str_of(req, "account"), Some("no-login"))?;
-    let forgotten =
-        session::forget(&login, &b).map_err(|e| refuse(None, format!("forgetting: {e}")))?;
+    let kept = cfg.keep_transcripts.time != Some(std::time::Duration::ZERO);
+    let forgotten = session::forget(&login, &b, kept, chrono::Utc::now())
+        .map_err(|e| refuse(None, format!("forgetting: {e}")))?;
+    expire(cfg, &login);
     Ok(json!({ "forgotten": forgotten }))
 }
 
@@ -540,6 +557,22 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
         "login-dir",
         format!("{VARIABLE} places each login"),
     ));
+    let kept = &cfg.keep_transcripts;
+    let time = match kept.time.map(|t| t.as_secs()) {
+        None => "until the setting is corrected".to_string(),
+        Some(t) if t % 86_400 == 0 => format!("for {}d", t / 86_400),
+        Some(t) if t % 3600 == 0 => format!("for {}h", t / 3600),
+        Some(t) => format!("for {t}s"),
+    };
+    let time = format!("the transcript of an ended task is kept {time}");
+    out.push(match &kept.bad {
+        None => Check::ok("transcripts", time),
+        Some(bad) => Check::warn(
+            "transcripts",
+            format!("{time}: {bad}"),
+            format!("correct keep_transcripts in [{UNIT}] of the host file"),
+        ),
+    });
     out.push(match std::fs::symlink_metadata(&cfg.logins.root) {
         Ok(m) if m.is_dir() => Check::ok("logins", "the logins' directory is there"),
         Ok(_) => Check::fail(

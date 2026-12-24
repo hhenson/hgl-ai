@@ -24,6 +24,9 @@ pub struct Kept {
     good: Good,
     /// Why the host file's value is not used, by the setting's name.
     bad: BTreeMap<&'static str, String>,
+    /// Why the kept values could not be read or replaced, if so: the value in force may
+    /// not be the last good one, and nothing is deleted by it.
+    pub unsure: Option<String>,
 }
 
 /// Whether a wait of this length has an end.
@@ -84,19 +87,23 @@ impl Kept {
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => defaults.clone(),
             // Unread values may still be good: do not lose them for a bad one.
-            Err(_) if !self.bad.is_empty() => return false,
+            Err(e) if !self.bad.is_empty() => {
+                self.unsure = Some(format!("the last good settings cannot be read: {e}"));
+                return false;
+            }
             Err(_) => Good::new(),
         };
         self.good.iter().any(|(name, d)| last.get(name) != Some(d))
     }
 
     /// Keep in `dir` what is good now, read under its `lock`.
-    pub fn keep(&self, dir: &Path, _lock: &Lock) {
+    pub fn keep(&mut self, dir: &Path, _lock: &Lock) {
         let kept = tempfile::NamedTempFile::new_in(dir).and_then(|mut tmp| {
             tmp.write_all(&serde_json::to_vec(&self.good)?)?;
             Ok(tmp.persist(dir.join(FILE))?)
         });
         if let Err(e) = kept {
+            self.unsure = Some(format!("the settings cannot be kept: {e}"));
             tracing::warn!("keeping the settings in {}: {e}", dir.display());
         }
     }

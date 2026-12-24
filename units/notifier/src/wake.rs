@@ -4,20 +4,23 @@
 //! [`RECORD`] holds all of it in one document, so an event is counted, gathered and kept
 //! from counting twice in one write. Nothing here holds an event back from the owner.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use chrono::Duration;
 use hgl_ai_kit::{
     Check, Draft, Hub, HubError, Message, Revision, Seat, Time,
     clock::compact,
     command::Done,
-    hub::{self, new_id},
+    hub::{self, nats::MAX_MESSAGE_BYTES, new_id},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, to_value};
 
 use crate::{
-    item::{Item, PREFIX, Row, subject},
+    item::{Item, PREFIX, Row, short, subject},
     settings::Live,
 };
 
@@ -27,6 +30,9 @@ pub const RECORD: &str = "doc.notifier.wakes";
 
 /// The ids kept of the events last taken, and of the items that one wake names.
 const KEPT: usize = 256;
+/// The most bytes of the record. The hub takes a document of 64 KiB more, and refuses a
+/// larger one whole.
+const MOST_BYTES: usize = MAX_MESSAGE_BYTES;
 /// The longest that events are gathered, whatever the rules say.
 const MOST_MINUTES: u64 = 24 * 60;
 
@@ -182,8 +188,19 @@ struct Record {
     seen: Vec<String>,
 }
 
+fn bytes(v: &impl Serialize) -> usize {
+    serde_json::to_vec(v).expect("a record is JSON").len()
+}
+
 fn day(t: Time) -> String {
     t.format("%Y%m%d").to_string()
+}
+
+/// What health says of a row, or of several that are counted together.
+struct Sums {
+    today: Option<u64>,
+    week: Option<u64>,
+    notes: u64,
 }
 
 /// An event as the record takes it.
@@ -199,6 +216,19 @@ impl Record {
     fn row(&self, day: &str, row: &Row, stage: Stage) -> Option<&Counted> {
         let mut rows = self.days.get(day)?.iter();
         rows.find(|c| c.row == *row && c.stage == stage)
+    }
+
+    /// The wakes of a row today and since the day `week`, and its notes today. `None` for
+    /// a time in which it has no count.
+    fn sums(&self, week: &str, today: &str, row: &Row, stage: Stage) -> Sums {
+        let days = self.days.range(week.to_owned()..=today.to_owned());
+        let counted = days.filter_map(|(day, _)| self.row(day, row, stage));
+        let of_today = self.row(today, row, stage);
+        Sums {
+            today: of_today.map(|c| c.wakes),
+            week: counted.map(|c| c.wakes).reduce(|a, b| a + b),
+            notes: of_today.map_or(0, |c| c.notes),
+        }
     }
 
     fn row_mut(&mut self, day: String, row: &Row, stage: Stage) -> &mut Counted {
@@ -232,9 +262,11 @@ impl Record {
         });
         let oldest = day(event.at - keep);
         self.days.retain(|day, _| *day >= oldest);
-        let joins = |r: &&WakeRow| {
+        // Each with its row as the record names it.
+        let rows: Vec<(&WakeRow, Row)> = rows.iter().map(|r| (*r, r.row.kept())).collect();
+        let joins = |(r, row): &(&WakeRow, Row)| {
             self.open.iter().position(|g| {
-                g.row == r.row
+                g.row == *row
                     && g.stage == r.stage
                     && g.subject == event.subject
                     && g.at <= event.at
@@ -247,20 +279,24 @@ impl Record {
         let noted = |i: &usize| self.open[*i].post != Post::None;
         let mut free = wakes.deputy.is_some() && !joins.iter().flatten().any(noted);
         let mut told = false;
-        for (r, joined) in rows.iter().zip(joins) {
+        for ((r, row), joined) in rows.iter().zip(joins) {
             // The day of a wake is that of its first event.
             let of = day(joined.map_or(event.at, |i| self.open[i].at));
             let due = |g: &&Gathering| {
-                g.row == r.row
+                g.row == *row
                     && g.stage == r.stage
                     && matches!(g.post, Post::Waits | Post::Sending)
                     && day(g.at) == of
             };
             let due = self.open.iter().filter(due).count() as u64;
-            let counted = self.row_mut(of, &r.row, r.stage);
+            // The notes of a full record's day are no longer known by row: each of them
+            // counts for the limit, so that none is passed.
+            let others = self.row(&of, &Row::others(&row.event), r.stage);
+            let others = others.map_or(0, |c| c.notes);
+            let counted = self.row_mut(of, row, r.stage);
             counted.wakes += u64::from(joined.is_none());
             counted.events += 1;
-            let room = counted.notes + due < r.per_day;
+            let room = counted.notes + others + due < r.per_day;
             let waits = free && r.stage == Stage::Beside && room;
             free &= !waits;
             let items = if event.item && waits {
@@ -270,7 +306,7 @@ impl Record {
             };
             let Some(i) = joined else {
                 self.open.push(Gathering {
-                    row: r.row.clone(),
+                    row: row.clone(),
                     stage: r.stage,
                     subject: event.subject.clone(),
                     first: event.woke.clone(),
@@ -302,14 +338,114 @@ impl Record {
         }
         true
     }
+
+    /// Bring the record down to `most` bytes, where it has more. What still gathers gives
+    /// way first: the texts that no note needs any more, then whole gatherings, those whose
+    /// note still waits last and the latest of them first. A later event of one that is gone
+    /// counts as a new wake. Then the rows of a day are counted together, the oldest day
+    /// first. Only where that is not enough do the oldest days go.
+    fn fit(&mut self, most: usize) {
+        if bytes(self) <= most {
+            return;
+        }
+        for g in &mut self.open {
+            if matches!(g.post, Post::None | Post::Sent) {
+                g.first.title.clear();
+                g.first.link.clear();
+            }
+        }
+        let mut size = bytes(self);
+        // One that is being sent stays: its note is still to be counted.
+        let mut order: Vec<usize> = (0..self.open.len())
+            .filter(|i| self.open[*i].post != Post::Sending)
+            .collect();
+        order.sort_by_key(|i| {
+            let g = &self.open[*i];
+            let at = g.at.timestamp();
+            match g.post {
+                Post::None => (0, at),
+                Post::Sent if g.items.is_empty() => (1, at),
+                Post::Sent => (2, at),
+                Post::Waits | Post::Sending => (3, -at),
+            }
+        });
+        let mut gone = BTreeSet::new();
+        let mut notes = 0;
+        for i in order {
+            if size <= most {
+                break;
+            }
+            // With its comma, which the last one left does not have.
+            let comma = usize::from(self.open.len() - gone.len() > 1);
+            size -= bytes(&self.open[i]) + comma;
+            notes += usize::from(self.open[i].post == Post::Waits);
+            gone.insert(i);
+        }
+        let mut i = 0;
+        self.open.retain(|_| {
+            i += 1;
+            !gone.contains(&(i - 1))
+        });
+        let mut merged = 0;
+        for rows in self.days.values_mut() {
+            if size <= most {
+                break;
+            }
+            let (was, number) = (bytes(rows), rows.len());
+            merge(rows);
+            size = size + bytes(rows) - was;
+            merged += usize::from(rows.len() < number);
+        }
+        let mut days = 0;
+        while size > most && self.days.len() > 1 {
+            let (day, rows) = self.days.pop_first().expect("there are days");
+            // With its colon and its comma.
+            size -= bytes(&day) + bytes(&rows) + 2;
+            days += 1;
+        }
+        if !gone.is_empty() || merged > 0 || days > 0 {
+            tracing::warn!(
+                "{RECORD} is full: {} gatherings end early, {notes} of them without their \
+                 note; the rows of {merged} days are counted together, and {days} of the \
+                 oldest days are dropped",
+                gone.len()
+            );
+        }
+    }
+}
+
+/// Count the rows of one event and stage together. A row that is alone stays as it is.
+fn merge(rows: &mut Vec<Counted>) {
+    let mut places = BTreeMap::new();
+    for c in std::mem::take(rows) {
+        let at = *places
+            .entry((c.row.event.clone(), c.stage as u8))
+            .or_insert(rows.len());
+        let Some(all) = rows.get_mut(at) else {
+            rows.push(c);
+            continue;
+        };
+        all.row = Row::others(&c.row.event);
+        all.wakes += c.wakes;
+        all.events += c.events;
+        all.notes += c.notes;
+    }
 }
 
 async fn load(hub: &dyn Hub) -> hub::Result<(Record, Option<Revision>)> {
     let Some(doc) = hub.doc_get(RECORD).await? else {
         return Ok((Record::default(), None));
     };
-    let record = serde_json::from_value(doc.value)
+    let mut record: Record = serde_json::from_value(doc.value)
         .map_err(|e| HubError::Invalid(format!("{RECORD} is not a record of wakes: {e}")))?;
+    // An earlier version wrote long rows and subjects whole.
+    for g in &mut record.open {
+        g.subject = short(std::mem::take(&mut g.subject));
+    }
+    let counted = record.days.values_mut().flatten().map(|c| &mut c.row);
+    for row in counted.chain(record.open.iter_mut().map(|g| &mut g.row)) {
+        *row = row.kept();
+    }
     Ok((record, Some(doc.revision)))
 }
 
@@ -320,6 +456,7 @@ async fn change(hub: &dyn Hub, mut change: impl FnMut(&mut Record) -> bool) -> h
         if !change(&mut record) {
             return Ok(());
         }
+        record.fit(MOST_BYTES);
         let value = to_value(&record).expect("a record is JSON");
         let written = match at {
             Some(at) => hub.doc_update(RECORD, value, at).await,
@@ -367,7 +504,7 @@ impl Waker {
             false => told.link,
         };
         let event = Event {
-            subject: subject(msg),
+            subject: short(subject(msg)),
             woke: Woke {
                 kind: msg.env.kind.clone(),
                 id: msg.env.id.clone(),
@@ -530,20 +667,42 @@ impl Waker {
         let (today, week) = (day(now), day(now - Duration::days(6)));
         let mut bad = Vec::new();
         let mut shown = Vec::new();
+        let mut together = Vec::new();
         for r in &wakes.rows {
-            let name = label(&r.row, r.stage);
-            let of_today = record.row(&today, &r.row, r.stage);
-            let (count, notes) = of_today.map_or((0, 0), |c| (c.wakes, c.notes));
-            let days = record.days.range(week.clone()..=today.clone());
-            let in_week: u64 = days
-                .filter_map(|(day, _)| record.row(day, &r.row, r.stage))
-                .map(|c| c.wakes)
-                .sum();
-            let mut line = format!("{name}: {count} today, {in_week} in 7 days");
+            let row = r.row.kept();
+            let name = label(&row, r.stage);
+            let own = record.sums(&week, &today, &row, r.stage);
+            // Of a day that was too full the counts are no longer known by row.
+            let others = Row::others(&row.event);
+            let all = record.sums(&week, &today, &others, r.stage);
+            let count = |own: Option<u64>, all: Option<u64>| {
+                let least = if all.is_some() { "at least " } else { "" };
+                format!("{least}{}", own.unwrap_or(0))
+            };
+            let mut line = format!(
+                "{name}: {} today, {} in 7 days",
+                count(own.today, all.today),
+                count(own.week, all.week)
+            );
             if r.stage == Stage::Beside {
+                // As the limit counts them.
+                let notes = own.notes + all.notes;
                 line += &format!(", {notes} of at most {} notes today", r.per_day);
             }
             shown.push(line);
+            let name_of_all = label(&others, r.stage);
+            if let Some(in_week) = all.week
+                && !together.contains(&name_of_all)
+            {
+                let (count, notes) = (all.today.unwrap_or(0), all.notes);
+                shown.push(format!(
+                    "{name_of_all}: {count} today, {in_week} in 7 days, {notes} notes today"
+                ));
+                bad.push(format!(
+                    "{name_of_all} has the counts of several rows, as the record was full"
+                ));
+                together.push(name_of_all);
+            }
             if !reads(&r.row.event) {
                 bad.push(format!("{} is not read by this version", r.row.event));
             }
@@ -681,5 +840,147 @@ mod tests {
         assert_eq!(record.days.len(), 16);
         let last = record.days.values().next_back().unwrap();
         assert_eq!((last[0].wakes, last[0].events), (24, 24));
+    }
+
+    /// 40 wakes of one day, whose notes all wait.
+    fn waiting() -> Record {
+        let rules = json!({ "deputy": {}, "wakes": { "gather_minutes": 1440, "rows": [
+            { "event": "evt.a.b", "stage": "beside", "per_day": 1000 }] } });
+        let wakes = Wakes::of(&rules).unwrap();
+        let rows: Vec<_> = wakes.rows.iter().collect();
+        let start: Time = "2026-12-18T00:00:00Z".parse().unwrap();
+        let mut record = Record::default();
+        for n in 0..40_i64 {
+            let event = Event {
+                subject: format!("s-{n}"),
+                woke: Woke {
+                    kind: "evt.a.b".into(),
+                    id: format!("e-{n}"),
+                    title: "t".repeat(1000),
+                    link: "l".into(),
+                },
+                at: start + Duration::minutes(n),
+                item: true,
+            };
+            assert!(record.take(&event, &rows, &wakes, Duration::days(15)));
+        }
+        record
+    }
+
+    #[test]
+    fn a_full_record_keeps_its_counts_and_the_notes_that_wait_longest() {
+        let mut record = waiting();
+        let (days, seen) = (record.days.clone(), record.seen.clone());
+        let row = &days["20261218"][0];
+        assert_eq!((row.wakes, row.events), (40, 40));
+        record.open[39].post = Post::Sending;
+        record.open[38].post = Post::None;
+        let whole = record.clone();
+        record.fit(bytes(&whole));
+        assert_eq!(record, whole, "nothing goes while it fits");
+        record.fit(20_000);
+        assert!(bytes(&record) <= 20_000);
+        assert_eq!((&record.days, &record.seen), (&days, &seen));
+        // The one that is being sent, and the first of those that wait.
+        let (last, first) = record.open.split_last().unwrap();
+        assert_eq!(*last, whole.open[39]);
+        assert!(first.len() > 5);
+        assert_eq!(*first, whole.open[..first.len()]);
+    }
+
+    #[test]
+    fn what_no_note_needs_goes_first() {
+        let mut record = waiting();
+        for g in &mut record.open[..30] {
+            g.post = Post::None;
+            g.items.clear();
+        }
+        let whole = record.clone();
+        // Without the texts of the 30 it fits.
+        record.fit(bytes(&whole) - 25_000);
+        assert_eq!(record.open.len(), 40);
+        assert!(record.open[..30].iter().all(|g| g.first.title.is_empty()));
+        assert_eq!(record.open[30..], whole.open[30..]);
+        // Then the oldest of the 30 go, and none whose note waits.
+        record.fit(bytes(&record) - 1000);
+        let left = record.open.len();
+        assert!((30..40).contains(&left), "{left}");
+        assert_eq!(record.open.last(), whole.open.last());
+        assert_eq!(record.open[0].subject, format!("s-{}", 40 - left));
+    }
+
+    #[test]
+    fn no_more_goes_than_it_takes() {
+        let mut record = waiting();
+        record.open.truncate(2);
+        let g = &mut record.open[0];
+        (g.post, g.items) = (Post::None, Vec::new());
+        (g.first.title, g.first.link) = (String::new(), String::new());
+        let waits = record.open[1].clone();
+        // The first and its comma.
+        let most = bytes(&record) - bytes(&record.open[0]) - 1;
+        record.fit(most);
+        assert_eq!(record.open, [waits]);
+        assert_eq!(bytes(&record), most);
+    }
+
+    /// More rows in one day than fit: their counts are kept as one, and the notes sent
+    /// still count for the limit.
+    #[test]
+    fn the_rows_of_a_full_day_are_counted_together() {
+        let counted = |n: u64| -> Counted {
+            let row = json!({ "event": "evt.a.b", "when": { "unit": [format!("u-{n}")] },
+                "stage": "beside", "wakes": 1, "events": 2, "notes": u64::from(n < 5) });
+            serde_json::from_value(row).unwrap()
+        };
+        let mut record = Record::default();
+        let rows = (0..100).map(counted).collect();
+        record.days.insert("20261218".into(), rows);
+        record.fit(4000);
+        assert!(bytes(&record) <= 4000);
+        let rows = &record.days["20261218"];
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].wakes, rows[0].events, rows[0].notes),
+            (100, 200, 5)
+        );
+        for (per_day, post) in [(5, Post::None), (6, Post::Waits)] {
+            let rules = json!({ "deputy": {}, "wakes": { "rows": [
+                { "event": "evt.a.b", "stage": "beside", "per_day": per_day }] } });
+            let wakes = Wakes::of(&rules).unwrap();
+            let event = Event {
+                subject: "s".into(),
+                woke: Woke {
+                    kind: "evt.a.b".into(),
+                    id: "e".into(),
+                    title: "t".into(),
+                    link: "l".into(),
+                },
+                at: "2026-12-18T00:00:00Z".parse().unwrap(),
+                item: false,
+            };
+            let mut record = record.clone();
+            let rows: Vec<_> = wakes.rows.iter().collect();
+            assert!(record.take(&event, &rows, &wakes, Duration::days(15)));
+            assert_eq!(record.open[0].post, post);
+        }
+    }
+
+    #[test]
+    fn the_oldest_days_go_last() {
+        let mut record = waiting();
+        let today = record.days["20261218"].clone();
+        for n in 1..=9 {
+            record.days.insert(format!("2026120{n}"), today.clone());
+        }
+        let most = bytes(&record.seen) + 500;
+        record.fit(most);
+        assert!(record.open.is_empty());
+        // No more of them than it takes.
+        let a_day = bytes(&"20261201") + bytes(&today) + 2;
+        assert!((most + 1 - a_day..=most).contains(&bytes(&record)));
+        assert!((1..10).contains(&record.days.len()));
+        assert_eq!(record.days.last_key_value().unwrap().1, &today);
+        assert!(!record.days.contains_key("20261201"));
     }
 }
