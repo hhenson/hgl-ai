@@ -1,18 +1,19 @@
 //! What wakes the deputy (design/v3/9-chat.md, "What wakes it, later"): the rules' `wakes`
-//! rows, the wakes that they make of the events, and the notes of the stage `beside`.
+//! rows, the wakes that they make of the events, and their notes.
 //!
 //! [`RECORD`] holds all of it in one document, so an event is counted, gathered and kept
-//! from counting twice in one write. Nothing here holds an event back from the owner.
+//! from counting twice in one write. At the stage `instead` it says until when an event
+//! waits for the deputy. The item has that time too, and goes out by it alone.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 
-use chrono::Duration;
+use chrono::{Duration, SubsecRound};
 use hgl_ai_kit::{
     Check, Draft, Hub, HubError, Message, Revision, Seat, Time,
-    clock::compact,
+    clock::{compact, utc_stamp},
     command::Done,
     hub::{self, nats::MAX_MESSAGE_BYTES, new_id},
 };
@@ -20,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, to_value};
 
 use crate::{
-    item::{Item, PREFIX, Row, short, subject},
+    item::{Item, PREFIX, QUESTION, Row, short, subject},
     settings::Live,
 };
 
@@ -33,7 +34,7 @@ const KEPT: usize = 256;
 /// The most bytes of the record. The hub takes a document of 64 KiB more, and refuses a
 /// larger one whole.
 const MOST_BYTES: usize = MAX_MESSAGE_BYTES;
-/// The longest that events are gathered, whatever the rules say.
+/// The longest that events are gathered, or wait for the deputy, whatever the rules say.
 const MOST_MINUTES: u64 = 24 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,7 +42,7 @@ const MOST_MINUTES: u64 = 24 * 60;
 pub enum Stage {
     Count,
     Beside,
-    /// Not carried out yet: its wakes are counted, and the owner has the event at once.
+    /// The owner's item waits for the deputy's message, up to `minutes`.
     Instead,
 }
 
@@ -53,6 +54,31 @@ pub struct WakeRow {
     pub stage: Stage,
     #[serde(default)]
     pub per_day: u64,
+    #[serde(default)]
+    pub minutes: u64,
+}
+
+impl WakeRow {
+    /// For how long events are gathered. One that waits does so for `minutes` in all, of
+    /// which the deputy has half at least.
+    fn window(&self, gather: u64) -> Duration {
+        let gather = Duration::minutes(gather as i64);
+        match self.stage {
+            Stage::Instead => gather.min(self.wait() / 2),
+            _ => gather,
+        }
+    }
+
+    fn wait(&self) -> Duration {
+        Duration::minutes(self.minutes.min(MOST_MINUTES) as i64)
+    }
+}
+
+/// Until when an item waits for an answer to the `wake` note `note`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hold {
+    pub note: String,
+    pub until: Time,
 }
 
 /// The rules' `wakes`, and the deputy's name where there is one.
@@ -103,8 +129,10 @@ impl Wakes {
     /// The rows that this event matches. What the deputy itself sent wakes nothing, or its
     /// answer to one wake could be the next.
     fn matching(&self, msg: &Message) -> Vec<&WakeRow> {
-        if let (Some(Seat::Control { name }), Some(deputy)) = (msg.env.from_seat(), &self.deputy)
-            && name == *deputy
+        if self
+            .deputy
+            .as_deref()
+            .is_some_and(|name| is_from(msg, name))
         {
             return Vec::new();
         }
@@ -117,6 +145,33 @@ impl Wakes {
 fn deputy(rules: &Value) -> Option<String> {
     let name = rules.get("deputy")?["name"].as_str();
     Some(name.unwrap_or("deputy").to_owned())
+}
+
+fn is_from(msg: &Message, control: &str) -> bool {
+    matches!(msg.env.from_seat(), Some(Seat::Control { name }) if name == control)
+}
+
+/// Whether a row lets this event wait for the deputy. A `p1` never does, whatever it says.
+pub(crate) fn may_wait(rules: &Value, msg: &Message) -> bool {
+    let Ok(wakes) = Wakes::of(rules) else {
+        return false;
+    };
+    let mut rows = wakes.matching(msg).into_iter();
+    msg.body["priority"] != "p1"
+        && wakes.deputy.is_some()
+        && rows.any(|r| r.stage == Stage::Instead)
+}
+
+/// The id of the `wake` note that `msg` answers, and its text: a message of the deputy for
+/// the owner. The bridge wrote the id, and refuses one that the role wrote.
+pub(crate) fn answer<'a>(rules: &Value, msg: &'a Message) -> Option<(&'a str, &'a str)> {
+    let b = &msg.body;
+    let counts = msg.env.kind == QUESTION
+        && b["type"] == "message"
+        && b["thread_only"] != true
+        && is_from(msg, &deputy(rules)?);
+    counts.then_some(())?;
+    Some((b["note"].as_str()?, b["text"].as_str()?))
 }
 
 /// The event of a wake, as `note.wake.v1` has it.
@@ -161,6 +216,15 @@ struct Gathering {
     /// The items of its events that are still to name the note.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     items: Vec<String>,
+    /// Until when the items of `held` wait for the deputy.
+    #[serde(
+        default,
+        with = "compact::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    hold: Option<Time>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    held: Vec<String>,
 }
 
 /// What a row did on one day (UTC). A row at another stage is another row.
@@ -210,6 +274,8 @@ struct Event {
     at: Time,
     /// The owner has an item of it.
     item: bool,
+    /// That item may wait for the deputy.
+    waits: bool,
 }
 
 impl Record {
@@ -258,7 +324,7 @@ impl Record {
         // The events come in their order, so nothing more joins one whose time is over.
         self.open.retain(|g| {
             let ended = matches!(g.post, Post::None | Post::Sent) && g.items.is_empty();
-            !ended || event.at < g.until
+            !ended || event.at < g.hold.map_or(g.until, |hold| hold.max(g.until))
         });
         let oldest = day(event.at - keep);
         self.days.retain(|day, _| *day >= oldest);
@@ -297,12 +363,19 @@ impl Record {
             counted.wakes += u64::from(joined.is_none());
             counted.events += 1;
             let room = counted.notes + others + due < r.per_day;
-            let waits = free && r.stage == Stage::Beside && room;
+            let waits = free && r.stage != Stage::Count && room;
             free &= !waits;
             let items = if event.item && waits {
                 vec![event.woke.id.clone()]
             } else {
                 Vec::new()
+            };
+            // In whole seconds, as the item and the note have it.
+            let hold =
+                (waits && r.stage == Stage::Instead).then(|| event.at.trunc_subsecs(0) + r.wait());
+            let held = match hold {
+                Some(_) if event.waits => items.clone(),
+                _ => Vec::new(),
             };
             let Some(i) = joined else {
                 self.open.push(Gathering {
@@ -312,10 +385,12 @@ impl Record {
                     first: event.woke.clone(),
                     more: 0,
                     at: event.at,
-                    until: event.at + Duration::minutes(wakes.gather as i64),
+                    until: event.at + r.window(wakes.gather),
                     note: new_id(),
                     post: if waits { Post::Waits } else { Post::None },
                     items,
+                    hold,
+                    held,
                 });
                 continue;
             };
@@ -325,11 +400,16 @@ impl Record {
                 // of this one, so the note begins with it.
                 g.first = event.woke.clone();
                 (g.more, g.note, g.post, g.items) = (0, new_id(), Post::Waits, items);
+                (g.hold, g.held) = (hold, held);
             } else if g.post != Post::None && !told {
                 told = true;
-                // One that comes after the note is fixed is not in its number.
+                // One that comes after the note is fixed is not in its number, and does not
+                // wait: the deputy is not told of it.
                 if g.post == Post::Waits {
                     g.more += 1;
+                    if event.waits && g.hold.is_some() && g.held.len() < KEPT {
+                        g.held.push(event.woke.id.clone());
+                    }
                 }
                 if event.item && g.items.len() < KEPT {
                     g.items.push(event.woke.id.clone());
@@ -337,6 +417,16 @@ impl Record {
             }
         }
         true
+    }
+
+    /// Until when the item of the event `id` waits, where it does.
+    fn hold(&self, id: &str) -> Option<Hold> {
+        let mut open = self.open.iter();
+        let g = open.find(|g| g.held.iter().any(|held| held == id))?;
+        Some(Hold {
+            note: g.note.clone(),
+            until: g.hold?,
+        })
     }
 
     /// Bring the record down to `most` bytes, where it has more. What still gathers gives
@@ -449,6 +539,23 @@ async fn load(hub: &dyn Hub) -> hub::Result<(Record, Option<Revision>)> {
     Ok((record, Some(doc.revision)))
 }
 
+/// The items that wait for the deputy, by the ids of their events: read at a start. Without
+/// this each still goes at its time.
+pub(crate) async fn holds(hub: &dyn Hub) -> hub::Result<BTreeMap<String, Hold>> {
+    let record = match load(hub).await {
+        Ok((record, _)) => record,
+        Err(HubError::Invalid(why)) => {
+            tracing::error!("{why}");
+            return Ok(BTreeMap::new());
+        }
+        Err(e) => return Err(e),
+    };
+    let held = record.open.iter().flat_map(|g| &g.held);
+    Ok(held
+        .filter_map(|id| Some((id.clone(), record.hold(id)?)))
+        .collect())
+}
+
 /// Change the record, unless `change` says that there is nothing to write.
 async fn change(hub: &dyn Hub, mut change: impl FnMut(&mut Record) -> bool) -> hub::Result<()> {
     loop {
@@ -479,19 +586,27 @@ pub struct Waker {
 }
 
 impl Waker {
-    /// Take one event, by the rules as they are now. `item`: the owner has it as an item.
-    pub(crate) async fn take(&self, rules: &Value, msg: &Message, item: bool) -> hub::Result<()> {
-        // The owner has the event, so rows that cannot be read stop nothing. Health shows it.
+    /// Take one event, by the rules as they are now. `item`: the owner has it as an item,
+    /// which with `waits` may wait for the deputy. Where it is to, this says until when, and
+    /// says so again of an event that was taken before.
+    pub(crate) async fn take(
+        &self,
+        rules: &Value,
+        msg: &Message,
+        item: bool,
+        waits: bool,
+    ) -> hub::Result<Option<Hold>> {
+        // Rows that cannot be read stop nothing. Health shows it.
         let wakes = match Wakes::of(rules) {
             Ok(wakes) => wakes,
             Err(why) => {
                 tracing::error!("{why}");
-                return Ok(());
+                return Ok(None);
             }
         };
         let rows = wakes.matching(msg);
         if rows.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let settings = self.live.refresh();
         let now = self.hub.clock().now();
@@ -513,18 +628,27 @@ impl Waker {
             },
             at: msg.accepted_at().unwrap_or(now),
             item,
+            waits,
         };
+        let mut hold = None;
         let keep = Duration::days(settings.tuning.keep_days.into());
         let taken = change(self.hub.as_ref(), |record| {
-            record.take(&event, &rows, &wakes, keep)
+            let new = record.take(&event, &rows, &wakes, keep);
+            hold = record.hold(&event.woke.id);
+            new
         });
         match taken.await {
-            Ok(()) => self.stir.notify_one(),
+            Ok(()) => {
+                self.stir.notify_one();
+                Ok(hold)
+            }
             // Its own record is broken: that is not to stop what goes to the owner.
-            Err(HubError::Invalid(why)) => tracing::error!("{why}"),
-            Err(e) => return Err(e),
+            Err(HubError::Invalid(why)) => {
+                tracing::error!("{why}");
+                Ok(None)
+            }
+            Err(e) => Err(e),
         }
-        Ok(())
     }
 
     /// Send each note once its events are gathered, for as long as the service runs. It
@@ -612,7 +736,14 @@ impl Waker {
         let sent = match rules.and_then(|r| deputy(&r.value)) {
             None => false,
             Some(name) => {
-                let mut body = json!({ "event": g.first, "stage": g.stage });
+                // `beside` where nothing waits, or no longer: no event is held back.
+                let now = hub.clock().now();
+                let until = g.hold.filter(|t| !g.held.is_empty() && *t > now);
+                let mut body = match until {
+                    Some(t) => json!({ "event": g.first, "stage": Stage::Instead,
+                        "until": utc_stamp(t) }),
+                    None => json!({ "event": g.first, "stage": Stage::Beside }),
+                };
                 if g.more > 0 {
                     body["more"] = json!(g.more);
                 }
@@ -684,7 +815,7 @@ impl Waker {
                 count(own.today, all.today),
                 count(own.week, all.week)
             );
-            if r.stage == Stage::Beside {
+            if r.stage != Stage::Count {
                 // As the limit counts them.
                 let notes = own.notes + all.notes;
                 line += &format!(", {notes} of at most {} notes today", r.per_day);
@@ -706,11 +837,8 @@ impl Waker {
             if !reads(&r.row.event) {
                 bad.push(format!("{} is not read by this version", r.row.event));
             }
-            if r.stage == Stage::Instead {
-                bad.push(format!("{name} is only counted by this version"));
-            }
         }
-        if wakes.deputy.is_none() && wakes.rows.iter().any(|r| r.stage == Stage::Beside) {
+        if wakes.deputy.is_none() && wakes.rows.iter().any(|r| r.stage != Stage::Count) {
             bad.push("the rules have no deputy, so no note is sent".into());
         }
         let shown = shown.join("; ");
@@ -832,6 +960,7 @@ mod tests {
                 },
                 at: start + Duration::hours(n),
                 item: false,
+                waits: false,
             };
             assert!(record.take(&event, &rows, &wakes, Duration::days(15)));
             assert!(!record.take(&event, &rows, &wakes, Duration::days(15)));
@@ -861,6 +990,7 @@ mod tests {
                 },
                 at: start + Duration::minutes(n),
                 item: true,
+                waits: false,
             };
             assert!(record.take(&event, &rows, &wakes, Duration::days(15)));
         }
@@ -958,6 +1088,7 @@ mod tests {
                 },
                 at: "2026-12-18T00:00:00Z".parse().unwrap(),
                 item: false,
+                waits: false,
             };
             let mut record = record.clone();
             let rows: Vec<_> = wakes.rows.iter().collect();

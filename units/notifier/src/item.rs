@@ -10,13 +10,17 @@ use serde_json::Value;
 
 use crate::{
     notify::{Notification, Priority},
-    redact::redact,
+    redact::{bound, redact},
     release,
     settings::Settings,
 };
 
 pub const PREFIX: &str = "doc.notifier.item.";
 pub(crate) const QUESTION: &str = "evt.roles.question";
+/// The most bytes of the deputy's message that go out. All of it is in its thread.
+const SAID_BYTES: usize = 1500;
+/// A message is not cut to fewer bytes than this: it is left out.
+const SAID_LEAST: usize = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -58,6 +62,14 @@ pub struct Failed {
     pub reason: String,
 }
 
+/// The deputy's message that goes out above the title and the link.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Said {
+    /// The id of its `evt.roles.question`.
+    pub id: String,
+    pub text: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Item {
     pub id: String,
@@ -83,6 +95,8 @@ pub struct Item {
     /// The `wake` note that the deputy got for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<Said>,
 }
 
 use hgl_ai_kit::clock::compact::option as stamp;
@@ -118,6 +132,7 @@ impl Item {
             sent_at: None,
             next_at: Some(now),
             wake: None,
+            said: None,
         }
     }
 
@@ -130,7 +145,22 @@ impl Item {
             title: self.title.clone(),
             priority: self.priority,
             link: self.link.clone(),
+            said: self.said.as_ref().map(|said| said.text.clone()),
         }
+    }
+
+    /// The deputy's `text` as it goes out above this item: masked, without blank lines, and
+    /// cut so that the title and the link stay whole. `None` where nothing of it is left.
+    pub(crate) fn above(&self, text: &str) -> Option<String> {
+        let masked = redact(text);
+        let lines = masked.lines().map(|line| shown(line, usize::MAX));
+        let lines: Vec<_> = lines.filter(|line| !line.is_empty()).collect();
+        let text = lines.join("\n");
+        // With the blank line between the two.
+        let taken = self.title.len() + self.link.len() + 2;
+        let room = release::MOST_BYTES.saturating_sub(taken).min(SAID_BYTES);
+        let fits = text.len() <= room || room >= SAID_LEAST;
+        Some(bound(text, room)).filter(|text| fits && !text.is_empty())
     }
 }
 
@@ -357,5 +387,28 @@ mod tests {
         assert_eq!(line, "a b [redacted] [redacted] é");
         assert_eq!(shown("ééééé", 5), "ééééé");
         assert_eq!(shown("éééééé", 5), "éééé…");
+    }
+
+    /// The deputy's words never push the event out of what a channel takes.
+    #[test]
+    fn what_the_deputy_said_is_masked_and_leaves_room_for_the_event() {
+        let mut item: Item = serde_json::from_value(json!({ "id": "e1", "title": "t",
+            "priority": "urgent", "link": "l", "state": "unsent" }))
+        .unwrap();
+        assert_eq!(
+            item.above("It  runs.\n\n\n token=SECRET\r\n"),
+            Some("It runs.\n[redacted]".into())
+        );
+        assert_eq!(item.above(" \n\t\n"), None);
+        let long = "é".repeat(3000);
+        let cut = item.above(&long).unwrap();
+        assert!(cut.len() <= SAID_BYTES && cut.ends_with('…'));
+        item.title = "t".repeat(release::MOST_BYTES - 203);
+        assert_eq!(item.above(&long).unwrap().len(), 199);
+        item.title = "t".repeat(release::MOST_BYTES - 53);
+        assert_eq!(item.above(&long), None);
+        assert_eq!(item.above("Harmless."), Some("Harmless.".into()));
+        item.title = "t".repeat(release::MOST_BYTES);
+        assert_eq!(item.above("Harmless."), None);
     }
 }

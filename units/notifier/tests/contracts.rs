@@ -119,15 +119,6 @@ fn the_item_examples_are_read_and_written_as_the_contract_has_them() {
             continue;
         };
         let value: Value = serde_json::from_str(text).unwrap();
-        // What the deputy said comes with the stage `instead`.
-        if value.get("said").is_some() {
-            assert_eq!(
-                schema::accepts(id, &value),
-                rest.starts_with("ok/"),
-                "{name}"
-            );
-            continue;
-        }
         let read = serde_json::from_value::<Item>(value.clone());
         if rest.starts_with("ok/") {
             assert!(schema::accepts(id, &value), "{name}");
