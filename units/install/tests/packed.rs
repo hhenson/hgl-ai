@@ -20,7 +20,7 @@ fn packed_release_tiers_with_parallel_tests() {
     fs::copy(archive, compile.join("install-tests.tar")).unwrap();
     let spec: toml::Table = toml::from_str(include_str!("../tests.toml")).unwrap();
     for step in spec["step"].as_array().unwrap() {
-        let env = step.get("env").and_then(toml::Value::as_table);
+        let env = step.get("env").and_then(|env| env.as_table());
         let env = env.into_iter().flatten();
         let code = Command::new("/bin/sh")
             .current_dir(tmp.path())
