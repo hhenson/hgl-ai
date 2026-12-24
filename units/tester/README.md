@@ -128,6 +128,14 @@ result has none. The run is then `running`, and `evt.tester.run` says that it
 started. A run that ends before that has no such event. A restart takes up the
 queued ones again.
 
+A gate's run that is still `queued` when a newer gate build passes for the same pull
+request, unit, platform and processor ends as not run (hgl-ai#4606). Its reason starts
+with `replaced` and names that build. Newer is the one that the same sender asked for
+later, also if the older one finishes last or the tester restarts in between: the newest
+build of each gate is kept in `doc.tester.gate.*`. A run that has begun goes on, and so
+does one asked for by hand (`again`, `fresh`). A Ready's run is not dropped: the
+coordinator would ask for it again.
+
 While it runs, `steps` has a row for each step that runs or has ended, and from
 the first row on each one that the plan leaves out, `skipped` with its word.
 `total_steps` counts those too. The rows are written beside the program. If the

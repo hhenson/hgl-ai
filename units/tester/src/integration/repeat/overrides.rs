@@ -26,8 +26,7 @@ async fn replay_end(loss: Option<LostRead>) {
     let h = p.connect("tester");
     let (built, server) = pack(&p).await;
     let (w, mut service) = start(&p, &e, dir.path()).await;
-    let build = built["body"]["id"].as_str().unwrap();
-    let gate = p.hub.gate(&format!("get:doc.builder.build.{build}"));
+    let gate = hold_run(&p, &built);
     deliver_build(&mut p, &mut service, &built).await;
     gate.reached().await;
     let id = "20261219-101502-3cb902";

@@ -15,6 +15,7 @@ mod planned;
 mod progress;
 mod rehearsals;
 mod reopened;
+mod replaced;
 mod replay;
 mod requests;
 mod reserve;
@@ -211,6 +212,17 @@ async fn uncertain_fresh_reserves_the_id_until_the_leader_decides_the_replay() {
         let errors = p.check_published(&manifest);
         assert!(errors.is_empty(), "{errors:?}");
     }
+}
+
+/// Hold the run of the gate build `built`, which is yet to be delivered, where it reads
+/// the builder's record. The handler of the event reads that first, and goes on.
+fn hold_run(p: &Player, built: &Value) -> hgl_ai_kit::hub::memory::Gate {
+    let read = format!(
+        "get:doc.builder.build.{}",
+        built["body"]["id"].as_str().unwrap()
+    );
+    p.hub.gate(&read).open();
+    p.hub.gate(&read)
 }
 
 async fn deliver_build(p: &mut Player, service: &mut Running, built: &Value) {

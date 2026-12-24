@@ -41,6 +41,9 @@ fn build_doc(p: &Player, event: &Value) -> Value {
     let (mut doc, ask) = (event["body"].clone(), &event["env"]["about"]["ask"]);
     let of = |name| fixture(p, "doc.builder.build.v2", name)["asked"].clone();
     doc["asked"] = of("gate-pass-replaced.json");
+    if event["env"]["about"].is_object() {
+        doc["asked"]["request"]["env"]["about"] = event["env"]["about"].clone();
+    }
     if ask.is_string() {
         doc["asked"] = of("ready-worker.json");
         let body = &mut doc["asked"]["request"]["body"];
