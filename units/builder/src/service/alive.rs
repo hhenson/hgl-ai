@@ -166,6 +166,12 @@ impl Worker {
             return Ok(None);
         }
         let seen = seen(h, &host, hub_now(h, &self.lane.cfg.host).await?).await?;
-        Ok((!seen.answers).then(|| seen.reason(&host)))
+        Ok((!seen.answers).then(|| {
+            format!(
+                "{}; restart it, or, if it will not come back, `hgl-ai builder retire --host \
+                 {host}` on another builder's host",
+                seen.reason(&host)
+            )
+        }))
     }
 }
