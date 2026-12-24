@@ -44,6 +44,10 @@ report. It stays as long as the wait that the report began. Until that
 decision comes, the report's own reason is shown. `status REPO#N` shows the
 decision's reason in its line.
 
+When a landing is refused for a clash with main (kind `CONFLICT`),
+`state.detail` is the refusal's `line`. Any other refusal but `build_not_run`
+gives its `failure` (hgl-ai#4447).
+
 A `park` that states its cause in `for` gives that word to `state.for` and to
 `change.for` in the timeline. Without it the task waits for the owner. The
 same events end the wait whatever its cause (hgl-ai#3880).
