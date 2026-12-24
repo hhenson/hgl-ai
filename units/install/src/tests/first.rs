@@ -8,7 +8,7 @@ use crate::{
 use futures::StreamExt;
 use hgl_ai_kit::{About, Deliveries, Level, Reply, Seat};
 use serde_json::json;
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 const LANDING: &str = "[landing]\noverriders=['operator']\n[github.gate.demo]\ntier3_paths=[]\n\
     [github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n";
@@ -86,6 +86,7 @@ impl Beside {
         // The packed tests have no other unit's directory.
         let text = match unit {
             "rules" => include_str!("../../../rules/unit.toml").to_owned(),
+            "release" => include_str!("../../../release/unit.toml").to_owned(),
             _ => fs::read_to_string(Path::new("..").join(unit).join("unit.toml"))?,
         };
         let manifest = self.dir.path().join(format!("{unit}.toml"));
@@ -105,6 +106,39 @@ impl Beside {
 
     pub(super) fn staged(&self, file: &str) -> Result<String> {
         Ok(fs::read_to_string(self.base.join("services").join(file))?)
+    }
+
+    /// Each file of the home, but for the hub's own store.
+    fn files(&self) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+        let (mut out, mut dirs) = (BTreeMap::new(), vec![self.p.home.clone()]);
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir)? {
+                let path = entry?.path();
+                let kind = path.symlink_metadata()?;
+                if kind.is_dir() && !path.ends_with("jetstream") {
+                    dirs.push(path);
+                } else if kind.is_file() {
+                    out.insert(path.strip_prefix(&self.p.home)?.into(), fs::read(&path)?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// What `install release FILE` leaves for this home: root keeps the public half of the
+    /// unit's key, and the hub knows it.
+    async fn release_installed(&self) -> Result<Credential> {
+        let key = Credential::generate("release")?;
+        let by_root = self.p.home.join("by-root");
+        DirBuilder::new().mode(0o755).create(&by_root)?;
+        let kept = toml::to_string(&hub::Kept {
+            account: self.p.account.clone(),
+            home: self.p.home.clone(),
+            key: key.public_key(),
+        })?;
+        write(&by_root.join("release-key.toml"), &kept)?;
+        run(&self.p, &self.manager, Mode::Apply).await?;
+        Ok(key)
     }
 }
 
@@ -165,6 +199,74 @@ async fn a_staged_service_is_replaced_only_where_its_table_says_so() -> Result<(
     write(&f.base.join("services/rules.toml"), "changed")?;
     let e = f.stage(&next, true).unwrap_err();
     assert!(e.to_string().contains("artifact drift"), "{e}");
+    Ok(())
+}
+
+// hgl-ai#4444. The real program is in `the_operator_reads_a_run_with_the_real_release`.
+#[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "the hub's host is Linux only")]
+async fn the_releases_command_is_staged_without_its_service_or_a_key() -> Result<()> {
+    let f = Beside::new().await?;
+    let table = |code: &str, more: &str| f.program("release", code.as_bytes(), more);
+    let (old, new) = ("#!/bin/sh\necho old\n", "#!/bin/sh\necho new\n");
+    let before = f.files()?;
+    let settings = "[program.release.settings]\nlist='/l'\n";
+    let e = f.stage(&table(old, settings)?, false).unwrap_err();
+    assert!(e.to_string().contains("install release FILE"), "{e}");
+    assert!(f.files()? == before, "a refused stage wrote something");
+
+    // Stopped between the program and its unit.toml, and staged again.
+    INTERRUPT.set(Some("release/unit.toml"));
+    let cut = f.stage(&table(old, "")?, false);
+    INTERRUPT.set(None);
+    assert!(cut.is_err());
+    f.stage(&table(old, "")?, false)?;
+    let unit = Path::new(".local/bin/v3/units/release");
+    let (program, manifest) = (unit.join("bin/hgl-ai-release"), unit.join("unit.toml"));
+    let of_the_unit = || -> Result<Vec<PathBuf>> {
+        let all = f.files()?.into_keys();
+        Ok(all
+            .filter(|p| p.to_string_lossy().contains("release") && !p.starts_with("by-root"))
+            .collect())
+    };
+    assert_eq!(of_the_unit()?, [program.clone(), manifest]);
+    let staged = || fs::read_to_string(f.p.home.join(&program));
+    assert_eq!(staged()?, old);
+    let host = Host::open_at(f.p.home.clone(), false)?;
+    let s = host.settings()?;
+    assert!(!s.program.contains_key("release"));
+    let groups = s.command_groups(&host)?;
+    assert_eq!(groups, [("release".into(), "release".into())].into());
+    // Doctor asks no service of it here, and only compares the command.
+    let (rows, _) = crate::doctor::run(&host).await?;
+    let names = rows.iter().map(|c| c.name.as_str());
+    let names: Vec<_> = names.filter(|n| n.contains("release")).collect();
+    assert_eq!(names, ["release command"]);
+    drop(host);
+
+    // No service has to stop for a newer program, but its table has to say so.
+    let e = f.stage(&table(new, "")?, false).unwrap_err();
+    assert!(e.to_string().contains("say replace = true"), "{e}");
+    assert_eq!(staged()?, old);
+    f.stage(&table(new, "replace=true\n")?, false)?;
+    assert_eq!(staged()?, new);
+
+    // The same after `install release FILE`, whose key and hub stay as they are.
+    f.release_installed().await?;
+    let hubs = || -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+        let mut all = f.files()?;
+        all.retain(|p, _| p.starts_with("by-root") || p.starts_with(".local/share/hgl-v3/nats"));
+        Ok(all)
+    };
+    let kept = hubs()?;
+    f.stage(&table(new, "")?, false)?;
+    f.stage(&table(old, "replace=true\n")?, false)?;
+    assert_eq!(staged()?, old);
+    assert!(
+        hubs()? == kept,
+        "a stage changed what root or the hub keeps"
+    );
+    assert_eq!(of_the_unit()?.len(), 2);
     Ok(())
 }
 
@@ -487,6 +589,61 @@ fn example(below: &'static str, language: &str) -> Result<&'static str> {
         .and_then(|(_, text)| text.split_once("```"))
         .map(|(block, _)| block)
         .context(below)
+}
+
+/// hgl-ai#4444: the operator's `hgl-ai release` from a stage, with the real front and the
+/// real program. No unit's suite runs it.
+#[tokio::test]
+#[ignore = "needs the units' programs: sh real.sh"]
+async fn the_operator_reads_a_run_with_the_real_release() -> Result<()> {
+    let bin = PathBuf::from(std::env::var_os("HGL_V3_PROGRAMS").context("use real.sh")?);
+    let f = Beside::new().await?;
+    let mut tables = String::new();
+    for unit in ["cli", "release"] {
+        tables += &f.program(unit, &fs::read(bin.join(unit))?, "")?;
+    }
+    f.stage(&tables, false)?;
+    // The service's part, played: its login writes a run.
+    let key = f.release_installed().await?;
+    let service = NatsHub::connect_with(&f.url(), &key, Arc::new(hgl_ai_kit::UtcClock)).await?;
+    let stopped =
+        include_str!("../../../../contracts/release/doc.release.run.v1.examples/ok/stopped.json");
+    let stopped = serde_json::from_str(stopped)?;
+    service
+        .doc_create("doc.release.run.hgraph", stopped)
+        .await?;
+
+    let front = |words: &[&str]| -> Result<std::process::Output> {
+        Ok(Command::new(f.base.join("bin/hgl-ai"))
+            .args(words)
+            .env_clear()
+            .env("HOME", &f.p.home)
+            .env("HGL_AI_HOST_FILE", f.base.join("operator.toml"))
+            .output()?)
+    };
+    let help = front(&["--json", "help"])?;
+    assert!(help.status.success(), "{help:?}");
+    let help: serde_json::Value = serde_json::from_slice(&help.stdout)?;
+    let mut groups = help["groups"].as_array().context("groups")?.iter();
+    let listed = groups.any(|g| g["group"] == "release" && g["unit"] == "release");
+    assert!(listed, "{help}");
+    let status = front(&["release", "status"])?;
+    assert!(status.status.success(), "{status:?}");
+    let status = String::from_utf8(status.stdout)?;
+    assert!(status.contains("hgraph: publishing 0.9.42"), "{status}");
+    assert!(status.contains("hgl-ai release again hgraph"), "{status}");
+
+    // The service does not start here: there is no `[release]`, and no key of its own.
+    let serve = front(&["release", "serve"])?;
+    let why = String::from_utf8_lossy(&serve.stderr);
+    assert!(
+        !serve.status.success() && why.contains("[release]"),
+        "{why}"
+    );
+    let credentials = f.base.join("nats/credentials");
+    assert!(credentials.join("operator.cred").exists());
+    assert!(!credentials.join("release.cred").exists());
+    Ok(())
 }
 
 /// The programs of the other units on this installer's files. `real.sh` builds

@@ -245,6 +245,9 @@ impl hgl_ai_kit::Hub for Altered {
         }
         Ok(docs)
     }
+    async fn doc_watch_all(&self, prefix: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revisions> {
+        self.hub.doc_watch_all(prefix).await
+    }
     async fn doc_keys(&self, prefix: &str) -> hgl_ai_kit::hub::Result<Vec<String>> {
         self.hub.doc_keys(prefix).await
     }

@@ -89,6 +89,42 @@ pub(super) struct Routing {
     // is out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) quota: Option<quota::Unread>,
+    // The operator's step past an open question to the owner (#4503).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pass: Option<Box<Pass>>,
+}
+
+/// The first review or landing of a change that a question to the owner holds,
+/// by the operator's step. Saved before anything goes out, and over once the
+/// request is out.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Pass {
+    pub(super) asked: crate::events::AskedBy,
+    /// The landing, and not the review.
+    pub(super) land: bool,
+    pub(super) pr: u64,
+    pub(super) head: String,
+    /// Why no review went out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) why: Option<String>,
+}
+
+impl Pass {
+    /// A review that is still to go out, for the change of this order, whose
+    /// bind came too late or was made void.
+    fn review(asked: crate::events::AskedBy, i: &Intent) -> Box<Self> {
+        Box::new(Self {
+            asked,
+            land: false,
+            pr: i.pr,
+            head: i.head.clone(),
+            why: Some("the bind of its reviewer was not judged: ask once more".into()),
+        })
+    }
+
+    pub(super) fn covers(&self, now: &crate::review::Visit) -> bool {
+        self.pr == now.pr && self.head == now.head
+    }
 }
 
 /// Routed in this order. A send-back goes before the reviews it retires.
@@ -197,6 +233,9 @@ pub(super) struct Order {
     // It repeats the request that it supersedes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     again: Option<ask_again::Again>,
+    // The operator's step that asked for it past an open question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    by: Option<Box<crate::events::AskedBy>>,
 }
 
 fn control(rules: &Rules, role: &str) -> Option<Seat> {
@@ -347,6 +386,11 @@ impl Order {
         }
         if let Some(old) = &self.supersedes {
             body["supersedes"] = json!(old)
+        }
+        if let Some(by) = &self.by {
+            by.mark(&mut body);
+            let reason = body["reason"].as_str().unwrap_or_default();
+            body["reason"] = json!(format!("{reason}; {}: {}", by.who(), by.reason));
         }
         if let Some(again) = &self.again {
             again.mark(&mut body);
@@ -704,6 +748,11 @@ impl Dispatch {
         self.judge_kept(hub, &mut j, &mut rev).await?;
         // A repeated request takes its place before anything is judged by it.
         rev = Box::pin(self.finish_review(hub, &mut j, rev, trigger)).await?;
+        let told = j.row.questions.clone();
+        j.row.held = Box::pin(self.hold(hub, &mut j.row, trigger, false)).await?;
+        if j.row.questions != told {
+            rev = j.save(hub, Some(rev)).await?;
+        }
         // The NOTE write can have succeeded just before a lost reply or
         // failed pool save. Recover its request even when today's policy
         // would choose a different reviewer, or the PR has moved on.
@@ -784,6 +833,18 @@ impl Dispatch {
         if wait.is_some() || j.row.review.step.is_none() {
             return Ok(None);
         }
+        // Nothing new goes out while a question to the owner is open, but for
+        // the review or the landing that the operator's step asks for.
+        let held = j.row.held;
+        let now = j.row.review.visit();
+        let lands = j.row.routing.lands_by_step(now.as_ref());
+        let passes = held && (lands || j.row.routing.reviews_by_step(now.as_ref()));
+        if !passes && j.row.routing.pass.take().is_some() {
+            rev = j.save(hub, Some(rev)).await?;
+        }
+        if held && !passes {
+            return Ok(None);
+        }
         let rules_doc = hub.doc_get(RULES).await?.context("missing rules")?;
         let rules: Rules = serde_json::from_value(rules_doc.value.clone())?;
         let mut candidate = j
@@ -846,7 +907,7 @@ impl Dispatch {
         }
         if let Some(c) = candidate.as_ref() {
             // Failed work goes back, so nobody is asked to read it.
-            let at = sendback.is_none().then_some(trigger);
+            let at = (sendback.is_none() && !held).then_some(trigger);
             let by = (&rules, rules_doc.revision);
             let read = Box::pin(self.contract_read(hub, &mut j, &mut rev, c, by, at)).await?;
             let read = read.as_ref();
@@ -1098,7 +1159,8 @@ impl Dispatch {
             limits: Limits::new(&rules, &tuning),
             now: hub.clock().now(),
         });
-        if let (Some(ask), Some(now)) = (&ask, &visit)
+        if !held
+            && let (Some(ask), Some(now)) = (&ask, &visit)
             && let dropped = !j.row.refusals.drops(now, task.issue).is_empty()
             && let Some(why) = j.row.routing.attention(task, ask, visit.as_ref(), dropped)
         {
@@ -1116,6 +1178,25 @@ impl Dispatch {
             (Slot::Review, review),
         ] {
             let reviewing = slot == Slot::Review;
+            let mut by = None;
+            if held {
+                if !reviewing || !j.row.routing.reviews_by_step(visit.as_ref()) {
+                    continue;
+                }
+                if want.as_ref().is_none_or(|i| i.action != "review") {
+                    if let Some(pass) = &mut j.row.routing.pass {
+                        let why = want.map(|i| i.reason);
+                        pass.why = why.or(Some("no review is due at this head now".into()));
+                        rev = j.save(hub, Some(rev)).await?;
+                    }
+                    continue;
+                }
+                // It is over with the save of its order. An order whose bind has
+                // no outcome hands it on to the one that takes its place.
+                by = j.row.routing.pass.take().map(|p| Box::new(p.asked));
+                let open = j.row.routing.review.as_ref().filter(|o| !o.sent);
+                by = by.or_else(|| open.and_then(|o| o.by.clone()));
+            }
             let old = j.row.routing.slot(slot).clone();
             // What was asked for this head stands until the read is there. Else
             // that read would ask the same again (#3738).
@@ -1145,6 +1226,7 @@ impl Dispatch {
                 continue;
             }
             if reviewing
+                && by.is_none()
                 && old.is_none()
                 && j.row.routing.waiting.is_some()
                 && j.row
@@ -1163,8 +1245,11 @@ impl Dispatch {
                 let mut order = old.unwrap();
                 // An unpublished pick can be authorized again under the new
                 // revision. Preserve its id for any in-flight bridge bind.
-                if order.revision != rules_doc.revision && hub.fetch(&order.id).await?.is_none() {
+                if (order.revision != rules_doc.revision || by.is_some())
+                    && hub.fetch(&order.id).await?.is_none()
+                {
                     order.revision = rules_doc.revision;
+                    order.by = by.or(order.by);
                     *j.row.routing.slot(slot) = Some(order.clone());
                 }
                 order
@@ -1196,6 +1281,9 @@ impl Dispatch {
                             .is_none_or(|h| h.last_number < step.binding.number)
                     {
                         *j.row.routing.slot(slot) = None;
+                        if let (Some(by), Some(i)) = (by, &want) {
+                            j.row.routing.pass = Some(Pass::review(*by, i));
+                        }
                         j.save(hub, Some(rev)).await?;
                         bail!("binding settled during routing");
                     }
@@ -1238,6 +1326,7 @@ impl Dispatch {
                         bind,
                         sent: false,
                         again: None,
+                        by,
                     }
                 });
                 *j.row.routing.slot(slot) = next.clone();
@@ -1272,6 +1361,13 @@ impl Dispatch {
                 Delivery::Pending => continue,
                 Delivery::Refused(why) => {
                     *j.row.routing.slot(slot) = None;
+                    // The bridge judged no bind, so the operator's step stands.
+                    if (why == LATE || why.is_empty())
+                        && let Some(by) = &order.by
+                    {
+                        let by = by.as_ref().clone();
+                        j.row.routing.pass = Some(Pass::review(by, &order.intent));
+                    }
                     let waits = j.row.routing.waiting.is_some();
                     if reviewing && waits {
                         j.row.routing.blocked = Some((order.revision, order.intent.planned()));
@@ -1289,7 +1385,7 @@ impl Dispatch {
             }
             rev = j.save(hub, Some(rev)).await?;
         }
-        if let Some(ask) = &ask {
+        if let Some(ask) = ask.as_ref().filter(|_| !held || lands) {
             // A request that the lander refuses at once has no later event.
             return match Box::pin(self.land(hub, &mut j, rev, trigger, ask)).await? {
                 Asked::Changed => Box::pin(self.routed(hub, task, trigger)).await,
