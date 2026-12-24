@@ -520,7 +520,8 @@ slice 1. Bridge writers and lander events replace forge reads and comments.
 Work goes back for findings in a receipt that answers a request of the
 current visit, for a `BLOCKED` with failure `checks_failed` or
 `build_failed`, and for a `CONFLICT` with failure `blocked`. A `CONFLICT`
-with any other failure is refused as contradictory. Only the typed fields of
+with any other failure is refused as contradictory. It also goes back where
+the forge itself says that the head does not merge (below). Only the typed fields of
 `evt.lander.refused` count, and only with `retry` false at the current head.
 The request it answers must first be seen in this visit, in a status or a
 refusal, and no later lander event may have named another main. It must
@@ -562,6 +563,23 @@ and `class` are left out, since no event here names them.
 For a merge conflict the note's `conflict.base` is the `main` of the newest such
 refusal, which the role merges (#3086). Any other send-back has no `conflict`.
 If the next head conflicts with a newer `main`, its own send-back names that one.
+
+A Ready whose head no longer merges with `main` never gets to the lander, and the
+forge adaptor may never confirm it (#4428). So `mergeable` false in a
+`pull-request-opened` at the current head is such a conflict too, with or without
+the comparison. There has to be a Ready at that head, and the pull request is no
+draft. The base is the newest `main` that a lander event named. With none known,
+nothing goes back. What a `pull-request-synchronized` says of it does not count:
+the forge may not have checked that head yet. A gate that failed later ran on a
+clean merge, so then the statement counts no more.
+
+A head that stays is sent back once more for each newer `main` that the forge then
+says it conflicts with, but not before the author's last note is over.
+
+This goes only by what the forge adaptor publishes. Two parts are for
+`units/forge`: to state `mergeable` again when it changes, also while it puts a
+Ready off (today only a start, a webhook or `forge override read` states it), and
+to leave it out while the forge still checks the head.
 
 ### A dispute of the findings
 
@@ -1062,8 +1080,10 @@ any class if `--model` names the model.
 If the newest fault that the lander found at the current head is a merge
 conflict, the note of an `assign` is a `note.sendback` with `conflict.base`, in
 each of the three cases (#3086). The base is the `main` of that refusal, also
-where `main` has moved on since. A conflict that only the forge knows of is not
-named: no refusal gives its commit.
+where `main` has moved on since. The same holds where the forge says that the
+head does not merge, with the newest `main` as the base, also with no Ready
+(#4428). If the forge has not said so yet, `hgl-ai forge override read REPO PR
+--reason TEXT` makes it state the pull request as it is now.
 
 A hold is set aside for the bind alone. The bridge starts no turn under it, so
 the note waits until the hold ends, also for a worker that is bound already.

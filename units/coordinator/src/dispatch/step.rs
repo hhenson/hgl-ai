@@ -51,6 +51,12 @@ impl Stepped {
         }
     }
 
+    /// Whether it gave the worker the merge of this `main` for this head.
+    pub(super) fn gave(&self, head: &str, base: &str) -> bool {
+        let conflict = self.asked.conflict.as_deref();
+        conflict.is_some_and(|c| c.head == head && c.base == base)
+    }
+
     pub(super) fn open(&self) -> bool {
         !self.done
     }
@@ -494,10 +500,9 @@ impl Dispatch {
             };
             return Box::pin(self.take_up(hub, j, rev, step)).await;
         }
-        let visit = j.row.review.visit();
-        asked.conflict = visit
-            .and_then(|now| j.row.refusals.conflicted(&now, task.issue))
-            .map(Box::new);
+        let main = routing::newest_main(hub, &task.repo).await?;
+        let main = main.as_ref().map(|(at, main)| (*at, main.as_str()));
+        asked.conflict = j.row.conflicted(main).map(Box::new);
         let worker = task.worker("impl");
         if s.pending.contains_key(&worker) {
             return refused("a bind of its worker is still open".into());

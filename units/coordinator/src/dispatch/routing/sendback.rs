@@ -7,9 +7,10 @@
 //! bind, the decision with the binding, then the note.
 use super::*;
 use crate::{
+    dispatch::step::note_open,
     proof::Objection,
     redact::quoted,
-    refusal::{Fault, Refusal},
+    refusal::{Conflicted, Fault, Refusal},
 };
 use hgl_ai_kit::{Place, hub};
 
@@ -169,7 +170,7 @@ async fn text(
     c: &Candidate,
     what: &str,
     objections: &[Objection],
-    faults: &[(&Refusal, Fault)],
+    faults: &[(Refusal, Fault)],
     tuning: &Tuning,
 ) -> Result<String> {
     let shown = |s: &str| quoted(s, tuning.sendback_evidence_bytes);
@@ -209,12 +210,13 @@ async fn text(
             Fault::Gate => "The gate failed on this head merged onto",
             Fault::Conflict => "This head has a merge conflict with",
         };
+        let by = match r.request.as_str() {
+            "" => "the forge".to_owned(),
+            request => format!("land ask {request}, {}", r.failure),
+        };
         items.push(Item {
             seq: r.seq,
-            head: format!(
-                "\n{what} {onto} (land ask {}, {} at EVT {}):\n",
-                r.request, r.failure, r.seq
-            ),
+            head: format!("\n{what} {onto} ({by} at EVT {}):\n", r.seq),
             // Bounded when it was kept.
             parts: vec![format!("\n{}", quoted(&r.line, usize::MAX))],
         });
@@ -311,15 +313,95 @@ impl Row {
     pub(super) fn faults(
         &self,
         (main, newer): (Option<(u64, &str)>, Option<&str>),
-    ) -> Vec<(&Refusal, Fault)> {
-        let visit = self.review.visit();
-        visit.map_or_else(Vec::new, |now| {
-            let mut found = self.refusals.faults(&now, main);
-            found.retain(|(r, _)| {
-                newer.is_none_or(|request| r.request == request) && !self.routing.replaced(&now, r)
-            });
-            found
+    ) -> Vec<(Refusal, Fault)> {
+        let Some(now) = self.review.visit() else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for (r, fault) in self.refusals.faults(&now, main) {
+            if newer.is_none_or(|request| r.request == request) && !self.routing.replaced(&now, r) {
+                found.push((r.clone(), fault));
+            }
+        }
+        if !found.iter().any(|(_, f)| *f == Fault::Conflict)
+            && let Some(clash) = self.clash(main)
+        {
+            found.push((clash, Fault::Conflict));
+        }
+        found
+    }
+
+    /// The conflict of this head that the forge states, with the newest `main`
+    /// that the lander named. A head that did not merge with an earlier one is
+    /// taken not to merge with this one either.
+    fn clash(&self, main: Option<(u64, &str)>) -> Option<Refusal> {
+        let (_, main) = main?;
+        let (now, at) = self.review.unmergeable()?;
+        // A gate that failed later ran on a clean merge.
+        let later = self.refusals.faults(&now, None);
+        let merged = later.iter().any(|(r, f)| *f == Fault::Gate && r.seq > at);
+        (!merged).then(|| Refusal::by_forge(&self.task, &now, at, main))
+    }
+
+    /// What an operator's `assign` gives the worker to merge, whether the forge
+    /// or the lander found the conflict.
+    pub(in crate::dispatch) fn conflicted(&self, main: Option<(u64, &str)>) -> Option<Conflicted> {
+        let Some(clash) = self.clash(main) else {
+            let now = self.review.visit()?;
+            return self.refusals.conflicted(&now, self.task.issue);
+        };
+        Some(Conflicted {
+            pr: clash.pr,
+            head: clash.head,
+            base: clash.main?,
         })
+    }
+
+    /// Whether the forge says that a head which was sent back conflicts with a
+    /// newer `main`, which its author was not told of. One that still has its
+    /// last note to work on is told later, if the head stays.
+    pub(super) async fn conflicts_anew(
+        &self,
+        hub: &dyn Hub,
+        main: Option<(u64, &str)>,
+    ) -> Result<bool> {
+        let order = self.routing.sendback.as_ref();
+        let (Some((at, base)), Some(order)) = (main, order.filter(|o| o.sent && self.visits(o)))
+        else {
+            return Ok(false);
+        };
+        let stated = self.review.unmergeable().is_some_and(|(_, seq)| seq > at);
+        let step = self.stepped.as_ref();
+        if !stated
+            || self.clash(main).is_none()
+            || order.intent.conflict.as_deref() == Some(base)
+            || step.is_some_and(|s| s.gave(&order.intent.head, base))
+        {
+            return Ok(false);
+        }
+        for id in [Some(order.note_id()), self.last_note.clone()] {
+            if let Some(id) = id
+                && note_open(hub, &id).await?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The send-back, or what to do in its place if the bridge refused its bind.
+    pub(super) fn or_told(
+        &self,
+        want: Option<Intent>,
+        c: &Candidate,
+        rules: &Rules,
+        at: Revision,
+        tuning: &Tuning,
+    ) -> Option<Intent> {
+        let want = want?;
+        let refused = self.routing.unbound.as_ref();
+        let told = refused.and_then(|old| old.instead(&want, c, rules, at, tuning));
+        Some(told.unwrap_or(want))
     }
 
     /// The implementor has this send-back's note.
@@ -405,6 +487,36 @@ impl Order {
 }
 
 impl Dispatch {
+    /// Send back a Ready that the forge cannot confirm, since its head does not
+    /// merge. Gives also the places that the pick went by.
+    pub(super) async fn unstick(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        c: &Candidate,
+        (rules, at): (&Rules, Revision),
+        entry: (Option<(u64, &str)>, Option<&str>),
+    ) -> Result<(Option<Intent>, Snapshot)> {
+        let task = j.row.task.clone();
+        let mut snapshot = j.snapshot(hub).await?;
+        j.row.proofs.restore(&mut snapshot);
+        snapshot.tasks.insert(task.clone(), j.row.work.clone());
+        Self::restore(hub, &task, &mut snapshot).await?;
+        let usage = Self::usage(hub).await?;
+        let signed_out = allowance::signed_out(hub).await?;
+        let pool = Pool {
+            rules,
+            snapshot: &snapshot,
+            usage: &usage,
+            signed_out: &signed_out,
+            now: hub.clock().now(),
+        };
+        let tuning = self.tuning.get();
+        let want = correct(hub, &j.row, c, &pool, &[], entry, &tuning).await?;
+        let want = j.row.or_told(want, c, rules, at, &tuning);
+        Ok((want, snapshot))
+    }
+
     /// The send-back in force for the current visit. Once its note or its
     /// bind is out it stays as decided, whatever comes later, so its author
     /// gets one note. Before that nobody was told, so it is decided again.
