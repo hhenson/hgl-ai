@@ -193,6 +193,10 @@ impl Row {
             Answer::Asked { .. } | Answer::Refused { .. } if came.lost(last) => {
                 new(last.closing.clone())
             }
+            // The coordinator ended that review, and gave no receipt before that.
+            Answer::Asked { decision } if self.decisions.get(decision) == Some(&true) => {
+                new(last.closing.clone())
+            }
             Answer::Asked { .. } | Answer::Refused { .. } => Next::Rest,
             _ if now < due => Next::Wait(due),
             Answer::None { .. } => Next::Send(last.clone()),
@@ -225,6 +229,11 @@ impl Row {
             }
             Answer::Refused { why } => {
                 format!("The coordinator refused the review for good at {at}: {why}")
+            }
+            Answer::Asked { .. } if self.closing.is_some() => {
+                "The issue is closed, and a review runs only while it is open: it has to be \
+                 opened again. The coordinator is then asked again"
+                    .into()
             }
             Answer::Asked { decision } => {
                 format!("A reviewer is asked for it since {at} (decision {decision})")

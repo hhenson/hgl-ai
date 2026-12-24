@@ -37,18 +37,19 @@ impl Files<'_> {
                 "`taken` and `manifests` of [deploy] must be two directories, neither in the other"
             );
         }
-        // Deploy makes no link here. So below `taken` nothing leads out of it.
+        // Deploy makes no link here, hard or symbolic. So below `taken` nothing leads out.
         let mut below = PathBuf::new();
         for part in place {
             below.push(part);
             let at = taken.join(&below);
+            // A file with a second name can be a staged one, of any landing.
             let link = match at.symlink_metadata() {
-                Ok(m) => m.is_symlink(),
+                Ok(m) => m.is_symlink() || m.is_file() && m.nlink() > 1,
                 Err(e) if e.kind() == ErrorKind::NotFound => break,
                 Err(e) => return Err(e).context("cannot look at deploy's copies"),
             };
             ensure!(!link, "a link in `taken` of [deploy]: {}", below.display());
-            // A hard link or a mount.
+            // A mount.
             if let Some(archive) = self.archive {
                 let staged = id(&archive.join(&below)).context("cannot look at `manifests`")?;
                 ensure!(
@@ -359,9 +360,18 @@ mod tests {
             keep(&root.join(place), "").unwrap();
         }
         assert_eq!(files.copy(place).unwrap(), Some(taken.join(place)));
-        std::fs::remove_file(taken.join(place)).unwrap();
-        std::fs::hard_link(archive.join(place), taken.join(place)).unwrap();
-        assert!(files.copy(place).is_err());
+        // Of the same landing, and of one that has no staged file.
+        let other = Path::new("other/builder/unit.toml");
+        keep(&taken.join(other), "").unwrap();
+        assert_eq!(files.copy(other).unwrap(), Some(taken.join(other)));
+        for linked in [place, other] {
+            std::fs::remove_file(taken.join(linked)).unwrap();
+            std::fs::hard_link(archive.join(place), taken.join(linked)).unwrap();
+            let e = files.copy(linked).unwrap_err().to_string();
+            assert!(e.contains("a link in `taken`"), "{e}");
+            std::fs::remove_file(taken.join(linked)).unwrap();
+        }
+        assert!(!archive.join(other).exists());
     }
 
     #[test]

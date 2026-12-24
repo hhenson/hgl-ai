@@ -28,7 +28,8 @@ setting it is `manifests-taken` beside `manifests`, or beside the host file wher
 is no `manifests`. A file that cannot be kept is not used. `manifests` is the
 archive that install stages, with the same layout. Neither directory may be in the
 other, also not through a link: every roll then waits. So does each roll that needs a
-landing, unit or file in `taken` that is a link, or that the archive shares. Deploy
+landing, unit or file in `taken` that is a link, also a hard one, or that the archive
+shares. Deploy
 never writes to the archive, and judges by it a version whose record has no `files`.
 Where the archive also has a file that the record or the copy has, both must be equal,
 else the roll waits with that reason.

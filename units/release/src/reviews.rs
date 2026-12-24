@@ -45,6 +45,10 @@ struct Row {
     /// The last closing of the issue, until it is opened again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     closing: Option<Closing>,
+    /// The coordinator's decisions that asked for a review for the issue, by their ids, and
+    /// whether it has ended the issue's task since, and that review with it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    decisions: BTreeMap<String, bool>,
     /// The last request for the review.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     request: Option<Request>,
@@ -339,6 +343,36 @@ pub async fn closing(
     Ok(true)
 }
 
+/// Keep that the coordinator asked for a review for the issue of one, or that it ended the
+/// issue's task. Whether it ended one. A closing alone ends no review for sure: the coordinator
+/// can hear of it at any time later than this unit. Its own events have the order in which it
+/// acted, and a review that it asked for after the end is not over.
+pub async fn decided(hub: &dyn Hub, msg: &Message) -> Result<bool> {
+    let about = msg.env.about.as_ref();
+    let about = about.and_then(|about| Some((about.repo.as_deref()?, about.issue?)));
+    let action = msg.body["action"].as_str();
+    let ends = matches!(action, Some("closed" | "landed"));
+    let Some((repo, issue)) = about.filter(|_| ends || action == Some("review")) else {
+        return Ok(false);
+    };
+    if msg.body["state"] != "applied" {
+        return Ok(false);
+    }
+    let Some(of) = hub.doc_get(&asked_key(repo, issue)?).await? else {
+        return Ok(false);
+    };
+    let key = of.value["row"].as_str().context("it names no row")?;
+    change(hub, key.to_owned(), |row| match ends {
+        true => row.decisions.values_mut().for_each(|over| *over = true),
+        // One that is told again stays as it is.
+        false => {
+            row.decisions.entry(msg.env.id.clone()).or_default();
+        }
+    })
+    .await?;
+    Ok(ends)
+}
+
 /// Keep a receipt that a bridge took from a reviewer, for a task. Any other says nothing. Of
 /// what it found, at most `most` characters are kept.
 pub async fn receipt(hub: &dyn Hub, msg: &Message, most: usize) -> Result<()> {
@@ -437,8 +471,10 @@ fn words(pr: u64, head: &str, body: &Value, most: usize) -> String {
         "The review of #{pr} at {head}, which has landed, has findings. The forge adaptor writes \
          the whole receipt on #{pr}.\n\nThis issue needs an author now. Land the change that \
          mends them, reviewed as any other, with this issue as its task: the two together stand \
-         for a clean receipt. Where there is nothing to mend, say why here and close this issue: \
-         the unit then asks for one more review, with these findings and the closing.\n\n\
+         for a clean receipt.\n\nWhere there is nothing to mend, say why here, take off the label \
+         that gives this issue to an author, and close it. Once `hgl-ai release status` says \
+         that it has to be opened again, open it: the unit then asks for one more review, with \
+         these findings and the closing.\n\n\
          From `{model}`:\n\n{fence}text\n{said}\n{fence}"
     )
 }
