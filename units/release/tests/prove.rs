@@ -976,6 +976,34 @@ async fn a_later_run_files_no_second_issue_for_a_landing() {
     assert_eq!(case.filed().len(), 3);
 }
 
+/// Nor where the first run went before it knew the number: the next one asks for the same issue.
+#[tokio::test]
+async fn an_issue_whose_number_was_lost_with_its_run_is_not_filed_again() {
+    for pr in [Some(4), None] {
+        let case = Case::new().await;
+        match pr {
+            Some(pr) => case.by_hand(pr).await,
+            None => case.bench.world.land("hgraph", "With no number", &[]),
+        };
+        case.bench.board.lock().unwrap().no_number = true;
+        case.prepare().await;
+        let first = case.filed();
+        assert_eq!(first.len(), 1, "{pr:?}");
+        case.bench
+            .change("hgraph", |run| {
+                run["state"] = json!("withdrawn");
+                run["ended_at"] = json!(utc_stamp(case.bench.now()));
+            })
+            .await;
+        case.bench.board.lock().unwrap().no_number = false;
+        case.bench.clock.advance(Duration::minutes(1));
+        case.bench.prepare("hgraph", "ask-2").await;
+        assert_eq!(case.filed(), first, "{pr:?}");
+        let text = case.status().await;
+        assert!(text.contains("Its issue is hgraph#800"), "{text}");
+    }
+}
+
 /// One from before the unit kept its rows: the lander said nothing of it here. The merge has
 /// the head, so a receipt can still name it.
 #[tokio::test]
@@ -1672,8 +1700,8 @@ async fn a_run_that_is_stopped_after_any_write_goes_on_and_does_nothing_twice() 
     };
     let (expected, writes) = whole(None).await;
     assert!(writes[..2].iter().all(|n| *n >= 5), "{writes:?}");
-    // The issue of the review, and then the landing.
-    assert_eq!(writes[2], 2);
+    // The issue of the review before and after it is filed, and then the landing.
+    assert_eq!(writes[2], 3);
     for (key, writes) in KEYS.into_iter().zip(writes) {
         for after in 0..writes {
             let (run, _) = whole(Some((key, after))).await;

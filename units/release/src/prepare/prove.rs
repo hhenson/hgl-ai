@@ -26,7 +26,7 @@ use crate::{
     list::{Cut, Entry, Next},
     proof::{self, Judged},
     redact::line,
-    reviews::{self, Closed, Review},
+    reviews::{self, Closed, Filing, Review},
     run::{Proof, ProofState, Run, State, StepState},
     sources::{Landing, wrong},
     waits::{self, Asked, Cause, Ended, How, Note, Waits},
@@ -728,7 +728,6 @@ impl Preparer {
         figures: &Figures,
         step: &mut &'static str,
     ) -> Result<()> {
-        let started = parse_stamp(&run.started_at).context("the run has no start")?;
         for at in 0..w.waits.causes.len() {
             let causes = w.waits.causes.iter();
             let open = |c: &&Cause| c.issue.is_some() && c.ended.is_none();
@@ -742,7 +741,7 @@ impl Preparer {
                 continue;
             }
             *step = m.step;
-            let asked = match &cause.asked {
+            let mut asked = match &cause.asked {
                 Some(asked) => asked.clone(),
                 None => {
                     let n = w.waits.filed.entry(m.key.clone()).or_default();
@@ -754,12 +753,22 @@ impl Preparer {
                     asked
                 }
             };
+            let mut first = run.started_at.clone();
+            if let Some((pr, commit)) = &m.landing {
+                let new = Filing {
+                    commit: commit.clone(),
+                    issue: asked,
+                    first,
+                };
+                let filing = reviews::filing(self.hub.as_ref(), &run.repo, *pr, new).await?;
+                (asked, first) = (filing.issue, filing.first);
+            }
             let issue = Issue {
                 key: asked.key,
                 repo: &run.repo,
                 title: asked.title,
                 body: asked.body,
-                first: started,
+                first: parse_stamp(&first).context("the run has no start")?,
             };
             let number = issue::file(self.hub.as_ref(), &issue, figures.ask_wait).await?;
             w.waits.causes[at].issue = Some(number);

@@ -385,6 +385,8 @@ pub struct Board {
     pub no_statuses: bool,
     /// No comment is answered with what came of it, while this holds.
     pub no_comments: bool,
+    /// An issue is filed and the reply is lost, while this holds.
+    pub no_number: bool,
     /// The labels that the repository does not have.
     pub no_label: Vec<String>,
 }
@@ -448,6 +450,9 @@ impl Unit for Adaptor {
         });
         if msg.env.v != 2 || issues[at] != msg.body {
             return Reply::refused("the key names another write");
+        }
+        if self.2.lock().unwrap().no_number {
+            return Reply::accepted();
         }
         Reply::value(json!({
             "op": "create_issue", "key": msg.body["key"], "number": 800 + at,

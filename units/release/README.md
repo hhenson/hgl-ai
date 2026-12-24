@@ -130,8 +130,9 @@ Once the needs are there, all three are looked at together, at each event and ev
 
 The hub keeps events for 14 days, so the unit keeps what it needs of them in documents of its
 own, which no other unit reads: `doc.release.landing.REPO.PR`, what a pull request landed as,
-the newest receipt of each head for each task, and the issue that asks for its review; and `doc.release.waits.REPO`, the causes of the run with
-their issues. The start of a run takes away the rows of what is out.
+the newest receipt of each head for each task, and the issue that asks for its review, from
+before it is filed; and `doc.release.waits.REPO`, the causes of the run with their issues. The
+start of a run takes away the rows of what is out.
 
 ### Settings
 
