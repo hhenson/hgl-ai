@@ -486,8 +486,29 @@ it has asked for nothing since, is answered with the new result too (#3847). The
 override's record (`evt.builder.override`) names those builds in `after.answers`,
 and in `after.again` the old ones that this builder could not answer: run `build
 again` for each.
+`override` alone lists the ways. Each takes `--thread ID`, the thread of the owner's
+direction, and `--id ID`, to ask again under the id of a request that got no answer.
 Build and tree overrides follow the saved owner. Use `--host HOST` for
 recipe activation and `override recipe` on a per-host installation.
+
+## Past a stall
+
+`build status ID` names in `way_out` the command that gets past the build's state.
+
+- `override end ID` ends a pending build as not run. That is also one that no job runs
+  any more, since its last write failed or a start could not settle it.
+- Any other builder ends a build of one that will not come back: one that is retired
+  (`builder retire --host HOST`) or, with one hub identity for each builder, one that is
+  no longer in the host file. Its sign of life must be too old. For a removed one name
+  the builder that is to act: `override end ID --host HOST`. `again` then places the
+  build anew, as it does one that such a builder had ended as not run.
+- A landed artifact that no builder has taken yet, such as a release that waits for its
+  packages, has no build record. `build list` and `build status` show it all the same,
+  and `override end` ends it. `again` places it anew.
+- A build of a former start that cannot be settled does not stop the start. A checkout
+  that cannot be freed is tried again every `waits.kept_retry`.
+
+## At task end
 
 At task end the builder runs `tree remove KEY --json`. If tree reports
 `not-on-forge`, the builder acknowledges the event and saves the pending

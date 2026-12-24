@@ -154,7 +154,9 @@ fn command(dir: &OwnedDir, settings: &Path, args: &[&str]) -> Command {
 #[tokio::test]
 async fn a_question_is_answered_once_and_its_seat_is_told() {
     let bridge_id = "bridge.host-a";
-    let who = ["owner", bridge_id, "rules", "console", "slack", "operator"];
+    let who = [
+        "owner", bridge_id, "rules", "release", "console", "slack", "operator",
+    ];
     let live = LaidOut::start(&layout(), &who).await;
     let dir = OwnedDir::new("owner").unwrap();
     let settings = host_file(&live, &dir);
@@ -255,6 +257,27 @@ async fn a_question_is_answered_once_and_its_seat_is_told() {
         .unwrap();
     bridge.publish(reply).await.unwrap();
     until(&mut record, |t| t["messages"][1]["sender"] == "seat-ctl").await;
+
+    // A release's question: the operator's yes leaves it open, and the page's is taken.
+    let path = "release/evt.release.question.v1.examples/ok/ask.json";
+    let mut asked = example(path, "release-1");
+    let r = "q-43460001";
+    asked.about.as_mut().unwrap().ask = Some(r.into());
+    let mut card = operator
+        .doc_watch(&format!("doc.owner.thread.{r}"))
+        .await
+        .unwrap();
+    let release = connect("release").await.unwrap();
+    release.publish(asked).await.unwrap();
+    until(&mut card, |t| t["state"] == "open").await;
+    let relayed = ["thread", "answer", r, "option", "yes"];
+    let refused = command(&relayed).output().unwrap();
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let yes = json!({ "id": r, "type": "answer", "choice": "option", "option": "yes",
+        "user": "github:o", "session": "ses-1" });
+    let yes = Draft::new("req.owner.answer", yes).v(2).id("yes-1");
+    assert_eq!(thread_of(&ask(&console, yes).await), r);
+    until(&mut card, |t| t["answer"]["option"] == "yes").await;
 
     // The operator's commands.
     let list = text(&command(&["thread", "list"]).output().unwrap());

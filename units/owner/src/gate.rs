@@ -631,6 +631,9 @@ async fn pass(hub: &dyn Hub, t: &Thread, s: &Proposed, rules: &Value) -> Result<
     }
     fits_the_hub(&body)?;
     let how = store::opened(hub, &t.id).await?;
+    if how.as_ref().is_some_and(|how| how.release.is_some()) {
+        return Err(refuse("no seat can answer in the question of a release").into());
+    }
     Ok(Passed {
         seat: Seat::Control { name: to.into() },
         message: message.into(),

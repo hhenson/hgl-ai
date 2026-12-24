@@ -443,6 +443,41 @@ async fn a_seat_that_was_asked_may_answer() {
     assert_eq!(last["sender"], "seat-arc");
 }
 
+/// The thread of a release stays its unit's: nothing of it is passed on, and no seat speaks
+/// in it.
+#[tokio::test]
+async fn no_question_of_a_release_is_passed_on() {
+    let mut gate = Gate::new().await;
+    let path = "release/evt.release.question.v1.examples/ok/ask.json";
+    let ask: Value = serde_json::from_str(&CONTRACTS[path]).unwrap();
+    let about = About {
+        repo: Some("demo".into()),
+        ask: Some(Q.into()),
+        ..About::default()
+    };
+    let draft = Draft::new("evt.release.question", ask["body"].clone());
+    let draft = draft.id("ask-1").about(about);
+    let release = gate.fleet.bus.connect("release");
+    release.publish(draft).await.unwrap();
+    assert_eq!(handled(&mut gate.up, "ask-1").await, Handled::Done);
+    let no = json!({ "id": Q, "type": "answer", "choice": "option", "option": "not_now" });
+    gate.fleet.said("r-no", no).await;
+
+    gate.thread = Q.into();
+    gate.proposes(pass("p-1", "seat-arc", "r-no")).await;
+    let p = gate.proposal("p-1").await;
+    assert!(why(&p).contains("question of a release"), "{p}");
+    let words = json!({ "type": "message", "text": "It is ready." });
+    let arc = Seat::Control {
+        name: "seat-arc".into(),
+    };
+    gate.fleet.seat_says(arc, Q, "m-1", words).await;
+    let Handled::Refused(why) = handled(&mut gate.up, "m-1").await else {
+        panic!("a seat speaks in the thread of a release")
+    };
+    assert!(why.contains("its unit alone speaks"), "{why}");
+}
+
 /// The unit is stopped with the note out and no word of it in the record: the seat is heard.
 #[tokio::test]
 async fn an_answer_is_heard_before_the_pass_is_done() {
@@ -552,7 +587,11 @@ async fn a_tap_proves_the_owner() {
     }
     let none = json!({});
     let slack = json!({ "session": "ses-1" });
-    let refused = gate.taps("slack", "t-1", "accept", "p-1", slack).await;
+    let refused = gate.taps("slack", "t-0", "accept", "p-1", slack).await;
+    assert!(refusal(&refused).contains("only the page has a session"));
+    let refused = gate
+        .taps("slack", "t-1", "accept", "p-1", none.clone())
+        .await;
     assert!(refusal(&refused).contains("not from slack"));
     let refused = gate
         .taps("console", "t-2", "accept", "p-1", none.clone())

@@ -6,7 +6,7 @@ recorded on it once, and its seat gets the answer as a note. Conversations too.
 - Provides `doc.owner.thread.v1` (its `proposals` too), `evt.owner.answer.v1`, `evt.owner.said.v1`,
   `evt.owner.decided.v1`, `req.owner.answer.v1` and `.v2`, `req.owner.find.v1` with its result
   `find-result.v1`, `req.owner.import.v1`, the notes `note.answer.v1` and `note.said.v1`, the kit's `health`, and `override.owner.v1` with the way `close`.
-- Consumes `evt.roles.question.v1`, `evt.bridge.note.v1` (what became of its notes),
+- Consumes `evt.roles.question.v1`, `evt.release.question.v1`, `evt.bridge.note.v1` (what became of its notes),
   `evt.rules.changed.v1` (one that names a thread), `doc.rules.v2` (the control seats that a
   conversation can go to, and the deputy's menu of models), `doc.state.day.v1` (the lines of the day, for the search), `evt.roles.proposed.v1` and
   `doc.state.task.v1` (the gate), and its own first two events. It sends `req.forge.write.v2`.
@@ -46,11 +46,32 @@ message, request, health check or start. The health check `inputs` names what is
 - The operator's request must say `relayed`, and a face's must not. The record, the event and
   the note say it too.
 
+## The question of a release
+
+`evt.release.question` becomes a thread as a seat's question does (`src/release.rs`,
+hgl-ai#4346). Its `seat` is `release`. Its `context` is made from the parts of the release,
+with what is missing first, and a `context` of the question's own comes after them.
+
+- **A yes is taken from the console alone, with `session`,** the name of a session that a passkey
+  opened (`req.owner.answer.v2`). From Slack, relayed, or from a page that gives no session it is
+  refused and the question stays open. `not_now`, a reject and the owner's own words are taken
+  from anywhere.
+- **`evt.owner.answer` has the `session`** of any answer from the page that gives one. One that
+  Slack or the operator sends is refused. In v1 the field means nothing.
+- **No note goes out:** unit release reads the event. So a message of the owner in the thread is
+  refused, and no seat speaks in it.
+- **One thread is one version and one commit.** The same asked again changes nothing; another
+  under the same id is refused, and so is any once the question is withdrawn or closed.
+- **The limit:** the hub and this unit run in the hub's login, and a yes is not signed. A program
+  in that login could forge one.
+
+`accept`, `decline` and `act` of v2 are refused until hgl-ai#3969 and hgl-ai#3974.
+
 ## What a thread records for search
 
-- **`projects`:** the repositories of the thread's issue, of each change and of each link of a
-  message, where they are written `repo#n`. None goes again. At its start the unit gives them
-  to each thread that lacks them.
+- **`projects`:** the repositories of the thread's issue, or of the release that it asks about,
+  of each change and of each link of a message, where they are written `repo#n`. None goes
+  again. At its start the unit gives them to each thread that lacks them.
 - **`via`,** on the owner's messages, from the sender that the hub proved: console is `page`,
   slack is `slack`, the operator is `terminal`.
 - **`decisions`:** an answer makes one by itself, `by: owner`: the question's title with the
@@ -80,6 +101,7 @@ does it as the act's row in `powers` of the rules says. Design: page 9, "What it
   has its own row.
 - **`pass` and `decision`** rest on a message of the owner in that thread; with any other they are
   refused in both columns. The note has that message whole, and the deputy's sentence apart.
+  Nothing is passed on from the question of a release, in which no seat speaks.
 - **A tap** (`accept`, `decline` of `req.owner.answer.v2`): `accept` from the page with a passkey
   session, or relayed by the operator. The row is read again: one that says never by then refuses.
 - **The ends:** `done`, `declined`, `refused` with its reason, `replaced` (not by one that is
@@ -222,7 +244,7 @@ events for 14 days only, and `thread show` puts it together again.
 
 | Document | Holds |
 | --- | --- |
-| `doc.owner.opened.<thread>` | The seat by its parts, whether it is the deputy, the task, and the question whole; of a thread of v2 the digest of what came in |
+| `doc.owner.opened.<thread>` | The seat by its parts, whether it is the deputy, the task, the version and commit of a release, and the question whole; of a thread of v2 the digest of what came in |
 | `doc.owner.whole.<thread>.<message id>` | A message that the record shortened or dropped |
 | `doc.owner.answered.<thread>` | An answer that the record shortened |
 | `doc.owner.decision.<thread>.<decision>` | A decision that the record dropped, and the revision that had it |

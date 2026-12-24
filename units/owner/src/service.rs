@@ -25,7 +25,7 @@ use crate::{
     model::OPERATOR,
     schema,
     settings::Live,
-    store::{self, ANSWER, Error, Outcome, SAID, Taken},
+    store::{self, ANSWER, Error, Outcome, RELEASE_QUESTION, SAID, Taken},
     way::CLOSE,
 };
 
@@ -36,7 +36,15 @@ const NOTE: &str = "evt.bridge.note";
 const RULES_CHANGED: &str = "evt.rules.changed";
 /// What the deputy wants done.
 const PROPOSED: &str = "evt.roles.proposed";
-const READ: [&str; 6] = [QUESTION, ANSWER, SAID, NOTE, RULES_CHANGED, PROPOSED];
+const READ: [&str; 7] = [
+    QUESTION,
+    RELEASE_QUESTION,
+    ANSWER,
+    SAID,
+    NOTE,
+    RULES_CHANGED,
+    PROPOSED,
+];
 const INPUT: &str = "req.owner.answer";
 const FIND: &str = "req.owner.find";
 const IMPORT: &str = "req.owner.import";
@@ -218,7 +226,7 @@ impl Unit for Owner {
         }
         let limits = self.live.refresh().limits();
         let done = match kind {
-            QUESTION => store::question(hub, msg, &limits).await,
+            QUESTION | RELEASE_QUESTION => store::question(hub, msg, &limits).await,
             NOTE => store::ended(hub, msg).await,
             RULES_CHANGED => store::rules_changed(hub, msg, &limits).await,
             PROPOSED => {
@@ -241,14 +249,13 @@ impl Unit for Owner {
         if ![INPUT, FIND, IMPORT].contains(&kind) {
             return Reply::refused(format!("{kind} is not a request of this unit"));
         }
-        // The owner's input alone has a second version.
-        let v = msg.env.v;
-        let read = v == 1 || (v == 2 && kind == INPUT);
-        if !read || !schema::accepts(&format!("{kind}.v{v}"), &msg.body) {
-            return Reply::refused(format!("not a {kind} that is read here (v{v})"));
-        }
-        if msg.body["type"] == "act" && kind == INPUT {
-            return Reply::refused("the plain button of a page is not taken here yet");
+        // v2 of the owner's words has the page's session. v1 stays while a face sends it.
+        let v = match msg.env.v {
+            2 if kind == INPUT => 2,
+            _ => 1,
+        };
+        if msg.env.v != v || !schema::accepts(&format!("{kind}.v{v}"), &msg.body) {
+            return Reply::refused(format!("not {kind}.v{v}"));
         }
         let hub = &self.noted(ctx);
         if kind == FIND {

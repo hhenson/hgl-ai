@@ -25,10 +25,15 @@ use serde_json::{Value, json};
 mod inputs;
 use inputs::CONTRACTS;
 
-const UNITS: [&str; 8] = [
-    "common", "owner", "roles", "rules", "bridge", "state", "forge", "usage",
+const UNITS: [&str; 9] = [
+    "common", "owner", "roles", "release", "rules", "bridge", "state", "forge", "usage",
 ];
 const WITHDRAW: &str = "roles/evt.roles.question.v1.examples/ok/withdraw.json";
+/// Both units' examples open one thread, and both versions' answer it: each has a run.
+const ROLES_ASK: &str = "roles/evt.roles.question.v1.examples/ok/";
+const RELEASE_ASKS: &str = "release/evt.release.question.v1.examples/ok/";
+const V1: &str = "owner/req.owner.answer.v1.examples/ok/";
+const V2: &str = "owner/req.owner.answer.v2.examples/ok/";
 /// It goes on with a search: `after` is what this unit gave, and no example gives it. The unit
 /// tests go on with a search.
 const NEXT: &str = "owner/req.owner.find.v1.examples/ok/decisions-next.json";
@@ -45,17 +50,19 @@ const LATER: [&str; 5] = [
 ];
 
 fn is_later(name: &str) -> bool {
-    let example = name.strip_prefix("owner/req.owner.answer.v2.examples/ok/");
+    let example = name.strip_prefix(V2);
     let example = example.and_then(|name| name.strip_suffix(".json"));
     example.is_some_and(|name| LATER.contains(&name))
 }
 
-/// The kit's player reads a directory: the contracts and the unit's manifest in one.
+/// The kit's player reads a directory: the contracts and the unit's manifest in one, less
+/// the files whose names begin as one of `without`.
 fn staged(without: &[&str], unit: &str) -> OwnedDir {
     let dir = OwnedDir::new("owner-contracts").unwrap();
     for (name, text) in CONTRACTS.iter() {
         let owner = name.split('/').next().unwrap();
-        if !UNITS.contains(&owner) || without.contains(&name.as_str()) || is_later(name) {
+        let left_out = without.iter().any(|start| name.starts_with(start));
+        if !UNITS.contains(&owner) || left_out || is_later(name) {
             continue;
         }
         let path = dir.path().join("contracts").join(name);
@@ -129,6 +136,7 @@ async fn seed(hub: &dyn Hub) {
             about: None,
             ask: None,
             import: None,
+            release: None,
         };
         let opened = serde_json::to_value(opened).unwrap();
         for (name, value) in [("opened", opened), ("thread", record)] {
@@ -173,22 +181,31 @@ async fn play(dir: &OwnedDir) {
 /// and every event is played before the requests: so it has a run of its own.
 #[tokio::test]
 async fn the_owners_words() {
-    // Each version answers the same question, so each has a run of its own.
-    for other in ["v1", "v2"] {
-        let unit = include_str!("../unit.toml");
-        let without = unit.replace(&format!("\"req.owner.answer.{other}\","), "");
-        assert_ne!(without, unit);
-        play(&staged(&[WITHDRAW, NEXT], &without)).await;
+    for other in [V1, V2] {
+        let without = [WITHDRAW, NEXT, RELEASE_ASKS, other];
+        play(&staged(&without, include_str!("../unit.toml"))).await;
     }
+}
+
+/// The unit's manifest without its requests.
+fn events_alone() -> String {
+    let mut unit = include_str!("../unit.toml").to_owned();
+    for id in ["answer.v1", "answer.v2", "find.v1", "import.v1"] {
+        let request = format!("\"req.owner.{id}\",");
+        assert!(unit.contains(&request), "{request}");
+        unit = unit.replace(&request, "");
+    }
+    unit
 }
 
 #[tokio::test]
 async fn the_agents_words() {
-    let requests = "\"req.owner.answer.v1\", \"req.owner.answer.v2\", \"req.owner.find.v1\",";
-    let unit = include_str!("../unit.toml").replace(requests, "");
-    let unit = unit.replace("\"req.owner.import.v1\",", "");
-    assert_ne!(unit, include_str!("../unit.toml"));
-    play(&staged(&[], &unit)).await;
+    play(&staged(&[RELEASE_ASKS], &events_alone())).await;
+}
+
+#[tokio::test]
+async fn the_release_units_words() {
+    play(&staged(&[ROLES_ASK], &events_alone())).await;
 }
 
 #[test]
