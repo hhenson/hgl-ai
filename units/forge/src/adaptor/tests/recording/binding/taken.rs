@@ -456,3 +456,101 @@ async fn a_scope_added_to_the_file_is_used_with_no_restart() {
         "{detail}"
     );
 }
+
+/// As [`ready`], from this role at this worker seat of task 12.
+fn sent_by(ingress: &Ingress, id: &str, role: &str, seat: &str) -> Message {
+    let mut msg = ready(ingress, id, 12, BRANCH, "host-a");
+    msg.env.role = Some(role.into());
+    msg.env.seat_parts = Some(seat_of(seat).into());
+    msg
+}
+
+fn seat_of(role: &str) -> Seat {
+    Seat::Worker {
+        role: role.into(),
+        repo: "demo".into(),
+        issue: 12,
+    }
+}
+
+/// The bridge binds the task's pin updater, which has no login.
+async fn bind_pin(bus: &MemoryHub) {
+    let seat = seat_of("pin");
+    let key = format!("doc.bridge.seat.{}", seat.key().unwrap());
+    let doc = json!({"seat":seat,"bindings":[{"number":1,"host":"host-a"}]});
+    let bridge = bus.connect("bridge.host-a");
+    bridge.doc_create(&key, doc).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pin_updaters_ready_is_taken_by_its_own_binding() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let ingress = start(&bus, &state);
+    let hub = ingress.hub.as_ref();
+    // The implementor's binding on this host does not speak for it.
+    let early = sent_by(&ingress, "early", "pin-updater", "pin");
+    let why = refused(ready::handle(&ingress, hub, &early).await);
+    assert!(why.contains("pin-demo#12 has no binding"), "{why}");
+    bind_pin(&bus).await;
+    // Nor does that one's end stop it.
+    record(&bus, |doc| doc["cleared"] = json!(true)).await;
+    let msg = sent_by(&ingress, "pin", "pin-updater", "pin");
+    assert_eq!(ready::handle(&ingress, hub, &msg).await, Handled::Done);
+    assert_eq!(state.lock().unwrap().posts, 1);
+    let implementor = ready(&ingress, "impl", 12, BRANCH, "host-a");
+    let why = refused(ready::handle(&ingress, hub, &implementor).await);
+    assert!(why.contains("impl-demo#12 was cleared"), "{why}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_role_and_a_seat_that_do_not_belong_together_are_refused() {
+    for (role, seat, reason) in [
+        ("pin-updater", "impl", "do not name pin-demo#12"),
+        ("implementor", "pin", "do not name impl-demo#12"),
+        (
+            "reviewer",
+            "pin",
+            "not from an implementor or a pin updater",
+        ),
+    ] {
+        let (bus, _) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge::default()));
+        let ingress = start(&bus, &state);
+        bind_pin(&bus).await;
+        let msg = sent_by(&ingress, "mixed", role, seat);
+        let why = refused(ready::handle(&ingress, ingress.hub.as_ref(), &msg).await);
+        assert!(why.contains(reason), "{role} at {seat}: {why}");
+        assert_eq!(state.lock().unwrap().posts, 0);
+        assert_eq!(refused::events(&bus)[0].body["cause"], "unbound");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_ready_keeps_the_worker_that_sent_it() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let ingress = start(&bus, &state);
+    bind_pin(&bus).await;
+    for (id, role, seat) in [
+        ("pin", "pin-updater", "pin"),
+        ("impl", "implementor", "impl"),
+    ] {
+        let away = FailReads::new(ingress.hub.clone());
+        let key = format!("doc.bridge.seat.worker.{seat}.demo.12");
+        away.reads.lock().unwrap().push_back(key);
+        let msg = sent_by(&ingress, id, role, seat);
+        assert_eq!(ready::handle(&ingress, &away, &msg).await, Handled::Done);
+    }
+    let mut slots = ingress.hub.doc_keys("doc.forge.retry.").await.unwrap();
+    slots.sort();
+    let mut kept = Vec::new();
+    for slot in &slots {
+        let work = ingress.hub.doc_get(slot).await.unwrap().unwrap().value;
+        kept.push((work["id"].clone(), work["worker"].clone()));
+    }
+    assert_eq!(
+        kept,
+        [(json!("pin"), json!("pin")), (json!("impl"), json!("impl"))]
+    );
+}

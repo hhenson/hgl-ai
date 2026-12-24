@@ -11,12 +11,14 @@ use inputs::CONTRACTS;
 fn staged() -> OwnedDir {
     let dir = OwnedDir::new("rules-contracts").unwrap();
     for (name, text) in CONTRACTS.iter() {
-        // The owner's unit is no asker yet: hgl-ai#3965.
-        if *name == "rules/req.rules.set.v1.examples/ok/tapped.json" {
-            continue;
-        }
         let path = dir.path().join("contracts").join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // An example is never changed, and three name the owner's channel of before
+        // hgl-ai#3965. Unit owner has its place.
+        let text = match name.starts_with("rules/req.rules.set.v1.examples/ok/") {
+            true => text.replace(r#""sender": "console""#, r#""sender": "owner""#),
+            false => text.clone(),
+        };
         fs::write(path, text).unwrap();
     }
     fs::write(dir.path().join("unit.toml"), include_str!("../unit.toml")).unwrap();

@@ -20,6 +20,9 @@ Webhook, Ready and review thread slices of #2392. Copied from v2 at
   puts them together
 - `crates/forge/src/forge/http`, its tests, `private_text.rs` and
   `origin_of` from `crates/forge/src/exec.rs`
+- the comment, the labels and the new issue of `forgejo/write.rs`, the dependencies of
+  `forgejo.rs`, and their cases from `crates/forge/src/forge/write/conformance.rs`
+  (read at `69b82d40`)
 - `crates/proto/src/events/forge.rs` and the merge fields in `events.rs`
 
 Run `hgl-ai-forge` with the kit's host file. Set `[forge.hub]` to the
@@ -28,6 +31,24 @@ v3 URL and credential for identity `forge`. In `[forge]` set the webhook
 `token_file`, `owner`, `repositories` (bare names), `main_branch` and
 `review_bot`. Use a separate v3 hook, private signing key and private API
 token. By default no Ready can write to the forge.
+
+## A repository that v3 only follows
+
+Set `landing_settings` in `[forge]` to the absolute path of the root-owned landing settings
+(`file.lander.landing.v1`). The adaptor reads one line of it: `followed = true` under
+`[github.gate.<repo>]`. Absent or false is served.
+
+In a followed repository another lander lands, so no event's record is written there, also
+if it has a `[[forge.ready]]` row: no pull request, tier label, landing, review receipt,
+decision or answer. A Ready is refused. What was saved before the line and not written yet
+is settled without a write; a queued Ready waits for the line to go, or for a skip. Its
+webhooks are published as any other's. One write stays: a `req.forge.write` that opens an
+issue.
+
+The file is read again at each use, so a change of the line needs no restart. If it cannot
+be read, the adaptor does not start; later the last good lines stay in force. The health
+check `followed` names the repositories and says what is wrong, also that
+`landing_settings` is not set: then every repository counts as served.
 
 ## Ready
 
@@ -69,14 +90,15 @@ A file that is not valid leaves the last good ones in force, and the health chec
 `ready` says why. The other settings of `[forge]`, also `repositories` and
 `main_branch`, are read at the start only.
 
-**The worker.** A Ready names its task's `impl` worker in `seat_parts`. The adaptor
-reads `doc.bridge.seat.<worker>` at each attempt. The Ready is taken if the worker
-is not cleared and a binding that is not void names the host whose bridge sent it.
-An earlier binding counts once a finished turn has proven it: a Ready can wait while
-its task moves to another host, and the check of the live head decides whether it is
-current. The bridge voids an unproven one at a move, and its Ready is refused. A
-repeat of a published Ready is done and never refused, whatever has changed since:
-the settings, or its worker was cleared.
+**The worker.** A Ready names its task's worker in `seat_parts`: `impl` from the
+role `implementor`, `pin` from the role `pin-updater`. All else is the same for both.
+The adaptor reads `doc.bridge.seat.<worker>` at each attempt. The Ready is taken if
+the worker is not cleared and a binding that is not void names the host whose bridge
+sent it. An earlier binding counts once a finished turn has proven it: a Ready can
+wait while its task moves to another host, and the check of the live head decides
+whether it is current. The bridge voids an unproven one at a move, and its Ready is
+refused. A repeat of a published Ready is done and never refused, whatever has changed
+since: the settings, or its worker was cleared.
 
 **The branch** is the Ready's, which roles checked on the forge. A Ready without one
 takes the branch of the task's saved claim. The main branch and a branch that
@@ -113,8 +135,8 @@ changed paths from the unique merge base. A comparison with inconsistent
 tree pages, incompatible Git modes or an oversized encoded snapshot is
 refused before creation. An HTTP 200 that is not the answer asked for,
 such as a proxy's error page, a truncated body or a missing count, proves
-nothing and is retried. The v2 branch cases use all states here because
-even a closed PR spends the branch. The comparison cases cover range
+nothing and is retried. A PR of the branch in any state counts, because
+even a closed one spends the branch. The comparison cases cover range
 parents and recursive trees. Merge commit verification, statuses
 and root-only reads are outside this slice.
 
@@ -132,7 +154,7 @@ replies and server or gateway failures that may follow creation.
 The adaptor saves any returned number before the next read. After a lost
 reply or restart, it reconciles by branch, writer, marker, any saved
 number and current PR fields. The start finds one that closed meanwhile the
-same way, and publishes its closure. An empty list cannot rule out an in-flight
+same way, and publishes its closure. No answer can rule out an in-flight
 write. A crash before sending or before recording a rejection requires
 operator proof of non-creation to reset the claim. Keep the marker until
 the binding is confirmed. Never reuse a task branch. A push updates
@@ -182,7 +204,7 @@ documents to the kit. Publication retries release the PR
 lock during backoff so other deliveries for that PR can receive HTTP 423.
 The adaptor reads the item of such a delivery again once the unskip has
 finished, once for any number of them. The read supplies the item's
-state, not a comment or a push ID that the delivery carried.
+state and its existing comments, not a push ID that the delivery carried.
 During startup, an unfinished unskip or a provider read failure for an
 individual open item defers that item while the workers start. The
 adaptor waits for any required completion receipt and rereads current
@@ -220,11 +242,21 @@ PR. The rows of the newest page are read again, since a row can appear
 late. If the read limit comes before the saved place, the timeline must
 show no closure since then and no push that the feed rows do not explain.
 A PR that was bound before this place was saved needs one full read.
+Rows that arrive during a read do not end it. A read with no saved place ends
+at the PR's creation if the PR's own row is missing, and at the creation of its
+task if the branch has no earlier row. A task's branch must not be older.
+
+Ready asks the forge for the PR by base and branch, which also finds a closed
+one. If that finds none, it reads the PR by its saved number. The forge names only
+one, so Ready also reads the list, newest first, for a second PR or one to another
+base. It ends at the saved number or, without one, at the task's own number. So it
+reads one page for each 50 PRs made since then, whatever the repository's age. A
+PR made during the read does not end it (#4211).
 
 Both histories can lag the live branch. Tracking starts on the claimed
 branch even if a scan or hook published the opening before the first
 binding. Until the PR is verified, Ready saves exact task branch tips
-on the create claim before listing PRs, even if the create reply supplied
+on the create claim before looking for the PR, even if the create reply supplied
 a number. A create response with identical head and base establishes
 an empty opening. Forgejo can record the corresponding branch action
 after creation without an opening timeline row. The adaptor checks
@@ -240,7 +272,7 @@ Any other first push defers.
 
 Forgejo leaves out of the feed, without an error, the rows of an account whose
 activity the adaptor's user may not see: one that is `private` or hides its
-activity (#3657). If the feed was read to its end and has no push of the branch,
+activity (#3657). If the feed has no push of the branch, back to the start of its task,
 the Ready waits and its reason says this. Set the account to `limited`, or let it
 show its activity. The Ready then goes on by itself. `install landing` names such
 accounts beforehand.
@@ -379,7 +411,12 @@ states `base_changed` as false, and the comparison stands. After a change of the
 the task waits for a new Ready.
 
 - The pull request ends as closed, not as merged: the adaptor's user may not merge.
-  One that the forge already shows as merged gets no comment.
+  One that the forge already shows as merged gets no comment, unless it landed by an
+  override.
+- For a landing by an override (`mark: override`) the comment says so, with who asked, each
+  prerequisite that did not hold and the reason (#4329). These texts stand in a code block,
+  masked and cut as those of a [review receipt](#review-receipt). The reason is last, so a
+  cut takes none of the rest.
 - The landing is saved in `doc.forge.landed.*` first, and one worker does the rest.
   A repeat finds the comment by its marker and the author, and closes only what is
   open. Once all is done nothing is closed again, so what a person opens later stays
@@ -422,6 +459,156 @@ retry_s = 30   # the wait after a comment or closure that could not be made
 ```
 
 It works like `[forge.risk]` below. The health check `landed` shows it.
+
+## The owner's decisions and answers
+
+Each `evt.owner.decided` and `evt.owner.answer` becomes one comment on the issue that it
+states (#3968): a decision's `issue`, an answer's `about`. One that states none goes to
+`deputy.decisions_issue` of `doc.rules.rules`. The adaptor chooses none itself.
+
+- The comment has the thread's title and link, for an answer the question and the option,
+  and the owner's own words. The line of a decision stands apart, with who wrote it. If
+  that is not `owner`, it is marked as not yet confirmed by the owner.
+- A correction and a strike are a new comment with the decision's id. It goes also to the
+  issue in `was_issue`, and to the one that has the decision's last comment
+  (`doc.forge.decided.*`), if that is another: the event does not say that a decision had
+  no issue before.
+- An answer makes a decision too, and its comment has that id. The event does not state
+  it, so it is read from `decisions` in the thread's record when the event comes. If it is
+  not there, the comment has no id, and a later correction does not find the comment.
+- Every text of somebody is in a code block that nothing in it can end. So a `@name`
+  notifies nobody, and `closes #n` closes and refers to nothing. Known secrets and home
+  paths are masked first (`src/redact.rs`, as in the other units), then a long text is cut at
+  `quoted` characters, with a link to the whole.
+- The event is saved in `doc.forge.recorded.*` first, and one worker does the rest. A
+  repeat finds the comment by its marker and the author. The issues are fixed right
+  before the first comment, so a change of the rules in between makes no second one.
+  Until the issue of the rules can be written, nothing of the event is.
+- For each issue the comments are in the hub's order. An event that has several issues is
+  written on each that can be, and stays owed for the others. It holds only the later ones
+  of those issues and of its decision. So the correction of a decision whose own issue can
+  never be written waits until that decision is skipped.
+- At the start it reads the events that EVT got since the last one that it saved or the
+  last start (`doc.forge.decisions`, `doc.forge.answers`), as for a landing. The first
+  start reads all of EVT, so it also writes the answers of the last days that a seat has
+  posted by hand.
+- Nothing is written where the repository has no `[[forge.ready]]` row.
+
+What is not written yet is owed: without an issue and the rule, without a row, or while
+the forge or the hub is away. The health check `decided` names the first with the event's
+ID and the reason, and it is tried again. `override forge skip` for that ID ends it, once a
+try has failed and the hub has settled the delivery. `unskip` writes it then and there.
+If a later event of the same decision is written already, the comment says that that one
+holds, and where it is.
+
+```toml
+[forge.decided]
+retry_s = 30    # the wait after a comment that could not be written
+quoted = 4000   # the most characters of one text; at most 20000
+console_url = "https://console.example"  # no default; the link is <console_url>/t/<thread>
+```
+
+It works like `[forge.risk]` below. Without `console_url` a comment names the thread and
+has no link, and the health check warns.
+
+## Writes on request
+
+`req.forge.write` (v1 and v2) makes one write that records no event: a new issue, a
+comment, a label added, taken off or renamed, and in v2 a dependency set or removed.
+The answer is `done` with `forge-write-result.v1` once the write was read back, or
+`refused`. There is no `accepted` before it.
+
+**Who.** The sender is the one that the hub proved, checked before the key is looked up.
+
+- A bridge, release and the operator may ask for all but the dependencies, which are the
+  operator's alone.
+- Owner has three: a new issue without `ready` and `priority`, a comment, and `priority`
+  set or taken off.
+- What lowers a risk names the owner's `thread`: to add `risk:low`, or to take off
+  `risk:sensitive`, `risk-high` or a `tier-N`. A new issue and a renaming have no field for
+  a thread, so there it is refused. The adaptor checks that a thread is named, and does
+  not read it.
+
+**Where.** The repository needs a `[[forge.ready]]` row, whose `writer_id` must be the
+account of the token. Without a row, or in a repository that v3 only follows, only a new
+issue is written.
+
+**The key** is bound by its first request to the sender, the op and the whole body, in
+`doc.forge.write.*`. It stays bound: that document is never removed. The same again is the
+same write, under any request id. Anything else under the key is refused.
+
+**Once.** A new issue and a comment end with the line `<!-- hgl-ai-key:KEY -->`. They are
+found again by that last line and the account, a new issue among those updated since its
+`first_attempt`. A change of a label or a dependency is found by the state of the issue
+and, if somebody changed it back since, by the account's own row in the timeline, which is
+read whole (`page=0`). So a repeat does not undo what came later. A dependency's answer
+always has the state of now.
+
+If the forge gave no answer, or one that can follow a write (a 5xx), the adaptor looks
+again every `retry_s`. Only after `settle_s` without a trace does it make the write
+again. A write that the forge said it made is never made again. A request ends with its
+`until`. It is then refused with the reason, and the same key asked again goes on from
+there.
+
+**Order.** The writes on one issue go one after another, in the order of the requests.
+While one waits for the forge, those behind it wait too, and no others: each new issue
+stands alone, and so do the renamings in one repository. The health check `write` names
+one that waits.
+
+**Text.** Titles and bodies are masked by the shared rule (`src/redact.rs`) before they
+are sent. A key that looks like a secret stands in the marker as its digest.
+
+A comment that the account may not make (HTTP 401, 403, 404 or 423) is `done` with
+`declined`, as in v2. A new issue that the forge made without its labels is refused, with
+its number, also where the answer was lost: it leaves them out without an error if the token
+may not set them.
+
+A dependency is refused if the other issue is known to wait on this one already. Where the
+forge has no list of the other issue's waits, as with dependencies turned off in its
+repository, the write is sent and the forge judges it. To take a label off is
+refused if the repository has another label whose name is that label's ID: the forge would
+take that one.
+
+```toml
+[forge.write]
+retry_s = 5     # the wait before the forge is looked at again
+settle_s = 120  # so long a write with no answer can still arrive; at least 60
+limit_s = 300   # the time of a request that names no `until`
+```
+
+It works like `[forge.risk]` below. The health check `write` shows it.
+
+## Review receipt
+
+The text of each review's receipt (`evt.roles.receipt`) stands in one comment on its pull
+request (#3767): the verdict, the head and main, the reviewer with its model, the evidence,
+the limitations, the rules of the findings and the disputes. Credentials and home paths are
+masked (`src/redact.rs`, as in the other units). What the reviewer wrote is in a code block,
+so it mentions nobody and refers to no issue, and the risk evidence below does not look for
+closing issues there. After 60000 characters it is cut, and the comment says so.
+
+- The comment is saved in `doc.forge.receipt.*` first, by the event's ID, and one worker
+  writes it. A repeat finds it by its marker and the author. Once it is settled it is not
+  written again, also if a person deletes it.
+- It is written on a closed pull request too, and after the head has moved: it names the head
+  of the review.
+- The first start with this leaves out the receipts from before it, also those that the
+  consumer still gives: a new one gives all that EVT holds, and an old one what came while the
+  program was changed. Each later start reads on from the last receipt that was saved or the
+  last start, whichever is later. `doc.forge.receipts` has both places.
+- Nothing is written where the repository has no `[[forge.ready]]` row. The receipt of a
+  batch, which only v2 made, and an architect's sign-off get no comment.
+- As any comment does, it makes the lander ask for the risk evidence again.
+
+While a comment could not be written, the health check `receipt` names the pull request and
+the reason, and it is tried again. Other events do not wait.
+
+```toml
+[forge.receipt]
+retry_s = 30   # the wait after a comment that could not be written
+```
+
+It works like `[forge.risk]` below. The health check `receipt` shows it.
 
 ## Risk evidence
 
@@ -495,10 +682,12 @@ partial reads, discarded attempts and restarts:
 
 Forgejo leaves a `null` row in a timeline where a comment that named the
 issue was deleted (#3455). It does so too for a record that it fails to load,
-also one of a label. A `null` row is passed over only if a second read has it
-in the same place, and `last` is then the greatest ID of the other rows, or a
-greater one read before. If the second read differs or fails, the history is
-unknown and gives no `last`. One lost label record clears nothing wrongly.
+also one of a label or a closing reference. A `null` row is passed over only if
+a second read has it in the same place, and `last` is then the greatest ID of
+the other rows, or a greater one read before. If the second read differs or
+fails, the history is unknown and gives no `last`. In a timeline that is read
+for the closing set, that set is unknown. One lost label record clears nothing
+wrongly.
 Either the labels and the history disagree, and the transitions are unknown,
 or the label itself or its latest record still shows the truth. The risk that
 remains: a label can count as cleared by the owner when it is not, only where
@@ -623,6 +812,11 @@ comes first and refuses both refs, or follows both.
   another identity, so older attempts stay refused. While a push has not
   recorded how it ended, a ref that has not moved is refused too: the push may
   have landed and a backup come back.
+- **Two pushes at once:** Git may run the hooks of a push even for a ref that it
+  refused to that push, because another push moved or locked it. So `prepared`
+  takes a move only if the ref is at the push's old value and Git's lock file has
+  its new one. Otherwise, and while another push that passed its check still runs,
+  the push is refused with "Try again" and the record stays as it was (#4292).
 - **A push with no recorded end:** Git's `committed` or `aborted` hook records the
   end. If the push was killed first, the process that keeps a landing's locks
   looks at both refs. It records a landing if both are where the push would put
@@ -637,7 +831,20 @@ comes first and refuses both refs, or follows both.
      landing may be missing: recover it first, or accept its loss.
   3. If only one of the two refs moved, decide which state of `main` is right.
   4. Run `renew N`. It takes the refs as they are now, and every older attempt is
-     void. The lander then asks for the new identity.
+     void. The lander then asks for the new identity. If its last attempt is over,
+     nothing more is needed. If that attempt is not over (saved as `dispatched`, or as
+     `landed` with the landing not yet stated), it holds up every other until the operator
+     [sets it aside](../lander/README.md#an-attempt-that-holds-up-the-others).
+     First see that the forge's address leads to this repository and not to a copy.
+     Line 1 of each waiting ask has the command with its values:
+
+     ```
+     hgl-ai land override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID \
+       --attempt NONCE --was OLD_ID --receiver NEW_ID --reason TEXT
+     ```
+
+     The answer is a refusal that says whether `main` holds the landing. Then run it
+     again with `--outcome landed` or `--outcome missed` added.
 - **Renewal:** `renew N` and the check of an attempt take turns. An attempt that
   the hook has not accepted yet is then refused, because it names the old
   identity. One that it has accepted can still commit, and Git cannot be told
@@ -761,6 +968,64 @@ Limits:
 - A repository without the hook stores a question's ref and gives no answer. The
   lander must then refuse it.
 
+## Search in the issues
+
+`req.forge.find` finds issues and pull requests by their titles, texts and comments
+(hgl-ai#3982; `src/adaptor/find.rs`). The adaptor reads them from the forge into a copy of its
+own and answers from that. The words are compared as unit **owner** compares them
+(`src/text.rs`): each must be there, in any order, also inside a longer word; quotes make a
+phrase; case, accents and line breaks do not count. The newest change stands first.
+
+```
+hgl-ai issues find WORDS... [--repo R] [--open] [--from D] [--to D] [--limit N] [--after NEXT] [--json]
+```
+
+The command connects with `[hub]` of the host file, and in a seat's turn by the turn's relay.
+The bridge must let the role send `req.forge.find` for that.
+
+- **The copy** is one file for each item, private to the adaptor's user. The folded text is
+  also held in memory; a hit's sentence is read from the file. Delete the directory, and it is
+  filled again: at the next event, search hit or full read, or at a start.
+- **Filling:** a full read lists every item and reads those that differ from the copy, so one
+  that was cut short goes on where it was. It runs at each start and every `every_s`.
+- **Between full reads** each signed webhook that names an item has it read again, before the
+  full read goes on, also one that gives no event.
+  What no webhook told, also an edited or deleted comment, is found by the next full read.
+- **It gives way:** one request at a time, `pace_ms` apart, and only while no other request of
+  the adaptor is under way.
+- **`as_of`** is now, or the time of the first webhook whose item is still to be read. After a
+  start it is the last full read, until the first one of this start has ended. It cannot know of
+  a webhook that the forge never sent.
+- **While the copy is filled the first time** the answer has `filling: true`, and `as_of` is
+  1970, since the copy is complete to no time yet.
+- **Private repositories:** no rule says yet which role may read which repository. So the text
+  of one that is private, internal or not known to be public goes to `operator` only. A bridge's
+  search leaves it out and names it in `withheld`, or is refused where it asks for it or where
+  nothing else is left. The forge is asked for this at a start, before any full read, and every
+  `visibility_s`. A failed answer counts as not known, and a good one holds for three of these
+  at most. A webhook that says "private" counts at once.
+- **Bounds:** a hit has at most 1000 characters.
+- **Not searched:** the text of reviews and their inline comments.
+
+`filling` and `withheld` are not in `forge-find-result.v1` yet, whose readers ignore them.
+
+```toml
+[forge.find]
+# dir = "/an/absolute/path"  # else hgl-ai/forge/issues in $XDG_STATE_HOME, or in .local/state at home
+pace_ms = 1000      # between two requests of the copy
+every_s = 21600     # from one full read to the next
+visibility_s = 60   # from one question whether a repository is public to the next
+retry_s = 60        # the wait after a failure
+rows = 20           # the issues of one answer, at most
+hits = 5            # the places shown of one issue
+side_chars = 200    # of the sentence, on each side of a hit
+slow_ms = 500       # the health check warns of a slower search
+answer_wait_s = 30  # how long the command waits, on its own host
+```
+
+It is read again each time, but `dir` only at a start. The health check `issues` shows how far
+the copy is and what could not be read.
+
 ## Webhooks
 
 The listener serves during recovery and the open issue and PR scan.
@@ -774,7 +1039,14 @@ base is not `main_branch` it also states `pull-request-edited` with
 forge no longer has is dropped with a warning. Webhooks read current fields even
 on closed items. Open and reopen deliveries include current labels in the
 same batch when the corresponding label subscription is enabled.
-Comment edits supersede creation and a delete receipt
+An open item that is read, at the start or later, also states the plain comments
+that it has already, oldest first and before its labels (#4079): each creation
+that is not published yet, and the last edit if that is not. An explicit `read`
+repeats none. A reopening webhook does the same when the
+corresponding comment subscription is enabled. If it cannot read them, the
+item is read again. A comment that was deleted while the adaptor was down gets no
+event.
+A webhook of a creation that comes after an edit is dropped, and a delete receipt
 prevents resurrection. A same-repository sync records proved pushes at
 the signed revision followed by the current PR if it differs. If a later
 push, close or merge is already on the stream, the late push goes only in
@@ -803,9 +1075,9 @@ before answering the kit, including after a transient publish failure.
 
 Truncated bodies keep the longest UTF-8 prefix within the decoded and
 encoded limits and `cut` records the original byte length. For bodies of
-262144 bytes or less that overflow only after escaping, v1 disallows
-`cut`. The adaptor warns and omits that optional text. Oversized required
-data gets HTTP 413.
+262144 bytes or less that overflow only after escaping, the event has
+`wire_cut` in place of `body` and `cut`: the longest `prefix` that fits, and
+the body's length as `original_bytes`. Oversized required data gets HTTP 413.
 Invalid old pending records are kept in `doc.forge.rejected.*` for inspection.
 
 ## Blocking review threads

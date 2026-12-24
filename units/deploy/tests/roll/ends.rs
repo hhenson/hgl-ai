@@ -96,7 +96,7 @@ pub(super) fn put(local: &Fake, main_in: bool) {
 }
 
 /// The new version fails its health check, and so does the roll-back.
-async fn broken(f: &Fleet) -> (Plan, String, Fake) {
+pub(super) async fn broken(f: &Fleet) -> (Plan, String, Fake) {
     f.seed().await;
     let p = f.tick().await;
     let mut local = Fake::new(true);

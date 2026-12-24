@@ -621,6 +621,9 @@ impl Worker {
         if let Some(stamp) = &job.stamp {
             r["stamp"] = stamp.clone().into();
         }
+        if let Some(files) = &job.files {
+            r["files"] = json!(files);
+        }
         r["recipe_rev"] = job.meta.recipe_rev.into();
         if let Some(base) = &job.meta.base_sha {
             r["base_sha"] = base.clone().into();
@@ -1192,6 +1195,7 @@ async fn publish(h: &dyn Hub, r: &Value) -> Result<()> {
         "replaced",
         "replacement",
         "stamp",
+        "files",
         "removed",
         "gone",
     ] {

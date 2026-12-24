@@ -10,6 +10,9 @@ pub struct Thread {
     parts: usize,
 }
 impl Thread {
+    pub fn title(&self) -> Option<&str> {
+        self.issue["title"].as_str()
+    }
     pub fn fold(&mut self, t: &Task, e: &Event, out: &mut BTreeMap<String, Value>) {
         let b = e.b;
         let mut piece = json!({});

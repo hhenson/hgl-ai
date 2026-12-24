@@ -1,0 +1,6 @@
+# The Rust that hgl-ai is built and gated with, on every host (hgl-ai#3907): rustup takes it
+# from here whatever the host's default is. A minor series and no exact pin: raise it to the
+# newest. ci/v3-gate.sh states the compiler in force and refuses another.
+[toolchain]
+channel = "1.100"
+components = ["clippy", "rustfmt"]

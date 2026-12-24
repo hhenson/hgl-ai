@@ -23,6 +23,7 @@ use serde_json::Value;
 use tokio::sync::{oneshot, watch};
 
 use crate::clock::{Clock, UtcClock, utc_stamp, whole_second_up};
+use crate::hub::returns::Returns;
 use crate::hub::{
     Answer, Deliveries, Delivery, Doc, Draft, Hub, HubError, Message, Place, Result, Revision,
     Revisions, Seat, SendReceipt, binding, is_host, is_id, new_id,
@@ -388,7 +389,12 @@ impl Service {
             };
             // The runner holds several envelopes across awaits. Box it once per service.
             let work = Box::pin(runner.run(requests, messages));
-            let ended = until_stopped(&gate, work, stop).await.unwrap_or(Ok(()));
+            let returns = Returns::new();
+            let ended = returns.of(until_stopped(&gate, work, stop)).await;
+            // The readers are dropped, and the process may end once this task has. Each
+            // return bounds its own waits.
+            returns.done().await;
+            let ended = ended.unwrap_or(Ok(()));
             if let Some(beats) = beats {
                 beats.end().await;
             }
@@ -430,7 +436,8 @@ impl Running {
             .unwrap_or_else(|_| self.status.borrow().clone())
     }
 
-    /// Stop between units of work: the running one finishes, no other starts.
+    /// Stop between units of work: the running one finishes, no other starts. Once it has
+    /// stopped, the hub has back what its readers were given and did not read.
     pub async fn stop(mut self) -> Result<()> {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());

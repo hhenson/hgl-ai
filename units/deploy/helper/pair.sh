@@ -82,6 +82,8 @@ settled() {
 # with no job, and disabled. `is-enabled` also fails on an error, so the property
 # is read.
 unused() {
+    read_profile
+    supported "$1" "$2"
     run /bin/sh -c '
         for unit in "$2" "$3"; do
             state=$(/usr/bin/systemctl "$1" show --property=ActiveState --value "$unit") || exit 20

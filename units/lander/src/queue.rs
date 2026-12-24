@@ -168,6 +168,11 @@ pub enum Withdrawal {
 
 const PUBLIC: &str = "doc.lander.queue.";
 
+/// Who may ask, as the hub has it (contracts/lander/hub.toml).
+fn may_ask(sender: &str) -> bool {
+    matches!(sender, "coordinator" | "owner" | "operator")
+}
+
 fn check_land(fixed: &Value, body: &Value) -> Result<()> {
     let about = &fixed["about"];
     ensure!(
@@ -181,11 +186,11 @@ fn check_land(fixed: &Value, body: &Value) -> Result<()> {
         fixed["kind"] == "req.lander.land" && fixed["v"] == 1,
         "invalid Land request"
     );
+    // The console and Slack asked before the owner unit did. Their saved asks are
+    // read again; [may_ask] has who is taken now.
+    let sender = fixed["sender"].as_str();
     ensure!(
-        matches!(
-            fixed["sender"].as_str(),
-            Some("coordinator" | "console" | "slack" | "operator")
-        ),
+        sender.is_some_and(|s| may_ask(s) || matches!(s, "console" | "slack")),
         "unauthorized Land sender"
     );
     ensure!(
@@ -464,9 +469,12 @@ impl Queue {
 
     /// Take out requests that no open entry needs, the `most` oldest. One stays
     /// until it is in the `saved` queue: before that it was not taken. The one at
-    /// `through` stays too, so that a restart can check the position.
+    /// `through` stays too, so that a restart can check the position, and the one
+    /// that has the owner's word for an open entry ([Self::word]).
     pub(crate) fn compact(&mut self, saved: &Queue, most: usize) -> BTreeMap<String, Accepted> {
-        let open: BTreeSet<_> = self.asks.iter().map(|a| &a.request).collect();
+        let mut open: BTreeSet<_> = self.asks.iter().map(|a| &a.request).collect();
+        let words = self.asks.iter().filter_map(|a| self.worded(&a.request));
+        open.extend(words.map(|(id, _)| id));
         let spent = self
             .accepted
             .iter()
@@ -488,6 +496,25 @@ impl Queue {
     pub fn entry_of<'a>(&'a self, request: &'a str) -> Option<&'a str> {
         let a = self.accepted.get(request)?;
         Some(a.joined.as_deref().unwrap_or(request))
+    }
+
+    /// The newest request of this entry that brought the owner's word. Only the
+    /// coordinator asks by itself.
+    fn worded(&self, entry: &str) -> Option<(&String, &Accepted)> {
+        let all = self.accepted.iter();
+        all.filter(|(id, a)| a.entry(id) == entry && a.fixed["sender"] != "coordinator")
+            .max_by_key(|(_, a)| a.seq)
+    }
+
+    /// Who brought the owner's word for this entry, and the thread it rests on.
+    /// It is for the record, and stands for no evidence.
+    pub fn word(&self, entry: &str) -> Option<String> {
+        let (_, a) = self.worded(entry)?;
+        let sender = a.fixed["sender"].as_str()?;
+        Some(match a.body["thread"].as_str() {
+            Some(thread) => format!("{sender}, thread {thread}"),
+            None => sender.into(),
+        })
     }
 
     /// The entry whose push is not settled yet.
@@ -536,6 +563,7 @@ impl Queue {
             );
             return Ok(());
         }
+        ensure!(may_ask(&env.sender), "unauthorized Land sender");
         ensure!(!other, "conflicting REQ delivery");
         // Before the ask is judged: the push can end the entry it would meet.
         ensure!(!self.asks.iter().any(|a| a.under_way), PENDING);

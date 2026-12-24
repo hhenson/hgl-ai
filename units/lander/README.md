@@ -16,6 +16,10 @@ One loop for each repository of the landing settings, beside the kit's service:
    lease, a hub fault, unusable landing settings, or an earlier push or refusal
    that is not settled. It says nothing of the change. Ask again later under a new
    ID, as the hub keeps the answer to the old one (#3407).
+   Only `coordinator`, `owner` and `operator` may ask. An ask from `owner` or
+   `operator` is at the owner's word: line 8 of the status names the sender and the
+   thread. It goes through the same gate. An ask that `console` or `slack` made
+   before #3972 and that is already in the queue is finished as it was taken.
 2. **Stage.** Read `main` and the PR head from the forge and commit the merge
    on the second host. A moved head, a conflict, a closed PR or a head already
    on `main` ends the ask.
@@ -27,7 +31,8 @@ One loop for each repository of the landing settings, beside the kit's service:
    evidence holds up no other. Where line 1 is unmet too, a later line that says
    `missing` may only be one that was not judged.
 4. **Gate.** The first ask that lacks only its gate, and whose gate can be
-   planned, gets a `req.builder.run` for each platform of its unit. The
+   planned, gets a `req.builder.run` for each target on each platform
+   ([below](#what-is-proved)). The
    request ID follows from the ask, head, visit to that head, `main`, unit,
    platform and any replaced build, so a restart repeats the request instead
    of adding one. Work is replaced when its own record or that of the work it
@@ -46,7 +51,8 @@ One loop for each repository of the landing settings, beside the kit's service:
    refuses both refs if any of it has changed.
    An attempt needs an unused mark on the forge. Without one a ready ask waits
    `retry_seconds` between looks, line 1 is `missing`, and the health check
-   `landing` names the error.
+   `landing` names the error. If an attempt fails, line 1 says why until the next one.
+   The summary repeats line 1 where it is unmet.
 6. **Restart.** Settle the saved attempt from Git before anything else. A push
    is never repeated and its outcome is stated under one event ID. Only `main`
    says whether an attempt landed, never the exit status or a refusal line.
@@ -89,6 +95,79 @@ event of this run is within what was read; otherwise it says what is unproven.
 The place of the lander's own status event stands for the EVT tail
 until the kit reads it (#2649).
 
+### An attempt that holds up the others
+
+The lander keeps the last attempt, and settles it before the next. After the forge's
+`renew N` (`units/forge/README.md`) the repository has another identity (#4297). An
+attempt that is over, landed or missed, does not hold up the next one then. One that is
+not over does: a copy of the repository has another identity too and must not settle it.
+Other faults can hold up all as well, such as a backup without the attempt's mark.
+
+Line 1 of each ask that waits for this has the reason and the command that sets the
+attempt aside. It needs no change of the code or of the lander's documents:
+
+```
+hgl-ai land override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID \
+  --attempt NONCE --was OLD_ID --receiver NEW_ID [--outcome landed|missed] --reason TEXT
+```
+
+1. See that the forge's address leads to the right repository and not to a copy. The IDs are
+   those of the attempt, the identity that it was made for and the forge's identity now. The
+   lander compares all of them. The two identities can be the same.
+2. Run it as line 1 has it. An attempt that is over is set aside at once. For one that is not
+   over the answer is a refusal that says whether `main` holds its landing.
+3. Then run it again with `--outcome`. `landed` needs `main` to hold it, and the lander
+   states the landing. The second host gets it with the next one. `missed` is taken
+   whatever `main` shows: if `main` does hold it, no `evt.lander.landed` tells of it. Either
+   way the mark moves first, so no late push of the attempt can land.
+
+- The attempt's own ask leaves the queue, as after any `drop`: the owner or the operator can
+  ask for that head again. The other asks stay.
+- It passes no test, review or hold. Each ask is judged as always.
+- A head that is pushed while an attempt holds up the others is noted as always, so its
+  evidence counts afterwards. That needs the receiver's answer. While the receiver refuses
+  every question, as before `renew`, the lander cannot know the [visit](#attempt). A review,
+  sign-off or build from that time does not count for such a head, and line 2, 3 or 5
+  says that it is from before the branch's present visit: ask for it again.
+- `evt.lander.override` keeps who asked, when and why, the ask, the attempt with its merge,
+  both identities, what `main` showed and the outcome. A refused one is recorded too.
+- A `drop` without these options leaves the attempt as it is.
+
+### A followed repository
+
+`followed = true` of a repository in the landing settings (#3109, #3111) says that another
+lander lands there. This one has no right on its `main`. The line is read at each look, at
+each ask and override, and at both checks of an attempt.
+
+- It only fetches from the forge. It sends no push: no mark, no question to the receiver and
+  no staged merge. A land ask and an override (`merge`, `drop`) are refused.
+- Each merge into `main` that `evt.forge.pr` tells of is recorded once as
+  `evt.lander.landed` with the mark `followed`. `doc.lander.follow.<repo>` has the place up
+  to which that is done. It is saved after the event, whose ID is of the merge.
+- `units` has each `units/<unit>/` that the merge touched and that has a `unit.toml` after
+  it. Its platforms are the `verdicts` of its row. Without a row they are those of its
+  `unit.toml`, and where the repository has `verdicts`, only the ones named there. Set
+  one of the two if a `unit.toml` names a platform that has no builder. A refresh of the
+  kit's dependencies names no unit, as after a landing by the rules.
+- `previous_main` is there for a merge commit of the head. After a squash, a rebase or a
+  fast-forward it is not known. The units are then those of all that came since the
+  newest recorded `main` below the merge, of the last 32, so also where Forge told of a
+  later merge first. If there is none, the last commit alone counts, which can name too few
+  units: the log says so. That is the first merge recorded, one told of after it that is
+  older, and a `main` that was rewritten.
+- What another lander let in holds up nothing. A path that is not UTF-8 still shows its
+  unit. A unit whose `unit.toml` is a directory, not UTF-8 or invalid is left out, and
+  the log names an unreadable or invalid one.
+- A merge that git does not show on `main` waits, with those after it, and the health check
+  `landing` names it.
+- **The line is set on a served repository.** Merges count from the first look that finds
+  it. Open asks stay, and nothing judges them until the line is out again. A push of this
+  lander that is not settled then has to be settled first: take the line out until it is.
+- **The line is taken out.** The place is deleted, and the repository is served from the next
+  look.
+- Settings that cannot be read leave a served repository served, where nothing can land
+  without them. Else nothing is done until they can be read.
+
 ### A loss
 
 A part of EVT can be gone for good (#3257, `src/loss.rs`): places that were never
@@ -128,7 +207,9 @@ change cannot choose its own. The rows are read again at each check of an attemp
 | --- | --- | --- |
 | only `repository` | any | `repository` |
 | units, with or without `repository` | `units/<unit>/…` | that unit |
-| the same | `kit/…`, `contracts/…` | refused, until #2695 |
+| the same, with a row `kit` or `contracts` | `kit/…`, `contracts/…` | that target |
+| the same, without it | `kit/…`, `contracts/…` | refused: `no gate yet for kit/` |
+| a row `kit` | `kit/Cargo.toml` or `kit/Cargo.lock` with `units/*/Cargo.lock`, nothing else | `kit` |
 | the same | any other that the row `repository` covers | `repository` |
 | the same | any other | refused: `no gate covers PATH` |
 
@@ -136,13 +217,87 @@ change cannot choose its own. The rows are read again at each check of an attemp
   also holds where it is the only row. An empty prefix makes the file invalid. An entry
   that names a file is a prefix too: `README.md` covers `README.md.old`.
 - A path of `units/repository/`, `units/kit/` or `units/contracts/` is refused: the names
-  are reserved (`contracts/README.md`). A change that needs two gates is refused.
+  are reserved (`contracts/README.md`). A change of two targets is refused.
+- So is a change of `recipes/` with recipe examples under `contracts/`, which
+  `units/checks/one-area.tsv` lets go together and the builder takes as `repository`. The
+  coordinator asks for no landing of it either. v2 lands it until it is retired.
 - **Settings that do not fit** end no ask. Line 1 `fails` and names the setting, and the
   ask goes on once the owner has set it. That is a repository with no row, and one with
   only `repository` whose `main` or merge has a `units/*/unit.toml`.
 - The gate of `repository` can leave out steps ([below](#a-step-left-out)).
-- The unit `repository` has its `tests.toml` at the root. The status names it, and
-  `evt.lander.landed` has empty `units`: nothing is deployed from it.
+- The unit `repository` has its `tests.toml` at the root. The status names it.
+- `evt.lander.landed` has empty `units` for `repository`, `kit` and `contracts`, also
+  where the kit's change refreshed locks of units: nothing is deployed from them.
+
+### What is proved
+
+`src/required.rs` works the set out from the staged main and merge, the owner's rows and
+the installed `checks`, at each look and at both checks of an attempt (#2656, #2695).
+No ask, label or result adds to it or takes from it.
+
+| The change | Its targets | Also needed |
+| --- | --- | --- |
+| a unit, or `repository` | that one | |
+| `kit`, also with locks of units | `kit` and every unit | `lander.checks` |
+| `contracts` | `contracts` | `lander.checks`, and the designer's read |
+
+- **Platforms** are the `verdicts` of each target's own row, and a row that is too short
+  lets nothing land. `kit` and `contracts` need `linux-x86_64` and `macos-arm64`. A unit
+  needs each platform that the repository's own `verdicts` name and its `unit.toml` too,
+  on main or in the merge: a change drops none, and one that it adds counts at once. If
+  one is lacking, line 1 `fails` with the row and the platform, and the ask waits. A row
+  with `left_out` is refused, as before.
+- **Inventory**, for `kit`: each unit has `unit.toml`, `recipe.toml` and `tests.toml`, and
+  the rows name exactly the units of the tree. If not, line 1 `fails` with the unit's name,
+  no build is asked for and the ask waits. A change that adds or removes a unit or one of
+  these files beside the kit ends the ask, with the unit's name.
+- **`checks change`** gets the changed paths of the merge, a rename by both names, as the
+  builder sends them. Its areas have to be those that the lander sees. A refusal ends the
+  ask. No answer, or another one, leaves line 1 `missing`. Where `lander.checks` is set it
+  judges each change of a repository with units.
+- **The tests** of `kit` and `contracts` are the reviewed plan on main,
+  `units/builder/plans/<repo>/<target>/tests.toml`. A unit's are its own in the merge.
+- **One request** goes out for each target on each platform, and each has its own build and
+  verdict. Line 5 gives the count and the missing ones, as many as fit in 512 characters.
+  A failed one ends the ask.
+- The attempt in `doc.lander.dispatch` keeps all `proofs`: target, platform, both EVT
+  places and the revision of each work record. The landed event has none of them.
+
+**The designer's read** (`src/contract_read.rs`, by the coordinator's rules of #2693). The
+coordinator asks for it at this visit of the head: its newest `forward` decision with the
+rule `contract-read` for the PR and head names the designer and the note. Until the read
+holds, line 1 is `missing` and no gate is asked for. Each check asks all of this again:
+
+- The decision is of this visit, and so is its `trigger`: no earlier than the newest push
+  that the events show, also one to the same commit, and later than the place where the
+  lander saw the receiver name another visit than before. The receiver names no push, so
+  one that was told of before that place proves nothing. Of the first visit that the lander
+  saw, the events alone decide. One that puts an older note on record does not count, and
+  line 1 names both places. The coordinator does not ask again yet, so such a change waits
+  until it sees another visit.
+- The designer is the only one that `doc.rules` names now.
+- That designer's topic of the task sent `evt.roles.done` with the PR, the head, the
+  decision's ID as `about.step` and the note's ID as `about.ask`. A helper's completion
+  (`for`, `ask`) is none.
+- It came between the start and the clean end of one turn, on one bridge, that took the
+  note in and could not write (`can_write` false).
+- That bridge is not revoked, or only through a place before the `trigger`.
+
+A later `evt.roles.blocked` or a turn of the designer that could write undoes it.
+
+A review takes the last stage only if it was asked for after that end. The turn that took
+the receipt's request in names the note, and the coordinator's `review` decision for that
+note has to be later than the end: it goes out before its note. Of a request made again
+(`asked`) the note is first, so the request that it repeats has to be later. If no decision
+shows the order, the review does not count. The copy of the events has `review` decisions
+only from this version on. Where the settings waive the review, the read is needed all the
+same. An attempt binds these event kinds too then.
+
+**Do not add the rows `kit` and `contracts` yet.** The builder answers both as not run
+until it can pack them (#2689), and no role can send the designer's read
+(`units/coordinator/README.md`). The coordinator's note does not ask for `about.ask` yet
+either, and its own check does without: until both change, a done by the words of that note
+is held here. With a row, an ask would end or wait for good.
 
 ### A review that the settings waive
 
@@ -232,7 +387,7 @@ document shows its removal by the owner of the pull request's repository.
 until the journal shows what was saved. The drop is kept for its pull request, task
 and head (#3384). A request that the coordinator sent before it knew of the drop
 can come days later, so its asks for that head are refused. An ask from the
-console, Slack or the operator admits the head again, and only for that ask. A push
+owner or the operator admits the head again, and only for that ask. A push
 that leaves the head and a later one that returns to it end this, as they start
 another visit for the coordinator. A landing of the pull request ends it too. A drop of
 another head does not (#3468). `override merge` is
@@ -272,7 +427,8 @@ and names them, and the ask ends `blocked`. There is no setting and no override:
   the set's last sequence from that answer, or how far EVT was read.
 - **Visit.** `doc.lander.visits.<repo>` keeps the visit of each open PR and the EVT
   tail read after the receiver first named it, with the time that EVT was made: in
-  an EVT made again the place is taken anew. Evidence counts only after that place. So a branch that left a head and came back needs its evidence again, also
+  an EVT made again the place is taken anew. Evidence counts only after that place. The record
+  also says whether it is the first visit that the lander saw. So a branch that left a head and came back needs its evidence again, also
   if no event told of it. Lines 2, 3 and 5 of the status then name the review, sign-off
   or build that is from before the branch's present visit, and the visit's place.
 - **Issues.** The question names each issue of the risk document in the PR's own
@@ -295,6 +451,7 @@ and names them, and the ask ends `blocked`. There is no setting and no override:
 | `landing` | | path of the landing file, read again at each use |
 | `full_name` | | `OWNER/{repo}`: the full name on the forge, which the risk evidence must match |
 | `forge`, `mirror` | | URL with `{repo}`, refused with a password or an HTTP user in it; `credential`: a 0600 file with the Authorization value |
+| `checks` | | absolute path of the installed `hgl-ai-checks`. Without it `kit` and `contracts` have no gate |
 | `hold_labels` | `["hold", "freeze"]` | labels that keep a pull request from landing, in every repository. An empty list is a bad value |
 | `figures.lease_seconds` | 120 | repository lease. A change takes a new lease at the next look |
 | `figures.lease_refreshes` | 3 | looks within one lease, at least 2 |
@@ -327,7 +484,8 @@ A status line has at most 512 characters, whatever these allow.
 passes on. `land` alone is refused and never starts the service.
 `override` alone lists the ways. Use `override merge REPO#PR HEAD` or
 `override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID` with the values
-from `pending`. The kit also supports `skip ID` and `unskip ID`. Each request
+from `pending`. With `--attempt` it
+[sets the last attempt aside](#an-attempt-that-holds-up-the-others). The kit also supports `skip ID` and `unskip ID`. Each request
 takes `--reason TEXT` and optionally `--thread ID`. Alternatively supply the
 whole body with `override --request FILE`. If the outcome is unknown, repeat
 the same request with `--id ID` using the override ID in the diagnostic.
@@ -367,13 +525,15 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   Read task labels as in `units/coordinator/src/class.rs`. Git must prove
   writer roots and review delta bases are on the staged main's history.
   Each completed write-capable turn contributes its seat and any model
-  family even when the head stays put (#2658). Match starts with unique
+  family even when the head stays put (#2658). A deputy's turn is no evidence,
+  and a chain that names the deputy as a writer is refused (#3957). Match starts with unique
   ends and verify named predecessors separately from the Git chain.
   Carried authors count even after their base reaches main. Exclude writers' own
   signoffs before reading delta bases. The lander has no family rule of its
   own: a stage of the review policy refuses a writer-family review unless it
-  sets `writer_family_counts` (#3470). Where no stage does, such a review
-  causes no Git read. Only a review that can count answers a finding: never
+  sets `writer_family_counts` (#3470). Such a review
+  causes a Git read only where a stage of the matched rule could use it, or,
+  at an open finding, lacks only the current `main` (#3512). Only a review that can count answers a finding: never
   one of a seat that wrote the change, and any other only if a stage of the
   matched rule takes it by every condition that names no other stage (#3526).
   One of a writer's family must also have the stage's role (#3508), as in
@@ -426,10 +586,14 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   runs, stops the push even without its event. The receiver refuses what is
   written later. The freeze time, the landing file and then the lease
   deadline are checked, with no further await, before submission.
-  Recovery and retry first require the saved primary identity.
+  Recovery first requires the saved primary identity. A new attempt does so only
+  while the last one is not over (#4297).
   Recovery publishes the original review and task (#2607) with v2's
   merge event ID before settling the queue. A conflicting event blocks
   settlement.
+- The matrix of the kit's gate is `ci/v3-gate.sh`'s: the kit, then each unit. The path
+  rules follow `units/checks/src/change.rs`, and the targets
+  `units/builder/src/lane/reviewed.rs`.
 - `crates/gh/src/builds.rs` supplies the gate target and dispatch pass.
   Pair each statement with its original using the work and artifact checks
   from `units/deploy/src/proof.rs`. Read both build event versions.
@@ -466,6 +630,17 @@ turn: the dispatch journal, the public queue, the status, the landed event
 and the gate request. Each write of a refusal fails in turn. Interrupted
 evidence writes are unit tests of `history.rs`. `loss.rs` has the changes that land
 past a loss and those that wait.
+
+`renew.rs` gives the played receiver another identity after a landing, and while an attempt
+is not over. There and where the mark is lost the operator sets the attempt aside, and
+the next ask lands.
+
+`follow.rs` has a followed repository: a merge recorded once, over a restart and each write
+that fails, and asks, overrides and a line set in the middle of an attempt that move nothing.
+
+`tests/integration/matrix.rs` does so for the kit and the contracts, with three units on two
+systems. `checks.sh` plays `hgl-ai-checks`. One result is withheld, one is of another
+recipe, main moves, an inventory does not fit, and the designer's read is late.
 
 The integration tier runs isolated NATS servers and bare Git repositories.
 Played peers publish the request, gate events, work documents and rules.
@@ -512,9 +687,14 @@ both refs before the next holder reconciles the missed push.
   recipes on main and the staged merge, the release list and builder capability.
   The builder's own statement supplies the build recipe revision. The
   test recipe revision is the digest of the staged merge's `tests.toml`.
-- A path under `kit/` or `contracts/` has no gate yet (#2695).
-- A change to `units/release/` has no gate: its packed inputs are not planned yet. The
-  ask waits with `no packed inputs for the release unit`.
+- The kit and the contracts were proved against played peers only (#2695).
+- No contract gives the platforms on which a release carries each unit, so a release adds
+  none. A platform that a `unit.toml` names, and neither its row nor the repository's
+  `verdicts`, is not reported: `linux-arm64` has no builder.
+- For a first unit the lander does not read the reviewed plan. The builder holds the
+  change to it.
+- A change to `units/release/` has no gate, and with that unit in the tree the kit has
+  none either: its packed inputs are not planned yet. The ask waits with `no packed inputs for the release unit`.
 - v2 refuses the ordinary landing of a pull request that the owner's account wrote
   (`holds_status`). `evt.forge.pr.v1` and `doc.forge.risk.v1` name no author, so the
   lander lands it like any other. #2410 asks for v2's prerequisites.
@@ -522,8 +702,10 @@ both refs before the next holder reconciles the missed push.
   does that of a landed one if its delete fails or the lander stops before it.
 - Revocations come from `landing.revoked`. A revoked signoff's effect on a
   landing already judged is #2972.
-- Not done: `land check`, `evt.lander.landed` for a merge made by hand
-  and repositories that follow another (#3111).
+- Not done: `land check`, and `evt.lander.landed` for a merge made by hand on a served
+  repository.
+- A merge on a followed repository whose event is gone from EVT before the lander read it is
+  not recorded. The log names the places.
 - Paths outside configured prefixes currently contribute tier 2 (#2924).
   Recorded origins, new sensitive files and `tier3_new_exceptions` still need
   the rest of v2's path checks (#2929). A tier 2 waiver can be wrong for those files.

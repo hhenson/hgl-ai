@@ -5,11 +5,15 @@ use hgl_ai_kit::{Draft, hub::Seat};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+/// The id of the event of a merge, whoever made it.
+pub(crate) fn landed_id(repo: &str, pr: u64, merge: &str) -> String {
+    let digest = format!("{:x}", Sha256::digest(format!("{repo}\0{pr}\0{merge}")));
+    format!("merged-{}", &digest[..24])
+}
+
 impl Record {
     pub fn landed_id(&self) -> String {
-        let key = format!("{}\0{}\0{}", self.ask.repo, self.ask.pr, self.staged.merge);
-        let digest = format!("{:x}", Sha256::digest(key));
-        format!("merged-{}", &digest[..24])
+        landed_id(&self.ask.repo, self.ask.pr, &self.staged.merge)
     }
 
     pub(super) fn landed(&self) -> Result<Draft> {
@@ -24,10 +28,11 @@ impl Record {
                     == platforms.len(),
             "invalid gate platforms"
         );
-        // Nothing is deployed from the unit `repository`.
+        // Nothing is deployed from `repository`, the kit or the contracts. The other
+        // targets of the kit's gate are proofs (`Record::proofs`) and did not change.
         let deployed: Vec<_> = [&self.unit]
             .into_iter()
-            .filter(|u| u.unit != crate::plan::REPOSITORY)
+            .filter(|u| crate::plan::is_unit(&u.unit))
             .collect();
         let s = &self.staged;
         let mut body = json!({
@@ -85,7 +90,7 @@ impl Record {
 mod tests {
     use super::*;
     use crate::{
-        journal::{GateUnit, LandAsk, Staged, State},
+        journal::{GateUnit, LandAsk, Proved, Staged, State},
         review_facts::{Carry, Proof},
         review_judge::{Judgement, Taken},
     };
@@ -113,7 +118,7 @@ mod tests {
             carry: Carry::Exact,
         };
         let head = expected.env.about.as_ref().unwrap().head.clone().unwrap();
-        let record = Record {
+        let mut record = Record {
             nonce: "n-0001".into(),
             ask: LandAsk {
                 repo: "demo".into(),
@@ -139,9 +144,11 @@ mod tests {
             mark: "c".repeat(40),
             state: State::Landed,
             unit: GateUnit {
-                unit: "contracts".into(),
+                unit: "tree".into(),
                 platforms: vec!["linux-x86_64".into(), "macos-arm64".into()],
             },
+            proofs: Vec::new(),
+            read: None,
             review: Judgement {
                 revision: Some(17),
                 outcome: Outcome::Holds {
@@ -158,12 +165,43 @@ mod tests {
         let draft = record.landed()?;
         assert_eq!(draft.id, Some(expected.env.id));
         assert_eq!(draft.about, expected.env.about);
-        assert_eq!(draft.body, expected.body);
+        // The example names the contracts there. This lander names units alone.
+        let mut body = expected.body;
+        body["units"][0]["unit"] = json!("tree");
+        assert_eq!(draft.body, body);
         // As evt.lander.landed.v1.examples/ok/repository.json has it.
-        let mut record = record;
-        record.unit.unit = "repository".into();
+        for target in ["repository", "kit", "contracts"] {
+            record.unit.unit = target.into();
+            record.validate("demo")?;
+            assert_eq!(record.landed()?.body["units"], json!([]), "{target}");
+        }
+        // The other proofs of the kit's gate are no release artifacts.
+        let proof = |unit: &str, platform: &str| Proved {
+            unit: unit.into(),
+            platform: platform.into(),
+            build: 7,
+            verdict: 8,
+            records: [("doc.builder.build.x".to_owned(), 1)].into(),
+        };
+        record.unit.unit = "kit".into();
+        record.proofs = vec![
+            proof("kit", "linux-x86_64"),
+            proof("kit", "macos-arm64"),
+            proof("tree", "linux-x86_64"),
+        ];
         record.validate("demo")?;
         assert_eq!(record.landed()?.body["units"], json!([]));
+        // Each once, and none of the changed target left out.
+        let whole = record.proofs.clone();
+        for gone in [0, 1] {
+            record.proofs = whole.clone();
+            record.proofs.remove(gone);
+            assert!(record.validate("demo").is_err());
+        }
+        record.proofs = whole.clone();
+        record.proofs.push(whole[2].clone());
+        assert!(record.validate("demo").is_err());
+        record.proofs = whole;
 
         // A review that the settings waive leaves the event without one.
         let judged = record.review.clone();

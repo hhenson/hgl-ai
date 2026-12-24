@@ -792,6 +792,16 @@ pub struct PolicyDoc {
     revision: u64,
     rows: Result<Policy, String>,
     freezes: BTreeMap<String, Option<Time>>,
+    /// The control seat with that role, if there is exactly one.
+    designer: Option<String>,
+}
+
+/// As `control` in units/coordinator/src/dispatch/routing.rs.
+fn single_designer(rules: &Value) -> Option<String> {
+    let seats = rules["seat"].as_array()?.iter();
+    let mut named = seats.filter(|seat| seat["role"] == "designer");
+    let name = named.next()?["name"].as_str()?;
+    named.next().is_none().then(|| name.to_owned())
 }
 
 impl PolicyDoc {
@@ -820,6 +830,7 @@ impl PolicyDoc {
     fn retained(current: &Doc, kept: Option<&Doc>, limits: &Limits) -> Self {
         let revision = current.revision.0;
         let mut freezes = BTreeMap::new();
+        let mut designer = None;
         let rows = (|| {
             let kept = kept.ok_or("no retained rules revision")?;
             if revision == 0
@@ -833,6 +844,7 @@ impl PolicyDoc {
             if !crate::schema::accepts("doc.rules.v2", &current.value) {
                 return Err("invalid rules document".into());
             }
+            designer = single_designer(&current.value);
             // As in units/rules/src/validate.rs, check calendar stamps as
             // well as their shape. An invalid end cannot release a freeze.
             if let Some(entries) = current.value["freezes"].as_object() {
@@ -856,7 +868,13 @@ impl PolicyDoc {
             revision,
             rows,
             freezes,
+            designer,
         }
+    }
+
+    /// Who reads a contract change, by these rules.
+    pub(crate) fn designer(&self) -> Option<&str> {
+        self.designer.as_deref()
     }
 
     // A repository freeze prohibits landing. Dispatch holds cover the
@@ -874,20 +892,13 @@ impl PolicyDoc {
         self.rows.as_ref().map_err(String::as_str)
     }
 
-    /// Whether any stage of any rule counts the families that wrote a change.
-    pub(crate) fn may_count_writer_family(&self) -> bool {
-        self.rows().is_ok_and(|p| {
-            let mut stages = p.rule.iter().flat_map(|r| &r.path).flat_map(|p| &p.stage);
-            stages.any(|s| s.writer_family_counts)
-        })
-    }
-
     #[cfg(test)]
     pub(crate) fn fixture(text: &str, revision: u64) -> Self {
         Self {
             revision,
             rows: Policy::parse(text),
             freezes: BTreeMap::new(),
+            designer: None,
         }
     }
 }
@@ -976,12 +987,34 @@ mod retained_tests {
     }
 
     #[test]
+    fn only_a_single_designer_is_named() {
+        let seat = |name: &str, role: &str| json!({"name":name,"role":role,"account":"codex-b","model":"gpt-6.2-sol"});
+        let (a, b) = (seat("designer", "designer"), seat("drafts", "designer"));
+        let other = seat("arch", "architect");
+        for (seats, named) in [
+            (json!([]), None),
+            (json!([other]), None),
+            (json!([other, a]), Some("designer")),
+            (json!([b]), Some("drafts")),
+            (json!([a, b]), None),
+        ] {
+            let mut d = document();
+            d.value["seat"] = seats;
+            let read = retained(&d, Some(&d));
+            assert!(read.rows().is_ok(), "{:?}", read.rows());
+            assert_eq!(read.designer(), named);
+        }
+        assert_eq!(retained(&document(), None).designer(), None);
+    }
+
+    #[test]
     fn judgement_rechecks_revision_stages_and_groups() {
         let p = Policy::parse(DEC19).unwrap();
         rejected(&PolicyDoc {
             revision: 0,
             rows: Ok(p.clone()),
             freezes: BTreeMap::new(),
+            designer: None,
         });
         let mut missing = p.clone();
         missing.reviewers.clear();
@@ -989,6 +1022,7 @@ mod retained_tests {
             revision: 1,
             rows: Ok(missing),
             freezes: BTreeMap::new(),
+            designer: None,
         });
         let mut empty = p;
         empty.rule[0].path[0].stage.clear();
@@ -996,6 +1030,7 @@ mod retained_tests {
             revision: 1,
             rows: Ok(empty),
             freezes: BTreeMap::new(),
+            designer: None,
         });
     }
 

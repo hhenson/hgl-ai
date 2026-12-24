@@ -1,2 +1,2 @@
-- For a failure whose cause you cannot see, ask a debugger: `hgl-ai note send --kind debug --build ID --body-file -` for a build, or `--run ID` in place of `--build ID` for a test run. The body says what failed, what you expected and what you ruled out.
-- The debugger works in a copy of its own, on the host of the failure. Its report has the cause and may propose a change. You decide, and you make the fix.
+- No debugger can be started yet: `hgl-ai note send --kind debug` is refused at once. Find the cause from the log in the note and from the code.
+- If you cannot, send `hgl-ai note send --kind blocked --body-file -`. The body says what failed, what you expected and what you ruled out.

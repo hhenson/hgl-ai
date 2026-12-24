@@ -6,6 +6,7 @@ use crate::build::{BuildStatus, Platform, StepStatus, Summary};
 use crate::exec::{Cancel, Executor, HostError, StepRun, StepSpec, Workspace};
 use crate::recipe::Recipe;
 
+mod failed;
 mod repeats;
 mod scope;
 

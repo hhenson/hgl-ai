@@ -670,6 +670,139 @@ async fn a_post_cutoff_signoff_counts_only_when_history_shows_it_is_new() {
     }
 }
 
+// The Ready asks for a signoff, at a real place after every place of the setup.
+async fn signoff_requested() -> (Player, UnitToml, Ctx, Message) {
+    let (p, unit, ctx, mut m) = setup_route(19, true, true).await;
+    upgrade(&p, 20);
+    inject(&p, &mut m);
+    (p, unit, ctx, m)
+}
+
+fn signs(p: &Player, id: &str, request: Option<u64>) -> Message {
+    let mut m = arch(0, HEAD);
+    m.env.id = id.into();
+    m.body["evidence"] = json!(format!("Read for {id}"));
+    if let Some(request) = request {
+        m.body["request"] = json!(request);
+    }
+    inject(p, &mut m);
+    m
+}
+
+fn signoff_notes(p: &Player) -> Vec<u64> {
+    let notes = all(p, "note.signoff");
+    notes.iter().map(|m| m.place.seq).collect()
+}
+
+/// Whether a signoff is still asked for.
+async fn signoff_due(ctx: &Ctx) -> bool {
+    let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
+    !pool.unwrap().value["row"]["routing"]["signoff"].is_null()
+}
+
+#[tokio::test]
+async fn a_signoff_that_states_its_request_needs_no_history_from_before_it() {
+    for stated in [true, false] {
+        let (p, unit, ctx, m) = signoff_requested().await;
+        let answering = p.answer_requests(&unit).await;
+        let d = || revoke("bridge.host-a", m.place.seq);
+        assert_eq!(d().handle(&ctx, &m).await, Handled::Done);
+        let ctx = expire(&ctx, [1]);
+        let first = signoff_notes(&p);
+        assert_eq!(first.len(), 1);
+        let mut last = signs(&p, "first-signoff", stated.then_some(first[0]));
+        assert_eq!(d().handle(&ctx, &last).await, Handled::Done);
+        assert_eq!(signoff_due(&ctx).await, !stated);
+        assert_eq!(unproved(&p).len(), usize::from(!stated));
+        if !stated {
+            // It is asked for once more, however many answers state nothing.
+            assert_eq!(signoff_notes(&p).len(), 2);
+            let again = signs(&p, "second-signoff", None);
+            assert_eq!(d().handle(&ctx, &again).await, Handled::Done);
+            let notes = signoff_notes(&p);
+            assert_eq!(notes.len(), 2);
+            assert!(signoff_due(&ctx).await);
+            last = signs(&p, "third-signoff", Some(notes[1]));
+            assert_eq!(d().handle(&ctx, &last).await, Handled::Done);
+            assert!(!signoff_due(&ctx).await);
+        }
+        // A row from before the field was read takes it from a redelivery.
+        revise(&p, "coordinator", "doc.coordinator.pool", |v| {
+            let seen = &mut v["row"]["proofs"]["seen"][last.env.id.as_str()];
+            let seen = seen.as_object_mut().unwrap();
+            assert!(seen.remove("signoff_request").is_some());
+        })
+        .await;
+        assert_eq!(d().handle(&ctx, &last).await, Handled::Done);
+        assert!(!signoff_due(&ctx).await);
+        assert_eq!(signoff_notes(&p).len(), 1 + usize::from(!stated));
+        assert!(decisions(&p, "escalate").is_empty());
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_copy_of_a_revoked_signoff_never_counts_by_its_request() {
+    // (case, handles the original first or never, requests for a signoff)
+    for (case, given, asked) in [
+        ("original-first", Some(true), 1),
+        ("copy-first", Some(false), 1),
+        ("original-expired", None, 2),
+    ] {
+        let (p, unit, ctx, m) = signoff_requested().await;
+        let answering = p.answer_requests(&unit).await;
+        let d = revoke("bridge.host-a", 1);
+        assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+        let original = signs(&p, "original-signoff", Some(signoff_notes(&p)[0]));
+        let mut copy = original.clone();
+        copy.env.id = "copied-signoff".into();
+        inject(&p, &mut copy);
+        let cutoff = original.place.seq;
+        let ctx = expire(&ctx, [if given.is_some() { 1 } else { cutoff }]);
+        let order = match given {
+            Some(true) => vec![&original, &copy],
+            Some(false) => vec![&copy, &original],
+            None => vec![&copy],
+        };
+        for e in order {
+            let d = revoke("bridge.host-a", cutoff);
+            assert_eq!(d.handle(&ctx, e).await, Handled::Done, "{case}");
+            assert!(signoff_due(&ctx).await, "{case}");
+        }
+        assert_eq!(signoff_notes(&p).len(), asked, "{case}");
+        assert_eq!(unproved(&p).len(), usize::from(given.is_none()), "{case}");
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_signoff_request_is_recovered_before_its_answer_is_judged() {
+    /// The note goes out, but this unit never hears of it.
+    struct Unheard;
+    #[async_trait::async_trait]
+    impl Notes for Unheard {
+        async fn send(&self, hub: &dyn Hub, seat: &Seat, note: Draft) -> anyhow::Result<u64> {
+            Inbox.send(hub, seat, note).await?;
+            anyhow::bail!("the reply was lost")
+        }
+    }
+    let (p, unit, ctx, m) = signoff_requested().await;
+    let answering = p.answer_requests(&unit).await;
+    let mut d = revoke("bridge.host-a", m.place.seq);
+    d.notes = Arc::new(Unheard);
+    assert!(matches!(d.handle(&ctx, &m).await, Handled::Stuck(_)));
+    let ctx = expire(&ctx, [1]);
+    let notes = signoff_notes(&p);
+    assert_eq!(notes.len(), 1);
+    let answer = signs(&p, "answer-to-the-unheard", Some(notes[0]));
+    let d = revoke("bridge.host-a", m.place.seq);
+    assert_eq!(d.handle(&ctx, &answer).await, Handled::Done);
+    assert!(!signoff_due(&ctx).await);
+    assert_eq!(signoff_notes(&p), notes);
+    assert!(unproved(&p).is_empty());
+    assert!(answering.findings().is_empty());
+}
+
 #[tokio::test]
 async fn a_same_id_answer_conflict_stays_with_its_pr_and_head() {
     for case in ["next", "return"] {

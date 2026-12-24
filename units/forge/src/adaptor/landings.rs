@@ -8,7 +8,7 @@ use super::{
     due::{Due, Job, Trouble},
     figures::Source,
     missed::Missed,
-    ready, risk, sync,
+    ready, receipts, risk, sync,
 };
 use crate::{
     MAX_JSON,
@@ -69,6 +69,10 @@ struct Landed {
     /// When the lander said so. None: the document is from before #3716.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     at: Option<Time>,
+    /// What the comment says of an override, masked. None: it landed by no override, or
+    /// this is settled, and the forge has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    set_aside: Option<String>,
 }
 
 impl Landed {
@@ -107,7 +111,29 @@ fn landed(msg: &Message) -> Result<Landed, Handled> {
         settled: false,
         left_open: false,
         at: Some(msg.env.time),
+        set_aside: (msg.body["mark"] == "override").then(|| set_aside(&msg.body["override"])),
     })
+}
+
+/// Who asked for an override, what did not hold and why it landed all the same, of a
+/// record that the schema accepts. The reason has no bound, so it is last: a cut takes
+/// none of the rest.
+fn set_aside(record: &Value) -> String {
+    let word = |row: &Value, key: &str| row[key].as_str().unwrap_or_default().to_owned();
+    let unmet = record["unmet"].as_array().into_iter().flatten();
+    let unmet = unmet.map(|line| {
+        let [name, status, record] = ["name", "status", "record"].map(|key| word(line, key));
+        format!("- {name} ({status}): {record}")
+    });
+    let mut unmet = unmet.collect::<Vec<_>>().join("\n");
+    if unmet.is_empty() {
+        unmet = "(the record names nothing)".into();
+    }
+    receipts::block(&format!(
+        "Asked by: {}\n\nDid not hold:\n{unmet}\n\nReason:\n{}",
+        word(record, "by"),
+        word(record, "reason")
+    ))
 }
 
 /// The last settled landing of an issue.
@@ -371,6 +397,7 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
         landed.left_open = !closed.map_err(|why| (landed.name(), why))?;
     }
     landed.settled = true;
+    landed.set_aside = None;
     // The document is written anew now, so keep the time that it had.
     landed.at = landed.at.or(Some(doc.created));
     match hub.doc_update(key, json!(landed), doc.revision).await {
@@ -410,8 +437,8 @@ pub(super) async fn left_open(
     let Some(landed) = ingress.landings.last(&repo.repo, issue) else {
         return Ok(false);
     };
-    let path = format!("{}/issues/{issue}/timeline", repo.repo_api(&repo.repo)?);
-    for row in repo.list("issue timeline", &path).await? {
+    let path = format!("{}/issues/{issue}", repo.repo_api(&repo.repo)?);
+    for row in repo.timeline(&path).await? {
         if row["type"] == "reopen" {
             let at = sync::date(&row["created_at"]);
             let at = at.ok_or_else(|| crate::invalid("a reopening has no time"))?;
@@ -443,8 +470,8 @@ async fn close(
         return Err("the forge answered with another pull request".into());
     }
     let head = sha_at(&pull, "/head/sha").ok_or(PULL)?;
-    // One that the forge shows as merged has the commit already.
-    if !pull["merged"].as_bool().ok_or(PULL)? {
+    // One that the forge shows as merged has the commit already, but no mark of an override.
+    if !pull["merged"].as_bool().ok_or(PULL)? || landed.set_aside.is_some() {
         comment(repo, &api, writer, main, landed, head).await?;
     }
     if is_open(&pull).ok_or(PULL)? {
@@ -486,22 +513,36 @@ async fn comment(
     landed: &Landed,
     live: &str,
 ) -> Result<(), String> {
-    let marker = landed.marker();
-    let path = format!("{api}/issues/{}/comments", landed.pr);
-    let rows = repo.list("issue comments", &path).await;
-    let rows = rows.map_err(|_| "the comments could not be read")?;
-    // Only the adaptor's own: anyone can write the marker.
-    let told = |row: &Value| {
-        row["user"]["id"] == writer && row["body"].as_str().is_some_and(|b| b.contains(&marker))
-    };
-    if rows.iter().any(told) {
-        return Ok(());
-    }
     let Landed { head, merge, .. } = landed;
     // No issue is named: the forge would take it for a reference.
     let mut text = format!("Landed on `{main}` as {merge}, from head {head}.");
     if live != head {
         text += &format!(" The branch has moved since: {live} has not landed.");
+    }
+    if let Some(set_aside) = &landed.set_aside {
+        text += &format!("\n\n**Landed by an override**, not by the landing rules.\n\n{set_aside}");
+    }
+    comment_once(repo, api, writer, landed.pr, &text, &landed.marker()).await
+}
+
+/// The text and then its marker, unless the adaptor has written that comment already.
+pub(super) async fn comment_once(
+    repo: &ForgejoForge,
+    api: &str,
+    writer: u64,
+    pr: u64,
+    text: &str,
+    marker: &str,
+) -> Result<(), String> {
+    let path = format!("{api}/issues/{pr}/comments");
+    let rows = repo.list("issue comments", &path).await;
+    let rows = rows.map_err(|_| "the comments could not be read")?;
+    // Only the adaptor's own, and only at the end: anyone can write the marker, and a
+    // review that the adaptor shows can quote one.
+    let ends = |body: &str| body.trim_end().ends_with(marker);
+    let told = |row: &Value| row["user"]["id"] == writer && row["body"].as_str().is_some_and(ends);
+    if rows.iter().any(told) {
+        return Ok(());
     }
     let body = json!({"body":format!("{text}\n\n{marker}")});
     write(repo, Method::Post, &path, &body, "the comment").await
@@ -514,7 +555,7 @@ async fn shut(repo: &ForgejoForge, path: &str, what: &str) -> Result<(), String>
 }
 
 // It may be done although no answer came. The next try reads the forge first.
-async fn write(
+pub(super) async fn write(
     repo: &ForgejoForge,
     method: Method,
     path: &str,

@@ -675,7 +675,7 @@ async fn restate(hub: &MemoryHub, peers: &mut Peers) -> Result<()> {
             b["reused"] = reuse.clone();
         }
         let place = event.place.seq;
-        let work = peers.work.get_mut("linux-x86_64").unwrap();
+        let work = peers.work.values_mut().next().unwrap();
         if owner == "builder" {
             doc["asked"]["request"]["body"]["id"] = json!(id);
             doc["asked"]["request"]["env"]["id"] = json!("new-gate");
@@ -766,15 +766,15 @@ async fn returning_to_the_same_head_requires_new_originals_but_allows_restatemen
     let seq = fresh.place.seq;
     check(&mut journal, &peers, "predates current PR visit").await;
     // New envelopes at 18 and 19 still name the previous build/run.
-    let work = peers.work.get_mut("linux-x86_64").unwrap();
+    let work = peers.work.values_mut().next().unwrap();
     work.build = 18;
     work.verdict = 19;
     check(&mut journal, &peers, "predates current PR visit").await;
     restate(&hub, &mut peers).await?;
-    let work = peers.work.get_mut("linux-x86_64").unwrap();
+    let work = peers.work.values_mut().next().unwrap();
     let verdict = std::mem::replace(&mut work.verdict, 19);
     check(&mut journal, &peers, "predates current PR visit").await;
-    peers.work.get_mut("linux-x86_64").unwrap().verdict = verdict;
+    peers.work.values_mut().next().unwrap().verdict = verdict;
     check(&mut journal, &peers, "missing architect signoff").await;
     assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
     assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);

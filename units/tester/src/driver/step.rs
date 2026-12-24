@@ -363,7 +363,10 @@ impl StepContext<'_> {
         cancel: &Cancel,
         retrying: impl FnOnce(),
     ) -> Completion {
-        let done = self.attempts(step, &spec, st, cancel, retrying);
+        let mut done = self.attempts(step, &spec, st, cancel, retrying);
+        if done.summary.status == StepStatus::Fail {
+            super::failed::tell(self.opts, &self.log(step), &mut done);
+        }
         // Without proof that the attempt ended, its workspace is still in use.
         if !done.unreachable {
             let needed = Need::Step(step.name.clone());
@@ -408,7 +411,11 @@ impl StepContext<'_> {
             }
             Err(run) => (Attempt::shared(self.ws, spec), *run),
         };
+        let absent = run.absent;
         let mut first = self.finish(step, &at, st.clone(), cancel, &mut versions, run, 1);
+        if absent {
+            return first;
+        }
         // An explicit count requests exactly that many executions. Keep
         // failures visible even when a later repetition passes.
         if self.opts.times > 1 {
@@ -693,6 +700,9 @@ impl StepContext<'_> {
         st.limit = r.limit.map(String::from);
         st.status = if r.stopped {
             StepStatus::Stopped
+        } else if r.absent {
+            // A result, so that whoever changes the unit is told (hgl-ai#4213).
+            StepStatus::Fail
         } else if (r.launched.is_none() && r.error.is_some()) || host_oom {
             StepStatus::NotRun
         } else if r.error.is_none() && r.exit == Some(0) && r.limit.is_none() {

@@ -1,9 +1,15 @@
 //! v2's command and store cases at the new request boundary.
+mod deputy;
+#[path = "../tests/support/fault.rs"]
+mod fault;
 mod lifecycle;
+mod relay;
 mod review;
+mod tap;
 
 use super::*;
-use hgl_ai_kit::{Draft, Place, ScriptedClock, State, hub::memory::MemoryHub};
+use futures::FutureExt;
+use hgl_ai_kit::{Clock, Draft, Place, ScriptedClock, State, hub::memory::MemoryHub};
 use serde_json::{Value, json};
 
 fn fixture() -> (MemoryHub, Ctx) {
@@ -77,9 +83,9 @@ async fn restart_between_each_durable_write() {
         let (bus, ctx) = fixture();
         bus.cut(&point, after);
         let req = set("edit", "tasks_in_hand", json!(4));
-        assert_ne!(
-            Rules.request(&ctx, &req).await.state,
-            State::Done,
+        // The service stops while it waits to try again.
+        assert!(
+            Rules.request(&ctx, &req).now_or_never().is_none(),
             "{point}"
         );
         let new = bus.connect("rules");
@@ -91,6 +97,93 @@ async fn restart_between_each_durable_write() {
         assert_eq!(bus.stored().len(), 1);
         assert_eq!(bus.writes().iter().filter(|w| w.name == RULES).count(), 1);
     }
+}
+
+#[tokio::test]
+async fn a_passing_hub_error_is_retried_within_the_request() {
+    let journal = "doc.rules.journal".to_string();
+    for (point, after, value, state) in [
+        (journal.clone(), 0, 4, "changed"),
+        (RULES.into(), 0, 4, "changed"),
+        // The first change takes sequences 1 to 5, the second's journal entry 6.
+        (runbook::revision_key(7), 0, 4, "changed"),
+        ("evt.rules.changed".into(), 0, 4, "changed"),
+        (store::receipt("edit"), 0, 4, "changed"),
+        (journal.clone(), 1, 4, "changed"),
+        (journal.clone(), 0, 3, "unchanged"),
+        (store::receipt("edit"), 0, 3, "unchanged"),
+        (journal, 1, 3, "unchanged"),
+    ] {
+        let (bus, clock) = MemoryHub::scripted();
+        let ctx = context(&bus);
+        ok(&ctx, &set("first", "tasks_in_hand", json!(3))).await;
+        // The hub is back only as the caller's wait ends.
+        let mut req = set("edit", "tasks_in_hand", json!(value));
+        req.env.until = Some(clock.now() + chrono::Duration::seconds(1));
+        bus.cut(&point, after);
+        let mut asked = Rules.request(&ctx, &req);
+        assert!((&mut asked).now_or_never().is_none(), "{point} {after}");
+        clock.advance(chrono::Duration::seconds(1));
+        let reply = asked.await;
+        assert_eq!(reply.state, State::Done, "{point} {after}: {reply:?}");
+        let value = reply.value.unwrap();
+        assert_eq!(value["state"], state, "{point} {after}");
+        let doc = ctx.hub.doc_get(RULES).await.unwrap().unwrap();
+        assert_eq!(value["revision"], doc.revision.0, "{point} {after}");
+        let changes = if state == "changed" { 2 } else { 1 };
+        let log = store::log(ctx.hub.as_ref()).await.unwrap();
+        assert_eq!(log.len(), changes, "{point} {after}");
+        assert_eq!(bus.stored().len(), changes, "{point} {after}");
+        let written = bus.writes().iter().filter(|w| w.name == RULES).count();
+        assert_eq!(written, changes, "{point} {after}");
+    }
+}
+
+#[tokio::test]
+async fn lost_races_are_retried_within_the_request() {
+    let (bus, clock) = MemoryHub::scripted();
+    let ctx = context(&bus);
+    ok(&ctx, &set("first", "tasks_in_hand", json!(1))).await;
+    let late = set("late", "tasks_in_hand", json!(99));
+    let mut asked = Rules.request(&ctx, &late);
+    let mut gate = bus.gate("put:doc.rules.journal");
+    for n in 0..ATTEMPTS {
+        assert!((&mut asked).now_or_never().is_none());
+        let rival = set(&format!("rival-{n}"), "tasks_in_hand", json!(n + 2));
+        ok(&ctx, &rival).await;
+        // Hold the next attempt too, but not the one after the wait.
+        let held = gate;
+        gate = match n + 1 < ATTEMPTS {
+            true => bus.gate("put:doc.rules.journal"),
+            false => held.clone(),
+        };
+        held.open();
+    }
+    assert!((&mut asked).now_or_never().is_none());
+    clock.advance(chrono::Duration::seconds(1));
+    assert_eq!(asked.await.value.unwrap()["state"], "changed");
+    assert_eq!(current(&ctx).await["tasks_in_hand"], 99);
+    let log = store::log(ctx.hub.as_ref()).await.unwrap();
+    assert_eq!(log.len(), ATTEMPTS + 2);
+}
+
+#[tokio::test]
+async fn a_failed_read_of_a_revert_is_not_recorded_as_stale() {
+    let (bus, clock) = MemoryHub::scripted();
+    let ctx = context(&bus);
+    let first = ok(&ctx, &set("first", "tasks_in_hand", json!(1))).await;
+    ok(&ctx, &set("second", "tasks_in_hand", json!(2))).await;
+    ok(&ctx, &set("third", "tasks_in_hand", json!(1))).await;
+    let n = first["revision"].as_u64().unwrap();
+    let away = fault::FailOnce::new(ctx.hub.clone());
+    away.arm(&format!("get:{}", runbook::revision_key(n)), 0, false);
+    let mut undo = revert("undo", &first["revision"]);
+    undo.body["if_revision"] = first["revision"].clone();
+    let mut asked = Box::pin(store::request(away.as_ref(), &undo));
+    assert!((&mut asked).now_or_never().is_none());
+    assert!(away.fired());
+    clock.advance(chrono::Duration::seconds(1));
+    assert_eq!(asked.await.unwrap().value.unwrap()["state"], "unchanged");
 }
 
 #[tokio::test]
@@ -193,6 +286,12 @@ fn from(sender: &str, mut m: Message) -> Message {
     m.env.sender = sender.into();
     m
 }
+/// Asked by unit owner, after the owner's tap.
+fn tapped(m: Message) -> Message {
+    let mut m = from("owner", m);
+    m.body["tapped"] = json!(true);
+    m
+}
 fn revert(id: &str, revision: &Value) -> Message {
     message(
         "operator",
@@ -257,9 +356,9 @@ async fn each_owner_field_changes_only_through_an_owner_channel() {
     for (i, (key, value)) in cases.into_iter().enumerate() {
         let m = set(&format!("c{i}"), key, value);
         refuse_intact(&ctx, &controller(m.clone())).await;
-        let sender = ["operator", "console", "slack"][i % 3];
-        let done = ok(&ctx, &from(sender, m)).await;
-        assert_eq!(done["state"], "changed", "{key} from {sender}");
+        let m = if i % 2 == 0 { m } else { tapped(m) };
+        let done = ok(&ctx, &m).await;
+        assert_eq!(done["state"], "changed", "{key} from {}", m.env.sender);
     }
     // Every owner field is now set: a controller may neither clear nor
     // replace one, and an owner's identical write is no revision.
@@ -402,7 +501,7 @@ async fn a_controller_revert_keeps_the_owner_fields_or_is_refused() {
     let log = store::log(ctx.hub.as_ref()).await.unwrap();
     assert_eq!(log.last().unwrap()["keys"], json!(["tasks_in_hand"]));
     // The owner may revert the screen rule away.
-    ok(&ctx, &from("console", revert("owner", &first["revision"]))).await;
+    ok(&ctx, &tapped(revert("owner", &first["revision"]))).await;
     assert!(current(&ctx).await.get("screen_rules").is_none());
 }
 
@@ -495,7 +594,7 @@ async fn controller_fleet_edits_compare_owner_fields_by_effective_value() {
     let same = ok(&ctx, &controller(set("defaults", "fleet", defaults))).await;
     assert_eq!(same["state"], "changed");
     let host = set("host", "fleet.bridge_hosts.build-a", json!(["b", "a"]));
-    ok(&ctx, &from("slack", host)).await;
+    ok(&ctx, &tapped(host)).await;
     // Seats are a set: their order is no change.
     let reordered = json!({"feature_intake":false,"bridge_hosts":{"build-a":["a","b"]}});
     ok(&ctx, &controller(set("order", "fleet", reordered))).await;
@@ -1177,7 +1276,7 @@ async fn login_belongs_to_its_bridge_runtime_and_user_and_must_still_be_signed_i
     refuse(&ctx, &set("again", "accounts.a", row)).await;
     // A signed-out login cannot prevent another account's removal by revert,
     // unrelated edits or its own removal.
-    ok(&ctx, &from("slack", revert("undo", &rev["revision"]))).await;
+    ok(&ctx, &tapped(revert("undo", &rev["revision"]))).await;
     assert!(current(&ctx).await["accounts"].get("b").is_none());
     ok(&ctx, &set("cap", "tasks_in_hand", json!(1))).await;
     ok(&ctx, &set("remove", "accounts.a", Value::Null)).await;

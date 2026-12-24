@@ -980,7 +980,7 @@ async fn lost_bind_answer_recovers_from_the_worker_history_before_delivery() {
         p.clock.set(req.env.until.unwrap());
         req
     });
-    assert!(matches!(result, Handled::Stuck(_)));
+    assert_eq!(result, Handled::Done);
     bridge_wrote(&p, &req).await;
     play(&ctx, &m).await;
     play(&ctx, &m).await;
@@ -1010,7 +1010,7 @@ async fn first_bind_wins_while_a_refused_retry_is_being_voided() {
         p.clock.set(req.env.until.unwrap());
         req
     });
-    assert!(matches!(result, Handled::Stuck(_)));
+    assert_eq!(result, Handled::Done);
     tokio::join!(play(&ctx, &m), async {
         let bridge = p.connect("bridge.host-b");
         let retry = next(2).await;
@@ -1120,6 +1120,9 @@ mod tuning;
 
 #[path = "routing/sendbacks.rs"]
 mod sendbacks;
+
+#[path = "routing/followed.rs"]
+mod followed;
 
 #[path = "routing/landing.rs"]
 mod landing;

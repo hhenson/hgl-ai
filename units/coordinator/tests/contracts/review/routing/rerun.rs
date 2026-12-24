@@ -1,6 +1,7 @@
 //! A worker's own build or test run that was not run is asked for again
 //! (#3729).
 use super::*;
+use crate::review::routing::followed::{follows, offer};
 use hgl_ai_kit::Level;
 use std::collections::BTreeSet;
 
@@ -47,7 +48,9 @@ impl Work {
         inject(p, &mut m);
         let on = if self.test { "test" } else { "build" };
         let id = if self.test { "run_id" } else { "build_id" };
-        let waits = json!({"on":on,"since":"20261220T100000Z","ask":"ask-1",
+        let about = m.env.about.as_ref().unwrap();
+        let ask = about.ask.as_deref().unwrap_or("ask-1");
+        let waits = json!({"on":on,"since":"20261220T100000Z","ask":ask,
             "result":"not-run","reason":"tester restarted",id:m.body["id"]});
         shows(p, m.place.seq, Some(waits)).await;
         m
@@ -76,7 +79,8 @@ impl Work {
             .unwrap();
         doc["asked"]["request"]["env"]["id"] = json!("ask-1");
         let key = format!("{prefix}.{}", self.id(n));
-        p.connect(unit).doc_create(&key, doc).await.unwrap();
+        let hub = p.connect(&p.identity(unit));
+        hub.doc_create(&key, doc).await.unwrap();
     }
 }
 
@@ -128,6 +132,22 @@ fn passing(p: &Player) -> Message {
         &format!("turn-{}", p.hub.stored().len()),
         |_| (),
     )
+}
+/// The next try goes out after this many seconds, and no reply comes in time.
+async fn unanswered(work: &Work, p: &Player, ctx: &Ctx, seconds: i64) {
+    let n = work.asked(p).len();
+    p.clock.advance(chrono::Duration::seconds(seconds));
+    let m = passing(p);
+    let d = played(false);
+    let (end, ()) = tokio::join!(d.handle(ctx, &m), async {
+        p.hub.until(|_| work.asked(p).len() > n).await;
+        p.clock.advance(chrono::Duration::seconds(30));
+    });
+    assert_eq!(end, Handled::Done);
+}
+/// The second ask of the same worker.
+fn second(m: &mut Message) {
+    m.env.about.as_mut().unwrap().ask = Some("ask-2".into());
 }
 async fn answered(work: &Work, reply: Reply) -> (Player, UnitToml, Ctx, Answering) {
     let (mut p, unit, ctx) = coding().await;
@@ -249,6 +269,74 @@ async fn a_wait_that_state_does_not_show_yet_is_looked_at_again() {
 }
 
 #[tokio::test]
+async fn an_older_ask_is_asked_again_while_state_shows_a_newer_one() {
+    for work in WORKS {
+        for newer in WORKS {
+            let (p, _, ctx, _a) = answered(&work, runs(&work, 2)).await;
+            play(&ctx, &work.ends(&p, 0, |_| ()).await).await;
+            // The newer one goes to the controller, and stays the wait shown.
+            let edit = |m: &mut Message| {
+                second(m);
+                m.body["not_run_cause"] = json!("invalid-request");
+            };
+            play(&ctx, &newer.ends(&p, 1, edit).await).await;
+            after(&p, &ctx, 60, true).await;
+            let sent = work.asked(&p);
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].body, json!({"id":work.id(0)}));
+            let looks = wakes(&p).len();
+            after(&p, &ctx, 86_400, false).await;
+            assert_eq!((work.asked(&p).len(), wakes(&p).len()), (1, looks));
+            assert_eq!(told(&p).len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_older_ask_with_newer_work_is_left_alone_behind_a_newer_one() {
+    // A newer build of the same ask also replaces a test run.
+    for (test, by) in [(false, false), (true, true), (true, false)] {
+        let work = Work { test };
+        let (p, _, ctx, _a) = answered(&work, runs(&work, 1)).await;
+        play(&ctx, &work.ends(&p, 0, |_| ()).await).await;
+        let edit = |m: &mut Message| {
+            second(m);
+            m.body["not_run_cause"] = json!("invalid-request");
+        };
+        play(&ctx, &work.ends(&p, 1, edit).await).await;
+        Work { test: by }.by_hand(&p, 2).await;
+        after(&p, &ctx, 60, true).await;
+        after(&p, &ctx, 86_400, false).await;
+        assert!(work.asked(&p).is_empty(), "{test} {by}");
+    }
+}
+
+#[tokio::test]
+async fn tries_that_start_after_the_wait_for_a_reply_are_counted() {
+    for work in WORKS {
+        // The new record is seen first, or the event that it was not run.
+        for seen in [false, true] {
+            let (p, _, ctx) = coding().await;
+            play(&ctx, &work.ends(&p, 0, |_| ()).await).await;
+            for n in 0..3 {
+                // A silent producer also holds back the next request.
+                unanswered(&work, &p, &ctx, if n == 0 { 60 } else { 300 }).await;
+                work.by_hand(&p, n + 1).await;
+                if seen {
+                    after(&p, &ctx, 300, true).await;
+                }
+                assert!(told(&p).is_empty());
+                play(&ctx, &work.ends(&p, n + 1, |_| ()).await).await;
+            }
+            after(&p, &ctx, 86_400, false).await;
+            let said = told(&p);
+            assert_eq!((said.len(), work.asked(&p).len()), (1, 3), "{seen}");
+            assert!(reason(&said[0]).contains("again 3 times"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_invalid_or_a_refused_request_goes_to_the_controller_at_once() {
     for work in WORKS {
         for (cause, ask) in [("invalid-request", true), ("ended", false)] {
@@ -281,14 +369,8 @@ async fn a_silent_producer_is_asked_again_under_the_same_id() {
     let work = Work { test: false };
     let (mut p, unit, ctx) = coding().await;
     play(&ctx, &work.ends(&p, 0, |_| ()).await).await;
-    p.clock.advance(chrono::Duration::seconds(60));
-    let m = passing(&p);
+    unanswered(&work, &p, &ctx, 60).await;
     let d = played(false);
-    let (end, ()) = tokio::join!(d.handle(&ctx, &m), async {
-        p.hub.until(|_| !work.asked(&p).is_empty()).await;
-        p.clock.advance(chrono::Duration::seconds(30));
-    });
-    assert_eq!(end, Handled::Done);
     let health = async || {
         let mut checks = d.checks(&ctx).await;
         checks.retain(|c| c.name == "run-asks");
@@ -387,5 +469,23 @@ async fn the_end_of_the_task_and_others_work_ask_for_nothing() {
         m.env.sender = "forge".into();
         let outcome = played(false).handle(&ctx, &m).await;
         assert!(matches!(outcome, Handled::Refused(_)), "{outcome:?}");
+    }
+}
+
+/// The settings only follow the repository (#3110).
+#[tokio::test]
+async fn work_that_was_not_run_waits_while_its_repository_is_followed() {
+    for work in WORKS {
+        let (p, _, ctx, a) = answered(&work, runs(&work, 1)).await;
+        let m = work.ends(&p, 0, |_| ()).await;
+        assert_eq!(follows().handle(&ctx, &m).await, Handled::Done);
+        p.clock.advance(chrono::Duration::seconds(60));
+        let changed = offer(&p, "rules-1");
+        assert_eq!(follows().handle(&ctx, &changed).await, Handled::Done);
+        assert!(work.asked(&p).is_empty());
+
+        play(&ctx, &offer(&p, "rules-2")).await;
+        assert_eq!(work.asked(&p).len(), 1);
+        assert!(a.findings().is_empty(), "{:?}", a.findings());
     }
 }

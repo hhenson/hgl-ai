@@ -52,6 +52,43 @@ impl std::fmt::Display for Peer {
     }
 }
 
+/// What the result of a failed step shows of its output (hgl-ai#4205).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Failed {
+    /// How many failed tests of a step have the end of their output beside their name.
+    pub failed_tests: u32,
+    /// How many of its last lines each one has, and a step whose failed tests are not known.
+    pub failed_lines: u32,
+    /// How much of each line.
+    pub failed_line_bytes: u32,
+}
+impl Default for Failed {
+    fn default() -> Self {
+        Self {
+            failed_tests: 10,
+            failed_lines: 40,
+            failed_line_bytes: 300,
+        }
+    }
+}
+impl Failed {
+    fn check(&self) -> Result<(), String> {
+        // As many as a result names of one step.
+        let most = crate::render::SHOWN as u32;
+        if !(1..=most).contains(&self.failed_tests) {
+            return Err(format!("failed_tests is not 1 to {most}"));
+        }
+        if !(1..=1000).contains(&self.failed_lines) {
+            return Err("failed_lines is not 1 to 1000".into());
+        }
+        if !(40..=4096).contains(&self.failed_line_bytes) {
+            return Err("failed_line_bytes is not 40 to 4096".into());
+        }
+        Ok(())
+    }
+}
+
 /// The figures that the running service follows. It reads them again from
 /// `[tester]` of the host file before each use.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -71,6 +108,9 @@ pub struct Figures {
     pub build_artifacts_gib: u32,
     /// After how long the hub gives a request again that a standby returned.
     pub standby_return_seconds: u32,
+    /// What a result shows of its failed tests.
+    #[serde(flatten)]
+    pub failed: Failed,
     /// The testers on the other hosts, by the host in their hub identity.
     /// They count only where this tester's own identity names its host.
     pub peers: BTreeMap<String, Peer>,
@@ -84,6 +124,7 @@ impl Default for Figures {
             step_artifacts_mib: 256,
             build_artifacts_gib: 16,
             standby_return_seconds: 2,
+            failed: Failed::default(),
             peers: BTreeMap::new(),
         }
     }
@@ -108,6 +149,7 @@ impl Figures {
         if !(1..=300).contains(&self.standby_return_seconds) {
             return Err("standby_return_seconds is not 1 to 300".into());
         }
+        self.failed.check()?;
         for (host, peer) in &self.peers {
             if !hgl_ai_kit::hub::is_host(host) {
                 return Err("peers has an invalid host".into());
@@ -139,14 +181,21 @@ impl std::fmt::Display for Figures {
             step_artifacts_mib: step,
             build_artifacts_gib: build,
             standby_return_seconds: standby,
+            failed,
             peers,
         } = self;
+        let Failed {
+            failed_tests: tests,
+            failed_lines: lines,
+            failed_line_bytes: bytes,
+        } = failed;
         write!(
             f,
             "artifact_wait_seconds={artifact} artifact_tries={tries} \
              progress_wait_seconds={progress} \
              step_artifacts_mib={step} build_artifacts_gib={build} \
-             standby_return_seconds={standby}"
+             standby_return_seconds={standby} failed_tests={tests} \
+             failed_lines={lines} failed_line_bytes={bytes}"
         )?;
         for (host, peer) in peers {
             write!(f, " peers.{host}={peer}")?;
@@ -202,12 +251,24 @@ fn the_limits_and_waits_are_settings() {
             .to_string()
             .contains(" step_artifacts_mib=256 build_artifacts_gib=16 standby_return_seconds=2")
     );
+    let shown = |text| read(text).to_string();
+    let default = " failed_tests=10 failed_lines=40 failed_line_bytes=300";
+    assert!(shown("").ends_with(default), "{}", shown(""));
+    let text = "failed_tests=20\nfailed_lines=1\nfailed_line_bytes=4096";
+    read(text).check().unwrap();
+    assert!(shown(text).ends_with(" failed_tests=20 failed_lines=1 failed_line_bytes=4096"));
     for (text, name) in [
         ("step_artifacts_mib=1048577", "step_artifacts_mib"),
         ("build_artifacts_gib=0", "build_artifacts_gib"),
         ("build_artifacts_gib=1025", "build_artifacts_gib"),
         ("standby_return_seconds=0", "standby_return_seconds"),
         ("standby_return_seconds=301", "standby_return_seconds"),
+        ("failed_tests=0", "failed_tests"),
+        ("failed_tests=21", "failed_tests"),
+        ("failed_lines=0", "failed_lines"),
+        ("failed_lines=1001", "failed_lines"),
+        ("failed_line_bytes=39", "failed_line_bytes"),
+        ("failed_line_bytes=4097", "failed_line_bytes"),
     ] {
         assert!(read(text).check().unwrap_err().starts_with(name), "{text}");
     }

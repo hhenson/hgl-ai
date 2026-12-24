@@ -7,7 +7,7 @@
 //! stops there (comment 90777, point 1) unless the document lists `unknown` for `class` or
 //! `risk`.
 
-use std::fmt;
+use std::{collections::BTreeSet, fmt};
 
 use hgl_ai_kit::Seat;
 use serde::{Deserialize, Serialize};
@@ -180,6 +180,27 @@ impl Judgement {
         change: &Change,
         r: &Receipt,
     ) -> bool {
+        self.any_stage(policy, change, r, true)
+    }
+
+    /// [`Self::takes`] without the role, which [`judge`] does not ask for: whether `r`
+    /// can fill a stage of the rule judged.
+    pub(crate) fn can_fill(
+        &self,
+        policy: Result<&PolicyDoc, &str>,
+        change: &Change,
+        r: &Receipt,
+    ) -> bool {
+        self.any_stage(policy, change, r, false)
+    }
+
+    fn any_stage(
+        &self,
+        policy: Result<&PolicyDoc, &str>,
+        change: &Change,
+        r: &Receipt,
+        by_role: bool,
+    ) -> bool {
         let (Some(rule), Ok(policy)) = (self.rule(), policy.and_then(PolicyDoc::rows)) else {
             return false;
         };
@@ -194,7 +215,7 @@ impl Judgement {
         paths.flat_map(|x| &x.path).any(|path| {
             let search = Search::new(policy, path, &change, &[]);
             path.stage.iter().enumerate().any(|(i, stage)| {
-                (!wrote || role.as_ref() == Some(&stage.role(i)))
+                (!by_role || !wrote || role.as_ref() == Some(&stage.role(i)))
                     && search.refuses(stage, r, None).is_none()
             })
         })
@@ -309,6 +330,21 @@ pub(crate) fn judge_with(
     receipts: &[Receipt],
     limits: &Limits,
 ) -> Judgement {
+    judge_early(policy, change, receipts, limits, &NONE)
+}
+
+static NONE: BTreeSet<u64> = BTreeSet::new();
+
+/// [`judge_with`], where the receipts at the EVT places `early` cannot take the last
+/// stage of a path: their review began before the designer's read of a contract
+/// change ended (#2693). The policy knows nothing of that read.
+pub(crate) fn judge_early(
+    policy: Result<&PolicyDoc, &str>,
+    change: &Change,
+    receipts: &[Receipt],
+    limits: &Limits,
+    early: &BTreeSet<u64>,
+) -> Judgement {
     let doc = match policy {
         Ok(d) => d,
         Err(why) => {
@@ -334,7 +370,10 @@ pub(crate) fn judge_with(
             outcome: Outcome::Unreadable("invalid rules revision or review rows".into()),
         };
     }
-    let change = Normal::of(change, receipts, limits);
+    let change = Normal {
+        early,
+        ..Normal::of(change, receipts, limits)
+    };
     let mut misses = Vec::new();
     for rule in &parsed.rule {
         let outcome = match when(&rule.when, &change) {
@@ -368,6 +407,8 @@ struct Normal<'a> {
     risk: &'a Fact<String>,
     last_finding: Fact<Option<u64>>,
     limits: &'a Limits,
+    /// The receipts that cannot take the last stage.
+    early: &'a BTreeSet<u64>,
 }
 
 impl<'a> Normal<'a> {
@@ -410,6 +451,7 @@ impl<'a> Normal<'a> {
                 Fact::Known(f) => Fact::Known((*f).max(found)),
                 Fact::Unknown(w) => Fact::Unknown(w.clone()),
             },
+            early: &NONE,
         }
     }
 }
@@ -765,6 +807,10 @@ impl<'a> Search<'a> {
         let limits = self.change.limits;
         if r.verdict != "clean" {
             return Some(format!("verdict {}, needs clean", limits.value(&r.verdict)));
+        }
+        let last = self.path.stage.last();
+        if last.is_some_and(|s| s.id == stage.id) && self.change.early.contains(&r.seq) {
+            return Some("not asked for after the designer's read".into());
         }
         // First, so that a missing review shows that it needs another family.
         if !stage.writer_family_counts

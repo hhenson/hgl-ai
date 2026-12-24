@@ -81,6 +81,11 @@ impl Repair {
         key: &str,
         picture: &Picture,
     ) -> Result<Self> {
+        ensure!(
+            !days::past(key, hub.clock().now()),
+            "{}",
+            days::left_alone(key)
+        );
         let value = picture.docs.get(key).context("no events for that key")?;
         let old = hub.doc_get(key).await?;
         ensure!(
@@ -306,4 +311,70 @@ async fn attempt(
     let decision = json!({"rebuild": req.env.id, "reject": reject});
     hub.doc_update(WRITER, decision, writer).await?;
     repair.finish(hub, name, at, reject).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hgl_ai_kit::{Unit, hub::memory::MemoryHub};
+
+    // `override.state.v1` does not take a day's key yet, so this goes past
+    // the check of the request.
+    #[tokio::test]
+    async fn a_day_is_folded_again_while_its_events_are_kept_and_then_left_alone() {
+        let (bus, clock) = MemoryHub::scripted();
+        let c = Ctx {
+            unit: "state".into(),
+            hub: Arc::new(bus.connect("state")),
+        };
+        let hub = c.hub.as_ref();
+        let rolled = Message::decode(
+            include_bytes!(
+                "../../../contracts/deploy/evt.deploy.rolled.v1.examples/ok/rolled.json"
+            ),
+            Place::new(EVENTS, 1).with_accepted_at(hub.clock().now()),
+        )
+        .unwrap();
+        let p = Projector::default();
+        assert_eq!(p.handle(&c, &rolled).await, Handled::Done);
+        let key = "doc.state.day.2026-12-18";
+        let good = hub.doc_get(key).await.unwrap().unwrap();
+        let mut bad = good.value.clone();
+        bad["lines"] = json!([]);
+        let ask = |id: &str| {
+            let mut req: Value = serde_json::from_str(include_str!(
+                "../../../contracts/state/override.state.v1.examples/ok/rebuild.json"
+            ))
+            .unwrap();
+            req["env"]["id"] = json!(id);
+            req["body"]["item"]["id"] = json!(key);
+            let req =
+                Message::decode(&serde_json::to_vec(&req).unwrap(), Place::new("REQ", 1)).unwrap();
+            let ov: Override = serde_json::from_value(req.body.clone()).unwrap();
+            (req, ov)
+        };
+
+        hub.doc_update(key, bad.clone(), good.revision)
+            .await
+            .unwrap();
+        clock.advance(chrono::Duration::days(14));
+        let (req, ov) = ask("inside");
+        let change = p.rebuild(hub, &req, &ov).await.unwrap();
+        assert_eq!(change.before, Some(bad.clone()));
+        assert_eq!(change.after, Some(good.value.clone()));
+        let kept = hub.doc_get(key).await.unwrap().unwrap();
+        assert_eq!(kept.value, good.value);
+
+        hub.doc_update(key, bad.clone(), kept.revision)
+            .await
+            .unwrap();
+        clock.advance(chrono::Duration::seconds(1));
+        let (req, ov) = ask("outside");
+        let why = p.rebuild(hub, &req, &ov).await.unwrap_err().to_string();
+        assert!(
+            why.contains("14 days") && why.contains("2026-12-18"),
+            "{why}"
+        );
+        assert_eq!(hub.doc_get(key).await.unwrap().unwrap().value, bad);
+    }
 }

@@ -25,7 +25,7 @@ impl Drop for Rig {
     }
 }
 
-fn event(issue: Option<u64>) -> Draft {
+pub(super) fn event(issue: Option<u64>) -> Draft {
     Draft::new(
         landings::SUBJECT,
         json!({"merge":{"merge_commit":MERGE,"resulting_main":MERGE,"previous_main":BASE},
@@ -41,7 +41,7 @@ fn event(issue: Option<u64>) -> Draft {
     })
 }
 
-fn message(clock: &dyn Clock, draft: Draft) -> Message {
+pub(super) fn message(clock: &dyn Clock, draft: Draft) -> Message {
     let (env, body) = draft.stamp("lander", clock);
     Message {
         env,
@@ -402,6 +402,33 @@ async fn a_start_states_an_issue_left_open_only_if_it_was_opened_again_since() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_reopening_after_many_records_is_seen() {
+    // With the reference, the closure and the reopening: one page, one more, and
+    // more than two.
+    for before in [47, 48, 110] {
+        for reopened in [false, true] {
+            let mut rig = Rig::bound().await;
+            rig.ingress.reconcile().await.unwrap();
+            rig.forge(|f| f.issue_timeline = json!([says(5, "none")]));
+            rig.hear(event(Some(12))).await;
+            assert_eq!(rig.states(), ["closed", "open"]);
+            rig.forge(|f| {
+                f.issue["updated_at"] = json!("2026-12-23T05:00:00Z");
+                let rows = f.issue_timeline.as_array_mut().unwrap();
+                rows.extend(remarks(401..401 + before));
+                rows.push(turn(900, "close", AFTER));
+                let last = if reopened { "reopen" } else { "comment" };
+                rows.push(turn(901, last, AFTER));
+            });
+            rig.restart().await;
+            rig.ingress.reconcile().await.unwrap();
+            let openings = 1 + usize::from(reopened);
+            assert_eq!(rig.openings(), openings, "{before} {reopened}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_start_that_settles_a_landing_tells_a_reopening_from_an_issue_left_open() {
     for reopened in [false, true] {
         let mut rig = Rig::bound().await;
@@ -566,6 +593,80 @@ async fn only_the_adaptors_own_comment_counts_and_a_moved_branch_is_told() {
     assert!(text.contains(&format!(
         "from head {HEAD}. The branch has moved since: {NEXT}"
     )));
+}
+
+/// The contract's example of a landing by an override, for PR 40 of task 12.
+fn by_override(change: impl FnOnce(&mut Value)) -> Draft {
+    let dir = contracts();
+    let file = "lander/evt.lander.landed.v1.examples/ok/by-override.json";
+    let bytes = std::fs::read(dir.path().join(file)).unwrap();
+    let place = Place::new("EVT", 1);
+    let mut body = Message::decode(&bytes, place).unwrap().body;
+    body["merge"]["merge_commit"] = json!(MERGE);
+    change(&mut body["override"]);
+    let mut draft = event(Some(12));
+    draft.body = body;
+    draft
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_landing_by_an_override_is_marked_with_what_did_not_hold() {
+    // One that the forge shows as merged is marked too.
+    for merged in [false, true] {
+        let mut rig = Rig::bound().await;
+        rig.pull(|p| p["merged"] = json!(merged));
+        // The first try fails, so the comment is written from the document after a start.
+        rig.forge(|f| f.write_answers = vec![Some(503)]);
+        assert_eq!(rig.hear(by_override(|_| ())).await, Handled::Done);
+        assert_eq!(rig.comments(), Vec::<String>::new());
+        for _ in 0..2 {
+            rig.restart().await;
+        }
+        let text = format!(
+            "Landed on `main` as {MERGE}, from head {HEAD}.\n\n\
+             **Landed by an override**, not by the landing rules.\n\n```text\n\
+             Asked by: operator\n\n\
+             Did not hold:\n\
+             - gate (fails): one change, one unit: touches units/rules and units/state\n\n\
+             Reason:\na defect in the one-unit check\n```\n\n<!-- forge-landed-{MERGE} -->"
+        );
+        assert_eq!(rig.comments(), [text], "merged {merged}");
+        assert_eq!(rig.trouble(), QUIET);
+        // The hub keeps no second copy of what the forge has.
+        let key = crate::fact::digest(&("demo", 40, MERGE));
+        let key = format!("doc.forge.landed.{key}");
+        let doc = rig.ingress.hub.doc_get(&key).await.unwrap().unwrap();
+        assert_eq!(doc.value["settled"], true);
+        assert!(doc.value.get("set_aside").is_none(), "{}", doc.value);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_texts_of_an_override_are_masked_and_bounded_and_stay_in_their_block() {
+    let rig = Rig::bound().await;
+    let draft = by_override(|record| {
+        record["unmet"] = json!([
+            {"item":2,"name":"receipt","status":"missing","record":"``` @owner closes #7"},
+            {"item":5,"name":"gate","status":"fails","record":"ran with token=abc123 set"}]);
+        record["reason"] = json!(format!("password=hunter2 {}", "word ".repeat(20_000)));
+    });
+    assert_eq!(rig.hear(draft).await, Handled::Done);
+    let text = rig.comments().pop().unwrap();
+    // The block's fence is longer than the one in the record.
+    let parts: Vec<_> = text.split("````").collect();
+    assert_eq!(parts.len(), 3, "{text}");
+    for line in [
+        "- receipt (missing): ``` @owner closes #7\n",
+        "- gate (fails): ran with [redacted] set\n",
+        "Reason:\n[redacted] word",
+    ] {
+        assert!(parts[1].contains(line), "{line}");
+    }
+    assert!(!text.contains("abc123") && !text.contains("hunter2"));
+    assert!(text.chars().count() < 65_000);
+    let marker = format!("<!-- forge-landed-{MERGE} -->");
+    let end = format!("\n\nThe rest is left out: it is too long.\n\n{marker}");
+    assert_eq!(parts[2], end);
 }
 
 #[tokio::test(start_paused = true)]

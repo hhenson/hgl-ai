@@ -2,6 +2,8 @@
 
 The Linux service owns `doc.rules.rules`. Start it with `serve` and its
 `[rules.hub]` settings. Commands use the caller's identity.
+In a control seat's turn a command goes by the turn's relay and reads no
+settings. `serve` never uses the relay: it always reads `[rules.hub]`.
 
 ```text
 hgl-ai rules show [--revision N]
@@ -45,11 +47,11 @@ reverts may not add or change a row that breaks one of these. A stored one can
 be corrected or removed and blocks no other edit, hold expiry or recovery.
 
 `SETTERS` in `src/edit.rs` is the one table of who may set which key. A key
-without a row is open to the owner (console, slack), the operator and the
-controller. The rows for the owner and the operator alone are `runbook`,
-`seat`, `context`, `screen_rules`, `review`, `builder` (the builder's
-figures), an account's host, user or runtime, `fleet.bridge_hosts` and
-`fleet.owner_only`. To widen one, add the asker to its row. The controller
+without a row is open to the owner, the operator and the controller. The rows
+for the owner and the operator alone are `runbook`, `seat`, `context`,
+`screen_rules`, `review`, `deputy`, `powers`, `ways`, `wakes`, `builder` (the
+builder's figures), an account's host, user or runtime, `fleet.bridge_hosts`
+and `fleet.owner_only`. To widen one, add the asker to its row. The controller
 may not name those keys. Its field edits, replacements and reverts must
 leave their effective values unchanged. Review rows compare in full because
 even an empty selector can name a group. Elsewhere absent, null and empty
@@ -57,14 +59,44 @@ maps are equal at any depth, screen rules compare with their defaults,
 bridge seats are sets, and an absent `owner_only` is the default list.
 A controller's change, and each hold it adds or restores, is recorded under
 its seat's name, whatever `by` the request gives. Holds in force keep theirs.
+
+Unit owner asks for the owner. With `tapped: true` it has the owner's rights,
+without it the controller's. A change that then needs the tap, by its key or by
+what it alters in the document, is refused with `value` `{"needs": "tap"}`.
+From any other sender `tapped` is refused, also `false`. The change's event and
+history entry carry `tapped: true` beside `by` and `thread`. Unit owner's `by`
+is taken as given. Console and slack may not change rules.
+
 Deploy can set a roll-back pin and manage its own restart holds. A bridge
 stamps the controller role. Holds expire on scheduler ticks.
 
 The document's revision is the bucket sequence. A journal reserves each
 change by compare-and-set. On restart or retry the writer finishes the
 pending document, immutable archive, event and request receipt before
-taking another edit. `doc.rules.archive.rN` retains the document and event
+taking another edit. A request whose hub call fails as unreachable, or that
+loses every race, is tried again under its id after 1 s, then at growing
+pauses of up to a minute, also past its `until`: the write may have landed.
+A refusal is final. `doc.rules.archive.rN` retains the document and event
 beyond the bucket history. Login reports are ordered by event position.
+
+## The deputy
+
+`deputy` is optional, and the first document has none: then there is no deputy.
+Null removes it. Every edit and revert checks it against the whole document:
+
+- `default` is a row of its `models`.
+- Each model has a row in the top-level `models`, each account one in
+  `accounts`, on the deputy's `host`.
+- The accounts that the menu gives one model are all of one runtime. No row
+  states a model's runtime, so one that is wrong for all of them is not seen.
+- `name` (`deputy` if absent) is not reserved and no `seat` row has it.
+
+So an account or a model that the menu names cannot be removed, nor such an
+account moved to another host.
+
+Earlier versions stored the section unchecked. Such a one can be corrected or
+removed, and its faults block no other edit, hold expiry or recovery. A change
+of the section must leave no fault, and no other change may add one.
 
 ## Screen rules
 

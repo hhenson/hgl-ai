@@ -144,7 +144,7 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
     assert!(examples.manifest().is_file());
     let mut p = Player::new(&roots).unwrap();
     let hub = p.connect("builder");
-    let cfg:crate::lane::Settings=serde_json::from_value(json!({"host":"host-a","root":root.join("service"),"contracts":roots[0],"tree":tree,"checks":checks,"toolchain":"example"})).unwrap();
+    let cfg:crate::lane::Settings=serde_json::from_value(json!({"host":"host-a","root":root.join("service"),"tree":tree,"checks":checks,"toolchain":"example"})).unwrap();
     let worker = Worker::new(Lane::new(cfg).await.unwrap());
     let ownership = worker.start(hub.clone()).await.unwrap();
     let service = Builder::service(hub.clone())
@@ -560,7 +560,7 @@ pub(crate) mod examples;
 async fn unit_version_follows_the_first_parent_of_a_landing() {
     let place = tempfile::tempdir().unwrap();
     let src = place.path().canonicalize().unwrap();
-    let cfg=serde_json::from_value(json!({"host":"host-a","root":src.join("service"),"contracts":"unused","tree":"unused","checks":"unused","toolchain":"example"})).unwrap();
+    let cfg=serde_json::from_value(json!({"host":"host-a","root":src.join("service"),"tree":"unused","checks":"unused","toolchain":"example"})).unwrap();
     let lane = Lane::new(cfg).await.unwrap();
     git(&src, &["init", "-b", "main"]);
     git(&src, &["commit", "--allow-empty", "-m", "base"]);
@@ -589,7 +589,10 @@ async fn restart_releases_only_the_tree_owned_by_the_interrupted_build() {
         &tree,
     )
     .unwrap();
-    let cfg=serde_json::from_value(json!({"host":"host-a","root":root,"contracts":"unused","tree":tree,"checks":"unused","toolchain":"example"})).unwrap();
+    let cfg = serde_json::from_value(
+        json!({"host":"host-a","root":root,"tree":tree,"checks":"unused","toolchain":"example"}),
+    )
+    .unwrap();
     let lane = Lane::new(cfg).await.unwrap();
     let id = "20261218-163500-4c2a19";
     let user = json!({"kind":"build","build":id});
@@ -657,7 +660,10 @@ async fn tree_free_names_the_build_and_handles_replay_and_refusal() {
         let request = &mut case["request"];
         let key = request["key"].as_str().unwrap().to_owned();
         let host = key.split_once('=').unwrap().0;
-        let cfg=serde_json::from_value(json!({"host":host,"root":root,"contracts":"unused","tree":tree,"checks":"unused","toolchain":"example"})).unwrap();
+        let cfg = serde_json::from_value(
+            json!({"host":host,"root":root,"tree":tree,"checks":"unused","toolchain":"example"}),
+        )
+        .unwrap();
         let lane = Lane::new(cfg).await.unwrap();
         // The already-free and in-use examples use other kinds of
         // caller. This unit only releases a build's claim.
@@ -738,8 +744,7 @@ impl LinkedFixture {
         fs::write(root.join("list.json"), "[]").unwrap();
         let checks = Path::new("tests/support/checks").canonicalize().unwrap();
         let mut cfg: crate::lane::Settings = serde_json::from_value(
-            json!({"host":"host-a","root":root.join("service"),"contracts":"unused",
-            "tree":tree,"checks":checks,"toolchain":"fixture"}),
+            json!({"host":"host-a","root":root.join("service"),"tree":tree,"checks":checks,"toolchain":"fixture"}),
         )
         .unwrap();
         let file = root.join("host.toml");
@@ -1307,8 +1312,7 @@ async fn real_cap_gives_a_step_no_compiler_wrapper() {
     let mut fixture = LinkedFixture::with_recipe(recipe).await;
     fixture.use_real_cap();
     let service = fixture.root.join("service");
-    let cfg = serde_json::from_value(json!({"host":"host-a","root":service,"contracts":"unused",
-        "tree":fixture.root.join("tree"),"checks":fixture.lane.cfg.checks,"toolchain":"fixture",
+    let cfg = serde_json::from_value(json!({"host":"host-a","root":service,"tree":fixture.root.join("tree"),"checks":fixture.lane.cfg.checks,"toolchain":"fixture",
         "sccache":"/usr/bin/true"}))
     .unwrap();
     fixture.lane = Lane::new(cfg).await.unwrap();

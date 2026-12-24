@@ -1,0 +1,262 @@
+//! What a `req.forge.write` asks, and who may ask it.
+use crate::fact::digest;
+use crate::redact::redact;
+use hgl_ai_kit::{Message, Time, hub::is_host};
+use serde_json::{Value, json};
+
+pub(super) enum Op {
+    /// The labels as asked, and the texts masked.
+    Issue {
+        title: String,
+        body: String,
+        labels: Vec<String>,
+        first_attempt: Time,
+    },
+    Comment {
+        number: u64,
+        body: String,
+    },
+    Label {
+        number: u64,
+        label: String,
+        add: bool,
+    },
+    Rename {
+        from: String,
+        to: String,
+    },
+    /// Whether `number` waits on the other issue.
+    Wait {
+        number: u64,
+        on: (String, u64),
+        set: bool,
+    },
+}
+
+pub(super) struct Asked {
+    /// The request's id.
+    pub request: String,
+    /// As the hub proved it.
+    pub sender: String,
+    pub op: Op,
+    pub key: String,
+    /// Where it is written.
+    pub repo: String,
+    /// The owner's thread is named.
+    thread: bool,
+    /// The sender, the op and the whole body.
+    pub bound: String,
+    body: Value,
+}
+
+/// Added, or given to what is renamed, it lowers the risk.
+fn lowers_there(label: &str) -> bool {
+    label.eq_ignore_ascii_case("risk:low")
+}
+
+/// Taken off, it lowers the risk: the floors of the coordinator and the lander.
+fn lowers_gone(label: &str) -> bool {
+    const FLOORS: [&str; 5] = ["risk-high", "risk:sensitive", "tier-1", "tier-2", "tier-3"];
+    FLOORS.iter().any(|floor| label.eq_ignore_ascii_case(floor))
+}
+
+/// v2's `label_name`: one safe path segment.
+fn label_name(label: &str) -> Result<String, String> {
+    let bad = |c: char| c.is_control() || "/?#%\\".contains(c);
+    if label.is_empty()
+        || label.len() > 255
+        || label.chars().any(bad)
+        || [".", ".."].contains(&label)
+    {
+        return Err("the label is no valid label name".into());
+    }
+    Ok(label.to_owned())
+}
+
+impl Asked {
+    pub fn read(msg: &Message) -> Result<Self, String> {
+        let (env, body) = (&msg.env, &msg.body);
+        if !matches!(env.v, 1 | 2) {
+            return Err(format!("{} is read here in version 1 and 2 only", env.kind));
+        }
+        if !crate::schema::accepts(&format!("{}.v{}", super::KIND, env.v), body) {
+            return Err(format!("not a valid {} of version {}", env.kind, env.v));
+        }
+        // The schema holds each field that is read here.
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let number = |value: &Value| value.as_u64().unwrap_or_default();
+        let name = |field: &str| label_name(&text(&body[field]));
+        let mut repo = text(&body["repo"]);
+        let op = match body["op"].as_str().unwrap_or_default() {
+            "create_issue" => Op::Issue {
+                title: redact(&text(&body["title"])),
+                body: redact(&text(&body["body"])),
+                labels: body["labels"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(text)
+                    .collect(),
+                first_attempt: text(&body["first_attempt"])
+                    .parse()
+                    .map_err(|_| "first_attempt is no time")?,
+            },
+            "post_comment" => Op::Comment {
+                number: number(&body["number"]),
+                body: redact(&text(&body["body"])),
+            },
+            op @ ("add_label" | "remove_label") => Op::Label {
+                number: number(&body["number"]),
+                label: name("label")?,
+                add: op == "add_label",
+            },
+            "rename_label" => Op::Rename {
+                from: name("from")?,
+                to: name("to")?,
+            },
+            op => {
+                let (issue, on) = (&body["issue"], &body["waits_on"]);
+                repo = text(&issue["repo"]);
+                let (number, on) = (
+                    number(&issue["number"]),
+                    (text(&on["repo"]), number(&on["number"])),
+                );
+                if number == on.1 && repo.eq_ignore_ascii_case(&on.0) {
+                    return Err("an issue does not wait on itself".into());
+                }
+                let set = op == "set_dependency";
+                Op::Wait { number, on, set }
+            }
+        };
+        if let Op::Rename { to, .. } = &op
+            && redact(to) != *to
+        {
+            return Err("the new name of the label looks like a secret".into());
+        }
+        Ok(Self {
+            request: env.id.clone(),
+            sender: env.sender.clone(),
+            op,
+            key: text(&body["key"]),
+            repo,
+            thread: body["thread"].is_string(),
+            bound: digest(&(&env.sender, &body["op"], body)),
+            body: body.clone(),
+        })
+    }
+
+    /// What the sender may ask. The hub's grant is of the subject alone.
+    pub fn allowed(&self) -> Result<(), String> {
+        let sender = self.sender.as_str();
+        let bridge = sender.strip_prefix("bridge.").is_some_and(is_host);
+        if !bridge && !matches!(sender, "release" | "owner" | "operator") {
+            return Err(format!("{sender} may write nothing on the forge"));
+        }
+        if matches!(self.op, Op::Wait { .. }) && sender != "operator" {
+            return Err(format!(
+                "only the operator sets or removes a dependency, and not {sender}"
+            ));
+        }
+        if sender == "owner" {
+            self.allowed_to_owner()?;
+        }
+        match &self.op {
+            Op::Issue { labels, .. } => match labels.iter().find(|label| lowers_there(label)) {
+                Some(label) => Err(format!(
+                    "{label} lowers the risk, and a new issue names no thread of the owner: add it with add_label and that thread"
+                )),
+                None => Ok(()),
+            },
+            Op::Label { label, add, .. } => {
+                let lowers = if *add { lowers_there } else { lowers_gone };
+                if lowers(label) && !self.thread {
+                    return Err(format!(
+                        "this change of {label} lowers the risk: name the thread of the owner's direction"
+                    ));
+                }
+                Ok(())
+            }
+            Op::Rename { from, to } => {
+                let same = from.eq_ignore_ascii_case(to);
+                if !same && (lowers_gone(from) || lowers_there(to)) {
+                    return Err(format!(
+                        "to rename {from} to {to} lowers the risk of what carries it"
+                    ));
+                }
+                Ok(())
+            }
+            Op::Comment { .. } | Op::Wait { .. } => Ok(()),
+        }
+    }
+
+    // Page 3, "With the chat": three writes, and no other.
+    fn allowed_to_owner(&self) -> Result<(), String> {
+        let is = |label: &str, name: &str| label.eq_ignore_ascii_case(name);
+        match &self.op {
+            Op::Comment { .. } => Ok(()),
+            Op::Issue { labels, .. } => {
+                match labels.iter().find(|l| is(l, "ready") || is(l, "priority")) {
+                    Some(label) => Err(format!("owner may not give a new issue the label {label}")),
+                    None => Ok(()),
+                }
+            }
+            Op::Label { label, .. } if is(label, "priority") => Ok(()),
+            _ => Err(
+                "owner may ask for a new issue, a comment, and priority set or taken off".into(),
+            ),
+        }
+    }
+
+    /// The writes that wait for one another: those on one issue, or on the labels of one
+    /// repository. A new issue waits for none but its own key's.
+    pub fn lane(&self) -> String {
+        match &self.op {
+            Op::Issue { .. } => format!("{} {}", self.repo, self.document()),
+            Op::Rename { .. } => format!("{} labels", self.repo),
+            Op::Comment { number, .. } | Op::Label { number, .. } | Op::Wait { number, .. } => {
+                format!("{}#{number}", self.repo)
+            }
+        }
+    }
+
+    /// For the log and the health check.
+    pub fn name(&self) -> String {
+        let place = match &self.op {
+            Op::Issue { .. } => self.repo.clone(),
+            _ => self.lane(),
+        };
+        format!("{} on {place}", self.op_name())
+    }
+
+    pub fn op_name(&self) -> &str {
+        self.body["op"].as_str().unwrap_or_default()
+    }
+
+    pub fn document(&self) -> String {
+        format!("{}{}", super::PREFIX, digest(&self.key))
+    }
+
+    /// v2's marker line, by which a repeat finds the write. The key stands in public
+    /// text, so one that looks like a secret is named by its digest.
+    pub fn marker(&self) -> String {
+        let key = &self.key;
+        if redact(key) == *key {
+            format!("<!-- hgl-ai-key:{key} -->")
+        } else {
+            format!("<!-- hgl-ai-key:sha256:{} -->", digest(key))
+        }
+    }
+
+    /// `forge-write-result.v1`, with what is of this op.
+    pub fn value(&self, own: &Value) -> Value {
+        let mut value = json!({"op":self.op_name(),"key":self.key});
+        for (field, own) in own.as_object().into_iter().flatten() {
+            value[field] = own.clone();
+        }
+        if matches!(self.op, Op::Wait { .. }) {
+            value["issue"] = self.body["issue"].clone();
+            value["waits_on"] = self.body["waits_on"].clone();
+        }
+        value
+    }
+}

@@ -2,7 +2,7 @@
 //! the coordinator or the lander. The hub holds who may send it. The answer is kept
 //! under the request's id until its `until`.
 use super::{Answered, Ask, HUB, Kind, Visit};
-use crate::adaptor::{Ingress, read::transient_lookup};
+use crate::adaptor::{Ingress, later, read::transient_lookup};
 use crate::fact::{digest, exact_commit};
 use hgl_ai_kit::{Hub, HubError, Message, Reply, Time};
 use serde_json::{Value, json};
@@ -71,7 +71,7 @@ pub(in crate::adaptor) async fn answer(ingress: &Ingress, hub: &dyn Hub, msg: &M
         Ok(waiting) => waiting,
         Err(reply) => return reply,
     };
-    match ingress.later.hold(msg, waiting) {
+    match ingress.later.hold(msg, later::Waiting::Refresh(waiting)) {
         None => Reply::accepted(),
         Some(waiting) => waiting.reply(ingress, hub).await,
     }

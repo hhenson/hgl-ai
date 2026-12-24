@@ -8,14 +8,29 @@ use serde_json::json;
 const DATE: &str = "2026-12-18T17:00:00Z";
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
+/// With the console's address, as an installed adaptor has it.
+fn decided() -> DecidedFigures {
+    DecidedFigures {
+        console_url: Some("https://console.example".into()),
+        ..Default::default()
+    }
+}
+
 fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
+    // No worker of the copy runs here, and nothing can be written at this place.
+    let place = Some("/dev/null/copy".into());
+    let find = find::Texts::new(vec![repo.clone()], place, FindFigures::default(), None);
     let repos = BTreeMap::from([(repo.full(&repo.repo).to_ascii_lowercase(), repo)]);
     Arc::new(Ingress {
         docs: risk::Documents::new(&repos, Figures::default(), None),
         pulls: pulls::Pulls::new(ReadFigures::default(), None),
         tiers: tiers::Tiers::new(TierFigures::default(), None),
         landings: landings::Landings::new(LandedFigures::default(), None),
+        decisions: decisions::Decisions::new(decided(), None),
+        receipts: receipts::Receipts::new(ReceiptFigures::default(), None),
+        find,
         later: Default::default(),
+        writes: write::Writes::new(WriteFigures::default(), None),
         rows: ready::Rows::new(Default::default(), None),
         refusals: ready::Refusals::new(RefusedFigures::default(), None),
         turns: Default::default(),
@@ -85,6 +100,35 @@ fn contracts() -> tempfile::TempDir {
     dir
 }
 
+/// A timeline as Forgejo 15 answers it: all of it for page zero or no page, a count of
+/// the rows in the answer alone, no link, and `null` for none.
+fn timeline_page(rows: &[Value], query: &str) -> crate::http::Reply {
+    let field = |name: &str| {
+        let value = query.split('&').find_map(|part| part.strip_prefix(name));
+        value.map(|n| n.parse::<usize>().unwrap())
+    };
+    let rows = match field("page=").unwrap_or(0) {
+        0 => rows,
+        page => {
+            let size = field("limit=").unwrap_or(30).min(50);
+            rows.chunks(size).nth(page - 1).unwrap_or_default()
+        }
+    };
+    let body = if rows.is_empty() {
+        Value::Null
+    } else {
+        json!(rows)
+    };
+    crate::http::Reply::new(200, body.to_string())
+        .with_header("x-total-count", rows.len().to_string())
+}
+
+/// Records of an issue that say nothing of a label, a reference or its state.
+fn remarks(ids: std::ops::Range<u64>) -> Vec<Value> {
+    ids.map(|id| json!({"id":id,"type":"comment","created_at":DATE}))
+        .collect()
+}
+
 /// The pull requests that the examples of the two refresh requests ask for.
 fn demo() -> Scripted {
     const API: &str = "https://forge.example/api/v1";
@@ -122,30 +166,42 @@ async fn contracts_for_signed_facts_and_read() {
     let dir = contracts();
     let path = dir.path().join("unit.toml");
     std::fs::write(&path, include_str!("../../../unit.toml")).unwrap();
+    // Its `after` is of another adaptor's search: `issues` has that one refused.
+    let next = "forge/req.forge.find.v1.examples/ok/every-field.json";
+    std::fs::remove_file(dir.path().join(next)).unwrap();
+    let copy = dir.path().join("copy");
     let bound = "bridge/doc.bridge.seat.v2.examples/ok/worker-running.json";
     let bound = std::fs::read(dir.path().join(bound)).unwrap();
     let bound = serde_json::from_slice(&bound).unwrap();
     let docs = Fixtures::new().doc("doc.bridge.seat.v2", "worker.impl.demo.12", bound);
+    let docs = docs.key("doc.rules.v2", "rules");
     let roots = [dir.path().to_owned()];
     let prepare = |p: &mut hgl_ai_kit::testing::player::Player| p.fixtures = docs;
     let report = contract::service_with(&roots, &path, prepare, |hub| async move {
-        let mut repo = provider(Arc::new(
-            Scripted::new("https://forge.example/api/v1")
-                .ok("repos/Owner/hgl-ai/issues/2410", &issue(2410).to_string()),
-        ));
-        repo.repo = "hgl-ai".into();
+        // The `read` is of 2410, and the writes are on the other two.
+        let board = writes::Board::shared(&[2385, 2392, 2410]);
+        let repo = writes::repository("hgl-ai", &board);
         let mut ingress = fixture(hub.clone(), repo);
         let mut demo = provider(Arc::new(demo()));
         demo.repo = "demo".into();
         let service = Arc::get_mut(&mut ingress).unwrap();
         service.repos.insert("owner/demo".into(), demo);
         service.docs = risk::Documents::new(&service.repos, Figures::default(), None);
-        service.rows = binding::rows(&["demo"]);
+        service.rows = binding::rows(&["demo", "hgl-ai"]);
+        let copied = service.repos.values().cloned().collect();
+        service.find = find::Texts::new(copied, Some(copy), FindFigures::default(), None).public();
         tokio::spawn(risk::work(ingress.clone(), risk::Kind::Risk));
         tokio::spawn(risk::work(ingress.clone(), risk::Kind::OwnerReview));
         Service::new(ROLE, "test", hub.clone())
             .boot(hub.clock().now(), None)
-            .consume(&[ready::SUBJECT, tiers::SUBJECT, landings::SUBJECT])
+            .consume(&[
+                ready::SUBJECT,
+                tiers::SUBJECT,
+                landings::SUBJECT,
+                decisions::DECIDED,
+                decisions::ANSWER,
+                receipts::SUBJECT,
+            ])
             .ways(&["read"])
             .start(read::Reader(ingress))
             .await
@@ -343,5 +399,8 @@ async fn edit_hashes_whole_text_before_utf8_cut() {
 }
 
 mod binding;
+mod issues;
 mod recovery;
 mod risk_document;
+mod words;
+mod writes;

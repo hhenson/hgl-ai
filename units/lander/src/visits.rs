@@ -21,6 +21,10 @@ struct Seen {
     made: Time,
     /// The newest place that told of the head when the receiver was asked.
     told: u64,
+    /// Whether the lander knew no other visit of the pull request before. A
+    /// record from before this field does not say, and counts as another.
+    #[serde(default)]
+    first: bool,
 }
 
 pub struct Visits {
@@ -71,16 +75,27 @@ impl Visits {
             return Ok(old.after);
         }
         let after = old.map_or(evt.last, |old| old.after);
+        let first = old.map_or(!self.seen.contains_key(&pr), |old| old.first);
         let mut seen = self.seen.clone();
         let new = Seen {
             visit: visit.to_owned(),
             after,
             made: evt.created,
             told,
+            first,
         };
         seen.insert(pr, new);
         self.save(seen).await?;
         Ok(after)
+    }
+
+    /// The first EVT place that is proved to be of the noted visit. The lander
+    /// saw another visit end by `after`, and cannot tell when: a push that was told
+    /// of by then can be of a visit between the two. Of the first visit that it
+    /// saw, only the events can say, and this is 0.
+    pub fn began(&self, pr: u64) -> Option<u64> {
+        let seen = self.seen.get(&pr)?;
+        Some(if seen.first { 0 } else { seen.after + 1 })
     }
 
     /// The pull requests with a visit.
