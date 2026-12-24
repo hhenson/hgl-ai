@@ -28,6 +28,7 @@ mod quota;
 mod report;
 mod rerun;
 mod sendback;
+mod unbuilt;
 mod unserved;
 pub(super) use commit::RefusedCommit;
 pub(super) use failed::Failures;
@@ -35,6 +36,7 @@ pub(super) use one_more::{GONE, OneMore};
 pub(super) use quota::Spent;
 pub(super) use report::Report;
 pub(super) use rerun::Rerun;
+pub(super) use unbuilt::{RefusedBuilds, Unbuilt};
 pub(super) use unserved::{HandBack, RefusedReady};
 
 enum Delivery {
@@ -746,6 +748,7 @@ impl Dispatch {
         self.hand_back(hub, &mut j, &mut rev).await?;
         Box::pin(self.run_again(hub, &mut j, &mut rev, trigger)).await?;
         Box::pin(self.fail_over(hub, &mut j, &mut rev, trigger)).await?;
+        Box::pin(self.tell_unbuilt(hub, &mut j, &mut rev)).await?;
         self.tell_controller(hub, &mut j, &mut rev).await?;
         if self.landing.followed(&task.repo) {
             // What went out is settled above. Nothing new does, and nothing

@@ -98,6 +98,7 @@ impl Preparer {
 
     pub fn checks(&self) -> Vec<Check> {
         let mut checks = vec![self.figures.check(&self.list)];
+        checks.extend(self.github.check());
         let trouble = self.trouble.lock().unwrap_or_else(PoisonError::into_inner);
         checks.extend(trouble.iter().map(|(repo, why)| {
             Check::warn(

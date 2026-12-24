@@ -20,6 +20,7 @@ use hgl_ai_release::{
     List,
     figures::Live,
     forge::{Fleet, Settings},
+    git::{Copy, Remote},
     sources::{Forge, Pin},
 };
 use serde_json::{Value, json};
@@ -27,6 +28,12 @@ use serde_json::{Value, json};
 #[path = "support/inputs.rs"]
 mod inputs;
 use inputs::CONTRACTS;
+#[path = "support/github.rs"]
+mod github;
+#[path = "support/key.rs"]
+mod key;
+#[path = "support/pages.rs"]
+mod pages;
 #[path = "support/web.rs"]
 mod web;
 use web::{TOKEN, Web};
@@ -124,8 +131,8 @@ async fn live_service_and_commands() {
         "{health}"
     );
 
-    // It prepares what the host file names, from the next read of it, and without a GitHub
-    // client nothing.
+    // It prepares what the host file names, from the next read of it, and without the
+    // address of GitHub nothing.
     let prepare = || {
         let asked = run(&["release", "prepare", "hgraph", "--wait", "2m"], &called);
         assert_eq!(asked.status.code(), Some(1), "{asked:?}");
@@ -137,7 +144,7 @@ async fn live_service_and_commands() {
     let serves = "[release.prepare]\nserves = [\"hgraph\"]\n";
     fs::write(&served, format!("{text}{serves}")).unwrap();
     let refused = prepare();
-    assert!(refused.contains("hgl-ai#4349"), "{refused}");
+    assert!(refused.contains("[release.public]"), "{refused}");
 
     let path = "release/doc.release.run.v1.examples/ok/stopped.json";
     let stopped: Value = serde_json::from_str(&CONTRACTS[path]).unwrap();
@@ -236,4 +243,134 @@ async fn the_forge_is_read_by_git_and_by_its_api() {
         !config.contains(TOKEN) && !config.contains("127.0.0.1"),
         "{config}"
     );
+}
+
+/// v2's `real_git_push_creates_only_a_missing_tag` and
+/// `real_git_moves_a_branch_only_from_the_expected_commit`. A plain push would take a branch
+/// that was set back in the meantime.
+#[tokio::test]
+async fn v2_a_push_moves_a_ref_only_from_where_it_was_seen() {
+    let dir = OwnedDir::new("release-push").unwrap();
+    let web = Web::start(dir.path());
+    let repo = web.repository("some", "lib");
+    let commit = |name: &str| repo.commit(&[("FILE", name)], name);
+    let (base, seen, next) = (commit("base"), commit("seen"), commit("next"));
+    repo.git(&["checkout", "--quiet", "--detach", &seen]);
+    let beyond = commit("beyond");
+    repo.git(&["branch", "beyond"]);
+    web.publish(&repo);
+
+    let origin = dir.path().join("served/some/lib.git");
+    let git = |args: &[&str]| web::git(&origin, args);
+    let remote = Remote {
+        url: origin.to_str().unwrap().into(),
+        authorization: None,
+        main: "main".into(),
+    };
+    let wait = std::time::Duration::from_secs(60);
+    let copy = Copy::at(dir.path().join("copy.git"), wait);
+    copy.fetch(&remote).await.unwrap();
+    let name = "refs/heads/b";
+    let push = |to: &str, from: &str| {
+        let (copy, remote, to, from) = (&copy, &remote, to.to_owned(), from.to_owned());
+        async move { copy.push(remote, name, &to, Some(&from)).await }
+    };
+    git(&["update-ref", name, &seen]);
+    push(&next, &seen).await.unwrap();
+    assert_eq!(git(&["rev-parse", name]), next);
+    // It went on elsewhere, or was set back.
+    for held in [&beyond, &base] {
+        git(&["update-ref", name, held]);
+        assert!(push(&next, &seen).await.is_err(), "{held}");
+        assert_eq!(git(&["rev-parse", name]), *held);
+    }
+    // From where it is, but not forward.
+    git(&["update-ref", name, &next]);
+    let error = push(&seen, &next).await.unwrap_err().to_string();
+    assert!(error.contains("does not follow"), "{error}");
+    assert_eq!(git(&["rev-parse", name]), next);
+
+    let tag = "refs/tags/1.0";
+    copy.push(&remote, tag, &next, None).await.unwrap();
+    assert!(copy.push(&remote, tag, &seen, None).await.is_err());
+    assert_eq!(git(&["rev-parse", tag]), next);
+}
+
+/// The whole proof by the real program, over HTTP and real Git, on a GitHub on the loopback
+/// address: the App's key signs, each token is used by the API and by Git, and none stays.
+#[test]
+fn the_proof_runs_over_http_and_git() {
+    let dir = OwnedDir::new("release-proof").unwrap();
+    let hub = pages::Pages::start(dir.path(), "a-scratch");
+    let key = key::File::new(0o600);
+    let host = dir.path().join("host.toml");
+    let copies = dir.path().join("copies");
+    let text = format!(
+        "[release]\ncopies = {copies:?}\n\
+         [release.github]\napp_id = 7\nkey_file = {:?}\n\
+         [release.public]\nowner = \"some\"\napi_base = \"{}\"\nweb_base = \"{}\"\n",
+        key.path(),
+        hub.api(),
+        hub.web(),
+    );
+    fs::write(&host, text).unwrap();
+    let trace = dir.path().join("trace");
+    let proof = || {
+        let mut command = Command::new(program());
+        command
+            .env("HGL_AI_HOST_FILE", &host)
+            .env("GIT_TRACE_CURL", &trace)
+            .env("GIT_TRACE_REDACT", "0")
+            .args(["release", "github-proof", "a-scratch"]);
+        command.output().unwrap()
+    };
+    let before = hub.git(&["rev-parse", "main"]);
+    let done = proof();
+    let shown = String::from_utf8(done.stdout).unwrap();
+    assert!(
+        done.status.success(),
+        "{shown}{:?}",
+        String::from_utf8(done.stderr)
+    );
+    assert_eq!(shown.lines().count(), 14, "{shown}");
+    assert!(
+        shown.lines().all(|line| line.starts_with("proved")),
+        "{shown}"
+    );
+    hub.git(&["merge-base", "--is-ancestor", &before, "main"]);
+    let workflow = hub.git(&["show", "main:.github/workflows/hgl-ai-proof.yml"]);
+    assert!(workflow.contains("workflow_dispatch"), "{workflow}");
+    let left = hub.git(&["for-each-ref", "--format=%(refname)"]);
+    assert_eq!(left, "refs/heads/main");
+
+    // A push that GitHub refuses says why, and moves nothing.
+    hub.close();
+    let main = hub.git(&["rev-parse", "main"]);
+    let refused = proof();
+    assert_eq!(refused.status.code(), Some(1));
+    let shown = String::from_utf8(refused.stdout).unwrap();
+    assert!(
+        shown.contains("sync: ") && shown.contains("hook declined"),
+        "{shown}"
+    );
+    assert_eq!(hub.git(&["rev-parse", "main"]), main);
+
+    // No token is in a file, also where a trace was asked for.
+    assert!(!trace.exists());
+    let marks = pages::marks_of_a_token();
+    let mut open = vec![copies];
+    let mut read = 0;
+    while let Some(at) = open.pop() {
+        for entry in fs::read_dir(at).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                open.push(path);
+                continue;
+            }
+            let held = String::from_utf8_lossy(&fs::read(&path).unwrap()).into_owned();
+            assert!(marks.iter().all(|m| !held.contains(m)), "{path:?}");
+            read += 1;
+        }
+    }
+    assert!(read > 0);
 }

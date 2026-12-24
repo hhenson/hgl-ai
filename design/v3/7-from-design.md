@@ -239,8 +239,11 @@ nothing that the unit's build reads has changed.
 **A release (landing 10, in part).** `design/`: "A release is a landing." The version
 change goes through the same gate, with every integration step run.
 v3: a release publishes a commit that has already landed, once every unit's whole recipe
-has passed there. The owner's tag marks it and what was published is checked, as written.
-Why: a unit's version is its commit, so there is no version change to land.
+has passed there. `design/` has the owner's tag mark it. In v3 the release unit tags it,
+with no question to the owner when every proof is there. What was published is checked, as
+written.
+Why: a unit's version is its commit, so there is no version change to land. The owner
+decided on 2026-12-24 that a release with every proof there needs no yes (hgl-ai#4341).
 
 **What a gate runs (builder 2 and 9; requirement 3).** `design/`: one recipe for each
 repository; the changed paths choose the steps.
@@ -346,8 +349,9 @@ v3, by the owner's decision of 2026-12-19 (hgl-ai#2445): a worker is bound to on
 and cleared with it. The coordinator chooses its account and its model for that task,
 from the mix in the rules document and from what each account has left, inside a limit
 for each account. A task is started inside one count of tasks for the fleet, and holds
-its place there until it lands (hgl-ai#2452). One reviewer worker takes every
-round of a pull request and keeps its context, and a final round is a worker of its own.
+its place there until it lands (hgl-ai#2452), but for the time that it only waits for the
+owner's answer (hgl-ai#4401). One reviewer worker takes every round of a pull request and
+keeps its context, and a final round is a worker of its own.
 The control seats still stand, under their names. A task has one tree on a host, which
 its workers take in turn: the role commits and pushes at the end of every turn (roles 4,
 kept), so a reviewer reads that tree clean at the exact commit and has no worktree of

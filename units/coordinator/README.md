@@ -877,10 +877,39 @@ the records. The request's ID comes from the build or run, so a restart or the
 same event again starts nothing twice. Tries count by the worker's first ask,
 also one that starts after the wait for its reply is over.
 An invalid request, or one that the builder or the tester refuses, goes to the
-controller at once. Work of a control seat, a gate or a release is not the
-coordinator's to repeat. Nor is a build or run whose event came before the
+controller at once. A Ready that was refused for its change does not (below).
+Work of a control seat, a gate or a release is not the coordinator's to repeat. Nor is a build or run whose event came before the
 coordinator consumed these events: it needs `build again` or `test again` by
 hand.
+
+### A Ready that the builder refused
+
+A Ready build that ends as not run with the cause `invalid-request` was refused
+by the check of its change, since a Ready names no steps (#4507). `checks change`
+judges the changed paths by its rules `one-area` and `unit-name`, and the builder
+compares the area with the unit that was asked for. The first two in a row go
+back to the implementor, as a failed Ready does:
+
+- one `note.assign` with the builder's words, and an `assign` decision with the
+  rule `build-refused`. The worker keeps its binding, and the turn is one of its
+  rounds. The bridge ends the wait for the build for an `assign` alone, so it is
+  no `note.sendback`;
+- it goes out once no turn runs, also after a turn that another note started,
+  since that note does not say why the Ready was refused. Only a newer Ready or
+  the task's end takes it back;
+- each note has a turn of its own. A request that is repeated after a failed
+  turn or a spent allowance, the send-back of a refused commit and an `assign`
+  that is still open go first, and the refusal follows at the end of their turn.
+  A note that the bridge holds behind the refused build does not go first: it
+  waits for this one.
+
+The builder gives the same cause where `checks change` itself fails, which no
+worker can mend, and no field tells the two apart. So from the third refusal in
+a row on, the controller is told and not the worker. A Ready that passes its
+build and tests sets the count back. One that fails them does not: the
+coordinator does not hear of it.
+
+If no implementor is bound, the controller is told at once.
 
 ### Not ported
 
