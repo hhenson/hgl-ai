@@ -21,6 +21,8 @@ pub const REPOSITORY: &str = "repository";
 pub const KIT: &str = "kit";
 /// `contracts/`.
 pub const CONTRACTS: &str = "contracts";
+/// The one unit that packs the artifacts of others (`required::packs_nothing`).
+pub const RELEASE: &str = "release";
 /// The targets that no directory under `units/` has the name of.
 const RESERVED: [&str; 3] = [REPOSITORY, KIT, CONTRACTS];
 
@@ -173,8 +175,6 @@ pub fn unit_of(repo: &str, rows: &Value, paths: &BTreeSet<String>) -> Result<Str
     if units.next().is_some() {
         return Err(blocked("the change crosses units"));
     }
-    // The first two passes build a unit alone (#2410, release packing).
-    ensure!(unit != "release", "no packed inputs for the release unit");
     Ok(unit.into())
 }
 
@@ -620,13 +620,10 @@ mod tests {
             assert!(e.to_string().contains(why), "{names:?}: {e}");
             assert!(ends_ask(&e), "{names:?}");
         }
-        for (names, why) in [
-            (&["units/release/a"][..], "release unit"),
-            (&[], "touches no path"),
-        ] {
-            let e = unit(&units, names).unwrap_err();
-            assert!(e.to_string().contains(why), "{names:?}: {e}");
-        }
+        let e = unit(&units, &[]).unwrap_err();
+        assert!(e.to_string().contains("touches no path"), "{e}");
+        // Whether it has a gate is for its list to say (`required::packs_nothing`).
+        assert_eq!(unit(&units, &["units/release/a"]).unwrap(), RELEASE);
         // The owner can still set them, so the ask waits.
         for none in [Value::Null, json!({})] {
             let e = unit(&none, &["src/a"]).unwrap_err();

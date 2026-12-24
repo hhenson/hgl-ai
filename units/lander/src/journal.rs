@@ -8,6 +8,7 @@ use crate::{
     queue::{self, Accepted, LandAsk, Newest, NotNow, Past, Queue, Spent, Withdrawal},
     review_judge::{Judgement, Outcome},
     review_policy::{MAX_STAGES, is_id},
+    risk::Proof,
     settings::Figures,
     standing::way_past,
 };
@@ -321,6 +322,21 @@ enum Sent {
     Yes(Option<attempt::Refusal>),
 }
 
+/// An ask whose risk the forge is to read again before its attempt. It borrows
+/// nothing of the journal, so a drop is taken while the forge is waited for.
+pub struct Proving {
+    hub: Arc<dyn Hub>,
+    ask: LandAsk,
+    /// When the lease ends.
+    until: Time,
+}
+
+impl Proving {
+    pub async fn wait(&self, gate: &Gate<'_>) -> Result<Proof> {
+        gate.prove(self.hub.as_ref(), &self.ask, self.until).await
+    }
+}
+
 /// The active entry, a pending withdrawal and the attempt share the same
 /// lease revision. A takeover fences even a delayed write from an old holder.
 pub struct Journal {
@@ -331,6 +347,7 @@ pub struct Journal {
     published: bool,
     sent: Sent,
     count_first: u32,
+    reason_chars: usize,
 }
 
 /// State an event once under its id. What an earlier copy says is checked:
@@ -384,6 +401,7 @@ impl Journal {
             published: false,
             sent: Sent::Lost,
             count_first: Figures::default().attempts_counted,
+            reason_chars: Figures::default().attempts_reason_chars,
         };
         if let Err(err) = journal.publish_queue().await {
             journal.release().await?;
@@ -505,9 +523,22 @@ impl Journal {
     pub fn counted(&self) -> &Counted {
         &self.kept.counted
     }
-    /// Count this many attempts from now on.
-    pub fn count_first(&mut self, attempts: u32) {
-        self.count_first = attempts;
+    /// Count this many attempts from now on, each with this much of the forge's reason.
+    pub fn count_first(&mut self, attempts: u32, reason_chars: usize) {
+        (self.count_first, self.reason_chars) = (attempts, reason_chars);
+    }
+    /// What became of an attempt that did not land. `None`: it was never pushed.
+    fn missed(&self) -> Option<Fate> {
+        match &self.sent {
+            Sent::No => None,
+            Sent::Lost => Some(Fate::Lost),
+            Sent::Yes(refusal) => Some(Fate::refused(refusal.clone(), self.reason_chars)),
+        }
+    }
+    /// The merge of the last landing that is stated, and the forge's identity then.
+    pub fn stated(&self) -> Option<(String, String)> {
+        let done = self.record().filter(|r| r.state == State::Finished)?;
+        Some((done.staged.merge.clone(), done.primary.clone()))
     }
     /// The entry whose refusal is not stated yet.
     pub fn refusing(&self) -> Option<&LandAsk> {
@@ -877,7 +908,9 @@ impl Journal {
                     kept.queue.settle(&ask, false)?;
                     kept.fence(&ask, tail);
                 }
-                kept.counted.add(&record.nonce, Fate::Unknown, first);
+                if let Some(fate) = self.missed() {
+                    kept.counted.add(&record.nonce, fate, first);
+                }
             }
             // It missed, and its ask waits for another attempt.
             (None, _) => {
@@ -954,42 +987,70 @@ impl Journal {
         self.save(kept).await
     }
 
+    /// The identity of the forge, where an attempt can be made on it. Before any
+    /// write: the receiver that answered for the change takes it.
+    async fn primary(&self, remote: &Remotes, gate: &Gate<'_>) -> Result<String> {
+        let primary = remote.identity().await?;
+        if let Ok(asked) = gate.asked {
+            ensure!(asked.receiver == primary, OTHER_PRIMARY);
+        }
+        self.follows(remote, &primary).await?;
+        Ok(primary)
+    }
+
+    /// The ask of this head, for the proof that [Self::dispatch] needs. A copy of the
+    /// forge gets no read of the risk either.
+    pub async fn proving(
+        &mut self,
+        remote: &Remotes,
+        gate: &Gate<'_>,
+        staged: &Staged,
+    ) -> Result<Proving> {
+        self.primary(remote, gate).await?;
+        ensure!(self.overriding().is_none(), UNSETTLED);
+        self.refresh().await?;
+        let ask = self.to_dispatch(staged)?;
+        // Not worth a read of the forge where it cannot begin.
+        self.kept.queue.clone().begin(&ask)?;
+        Ok(Proving {
+            hub: self.hub.clone(),
+            ask,
+            until: self.until(),
+        })
+    }
+
+    fn to_dispatch(&self, staged: &Staged) -> Result<LandAsk> {
+        let mut asks = self.queue().asks().iter();
+        let ask = asks.find(|a| a.pr == staged.pr && a.head == staged.head);
+        let ask = ask.context("not queued")?;
+        ensure!(self.refusing() != Some(ask), "the ask is being refused");
+        Ok(ask.clone())
+    }
+
     /// Re-read the retained policy under the lease. Save the exact review,
     /// task, gate and one-use Git mark before the only push of this attempt.
     /// On any ambiguous result the next action is recovery, never a resend.
+    /// `proof`: of [Self::proving], for this one attempt.
     /// `read`: how far EVT was read, after the last call of `current_evt`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn dispatch(
         &mut self,
         remote: &Remotes,
         staged: Staged,
         mark: String,
         gate: &Gate<'_>,
+        proof: &Proof,
         current_evt: impl AsyncFn() -> Result<u64>,
         read: impl Fn() -> u64,
     ) -> Result<()> {
         self.sent = Sent::No;
-        // Before any write. The receiver that answered for the change takes it.
-        let primary = remote.identity().await?;
-        if let Ok(asked) = gate.asked {
-            ensure!(asked.receiver == primary, OTHER_PRIMARY);
-        }
-        self.follows(remote, &primary).await?;
+        // Again: the forge was waited for since [Self::proving].
+        let primary = self.primary(remote, gate).await?;
         ensure!(self.overriding().is_none(), UNSETTLED);
         self.refresh().await?;
         let mut kept = self.kept.clone();
-        let ask = kept
-            .queue
-            .asks()
-            .iter()
-            .find(|a| a.pr == staged.pr && a.head == staged.head)
-            .context("not queued")?
-            .clone();
-        ensure!(self.refusing() != Some(&ask), "the ask is being refused");
+        let ask = self.to_dispatch(&staged)?;
         let active = kept.queue.begin(&ask)?;
-        // Before anything is saved: without the proof there is no attempt.
-        let until = self.lease.record().until;
-        let proof = gate.prove(self.hub.as_ref(), &ask, until).await?;
-        self.refresh().await?;
         let (decision, _) = gate
             .check(
                 self.hub.as_ref(),
@@ -997,7 +1058,7 @@ impl Journal {
                 &ask,
                 &staged,
                 &mark,
-                &proof,
+                proof,
                 &current_evt,
             )
             .await?;
@@ -1028,7 +1089,7 @@ impl Journal {
                 &record.ask,
                 &record.staged,
                 &record.mark,
-                &proof,
+                proof,
                 &current_evt,
             )
             .await?;
@@ -1213,11 +1274,9 @@ impl Journal {
                     .resume(&record.staged, &record.mark, &record.primary)
                     .await?;
                 let mut kept = self.kept.clone();
-                let outcome = match (landed, &self.sent) {
-                    (true, _) => Some(Fate::Landed),
-                    (false, Sent::No) => None,
-                    (false, Sent::Lost) => Some(Fate::Unknown),
-                    (false, Sent::Yes(refusal)) => Some(refusal.clone().into()),
+                let outcome = match landed {
+                    true => Some(Fate::Landed),
+                    false => self.missed(),
                 };
                 if let Some(outcome) = outcome {
                     let first = self.count_first;

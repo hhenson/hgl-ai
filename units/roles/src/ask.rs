@@ -6,6 +6,7 @@ use crate::{
     job::Job,
     note_send::{Outbox, TurnHandler, TurnSend},
     redact::redact,
+    work::WorkRecord,
 };
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::command::{self, Done, MAX_REQUEST_BYTES};
@@ -16,6 +17,9 @@ use std::{collections::BTreeSet, io::BufRead};
 const KIND: &str = "evt.roles.question";
 /// Characters of a title at most (`evt.roles.question.v1`).
 const TITLE_MAX: usize = 200;
+/// Bytes for what the bridge puts around the message: its ids, time, sender and seat. The
+/// longest of each come to less than half of it.
+const ENVELOPE: usize = 4 << 10;
 
 /// The body of one `evt.roles.question`, and its thread where the words name one.
 #[derive(Debug, Deserialize, Serialize)]
@@ -33,7 +37,11 @@ pub async fn send_in_turn(
     let turn = TurnSend::detect(env, "ask")?;
     let sent = turn.submit("ask", &parse(args, input)?).await?;
     let id = sent["id"].as_str().context("no thread in the answer")?;
-    let text = format!("{id}\nIt goes out when this turn ends.");
+    let mut text = format!("{id}\nIt goes out when this turn ends.");
+    if sent["ready_dropped"] == true {
+        text += "\nThe Ready that you asked for in this turn does not go out while the question \
+                 is open. Send it again after the answer.";
+    }
     Ok(Done::new(json!({"id":id}), text))
 }
 
@@ -274,6 +282,17 @@ fn masked(body: &mut Value) {
     }
 }
 
+/// The bridge refuses an event that is over the limit with its envelope.
+fn check_size(message: &Value) -> Result<()> {
+    const MOST: usize = MAX_REQUEST_BYTES - ENVELOPE;
+    let bytes = message.to_string().len();
+    ensure!(
+        bytes <= MOST,
+        "{bytes} bytes with its masks, over the limit of {MOST}: shorten it"
+    );
+    Ok(())
+}
+
 /// The thread's words of this turn, by their type.
 fn said(out: &Outbox, thread: &str, kind: &str) -> bool {
     out.messages
@@ -285,10 +304,66 @@ fn said(out: &Outbox, thread: &str, kind: &str) -> bool {
 fn is_open(job: &Job, out: &Outbox, thread: &str) -> bool {
     let answered = job.items().iter().any(|i| {
         let env = &i.note["env"];
-        env["kind"] == "note.answer" && env["about"]["ask"] == *thread
+        env["kind"] == "note.answer" && env["sender"] == "owner" && env["about"]["ask"] == *thread
     });
     let waits = job.asked().iter().any(|id| id == thread) && !answered;
     (waits || said(out, thread, "ask")) && !said(out, thread, "withdraw")
+}
+
+/// Whether `issue`, as `--issue` has it, is this worker's task or its pull request, matched
+/// as the lander does. Text that names no issue counts as the task's.
+fn own(job: &Job, pr: Option<u64>, issue: &str) -> bool {
+    let named = issue.rsplit_once('#').and_then(|(repo, n)| {
+        let repo = repo.rsplit('/').next().filter(|r| !r.is_empty())?;
+        Some((repo, n.parse::<u64>().ok()?))
+    });
+    named.is_none_or(|(repo, n)| {
+        repo.eq_ignore_ascii_case(job.repo()) && (n == job.issue() || Some(n) == pr)
+    })
+}
+
+/// The questions on this worker's own task that wait for the owner. No Ready is made and no
+/// Ready build is asked for while there is one (hgl-ai#4504).
+pub fn waiting(job: &Job, out: &Outbox, kept: &WorkRecord) -> Vec<String> {
+    let pr = job.pr().or(kept.pr);
+    let earlier = job.asked().into_iter().filter_map(|id| {
+        let id = id.as_str().filter(|id| is_thread(id, "q-"))?.to_owned();
+        let issue = kept.elsewhere.get(&id);
+        issue.is_none_or(|i| own(job, pr, i)).then_some(id)
+    });
+    let now = asks(out).filter(|(_, issue)| own(job, pr, issue));
+    let now = now.map(|(id, _)| id.to_owned());
+    let ids: BTreeSet<_> = earlier.chain(now).collect();
+    ids.into_iter().filter(|id| is_open(job, out, id)).collect()
+}
+
+/// The questions asked in this turn, each with its issue.
+fn asks(out: &Outbox) -> impl Iterator<Item = (&str, &str)> {
+    let asked = |m: &&Value| m["kind"] == KIND && m["body"]["type"] == "ask";
+    out.messages.iter().filter(asked).filter_map(|m| {
+        let issue = m["body"]["issue"].as_str()?;
+        Some((m["about"]["ask"].as_str()?, issue))
+    })
+}
+
+/// Keep the issue of each question of this turn that is not of the task: a later turn has
+/// its id alone.
+pub fn keep(job: &Job, out: &Outbox, kept: &mut WorkRecord) {
+    let pr = job.pr().or(kept.pr);
+    let other = asks(out).filter(|(_, issue)| !own(job, pr, issue));
+    let other = other.map(|(id, issue)| (id.to_owned(), issue.to_owned()));
+    kept.elsewhere.extend(other);
+}
+
+/// Why no Ready goes out while `ids` are open.
+pub fn refusal(ids: &[String]) -> String {
+    let named = ids.join(", ");
+    format!(
+        "Ready refused: this task waits for the owner's answer to {named}. End the turn: the \
+         answer starts a later one, which can send the Ready. A question that was closed without \
+         an answer starts none. If it was closed, or no longer needs an answer, withdraw it with \
+         `hgl-ai ask withdraw ID --reason TEXT` and send the Ready again"
+    )
 }
 
 impl TurnHandler<'_> {
@@ -304,10 +379,9 @@ impl TurnHandler<'_> {
              in your verdict"
         );
         let Words { thread, mut body } = words;
-        ensure!(
-            body.to_string().len() <= MAX_REQUEST_BYTES,
-            "over the {MAX_REQUEST_BYTES} byte limit"
-        );
+        // First of all: a mask can be longer than what it hides, and the checks are of what
+        // goes out (hgl-ai#3574).
+        masked(&mut body);
         let mut out = self.out.borrow_mut();
         let kind = body["type"].as_str().unwrap_or_default().to_owned();
         let id = match (kind.as_str(), thread) {
@@ -336,12 +410,17 @@ impl TurnHandler<'_> {
             }
             _ => bail!("no words for the owner"),
         };
-        masked(&mut body);
         let mut about = j.task();
         about["ask"] = json!(id);
-        out.messages
-            .push(json!({"kind":KIND,"body":body,"about":about}));
-        Ok(json!({"id":id}))
+        let message = json!({"kind":KIND,"body":body,"about":about});
+        check_size(&message)?;
+        out.messages.push(message);
+        let mut sent = json!({"id":id});
+        if out.ready.is_some() && !waiting(j, &out, self.kept).is_empty() {
+            out.ready = None;
+            sent["ready_dropped"] = json!(true);
+        }
+        Ok(sent)
     }
 }
 
@@ -398,6 +477,52 @@ mod tests {
             reply.body,
             json!({"type":"message","text":"from the input","outcome":true})
         );
+    }
+
+    /// The mask is longer than the short value that it hides (hgl-ai#3574).
+    #[test]
+    fn a_question_is_checked_as_it_goes_out() {
+        let mut body = asked(&[]).unwrap();
+        body["title"] = json!(format!("{} token=a", "t".repeat(191)));
+        assert!(check_ask(&body).is_ok());
+        masked(&mut body);
+        let why = check_ask(&body).unwrap_err().to_string();
+        assert!(why.contains("at most 200 characters"), "{why}");
+
+        let message = |bytes: usize| json!({"kind":KIND,"body":{"text":"x".repeat(bytes)}});
+        let around = message(0).to_string().len();
+        let most = MAX_REQUEST_BYTES - ENVELOPE - around;
+        assert!(check_size(&message(most)).is_ok());
+        assert!(check_size(&message(most + 1)).is_err());
+    }
+
+    #[test]
+    fn a_question_is_of_the_task_its_pull_request_or_another_issue() {
+        // Task demo#12 with pull request 40.
+        let job = Job::parse(&crate::job::example("assign")).unwrap();
+        assert_eq!((job.repo(), job.issue()), ("demo", 12));
+        for (issue, holds) in [
+            ("demo#12", true),
+            ("DEMO#12", true),
+            ("team/demo#12", true),
+            ("demo#40", true),
+            ("demo#7", false),
+            ("other#12", false),
+            // No issue is named, so nothing says that it is of another one.
+            ("#7", true),
+            ("another topic", true),
+        ] {
+            assert_eq!(own(&job, Some(40), issue), holds, "{issue}");
+        }
+        assert!(!own(&job, None, "demo#40"));
+    }
+
+    #[test]
+    fn a_refused_ready_names_the_way_past_a_question_that_was_closed() {
+        let why = refusal(&["q-0123abcd".into()]);
+        for part in ["q-0123abcd", "closed without an answer", "ask withdraw ID"] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
     }
 
     #[test]

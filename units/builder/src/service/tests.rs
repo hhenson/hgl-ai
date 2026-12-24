@@ -1433,12 +1433,18 @@ async fn a_whole_repositorys_ready_answers_a_gate_with_its_plan() {
     let w = worker(root.path()).await;
     let (head, main) = ("a".repeat(40), "b".repeat(40));
     let ask = |unit: &str, full: Value| json!({"repo":"demo","unit":unit,"head":head,"purpose":"ready","full":full});
-    let of = |unit: &str, full| w.lane.ready_key(&ask(unit, full), &main).unwrap();
+    let of = |unit: &str, full| {
+        w.lane
+            .ready_key(&ask(unit, full), &main, &Value::Null)
+            .unwrap()
+    };
     assert_eq!(of("demo", Value::Null), of("demo", true.into()));
     let k = of("repository", Value::Null);
     assert_eq!(k, of("repository", false.into()));
     assert_ne!(k, of("repository", true.into()));
-    let input = w.lane.ready_input(&ask("repository", Value::Null), &main);
+    let input = w
+        .lane
+        .ready_input(&ask("repository", Value::Null), &main, &Value::Null);
     use sha2::{Digest, Sha256};
     let old = json!(["ready.v2", input.unwrap()]).to_string();
     assert_ne!(k, hex::encode(Sha256::digest(old)));
@@ -1469,9 +1475,12 @@ async fn a_ready_pass_from_before_the_base_policy_answers_no_gate() {
     let ready = json!({"repo":"demo","unit":"demo","head":head,"purpose":"ready"});
     use sha2::{Digest, Sha256};
     let old = hex::encode(Sha256::digest(
-        w.lane.ready_input(&ready, &main).unwrap().to_string(),
+        w.lane
+            .ready_input(&ready, &main, &Value::Null)
+            .unwrap()
+            .to_string(),
     ));
-    let current = w.lane.ready_key(&ready, &main).unwrap();
+    let current = w.lane.ready_key(&ready, &main, &Value::Null).unwrap();
     assert_ne!(old, current);
     let mut gate = record(SECOND, "running");
     gate["purpose"] = "gate".into();

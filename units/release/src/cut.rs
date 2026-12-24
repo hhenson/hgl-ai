@@ -369,10 +369,25 @@ pub async fn needs(forge: &dyn Forge, list: &List, r: &Entry, commit: &str) -> R
         })?;
         add(&need.repo, need.names, value);
     }
-    for pin in forge.pins(&r.repo, commit).await? {
+    for (repo, commit) in pins(forge, list, &r.repo, commit).await? {
+        add(&repo, Names::Commit, &commit);
+    }
+    Ok(needs)
+}
+
+/// The submodules of `repo` at `commit` that are repositories of the list, each with the
+/// commit that is pinned.
+pub async fn pins(
+    forge: &dyn Forge,
+    list: &List,
+    repo: &str,
+    commit: &str,
+) -> Result<Vec<(String, String)>> {
+    let mut pins = Vec::new();
+    for pin in forge.pins(repo, commit).await? {
         let url = pin.url.as_deref().ok_or_else(|| {
             wrong(format!(
-                "the submodule {} at the cut has no URL in .gitmodules",
+                "the submodule {} at {commit} has no URL in .gitmodules",
                 line(&pin.path)
             ))
         })?;
@@ -380,10 +395,10 @@ pub async fn needs(forge: &dyn Forge, list: &List, r: &Entry, commit: &str) -> R
         let name = name.unwrap_or_default();
         let name = name.strip_suffix(".git").unwrap_or(name);
         if list.release(name).is_some() || list.synced(name).is_some() {
-            add(name, Names::Commit, &pin.commit);
+            pins.push((name.to_owned(), pin.commit));
         }
     }
-    Ok(needs)
+    Ok(pins)
 }
 
 /// Whether a need is met. A release is out once the forge has its tag, which it gets last.

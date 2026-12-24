@@ -1,20 +1,23 @@
 # Release
 
-Pieces R1 (hgl-ai#4348), R4 (hgl-ai#4351) and R2 (hgl-ai#4349) of the design on hgl-ai#4341:
-the release list, `status`, `plan`, `prepare`, which takes a release up to what it needs
-first, and the client of GitHub. The service publishes, pushes and tags nothing yet, and asks
-the owner nothing. What it writes is the run's document and one issue.
+Pieces R1 (hgl-ai#4348), R4 (hgl-ai#4351), R2 (hgl-ai#4349) and R3 (hgl-ai#4350) of the
+design on hgl-ai#4341: the release list, `status`, `plan`, `prepare`, which takes a release up
+to what it needs first, the client of GitHub, and the sync. The service publishes and tags
+nothing yet, and asks the owner nothing. What it writes is the run's document, issues, and
+`main` by the sync.
 
 - Provides `file.release.release.v1` (the list, `release.toml`), `doc.release.run.v1`, the
-  kit's `health` with the checks `list`, `prepare` and `public` (the settings in force) and
-  `start-REPO` (why no run could be started), and `override` with `skip` and `unskip`.
-- Consumes `evt.scheduler.tick.v1` (the schedule `release-prepare`), `evt.lander.landed.v1`
+  kit's `health` with the checks `list`, `prepare`, `public` and `sync` (the settings in
+  force), `start-REPO` (why no run could be started) and `sync-REPO` (how its sync stands),
+  and `override` with `skip` and `unskip`.
+- Consumes `evt.scheduler.tick.v1` (the schedules `release-prepare` and `github-sync`),
+  `evt.lander.landed.v1`
   and `evt.release.published.v1`; asks `req.forge.write.v2`.
 - Commands: `hgl-ai release serve`, `status`, `plan REPO`, `prepare REPO [VERSION]`,
-  `github-proof SCRATCH_REPO`.
+  `sync REPO`, `github-proof SCRATCH_REPO`.
 
-**Requests.** `req.release.run.v1` is served in part: `prepare`. It refuses `sync` (hgl-ai#4350)
-and `again`, `withdraw` and `abandon` (hgl-ai#4357) by name. So it is not in `provides` yet: a
+**Requests.** `req.release.run.v1` is served in part: `prepare` and `sync`. It refuses
+`again`, `withdraw` and `abandon` (hgl-ai#4357) by name. So it is not in `provides` yet: a
 unit's contract test plays every example of what stands there.
 
 ## The list
@@ -82,10 +85,55 @@ says why, with every value in force.
 | `max_title` | 200 | Characters of a headline, at most 200 |
 | `max_note_bytes` | 131072 | The note, at most 262144 |
 
+## The sync
+
+GitHub's `main` is brought up to the forge's, of each repository that the settings name. It
+asks nobody. It starts by the tick `github-sync`, by `hgl-ai release sync REPO`, and at each
+start of the service, which so finishes what a stop cut off.
+
+For each repository, with P for GitHub's `main` and M for the forge's:
+
+| Step | What is done |
+| --- | --- |
+| P holds M | Nothing |
+| M pins a commit that GitHub's `main` of a repository of the list lacks | That one is synced first. If the commit is still not there, this one waits for it |
+| P holds a commit that M lacks | It has to be an earlier sync commit: its tree is that of its second parent, which M holds. Otherwise nothing is pushed, and one issue on the forge says how to bring the commit over |
+| Push | One commit with the tree of M and the parents P and M, only forward and only while `main` is at P |
+| After it | GitHub's `main` is read again, and its tree compared with that of M |
+
+A repository with `from = "github"` in the list, the tap, goes the other way: the forge's
+`main` is moved forward to GitHub's, with no commit of its own. If the forge's holds a commit
+that GitHub's lacks, nothing is pushed, and an issue says so.
+
+- **No repository is made**, no `main` where there is none, and no visibility is changed.
+- **One that fails** is tried again every `retry_every` for `retry_for`; the others go on. Then
+  it stops, with its reason and `hgl-ai release sync REPO` in `status`, and the next tick
+  tries it again. A foreign commit stops it at once.
+- **Nothing is written down.** Each sync reads both sides first, so one that was cut off
+  anywhere is right after the next. How each stands is in memory and in `health`.
+- **The copies.** One copy of a repository has the commits of both sides: the forge's under
+  `refs/forge/`, GitHub's `main` under `refs/github/`. GitHub's tags are asked of its API and
+  are never in the copy. A command that writes to a copy has it alone.
+
+### Settings
+
+`[release.sync]` is read again at each use, as `[release.prepare]` is. What is released and
+what is synced are two lists, each `serves` of its table.
+
+| Key | Default | |
+| --- | --- | --- |
+| `serves` | none | The repositories that are synced, in their order; one that another pins goes first all the same |
+| `committer` | `hgl-ai release <release@example.invalid>` | Who makes the sync commit, which is public |
+| `ask_wait` | `1m` | The forge adaptor's answer about an issue |
+| `retry_every`, `retry_for` | `1m`, `1h` | A repository that failed |
+
+The schedule is the row `github-sync` of `schedules` in the rules document.
+
 ## GitHub
 
-`src/github.rs` alone speaks to GitHub. Whatever is done there is a step on one repository,
-with a token of its own. The service uses `read` now; the later pieces use the others.
+`src/github.rs`, with what is below it, alone speaks to GitHub. Whatever is done there is a step on one repository,
+with a token of its own. The service uses `read` and `sync` now; the later pieces use the
+others.
 
 | Step | Rights of its token | For |
 | --- | --- | --- |
@@ -148,13 +196,14 @@ those; run it again, each run uses new names.
 
 ## `status`
 
-Each repository of the list, then any other that has a run, with its state, version and
-commit, its open step, and every stop:
+Each repository of the list, first those that are released, then any other that has a run,
+with its state, version and commit, its open step, its sync, and every stop:
 
 ```
 demo: publishing 0.9.42 at 89abcdef0123, since 20261224T050000Z
   stop at check-pypi: PyPI did not answer until the limit.
     hgl-ai release again demo
+  sync: in sync with 89abcdef0123456789abcdef0123456789abcdef, seen 20261224T050200Z
 ```
 
 | Stop | Command shown |
@@ -165,10 +214,15 @@ demo: publishing 0.9.42 at 89abcdef0123, since 20261224T050000Z
 | A pin or a needed commit is not on GitHub | `hgl-ai release sync` for that repository |
 | A proof was not run | `hgl-ai build again`, `hgl-ai test again` |
 | A proof failed | `hgl-ai release override publish REPO COMMIT` |
+| The sync | `hgl-ai release sync REPO`, of the repository that has to go first |
 
-But for `prepare`, the commands themselves come with the later pieces. A run that cannot be read is named, the
+But for `prepare` and `sync`, the commands themselves come with the later pieces. A run that cannot be read is named, the
 others are shown, and the command exits 1. With `--json`, `stops` of each row has `step`,
-`reason` and `command`, and `run` is the document.
+`reason` and `command`, `run` is the document, and `sync` has `level` and `detail`.
+
+How the sync stands is asked of the service, by `req.release.health`: for `--wait` at most
+(10s). Where it does not answer, or the caller may not ask it, the runs are shown and the last
+line says why the sync is not known.
 
 It reads the hub with the caller's `[hub]`, or in a turn with the turn's relay. The service
 has `[release.hub]`, in a login that nobody else reads.
@@ -194,6 +248,7 @@ Copied at `7559d94c3fe6929d700e7f7094e505a76596025a`.
 | `Http`, the `Link` parser and `check_same_api_base` of `crates/forge/src/forge/http.rs` and `http/transport.rs` | `src/github/http.rs` | One provider, so one way to page; its limits are settings |
 | `push`, `update_branch_if` of `crates/forge/src/forge/github/git.rs` | `src/git.rs`, `Copy::push` | One function; it refuses a move that is not forward |
 | `GithubPublicProvider::runs_at` of `crates/forge/src/forge/github/release_back.rs` | `src/github.rs`, `Session::runs` | Without the jobs |
+| The daily sync by hand (a script on the hub's host, not in this repository) | `src/sync.rs`, `src/github/sync.rs` | Its rule for an earlier sync commit is kept. A direct push takes the place of its pull request, pins give the order, and the tap goes to the forge |
 | `gitlinks_of`, `read_gitmodules` of `crates/release/src/release_back/git.rs` | `src/git.rs`, `Copy::pins` | One read of the tree and one of `.gitmodules` |
 
 Not here: rewriting versions (the issue asks an author), and the rest of the table on

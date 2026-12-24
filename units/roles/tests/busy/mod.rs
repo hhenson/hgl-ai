@@ -233,3 +233,20 @@ fn a_held_up_turn_that_spoke_and_asked_for_no_ready_ends_busy() {
     assert!(find(&r, "evt.roles.blocked").is_some());
     assert!(!f.journal_has("unsent"));
 }
+
+/// hgl-ai#4504: the withdrawal of the turn that kept the Ready can be lost with that turn.
+#[test]
+fn a_kept_ready_is_not_sent_while_a_question_is_open() {
+    let f = Fixture::new();
+    let (first, git) = f.held_up();
+    finish(git);
+    assert_eq!(f.unprepared(&alone(&first, 2))["outcome"], "clean");
+    assert!(f.journal_has("unsent"));
+    let mut next = again(&assign(), 3);
+    next["handoff"] = json!({"revision":1,"record":first["handoff"]});
+    next["handoff"]["record"]["role"]["asked"] = json!(["q-0123abcd"]);
+    // Its writer: the Ready that the fixture's agent sends is refused, and ends its run.
+    let r = f.prepared(&next, true);
+    assert!(find(&r, "req.builder.run").is_none(), "{r}");
+    assert!(!f.journal_has("unsent"));
+}

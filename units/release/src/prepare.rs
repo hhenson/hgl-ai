@@ -12,13 +12,13 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
-use anyhow::{Context as _, Result, ensure};
-use chrono::{Duration, SecondsFormat};
+use anyhow::{Context as _, Result};
+use chrono::Duration;
 use hgl_ai_kit::{
-    Answer, Draft, Hub, HubError, Reply, Time,
+    Hub, HubError, Time,
     clock::{parse_stamp, utc_stamp, whole_second_up},
     hub::Revision,
-    way::{Check, State as Said},
+    way::Check,
 };
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -26,6 +26,7 @@ use tokio::sync::Notify;
 use crate::{
     cut,
     figures::{Figures, Live},
+    issue::{self, Issue},
     list::{Entry, List, Next, Prepare},
     redact::line,
     run::{self, Run, State, StepState},
@@ -61,7 +62,7 @@ pub struct Preparer {
     figures: Arc<Live>,
     forge: Arc<dyn Forge>,
     github: Arc<dyn Github>,
-    /// One thing at a time: the copies of the repositories are shared.
+    /// One thing at a time: a run is read, taken on and written by one.
     busy: tokio::sync::Mutex<()>,
     wake: Notify,
     /// Why no run could be started, by repository. A run's own trouble is in its document.
@@ -446,37 +447,14 @@ impl Preparer {
         let started = parse_stamp(&run.started_at).context("the run has no start")?;
         let (title, body) = cut::issue(r, run, version);
         let key = format!("version:{}:{}", r.repo, run.started_at);
-        let request = Draft::new(
-            "req.forge.write",
-            json!({
-                "op": "create_issue", "key": key, "repo": r.repo, "title": title, "body": body,
-                "first_attempt": started.to_rfc3339_opts(SecondsFormat::Secs, true),
-            }),
-        );
-        let until = whole_second_up(self.now() + figures.ask_wait);
-        let answer = self.hub.request(request.v(2), until).await;
-        let answer = answer.map_err(|e| match e {
-            e @ HubError::Unreachable { .. } => anyhow::Error::from(e),
-            // The run can say this one.
-            e => anyhow::anyhow!("the forge adaptor cannot be asked: {e}"),
-        })?;
-        let Answer::Reply(m) = answer else {
-            anyhow::bail!("the forge adaptor did not answer whether the issue is filed");
+        let issue = Issue {
+            key,
+            repo: &r.repo,
+            title,
+            body,
+            first: started,
         };
-        ensure!(
-            m.env.sender == "forge",
-            "another unit answered for the forge"
-        );
-        let (_, reply) = Reply::of(&m.body).context("the forge adaptor's reply is no reply")?;
-        if reply.state == Said::Refused {
-            let why = reply.reason.unwrap_or_default();
-            anyhow::bail!("the forge adaptor refused the issue: {why}");
-        }
-        let value = reply.value.unwrap_or_default();
-        let number = value["number"].as_u64().filter(|n| *n > 0);
-        number
-            .filter(|_| value["op"] == "create_issue" && value["key"] == key)
-            .context("the forge adaptor's reply does not name the issue")
+        issue::file(self.hub.as_ref(), &issue, figures.ask_wait).await
     }
 
     /// What the cut needs first. One that was met stays so: no tag moves, and no `main`

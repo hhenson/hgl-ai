@@ -13,7 +13,7 @@ use hgl_ai_release::{
     command::{self, Cmd},
     list::Scheme,
     prepare::Started,
-    service,
+    service, status,
 };
 use serde_json::{Value, json};
 
@@ -632,7 +632,7 @@ async fn a_cut_waits_for_each_thing_that_it_needs() {
     assert_eq!(run["needs"], needs(false, false));
     assert_eq!(step(&run, "needs")["state"], "open");
     // `status` has the way to each of them.
-    let shown = command::status(&bench.bus.connect("operator"), &bench.list).await;
+    let shown = status::status(&bench.bus.connect("operator"), &bench.list, &Ok(Vec::new())).await;
     let text = shown.unwrap().text;
     assert!(text.contains("hgl-ai release prepare hgraph"), "{text}");
     assert!(text.contains("hgl-ai release sync hgl_spec"), "{text}");
@@ -659,7 +659,7 @@ async fn a_cut_that_names_nothing_stops_at_once() {
             Some("x/hgl_spec"),
             "HGRAPH_TAG at the cut names no release of hgraph",
         ),
-        ("0.9.41\n", None, "the submodule spec at the cut has no URL"),
+        ("0.9.41\n", None, "has no URL in .gitmodules"),
     ] {
         let bench = Bench::new();
         compiler(&bench);
@@ -926,7 +926,9 @@ async fn the_service_starts_runs_and_takes_them_on() {
     compiler(&bench);
     let _forge = bench.adaptor(None).await;
     let hub = std::sync::Arc::new(bench.unit());
-    let mut running = service::start(hub, bench.preparer()).await.unwrap();
+    let mut running = service::start(hub, bench.preparer(), bench.syncer())
+        .await
+        .unwrap();
     let operator = bench.bus.connect("operator");
     let wait = Duration::minutes(5);
     let done = command::prepare(&operator, "hgl-compiler", None, wait).await;
@@ -977,7 +979,7 @@ async fn the_service_starts_runs_and_takes_them_on() {
     assert_eq!(bench.run("hgraph").await["id"], "tick-b");
 
     // What this version does not do is refused by its name.
-    for (action, why) in [("sync", "hgl-ai#4350"), ("again", "hgl-ai#4357")] {
+    for (action, why) in [("withdraw", "hgl-ai#4357"), ("again", "hgl-ai#4357")] {
         let body = json!({ "action": action, "repo": "hgraph" });
         let asked = Draft::new("req.release.run", body);
         let answer = operator.request(asked, bench.now() + wait).await.unwrap();
@@ -998,7 +1000,9 @@ async fn a_tick_that_cannot_be_acted_on_is_named_in_health() {
     only_hgraph(&bench, "");
     bench.world.down(Some("no route"));
     let hub = std::sync::Arc::new(bench.unit());
-    let mut running = service::start(hub, bench.preparer()).await.unwrap();
+    let mut running = service::start(hub, bench.preparer(), bench.syncer())
+        .await
+        .unwrap();
     let scheduler = bench.bus.connect("scheduler");
     let event = tick_event(&bench, "release-prepare", "tick-a");
     scheduler.publish(event).await.unwrap();

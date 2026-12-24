@@ -7,8 +7,8 @@ and is tried again until a channel takes it. The digest, the report and stalls f
 - Provides `doc.notifier.item.v1` (`doc.notifier.item.<event id>`), the kit's `health`, and
   `override` with `skip` and `unskip`.
 - Consumes `evt.coordinator.decision.v2`, `evt.roles.question.v1`,
-  `evt.deploy.rolled_back.v1`, `evt.receiver.report.v1`, every `evt.<unit>.override`
-  (`override-record.v1`) and `doc.rules.v2`.
+  `evt.deploy.rolled_back.v1`, `evt.receiver.report.v1`, `evt.builder.fault.v1`, every
+  `evt.<unit>.override` (`override-record.v1`) and `doc.rules.v2`.
 - Commands: `hgl-ai notifier serve`, `health`, `override skip|unskip MESSAGE --reason ...`.
 
 ## What is sent
@@ -22,6 +22,8 @@ these rows for v3, among v2's ([rules](../rules/README.md), "Urgent events"):
 { "event": "evt.deploy.rolled_back" }
 { "event": "evt.receiver.report" }
 ```
+
+The row `{ "event": "evt.builder.fault" }` sends a fault that the builder finds in main.
 
 A hub that already has a rules document keeps its own rows. `hgl-ai rules set urgent JSON
 --reason TEXT` replaces the whole list, so send every row.

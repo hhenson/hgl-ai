@@ -141,6 +141,12 @@ impl Trees {
             ));
         }
         let saved = self.salvage_path(patches)?;
+        let life = if p.task.is_some() {
+            p.life()?
+        } else {
+            Default::default()
+        };
+        let branch = branch.or(life.branch);
         let receipt = json!({"key":key,"dir":p.root,"branch":branch,"local_branch":local,
             "freed_bytes":dir_size(&p.root),"trees":copies,"salvage":saved,
             "deregistered":false,"marked":p.task.is_some()});
@@ -152,7 +158,10 @@ impl Trees {
         } else {
             p.mark()
         };
-        publish(&journal, &json!({"result":receipt,"old":old}))?;
+        publish(
+            &journal,
+            &json!({"result":receipt,"old":old,"life":life.life,"opened":life.opened}),
+        )?;
         std::fs::rename(&p.root, p.retired()).map_err(|e| TreeError::io(&p.root, e))?;
         self.finish_place(&p)
     }
@@ -181,10 +190,13 @@ impl Trees {
     pub(crate) fn finish_place(&self, p: &Place) -> Result<Value> {
         let retired = p.retired();
         let marker = p.mark();
-        let path = if marker.exists() {
-            marker.clone()
+        // A mark can be that of an earlier removal, after which the place was opened
+        // again. The journal in the directory is always this one's.
+        let moved = retired.join(JOURNAL);
+        let path = if p.task.is_some() && moved.symlink_metadata().is_ok() {
+            moved
         } else {
-            retired.join(JOURNAL)
+            marker.clone()
         };
         let journal: Value =
             serde_json::from_str(&read_regular(&path).map_err(|e| TreeError::io(&path, e))?)
