@@ -1,5 +1,5 @@
 //! Exercise the unit and each of its neighbours on the kit's hub in memory.
-use hgl_ai_coordinator::{Dispatch, Inbox, Live, Notes, Worker};
+use hgl_ai_coordinator::{Dispatch, Inbox, Live, NotInMix, Notes, Worker};
 use hgl_ai_kit::{
     Ctx, Draft, Handled, Hub, Message, Place, Reply, Service, Unit,
     testing::{
@@ -1760,6 +1760,64 @@ async fn later_helper_ask_holds_one_slot_across_rereads_until_done_or_cancelled(
                 .count(),
             2
         );
+    }
+}
+
+/// A refusal for good differs from a wait for room, also while there is none
+/// (#4333). It changes nothing, and the same ask is taken once a row is there.
+#[tokio::test]
+async fn an_ask_for_a_role_that_the_mix_lacks_is_refused_and_does_not_wait() {
+    for role in ["debug", "test"] {
+        let (p, unit, ctx, m) = setup().await;
+        let hub = ctx.hub.as_ref();
+        let answering = p.answer_requests(&unit).await;
+        let (helper, _, _) = bound_helpers(&p, &ctx, &m, role).await;
+        let reserve = async || dispatch().reserve_ask(hub, &helper, "ask").await;
+        // The author has the one place on the account.
+        helper_limits(&p, 1, 1).await;
+        let full = reserve().await.unwrap_err();
+        assert!(full.downcast_ref::<NotInMix>().is_none(), "{full}");
+
+        let pool = async || hub.doc_get("doc.coordinator.pool").await.unwrap().unwrap();
+        let (before, stored) = (pool().await, p.hub.stored().len());
+        let text = format!("the mix has no row for the role {role}");
+        let place = |r: &Value| {
+            let mut rows = r["mix"].as_array().unwrap().iter();
+            rows.position(|row| row["role"] == role).unwrap()
+        };
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            let at = place(r);
+            r["mix"][at]["class"] = json!("simple");
+        })
+        .await;
+        let refused = reserve().await.unwrap_err();
+        assert!(refused.downcast_ref::<NotInMix>().is_some(), "{refused}");
+        assert_eq!(refused.to_string(), format!("{text} and the class Complex"));
+
+        let mut row = Value::Null;
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            let at = place(r);
+            row = r["mix"].as_array_mut().unwrap().remove(at);
+        })
+        .await;
+        let refused = reserve().await.unwrap_err();
+        let want = NotInMix {
+            role: role.into(),
+            class: None,
+        };
+        assert_eq!(refused.downcast_ref::<NotInMix>(), Some(&want));
+        assert_eq!(refused.to_string(), text);
+        assert_eq!(pool().await.revision, before.revision);
+        assert_eq!(p.hub.stored().len(), stored);
+
+        row["class"] = json!("complex");
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["mix"].as_array_mut().unwrap().push(row);
+        })
+        .await;
+        helper_limits(&p, 2, 2).await;
+        assert_eq!(reserve().await.unwrap().number, 1);
+        assert!(answering.findings().is_empty());
     }
 }
 

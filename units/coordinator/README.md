@@ -197,7 +197,10 @@ A later debugger or test-writer ask reserves its current binding by ask ID.
 Opening the ask transfers the slot to the task row in one pool revision.
 Completion or cancellation releases only the matching ask. The task row
 keeps ended IDs per helper until closure so replay cannot take the slot
-again. Tests exercise the reservation methods directly until ask routing
+again. If the mix has no row for the helper's role, or none for the task's
+class, the reservation fails with `NotInMix` before any limit is looked at
+(#4333): no wait ends with that ask served, so the router has to tell the asker
+at once. Tests exercise the reservation methods directly until ask routing
 is wired.
 
 Run `sh ci/v3-gate.sh --hub coordinator` on Linux. Tests use the kit in

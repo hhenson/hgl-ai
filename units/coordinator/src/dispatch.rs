@@ -631,6 +631,28 @@ impl std::fmt::Display for Unanswered {
 
 impl std::error::Error for Unanswered {}
 
+/// The mix gives a helper's role no model for the task's class, so no wait ends
+/// with the ask served (#4333). Whoever routes asks tells the asker at once. Any
+/// other error of [`Dispatch::reserve_ask`] is no such refusal.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NotInMix {
+    pub role: String,
+    /// The role has a row, but none for this class.
+    pub class: Option<Complexity>,
+}
+
+impl std::fmt::Display for NotInMix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the mix has no row for the role {}", self.role)?;
+        match self.class {
+            Some(class) => write!(f, " and the class {class:?}"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl std::error::Error for NotInMix {}
+
 /// Whether a worker was bound anew, which frees its place on the account that
 /// it had. A first binding frees none.
 fn moved(m: &Message) -> bool {
@@ -1055,9 +1077,14 @@ impl Dispatch {
         {
             return Ok(r.binding.clone());
         }
+        // Before anything that a later event can change, such as a full account.
+        let class = journal.row.work.class;
+        if let Some(why) = rules(hub).await?.not_in_mix(worker, class) {
+            return Err(why.into());
+        }
         let mut s = journal.snapshot(hub).await?;
         let work = &journal.row.work;
-        let class = work.class.context("missing task class")?;
+        let class = class.context("missing task class")?;
         s.tasks.insert(worker.task.clone(), work.clone());
         let pick = self
             .recommend(hub, worker, class, &mut s)
