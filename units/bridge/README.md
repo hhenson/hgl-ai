@@ -564,7 +564,7 @@ carries `idle` where the worker has nothing open (#3641): the turn sent no role
 event but `run` and `limit`, the document lists no ask, no note waits here, and
 the turn did not end the task. `idle.refused` has each build or test request that
 its service refused, by the relay or from the result, with the reason masked and
-cut (`redact.rs`, as in the other units). It is decided in the write that ends
+cut (the kit's `redact`). It is decided in the write that ends
 the turn, so a restart states the same end. A refused ask is not kept or sent
 again. No `idle` is stated where a role event may have gone out, or where the
 notes are not all known: the inbox is closed, or was just opened and has not
