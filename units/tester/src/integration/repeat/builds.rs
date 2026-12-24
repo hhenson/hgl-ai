@@ -54,6 +54,13 @@ async fn a_night_leaves_out_documents_that_do_not_fit_the_contract() {
         d["started_at"] = "20261219T120002Z".into();
     })
     .await;
+    // hgl-ai#3184: the contract does not require a unit; this one is newer too,
+    // and the night goes on with the unit that it has.
+    artifact(&p, &built, "20261219-120000-000005", |d| {
+        d.as_object_mut().unwrap().remove("unit");
+        d["started_at"] = "20261219T120003Z".into();
+    })
+    .await;
     let (w, mut service) = start(&p, &e, dir.path()).await;
     let tick = tick(&p);
     deliver(&mut p, &mut service, "evt.scheduler.tick.v1", &tick).await;
@@ -62,6 +69,31 @@ async fn a_night_leaves_out_documents_that_do_not_fit_the_contract() {
     assert_eq!(verdicts.len(), 1, "{:?}", events(&p, "evt.tester.not_run"));
     assert_eq!(verdicts[0].body["build"], good);
     assert_eq!(events(&p, "evt.tester.run").len(), 2);
+    server.abort();
+}
+
+/// hgl-ai#3184: a build that names no unit gives no run when one is asked for.
+#[tokio::test]
+async fn a_build_without_a_unit_gives_no_run_to_a_request() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (built, server) = pack(&p).await;
+    let builder = p.connect("builder");
+    let name = format!("{DOC}{}", built["body"]["id"].as_str().unwrap());
+    let mut doc = builder.doc_get(&name).await.unwrap().unwrap();
+    doc.value.as_object_mut().unwrap().remove("unit");
+    builder
+        .doc_update(&name, doc.value, doc.revision)
+        .await
+        .unwrap();
+    let (_w, mut service) = start(&p, &e, dir.path()).await;
+    let request = requests::custom(&p, &built);
+    let reply = ask(&mut p, &mut service, "req.tester.run.v1", &request).await;
+    assert_eq!(reply.state, State::Refused);
+    let reason = reply.reason.unwrap();
+    assert!(reason.contains("unit"), "{reason}");
+    assert!(events(&p, "evt.tester.run").is_empty());
     server.abort();
 }
 
