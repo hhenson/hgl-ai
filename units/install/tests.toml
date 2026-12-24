@@ -4,9 +4,12 @@
 repo = "hgl-ai"
 unit = "install"
 
-# `pairs::` runs from a checkout alone, by `sh ci/v3-gate.sh --integration install`: it has a
-# user manager in rootless Podman, which cannot start in a step (hgl-ai#3921), and the
-# helper of units/deploy.
+# These tests are in no step here, since the profile that the tester gives each step can
+# never run them. They run from a checkout, by `sh ci/v3-gate.sh --integration install`:
+# - `mounted::`, `kept::` and `pairs::` need rootless Podman, which cannot start in a step
+#   (hgl-ai#3921). `pairs::` also needs the helper of units/deploy.
+# - `forge_systemd_verify_launch_syntax`: `systemd-analyze verify` makes its directory in
+#   `/tmp`, whatever `TMPDIR` says, and a step may not write there (hgl-ai#4723).
 
 # No real time, no process, no hub.
 [[step]]
@@ -23,18 +26,9 @@ time = "10m"
 
 [[step]]
 name = "integration"
-run = "cd units/install && tests/unit fixtures:: requests::tests exec_input backup_copies --skip worker::fixtures --skip mounted:: && HGL_INSTALL_TEST_BINARY=./hgl-ai-install tests/integration --skip kept:: --skip pairs::"
+run = "cd units/install && tests/unit fixtures:: requests::tests exec_input backup_copies --skip worker::fixtures --skip mounted:: && HGL_INSTALL_TEST_BINARY=./hgl-ai-install tests/integration --skip kept:: --skip pairs:: --skip forge_systemd_verify_launch_syntax"
 needs = ["step:contracts", "tool:nats-server", "tool:sqlite3", "tool:git"]
 time = "20m"
-
-# A hub on a filesystem of its own, and the built program beside a file that root keeps, in a
-# mount namespace, which only Linux has.
-[[step]]
-name = "integration-podman"
-run = "cd units/install && tests/unit mounted:: && HGL_INSTALL_TEST_BINARY=./hgl-ai-install tests/integration kept::"
-platforms = ["linux"]
-needs = ["step:contracts", "tool:podman", "tool:nats-server"]
-time = "10m"
 
 # A real Forgejo, which no Mac host has.
 [[step]]
@@ -43,3 +37,5 @@ run = "cd units/install && tests/unit worker::fixtures"
 platforms = ["linux"]
 needs = ["step:contracts", "tool:forgejo", "tool:sqlite3", "tool:git", "tool:curl"]
 time = "10m"
+# The forge says on one that it is ready.
+sockets = true
