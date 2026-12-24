@@ -1839,6 +1839,12 @@ async fn a_handoff_that_named_a_build_names_the_ask_before_the_reply_runs() {
     assert_eq!(run["notes"][0]["note"]["env"]["id"], "built");
     assert_eq!(run["notes"][0]["matched"]["id"], "ask-a");
     assert_eq!(run["handoff"]["record"]["role"]["asked"], json!(["ask-a"]));
+    assert_eq!(run["handoff"]["revision"], revision.0);
+    // The seat's document as the reply's turn started: it names the same record.
+    let writes = w.h.p.hub.writes();
+    let mut of = writes.iter().filter(|w| w.name == DOC);
+    let start = of.find(|w| w.value["turn"]["claim"]["note"] == "built");
+    assert_eq!(start.unwrap().value["handoff"]["revision"], revision.0);
     assert_eq!(run["handoff"]["record"]["role"]["head"], H1);
     assert_eq!(w.h.doc(DOC).await["asks"], json!([]));
     running.stop().await.unwrap();
@@ -1887,8 +1893,11 @@ async fn cut_after_a_reply(over: bool) {
         .await;
     running.stop().await.unwrap();
     std::fs::remove_file(w.roles.0.join("hold.2")).unwrap();
+    let mut other = None;
     let running = if over {
-        let (second, _) = w.second().await;
+        let (second, roles) = w.second().await;
+        roles.answers(quiet());
+        other = Some(roles);
         let mut over = there("impl", 2);
         over["over"] = json!(true);
         let reply = w.ask(over).await;
@@ -1898,19 +1907,27 @@ async fn cut_after_a_reply(over: bool) {
         w.start().await
     };
     let doc = w.until(DOC, |d| d.get("turn").is_none()).await;
-    let at = kit::Revision(doc["handoff"]["revision"].as_u64().unwrap());
-    let named = bridge.doc_get_at(HANDOFF, at).await.unwrap().unwrap().value;
-    assert_eq!(named["role"]["asked"], json!([]), "{over} {named}");
+    // Nothing is written there. The next turn is told that the ask is over.
+    assert_eq!(doc["handoff"]["revision"], revision.0);
+    let live = bridge.doc_get(HANDOFF).await.unwrap().unwrap();
+    assert_eq!(live.revision, revision);
+    let next = w.assign("next").await;
+    w.h.ack(&next).await;
+    let runs = other.as_ref().unwrap_or(&w.roles).runs();
+    let run = runs.last().unwrap();
+    assert_eq!(run["notes"][0]["note"]["env"]["id"], "next");
+    let told = &run["handoff"]["record"];
+    assert_eq!(told["role"]["asked"], json!([]), "{over} {told}");
     // The rest of the record stays.
-    assert_eq!(named["role"]["head"], record.value["role"]["head"]);
-    assert_eq!(named.get("model"), record.value.get("model"));
+    assert_eq!(told["role"]["head"], record.value["role"]["head"]);
+    assert_eq!(told.get("model"), record.value.get("model"));
     running.stop().await.unwrap();
     w.check();
 }
 
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
-async fn a_reply_turn_cut_short_leaves_no_retired_ask_in_the_handoff() {
+async fn the_turn_after_a_reply_turn_cut_short_is_told_of_no_retired_ask() {
     cut_after_a_reply(false).await;
     cut_after_a_reply(true).await;
 }
