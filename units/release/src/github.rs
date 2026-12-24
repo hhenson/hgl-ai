@@ -451,6 +451,13 @@ fn said(reply: &Reply, figures: &Public, what: &str) -> String {
     format!("GitHub answered {} to {what}{colon}{words}", reply.status)
 }
 
+/// The parents of a commit, in its order.
+fn parents(commit: &Value) -> Vec<String> {
+    let all = commit["parents"].as_array().into_iter().flatten();
+    let all = all.filter_map(|parent| parent["sha"].as_str());
+    all.map(str::to_owned).collect()
+}
+
 /// A branch or a tag as `heads/NAME` or `tags/NAME`, of plain characters alone.
 fn ref_parts(name: &str) -> Result<Vec<&str>> {
     let parts: Vec<&str> = name.split('/').collect();
@@ -534,39 +541,61 @@ impl Session<'_> {
         field: Option<&str>,
     ) -> Result<Vec<Value>> {
         let what = path.join("/");
-        let size = self.figures.page_size.to_string();
-        let query = [query, &[("per_page", &size)]].concat();
-        let mut next = Some(self.url(path, &query)?);
-        let (mut all, mut bytes, mut pages) = (Vec::new(), 0, 0);
-        while let Some(url) = next {
-            pages += 1;
-            ensure!(
-                pages <= self.figures.max_pages,
-                "GitHub's {what} has more than {} pages",
-                self.figures.max_pages
-            );
-            let reply = self.send(Method::GET, &url, None).await?;
-            if reply.status != 200 {
-                return Err(self.refused(&reply, &what));
-            }
+        let (mut all, mut bytes) = (Vec::new(), 0);
+        let mut pages = self.pages(path, query)?;
+        while let Some(reply) = self.next(&mut pages, &what).await? {
             bytes += reply.body.len();
             ensure!(
                 bytes <= self.figures.max_bytes,
                 "GitHub's {what} has more than {} bytes",
                 self.figures.max_bytes
             );
-            next = http::next_page(&reply, &self.api)?;
-            let mut page = read(&reply)?;
-            let entries = match field {
-                None => page.take(),
-                Some(field) => page[field].take(),
-            };
-            let Value::Array(entries) = entries else {
-                bail!("GitHub's {what} is no list")
-            };
-            all.extend(entries);
+            all.extend(entries(&reply, &what, field)?);
         }
         Ok(all)
+    }
+
+    /// The first entry of a list that `is` takes, with no page read after it. One page is
+    /// held at a time, so `max_bytes` is of each, and not of a list that only grows.
+    async fn first(&self, path: &[&str], is: impl Fn(&Value) -> bool) -> Result<Option<Value>> {
+        let what = path.join("/");
+        let mut pages = self.pages(path, &[])?;
+        while let Some(reply) = self.next(&mut pages, &what).await? {
+            if let Some(found) = entries(&reply, &what, None)?.into_iter().find(&is) {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The first page of a list, and how many were read.
+    fn pages(&self, path: &[&str], query: &[(&str, &str)]) -> Result<(Option<String>, usize)> {
+        let size = self.figures.page_size.to_string();
+        let query = [query, &[("per_page", &size)]].concat();
+        Ok((Some(self.url(path, &query)?), 0))
+    }
+
+    /// Read the next page. `None`: there is none.
+    async fn next(
+        &self,
+        (next, pages): &mut (Option<String>, usize),
+        what: &str,
+    ) -> Result<Option<Reply>> {
+        let Some(url) = next.take() else {
+            return Ok(None);
+        };
+        *pages += 1;
+        ensure!(
+            *pages <= self.figures.max_pages,
+            "GitHub's {what} has more than {} pages",
+            self.figures.max_pages
+        );
+        let reply = self.send(Method::GET, &url, None).await?;
+        if reply.status != 200 {
+            return Err(self.refused(&reply, what));
+        }
+        *next = http::next_page(&reply, &self.api)?;
+        Ok(Some(reply))
     }
 
     /// A write that has to succeed. `Value::Null`: without a body.
@@ -617,10 +646,14 @@ impl Session<'_> {
                     let tag = self.get(&["git", "tags", &sha], &[]).await?;
                     held = tag.context("GitHub does not have the tag under a ref")?;
                 }
-                _ => break,
+                _ => return Err(wrong(format!("GitHub's {name} is at no commit"))),
             }
         }
-        Err(wrong(format!("GitHub's {name} is at no commit")))
+        Err(wrong(format!(
+            "GitHub's {name} is a tag of a tag, with no commit in the first {}: `max_tag_depth` of \
+             [release.public]",
+            self.figures.max_tag_depth
+        )))
     }
 
     /// Put a branch or a tag at `commit`, which the unit's copy of the repository has.
@@ -719,6 +752,7 @@ impl Session<'_> {
         match (tree, at) {
             (Some(tree), Some(Ok(at))) => Ok(Tagged {
                 tree: tree.to_owned(),
+                parents: parents(&held),
                 commit,
                 at,
             }),
@@ -813,10 +847,7 @@ impl Session<'_> {
         let there = match self.get(&["releases", "tags", tag], &[]).await? {
             Some(page) => Some(page),
             // A draft is in the list alone.
-            None => {
-                let mut all = self.all(&["releases"], &[], None).await?.into_iter();
-                all.find(|page| page["tag_name"] == tag)
-            }
+            None => self.first(&["releases"], |p| p["tag_name"] == tag).await?,
         };
         let Some(page) = there else {
             return Ok(false);
@@ -846,6 +877,12 @@ impl Session<'_> {
     /// make one, on whatever its `main` is.
     pub async fn page(&self, tag: &str, commit: &str, title: &str, note: &str) -> Result<Put> {
         let held = self.at(&format!("tags/{tag}")).await?;
+        // The step before made it, and GitHub's API can be behind: a later try sees it.
+        ensure!(
+            held.is_some(),
+            "GitHub does not show the tag {tag} of {} yet, so it gets no release page",
+            self.repo
+        );
         self.holds(&format!("tags/{tag}"), held.as_deref(), Some(commit))?;
         if self.has_page(tag, commit, title).await? {
             return Ok(Put::Was);
@@ -895,6 +932,19 @@ impl Session<'_> {
         }
         done?;
         bail!("GitHub did not merge pull request {number}")
+    }
+}
+
+/// The entries of one page of a list.
+fn entries(reply: &Reply, what: &str, field: Option<&str>) -> Result<Vec<Value>> {
+    let mut page = read(reply)?;
+    let entries = match field {
+        None => page.take(),
+        Some(field) => page[field].take(),
+    };
+    match entries {
+        Value::Array(entries) => Ok(entries),
+        _ => bail!("GitHub's {what} is no list"),
     }
 }
 
