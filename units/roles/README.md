@@ -1,8 +1,8 @@
 # roles
 
 `roles turn --request FILE --json` runs one implementor or reviewer turn, or an
-architect's turn for one sign-off. The bridge
-supplies the binding, deliveries and task context. It publishes the returned
+architect's turn for one sign-off, or a designer's for one read of a contract
+change. The bridge supplies the binding, deliveries and task context. It publishes the returned
 messages and merges the returned parts of the handoff. The role has no hub
 connection. Soft warnings go to stdout while the model runs. Decisions come
 from the bridge on stdin.
@@ -99,7 +99,7 @@ the bridge's endpoint or token. Without the flag nothing is asked.
 | Turn | `writes` | `start_head` | `session` |
 | --- | --- | --- | --- |
 | implementor | true | the locked HEAD after any recovery | `new` or `resume` |
-| review, sign-off | false | the head reviewed | `new` in a first round, else as saved |
+| review, sign-off, contract read | false | the head reviewed | `new` in a first round, else as saved |
 | pin updater | true | the locked HEAD after any recovery | `none` |
 | Ready pass, `ready` override | false | the head checked | `none` |
 | close | false | null | `none` |
@@ -216,6 +216,15 @@ one that has units, what is outside `units/`, `kit/` and `contracts/`
 Without units the worker names nothing, and any name but `repository` is
 refused. With units a Ready without `--unit` is refused.
 
+`--unit kit` and `--unit contracts` are for a change of that directory, in a
+repository with units (#2690). Neither has a `unit.toml`: the platforms are
+those of the builder's plans, `linux-x86_64` and `macos-arm64`, chosen as for
+a unit. Without the directory, or with a link in its place, the ask is refused.
+The builder works the target out from the change and refuses another one, so
+roles does not run `checks`. The prompt offers `kit` also where the kit's
+dependencies change with the locks of units. For a change of two areas it
+offers none. A first unit is asked for by its name, as any unit is.
+
 It looks twice: in the checkout when the model asks, so that a wrong choice
 can be corrected, and at the pushed commit, which decides.
 
@@ -270,7 +279,7 @@ The handoff lists open questions by ID alone, so the journal keeps the issue
 of each question for another one, and the pull request that a note named. A
 question whose issue the journal does not have holds the Ready.
 
-A reviewer and an architect at a sign-off are refused. Their turns never get
+A reviewer, an architect at a sign-off and a designer at a read are refused. Their turns never get
 the answer.
 
 ## Reaching the hub from a control seat's turn
@@ -289,7 +298,8 @@ back unchanged. The bridge checks the role again.
 
 Anything else is refused here with its reason. Events go out with
 `hgl-ai note send`. The prompt names the commands of the row. Only an
-architect's sign-off is such a turn so far (#3642).
+architect's sign-off (#3642) and a designer's contract read are such turns so
+far.
 
 Where the bridge gives no line within `relay_answer`:
 
@@ -424,6 +434,33 @@ sign-off leaves. The role states the place of the `note.signoff` in
 `request` (#3786), whatever the JSON says. No answer fails the turn. As for a receipt, the answer
 leaves only after a successful run and a final checkout check.
 
+## Contract read
+
+A designer's turn takes one `note.assign.v1` from the coordinator, its request
+for the read of a contract change, in the designer's topic of the task
+(#2692). Its `about` has the step, the pull request and the head, and the
+note's ID is `note-` and the step. Any other note to a designer is refused:
+no other turn of that role runs yet.
+
+The checkout, the diff, the sandbox and the session are a sign-off's. A change
+that touches no file of `contracts/`, or whose `main` is not on the forge, is
+`prep-failed` before the run. The prompt has `skills/read.md`.
+
+The turn sends one answer:
+
+| `note send` | Then |
+| --- | --- |
+| `--kind done` with the JSON of the prompt, clean and with evidence | one `evt.roles.done.v2` with text alone |
+| `--kind blocked` with the discrepancies | one `evt.roles.blocked.v1` |
+| a plain text with `done`, another head, or a step of the model's own | refused in the turn |
+| none | the turn fails |
+
+The role puts the task, the pull request, the head, the step and, as `ask`,
+the note's ID in `about` of both. The coordinator and the lander match the
+answer by them. It leaves only after a successful run and a final checkout
+check. It is no receipt and no sign-off, and ends no helper's ask. The bridge
+passes `about` on as it is and does not check the step yet (#2691).
+
 ## End of a task
 
 The coordinator's `note.landed` or `note.closed` for a worker starts its
@@ -520,6 +557,12 @@ For #2676 the platform names come from `Target::from_str` and
 `auto` is left out: that is what no flag means here. The instructions
 replace the build, reply and turn-end parts of `skill/SKILL.md`. v2 does not
 choose a platform after the turn, and has no test or debug skill.
+
+For #2690 the platform rule of #2676 is used as it is. The target of a change
+comes from the builder, so `changed_from` and the owner tests of
+`crates/ci/src/select.rs` were not moved. For #2692 the checkout, the prompt
+frame, the answer's form and its checks are the sign-off's (#3383), so nothing
+more was moved from `crates/roles`. v2 has no such turn.
 
 Run `sh ci/v3-gate.sh roles` from the repository root. Integration tests
 run the built command against real Git and a bare remote with the kit

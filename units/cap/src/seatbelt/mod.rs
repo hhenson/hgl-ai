@@ -616,6 +616,12 @@ impl Launch {
                 self.grant(&path, false)?;
             }
         }
+        // The Rust of a Mac build home (hgl-ai#4540): a real directory, read only.
+        // A link is not followed: it grants nothing.
+        let plain = home.join("toolchain");
+        if plain.is_dir() && !plain.is_symlink() {
+            self.grant(&plain, false)?;
+        }
         Ok(())
     }
 
@@ -705,6 +711,36 @@ mod tests {
             );
         }
         assert!(run.grant_program(root.path()).is_err());
+    }
+
+    #[test]
+    fn the_rust_of_a_build_home_is_read_only_and_a_link_grants_nothing() {
+        let granted = |home: &Path| {
+            let root = tempfile::tempdir().unwrap();
+            let mut run = fixture(root.path(), Role::BuilderStep, Mode::MultiUser);
+            // Only what `toolchain` adds: the fixture's profile holds writes already.
+            let (before, at) = (run.params.len(), run.profile.len());
+            run.toolchain(home).unwrap();
+            let plain = home.join("toolchain");
+            let seen = plain.canonicalize().ok();
+            let hit = run
+                .params
+                .iter()
+                .skip(before)
+                .any(|(_, v)| Some(PathBuf::from(v)) == seen);
+            (hit, run.profile[at..].to_string())
+        };
+        let home = tempfile::tempdir().unwrap();
+        assert!(!granted(home.path()).0);
+        fs::create_dir_all(home.path().join("toolchain/bin")).unwrap();
+        let (hit, profile) = granted(home.path());
+        assert!(hit);
+        assert!(profile.contains("file-read*"), "{profile}");
+        assert!(!profile.contains("file-write*"), "{profile}");
+        let other = tempfile::tempdir().unwrap();
+        fs::create_dir(other.path().join("real")).unwrap();
+        symlink(other.path().join("real"), other.path().join("toolchain")).unwrap();
+        assert!(!granted(other.path()).0);
     }
 
     #[test]

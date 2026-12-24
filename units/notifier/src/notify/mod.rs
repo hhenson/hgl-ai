@@ -25,14 +25,23 @@ pub(crate) use http::{shown_server, shown_url};
 /// What a channel delivers: nothing more than this.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notification {
+    /// One line, but for a release: its first line then says what is out.
     pub title: String,
     pub priority: Priority,
     /// The console URL of the thread.
     pub link: String,
 }
 
+impl Notification {
+    /// The first line of the title, for a header or a subject.
+    pub fn headline(&self) -> &str {
+        self.title.lines().next().unwrap_or_default()
+    }
+}
+
 /// What a row of the rules' `urgent` matches is [`Urgent`](Priority::Urgent); an hourly
-/// `p2` batch is [`High`](Priority::High).
+/// `p2` batch is [`High`](Priority::High), and a
+/// release that is out is [`Normal`](Priority::Normal).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Priority {

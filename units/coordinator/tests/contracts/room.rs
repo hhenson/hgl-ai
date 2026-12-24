@@ -313,6 +313,110 @@ async fn the_owners_priority_goes_before_the_longest_wait() {
     assert!(answering.findings().is_empty());
 }
 
+fn named(mut m: Message, names: &[&str]) -> Message {
+    let own = m.body["names"].as_array_mut().unwrap();
+    own.extend(names.iter().map(|n| json!(n)));
+    m
+}
+
+/// A waiting task of hgl-ai gets these labels beside those of its class.
+async fn relabel(p: &Player, m: &Message, seq: u64, issue: u64, names: &[&str]) -> Message {
+    let mut m = named(m.clone(), names);
+    m.place.seq = seq;
+    m.env.id = format!("labelled-{issue}-{seq}");
+    m.body["number"] = json!(issue);
+    let key = format!("doc.state.task.hgl-ai.{issue}");
+    revise(p, "state", &key, |r| {
+        r["folded"] = json!({"place":seq,"id":m.env.id});
+    })
+    .await;
+    m
+}
+
+/// Each pair of neighbours in the order of #4552. 77 is labelled before 66, and
+/// the owner puts `demo` before hgl-ai.
+#[tokio::test]
+async fn priority_then_repository_then_bundle_then_place_orders_the_room() {
+    type Waits = (&'static str, &'static [&'static str]);
+    let cases: [(Waits, Waits, [u64; 2]); 7] = [
+        // `priority` goes before the owner's order of repositories.
+        (("demo", &[]), ("hgl-ai", &["priority"]), [66, 77]),
+        (("demo", &["bundle"]), ("hgl-ai", &["priority"]), [66, 77]),
+        // That order goes before `bundle`.
+        (("hgl-ai", &["bundle"]), ("demo", &[]), [66, 77]),
+        // In one repository.
+        (("hgl-ai", &["bundle"]), ("hgl-ai", &["priority"]), [66, 77]),
+        (("hgl-ai", &[]), ("hgl-ai", &["bundle"]), [66, 77]),
+        // Alike in all else, so the first labelled.
+        (("hgl-ai", &["bundle"]), ("hgl-ai", &["bundle"]), [77, 66]),
+        (("demo", &["priority"]), ("demo", &["priority"]), [77, 66]),
+    ];
+    for (one, two, order) in cases {
+        let (p, unit, ctx, m) = setup().await;
+        roomy(&p, 1).await;
+        let answering = p.answer_requests(&unit).await;
+        assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+        for (seq, issue, (repo, names)) in [(2, 77, one), (3, 66, two)] {
+            let waits = named(label(&p, &m, seq, (repo, issue)).await, names);
+            assert_eq!(dispatch().handle(&ctx, &waits).await, Handled::Done);
+        }
+        assert_eq!(assigned(&p), [FIRST]);
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["queue_priority"] = json!(["demo"]);
+            r["tasks_in_hand"] = json!(2);
+        })
+        .await;
+        let end = end(&m, 9, true);
+        assert_eq!(dispatch().handle(&ctx, &end).await, Handled::Done);
+        let want = [FIRST, order[0], order[1]];
+        assert_eq!(assigned(&p), want, "{one:?} {two:?}");
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_label_that_changes_while_the_task_waits_moves_it() {
+    // 77 waits longer. Once `bundle` is off again, 66 is behind it as before.
+    let cases: [(&[&[&str]], u64); 3] = [
+        (&[&["bundle"]], 66),
+        (&[&["priority"]], 66),
+        (&[&["bundle"], &[]], 77),
+    ];
+    for (changes, next) in cases {
+        let (p, unit, ctx, m) = full().await;
+        let answering = p.answer_requests(&unit).await;
+        for (seq, names) in (4..).zip(changes) {
+            let changed = relabel(&p, &m, seq, 66, names).await;
+            assert_eq!(dispatch().handle(&ctx, &changed).await, Handled::Done);
+        }
+        assert_eq!(assigned(&p), [FIRST]);
+        let end = end(&m, 9, true);
+        assert_eq!(dispatch().handle(&ctx, &end).await, Handled::Done);
+        assert_eq!(assigned(&p), [FIRST, next], "{changes:?}");
+        assert!(answering.findings().is_empty());
+    }
+}
+
+/// The open bind holds the only place, so the search would end before it.
+#[tokio::test]
+async fn an_open_step_is_finished_before_a_task_with_priority() {
+    let (p, unit, ctx, m) = full().await;
+    let answering = p.answer_requests(&unit).await;
+    let end = end(&m, 9, true);
+    // The end's own decision goes out, and that of the bind of 77 does not.
+    p.hub.cut("evt.coordinator.decision", 1);
+    let cut = dispatch().handle(&ctx, &end).await;
+    assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
+    let open = bind_requests(&p).pop().unwrap();
+    assert_eq!(open.body["worker"]["issue"], 77);
+    let urgent = relabel(&p, &m, 10, 66, &["priority"]).await;
+    assert_eq!(dispatch().handle(&ctx, &urgent).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST]);
+    assert_eq!(dispatch().handle(&ctx, &end).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST, 77]);
+    assert!(answering.findings().is_empty());
+}
+
 /// State shows this one pull request of the repository as open, and its cap
 /// is 1.
 async fn one_pull(p: &Player, ctx: &Ctx, edit: impl FnOnce(&mut Value)) {

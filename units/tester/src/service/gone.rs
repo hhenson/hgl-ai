@@ -2,10 +2,27 @@
 //! ends a run or runs it, so that without this such a run would wait for good, and with
 //! it each run that waits for its result.
 use super::*;
+use chrono::Duration;
 use hgl_ai_kit::{Alive, Time};
 
 /// `alive.v1`: a service is silent once its sign is older than so many of its beats.
 const BEATS: i64 = 3;
+
+/// Until when a sign written at `written` holds, for the interval that it states. `None`:
+/// past the end of the calendar.
+fn holds_until(written: Time, every_s: u64) -> Option<Time> {
+    let beats = i64::try_from(every_s).ok()?.checked_mul(BEATS)?;
+    written.checked_add_signed(Duration::try_seconds(beats)?)
+}
+
+/// Whether the request `id` has ended or replaced the run `r` before. A change made is no
+/// longer refused, whoever answers by now.
+pub(super) async fn committed(h: &dyn Hub, r: &Value, id: &str, way: &str) -> Result<bool> {
+    Ok(match way {
+        "end" => r["ended_by"] == id,
+        _ => get(h, work(r)).await?.value["replaced"]["override"] == id,
+    })
+}
 
 impl Worker {
     /// The hub's time now, from a write of this tester.
@@ -30,9 +47,9 @@ impl Worker {
         let Some(d) = h.doc_get(&name).await? else {
             return Ok(false);
         };
-        let beat = d.value["every_s"].as_u64().unwrap_or(0).min(3600) as i64;
-        let holds = chrono::Duration::seconds(beat * BEATS);
-        Ok(self.hub_now(h).await? <= d.created + holds)
+        let every_s = d.value["every_s"].as_u64().unwrap_or(0);
+        let now = self.hub_now(h).await?;
+        Ok(holds_until(d.created, every_s).is_none_or(|end| now <= end))
     }
 
     /// Before an override saves or changes anything of the run `r`. True: its own tester
@@ -86,24 +103,43 @@ impl Worker {
         get(h, id).await
     }
 
-    /// `end` of a run whose tester will not come back.
-    pub(super) async fn end_of_gone(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
-        let d = amend(h, id, |r| {
-            if !pending(r) {
-                return Ok(false);
+    /// `end`, by the request `by`, of a run whose tester will not come back. A write that
+    /// lost to another one may have lost to that tester: each looks for it again.
+    pub(super) async fn end_of_gone(&self, h: &dyn Hub, id: &str, by: &str) -> Result<Doc> {
+        let ended = loop {
+            let d = get(h, id).await?;
+            if !pending(&d.value) {
+                break d.value;
             }
-            line::clear(r);
+            self.acts_for(h, &d.value, "end").await?;
+            let mut r = d.value;
+            line::clear(&mut r);
             let host = r["host"].as_str().unwrap_or("unknown");
             let why = format!("ended: tester {host} will not come back");
-            not_run(r, &why, Some("ended"));
+            not_run(&mut r, &why, Some("ended"));
             r["ended_at"] = utc_stamp(h.clock().now()).into();
-            Ok(true)
-        })
-        .await?;
-        if judged(&d.value) {
-            return Ok(d);
+            r["ended_by"] = by.into();
+            match h.doc_update(&d.name, r.clone(), d.revision).await {
+                Ok(_) => break r,
+                Err(HubError::Conflict { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        };
+        if !judged(&ended) {
+            announce(h, ended).await?;
         }
-        announce(h, d.value).await?;
         get(h, id).await
+    }
+}
+
+#[test]
+fn a_sign_of_life_holds_for_three_of_its_own_beats() {
+    let at = Time::from_timestamp(1_800_000_000, 0).unwrap();
+    for every_s in [1, 60, 3600, 7200, 86_400] {
+        let end = holds_until(at, every_s).unwrap();
+        assert_eq!((end - at).num_seconds(), 3 * every_s as i64);
+    }
+    for every_s in [i64::MAX as u64 / 3, u64::MAX] {
+        assert_eq!(holds_until(at, every_s), None);
     }
 }

@@ -1,0 +1,27 @@
+{
+  "issues": [
+    {
+      "repo": "demo",
+      "issue": 12,
+      "title": "The release cadence",
+      "state": "open",
+      "labels": [
+        "ready",
+        "unit:release"
+      ],
+      "created_at": "20261220T090000Z",
+      "updated_at": "20261223T160500Z"
+    },
+    {
+      "repo": "demo",
+      "issue": 31,
+      "title": "A drain answer is lost",
+      "state": "open",
+      "labels": [],
+      "created_at": "20261225T051000Z",
+      "updated_at": "20261225T051000Z"
+    }
+  ],
+  "next": "n-0002",
+  "as_of": "20261225T060000Z"
+}

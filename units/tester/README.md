@@ -294,7 +294,9 @@ refusal names it too. For a run that waits for another one that is the other's.
   sign of life, `doc.tester.alive.<host>`, must have stopped, for three of its beats by the
   hub's clock. `again` then places the run at a tester that can run it. `fresh` does the
   same for a verdict. `end` also ends a run that such a tester's `fresh` promised and never
-  queued.
+  queued. Each attempt to write looks for that tester again. A change that was made stays
+  made: the same request asked again (`--id`) goes where it went first and says so, also
+  once that tester is back.
 - After a cap that ended without its result no test starts, and the check `cap recovery`
   of `health` says so. `hgl-ai restart HOST` clears that.
 - A task that is over has its runs ended. Once the coordinator gives it out again, after
@@ -313,6 +315,9 @@ platform and processor, passed or failed. A step that was stopped does not count
 - Before its first measured run a step reserves its recipe's `memcap_gb`, and without
   one `step_unmeasured_gib`. If the recipe has `memory_per_job_mib`, that times the
   jobs is reserved instead (Linux).
+- A peak counts with the jobs that its run had. With `memory_per_job_mib` each job more
+  than those adds that much (hgl-ai#4461), and the step gets no more jobs than fit in
+  the free memory.
 - The limit that ends a step stays `memcap_gb` (32 GiB without it). A step that uses
   more than it reserved goes on, and its new peak counts from the next run.
 - The peaks come from the hub's records of the runs, read at the start, and then from
@@ -360,7 +365,7 @@ end of their output, `failed_lines` (1 to 1000, default 40) how many lines each,
 than a tester takes. The refusal then names the file, its size and this limit.
 `step_env` (default `["RUSTUP_HOME"]`) names the variables that a step takes over from the
 tester's own environment, and `rustup_home` (an absolute path, default none) is the
-`RUSTUP_HOME` of a step where the tester has none set.
+`RUSTUP_HOME` of a step where the tester has none set, or one without `toolchains`.
 The running service reads these eleven, and `peers`, again before each use, so a
 change needs no restart. A run keeps the `step_artifacts_mib` and the `failed_`
 figures that it started with. A value out of range, or a file that does not load, keeps the last
@@ -376,7 +381,9 @@ Each attempt of a step gets a new, empty `HOME` of its own, below the run's dire
 removed when the step ends (hgl-ai#4342). It is never the home of the tester's account,
 and a recipe cannot set it. Of the tester's environment a step gets `PATH` and what
 `step_env` names, no more. `HOME`, `TMPDIR` and the four `XDG_*_HOME` variables are
-refused there. Leave `CARGO_HOME` out: it can hold a registry sign-in. If `RUSTUP_HOME`
+refused there, and so is what can hold a sign-in: `CARGO_HOME`, and each name whose value
+would be masked in a log, as `CARGO_REGISTRY_TOKEN` or one that ends in `_PASSWORD`,
+`_SECRET` or `_API_KEY`. If `RUSTUP_HOME`
 has a `toolchains` directory, a step may read it, and not write it. Without that variable
 rustup's `cargo` looks in the new `HOME` and finds no toolchain, so a host whose tester
 does not have it set needs `rustup_home`. The service that `hgl-ai install pair` writes

@@ -82,6 +82,48 @@ fn an_empty_prefix_in_the_paths_of_the_repository_is_refused() -> Result<()> {
     Ok(())
 }
 
+/// An ask waits in the one request loop only for a fault that can end.
+#[test]
+fn only_a_fault_that_can_end_is_waited_for() {
+    let away = || HubError::Unreachable {
+        url: "hub".into(),
+        reason: "cut".into(),
+    };
+    let denied = || HubError::Denied {
+        subject: "doc.lander.dispatch.demo".into(),
+        who: "lander".into(),
+    };
+    let lost = LeaseError::LeaseLost {
+        name: "doc.lander.dispatch.demo".into(),
+    };
+    let ending: [anyhow::Error; 3] = [away().into(), LeaseError::Hub(away()).into(), lost.into()];
+    for e in ending {
+        assert!(passes(&e), "{e}");
+        assert!(passes(
+            &e.context(NotNow("the lander cannot open its queue"))
+        ));
+    }
+    let lasting: [anyhow::Error; 4] = [
+        denied().into(),
+        LeaseError::Hub(denied()).into(),
+        HubError::Invalid("not JSON".into()).into(),
+        anyhow::anyhow!("invalid queue entry"),
+    ];
+    for e in lasting {
+        let e = e.context(NotNow("the lander cannot read its queue"));
+        assert!(!passes(&e), "{e:#}");
+        // It is answered, as a fault of the lander, with its cause.
+        let reply = no(&e);
+        assert_eq!(reply.value, Some(json!({"again": true})));
+        assert!(
+            reply
+                .reason
+                .unwrap()
+                .starts_with("the lander cannot read its queue: ")
+        );
+    }
+}
+
 #[test]
 fn the_command_that_drops_an_unstated_refusal_stays_whole() {
     let ask = LandAsk {
