@@ -497,7 +497,7 @@ async fn weigh(
     }
     let mut proposal: Proposal =
         serde_json::from_value(fields).map_err(|e| refuse(e.to_string()))?;
-    proposal.shows = shows(hub, &proposal, rules).await?;
+    proposal.shows = shows(hub, &proposal, &deputy, rules).await?;
     // Never the model's word: the unit's own record says whose words the note carried.
     let asked = match &proposal.note {
         Some(note) => read::<Carried>(hub, &format!("{NOTE}{note}"))
@@ -560,7 +560,7 @@ fn row<'a>(rules: &'a Value, s: &Proposed) -> std::result::Result<&'a str, Refus
 }
 
 /// What the card shows, which the unit reads itself.
-async fn shows(hub: &dyn Hub, p: &Proposal, rules: &Value) -> Result<Option<Value>> {
+async fn shows(hub: &dyn Hub, p: &Proposal, deputy: &str, rules: &Value) -> Result<Option<Value>> {
     let Some(body) = p.request.as_ref().map(|r| &r["body"]) else {
         return Ok(None);
     };
@@ -591,6 +591,7 @@ async fn shows(hub: &dyn Hub, p: &Proposal, rules: &Value) -> Result<Option<Valu
         Act::Rule | Act::Way => {
             let key = body["key"].as_str().filter(|key| !key.is_empty());
             if let (Some(key), Some(then)) = (key, body.get("value")) {
+                let then = by_deputy(key, then, deputy);
                 shows = json!({ "key": key, "now": value_of(rules, key), "then": then });
             }
         }
@@ -637,6 +638,24 @@ async fn slot(hub: &dyn Hub, rules: &Value, thread: &str, p: &Proposal) -> Resul
     }
 }
 
+/// Take `p` out of the count of [`slot`]: a tap lets it through now, and a tap is not counted.
+async fn give_back(hub: &dyn Hub, thread: &str, p: &Proposal) -> Result<()> {
+    let name = format!("{COUNT}{}", p.act.as_str());
+    let own = format!("{thread}.{}", p.id);
+    while let Some(doc) = hub.doc_get(&name).await? {
+        let revision = doc.revision;
+        let mut count: Count = decode(doc)?;
+        if !count.proposals.contains(&own) {
+            break;
+        }
+        count.proposals.retain(|p| *p != own);
+        if written(hub.doc_update(&name, encode(&count), revision).await)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
 // ---- What goes out ----
 
 /// The act as it would go out now; refused where it may not, in both columns of the table.
@@ -644,7 +663,7 @@ async fn prepare(hub: &dyn Hub, t: &Thread, s: &Proposed, rules: &Value) -> Resu
     let id = act_id(&t.id, &s.proposal.id);
     let out = match s.proposal.act {
         Act::Task | Act::Priority => write(hub, t, s, &id)?,
-        Act::Rule | Act::Way => set(t, s)?,
+        Act::Rule | Act::Way => set(t, s, rules)?,
         Act::Pass => Out::Note(pass(hub, t, s, rules).await?),
         Act::Decision => decision(hub, t, s, &id).await?,
         act => {
@@ -696,9 +715,10 @@ fn write(hub: &dyn Hub, t: &Thread, s: &Proposed, id: &str) -> std::result::Resu
     Ok(Out::Write { body })
 }
 
-/// The change of one key. All but the key, the value and the reason is this unit's own; the
-/// revision and `tapped` come as it goes out.
-fn set(t: &Thread, s: &Proposed) -> std::result::Result<Out, Refused> {
+/// The change of one key. All but the key, the value and the reason is this unit's own, and so
+/// is who made it inside the value ([`by_deputy`]). The revision and `tapped` come as it goes
+/// out.
+fn set(t: &Thread, s: &Proposed, rules: &Value) -> std::result::Result<Out, Refused> {
     let request = s.proposal.request.as_ref().unwrap_or(&Value::Null);
     let asked = &request["body"];
     let (Some(key), Some(value)) = (asked["key"].as_str(), asked.get("value")) else {
@@ -709,6 +729,13 @@ fn set(t: &Thread, s: &Proposed) -> std::result::Result<Out, Refused> {
         let act = s.proposal.act.as_str();
         return Err(refuse(format!("{key:?} is not a key of the act {act}")));
     }
+    if !key.contains('.') && signed(key) && !value.is_null() {
+        return Err(refuse(format!(
+            "each entry of {key} says who made it: propose one entry, {key}.NAME"
+        )));
+    }
+    next_hold(rules, key, value)?;
+    let value = by_deputy(key, value, &s.deputy);
     let body = json!({ "key": key, "value": value, "reason": asked["reason"],
         "by": s.deputy, "thread": t.id });
     if !schema::accepts(&format!("{SET}.v{SET_V}"), &body) {
@@ -840,11 +867,11 @@ async fn begin(
             }
             let (rules, revision) = rules(hub).await?;
             let ready = match row(&rules, s) {
-                Ok(_) => prepare(hub, &t, s, &rules).await,
+                Ok(leave) => prepare(hub, &t, s, &rules).await.map(|made| (leave, made)),
                 Err(why) => Err(why.into()),
             };
             match ready {
-                Ok((act, mut out)) => {
+                Ok((leave, (act, mut out))) => {
                     if let Out::Rule { body } = &mut out {
                         let now = value_of(&rules, key(body));
                         let card = card(s);
@@ -854,7 +881,8 @@ async fn begin(
                             schema::same(shown, &card)
                                 || recorded.is_some_and(|r| schema::same(shown, &r["now"]))
                         });
-                        if !tapped || !schema::same(&now, &card) {
+                        let let_through = by == Leave::Tap || leave == "at_once";
+                        if !let_through || !tapped || !schema::same(&now, &card) {
                             return again(hub, thread, id, now, None, limits).await;
                         }
                         body["if_revision"] = json!(revision);
@@ -1004,6 +1032,54 @@ fn key(body: &Value) -> &str {
     body["key"].as_str().unwrap_or_default()
 }
 
+/// Whether each entry of `section` says who made it.
+fn signed(section: &str) -> bool {
+    schema::section(section).is_some_and(|shape| {
+        let entry = match store::is_hold(section) {
+            true => &shape["properties"]["holds"]["items"],
+            false => &shape["additionalProperties"],
+        };
+        entry["properties"].get("by").is_some()
+    })
+}
+
+/// `value` as it is set at `key`: an entry that says who made it says the deputy. Unit rules
+/// takes this unit's word for it, so it is never the model's.
+fn by_deputy(key: &str, value: &Value, deputy: &str) -> Value {
+    let mut value = value.clone();
+    if key.contains('.')
+        && signed(section(key))
+        && let Some(entry) = value.as_object_mut()
+    {
+        entry.insert("by".into(), json!(deputy));
+    }
+    value
+}
+
+/// Refused where `value` is a hold under another id than the next one, which is all that unit
+/// rules takes (`add` in `units/rules/src/dispatch_hold.rs`). An id is never used again, so no
+/// tap makes that good.
+fn next_hold(rules: &Value, key: &str, value: &Value) -> std::result::Result<(), Refused> {
+    let Some((_, id)) = key.split_once('.').filter(|_| store::is_hold(key)) else {
+        return Ok(());
+    };
+    if value.is_null() {
+        return Ok(());
+    }
+    let there = &rules["dispatch_hold"];
+    let holds = there["holds"].as_array().into_iter().flatten();
+    let after = holds.filter_map(|hold| Some(hold["id"].as_u64()?.saturating_add(1)));
+    let next = after.max().unwrap_or(1);
+    let next = next.max(there["next"].as_u64().unwrap_or(1)).max(1);
+    if id == next.to_string() && value["id"].as_u64() == Some(next) {
+        return Ok(());
+    }
+    Err(refuse(format!(
+        "a new hold takes the next id, and that is {next} now: propose it again as \
+         dispatch_hold.{next}"
+    )))
+}
+
 /// The value of its key that the card of a rule shows.
 fn card(s: &Proposed) -> Value {
     let shows = s.proposal.shows.as_ref();
@@ -1030,6 +1106,10 @@ async fn again(
         };
         let revision = doc.revision;
         let mut s: Proposed = decode(doc)?;
+        if s.at_once {
+            // Before the document says so, so that a stop between the two is made good.
+            give_back(hub, thread, &s.proposal).await?;
+        }
         s.spent.extend(s.tap.take());
         s.at_once = false;
         s.tries = s.tries.max(tried.map_or(0, |tried| tried + 1));
@@ -1052,7 +1132,7 @@ async fn again(
 }
 
 /// The rules were changed between the reading and the request, and nothing was written. The
-/// key is looked at again: the next try, or the card.
+/// row and the key are looked at again: the next try, the card, or the end.
 async fn stale(
     hub: &dyn Hub,
     thread: &str,
@@ -1063,12 +1143,18 @@ async fn stale(
 ) -> Result<Sent> {
     let id = &s.proposal.id;
     let (rules, revision) = rules(hub).await?;
-    if let Err(why) = row(&rules, s) {
-        end(hub, thread, id, doing, Err(why.0), limits).await?;
-        return Ok(Sent::Ended);
-    }
+    let free = next_hold(&rules, key(body), &body["value"]);
+    let leave = match row(&rules, s).and_then(|leave| free.map(|()| leave)) {
+        Ok(leave) => leave,
+        Err(why) => {
+            end(hub, thread, id, doing, Err(why.0), limits).await?;
+            return Ok(Sent::Ended);
+        }
+    };
     let now = value_of(&rules, key(body));
-    if !schema::same(&now, &card(s)) {
+    // The table can want a tap by now.
+    let let_through = doing.by == Leave::Tap || leave == "at_once";
+    if !let_through || !schema::same(&now, &card(s)) {
         again(hub, thread, id, now, Some(doing.tries), limits).await?;
         return Ok(Sent::Ended);
     }
@@ -1141,6 +1227,24 @@ fn touched(hub: &dyn Hub, s: &Proposed, tap: &Tap, limits: &Limits) -> Result<()
     .into())
 }
 
+/// Refused where `tap` lets a rule through and does not say which value its card showed. The
+/// operator can leave that out while there was one card only.
+fn says_shown(s: &Proposed, tap: &Tap) -> std::result::Result<(), Refused> {
+    let rule = matches!(s.proposal.act, Act::Rule | Act::Way);
+    if !rule || !tap.accept || tap.shown.is_some() || (tap.relayed && s.spent.is_empty()) {
+        return Ok(());
+    }
+    Err(refuse(match tap.relayed {
+        true => {
+            "the card was shown again with another value: say which one the owner saw, with \
+             --shown"
+        }
+        false => {
+            "a tap on a change of the rules says which value the card showed: load the page again"
+        }
+    }))
+}
+
 /// Refused where the proposal does not wait for `tap`, unless that is one that it had.
 pub(crate) async fn may_tap(
     hub: &dyn Hub,
@@ -1159,7 +1263,10 @@ pub(crate) async fn may_tap(
     }
     let state = t.proposal(id).or(s.last.as_ref()).map(|p| p.state);
     match state {
-        Some(ProposalState::Waiting) if s.tap.is_none() => touched(hub, &s, tap, limits),
+        Some(ProposalState::Waiting) if s.tap.is_none() => {
+            says_shown(&s, tap)?;
+            touched(hub, &s, tap, limits)
+        }
         Some(state) => Err(refuse(format!(
             "proposal {id} does not wait for a tap: it is {state}"
         ))

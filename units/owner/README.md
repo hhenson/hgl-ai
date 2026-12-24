@@ -97,7 +97,7 @@ does it as the act's row in `powers` of the rules says. Design: page 9, "What it
 - **From whom:** the bridge of the deputy's host alone, for that role and seat.
 - **The column** is the unit's own finding: `asked` where the proposal's `note` is one that this unit
   sent with the owner's words, else `alone`. No row: never. Past `deputy.limits` of a day, in UTC,
-  an act waits for a tap. A tap is not counted.
+  an act waits for a tap. A tap is not counted, nor a rule that became a card.
 - **The acts here:** `task` (a new issue or a comment), `priority`, `pass`, `decision`, `rule` and `way`. Each other
   one is recorded as refused. A write of another act than the proposal's is refused, since each act
   has its own row.
@@ -117,8 +117,14 @@ does it as the act's row in `powers` of the rules says. Design: page 9, "What it
     value the change goes out at the revision just read. With another, or where the tap's `shown` is not
     what the card has, nothing goes out: the proposal waits again with the new `now`, and that tap is
     spent.
+  - An accept of the page without `shown` is refused. The operator's relayed one needs it (`--shown`)
+    once the card was shown again.
+  - An entry that says who made it (`by` of a hold, a schedule, a freeze, a pin) says the deputy, on
+    the card and in the rules. Such a section is set one entry at a time.
+  - A new hold has the next id. Where another took it, the proposal is refused with the id that is next.
   - Each try is in `doc.owner.doing` before it goes, with its revision and `tapped`. Where unit rules
-    answers `stale`, the key is compared again: the next try, under an id of its own, or the card.
+    answers `stale`, the row and the key are looked at again: the next try, under an id of its own, or
+    the card, also where the table wants a tap by then.
   - Where unit rules answers that the key needs a tap, an act of the table becomes a card. Which keys
     these are, it alone knows.
   - A change of `powers` needs `touched_at` of the page, at most `touch_seconds` old. The operator's
@@ -315,7 +321,8 @@ hgl-ai thread answer ID accept|reject|option LABEL|other [--body TEXT | --body-f
 hgl-ai thread say ID --body TEXT
 hgl-ai thread start --title TEXT --body TEXT [--seat SEAT] [--issue REPO#N]
 hgl-ai thread close ID
-hgl-ai thread accept|decline ID PROPOSAL
+hgl-ai thread accept ID PROPOSAL [--shown JSON]
+hgl-ai thread decline ID PROPOSAL
 hgl-ai thread decide ID --line TEXT [--issue REPO#N] [--replaces THREAD/DECISION] [--message MESSAGE]
 hgl-ai thread correct ID DECISION [--line TEXT] [--issue REPO#N]
 hgl-ai thread strike ID DECISION

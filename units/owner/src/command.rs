@@ -33,7 +33,8 @@ const TEXT: &str = "usage: hgl-ai thread list [--open] [--kind question|conversa
        hgl-ai thread say ID (--body TEXT | --body-file FILE) [RELAY]
        hgl-ai thread start --title TEXT (--body TEXT | --body-file FILE) [--seat SEAT] [--issue REPO#N] [RELAY]
        hgl-ai thread close ID [RELAY]
-       hgl-ai thread accept|decline ID PROPOSAL [RELAY]
+       hgl-ai thread accept ID PROPOSAL [--shown JSON] [RELAY]
+       hgl-ai thread decline ID PROPOSAL [RELAY]
        hgl-ai thread decide ID --line TEXT [--issue REPO#N] [--replaces THREAD/DECISION] [--message MESSAGE] [RELAY]
        hgl-ai thread correct ID DECISION [--line TEXT] [--issue REPO#N] [RELAY]
        hgl-ai thread strike ID DECISION [RELAY]
@@ -43,7 +44,8 @@ const TEXT: &str = "usage: hgl-ai thread list [--open] [--kind question|conversa
        hgl-ai thread serve | health
 The operator relays the owner's words with answer, say, start, close, accept,
 decline, decide, correct and strike. `show` has the ids of decisions and proposals, and
-with --json those of messages.
+with --json those of messages. --shown is the value that the card of a rule showed, null for
+none; it is needed once such a card was shown again.
 `import` brings in v2's threads, as its `thread list --json` prints them, and old decisions.
 `record` keeps words of the operator's terminal in the thread of their day, and tells no seat.
 `find` finds each word also inside a longer one; words in quotes are one phrase. D is a day
@@ -262,6 +264,7 @@ fn relay(verb: &str, args: &[&str]) -> Result<Cmd> {
         "start" => &["--body", "--body-file", "--title", "--seat", "--issue"],
         "decide" => &["--line", "--issue", "--replaces", "--message"],
         "correct" => &["--line", "--issue"],
+        "accept" => &["--shown"],
         _ => &[],
     };
     let known = [&["--user", "--handle", "--id"], own].concat();
@@ -339,6 +342,10 @@ fn relay(verb: &str, args: &[&str]) -> Result<Cmd> {
             set("id", Some(id));
             set("type", Some(verb));
             set("proposal", Some(proposal));
+            if let Some(shown) = flags.get("--shown") {
+                body["shown"] = serde_json::from_str(shown)
+                    .map_err(|_| usage(format!("--shown {shown:?} is not JSON")))?;
+            }
             format!("{verb} {id} {proposal}")
         }
         ("correct" | "strike", [id, decision]) => {

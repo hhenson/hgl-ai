@@ -22,9 +22,19 @@ fn set(id: &str, key: &str, value: Value) -> Value {
         "body": { "key": key, "value": value, "reason": "The owner wants it." } } })
 }
 
+/// A hold as the model writes it, in the owner's name.
+fn held(id: u64) -> Value {
+    json!({ "id": id, "host": "host-a", "reason": "New disk.", "by": "owner",
+        "at": "20261224T100000Z" })
+}
+
 /// Write `value` at `key`, as unit rules reads a key.
 fn put(rules: &mut Value, key: &str, value: Value) {
     match key.splitn(3, '.').collect::<Vec<_>>()[..] {
+        ["dispatch_hold", id] if value.is_null() => {
+            let holds = rules["dispatch_hold"]["holds"].as_array_mut().unwrap();
+            holds.retain(|hold| hold["id"].to_string() != id);
+        }
         ["dispatch_hold", _] => {
             let holds = &mut rules["dispatch_hold"];
             holds["next"] = json!(value["id"].as_u64().unwrap() + 1);
@@ -209,10 +219,10 @@ async fn another_value_shows_the_card_again() {
     gate.rules();
     gate.proposes(set("p-1", "tasks_in_hand", json!(8))).await;
     gate.changes("tasks_in_hand", json!(7)).await;
-    gate.accepts("t-1", "p-1").await;
+    gate.taps_on("t-1", "p-1", json!(6)).await;
     gate.waits("p-1", json!(7)).await;
     // The same tap once more is none on the new card, and a page can still show the old one.
-    gate.accepts("t-1", "p-1").await;
+    gate.taps_on("t-1", "p-1", json!(6)).await;
     gate.waits("p-1", json!(7)).await;
     gate.taps_on("t-2", "p-1", json!(6)).await;
     gate.waits("p-1", json!(7)).await;
@@ -230,10 +240,12 @@ async fn another_value_shows_the_card_again() {
 async fn a_hold_is_a_rule() {
     let mut gate = Gate::ruled("tap").await;
     gate.rules();
-    let hold = json!({ "id": 7, "host": "host-a", "reason": "New disk.", "by": "owner",
-        "at": "20261224T100000Z" });
+    let mut hold = held(7);
     gate.proposes(set("p-1", "dispatch_hold.7", hold.clone()))
         .await;
+    // Who made it is never the model's word, on the card and in the rules.
+    assert_eq!(hold["by"], "owner");
+    hold["by"] = json!("deputy");
     let p = gate.proposal("p-1").await;
     assert_eq!(
         p["shows"],
@@ -250,6 +262,126 @@ async fn a_hold_is_a_rule() {
     );
 }
 
+/// An entry of another section that says who made it says the deputy too, and the entries of such
+/// a section are not set all at once.
+#[tokio::test]
+async fn an_entry_is_the_deputys() {
+    let mut gate = Gate::ruled("tap").await;
+    gate.rules();
+    let freeze = json!({ "reason": "Move.", "by": "owner", "at": "20261224T100000Z" });
+    gate.proposes(set("p-1", "freezes.demo", freeze.clone()))
+        .await;
+    assert_eq!(gate.proposal("p-1").await["shows"]["then"]["by"], "deputy");
+    gate.taps_on("t-1", "p-1", Value::Null).await;
+    gate.becomes("p-1", "done").await;
+    assert_eq!(gate.value("freezes").await["demo"]["by"], "deputy");
+
+    let holds = json!({ "next": 8, "holds": [held(7)] });
+    let freezes = json!({ "demo": freeze });
+    for (id, key, value) in [("p-2", "dispatch_hold", holds), ("p-3", "freezes", freezes)] {
+        gate.proposes(set(id, key, value)).await;
+        assert!(why(&gate.proposal(id).await).contains("propose one entry"));
+    }
+    assert_eq!(gate.fleet.sent(SET).len(), 1);
+}
+
+/// Another hold took the id, before the tap or while the request was out, and can be cleared
+/// again: no tap can set this one any more, so it ends and says which id is next.
+#[tokio::test]
+async fn a_hold_whose_id_is_taken_ends() {
+    for out in [false, true] {
+        for cleared in [false, true] {
+            let mut gate = Gate::ruled("tap").await;
+            gate.proposes(set("p-1", "dispatch_hold.9", held(9))).await;
+            assert!(why(&gate.proposal("p-1").await).contains("dispatch_hold.7"));
+
+            gate.proposes(set("p-2", "dispatch_hold.7", held(7))).await;
+            gate.waits("p-2", Value::Null).await;
+            if out {
+                gate.taps_on("t-1", "p-2", Value::Null).await;
+                gate.asks(1).await;
+            }
+            gate.changes("dispatch_hold.7", held(7)).await;
+            if cleared {
+                gate.changes("dispatch_hold.7", Value::Null).await;
+            }
+            gate.rules();
+            if !out {
+                gate.taps_on("t-1", "p-2", Value::Null).await;
+            }
+            let p = gate.becomes("p-2", "refused").await;
+            assert!(why(&p).contains("dispatch_hold.8"), "{p}");
+            assert_eq!(gate.fleet.sent(SET).len(), usize::from(out));
+            assert!(gate.changed().await.is_empty());
+        }
+    }
+}
+
+/// A tap that does not say which value its card showed is none of the page's, and none that the
+/// operator relays once the card was shown again.
+#[tokio::test]
+async fn a_tap_says_which_value_it_saw() {
+    let mut gate = Gate::ruled("tap").await;
+    gate.rules();
+    gate.proposes(set("p-1", "tasks_in_hand", json!(8))).await;
+    let refused = gate.accepts("t-1", "p-1").await;
+    assert!(refusal(&refused).contains("which value the card showed"));
+    gate.waits("p-1", json!(6)).await;
+
+    gate.changes("tasks_in_hand", json!(7)).await;
+    gate.taps_on("t-2", "p-1", json!(6)).await;
+    gate.waits("p-1", json!(7)).await;
+    let refused = gate.accepts("t-3", "p-1").await;
+    assert!(refusal(&refused).contains("which value the card showed"));
+    let mut relayed = json!({ "relayed": true });
+    let refused = gate
+        .taps("operator", "t-4", "accept", "p-1", relayed.clone())
+        .await;
+    assert!(refusal(&refused).contains("--shown"), "{refused:?}");
+    gate.waits("p-1", json!(7)).await;
+    assert!(gate.fleet.sent(SET).is_empty());
+
+    relayed["shown"] = json!(7);
+    gate.taps("operator", "t-5", "accept", "p-1", relayed).await;
+    gate.becomes("p-1", "done").await;
+    assert_eq!(gate.value("tasks_in_hand").await, 8);
+}
+
+/// The table let it through, and wants a tap by the time that unit rules answers `stale`: it
+/// becomes a card, and leaves its place in the day's count.
+#[tokio::test]
+async fn the_table_can_want_a_tap_by_then() {
+    let mut gate = Gate::ruled("at_once").await;
+    gate.changes("deputy.limits", json!({ "rule": 1 })).await;
+    let note = gate.note.clone();
+    gate.proposes(of(set("p-1", "tasks_in_hand", json!(8)), &note))
+        .await;
+    gate.asks(1).await;
+    let count = async |gate: &Gate| {
+        let doc = gate.fleet.owner().doc_get("doc.owner.count.rule").await;
+        doc.unwrap().unwrap().value["proposals"].clone()
+    };
+    assert_eq!(count(&gate).await, json!([format!("{}.p-1", gate.thread)]));
+    let row = |asked: &str| json!({ "asked": asked, "alone": "tap" });
+    gate.changes("powers.rule", row("tap")).await;
+    gate.rules();
+    gate.becomes("p-1", "waiting").await;
+    gate.waits("p-1", json!(6)).await;
+    assert_eq!(gate.fleet.sent(SET).len(), 1);
+    assert_eq!(count(&gate).await, json!([]));
+
+    // The one of the day is free for another, and the next waits.
+    gate.changes("powers.rule", row("at_once")).await;
+    for (id, name) in [("p-2", "fleet.open_prs.a"), ("p-3", "fleet.open_prs.b")] {
+        gate.proposes(of(set(id, name, json!(3)), &note)).await;
+    }
+    assert_eq!(gate.becomes("p-2", "done").await["by"], "table");
+    gate.waits("p-3", Value::Null).await;
+    gate.taps_on("t-1", "p-1", json!(6)).await;
+    assert_eq!(gate.becomes("p-1", "done").await["by"], "tap");
+    assert_eq!(gate.value("tasks_in_hand").await, 8);
+}
+
 /// The rules change between the reading and the request: with the key as it was the next try
 /// goes out under an id of its own, else the card is shown again.
 #[tokio::test]
@@ -260,7 +392,7 @@ async fn a_stale_revision_is_tried_anew() {
     ] {
         let mut gate = Gate::ruled("tap").await;
         gate.proposes(set("p-1", "tasks_in_hand", json!(8))).await;
-        gate.accepts("t-1", "p-1").await;
+        gate.taps_on("t-1", "p-1", json!(6)).await;
         gate.asks(1).await;
         gate.changes(key, value.clone()).await;
         gate.rules();
@@ -269,7 +401,7 @@ async fn a_stale_revision_is_tried_anew() {
             gate.waits("p-1", value).await;
             assert_eq!(gate.fleet.sent(SET).len(), 1);
             assert!(gate.changed().await.is_empty());
-            gate.accepts("t-2", "p-1").await;
+            gate.taps_on("t-2", "p-1", json!(7)).await;
         }
         gate.becomes("p-1", "done").await;
         let asks = gate.fleet.sent(SET);
@@ -303,9 +435,9 @@ async fn powers_needs_a_tap_and_a_new_touch() {
     let now = gate.fleet.clock.now();
     let at = |seconds: i64| {
         let touched = utc_stamp(now - Duration::seconds(seconds));
-        json!({ "session": "ses-1", "touched_at": touched })
+        json!({ "session": "ses-1", "shown": null, "touched_at": touched })
     };
-    let none = json!({ "session": "ses-1" });
+    let none = json!({ "session": "ses-1", "shown": null });
     for (n, with) in [none, at(61), at(-3600)].into_iter().enumerate() {
         let id = format!("t-{n}");
         let refused = gate.taps("console", &id, "accept", "p-2", with).await;
@@ -336,7 +468,7 @@ async fn a_change_is_taken_back_by_its_key() {
     let mut gate = Gate::ruled("tap").await;
     gate.rules();
     gate.proposes(set("p-1", "tasks_in_hand", json!(8))).await;
-    gate.accepts("t-1", "p-1").await;
+    gate.taps_on("t-1", "p-1", json!(6)).await;
     let earlier = gate.becomes("p-1", "done").await["shows"]["now"].clone();
     // Changed again before the card, and once more before the tap.
     gate.changes("tasks_in_hand", json!(9)).await;
@@ -366,7 +498,7 @@ async fn a_way_is_no_rule() {
     gate.rules();
     let way = json!({ "text": "Say it in one line.", "roles": ["all"] });
     gate.proposes(set("p-1", "ways.short", way.clone())).await;
-    gate.accepts("t-1", "p-1").await;
+    gate.taps_on("t-1", "p-1", Value::Null).await;
     gate.becomes("p-1", "done").await;
     assert_eq!(gate.value("ways").await["short"], way);
 
@@ -408,7 +540,7 @@ async fn a_stop_leaves_no_rule_half_set() {
             }
             _ => true,
         };
-        let tapped = gate.accepts("t-1", "p-1").await;
+        let tapped = gate.taps_on("t-1", "p-1", json!(6)).await;
         let want = if begun { State::Done } else { State::Accepted };
         assert_eq!(tapped.state, want, "{step}");
         let answered = step == "a reply that is not recorded";
@@ -452,7 +584,7 @@ async fn a_stop_leaves_no_rule_half_set() {
 async fn a_stop_leaves_no_card_half_shown() {
     let mut gate = Gate::ruled("tap").await;
     gate.proposes(set("p-1", "tasks_in_hand", json!(8))).await;
-    gate.accepts("t-1", "p-1").await;
+    gate.taps_on("t-1", "p-1", json!(6)).await;
     gate.asks(1).await;
     gate.changes("tasks_in_hand", json!(7)).await;
     let record = format!("doc.owner.thread.{}", gate.thread);

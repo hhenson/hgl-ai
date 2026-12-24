@@ -398,6 +398,19 @@ fn the_taps_match_their_contract() {
         let errors = schemas.validate(&schema, order.body());
         assert!(errors.is_empty(), "{verb}: {errors:?}");
         assert!(command::parse(&["thread", verb, "c-89ab4567"]).is_err());
+        // The value that the card showed goes with an accept alone, and null is one.
+        for (shown, value) in [("null", Value::Null), ("6", json!(6))] {
+            let args = [&args[..], &["--shown", shown]].concat();
+            match command::parse(&args) {
+                Ok(Cmd::Order(order)) if verb == "accept" => {
+                    assert_eq!(order.body().get("shown"), Some(&value));
+                    let errors = schemas.validate(&schema, order.body());
+                    assert!(errors.is_empty(), "{shown}: {errors:?}");
+                }
+                other => assert!(verb == "decline" && other.is_err(), "{other:?}"),
+            }
+        }
+        assert!(command::parse(&[&args[..], &["--shown", "six"]].concat()).is_err());
     }
 }
 
