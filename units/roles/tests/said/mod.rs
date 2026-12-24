@@ -207,5 +207,9 @@ fn a_question_beside_a_signoff_goes_out_and_is_no_answer_to_it() {
     assert!(f.text("prompt").contains("hgl-ai ask --title"));
     fs::remove_file(f.root.join("receipt")).unwrap();
     let r = f.signed(&req, "failed", &[QUESTION]);
-    assert_eq!(r["failure"]["why"], "missing sign-off");
+    names(
+        &r,
+        "missing sign-off",
+        &["hgl-ai land override merge demo#40"],
+    );
 }
