@@ -16,7 +16,7 @@ use std::{fs, path::Path};
 mod examples;
 
 fn lane(root: &Path) -> Lane {
-    let cfg = serde_json::from_value(json!({"host":"test-a","root":root,"tree":"unused"})).unwrap();
+    let cfg = serde_json::from_value(json!({"host":"test-a","root":root})).unwrap();
     Lane::with_method(cfg, hgl_ai_tester::cap::Method::Rlimit).unwrap()
 }
 fn builds_by_id() -> Fixtures {
