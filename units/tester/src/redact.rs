@@ -297,7 +297,11 @@ fn name_paths(s: &str, known: &[(&std::path::Path, &str)]) -> String {
         let Some(path) = path.to_str().filter(|p| p.starts_with('/') && p.len() > 1) else {
             continue;
         };
-        let path = regex::escape(path.trim_end_matches('/'));
+        let path = path.trim_end_matches('/');
+        if !s.contains(path) {
+            continue;
+        }
+        let path = regex::escape(path);
         let whole = Regex::new(&format!(
             r#"(^|[\s"'`(=\[:]){path}(?P<after>$|[/\s"'`<>(),:;])"#
         ));
@@ -335,6 +339,13 @@ pub fn lines(s: &str) -> String {
         UNPLAIN_RE.replace_all(line, shown).into_owned()
     };
     masked.split('\n').map(plain).collect::<Vec<_>>().join("\n")
+}
+
+/// [`lines`], with `[path]` for each of the paths `known`. What a test printed is
+/// evidence, so its other paths stay.
+pub fn shared_lines(s: &str, known: &[&std::path::Path]) -> String {
+    let known: Vec<_> = known.iter().map(|p| (*p, "[path]")).collect();
+    lines(&name_paths(s, &known))
 }
 
 /// Mask sensitive text, escape control characters and bound the rendered bytes.

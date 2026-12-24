@@ -124,7 +124,7 @@ fn fold<'a>(items: impl Iterator<Item = &'a (String, Found)>) -> Vec<Diag> {
     out
 }
 
-pub use crate::client::summary::{bounded, portable};
+pub use crate::client::summary::{bounded, portable, shared};
 
 /// The overall status from the steps: a failure wins, then a missing need, then a stop.
 pub fn overall(steps: &[StepSummary]) -> BuildStatus {
@@ -269,6 +269,64 @@ pub(crate) mod tests {
             assert!(text.len() <= crate::client::summary::HUB_MESSAGE);
         }
         assert!(!serde_json::to_string(&shared).unwrap().contains("opaque"));
+    }
+
+    /// hgl-ai#3196: only the reason of the whole run was masked.
+    #[test]
+    fn a_shared_summary_names_no_path_of_its_host_at_any_depth() {
+        let root = std::path::Path::new("/srv/tester root");
+        let log = "/srv/tester root/logs/a/unit.log: No such file";
+        let mut s = sample();
+        s.reason = Some(log.into());
+        let mut step = StepSummary::new("unit", StepStatus::NotRun);
+        step.reason = Some(log.into());
+        step.first_attempt = Some(Box::new(crate::build::FailedAttempt {
+            exit: Some(1),
+            reason: Some("no retry: /var/lib/other/x: denied".into()),
+            wall_ms: 1,
+            log_bytes: 0,
+            errors: 0,
+            warnings: 0,
+            artifacts: vec![],
+        }));
+        s.steps.push(step);
+        let mut finding = Found::new(Severity::Error, format!("in {log}"), 0, 1);
+        finding.file = Some("/srv/tester root/work/a.c".into());
+        let mut other = Found::new(Severity::Error, "bad", 0, 1);
+        other.file = Some("/usr/include/x.h".into());
+        let mut collect = Collect::default();
+        collect.add(
+            "unit",
+            Parsed {
+                errors: vec![finding, other],
+                tests: vec![crate::parse::TestCase {
+                    xml_id: None,
+                    name: "t".into(),
+                    outcome: Outcome::Fail,
+                    message: format!("first\n{log}"),
+                    start: 0,
+                    end: 1,
+                    source: None,
+                    group: None,
+                }],
+                ..Default::default()
+            },
+        );
+        collect.fill(&mut s);
+        s.warnings.insert(log.into(), 1);
+
+        let b = shared(&s, &[root]);
+        let told = "[path]/logs/a/unit.log: No such file";
+        assert_eq!(b.reason.as_deref(), Some(told));
+        assert_eq!(b.steps[0].reason.as_deref(), Some(told));
+        let first = b.steps[0].first_attempt.as_ref().unwrap();
+        assert_eq!(first.reason.as_deref(), Some("no retry: [path]: denied"));
+        assert_eq!(b.tests.failures[0].message, format!("first\n{told}"));
+        assert_eq!(b.errors[0].message, format!("in {told}"));
+        assert_eq!(b.errors[0].file.as_deref(), Some("[path]/work/a.c"));
+        // Evidence, and no directory of the tester.
+        assert_eq!(b.errors[1].file.as_deref(), Some("/usr/include/x.h"));
+        assert!(!serde_json::to_string(&b).unwrap().contains("/srv/"));
     }
 
     #[test]

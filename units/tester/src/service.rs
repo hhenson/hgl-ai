@@ -612,6 +612,11 @@ impl Worker {
             "cap takeover incomplete, retaining run claims (records {}): {RECOVERY}",
             survey.kept.join(" ")
         );
+        // This tester has the root alone and no run has begun, so a lock file that nobody
+        // holds is what a stop left, also of a run whose directory is gone.
+        if let Err(e) = self.lane.live.others() {
+            tracing::warn!(%e, "could not remove the lock files of ended runs");
+        }
         let rows = records(h.as_ref()).await?;
         for r in &rows {
             let Ok(id) = field(r, "id") else { continue };
@@ -792,16 +797,15 @@ impl Worker {
     }
     /// An error and its first cause for this host's log.
     fn logged(&self, e: &anyhow::Error) -> (String, String) {
-        let cfg = &self.lane.cfg;
-        let known = [(cfg.root.as_path(), "[root]")];
+        let roots = self.lane.roots();
+        let known: Vec<_> = roots.into_iter().map(|root| (root, "[root]")).collect();
         let line = |e: &(dyn std::error::Error + 'static)| {
             crate::redact::local(&crate::recipe::logged(e), &known, HUB_MESSAGE)
         };
         (line(e.as_ref()), line(e.root_cause()))
     }
     fn shared(&self, text: &str, max: usize) -> String {
-        let cfg = &self.lane.cfg;
-        crate::redact::shared(text, &[&cfg.root], max)
+        crate::redact::shared(text, &self.lane.roots(), max)
     }
     fn check_submission(r: &Value) -> Result<&str> {
         let id = field(r, "id")?;
@@ -1102,7 +1106,7 @@ impl Worker {
         let ended = anyhow::anyhow!("ended");
         let result = if cancelled {
             if let Ok(summary) = result {
-                let bounded = crate::summary::bounded(summary);
+                let bounded = crate::summary::shared(summary, &self.lane.roots());
                 r["tests"] = json!(bounded.tests);
                 r["steps"] = json!(bounded.steps);
                 r["errors"] = json!(bounded.errors);
@@ -1114,7 +1118,7 @@ impl Worker {
         };
         match result {
             Ok(s) => {
-                let bounded = crate::summary::bounded(s);
+                let bounded = crate::summary::shared(s, &self.lane.roots());
                 let mut summary = serde_json::to_value(&bounded)?;
                 summary["tests"] = json!(bounded.tests);
                 for k in [

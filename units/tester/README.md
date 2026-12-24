@@ -249,6 +249,7 @@ needs its own matching close.
 The host keeps the full report inventory and streams individual entries
 from a separate index when status exceeds 4 MiB. Shared diagnostics use
 a short reference for report paths that would be clipped or redacted.
+No shared text names the tester's root, and a reason names no path of the host.
 Pass the published source unchanged to `hgl-ai test log --step`.
 
 ## In a seat's turn
@@ -445,6 +446,9 @@ records paths. An applied close or landing drains the runs and removes
 their directories and index entries, and the task directory once it is empty.
 A run that began after the task was given out again keeps its output
 (hgl-ai#4642). The hub keeps the results.
+Of the runs outside a task the last 100 that passed keep their logs. One that ages out
+is renamed to `RUN.pruned` first, so that the next prune can finish a removal that a
+stop cut short. A start removes the lock files that no process holds.
 
 On upgrade, keep the `tree` executable setting until all tasks with old
 runs have closed or landed. Recovery retries a busy place lock and

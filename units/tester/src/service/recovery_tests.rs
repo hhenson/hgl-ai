@@ -301,7 +301,13 @@ async fn closure_wins_over_saved_pass_on_restart_and_background_retry() {
 #[tokio::test]
 async fn restart_ends_a_run_whose_saved_summary_is_unreadable() {
     let examples = Examples::new();
-    for saved in [Some(&b""[..]), Some(b"{\"v\":1,"), None] {
+    let unknown = br#"{"status":"password=fixture"}"#;
+    for saved in [
+        Some(&b""[..]),
+        Some(&b"{\"v\":1,"[..]),
+        Some(&unknown[..]),
+        None,
+    ] {
         let p = Player::new(&examples.roots()).unwrap();
         let h = p.connect("tester");
         let root = tempfile::tempdir().unwrap();
@@ -845,6 +851,73 @@ async fn shared_runs_start_on_no_issue() {
         assert_eq!(about.head.as_deref(), run["head"].as_str());
         assert_eq!(started.body["task"].is_object(), issue.is_some());
     }
+}
+
+/// hgl-ai#3196: the reasons of the steps carried the path of a log to every reader.
+#[tokio::test]
+async fn a_step_log_that_cannot_be_made_is_told_without_its_path() {
+    let examples = Examples::new();
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().canonicalize().unwrap().join("tester root");
+    let link = dir.path().join("link");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    for (status, step) in [
+        (BuildStatus::NotRun, StepStatus::NotRun),
+        (BuildStatus::Fail, StepStatus::Fail),
+    ] {
+        let p = Player::new(&examples.roots()).unwrap();
+        let h = p.connect("tester");
+        let (run, mut summary) = running(&p, h.as_ref(), false).await;
+        let id = field(&run, "id").unwrap();
+        // The run's directory has the root's real name, not the one that is set.
+        let why = |root: &Path| Some(format!("{}: denied", root.join("logs/a.log").display()));
+        summary.status = status;
+        summary.steps[0].status = step;
+        summary.steps[0].reason = why(&real);
+        summary.steps[0].first_attempt = Some(Box::new(crate::build::FailedAttempt {
+            exit: Some(1),
+            reason: why(&link),
+            wall_ms: 1,
+            log_bytes: 0,
+            errors: 0,
+            warnings: 0,
+            artifacts: vec![],
+        }));
+        let w = worker(&link);
+        w.finish(h.as_ref(), id, &Ok(summary)).await.unwrap();
+        let saved = get(h.as_ref(), id).await.unwrap().value;
+        let row = &saved["steps"][0];
+        assert_eq!(row["reason"], "[path]/logs/a.log: denied");
+        assert_eq!(row["first_attempt"]["reason"], "[path]/logs/a.log: denied");
+        let mut told = vec![saved.to_string()];
+        for m in p.hub.stored() {
+            told.push(String::from_utf8(m.bytes.clone()).unwrap());
+        }
+        assert!(told.len() > 1);
+        for text in told {
+            assert!(!text.contains("tester root"), "{text}");
+            assert!(!text.contains(dir.path().to_str().unwrap()), "{text}");
+        }
+    }
+}
+
+/// hgl-ai#3196: no prune finds the lock file of a run whose directory is gone.
+#[tokio::test]
+async fn a_start_removes_the_lock_files_that_nobody_holds() {
+    let examples = Examples::new();
+    let p = Player::new(&examples.roots()).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let (left, held) = ("20261218-172233-9c04ee", "20261218-172234-9c04ee");
+    let other = crate::live::Live::new(&root.path().join("logs"));
+    let _held = other.register(held, 1).unwrap();
+    std::fs::write(other.dir().join(left), b"pid 1\n").unwrap();
+    worker(root.path())
+        .start(p.connect("tester"))
+        .await
+        .unwrap();
+    assert!(!other.dir().join(left).exists());
+    assert!(other.dir().join(held).is_file());
 }
 
 #[test]

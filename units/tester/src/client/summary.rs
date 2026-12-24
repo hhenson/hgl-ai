@@ -3,6 +3,7 @@ use crate::build::{BuildStatus, Summary, Tests};
 use crate::render::SHOWN;
 use crate::utc_now_stamp;
 use std::collections::HashMap;
+use std::path::Path;
 
 /// Bound on one message in the hub's copy.
 pub const HUB_MESSAGE: usize = 300;
@@ -20,6 +21,13 @@ pub fn portable(s: &Summary) -> Summary {
 /// failures of each step, so that no failed step hides another's. The driver has bounded
 /// their messages (`driver/failed.rs`).
 pub fn bounded(s: &Summary) -> Summary {
+    shared(s, &[])
+}
+
+/// [`bounded`] for a host whose directories are `roots`: no text names one of them. A
+/// reason is the tester's own words and names no other path of the host either. What a
+/// test or compiler printed is evidence and keeps its other paths.
+pub fn shared(s: &Summary, roots: &[&Path]) -> Summary {
     let mut b = portable(s);
     b.errors.truncate(SHOWN);
     let mut of_step = HashMap::<String, usize>::new();
@@ -28,8 +36,13 @@ pub fn bounded(s: &Summary) -> Summary {
         *n += 1;
         *n <= SHOWN
     });
-    let clean = |field: &mut String| {
-        *field = crate::redact::single_line(field, HUB_MESSAGE);
+    let named: Vec<_> = roots.iter().map(|root| (*root, "[path]")).collect();
+    let cleaned = |text: &str| crate::redact::local(text, &named, HUB_MESSAGE);
+    let clean = |field: &mut String| *field = cleaned(field);
+    let reason = |field: &mut Option<String>| {
+        if let Some(text) = field {
+            *text = crate::redact::shared(text, roots, HUB_MESSAGE);
+        }
     };
     let optional = |field: &mut Option<String>| {
         if let Some(text) = field {
@@ -40,7 +53,7 @@ pub fn bounded(s: &Summary) -> Summary {
     // lookup. Publish an opaque selector in those cases.
     let source = |field: &mut Option<String>| {
         if let Some(path) = field {
-            let cleaned = crate::redact::single_line(path, HUB_MESSAGE);
+            let cleaned = cleaned(path);
             *path = if path.starts_with("artifacts/") && cleaned != *path {
                 crate::log::report_reference(path)
             } else {
@@ -48,15 +61,15 @@ pub fn bounded(s: &Summary) -> Summary {
             };
         }
     };
-    optional(&mut b.reason);
+    reason(&mut b.reason);
     for step in &mut b.steps {
-        optional(&mut step.reason);
+        reason(&mut step.reason);
         clean(&mut step.name);
         // Byte-range requests use diagnostic sources and the local inventory.
         // The inventory itself can contain thousands of names per suite.
         step.artifacts.clear();
         if let Some(first) = &mut step.first_attempt {
-            optional(&mut first.reason);
+            reason(&mut first.reason);
             first.artifacts.clear();
         }
     }
@@ -70,7 +83,7 @@ pub fn bounded(s: &Summary) -> Summary {
     for f in &mut b.tests.failures {
         clean(&mut f.step);
         clean(&mut f.name);
-        f.message = crate::redact::lines(&f.message);
+        f.message = crate::redact::shared_lines(&f.message, roots);
         source(&mut f.source);
     }
     for (mut code, count) in std::mem::take(&mut b.warnings).into_iter().take(SHOWN) {
