@@ -556,8 +556,15 @@ notes each installed file with its SHA-256. The program must be Mach-O. Replacin
 by hand makes the next install refuse, until the service has started from the new file.
 SIGKILL goes to a label (`launchctl kill`), and only once launchd was told to unload it, as
 it then starts no other process there. So only a process that was seen to run the version
-taken back can get it. If one of the version put back started just before, `abandon` waits for
-its end, starts the slot again, and until then can be repeated (`private/ending`).
+taken back can get it.
+
+`abandon` prints `pending` if a process that was told to stop still works after 30 seconds: one
+of the version put back that started just before, or any of a unit that does not hand over. It
+notes the slot in `private/ending`. The agent stays in `rolling_back` and asks again at each
+pass, however long the work takes, until the slot runs again. launchd ends the process at the
+latest after its `ExitTimeOut`. Until then `install` refuses. A restart of the host settles it
+too. If `abandon` fails for `health_seconds` the unit is broken, as on Linux: repeat it by hand
+(`sudo DIR/hgl-ai-deploy abandon`), then end the order.
 
 An old process that worked on through a roll-back publishes no second `up`. `abandon` prints
 `alone` if at its end only the selected slot is loaded. The agent then takes a health answer

@@ -3,7 +3,7 @@ use anyhow::Result;
 use futures::StreamExt;
 use hgl_ai_deploy::{
     Deploy, Host, Options, Plan, Record, Schemas,
-    local::{Helper, Image, Inspection, Report},
+    local::{Helper, Image, Inspection, Report, Settled},
     proto::HostKeys,
     round::Store,
 };
@@ -568,6 +568,8 @@ struct Fake {
     unsettled: Mutex<usize>,
     // The helper saw only the process of the version put back.
     alone: bool,
+    // How often a process still works that was told to stop.
+    pending: Mutex<usize>,
     // The process that the drain has to keep.
     proved: Mutex<Option<u32>>,
     // The health command of MAIN: it was asked, and it answers.
@@ -602,6 +604,7 @@ impl Fake {
             halfway: false,
             unsettled: Mutex::new(0),
             alone: false,
+            pending: Mutex::new(0),
             proved: Mutex::new(None),
             answer: None,
         }
@@ -735,13 +738,21 @@ impl Helper for Fake {
         *self.proved.lock().unwrap() = Some(pid);
         Ok(())
     }
-    async fn settle(&self, success: bool) -> Result<bool> {
+    async fn settle(&self, success: bool) -> Result<Settled> {
+        let mut works = self.pending.lock().unwrap();
+        if !success && *works > 0 {
+            *works -= 1;
+            return Ok(Settled::Pending);
+        }
         let mut left = self.unsettled.lock().unwrap();
         if !success && *left > 0 {
             *left -= 1;
             anyhow::bail!("switch in progress");
         }
-        Ok(self.alone && !success)
+        Ok(match self.alone && !success {
+            true => Settled::Alone,
+            false => Settled::Done,
+        })
     }
     async fn command_health(&self) -> Result<Value> {
         self.log("health");

@@ -619,7 +619,10 @@ impl<'a> Unit<'a> {
     }
 
     fn settled_slot(&self) -> Result<Slot> {
-        ensure!(self.ending()?.is_none(), "an abandon is not finished");
+        ensure!(
+            self.ending()?.is_none(),
+            "an abandon is not finished: repeat it"
+        );
         match self.selection()?.1 {
             Selection::Active(slot) => Ok(slot),
             _ => bail!("standby busy"),
@@ -686,17 +689,23 @@ impl<'a> Unit<'a> {
     }
 
     /// `alone` if only the selected slot is loaded at the end. Its process can be the one from
-    /// before the roll, so the agent then needs no new start of it.
+    /// before the roll, so the agent then needs no new start of it. `pending` if a process
+    /// that was told to stop still works: the agent asks again until it has ended.
     fn abandon(&self) -> Result<&'static str> {
+        const PENDING: &str = "pending\n";
         let pair = self.pair()?;
-        // One that was cut off here: launchd was told to unload this slot. It can still run,
-        // and nothing would start it again.
-        if let Some(slot) = self.ending()? {
-            self.end(&pair, slot)?;
+        // One that was not over: launchd was told to unload this slot. It can still run, and
+        // nothing would start it again.
+        if let Some(slot) = self.ending()?
+            && !self.end(&pair, slot)?
+        {
+            return Ok(PENDING);
         }
         let slot = match self.selection()?.1 {
             Selection::Starting(incoming) => {
-                self.end(&pair, incoming)?;
+                if !self.end(&pair, incoming)? {
+                    return Ok(PENDING);
+                }
                 self.select("", incoming.other())?;
                 incoming.other()
             }
@@ -710,14 +719,18 @@ impl<'a> Unit<'a> {
             Selection::Active(slot) => slot,
             Selection::Legacy => bail!("bad selection"),
         };
-        if self.profile.hands_over {
-            // The old slot too, whose drain can be complete: it works on until its end, but
-            // not with the version taken back.
-            self.end_rejected(&pair, slot.other())?;
-            self.end_rejected(&pair, slot)?;
-            pair.up(slot)?;
-        } else {
-            pair.restart(slot)?;
+        let ended = match self.profile.hands_over {
+            true => self.end_rejected(&pair, slot)?,
+            false => self.end(&pair, slot)?,
+        };
+        if !ended {
+            return Ok(PENDING);
+        }
+        pair.up(slot)?;
+        // The old slot too, whose drain can be complete: it works on until its end, but not
+        // with the version taken back.
+        if !self.end_rejected(&pair, slot.other())? {
+            return Ok(PENDING);
         }
         Ok(if pair.idle(slot.other())? {
             "alone\n"
@@ -728,34 +741,59 @@ impl<'a> Unit<'a> {
 
     /// Of a unit that hands over: a process of the version taken back has to go, whether the
     /// switch or a crash of the old one started it. One of the version put back has work
-    /// under way.
-    fn end_rejected(&self, pair: &Pair, slot: Slot) -> Result<()> {
-        if self.action == "rollback" && pair.runs_rejected(slot, |pid| self.rejected(pair, pid))? {
-            self.end(pair, slot)?;
+    /// under way. False if it has not ended yet.
+    fn end_rejected(&self, pair: &Pair, slot: Slot) -> Result<bool> {
+        let judged = self.profile.hands_over && self.action == "rollback";
+        if judged && pair.runs_rejected(slot, |pid| self.rejected(pair, pid))? {
+            return self.end(pair, slot);
         }
-        Ok(())
+        Ok(true)
     }
 
-    fn end(&self, pair: &Pair, slot: Slot) -> Result<()> {
-        if !self.profile.hands_over {
-            return pair.stop(slot);
-        }
+    /// Unload a slot, with a note of it until that is done. False if it has not ended yet.
+    fn end(&self, pair: &Pair, slot: Slot) -> Result<bool> {
         let note = self.state.join("ending");
-        self.publish(&note, slot.letter().as_bytes(), 0o600)?;
-        pair.end(slot, |pid| self.rejected(pair, pid))?;
-        self.sys.step()?;
-        files::remove(&note)?;
-        sync_dir(&self.state)
+        let text = format!("{} {}\n", slot.letter(), self.boot()?);
+        self.publish(&note, text.as_bytes(), 0o600)?;
+        let gone = pair.end(slot, |pid| match self.profile.hands_over {
+            true => self.rejected(pair, pid),
+            // Its stop is its drain, whatever its version.
+            false => Ok(Some(false)),
+        })?;
+        if gone {
+            self.sys.step()?;
+            files::remove(&note)?;
+            sync_dir(&self.state)?;
+        }
+        Ok(gone)
     }
 
-    /// The slot whose end was begun and is not known.
+    /// The slot whose end was begun and is not known. After a restart of the host there is
+    /// none: launchd has loaded the selected slot anew, and no other.
     fn ending(&self) -> Result<Option<Slot>> {
         let note = self.state.join("ending");
         if note.symlink_metadata().is_err() {
             return Ok(None);
         }
-        let slot = Slot::parse(&text(&note)?).context("bad ending")?;
-        Ok(Some(slot))
+        let text = text(&note)?;
+        let (slot, boot) = text.trim_end().split_once(' ').context("bad ending")?;
+        if boot != self.boot()? {
+            files::remove(&note)?;
+            sync_dir(&self.state)?;
+            return Ok(None);
+        }
+        Ok(Some(Slot::parse(slot).context("bad ending")?))
+    }
+
+    /// Which boot of the host this is.
+    fn boot(&self) -> Result<String> {
+        let args = ["-n", "kern.bootsessionuuid"];
+        let out = self
+            .sys
+            .run("/usr/sbin/sysctl", &args, Duration::from_secs(30))?;
+        let id = out.stdout.trim();
+        ensure!(out.ok() && !id.is_empty(), "cannot tell the boot");
+        Ok(id.into())
     }
 
     /// Whether a process runs the version taken back. None: neither that nor the other one.

@@ -216,6 +216,72 @@ async fn a_kept_process_is_proved_after_a_late_clean_up_and_can_be_rolled_again(
     running.stop().await.unwrap();
 }
 
+/// A process that was told to stop works on past the time that a failing helper has. The
+/// agent asks until it has ended, and one failure right after that is not the last one.
+#[tokio::test(start_paused = true)]
+async fn a_roll_back_waits_for_work_that_takes_longer_than_the_health_limit() {
+    let (f, running) = memory().await;
+    up(&f, "kept", OLD).await;
+    let (p, mut local) = verifying(&f).await;
+    local.alone = true;
+    *local.pending.lock().unwrap() = 3;
+    *local.unsettled.lock().unwrap() = 1;
+    apply(&f, &p, &local, &[says("new", false)]).await;
+    for _ in 0..2 {
+        assert_eq!(state(&f).await, "rolling_back");
+        in_stage_for(&f, 400).await;
+        f.apply(&p, &local).await.unwrap();
+    }
+    assert_eq!(*local.pending.lock().unwrap(), 0);
+    f.apply(&p, &local).await.unwrap();
+    assert_eq!(*local.unsettled.lock().unwrap(), 0);
+    assert_eq!(state(&f).await, "rolling_back");
+    let answers = [says("kept", true)];
+    let (asked, _) = tokio::join!(
+        apply(&f, &p, &local, &answers),
+        f.answer("rules", PIN, json!({"changed":1}))
+    );
+    assert_eq!((asked, state(&f).await.as_str()), (1, "idle"));
+    assert_eq!(installed(&f).await, OLD);
+    running.stop().await.unwrap();
+}
+
+/// The roll-back of an earlier order left a kept process. This order breaks before it began.
+#[tokio::test(start_paused = true)]
+async fn what_was_seen_for_one_order_repairs_no_other() {
+    let (f, mut running) = memory().await;
+    up(&f, "kept", OLD).await;
+    as_service(&f).await;
+    let h = f.hub("deploy");
+    let mut doc = h.doc_get(HOST).await.unwrap().unwrap();
+    let unit = &mut doc.value["units"]["builder"];
+    unit["alone"] = json!("an-earlier-order");
+    unit["switch_seq"] = json!(1_000_000);
+    h.doc_update(HOST, doc.value, doc.revision).await.unwrap();
+    let local = Fake::new(false);
+    let base = local.image.lock().unwrap().clone();
+    let p = f.tick().await;
+    *local.image.lock().unwrap() = Inspection::Complete {
+        installed: Image {
+            version: MAIN.into(),
+            build: BUILD.into(),
+        },
+        previous: None,
+    };
+    f.apply(&p, &local).await.unwrap();
+    assert_eq!(state(&f).await, "broken");
+    *local.image.lock().unwrap() = base;
+    let flight = p.flight.as_ref().unwrap().id();
+    ends::asked(&f, &mut running, "e1", flight).await;
+    let p = f.tick().await;
+    assert_eq!(apply(&f, &p, &local, &[says("kept", true)]).await, 0);
+    f.tick().await;
+    let refused = ends::outcome(&f, &mut running, "e1", flight).await;
+    let why = refused["refusal"].as_str().unwrap();
+    assert!(why.contains("did not start since the switch"), "{why}");
+    running.stop().await.unwrap();
+}
+
 /// The new process may still run, so the health of the old one ends nothing.
 #[tokio::test(start_paused = true)]
 async fn a_failed_clean_up_leaves_the_repair_to_a_new_start() {

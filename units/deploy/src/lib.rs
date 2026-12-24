@@ -232,10 +232,10 @@ pub struct Record {
     pub cancelling: Option<String>,
     #[serde(default)]
     pub switch_seq: u64,
-    /// The roll was taken back, and the helper then saw no other process of the unit than
-    /// that of the version put back.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub alone: bool,
+    /// The order whose roll was taken back so that the helper then saw no other process of
+    /// the unit than that of the version put back. It says nothing for another order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alone: Option<String>,
     pub rollback: Option<Value>,
     /// How often rules refused the pin of the roll-back that is pending.
     #[serde(default, skip_serializing_if = "proof::is_zero")]

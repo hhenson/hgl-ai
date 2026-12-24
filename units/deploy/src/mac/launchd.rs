@@ -17,7 +17,7 @@ const LAUNCHCTL: &str = "/bin/launchctl";
 const MANAGER_SECONDS: u64 = 540;
 /// A process that lives so long after its start did not fail at it.
 const STEADY: Duration = Duration::from_secs(2);
-/// launchd starts a process within this time.
+/// launchd starts a process within this time. An abandon waits as long for the end of one.
 const SPAWN: Duration = Duration::from_secs(30);
 /// For launchd to answer a question, or to take a request whose end nobody waits for.
 const REQUEST: Duration = Duration::from_secs(30);
@@ -311,7 +311,7 @@ impl<'a> Pair<'a> {
         if started.is_err() {
             // Only the new version is there to start from.
             let _ = match self.hands_over {
-                true => self.end(slot, |_| Ok(Some(true))),
+                true => self.end(slot, |_| Ok(Some(true))).map(drop),
                 false => self.stop(slot),
             };
         }
@@ -331,9 +331,10 @@ impl<'a> Pair<'a> {
         }
     }
 
-    /// End the slot of a unit that hands over. A process gets no time for its work if
-    /// `rejected` says that it runs the version taken back. One of the version put back can
-    /// have started right before the stop: that finishes its work, and this waits.
+    /// Unload the slot. False if it still works after a while: launchd ends it at the latest
+    /// after its `ExitTimeOut`. A process gets no time for its work if `rejected` says that
+    /// it runs the version taken back. One of the version put back can have started right
+    /// before the stop, and finishes.
     ///
     /// launchd signals a label, not one process. But it starts no other one for a service
     /// that it was told to unload. So the stop comes first, and then only the process that
@@ -342,8 +343,11 @@ impl<'a> Pair<'a> {
         &self,
         slot: Slot,
         rejected: impl Fn(i32) -> Result<Option<bool>>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.ask_to_stop(slot)?;
+        // Well within the limit of the verb, which would be an error.
+        let now = self.sys.now();
+        let until = now + SPAWN.min(self.end.saturating_sub(now) / 2);
         let mut killed = None;
         while let Some(job) = self.look(slot)? {
             if let Some(pid) = job.pid.filter(|pid| killed != Some(*pid)) {
@@ -358,9 +362,12 @@ impl<'a> Pair<'a> {
                     None => self.changed(slot, pid)?,
                 }
             }
+            if self.sys.now() >= until {
+                return Ok(false);
+            }
             self.sys.pause();
         }
-        Ok(())
+        Ok(true)
     }
 
     /// `pid` could not be judged. That is right only if it has ended.
@@ -373,14 +380,8 @@ impl<'a> Pair<'a> {
         Ok(())
     }
 
-    /// Run the slot from the program that is installed now.
-    pub(super) fn restart(&self, slot: Slot) -> Result<()> {
-        self.stop(slot)?;
-        self.up(slot)
-    }
-
     /// SIGTERM, and the end of all its processes. launchd starts none of them again.
-    pub(super) fn stop(&self, slot: Slot) -> Result<()> {
+    fn stop(&self, slot: Slot) -> Result<()> {
         if self.look(slot)?.is_none() {
             return Ok(());
         }

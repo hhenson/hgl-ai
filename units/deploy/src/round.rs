@@ -4,7 +4,7 @@ use agent::{Daemon, Status};
 use futures::StreamExt;
 use hgl_ai_kit::service::{BUILD_COMMIT, started_at, tell_ready};
 use limits::Live;
-use local::{Helper, Image, Inspection, Report};
+use local::{Helper, Image, Inspection, Report, Settled};
 use marker::{Marker, OWN};
 use proof::{Flight, Proof};
 
@@ -680,7 +680,6 @@ impl Deployer<'_, '_> {
         self.record.seconds.clear();
         self.record.repair = None;
         self.record.withdrawn = false;
-        self.record.alone = false;
         self.record.work = Some(main.version.clone());
         self.record.reason = None;
         self.enter(State::Checking).await?;
@@ -880,7 +879,7 @@ impl Deployer<'_, '_> {
 
     /// Of a version put back: its process runs alone, since before the roll or not.
     fn alone(&self, image: &Image) -> bool {
-        self.record.alone && self.put_back(image)
+        self.record.alone.as_deref() == Some(self.flight.id()) && self.put_back(image)
     }
 
     // A dying probe can retain the lock. Retry observations only, sharing
@@ -1073,7 +1072,11 @@ impl Deployer<'_, '_> {
             self.before_wait().await?;
             // The helper can repeat this, so ask again in the next rounds.
             match self.local.settle(false).await {
-                Ok(alone) => self.record.alone = alone,
+                Ok(Settled::Done) => self.record.alone = None,
+                Ok(Settled::Alone) => self.record.alone = Some(self.flight.id().into()),
+                // As long as the work of that process takes. The limit below is for a helper
+                // that fails, and begins again after this.
+                Ok(Settled::Pending) => return self.enter(State::RollingBack).await,
                 Err(e) => {
                     tracing::warn!(error = %e, "cannot restore the service");
                     if self.in_stage() < self.health_budget() {

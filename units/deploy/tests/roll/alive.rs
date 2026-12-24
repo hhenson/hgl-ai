@@ -84,7 +84,7 @@ impl Helper for Watched<'_> {
         anyhow::ensure!(!self.refuse_hand_over, "refused");
         Ok(())
     }
-    async fn settle(&self, success: bool) -> Result<bool> {
+    async fn settle(&self, success: bool) -> Result<Settled> {
         self.wait(if success { "drain" } else { "abandon" }).await;
         self.local.settle(success).await
     }

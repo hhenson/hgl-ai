@@ -54,6 +54,7 @@ struct Fake {
     crash_at_stop: Cell<bool>,
     /// The program of each process that got a SIGKILL.
     kills: RefCell<Vec<Vec<u8>>>,
+    boots: Cell<u32>,
 }
 
 impl Fake {
@@ -86,6 +87,7 @@ impl Fake {
     }
     /// The host starts again. launchd starts what its boot directory holds.
     fn reboot(&self) {
+        self.boots.set(self.boots.get() + 1);
         self.jobs.borrow_mut().clear();
         for entry in fs::read_dir(self.dir.join("boot")).unwrap() {
             let path = entry.unwrap().path();
@@ -192,6 +194,9 @@ impl System for Fake {
             ("/usr/bin/id", ["-u", "_seat"]) => (0, "471\n".into()),
             ("/usr/bin/id", ["-u", "_deploy"]) => (0, format!("{}\n", self.deploy_uid)),
             ("/usr/bin/id", ["-Gn", "_seat"]) => (0, self.groups.borrow().clone()),
+            ("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"]) => {
+                (0, format!("BOOT-{}\n", self.boots.get()))
+            }
             // The definitions of these tests are JSON already.
             ("/usr/bin/plutil", ["-convert", "json", "-o", "-", "--", path]) => {
                 (0, fs::read_to_string(path)?)
@@ -322,6 +327,7 @@ impl Fixture {
             crash: Cell::default(),
             crash_at_stop: Cell::default(),
             kills: RefCell::default(),
+            boots: Cell::default(),
         };
         let f = Self {
             place,
@@ -1078,21 +1084,53 @@ fn a_complete_switch_leaves_no_process_of_the_version_taken_back() {
 }
 
 /// launchd starts a process of the version put back right before it takes the stop of the
-/// rejected one. That one ends in its own time, and then the slot starts again.
+/// rejected one. That one ends in its own time, and then the slot starts again: by the next
+/// call of the agent, or by a restart of the host, after which nothing is left to do.
 #[test]
 fn a_process_of_the_version_put_back_is_never_killed() {
-    let f = Fixture::bridge();
-    f.install("two", TWO, ONE);
-    f.sys.crash(A);
-    f.ok("rollback");
-    f.sys.crash_at_stop.set(true);
-    f.sys.working.set(true);
-    for _ in 0..2 {
-        f.refused(&["abandon"], "no end within");
-        assert_eq!(f.all(), [program("one")]);
-        f.refused(&["verify"], "not finished");
+    for reboot in [false, true] {
+        let f = Fixture::bridge();
+        f.install("two", TWO, ONE);
+        f.sys.crash(A);
+        f.ok("rollback");
+        f.sys.crash_at_stop.set(true);
+        f.sys.working.set(true);
+        for _ in 0..2 {
+            assert_eq!(f.ok("abandon"), "pending\n");
+            assert_eq!(f.all(), [program("one")]);
+            f.refused(&["verify"], "not finished");
+        }
+        assert!(f.sys.kills.borrow().is_empty());
+        f.sys.finish();
+        if reboot {
+            f.sys.reboot();
+        } else {
+            assert_eq!(f.ok("abandon"), "alone\n");
+        }
+        f.runs(A, "one");
+        f.ok("verify");
+        f.install("three", THREE, ONE);
+        f.ok("start-b");
+        f.ok("drain");
+        f.runs(B, "three");
     }
-    assert!(f.sys.kills.borrow().is_empty());
+}
+
+/// A unit that does not hand over drains too, and both its slots start again or end.
+#[test]
+fn an_abandon_goes_on_once_the_work_of_a_service_is_done() {
+    let f = Fixture::service();
+    f.install("two", TWO, ONE);
+    f.ok("start-b");
+    f.ok("rollback");
+    f.sys.working.set(true);
+    assert_eq!(f.ok("abandon"), "pending\n");
+    f.selected("start b");
+    // The new slot has ended, and now the old one works on.
+    f.sys.jobs.borrow_mut().remove(B);
+    assert_eq!(f.ok("abandon"), "pending\n");
+    f.selected("a");
+    assert!(f.sys.active().is_empty());
     f.sys.finish();
     assert_eq!(f.ok("abandon"), "alone\n");
     f.runs(A, "one");

@@ -170,6 +170,17 @@ impl std::fmt::Display for Deferred {
 }
 impl std::error::Error for Deferred {}
 
+/// What the helper saw at the end of `Helper::settle`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settled {
+    Done,
+    /// Only one process of the unit is left: that of the version put back, which can be
+    /// running since before the roll.
+    Alone,
+    /// A process that was told to stop still works. Nothing failed: ask again.
+    Pending,
+}
+
 #[async_trait::async_trait]
 pub trait Helper: Send + Sync {
     async fn inspect(&self) -> Result<Inspection>;
@@ -191,10 +202,8 @@ pub trait Helper: Send + Sync {
     async fn prove(&self, _pid: u32) -> Result<()> {
         Ok(())
     }
-    /// End the hand-over, by the new version or by the one put back. True if the helper then
-    /// saw that only one process of the unit is left: that of the version put back, which
-    /// can be running since before the roll.
-    async fn settle(&self, success: bool) -> Result<bool>;
+    /// End the hand-over, by the new version or by the one put back.
+    async fn settle(&self, success: bool) -> Result<Settled>;
     async fn command_health(&self) -> Result<Value>;
     fn install_in_flight(&self) -> Result<bool> {
         Ok(false)
@@ -451,14 +460,18 @@ impl Helper for Local {
         }
         Ok(())
     }
-    async fn settle(&self, success: bool) -> Result<bool> {
+    async fn settle(&self, success: bool) -> Result<Settled> {
         if !self.service {
-            return Ok(false);
+            return Ok(Settled::Done);
         }
         let verb = if success { "drain" } else { "abandon" };
         let out = self.helper(verb).await?;
-        // Linux's helper does not say it, so there a new start is the only proof.
-        Ok(!success && out == "alone\n")
+        // Linux's helper says neither, so there a new start is the only proof.
+        Ok(match out.as_str() {
+            "alone\n" => Settled::Alone,
+            "pending\n" => Settled::Pending,
+            _ => Settled::Done,
+        })
     }
     async fn command_health(&self) -> Result<Value> {
         let out = tokio::time::timeout(
