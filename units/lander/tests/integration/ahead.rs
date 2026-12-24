@@ -1,6 +1,6 @@
 //! The gates of several asks at once, and one that counts on a later `main`
 //! (hgl-ai#4751), from real Git against played peers.
-use super::matrix::{install_checks, rig};
+use super::matrix::{rig, rig_with};
 use super::repository::{set_up, with_text};
 use super::*;
 
@@ -8,7 +8,7 @@ use super::*;
 /// matter here, so the settings waive it.
 fn units() -> String {
     let row = |unit| format!("[github.gate.demo.units.{unit}]\nverdicts=['linux-x86_64']\n");
-    let rows = ["builder", "demo", "next"].map(row).concat();
+    let rows = ["builder", "demo", "install", "next"].map(row).concat();
     format!("tiers.2.review_receipt=false\n{rows}")
 }
 
@@ -20,7 +20,6 @@ async fn asked(
     gates: u32,
 ) -> Result<(Fleet, MemoryHub, Arc<Lander>, Running)> {
     let (fleet, hub) = set_up(rig(&files[..1]).await?, &units(), work).await?;
-    install_checks(&fleet)?;
     fleet.figures(&format!("gates_ahead={gates}"))?;
     let s = &fleet.rig.staged;
     let ws = &fleet.rig.primary;
@@ -117,45 +116,124 @@ async fn three_asks_of_three_units_land_with_gates_that_overlap() -> Result<()> 
     assert!(row(&ready, 5).1.contains(&said), "{}", ready.body);
     let saved = fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
     assert_eq!(saved["attempt"]["proofs"][0]["main"], json!(first));
+    assert!(saved["gates"].is_null(), "{saved}");
     running.stop().await?;
     Ok(())
 }
 
-/// `main` moves while the first gate is under way.
+/// `main` gets this path while the one gate, of this unit, is under way, and the loops
+/// stop. Gives `main` before and after.
+async fn moved(
+    unit: &'static str,
+    path: &str,
+) -> Result<(Fleet, MemoryHub, Arc<Lander>, Running, [String; 2])> {
+    let manifest = "name='install'\nplatforms=['linux-x86_64']\n";
+    let more = [
+        ("units/install/unit.toml", manifest),
+        ("units/install/recipe.toml", TESTS),
+        ("units/install/tests.toml", TESTS),
+        ("units/rules/unit.toml", "name='rules'\n"),
+    ];
+    let file = format!("units/{unit}/src/a");
+    let rig = rig_with(&more, &[(file.as_str(), "2\n")]).await?;
+    let (fleet, hub) = set_up(rig, &units(), Work::Slow(unit)).await?;
+    let (lander, running) = super::repository::begin(&fleet).await?;
+    let taken = |hub: &MemoryHub| {
+        let mut writes = hub.writes().into_iter();
+        writes.any(|w| w.name.starts_with("doc.builder.build."))
+    };
+    until(&lander, &hub, taken).await;
+    let ws = &fleet.rig.primary;
+    let first = fleet.rig.staged.main.clone();
+    let main = with_text(ws, &first, path, "3\n").await?;
+    ws.run_checked(&["update-ref", MAIN, &main], None, None)
+        .await?;
+    Ok((fleet, hub, lander, running, [first, main]))
+}
+
+/// The builder and the tester end the first gate of this unit.
+async fn finish(fleet: &Fleet, hub: &MemoryHub, unit: &str, work: Work) -> Result<()> {
+    let mut gates = stated(hub, GATE).into_iter();
+    let m = gates.find(|m| m.body["unit"] == unit).unwrap();
+    let [id, base, head] = ["id", "base", "head"].map(|k| m.body[k].as_str().unwrap());
+    let tree = fleet.rig.primary.merge_tree(base, head).await?.unwrap();
+    let (builder, tester) = (fleet.hub("builder"), fleet.hub("tester"));
+    answer_gate(builder.as_ref(), tester.as_ref(), work, &m, id, &tree).await
+}
+
+/// Line 5 says that the gate of this pull request is under way, on this `main`.
+fn under_way(hub: &MemoryHub, pr: u64, main: &str) -> bool {
+    let asked = |m: &Message| m.body["main"] == json!(main) && row(m, 5).1.contains(" asked");
+    told(hub, pr).iter().any(asked)
+}
+
 #[tokio::test]
-async fn a_landing_in_the_kit_asks_for_the_gate_again_and_one_in_another_unit_does_not()
--> Result<()> {
-    for (moved, again) in [
-        ("kit/src/lib.rs", true),
-        ("contracts/b.json", true),
-        ("docs/a", true),
-        ("units/checks/src/a", true),
-        ("units/demo/src/b", true),
-        ("units/next/src/b", false),
+async fn a_gate_is_asked_for_again_once_one_of_its_inputs_can_differ() -> Result<()> {
+    for (unit, path, again) in [
+        ("demo", "kit/src/lib.rs", true),
+        ("demo", "contracts/b.json", true),
+        ("demo", "Cargo.lock", true),
+        ("demo", "units/checks/src/a", true),
+        ("demo", "units/demo/src/b", true),
+        ("install", "units/rules/unit.toml", true),
+        ("demo", "units/rules/unit.toml", false),
+        ("demo", "units/next/src/b", false),
+        ("demo", "docs/a", false),
+        ("demo", "design/v3/a.md", false),
     ] {
-        let work = Work::Slow("demo");
-        let (fleet, hub) = set_up(rig(&THREE[..1]).await?, &units(), work).await?;
-        install_checks(&fleet)?;
-        let (lander, running) = super::repository::begin(&fleet).await?;
-        let taken = |hub: &MemoryHub| {
-            let mut writes = hub.writes().into_iter();
-            writes.any(|w| w.name.starts_with("doc.builder.build."))
-        };
-        until(&lander, &hub, taken).await;
-        let ws = &fleet.rig.primary;
-        let first = fleet.rig.staged.main.clone();
-        let main = with_text(ws, &first, moved, "3\n").await?;
-        ws.run_checked(&["update-ref", MAIN, &main], None, None)
-            .await?;
-        // The loops start again, as after a restart: the builder's record tells of the gate.
-        let asked = |m: &Message| m.body["main"] == json!(main) && row(m, 5).1.contains(" asked");
-        until(&lander, &hub, |hub| told(hub, 34).iter().any(asked)).await;
+        let (_fleet, hub, lander, running, [first, main]) = moved(unit, path).await?;
+        until(&lander, &hub, |hub| under_way(hub, 34, &main)).await;
         let mut on = vec![(34, first)];
         if again {
-            on.push((34, main.clone()));
+            on.push((34, main));
         }
-        assert_eq!(gates(&hub), on, "{moved}");
+        assert_eq!(gates(&hub), on, "{unit} {path}");
         assert!(landings(&hub).is_empty());
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_gate_ends_the_ask_only_while_its_main_counts() -> Result<()> {
+    for (path, counts) in [("units/next/src/b", true), ("units/checks/src/a", false)] {
+        let (fleet, hub, lander, running, [first, main]) = moved("demo", path).await?;
+        finish(&fleet, &hub, "demo", Work::BuildFails).await?;
+        until(&lander, &hub, |hub| {
+            !stated(hub, REFUSED).is_empty() || (!counts && under_way(hub, 34, &main))
+        })
+        .await;
+        assert_eq!(stated(&hub, REFUSED).len(), usize::from(counts), "{path}");
+        let mut on = vec![(34, first)];
+        if !counts {
+            on.push((34, main));
+        }
+        assert_eq!(gates(&hub), on, "{path}");
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// Two other units land during the build of the third.
+#[tokio::test]
+async fn a_pass_counts_that_comes_after_another_unit_landed() -> Result<()> {
+    for restart in [false, true] {
+        let (fleet, hub, mut lander, mut running) = asked(Work::Slow("builder"), THREE, 6).await?;
+        until(&lander, &hub, |hub| landings(hub).len() == 2).await;
+        if restart {
+            running.stop().await?;
+            drop(lander);
+            fleet.clock.advance(seconds(600));
+            (lander, running) = fleet.start(fleet.site()).await?;
+        }
+        finish(&fleet, &hub, "builder", Work::Pass).await?;
+        until(&lander, &hub, |hub| {
+            landings(hub).len() == 3 || !stated(hub, REFUSED).is_empty()
+        })
+        .await;
+        assert_eq!(sorted(landings(&hub)), [34, 35, 36]);
+        let first = &fleet.rig.staged.main;
+        assert_eq!(gates(&hub), [34, 35, 36].map(|pr| (pr, first.clone())));
         running.stop().await?;
     }
     Ok(())
@@ -202,15 +280,20 @@ async fn the_figure_says_how_many_gates_there_are_at_once() -> Result<()> {
     Ok(())
 }
 
-/// The landing of the first would void a gate of the second, so that waits. It holds up
-/// no gate of another unit.
+/// Each has its gate at once. The landing of one asks for that of the other again.
 #[tokio::test]
-async fn a_second_ask_of_one_unit_waits_for_the_first() -> Result<()> {
+async fn two_asks_of_one_unit_land_with_one_gate_more() -> Result<()> {
     let files = ["units/demo/src/a", "units/demo/src/b", "units/next/src/a"];
-    let (_fleet, hub, lander, running) = asked(Work::Silent, files, 6).await?;
-    until(&lander, &hub, |hub| gates(hub).len() > 1).await;
-    let of: Vec<_> = gates(&hub).into_iter().map(|g| g.0).collect();
-    assert_eq!(of, [34, 36]);
+    let (fleet, hub, lander, running) = asked(Work::Together(3), files, 6).await?;
+    until(&lander, &hub, |hub| {
+        landings(hub).len() == 3 || !stated(hub, REFUSED).is_empty()
+    })
+    .await;
+    assert_eq!(sorted(landings(&hub)), [34, 35, 36]);
+    let (all, first) = (gates(&hub), &fleet.rig.staged.main);
+    assert_eq!(all[..3], [34, 35, 36].map(|pr| (pr, first.clone())));
+    assert_eq!(all.len(), 4, "{all:?}");
+    assert!(all[3].0 != 36 && all[3].1 != *first, "{all:?}");
     running.stop().await?;
     Ok(())
 }

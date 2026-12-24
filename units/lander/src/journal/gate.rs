@@ -844,7 +844,7 @@ impl Gate<'_> {
             plan::REPOSITORY => Some(Change::read(&remote.ws, staged).await?),
             _ => None,
         };
-        let past = Past::new(&remote.ws, self.checks, staged);
+        let past = Past::new(&remote.ws, staged, self.unit, &[]);
         let (mut passes, mut bases) = (Vec::new(), Vec::new());
         let each = targets
             .iter()
@@ -855,7 +855,11 @@ impl Gate<'_> {
             // Worked out again at each check, as the targets are.
             let (main, tree) = match &work.base {
                 Some(base) => {
-                    past.require(base, unit).await?;
+                    past.require(base).await?;
+                    ensure!(
+                        at(work.build)?.body["tree"] == *base.tree,
+                        "the build states another tree"
+                    );
                     (base.main.as_str(), &base.tree)
                 }
                 None => (target.main, &staged.tree),

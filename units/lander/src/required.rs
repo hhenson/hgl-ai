@@ -32,7 +32,7 @@ pub(crate) struct Source<'a> {
 }
 
 /// As `owner` in units/checks/src/change.rs.
-pub(crate) fn area(path: &str) -> String {
+fn area(path: &str) -> String {
     let mut parts = path.splitn(3, '/');
     match (parts.next(), parts.next(), parts.next()) {
         (Some("units"), Some(unit), Some(_)) => format!("units/{unit}"),
@@ -43,20 +43,6 @@ pub(crate) fn area(path: &str) -> String {
 
 fn listed(names: &BTreeSet<String>) -> String {
     names.iter().cloned().collect::<Vec<_>>().join(", ")
-}
-
-/// What `checks change` says of these two trees, with its exit.
-pub(crate) async fn ask_checks(
-    ws: &GitWorkspace,
-    program: &Path,
-    request: &Value,
-) -> Result<(Option<i32>, Value)> {
-    let request = serde_json::to_vec(request)?;
-    let args = ["change", "--json", "--request", "-"];
-    let out = ws.run_program(program, &args, &request).await;
-    let out = out.map_err(|_| on(1, "the installed checks gave no answer"))?;
-    let said = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
-    Ok((out.status.code(), said))
 }
 
 /// The areas that `checks change` gives a change that it passes.
@@ -386,9 +372,12 @@ impl Source<'_> {
             }
             areas.insert(area(path));
         }
-        let request = json!({"base":base,"tree":tree});
-        let (code, said) = ask_checks(self.ws, program, &request).await?;
-        let named = passed(code, &said)?;
+        let request = serde_json::to_vec(&json!({"base":base,"tree":tree}))?;
+        let args = ["change", "--json", "--request", "-"];
+        let out = self.ws.run_program(program, &args, &request).await;
+        let out = out.map_err(|_| on(1, "the installed checks gave no answer"))?;
+        let said = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+        let named = passed(out.status.code(), &said)?;
         if named != areas {
             let (named, areas) = (listed(&named), listed(&areas));
             let why =

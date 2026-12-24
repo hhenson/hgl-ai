@@ -5,6 +5,7 @@ use crate::{
     count::{Counted, Fate},
     landing::{Allowed, Remotes, Staged},
     overrides::{Aside, Outcome as Said, SET_ASIDE},
+    past::AskedOn,
     queue::{self, Accepted, LandAsk, Newest, NotNow, Past, Queue, Spent, Withdrawal, in_part},
     review_judge::{Judgement, Outcome},
     review_policy::{MAX_STAGES, is_id},
@@ -338,6 +339,8 @@ struct Kept {
     fences: Vec<Fence>,
     refusal: Option<Refusal>,
     counted: Counted,
+    /// The gates of the open asks.
+    gates: Vec<AskedOn>,
 }
 
 impl Kept {
@@ -564,6 +567,7 @@ impl Journal {
                 fences: Vec::new(),
                 refusal: None,
                 counted: Counted::default(),
+                gates: Vec::new(),
             });
         }
         let queue = Queue::restore(repo, value)?;
@@ -588,6 +592,7 @@ impl Journal {
             fences: part(value, "fences")?.unwrap_or_default(),
             refusal,
             counted: part(value, "counted")?.unwrap_or_default(),
+            gates: part(value, "gates")?.unwrap_or_default(),
         })
     }
 
@@ -934,7 +939,34 @@ impl Journal {
         if !kept.counted.is_empty() {
             value["counted"] = json!(kept.counted);
         }
+        let asks = kept.queue.asks();
+        kept.gates
+            .retain(|gate| asks.iter().any(|ask| ask.request == gate.request));
+        if !kept.gates.is_empty() {
+            value["gates"] = json!(kept.gates);
+        }
         Ok(value)
+    }
+
+    /// The main that each gate of an open ask was last asked for on.
+    pub fn gates(&self) -> &[AskedOn] {
+        &self.kept.gates
+    }
+
+    /// Save these before their requests leave. Each replaces the earlier one of its gate.
+    pub async fn ask_gates(&mut self, gates: Vec<AskedOn>) -> Result<()> {
+        let mut kept = self.kept.clone();
+        for new in gates {
+            let mut saved = kept.gates.iter();
+            match saved.position(|old| old.is_of(&new.request, &new.unit, &new.platform)) {
+                Some(at) => kept.gates[at] = new,
+                None => kept.gates.push(new),
+            }
+        }
+        if kept.gates == self.kept.gates {
+            return Ok(());
+        }
+        self.save(kept).await
     }
 
     pub async fn enqueue(&mut self, msg: &Message, intake: Time) -> Result<()> {

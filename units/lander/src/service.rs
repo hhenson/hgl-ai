@@ -15,7 +15,7 @@ use crate::{
     landing::{MAIN, Remotes, Staged, pull_ref},
     loss::{self, Lost},
     overrides::{Aside, SET_ASIDE, SKIP_MERGE},
-    past::{Past, area_of, rests_on},
+    past::{AskedOn, Past},
     plan::{self, State, Told},
     queue::{LandAsk, NotNow, Queue, public_key},
     redact::redact,
@@ -108,6 +108,8 @@ struct Lane {
     stuck: Option<String>,
     /// Who brought the owner's word for an ask, and its thread.
     words: BTreeMap<String, String>,
+    /// The main of each gate, as the journal has it.
+    gates: Vec<AskedOn>,
     /// The landed merge that the second host is still to have on `main`, with the forge's
     /// identity, and the last one that it has.
     owed: Option<(String, String)>,
@@ -128,6 +130,7 @@ impl Lane {
             unproven: BTreeMap::new(),
             stuck: None,
             words: BTreeMap::new(),
+            gates: Vec::new(),
             owed: None,
             mirrored: None,
             served: false,
@@ -183,38 +186,16 @@ impl Judged {
     }
 }
 
-/// The gates that one round has given out, in queue order.
+/// The gates of one round, in queue order.
 struct Ahead {
     /// How many more asks can have one.
     left: u32,
-    /// What the asks before this one change that have a gate or are ready.
-    areas: BTreeSet<String>,
-}
-
-impl Ahead {
-    /// Without `checks` no gate counts on a later `main`, so only one is asked for.
-    fn new(s: &Settings) -> Self {
-        Self {
-            left: s.checks.as_ref().map_or(1, |_| s.figures.gates_ahead),
-            areas: BTreeSet::new(),
-        }
-    }
-
-    /// Whether a gate of these can still count once the asks before it have landed.
-    fn admits(&self, targets: &[GateUnit]) -> bool {
-        let voids = |t: &GateUnit| self.areas.iter().any(|area| rests_on(&t.unit, area));
-        self.left > 0 && !targets.iter().any(voids)
-    }
-
-    fn add(&mut self, targets: &[GateUnit]) {
-        self.areas.extend(targets.first().map(|t| area_of(&t.unit)));
-    }
+    /// The requests to send once every ask was looked at.
+    open: Vec<(LandAsk, Vec<Draft>)>,
 }
 
 enum Next {
     Waits,
-    /// Its gate was asked for. The asks after it are looked at first.
-    Asked,
     /// Something changed: look at the whole queue again.
     Again,
 }
@@ -1053,6 +1034,7 @@ impl Lander {
             let queue = journal.queue();
             let word = |a: &LandAsk| Some((a.request.clone(), queue.word(&a.request)?));
             lane.words = queue.asks().iter().filter_map(word).collect();
+            lane.gates = journal.gates().to_vec();
             // Each with its place, which one that is over still counts for.
             let of = queue.asks().len();
             let all = queue.asks().iter().cloned().enumerate();
@@ -1167,21 +1149,27 @@ impl Lander {
                 (false, Some(why))
             }
         };
-        let (mut ahead, mut sent) = (Ahead::new(&s), false);
+        let mut ahead = Ahead {
+            left: s.figures.gates_ahead,
+            open: Vec::new(),
+        };
         for (ask, place) in &asks {
             self.keep_lease(&lane.repo, &r, &s).await?;
             match self.consider(lane, &r, &s, ask, *place, &mut ahead).await {
                 Ok(Next::Waits) => {}
-                Ok(Next::Asked) => sent = true,
                 Ok(Next::Again) => return Ok((true, None)),
                 Err(e) => {
                     trouble.get_or_insert(format!("{}#{}: {e:#}", ask.repo, ask.pr));
                 }
             }
         }
-        // Each status is to name the build that was asked for.
-        if sent {
-            return Ok((true, None));
+        match Box::pin(self.ask_gates(lane, &r, &s, ahead.open)).await {
+            // Each status is to name the build that was asked for.
+            Ok(true) => return Ok((true, None)),
+            Ok(false) => {}
+            Err(e) => {
+                trouble.get_or_insert(format!("{e:#}"));
+            }
         }
         let trouble = trouble.or(unseen.err().map(|e| format!("{e:#}")));
         let trouble = trouble.or(behind);
@@ -1401,17 +1389,10 @@ impl Lander {
         let waits = end.is_none() && !judged.standing.holds();
         let news = lane.told.get(&ask.request) != Some(&body);
         let lacks_gate = waits && judged.gating && judged.standing.only_gate_open();
-        let gates = lacks_gate && ahead.admits(&judged.targets);
+        let gates = lacks_gate && ahead.left > 0;
         ahead.left -= u32::from(gates);
-        if gates || (end.is_none() && !waits) {
-            ahead.add(&judged.targets);
-        }
-        let held = judged.held.take().filter(|_| gates);
-        if waits && !news && !(gates && !judged.open.is_empty()) {
-            return not_taken(held);
-        }
         // Judging took a while. A drop or a newer ask can have come since.
-        if !self.still(r, s, ask).await? {
+        if (!waits || news) && !self.still(r, s, ask).await? {
             return Ok(Next::Again);
         }
         if waits {
@@ -1419,10 +1400,11 @@ impl Lander {
                 self.tell(ask, &body).await?;
                 lane.told.insert(ask.request.clone(), body);
             }
-            return match gates {
-                true => self.ask_gate(lane, s, ask, judged.open, held).await,
-                false => Ok(Next::Waits),
-            };
+            if gates && !judged.open.is_empty() {
+                ahead.open.push((ask.clone(), judged.open));
+                return Ok(Next::Waits);
+            }
+            return not_taken(judged.held.filter(|_| gates));
         }
         // The round has the trouble, and looks again after its wait.
         if end.is_none() && lane.mark.is_none() {
@@ -1637,7 +1619,7 @@ impl Lander {
         let gate = match Box::pin(source.targets(&unit)).await {
             Ok(targets) => {
                 j.targets = targets;
-                let past = Past::new(ws, s.checks.as_deref(), &staged);
+                let past = Past::new(ws, &staged, &unit, &lane.gates);
                 self.gate(lane, ask, asked, view, (&staged, &past), &mut j)
                     .await
             }
@@ -1799,62 +1781,110 @@ impl Lander {
         Ok(())
     }
 
-    /// An unanswered request is sent again under its own id. The builder
-    /// answers what it did. One that it did not take is an error here, and goes
-    /// again under another id after the wait ([plan::Told]).
-    async fn ask_gate(
+    /// Send the gate requests of a round together, once the main of each is saved.
+    /// `true`: look again, as the builder took all of an ask, or no entry is left.
+    /// An unanswered request is sent again under its own id. The builder answers what it
+    /// did. One that it did not take is an error here, and goes again under another id
+    /// after the wait ([plan::Told]).
+    async fn ask_gates(
         &self,
         lane: &mut Lane,
+        r: &Repo,
         s: &Settings,
-        ask: &LandAsk,
-        open: Vec<Draft>,
-        held: Option<String>,
-    ) -> Result<Next> {
-        let sent = !open.is_empty();
+        mut open: Vec<(LandAsk, Vec<Draft>)>,
+    ) -> Result<bool> {
+        if open.is_empty() {
+            return Ok(false);
+        }
+        if !self.save_gates(lane, r, s, &mut open).await? {
+            return Ok(true);
+        }
         let until = hgl_ai_kit::clock::whole_second_up(self.now() + seconds(s.figures.ask_seconds));
-        let answers = join_all(open.into_iter().map(|request| async move {
-            let id = request.id.clone().context("missing gate id")?;
-            let answer = self.hub.request(request, until).await?;
-            let Answer::Reply(m) = answer else {
-                anyhow::bail!("no builder answered gate request {id}");
-            };
-            let (_, reply) = Reply::of(&m.body)
-                .filter(|(of, _)| *of == id && is_service(&m.env.sender, "builder"))
-                .context("invalid reply to a gate request")?;
-            let again = self.now() + seconds(s.figures.retry_seconds);
-            let told = match (reply.state, reply.reason) {
-                (Said::Refused, Some(why)) if why == plan::LATE => Told::Late { again },
-                (Said::Refused, why) => Told::Refused {
-                    why: why.unwrap_or_else(|| "refused".into()),
-                    again,
-                },
-                _ => Told::Accepted,
-            };
-            Ok::<_, anyhow::Error>((id, told))
-        }))
-        .await;
-        let mut failed = None;
-        for answer in answers {
-            match answer {
-                Ok((id, told)) => {
-                    let why = match &told {
-                        Told::Accepted => None,
-                        Told::Late { .. } => Some(plan::LATE.to_owned()),
-                        Told::Refused { why, .. } => Some(why.clone()),
-                    };
-                    if why.is_some() {
-                        failed = not_taken(why).err();
+        let answers = join_all(open.into_iter().map(|(ask, requests)| async move {
+            let each = requests
+                .into_iter()
+                .map(|request| self.send(s, request, until));
+            (ask, join_all(each).await)
+        }));
+        let (mut sent, mut trouble) = (false, None);
+        for (ask, answers) in answers.await {
+            let mut failed = None;
+            for answer in answers {
+                match answer {
+                    Ok((id, told)) => {
+                        let why = match &told {
+                            Told::Accepted => None,
+                            Told::Late { .. } => Some(plan::LATE.to_owned()),
+                            Told::Refused { why, .. } => Some(why.clone()),
+                        };
+                        if why.is_some() {
+                            failed = not_taken(why).err();
+                        }
+                        lane.asked.insert(id, (ask.request.clone(), told));
                     }
-                    lane.asked.insert(id, (ask.request.clone(), told));
+                    Err(e) => failed = Some(e),
                 }
-                Err(e) => failed = Some(e),
+            }
+            match failed {
+                Some(e) => {
+                    trouble.get_or_insert(e.context(format!("{}#{}", ask.repo, ask.pr)));
+                }
+                None => sent = true,
             }
         }
-        match failed {
-            Some(e) => Err(e),
-            None if sent => Ok(Next::Asked),
-            None => not_taken(held),
+        match trouble {
+            Some(e) if !sent => Err(e),
+            _ => Ok(sent),
         }
+    }
+
+    /// Save the main of each of these gates, as a restart has to ask by the same one.
+    /// Entries that left meanwhile are dropped from `open`. `false`: none is left.
+    async fn save_gates(
+        &self,
+        lane: &mut Lane,
+        r: &Repo,
+        s: &Settings,
+        open: &mut Vec<(LandAsk, Vec<Draft>)>,
+    ) -> Result<bool> {
+        let mut slot = r.slot.lock().await;
+        let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
+        let saved = async {
+            journal.refresh().await?;
+            open.retain(|(ask, _)| journal.queue().asks().contains(ask));
+            let each = open
+                .iter()
+                .flat_map(|(ask, all)| all.iter().map(move |request| (ask, request)));
+            let gates = each.map(|(ask, request)| plan::asked_on(ask, request));
+            journal.ask_gates(gates.collect::<Result<_>>()?).await
+        };
+        if let Err(e) = saved.await {
+            self.let_go(&lane.repo, &mut slot).await;
+            return Err(e);
+        }
+        lane.gates = journal.gates().to_vec();
+        Ok(!open.is_empty())
+    }
+
+    async fn send(&self, s: &Settings, request: Draft, until: Time) -> Result<(String, Told)> {
+        let id = request.id.clone().context("missing gate id")?;
+        let answer = self.hub.request(request, until).await?;
+        let Answer::Reply(m) = answer else {
+            anyhow::bail!("no builder answered gate request {id}");
+        };
+        let (_, reply) = Reply::of(&m.body)
+            .filter(|(of, _)| *of == id && is_service(&m.env.sender, "builder"))
+            .context("invalid reply to a gate request")?;
+        let again = self.now() + seconds(s.figures.retry_seconds);
+        let told = match (reply.state, reply.reason) {
+            (Said::Refused, Some(why)) if why == plan::LATE => Told::Late { again },
+            (Said::Refused, why) => Told::Refused {
+                why: why.unwrap_or_else(|| "refused".into()),
+                again,
+            },
+            _ => Told::Accepted,
+        };
+        Ok((id, told))
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -6,7 +6,7 @@ use crate::{
     evidence::{Target, earlier},
     journal::{Work, current_visit},
     landing::Staged,
-    past::{Base, Past},
+    past::{AskedOn, Base, Past},
     queue::LandAsk,
     standing::{self, Status, Unmet, blocked, ends, fails},
 };
@@ -209,6 +209,20 @@ pub enum Told {
 /// By the id of the gate request, with the ask that it is for.
 pub type Asked = BTreeMap<String, (String, Told)>;
 
+/// What is saved of a gate before this request for it leaves.
+pub fn asked_on(ask: &LandAsk, request: &Draft) -> Result<AskedOn> {
+    let text = |key: &str| {
+        let text = request.body[key].as_str().map(str::to_owned);
+        text.with_context(|| format!("a gate request without {key}"))
+    };
+    Ok(AskedOn {
+        request: ask.request.clone(),
+        unit: text("unit")?,
+        platform: stated(&request.body),
+        main: text("base")?,
+    })
+}
+
 pub struct Gate<'a> {
     pub ask: &'a LandAsk,
     pub staged: &'a Staged,
@@ -252,7 +266,7 @@ impl Gate<'_> {
     /// The earlier main of a gate, if that counts on the staged one.
     async fn earlier_main(&self, main: &str) -> Result<Option<Base>> {
         match self.past {
-            Some(past) if main != self.staged.main => past.counts(main, self.unit).await,
+            Some(past) if main != self.staged.main => past.counts(main).await,
             _ => Ok(None),
         }
     }
@@ -345,6 +359,13 @@ impl Gate<'_> {
                 Some(base) => (&base.main, &base.tree),
                 None => (&self.staged.main, &self.staged.tree),
             };
+            // Without its tree it cannot be told what an earlier one was built from.
+            if base.is_some() && built.body["tree"] != *tree {
+                refused
+                    .entry(id)
+                    .or_insert_with(|| "its build states another tree".into());
+                continue;
+            }
             let packed = BTreeMap::new();
             let want = Want {
                 target: self.target(main),
@@ -405,49 +426,24 @@ impl Gate<'_> {
             Ok(work) => return Ok(State::Pass(work)),
             Err(refusals) => refusals,
         };
-        let main = &self.staged.main;
-        let state = self.work(hub, platform, main, &refusals).await?;
-        // Only one that was never asked for on this main can be under way on another.
-        let first = self.request(main, platform, "")?.id;
-        if !matches!(&state, State::Open(request) if request.id == first) {
-            return Ok(state);
-        }
-        let earlier = Box::pin(self.under_way(hub, platform, &refusals)).await?;
-        Ok(earlier.unwrap_or(state))
-    }
-
-    /// The gate that was asked for on an earlier main, before that moved, if it still
-    /// counts and has not answered. `Err` is as for one on the main of now: the same
-    /// inputs failed. One to be asked for again is asked for on the main of now.
-    async fn under_way(
-        &self,
-        hub: &dyn Hub,
-        platform: &str,
-        refusals: &BTreeMap<String, String>,
-    ) -> Result<Option<State>> {
-        let Some(past) = self.past.filter(|_| self.unit != REPOSITORY) else {
-            return Ok(None);
+        // Asked for on an earlier main, it stays there for as long as that counts.
+        let on = |past: &Past<'_>| {
+            let main = past.asked_on(&self.ask.request, self.unit, platform)?;
+            Some(main.to_owned())
         };
-        for main in past.mains().await? {
-            let request = self.request(&main, platform, "")?;
-            let known = request.id.as_ref().and_then(|id| self.asked.get(id));
-            // After a restart the builder's record alone tells of it.
-            let id = request.body["id"].as_str().expect("build id");
-            if known.is_none() && hub.doc_get(&format!("{BUILD}.{id}")).await?.is_none() {
-                continue;
-            }
-            if self.earlier_main(&main).await?.is_none() {
-                return Ok(None);
-            }
-            return match self.work(hub, platform, &main, refusals).await {
-                Ok(state @ (State::Building(_) | State::Testing(_))) => Ok(Some(state)),
-                Ok(_) => Ok(None),
-                Err(e) if e.is::<HubError>() => Err(e),
-                Err(e) if e.downcast_ref::<Unmet>().is_some_and(Unmet::is_end) => Err(e),
-                Err(_) => Ok(None),
+        if let Some(main) = self.past.and_then(on)
+            && let Some(base) = self.earlier_main(&main).await?
+        {
+            let state = self.work(hub, platform, &base.main, &refusals).await;
+            // What neither proves the gate nor ends the ask is asked for anew.
+            let anew = |e: &anyhow::Error| {
+                !e.is::<HubError>() && !e.downcast_ref::<Unmet>().is_some_and(Unmet::is_end)
             };
+            if !state.as_ref().is_err_and(anew) {
+                return state;
+            }
         }
-        Ok(None)
+        self.work(hub, platform, &self.staged.main, &refusals).await
     }
 
     /// Where the work stands that was asked for on this main.
@@ -478,10 +474,6 @@ impl Gate<'_> {
             else {
                 let sent = request.id.as_ref().and_then(|id| self.asked.get(id));
                 match sent.map(|(_, told)| told) {
-                    // Its record is there ([Self::under_way]).
-                    None if main != self.staged.main && after.is_empty() => {
-                        return Ok(State::Building(id));
-                    }
                     None => {
                         let now = hub.clock().now();
                         return Ok(match held {

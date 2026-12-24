@@ -48,7 +48,7 @@ pub(super) async fn rig(files: &[&str]) -> Result<Rig> {
 }
 
 /// The same main with these files too, and a head that writes these.
-async fn rig_with(more: &[(&str, &str)], files: &[(&str, &str)]) -> Result<Rig> {
+pub(super) async fn rig_with(more: &[(&str, &str)], files: &[(&str, &str)]) -> Result<Rig> {
     let mut r = Rig::new().await?;
     let ws = r.primary.clone();
     let mut base = unit_commit(&ws, &[], "", &[("a", "1\n")]).await?;
@@ -91,7 +91,7 @@ async fn rig_with(more: &[(&str, &str)], files: &[(&str, &str)]) -> Result<Rig> 
 }
 
 /// Install the played `checks` and name it in the host's settings.
-pub(super) fn install_checks(fleet: &Fleet) -> Result<()> {
+fn install_checks(fleet: &Fleet) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let program = fleet.dir.path().join("checks");
     std::fs::write(&program, include_str!("checks.sh"))?;

@@ -564,9 +564,11 @@ async fn answer_gate(
     }
     let mut build = built.clone();
     build["asked"] = json!({"request":m.to_json()});
-    builder
-        .doc_create(&format!("doc.builder.build.{id}"), build)
-        .await?;
+    let key = format!("doc.builder.build.{id}");
+    match builder.doc_get(&key).await? {
+        Some(queued) => builder.doc_update(&key, build, queued.revision).await?,
+        None => builder.doc_create(&key, build).await?,
+    };
     let event = Draft::new("evt.builder.built", built.clone()).v(2);
     let event = event.id(format!("built-{id}")).about(about.clone());
     builder.publish(event).await?;

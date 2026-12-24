@@ -37,13 +37,15 @@ One loop for each repository of the landing settings, beside the kit's service:
 4. **Gate.** The asks that lack only their gate, and whose gate can be
    planned, get a `req.builder.run` for each target on each platform
    ([below](#what-is-proved)), in queue order, up to `figures.gates_ahead` asks at once
-   ([below](#gates-ahead)). The
+   ([below](#gates-ahead)). The requests of a round leave together, once `main` of each
+   is saved. The
    request ID follows from the ask, head, visit to that head, `main`, unit,
    platform and any replaced build, so a restart repeats the request instead
    of adding one. Work is replaced when its own record or that of the work it
-   reuses says so. The entry and the lease are checked again before a request. A standing pass at the same head is used again, on the
-   same `main` or on a later one [where it still counts](#gates-ahead). A failed gate ends the ask, and so does one that the builder
-   refuses twice. The hub keeps the first answer to an ID, so after a late answer or
+   reuses says so. The entry and the lease are checked again before a request. A standing pass
+   at the same head is used again, on the same `main` or on a later one
+   [where it still counts](#gates-ahead). A failed gate ends the ask while its `main`
+   counts, and so does one that the builder refuses twice. The hub keeps the first answer to an ID, so after a late answer or
    one refusal the request goes again under a new ID, not before `retry_seconds` are over.
    Builds, verdicts and replies count from `builder` and `tester`, or from
    `builder.<host>` and `tester.<host>`. The host of a passing build or verdict has to
@@ -486,31 +488,26 @@ No ask, label or result adds to it or takes from it.
 
 Several asks have their gates at once, and landings stay one at a time (#4751, `src/past.rs`).
 
-- **A gate on an earlier `main` counts** on the `main` of now if nothing that it was built
-  and tested from differs. The lander takes the paths that differ between the two `main`s,
-  and between the merges of the head with each, and asks the installed `checks change` for
-  their areas:
-
-  | The target | Its gate no longer counts after a change of |
-  | --- | --- |
-  | a unit | `units/<unit>`, `kit`, `contracts`, `units/checks`, or `other` |
-  | `kit`, `contracts` | `kit`, `contracts`, `units/checks`, `units/builder`, which has their plans, or `other` |
-  | `repository` | any path |
-
-- `other` is what `checks` puts in no area: the toolchain and `.cargo/`, but also `docs/`.
-- Of the kit's gate each target is looked at by itself, so a landing in one unit asks only
-  for that unit's proof again.
-- **It does not count** without `lander.checks`, if `checks` gives no answer or other areas than
-  the lander sees, or if the earlier `main` is not on the `main` of now.
+- **The result of a gate on an earlier `main` counts** on the `main` of now if the earlier one
+  is its ancestor, head, visit, unit and platform are the same, and each path that differs
+  is known to be no input. The paths are those between the two `main`s, and those between
+  the merges of the head with each. The merge with the earlier one is made again, and has to be the
+  `tree` that the build states.
+- **No input of a unit** are `design/`, `docs/` and `units/<other>/`, but not
+  `units/checks/` and not a unit that this one reads: `install` reads `rules`, `release`, `deploy`
+  and `seat-agy` (`reads` in `src/past.rs`; a new read of another unit needs its row there).
+  Any other path, such as `kit/`, `contracts/`, the root's files, `.cargo/` or `ci/`,
+  can be one, so the gate no longer counts.
+- `repository`, `kit`, `contracts` and `release` need a gate on the exact `main`.
 - It is worked out at each look and at both checks of an attempt. Line 5 names the earlier
-  `main`, and so does the proof in `doc.lander.dispatch`.
-- **One still under way** on an earlier `main` is waited for in the same way. After a restart
-  the builder's record tells of it, for the last 16 `main`s. If it fails, the ask ends.
-- **Which asks:** those that lack only their gate, in queue order. One whose gate could not
-  count after the landing of an ask before it, which has a gate or is ready, waits for that:
-  a second ask of one unit, or one behind the kit or the contracts. It takes no place, and
-  the asks after it are looked at. Its gate on the staged merge of those before it is not done yet.
-- Without `lander.checks` one ask has a gate at a time, whatever the figure says.
+  `main`, and so do the `proofs` in `doc.lander.dispatch`.
+- **One still under way** is waited for in the same way. `gates` in `doc.lander.dispatch` has
+  the `main` of each, saved before its request leaves, so a restart repeats none after
+  `main` moved. Once that `main` no longer counts, the gate is asked for on the one of now,
+  whatever the earlier one answers.
+- **Which asks:** those that lack only their gate, in queue order. One with its pass takes no
+  place. Of two asks for one unit both have a gate, and the landing of the first asks for that
+  of the second again: no gate is on the staged merge of the asks before it yet.
 
 **The designer's read** (`src/contract_read.rs`, by the coordinator's rules of #2693). The
 coordinator asks for it at this visit of the head: its newest `forward` decision with the
@@ -715,7 +712,7 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `landing` | | path of the landing file, read again at each use |
 | `full_name` | | `OWNER/{repo}`: the full name on the forge, which the risk evidence must match |
 | `forge`, `mirror` | | URL with `{repo}`, refused with a password or an HTTP user in it; `credential`: a 0600 file with the Authorization value |
-| `checks` | | absolute path of the installed `hgl-ai-checks`. Without it `kit` and `contracts` have no gate, and there are no [gates ahead](#gates-ahead) |
+| `checks` | | absolute path of the installed `hgl-ai-checks`. Without it `kit` and `contracts` have no gate |
 | `hold_labels` | `["hold", "freeze"]` | labels that keep a pull request from landing, in every repository. An empty list is a bad value |
 | `figures.lease_seconds` | 120 | repository lease. A change takes a new lease at the next look |
 | `figures.lease_refreshes` | 3 | looks within one lease, at least 2 |
@@ -927,8 +924,9 @@ work going on.
 systems. `checks.sh` plays `hgl-ai-checks`. One result is withheld, one is of another
 recipe, main moves, an inventory does not fit, and the designer's read is late.
 
-`ahead.rs` has three asks whose gates overlap, a `main` that moves under a gate, a restart
-between the gates and the figure `gates_ahead`.
+`ahead.rs` has three asks whose gates overlap, a `main` that moves under a gate, also under
+one that then fails, a restart between the gates, two asks for one unit and the figure
+`gates_ahead`.
 
 The integration tier runs isolated NATS servers and bare Git repositories.
 Played peers publish the request, gate events, work documents and rules.
