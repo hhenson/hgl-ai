@@ -585,7 +585,8 @@ mod tests {
             cut.forget_revisions();
             let h: &dyn Hub = cut.as_ref();
             let mut following = Following::new(w.lane.clone());
-            following.open(h).await.unwrap();
+            // The older watch goes on in place of its own.
+            drop(following.open(h).await.unwrap());
             let mut rows = h.doc_watch(ROW).await.unwrap();
             assert_eq!(*min_jobs(&rows.next().await.unwrap().unwrap().value), 5);
             for _ in 0..5 {
