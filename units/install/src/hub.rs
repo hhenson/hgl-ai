@@ -467,8 +467,9 @@ pub struct Next {
 /// reload changes its name. So the name stays, with the generation of the new body beside
 /// it. Any other change gets a name that no server from before can have: `earlier` are those
 /// that may run now, and one that has taken more by a reload still has the name of what it
-/// was started with.
-pub fn next(old: &str, conf: &str, earlier: &[&str]) -> Result<Next> {
+/// was started with. A reload also takes rights away. Only `takes` does that, for a caller that
+/// knows that no version in use needs them.
+pub fn next(old: &str, conf: &str, earlier: &[&str], takes: bool) -> Result<Next> {
     let name = checked_name(old)?;
     let body = |conf: &'_ str| conf.split_once('\n').map(|(_, body)| body.to_owned());
     let (was, body) = body(old).zip(body(conf)).context("unknown config")?;
@@ -481,7 +482,8 @@ pub fn next(old: &str, conf: &str, earlier: &[&str]) -> Result<Next> {
         ..Default::default()
     });
     let own = generation(&body);
-    let name = if change.only_adds() {
+    let by_reload = takes && change.settings.is_empty() && !change.ends;
+    let name = if by_reload || change.only_adds() {
         name
     } else if own == name || earlier.contains(&&*own) {
         generation(&format!("{old}{body}"))

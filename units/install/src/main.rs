@@ -36,6 +36,7 @@ mod reader;
 mod receiver;
 mod release;
 mod requests;
+mod rights;
 mod start;
 mod store;
 pub mod sys;
@@ -188,6 +189,8 @@ enum Mode {
     Verify,
     Switch,
     RecoverRemoval,
+    /// Change what units may do and nothing else, while they run.
+    Rights,
 }
 
 use std::process::ExitCode;
@@ -296,6 +299,18 @@ async fn dispatch(args: &[&str], json: bool) -> Result<ExitCode> {
     }
     if json {
         MESSAGES.set(Some(vec![]));
+    }
+    if args == ["install", "rights"] {
+        let request = rights::Request::read(stdin())?;
+        let (_, profile) = plan::profile(&home()?)?;
+        profile.validate()?;
+        let host = linux::Host::open(&profile)?;
+        let left = plan::give_rights(&profile, &host, request).await?;
+        if let Some(messages) = MESSAGES.take() {
+            let said = serde_json::json!({"ok": true, "messages": messages, "left_out": left});
+            println!("{said}");
+        }
+        return Ok(ExitCode::SUCCESS);
     }
     install(args).await?;
     if let Some(messages) = MESSAGES.take() {
@@ -595,7 +610,7 @@ async fn install(args: &[&str]) -> Result<()> {
         }
         ["help", "install"] | ["install", "--help"] | ["help", "doctor"] => {
             report!(
-                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall landing FILE [--undo|--policy] (as root)\ninstall console FILE (as root)\ninstall release FILE (as root)\ninstall pairs FILE (as root)\ninstall pair UNIT [--release COMMIT.BUILD|--back]\ninstall recover-removal --quiesced --effects-settled < profile\ninstall migrate-workers [--quiesced --effects-settled]\ninstall switch --quiesced --effects-settled < profile\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--json]"
+                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall landing FILE [--undo|--policy] (as root)\ninstall console FILE (as root)\ninstall release FILE (as root)\ninstall pairs FILE (as root)\ninstall pair UNIT [--release COMMIT.BUILD|--back]\ninstall rights < request\ninstall recover-removal --quiesced --effects-settled < profile\ninstall migrate-workers [--quiesced --effects-settled]\ninstall switch --quiesced --effects-settled < profile\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--json]"
             );
             return Ok(());
         }

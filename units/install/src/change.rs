@@ -17,6 +17,8 @@ pub struct Change {
     pub lost: Vec<String>,
     /// Each setting that a running server does not take.
     pub settings: Vec<String>,
+    /// Among `lost` is a key or a whole account.
+    pub ends: bool,
 }
 
 impl Change {
@@ -248,10 +250,12 @@ pub fn between(old: &str, new: &str) -> Result<Change> {
     }
     let list = |set: BTreeSet<String>| set.into_iter().collect::<Vec<_>>().join(", ");
     let named = lost.subjects.into_iter();
+    let ends = !whole.is_empty();
     whole.extend(named.map(|(subject, whose)| format!("{subject} ({})", list(whose))));
     Ok(Change {
         lost: whole,
         settings,
+        ends,
     })
 }
 
@@ -260,7 +264,7 @@ mod tests {
     use super::*;
     use crate::{
         Profile,
-        hub::{Keys, contracts, next, principals},
+        hub::{Keys, Next, contracts, principals},
     };
     use hgl_ai_kit::{hub::cred::Credential, testing::layout::Layout};
     use std::path::Path;
@@ -284,6 +288,10 @@ mod tests {
              file_mib=256\n",
         )
         .unwrap()
+    }
+
+    fn next(old: &str, conf: &str, earlier: &[&str]) -> Result<Next> {
+        crate::hub::next(old, conf, earlier, false)
     }
 
     fn render(keys: &Keys, layout: &Layout, p: &Profile) -> String {

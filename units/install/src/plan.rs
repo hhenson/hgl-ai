@@ -16,6 +16,7 @@ use crate::{
     change::Change,
     hub::{self, Keys, Missing},
     managed::Managed,
+    rights::{self, Left, Record},
 };
 
 pub const HUB: &str = "nats";
@@ -336,6 +337,8 @@ struct Plan {
     change: Change,
     old: Option<String>,
     journal: Option<String>,
+    /// The record of rights here, and the one that goes with `conf`.
+    rights: Option<(Option<String>, String)>,
 }
 
 /// What an instance is bound to for good, in the order of its record. Another address,
@@ -478,6 +481,17 @@ pub fn profile(home: &Path) -> Result<(String, Profile)> {
 
 impl Plan {
     fn build(p: &Profile, paths: &Paths, server: &Path, layout: &Layout) -> Result<Self> {
+        Self::build_for(p, paths, server, layout, false)
+    }
+
+    /// With `takes`, a right that goes is a reload too ([`hub::next`]).
+    fn build_for(
+        p: &Profile,
+        paths: &Paths,
+        server: &Path,
+        layout: &Layout,
+        takes: bool,
+    ) -> Result<Self> {
         let root = &paths.root;
         let managed = &paths.managed;
         for dest in [
@@ -753,7 +767,7 @@ impl Plan {
                 // it is still the one in force.
                 let names: Vec<_> = journal.iter().flat_map(|names| names.lines()).collect();
                 let earlier = names.split_last().map(|(_, earlier)| earlier);
-                let next = hub::next(old, &conf, earlier.unwrap_or_default())?;
+                let next = hub::next(old, &conf, earlier.unwrap_or_default(), takes)?;
                 (next.conf, next.change)
             }
             None => (conf, Change::default()),
@@ -849,7 +863,34 @@ impl Plan {
             change,
             old,
             journal,
+            rights: None,
         })
+    }
+
+    fn rights_changed(&self) -> bool {
+        let rights = self.rights.as_ref();
+        rights.is_some_and(|(old, new)| old.as_ref() != Some(new))
+    }
+
+    /// Refuse, before anything is written, what `install rights` leaves to a person.
+    fn check_only_rights(&self, running: Option<&str>, name: &str) -> Result<()> {
+        let running = running.context("the hub does not run, so it takes no rights")?;
+        ensure!(
+            !self.initializing
+                && self.files.is_empty()
+                && self.dirs.is_empty()
+                && self.adding.is_empty()
+                && self.retiring.is_empty()
+                && self.change.settings.is_empty()
+                && !self.change.ends,
+            "more than rights would change on the hub, and that is a person's step: run install \
+             apply first"
+        );
+        ensure!(
+            running == name,
+            "an earlier change still waits for a restart of the hub: run install apply"
+        );
+        Ok(())
     }
 
     /// Whether the server that runs as `running` still has to read its
@@ -954,6 +995,12 @@ impl Plan {
             let record = bucket_record(&self.keys.admin.public_key(), &self.given);
             managed.write(&root.join(BUCKETS), &record, None)?;
         }
+        // Before the configuration, so that a right in that is never unknown here.
+        if self.rights_changed()
+            && let Some((old, new)) = &self.rights
+        {
+            managed.write(&root.join(rights::FILE), new, old.as_deref())?;
+        }
         if self.config_changed {
             let intent = self.intent(running)?;
             managed.write(&root.join("generation"), &intent, self.journal.as_deref())?;
@@ -1007,13 +1054,76 @@ pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
     run_with(p, host, mode, hub::contracts()?).await
 }
 
+/// Give the units of the hub that runs here the rights of the versions in use, without a
+/// restart. What it returns was left out.
+pub async fn give_rights(
+    p: &Profile,
+    host: &impl Manager,
+    request: rights::Request,
+) -> Result<Vec<Left>> {
+    let contracts = hub::contracts()?;
+    let paths = Paths::open(p)?;
+    let lock = lock(&paths)?;
+    let (old, mut record) = match Record::read(&paths.managed, &paths.root)? {
+        Some((text, record)) => (Some(text), record),
+        None => {
+            // Only of a hub with the rights of this installer is it known what it gives.
+            let now = Plan::build(p, &paths, host.server(), &contracts)?;
+            ensure!(
+                now.old.is_some() && !now.config_changed,
+                "the hub has other rights than this installer: run install apply first"
+            );
+            let issuer = now.keys.admin.public_key();
+            (None, Record::new(issuer, &contracts))
+        }
+    };
+    let left = record.give(request)?;
+    for line in rights::lines(&left) {
+        report!("left out for {line}");
+    }
+    let (layout, rights) = (record.layout(), Some((old, record)));
+    carry_out(p, host, Mode::Rights, layout, (&paths, lock), rights).await?;
+    Ok(left)
+}
+
 async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) -> Result<()> {
     let paths = Paths::open(p)?;
-    let lock = paths.managed.dir(&paths.root)?;
-    let lock =
-        crate::files::DirectoryLock::acquire(lock).context("another installer owns the hub")?;
-    let plan = Plan::build(p, &paths, host.server(), &layout)?;
-    let pid = host.inspect(&paths, false)?;
+    let lock = lock(&paths)?;
+    let Some((old, mut record)) = Record::read(&paths.managed, &paths.root)? else {
+        return carry_out(p, host, mode, layout, (&paths, lock), None).await;
+    };
+    let left = record.apply(&layout)?;
+    if matches!(mode, Mode::Prepare | Mode::Apply) {
+        for line in rights::lines(&left) {
+            report!("not given by install rights for {line}");
+        }
+    }
+    let layout = record.layout();
+    let rights = Some((Some(old), record));
+    carry_out(p, host, mode, layout, (&paths, lock), rights).await
+}
+
+fn lock(paths: &Paths) -> Result<crate::files::DirectoryLock> {
+    let root = paths.managed.dir(&paths.root)?;
+    crate::files::DirectoryLock::acquire(root).context("another installer owns the hub")
+}
+
+/// `rights` is the record of rights that `layout` comes from, after the text of the one here.
+async fn carry_out(
+    p: &Profile,
+    host: &impl Manager,
+    mode: Mode,
+    layout: Layout,
+    (paths, lock): (&Paths, crate::files::DirectoryLock),
+    rights: Option<(Option<String>, Record)>,
+) -> Result<()> {
+    let takes = mode == Mode::Rights;
+    let mut plan = Plan::build_for(p, paths, host.server(), &layout, takes)?;
+    if let Some((old, record)) = rights {
+        record.check_issuer(&plan.keys.admin.public_key())?;
+        plan.rights = Some((old, record.text()?));
+    }
+    let pid = host.inspect(paths, false)?;
     let name = hub::checked_name(&plan.conf)?;
     // Only authenticated JetStream usage counts toward the ceiling. When
     // stopped, require space for the entire budget even on an existing store.
@@ -1048,7 +1158,7 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
     let reload = plan.reloads(before.as_deref(), &name);
     let current = before.as_ref() == Some(&name) && !reload;
     if matches!(mode, Mode::Prepare | Mode::Apply) {
-        host.capacity(&paths, memory, storage)?;
+        host.capacity(paths, memory, storage)?;
     }
     report!(
         "preflight passed, {} new directories, {} new files, config change {}, activation needed {}",
@@ -1063,7 +1173,12 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
         );
     }
     let busy = host.busy();
-    if busy.is_empty() {
+    if mode == Mode::Rights {
+        plan.check_only_rights(before.as_deref(), &name)?;
+        for lost in &plan.change.lost {
+            report!("no version in use has it any more: {lost}");
+        }
+    } else if busy.is_empty() {
         report!(
             "applications stopped (including bridge, builder and tester), pending configuration"
         );
@@ -1078,7 +1193,7 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
             && !plan.config_changed
             && current
             && plan.adding.is_empty();
-        let why = plan.needs_a_stop(&paths, before.as_deref(), &name);
+        let why = plan.needs_a_stop(paths, before.as_deref(), &name);
         ensure!(
             why.is_empty(),
             "the hub's settings must change while these v3 services run or are enabled: {}. Stop and disable them first, since {}",
@@ -1101,19 +1216,20 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
     report!("#2479 pending: all units can read all events, notes and identified buckets");
     match mode {
         Mode::Prepare => return Ok(()),
-        Mode::Apply
+        Mode::Apply | Mode::Rights
             if plan.files.is_empty()
                 && plan.dirs.is_empty()
                 && !plan.config_changed
+                && !plan.rights_changed()
                 && current
                 && host
                     .control(&["is-enabled", SERVICE])
                     .is_ok_and(|s| s == "enabled") => {}
-        Mode::Apply => {
-            plan.install(&paths, host.server(), before.as_deref())?;
+        Mode::Apply | Mode::Rights => {
+            plan.install(paths, host.server(), before.as_deref())?;
             host.control(&["daemon-reload"])?;
             ensure!(
-                host.inspect(&paths, true)? == pid,
+                host.inspect(paths, true)? == pid,
                 "service changed during apply"
             );
             host.control(&["enable", SERVICE])?;
@@ -1124,7 +1240,7 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
                     ensure!(&running == before, "running generation changed");
                 }
                 ensure!(
-                    host.inspect(&paths, true)? == pid,
+                    host.inspect(paths, true)? == pid,
                     "service changed before activation"
                 );
                 if reload {
@@ -1164,10 +1280,10 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
     }
     ensure!(
         host.control(&["is-enabled", SERVICE])? == "enabled"
-            && host.inspect(&paths, true)?.is_some(),
+            && host.inspect(paths, true)?.is_some(),
         "hub inactive"
     );
-    host.health(&paths)?;
+    host.health(paths)?;
     let (running, js) = plan.keys.admin(&host.url()).await?;
     ensure!(running == name, "wrong server generation");
     ensure!(
@@ -1181,7 +1297,7 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
         .context("lost generation record")?;
     if recorded != name {
         ensure!(
-            matches!(mode, Mode::Apply | Mode::RecoverRemoval),
+            matches!(mode, Mode::Apply | Mode::Rights | Mode::RecoverRemoval),
             "pending activation"
         );
         let expected = if plan.config_changed {
@@ -1236,13 +1352,13 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
                 paths.managed.read(&record)? == Some(toml::to_string(intent)?),
                 "changed removal record"
             );
-            intent.validate(&paths, None)?;
+            intent.validate(paths, None)?;
             // Revoke first, including any running generation. Keep the key
             // until the purge succeeds so interruption can be retried.
             let n = crate::requests::forget(&req, removed, mode == Mode::RecoverRemoval).await?;
             report!("removed {n} addressed requests for {removed}");
             for (id, key) in &intent.keys {
-                if let Some(found) = intent.read_key(&paths, id)? {
+                if let Some(found) = intent.read_key(paths, id)? {
                     ensure!(&found == key, "changed retiring key");
                     paths
                         .managed
