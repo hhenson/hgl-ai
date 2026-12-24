@@ -103,11 +103,11 @@ impl Following {
                         Some(Err(error)) => return error.into(),
                         None => return anyhow::anyhow!("the watch of {RULES} ended"),
                     };
-                    // The watch begins with what may be older than what was taken.
+                    // The watch begins with what was taken, or with what is older.
                     match taken {
                         // It was gone already.
                         None if doc.is_deleted() => {}
-                        Some(at) if !doc.is_deleted() && doc.revision < at => {}
+                        Some(at) if !doc.is_deleted() && doc.revision <= at => {}
                         Some(_) if !doc.is_deleted() => {
                             taken = Some(doc.revision);
                             if let Err(error) = self.take(h, Some(&doc)).await {
@@ -622,9 +622,13 @@ mod tests {
         // The bucket is made again: its revisions start again below the one in force.
         site.memory.remake_stream("KV_doc_rules");
         site.set(json!({"step_min_jobs":{"test-a":6}})).await;
-        site.waits.recv().await.unwrap();
-        site.clock.advance(retry);
-        let row = rows.next().await.unwrap().unwrap().value;
+        // Each event that comes during a wait arms it anew, so this may be more than one.
+        let row = loop {
+            tokio::select! {
+                row = rows.next() => break row.unwrap().unwrap().value,
+                wait = site.waits.recv() => site.clock.advance(wait.unwrap()),
+            }
+        };
         assert_eq!(*min_jobs(&row), 6);
         w.shutdown().await;
     }
