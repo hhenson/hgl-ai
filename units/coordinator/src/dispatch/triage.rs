@@ -1,0 +1,404 @@
+//! Triage passes (#4061, #4553). `note.triage` goes to the one control seat
+//! with that role: at each tick of the schedule that the rules name, and once
+//! enough issues of a repository were opened since its last pass.
+//!
+//! A pass is of a repository and of no task: it has no row, no place in N and
+//! no decision. `doc.coordinator.triage.<repo>` holds the last pass and what
+//! counts for the next. It is saved before the note goes out, so a redelivery
+//! of the cause sends the same note.
+use super::*;
+use crate::worker::Triage;
+use hgl_ai_kit::{
+    About, Draft, Seat,
+    clock::{parse_stamp, utc_stamp},
+    hub::key_token,
+};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+const DOCS: &str = "doc.coordinator.triage.";
+const ROLE: &str = "triage";
+/// How each note's ID begins, so that no other note's end reads a document.
+const NOTE: &str = "triage-";
+const DAILY: &str = "daily";
+const NEW_ISSUES: &str = "new-issues";
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Passes {
+    repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pass: Option<Pass>,
+    /// The issues that count for the next pass.
+    opened: BTreeSet<u64>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Pass {
+    note: String,
+    to: String,
+    cause: String,
+    at: String,
+    /// The EVT place of the event that started it.
+    place: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    since: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    opened: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ended: Option<Ended>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Ended {
+    at: String,
+    how: String,
+}
+
+/// The ID of the note that this event causes for a repository.
+fn note_id(cause: &str, repo: &str) -> String {
+    let digest = format!("{:x}", Sha256::digest(format!("{cause}\0{repo}")));
+    format!("{NOTE}{}", &digest[..32])
+}
+
+/// The rules as they are now. Before there are any, no pass starts.
+async fn rules_now(hub: &dyn Hub) -> Result<Rules> {
+    Ok(match hub.doc_get(RULES).await? {
+        Some(doc) => serde_json::from_value(doc.value)?,
+        None => Rules::default(),
+    })
+}
+
+/// The seat that the passes go to, or why there is none.
+fn seat(rules: &Rules) -> Result<String, String> {
+    if let Some(Seat::Control { name }) = routing::control(rules, ROLE) {
+        return Ok(name);
+    }
+    let seats = rules.seat.iter();
+    let n = seats.filter(|s| s.role.as_deref() == Some(ROLE)).count();
+    Err(match n {
+        0 => format!("no control seat has the role {ROLE}"),
+        n => format!("{n} control seats have the role {ROLE}, and one must"),
+    })
+}
+
+/// Whether the forge made this issue before that time. An unknown time is no
+/// proof of it.
+fn made_before(m: &Message, stamp: Option<&String>) -> bool {
+    let made = m.body["at"].as_str();
+    let made = made.and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
+    let since = stamp.and_then(|s| parse_stamp(s));
+    made.zip(since).is_some_and(|(made, since)| made < since)
+}
+
+/// The notes whose wait is over by this event, and how they ended.
+fn ended(m: &Message) -> Option<(Vec<&str>, &'static str)> {
+    let b = &m.body;
+    let (ids, how) = match (m.env.kind.as_str(), b["phase"].as_str()) {
+        ("evt.bridge.turn", Some(phase @ ("ended" | "failed"))) => {
+            let notes = b["notes"].as_array().into_iter().flatten();
+            let ids = notes.filter_map(|n| n["id"].as_str()).collect::<Vec<_>>();
+            let clean = phase == "ended" && b["outcome"] == "clean";
+            (ids, if clean { "done" } else { "failed" })
+        }
+        // A note that is moved to another seat still waits there.
+        ("evt.bridge.note", _) if b["state"] == "ended" && b["end"] == "drop" => {
+            (b["note"].as_str().into_iter().collect(), "dropped")
+        }
+        _ => return None,
+    };
+    let own: Vec<_> = ids.into_iter().filter(|id| id.starts_with(NOTE)).collect();
+    (!own.is_empty()).then_some((own, how))
+}
+
+impl Passes {
+    fn key(repo: &str) -> Result<String> {
+        let repo = key_token(repo).map_err(anyhow::Error::msg)?;
+        Ok(format!("{DOCS}{repo}"))
+    }
+
+    async fn read(hub: &dyn Hub, repo: &str) -> Result<(Self, Option<Revision>)> {
+        Ok(match hub.doc_get(&Self::key(repo)?).await? {
+            Some(doc) => (serde_json::from_value(doc.value)?, Some(doc.revision)),
+            None => {
+                let new = Self {
+                    repo: repo.to_owned(),
+                    pass: None,
+                    opened: BTreeSet::new(),
+                };
+                (new, None)
+            }
+        })
+    }
+
+    async fn all(hub: &dyn Hub) -> Result<Vec<(Self, Revision)>> {
+        let mut all = Vec::new();
+        for key in hub.doc_keys(DOCS).await? {
+            if let Some(doc) = hub.doc_get(&key).await? {
+                all.push((serde_json::from_value(doc.value)?, doc.revision));
+            }
+        }
+        Ok(all)
+    }
+
+    async fn save(&self, hub: &dyn Hub, revision: Option<Revision>) -> Result<()> {
+        let (key, value) = (Self::key(&self.repo)?, serde_json::to_value(self)?);
+        match revision {
+            Some(r) => hub.doc_update(&key, value, r).await?,
+            None => hub.doc_create(&key, value).await?,
+        };
+        Ok(())
+    }
+
+    fn running(&self) -> bool {
+        self.pass.as_ref().is_some_and(|p| p.ended.is_none())
+    }
+
+    /// Whether the last pass was started by this place or a later one, so that
+    /// what stands there is not news.
+    fn covers(&self, place: u64) -> bool {
+        self.pass.as_ref().is_some_and(|p| p.place >= place)
+    }
+}
+
+impl Pass {
+    fn note(&self, repo: &str) -> Draft {
+        let mut body = json!({"cause":self.cause});
+        if let Some(since) = &self.since {
+            body["since"] = json!(since);
+        }
+        if let Some(opened) = self.opened {
+            body["opened"] = json!(opened);
+        }
+        // It names no issue, so it opens no topic at the seat.
+        Draft::new("note.triage", body).id(&self.note).about(About {
+            repo: Some(repo.to_owned()),
+            ..About::default()
+        })
+    }
+}
+
+impl Dispatch {
+    /// What this event means for the passes. It comes before the event is
+    /// folded into the row of its task, which shows if the issue is known.
+    pub(super) async fn triage(&self, hub: &dyn Hub, m: &Message) -> Result<()> {
+        let b = &m.body;
+        match (m.env.kind.as_str(), b["kind"].as_str()) {
+            ("evt.scheduler.tick", _) => {
+                self.send_owed(hub, m).await?;
+                self.tick(hub, m).await
+            }
+            ("evt.forge.issue", Some(kind @ ("issue-opened" | "issue-closed"))) => {
+                self.send_owed(hub, m).await?;
+                let about = m.env.about.as_ref();
+                let repo = about.and_then(|a| a.repo.as_deref());
+                let (Some(repo), Some(issue)) = (repo, b["number"].as_u64()) else {
+                    return Ok(());
+                };
+                let repo = repo.to_owned();
+                self.issue(hub, m, Task { repo, issue }, kind == "issue-opened")
+                    .await
+            }
+            _ => {
+                let Some((notes, how)) = ended(m) else {
+                    return Ok(());
+                };
+                self.send_owed(hub, m).await?;
+                self.over(hub, m, &notes, how).await
+            }
+        }
+    }
+
+    /// Send each note that an earlier delivery of this event saved, unless it
+    /// is out. The rules have no say in it: the pass has started.
+    async fn send_owed(&self, hub: &dyn Hub, m: &Message) -> Result<()> {
+        for (passes, _) in Passes::all(hub).await? {
+            if let Some(pass) = &passes.pass
+                && pass.ended.is_none()
+                && pass.place == m.place.seq
+            {
+                self.send_pass(hub, &passes.repo, pass).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn send_pass(&self, hub: &dyn Hub, repo: &str, pass: &Pass) -> Result<()> {
+        let note = pass.note(repo);
+        let to = Seat::Control {
+            name: pass.to.clone(),
+        };
+        // The note can outlive JetStream's duplicate window.
+        if routing::published(hub, &note, Some(&to)).await?.is_none() {
+            self.notes.send(hub, &to, note).await?;
+        }
+        Ok(())
+    }
+
+    /// Start a pass for each repository that the rules name.
+    async fn tick(&self, hub: &dyn Hub, m: &Message) -> Result<()> {
+        let rules = rules_now(hub).await?;
+        let not_after = m.body["not_after"].as_str().and_then(parse_stamp);
+        let late = not_after.is_none_or(|at| hub.clock().now() > at);
+        if late || m.body["schedule"] != rules.triage.schedule {
+            return Ok(());
+        }
+        for repo in &rules.triage.repos {
+            let (passes, revision) = Passes::read(hub, repo).await?;
+            self.start_pass(hub, &rules, (passes, revision), m, DAILY)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn issue(&self, hub: &dyn Hub, m: &Message, task: Task, opened: bool) -> Result<()> {
+        let rules = rules_now(hub).await?;
+        let (mut passes, revision) = Passes::read(hub, &task.repo).await?;
+        if passes.covers(m.place.seq) {
+            return Ok(());
+        }
+        let before = passes.clone();
+        if !opened {
+            // Also while the rules do not name the repository.
+            passes.opened.remove(&task.issue);
+        } else if rules.triage.repos.contains(&task.repo) {
+            let since = passes.pass.as_ref().and_then(|p| p.since.as_ref());
+            // The forge states an issue that is opened again the same way.
+            if !made_before(m, since)
+                && Box::pin(Row::newest(hub, &task))
+                    .await?
+                    .review
+                    .issue_state
+                    .unknown()
+            {
+                passes.opened.insert(task.issue);
+            }
+        }
+        self.settle(hub, &rules, (before, passes), revision, m)
+            .await
+    }
+
+    /// End the pass of each of these notes.
+    async fn over(&self, hub: &dyn Hub, m: &Message, notes: &[&str], how: &str) -> Result<()> {
+        for (before, revision) in Passes::all(hub).await? {
+            let mut passes = before.clone();
+            let Some(pass) = &mut passes.pass else {
+                continue;
+            };
+            if !notes.contains(&pass.note.as_str()) {
+                continue;
+            }
+            if pass.ended.is_none() {
+                pass.ended = Some(Ended {
+                    at: utc_stamp(m.env.time),
+                    how: how.to_owned(),
+                });
+            }
+            let rules = rules_now(hub).await?;
+            self.settle(hub, &rules, (before, passes), Some(revision), m)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Start a pass if enough issues count by now, or save what changed.
+    async fn settle(
+        &self,
+        hub: &dyn Hub,
+        rules: &Rules,
+        (before, passes): (Passes, Passes),
+        revision: Option<Revision>,
+        m: &Message,
+    ) -> Result<()> {
+        let changed = passes != before;
+        let started = passes.opened.len() >= rules.triage.new_issues
+            && self
+                .start_pass(hub, rules, (passes.clone(), revision), m, NEW_ISSUES)
+                .await?;
+        if changed && !started {
+            passes.save(hub, revision).await?;
+        }
+        Ok(())
+    }
+
+    /// Start a pass, unless one is under way, this event is older than the last
+    /// one, or the rules name no repository or seat for it.
+    async fn start_pass(
+        &self,
+        hub: &dyn Hub,
+        rules: &Rules,
+        (mut passes, revision): (Passes, Option<Revision>),
+        m: &Message,
+        cause: &str,
+    ) -> Result<bool> {
+        if passes.running()
+            || passes.covers(m.place.seq)
+            || !rules.triage.repos.contains(&passes.repo)
+        {
+            return Ok(false);
+        }
+        // The health check says why there is none.
+        let Ok(to) = seat(rules) else {
+            return Ok(false);
+        };
+        let opened = std::mem::take(&mut passes.opened).len();
+        let pass = Pass {
+            note: note_id(&m.env.id, &passes.repo),
+            to,
+            cause: cause.to_owned(),
+            at: utc_stamp(hub.clock().now()),
+            place: m.place.seq,
+            since: passes.pass.take().map(|p| p.at),
+            // Without a document nothing was counted yet.
+            opened: (revision.is_some() || opened > 0).then_some(opened),
+            ended: None,
+        };
+        passes.pass = Some(pass.clone());
+        passes.save(hub, revision).await?;
+        self.send_pass(hub, &passes.repo, &pass).await?;
+        Ok(true)
+    }
+}
+
+/// Whether passes start, and where each repository stands.
+pub(super) async fn check(hub: &dyn Hub, rules: Option<&Rules>) -> Check {
+    const NAME: &str = "triage";
+    let Some(rules) = rules else {
+        return Check::warn(NAME, "no readable rules", "check doc.rules.rules");
+    };
+    let Triage {
+        repos,
+        new_issues,
+        schedule,
+    } = &rules.triage;
+    if repos.is_empty() {
+        return Check::ok(NAME, "off: the rules name no repository for it");
+    }
+    let to = match seat(rules) {
+        Ok(to) => to,
+        Err(why) => {
+            return Check::warn(
+                NAME,
+                format!("no pass starts: {why}"),
+                format!("give one control seat of the rules the role {ROLE}"),
+            );
+        }
+    };
+    let mut said = format!("to {to}, at each tick of {schedule} and after {new_issues} new issues");
+    for repo in repos {
+        let Ok((passes, _)) = Passes::read(hub, repo).await else {
+            return Check::warn(
+                NAME,
+                format!("the triage document of {repo} cannot be read"),
+                "check the hub and the coordinator's documents",
+            );
+        };
+        said += &format!("; {repo}: {} new", passes.opened.len());
+        if let Some(pass) = passes.pass {
+            said += &match pass.ended {
+                Some(end) => format!(", last pass {} at {}", end.how, end.at),
+                None => format!(", {} is under way since {}", pass.note, pass.at),
+            };
+        }
+    }
+    Check::ok(NAME, said)
+}

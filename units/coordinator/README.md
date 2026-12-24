@@ -306,6 +306,41 @@ The service in it is the release build. The tests are built in Cargo's test
 profile, as the gate builds them, so that v3's tester and the gate see the same
 failures (hgl-ai#3833).
 
+## Triage passes
+
+The coordinator starts each pass of the triage seat over the open issues of one
+repository (#4061, #4553; `src/dispatch/triage.rs`). It sends `note.triage` to the
+one control seat of the rules with the role `triage`. A pass is no task: it binds no
+worker, takes no place of N, and has no row and no decision.
+
+`doc.rules` `triage` names the repositories (`repos`), the count (`new_issues`, 10)
+and the schedule (`schedule`, `triage`). It is read at each event. With no
+repository there nothing starts and nothing is counted. A pass starts
+
+- at an `evt.scheduler.tick` of that schedule, one for each repository. A tick
+  after its `not_after` is dropped; or
+- once `new_issues` issues that were opened since the last pass are still open. An
+  issue is new if the coordinator has heard of no earlier opening or closure of it,
+  since the forge states an issue that is opened again as `issue-opened` too. One
+  that the forge made before the last pass's `since` is not new either.
+
+One pass of a repository runs at a time. It ends when a turn that names its note
+ends or fails (`evt.bridge.turn`), or when the note is dropped (`evt.bridge.note`). A
+note that is moved still waits. Issues that are opened meanwhile count for the next
+pass, and if there are enough, the end of this one starts it. A tick meanwhile
+starts nothing and is not kept. A pass that failed is not tried again: the next
+cause starts another.
+
+`doc.coordinator.triage.<repo>` holds the last pass and the issues that count. It is
+written before the note goes out. The note's ID is made from the ID of the event that
+started the pass and the repository, so a redelivery sends the same note once, also
+if the rules have changed since.
+
+The health check `triage` shows the seat, the figures and each repository's pass. It
+warns if no seat or more than one has the role: then nothing is sent, and what
+was counted is kept. If a pass does not end, `hgl-ai bridge override drop NOTE`
+ends it.
+
 ## The state of each account
 
 `doc.coordinator.accounts` says for each account of the rules, and each model

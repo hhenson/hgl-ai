@@ -1,0 +1,438 @@
+//! Triage passes (#4553): each day by the scheduler's tick, which these tests
+//! play, and after enough new issues.
+use super::*;
+use hgl_ai_kit::{Level, clock::utc_stamp};
+
+const DOC: &str = "doc.coordinator.triage.demo";
+const INBOX: &str = "note.control.triage";
+
+fn given(path: &str, id: &str) -> Message {
+    let input = example(&format!("{path}.json"));
+    let bytes = serde_json::to_vec(&input).unwrap();
+    let mut m = Message::decode(&bytes, Place::new("EVT", 0)).unwrap();
+    m.env.id = id.into();
+    m
+}
+
+/// The hub goes away just before a note.
+struct Away;
+#[async_trait::async_trait]
+impl Notes for Away {
+    async fn send(&self, _: &dyn Hub, _: &hgl_ai_kit::Seat, _: Draft) -> anyhow::Result<u64> {
+        anyhow::bail!("the hub is away")
+    }
+}
+
+/// Handle the event with this write cut.
+async fn cut(r: &Rig, point: &str, m: &Message) {
+    let mut d = dispatch();
+    if point == INBOX {
+        d.notes = Arc::new(Away);
+    } else {
+        r.p.hub.cut(point, 0);
+    }
+    let cut = d.handle(&r.ctx, m).await;
+    assert!(matches!(cut, Handled::Stuck(_)), "{point} {cut:?}");
+}
+
+struct Rig {
+    p: Player,
+    unit: UnitToml,
+    ctx: Ctx,
+}
+
+impl Rig {
+    /// Three new issues of `demo` start a pass.
+    async fn new() -> Self {
+        Self::with(json!({"repos":["demo"],"new_issues":3})).await
+    }
+
+    async fn with(triage: Value) -> Self {
+        let (p, unit, ctx, _) = setup().await;
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["triage"] = triage;
+            let seats = r["seat"].as_array_mut().unwrap();
+            let mut seat = seats[0].clone();
+            seat["name"] = json!("triage");
+            seat["role"] = json!("triage");
+            seats.push(seat);
+        })
+        .await;
+        Self { p, unit, ctx }
+    }
+
+    async fn rules(&self, edit: impl FnOnce(&mut Value)) {
+        revise(&self.p, "rules", "doc.rules.rules", edit).await;
+    }
+
+    /// Give a new event to a coordinator that has just started. Each comes a
+    /// minute after the one before.
+    async fn play(&self, m: &mut Message) {
+        self.p.clock.advance(chrono::Duration::minutes(1));
+        m.env.time = self.ctx.hub.clock().now();
+        inject(&self.p, m);
+        self.again(m).await;
+    }
+
+    async fn again(&self, m: &Message) {
+        let done = dispatch().handle(&self.ctx, m).await;
+        assert_eq!(done, Handled::Done, "{} {}", m.env.kind, m.env.id);
+    }
+
+    async fn open(&self, number: u64) -> Message {
+        let mut m = self.issue("demo", number, "issue-opened");
+        self.play(&mut m).await;
+        m
+    }
+
+    async fn close(&self, number: u64) {
+        self.play(&mut self.issue("demo", number, "issue-closed"))
+            .await;
+    }
+
+    fn issue(&self, repo: &str, number: u64, kind: &str) -> Message {
+        let id = format!("{kind}-{repo}-{number}-{}", self.p.hub.stored().len());
+        let mut m = given("forge/evt.forge.issue.v1.examples/ok/opened", &id);
+        m.env.about.as_mut().unwrap().repo = Some(repo.into());
+        m.body = json!({"kind":kind,"number":number});
+        let now = self.ctx.hub.clock().now().format("%FT%TZ").to_string();
+        let at = if kind == "issue-closed" {
+            "closed_at"
+        } else {
+            "at"
+        };
+        m.body[at] = json!(now);
+        m
+    }
+
+    fn tick(&self, id: &str) -> Message {
+        let mut m = given("scheduler/evt.scheduler.tick.v1.examples/ok/slot", id);
+        let now = self.ctx.hub.clock().now();
+        m.body["schedule"] = json!("triage");
+        m.body["due"] = json!(utc_stamp(now));
+        m.body["not_after"] = json!(utc_stamp(now + chrono::Duration::hours(1)));
+        m
+    }
+
+    /// The end of the turn that had this note.
+    async fn end(&self, note: &Message, outcome: &str) -> Message {
+        let id = format!("end-{}", note.env.id);
+        let mut m = given("bridge/evt.bridge.turn.v2.examples/ok/ended", &id);
+        m.env.about = None;
+        m.body = example("bridge/doc.bridge.seat.v2.examples/ok/control-distil-end.json")["turns"]
+            [0]["body"]
+            .clone();
+        m.body["seat"]["name"] = json!("triage");
+        m.body["role"] = json!("triage");
+        m.body["notes"] = json!([{"id":note.env.id,"kind":"triage"}]);
+        m.body["outcome"] = json!(outcome);
+        if outcome == "failed" {
+            m.body["phase"] = json!("failed");
+            m.body["ending"] = json!({"kind":"crashed","exit":1});
+        }
+        self.play(&mut m).await;
+        m
+    }
+
+    fn notes(&self) -> Vec<Message> {
+        let sent = self.p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+        sent.filter(|m| m.env.kind == "note.triage").collect()
+    }
+
+    async fn doc(&self) -> Value {
+        let doc = self.ctx.hub.doc_get(DOC).await.unwrap();
+        doc.map_or(Value::Null, |d| d.value)
+    }
+
+    async fn shown(&self) -> (Level, String) {
+        let mut checks = dispatch().checks(&self.ctx).await;
+        checks.retain(|c| c.name == "triage");
+        let check = checks.pop().unwrap();
+        (check.level, check.detail)
+    }
+
+    fn published(&mut self) {
+        let found = self.p.check_published(&self.unit);
+        assert_eq!(found, Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn a_tick_starts_one_pass_for_each_repository() {
+    let mut r = Rig::with(json!({"repos":["demo","other"]})).await;
+    let mut tick = r.tick("tick-1");
+    r.play(&mut tick).await;
+    let notes = r.notes();
+    assert_eq!(notes.len(), 2);
+    assert_ne!(notes[0].env.id, notes[1].env.id);
+    for (note, repo) in notes.iter().zip(["demo", "other"]) {
+        let about = note.env.about.as_ref().unwrap();
+        assert_eq!((about.repo.as_deref(), about.issue), (Some(repo), None));
+        assert_eq!(note.env.to.as_deref(), Some("triage"));
+        assert_eq!(note.body, json!({"cause":"daily"}));
+    }
+    let doc = r.doc().await;
+    assert_eq!(doc["pass"]["place"], tick.place.seq);
+    // A pass is no task.
+    let rows = r.ctx.hub.doc_keys("doc.coordinator.task.").await.unwrap();
+    assert!(rows.is_empty());
+    let pool = r.ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
+    assert!(pool.is_none());
+
+    // The same tick again, during the pass and after it, starts nothing.
+    r.again(&tick).await;
+    r.end(&notes[0], "clean").await;
+    r.again(&tick).await;
+    assert_eq!(r.notes().len(), 2);
+    assert_eq!(r.doc().await["pass"]["ended"]["how"], "done");
+
+    // The next day only the one that has ended gets another.
+    let since = r.doc().await["pass"]["at"].clone();
+    r.play(&mut r.tick("tick-2")).await;
+    let notes = r.notes();
+    assert_eq!(notes.len(), 3);
+    assert_eq!(
+        notes[2].body,
+        json!({"cause":"daily","since":since,"opened":0})
+    );
+    r.published();
+}
+
+#[tokio::test]
+async fn a_late_tick_and_one_of_another_schedule_start_nothing() {
+    let r = Rig::with(json!({"repos":["demo"],"schedule":"morning"})).await;
+    r.play(&mut r.tick("tick-other")).await;
+    let mut late = r.tick("tick-late");
+    late.body["schedule"] = json!("morning");
+    r.p.clock.advance(chrono::Duration::hours(2));
+    r.play(&mut late).await;
+    assert!(r.notes().is_empty());
+    let mut tick = r.tick("tick-good");
+    tick.body["schedule"] = json!("morning");
+    r.play(&mut tick).await;
+    assert_eq!(r.notes().len(), 1);
+}
+
+#[tokio::test]
+async fn enough_new_issues_start_a_pass_without_the_closed_and_the_reopened() {
+    let mut r = Rig::new().await;
+    r.open(1).await;
+    r.open(2).await;
+    // One is closed, and is no new issue when it is opened again.
+    r.close(2).await;
+    r.open(2).await;
+    // Neither is one that was closed before anything was counted.
+    r.close(3).await;
+    r.open(3).await;
+    // Another repository has no part in it.
+    r.play(&mut r.issue("other", 9, "issue-opened")).await;
+    let second = r.open(4).await;
+    r.again(&second).await;
+    assert!(r.notes().is_empty());
+    assert_eq!(r.doc().await["opened"], json!([1, 4]));
+    let third = r.open(5).await;
+    let notes = r.notes();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].body, json!({"cause":"new-issues","opened":3}));
+    let doc = r.doc().await;
+    assert_eq!(doc["opened"], json!([]));
+    assert_eq!(doc["pass"]["place"], third.place.seq);
+    // None of them counts again.
+    r.again(&second).await;
+    r.again(&third).await;
+    assert_eq!(r.doc().await, doc);
+    assert_eq!(r.notes().len(), 1);
+    r.published();
+}
+
+#[tokio::test]
+async fn an_old_issue_that_is_first_heard_of_when_reopened_is_not_new() {
+    let r = Rig::new().await;
+    r.play(&mut r.tick("tick-1")).await;
+    r.end(&r.notes()[0], "clean").await;
+    r.play(&mut r.tick("tick-2")).await;
+    r.end(&r.notes()[1], "clean").await;
+    let mut old = r.issue("demo", 1, "issue-opened");
+    old.body["at"] = json!("2026-01-02T03:04:05Z");
+    r.play(&mut old).await;
+    r.open(2).await;
+    assert_eq!(r.doc().await["opened"], json!([2]));
+}
+
+#[tokio::test]
+async fn what_comes_during_a_pass_counts_for_the_next() {
+    for (outcome, how) in [("clean", "done"), ("failed", "failed")] {
+        let mut r = Rig::new().await;
+        r.play(&mut r.tick("tick-1")).await;
+        let first = r.notes().remove(0);
+        for number in 1..=4 {
+            r.open(number).await;
+        }
+        r.play(&mut r.tick("tick-2")).await;
+        assert_eq!(r.notes().len(), 1);
+        let doc = r.doc().await;
+        assert_eq!(doc["opened"], json!([1, 2, 3, 4]));
+        // The count was reached meanwhile, so the end starts the next.
+        let end = r.end(&first, outcome).await;
+        r.again(&end).await;
+        let notes = r.notes();
+        assert_eq!(notes.len(), 2);
+        assert_eq!(
+            notes[1].body,
+            json!({"cause":"new-issues","since":doc["pass"]["at"],"opened":4})
+        );
+        // A failed one is not tried again by itself.
+        r.end(&notes[1], outcome).await;
+        assert_eq!(r.notes().len(), 2);
+        assert_eq!(r.doc().await["pass"]["ended"]["how"], how);
+        r.play(&mut r.tick("tick-3")).await;
+        assert_eq!(r.notes().len(), 3);
+        r.published();
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_note_ends_the_pass_and_a_moved_one_does_not() {
+    let r = Rig::new().await;
+    r.play(&mut r.tick("tick-1")).await;
+    let note = r.notes().remove(0);
+    let seat = json!({"kind":"control","name":"triage"});
+    let mut moved = given("bridge/evt.bridge.note.v1.examples/ok/ended-move", "moved");
+    moved.env.about = None;
+    moved.body = json!({"note":note.env.id,"kind":"note.triage","sender":"coordinator",
+        "seat":seat,"state":"ended","end":"move",
+        "moved_to":{"kind":"control","name":"controller"}});
+    r.play(&mut moved).await;
+    assert!(r.doc().await["pass"].get("ended").is_none());
+    let mut dropped = moved.clone();
+    dropped.env.id = "dropped".into();
+    dropped.body = json!({"note":note.env.id,"seat":seat,"state":"ended","end":"drop",
+        "reason":"it stands still"});
+    r.play(&mut dropped).await;
+    assert_eq!(r.doc().await["pass"]["ended"]["how"], "dropped");
+    r.play(&mut r.tick("tick-2")).await;
+    assert_eq!(r.notes().len(), 2);
+}
+
+#[tokio::test]
+async fn a_restart_at_each_write_sends_the_note_once() {
+    for (point, by_count) in [(DOC, false), (INBOX, false), (DOC, true), (INBOX, true)] {
+        let mut r = Rig::with(json!({"repos":["demo"],"new_issues":1})).await;
+        let mut m = if by_count {
+            r.issue("demo", 1, "issue-opened")
+        } else {
+            r.tick("tick-1")
+        };
+        inject(&r.p, &mut m);
+        cut(&r, point, &m).await;
+        assert!(r.notes().is_empty());
+        // The pass that was saved goes out whatever the rules say by now.
+        if point == INBOX {
+            r.rules(|rules| rules["triage"]["repos"] = json!([])).await;
+        }
+        r.again(&m).await;
+        r.again(&m).await;
+        let sent = r.p.hub.sent_calls();
+        let sent: Vec<_> = sent.iter().filter(|(to, _)| to == INBOX).collect();
+        assert_eq!(r.notes().len(), 1, "{point}");
+        // Counted before the hub drops a repeated ID.
+        assert_eq!(sent.len(), 1, "{point}");
+        assert_eq!(r.doc().await["pass"]["note"], r.notes()[0].env.id);
+        r.published();
+    }
+}
+
+#[tokio::test]
+async fn a_restart_at_the_end_of_a_pass_loses_neither_the_end_nor_the_next() {
+    for point in [DOC, INBOX] {
+        let r = Rig::with(json!({"repos":["demo"],"new_issues":1})).await;
+        r.play(&mut r.tick("tick-1")).await;
+        r.open(1).await;
+        let first = r.notes().remove(0);
+        let mut end = given("bridge/evt.bridge.note.v1.examples/ok/ended-move", "drop");
+        end.env.about = None;
+        end.body = json!({"note":first.env.id,"seat":{"kind":"control","name":"triage"},
+            "state":"ended","end":"drop","reason":"it stands still"});
+        inject(&r.p, &mut end);
+        cut(&r, point, &end).await;
+        r.again(&end).await;
+        r.again(&end).await;
+        let notes = r.notes();
+        assert_eq!(notes.len(), 2, "{point}");
+        assert_eq!(notes[1].body["cause"], "new-issues");
+        assert!(r.doc().await["pass"].get("ended").is_none());
+    }
+}
+
+#[tokio::test]
+async fn without_the_section_or_a_repository_nothing_is_sent_or_kept() {
+    for triage in [None, Some(json!({})), Some(json!({"repos":[]}))] {
+        let r = Rig::new().await;
+        r.rules(|rules| match triage {
+            Some(triage) => rules["triage"] = triage,
+            None => {
+                rules.as_object_mut().unwrap().remove("triage");
+            }
+        })
+        .await;
+        for number in 1..=11 {
+            r.open(number).await;
+        }
+        r.play(&mut r.tick("tick-1")).await;
+        assert!(r.notes().is_empty());
+        assert!(r.doc().await.is_null());
+        let (level, detail) = r.shown().await;
+        assert_eq!(level, Level::Ok);
+        assert!(detail.starts_with("off"), "{detail}");
+    }
+}
+
+#[tokio::test]
+async fn no_seat_or_two_send_nothing_and_the_health_check_says_why() {
+    for (seats, why) in [(0, "no control seat"), (2, "2 control seats")] {
+        let r = Rig::new().await;
+        r.rules(|rules| {
+            let all = rules["seat"].as_array_mut().unwrap();
+            let mut own = all.pop().unwrap();
+            for i in 0..seats {
+                own["name"] = json!(format!("triage-{i}"));
+                all.push(own.clone());
+            }
+        })
+        .await;
+        r.play(&mut r.tick("tick-1")).await;
+        for number in 1..=3 {
+            r.open(number).await;
+        }
+        assert!(r.notes().is_empty());
+        let (level, detail) = r.shown().await;
+        assert_eq!(level, Level::Warn);
+        assert!(detail.contains(why), "{detail}");
+        // What was counted is kept until there is one.
+        r.rules(|rules| {
+            let all = rules["seat"].as_array_mut().unwrap();
+            all.retain(|s| s["role"] != "triage");
+            let mut own = all[0].clone();
+            own["name"] = json!("triage");
+            own["role"] = json!("triage");
+            all.push(own);
+        })
+        .await;
+        r.open(4).await;
+        assert_eq!(r.notes()[0].body["opened"], 4);
+        let (level, detail) = r.shown().await;
+        assert_eq!(level, Level::Ok);
+        assert!(detail.contains("is under way since"), "{detail}");
+    }
+}
+
+#[tokio::test]
+async fn another_figure_holds_from_the_next_event() {
+    let r = Rig::new().await;
+    r.open(1).await;
+    r.rules(|rules| rules["triage"]["new_issues"] = json!(2))
+        .await;
+    assert!(r.notes().is_empty());
+    r.open(2).await;
+    assert_eq!(r.notes()[0].body["opened"], 2);
+}

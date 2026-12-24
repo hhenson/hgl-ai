@@ -70,9 +70,31 @@ pub struct Rules {
     pub usage_dispatch: Policy,
     /// By repository, the labels that its tasks start by.
     pub start_labels: BTreeMap<String, Vec<String>>,
+    pub triage: Triage,
     /// Absent, or not readable: no reviewer of a writer's family counts.
     #[serde(deserialize_with = "review_rows")]
     pub review: Option<review_policy::Policy>,
+}
+
+/// When the triage seat goes through a repository's open issues.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct Triage {
+    /// None: no pass starts.
+    pub repos: BTreeSet<String>,
+    pub new_issues: usize,
+    pub schedule: String,
+}
+
+/// The contract's values for what the rules leave out.
+impl Default for Triage {
+    fn default() -> Self {
+        Self {
+            repos: BTreeSet::new(),
+            new_issues: 10,
+            schedule: "triage".into(),
+        }
+    }
 }
 
 /// The limits of the rules that the coordinator itself keeps.
