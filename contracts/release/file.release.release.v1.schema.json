@@ -178,7 +178,7 @@
             "type": "object",
             "properties": {
               "every_days": {
-                "description": "Once this many days have passed since the last release.",
+                "description": "Once this many days have passed since the last release, or since the last run ended as `declined` or `withdrawn` where that is later. `prepare` by the operator does not wait for it.",
                 "type": "integer",
                 "minimum": 1
               },
