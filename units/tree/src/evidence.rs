@@ -8,6 +8,8 @@ use std::io::{Read as _, Write as _};
 /// The most that is copied of one file, and of one place.
 const FILE_BYTES: u64 = 10 << 20;
 const PLACE_BYTES: u64 = 50 << 20;
+/// The most that their names take in the removal's record, which must stay readable.
+const NAMES_BYTES: usize = 4 << 20;
 
 /// The farm's own files directly in a tree.
 const TREE_RECORDS: [&str; 8] = [
@@ -51,6 +53,13 @@ impl Trees {
         // The forge is asked only where something is at stake. Without its answer, keep.
         if found.is_empty() || self.landed(clone, &p.repo, work).unwrap_or(false) {
             return Ok(None);
+        }
+        let names: usize = found.iter().map(|path| name_bytes(p, path)).sum();
+        if names > NAMES_BYTES {
+            return Err(TreeError::Invalid(format!(
+                "{} files beside the checkouts are too many to list",
+                found.len()
+            )));
         }
         found.sort();
         let salvage = self.layout.salvage_dir();
@@ -99,6 +108,12 @@ impl Trees {
             .run(clone, ["rev-list", "--first-parent", &main, "--"])?;
         Ok(!line.lines().any(|own| work.iter().any(|w| w == own)))
     }
+}
+
+/// What the name of `path` takes in a record: a control character takes six bytes.
+fn name_bytes(p: &Place, path: &Path) -> usize {
+    let name = path.strip_prefix(&p.root).unwrap_or(path);
+    json!(name.to_string_lossy()).to_string().len() + 1
 }
 
 /// Copy a regular file of at most `limit` bytes. `None` when it is another kind of file,

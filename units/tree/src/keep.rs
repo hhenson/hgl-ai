@@ -212,7 +212,7 @@ impl Trees {
                 let files;
                 (saved, files, old) = self.saved_before(p)?;
                 let copies = [&path, &p.mark()].into_iter().find_map(|path| {
-                    let journal: Value = serde_json::from_str(&read_regular(path).ok()?).ok()?;
+                    let journal: Value = serde_json::from_str(&read_record(path).ok()?).ok()?;
                     let ours = journal["result"]["key"] == p.key && journal["superseded"] != true;
                     let copies = &journal["result"]["kept"];
                     (ours && copies.is_object()).then(|| copies.clone())
@@ -264,7 +264,7 @@ impl Trees {
         // What is there, but not as it was written.
         let mut damaged = Vec::new();
         for path in [p.journal_path(&p.retired()), p.mark()] {
-            let text = read_regular(&path).unwrap_or_default();
+            let text = read_record(&path).unwrap_or_default();
             let journal: Value = serde_json::from_str(&text).unwrap_or_default();
             if journal["result"]["key"] != p.key || journal["superseded"] == true {
                 continue;

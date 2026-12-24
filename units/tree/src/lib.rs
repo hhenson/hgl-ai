@@ -2096,6 +2096,23 @@ pub(crate) fn read_regular(p: &Path) -> std::io::Result<String> {
     Ok(text)
 }
 
+/// The most that a record of a place holds. A removal bounds what it lists far below that,
+/// so the openings of a task never fill it.
+pub(crate) const RECORD_BYTES: u64 = 64 << 20;
+
+/// [`read_regular`] for a record of a place, which names saved work: whole or an error.
+pub(crate) fn read_record(p: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    open_regular(p)?
+        .take(RECORD_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > RECORD_BYTES {
+        return Err(std::io::Error::other("larger than any record of tree"));
+    }
+    Ok(text)
+}
+
 /// Open a regular file, and never wait for one that is none.
 fn open_regular(p: &Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();

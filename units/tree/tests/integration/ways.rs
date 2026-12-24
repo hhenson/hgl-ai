@@ -432,6 +432,89 @@ fn a_staged_patch_of_an_earlier_life_still_counts() {
     f.ok(&REOPEN, Value::Null);
 }
 
+/// Links beside the checkout, which a removal names and does not copy. Each name takes about
+/// 1.4 KB in a record.
+fn many_links(tree: &Path, count: usize) {
+    for n in 0..count {
+        let name = format!("{n:04}{}", "\u{1}".repeat(236));
+        std::os::unix::fs::symlink("nowhere", tree.join(name)).unwrap();
+    }
+}
+
+/// The record of a removal can be long. Each of its references outlives the removal and the
+/// later lives, whose removals have long lists too.
+#[test]
+fn a_long_record_loses_no_saved_work() {
+    let f = Fixture::new();
+    let tree = dir(&f.ok(&["make"], make()));
+    let src = tree.join("src");
+    fs::write(src.join("base"), "staged only").unwrap();
+    f.git.run(&src, ["add", "base"]).unwrap();
+    f.git
+        .run(&src, ["restore", "--source=HEAD", "--worktree", "base"])
+        .unwrap();
+    fs::write(tree.join("measured.txt"), "42 ms").unwrap();
+    many_links(&tree, 800);
+    f.free(KEY, turn("impl"));
+    let gone = f.ok(&SALVAGE, Value::Null);
+    let path = f.root.join("work/.tasks/.removed-demo#12");
+    assert!(fs::metadata(&path).unwrap().len() > 1 << 20);
+    assert_eq!(gone["kept"]["files"], json!(["demo#12/measured.txt"]));
+    assert_eq!(gone["kept"]["left"].as_array().unwrap().len(), 800);
+    assert!(gone.get("rest").is_none(), "the place was kept");
+    let patch = Path::new(gone["salvage"].as_str().unwrap());
+    let text = fs::read_to_string(patch).unwrap();
+    let mut lines = text.lines();
+    let staged = lines.find_map(|line| line.strip_prefix("# staged patch: "));
+    let staged = Path::new(staged.unwrap());
+    fs::remove_file(patch).unwrap();
+
+    let mut tree = goes_on(&f, 70);
+    for life in [71, 72] {
+        fs::write(tree.join("measured.txt"), "43 ms").unwrap();
+        many_links(&tree, 800);
+        f.free(KEY, turn("impl"));
+        let gone = f.ok(&["remove", KEY], Value::Null);
+        assert_eq!(gone["kept"]["left"].as_array().unwrap().len(), 800);
+        tree = dir(&f.ok(&["make"], of(life)));
+    }
+    f.free(KEY, turn("impl"));
+    f.ok(&["remove", KEY], Value::Null);
+    // The history names each directory of copies, and not every file again.
+    let mark = fs::read(&path).unwrap();
+    assert!(mark.len() < 1 << 20);
+    let mark: Value = serde_json::from_slice(&mark).unwrap();
+    let opened = mark["opened"].as_array().unwrap();
+    assert_eq!(opened.len(), 3);
+    for record in opened {
+        let copies = record["after"]["result"]["kept"].as_object().unwrap();
+        assert_eq!(copies.len(), 1);
+        let copies = Path::new(copies["dir"].as_str().unwrap());
+        assert!(copies.join("demo#12/measured.txt").is_file());
+    }
+    let name = staged.file_name().unwrap().to_str().unwrap();
+    let left = format!("unsaved work in salvage/{name}");
+    stalled(&f, &REOPEN, Value::Null, &left);
+    fs::remove_file(staged).unwrap();
+    f.ok(&REOPEN, Value::Null);
+}
+
+/// More names than a record takes: nothing is removed before the operator has the place kept
+/// whole.
+#[test]
+fn a_place_with_too_many_files_to_list() {
+    let f = Fixture::new();
+    let tree = dir(&f.ok(&["make"], make()));
+    many_links(&tree, 3000);
+    f.free(KEY, turn("impl"));
+    stalled(&f, &["remove", KEY], Value::Null, REMOVE);
+    assert!(tree.join("src/README").is_file());
+    let saved = kept(&f, KEY).join("demo#12");
+    // Beside them are `src` and the records.
+    assert!(fs::read_dir(saved).unwrap().count() > 3000);
+    goes_on(&f, 70);
+}
+
 /// The first request of the next life can be for a copy.
 #[test]
 fn a_copy_finishes_a_removal_that_was_cut_short() {

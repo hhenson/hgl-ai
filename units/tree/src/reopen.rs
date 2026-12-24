@@ -36,7 +36,7 @@ fn there(path: &Path) -> bool {
 }
 
 fn read(path: &Path) -> Result<Option<Value>> {
-    match read_regular(path) {
+    match read_record(path) {
         Ok(text) => serde_json::from_str(&text)
             .map(Some)
             .map_err(|_| invalid("invalid record of a place")),
@@ -202,7 +202,12 @@ impl Place {
         let mark = read(&self.mark())?.unwrap_or_default();
         // As the mark has them: each alone can name what is left, and a reopening completes
         // a record without `saved`, as from an earlier version.
-        why["after"] = json!({"life":now.life,"result":mark["result"],"old":mark["old"],
+        let mut result = mark["result"].clone();
+        if let Some(copies) = result.get_mut("kept").and_then(Value::as_object_mut) {
+            // The directory shows its files. The list can be long, and each life adds one.
+            copies.retain(|name, _| name == "dir");
+        }
+        why["after"] = json!({"life":now.life,"result":result,"old":mark["old"],
             "saved":mark["saved"],"files":mark["files"],"kept":mark["kept"]});
         now.life = life.unwrap_or(now.life);
         now.unknown = false;

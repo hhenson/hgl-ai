@@ -128,7 +128,7 @@ impl Trees {
         let mark = p.mark();
         // The mark of an earlier removal never stands in for this one's journal.
         if p.task.is_some()
-            && let Ok(text) = read_regular(&mark)
+            && let Ok(text) = read_record(&mark)
             && let Ok(mut old) = serde_json::from_str::<Value>(&text)
             && old.is_object()
         {
@@ -350,7 +350,7 @@ impl Trees {
             p.mark()
         };
         let journal: Value =
-            serde_json::from_str(&read_regular(&path).map_err(|e| TreeError::io(&path, e))?)
+            serde_json::from_str(&read_record(&path).map_err(|e| TreeError::io(&path, e))?)
                 .map_err(|_| invalid("invalid removal journal"))?;
         if journal["result"]["key"] != p.key {
             return Err(invalid("removal journal names another place"));

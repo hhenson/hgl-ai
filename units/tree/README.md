@@ -110,7 +110,8 @@ Files directly in the place, or directly in a task, test or debug tree beside
 the task's work landed, that is, `main` on the forge has both the commit that
 the task's tree stands at and its local branch as merged commits. Without an answer from the forge they are copied. The result's `kept`
 has the directory `dir`, the copied `files`, and those `left`: a file over
-10 MiB or past 50 MiB for the place, a link, or one that cannot be read. `kept`
+10 MiB or past 50 MiB for the place, a link, or one that cannot be read. Names of
+more than 4 MiB stop the removal, and `--salvage` keeps the place whole. `kept`
 is absent if there was no such file or the work landed. Everything else outside
 Git is lost with the place: files that are `left`, `tmp`, `build`, other
 directories and the gate tree. The removal of a legacy tree copies none.

@@ -159,6 +159,14 @@ pub(crate) fn publish(path: &Path, v: &impl Serialize) -> Result<()> {
         path: path.into(),
         source,
     })?;
+    let bytes = tmp
+        .as_file()
+        .metadata()
+        .map_err(|e| TreeError::io(path, e))?;
+    if bytes.len() > RECORD_BYTES {
+        // Nothing could read it back.
+        return Err(invalid("a record of the place is too large"));
+    }
     tmp.persist(path)
         .map_err(|e| TreeError::io(path, e.error))?;
     Ok(())
