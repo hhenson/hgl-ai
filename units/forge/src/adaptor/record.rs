@@ -103,6 +103,9 @@ struct Record {
     activity_length: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     activity_first: Option<String>,
+    // Of a comment's creation: the digest of its whole text, before any cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
     kind: String,
     id: String,
     about: About,
@@ -198,6 +201,7 @@ async fn draft(
             about.head = Some(head);
         }
     }
+    let mut whole = None;
     match &event.forge {
         IssueOpened { .. } | IssueEdited { .. } => {
             details(&mut body, issue, matches!(event.forge, IssueEdited { .. }));
@@ -207,11 +211,14 @@ async fn draft(
         }
         IssueLabelled { .. } => labels(&mut body, issue, true)?,
         PullRequestLabelled { .. } => labels(&mut body, &payload["pull_request"], false)?,
-        CommentCreated { .. } | CommentEdited { .. } => details(
-            &mut body,
-            event.comment.as_ref().unwrap_or(&payload["comment"]),
-            matches!(event.forge, CommentEdited { .. }),
-        ),
+        CommentCreated { .. } | CommentEdited { .. } => {
+            let row = event.comment.as_ref().unwrap_or(&payload["comment"]);
+            let edited = matches!(event.forge, CommentEdited { .. });
+            details(&mut body, row, edited);
+            if !edited {
+                whole = row["body"].as_str().map(|text| digest(&text));
+            }
+        }
         Review { .. } => {
             if let Some(row) = event.review {
                 details(&mut body, &row, false);
@@ -323,6 +330,7 @@ async fn draft(
         anchor,
         activity_length: None,
         activity_first: None,
+        text: whole,
         body,
         about,
         id: format!("forge-{id}"),
@@ -370,8 +378,7 @@ pub(super) async fn superseded(
 
 // Whether this is an edit that a read assumes of a comment whose two times are
 // equal, and no published text differs from it. After a published edit the
-// cursor decides. Before one, the text is compared with the creation's event.
-// Once EVT no longer holds that event, nothing shows an edit.
+// cursor decides. Before one, the creation's receipt has the digest of its text.
 async fn unedited(
     hub: &dyn Hub,
     repo: &ForgejoForge,
@@ -395,14 +402,22 @@ async fn unedited(
         .into_event(&event.repo, event.pr, None)
         .map_err(|_| BAD)?;
     made.comment = Some(row.clone());
-    let mut made = draft(hub, repo, made, payload, None).await?;
+    let made = draft(hub, repo, made, payload, None).await?;
     let edit = state_key(&made.about, &format!("edit-{comment}"));
     if hub.doc_get(&edit).await.map_err(lookup_error)?.is_some() {
         return Ok(false);
     }
     // Without a receipt the creation is in this batch, with the text of now.
     let receipt = hub.doc_get(&made.receipt()).await.map_err(lookup_error)?;
-    let Some(seq) = receipt.and_then(|doc| doc.value.as_u64()) else {
+    let Some(receipt) = receipt.map(|doc| doc.value) else {
+        return Ok(true);
+    };
+    if let Some(text) = receipt["text"].as_str() {
+        return Ok(made.text.as_deref() == Some(text));
+    }
+    // One from before #4633 has the place alone. Once EVT no longer holds that
+    // event, nothing shows an edit.
+    let Some(seq) = receipt.as_u64() else {
         return Ok(true);
     };
     let place = Place::new(EVENTS, seq);
@@ -411,10 +426,20 @@ async fn unedited(
     let Some(told) = told.filter(|told| told.env.id == made.id) else {
         return Ok(true);
     };
-    // Cut as the published one was.
-    made.fit(hub)?;
-    let same = |field: &str| told.body.get(field) == made.body.get(field);
-    Ok(["body", "cut", "wire_cut"].into_iter().all(same))
+    let Some(text) = row["body"].as_str() else {
+        return Ok(true);
+    };
+    // As it was cut then: another author's name can leave another room now.
+    let (told, cut) = (&told.body, &told.body["wire_cut"]);
+    let (prefix, bytes) = match cut["prefix"].as_str() {
+        Some(prefix) => (prefix, cut["original_bytes"].as_u64()),
+        None => (
+            told["body"].as_str().unwrap_or_default(),
+            told["cut"].as_u64(),
+        ),
+    };
+    let bytes = bytes.unwrap_or(prefix.len() as u64);
+    Ok(text.len() as u64 == bytes && text.starts_with(prefix))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -523,6 +548,7 @@ pub(super) fn check_binding(
         anchor: None,
         activity_length: None,
         activity_first: None,
+        text: None,
         kind: "evt.forge.pr".into(),
         id: format!("forge-{}", digest(&head)),
         about: About {
@@ -795,7 +821,11 @@ impl Record {
                 let sent = hub.publish(self.message()).await;
                 sent.map_err(|_| UNAVAILABLE)?.place.seq
             };
-            hub.doc_create(&key, json!(seq))
+            let receipt = match &self.text {
+                Some(text) => json!({"seq":seq,"text":text}),
+                None => json!(seq),
+            };
+            hub.doc_create(&key, receipt)
                 .await
                 .map_err(|_| UNAVAILABLE)?;
         }

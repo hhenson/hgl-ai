@@ -922,11 +922,70 @@ async fn a_key_that_reads_as_the_marker_of_another_is_a_write_of_its_own() {
             assert_eq!(value["outcome"], "posted");
             assert_eq!(rig.writes().len(), n + 1, "{key}");
         }
-        // The key that was masked keeps the marker that it had.
+        // Neither has the line that both had before.
         let line = format!("<!-- hgl-ai-key:{named} -->");
-        let own = |row: &&Value| row["body"].as_str().unwrap().contains(&line);
-        let found = rig.board(|b| b.comments[&12].iter().filter(own).count());
-        assert_eq!(found, 1);
+        let own = |row: &Value| row["body"].as_str().unwrap().contains(&line);
+        assert!(!rig.board(|b| b.comments[&12].iter().any(own)));
+    }
+}
+
+impl Rig {
+    /// Issue 12 has this comment of the adaptor from before #4633.
+    fn old_comment(&self, text: &str, line: &str) {
+        let row = json!({"id":50,"user":{"id":WRITER},"created_at":FIRST,
+            "body":format!("{text}\n\n<!-- hgl-ai-key:{line} -->\n")});
+        self.board(|b| b.comments.entry(12).or_default().push(row));
+    }
+
+    /// The document of a write from before #4633 that went out and got no answer.
+    async fn old_document(&self, sender: &str, body: &Value) {
+        let now = self.clock.now();
+        let key = &body["key"];
+        let bound = crate::fact::digest(&(sender, &body["op"], body));
+        let record = json!({"key":key,"bound":bound,"sender":sender,"op":body["op"],
+            "at":now,"sent":{"at":now,"after":0,"answered":false}});
+        let name = format!("doc.forge.write.{}", crate::fact::digest(key));
+        let hub = self.bus.connect(ROLE);
+        hub.doc_create(&name, record).await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_from_before_the_separate_markers_is_found_and_not_made_again() {
+    let secret = "ghp_abcdefghijklmnop0123";
+    let named = format!("sha256:{}", crate::fact::digest(&secret));
+    for (key, line) in [
+        ("sha256:demo", "sha256:demo"),
+        (secret, named.as_str()),
+        ("k", "k"),
+    ] {
+        let rig = Rig::new();
+        rig.old_comment("findings", line);
+        let body = comment(key, 12);
+        rig.old_document("operator", &body).await;
+        assert_eq!(rig.done("a", "operator", &body)["outcome"], "posted");
+        assert_eq!((rig.writes().len(), rig.waited()), (0, 0), "{key}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_old_marker_of_another_key_settles_no_write() {
+    let secret = "ghp_abcdefghijklmnop0123";
+    let named = format!("sha256:{}", crate::fact::digest(&secret));
+    for key in [secret, named.as_str()] {
+        for old in [false, true] {
+            // The other key's comment has the line that this key had too.
+            let rig = Rig::new();
+            rig.old_comment("other findings", &named);
+            let body = comment(key, 12);
+            if old {
+                rig.old_document("operator", &body).await;
+            }
+            assert_eq!(rig.done("a", "operator", &body)["outcome"], "posted");
+            assert_eq!(rig.writes().len(), 1, "{key} {old}");
+            // An old one can still arrive until it is settled.
+            assert_eq!(rig.waited() > 0, old, "{key}");
+        }
     }
 }
 

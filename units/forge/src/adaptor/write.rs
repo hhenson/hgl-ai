@@ -86,6 +86,10 @@ struct Record {
     /// Of a close: the comment is on the forge, and `sent` is of the close itself.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     commented: bool,
+    /// Its marker is [`Asked::marker`]. False: a write from before #4633, which can be on
+    /// the forge with [`Asked::old_marker`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    separate: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     settled: Option<Settled>,
 }
@@ -275,6 +279,7 @@ async fn bind(hub: &dyn Hub, asked: &Asked, in_time: bool) -> Result<(), String>
                     at: hub.clock().now(),
                     sent: None,
                     commented: false,
+                    separate: true,
                     settled: None,
                 };
                 match hub.doc_create(&name, json!(record)).await {
@@ -382,10 +387,13 @@ async fn attempt(
     served(ingress, asked).map_err(Stop::Refused)?;
     let repo = ingress.repos.values().find(|r| r.repo == asked.repo);
     let repo = repo.ok_or_else(|| refused("not a repository of this adaptor"))?;
+    // Nothing went out by this document yet, so it takes the marker of now.
+    saved.record.separate |= saved.record.sent.is_none();
     let mut target = Target {
         repo,
         asked,
         writer: 0,
+        separate: saved.record.separate,
     };
     if let Some(settled) = &saved.record.settled {
         return repeat(&target, settled).await;

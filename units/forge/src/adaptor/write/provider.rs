@@ -61,6 +61,8 @@ pub(super) struct Target<'a> {
     pub asked: &'a Asked,
     /// The account of the adaptor's token.
     pub writer: u64,
+    /// As the document of the key has it.
+    pub separate: bool,
 }
 
 fn unread(error: Error) -> Stop {
@@ -106,16 +108,29 @@ impl Target<'_> {
         row["user"]["id"] == self.writer
     }
 
+    fn marker(&self) -> String {
+        if self.separate {
+            self.asked.marker()
+        } else {
+            self.asked.old_marker()
+        }
+    }
+
     /// The marker is the last line: anyone can quote it, and only this account writes it.
-    fn marked(&self, row: &Value) -> bool {
-        let last = row["body"]
-            .as_str()
-            .and_then(|b| b.trim_end().lines().next_back());
-        self.mine(row) && last.is_some_and(|l| l.trim_end() == self.asked.marker())
+    /// An old one can be another key's, so there the whole text has to be `body`'s.
+    fn marked(&self, row: &Value, body: &str) -> bool {
+        let Some(text) = row["body"].as_str().filter(|_| self.mine(row)) else {
+            return false;
+        };
+        let marker = self.marker();
+        let last = text.trim_end().lines().next_back();
+        let lines = |text: &str| text.trim_end().replace("\r\n", "\n");
+        last.is_some_and(|l| l.trim_end() == marker)
+            && (marker == self.asked.marker() || lines(text) == lines(&self.with_marker(body)))
     }
 
     fn with_marker(&self, body: &str) -> String {
-        format!("{}\n\n{}\n", body.trim_end(), self.asked.marker())
+        format!("{}\n\n{}\n", body.trim_end(), self.marker())
     }
 
     pub async fn look(&self, record: &Record, wrote: bool) -> std::result::Result<Look, Stop> {
@@ -128,7 +143,7 @@ impl Target<'_> {
                 first_attempt,
             } => {
                 let from = record.at.min(*first_attempt);
-                if let Some(row) = self.issue(from, sent).await? {
+                if let Some(row) = self.issue(from, body, sent).await? {
                     let number = number_of(&row, "number");
                     let number =
                         number.ok_or_else(|| unread(resp("issues", "issue without a number")))?;
@@ -145,7 +160,7 @@ impl Target<'_> {
                 Ok(Look::Absent(Plan::new(Method::Post, path, Some(body))))
             }
             Op::Comment { number, body } => {
-                if let Some(row) = self.comment(*number, record.at, sent).await? {
+                if let Some(row) = self.comment(*number, record.at, body, sent).await? {
                     let mut own = json!({"outcome":"posted"});
                     if let Some(at) = row["created_at"].as_str().and_then(timestamp) {
                         own["created_at"] = json!(at);
@@ -188,6 +203,7 @@ impl Target<'_> {
     async fn issue(
         &self,
         from: Time,
+        body: &str,
         sent: Option<&Sent>,
     ) -> std::result::Result<Option<Value>, Stop> {
         let issues = format!("{}/issues", self.api()?);
@@ -200,7 +216,7 @@ impl Target<'_> {
         }
         let path = format!("{issues}?state=all&type=issues&since={}", since(from));
         let rows = self.repo.list("issues", &path).await.map_err(unread)?;
-        let own = |row: &&Value| row["pull_request"].is_null() && self.marked(row);
+        let own = |row: &&Value| row["pull_request"].is_null() && self.marked(row, body);
         let row = rows.iter().filter(own);
         Ok(row.min_by_key(|row| row["number"].as_u64()).cloned())
     }
@@ -232,6 +248,7 @@ impl Target<'_> {
         &self,
         number: u64,
         from: Time,
+        body: &str,
         sent: Option<&Sent>,
     ) -> std::result::Result<Option<Value>, Stop> {
         let issues = format!("{}/issues", self.api()?);
@@ -245,7 +262,7 @@ impl Target<'_> {
         // With no such issue the write itself is declined.
         let rows = self.repo.list_opt("issue comments", &path).await;
         let rows = rows.map_err(unread)?.unwrap_or_default();
-        Ok(rows.into_iter().find(|row| self.marked(row)))
+        Ok(rows.into_iter().find(|row| self.marked(row, body)))
     }
 
     fn new_comment(&self, number: u64, body: &str) -> std::result::Result<Plan, Stop> {
@@ -283,7 +300,11 @@ impl Target<'_> {
             if closed && sent.is_none() {
                 return there(false);
             }
-            if self.comment(number, record.at, sent).await?.is_some() {
+            if self
+                .comment(number, record.at, comment, sent)
+                .await?
+                .is_some()
+            {
                 return Ok(Look::Commented);
             }
             return Ok(Look::Absent(self.new_comment(number, comment)?));

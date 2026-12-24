@@ -584,8 +584,9 @@ issue is written.
 same write, under any request id. Anything else under the key is refused.
 
 **Once.** A new issue and a comment end with the line `<!-- hgl-ai-key:KEY -->`. For a
-key that looks like a secret, or that begins with `sha256:`, KEY there is `sha256:` and
-the key's digest, so no two keys have one line (#4633). They are
+key that looks like a secret, or that begins with `sha256:`, it is
+`<!-- hgl-ai-key-sha256:DIGEST -->`, so no two keys have one line (#4633). A write that
+went out before that is looked for by its old line and its whole text. They are
 found again by that last line and the account, a new issue among those updated since its
 `first_attempt`. A change of a label or a dependency is found by the state of the issue
 and, if somebody changed it back since, by the account's own row in the timeline, which is
@@ -917,6 +918,8 @@ comes first and refuses both refs, or follows both.
   `STATE/N.refs.unread` and starts a new one. If a landing may still be under way,
   it refuses and names the process. It cannot see a fence or an owner's merge that
   was accepted and has not ended: see that no push runs before you renew.
+  The file stays in place until the new identity is stored. If `renew` is
+  interrupted, run it again.
 - **Renewal:** `renew N` and the check of an attempt take turns. An attempt that
   the hook has not accepted yet is then refused, because it names the old
   identity. One that it has accepted can still commit, and Git cannot be told
@@ -1152,7 +1155,8 @@ An open item that is read, at the start or later, also states the plain comments
 that it has already, oldest first and before its labels (#4079): each creation
 that is not published yet, and the last edit if that is not. An edit in the second of
 the creation shows in no time of the forge, so the text is compared with the last one
-published, for as long as EVT keeps the creation (#4633). An explicit `read`
+published, by the digest in the creation's receipt (#4633). For a receipt from before
+that, which has no digest, EVT must still hold the creation. An explicit `read`
 repeats none. A reopening webhook does the same when the
 corresponding comment subscription is enabled. If it cannot read them, the
 item is read again. A comment that was deleted while the adaptor was down gets no

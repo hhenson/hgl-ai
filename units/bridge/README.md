@@ -467,6 +467,11 @@ here that came for the old life are dropped. The write takes away `cleared`,
 before it, and a push pays none. Old copies of a session are still released, each
 by its host. Each life has a clearing event of its own.
 
+A bind's `life` (#4465) is the task's, not the worker's: the place in EVT at which
+its issue was opened again. It stays in the binding, and each turn under that binding
+gives it to roles, so that tree makes the task's place again. Absent: the first life.
+The same step with another `life` is refused.
+
 A clean end of a worker's turn on a note, so of no round end alone and no probe,
 carries `idle` where the worker has nothing open (#3641): the turn sent no role
 event but `run` and `limit`, the document lists no ask, no note waits here, and
