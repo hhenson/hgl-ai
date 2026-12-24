@@ -119,6 +119,10 @@ struct Lane {
     /// identity, and the last one that it has.
     owed: Option<(String, String)>,
     mirrored: Option<String>,
+    /// The `main`s that Forge has told of.
+    mains: follow::Mains,
+    /// They are not all read. The next round reads on at once.
+    unread: bool,
     /// The last settings that could be read serve the repository.
     served: bool,
 }
@@ -139,13 +143,37 @@ impl Lane {
             untaken: BTreeSet::new(),
             owed: None,
             mirrored: None,
+            mains: follow::Mains::default(),
+            unread: false,
             served: false,
         }
+    }
+
+    /// Each commit that a merge is known to have left as `main`. Forge tells of this
+    /// lander's last landing a little later.
+    fn known_mains(&self) -> BTreeSet<&str> {
+        let own = self.owed.iter().map(|(merge, _)| merge);
+        let own = own.chain(&self.mirrored).map(String::as_str);
+        self.mains.known().chain(own).collect()
     }
 }
 
 /// In the health check, before the reason.
 const UNRECORDED: &str = "a merge by hand is not recorded";
+/// Line 1 where the head merged a newer `main` than the one that the forge gave (#4815).
+fn older_main(main: &str, newer: &str) -> String {
+    format!(
+        "the head holds {newer}, which a merge left as main, and main was read at {main}, which \
+         lacks it: main is read again"
+    )
+}
+
+/// How often a head is compared in one turn before a refusal, where each time another merge
+/// came meanwhile.
+const COMPARISONS: usize = 3;
+/// Line 1 while a merge that Forge has told of can still be unread (#4815).
+const UNREAD: &str = "the merges that Forge has told of are still read: the change is judged \
+                      against main once they are";
 /// Line 1 until the forge has read the risk again for the attempt.
 const UNPROVEN: &str = "the forge is to read the risk again for the landing";
 /// Line 1 while no attempt can start. The reason can be another at each look, so the
@@ -158,6 +186,8 @@ const UNFENCED: &str = "the forge holds no unused mark, so no attempt can start.
 struct Judged {
     standing: Standing,
     main: Option<String>,
+    /// The change was judged against `main`, and both are in the workspace.
+    fetched: bool,
     /// All that the change has to prove, the changed target first.
     targets: Vec<GateUnit>,
     staged: Option<Staged>,
@@ -1143,6 +1173,7 @@ impl Lander {
         }
         let mut trouble = None;
         lane.stuck = None;
+        lane.unread = false;
         let (asks, refusing, stated) = {
             {
                 let mut slot = r.slot.lock().await;
@@ -1313,6 +1344,11 @@ impl Lander {
             (Some(why), Some(merge)) => Some(beside(&why, &merge)),
             (why, merge) => why.or(merge),
         };
+        // The asks wait for it, whatever else is wrong. Each round reads on, so this ends.
+        if lane.unread {
+            self.note(&lane.repo, trouble.clone());
+            return Ok((true, trouble));
+        }
         // After an error the rest is read at the next look.
         let more = more && trouble.is_none();
         if more {
@@ -1501,9 +1537,48 @@ impl Lander {
             let view = history.view_past(target, issues, turns.as_ref()).await?;
             (view, history.task_of(&ask.repo, ask.pr).await?)
         };
+        let read = lane.mains.read(self.hub.as_ref(), &lane.repo, &self.mended);
+        Box::pin(read).await?;
+        lane.unread |= !lane.mains.whole();
         let said = asked.as_ref().map_err(String::as_str);
         let judged = self.judge(lane, s, ask, said, &view, task).await?;
         Ok((asked, view, judged))
+    }
+
+    /// Why this judgement cannot end the ask: it was made against an older `main` than the
+    /// head merged, or that is not known yet. Forge can have told of the merge since.
+    async fn unsure(
+        &self,
+        lane: &mut Lane,
+        ask: &LandAsk,
+        judged: &Judged,
+    ) -> Result<Option<String>> {
+        if !judged.fetched || judged.standing.end().is_none() {
+            return Ok(None);
+        }
+        let main = judged.main.as_deref().context("missing main")?;
+        let mut compared: Option<BTreeSet<String>> = None;
+        for _ in 0..COMPARISONS {
+            let read = lane.mains.read(self.hub.as_ref(), &lane.repo, &self.mended);
+            Box::pin(read).await?;
+            if !lane.mains.whole() {
+                break;
+            }
+            // Only a merge that came since the comparison calls for another, so other
+            // events hold up nothing.
+            let known = lane.known_mains();
+            let is_old = |of: &BTreeSet<String>| known.iter().all(|main| of.contains(*main));
+            if compared.as_ref().is_some_and(is_old) {
+                return Ok(None);
+            }
+            let remotes = lane.remotes.as_ref().context("no Git remotes")?;
+            if let Some(newer) = remotes.newer_main(main, &ask.head, &known).await? {
+                return Ok(Some(older_main(main, &newer)));
+            }
+            compared = Some(known.into_iter().map(str::to_owned).collect());
+        }
+        lane.unread = true;
+        Ok(Some(UNREAD.into()))
     }
 
     async fn consider(
@@ -1517,6 +1592,13 @@ impl Lander {
     ) -> Result<Next> {
         self.same_evt().await?;
         let (asked, mut view, mut judged) = self.look(lane, s, ask).await?;
+        if let Some(why) = self.unsure(lane, ask, &judged).await? {
+            judged = Judged {
+                main: judged.main.take(),
+                ..Default::default()
+            };
+            judged.standing.take::<()>(1, Err(on(1, why)));
+        }
         let asked = asked.as_ref().map_err(String::as_str);
         judged.standing.word = lane.words.get(&ask.request).cloned();
         let body = judged.status(ask, place)?;
@@ -1586,6 +1668,11 @@ impl Lander {
         let through = self.newest().await?;
         if view.extend(self.hub.as_ref(), through).await? {
             // Saving that fact wakes this loop.
+            return Ok(Next::Waits);
+        }
+        // The other asks have their turn first. The next round follows at once and says why.
+        if self.unsure(lane, ask, &judged).await?.is_some() {
+            lane.unread = true;
             return Ok(Next::Waits);
         }
         if let Some((end, why)) = end {
@@ -1717,7 +1804,30 @@ impl Lander {
             j.standing.take::<()>(1, Err(e));
             return Ok(j);
         }
-        let staged = match remotes.stage(ask.pr, &main, &ask.head, self.now()).await {
+        let ends = remotes.fetch_ends(ask.pr, &main, &ask.head).await;
+        if ends.is_ok() {
+            j.fetched = true;
+            // Against an older `main` its own landings would count as the change's (#4815).
+            let known = lane.known_mains();
+            if let Some(newer) = remotes.newer_main(&main, &ask.head, &known).await? {
+                let why = older_main(&main, &newer);
+                j.standing.take::<()>(1, Err(on(1, why)));
+                return Ok(j);
+            }
+            // Nor is a gate asked for or a merge staged on one that can be older.
+            if !lane.mains.whole() {
+                j.standing.take::<()>(1, Err(on(1, UNREAD)));
+                return Ok(j);
+            }
+        }
+        let staged = match ends {
+            Ok(()) => {
+                let now = self.now();
+                remotes.stage_fetched(ask.pr, &main, &ask.head, now).await
+            }
+            Err(e) => Err(e),
+        };
+        let staged = match staged {
             Ok(staged) => staged,
             Err(e) if e.is::<Unmet>() => {
                 j.standing.take::<()>(6, Err(e));

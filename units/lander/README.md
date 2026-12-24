@@ -26,7 +26,16 @@ One loop for each repository of the landing settings, beside the kit's service:
    before #3972 and that is already in the queue is finished as it was taken.
 2. **Stage.** Read `main` and the PR head from the forge and commit the merge
    on the second host. A moved head, a conflict, a closed PR or a head already
-   on `main` ends the ask.
+   on `main` ends the ask. Before the merge the head is compared with the
+   `main` that each merge left, whoever merged: of the last 256 merges
+   [recorded](#a-merge-by-hand), of each `evt.forge.pr` since, and of the lander's own last
+   landing. If it holds one that the `main` just read lacks, line 1 is `missing`, nothing is
+   judged against the older `main`, and the next look reads it again (#4815). One look reads
+   at most 1000 events, and the next follows at once. Until all are read, line 1 is `missing`,
+   and no merge is staged, no gate asked for and no refusal made that rests on `main`. They
+   are read again right before such a refusal, which waits only if that brings another
+   merge. A push to `main` without a pull request, and a merge that Forge has not told of
+   yet, are not known.
    Then ask the forge's receiver about the PR and its task, before any
    evidence is read. The answer names the receiver, the source branch's visit
    and a digest of the forge's own facts.
@@ -131,6 +140,7 @@ of another way, line 8 names none. `drop` stands for
 | The designer's read of a contract change is asked for at an older visit, as after a push of the same commit (#4305) | line 1, with both places | `merge` |
 | Evidence of the change cannot be read | the health checks `evidence` and `landing` | `merge` |
 | The head moved, conflicts with `main` or is on it, or the pull request is closed | `evt.lander.refused` or the override's refusal | none: ask for the new head |
+| The head holds a commit that a merge left as `main`, and `main` lacks it (#4815) | line 1, with both commits | none needed where `main` was read too early; after a rewrite of `main`, a head without that commit, or `merge` |
 | An ask waits for a head that is gone | `hgl-ai land pending` | `drop` |
 | An operator dropped the head | the refusal of the ask | an ask from the owner or the operator, a new push, or `merge` |
 | A refusal cannot be stated | line 1 of its ask, with the command | `drop` of that ask |
@@ -993,7 +1003,8 @@ of an override, a failure of each write, and another lander after each step.
 
 `tests/integration/matrix.rs` does so for the kit and the contracts, with three units on two
 systems. `checks.sh` plays `hgl-ai-checks`. One result is withheld, one is of another
-recipe, main moves, an inventory does not fit, and the designer's read is late.
+recipe, main moves, an inventory does not fit, the designer's read is late, and a head has
+merged a newer main than the forge first shows, by whoever moved it.
 
 `ahead.rs` has three asks whose gates overlap, a `main` that moves under a gate, also under
 one that then fails, a restart between the gates, the order of the landings, a gate that no
