@@ -864,6 +864,7 @@ mod tests {
             request: json!({}),
             delivered: false,
             ready: false,
+            read: None,
         }
     }
 
