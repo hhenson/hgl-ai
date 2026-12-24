@@ -792,8 +792,8 @@ async fn a_lease_lost_between_the_save_and_the_push_is_not_counted_against_the_h
         }
         Ok(9)
     };
-    let (staged, mark) = (r.staged.clone(), r.mark.clone());
-    let sent = journal.attempt(&r.remote, staged, mark, &peers.gate(), position);
+    let (staged, mark, gate) = (r.staged.clone(), r.mark.clone(), peers.gate());
+    let sent = journal.attempt(&r.remote, staged, mark, &gate, position);
     assert!(sent.await.is_err());
     assert!(journal.record().is_some());
     assert!(attempts(&r.primary).is_empty());

@@ -475,11 +475,18 @@ async fn run_front(ingress: &Ingress, key: &str, work: &Work, failures: u32) -> 
     ingress.queues.waits(key, None);
     let termed = termed(&mut watch);
     tokio::pin!(termed);
-    let outcome = tokio::select! {
+    let mut outcome = tokio::select! {
         // A skip releases the next item without waiting for the forge.
         done = &mut termed => return done,
         outcome = apply(ingress, hub, work, Attempt::Delivery, Some(&mut held)) => outcome,
     };
+    // A skip now waits until the hub has the refusal's event, or came first. Else an
+    // unskip could publish the Ready before its refusal.
+    if matches!(outcome, Err(Stop::Refused(_)))
+        && let Err(stop) = held.writing().await
+    {
+        outcome = Err(stop);
+    }
     if let Err(Stop::Stuck(why)) = outcome {
         if held.record["hold"] != "stuck" || held.record["why"] != json!(why) {
             if held.record["why"] != json!(why) {
@@ -494,14 +501,21 @@ async fn run_front(ingress: &Ingress, key: &str, work: &Work, failures: u32) -> 
             () = pause(hub, delay(failures)) => Ok(Front::Retry),
         };
     }
-    if let Err(Stop::Refused(refusal)) = outcome {
-        let refusal = refused::publish(hub, &work.id, work.about(), refusal).await?;
-        let reason = refusal.line;
-        tracing::warn!(repo=%work.repo,issue=work.issue,%reason,"deferred Ready refused");
-        ingress.refusals.add(hub, work.task(), &reason);
+    let ended = async {
+        if let Err(Stop::Refused(refusal)) = outcome {
+            let refusal = refused::publish(hub, &work.id, work.about(), refusal).await?;
+            let reason = refusal.line;
+            tracing::warn!(repo=%work.repo,issue=work.issue,%reason,"deferred Ready refused");
+            ingress.refusals.add(hub, work.task(), &reason);
+        }
+        held.past().await
     }
-    held.set("past").await?;
-    Ok(Front::Settled)
+    .await;
+    if ended.is_err() {
+        // It is tried again, and a skip can take it until then.
+        let _ = held.written().await;
+    }
+    ended.map(|()| Front::Settled)
 }
 
 pub(in crate::adaptor) async fn checks(ingress: &Ingress, hub: &dyn Hub) -> Vec<Check> {
