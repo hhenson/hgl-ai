@@ -74,6 +74,10 @@ sequenceDiagram
   waits for the owner's answer (the owner, 2026-12-24, hgl-ai#4401). A worker is bound
   only while its account's limit has room. Where N or the limit has none the task waits,
   and `hgl-ai status` says for what.
+- A task with an open question to the owner is not started, and one that is started gets
+  nothing new until the question is answered, withdrawn or closed (the owner, 2026-12-24,
+  hgl-ai#4503). A turn that runs finishes, and the turn that takes the answer is not held.
+  The task then goes on by itself.
 - A new task is started only while its reviews, and those of the tasks with a place of N,
   can still be bound. A review takes no place of N. For each stage that the rules ask of
   a task it takes an account that offers a model of a family which wrote none of that
@@ -922,8 +926,11 @@ What is stuck, and the step that gets past it:
 | A hold that should no longer be there. | `hgl-ai hold clear` | No override |
 | A tree that is stale, or at the wrong branch. | `hgl-ai bridge override tree remove TREE`, `tree set-branch TREE BRANCH`; `hgl-ai build override tree remove TREE` for a builder's | Rewrite |
 | The count, a limit or the mix leaves a task with no worker, or its worker is on an account that cannot do the work. | `hgl-ai coordinator override step TASK assign --account ACCOUNT` | Override |
+| A question to the owner is open on a task, and one step of it must go on all the same. | `hgl-ai coordinator override step TASK assign`, `review` or `land` | Override |
 | A task is blocked on a change that will not land. | `hgl-ai coordinator override unblock TASK --at REVISION` | Rewrite |
 | A Land ask is stuck in the queue. | `hgl-ai land override drop PR HEAD --at REVISION`, with the head that the ask was made for | Rewrite |
+| The lander's last attempt cannot be settled, and holds up the next ones. | `hgl-ai land override set-aside`, with the arguments that line 1 of a waiting ask shows | Rewrite |
+| A merge by another hand cannot be recorded, and those after it wait. | `hgl-ai land override skip-merge PR EVENT`, as the health check `landing` shows it | Bypass |
 | A review, a sign-off or a gate cannot be had. | `hgl-ai land override merge PR HEAD` | Override |
 | A Ready is held back by a test or a check that is at fault. | `hgl-ai bridge override ready TASK HEAD` | Bypass |
 | A failure came from the host and would be given back. | `hgl-ai build override fresh BUILD`, `hgl-ai test override fresh RUN` | Bypass |
@@ -1141,8 +1148,9 @@ sequenceDiagram
 - **The change is a change like any other.** It has a task of its own, which the role
   opens (`req.forge.write`) before a line of the layer is changed. The closing turn can
   propose a change and open its task, but it changes no file and pushes nothing. The task
-  is given to the seat that proposed it, as a topic of its own. It takes a place of N as
-  any task does, and is given only while N has room. The turn that writes and pushes the
+  is given to the seat that proposed it, as a topic of its own. It takes a
+  place of N only while a worker is bound for it, as its reviewer is, so it is given
+  without waiting for N. The turn that writes and pushes the
   change is stamped for that task. So the lander has the writer of a layer's change under
   the task's own number, as for every change. A topic whose task is a change to a layer
   proposes nothing more when it closes. The change is made in the repository that holds

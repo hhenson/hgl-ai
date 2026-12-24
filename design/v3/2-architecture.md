@@ -246,8 +246,8 @@ and a hold on all seats leaves it out unless the hold names it, as with the cont
    Each stays bound until its task is over, and counts in the limit only while an ask of
    it is open. A later ask takes its room there again before its note is sent, and waits
    where there is none. A control seat counts in the limit of its account and takes no
-   place of N. A task that it works itself, a change to a layer, takes one place, as any
-   task does.
+   place of N. A task that it works itself, a change to a layer, takes one place only
+   while a worker is bound for it, as its reviewer is (hgl-ai#4401).
 3. **The coordinator chooses for each task.** The model comes from the rules: the mix of
    models for the role and the task's class, the family that may review a change, and the
    model of a final review. The account is one that offers that model, by the account
@@ -256,7 +256,9 @@ and a hold on all seats leaves it out unless the hold names it, as with the cont
    more than one, the coordinator takes first a host where the task has been worked, by
    the bindings of its workers, and then, among those and among the others alike: the host
    of the worker's last binding, the fewest workers bound, the first by name. No account
-   waits for work under a seat of its own. A task is started only while N has room for
+   waits for work under a seat of its own. A task with an open question to the owner is
+   not started, and one that is started gets nothing new until the answer is there (the
+   owner, 2026-12-24, hgl-ai#4503). A task is started only while N has room for
    it and its reviews can still be bound: for each stage that the rules ask of it, an
    account of a family that wrote none of it, with room in its limit. A review takes no
    place of N, so none waits for N.
@@ -498,7 +500,7 @@ document, bindings and a session of its own, state of the two levels, and a hand
 its own when its account or its model changes. It differs in two
 things. The seat keeps its own name, which its notes are addressed to. And a topic counts
 for nothing by itself. The seat is in the limit of its account once, whatever its topics.
-Only a task that the seat works itself takes a place of N, as any task does
+A task that the seat works itself takes a place of N only while a worker is bound for it
 ([above](#seats-and-workers), point 2).
 
 **In a handover.** The base and the topic are text, so they are the same for every
