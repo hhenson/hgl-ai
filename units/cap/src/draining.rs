@@ -84,7 +84,11 @@ pub(crate) fn term_then_kill<P>(
         signal(p, libc::SIGTERM);
     }
     let since = pace.elapsed();
-    while pace.elapsed().saturating_sub(since) < grace && !members().is_ok_and(|m| m.is_empty()) {
+    while pace.elapsed().saturating_sub(since) < grace {
+        // The run is gone, and its id with it: another list could find the id's next holder.
+        if members().is_ok_and(|m| m.is_empty()) {
+            return Ok(false);
+        }
         pace.pause();
     }
     kill(members, signal, pace)
@@ -277,6 +281,31 @@ mod tests {
         );
         // Without the id as proof, each process proves itself.
         assert_eq!(guarded(false, &[FAILED, LIVE], &[]), [None, live]);
+    }
+
+    #[test]
+    fn an_id_reused_after_the_run_was_seen_gone_reaches_no_process() {
+        // The run goes in the grace, behind a failed list; then the id is another's.
+        let mut lists = [LIVE, FAILED, ABSENT, LIVE].into_iter();
+        let mut sent = Vec::new();
+        let result = term_then_kill(
+            while_held(
+                true,
+                |_| {
+                    let list = lists.next().unwrap();
+                    list.map(<[u32]>::to_vec)
+                        .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOMEM))
+                },
+                |p| Some(*p),
+                |_| false,
+            ),
+            |p, sig| sent.push((*p, sig)),
+            2 * crate::POLL,
+            &Steps::default(),
+        );
+        assert!(!result.unwrap());
+        assert_eq!(sent, [TERM]);
+        assert_eq!(lists.len(), 1, "the list after the empty one is not read");
     }
 
     #[test]

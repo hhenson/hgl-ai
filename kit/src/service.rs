@@ -153,8 +153,8 @@ pub trait Unit: Send + Sync + 'static {
     }
 
     /// One request of the unit's own, `req.<unit>.<name>`. It may come twice, and again
-    /// after its `until` where it was first given in time: key the work by its id, and
-    /// answer what was done.
+    /// after its `until` where it was first given in time, unless it only reads
+    /// ([`Service::read_only`]): key the work by its id, and answer what was done.
     /// [`Message::accepted_at`] gives the REQ record's original hub time.
     /// Order requests by `msg.place.seq`, even when times tie or go backwards.
     async fn request(&self, _ctx: &Ctx, msg: &Message) -> Reply {
@@ -225,6 +225,7 @@ pub struct Service {
     hub: Arc<dyn Hub>,
     filters: Vec<String>,
     ways: Vec<String>,
+    read_only: Vec<String>,
     overrides: Vec<u32>,
     boot: Option<crate::Time>,
     boot_id: Option<String>,
@@ -244,6 +245,7 @@ impl Service {
             hub,
             filters: Vec::new(),
             ways: Vec::new(),
+            read_only: Vec::new(),
             overrides: vec![V],
             boot: None,
             boot_id: None,
@@ -265,6 +267,15 @@ impl Service {
     /// The unit's own ways, as its card lists them.
     pub fn ways(mut self, ways: &[&str]) -> Self {
         self.ways = ways.iter().map(|w| (*w).to_owned()).collect();
+        self
+    }
+
+    /// The unit's own requests that only read, by the name after `req.<unit>.` (none by
+    /// default): one changes nothing, however often it is asked. The kit keeps no document
+    /// of it. Taken in time it goes to the unit at each delivery; late, it is refused, also
+    /// where an earlier delivery was in time.
+    pub fn read_only(mut self, requests: &[&str]) -> Self {
+        self.read_only = requests.iter().map(|r| (*r).to_owned()).collect();
         self
     }
 
@@ -382,6 +393,7 @@ impl Service {
             unit,
             up,
             ways: self.ways,
+            read_only: self.read_only,
             overrides: self.overrides,
             retry: self.retry,
             history: self.history.max(1),
@@ -593,6 +605,7 @@ struct Runner<U> {
     unit: Arc<U>,
     up: Up,
     ways: Vec<String>,
+    read_only: Vec<String>,
     overrides: Vec<u32>,
     retry: chrono::Duration,
     history: usize,
@@ -920,9 +933,14 @@ impl<U: Unit> Runner<U> {
 
     /// Claim before acting or forwarding. Even the chosen host may get the
     /// original again after a pass. Only its addressed copy may then answer.
-    async fn route(&self, m: &Message, here: &str) -> Result<Option<String>> {
+    /// One that only reads (`read_only`) has no claim: the hub stores its pass once for
+    /// its kind and id, and an original given again may be answered too.
+    async fn route(&self, m: &Message, here: &str, read_only: bool) -> Result<Option<String>> {
         let selected = self.unit.request_host(&self.ctx, m).await?;
         let host = selected.unwrap_or_else(|| here.to_owned());
+        if read_only {
+            return Ok((host != here).then_some(host));
+        }
         let route = Route {
             passed: host != here,
             host,
@@ -974,6 +992,7 @@ impl<U: Unit> Runner<U> {
         let own = format!("req.{}.", self.ctx.unit);
         let name = m.env.kind.strip_prefix(&own).unwrap_or_default();
         let kit = matches!(name, "override" | "health");
+        let read_only = self.read_only.iter().any(|r| r == name);
         let here = self.ctx.hub.host();
         let valid = !name.is_empty()
             && d.subject == m.env.request_subject()
@@ -984,7 +1003,7 @@ impl<U: Unit> Runner<U> {
             && !kit
             && m.env.host.is_none()
             && let Some(here) = here
-            && let Some(host) = self.route(&m, here).await?
+            && let Some(host) = self.route(&m, here, read_only).await?
         {
             if is_host(&host) {
                 let sent = self.ctx.hub.pass(&m, &host).await?;
@@ -1036,6 +1055,9 @@ impl<U: Unit> Runner<U> {
                 let checks = self.checks().await;
                 Reply::value(self.up.health(&self.ctx.unit, &checks))
             }
+            // Asked again it changes nothing, so nothing is kept of it.
+            _ if read_only && late => Reply::refused(LATE),
+            _ if read_only => self.unit.request(&self.ctx, &m).await,
             _ => match self.refusal(&m, late).await? {
                 Some(why) => Reply::refused(why),
                 None => self.unit.request(&self.ctx, &m).await,

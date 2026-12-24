@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 mod ask;
 mod bare;
+mod base;
 mod child;
 mod close;
 mod distil;
@@ -18,6 +19,7 @@ mod issue;
 mod job;
 mod launch;
 mod limits;
+mod lines;
 mod merge_again;
 mod note_checks;
 mod note_send;
@@ -315,7 +317,13 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
                 });
                 return Ok(hgl_ai_kit::command::Done::new(result, ""));
             }
-            let j = j.expect("a task turn");
+            let j = j.expect("a model's turn");
+            // Without a number the bridge asks for no `prepared`. It still serves the run.
+            let bridge = if j.has_lines() {
+                prepared::Bridge::new(&env).ok()
+            } else {
+                bridge
+            };
             let result = rt.block_on(async {
                 let (tx, rx) = tokio::sync::mpsc::channel(8);
                 let turn = turn::turn(&env, &j, out, rx, bridge);
