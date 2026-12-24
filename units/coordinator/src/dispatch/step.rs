@@ -165,7 +165,7 @@ fn asked_by(request: &str, ask: &Ask, max_bytes: usize) -> AskedBy {
 /// Why state leaves an issue with these labels out of the queue.
 fn unqueued(labels: &[String]) -> String {
     let has = |name: &str| labels.iter().any(|l| l.eq_ignore_ascii_case(name));
-    let out = ["claimed", "blocked", "needs-owner", "pr-ready", "bundled"];
+    let out = ["claimed", "blocked", "needs-owner", "pr-ready"];
     match out.into_iter().find(|name| has(name)) {
         Some(name) => format!("it is not in the queue: its label {name}"),
         None if !has("ready") => "it is not in the queue: no label ready".into(),
@@ -600,6 +600,10 @@ impl Dispatch {
             if !bound {
                 if !state["queue"].is_object() {
                     set_aside.push(unqueued(j.row.review.labels()));
+                }
+                // State keeps a member in the queue.
+                if crate::tier::has_label(j.row.review.labels(), "bundled") {
+                    set_aside.push("its label bundled: its bundle is assigned instead".into());
                 }
                 if !rules.starts(&task.repo, j.row.review.labels()) {
                     set_aside.push("start_labels has none of its labels alone".into());

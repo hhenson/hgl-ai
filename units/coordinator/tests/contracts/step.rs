@@ -732,7 +732,19 @@ async fn a_hold_and_the_label_that_keeps_an_issue_out_are_named() {
     let why = decision.body["reason"].as_str().unwrap();
     assert!(why.contains("the note waits until it ends"), "{why}");
 
-    for name in ["needs-owner", "bundled"] {
+    // State leaves the first out of the queue, and keeps the second in it.
+    for (name, queued, why) in [
+        (
+            "needs-owner",
+            false,
+            "it is not in the queue: its label needs-owner",
+        ),
+        (
+            "bundled",
+            true,
+            "its label bundled: its bundle is assigned instead",
+        ),
+    ] {
         let (p, unit, ctx, m) = full().await;
         let answering = p.answer_requests(&unit).await;
         let mut out = m.clone();
@@ -742,13 +754,15 @@ async fn a_hold_and_the_label_that_keeps_an_issue_out_are_named() {
         let names = out.body["names"].as_array_mut().unwrap();
         names.push(json!(name));
         revise(&p, "state", "doc.state.task.hgl-ai.66", |r| {
-            r.as_object_mut().unwrap().remove("queue");
+            if !queued {
+                r.as_object_mut().unwrap().remove("queue");
+            }
+            assert_eq!(r["queue"].is_object(), queued);
             r["folded"] = json!({"place":8,"id":"labelled-66-again"});
         })
         .await;
         assert_eq!(dispatch().handle(&ctx, &out).await, Handled::Done);
         let aside = set_aside(take(&ctx, &request("ov-1", 66, assign())).await);
-        let why = format!("it is not in the queue: its label {name}");
         assert_eq!(aside[0], why);
         assert!(answering.findings().is_empty());
     }
