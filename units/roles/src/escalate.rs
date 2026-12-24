@@ -1,6 +1,7 @@
 //! The controller's turn for one `note.escalate` (hgl-ai#3642): what the coordinator could
 //! not decide. It takes no tree and has no round end. Its finding is the summary of the
 //! turn's record, and what it settles goes out through the relay while it runs.
+//! A control seat's turn for the owner's words ([`crate::said`]) runs the same way.
 use crate::{
     Env,
     bare::Bare,
@@ -8,16 +9,16 @@ use crate::{
     limits::Limits,
     prompt,
     soft_limit::Control,
-    turn::session,
+    turn::{fail, session},
 };
 use anyhow::{Result, ensure};
 use serde_json::Value;
 use std::io::Write;
 
-/// Why `note send` and `ask` are refused. State would show a `blocked` in place of the
-/// escalation's reason, and the answer to a question comes to no turn of this seat.
-pub const NOTHING_SENT: &str = "a controller's turn sends no note and no question. End with \
-     what you did, or what you could not do and who can: that is the summary of the turn";
+/// Why `note send` is refused. State would show a `blocked` in place of the escalation's
+/// reason.
+pub const NO_NOTE: &str = "a controller's turn sends no note. End with what you did, or what \
+     you could not do and who can: that is the summary of the turn";
 
 /// The longest `text` of note.escalate.v1, in characters.
 const MAX_TEXT: usize = 8192;
@@ -55,6 +56,7 @@ pub fn check(j: &Job) -> Result<()> {
     Ok(())
 }
 
+/// The turn of a control seat without a checkout.
 pub async fn turn(
     env: &Env,
     j: &Job,
@@ -65,8 +67,19 @@ pub async fn turn(
     if let Some(result) = bare.refused(j, control, session(j)).await {
         return Ok(bare.finish(j, result, None));
     }
-    let prompt = prompt::escalate(j, &Limits::read(env), control.bridge.is_some());
-    let (result, run) = bare.run(env, j, prompt, idle, out, control).await;
+    let (limits, relay) = (Limits::read(env), control.bridge.is_some());
+    let prompt = if j.owners_words() {
+        prompt::said(j, &limits, relay)
+    } else {
+        prompt::escalate(j, &limits, relay)
+    };
+    let (mut result, run) = bare.run(env, j, prompt, idle, out, control).await;
+    if result["outcome"] == "clean" {
+        let messages = result["messages"].as_array().map_or(&[][..], Vec::as_slice);
+        if let Some(why) = crate::said::owes(j, messages) {
+            fail(j, &mut result, &why, None);
+        }
+    }
     Ok(bare.finish(j, result, Some(&run)))
 }
 
@@ -203,6 +216,7 @@ mod tests {
             "hgl-ai coordinator again",
             "does not serve it in a turn yet",
             "what you could not do and who can",
+            "hgl-ai ask --title",
             "for ESCALATION, is `about.step`",
             r#""step":"route-review-no-family-120801""#,
         ] {

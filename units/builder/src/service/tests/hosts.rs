@@ -1535,7 +1535,7 @@ mod execution {
             h.doc_create(&name, r).await.unwrap();
         }
         let active = |id: &str| site.worker.active.lock().unwrap().contains_key(id);
-        let gate = memory.gate(&format!("wrote:{}", key(saved)));
+        let gate = memory.gate(&format!("create:{}", key(saved)));
         let looked = async {
             gate.reached().await;
             let producer = get(h, SECOND).await.unwrap().value;
