@@ -176,17 +176,19 @@ which cap does not grant. For a conflict that a `note.sendback` names in
 merges exactly it before launch, without a commit. It begins that merge only
 for a note of the coordinator that names this task and the checkout's head,
 as it is once a debt is paid. It holds Git's `HEAD.lock` from that check to the
-end of the merge, so no other Git moves the branch in between. Where the branch
-moved since a merge that a dead role left, nothing is undone while the checkout
-holds changes, and the turn fails with the operator's way. Otherwise the prompt says why the branch goes on
-without it (#4879). The prompt lists each
+end of the merge, so no other Git moves the branch in between. Otherwise the
+prompt says why the branch goes on without it (#4879). The prompt lists each
 conflicted file and its kind. The round end stages what the model left and
 makes the merge commit. It refuses while a conflict marker is left, also in a
 file that `.gitattributes` gives no text diff. A
 conflict without markers takes the file as it stands, or its deletion.
 Hygiene and size rules skip what comes unchanged from `main`. A merge that
 no model was shown is undone, and so is an untouched one unless the last run
-that was shown it ended well, which the journal records. One
+that was shown it ended well, which the journal records. Undoing one that no
+model was shown puts back the files of the merge alone. Any other change in the
+checkout stays. Where somebody changed a file that merged without a conflict,
+or the branch moved since the merge began, nothing is undone, and the turn
+fails with the operator's way. One
 whose commit is in the journal stays, and the next step finishes that commit.
 The role does not merge where a submodule conflicts, and the prompt says so.
 Where a merge moves a submodule's pin, the directory stays at the old commit

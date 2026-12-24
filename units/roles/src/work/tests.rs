@@ -1009,6 +1009,7 @@ fn a_conflict_is_merged_only_onto_the_head_that_it_is_of() {
     e.write("tracked.txt", "one\n");
     e.turn_end().unwrap();
     commit(&e.git, &e.seed, "both.txt", "theirs\n", "main moved");
+    commit(&e.git, &e.seed, "added.txt", "theirs\n", "main moved again");
     let base = e.land(&[]);
     let head = e.head();
     let none = |_: &str| Some("late".to_owned());
@@ -1034,8 +1035,47 @@ fn a_conflict_is_merged_only_onto_the_head_that_it_is_of() {
     };
     kept();
 
-    // The role died there, and the branch moved before the next one.
+    // The role died there. The next one takes the merge away, and nothing else.
     let git = |args: &[&str]| e.git.run(&src, args).unwrap();
+    let gone = || {
+        let text = std::fs::read_to_string(src.join("both.txt")).unwrap();
+        assert_eq!((text.as_str(), e.head()), ("ours\n", head.clone()));
+        assert!(!src.join("added.txt").exists() && !e.git_dir().join("MERGE_HEAD").exists());
+        assert_eq!(e.record().merging, None);
+    };
+    let clear = || {
+        git(&["reset", "--quiet", "--hard"]);
+        git(&["clean", "--quiet", "-fd"]);
+    };
+    e.trees.drop_merge(&e.dir).unwrap();
+    gone();
+    kept();
+    clear();
+
+    // So does the undoing of a merge that had to be clean.
+    e.at("merge", &edit);
+    let merged = e.trees.merge_main(&e.dir, &base, true).unwrap();
+    assert!(matches!(merged, Merged::Conflicts(_)), "{merged:?}");
+    gone();
+    kept();
+    clear();
+
+    // A change to a file of the merge itself keeps all of it.
+    let merged = e.trees.merge_conflict(&e.dir, &base, &stale).unwrap();
+    assert_eq!(merged, Merged::Yes);
+    e.write("added.txt", "mine\n");
+    let why = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
+    assert!(why.ends_with("it was not undone: added.txt"), "{why}");
+    assert!(e.record().merging.is_some() && e.git_dir().join("MERGE_HEAD").exists());
+    e.write("added.txt", "theirs\n");
+    e.trees.drop_merge(&e.dir).unwrap();
+    gone();
+    assert_eq!(e.status(), "");
+
+    // The branch moved before the next role.
+    e.at("merge", &edit);
+    let merged = e.trees.merge_conflict(&e.dir, &base, &stale).unwrap();
+    assert_eq!(merged, Merged::Yes);
     let moved = git(&["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "moved"]);
     git(&["update-ref", "HEAD", moved.trim()]);
     let why = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
@@ -1044,8 +1084,7 @@ fn a_conflict_is_merged_only_onto_the_head_that_it_is_of() {
     assert!(e.record().merging.is_some() && e.git_dir().join("MERGE_HEAD").exists());
 
     // Nothing of it is left once somebody cleared it away.
-    git(&["reset", "--quiet", "--hard"]);
-    git(&["clean", "--quiet", "-fd"]);
+    clear();
     e.trees.drop_merge(&e.dir).unwrap();
     assert_eq!((e.record().merging, e.head()), (None, moved.trim().into()));
 }
@@ -2594,7 +2633,8 @@ fn a_merge_that_no_model_was_shown_is_undone() {
     e.write("both.txt", "ours\n");
     e.turn_end().unwrap();
     let before = e.head();
-    let base = commit(&e.git, &e.seed, "both.txt", "theirs\n", "main moved");
+    commit(&e.git, &e.seed, "both.txt", "theirs\n", "main moved");
+    let base = commit(&e.git, &e.seed, "on-main/new.txt", "theirs\n", "again");
     e.git
         .run(&e.seed, ["push", "-q", "origin", "main"])
         .unwrap();
@@ -2607,11 +2647,12 @@ fn a_merge_that_no_model_was_shown_is_undone() {
         assert_eq!(conflicts[0].kind, "both sides added it");
         assert!(conflicts[0].marked && !conflicts[0].pin);
         if stopped_inside {
-            // Files written, and no merge state yet.
+            // Files written, and no index or merge state yet.
             std::fs::remove_file(e.git_dir().join("MERGE_HEAD")).unwrap();
-            e.write("new-on-main.txt", "theirs\n");
+            e.git.run(&e.src(), ["read-tree", "HEAD"]).unwrap();
         }
         e.trees.drop_merge(&e.dir).unwrap();
+        assert!(!e.src().join("on-main").exists());
         assert_eq!((e.head(), e.status()), (before.clone(), String::new()));
         assert_eq!(e.record().merging, None);
     }
@@ -2665,7 +2706,11 @@ fn a_file_is_not_put_back_over_what_else_stands_there() {
         ("a/file/b/c", Some("a/file")),
         ("link/file", Some("link")),
     ] {
-        assert_eq!(obstacle(src, file).unwrap().as_deref(), way, "{file}");
+        assert_eq!(
+            obstacle(src, Path::new(file)).unwrap().as_deref(),
+            way,
+            "{file}"
+        );
     }
 }
 
