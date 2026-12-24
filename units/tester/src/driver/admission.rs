@@ -209,8 +209,16 @@ impl State {
     }
 
     /// Take in what is free with no step in the pool, as the step `key` sees it, and
-    /// return the most that comes free.
-    fn watch(&mut self, key: (u64, usize), free: u64, total: u64, now: Duration) -> u64 {
+    /// return the most that comes free. `need` is what the step asks for now: the one in
+    /// the line is of its last request, and the settings may have changed since.
+    fn watch(
+        &mut self,
+        key: (u64, usize),
+        need: Need,
+        free: u64,
+        total: u64,
+        now: Duration,
+    ) -> u64 {
         let mut reach = self.reach.unwrap_or(total).max(free);
         if let Some(w) = self.queue.iter_mut().find(|w| w.key == key) {
             let (since, most) = w.watch.unwrap_or((now, 0));
@@ -220,7 +228,7 @@ impl State {
                 w.watch = Some((now, free));
                 if most >= total / 2 {
                     reach = most;
-                } else if w.need.alone(reach, total / 2) > most {
+                } else if need.alone(reach, total / 2) > most {
                     // The host's memory is in use, which says nothing of what comes free.
                     // The step does not run in what is left, nor hold up the line for ever.
                     w.starved = Some(most);
@@ -1369,7 +1377,7 @@ impl Client {
         // (hgl-ai#4528). With no step in the pool it waits for no more than comes free
         // (hgl-ai#4604), and has what is free.
         let reach = if left >= self.host.total {
-            Some(state.watch(key, free.bytes, self.host.total, now))
+            Some(state.watch(key, need, free.bytes, self.host.total, now))
         } else {
             if let Some(w) = state.queue.iter_mut().find(|w| w.key == key) {
                 w.watch = None;
@@ -2307,6 +2315,33 @@ mod tests {
         assert!(next().is_none());
         at(120 + 2 * REACH_WATCH.as_secs());
         assert!(b.admit(0, "other", &small, 1).is_err());
+    }
+
+    /// The figures are read again at each request, also at the one that ends a watch.
+    #[test]
+    fn a_watch_ends_with_what_the_step_asks_for_then() {
+        use std::sync::atomic::AtomicU32;
+        let (mut host, at, free) = sampled(32);
+        let gib = Arc::new(AtomicU32::new(32));
+        let read = gib.clone();
+        host.follow(move || Reserve {
+            step_unmeasured_gib: read.load(Ordering::SeqCst),
+            ..Reserve::default()
+        });
+        let a = host.build().client(|| {});
+        let mut plain = step("");
+        plain.memcap_gb = None;
+        let ask = || a.admit(0, "demo", &plain, 1).unwrap();
+        free(13);
+        assert!(ask().is_none());
+        assert!(ask().is_none());
+        free(10);
+        gib.store(12, Ordering::SeqCst);
+        at(REACH_WATCH.as_secs());
+        // 13 GiB were free, which is enough for the 12 that it asks for now.
+        assert!(ask().is_none());
+        free(13);
+        assert_eq!(ask().unwrap().reserved, 12 << 30);
     }
 
     /// What comes free beside a step that got less than it asked for is still its own.
