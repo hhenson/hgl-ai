@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "review-answer.v1: the `value` of the reply to req.coordinator.review (hgl-ai#4637). A part: an example is the value. New: v2 has no such reply. An `accepted` reply has `id`: the review is asked for. A `refused` reply has `again`, and its `reason` says why, for a person. True is not yet: what stands against it mends by waiting, as where no reviewer is free or a bind has no answer. Nothing was sent, and the sender asks again at its next look, under a new id, since the hub keeps the reply to the old one. False is refused for good: waiting does not mend it, as where the writers of the pull request are not known. The sender does not ask again by itself, and says so with the reason. A `refused` reply with no `again` is not the coordinator's word on the review: the kit refused the request, since it came after its `until` or since this version of the coordinator does not serve it. It is neither of the two above: the sender shows the reason, and asks again at its next look, under a new id.",
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "accepted: the id of the applied evt.coordinator.decision, `review`, that asked for the review, for U at the head. Of a review that was out already, it is that one's."
+    },
+    "again": {
+      "type": "boolean",
+      "description": "refused: true for not yet, false for good."
+    }
+  },
+  "oneOf": [
+    {
+      "description": "Asked.",
+      "properties": {
+        "again": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    {
+      "description": "Not yet, or refused for good.",
+      "properties": {
+        "id": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      },
+      "required": [
+        "again"
+      ]
+    }
+  ]
+}
