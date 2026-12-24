@@ -32,6 +32,8 @@ static FILES: LazyLock<Value> = LazyLock::new(|| {
         "bridge" / "evt.bridge.seat.v1",
         "bridge" / "evt.bridge.account.v1",
         "bridge" / "evt.bridge.turn.v2",
+        "bridge" / "evt.bridge.note.v1",
+        "scheduler" / "evt.scheduler.tick.v1",
         "common" / "binding.v1",
         "coordinator" / "evt.coordinator.decision.v2",
         "coordinator" / "override.coordinator.v2",

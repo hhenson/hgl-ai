@@ -172,7 +172,7 @@ fn a_spoiled_merge_is_offered_afresh_as_a_file_or_whole() {
     };
 
     // One turn empties the file and asks for it: the next one finds it whole.
-    f.model(": >both; test ! -s both; hgl-ai roles merge-again --file both");
+    f.model(": >both; test ! -s both; hgl-ai roles merge-again --file both >../../../first");
     let why = held(&f.turn(&sent_back(&main)));
 
     // That one loses it, and a marker holds the merge.
