@@ -149,7 +149,8 @@ pub async fn healthy(
 }
 
 /// Name what is not ready. Only one failed check is an error: the release's own of its list
-/// (hgl-ai#4459). The rights on the forge came from the installed list, so the two differ.
+/// (hgl-ai#4459). The rights on the forge came from the installed list, and the service could
+/// not verify that this is the one it has built in. The check's detail says why.
 fn settled(name: &str, checks: &[Check]) -> Result<()> {
     let own_list = |c: &Check| {
         name == release::NAME && c.level == Level::Fail && c.name == format!("{name} list")
