@@ -8,6 +8,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
 use crate::{
+    gate::forget,
     model::{Answer, Change, Decision, Message, Thread, ThreadKind, ThreadState},
     schema,
     store::{
@@ -78,6 +79,9 @@ pub(crate) fn mended(id: &str, raw: &Value, opened: Option<&Opened>, at: &str) -
 /// `<request>.<key>`: the document `doc.owner.<key>` that could not be read, as it was before the
 /// operator's close `request` mended it. It stays.
 const UNREAD: &str = "doc.owner.unread.";
+/// `<request>.<key>`: the same document as that close leaves it; none where there is none then. It
+/// stays too.
+const MENDED: &str = "doc.owner.mended.";
 const OWN: &str = "doc.owner.";
 
 /// The thread beside whose record the document `name` is kept.
@@ -87,39 +91,76 @@ pub(crate) fn beside(name: &str) -> Option<&str> {
     key.split('.').next()
 }
 
+/// Whether `message`, kept as the document `name`, is the one of that key, and of the same sender as
+/// that one has in `messages`.
+pub(crate) fn is_its_own(name: &str, message: &Message, messages: &[Message]) -> bool {
+    let Some(key) = key(name) else {
+        return false;
+    };
+    match &message.id {
+        Some(id) => {
+            let mut same = messages.iter().filter(|m| m.id.as_ref() == Some(id));
+            id == key && same.all(|m| (&m.sender, &m.user) == (&message.sender, &message.user))
+        }
+        // It is kept by its number.
+        None => key.parse::<u64>().is_ok(),
+    }
+}
+
+/// Whether `answer` is the one that `t` has, where it has one.
+pub(crate) fn is_the_answer(answer: &Answer, t: &Thread) -> bool {
+    let said = |a: &Answer| (a.choice, a.user.clone(), a.at.clone());
+    t.answer.as_ref().is_none_or(|a| said(a) == said(answer))
+}
+
+/// What the document `name` beside a record is kept by there: the id of a message, say.
+fn key(name: &str) -> Option<&str> {
+    let mut all = [WHOLE, DECISION, CHANGE].into_iter();
+    let rest = all.find_map(|prefix| name.strip_prefix(prefix))?;
+    rest.split_once('.').map(|(_, key)| key)
+}
+
 /// What becomes of a document beside a record.
 #[derive(Debug, PartialEq)]
 enum Mend {
-    /// It can be read, so it stays.
+    /// It can be read and is what its key says, so it stays.
     Good,
     Anew(Value),
     Removed,
 }
 
 /// A message or a decision stays only as a whole: with a part of it left out it could say
-/// something else, such as that a struck decision stands. What is lost of its place in the thread
-/// is left out.
-fn mend(name: &str, value: &Value) -> Mend {
+/// something else, such as that a struck decision stands. One of another key, or of another sender
+/// than in the record of `t`, goes. What is lost of its place in the thread is left out.
+fn mend(name: &str, value: &Value, t: &Thread) -> Mend {
     fn read<T: DeserializeOwned>(value: &Value) -> Option<T> {
         serde_json::from_value(value.clone()).ok()
     }
     let (good, new) = if name.starts_with(WHOLE) {
-        let new = read::<Message>(&value["message"]).map(|message| {
+        let own = |m: &Message| is_its_own(name, m, &t.messages);
+        let new = read::<Message>(&value["message"]).filter(own);
+        let good = new.is_some() && read::<Whole>(value).is_some();
+        let new = new.map(|message| {
             let n = value["n"].as_u64();
             encode(&Whole { message, n })
         });
-        (read::<Whole>(value).is_some(), new)
+        (good, new)
     } else if name.starts_with(DECISION) {
         // Any that the record has is newer.
-        let new = read::<Decision>(&value["decision"]).map(|decision| {
+        let own = |d: &Decision| key(name) == Some(d.id.as_str());
+        let new = read::<Decision>(&value["decision"]).filter(own);
+        let good = new.is_some() && read::<Dropped>(value).is_some();
+        let new = new.map(|decision| {
             let of = value["of"].as_u64().unwrap_or_default();
             encode(&Dropped { decision, of })
         });
-        (read::<Dropped>(value).is_some(), new)
+        (good, new)
     } else if name.starts_with(CHANGE) {
-        (read::<Change>(value).is_some(), None)
+        let own = |c: &Change| key(name) == Some(c.id.as_str());
+        (read::<Change>(value).is_some_and(|c| own(&c)), None)
     } else {
-        (read::<Answer>(value).is_some(), None)
+        let own = |a: &Answer| is_the_answer(a, t);
+        (read::<Answer>(value).is_some_and(|a| own(&a)), None)
     };
     match (good, new) {
         (true, _) => Mend::Good,
@@ -128,9 +169,10 @@ fn mend(name: &str, value: &Value) -> Mend {
     }
 }
 
-/// The documents beside the record of `thread` that cannot be read, by name. One that is no JSON
-/// is not among them, as it cannot be kept.
-pub(crate) async fn unread(hub: &dyn Hub, thread: &str) -> Result<Vec<String>> {
+/// The documents beside the record `t` that cannot be read or are not what their key says, by name.
+/// One that is no JSON is not among them, as it cannot be kept.
+pub(crate) async fn unread(hub: &dyn Hub, t: &Thread) -> Result<Vec<String>> {
+    let thread = &t.id;
     let mut names = vec![format!("{ANSWERED}{thread}")];
     for prefix in [WHOLE, DECISION, CHANGE] {
         names.extend(hub.doc_keys(&format!("{prefix}{thread}.")).await?);
@@ -138,7 +180,7 @@ pub(crate) async fn unread(hub: &dyn Hub, thread: &str) -> Result<Vec<String>> {
     let mut bad = Vec::new();
     for name in names {
         match hub.doc_get(&name).await {
-            Ok(Some(doc)) if mend(&name, &doc.value) != Mend::Good => bad.push(name),
+            Ok(Some(doc)) if mend(&name, &doc.value, t) != Mend::Good => bad.push(name),
             Ok(_) => {}
             Err(HubError::Invalid(why)) => tracing::warn!(name, %why, "not mended"),
             Err(e) => return Err(e.into()),
@@ -147,12 +189,13 @@ pub(crate) async fn unread(hub: &dyn Hub, thread: &str) -> Result<Vec<String>> {
     Ok(bad)
 }
 
-/// Mend each of `names` for the operator's close `request`, once the one before is kept.
-pub(crate) async fn anew(hub: &dyn Hub, request: &str, names: &[String]) -> Result<()> {
+/// Mend each of `names`, which are beside the record `t`, for the operator's close `request`, once
+/// the one before is kept.
+pub(crate) async fn anew(hub: &dyn Hub, request: &str, t: &Thread, names: &[String]) -> Result<()> {
     for name in names {
         let key = name.strip_prefix(OWN).unwrap_or(name);
         while let Some(doc) = hub.doc_get(name).await? {
-            let new = mend(name, &doc.value);
+            let new = mend(name, &doc.value, t);
             if new == Mend::Good {
                 break;
             }
@@ -173,6 +216,21 @@ pub(crate) async fn anew(hub: &dyn Hub, request: &str, names: &[String]) -> Resu
     Ok(())
 }
 
+/// Write down each document that the close `request` mended as it is now: right before the close
+/// writes the thread, as what the record drops is kept there too.
+pub(crate) async fn settled(hub: &dyn Hub, request: &str) -> Result<()> {
+    let of = format!("{UNREAD}{request}.");
+    for copy in hub.doc_keys(&of).await? {
+        let key = copy.strip_prefix(&of).unwrap_or(&copy);
+        let name = format!("{MENDED}{request}.{key}");
+        match hub.doc_get(&format!("{OWN}{key}")).await? {
+            Some(doc) => write_down(hub, &name, &doc.value).await?,
+            None => forget(hub, &name).await?,
+        }
+    }
+    Ok(())
+}
+
 /// Whether the operator's close `request` has mended something beside a record.
 pub(crate) async fn has_mended(hub: &dyn Hub, request: &str) -> Result<bool> {
     let kept = hub.doc_keys(&format!("{UNREAD}{request}.")).await?;
@@ -181,15 +239,16 @@ pub(crate) async fn has_mended(hub: &dyn Hub, request: &str) -> Result<bool> {
 
 /// What the override's record says of the close `request`, which made the thread's record `after`
 /// of `before`. Where it mended something beside it, each of the two is `record`, and `beside` with
-/// those documents by name: `null` for one that was removed. One that has no room there is
-/// `{"kept": NAME}`, by the document that has it.
+/// those documents by name: `null` for one that the close left removed. One that has no room there
+/// is `{"kept": NAME}`, by the document that has it.
 pub(crate) async fn changed(
     hub: &dyn Hub,
     request: &str,
     before: Option<Value>,
     after: Value,
 ) -> Result<(Option<Value>, Value)> {
-    let mut kept = hub.doc_keys(&format!("{UNREAD}{request}.")).await?;
+    let of = format!("{UNREAD}{request}.");
+    let mut kept = hub.doc_keys(&of).await?;
     if kept.is_empty() {
         return Ok((before, after));
     }
@@ -202,16 +261,15 @@ pub(crate) async fn changed(
         let Some(doc) = hub.doc_get(&copy).await? else {
             continue;
         };
-        let key = copy.strip_prefix(&format!("{UNREAD}{request}."));
-        let name = format!("{OWN}{}", key.unwrap_or(&copy));
-        let (mut was, mut is) = (doc.value, Value::Null);
-        if let Mend::Anew(value) = mend(&name, &was) {
-            is = value;
-        }
+        let key = copy.strip_prefix(&of).unwrap_or(&copy);
+        let name = format!("{OWN}{key}");
+        let mended = format!("{MENDED}{request}.{key}");
+        let left = hub.doc_get(&mended).await?;
+        let (mut was, mut is) = (doc.value, left.map_or(Value::Null, |doc| doc.value));
         if size(&was) + size(&is) + 2 * name.len() > room {
             was = json!({ "kept": copy });
             if !is.is_null() {
-                is = json!({ "kept": name });
+                is = json!({ "kept": mended });
             }
         }
         room = room.saturating_sub(size(&was) + size(&is) + 2 * name.len());
@@ -285,6 +343,10 @@ mod tests {
         let whole = format!("{WHOLE}{ID}.m-1");
         let decision = format!("{DECISION}{ID}.d-1");
         let line = json!({ "id": "d-1", "at": AT, "line": "Do it.", "by": "owner" });
+        let t = json!({ "messages": [message("m-1")] });
+        let t = mended(ID, &t, None, AT).unwrap();
+        let mut seats = message("m-1");
+        seats["sender"] = json!("seat-a");
         let mut struck = line.clone();
         struck["struck_at"] = json!(3);
         for (name, value, new) in [
@@ -295,6 +357,18 @@ mod tests {
                 Mend::Anew(json!({ "message": message("m-1") })),
             ),
             (&whole, json!({ "n": 3 }), Mend::Removed),
+            // The words of another message, and of another sender.
+            (
+                &whole,
+                json!({ "message": message("m-9"), "n": 0 }),
+                Mend::Removed,
+            ),
+            (&whole, json!({ "message": seats, "n": "?" }), Mend::Removed),
+            (
+                &format!("{DECISION}{ID}.d-2"),
+                json!({ "decision": line, "of": 4 }),
+                Mend::Removed,
+            ),
             (
                 &decision,
                 json!({ "decision": line, "of": "?" }),
@@ -309,7 +383,7 @@ mod tests {
             (&format!("{ANSWERED}{ID}"), json!("yes"), Mend::Removed),
         ] {
             assert_eq!(beside(name), Some(ID));
-            assert_eq!(mend(name, &value), new, "{name} {value}");
+            assert_eq!(mend(name, &value, &t), new, "{name} {value}");
         }
         assert_eq!(beside("doc.owner.thread.q-0123abcd"), None);
     }

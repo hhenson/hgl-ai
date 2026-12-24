@@ -603,11 +603,18 @@ async fn a_close_ends_no_act_before_the_rest_is_kept() {
     }
 }
 
-/// A message kept beside the record cannot be read, so the next one is stuck. The text names the
-/// close, which mends it, also where the hub goes away after that, and the message is taken.
+/// A message kept beside the record cannot be read, or is another one, so the next one is stuck.
+/// The text names the close, which mends it, also where the hub goes away after that, and the
+/// message is taken. The owner's words stay theirs.
 #[tokio::test]
 async fn a_message_beside_the_record_is_mended() {
-    for readable in [false, true] {
+    for case in [
+        "nothing",
+        "no place",
+        "another",
+        "another whole",
+        "a seat's",
+    ] {
         let fleet = Fleet::new().await;
         let one = Tuning {
             messages_kept: 1,
@@ -620,9 +627,16 @@ async fn a_message_beside_the_record_is_mended() {
         let kept = format!("doc.owner.whole.{Q}.r-2");
         let message = fleet.thread(Q).await["messages"][0].clone();
         assert_eq!(message["id"], "r-2");
-        let bad = match readable {
-            true => json!({ "message": message, "n": "?" }),
-            false => json!({ "n": "?" }),
+        let other = |id: &str| {
+            json!({ "id": id, "sender": "impl-demo#12", "at": message["at"],
+                "body": "Not the owner's.", "links": [{ "to": "demo#99" }] })
+        };
+        let bad = match case {
+            "nothing" => json!({ "n": "?" }),
+            "no place" => json!({ "message": message, "n": "?" }),
+            "another" => json!({ "message": other("m-9"), "n": "?" }),
+            "another whole" => json!({ "message": other("m-9"), "n": 0 }),
+            _ => json!({ "message": other("r-2"), "n": 0 }),
         };
         let hub = fleet.owner();
         hub.doc_create(&kept, bad.clone()).await.unwrap();
@@ -632,7 +646,7 @@ async fn a_message_beside_the_record_is_mended() {
         let (id, why) = up.wait(|s| s.stuck.is_some()).await.stuck.unwrap();
         assert_eq!(id, "m-1");
         let way = format!("hgl-ai thread override close {Q}");
-        assert!(why.contains(&way) && why.contains(&kept), "{why}");
+        assert!(why.contains(&way) && why.contains(&kept), "{case}: {why}");
 
         fleet.bus.cut(&format!("doc.owner.thread.{Q}"), 0);
         let back = async {
@@ -640,16 +654,15 @@ async fn a_message_beside_the_record_is_mended() {
             fleet.clock.advance(Duration::seconds(30));
         };
         let (done, ()) = tokio::join!(fleet.closes("o-1", Q), back);
-        assert_eq!(done.state, State::Done, "{done:?}");
+        assert_eq!(done.state, State::Done, "{case}: {done:?}");
         let records = fleet.sent("evt.owner.override");
         assert_eq!(records.len(), 1);
         let record = &records[0].2;
         assert_eq!(record["before"]["beside"], json!({ &kept: bad }));
-        let new = match readable {
-            true => json!({ "message": message }),
-            false => Value::Null,
-        };
-        assert_eq!(record["after"]["beside"], json!({ &kept: new }));
+        // The close dropped the owner's message from the record, and this is what it kept.
+        let new = json!({ "message": message, "n": 0 });
+        assert_eq!(hub.doc_get(&kept).await.unwrap().unwrap().value, new);
+        assert_eq!(record["after"]["beside"], json!({ &kept: new }), "{case}");
         assert_eq!(record["before"]["record"]["state"], "answered");
         assert_eq!(record["after"]["record"]["state"], "answered");
         let copy = format!("doc.owner.unread.o-1.whole.{Q}.r-2");
@@ -666,7 +679,53 @@ async fn a_message_beside_the_record_is_mended() {
         for id in ["r-2", "o-1", "m-1"] {
             assert!(all.iter().any(|m| m["id"] == id), "{id}: {shown}");
         }
+        let owners = all.iter().find(|m| m["id"] == "r-2").unwrap();
+        for field in ["sender", "user", "body", "links"] {
+            assert_eq!(owners[field], message[field], "{case} {field}");
+        }
+        assert!(!shown.to_string().contains("Not the owner's."), "{case}");
     }
+}
+
+/// The unit stops after a close that mended a message beside the record, and that one changes
+/// before the close comes again. The override's record has it as the close left it.
+#[tokio::test]
+async fn a_close_stopped_after_a_mend_has_an_exact_record() {
+    let fleet = Fleet::new().await;
+    let one = Tuning {
+        messages_kept: 1,
+        ..Tuning::default()
+    };
+    let start = || service::start(fleet.owner(), Arc::new(Live::fixed(one)));
+    let mut up = start().await.unwrap();
+    fleet.question(&mut up).await;
+    fleet.said("r-2", accept(Q)).await;
+    let kept = format!("doc.owner.whole.{Q}.r-2");
+    let bad = json!({ "n": "?" });
+    let hub = fleet.owner();
+    hub.doc_create(&kept, bad.clone()).await.unwrap();
+    fleet.bus.cut("doc.owner.override.o-1", 0);
+    let stops = async {
+        assert!(up.join().await.is_err());
+        assert!(fleet.sent("evt.owner.override").is_empty());
+        let left = hub.doc_get(&kept).await.unwrap().unwrap().value;
+        let thread = fleet.thread(Q).await;
+        let mut later = left["message"].clone();
+        later["taken_by"] = json!("impl-demo#12");
+        fleet.breaks(&kept, json!({ "message": later })).await;
+        (left, thread, start().await.unwrap())
+    };
+    let (done, (left, thread, _up)) = tokio::join!(fleet.closes("o-1", Q), stops);
+    assert_eq!(done.state, State::Done, "{done:?}");
+    assert_eq!(left["n"], 0, "{left}");
+    let records = fleet.sent("evt.owner.override");
+    assert_eq!(records.len(), 1);
+    let record = &records[0].2;
+    assert_eq!(record["before"]["beside"], json!({ &kept: bad }));
+    assert_eq!(
+        record["after"],
+        json!({ "record": thread, "beside": { &kept: left } })
+    );
 }
 
 /// A decision kept beside the record cannot be read, so the next one waits. After the close it
