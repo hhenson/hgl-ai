@@ -3,7 +3,9 @@
 use crate::{
     build::{Summary, check_build_id, new_build_id},
     lane::{Lane, Settings},
-    service::{Builder, Worker, records, resources::IN_FORCE, saved_host, waits_doc},
+    service::{
+        Builder, CLAIMS, Worker, claim_doc, records, resources::IN_FORCE, saved_host, waits_doc,
+    },
     waits::Live,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -290,10 +292,22 @@ async fn control(h: &dyn Hub, host: &str, cmd: &str) -> Result<Done> {
     result.with_context(|| format!("run {cmd} on a builder's host as the builder service user"))?;
     display(value)
 }
-fn override_body(args: &[String]) -> Result<Value> {
+/// `build override` alone. `skip` and `unskip` are the kit's.
+const WAYS: &str = "\
+end BUILD                              end it as not run
+fresh BUILD                            build it again and replace its result
+without BUILD STEP                     build a landed artifact again without one step
+recipe UNIT [--repo REPO] [--host HOST]  take the unit's recipe from main now
+tree-remove PLACE                      save what is not on the forge and remove the place
+skip MESSAGE                           set aside a message that the builder cannot get past
+unskip MESSAGE                         give it to the builder again
+Each takes --reason TEXT [--thread ID] [--id ID].";
+/// The body of an override, and the id of its request if it is asked again.
+fn override_body(args: &[String]) -> Result<(Value, Option<String>)> {
     let [way, id, rest @ ..] = args else {
-        bail!("override WAY ITEM --reason REASON")
+        bail!("override WAY ITEM --reason REASON\n{WAYS}")
     };
+    let mut request = None;
     let mut b = json!({"way":way,"item":{"id":id}});
     if way == "tree-remove" {
         b["item"]["host"] = id.split_once('=').context("expected place key")?.0.into();
@@ -311,6 +325,11 @@ fn override_body(args: &[String]) -> Result<Value> {
             "--host" if way == "recipe" => b["item"]["host"] = value.clone().into(),
             "--repo" if way == "recipe" => b["item"]["repo"] = value.clone().into(),
             "--reason" => b["reason"] = value.clone().into(),
+            "--thread" => b["thread"] = value.clone().into(),
+            "--id" => {
+                ensure!(hgl_ai_kit::hub::is_id(value), "--id is not a request id");
+                request = Some(value.clone());
+            }
             "--value" => b["value"] = value.clone().into(),
             _ => bail!("unexpected option {flag}"),
         }
@@ -320,7 +339,35 @@ fn override_body(args: &[String]) -> Result<Value> {
         tail.is_empty() && b["reason"].as_str().is_some_and(|s| !s.trim().is_empty()),
         "override requires --reason"
     );
-    Ok(b)
+    Ok((b, request))
+}
+/// Whether the operator retired the builder of `host`. It takes no request any more.
+async fn is_retired(h: &dyn Hub, host: &str) -> Result<bool> {
+    let control = h.doc_get(&format!("doc.builder.control.{host}")).await?;
+    Ok(control.is_some_and(|d| d.value["state"] == "retired"))
+}
+/// The landed artifact `id` that no builder has taken yet, as `status` and `list` show it.
+fn untaken(id: &str, claim: &Value) -> Value {
+    let mut row = json!({"id":id,"purpose":"artifact","status":"queued","host":claim["host"],
+        "reason":"no builder has taken it yet; a release first waits for its packages"});
+    for k in ["repo", "unit", "head", "platform", "arch"] {
+        row[k] = claim["asked"]["event"]["body"][k].clone();
+    }
+    row
+}
+/// The command that gets past the state of the build `row`.
+fn way_out(row: &Value) -> Option<String> {
+    let id = row["id"].as_str()?;
+    let over = "hgl-ai build override";
+    Some(match row["status"].as_str()? {
+        "queued" | "running" => format!("{over} end {id} --reason TEXT"),
+        // The same ask is at fault again.
+        "not-run" if row["not_run_cause"] == "invalid-request" => return None,
+        "not-run" => format!("hgl-ai build again {id}"),
+        _ if row["replaced"].is_object() => format!("hgl-ai build again {id}"),
+        "pass" | "fail" => format!("{over} fresh {id} --reason TEXT"),
+        _ => return None,
+    })
 }
 async fn override_host(h: &dyn Hub, body: &Value) -> Result<Option<String>> {
     let item = &body["item"];
@@ -331,8 +378,22 @@ async fn override_host(h: &dyn Hub, body: &Value) -> Result<Option<String>> {
             .context("expected place key")?
             .0
             .to_owned(),
-        Some("end") => saved_host(h, id, false).await?,
-        Some("fresh" | "without") => saved_host(h, id, true).await?,
+        // Any builder can settle a claim that none has taken.
+        Some("end")
+            if h.doc_get(&claim_doc(id))
+                .await?
+                .is_some_and(|d| d.value["submission"].is_null()) =>
+        {
+            return Ok(None);
+        }
+        Some(way @ ("end" | "fresh" | "without")) => {
+            let host = saved_host(h, id, way != "end").await?;
+            // Another builder answers for one that does not come back.
+            if is_retired(h, &host).await? {
+                return Ok(None);
+            }
+            host
+        }
         Some("recipe") if item["host"].is_string() => item["host"].as_str().unwrap().to_owned(),
         _ => return Ok(None),
     };
@@ -343,6 +404,7 @@ async fn override_host(h: &dyn Hub, body: &Value) -> Result<Option<String>> {
     Ok(Some(host))
 }
 async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>) -> Result<Done> {
+    let mut request_id = None;
     let (cmd, request) = if cmd == "recipe" {
         const USAGE: &str = "recipe activate UNIT [--repo REPO] [--host HOST]";
         let [activate, unit, rest @ ..] = args else {
@@ -360,13 +422,33 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
         }
         ("override", Some(body))
     } else if cmd == "override" && !args.is_empty() {
-        ("override", Some(override_body(args)?))
+        let (body, id) = override_body(args)?;
+        request_id = id;
+        ("override", Some(body))
+    } else if cmd == "override" && request.is_none() {
+        let ways: Vec<_> = WAYS.lines().filter_map(|l| l.split(' ').next()).collect();
+        let ways: Vec<_> = ways.into_iter().filter(|w| *w != "Each").collect();
+        return Ok(Done::new(json!(ways), WAYS));
     } else {
         (cmd, request)
     };
     match cmd {
         "list" | "speed" => {
             let mut rows = records(h).await?;
+            if cmd == "list" {
+                let known: BTreeSet<_> = rows
+                    .iter()
+                    .filter_map(|r| r["id"].as_str().map(str::to_owned))
+                    .collect();
+                for name in h.doc_keys(CLAIMS).await? {
+                    if let Some(id) = name.strip_prefix(CLAIMS)
+                        && !known.contains(id)
+                        && let Some(claim) = h.doc_get(&name).await?
+                    {
+                        rows.push(untaken(id, &claim.value));
+                    }
+                }
+            }
             if let Some(unit) = args.first() {
                 rows.retain(|r| r["unit"] == unit.as_str());
             }
@@ -416,12 +498,17 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
         "status" => {
             let id = args.first().context("status BUILD")?;
             check_build_id(id)?;
-            display(
-                h.doc_get(&format!("doc.builder.build.{id}"))
-                    .await?
-                    .context("unknown build")?
-                    .value,
-            )
+            let mut row = match h.doc_get(&format!("doc.builder.build.{id}")).await? {
+                Some(d) => d.value,
+                None => {
+                    let claim = h.doc_get(&claim_doc(id)).await?.context("unknown build")?;
+                    untaken(id, &claim.value)
+                }
+            };
+            if let Some(way) = way_out(&row) {
+                row["way_out"] = way.into();
+            }
+            display(row)
         }
         "run" | "again" | "log" | "artifact" | "override" => {
             let mut b = request.unwrap_or_else(|| json!({}));
@@ -475,11 +562,19 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
             {
                 draft = draft.host(host);
             }
+            if let Some(id) = request_id {
+                draft = draft.id(id);
+            }
             let reply = match h
                 .request(draft, h.clock().now() + chrono::Duration::minutes(5))
                 .await?
             {
                 Answer::Reply(m) => Reply::of(&m.body).context("invalid reply")?.1,
+                Answer::NoAnswer { id } if cmd == "override" => bail!(
+                    "outcome unknown for {id}: ask again with --id {id}. If that builder will \
+                     not come back, run `hgl-ai builder retire --host HOST` on another \
+                     builder's host, and ask anew"
+                ),
                 Answer::NoAnswer { id } => bail!("outcome unknown for {id}"),
             };
             ensure!(
@@ -755,9 +850,9 @@ mod tests {
     fn operator_ways_use_the_request_shape() {
         let parse =
             |args: &[&str]| override_body(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-        let b = parse(&["tree-remove", "host-a=demo=7", "--reason", "done"]).unwrap();
+        let (b, _) = parse(&["tree-remove", "host-a=demo=7", "--reason", "done"]).unwrap();
         assert_eq!(b["item"], json!({"id":"host-a=demo=7","host":"host-a"}));
-        let b = parse(&[
+        let (b, _) = parse(&[
             "without",
             "20261218-160000-7a6b5c",
             "lint",
@@ -766,7 +861,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(b["value"], "lint");
-        let b = parse(&[
+        let (b, _) = parse(&[
             "recipe",
             "repository",
             "--repo",
@@ -776,7 +871,104 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(b["item"], json!({"id":"repository","repo":"hgl_std"}));
+        let again = [
+            "end",
+            "20261218-160000-7a6b5c",
+            "--reason",
+            "stuck",
+            "--thread",
+            "c-1",
+        ];
+        let (b, id) = parse(&[&again[..], &["--id", "o-1"]].concat()).unwrap();
+        assert_eq!((&b["thread"], id.as_deref()), (&json!("c-1"), Some("o-1")));
+        assert!(b["id"].is_null());
+        assert!(parse(&[&again[..], &["--id", "o 1"]].concat()).is_err());
         assert!(parse(&["fresh", "20261218-160000-7a6b5c", "--repo", "hgl_std"]).is_err());
         assert!(parse(&["fresh", "20261218-160000-7a6b5c"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn override_alone_lists_the_ways_and_sends_nothing() {
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        hub.rights(&crate::rights(true));
+        let done = client(&hub.connect("operator"), "override", &[], None).await;
+        let mut own = vec!["end", "fresh", "without", "recipe", "tree-remove"];
+        own.extend(["skip", "unskip"]);
+        assert_eq!(done.unwrap().value, json!(own));
+        assert!(hub.stored().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_end_on_a_retired_builder_goes_to_any_other() {
+        use futures::FutureExt;
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        hub.rights(&crate::rights(true));
+        hub.only("req.builder.override", &["operator"]);
+        let builder = hub.connect("builder.host-b");
+        let op = hub.connect("operator");
+        let id = "20261218-160000-7a6b5c";
+        let row = json!({"id":id,"host":"host-a","status":"running"});
+        builder
+            .doc_create(&format!("doc.builder.build.{id}"), row)
+            .await
+            .unwrap();
+        let args = ["end", id, "--reason", "its host is gone"].map(String::from);
+        for (state, host) in [("active", Some("host-a")), ("retired", None)] {
+            let key = "doc.builder.control.host-a";
+            crate::service::replace(&builder, key, json!({"state":state}))
+                .await
+                .unwrap();
+            assert!(
+                client(&op, "override", &args, None)
+                    .now_or_never()
+                    .is_none()
+            );
+            let request = hub.stored().last().unwrap().decode().unwrap();
+            assert_eq!(request.env.host.as_deref(), host, "{state}");
+        }
+    }
+
+    #[tokio::test]
+    async fn status_names_the_way_out_and_shows_an_artifact_that_nobody_has() {
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        hub.rights(&crate::rights(true));
+        let builder = hub.connect("builder.host-a");
+        let op = hub.connect("operator");
+        let id = |n: usize| format!("20261218-160000-00000{n}");
+        let replaced = json!({"by":id(1)});
+        for (n, (status, replaced, way)) in [
+            ("queued", Value::Null, "override end"),
+            ("running", Value::Null, "override end"),
+            ("not-run", Value::Null, "again"),
+            ("pass", Value::Null, "override fresh"),
+            ("fail", replaced, "again"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let row = json!({"id":id(n),"host":"host-a","status":status,"replaced":replaced});
+            builder
+                .doc_create(&format!("doc.builder.build.{}", id(n)), row)
+                .await
+                .unwrap();
+            let shown = client(&op, "status", &[id(n)], None).await.unwrap().value;
+            let said = shown["way_out"].as_str().unwrap();
+            let want = format!("hgl-ai build {way} {}", id(n));
+            assert!(said.starts_with(&want), "{status}: {said}");
+        }
+        let claim = json!({"host":"host-a","landing":7,"asked":{"event":{"body":{
+            "repo":"demo","unit":"release","platform":"linux"}}}});
+        builder.doc_create(&claim_doc(&id(9)), claim).await.unwrap();
+        let shown = client(&op, "status", &[id(9)], None).await.unwrap().value;
+        assert_eq!(
+            (&shown["status"], &shown["unit"]),
+            (&json!("queued"), &json!("release"))
+        );
+        assert!(shown["way_out"].as_str().unwrap().contains("override end"));
+        let list = client(&op, "list", &["release".into()], None)
+            .await
+            .unwrap();
+        assert_eq!(list.value[0]["id"], json!(id(9)));
+        assert!(client(&op, "status", &[id(8)], None).await.is_err());
     }
 }
