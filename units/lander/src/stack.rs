@@ -185,6 +185,14 @@ mod tests {
         }
     }
 
+    /// The unit of each ask, the saved gates, those that count, and the order.
+    type Case<'a> = (
+        &'a [(&'a str, &'a str)],
+        &'a [AskedOn],
+        &'a [&'a str],
+        [usize; 3],
+    );
+
     #[test]
     fn a_late_ask_lands_after_the_gates_that_it_would_void() {
         let asks = ["a", "b", "c"];
@@ -192,7 +200,7 @@ mod tests {
         let other = [("a", "tree"), ("b", "cap"), ("c", "tree")];
         // `a` is read by `c`, and does not read it.
         let read = [("a", "rules"), ("b", "cap"), ("c", "install")];
-        let cases: [(&[_], &[AskedOn], &[&str], [usize; 3]); 10] = [
+        let cases: [Case; 10] = [
             (&same, &[], &[], [0, 1, 2]),
             (&same, &[gate("b", &[])], &["b"], [1, 0, 2]),
             (&same, &[gate("c", &[])], &["c"], [2, 0, 1]),
