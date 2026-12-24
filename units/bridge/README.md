@@ -643,8 +643,8 @@ result (hgl-ai#4635). The note then waits until the attempt that takes over for 
 ask is written: the `fresh` itself, or after another asker's `fresh` the attempt that
 was made again from the replaced one, by the builder or by hand. The record names that
 one (a build's `again_of`, a run's `retry_of`). No order is taken from ids, as each
-starts with the clock of the host that asked. A build that an older builder made again
-has no `again_of`, and the wait stays.
+starts with the clock of the host that asked. Where a record names none, the wait
+stays: so it does for a build made again by a builder that does not write `again_of`.
 
 A wait for a helper's report has a limit (hgl-ai#4217): `helper_report_s`, read
 again at each beat. Once a debug or tests ask is that old, `src/unreported.rs` sends

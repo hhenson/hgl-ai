@@ -549,7 +549,8 @@ async fn attempts(
             found.push(doc.value);
         }
     }
-    // The attempt that a record was made again from.
+    // The attempt that a record was made again from. A builder that does not write
+    // it leaves the wait as it is.
     let link = if of == BUILDS { "again_of" } else { "retry_of" };
     let (mut current, mut gone) = (Vec::new(), Vec::new());
     for r in &found {

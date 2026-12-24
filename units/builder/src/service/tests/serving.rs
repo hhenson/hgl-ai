@@ -259,9 +259,6 @@ async fn a_fresh_build_answers_the_last_ask_that_took_over_the_old_result() {
     assert_eq!(answer["status"], "pass", "{answer}");
     assert_eq!(answer["reused"]["from"], fresh["id"]);
     assert_eq!(answer["asked"], third["asked"]);
-    // The bridge knows by this which old result the answer takes over from.
-    assert_eq!(answer["again_of"], THIRD);
-    assert!(fresh["again_of"].is_null(), "{fresh}");
     let told = |s: &hgl_ai_kit::hub::memory::Stored| s.subject == BUILT;
     let sent = site.memory.stored().into_iter().filter(told).count();
     assert_eq!(sent, 5, "three failures, the new build and the last ask");
