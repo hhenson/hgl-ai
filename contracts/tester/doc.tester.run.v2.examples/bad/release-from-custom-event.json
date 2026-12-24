@@ -1,0 +1,64 @@
+{
+  "v": 1,
+  "id": "20261218-182000-7a8b9c",
+  "repo": "hgl-ai",
+  "head": "ccbf88defa6735783eca30df2ca7b5c14d2f6401",
+  "host": "test-a",
+  "platform": "linux",
+  "arch": "x86_64",
+  "executor": "local",
+  "recipe_rev": 7,
+  "started_at": "20261218T182000Z",
+  "ended_at": "20261218T182146Z",
+  "wall_ms": 106000,
+  "log_dir": "",
+  "steps": [
+    {
+      "name": "probe-recipe",
+      "status": "fail",
+      "exit": 101
+    }
+  ],
+  "tests": {
+    "passed": 4,
+    "failed": 1,
+    "skipped": 0,
+    "failures": [
+      {
+        "step": "probe-recipe",
+        "name": "again_after_restart",
+        "message": "answered twice",
+        "start": 5120,
+        "end": 6004
+      }
+    ]
+  },
+  "errors_total": 0,
+  "warnings_total": 0,
+  "status": "fail",
+  "build": "20261218-181000-77ab10",
+  "builder": "lab1",
+  "full": false,
+  "kind": "release",
+  "purpose": "custom",
+  "unit": "builder",
+  "times": 5,
+  "kept": true,
+  "notify": "seat-b",
+  "asked": {
+    "event": {
+      "kind": "evt.builder.built",
+      "id": "01JFH000000000000000000186",
+      "build": "20261218-181000-77ab10",
+      "for": "20261127-083000-3fa9c1",
+      "purpose": "custom",
+      "unit": "builder",
+      "steps": [
+        "probe-recipe"
+      ],
+      "times": 5,
+      "notify": "seat-b",
+      "ask": "01JFH000000000000000000017"
+    }
+  }
+}
