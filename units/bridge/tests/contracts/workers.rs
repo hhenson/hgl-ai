@@ -546,6 +546,10 @@ impl W {
 
     fn check(&mut self) {
         self.h.check();
+        self.check_turns();
+    }
+
+    fn check_turns(&self) {
         assert!(self.h.p.hub.refused_reads().is_empty());
         let turns = self.h.events("evt.bridge.turn");
         for turn in &turns {

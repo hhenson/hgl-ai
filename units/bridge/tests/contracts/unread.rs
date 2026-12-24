@@ -43,6 +43,17 @@ fn assert_none_held(row: &str) {
     assert!(row.contains("none holds its seat"), "{row}");
 }
 
+/// The document that the test wrote at `at` is the only thing that its contract
+/// refuses: the bridge has written nothing like it.
+fn check_but(h: &mut H, document: &str, at: kit::Revision) {
+    let found = h.p.check_published(&unit());
+    let own = format!("{document} at {}: doc.bridge.seat.v2: ", at.0);
+    assert!(
+        matches!(found.as_slice(), [one] if one.starts_with(&own)),
+        "{found:#?}"
+    );
+}
+
 async fn send_other(h: &H, id: &str) -> Place {
     let note = Draft::new("note.assign", json!({"text":"private"})).id(id);
     let hub = h.p.connect("coordinator");
@@ -80,7 +91,7 @@ async fn a_control_seat_is_held_alone_until_its_document_can_be_read() {
     assert_eq!(h.roles.runs().len(), 2);
     assert_none_held(&held(&h).await);
     running.stop().await.unwrap();
-    h.check();
+    check_but(&mut h, SEAT, at);
 }
 
 /// The rules have the seat here no more, and its last lease is this host's. The
@@ -109,7 +120,7 @@ async fn a_retired_seat_is_held_alone_and_keeps_no_host_from_its_restart() {
     let live = hub.doc_get(SEAT).await.unwrap().unwrap();
     assert_eq!(live.revision, at);
     running.stop().await.unwrap();
-    h.check();
+    check_but(&mut h, SEAT, at);
 }
 
 #[tokio::test(start_paused = true)]
@@ -134,7 +145,7 @@ async fn a_topic_is_held_and_its_control_seat_goes_on() {
     h.ack(&waits).await;
     assert_none_held(&held(&h).await);
     running.stop().await.unwrap();
-    h.check();
+    check_but(&mut h, TOPIC, at);
 }
 
 #[tokio::test(start_paused = true)]
@@ -159,7 +170,8 @@ async fn a_worker_is_held_from_the_start_and_takes_its_note_once_it_can_be_read(
     w.h.ack(&work).await;
     assert_none_held(&held(&w.h).await);
     running.stop().await.unwrap();
-    w.check();
+    check_but(&mut w.h, DOC, at);
+    w.check_turns();
 }
 
 /// The document of a worker that is served here goes bad under its bridge.
@@ -188,5 +200,6 @@ async fn a_served_worker_is_held_while_its_document_cannot_be_read() {
     w.h.ack(&second).await;
     assert_none_held(&held(&w.h).await);
     running.stop().await.unwrap();
-    w.check();
+    check_but(&mut w.h, DOC, bad);
+    w.check_turns();
 }

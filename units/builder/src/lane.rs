@@ -2,6 +2,7 @@
 //! publication. A tree is taken through its command, never a second clone.
 mod checks;
 pub(crate) mod compare;
+mod faults;
 mod files;
 mod placement;
 mod reviewed;
@@ -21,6 +22,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 pub use checks::Landed;
+pub(crate) use faults::Met;
 pub use reviewed::Reviewed;
 pub(crate) use reviewed::WrongTarget;
 use serde::Deserialize;
@@ -1082,9 +1084,9 @@ impl Lane {
         }
         let mut known = None;
         if let Some(judge) = judge {
-            env.push((driver::known::CHECKS_ENV.into(), judge.path));
+            env.push((driver::known::CHECKS_ENV.into(), judge.path.clone()));
             add_checks(&mut recipe, purpose, main)?;
-            known = self.known_main(&ws, main, &tree, judge.name)?.map(Arc::new);
+            known = self.known_main(&ws, main, &tree, judge)?.map(Arc::new);
         }
         let mut only = planning.only.clone();
         if let Some(only) = &mut only {
@@ -1275,6 +1277,7 @@ impl Lane {
                 progress(&running(&summary));
             }
         }
+        self.save_met(job)?;
         crate::store::write_builder_final(&job.opts.log_dir, &summary, 0)?;
         Ok(summary)
     }
