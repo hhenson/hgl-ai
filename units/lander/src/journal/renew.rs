@@ -970,7 +970,9 @@ impl Sorter<'_> {
         kept.ends = by_request(raw, "ends", dropped);
         kept.renewed = by_request(raw, "renewed", dropped);
         kept.counted = Counted::of(rows(raw, "counted", |_| true, dropped));
-        kept.gates = rows(raw, "gates", |_| true, dropped);
+        // Without its row the gate is asked for again.
+        let sound = |gate: &AskedOn| crate::git::full_head(&gate.main);
+        kept.gates = rows(raw, "gates", sound, dropped);
         Ok(kept)
     }
 

@@ -377,7 +377,7 @@ impl GitWorkspace {
     }
 
     /// Push every `(object, ref, old)` or none, each only from its old value (empty: the
-    /// ref is new), with these push options.
+    /// ref is new), with these push options. An empty object deletes the ref.
     pub(crate) async fn push_together(
         &self,
         endpoint: &GitEndpoint,
@@ -386,7 +386,9 @@ impl GitWorkspace {
     ) -> Result<Pushed> {
         let mut args = vec!["push".to_owned(), "--porcelain".into(), "--atomic".into()];
         for (object, name, old) in moves {
-            check_head(object)?;
+            if !object.is_empty() {
+                check_head(object)?;
+            }
             if !old.is_empty() {
                 check_head(old)?;
             }
