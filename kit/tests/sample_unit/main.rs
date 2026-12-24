@@ -2456,6 +2456,56 @@ mod ready {
         }
     }
 
+    /// Its checks read `doc.sample.slow` once it is well, where a test holds them; it cannot
+    /// get past a message.
+    struct Jams(Warming);
+
+    #[async_trait::async_trait]
+    impl Unit for Jams {
+        async fn checks(&self, ctx: &Ctx) -> Vec<hgl_ai_kit::Check> {
+            let checks = self.0.checks(ctx).await;
+            if self.0.well.load(Ordering::SeqCst) {
+                drop(ctx.hub.doc_get("doc.sample.slow").await);
+            }
+            checks
+        }
+
+        async fn handle(&self, _: &Ctx, _: &Message) -> Handled {
+            Handled::Stuck("jammed".into())
+        }
+    }
+
+    /// PC-11: a message that gets stuck while the unit's checks run holds the notice up, though
+    /// each of those passes (review 13397).
+    #[tokio::test]
+    async fn systemd_is_not_told_where_a_message_gets_stuck_during_the_checks() {
+        let mut player = Player::new(&contracts()).unwrap();
+        let (name, unit, file) = (name(), Warming::default(), host_file(""));
+        let manager = manager(&name.name);
+        let mut running = warming(&player, &file)
+            .notify_socket(name.name.as_ref())
+            .consume(&["evt.feed.say"])
+            .start(Jams(unit.clone()))
+            .await
+            .unwrap();
+        // Past the first try, which fails.
+        ask_health(&mut player, &mut running).await;
+        let slow = player.hub.gate("get:doc.sample.slow");
+        unit.well.store(true, Ordering::SeqCst);
+        player.clock.advance(chrono::Duration::seconds(5));
+        slow.reached().await;
+        say(&mut player, "jam");
+        running.wait(|s| s.stuck.is_some()).await;
+        slow.open();
+        let health = ask_health(&mut player, &mut running).await;
+        assert_eq!(
+            not_ready(&health),
+            Some("not ready, as these fail: messages; tried again every 5s")
+        );
+        silent(&manager);
+        running.stop().await.unwrap();
+    }
+
     /// A notice that does not arrive stops nothing and is sent again.
     #[tokio::test]
     async fn a_notice_that_cannot_be_sent_is_tried_again() {

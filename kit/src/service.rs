@@ -618,10 +618,13 @@ impl<U: Unit> Telling<U> {
     /// One try: `true`, told.
     async fn tell(&mut self) -> bool {
         let _unit = self.gate.unit().await;
-        // By the status: a message that is tried again is stuck until the unit got past it.
+        let of_unit = self.unit.checks(&self.ctx).await;
+        // Read once the unit has answered, with no wait from here to the notice: the work goes
+        // on meanwhile, and may get stuck. By the status: a message that is tried again is
+        // stuck until the unit got past it.
         let stuck = self.status.borrow().stuck.clone();
         let mut checks = vec![messages_check(&self.ctx.unit, stuck)];
-        checks.extend(self.unit.checks(&self.ctx).await);
+        checks.extend(of_unit);
         checks.extend(self.alive.check());
         self.ready.tell(&checks, self.ctx.hub.clock().now())
     }
