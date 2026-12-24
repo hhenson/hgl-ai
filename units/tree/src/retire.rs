@@ -151,6 +151,7 @@ impl Trees {
         let mut copies = Vec::new();
         let mut unpublished = Vec::new();
         let mut patches = BTreeMap::new();
+        // The mark names each file of the salvage: the first can be moved away alone.
         let mut files = Vec::new();
         for tree in trees {
             if tree.suffix.is_some() {

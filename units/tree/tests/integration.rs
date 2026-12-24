@@ -1806,3 +1806,235 @@ fn a_place_is_not_opened_by_hand_while_the_forge_lacks_its_branch() {
     f.ok(&REOPEN, Value::Null);
     f.ok(&["make"], make());
 }
+
+/// #4531: a later life opened the place and ended clean. The salvage before it still counts,
+/// and so does each patch that its index lists.
+#[test]
+fn a_place_is_not_opened_by_hand_while_an_earlier_salvage_is_left() {
+    for named in [true, false] {
+        let f = Fixture::new();
+        let worker = dir(&f.ok(&["make"], make()));
+        let debug = dir(&f.ok(&["copy"], copy("debug", &f.head)));
+        for tree in [&worker, &debug] {
+            fs::write(tree.join("src/draft"), "save this edit").unwrap();
+        }
+        f.free(KEY, turn("impl"));
+        f.free(&format!("{KEY}=debug"), turn("debug"));
+        let saved = f.ok(&["remove", KEY, "--salvage"], Value::Null);
+        let index = PathBuf::from(saved["salvage"].as_str().unwrap());
+        let patches: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+        let patches: Vec<_> = patches
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|p| PathBuf::from(p.as_str().unwrap()))
+            .collect();
+        assert_eq!(patches.len(), 2);
+        f.ok(&["make"], of(70));
+        f.free(KEY, turn("impl"));
+        assert_eq!(f.ok(&["remove", KEY], Value::Null)["salvage"], Value::Null);
+        if !named {
+            // The mark of a removal before this change names only the index.
+            let path = f.root.join("work/.tasks/.removed-demo#12");
+            let mut mark: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let after = mark["opened"][0]["after"].as_object_mut().unwrap();
+            after.remove("saved").unwrap();
+            fs::write(path, mark.to_string()).unwrap();
+        }
+
+        let refused = |files: &[&PathBuf]| {
+            let (code, refused) = f.call(&REOPEN, Value::Null);
+            assert_eq!((code, &refused["code"]), (1, &json!("not-on-forge")));
+            let why = refused["error"].as_str().unwrap();
+            for file in files {
+                let name = file.file_name().unwrap().to_str().unwrap();
+                assert!(why.contains(&format!("salvage/{name}")), "{why}");
+            }
+        };
+        refused(&[&index, &patches[0], &patches[1]]);
+        fs::remove_file(&index).unwrap();
+        refused(&[&patches[0], &patches[1]]);
+        fs::remove_file(&patches[0]).unwrap();
+        refused(&[&patches[1]]);
+        fs::remove_file(&patches[1]).unwrap();
+        f.ok(&REOPEN, Value::Null);
+        f.ok(&["make"], of(70));
+    }
+}
+
+/// Review of #4821: only the separate patch has an edit that was staged and then undone in
+/// the file.
+#[test]
+fn a_place_is_not_opened_by_hand_while_a_file_beside_its_patch_is_left() {
+    let f = Fixture::new();
+    let src = dir(&f.ok(&["make"], make())).join("src");
+    commit(&f.git, &src, "mine", "mine", "mine");
+    fs::write(src.join("base"), "staged only").unwrap();
+    f.git.run(&src, ["add", "base"]).unwrap();
+    f.git
+        .run(&src, ["restore", "--source=HEAD", "--worktree", "base"])
+        .unwrap();
+    f.free(KEY, turn("impl"));
+    let saved = f.ok(&["remove", KEY, "--salvage"], Value::Null);
+    let patch = PathBuf::from(saved["salvage"].as_str().unwrap());
+    let text = fs::read_to_string(&patch).unwrap();
+    let staged = text
+        .lines()
+        .find_map(|l| l.strip_prefix("# staged patch: "));
+    let staged = PathBuf::from(staged.unwrap());
+    assert!(fs::read_to_string(&staged).unwrap().contains("staged only"));
+    let bundle = patch.with_extension("bundle");
+    fs::remove_file(&patch).unwrap();
+    for file in [&staged, &bundle] {
+        let (code, refused) = f.call(&REOPEN, Value::Null);
+        assert_eq!((code, &refused["code"]), (1, &json!("not-on-forge")));
+        let why = refused["error"].as_str().unwrap();
+        assert!(
+            why.contains(file.file_name().unwrap().to_str().unwrap()),
+            "{why}"
+        );
+        fs::remove_file(file).unwrap();
+    }
+    let (_, refused) = f.call(&REOPEN, Value::Null);
+    let why = refused["error"].as_str().unwrap();
+    assert!(why.contains("branch ended at"), "{why}");
+}
+
+/// Review of #4821: a rebase after an opening by hand can take the tip off the forge.
+#[test]
+fn an_opening_by_hand_does_not_settle_the_tip_before_it() {
+    let f = Fixture::new();
+    f.topic();
+    f.free(KEY, turn("impl"));
+    f.ok(&["remove", KEY], Value::Null);
+    f.ok(&REOPEN, Value::Null);
+    f.rebase_topic();
+    f.ok(&["make"], make());
+    f.free(KEY, turn("impl"));
+    f.ok(&["remove", KEY], Value::Null);
+    let (code, refused) = f.call(&REOPEN, Value::Null);
+    assert_eq!((code, &refused["code"]), (1, &json!("not-on-forge")));
+    assert!(refused["error"].as_str().unwrap().contains(&f.head));
+    let to = format!("{}:refs/heads/before", f.head);
+    f.git.run(&f.seed, ["push", "origin", &to]).unwrap();
+    f.ok(&REOPEN, Value::Null);
+}
+
+/// #4531: the branch tip of an earlier removal counts too.
+#[test]
+fn a_place_is_not_opened_by_hand_while_the_forge_lacks_an_earlier_tip() {
+    let f = Fixture::new();
+    f.topic();
+    f.free(KEY, turn("impl"));
+    f.delete_topic();
+    f.ok(&["remove", KEY], Value::Null);
+    f.ok(&["make"], of(70));
+    f.free(KEY, turn("impl"));
+    f.ok(&["remove", KEY], Value::Null);
+    let (code, refused) = f.call(&REOPEN, Value::Null);
+    assert_eq!((code, &refused["code"]), (1, &json!("not-on-forge")));
+    assert!(refused["error"].as_str().unwrap().contains(&f.head));
+    f.git.run(&f.seed, ["push", "origin", "topic"]).unwrap();
+    f.ok(&REOPEN, Value::Null);
+}
+
+/// The mark as a removal before this change wrote it: it names only the first file.
+fn unname_salvage(f: &Fixture) {
+    let path = f.root.join("work/.tasks/.removed-demo#12");
+    let mut mark: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    mark.as_object_mut().unwrap().remove("saved").unwrap();
+    fs::write(path, mark.to_string()).unwrap();
+}
+
+/// Review of #4821: a pipe in the place of a saved patch is reported and never read.
+#[test]
+fn a_pipe_in_the_place_of_a_salvage_is_not_read() {
+    let f = Fixture::new();
+    let worker = dir(&f.ok(&["make"], make()));
+    fs::write(worker.join("src/draft"), "save this edit").unwrap();
+    f.free(KEY, turn("impl"));
+    let saved = f.ok(&["remove", KEY, "--salvage"], Value::Null);
+    let patch = PathBuf::from(saved["salvage"].as_str().unwrap());
+    unname_salvage(&f);
+    fs::remove_file(&patch).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&patch)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (code, refused) = f.call(&REOPEN, Value::Null);
+    assert_eq!((code, &refused["code"]), (1, &json!("not-on-forge")));
+    let name = patch.file_name().unwrap().to_str().unwrap();
+    assert!(refused["error"].as_str().unwrap().contains(name));
+}
+
+/// Review of #4821: a commit message can name the salvage of another task.
+#[test]
+fn a_commit_message_names_no_file_of_a_salvage() {
+    for (named, pipe) in [(true, false), (false, false), (false, true)] {
+        let f = Fixture::new();
+        let src = dir(&f.ok(&["make"], make())).join("src");
+        let salvage = f.root.join("work/salvage");
+        fs::create_dir_all(&salvage).unwrap();
+        let other = salvage.join("task-demo-12-99-20261224T000000Z.patch");
+        let head = f.head(src.parent().unwrap());
+        let text = format!(
+            "# hgl-ai salvage of task demo-12#99 at 20261224T000000Z\n# staged changes against {head}\n"
+        );
+        fs::write(&other, text).unwrap();
+        let message = format!("mine\n\n# staged patch: {}\n", other.display());
+        commit(&f.git, &src, "mine", "mine", &message);
+        fs::write(src.join("draft"), "draft").unwrap();
+        f.free(KEY, turn("impl"));
+        let saved = f.ok(&["remove", KEY, "--salvage"], Value::Null);
+        let patch = PathBuf::from(saved["salvage"].as_str().unwrap());
+        let held = fs::read_to_string(&patch).unwrap();
+        assert!(held.contains("\n# staged patch: "), "{held}");
+        if !named {
+            unname_salvage(&f);
+        }
+        if pipe {
+            fs::remove_file(&other).unwrap();
+            let made = Command::new("mkfifo").arg(&other).status().unwrap();
+            assert!(made.success());
+        }
+        let (_, refused) = f.call(&REOPEN, Value::Null);
+        let why = refused["error"].as_str().unwrap();
+        assert!(why.contains(patch.file_name().unwrap().to_str().unwrap()));
+        assert!(!why.contains("task-demo-12-99"), "{why}");
+    }
+}
+
+/// Review of #4821: so is a pipe in the place of the separate patch of staged changes.
+#[test]
+fn a_pipe_in_the_place_of_a_staged_patch_is_reported() {
+    let f = Fixture::new();
+    let src = dir(&f.ok(&["make"], make())).join("src");
+    fs::write(src.join("base"), "staged only").unwrap();
+    f.git.run(&src, ["add", "base"]).unwrap();
+    fs::write(src.join("base"), "unstaged instead").unwrap();
+    f.free(KEY, turn("impl"));
+    let saved = f.ok(&["remove", KEY, "--salvage"], Value::Null);
+    let patch = PathBuf::from(saved["salvage"].as_str().unwrap());
+    let text = fs::read_to_string(&patch).unwrap();
+    let staged = text
+        .lines()
+        .find_map(|l| l.strip_prefix("# staged patch: "));
+    let staged = PathBuf::from(staged.unwrap());
+    unname_salvage(&f);
+    fs::remove_file(&staged).unwrap();
+    let made = Command::new("mkfifo").arg(&staged).status().unwrap();
+    assert!(made.success());
+    // Once with the outer patch, which names it, and once without.
+    for _ in 0..2 {
+        let (code, refused) = f.call(&REOPEN, Value::Null);
+        assert_eq!((code, &refused["code"]), (1, &json!("not-on-forge")));
+        let name = staged.file_name().unwrap().to_str().unwrap();
+        assert!(refused["error"].as_str().unwrap().contains(name));
+        let _ = fs::remove_file(&patch);
+    }
+    fs::remove_file(&staged).unwrap();
+    f.ok(&REOPEN, Value::Null);
+}

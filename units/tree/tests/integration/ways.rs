@@ -368,6 +368,33 @@ fn a_directory_in_place_of_the_mark_of_a_stopped_removal() {
     }
 }
 
+/// A later life goes on beside the place that was kept whole before it, and settles nothing
+/// of it: an opening by hand still waits.
+#[test]
+fn a_kept_place_of_an_earlier_life_still_counts() {
+    let f = Fixture::new();
+    f.ok(&["make"], of(70));
+    f.free(KEY, turn("impl"));
+    f.ok(&["remove", KEY], Value::Null);
+    let tree = dir(&f.ok(&["make"], of(71)));
+    fs::write(tree.join("src/draft"), "draft").unwrap();
+    f.free(KEY, turn("impl"));
+    fs::write(tree.join("task.json"), "{").unwrap();
+    let saved = kept(&f, KEY);
+    goes_on(&f, 72);
+    f.free(KEY, turn("impl"));
+    f.ok(&["remove", KEY], Value::Null);
+    stalled(
+        &f,
+        &REOPEN,
+        Value::Null,
+        "unsaved work in salvage/kept-demo#12-",
+    );
+    fs::rename(saved, f.root.join("dealt-with")).unwrap();
+    f.ok(&REOPEN, Value::Null);
+    assert_eq!(f.ok(&["make"], of(72))["reused"], false);
+}
+
 /// The first request of the next life can be for a copy.
 #[test]
 fn a_copy_finishes_a_removal_that_was_cut_short() {

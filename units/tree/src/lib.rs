@@ -88,6 +88,8 @@ impl TreeError {
 pub type Result<T> = std::result::Result<T, TreeError>;
 
 pub const TASK_FILE: &str = "task.json";
+/// In a salvage patch, before the path of the separate patch of its staged changes.
+const STAGED_PATCH: &str = "# staged patch: ";
 /// The record of a tree whose removal began: no longer a tree to reuse (its checkout may be
 /// gone), kept until the removal finishes so a retry knows the branch to delete.
 pub const REMOVING_FILE: &str = "task.removing.json";
@@ -432,10 +434,10 @@ impl Trees {
         if src.join(".git").is_file() {
             // Conversion or retry after checkout. Keep the worktree and its
             // output. The same branch selection and salvage apply as on add.
-            self.git.run(
-                &src,
-                ["checkout", "--no-overwrite-ignore", track, "-B", &own, from],
-            )?;
+            let args = ["checkout", "--no-overwrite-ignore", track, "-B", &own, from];
+            self.vacating(&src, &[from], submodule::Fill::Worker, || {
+                self.git.run(&src, args)
+            })?;
         } else {
             let args: [&std::ffi::OsStr; 7] = [
                 "worktree".as_ref(),
@@ -637,19 +639,16 @@ impl Trees {
             main.as_ref(),
         ];
         if src.join(".git").exists() {
-            for next in [main.as_str(), head] {
-                self.vacate_submodules(&src, next, submodule::Fill::Copy)?;
-            }
-            self.git.run(
-                &src,
-                [
-                    "checkout",
-                    "--quiet",
-                    "--detach",
-                    "--no-overwrite-ignore",
-                    &main,
-                ],
-            )?;
+            let args = [
+                "checkout",
+                "--quiet",
+                "--detach",
+                "--no-overwrite-ignore",
+                &main,
+            ];
+            self.vacating(&src, &[&main, head], submodule::Fill::Copy, || {
+                self.git.run(&src, args)
+            })?;
         } else {
             self.git.run(clone, args)?;
         }
@@ -1149,7 +1148,8 @@ impl Trees {
 
     /// Salvage a tree being removed: its uncommitted changes (untracked files included),
     /// and every commit of its `HEAD` and of `tips` (the branch the removal deletes) that
-    /// origin lacks ([`Trees::save`]). `None` when there is nothing.
+    /// origin lacks ([`Trees::save`]). `None` when there is nothing. The second path is the
+    /// separate patch of its staged changes.
     fn salvage_tree(
         &self,
         src: &Path,
@@ -1159,7 +1159,7 @@ impl Trees {
         tips: &[String],
         origin: SalvageOrigin<'_>,
     ) -> Result<Option<(PathBuf, Option<PathBuf>)>> {
-        let mut staged_patch = None;
+        let mut beside = None;
         let checkout = self.checkout_head(src)?;
         // Read-only on the tree's own index: no optional locks, and the untracked files are
         // added to a copy of it, so a held or stale `index.lock` cannot stop the salvage.
@@ -1224,10 +1224,10 @@ impl Trees {
                     let mut patch = format!("# hgl-ai salvage of {seat} {}#{} at {now}\n# staged changes against {base}\n", task.repo, task.issue).into_bytes();
                     patch.extend(staged);
                     let path = self.write_salvage(seat, task, &now, patch, None)?;
-                    let mut both = format!("# staged patch: {}\n", path.display()).into_bytes();
+                    let mut both = format!("{STAGED_PATCH}{}\n", path.display()).into_bytes();
                     both.extend(diff);
                     diff = both;
-                    staged_patch = Some(path);
+                    beside = Some(path);
                 }
                 if diff.is_empty() {
                     return Err(TreeError::Invalid(
@@ -1245,8 +1245,7 @@ impl Trees {
             tips,
             diff,
         };
-        let patch = self.save(src, seat, task, s)?;
-        Ok(patch.map(|patch| (patch, staged_patch)))
+        Ok(self.save(src, seat, task, s)?.map(|patch| (patch, beside)))
     }
 
     /// The one salvage (PROTO-14, hgl-ai#89), before anything deletes or resets a ref: every
@@ -1735,17 +1734,16 @@ impl Trees {
                 omitted_files,
             });
         }
-        self.vacate_submodules(src, pushed, submodule::Fill::Worker)?;
-        self.git.run(
-            src,
-            [
-                "merge",
-                "--ff-only",
-                "--no-overwrite-ignore",
-                "--quiet",
-                pushed,
-            ],
-        )?;
+        let args = [
+            "merge",
+            "--ff-only",
+            "--no-overwrite-ignore",
+            "--quiet",
+            pushed,
+        ];
+        self.vacating(src, &[pushed], submodule::Fill::Worker, || {
+            self.git.run(src, args)
+        })?;
         Ok(Refresh::Forwarded(pushed.to_string()))
     }
 
@@ -2085,6 +2083,13 @@ pub fn read_task_or_removing(dir: &Path) -> Result<TaskFile> {
 /// 1 MiB.
 pub(crate) fn read_regular(p: &Path) -> std::io::Result<String> {
     use std::io::Read;
+    let mut text = String::new();
+    open_regular(p)?.take(1 << 20).read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// Open a regular file, and never wait for one that is none.
+fn open_regular(p: &Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -2096,9 +2101,7 @@ pub(crate) fn read_regular(p: &Path) -> std::io::Result<String> {
     if !f.metadata()?.is_file() {
         return Err(std::io::Error::other("not a regular file"));
     }
-    let mut text = String::new();
-    f.take(1 << 20).read_to_string(&mut text)?;
-    Ok(text)
+    Ok(f)
 }
 
 fn read_task_file(p: &Path) -> Result<TaskFile> {
