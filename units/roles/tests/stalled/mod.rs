@@ -120,14 +120,13 @@ fn a_make_that_tree_refuses_names_the_way_for_its_reason() {
     assert_eq!(r["outcome"], "prep-failed", "{r}");
     names(&r, "HEAD is on branch side", &[REMOVE, REOPEN]);
 
-    // A tree at another branch than the request's is set to it, and loses nothing.
+    // `tree set-branch` takes only a branch that the checkout is on, so it is no way here.
+    // A new place is made at the branch of the request.
     let other = "requested branch differs from the working tree";
     refuse("not-clean", other);
-    let mut j = assign();
-    j["create"] = json!({"kind":"implement","title":"Fix","branch":"q12-other",
-        "delivery":{"seq":1,"stream_created":1}});
-    let set = "`hgl-ai bridge override tree set-branch host-a=demo=12 q12-other --reason TEXT`";
-    names(&f.turn(&j), other, &[set]);
+    let r = f.turn(&assign());
+    names(&r, other, &[REMOVE, REOPEN]);
+    assert!(!r.to_string().contains("set-branch"), "{r}");
 
     // No way gets past what only the request has wrong.
     refuse("bad-request", "invalid create");

@@ -441,7 +441,8 @@ and its text says that no pass is stated. No bridge starts this turn yet.
 
 Each state in which the unit refuses, waits or stops, against the card in
 `design/v3/3-contracts.md` (#4781). A role is a command and serves no way itself.
-`src/way.rs` has the texts that name one. `anew` stands for this, with KEY as
+`src/way.rs` has the texts that name one; where long names would cut a text, it names the
+place once and then says KEY and REPO#N. `anew` stands for this, with KEY as
 `HOST=REPO=ISSUE`. Each `override` takes `--reason TEXT` too.
 
 1. `hgl-ai bridge override tree remove KEY` saves the work on the host. It refuses while a
@@ -460,9 +461,9 @@ Each state in which the unit refuses, waits or stops, against the card in
 | The forge can never take an owed commit | **None yet**: the bridge has to set the debt aside |
 | Hygiene or the size limit refuses a file that the change needs | **None yet**: it needs a way of the bridge and a field of the turn request |
 | Tree refuses a turn as `removed`: the place is gone while its task goes on | `hgl-ai tree reopen KEY --reason TEXT` |
-| The same, and `reopen` says `not-removed`: the turn is of an earlier life of the task | `hgl-ai bridge override drop NOTE --at REVISION` where the note still waits, then `hgl-ai coordinator override step REPO#N assign`, or `review` as below |
+| The same, and `reopen` says `not-removed`: the turn is of an earlier life of the task | `hgl-ai bridge override drop NOTE --at REVISION` where the note still waits. For what the task needs now: `hgl-ai coordinator override step REPO#N assign`, or `review` as below at the head of now. For a sign-off or a contract read `hgl-ai coordinator why REPO#N` shows it; the old head is not landed |
 | A submodule has edits, or commits that its forge lacks, so that no removal goes | In the checkout on the host: push them to the submodule's forge, or drop them. Then `tree remove` again |
-| A pull request's branch is not the tree's | `hgl-ai bridge override tree set-branch KEY BRANCH` |
+| The tree is at another branch than the request's | `anew`: the new place is made at the request's branch. Only where the clean checkout is on that branch already, and the forge has it, does `hgl-ai bridge override tree set-branch KEY BRANCH` do |
 | A closing turn cannot remove the place, or its round end is owed | `hgl-ai bridge override tree remove KEY`, or `anew` for the debt |
 | A merge of `main` was spoiled | The worker's own `hgl-ai roles merge-again` |
 | Another Git process, a held lock, or a tree in use | None is needed: it is tried again |

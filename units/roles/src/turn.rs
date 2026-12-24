@@ -109,7 +109,7 @@ impl Checkout {
         {
             ensure!(
                 create["branch"] == meta["branch"],
-                way::with("wrong pull request branch", &way::branch(&j.key(), create))
+                way::with("wrong pull request branch", &way::renew(&j.key()))
             );
         }
         let root = launch::task_dir(made)?.canonicalize()?;
@@ -611,7 +611,7 @@ async fn execute(
             let why = e.to_string();
             let way = match e.downcast_ref::<launch::Refusal>().map(|r| r.code.as_str()) {
                 Some("removed") => way::removed(j),
-                Some("not-clean") => way::unclean(j, &why),
+                Some("not-clean") => way::renew(&j.key()),
                 _ => return Err(e),
             };
             anyhow::bail!(way::with(&why, &way));

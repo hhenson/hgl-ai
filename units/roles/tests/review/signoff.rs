@@ -203,6 +203,32 @@ fn an_architect_withholds_with_its_reasons_and_sends_one_answer() {
     names(&r, "missing sign-off", &[&merge(&req)]);
 }
 
+/// hgl-ai#4781: the head of an earlier life's request is not one to land.
+#[test]
+fn a_signoff_that_tree_refuses_as_removed_names_no_landing() {
+    let f = Fixture::architect();
+    let req = f.signoff();
+    let answer = f.root.join("make-answer");
+    fs::write(
+        &answer,
+        json!({"code":"removed","error":"the place was removed"}).to_string(),
+    )
+    .unwrap();
+    let r = f.turn(&req);
+    assert_eq!(r["outcome"], "prep-failed", "{r}");
+    let ways = [
+        "`hgl-ai tree reopen host-a=demo=12 --reason TEXT`",
+        "`hgl-ai bridge override drop NOTE --at REVISION --reason TEXT`",
+        "`hgl-ai coordinator why demo#12`",
+    ];
+    names(&r, "removed", &ways);
+    assert!(!r.to_string().contains("override merge"), "{r}");
+
+    // Opened again, the place serves the request.
+    fs::remove_file(answer).unwrap();
+    f.signed(&req, "clean", &["evt.roles.signoff"]);
+}
+
 #[test]
 fn a_signoff_does_not_leave_a_failed_run_or_a_changed_checkout() {
     let f = Fixture::architect();
