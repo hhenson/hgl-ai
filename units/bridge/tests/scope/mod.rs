@@ -24,7 +24,8 @@ pub fn scoped(contracts: &Path, to: PathBuf, per_host: bool) -> PathBuf {
     to
 }
 
-fn copy(from: &Path, to: &Path) {
+/// Copy `from` to `to`. The examples are links.
+pub fn copy(from: &Path, to: &Path) {
     fs::create_dir(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {
         let path = entry.unwrap().path();

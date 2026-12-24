@@ -24,7 +24,7 @@ async fn renewal_by(fleet: &Fleet, id: &str, at: u64, receiver: &str) -> Result<
     fleet.ask("operator", request).await
 }
 
-async fn renewal(fleet: &Fleet, at: u64) -> Result<Reply> {
+pub(super) async fn renewal(fleet: &Fleet, at: u64) -> Result<Reply> {
     renewal_by(fleet, "renew-1", at, &receiver(fleet)?).await
 }
 
@@ -71,7 +71,7 @@ async fn left_queued(fleet: &Fleet) -> Result<()> {
 }
 
 /// Change the saved document, whose lease is over. Its revision, and its value.
-async fn edit(fleet: &Fleet, change: impl FnOnce(&mut Value)) -> Result<(u64, Value)> {
+pub(super) async fn edit(fleet: &Fleet, change: impl FnOnce(&mut Value)) -> Result<(u64, Value)> {
     let own = fleet.hub("lander");
     let mut value = own.doc_get(KEY).await?.unwrap().value;
     value.as_object_mut().unwrap().remove("_lease");
@@ -81,12 +81,12 @@ async fn edit(fleet: &Fleet, change: impl FnOnce(&mut Value)) -> Result<(u64, Va
     Ok((revision.0, value))
 }
 
-fn done(reply: Reply) {
+pub(super) fn done(reply: Reply) {
     assert_eq!(reply.state, Said::Done, "{reply:?}");
 }
 
 /// What the override's record says that it set aside.
-fn set_aside(hub: &MemoryHub) -> String {
+pub(super) fn set_aside(hub: &MemoryHub) -> String {
     record(hub, "renew-1")["set_aside"].to_string()
 }
 

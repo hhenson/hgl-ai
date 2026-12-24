@@ -361,7 +361,7 @@ impl W {
     }
     async fn start_as(&self, opts: Options) -> Running {
         let hub = self.h.p.hub.connect(&format!("bridge.{}", opts.host));
-        Bridge::start(std::sync::Arc::new(hub), opts, self.h.p.clock.now())
+        Bridge::start(std::sync::Arc::new(hub), opts, self.h.p.clock.now(), None)
             .await
             .unwrap()
     }
@@ -5139,7 +5139,7 @@ async fn a_stop_returns_every_held_note() {
     let hub = std::sync::Arc::new(w.h.p.hub.connect(&format!("bridge.{PLAYED_HOST}")));
     let stop_on = async { stopped.await.unwrap() };
     let at = w.h.p.clock.now();
-    let served = tokio::spawn(Bridge::serve(hub, w.h.opts.clone(), at, stop_on));
+    let served = tokio::spawn(Bridge::serve(hub, w.h.opts.clone(), at, None, stop_on));
     w.h.p
         .hub
         .until(|hub| {
