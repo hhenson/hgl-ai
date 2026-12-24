@@ -4,7 +4,7 @@ use super::repository::with_text;
 use super::*;
 
 const FOLLOW: &str = "doc.lander.follow.demo";
-const MANIFEST: &str = "name='demo'\nplatforms=['linux-x86_64','linux-arm64']\n";
+pub(super) const MANIFEST: &str = "name='demo'\nplatforms=['linux-x86_64','linux-arm64']\n";
 
 fn settings(fleet: &Fleet, line: &str) -> Result<()> {
     let text = format!("[landing]\noverriders=['operator']\n[github.gate.demo]\n{line}\n");
@@ -12,7 +12,7 @@ fn settings(fleet: &Fleet, line: &str) -> Result<()> {
 }
 
 /// Another lander's merge commit of this head, which `main` takes.
-async fn merged(fleet: &Fleet, main: &str, head: &str) -> Result<String> {
+pub(super) async fn merged(fleet: &Fleet, main: &str, head: &str) -> Result<String> {
     let ws = &fleet.rig.primary;
     let who = CommitIdentity {
         name: "other".into(),
@@ -33,7 +33,7 @@ async fn moved(fleet: &Fleet, main: &str) -> Result<()> {
 }
 
 /// Forge tells of a merge.
-async fn told(fleet: &Fleet, id: &str, pr: u64, head: &str, merge: &str) -> Result<()> {
+pub(super) async fn told(fleet: &Fleet, id: &str, pr: u64, head: &str, merge: &str) -> Result<()> {
     let body = json!({
         "kind": "pull-request-merged",
         "merge": {"merge_commit": merge, "resulting_main": merge}
@@ -49,7 +49,7 @@ async fn told(fleet: &Fleet, id: &str, pr: u64, head: &str, merge: &str) -> Resu
 }
 
 /// Of each recorded landing, its pull request.
-fn recorded(hub: &MemoryHub) -> Vec<u64> {
+pub(super) fn recorded(hub: &MemoryHub) -> Vec<u64> {
     let landed = stated(hub, LANDED);
     let pr = |m: &Message| m.env.about.as_ref().unwrap().pr.unwrap();
     landed.iter().map(pr).collect()
@@ -66,7 +66,7 @@ fn placed(hub: &MemoryHub) -> bool {
 }
 
 /// No mark, no staged merge and no `main` on either host by this lander.
-async fn unmoved(fleet: &Fleet, main: &str) -> Result<()> {
+pub(super) async fn unmoved(fleet: &Fleet, main: &str) -> Result<()> {
     let r = &fleet.rig;
     assert_eq!(fleet.on(MAIN).await?, main);
     assert_eq!(fleet.on(MARK).await?, r.mark);

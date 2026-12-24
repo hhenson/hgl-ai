@@ -15,6 +15,7 @@ use hgl_ai_lander::{
 use std::sync::Mutex;
 
 mod attempt;
+mod byhand;
 mod follow;
 mod loss;
 mod matrix;

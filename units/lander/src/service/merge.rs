@@ -239,7 +239,8 @@ impl Lander {
         let main = remotes.ws.remote_ref(&remotes.forge, MAIN).await?;
         let main = main.context("main is absent")?;
         let staged = remotes.stage(pr, &main, head, self.now()).await?;
-        let units = follow::touched(&remotes.ws, file, repo, &main, &staged.merge).await?;
+        let merge = staged.merge.as_str();
+        let units = follow::touched(&remotes.ws, file, repo, (main.as_str(), merge), merge).await?;
         // Evidence that cannot be read holds up no override.
         let task = self.history.lock().await.task_of(repo, pr).await;
         let task = task.unwrap_or_else(|e| {
