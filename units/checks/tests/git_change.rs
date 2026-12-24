@@ -184,6 +184,12 @@ fn a_reserved_unit_may_be_removed_whole() {
     // Gone from the disk is gone, staged or not.
     std::fs::remove_file(repo.root().join("units/kit/b.rs")).unwrap();
     assert_output(run(), 0, &["change: pass"]);
+    // Also a file that only the index has: neither the base nor the disk does.
+    let new = repo.write("units/kit/c.rs", "c\n");
+    repo.git(&["add", "units/kit/c.rs"]);
+    assert_output(run(), 3, &["unit-name", "units/kit/a.rs"]);
+    std::fs::remove_file(new).unwrap();
+    assert_output(run(), 0, &["change: pass"]);
     repo.commit();
     assert_output(run(), 0, &["change: pass"]);
 }

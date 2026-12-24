@@ -149,15 +149,22 @@ fn misnamed(diff: &Diff, units: &BTreeSet<String>) -> Vec<(String, String)> {
     found
 }
 
-/// The directories under `units/` that hold a file of the head.
+/// The directories under `units/` that the change touches and that hold a file of the head.
+/// A checkout also lists a file that is in the index and gone from the disk, and the change
+/// does not name one that the base never had: so each is looked up until one is there.
 fn units(input: &Input, diff: &Diff) -> Result<BTreeSet<String>> {
-    let paths = input.head.paths()?;
-    Ok(paths
-        .iter()
-        // A checkout lists a file that is gone from the disk and still in the index.
-        .filter(|path| !diff.removed.contains(*path))
-        .filter_map(|path| owner(path).strip_prefix("units/").map(str::to_owned))
-        .collect())
+    let touched: BTreeSet<String> = diff.touched().into_iter().map(owner).collect();
+    let mut units = BTreeSet::new();
+    for path in input.head.paths()? {
+        let area = owner(&path);
+        let Some(unit) = area.strip_prefix("units/") else {
+            continue;
+        };
+        if touched.contains(&area) && !units.contains(unit) && input.head.read(&path)?.is_some() {
+            units.insert(unit.to_owned());
+        }
+    }
+    Ok(units)
 }
 
 const ONE_AREA: &str =
