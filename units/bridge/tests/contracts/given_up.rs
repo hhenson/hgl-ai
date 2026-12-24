@@ -197,18 +197,19 @@ async fn an_assign_ends_no_wait_that_can_still_have_its_reply() {
 #[tokio::test(start_paused = true)]
 async fn an_assign_ends_the_wait_for_a_build_whose_result_was_replaced() {
     const OTHER: &str = "20261217-000000-00000a";
-    /// Of the second of the override, and not made by it.
-    const BEFORE: &str = "20261217-030000-000001";
-    /// What the builder's `answer_again` asks for BUILD after `override-1`.
-    const ANSWER: &str = "20261217-030000-ffeb22";
-    const LATER: &str = "20261217-040000-000001";
+    /// Asked before the override, by a clock that is ahead of the override's.
+    const BEFORE: &str = "20261217-030001-000001";
+    /// Asked after the override, in its second and by a clock that is behind.
+    const SAME: &str = "20261217-030000-000004";
+    const BEHIND: &str = "20261217-025900-000005";
     // Whether the worker's build reused the other asker's or the reverse, whether
     // the `fresh` is of the worker's own build, and the attempt that takes over.
     for (reused, own, next) in [
         (true, true, AGAIN),
-        (true, false, ANSWER),
-        (true, false, LATER),
-        (false, false, ANSWER),
+        (true, false, SAME),
+        (true, false, BEHIND),
+        (false, false, SAME),
+        (false, false, BEHIND),
     ] {
         let case = format!("reused {reused}, own {own}, {next}");
         let mut w = W::new().await;
@@ -217,10 +218,15 @@ async fn an_assign_ends_the_wait_for_a_build_whose_result_was_replaced() {
             r["asked"]["request"]["env"]["id"] = json!("ask-other");
             r["asked"]["request"]["body"]["id"] = json!(OTHER);
         };
-        // An earlier try, which was stopped, is not the one that takes over.
+        // An earlier try, which was stopped and made again as the build, is not
+        // the one that takes over.
         let stopped = |r: &mut Value| r["status"] = json!("stopped");
         replies::copy(&w.h, "builder", &build, BEFORE, stopped).await;
         replies::copy(&w.h, "builder", &build, OTHER, others).await;
+        replies::amend(&w.h, "builder", &Of::Build.doc(&build), |r| {
+            r["again_of"] = json!(BEFORE);
+        })
+        .await;
         let (alias, source) = if reused {
             (build.as_str(), OTHER)
         } else {
@@ -240,7 +246,7 @@ async fn an_assign_ends_the_wait_for_a_build_whose_result_was_replaced() {
         w.beats(2).await;
         assert!(w.roles.runs().is_empty(), "nothing written: {case}");
         let fresh = |r: &mut Value| {
-            for key in ["reused", "replaced"] {
+            for key in ["reused", "replaced", "again_of"] {
                 r.as_object_mut().unwrap().remove(key);
             }
             r["status"] = json!("running");
@@ -255,7 +261,13 @@ async fn an_assign_ends_the_wait_for_a_build_whose_result_was_replaced() {
             w.beats(2).await;
             assert!(w.roles.runs().is_empty(), "no answer yet: {case}");
         }
-        replies::copy(&w.h, "builder", &build, next, fresh).await;
+        replies::copy(&w.h, "builder", &build, next, |r| {
+            fresh(r);
+            if !own {
+                r["again_of"] = json!(BUILD);
+            }
+        })
+        .await;
         w.beats(2).await;
         assert!(w.roles.runs().is_empty(), "under way: {case}");
         assert_eq!(w.h.doc(DOC).await["asks"][0]["id"], ASK);

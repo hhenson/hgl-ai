@@ -1253,6 +1253,7 @@ async fn publish(h: &dyn Hub, r: &Value) -> Result<()> {
         "checked_base",
         "gate_place",
         "planned",
+        "again_of",
         "retry_of",
         "asked",
         "published",
@@ -1522,6 +1523,7 @@ impl Worker {
             if old["replaces"].is_string() {
                 r["replaces"] = old["replaces"].clone();
             }
+            r["again_of"] = old["id"].clone();
             retry_of(&mut r, old);
         }
         match way {

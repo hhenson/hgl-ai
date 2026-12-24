@@ -5,7 +5,6 @@
 use super::*;
 use bindings::list;
 use kit::testing::layout::Layout;
-use sha2::{Digest, Sha256};
 use std::path::Path;
 
 /// The hub identities of the builder and the tester, as their hub.toml files
@@ -550,6 +549,8 @@ async fn attempts(
             found.push(doc.value);
         }
     }
+    // The attempt that a record was made again from.
+    let link = if of == BUILDS { "again_of" } else { "retry_of" };
     let (mut current, mut gone) = (Vec::new(), Vec::new());
     for r in &found {
         let mut replaced = r.get("replaced").cloned();
@@ -569,36 +570,18 @@ async fn attempts(
         let Some(fresh) = record(bus, of, by).await? else {
             return Ok(Vec::new());
         };
-        // Another asker's `fresh` gives no reply here. This ask's own answer is
-        // made by the same override, or was asked for after it.
+        // Another asker's `fresh` gives no reply here: an attempt that was made
+        // again from `old` does. Work with a result is asked again only once it
+        // is replaced, so the link proves the order, which no clock does.
         let others = !ours(&fresh);
-        let answer = replaced["override"]
-            .as_str()
-            .zip(old.as_str())
-            .and_then(|(request, old)| answer_id(by, request, old));
-        let taken_over = found.iter().any(|r| {
-            let id = r["id"].as_str().unwrap_or_default();
-            id == by
-                || (others
-                    && r["id"] != *old
-                    && (answer.as_deref() == Some(id) || made(id) > made(by)))
-        });
+        let taken_over = found
+            .iter()
+            .any(|r| r["id"] == by || (others && r[link] == *old));
         if !taken_over {
             return Ok(Vec::new());
         }
     }
     Ok(current)
-}
-
-/// The id under which the builder asks again for `old`, whose result the `fresh`
-/// override `request` replaced by `by` for another asker: `next_id` in the
-/// builder's `answer_again`. Were that rule to change, no attempt would have
-/// this id, and the wait would stay.
-fn answer_id(by: &str, request: &str, old: &str) -> Option<String> {
-    let second = by.get(.."20261217-000000".len())?;
-    let hash = Sha256::digest(format!("{request}:fresh-\"{old}\""));
-    let hash = u64::from_be_bytes(hash[..8].try_into().ok()?) >> 1;
-    Some(format!("{second}-{:06x}", hash & 0xff_ffff))
 }
 
 /// What a record and a summary both state is equal.

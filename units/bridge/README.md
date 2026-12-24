@@ -640,8 +640,11 @@ and none is under way, an `assign` to the worker ends the wait and starts its tu
 as any other. The records are read again just before the note is claimed.
 A result that a `fresh` replaced, or whose reused source it replaced, counts as no
 result (hgl-ai#4635). The note then waits until the attempt that takes over for this
-ask is written: the `fresh` build itself, or after another asker's `fresh` the build
-that the builder's `answer_again` asks for, known by its id, or one asked for later.
+ask is written: the `fresh` itself, or after another asker's `fresh` the attempt that
+was made again from the replaced one, by the builder or by hand. The record names that
+one (a build's `again_of`, a run's `retry_of`). No order is taken from ids, as each
+starts with the clock of the host that asked. A build that an older builder made again
+has no `again_of`, and the wait stays.
 
 A wait for a helper's report has a limit (hgl-ai#4217): `helper_report_s`, read
 again at each beat. Once a debug or tests ask is that old, `src/unreported.rs` sends

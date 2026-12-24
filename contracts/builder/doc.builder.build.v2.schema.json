@@ -165,6 +165,11 @@
       },
       "required": ["by"]
     },
+    "again_of": {
+      "description": "Added (hgl-ai#4635): the build that this one was made again from directly, by `req.builder.again` or by the builder after a `fresh` of the work whose result that build had. Written with the record's first write and never changed. A build with a result is made again only once its work is replaced, so this one is then later than the replacement, whatever the ids say. On the record alone, in no event. Absent where this build was not made again from one, and on a record of an older builder.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
     "replaces": {
       "description": "Added (card, `fresh`): the build whose work this one replaces.",
       "type": "string",
