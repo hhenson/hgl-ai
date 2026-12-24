@@ -428,7 +428,7 @@ fn only_one_checked_receipt_can_leave_a_successful_turn() {
     fs::remove_file(f.root.join("before")).unwrap();
     fs::remove_file(f.root.join("after")).unwrap();
     let r = f.checked_review(&req, "failed");
-    assert_eq!(r["failure"]["why"], "missing review receipt");
+    names(&r, "missing review receipt", &[&again(&req)]);
 }
 
 #[test]
@@ -553,6 +553,26 @@ fn a_moved_main_keeps_the_delta_and_a_pinned_base_stays_pinned() {
     }
 }
 
+/// The step that asks for the review of `req` again.
+fn again(req: &Value) -> String {
+    let about = &req["notes"][0]["note"]["env"]["about"];
+    format!(
+        "`hgl-ai coordinator override step demo#12 review --pr {} --head {} --reason TEXT`",
+        about["pr"],
+        about["head"].as_str().unwrap()
+    )
+}
+
+/// The landing of the change of `req` without the answer that no step asks for.
+fn merge(req: &Value) -> String {
+    let about = &req["notes"][0]["note"]["env"]["about"];
+    format!(
+        "`hgl-ai land override merge demo#{} {} --reason TEXT`",
+        about["pr"],
+        about["head"].as_str().unwrap()
+    )
+}
+
 #[test]
 fn first_round_keeps_run_proof_but_retries_fresh() {
     for (outcome, ok) in [("failed", true), ("quota", false)] {
@@ -564,7 +584,7 @@ fn first_round_keeps_run_proof_but_retries_fresh() {
         }
         let result = f.checked_review(&req, outcome);
         if ok {
-            assert_eq!(result["failure"]["why"], "missing review receipt");
+            names(&result, "missing review receipt", &[&again(&req)]);
         }
         assert_eq!(result["run"]["result_ok"], ok);
         assert_eq!(result["run"]["session"], "claude-opus-5-5-[review-demo#12]");

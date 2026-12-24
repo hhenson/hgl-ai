@@ -383,6 +383,10 @@ impl Job {
         }
         self.binding.session.as_deref()
     }
+    /// The task's place on the binding's host, as tree names it.
+    pub fn key(&self) -> String {
+        format!("{}={}={}", self.binding.host, self.repo(), self.issue())
+    }
     pub fn repo(&self) -> &str {
         self.seat["repo"].as_str().unwrap_or_default()
     }

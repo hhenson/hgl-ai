@@ -200,7 +200,7 @@ fn an_architect_withholds_with_its_reasons_and_sends_one_answer() {
     fs::remove_file(f.root.join("before")).unwrap();
     fs::remove_file(f.root.join("after")).unwrap();
     let r = f.signed(&req, "failed", &[]);
-    assert_eq!(r["failure"]["why"], "missing sign-off");
+    names(&r, "missing sign-off", &[&merge(&req)]);
 }
 
 #[test]

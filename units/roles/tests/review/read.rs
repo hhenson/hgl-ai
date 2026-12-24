@@ -146,7 +146,7 @@ fn a_designer_objects_with_its_reasons_and_no_agreement_leaves() {
         fs::remove_file(f.root.join(file)).unwrap();
     }
     let r = f.signed(&req, "failed", &[]);
-    assert_eq!(r["failure"]["why"], "missing answer to the contract read");
+    names(&r, "missing answer to the contract read", &[&merge(&req)]);
 }
 
 #[test]

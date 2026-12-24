@@ -60,10 +60,13 @@ fn command(env: &Env, name: &str) -> Result<Command> {
     Ok(cmd)
 }
 
-/// Tree's refusal of a place that was removed.
+/// The refusal of a command of another unit, with its code.
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct Removed(String);
+#[error("{why}")]
+pub struct Refusal {
+    pub code: String,
+    why: String,
+}
 
 /// One command of another unit. It has no limit, and `stop` ends it.
 pub async fn request(
@@ -89,8 +92,9 @@ pub async fn request(
             bail!("in-use");
         }
         let why = single_line(value["error"].as_str().unwrap_or("command failed"), 512);
-        if value["code"] == "removed" {
-            return Err(Removed(why).into());
+        if let Some(code) = value["code"].as_str() {
+            let code = code.to_owned();
+            return Err(Refusal { code, why }.into());
         }
         bail!("{why}");
     }
