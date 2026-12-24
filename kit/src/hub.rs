@@ -29,6 +29,7 @@ pub mod cred;
 mod held;
 pub mod memory;
 pub mod nats;
+pub(crate) mod predecessor;
 pub mod relay;
 pub(crate) mod returns;
 mod seat;

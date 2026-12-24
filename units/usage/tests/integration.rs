@@ -341,8 +341,8 @@ async fn live_seat_days_over_a_restart() {
         body["notes"][0]["kind"] = json!(kind);
         body
     };
-    let send = async |kind: &str, id: &str, body: Value| {
-        let draft = Draft::new(kind, body).v(2).id(id);
+    let send = async |kind: &str, v: u32, id: &str, body: Value| {
+        let draft = Draft::new(kind, body).v(v).id(id);
         bridge.publish(draft).await.unwrap();
     };
     let mut until = async |place: &str| loop {
@@ -353,12 +353,12 @@ async fn live_seat_days_over_a_restart() {
     };
 
     let daemon = serve();
-    send("evt.bridge.turn", "end-1", end(1, "said")).await;
-    send("evt.roles.run", "run-1", run(1)).await;
-    send("evt.roles.run", "run-2", run(2)).await;
+    send("evt.bridge.turn", 2, "end-1", end(1, "said")).await;
+    send("evt.roles.run", 2, "run-1", run(1)).await;
+    send("evt.roles.run", 2, "run-2", run(2)).await;
     until("run-2").await;
     drop(daemon);
-    send("evt.bridge.turn", "end-2", end(2, "wake")).await;
+    send("evt.bridge.turn", 3, "end-2", end(2, "wake")).await;
     let _restarted = serve();
 
     let last = until("end-2").await;

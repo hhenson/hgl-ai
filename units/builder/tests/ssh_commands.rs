@@ -226,6 +226,7 @@ impl Remote {
             time: Duration::from_secs(600),
             mem_bytes: 1 << 30,
             address_limit: false,
+            pooled: false,
             macos_debug: false,
             cargo: None,
             track_profile: false,

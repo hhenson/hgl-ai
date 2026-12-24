@@ -30,7 +30,7 @@ acts. A bad table is refused whole, the last good one stays in force, and
 the message of what a wait ended names the value. All are durations but
 `merge_main`, the two numbers of `bundle_*`, which triage's prompt shows,
 `comment_bytes`, which a prompt shows where it cuts, `run_poll_ms`,
-`git_busy_tries`, `diagnostic_bytes` and `clone_url`.
+`git_busy_tries`, `diagnostic_bytes`, `turn_gib` and `clone_url`.
 
 | Setting | Default | Range | What it is |
 | --- | --- | --- | --- |
@@ -50,6 +50,7 @@ the message of what a wait ended names the value. All are durations but
 | `run_poll_ms` | `50` | 10 to 1000 | the milliseconds between two looks at whether a run that outlived its role is gone |
 | `git_busy_tries` | `200` | 1 to 10000 | how often a Git program that another process has open for writing is started |
 | `diagnostic_bytes` | `300` | 100 to 2048 | the bytes that a message has at most of what Git said of a failure |
+| `turn_gib` | `16` | 2 to 512 | the memory limit of one turn in GiB, with all that it starts; cap counts it whole against `total_gib` of all caps on the host |
 | `clone_url` | none | an address with `{repo}` | where the forge has a repository, to read the context layers from; it holds no credential |
 
 A journal beside the checkout records the writer and starting head before
@@ -816,7 +817,7 @@ Moved from v2 at `9176d7662c1a0b140d9fd489eb2748e4d367b543` for #2487.
   limits and bounded audit. The kit commands and bridge request replace
   linked services, session selection and direct publication.
 - `crates/bridge` supplies the per-turn listener. `crates/hgl-ai` supplies the
-  in-turn note client and target checks. Redaction comes from `crates/proto`.
+  in-turn note client and target checks. Redaction is the module `redact` of `kit/`.
 
 The v3 binding, request and result conversion, two-part handoff, and
 Ready on a tester pass are new. Roles reads the summary in the adaptor's
