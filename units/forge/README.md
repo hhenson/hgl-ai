@@ -57,11 +57,11 @@ command without its group is one of these.
 | A tier label that cannot be set | Set it by hand on the forge |
 | A review receipt that cannot be written | Nothing waits for it |
 | A `req.forge.write` without an answer of the forge | It ends with its request. The same key goes on from there |
-| Risk evidence or an owner's review that cannot be read | `read REPO N` once the forge is mended. `hgl-ai land override merge` gets one head past it |
+| Risk evidence or an owner's review that cannot be read | `read REPO N` once the forge is mended. Nothing gets a head past it before that: the lander refuses `override merge` until #2962 |
 | An event that the kit cannot get past | `skip` its ID |
 | The adaptor does not start: a setting, a credential, a document that it cannot read | The owner's step, or the version that saved the document (`hgl-ai deploy override roll`) |
 | The receiver refuses each push | [Receiver](#receiver): `state N`, then `renew N` on the forge's host. There is no command by the hub yet |
-| The receiver cannot read the forge's tables, its settings or the hub | The owner's step in `[receiver]`. An override of the lander needs no hub |
+| The receiver cannot read the forge's tables, its settings or the hub | The owner's step in `[receiver]`, or mend the hub: the lander then asks again. Nothing lands before that, since the lander refuses `override merge` until #2962 |
 
 ## A repository that v3 only follows
 
@@ -869,12 +869,14 @@ comes first and refuses both refs, or follows both.
      and the record as it was.
 - **A record that cannot be read** refuses everything too. `renew N` keeps it as
   `STATE/N.refs.unread` and starts a new one. If a landing may still be under way,
-  it refuses and names the process.
+  it refuses and names the process. It cannot see a fence or an owner's merge that
+  was accepted and has not ended: see that no push runs before you renew.
 - **Renewal:** `renew N` and the check of an attempt take turns. An attempt that
   the hook has not accepted yet is then refused, because it names the old
   identity. One that it has accepted can still commit, and Git cannot be told
   otherwise. So `renew` waits until that push has ended, and says which process
-  it waits for. If that process hangs, end it. After `renew` no older attempt moves a ref. Run it where the
+  it waits for. If that process hangs, end it. After `renew` no older attempt moves
+  a ref, except one that an unreadable record hid (above). Run it where the
   forge's own process numbers are visible, not from outside its container.
 - **Mark:** only the lander can move it, always forward from the last one. Nobody
   else can push any ref at or below `refs/lander`: one could keep Git from making the

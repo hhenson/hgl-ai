@@ -303,7 +303,7 @@ async fn unskip(ingress: &Ingress, hub: &dyn Hub, given: Landed) -> Handled {
     if landed.settled && !landed.skipped {
         return Handled::Done;
     }
-    match close(repo, writer, &ingress.main_branch, &landed).await {
+    match close(repo, writer, &ingress.main_branch, &landed, None).await {
         Ok(closed) => landed.left_open = !closed,
         Err(why) => return Handled::Stuck(why),
     }
@@ -452,7 +452,8 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
             // Nothing has looked, so it is told until the forge shows the issue closed.
             landed.left_open = true;
         } else {
-            match close(repo, writer, &ingress.main_branch, &landed).await {
+            let main = &ingress.main_branch;
+            match close(repo, writer, main, &landed, held.as_mut()).await {
                 Ok(closed) => landed.left_open = !closed,
                 Err(mut why) => {
                     if let Some(given) = &landed.given {
@@ -540,12 +541,14 @@ pub(super) async fn left_open(
     Ok(true)
 }
 
-/// Whether the task's issue is known to be closed now.
+/// Whether the task's issue is known to be closed now. With `held` a skip that comes
+/// first stops each write that is still to come.
 async fn close(
     repo: &ForgejoForge,
     writer: u64,
     main: &str,
     landed: &Landed,
+    mut held: Option<&mut ready::Held<'_>>,
 ) -> Result<bool, String> {
     const PULL: &str = "the pull request could not be read";
     let api = repo.repo_api(&repo.repo).map_err(|e| e.to_string())?;
@@ -561,10 +564,21 @@ async fn close(
     let head = sha_at(&pull, "/head/sha").ok_or(PULL)?;
     // One that the forge shows as merged has the commit already.
     if !pull["merged"].as_bool().ok_or(PULL)? {
-        comment(repo, &api, writer, main, landed, head).await?;
+        // No issue is named: the forge would take it for a reference.
+        let mut text = format!(
+            "Landed on `{main}` as {}, from head {}.",
+            landed.merge, landed.head
+        );
+        if head != landed.head {
+            text += &format!(" The branch has moved since: {head} has not landed.");
+        }
+        let marker = landed.marker();
+        let held = held.as_deref_mut();
+        comment_once(repo, &api, writer, landed.pr, &text, &marker, held).await?;
     }
     if is_open(&pull).ok_or(PULL)? {
-        shut(repo, &path, &format!("#{}", landed.pr)).await?;
+        let what = format!("#{}", landed.pr);
+        shut(repo, &path, &what, held.as_deref_mut()).await?;
     }
     let Some(issue) = landed.issue else {
         return Ok(false);
@@ -581,7 +595,7 @@ async fn close(
         if !closes.map_err(|_| "the issue's record of the pull request could not be read")? {
             return Ok(false);
         }
-        shut(repo, &path, &format!("issue #{issue}")).await?;
+        shut(repo, &path, &format!("issue #{issue}"), held).await?;
     }
     Ok(true)
 }
@@ -594,23 +608,6 @@ fn is_open(row: &Value) -> Option<bool> {
     }
 }
 
-async fn comment(
-    repo: &ForgejoForge,
-    api: &str,
-    writer: u64,
-    main: &str,
-    landed: &Landed,
-    live: &str,
-) -> Result<(), String> {
-    let Landed { head, merge, .. } = landed;
-    // No issue is named: the forge would take it for a reference.
-    let mut text = format!("Landed on `{main}` as {merge}, from head {head}.");
-    if live != head {
-        text += &format!(" The branch has moved since: {live} has not landed.");
-    }
-    comment_once(repo, api, writer, landed.pr, &text, &landed.marker()).await
-}
-
 /// The text and then its marker, unless the adaptor has written that comment already.
 pub(super) async fn comment_once(
     repo: &ForgejoForge,
@@ -619,6 +616,7 @@ pub(super) async fn comment_once(
     pr: u64,
     text: &str,
     marker: &str,
+    held: Option<&mut ready::Held<'_>>,
 ) -> Result<(), String> {
     let path = format!("{api}/issues/{pr}/comments");
     let rows = repo.list("issue comments", &path).await;
@@ -631,13 +629,33 @@ pub(super) async fn comment_once(
         return Ok(());
     }
     let body = json!({"body":format!("{text}\n\n{marker}")});
-    write(repo, Method::Post, &path, &body, "the comment").await
+    let write = write(repo, Method::Post, &path, &body, "the comment");
+    alone(held, write).await
 }
 
-async fn shut(repo: &ForgejoForge, path: &str, what: &str) -> Result<(), String> {
+async fn shut(
+    repo: &ForgejoForge,
+    path: &str,
+    what: &str,
+    held: Option<&mut ready::Held<'_>>,
+) -> Result<(), String> {
     let body = json!({"state":"closed"});
     let what = format!("to close {what}");
-    write(repo, Method::Patch, path, &body, &what).await
+    alone(held, write(repo, Method::Patch, path, &body, &what)).await
+}
+
+/// One write, during which a skip waits. A skip that came first lets none begin. It is
+/// taken for the write alone: a read of the forge can hang, and a skip ends that.
+async fn alone(
+    held: Option<&mut ready::Held<'_>>,
+    write: impl Future<Output = Result<(), String>>,
+) -> Result<(), String> {
+    let Some(held) = held else {
+        return write.await;
+    };
+    held.writing().await.map_err(ready::Stop::why)?;
+    write.await?;
+    held.written().await.map_err(ready::Stop::why)
 }
 
 // It may be done although no answer came. The next try reads the forge first.

@@ -116,7 +116,11 @@ impl Record {
                 std::fs::rename(&file, file.with_extension("refs.unread"))?;
                 report::note(
                     place,
-                    &format!("the record of repository {repo} was not readable: it is kept beside"),
+                    &format!(
+                        "the record of repository {repo} was not readable: it is kept beside. A \
+                         fence or an owner's merge that was accepted and has not ended cannot be \
+                         seen without it, and can still move a ref: see that no push runs there"
+                    ),
                 );
             }
         }
@@ -166,9 +170,12 @@ impl Record {
             .any(|(name, m)| next(m).is_some_and(|next| next == at(name) && next != m.last));
         if moved {
             return format!(
-                "The push was killed between its two refs: only one has moved. Decide which state \
-                 of main is right, and put the other ref to it in the repository, with \
-                 `git -c core.hooksPath=/dev/null update-ref REF OID`. Then run `renew {repo}`."
+                "The push was killed between its two refs: only one has moved. Decide whether it \
+                 counts. If it does, put each ref where it would have gone, in the repository:\n{}\
+                 If it does not, put each back where it was:\n{}\
+                 Do all of one list and none of the other. Then run `renew {repo}`.",
+                self.puts(now, |m| m.next.as_ref().map(|(next, _)| next)),
+                self.puts(now, |m| m.next.as_ref().map(|_| &m.last)),
             );
         }
         format!(
@@ -176,6 +183,30 @@ impl Record {
              never landed and nothing is missing. If one was, recover the landing first, or \
              accept its loss. Then run `renew {repo}`."
         )
+    }
+
+    /// A command for each ref that is not where `to` has it. Main and the mark never
+    /// share a commit, so each has its own. Git refuses one if the ref has moved since.
+    fn puts(
+        &self,
+        now: &BTreeMap<String, String>,
+        to: impl Fn(&Move) -> Option<&String>,
+    ) -> String {
+        const GIT: &str = "git -c core.hooksPath=/dev/null update-ref";
+        let mut text = String::new();
+        for (name, m) in &self.moves {
+            let here = now.get(name).map(String::as_str).unwrap_or_default();
+            let Some(to) = to(m).filter(|to| *to != here) else {
+                continue;
+            };
+            text += &match (to.as_str(), here) {
+                ("", here) => format!("  {GIT} -d {name} {here}\n"),
+                // Git's own word for a ref that must not be there.
+                (to, "") => format!("  {GIT} {name} {to} {}\n", "0".repeat(40)),
+                (to, here) => format!("  {GIT} {name} {to} {here}\n"),
+            };
+        }
+        text
     }
 
     /// A line for each guarded ref: where it is, was and would have gone.
@@ -659,6 +690,36 @@ mod tests {
             assert!(said.contains(says), "{said}");
             assert_eq!(said.contains("`renew 7`"), renews, "{said}");
         }
+        // Main and the mark go to different commits, so each command names its own.
+        let [m, n] = ["d", "e"].map(|x| x.repeat(40));
+        let mut r = Record::open(&place, 7).unwrap();
+        for (name, last, next) in [(MAIN, &a, &b), (MARK, &m, &n)] {
+            let m = Move {
+                last: last.clone(),
+                next: Some((next.clone(), 5)),
+                started: None,
+            };
+            r.moves.insert(name.into(), m);
+        }
+        let git = "git -c core.hooksPath=/dev/null update-ref";
+        for (main, mark, counts, not) in [
+            (&b, &m, format!("{MARK} {n} {m}"), format!("{MAIN} {a} {b}")),
+            (&a, &n, format!("{MAIN} {b} {a}"), format!("{MARK} {m} {n}")),
+        ] {
+            let now = [(MAIN, main), (MARK, mark)];
+            let now = now.map(|(name, oid)| (name.to_owned(), oid.clone()));
+            let said = r.case(&now.into(), None);
+            let (yes, no) = said.split_once("If it does not").unwrap();
+            for (list, command) in [(yes, counts), (no, not)] {
+                assert!(list.contains(&format!("  {git} {command}\n")), "{said}");
+                assert_eq!(list.matches(git).count(), 1, "{said}");
+            }
+        }
+        // The first mark: there was none before.
+        r.moves.get_mut(MARK).unwrap().last.clear();
+        let now = [(MAIN.to_owned(), a.clone()), (MARK.to_owned(), n.clone())];
+        let said = r.case(&now.into(), None);
+        assert!(said.contains(&format!("{git} -d {MARK} {n}\n")), "{said}");
         let r = Record::open(&place, 7).unwrap();
         assert!(r.case(&BTreeMap::new(), Some(5)).contains("process 5"));
     }
