@@ -108,7 +108,60 @@ pub trait Report: Send {
     async fn before_wait(&mut self) -> Result<()>;
     /// Between the short steps of a long wait: save it once it is due.
     async fn while_waiting(&mut self) -> Result<()>;
+    /// The last wait before the incoming slot starts: `before_wait`, then a look at whether
+    /// the flight is still under way. Ended, it fails with `Withdrawn`, and nothing starts.
+    async fn before_start(&mut self) -> Result<()> {
+        self.before_wait().await
+    }
+    /// The end of the look of `before_start`: one deadline for the whole start. The agent
+    /// can be suspended and the start can wait in queues, so the place that starts the slot
+    /// asks it again, at the start itself.
+    fn authority(&self) -> Result<Authority> {
+        bail!("no authorisation")
+    }
 }
+
+/// The end of the authorisation that a start rests on, with the clock that measures it. It
+/// goes with the request to the place that starts the slot, which asks `permit` there,
+/// after every wait before it. Wall time, so a suspension counts.
+#[derive(Clone)]
+pub struct Authority {
+    until: hgl_ai_kit::Time,
+    clock: std::sync::Arc<dyn hgl_ai_kit::clock::Clock>,
+}
+impl Authority {
+    pub fn new(
+        until: hgl_ai_kit::Time,
+        clock: std::sync::Arc<dyn hgl_ai_kit::clock::Clock>,
+    ) -> Self {
+        Self { until, clock }
+    }
+    /// Past its end it fails with `Deferred`: nothing may start.
+    pub fn permit(&self) -> Result<()> {
+        ensure!(self.clock.now() <= self.until, Deferred);
+        Ok(())
+    }
+}
+
+/// The flight ended while the hand-over waited: withdraw the install, with no failure.
+#[derive(Debug)]
+pub struct Withdrawn;
+impl std::fmt::Display for Withdrawn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the flight ended before the incoming slot started")
+    }
+}
+impl std::error::Error for Withdrawn {}
+
+/// The look at the set is too old to start the slot on: look again at the next pass.
+#[derive(Debug)]
+pub struct Deferred;
+impl std::fmt::Display for Deferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the look at the set was too old to start the incoming slot")
+    }
+}
+impl std::error::Error for Deferred {}
 
 #[async_trait::async_trait]
 pub trait Helper: Send + Sync {
@@ -147,6 +200,7 @@ async fn invoke(
     verb: &str,
     reservation: Option<File>,
     until: Instant,
+    authority: Option<Authority>,
 ) -> Result<String> {
     ensure!(path.is_absolute(), "helper must be absolute");
     let mut cmd = sys::Cmd::new("/usr/bin/sudo").args([
@@ -164,9 +218,15 @@ async fn invoke(
         .arg(verb)
         .bounded_output(LIMIT)
         .finish_by(until.into_std());
-    let out = tokio::task::spawn_blocking(move || match reservation {
-        Some(file) => sys::run_reserved(&cmd, file),
-        None => sys::run_command(&cmd),
+    let out = tokio::task::spawn_blocking(move || {
+        // After the wait for a thread: the last look before the program starts.
+        if let Some(authority) = &authority {
+            authority.permit()?;
+        }
+        Ok::<_, anyhow::Error>(match reservation {
+            Some(file) => sys::run_reserved(&cmd, file),
+            None => sys::run_command(&cmd),
+        }?)
     })
     .await??;
     supervised(verb, out)
@@ -188,7 +248,7 @@ fn supervised(verb: &str, out: sys::Output) -> Result<String> {
 
 impl Local {
     async fn helper(&self, verb: &str) -> Result<String> {
-        invoke(&self.helper, verb, None, Instant::now() + HELPER_WAIT).await
+        invoke(&self.helper, verb, None, Instant::now() + HELPER_WAIT, None).await
     }
     pub async fn verify_helper(&self) -> Result<()> {
         ensure!(
@@ -269,6 +329,7 @@ impl Helper for Local {
             "status",
             None,
             deadline.min(Instant::now() + Duration::from_secs(15)),
+            None,
         )
         .await?;
         parse(&s)
@@ -309,6 +370,7 @@ impl Helper for Local {
             "install",
             Some(reservation),
             Instant::now() + HELPER_WAIT,
+            None,
         )
         .await?;
         Ok(())
@@ -338,12 +400,19 @@ impl Helper for Local {
         }
         match self.selection().await? {
             Selection::Active(slot) => {
-                report.before_wait().await?;
-                self.helper(match slot.other() {
+                // One command deadline, taken before the save and the read of the set that
+                // follow, covers all three: nothing starts later than `HELPER_WAIT` after the
+                // save began, and no service round can end the flight for a report that
+                // has just been saved before then (hgl-ai#4658, ruling).
+                let until = Instant::now() + HELPER_WAIT;
+                report.before_start().await?;
+                // Its end goes with the request, and the start itself asks it again.
+                let authority = report.authority()?;
+                let verb = match slot.other() {
                     Slot::A => "start-a",
                     Slot::B => "start-b",
-                })
-                .await?;
+                };
+                invoke(&self.helper, verb, None, until, Some(authority)).await?;
             }
             Selection::Starting(_) | Selection::Switching(_) => {}
             Selection::Legacy => bail!("unpaired service"),
@@ -387,6 +456,7 @@ pub async fn reboot(path: &Path) -> Result<()> {
         "reboot",
         None,
         Instant::now() + Duration::from_secs(30),
+        None,
     )
     .await?;
     Ok(())
@@ -404,6 +474,23 @@ mod tests {
             stderr: "deploy: supervised\n".into(),
             ..Default::default()
         }
+    }
+    /// The start asks its authorisation again where the program starts, after the wait for
+    /// a thread of the pool: one past its end starts nothing, whatever came before
+    /// (hgl-ai#4647). The helper is no file, so a start that went on would fail otherwise.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_past_the_end_of_its_authorisation_runs_no_program() {
+        let clock = hgl_ai_kit::clock::ScriptedClock::at_epoch();
+        let until = hgl_ai_kit::clock::Clock::now(&clock) + chrono::Duration::seconds(30);
+        let authority = Authority::new(until, std::sync::Arc::new(clock.clone()));
+        authority.permit().unwrap();
+        clock.advance(chrono::Duration::seconds(31));
+        let path = Path::new("/no/such/helper");
+        let until = Instant::now() + HELPER_WAIT;
+        let error = invoke(path, "start-a", None, until, Some(authority))
+            .await
+            .unwrap_err();
+        assert!(error.is::<Deferred>(), "{error:#}");
     }
     #[derive(Default)]
     struct Parts(usize);

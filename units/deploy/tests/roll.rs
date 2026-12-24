@@ -539,6 +539,12 @@ struct Fake {
     refuse: bool,
     broken: bool,
     stage: Option<tokio::sync::Barrier>,
+    // The same, once the install is done.
+    installed: Option<tokio::sync::Barrier>,
+    // The same, in the hand-over, before the incoming slot would start.
+    handing: Option<tokio::sync::Barrier>,
+    // The same, after the look at the set of the hand-over, before the slot would start.
+    authorised: Option<tokio::sync::Barrier>,
     stop: Option<tokio::sync::Notify>,
     busy: bool,
     unavailable: Mutex<(usize, bool)>,
@@ -568,6 +574,9 @@ impl Fake {
             refuse: false,
             broken: false,
             stage: None,
+            installed: None,
+            handing: None,
+            authorised: None,
             stop: None,
             busy: false,
             unavailable: Mutex::new((0, false)),
@@ -645,6 +654,10 @@ impl Helper for Fake {
             installed: previous.unwrap(),
             previous: Some(installed),
         };
+        if let Some(stage) = &self.installed {
+            stage.wait().await;
+            stage.wait().await;
+        }
         Ok(())
     }
     fn install_in_flight(&self) -> Result<bool> {
@@ -680,7 +693,19 @@ impl Helper for Fake {
         };
         Ok(())
     }
-    async fn hand_over(&self, _: &mut dyn Report) -> Result<()> {
+    async fn hand_over(&self, report: &mut dyn Report) -> Result<()> {
+        if let Some(stage) = &self.handing {
+            stage.wait().await;
+            stage.wait().await;
+        }
+        report.before_start().await?;
+        let authority = report.authority()?;
+        // The start waits in a queue, as `invoke` does, and asks again where it starts.
+        if let Some(stage) = &self.authorised {
+            stage.wait().await;
+            stage.wait().await;
+        }
+        authority.permit()?;
         Ok(())
     }
     async fn settle(&self, success: bool) -> Result<()> {

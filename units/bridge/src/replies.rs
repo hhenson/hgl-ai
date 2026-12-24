@@ -5,6 +5,7 @@
 use super::*;
 use bindings::list;
 use kit::testing::layout::Layout;
+use sha2::{Digest, Sha256};
 use std::path::Path;
 
 /// The hub identities of the builder and the tester, as their hub.toml files
@@ -549,9 +550,6 @@ async fn attempts(
             found.push(doc.value);
         }
     }
-    // The attempt that a record was made again from. A builder that does not write
-    // it leaves the wait as it is.
-    let link = if of == BUILDS { "again_of" } else { "retry_of" };
     let (mut current, mut gone) = (Vec::new(), Vec::new());
     for r in &found {
         let mut replaced = r.get("replaced").cloned();
@@ -572,17 +570,37 @@ async fn attempts(
             return Ok(Vec::new());
         };
         // Another asker's `fresh` gives no reply here: an attempt that was made
-        // again from `old` does. Work with a result is asked again only once it
-        // is replaced, so the link proves the order, which no clock does.
+        // again from `old` does. A run names that one, and is made again from a
+        // result only once that is replaced. A build has only its id, which the
+        // builder makes from the override. No clock proves the order.
         let others = !ours(&fresh);
+        let answer = replaced["override"]
+            .as_str()
+            .zip(old.as_str())
+            .and_then(|(request, old)| answer_id(by, request, old));
+        let again = |r: &Value| match of {
+            BUILDS => answer.is_some() && r["id"].as_str() == answer.as_deref(),
+            _ => r["retry_of"] == *old,
+        };
         let taken_over = found
             .iter()
-            .any(|r| r["id"] == by || (others && r[link] == *old));
+            .any(|r| r["id"] == by || (others && again(r)));
         if !taken_over {
             return Ok(Vec::new());
         }
     }
     Ok(current)
+}
+
+/// The id under which the builder asks again for `old`, whose result the `fresh`
+/// override `request` replaced by `by` for another asker: `next_id` in the
+/// builder's `answer_again`. Were that rule to change, no attempt would have
+/// this id, and the wait would stay.
+fn answer_id(by: &str, request: &str, old: &str) -> Option<String> {
+    let second = by.get(.."20261217-000000".len())?;
+    let hash = Sha256::digest(format!("{request}:fresh-\"{old}\""));
+    let hash = u64::from_be_bytes(hash[..8].try_into().ok()?) >> 1;
+    Some(format!("{second}-{:06x}", hash & 0xff_ffff))
 }
 
 /// What a record and a summary both state is equal.
@@ -776,6 +794,21 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
             return Ok(None);
         };
         if !in_force(bus, BUILDS, &artifact).await? {
+            return Ok(None);
+        }
+    }
+    // The reads above take time, and a `fresh` can replace the work in it. So the
+    // records of the work itself are the last that are read.
+    let run_id = run.as_ref().map(|_| named);
+    for (of, id) in run_id
+        .map(|id| (RUNS, id))
+        .into_iter()
+        .chain([(BUILDS, build_id)])
+    {
+        let Some(now) = record(bus, of, id).await? else {
+            return Ok(None);
+        };
+        if !in_force(bus, of, &now).await? {
             return Ok(None);
         }
     }

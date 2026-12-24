@@ -771,13 +771,15 @@ impl SeatRt {
                     i += 1;
                     continue;
                 }
+                // Also with its end there: the wait that it answers here is ended
+                // before it goes, at the next beat ([`SeatRt::refresh`]).
+                if !ways::ours(&self.cfg.name, &old.value["seat"]) {
+                    i += 1;
+                    continue;
+                }
                 if old.value.get("end").is_some() {
                     d.ack().await?;
                     self.pending.remove(i);
-                    continue;
-                }
-                if !ways::ours(&self.cfg.name, &old.value["seat"]) {
-                    i += 1;
                     continue;
                 }
                 // A moved note can return to this seat while still queued.

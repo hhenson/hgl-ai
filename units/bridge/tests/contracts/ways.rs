@@ -2,7 +2,6 @@
 //! in which its work stands still to that work going on. An override is asked
 //! as the operator asks it, by a request to the hub.
 use super::*;
-use hgl_ai_kit::hub::Revision;
 use tokio::task::JoinHandle;
 
 /// Notes for `to` from a unit whose notes an operator may move.
@@ -501,19 +500,225 @@ async fn move_ends_the_wait_that_its_note_is_proven_to_answer_and_no_other() {
         let record = done(&h, "r1", body).await;
         let doc = h.doc(name).await;
         let asks = doc["asks"].clone();
-        let named = Revision(doc["handoff"]["revision"].as_u64().unwrap());
-        let listed = bridge.doc_get_at(handoff, named).await.unwrap().unwrap();
-        let listed = &listed.value["role"]["asked"];
+        // The next turn is told of the asks in the seat's document (`ways::tests`).
+        assert_eq!(doc["handoff"]["revision"], kept.0);
+        let live = bridge.doc_get(handoff).await.unwrap().unwrap();
+        assert_eq!((live.revision, live.value), (kept, handed));
         if replaced {
-            assert_eq!(*listed, json!([ASK, "q-0123abcd"]));
             assert_eq!(asks, json!([row]));
             assert!(record.get("set_aside").is_none(), "{record}");
         } else {
             assert_eq!(asks, json!([]), "runs: {runs}");
-            assert_eq!(*listed, json!(["q-0123abcd"]), "runs: {runs}");
             let wait = format!("the wait of worker.impl.demo.18 for {ASK}");
             assert_eq!(record["set_aside"], json!([wait]));
         }
+        running.stop().await.unwrap();
+        h.check();
+    }
+}
+
+const MOVED_BUILD: &str = "20261217-000000-aaaaaa";
+const AWAY: &str = "doc.bridge.seat.worker.impl.demo.18";
+const HANDOFF: &str = "doc.bridge.handoff.worker.impl.demo.18";
+/// The write of a move that has proven its reply, before it ends the wait.
+const MARK: &str = "create:doc.bridge.move-way.r1";
+
+/// The seat of the document `name`, which no bridge serves, has the reply to its build.
+/// Returns its document and the move of the reply to the held desk.
+async fn moves_a_reply_of(h: &H, name: &str) -> (Value, Value) {
+    let bridge = h.p.connect(&h.p.identity("bridge"));
+    let mut row = json!({"kind":"build","id":ASK,"ref":MOVED_BUILD,"purpose":"iterate",
+        "expected":"build","turn":"20261217T000000Z-gone"});
+    let mut about = json!({"ask":ASK});
+    let mut away = json!({"seat":seat("gone")});
+    if name == AWAY {
+        away = seeded().remove(1).1;
+        row["task"] = json!({"repo":"demo","issue":18});
+        about = json!({"repo":"demo","issue":18,"ask":ASK});
+        let file = "bridge/doc.bridge.handoff.v1.examples/ok/record.json";
+        let text = std::fs::read(contracts().join(file)).unwrap();
+        let mut handed: Value = serde_json::from_slice(&text).unwrap();
+        handed["role"]["asked"] = json!([ASK]);
+        let kept = bridge.doc_create(HANDOFF, handed.clone()).await.unwrap();
+        away["handoff"] = json!({"revision":kept.0,"turn":handed["role"]["turn"]});
+    }
+    away["asks"] = json!([row]);
+    bridge.doc_create(name, away.clone()).await.unwrap();
+    let built = builder_wrote(&h.p, &away["seat"], ASK, &row, "pass").await;
+    let reply = Draft::new("note.build", built)
+        .id("built")
+        .about(serde_json::from_value(about).unwrap());
+    let to: Seat = serde_json::from_value(away["seat"].clone()).unwrap();
+    let builder = h.p.connect(&h.p.identity("builder"));
+    builder.send_note_to(&to, reply).await.unwrap();
+    let mut body = override_of("move", at("built", "none"));
+    body["value"] = json!(seat("desk"));
+    (away, body)
+}
+
+/// `fresh` replaces the build while the move ends its wait: after the proof, or as
+/// the last look reads its record. The wait is the new build's now, so it stays.
+#[tokio::test(start_paused = true)]
+async fn a_build_replaced_while_a_move_ends_its_wait_keeps_the_wait() {
+    let build = format!("doc.builder.build.{MOVED_BUILD}");
+    let control = "doc.bridge.seat.control.gone";
+    for (name, point, read) in [
+        (AWAY, MARK, false),
+        (AWAY, MARK, true),
+        (control, MARK, false),
+        (control, MARK, true),
+    ] {
+        let mut h = H::new(json!([hold_all()])).await;
+        let (away, body) = moves_a_reply_of(&h, name).await;
+        let running = h.start().await;
+        h.state("held", None).await;
+        let mut gate = h.p.hub.gate(point);
+        let asked = ask(&h, "r1", body);
+        gate.reached().await;
+        if read {
+            // The record as it was goes to the last look.
+            let reads = h.p.hub.gate(&format!("get:{build}"));
+            gate.open();
+            reads.reached().await;
+            gate = reads;
+        }
+        let next = "20261217-030000-bbbbbb";
+        replies::copy(&h, "builder", MOVED_BUILD, next, |b| {
+            b["status"] = json!("running");
+        })
+        .await;
+        replies::amend(&h, "builder", &build, |b| {
+            b["replaced"] = json!({"by":next,"override":"override-1"})
+        })
+        .await;
+        gate.open();
+        let reply = answer(&h, asked).await;
+        assert_eq!(reply["state"], "done", "{reply}");
+        assert_eq!(h.doc(name).await, away, "{point} {read}");
+        let said = self::record(&h, "r1").await;
+        assert!(said.get("set_aside").is_none(), "{said}");
+        running.stop().await.unwrap();
+        h.check();
+    }
+}
+
+/// The last look fails again and again after a good proof. The hub keeps few revisions
+/// of a document, and no try writes over the handoff that the seat names.
+#[tokio::test(start_paused = true)]
+async fn a_move_that_is_tried_again_writes_no_handoff() {
+    let build = format!("doc.builder.build.{MOVED_BUILD}");
+    let mut h = H::new(json!([hold_all()])).await;
+    let (_, body) = moves_a_reply_of(&h, AWAY).await;
+    let running = h.start().await;
+    h.state("held", None).await;
+    // The revisions of the handoff since the one that the seat names.
+    let since = async |h: &H| {
+        let named = h.doc(AWAY).await["handoff"]["revision"].as_u64().unwrap();
+        let writes = h.p.hub.writes();
+        let of = writes.iter().filter(|w| w.name == HANDOFF);
+        of.filter(|w| w.revision.0 > named).count()
+    };
+    let mut mark = h.p.hub.gate(MARK);
+    let mut asked = ask(&h, "r1", body);
+    for _ in 0..7 {
+        loop {
+            tokio::select! {
+                biased;
+                () = mark.reached() => break,
+                reply = &mut asked => panic!("{reply:?}"),
+                () = beat(&h) => {}
+            }
+        }
+        let was = json!({"by":"20261217-030000-bbbbbb","override":"override-1"});
+        replies::amend(&h, "builder", &build, |b| b["replaced"] = was).await;
+        let reads = h.p.hub.gate(&format!("get:{build}"));
+        mark.open();
+        reads.reached().await;
+        replies::amend(&h, "builder", &build, |b| {
+            b.as_object_mut().unwrap().remove("replaced");
+        })
+        .await;
+        assert_eq!(since(&h).await, 0);
+        mark = h.p.hub.gate(MARK);
+        reads.open();
+    }
+    mark.open();
+    let reply = answer(&h, asked).await;
+    assert_eq!(reply["state"], "done", "{reply}");
+    let doc = h.doc(AWAY).await;
+    assert_eq!(doc["asks"], json!([]));
+    assert_eq!(since(&h).await, 0);
+    running.stop().await.unwrap();
+    h.check();
+}
+
+/// The other seat has its turn for the moved reply, or the operator dropped it there,
+/// and the first seat's hold ends before its next beat: the wait that the reply
+/// answers is over there too.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_moved_reply_with_an_end_ends_its_wait_at_the_seat_whose_hold_ends() {
+    let task = || Some(json!({"repo":"demo","issue":12}));
+    for (task, end) in [
+        (None, "turn"),
+        (task(), "turn"),
+        (None, "drop"),
+        (task(), "drop"),
+    ] {
+        let mut h = H::new(json!([])).await;
+        let held = match end {
+            "turn" => hold_of(json!(seat("desk"))),
+            _ => hold_all(),
+        };
+        h.change(with_deputy(json!([held]))).await;
+        // Of the seat's own document, as one from before its topics is.
+        let mut row = json!({"kind":"build","id":ASK,"ref":"20261217-000000-aaaaaa",
+            "purpose":"iterate","expected":"build","turn":"20261217T000000Z-gone"});
+        let mut about = json!({"ask":ASK});
+        if let Some(task) = &task {
+            row["task"] = task.clone();
+            about = json!({"repo":"demo","issue":12,"ask":ASK});
+        }
+        let bridge = h.p.connect(&h.p.identity("bridge"));
+        let desk = json!({"seat":seat("desk"),"asks":[row]});
+        bridge.doc_create(SEAT, desk).await.unwrap();
+        let built = builder_wrote(&h.p, &json!(seat("desk")), ASK, &row, "pass").await;
+        let running = h.start().await;
+        h.state("held", None).await;
+        let reply = Draft::new("note.build", built)
+            .id("built")
+            .about(serde_json::from_value(about).unwrap());
+        let builder = h.p.connect(&h.p.identity("builder"));
+        let place = builder
+            .send_note_to(&seat("desk"), reply)
+            .await
+            .unwrap()
+            .place;
+        h.state("held", Some(1)).await;
+        let mut body = override_of("move", at("built", "none"));
+        body["value"] = json!(seat("deputy"));
+        let asked = ask(&h, "r1", body);
+        let note = note_doc("built");
+        if end == "drop" {
+            wrote_doc(&h, &note, |d| d["moves"][0]["request"] == "r1").await;
+            let now = bridge.doc_get(&note).await.unwrap().unwrap().revision.0;
+            let dropped = ask(&h, "r2", override_of("drop", at("built", now)));
+            let reply = dropped.await.unwrap();
+            assert_eq!(reply["state"], "done", "{reply}");
+        }
+        wrote_doc(&h, &note, |d| d["end"]["kind"] == end).await;
+        // No beat has come since the move.
+        h.change(with_deputy(json!([]))).await;
+        h.state("waiting", None).await;
+        beat(&h).await;
+        h.ack(&place).await;
+        beat(&h).await;
+        assert_eq!(h.record().await["asks"], json!([]), "{task:?} {end}");
+        let reply = answer(&h, asked).await;
+        assert_eq!(reply["state"], "done", "{reply}");
+        // What waited behind it goes on.
+        let next = h.send("next").await;
+        h.ack(&next).await;
         running.stop().await.unwrap();
         h.check();
     }

@@ -814,6 +814,53 @@ mod tests {
         assert!(doc(&handler).await["turn"].get("prepared").is_none());
     }
 
+    /// Five moves each end a wait between the handoff's write and the save: each try finds
+    /// its own handoff there, and writes no other.
+    #[tokio::test(start_paused = true)]
+    async fn a_preparation_that_moves_hold_up_writes_its_handoff_once() {
+        let (p, handler) = begun("impl", Some(json!({"host":PLAYED_HOST}))).await;
+        let (hub, key) = (&handler.bus.hub, seat::document(&handler.cfg.name));
+        let asks = |value: &mut Value, from: usize| {
+            let ids = (from..5).map(|n| json!({"kind":"build","id":format!("ask-{n}")}));
+            value["asks"] = ids.collect();
+        };
+        let live = hub.doc_get(&key).await.unwrap().unwrap();
+        let mut waits = live.value;
+        asks(&mut waits, 0);
+        let handoff = "doc.bridge.handoff.worker.impl.demo.12";
+        let mut record = checkpoint(H1, true)["handoff"].clone();
+        record["role"]["turn"] = json!(T2);
+        let first = hub.doc_create(handoff, record).await.unwrap();
+        waits["handoff"] = json!({"revision":first.0,"turn":T2});
+        hub.doc_update(&key, waits, live.revision).await.unwrap();
+        let mut gate = p.hub.gate(&format!("put:{key}"));
+        let moves = async {
+            for n in 1..=5 {
+                gate.reached().await;
+                let live = hub.doc_get(&key).await.unwrap().unwrap();
+                let mut next = live.value;
+                asks(&mut next, n);
+                // The move's own write goes on. The next try is held again.
+                let own = p.hub.gate(&format!("put:{key}"));
+                own.open();
+                hub.doc_update(&key, next, live.revision).await.unwrap();
+                let held = std::mem::replace(&mut gate, p.hub.gate(&format!("put:{key}")));
+                held.open();
+            }
+            gate.reached().await;
+            gate.open();
+        };
+        let good = line(&after(H2, true));
+        let (reply, ()) = tokio::join!(handler.prepared(&good), moves);
+        assert!(reply["accepted"].is_object(), "{reply}");
+        let doc = doc(&handler).await;
+        assert_eq!(doc["asks"], json!([]));
+        let writes = p.hub.writes();
+        let wrote: Vec<_> = writes.iter().filter(|w| w.name == handoff).collect();
+        assert_eq!(wrote.len(), 2, "the first, and its own");
+        assert_eq!(doc["handoff"]["revision"], wrote[1].revision.0);
+    }
+
     /// A Ready pass after the same worker's recovery reads the head that the
     /// forge has now. It settles the debt and leaves none.
     #[tokio::test(start_paused = true)]
