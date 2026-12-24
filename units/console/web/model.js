@@ -14,7 +14,7 @@ const LOAD = "doc.bridge.load.";
 const OPEN = "doc.coordinator.accounts";
 
 /** The documents under a prefix, each with the rest of its name. */
-const under = (docs, prefix) =>
+export const under = (docs, prefix) =>
   Object.entries(docs).filter(([name]) => name.startsWith(prefix)).map(([name, doc]) => [name.slice(prefix.length), doc]);
 const text = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
@@ -114,7 +114,7 @@ const stateOf = (t, asked = false) => (reported(t) && !asked ? { ...t.state, for
 const person = (t, asked) => stateOf(t, asked)?.for === "owner";
 
 /** The key of a task by its name, `demo.7` of `demo#7`; `null` for another text. */
-const keyOf = (name) => (/^[\w.-]+#\d+$/.test(name ?? "") ? name.replace("#", ".") : null);
+export const keyOf = (name) => (/^[\w.-]+#\d+$/.test(name ?? "") ? name.replace("#", ".") : null);
 
 /** The tasks that an open question is about, by their keys. */
 const asking = (docs) =>

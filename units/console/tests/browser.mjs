@@ -34,8 +34,9 @@ const KINDS = { html: "text/html; charset=utf-8", css: "text/css; charset=utf-8"
 // As src/web.rs has it: the page must do with it.
 const POLICY = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
-/** The page's files from `web`, and `api/live` as `say` writes it. */
-async function serve(web, session) {
+/** The page's files from `web`, and `api/live` as `say` writes it. `find` answers a search: it
+ *  gives a status and a body, or a promise of them. */
+async function serve(web, session, find) {
   const streams = new Set();
   const server = createServer((request, response) => {
     const path = new URL(request.url, "http://page").pathname;
@@ -54,6 +55,16 @@ async function serve(web, session) {
     if (path === "/auth/signout") {
       session = { sign_in: true };
       response.end("{}");
+      return;
+    }
+    if (path === "/api/find") {
+      let body = "";
+      request.on("data", (more) => { body += more; });
+      request.on("end", async () => {
+        const [status, said] = await find(JSON.parse(body));
+        response.writeHead(status, { "Content-Type": "application/json" });
+        response.end(JSON.stringify(said));
+      });
       return;
     }
     // Unit owner has it and has not recorded it, as src/answer.rs tells that.
@@ -155,9 +166,9 @@ export function start(program) {
 }
 
 /** The page, open in a window of `chrome` of its own and connected. `media`: the reader's settings;
- *  `session`: what `api/session` says of who is signed in. */
-export async function open(chrome, web, { session = { sign_in: false }, ...settings } = {}) {
-  const site = await serve(web, session);
+ *  `session`: what `api/session` says of who is signed in; `find`: what answers a search. */
+export async function open(chrome, web, { session = { sign_in: false }, find = () => [503, { error: "no hub" }], ...settings } = {}) {
+  const site = await serve(web, session, find);
   try {
     return await show(chrome, site, settings);
   } catch (e) {

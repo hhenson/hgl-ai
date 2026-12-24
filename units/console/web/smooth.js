@@ -90,7 +90,7 @@ function attributes(old, next) {
   for (const { name } of [...old.attributes]) if (!next.hasAttribute(name)) old.removeAttribute(name);
   for (const { name, value } of next.attributes) if (old.getAttribute(name) !== value) old.setAttribute(name, value);
   // What the reader has set is a property, which the attribute no longer changes.
-  if (old.matches("input[type=radio]")) old.checked = next.checked;
+  if (old.matches("input[type=radio], input[type=checkbox]")) old.checked = next.checked;
   else if (old.matches("input, textarea") && old.value !== next.value) old.value = next.value;
 }
 
