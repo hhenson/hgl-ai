@@ -99,8 +99,8 @@ pub async fn answer(
             let Some((_, reply)) = Reply::of(&reply.body) else {
                 return fail(
                     StatusCode::BAD_GATEWAY,
-                    "Unit owner's reply cannot be read, so it is not known whether your answer \
-                     was recorded. If this card stays open, send it again.",
+                    "The reply of unit owner cannot be read, so it is not known whether your \
+                     answer was recorded. If this card stays open, send it again.",
                 );
             };
             match reply.state {

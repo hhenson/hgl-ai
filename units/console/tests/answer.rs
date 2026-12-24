@@ -167,6 +167,8 @@ impl Desk {
             let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
             let body: Value = serde_json::from_slice(&body).unwrap();
             let error = body["error"].as_str().unwrap_or_default();
+            // The page shows it as it is, and an apostrophe would come escaped.
+            assert!(!error.contains('\\'), "{error}");
             (status, error.to_owned())
         }
     }
