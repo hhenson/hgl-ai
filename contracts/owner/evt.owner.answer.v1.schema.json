@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "evt.owner.answer: the owner answered a question. Extracted from v2's owner `Event` with `Body::Answer` (crates/owner/src/event.rs), wire names kept: `v`, `sender` and `at` are the envelope's `v`, `sender` and `time`; `id` stays in the body as the thread's id (v2's `Event.id` is the thread, not the message). Added: `relayed`. In v2 this was an event on the owner's own stream; in v3 the owner unit publishes it on `evt.>` after it accepts req.owner.answer.",
+  "description": "evt.owner.answer: the owner answered a question. Extracted from v2's owner `Event` with `Body::Answer` (crates/owner/src/event.rs), wire names kept: `v`, `sender` and `at` are the envelope's `v`, `sender` and `time`; `id` stays in the body as the thread's id (v2's `Event.id` is the thread, not the message). Added: `relayed`; and `session` (hgl-ai#4344), without which no answer releases anything. In v2 this was an event on the owner's own stream; in v3 the owner unit publishes it on `evt.>` after it accepts req.owner.answer.",
   "type": "object",
   "required": ["id", "type", "choice"],
   "properties": {
@@ -12,6 +12,7 @@
     "option": { "type": "string" },
     "text": { "type": "string" },
     "note": { "type": "string" },
-    "relayed": { "description": "Added: true where the operator relayed the owner's answer.", "type": "boolean" }
+    "relayed": { "description": "Added: true where the operator relayed the owner's answer.", "type": "boolean" },
+    "session": { "description": "Added (hgl-ai#4344): the session of the owner's page that the answer came from, which a passkey opened, by a name that opens nothing: req.owner.answer's `session`. The owner unit takes it from the sender `console` only. Absent for an answer from Slack or from the operator, so never beside `relayed` true.", "type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$" }
   }
 }

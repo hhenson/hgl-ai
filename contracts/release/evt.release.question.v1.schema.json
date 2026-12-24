@@ -1,0 +1,198 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "evt.release.question: the release unit's question to the owner, may this go out, or that question withdrawn (hgl-ai#4344, the design on hgl-ai#4341, section 3). The body of a role's question (evt.roles.question.v1, by `$ref`) of the types `ask` and `withdraw`, so that the owner unit makes it a thread in the same way, with `release` added: what the question is about, in parts. New: v2 has no such question. The thread's id is `env.about.ask`, which the release unit names and keeps in `doc.release.run` with the version and the commit before it asks, so asking again after a restart is under the same id. `env.about.repo` is the repository. The options are `yes` and `not_now` and there is no `suggested`: an answer `accept` would name neither. A yes is `evt.owner.answer` with `choice` `option` and `option` `yes`, for this version and this commit only, and only with a `session` and not `relayed`.",
+  "$ref": "../roles/evt.roles.question.v1.schema.json",
+  "type": "object",
+  "required": [
+    "type"
+  ],
+  "properties": {
+    "type": {
+      "type": "string",
+      "enum": [
+        "ask",
+        "withdraw"
+      ]
+    },
+    "options": {
+      "description": "Both, each once (reader check).",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "label"
+        ],
+        "properties": {
+          "label": {
+            "type": "string",
+            "enum": [
+              "yes",
+              "not_now"
+            ]
+          }
+        }
+      }
+    },
+    "suggested": {
+      "description": "Never there.",
+      "enum": []
+    },
+    "release": {
+      "description": "What the owner is asked to let out.",
+      "type": "object",
+      "required": [
+        "version",
+        "commit"
+      ],
+      "properties": {
+        "version": {
+          "description": "The version to release.",
+          "type": "string",
+          "pattern": "^[0-9][0-9A-Za-z.+-]{0,63}$"
+        },
+        "commit": {
+          "description": "The cut, which gets the tag.",
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "since": {
+          "description": "The last tag. Absent for a first release.",
+          "type": "string",
+          "minLength": 1
+        },
+        "changes": {
+          "description": "What changed: the landings since the last tag, oldest first, by their headlines.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "title"
+            ],
+            "properties": {
+              "commit": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$"
+              },
+              "pr": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "title": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "note": {
+          "description": "The release note, in Markdown.",
+          "type": "string"
+        },
+        "proofs": {
+          "description": "Each proof at this commit.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "state"
+            ],
+            "properties": {
+              "name": {
+                "description": "Open list: `platform`, `reviews`, `blockers`, `rehearsal`; a reader takes any other as \"other\".",
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+              },
+              "platform": {
+                "description": "For `platform`: which one.",
+                "type": "string",
+                "pattern": "^(linux|macos|windows)-(x86_64|arm64)$"
+              },
+              "state": {
+                "description": "`missing`: it was not run, or cannot be had.",
+                "type": "string",
+                "enum": [
+                  "passed",
+                  "failed",
+                  "missing"
+                ]
+              },
+              "text": {
+                "description": "One line for the owner.",
+                "type": "string",
+                "minLength": 1
+              },
+              "url": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "known_bugs": {
+          "description": "The known open P1 bugs. Empty: none. Absent: they could not be read, and `missing` says so.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "repo",
+              "issue",
+              "title"
+            ],
+            "properties": {
+              "repo": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+              },
+              "issue": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "title": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "missing": {
+          "description": "Anything missing, one line each, where the question goes out under the override `publish`. Absent or empty: nothing.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "override": {
+          "description": "The envelope id of that override.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$"
+        }
+      }
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "type": {
+          "const": "ask"
+        }
+      },
+      "required": [
+        "options",
+        "release"
+      ]
+    },
+    {
+      "description": "`reason` says why: a new cut, a proof that was replaced, a blocker, or the run withdrawn.",
+      "properties": {
+        "type": {
+          "const": "withdraw"
+        },
+        "reason": {
+          "minLength": 1
+        }
+      },
+      "required": [
+        "reason"
+      ]
+    }
+  ]
+}
