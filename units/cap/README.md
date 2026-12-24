@@ -69,10 +69,11 @@ on each process, which can refuse a program that a scope would run. Pass
 outer scope still holds the whole tree.
 
 The filter closes named sockets only. In every profile that has loopback or the
-network, so all but `source`, a run reaches any TCP service it can connect to, not
-only its own. What that service starts is outside the sandbox and the cap. That is
-accepted (hgl-ai#3894) and left to the operator: run no service on such a host that
-starts what a client names. The builder's rule is the case of a compiler cache server
+network, so all but `source`, a run reaches any TCP service it can connect to, also
+one that runs outside its sandbox and cap. What such an outside service starts is
+outside them too; a server that the run starts itself stays inside with its children.
+That is accepted (hgl-ai#3894) and left to the operator: run no service on such a host
+that starts what a client names. The builder's rule is the case of a compiler cache server
 ([Compiler cache](../builder/README.md#compiler-cache)). On macOS the profiles'
 port rules, below, still hold.
 
