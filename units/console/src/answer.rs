@@ -1,4 +1,4 @@
-//! The owner's answer to a question, the one thing that this page sends: `req.owner.answer`
+//! The owner's answer to a question, the one thing that this page sends to be recorded: `req.owner.answer`
 //! to unit owner, which checks and records it. After v2's `crates/console/src/threads.rs`.
 
 use std::sync::Arc;
@@ -23,7 +23,7 @@ const REQUEST: &str = "req.owner.answer";
 
 /// Room in the hub's largest message for the envelope around the answer, which has no text
 /// of the owner's.
-const ENVELOPE_BYTES: usize = 4 << 10;
+pub(crate) const ENVELOPE_BYTES: usize = 4 << 10;
 
 const TOO_LONG: &str = "It was not sent: your answer is longer than the hub takes. Shorten it.";
 const NO_ANSWER: &str = "It was not sent: this is not an answer";

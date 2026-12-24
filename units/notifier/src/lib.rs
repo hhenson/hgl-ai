@@ -9,4 +9,5 @@ pub mod schema;
 pub mod sender;
 pub mod service;
 pub mod settings;
+pub mod wake;
 pub mod way;

@@ -1,8 +1,8 @@
 # Console
 
 One page on which the owner sees what v3 does. First slice of hgl-ai#2403 (hgl-ai#3825).
-Everybody who reaches it reads it. It sends one thing, the answer to a question, for an owner
-who signed in with a passkey.
+Everybody who reaches it reads it. It sends the answer to a question, for an owner who signed in
+with a passkey, and a reader's search of the threads, which changes nothing.
 
 - Provides nothing of its own; the kit's `health`, and `override` with `skip` and `unskip`.
 - Consumes the documents in `unit.toml`. Of all but tasks and timelines the page is given
@@ -41,6 +41,7 @@ who signed in with a passkey.
   and what came of it, and is found by its words. The login that gave it (`user`, `handle`)
   is not in the page's data, since reading needs no sign-in. A signed-in reader answers an
   open one on its card (below).
+- **Threads**, `#threads`: every question and conversation, and what happened beside them (below).
 - **Landed**: each day in the reader's zone, by project, with a link to the pull request.
 - **A task's story**, by its link, from `doc.state.timeline.<repo>.<n>`: the rounds, newest
   first, each step with how long it took, what it waited for before, how it ended and what
@@ -96,6 +97,41 @@ Missing in the documents, asked for on hgl-ai#3825:
 
 Not shown yet: whether the coordinator gives an account work now, and why not (hgl-ai#3904).
 `doc.coordinator.accounts` has it, and the page takes only the lost sign-ins from it.
+
+## The threads
+
+`#threads` is the list of `req.owner.find` (hgl-ai#3952; `design/v3/9-chat.md`, "Search"), and
+`#thread/<id>/<message>` one thread, at a message. Unit owner searches; the page shows its rows.
+
+- **The list** goes by day in the reader's zone, the newest first. The lines of the day stand
+  between the threads. The landings of a day are one row, which opens. The result comes in parts, and
+  the next one is read when the reader is at the end. The list stays as it was read: the page says when
+  a thread has changed since.
+- **The box** is read with Enter or "Find". The first time in it (of two that begin together the longer) becomes a filter of dates in the
+  reader's zone: today, yesterday, a weekday, "3 days ago", "last 7 days", this or last week (from
+  Monday), month or year, "22 Dec", "22 Dec 2025", "2026-12-22", "Dec 2025" and "in December". Without a
+  year it is the last one that has begun. All else are words, and so is a time in quotes.
+- **Filters** by project, by what was changed, and decisions only. They combine, and each in force
+  can be removed. A tap on a line of the day takes all of them off and shows the list around its time.
+- **Only the last search counts:** a later answer to an older one is dropped. One that fails says why,
+  and the list before it stays. Where unit owner has started again, the list begins anew.
+- **A thread stands** where the search found it. The result does not state that time, only when the
+  thread last changed. So the page looks the time up in the thread's document, by unit owner's rule.
+  Where the document no longer has the message, the row stands with its neighbour in the list, and
+  never outside the days that were asked for.
+- **A thread** opens at the hit. Older messages are read as the reader goes back. One that
+  could not be read can be tried again.
+- `POST api/find` takes the body of the request and gives the result, without a sign-in, as all that is
+  read. Who a login is (`user`, `handle`) is left out and secrets are masked.
+- **A hit is given only as its whole message, masked, has it,** since a part of a secret has no shape
+  to know it by. The message is taken from the thread's document, and an older one is asked of unit
+  owner, within `answer_seconds` for all. One request serves the hits of a thread that are near each
+  other, and a search sends at most 20. Where the sentence does not stand in its message, or that did
+  not come or was not asked for, the page says that the text is not shown. Unit owner searches the text as it is: a search for a part
+  of a secret still finds its thread.
+- **The right to send it** is withheld with that for an answer (`ASK_NOTHING`, hgl-ai#3931). Until then
+  the page says that the console may not search yet. Threads that are linked from elsewhere open, with
+  the messages that their documents have.
 
 ## Live
 
@@ -220,7 +256,7 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
 ## The owner's answer
 
 `POST api/threads/<id>/answer`, for a session that a passkey opened (`signin::poster`). It is
-the one thing that the page sends: `req.owner.answer` to unit owner, which checks and records
+the one thing that the page sends to be recorded: `req.owner.answer` to unit owner, which checks and records
 it. The card then shows the record.
 
 - **What was tapped is what is sent:** the option by its label, also the recommended one;
@@ -307,7 +343,7 @@ defaults in v2's `crates/config/src/console.rs`; Apple's issuer is the origin of
 | `hub_check_seconds` | 5 | 1 to 300 | Between two checks of the hub, and before a failed read is tried again |
 | `hub_answer_seconds` | 5 | 1 to 60 | How long such a check waits for the hub's answer |
 | `beat_seconds` | 10 | 1 to 300 | Without a change until the page hears a beat |
-| `answer_seconds` | 15 | 1 to 120 | For unit owner's reply to an answer |
+| `answer_seconds` | 15 | 1 to 120 | For unit owner's reply to an answer or a search |
 | `draw_ms` | 1000 | 0 to 60000 | How long the page gathers changes before it draws again; "Live" in its header names it |
 | `glide_ms` | 300 | 0 to 2000 | How long a movement on the page takes; 0: nothing moves |
 | `weekday_days` | 6 | 0 to 6 | Within how many days from now a time on another day has its weekday, not its date; 0: always the date |
@@ -358,7 +394,9 @@ From units: `redact.rs` and `schema.rs` from state; `build.rs`, `way.rs` and the
 Run `sh ci/v3-gate.sh --hub console` on Linux, and with `--integration` for the real program
 on a live hub and the page's own tests, which need `node`.
 
-How the page moves is tested in a real Chrome, also by hand: `node --test tests/smooth.test.mjs`.
+How the page moves, and the list of threads, are tested in a real Chrome, also by hand:
+`node --test tests/smooth.test.mjs tests/threads.test.mjs`. With `HGL_AI_TEST_PICTURES=DIR` the second
+writes pictures of the list and of a thread there: light, dark and on a phone, with invented threads.
 It takes the first Chrome on `PATH` that it may open, or `HGL_AI_TEST_BROWSER`. A host without
 one leaves these tests out and says so. A step of the browser that does not end is stopped
 after a minute and named. **v3's tester does not run them** (hgl-ai#4314): cap's sandbox on

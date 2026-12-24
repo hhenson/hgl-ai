@@ -145,6 +145,13 @@ impl Gate {
     fn answers(&self, who: &str, reply: impl Fn(&Message) -> Option<Reply> + Send + 'static) {
         let hub = self.fleet.bus.connect(who);
         let unit = who.split('.').next().unwrap().to_owned();
+        // Another identity is given no request, and the test would wait for good.
+        let is = self.fleet.bus.unit_of(who);
+        assert_eq!(
+            is.as_ref(),
+            Some(&unit),
+            "{who} is not the identity of a unit"
+        );
         tokio::spawn(async move {
             let mut asked = hub.requests(&unit).await.unwrap();
             while let Some(Ok(d)) = asked.next().await {
@@ -1363,7 +1370,7 @@ async fn a_build_runs_again_and_a_run_is_ended() {
     let mut gate = Gate::acts("at_once").await;
     let mut reply = Reply::accepted();
     reply.value = Some(json!({ "id": "20261224-080000-7f3a02" }));
-    gate.answers("builder", move |_| Some(reply.clone()));
+    gate.answers("builder.host-b", move |_| Some(reply.clone()));
     gate.answers("bridge.host-b", |m| {
         Some(match m.body["reason"] == "It is stuck." {
             true => Reply::done(),
@@ -1409,7 +1416,7 @@ async fn a_build_runs_again_and_a_run_is_ended() {
 async fn the_acts_with_no_event_go_by_tap_and_by_table() {
     for asked in ["tap", "at_once"] {
         let mut gate = Gate::acts(asked).await;
-        for unit in ["builder", "tester"] {
+        for unit in ["builder.host-b", "tester.host-b"] {
             gate.answers(unit, |_| {
                 let mut reply = Reply::accepted();
                 reply.value = Some(json!({ "id": "20261224-080000-7f3a02" }));
@@ -1465,7 +1472,7 @@ async fn the_acts_with_no_event_go_by_tap_and_by_table() {
 #[tokio::test]
 async fn an_unanswered_request_ends() {
     let mut gate = Gate::acts("tap").await;
-    gate.answers("builder", |_| None);
+    gate.answers("builder.host-b", |_| None);
     gate.proposes(again("p-1")).await;
     gate.accepts("t-1", "p-1").await;
     gate.asked(BUILD, 1).await;

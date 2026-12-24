@@ -1,6 +1,6 @@
 //! The page and its data, over plain HTTP on loopback. A TLS proxy gives it to the private
 //! network, as it does v2's console. No route here writes: the one that does is in `answer`,
-//! and those of the sign-in are in `signin`.
+//! and those of the sign-in are in `signin`. That in `find` asks unit owner and changes nothing.
 
 use std::{convert::Infallible, net::SocketAddr, sync::Arc};
 
@@ -19,6 +19,7 @@ use serde_json::json;
 use crate::{
     answer,
     feed::{self, Feed},
+    find,
     redact::single_line,
     settings::Live,
     signin::{self, Auth},
@@ -141,9 +142,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/app.css", file(css, include_str!("../web/app.css")))
         .route("/app.js", file(js, include_str!("../web/app.js")))
         .route("/model.js", file(js, include_str!("../web/model.js")))
+        .route("/find.js", file(js, include_str!("../web/find.js")))
         .route("/smooth.js", file(js, include_str!("../web/smooth.js")))
         .route("/api/live", get(live))
         .route("/api/timeline/{key}", get(timeline))
+        .route("/api/find", post(find::find))
         .route("/api/threads/{id}/answer", post(answer::answer))
         .route("/healthz", get(|| async { "ok\n" }))
         .merge(signin::routes())
