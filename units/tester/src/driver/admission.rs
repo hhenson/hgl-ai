@@ -63,6 +63,42 @@ struct State {
     wakes: BTreeMap<u64, Wake>,
 }
 
+/// What a step reserves, by the jobs that it gets.
+struct Reserves {
+    /// What each run that counts asks for, and the jobs that it had.
+    runs: Vec<(u64, usize)>,
+    /// The recipe's estimate for each job above those (hgl-ai#4461): a peak measured with
+    /// few jobs says nothing of more.
+    job: u64,
+    most: u64,
+}
+
+impl Reserves {
+    fn fixed(bytes: u64) -> Self {
+        Self {
+            runs: vec![(bytes, 0)],
+            job: 0,
+            most: u64::MAX,
+        }
+    }
+
+    fn with(&self, jobs: usize) -> u64 {
+        let of = |&(bytes, had): &(u64, usize)| {
+            let more = self.job.saturating_mul(jobs.saturating_sub(had) as u64);
+            bytes.saturating_add(more)
+        };
+        let highest = self.runs.iter().map(of).max().unwrap_or(0);
+        highest.min(self.most)
+    }
+
+    /// As many of `jobs` as `free` bytes hold, at least one, and what they reserve.
+    fn within(&self, jobs: usize, free: u64) -> (usize, u64) {
+        let mut each = (1..=jobs).rev().map(|n| (n, self.with(n)));
+        each.find(|(_, bytes)| *bytes <= free)
+            .unwrap_or((jobs.min(1), self.with(1)))
+    }
+}
+
 type Deadline = (Duration, Duration);
 
 #[derive(PartialEq, serde::Serialize, serde::Deserialize)]
@@ -999,26 +1035,34 @@ impl Client {
             self.host
                 .remove_waiters(&mut state, |k| k.0 == self.id && k.1 != index);
         }
-        // The margin may ask for more than the step can get. It then has the pool alone.
-        let measured = (state.peaks)
-            .highest(scope, &step.name, reserve.step_peak_runs)
-            .filter(|_| !self.host.profiles)
-            .map(|peak| reserve.above(peak))
-            .map(|bytes| bytes.min(step.memcap_bytes()).min(self.host.total));
+        let measured = match self.host.profiles {
+            true => Vec::new(),
+            false => (state.peaks).recent(scope, &step.name, reserve.step_peak_runs),
+        };
+        let job = step.memory_per_job_mib.map(|_| step.job_bytes());
         // An estimated session step may use a smaller pool exclusively.
         // Lower its enforced limit to that same grant at dispatch.
-        let exclusive = self.host.reserves_limit()
-            && step.memcap_bytes() > self.host.total
-            && step.memory_per_job_mib.is_some();
-        // Without a measured run, the recipe's own estimate for its jobs, where it has one.
-        let by_jobs =
-            measured.is_none() && !self.host.reserves_limit() && step.memory_per_job_mib.is_some();
-        let minimum = match measured {
-            Some(bytes) => bytes,
-            None if exclusive => self.host.total.max(step.job_bytes()),
-            None if by_jobs => step.job_bytes(),
-            None => reserve.unmeasured(step),
+        let exclusive =
+            self.host.reserves_limit() && step.memcap_bytes() > self.host.total && job.is_some();
+        let reserves = match job {
+            _ if !measured.is_empty() => Reserves {
+                runs: measured
+                    .iter()
+                    .map(|&(peak, jobs)| (reserve.above(peak), jobs))
+                    .collect(),
+                job: job.unwrap_or(0),
+                // The margin may ask for more than the step can get. It then has the pool alone.
+                most: step.memcap_bytes().min(self.host.total),
+            },
+            Some(job) if exclusive => Reserves::fixed(self.host.total.max(job)),
+            // Without a measured run, the recipe's own estimate for its jobs, where it has one.
+            Some(job) if !self.host.reserves_limit() => Reserves {
+                job,
+                ..Reserves::fixed(0)
+            },
+            _ => Reserves::fixed(reserve.unmeasured(step)),
         };
+        let minimum = reserves.with(1);
         // Once queued, retries already include time spent taking the lock.
         let key = (self.id, index);
         if !state.queue.iter().any(|w| w.key == key) {
@@ -1069,12 +1113,7 @@ impl Client {
                 }
                 None => free.jobs(step, starting, least),
             };
-            let bytes = if by_jobs {
-                minimum.max(step.job_bytes().saturating_mul(jobs as u64))
-            } else {
-                minimum
-            };
-            (jobs, bytes)
+            reserves.within(jobs, free.bytes)
         });
         drop(state);
         match self.host.fence.get() {
@@ -1876,7 +1915,7 @@ mod tests {
         assert_eq!(peer.state.lock().unwrap().reserved, 16 << 30);
         drop((first, second));
         let mut passed = crate::build::StepSummary::new("compile", crate::build::StepStatus::Pass);
-        passed.peak_bytes = Some(20 << 30);
+        (passed.peak_bytes, passed.jobs) = (Some(20 << 30), Some(16));
         host.record("demo", "run", &passed);
         let large = a.admit(1, "demo", &step, 2).unwrap().unwrap();
         assert_eq!(host.state.lock().unwrap().reserved, 22 << 30);

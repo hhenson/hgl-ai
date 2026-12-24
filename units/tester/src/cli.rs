@@ -265,10 +265,19 @@ fn override_args(args: &[String], request: Option<Value>) -> Result<(Value, Aske
 }
 /// The host of the run that `end` or `fresh` names. The kit passes no override
 /// on, so it goes to the owner at once. The other ways are of a message. A run with no
-/// record can be one that `fresh` promised, which any tester can look up.
-async fn override_host(h: &dyn Hub, body: &Value) -> Result<Option<String>> {
+/// record can be one that `fresh` promised, which any tester can look up. The request
+/// `again` goes where it went first, by the kit's claim: that very request may have made
+/// the record, and the kit takes one with another host for another request.
+async fn override_host(h: &dyn Hub, body: &Value, again: Option<&str>) -> Result<Option<String>> {
     if !matches!(body["way"].as_str(), Some("end" | "fresh")) {
         return Ok(None);
+    }
+    if let Some(request) = again
+        && let Some(claim) = h
+            .doc_get(&format!("doc.tester.override-claim.{request}"))
+            .await?
+    {
+        return Ok(claim.value["env"]["host"].as_str().map(str::to_owned));
     }
     let id = body["item"]["id"].as_str().context("missing run id")?;
     check_build_id(id)?;
@@ -369,7 +378,7 @@ pub(crate) async fn client(
             if let Some(host) = asked.host {
                 draft = draft.host(host);
             } else if cmd == "override"
-                && let Some(host) = override_host(h, &draft.body).await?
+                && let Some(host) = override_host(h, &draft.body, asked.id).await?
             {
                 draft = draft.host(host);
             }
@@ -447,6 +456,57 @@ fn an_override_can_name_the_tester_that_acts() {
     );
     assert!(parse(&format!("end {run} --host Test --reason gone")).is_err());
     assert!(parse("skip m-1 --host test-b --reason gone").is_err());
+}
+
+/// hgl-ai#4458: the first request made the record of a run that `fresh` had promised.
+#[tokio::test(start_paused = true)]
+async fn an_override_asked_again_goes_where_it_went_first() {
+    let run = "20261218-181500-6e7f80";
+    for (before, first) in [(None, None), (Some("test-z"), Some("test-z"))] {
+        let (hub, clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        hub.only("req.tester.override", &["operator"]);
+        let (operator, tester) = (hub.connect("operator"), hub.connect("tester"));
+        let record = |host: &str| json!({"id":run,"host":host});
+        let name = format!("doc.tester.run.{run}");
+        if let Some(host) = before {
+            tester.doc_create(&name, record(host)).await.unwrap();
+        }
+        let mut requests = tester.requests("tester").await.unwrap();
+        let mut args = ["end", run, "--reason", "gone"].map(String::from).to_vec();
+        let mut sent = Vec::new();
+        for _ in 0..2 {
+            let given = args.clone();
+            let ask = client(&operator, "override", &given, None);
+            let take = async {
+                let given = requests.next().await.unwrap().unwrap();
+                let request = given.message.clone().unwrap();
+                given.ack().await.unwrap();
+                clock.advance(chrono::Duration::minutes(5));
+                request
+            };
+            tokio::pin!(ask);
+            let request = tokio::select! {
+                biased;
+                done = &mut ask => panic!("no request was given: {done:?}"),
+                request = take => request,
+            };
+            let lost = ask.await.unwrap_err().to_string();
+            assert!(lost.contains(&format!("--id {}", request.env.id)), "{lost}");
+            if sent.is_empty() {
+                let claim = json!({"env":request.env.fixed(),"body":request.body});
+                let claimed = format!("doc.tester.override-claim.{}", request.env.id);
+                tester.doc_create(&claimed, claim).await.unwrap();
+                if before.is_none() {
+                    tester.doc_create(&name, record("test-z")).await.unwrap();
+                }
+                args.extend(["--id".into(), request.env.id.clone()]);
+            }
+            sent.push(request.env);
+        }
+        assert_eq!(sent[0].host.as_deref(), first);
+        // The kit binds the request to these.
+        assert_eq!(sent[0].fixed(), sent[1].fixed());
+    }
 }
 
 #[tokio::test]
