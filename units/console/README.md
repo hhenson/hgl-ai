@@ -65,17 +65,17 @@ It derives nothing. A row is put in a group by its own fields and in the queue i
 of `hgl-ai status`. A title is shown as a sentence: without its priority, its unit and the
 issues that it names. The unit stands behind it. A landed one whose title has a priority
 (`[P2]`, `P2 —`) is a fault, and "Fixed" stands before it. `for: room` is in the queue and is
-never shown as a question to a person. Nor is `for: owner` of a task without a worker: the
-coordinator parked it, and its words stand beside it. Open issues that are not labelled ready are counted, not
+never shown as a question to a person. `for: owner` always is, with a worker or without, and
+`state.detail` stands beside it. Open issues that are not labelled ready are counted, not
 listed. A state, a reason or an event that this version does not know is shown as it is
 stated. A document that is not as its contract has it is named on the page and not shown.
 Known secrets and home paths are masked.
 
 Missing in the documents, asked for on hgl-ai#3825:
 
-- `doc.state.task`: `for: room` where the coordinator parked a task for want of a free
-  place (hgl-ai#3888, #3886). Until then a task that a person blocked before it had a worker
-  stands in the queue too.
+- `doc.state.task`: that a clash with newer code blocks a task (hgl-ai#4139). After an
+  `evt.lander.refused` of kind `CONFLICT`, `state.detail` has only its `failure`, `blocked`.
+  The page names the clash only where the coordinator's reason, in `state.detail`, does.
 - How long a step usually takes, so no task is marked as late (hgl-ai#3880).
 - What a landing changed, in a sentence. Until then its issue's title (hgl-ai#3881).
   A fault without a priority in its title is not marked as fixed: no document of a landed

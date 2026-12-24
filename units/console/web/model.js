@@ -96,18 +96,8 @@ export function step(name, reason) {
   return STEPS[name] ?? name ?? "";
 }
 
-/**
- * The task's state. Unit state writes `for: owner` for each task that the coordinator
- * parked, and most of them only wait for a place (hgl-ai#3888, #3886). One without a worker
- * has nobody who could ask: it waits for a place, and `detail` has the coordinator's words.
- */
-function stateOf(t) {
-  const parked = t.state?.name === "WAITING" && t.state.for === "owner" && !t.workers?.length;
-  return parked ? { ...t.state, for: "room" } : t.state;
-}
-
 /** Whether a person has to do something before the task goes on. */
-const person = (t) => stateOf(t)?.for === "owner";
+const person = (t) => t.state?.for === "owner";
 
 function detail(state) {
   if (!state?.detail) return "";
@@ -147,7 +137,7 @@ const since = (t) => time(t.state?.since) ?? 0;
 
 /** Which group a task is in, by its own fields; `null`: it is not shown. */
 function group(t, now, landedHours) {
-  const { name: state, for: reason } = stateOf(t) ?? {};
+  const { name: state, for: reason } = t.state ?? {};
   if (state === "DONE") {
     return t.landed && now - since(t) < landedHours * 3_600_000 ? "landed" : null;
   }
@@ -205,7 +195,7 @@ function rounds({ round, state }) {
 export function row(key, t, status, title = "") {
   const name = `${t.repo}#${t.issue}`;
   const { area, says } = sentence(title);
-  const state = stateOf(t);
+  const { state } = t;
   const landed = t.landed && state?.name === "DONE";
   // The title of a fault says what was wrong, so alone it reads as if that had landed.
   const fixed = landed && PRIORITY.test(title) ? "Fixed: " : "";
@@ -490,12 +480,10 @@ export function story(rows, reviews, now) {
     }
     open = null;
   };
-  let [asked, bound] = [false, false];
+  let asked = false;
   for (const r of rows) {
     const at = time(r.at);
-    // As in `stateOf`: before it had a worker, it can only have waited for a place.
-    bound ||= r.kind.startsWith("evt.bridge.") || !["QUEUED", "WAITING", undefined].includes(r.change?.from);
-    const reason = r.change?.for === "owner" && !bound ? "room" : r.change?.for;
+    const reason = r.change?.for;
     const [name, words, fixed] = OUTCOME[r.kind] ?? [];
     if (name) {
       const says = fixed ?? words[r.summary?.split(" ")[0]] ?? "";
