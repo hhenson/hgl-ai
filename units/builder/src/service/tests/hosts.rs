@@ -849,7 +849,7 @@ mod execution {
             .unwrap();
         let job = linux
             .worker
-            .prepare(h, &r, &Default::default())
+            .prepare(h, &r, &[], &Default::default())
             .await
             .unwrap();
         assert_eq!(job.packed[0]["build"], FIRST);

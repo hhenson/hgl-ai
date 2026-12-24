@@ -249,8 +249,8 @@ of the dependency fetch.
 
 - A step writes its build directory, its scratch and its Cargo home. It reads
   its checkout, tree's shared clone, the pinned mirrors, the SDKs, a compiler
-  cache seed, the lane's toolchains and the directory of `checks`. Unlike v2,
-  a step cannot write its checkout.
+  cache seed, the lane's toolchains, the directory of `checks` and that of the build's
+  own checks program. Unlike v2, a step cannot write its checkout.
 - On Linux the Cargo home is `cargo-home` in the checkout's build directory. The
   builder makes it before the first step. The first build of a checkout downloads
   its crates, and later ones reuse them. No two branches share it. A step cannot
@@ -363,8 +363,8 @@ removal is busy.
 ## The target of a change
 
 A gate or Ready build of `hgl-ai` is of the unit that the change is one of
-(#2688). The builder asks the installed `checks change` for the areas before it
-reads a recipe or reuses work of the tree. It sends the changed paths itself,
+(#2688). The builder asks `checks change`, of the program that judges the build (The
+rules of main), for the areas before it reads a recipe or reuses work of the tree. It sends the changed paths itself,
 from immutable Git objects: a gate's merged tree against its base, Ready's tree
 against the merge base of its head and the fetched main.
 
@@ -380,6 +380,37 @@ unit, a change that `checks change` refuses, one without a file, and an answer
 that names no areas. `iterate`, `custom`, `artifact` and `release` builds and
 other repositories have no such rule. Ready keys from before it (`ready.v2`)
 answer no gate.
+
+## The rules of main
+
+The built-in checks of a build of `hgl-ai` are those of its own main (#4453): of the base of
+a gate, of the fetched main for a role's build, and of the landed commit itself. The
+installed `checks` knows the rules of its last update only.
+
+- **Which program:** the newest passed artifact of `units/checks` on this host whose version
+  that main holds. If there is none, the installed one (`checks`, `remote.checks`).
+- **Why not built from the tree:** the artifact was built from main and is there already, and
+  its change passed its tests. A build of it would add a compile of the kit to the first
+  build after each landing, and could fail for a reason of the host.
+- **Until the artifact of a new rule is built** the one before it judges. What that finds
+  wrongly in main fails no build, by the next rule. In a file of the change it does.
+- With several builders on one platform, only the one that built the artifact has it. The
+  others use an older one of theirs, or the installed one.
+
+A step runs the program as `$HGL_AI_CHECKS`, which no recipe can set, and cannot write it.
+
+**A fault of main:** when `checks-contracts`, `checks-units` or `checks-literals` finds
+something, the builder runs the same program on the commit that the change starts from. If
+each finding is there too, and none is in a file that the change touches, the step passes.
+Its `reason` says that it is a fault of main or of the rules, names the files and the
+program, and its `exit` stays 3. The log of the comparison is `<step>@main`. The builder
+passes such a step and does not end the build as not run: main has the fault with or without
+the change, and the repair of a wrong rule must pass too. A build of main itself has no file
+of a change, so its findings never fail an artifact. Any other finding fails the step as
+before, and so does a program that could not judge.
+
+**Reuse:** the program is an input of the work, by its version and build, or the installed
+one by its content. A Ready pass answers a gate only while the same programs are there.
 
 ## Reviewed plans
 
