@@ -167,10 +167,24 @@ impl Script {
     fn claims(&self) {
         std::fs::write(self.0.join("claims"), "").unwrap();
     }
-    /// The reply to what run N prepared.
+    /// The reply to what run N prepared, once that run has ended.
     fn reply(&self, run: usize) -> Value {
         let reply = std::fs::read_to_string(self.0.join(format!("reply.{run}"))).unwrap();
         serde_json::from_str(&reply).unwrap()
+    }
+    /// Run N's reply goes into a pipe, for [`Self::replied`].
+    fn pipes_reply(&self, run: usize) {
+        let path = self.0.join(format!("reply.{run}"));
+        let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: `path` is a C string that lives through the call.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    }
+    /// The reply to what run N prepared, while that run still goes on: this waits until the
+    /// run has written it. Opening the pipe waits for the run, so another thread does it.
+    async fn replied(&self, run: usize) -> Value {
+        let script = Self(self.0.clone());
+        let read = tokio::task::spawn_blocking(move || script.reply(run));
+        read.await.unwrap()
     }
     fn hold(&self, run: usize) {
         std::fs::write(self.0.join(format!("hold.{run}")), "").unwrap();
