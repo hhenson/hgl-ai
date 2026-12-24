@@ -195,7 +195,7 @@ async function press(label) {
   await new Promise((done) => setImmediate(done));
 }
 
-test("the header's buttons send the page key, and a sign-out deletes it", async () => {
+test("the header's buttons send the page key, also to sign out", async () => {
   keepPageKey("three");
   answers.push(signed("Owner", true));
   const page = await import("./session.js?another");
@@ -220,7 +220,7 @@ test("the header's buttons send the page key, and a sign-out deletes it", async 
   assert.deepEqual(asked.slice(-2).map(([path]) => path), ["auth/signout", "api/session"]);
   // Before the page is drawn anew.
   assert.deepEqual(left, ["auth/signout"]);
-  assert.deepEqual([keyOf(-2), keyOf()], ["three", undefined]);
+  assert.deepEqual([keyOf(-2), keyOf()], ["three", "three"]);
   assert.deepEqual([page.signedIn(), header()], [null, "Sign in"]);
 });
 
@@ -261,13 +261,17 @@ test("the header's buttons do nothing for another user, and say so", async () =>
 
 test("a sign-out of a sign-in that is over leaves nothing of its user", async () => {
   const { left } = await ownPage("nine");
-  localStorage.removeItem("hgl_v3_page_key");
-  answers.push(OUT, OUT);
+  answers.push(OUT, OUT, OUT);
   await press("Sign out");
   assert.deepEqual([left, header()], [[null], "Sign in"]);
 });
 
-test("a sign-out never deletes the key of a newer sign-in", async () => {
+test("a sign-out deletes no page key, so none of a newer sign-in", async (t) => {
+  // Between a look at the key and its removal another tab can keep its own.
+  const { removeItem } = localStorage;
+  const removed = [];
+  localStorage.removeItem = (name) => { removed.push(name); removeItem(name); };
+  t.after(() => { localStorage.removeItem = removeItem; });
   const { fetch } = globalThis;
   /** Another tab signs in while `at` is asked. */
   const during = (at, key) => {
@@ -281,9 +285,8 @@ test("a sign-out never deletes the key of a newer sign-in", async () => {
   };
   // While the page reads that its own sign-in is over.
   const { page, left } = await ownPage("ten");
-  localStorage.removeItem("hgl_v3_page_key");
   during("api/session", "newer");
-  answers.push(OUT, signed("Other", true));
+  answers.push(OUT, OUT, signed("Other", true));
   await press("Sign out");
   assert.deepEqual([localStorage.getItem("hgl_v3_page_key"), page.signedIn().user, left], ["newer", "Other", []]);
   assert.match(header(), /now Other is signed in/);
@@ -293,4 +296,5 @@ test("a sign-out never deletes the key of a newer sign-in", async () => {
   answers.push([200, {}], signed("Other", true));
   await press("Sign out");
   assert.deepEqual([localStorage.getItem("hgl_v3_page_key"), next.page.signedIn().user, next.left], ["newest", "Other", ["Owner"]]);
+  assert.deepEqual(removed, []);
 });

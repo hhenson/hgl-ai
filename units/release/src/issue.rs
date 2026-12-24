@@ -1,6 +1,6 @@
 //! Asking the forge adaptor for an issue, or for a comment on one (`req.forge.write`).
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use chrono::{Duration, SecondsFormat};
 use hgl_ai_kit::{Draft, Hub, Time};
 use serde_json::json;
@@ -52,6 +52,11 @@ pub async fn comment(
         "op": "post_comment", "key": key, "repo": repo, "number": number, "body": body,
     });
     let request = Draft::new("req.forge.write", body).v(2);
-    ask(hub, "forge", request, wait).await?;
+    let value = ask(hub, "forge", request, wait).await?;
+    // Also one that the forge declined: asking again changes nothing.
+    ensure!(
+        value["op"] == "post_comment" && value["key"] == key,
+        "the forge adaptor's reply does not name the comment"
+    );
     Ok(())
 }

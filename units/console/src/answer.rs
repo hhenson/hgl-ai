@@ -1,6 +1,7 @@
-//! The owner's answer to a question: `req.owner.answer` to unit owner, which checks and records
-//! it. The tap on a proposal ([`crate::tap`]) and the change of a way of working
-//! ([`crate::ways`]) go the same way. After v2's `crates/console/src/threads.rs`.
+//! The owner's answer to a question: `req.owner.answer.v2` to unit owner, which checks and
+//! records it. It has the passkey session, without which that unit takes no yes to a release.
+//! The tap on a proposal ([`crate::tap`]) and the change of a way of working ([`crate::ways`])
+//! go the same way. After v2's `crates/console/src/threads.rs`.
 
 use std::sync::Arc;
 
@@ -69,6 +70,7 @@ pub async fn answer(
     };
     let mut body = json!({
         "type": "answer", "id": id, "choice": said.choice, "user": by.user, "handle": by.handle,
+        "session": by.session.name(),
     });
     for (field, text) in [
         ("option", said.option),
@@ -79,7 +81,7 @@ pub async fn answer(
             body[field] = text.into();
         }
     }
-    if !schema::accepts("req.owner.answer.v1", &body) {
+    if !schema::accepts("req.owner.answer.v2", &body) {
         return fail(StatusCode::BAD_REQUEST, NO_ANSWER);
     }
     // Looked at here, since an error of the hub does not say whether the answer was sent.
@@ -91,7 +93,7 @@ pub async fn answer(
         again: "If this card stays open, send it again.",
         ..RECORDED
     };
-    match ask(&app, Draft::new(REQUEST, body), &words).await {
+    match ask(&app, Draft::new(REQUEST, body).v(2), &words).await {
         Ok(()) => {
             tracing::info!(thread = id, by = by.handle, "an answer is recorded");
             Json(json!({})).into_response()

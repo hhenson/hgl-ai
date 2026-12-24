@@ -58,7 +58,7 @@ has one run at a time.
 
 | Step | What is done |
 | --- | --- |
-| New | The landings after the last tag on GitHub, by first parent. A tag on a commit that only GitHub has, as v2 made them, stands for the last landing with its tree. Nothing new: no run |
+| New | The landings after the last tag on GitHub, by first parent. A tag on a commit that only GitHub has, as v2 made them, stands for the landing with its tree: the one that is a parent of that commit, or the only one. If several have the tree, no run starts. Nothing new: no run |
 | Version | The next number after every tag there and on the forge, every abandoned one, and the one on `main`. One that is on `main` and not released is the one to release |
 | Cut, `next = "tag"` | `main` as it is |
 | Cut, `version-landing` | The first landing at which each version file has the number and the note is there |
@@ -98,7 +98,7 @@ Once the needs are there, all three are looked at together, at each event and ev
   bug names the commit status in its title, that is the issue, also when it comes later and
   none was filed yet. A build or a run that was *not run* gets none, but its command in
   `status`. Once what an issue asks for is there, the unit says so on it, once, and closes
-  nothing: the forge adaptor closes none for it.
+  nothing: the forge adaptor closes none for it. The run does not wait for that comment.
 - **The same cut goes on** when what was missing is there, when an issue is no blocker any
   more though it is open (its label is off, or its title is no P1 now), when a blocker is
   closed and nothing has landed since the cut, or when an issue of the unit's own is closed
@@ -118,19 +118,21 @@ Once the needs are there, all three are looked at together, at each event and ev
   version whole; if there is none, an issue asks for the version. Everything is proven anew.
   If it is not known what a landing closed, because another than the lander merged it or the
   lander has not said within `landed_wait`, it counts as the change.
-- **A blocker that is closed by hand** gives a new cut too, at the newest landing, at once:
-  its fix may have landed as the task of another issue, and nothing records that. One that is
+- **A blocker that is closed by hand** gives a new cut too, at the newest landing, at once: its
+  fix may have landed as the task of another issue, and nothing records that. So does one that
+  was still open, or open again, once the landing that closed it was on `main`. One that is
   gone from the forge's answer with no event that says why within `landed_wait` counts as
-  closed; a bug that is there with a title that is no P1 is not gone. To keep the cut, take the label off (of a P1 bug: `bug`, or the P1 in its title), and
-  close the issue once `status` names it no more. If the unit sees both at once, it counts as
-  closed.
+  closed; a bug that is there with a title that is no P1 is not gone. To keep the cut, take the
+  label off (of a P1 bug: `bug`, or the P1 in its title), and close the issue once `status`
+  names it no more. If the unit sees both at once, it counts as closed.
 - **What cannot be read is not "none".** A label that the repository does not have holds the
   run, and `status` names it.
 
 The hub keeps events for 14 days, so the unit keeps what it needs of them in documents of its
 own, which no other unit reads: `doc.release.landing.REPO.PR`, what a pull request landed as,
-the newest receipt of each head for each task, and the issue that asks for its review; and `doc.release.waits.REPO`, the causes of the run with
-their issues. The start of a run takes away the rows of what is out.
+the newest receipt of each head for each task, and the issue that asks for its review, from
+before it is filed; and `doc.release.waits.REPO`, the causes of the run with their issues. The
+start of a run takes away the rows of what is out.
 
 ### Settings
 
@@ -258,7 +260,7 @@ step, as `[release.prepare]` is; the check `public` shows what is in force.
 | `min_life`, `clock_skew` | `1m`, `5m` | A new token is taken with at least `min_life` left, and at most an hour and `clock_skew`, which is what the two clocks may differ. Each at most `30m` |
 | `poll_every`, `run_wait` | `10s`, `15m` | Looking at a workflow, and for how long the proof waits |
 | `page_size`, `max_pages` | 100, 100 | Of a list; one that is longer is an error |
-| `max_bytes` | 16777216 | One answer, and all pages of a list |
+| `max_bytes` | 16777216 | One answer, and all pages of a list; of the releases, each page |
 | `max_message` | 300 | Characters of GitHub's words in an error or a proof |
 | `max_tag_depth` | 8 | Objects looked at under a ref to find its commit, since a tag can be of a tag; at most 100 |
 

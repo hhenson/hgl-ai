@@ -1,5 +1,5 @@
 // Who is signed in, in the page's header. The page is read without a sign-in.
-import { dropPageKey, keepTicket, pageKey, withPageKey } from "./key.js";
+import { keepTicket, pageKey, withPageKey } from "./key.js";
 import { prove } from "./proof.js";
 
 let info = null;
@@ -35,7 +35,7 @@ export const onSignOut = (act) => leavers.push(act);
  *  JSON of the answer. A refusal is an Error with the console's words. Where another user is
  *  signed in by now nothing is done, and the Error has the status 409 and `changed`. */
 export async function send(path, said, who = signedIn()) {
-  const { answer } = await act(path, who, {
+  const answer = await act(path, who, {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(said),
   });
@@ -51,7 +51,6 @@ function mustBe(who) {
   throw Object.assign(new Error(`Nothing was done: this page showed ${who.user}, and now ${now} is signed in. Decide again.`), { status: 409, changed: true });
 }
 
-/** The `answer`, and the page `key` of the session that it was asked in. */
 async function act(path, who, request) {
   mustBe(who);
   // Another tab has signed in or out. The same user goes on.
@@ -59,9 +58,8 @@ async function act(path, who, request) {
     await ask();
     mustBe(who);
   }
-  const key = bound;
   try {
-    return { answer: await post(path, key, request), key };
+    return await post(path, request);
   } catch (e) {
     if (e.status === 401 || e.status === 403) {
       // The sign-in has ended, or became another one just now.
@@ -78,8 +76,8 @@ export async function touch(who = signedIn()) {
   return { started, credential: await prove(publicKey) };
 }
 
-async function post(path, key, { headers, body } = {}) {
-  const request = { method: "POST", credentials: "same-origin", headers: withPageKey(headers, key), body };
+async function post(path, { headers, body } = {}) {
+  const request = { method: "POST", credentials: "same-origin", headers: withPageKey(headers, bound), body };
   const answer = await fetch(path, request);
   if (answer.ok) return answer;
   const { error } = await answer.json().catch(() => ({}));
@@ -112,7 +110,7 @@ function show() {
     who.replaceChildren(me.user, " ");
     if (info.may_enrol) {
       who.append(button("Add a passkey for this device", async () => {
-        const { answer } = await act("auth/passkey/enrol", me);
+        const answer = await act("auth/passkey/enrol", me);
         const { redirect, ticket } = await answer.json();
         keepTicket(ticket);
         location.assign(redirect);
@@ -121,11 +119,9 @@ function show() {
     who.append(link("Passkeys", "auth/passkeys"), " ");
     who.append(button("Sign out", async () => {
       try {
-        const { key } = await act("auth/signout", me);
-        dropPageKey(key);
+        await act("auth/signout", me);
       } catch (e) {
-        // One that is over already leaves nothing here either. A key that is there by now is
-        // of a newer sign-in.
+        // One that is over already leaves nothing here either.
         if (signedIn()) throw e;
       }
       // Meanwhile the page can have become another user's.

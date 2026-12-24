@@ -20,14 +20,12 @@ export function mustKeep() {
   localStorage.removeItem(PROBE);
 }
 
-/** Keep the session's page key, which the answer to a sign-in gives once. */
+/** Keep the session's page key, which the answer to a sign-in gives once. Only a newer one takes
+ *  its place: after a sign-out it opens nothing, and a tab that deleted it then could delete
+ *  the one that another tab has just kept. */
 export function keepPageKey(key) {
   if (!key) throw new Error("the console's answer has no page key. Sign in again.");
   keep(KEY, key);
-}
-/** Delete the page key `key`, of the session that was signed out, and never a newer one. */
-export function dropPageKey(key) {
-  if (pageKey() === key) localStorage.removeItem(KEY);
 }
 
 /** The page key, or null. It is read each time: another tab may have signed in anew. */

@@ -26,7 +26,7 @@ use crate::{
     list::{Cut, Entry, Next},
     proof::{self, Judged},
     redact::line,
-    reviews::{self, Closed, Review},
+    reviews::{self, Closed, Filing, Review},
     run::{Proof, ProofState, Run, State, StepState},
     sources::{Landing, wrong},
     waits::{self, Asked, Cause, Ended, How, Note, Waits},
@@ -188,6 +188,8 @@ impl Preparer {
             });
         }
 
+        let after = &main[at + 1..];
+        let newest = main.last().map(|l| l.commit.clone());
         // The causes that were known.
         let mut closer = None;
         for mut cause in std::mem::take(&mut w.waits.causes) {
@@ -202,15 +204,22 @@ impl Preparer {
                 cause.what.clone_from(&m.what);
                 if blocks {
                     cause.ended = None;
+                    (cause.open_at, cause.reopened) = (newest.clone(), false);
                 }
-                if cause.issue.is_none() && cause.asked.is_none() {
-                    // One that names it has come since.
-                    cause.issue = m.issue;
+                // One that names it has come since. Or the landing has its issue, and the unit
+                // stopped before it was written here.
+                if cause.issue.is_none() && (cause.asked.is_none() || m.step == "reviews") {
+                    let known = self.cause(m);
+                    (cause.issue, cause.ended) = (known.issue, known.ended);
                 }
             } else if !undecided {
                 if !blocks {
                     // It is there now, at the same commit.
-                    self.over(repo, &cause, figures).await?;
+                    if let (Some(issue), Some(_), None) = (cause.issue, &cause.asked, &cause.ended)
+                        && !w.waits.words.contains(&issue)
+                    {
+                        w.waits.words.push(issue);
+                    }
                     continue;
                 }
                 // Only the forge's own list says that it is open and holds nothing. An event
@@ -230,7 +239,7 @@ impl Preparer {
                 w.waits.causes.push(cause);
                 continue;
             };
-            let found = self.closer(repo, &main[at + 1..], issue, &ended, blocks, figures);
+            let found = self.closer(repo, after, issue, &ended, &cause, figures);
             let found = found.await?;
             if cause.step == "reviews" && !matches!(found, Closer::Until(_)) {
                 // The landing has this one issue, so its cause stays until it is reviewed.
@@ -274,10 +283,23 @@ impl Preparer {
                     let until = parse_stamp(&ended.at).map(|at| at + figures.status_wait);
                     match until.filter(|until| *until > self.now()) {
                         Some(until) => earlier(&mut next, until),
-                        None => (cause.issue, cause.asked, cause.ended) = (None, None, None),
+                        None => {
+                            // One that names it may have come since.
+                            let issue = here.and_then(|here| missing[here].issue);
+                            (cause.issue, cause.asked, cause.ended) = (issue, None, None);
+                        }
                     }
                     w.waits.causes.push(cause);
                 }
+            }
+        }
+        // Also before a new cut: a blocker that is seen now can be closed before the next look.
+        for m in missing.iter().filter(|m| m.step == "blockers") {
+            if !w.waits.causes.iter().any(|c| c.key == m.key) {
+                w.waits.causes.push(Cause {
+                    open_at: newest.clone(),
+                    ..self.cause(m)
+                });
             }
         }
         if let Some(closer) = closer {
@@ -288,16 +310,7 @@ impl Preparer {
         }
         for m in &missing {
             if !w.waits.causes.iter().any(|c| c.key == m.key) {
-                w.waits.causes.push(Cause {
-                    key: m.key.clone(),
-                    step: m.step.into(),
-                    what: m.what.clone(),
-                    issue: m.issue,
-                    asked: None,
-                    // One of a review that is known was closed, for all that is known here.
-                    ended: (m.step == "reviews" && m.issue.is_some())
-                        .then(|| self.ended(How::Settled)),
-                });
+                w.waits.causes.push(self.cause(m));
             }
         }
         w.waits.notes = notes;
@@ -589,23 +602,55 @@ impl Preparer {
         (row.state, row.build, row.run) = (ProofState::Open, Some(id), None);
     }
 
-    /// Say on an issue that the unit filed that nothing waits for it now. The unit has no
-    /// right to close one. A word that cannot be said holds no release.
-    async fn over(&self, repo: &str, cause: &Cause, figures: &Figures) -> Result<()> {
-        let (Some(issue), Some(_), None) = (cause.issue, &cause.asked, &cause.ended) else {
-            return Ok(());
-        };
-        let key = format!("over:{repo}:{issue}");
-        let body = "The release does not wait for this issue any more: what it asks for is \
-                    there, or is not asked for now. It can be closed.";
+    /// Say on each issue that the unit filed and waits for no more that nothing does. The unit
+    /// has no right to close one. No release waits for this: one that the forge adaptor did
+    /// not answer is said again after `look_every`, under its same key. One that the run waits
+    /// for again, as after a newer receipt with findings, is not said meanwhile.
+    pub(super) async fn say(&self, repo: &str, figures: &Figures) -> Result<Option<Time>> {
         let hub = self.hub.as_ref();
-        match issue::comment(hub, repo, issue, &key, body, figures.ask_wait).await {
-            Err(e) if e.is::<HubError>() => Err(e),
-            Err(e) => {
-                tracing::warn!(%repo, issue, why = %line(&format!("{e:#}")), "no comment on it");
-                Ok(())
+        let Ok(Some(run)) = self.run(repo).await else {
+            return Ok(None);
+        };
+        let mut w = match waits::of(hub, &run).await {
+            Ok(w) => w,
+            Err(e) if e.is::<HubError>() => return Err(e),
+            // The look at the run says so.
+            Err(_) => return Ok(None),
+        };
+        for issue in w.waits.words.clone() {
+            if w.waits.causes.iter().any(|c| c.issue == Some(issue)) {
+                continue;
             }
-            Ok(()) => Ok(()),
+            let key = format!("over:{repo}:{issue}");
+            let body = "The release does not wait for this issue any more: what it asks for is \
+                        there, or is not asked for now. It can be closed.";
+            if let Err(e) = issue::comment(hub, repo, issue, &key, body, figures.ask_wait).await {
+                if e.is::<HubError>() {
+                    return Err(e);
+                }
+                let why = line(&format!("{e:#}"));
+                tracing::warn!(%repo, issue, %why, "no comment on it");
+                if !e.is::<Refused>() {
+                    return Ok(Some(self.now() + figures.look_every));
+                }
+            }
+            w.waits.words.retain(|word| *word != issue);
+            w.save(hub).await?;
+        }
+        Ok(None)
+    }
+
+    fn cause(&self, m: &Missing) -> Cause {
+        Cause {
+            key: m.key.clone(),
+            step: m.step.into(),
+            what: m.what.clone(),
+            issue: m.issue,
+            asked: None,
+            // One of a review that is known was closed, for all that is known here.
+            ended: (m.step == "reviews" && m.issue.is_some()).then(|| self.ended(How::Settled)),
+            open_at: None,
+            reopened: false,
         }
     }
 
@@ -613,18 +658,23 @@ impl Preparer {
     /// an issue can be opened again. One of which that is not known counts, once nothing
     /// more can be heard of it: a new cut too many is only slower.
     ///
-    /// `blocks`: a blocker. No landing is known to have mended one that was closed by hand,
-    /// so the newest counts, whatever the lander says of it (hgl-ai#4341).
+    /// Of a blocker, no landing is known to have mended one that was closed by hand, so the
+    /// newest counts, whatever the lander says of it (hgl-ai#4341). So it does where the one
+    /// that closed it can have come before it was last open.
     async fn closer(
         &self,
         repo: &str,
         after: &[Landing],
         issue: u64,
         ended: &Ended,
-        blocks: bool,
+        cause: &Cause,
         figures: &Figures,
     ) -> Result<Closer> {
         let hub = self.hub.as_ref();
+        let blocks = cause.step == "blockers";
+        let before = after
+            .iter()
+            .position(|l| cause.open_at.as_ref() == Some(&l.commit));
         let (mut closed, mut maybe, mut unheard) = (None, None, false);
         for (at, landing) in after.iter().enumerate() {
             let pr = cut::headline(&landing.subject).1;
@@ -635,20 +685,25 @@ impl Preparer {
                 Closed::Unheard => (maybe, unheard) = (Some(at), true),
             }
         }
-        if let Some(at) = closed {
+        let answers = |at: &usize| !cause.reopened && before.is_none_or(|before| *at > before);
+        if let Some(at) = closed.filter(answers) {
             return Ok(Closer::At(at));
         }
+        let until = parse_stamp(&ended.at).map(|at| at + figures.landed_wait);
+        let until = until.filter(|until| *until > self.now());
         if blocks {
             (maybe, unheard) = (after.len().checked_sub(1), false);
+            if let (How::Gone, Some(until)) = (ended.how, until) {
+                // Also where nothing has landed yet: that can come before the word does.
+                return Ok(Closer::Until(until));
+            }
         }
         let known = matches!(ended.how, How::Unlabelled | How::Settled);
         let Some(maybe) = maybe.filter(|_| !known) else {
             return Ok(Closer::Nothing);
         };
-        let until = parse_stamp(&ended.at).map(|at| at + figures.landed_wait);
-        let until = until.filter(|until| *until > self.now());
         Ok(match until {
-            Some(until) if unheard || ended.how == How::Gone => Closer::Until(until),
+            Some(until) if unheard => Closer::Until(until),
             _ => Closer::At(maybe),
         })
     }
@@ -662,7 +717,6 @@ impl Preparer {
         figures: &Figures,
         step: &mut &'static str,
     ) -> Result<()> {
-        let started = parse_stamp(&run.started_at).context("the run has no start")?;
         for at in 0..w.waits.causes.len() {
             let causes = w.waits.causes.iter();
             let open = |c: &&Cause| c.issue.is_some() && c.ended.is_none();
@@ -676,7 +730,7 @@ impl Preparer {
                 continue;
             }
             *step = m.step;
-            let asked = match &cause.asked {
+            let mut asked = match &cause.asked {
                 Some(asked) => asked.clone(),
                 None => {
                     let n = w.waits.filed.entry(m.key.clone()).or_default();
@@ -688,12 +742,22 @@ impl Preparer {
                     asked
                 }
             };
+            let mut first = run.started_at.clone();
+            if let Some((pr, commit)) = &m.landing {
+                let new = Filing {
+                    commit: commit.clone(),
+                    issue: asked,
+                    first,
+                };
+                let filing = reviews::filing(self.hub.as_ref(), &run.repo, *pr, new).await?;
+                (asked, first) = (filing.issue, filing.first);
+            }
             let issue = Issue {
                 key: asked.key,
                 repo: &run.repo,
                 title: asked.title,
                 body: asked.body,
-                first: started,
+                first: parse_stamp(&first).context("the run has no start")?,
             };
             let number = issue::file(self.hub.as_ref(), &issue, figures.ask_wait).await?;
             w.waits.causes[at].issue = Some(number);
@@ -815,7 +879,10 @@ impl Preparer {
                     None => cause.ended = Some(self.ended(How::Closed)),
                 },
                 // Also one that was opened again.
-                "issue-opened" => cause.ended = None,
+                "issue-opened" => {
+                    cause.ended = None;
+                    cause.reopened = cause.step == "blockers";
+                }
                 // An issue that the unit filed has no label or title that counts.
                 kind if cause.step == "blockers" => {
                     told = true;

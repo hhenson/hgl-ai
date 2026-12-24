@@ -1,0 +1,105 @@
+//! What a bridge says again of a seat (#4679). It states what each seat does
+//! now, over and over. A route tries again what an earlier one could not do,
+//! so a repeat still routes its task, but once in `seat_repeat_s` and not at
+//! each beat. Any other costs one read.
+//!
+//! `doc.coordinator.seat.<seat>` holds the last statement of a reviewer that
+//! was taken up whole. It is saved after the route, so a cut, a restart or a
+//! redelivery takes the statement up again.
+use super::*;
+use hgl_ai_kit::Time;
+
+const SEEN: &str = "doc.coordinator.seat.";
+
+#[derive(Serialize, Deserialize)]
+struct Seen {
+    /// The EVT place of the statement.
+    at: u64,
+    /// The time of the statement.
+    time: Time,
+    says: Value,
+}
+
+/// A binding that is written, cleared or released is said once, and is always
+/// taken up. Any other state is what the seat does now.
+fn of_now(m: &Message) -> bool {
+    let state = m.body["state"].as_str();
+    m.env.kind == "evt.bridge.seat"
+        && !matches!(state, None | Some("bound" | "cleared" | "released"))
+}
+
+/// The statement without the times of its turns, by which nothing is judged.
+fn says(m: &Message) -> Value {
+    let mut says = m.body.clone();
+    if let Some(says) = says.as_object_mut() {
+        says.remove("activity");
+    }
+    says
+}
+
+fn key(w: &Worker) -> Result<String> {
+    let seat = w.seat().key().map_err(anyhow::Error::msg)?;
+    Ok(format!("{SEEN}{seat}"))
+}
+
+async fn seen(hub: &dyn Hub, w: &Worker) -> Result<Option<(Seen, Revision)>> {
+    Ok(match hub.doc_get(&key(w)?).await? {
+        Some(doc) => Some((serde_json::from_value(doc.value)?, doc.revision)),
+        None => None,
+    })
+}
+
+/// Whether this event repeats a statement that was taken up less than so many
+/// `seconds` before it. The two events' own times count and no clock does, so
+/// a backlog of repeats is as cheap as they are when they come in time.
+pub(super) async fn repeated(hub: &dyn Hub, m: &Message, seconds: usize) -> Result<bool> {
+    if !of_now(m) {
+        return Ok(false);
+    }
+    let w = match fact(m) {
+        Ok(Fact::Seat(w)) => w,
+        // Only a reviewer's proof can rest on it.
+        Ok(_) => return Ok(true),
+        // It is refused as any event is.
+        Err(_) => return Ok(false),
+    };
+    Ok(seen(hub, &w).await?.is_some_and(|(seen, _)| {
+        // One from before the record's shows a clock that was put right.
+        let age = (m.env.time - seen.time).num_seconds();
+        (0..seconds as i64).contains(&age) && seen.says == says(m)
+    }))
+}
+
+/// Keep this statement, now that all that it causes is done. The end of its
+/// worker removes it.
+pub(super) async fn taken_up(hub: &dyn Hub, m: &Message) -> Result<()> {
+    let cleared = m.env.kind == "evt.bridge.seat" && m.body["state"] == "cleared";
+    if !cleared && !of_now(m) {
+        return Ok(());
+    }
+    let Ok(Fact::Seat(w)) = fact(m) else {
+        return Ok(());
+    };
+    let old = seen(hub, &w).await?;
+    // One that comes late says nothing of now.
+    if old.as_ref().is_some_and(|(old, _)| old.at >= m.place.seq) {
+        return Ok(());
+    }
+    let now = Seen {
+        at: m.place.seq,
+        time: m.env.time,
+        says: says(m),
+    };
+    let (key, now) = (key(&w)?, serde_json::to_value(now)?);
+    match old {
+        Some((_, r)) if cleared => hub.doc_delete(&key, r).await?,
+        None if cleared => (),
+        Some((_, r)) => {
+            hub.doc_update(&key, now, r).await?;
+        }
+        None => {
+            hub.doc_create(&key, now).await?;
+        }
+    }
+    Ok(())
+}
