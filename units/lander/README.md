@@ -451,6 +451,11 @@ No ask, label or result adds to it or takes from it.
   the rows name exactly the units of the tree. If not, line 1 `fails` with the unit's name,
   no build is asked for and the ask waits. A change that adds or removes a unit or one of
   these files beside the kit ends the ask, with the unit's name.
+- **The release unit**, changed itself or as a unit of the kit's gate, has an ordinary gate
+  while no `[[release.platform]]` row of `units/release/release.toml` in the staged merge
+  names units. With one, line 1 is `missing` with `no packed inputs for the release unit`
+  (#4358). If the file is missing or unreadable, line 1 `fails` and says so. No build is
+  asked for then, and the ask waits.
 - **`checks change`** gets the changed paths of the merge, a rename by both names, as the
   builder sends them. Its areas have to be those that the lander sees. A refusal ends the
   ask. No answer, or another one, leaves line 1 `missing`. Where `lander.checks` is set it
@@ -493,11 +498,14 @@ shows the order, the review does not count. The copy of the events has `review` 
 only from this version on. Where the settings waive the review, the read is needed all the
 same. An attempt binds these event kinds too then.
 
-**Do not add the rows `kit` and `contracts` yet.** The builder answers both as not run
-until it can pack them (#2689), and no role can send the designer's read
-(`units/coordinator/README.md`). The coordinator's note does not ask for `about.ask` yet
-either, and its own check does without: until both change, a done by the words of that note
-is held here. With a row, an ask would end or wait for good.
+**Do not add the rows `kit` and `contracts` yet.** The lander is ready for both. With a
+row, an ask would end or wait for good until the rest is done:
+
+- `kit`: the builder and the tester pack it (#2689, #2694). Until then the builder answers
+  it as not run.
+- `contracts`: the builder packs it (#2689), a role can complete the designer's read (#2692,
+  with the bridge's part #2691), and the coordinator's note asks for the `about.ask` that
+  the read needs here (#4544).
 
 ### A review that the settings waive
 
@@ -928,8 +936,8 @@ both refs before the next holder reconciles the missed push.
   `verdicts`, is not reported: `linux-arm64` has no builder.
 - For a first unit the lander does not read the reviewed plan. The builder holds the
   change to it.
-- A change to `units/release/` has no gate, and with that unit in the tree the kit has
-  none either: its packed inputs are not planned yet. The ask waits with `no packed inputs for the release unit`.
+- Once `units/release/release.toml` has a `[[release.platform]]` row with units, neither
+  `units/release/` nor the kit has a gate: packed inputs are not planned yet (#4358).
 - v2 refuses the ordinary landing of a pull request that the owner's account wrote
   (`holds_status`). `evt.forge.pr.v1` and `doc.forge.risk.v1` name no author, so the
   lander lands it like any other. #2410 asks for v2's prerequisites.

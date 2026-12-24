@@ -510,6 +510,10 @@ async fn answer_gate(
     }
     built["base_sha"] = m.body["base"].clone();
     built["tree"] = json!(tree);
+    // As the builder states it for a release list without packed units.
+    if built["unit"] == "release" {
+        built["packed"] = json!([]);
+    }
     if work == Work::BuildFails {
         built["status"] = json!("fail");
         built["steps"][0]["status"] = json!("fail");

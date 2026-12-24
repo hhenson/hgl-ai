@@ -105,7 +105,7 @@ const ALL: [&Wait; 9] = [
     &CHECKOUT_GIT_RETRY,
 ];
 
-/// One number of triage's rule on bundles (hgl-ai#4061).
+/// A number that is no wait.
 pub struct Count {
     name: &'static str,
     default: u64,
@@ -140,11 +140,26 @@ pub const BUNDLE_MOST: Count = Count {
     least: 2,
     most: 50,
 };
-const COUNTS: [&Count; 4] = [
+/// The numbers of triage's rule on bundles (hgl-ai#4061).
+const BUNDLES: [&Count; 4] = [
     &BUNDLE_PASSES,
     &BUNDLE_NEW_ISSUES,
     &BUNDLE_LEAST,
     &BUNDLE_MOST,
+];
+/// The bytes of a task's comments that one prompt has at most (hgl-ai#4107).
+pub const COMMENT_BYTES: Count = Count {
+    name: "comment_bytes",
+    default: 64 << 10,
+    least: 1 << 10,
+    most: 8 << 20,
+};
+const COUNTS: [&Count; 5] = [
+    &BUNDLE_PASSES,
+    &BUNDLE_NEW_ISSUES,
+    &BUNDLE_LEAST,
+    &BUNDLE_MOST,
+    &COMMENT_BYTES,
 ];
 
 /// Something that is done unless the host file says no.
@@ -200,9 +215,16 @@ impl Limits {
         count.of(&self.set)
     }
 
-    /// The counts in force, for the prompt that has them.
+    /// The numbers on bundles in force, for the prompt that has them.
     pub fn counts(&self) -> String {
-        let each = COUNTS.map(|c| format!("{} is {}", c.name, self.count(c)));
+        self.shown_counts(&BUNDLES)
+    }
+
+    pub fn shown_counts(&self, counts: &[&Count]) -> String {
+        let each = counts.iter();
+        let each: Vec<_> = each
+            .map(|c| format!("{} is {}", c.name, self.count(c)))
+            .collect();
         self.last_good(format!("[roles] {}", each.join(", ")))
     }
 
@@ -467,5 +489,13 @@ mod tests {
             assert_eq!(now(bad), refused, "{bad}");
         }
         assert_eq!(now("bundle_new_issues = 5"), text(1, 5, 4, 8));
+        for (set, bytes) in [
+            ("", 65536),
+            ("comment_bytes = 2048", 2048),
+            ("comment_bytes = 1023", 2048),
+        ] {
+            now(set);
+            assert_eq!(Limits::read(&env).count(&COMMENT_BYTES), bytes, "{set}");
+        }
     }
 }
