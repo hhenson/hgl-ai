@@ -20,6 +20,7 @@ mod conflict;
 mod distil;
 mod ended;
 mod escalate;
+mod lines;
 mod main_moved;
 mod overridden;
 mod pin;
@@ -27,6 +28,7 @@ mod platform;
 mod prepared;
 mod relay;
 mod review;
+mod said;
 mod stalled;
 mod triage;
 

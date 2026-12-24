@@ -1,4 +1,4 @@
-//! A control seat's turn on a task without the task's tree: no checkout, no round end and
+//! A control seat's turn without a tree, on a task or on none: no checkout, no round end and
 //! no handoff. Its run starts in an empty private directory.
 use crate::{
     Env, Git, Trees,
@@ -31,8 +31,9 @@ pub struct Bare {
 impl Bare {
     pub async fn take(env: &Env, j: &Job) -> Result<(Self, Idle)> {
         // Not the key of the task's tree: a worker can have its turn there meanwhile.
+        // Without a task the repository in it is empty, so it is no task's.
         let seat = j.seat["name"].as_str().unwrap_or_default();
-        let key = format!("{}={}={}={seat}", j.binding.host, j.repo(), j.issue());
+        let key = format!("{}={seat}", j.key());
         let claim = claim_lock(env, &key)?;
         let idle = RunLock::new(env, &key)?.settle().await?;
         let private = tempfile::Builder::new()
@@ -57,17 +58,11 @@ impl Bare {
     ) -> Option<Value> {
         let prepared = prepared::request((&j.turn_id, j.binding.number), false, None, session);
         let refused = control.prepare(&prepared).await.denied();
-        let mut result = json!({"outcome":"clean","messages":[]});
-        if let Some((why, ending)) = control.ended() {
-            fail(j, &mut result, &why, Some(ending));
-        } else {
-            result["outcome"] = "prep-failed".into();
-            result["why"] = json!(single_line(&refused?, 512));
-        }
-        Some(result)
+        stopped(j, control, refused)
     }
 
-    /// The model's run, and the result of the turn so far.
+    /// The model's run, and the result of the turn so far. What the seat said to the owner
+    /// goes out whatever became of the run, as a worker's does: the seat has the ids.
     pub async fn run(
         &self,
         env: &Env,
@@ -77,7 +72,12 @@ impl Bare {
         out: &mut dyn Write,
         control: &mut Control<'_>,
     ) -> (Value, Run) {
-        let (result, run, _) = run_apart(env, j, &self.cwd, prompt, idle, out, control).await;
+        let run = run_apart(env, j, &self.cwd, prompt, idle, out, control);
+        let (mut result, run, mut messages) = run.await;
+        if let Some(usage) = result["messages"].as_array_mut() {
+            messages.append(usage);
+        }
+        result["messages"] = json!(messages);
         (result, run)
     }
 
@@ -86,6 +86,18 @@ impl Bare {
         result["record"] = self.draft.finish(j, &result, "", &self.cwd, ran);
         result
     }
+}
+
+/// The result of a turn that goes no further: the controller ended it, or `refused` says why.
+pub fn stopped(j: &Job, control: &Control<'_>, refused: Option<String>) -> Option<Value> {
+    let mut result = json!({"outcome":"clean","messages":[]});
+    if let Some((why, ending)) = control.ended() {
+        fail(j, &mut result, &why, Some(ending));
+    } else {
+        result["outcome"] = "prep-failed".into();
+        result["why"] = json!(single_line(&refused?, 512));
+    }
+    Some(result)
 }
 
 /// The run of a turn that has no checkout, in the private directory `cwd`: the turn's

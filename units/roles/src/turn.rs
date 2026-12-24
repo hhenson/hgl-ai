@@ -464,6 +464,18 @@ impl Checkout {
         })?;
         Ok(note_send::ready_build(j, head, build))
     }
+    /// The Ready of a pin updater at `head`, its round end. None: main has all of the branch,
+    /// so the pins are there and a pull request would be empty (hgl-ai#3081).
+    async fn pin_ready(&self, j: &Job, head: &str) -> Result<Option<Value>, String> {
+        self.trees.check_pins(&self.file, head).await?;
+        let beyond = self.trees.beyond_main(head).await;
+        if !beyond.map_err(|e| e.to_string())? {
+            return Ok(None);
+        }
+        let branch = self.file.branch.as_deref();
+        let branch = branch.ok_or("the task has no branch")?;
+        Ok(Some(note_send::pin_ready(j, branch, head)))
+    }
     /// `prepared.checkpoint`: the owed round end, with the handoff of the turn that owed it.
     fn checkpoint(&self, j: &Job, writer: &str, end: &Value) -> Value {
         let mut checkpoint = end.clone();
@@ -557,7 +569,7 @@ pub(crate) fn fail(j: &Job, result: &mut Value, why: &str, ending: Option<Value>
     result["outcome"] = "failed".into();
     let ending = ending.unwrap_or_else(|| json!({"kind":"crashed","why":why}));
     result["failure"] = json!({"turn_id":j.turn_id,"why":why,"ending":ending});
-    if j.triage.is_none() {
+    if !j.taskless() {
         result["failure"]["task"] = j.task();
     }
 }
@@ -589,11 +601,14 @@ async fn execute(
     if j.closes() {
         return crate::distil::turn(env, j, out, control).await;
     }
-    if j.escalated() {
-        return crate::escalate::turn(env, j, out, control).await;
-    }
     if j.triage.is_some() {
         return crate::triage::turn(env, j, out, control).await;
+    }
+    if j.has_lines() {
+        return crate::lines::turn(env, j, out, control).await;
+    }
+    if j.apart() {
+        return crate::escalate::turn(env, j, out, control).await;
     }
     let key = j.key();
     let _claim = claim_lock(env, &key)?;
@@ -1178,8 +1193,9 @@ async fn unsent_turn(
     Ok(result)
 }
 
-/// The pin updater's turn (hgl-ai#3100): one commit that sets the pins, one push. No
-/// model runs. `at` is the start, with the checkpoint of an owed round end.
+/// The pin updater's turn (hgl-ai#3100): one commit that sets the pins, one push, and the
+/// Ready at that head. No model runs. `at` is the start, with the checkpoint of an owed
+/// round end.
 async fn pin_turn(
     j: &Job,
     ck: &Checkout,
@@ -1227,6 +1243,12 @@ async fn pin_turn(
     if end["pushed"] != true || end["head"] != start.as_str() {
         draft.wrote(&start);
     }
+    let ready = match end["head"].as_str() {
+        Some(head) if end["pushed"] == true && control.ended().is_none() => {
+            control.step(ck.pin_ready(j, head)).await
+        }
+        _ => Ok(None),
+    };
     if let Some((why, ending)) = control.ended() {
         fail(j, &mut result, &why, Some(ending));
     } else if let Some(why) = end["refusal"].as_str() {
@@ -1238,6 +1260,16 @@ async fn pin_turn(
                 fail(j, &mut result, &why, None);
             }
             unmade => unpaid_end(j, &mut result, why, unmade.as_ref()),
+        }
+    } else {
+        match ready {
+            Ok(Some(ready)) => result["messages"] = json!([ready]),
+            Ok(None) => {}
+            // The request of a failed turn comes again, and its replay sends the Ready.
+            Err(why) => {
+                let why = format!("the pins are pushed, and no Ready was sent: {why}");
+                fail(j, &mut result, &why, None);
+            }
         }
     }
     result["handoff"] = ck.handoff(j, &end, json!(j.waits()));
@@ -1319,7 +1351,7 @@ async fn review_turn(
         result["why"] = json!("allowance spent");
     } else if let Err(e) = scope.check(&ck.trees, review) {
         fail(j, &mut result, &e.to_string(), None);
-    } else if messages.is_empty() {
+    } else if messages.iter().all(ask::is_words) {
         let why = match review.kind {
             Kind::Review => "missing review receipt",
             Kind::Signoff => "missing sign-off",
@@ -1328,7 +1360,8 @@ async fn review_turn(
         fail(j, &mut result, &way::with(why, &way::unanswered(j)), None);
     }
     if result["outcome"] != "clean" {
-        messages.clear();
+        // What a control seat said to the owner is no answer to the request, and stands.
+        messages.retain(ask::is_words);
     }
     if let Some(proof) = run.proof.take() {
         result["run"] = proof;
