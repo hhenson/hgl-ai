@@ -1,6 +1,7 @@
 //! A hub whose `nats` folder is a filesystem of its own (hgl-ai#4200). Rootless podman gives
 //! the test a mount namespace, in which this same test runs once more as a child: there this
-//! user is root and may mount. `tests.toml` runs it as a Linux step that needs `tool:podman`.
+//! user is root and may mount. Podman cannot start in the profile that the tester gives a
+//! step (hgl-ai#3921), so `tests.toml` leaves it out.
 use super::*;
 use std::process::Command;
 

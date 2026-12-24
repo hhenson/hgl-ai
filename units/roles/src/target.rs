@@ -370,8 +370,8 @@ impl Ask {
         }
         // Without renames each entry is a status and one path.
         let fields: Vec<_> = diff.stdout.split_terminator('\0').collect();
-        let changed: Vec<_> = fields.chunks_exact(2).map(|c| (c[0], c[1])).collect();
-        let paths = || changed.iter().map(|(_, path)| *path);
+        let (changed, _) = fields.as_chunks::<2>();
+        let paths = || changed.iter().map(|[_, path]| *path);
         let owned = |path: &str| {
             let area = path.split_once('/').map(|(area, _)| area);
             matches!(area, Some("units" | "kit" | "contracts"))
@@ -382,7 +382,7 @@ impl Ask {
         // A lock that comes or goes is no refresh: each file is there before and after.
         let refresh = || {
             let mut all = changed.iter();
-            all.all(|(how, path)| matches!(*how, "M" | "T") && refreshes(path))
+            all.all(|[how, path]| matches!(*how, "M" | "T") && refreshes(path))
         };
         // A change of two areas has no one target, but for the kit with the units' locks.
         for area in AREAS {
