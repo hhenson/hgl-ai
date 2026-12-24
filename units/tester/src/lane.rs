@@ -746,6 +746,10 @@ impl Lane {
                 }
             }
         }
+        let figures = self.figures();
+        let (taken, rustup_home) = figures.taken_over(|name| std::env::var(name).ok());
+        // The last value of a name counts: the tester's and the recipe's come after these.
+        env = taken.into_iter().chain(env).collect();
         let tmp = dir.join("scratch");
         let out = dir.join("output");
         fs::create_dir(&tmp)?;
@@ -783,8 +787,8 @@ impl Lane {
             keep_going: r["kind"] == "release"
                 || r["asked"]["request"]["body"]["keep_going"] == true,
             env,
-            artifact_limit: self.figures().step_artifacts(),
-            failed: self.figures().failed,
+            artifact_limit: figures.step_artifacts(),
+            failed: figures.failed,
             log_dir: dir,
             ..Default::default()
         };
@@ -800,6 +804,7 @@ impl Lane {
             input_root: root,
             inputs,
             sdk: self.cfg.sdk.clone(),
+            rustup_home,
             states: Default::default(),
         };
         Ok(Prepared {
