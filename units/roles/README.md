@@ -176,7 +176,13 @@ A worker that spoiled the merge asks for it afresh from its turn (#4572):
 It acts at once and names the conflicts of the merge. The journal names the
 merge's files, so it works in a later turn too. The log has the Git tree of the
 files as they were before. Where no merge waits it is refused, as it is for a
-review. Only the worker in its turn can ask so far. The operator's command
+review. `--file` is refused too where a directory stands in the file's place, or
+something else in that of a directory of its path: Git would remove it with all
+that it holds.
+
+It runs beside the turn, under the work lock, and does not wait for that lock.
+Nothing is changed for a command that ended before Git began. The round end
+waits for what has begun. Only the worker in its turn can ask so far. The operator's command
 needs a way of the bridge, which runs roles and publishes the record.
 
 The role also brings the branch up to date with the tip of origin's `main`

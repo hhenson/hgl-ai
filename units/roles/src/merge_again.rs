@@ -8,6 +8,10 @@ use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::command::Done;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 #[derive(Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -47,16 +51,40 @@ fn parse(args: &[String]) -> Result<Again> {
     })
 }
 
+/// Says no from its drop on: the exchange ended, with its command or with the run.
+struct Wanted(Arc<AtomicBool>);
+
+impl Drop for Wanted {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 impl TurnHandler<'_> {
-    pub fn merge_again(&self, again: Again) -> Result<Value, String> {
+    /// `gone` ends when the command that asked does. Git works beside the runtime, which
+    /// goes on to serve the run and to take a controller's end. What has begun ends under
+    /// the work lock, and the round end waits for that.
+    pub async fn merge_again(
+        &self,
+        again: Again,
+        gone: impl Future<Output = ()>,
+    ) -> Result<Value, String> {
         if self.job.review.is_some() {
             return Err("only an implementor's turn has a merge to settle".into());
         }
-        let file = again.file.as_deref();
-        let conflicts = self.trees.merge_again(self.dir, file);
-        let conflicts = conflicts.map_err(|e| e.to_string())?;
+        let wanted = Wanted(Arc::new(AtomicBool::new(true)));
+        let (trees, dir) = (self.trees.clone(), self.dir.to_owned());
+        let (file, still) = (again.file.clone(), wanted.0.clone());
+        let work = tokio::task::spawn_blocking(move || {
+            trees.merge_again(&dir, file.as_deref(), || still.load(Ordering::SeqCst))
+        });
+        let done = tokio::select! {
+            done = work => done.map_err(|e| e.to_string())?,
+            () = gone => return Err("the command that asked is gone".into()),
+        };
+        let conflicts = done.map_err(|e| e.to_string())?;
         let lines: Vec<_> = conflicts.iter().map(conflict_line).collect();
-        Ok(json!({"file":file,"conflicts":lines}))
+        Ok(json!({"file":again.file,"conflicts":lines}))
     }
 }
 

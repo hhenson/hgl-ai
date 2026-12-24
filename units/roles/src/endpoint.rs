@@ -22,6 +22,8 @@ pub const TOKEN_ENV: &str = "HGL_AI_NOTE_TOKEN";
 const MAX_REQUEST: usize = MAX_NOTE_BYTES * 7 + 64 * 1024;
 const MAX_REPLY: usize = MAX_NOTE_BYTES * 7 + 128 * 1024;
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(60);
+/// For a command that waits while Git merges. Once it is gone, no merge begins for it.
+const MERGE_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Deserialize)]
 struct Request {
@@ -127,7 +129,12 @@ impl Endpoint {
         let mut line = Vec::new();
         // The wait for the bridge is not in these: it has a setting of its own.
         timeout(EXCHANGE_TIMEOUT, reader.read_until(b'\n', &mut line)).await??;
-        let reply = match self.answer(&line, handler, bridge).await {
+        // A command sends one line, and keeps the connection until it has its answer.
+        let gone = async {
+            let mut more = [0];
+            while reader.read(&mut more).await.is_ok_and(|n| n > 0) {}
+        };
+        let reply = match self.answer(&line, handler, bridge, gone).await {
             Ok(Some(line)) => line,
             Ok(None) => return Ok(()),
             Err(msg) => line_of(&Reply {
@@ -145,6 +152,7 @@ impl Endpoint {
         line: &[u8],
         handler: &TurnHandler<'_>,
         bridge: Option<&Bridge>,
+        gone: impl Future<Output = ()>,
     ) -> Result<Option<Vec<u8>>, String> {
         if line.len() > MAX_REQUEST {
             return Err("the turn request is over the size limit".into());
@@ -157,7 +165,7 @@ impl Endpoint {
         let sent = match name.as_str() {
             "draft" => handler.send(given::<Draft>(value)?)?,
             "ask" => handler.ask(given::<Words>(value)?)?,
-            "merge_again" => handler.merge_again(given::<Again>(value)?)?,
+            "merge_again" => handler.merge_again(given::<Again>(value)?, gone).await?,
             "read" | "list" | "send" => {
                 return relay::pass(bridge, handler.job, &name, &value).await;
             }
@@ -208,7 +216,11 @@ pub async fn submit(
             _ => anyhow::bail!("malformed note send answer"),
         }
     };
-    timeout(EXCHANGE_TIMEOUT, exchange).await?
+    let longest = match name {
+        "merge_again" => MERGE_TIMEOUT,
+        _ => EXCHANGE_TIMEOUT,
+    };
+    timeout(longest, exchange).await?
 }
 
 /// Compare the per-turn token without an early exit on a mismatch.

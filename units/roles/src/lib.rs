@@ -70,7 +70,7 @@ impl TaskFile {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Trees {
     git: git::TreeGit,
     checkout: PathBuf,

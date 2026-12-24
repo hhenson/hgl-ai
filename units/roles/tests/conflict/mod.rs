@@ -171,18 +171,32 @@ fn a_spoiled_merge_is_offered_afresh_as_a_file_or_whole() {
         j
     };
 
-    // One turn loses the file, and a marker holds the merge.
-    f.model("echo '<<<<<<< lost' >both");
+    // One turn empties the file and asks for it: the next one finds it whole.
+    f.model(": >both; test ! -s both; hgl-ai roles merge-again --file both");
     let why = held(&f.turn(&sent_back(&main)));
 
-    // The next one gets the file back, and no other.
+    // That one loses it, and a marker holds the merge.
+    f.model("cp both ../../../next; echo '<<<<<<< lost' >both");
+    let why = held(&f.turn(&later(2, &why)));
+    whole("next");
+
+    // A later one gets the file back too, and nothing else is touched.
     f.model(
         "if hgl-ai roles merge-again --file nothing >../../../none 2>&1; then exit 1; fi; \
-         : >both; rm gone; hgl-ai roles merge-again --file both >../../../one; \
+         rm both gone; mkdir both; echo mine >both/new; \
+         if hgl-ai roles merge-again --file both >../../../way 2>&1; then exit 1; fi; \
+         mv both/new ../../../new; rmdir both; \
+         hgl-ai roles merge-again --file both >../../../one; \
          test ! -e gone; cp both ../../../file",
     );
-    let why = held(&f.turn(&later(2, &why)));
+    let why = held(&f.turn(&later(3, &why)));
     whole("file");
+    assert_eq!(said("new"), "mine\n");
+    assert!(
+        said("way").contains("both is in the way"),
+        "{}",
+        said("way")
+    );
     assert!(said("none").contains("the merge left no file nothing"));
     let one = said("one");
     assert!(one.contains("- both: both sides changed it\n"), "{one}");
@@ -193,14 +207,14 @@ fn a_spoiled_merge_is_offered_afresh_as_a_file_or_whole() {
         ": >both; echo mine >other; echo new >own; hgl-ai roles merge-again >../../../all; \
          test ! -e own; cp gone other ../../..",
     );
-    let why = held(&f.turn(&later(3, &why)));
+    let why = held(&f.turn(&later(4, &why)));
     assert_eq!(said("gone"), "main\n");
     assert_eq!(said("other"), f.show(&format!("{main}:other")));
     assert!(said("all").contains("The merge began again."));
 
     // The turn after it finds the file whole, and settles the same merge.
     f.model("cp both ../../../found; echo settled >both");
-    let r = f.turn(&later(4, &why));
+    let r = f.turn(&later(5, &why));
     whole("found");
     assert_eq!(r["outcome"], "clean", "{r}");
     f.pushed(&r);
@@ -214,7 +228,7 @@ fn a_spoiled_merge_is_offered_afresh_as_a_file_or_whole() {
     // No merge waits any more.
     f.model("if hgl-ai roles merge-again >../../../none 2>&1; then exit 1; fi");
     let mut j = assign();
-    j["turn_id"] = json!("20261219T150000Z-host-a-impl-demo-12-1-5");
+    j["turn_id"] = json!("20261219T160000Z-host-a-impl-demo-12-1-6");
     f.pushed(&f.turn(&j));
     assert!(said("none").contains("no merge of the role waits"));
 }

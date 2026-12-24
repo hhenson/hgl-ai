@@ -1893,6 +1893,17 @@ impl Trees {
     pub(crate) fn merge_main(&self, dir: &Path, base: &str, clean: bool) -> Result<Merged> {
         let _lock = WorkLock::take(dir, LOCK_WAIT)?;
         let mut rec = read_work(dir)?;
+        self.merge_locked(dir, &mut rec, base, clean)
+    }
+
+    /// [`Trees::merge_main`] under the work lock.
+    fn merge_locked(
+        &self,
+        dir: &Path,
+        rec: &mut WorkRecord,
+        base: &str,
+        clean: bool,
+    ) -> Result<Merged> {
         let src = &self.checkout;
         let Some(git_dir) = self.git.checkout_git_dir(src)? else {
             return Err(TreeError::Invalid("the tree has no checkout".into()));
@@ -1934,7 +1945,7 @@ impl Trees {
             tree: None,
             shown: false,
         });
-        write_work(dir, &rec)?;
+        write_work(dir, rec)?;
         let out = self.git.output(
             src,
             args(&[
@@ -1965,11 +1976,11 @@ impl Trees {
             } else {
                 let tree = self.work_tree(src, &git_dir)?;
                 rec.merging.as_mut().expect("set above").tree = Some(tree);
-                write_work(dir, &rec)?;
+                write_work(dir, rec)?;
                 return Ok(Merged::Yes);
             }
         };
-        self.undo_merge(dir, &mut rec)?;
+        self.undo_merge(dir, rec)?;
         Ok(not)
     }
 
@@ -2001,37 +2012,46 @@ impl Trees {
     /// Put `file` back as the role's waiting merge left it, or undo that merge and begin it
     /// again (hgl-ai#4572). A model asks for it, so the merge stays shown. Returns the
     /// conflicts of the merge.
-    pub(crate) fn merge_again(&self, dir: &Path, file: Option<&str>) -> Result<Vec<Conflict>> {
+    ///
+    /// All of it is under the work lock, so a round end comes before or after it. It waits
+    /// for no other step, and changes nothing once `wanted` says no.
+    pub(crate) fn merge_again(
+        &self,
+        dir: &Path,
+        file: Option<&str>,
+        wanted: impl Fn() -> bool,
+    ) -> Result<Vec<Conflict>> {
         let src = &self.checkout;
-        let base = {
-            let _lock = WorkLock::take(dir, LOCK_WAIT)?;
-            let mut rec = read_work(dir)?;
-            let Some(git_dir) = self.git.checkout_git_dir(src)? else {
-                return Err(TreeError::Invalid("the tree has no checkout".into()));
-            };
-            let heads = merge_heads(&git_dir)?;
-            let waits = rec.merging.as_ref().filter(|m| {
-                rec.committing.is_none() && heads.as_deref() == Some(std::slice::from_ref(&m.base))
-            });
-            let Some((base, tree)) = waits.and_then(|m| Some((m.base.clone(), m.tree.clone()?)))
-            else {
-                return Err(TreeError::Invalid(
-                    "no merge of the role waits in this checkout".into(),
-                ));
-            };
-            // Git keeps the objects for a while: a person can still get at what goes here.
-            let before = self
-                .work_tree(src, &git_dir)
-                .unwrap_or_else(|e| format!("not kept ({e})"));
-            tracing::warn!(?file, %base, "merge-again: the files before it are tree {before}");
-            if let Some(file) = file {
-                self.put_back(src, &tree, file)?;
-                return self.conflicts(src);
-            }
-            self.undo_merge(dir, &mut rec)?;
-            base
+        let _lock = WorkLock::take(dir, Duration::ZERO)?;
+        let mut rec = read_work(dir)?;
+        let Some(git_dir) = self.git.checkout_git_dir(src)? else {
+            return Err(TreeError::Invalid("the tree has no checkout".into()));
         };
-        let not = match self.merge_main(dir, &base, false) {
+        let heads = merge_heads(&git_dir)?;
+        let waits = rec.merging.as_ref().filter(|m| {
+            rec.committing.is_none() && heads.as_deref() == Some(std::slice::from_ref(&m.base))
+        });
+        let Some((base, tree)) = waits.and_then(|m| Some((m.base.clone(), m.tree.clone()?))) else {
+            return Err(TreeError::Invalid(
+                "no merge of the role waits in this checkout".into(),
+            ));
+        };
+        // Git keeps the objects for a while: a person can still get at what goes here.
+        let before = self
+            .work_tree(src, &git_dir)
+            .unwrap_or_else(|e| format!("not kept ({e})"));
+        if !wanted() {
+            return Err(TreeError::Invalid(
+                "the command that asked is gone, and nothing was changed".into(),
+            ));
+        }
+        tracing::warn!(?file, %base, "merge-again: the files before it are tree {before}");
+        if let Some(file) = file {
+            self.put_back(src, &tree, file)?;
+            return self.conflicts(src);
+        }
+        self.undo_merge(dir, &mut rec)?;
+        let not = match self.merge_locked(dir, &mut rec, &base, false) {
             Ok(Merged::Yes) => None,
             Ok(Merged::No(why)) => Some(why),
             Ok(Merged::Conflicts(_)) => Some("it conflicts".into()),
@@ -2042,8 +2062,6 @@ impl Trees {
                 "the merge of {base} was undone and did not begin again: {why}"
             )));
         }
-        let _lock = WorkLock::take(dir, LOCK_WAIT)?;
-        let mut rec = read_work(dir)?;
         if let Some(merging) = &mut rec.merging {
             merging.shown = true;
         }
@@ -2071,6 +2089,12 @@ impl Trees {
             return Err(TreeError::Invalid(format!(
                 "the merge left no file {}: name one by its path from the root of the checkout",
                 single_line(file, MAX_LABEL)
+            )));
+        }
+        if let Some(path) = obstacle(src, file)? {
+            return Err(TreeError::Invalid(format!(
+                "{} is in the way of the file, and nothing was changed: move it away first",
+                single_line(&path, MAX_LABEL)
             )));
         }
         let source = format!("--source={tree}");
@@ -2640,6 +2664,25 @@ fn os_path(p: &[u8]) -> PathBuf {
     {
         PathBuf::from(String::from_utf8_lossy(p).into_owned())
     }
+}
+
+/// What Git would remove to write `file`, with all that it holds: a directory in its place,
+/// or something else where a directory of its path belongs.
+fn obstacle(src: &Path, file: &str) -> Result<Option<String>> {
+    let mut at = PathBuf::new();
+    let mut parts = Path::new(file).components().peekable();
+    while let Some(part) = parts.next() {
+        at.push(part);
+        match std::fs::symlink_metadata(src.join(&at)) {
+            Ok(m) if m.is_dir() == parts.peek().is_none() => {
+                return Ok(Some(at.to_string_lossy().into_owned()));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => break,
+            Err(e) => return Err(TreeError::io(&src.join(&at), e)),
+        }
+    }
+    Ok(None)
 }
 
 /// A conflict marker of `size`: that many `<`, `>` or `|`, then a space or the line end.

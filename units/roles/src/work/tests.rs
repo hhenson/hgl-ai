@@ -2507,3 +2507,59 @@ fn a_merge_that_no_model_was_shown_is_undone() {
     assert_eq!(parents.trim(), format!("{before} {base}"));
     assert_eq!((e.status(), e.record().merging), (String::new(), None));
 }
+
+/// hgl-ai#4572: Git would remove these, with what they hold, to write the file.
+#[test]
+fn a_file_is_not_put_back_over_what_else_stands_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path();
+    std::fs::create_dir_all(src.join("a/dir")).unwrap();
+    std::fs::write(src.join("a/file"), "x").unwrap();
+    std::os::unix::fs::symlink("a", src.join("link")).unwrap();
+    for (file, way) in [
+        ("a/file", None),
+        ("a/new", None),
+        ("no/such/file", None),
+        ("link", None),
+        ("a", Some("a")),
+        ("a/dir", Some("a/dir")),
+        ("a/file/b/c", Some("a/file")),
+        ("link/file", Some("link")),
+    ] {
+        assert_eq!(obstacle(src, file).unwrap().as_deref(), way, "{file}");
+    }
+}
+
+/// hgl-ai#4572: nothing is changed for a command that is gone, or beside another step.
+#[cfg(feature = "integration")]
+#[test]
+fn a_merge_begins_again_only_while_it_is_wanted_and_no_step_runs() {
+    let e = env();
+    e.write("both.txt", "ours\n");
+    e.turn_end().unwrap();
+    let base = commit(&e.git, &e.seed, "both.txt", "theirs\n", "main moved");
+    e.git
+        .run(&e.seed, ["push", "-q", "origin", "main"])
+        .unwrap();
+    e.trees.on_main(&base).now().unwrap();
+    e.trees.merge_main(&e.dir, &base, false).unwrap();
+    let text = || std::fs::read_to_string(e.src().join("both.txt")).unwrap();
+    let merged = text();
+    e.write("both.txt", "spoiled\n");
+    let record = e.record();
+    for file in [None, Some("both.txt")] {
+        let why = e.trees.merge_again(&e.dir, file, || false).unwrap_err();
+        assert!(why.to_string().contains("nothing was changed"), "{why}");
+        let step = WorkLock::take(&e.dir, Duration::ZERO).unwrap();
+        let why = e.trees.merge_again(&e.dir, file, || true).unwrap_err();
+        assert!(why.to_string().contains("held by another step"), "{why}");
+        drop(step);
+        assert_eq!((text(), e.record()), ("spoiled\n".into(), record.clone()));
+    }
+    for file in [Some("both.txt"), None] {
+        e.write("both.txt", "spoiled\n");
+        let left = e.trees.merge_again(&e.dir, file, || true).unwrap();
+        assert_eq!((left.len(), text()), (1, merged.clone()), "{file:?}");
+    }
+    assert!(e.record().merging.unwrap().shown);
+}
