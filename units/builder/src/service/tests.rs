@@ -242,7 +242,7 @@ async fn a_start_goes_on_past_a_build_whose_checkout_it_cannot_free() {
 }
 
 /// hgl-ai#4518: the kit has no outcome yet, and the same request comes with a new time. The
-/// last time a builder from before `first-asked` had made the build.
+/// last time a builder from before `first-asked` had made the build of `fresh`.
 #[tokio::test(start_paused = true)]
 async fn an_override_that_is_sent_again_names_the_build_that_it_made() {
     for way in ["fresh", "without"] {
@@ -265,7 +265,7 @@ async fn an_override_that_is_sent_again_names_the_build_that_it_made() {
         let mut ask = message(&body);
         let mut told = Vec::new();
         for earlier in [false, false, true] {
-            if earlier {
+            if earlier && way == "fresh" {
                 let first = h.doc_get("doc.builder.first-asked.ask").await.unwrap();
                 let first = first.unwrap();
                 h.doc_delete(&first.name, first.revision).await.unwrap();

@@ -11,10 +11,18 @@ fn name(host: &str) -> String {
     format!("{SIGNS}{host}")
 }
 
-/// Another builder that can act for the one of `host`, whose sign of life no longer holds.
-/// The caller may write no mark, and its own clock says nothing of the hub's time. The hub
-/// had the newest sign, so it is at least that late there.
-pub(crate) async fn stand_in(h: &dyn Hub, host: &str) -> Result<Option<String>> {
+/// Another builder that can act for one whose sign of life may hold no longer.
+pub(crate) struct StandIn {
+    pub host: String,
+    /// The sign of the first one is too old for certain.
+    pub gone: bool,
+}
+
+/// Who can act for the builder of `host`. The caller may write no mark, and its own clock
+/// says nothing of the hub's time, which is only known to be that of the newest sign or
+/// later. So `None` is sure only where that one is the builder's own: any other that
+/// lives would have signed since it went.
+pub(crate) async fn stand_in(h: &dyn Hub, host: &str) -> Result<Option<StandIn>> {
     let mut signs = Vec::new();
     for name in h.doc_keys(SIGNS).await? {
         if let Some(of) = name.strip_prefix(SIGNS)
@@ -27,13 +35,17 @@ pub(crate) async fn stand_in(h: &dyn Hub, host: &str) -> Result<Option<String>> 
     let Some(&(now, _)) = signs.last() else {
         return Ok(None);
     };
-    if seen(h, host, now).await?.answers {
+    let own = seen(h, host, now).await?;
+    if own.answers && own.last == Some(now) {
         return Ok(None);
     }
     // The newest first: it is the least likely to be gone too.
     for (_, other) in signs.into_iter().rev() {
         if other != host && seen(h, &other, now).await?.answers {
-            return Ok(Some(other));
+            return Ok(Some(StandIn {
+                host: other,
+                gone: !own.answers,
+            }));
         }
     }
     Ok(None)

@@ -566,9 +566,9 @@ and in `after.again` the old ones that this builder could not answer: run `build
 again` for each.
 `override` alone lists the ways. Each takes `--thread ID`, the thread of the owner's
 direction, and `--id ID`, to ask again under the id of a request that got no answer.
-The repeat goes where the first one went. The id that the command makes says where, and
-once a builder has taken a request the kit's record of it does too. With an id of your
-own, and before any builder has taken it, the repeat looks for the host anew.
+The repeat goes where the first one went: as the kit's record of it says once a builder
+has taken it, and before that as the id says that the command makes. With an id of your
+own say it yourself: `--host HOST` or `--any-host`, as the text of the lost answer does.
 A repeated `fresh` or `without` names the same new build: the time of the first request
 is kept in `doc.builder.first-asked.<id>`.
 Build and tree overrides follow the saved owner. Use `--host HOST` for
@@ -584,8 +584,9 @@ recipe activation and `override recipe` on a per-host installation.
   (`builder retire --host HOST`) or, with one hub identity for each builder, one that is
   no longer in the host file. Its sign of life must be too old. For a removed one name
   the builder that is to act: `override end ID --host HOST`, as `way_out` does once the
-  build's own gives no sign of life. `again` then places the build anew, as it does one
-  that such a builder had ended as not run.
+  build's own gives no sign of life. While that is not sure, `way_out` gives both forms.
+  `again` then places the build anew, as it does one that such a builder had ended as
+  not run.
 - A landed artifact that no builder has taken yet, such as a release that waits for its
   packages, has no build record. `build list` and `build status` show it all the same,
   and `override end` ends it. `again` places it anew. One whose builder was lost before
