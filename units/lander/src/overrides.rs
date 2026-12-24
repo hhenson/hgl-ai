@@ -9,7 +9,10 @@ use hgl_ai_kit::{
 };
 use serde_json::{Value, json};
 
-pub const WAYS: [&str; 4] = ["merge", "drop", SKIP, UNSKIP];
+/// Sets aside one merge event that cannot be recorded (hgl-ai#4375). It came with v2 of
+/// the contract.
+pub const SKIP_MERGE: &str = "skip-merge";
+pub const WAYS: [&str; 5] = ["merge", "drop", SKIP_MERGE, SKIP, UNSKIP];
 
 /// What the operator says became of an attempt that is not over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,10 +94,20 @@ pub fn draft(args: &[String], request: Option<&Value>) -> Result<Draft> {
                     flags,
                 )
             }
+            [way, target, event, flags @ ..] if way == SKIP_MERGE => {
+                let (repo, pr) = target.rsplit_once('#').context("expected REPO#PR EVENT")?;
+                (
+                    json!({"way":way,"item":{"repo":repo,"pr":number(pr)?,"id":event}}),
+                    flags,
+                )
+            }
             [way, id, flags @ ..] if way == SKIP || way == UNSKIP => {
                 (json!({"way":way,"item":{"id":id}}), flags)
             }
-            _ => bail!("expected override merge|drop REPO#PR HEAD or skip|unskip ID"),
+            _ => bail!(
+                "expected override merge|drop REPO#PR HEAD, skip-merge REPO#PR EVENT or \
+                 skip|unskip ID"
+            ),
         }
     };
     let mut id = None;
@@ -139,13 +152,19 @@ pub fn draft(args: &[String], request: Option<&Value>) -> Result<Draft> {
                 Aside::of(&ov.item)?;
             }
         }
+        SKIP_MERGE => ensure!(
+            schema::accepts("override.lander.v2", &body),
+            "expected REPO#PR EVENT, the ID of the merge event"
+        ),
         SKIP | UNSKIP => ensure!(
             ov.item.id.as_deref().is_some_and(hub::is_id),
             "expected a message ID"
         ),
         _ => bail!("unknown lander override"),
     }
-    Ok(Draft::new("req.lander.override", body).id(id.unwrap_or_else(hub::new_id)))
+    let v = if ov.way == SKIP_MERGE { 2 } else { 1 };
+    let draft = Draft::new("req.lander.override", body).v(v);
+    Ok(draft.id(id.unwrap_or_else(hub::new_id)))
 }
 
 /// What a refusal can hold to be shown.
@@ -289,6 +308,36 @@ mod tests {
                 json!({"way":way,"item":{"id":"event-1"},"reason":"why"})
             );
         }
+    }
+
+    #[test]
+    fn a_skipped_merge_is_named_by_its_event() -> Result<()> {
+        let m: Value = serde_json::from_str(include_str!(
+            "../../../contracts/lander/override.lander.v2.examples/ok/skip-merge.json"
+        ))?;
+        let (id, body) = (m["env"]["id"].as_str().unwrap(), &m["body"]);
+        let event = body["item"]["id"].as_str().unwrap();
+        let retry = args(&format!("--id {id}"));
+        let mut words = args(&format!("skip-merge hgl-ai#2412 {event} --id {id}"));
+        for name in ["reason", "thread"] {
+            words.extend([format!("--{name}"), body[name].as_str().unwrap().into()]);
+        }
+        for req in [draft(&words, None)?, draft(&retry, Some(body))?] {
+            assert_eq!(req.id.as_deref(), Some(id));
+            assert_eq!((req.kind.as_str(), req.v), ("req.lander.override", 2));
+            assert_eq!(&req.body, body);
+        }
+        for bad in [
+            "skip-merge demo#34 --reason why",
+            "skip-merge demo event-1 --reason why",
+            "skip-merge demo#0 event-1 --reason why",
+            "skip-merge demo#34 event/1 --reason why",
+            "skip-merge demo#34 event-1",
+            "skip-merge demo#34 event-1 --reason why --at 1",
+        ] {
+            assert!(draft(&args(bad), None).is_err(), "{bad}");
+        }
+        Ok(())
     }
 
     #[test]
