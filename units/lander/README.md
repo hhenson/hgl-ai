@@ -278,11 +278,14 @@ each ask and override, and at both checks of an attempt.
   to which that is done. It is saved after the event, whose ID is of the merge.
 - `resulting_main` is `main` as it is when the merge is recorded, as Forge can tell of a
   later merge first.
-- `units` has each `units/<unit>/` that the merge touched and that has a `unit.toml` at that
-  `main`. A unit that a later step of `main` changed is left out, as the landing of that step
-  names it. A refresh of the kit's dependencies is no such step. If the later step was a push
-  without a pull request, no landing names the unit until it changes again. Its platforms are the `verdicts` of its row. Without a row they are those of its
-  `unit.toml`, and where the repository has `verdicts`, only the ones named there. Set
+- `units` has each `units/<unit>/` that a step of the merge on `main` touched and that has a
+  `unit.toml` at that `main`. The steps are read one by one along the first parents, as the
+  builder does for a unit's version: a fast-forward that changes a unit and puts it back
+  names it (#4683). A unit that a later step of `main` changed is left out, as the landing of
+  that step names it. A refresh of the kit's dependencies is no such step. If the later step
+  was a push without a pull request, no landing names the unit until it changes again. Its
+  platforms are the `verdicts` of its row. Without a row they are those of its `unit.toml`,
+  and where the repository has `verdicts`, only the ones named there. Set
   one of the two if a `unit.toml` names a platform that has no builder. A refresh of the
   kit's dependencies names no unit, as after a landing by the rules. Of several pull
   requests that came with one merge, the first one recorded names the units, and the others

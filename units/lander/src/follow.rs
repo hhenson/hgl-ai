@@ -526,13 +526,14 @@ async fn record(
         true => Vec::new(),
         false => touched(ws, file, repo, (base.as_str(), main), shown).await?,
     };
-    let mut later = BTreeSet::new();
-    for GateUnit { unit, .. } in &units {
-        if named_since(ws, unit, main, shown).await? {
-            later.insert(unit.clone());
-        }
+    // Two landings of one version of a unit are more than deploy can tell apart, so the
+    // landing of a later step names it: that one reads its steps in the same way.
+    let dirs = units.iter().map(|unit| format!("units/{}/", unit.unit));
+    let dirs: Vec<_> = dirs.collect();
+    if !dirs.is_empty() {
+        let later = stepped(ws, (main, shown), &dirs).await?;
+        units.retain(|unit| !later.contains(&unit.unit));
     }
-    units.retain(|unit| !later.contains(&unit.unit));
     let mut body = json!({
         "merge": {"merge_commit": merge, "resulting_main": shown},
         "units": units,
@@ -622,26 +623,31 @@ async fn state(hub: &dyn Hub, m: &Message, id: String, body: Value) -> Result<()
     Ok(())
 }
 
-/// Whether a later step of `main` names the unit in its own landing. Two landings
-/// of one version of a unit are more than deploy can tell apart. Each step is
-/// read by itself: a refresh of the kit names no unit, whatever came after it.
-async fn named_since(ws: &GitWorkspace, unit: &str, main: &str, now: &str) -> Result<bool> {
-    let (range, dir) = (format!("{main}..{now}"), format!("units/{unit}/"));
-    let args = ["rev-list", "--first-parent", &range, "--", &dir];
+/// The units that the steps of `main` from `base` to `main` change, of the steps that
+/// touch `dirs`. The builder takes the version of a unit from these steps too. Each is
+/// read by itself: one that puts a unit back as it was is a new version of it, and a
+/// refresh of the kit names no unit, whatever came with it.
+async fn stepped(
+    ws: &GitWorkspace,
+    (base, main): (&str, &str),
+    dirs: &[String],
+) -> Result<BTreeSet<String>> {
+    let range = format!("{base}..{main}");
+    let mut args = vec!["rev-list", "--first-parent", &range, "--"];
+    args.extend(dirs.iter().map(String::as_str));
     let steps = ws.run_checked(&args, None, None).await?;
+    let mut units = BTreeSet::new();
     for step in steps.lines() {
         let parents = ws.parents_of(step).await?;
         let Some(first) = parents.first() else {
             continue;
         };
-        if plan::units(&paths(ws, first, step).await?).contains(unit) {
-            return Ok(true);
-        }
+        units.extend(plan::units(&paths(ws, first, step).await?));
     }
-    Ok(false)
+    Ok(units)
 }
 
-/// The units that differ between `base` and `main`, each with its gate's platforms as
+/// The units that a step from `base` to `main` changed, each with its gate's platforms as
 /// the tree of `shown` has them: `main`, or a later one.
 /// No gate of this lander has judged their manifests. One that the landed event cannot
 /// name does not hold up the others.
@@ -652,8 +658,8 @@ pub(crate) async fn touched(
     (base, main): (&str, &str),
     shown: &str,
 ) -> Result<Vec<GateUnit>> {
-    let paths = paths(ws, base, main).await?;
-    let mut units = required::touched(ws, file, repo, shown, &paths).await?;
+    let units = stepped(ws, (base, main), &["units/".into()]).await?;
+    let mut units = required::touched(ws, file, repo, shown, units).await?;
     units.retain(|unit| {
         let body = json!({
             "merge": {"merge_commit": main, "resulting_main": main},

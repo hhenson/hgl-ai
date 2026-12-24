@@ -206,6 +206,65 @@ async fn a_merge_told_of_late_brings_back_no_older_main_or_unit() -> Result<()> 
     Ok(())
 }
 
+/// hgl-ai#4683: a fast-forward of two commits changes the unit of the merge before it and
+/// puts it back. `main` is there already when the first one is recorded.
+#[tokio::test]
+async fn a_unit_that_a_later_fast_forward_put_back_is_named_once() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    settings(&fleet, "followed=true")?;
+    let (ws, base) = (&fleet.rig.primary, fleet.rig.staged.main.clone());
+    let head = with_text(ws, &base, "units/demo/unit.toml", MANIFEST).await?;
+    let head = with_text(ws, &head, "units/demo/c", "1\n").await?;
+    let first = merged(&fleet, &base, &head).await?;
+    let changed = with_text(ws, &first, "units/demo/c", "2\n").await?;
+    let back: [(&[u8], &[u8]); 2] = [(b"units/demo/c", b"1\n"), (b"docs/b", b"3\n")];
+    let last = with_bytes(ws, &changed, &back).await?;
+    moved(&fleet, &last).await?;
+    told(&fleet, "pr-34", 34, &head, &first).await?;
+    told(&fleet, "pr-35", 35, &last, &last).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    until(&lander, &hub, |hub| recorded(hub).len() > 1).await;
+    assert_eq!(recorded(&hub), [34, 35]);
+    let landed = stated(&hub, LANDED);
+    for event in &landed {
+        assert_eq!(event.body["merge"]["resulting_main"], last);
+    }
+    // The builder's version of the unit is the last commit, which the second one brought.
+    assert_eq!(landed[0].body["units"], json!([]));
+    let units = landed[1].body["units"].as_array().unwrap();
+    assert_eq!(units.len(), 1, "{units:?}");
+    assert_eq!(units[0]["unit"], "demo");
+    running.stop().await?;
+    Ok(())
+}
+
+/// The builder makes no version of a unit of a refresh, also where another commit came
+/// with it.
+#[tokio::test]
+async fn a_refresh_of_the_kit_inside_a_fast_forward_names_no_unit() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    settings(&fleet, "followed=true")?;
+    let (ws, base) = (&fleet.rig.primary, fleet.rig.staged.main.clone());
+    let head = with_text(ws, &base, "units/demo/unit.toml", MANIFEST).await?;
+    let first = merged(&fleet, &base, &head).await?;
+    let locks: [(&[u8], &[u8]); 2] = [
+        (b"kit/Cargo.lock", b"1\n"),
+        (b"units/demo/Cargo.lock", b"1\n"),
+    ];
+    let refreshed = with_bytes(ws, &first, &locks).await?;
+    let last = with_text(ws, &refreshed, "docs/b", "3\n").await?;
+    moved(&fleet, &last).await?;
+    told(&fleet, "pr-34", 34, &head, &first).await?;
+    told(&fleet, "pr-35", 35, &last, &last).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    until(&lander, &hub, |hub| recorded(hub).len() > 1).await;
+    let landed = stated(&hub, LANDED);
+    assert_eq!(landed[0].body["units"][0]["unit"], "demo");
+    assert_eq!(landed[1].body["units"], json!([]));
+    running.stop().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn what_cannot_be_read_in_a_merge_holds_up_no_other() -> Result<()> {
     let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
