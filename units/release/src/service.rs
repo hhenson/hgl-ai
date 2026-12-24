@@ -1,7 +1,8 @@
 //! The `release` service: the kit's `health`, `up` and `override` with `skip` and
 //! `unskip`; `req.release.run` with `prepare` and `sync`; and the events that start a run or
-//! move one on, or start the sync. The runs themselves are [`Preparer`]'s and the sync is
-//! [`Syncer`]'s, and both go on beside the messages.
+//! move one on, or start the sync. An event of a landing or a review is kept, and one of a
+//! build, a test run or an issue makes the runs be looked at. The runs themselves are
+//! [`Preparer`]'s and the sync is [`Syncer`]'s, and both go on beside the messages.
 
 use std::sync::Arc;
 
@@ -15,6 +16,7 @@ use hgl_ai_kit::{
 use crate::{
     list::List,
     prepare::{Preparer, Started},
+    proof,
     redact::line,
     schema,
     sync::Syncer,
@@ -61,6 +63,14 @@ fn tried(failed: Vec<String>, now: Time, until: Option<Time>) -> Handled {
     }
 }
 
+/// What could not be written is written when the message comes again.
+fn kept(done: Result<()>) -> Handled {
+    match done {
+        Ok(()) => Handled::Done,
+        Err(e) => Handled::Stuck(line(&format!("{e:#}"))),
+    }
+}
+
 #[async_trait]
 impl Unit for Release {
     async fn checks(&self, _ctx: &Ctx) -> Vec<Check> {
@@ -83,9 +93,16 @@ impl Unit for Release {
         if !schema::accepts(&contract, &msg.body) {
             return refused("the body does not match its contract");
         }
-        // The hub proves the sender, and each of these is one unit's statement.
+        // The hub proves the sender, and each of these is one unit's statement. A builder and
+        // a tester have one on each host. A receipt is a bridge's, and is checked as it is
+        // kept.
         let unit = env.kind.split('.').nth(1).unwrap_or_default();
-        if env.sender != unit {
+        let host = env
+            .sender
+            .strip_prefix(unit)
+            .and_then(|s| s.strip_prefix('.'));
+        let of_host = matches!(unit, "builder" | "tester") && host.is_some_and(hub::is_host);
+        if env.sender != unit && !of_host && unit != "roles" {
             return refused("another unit sent it");
         }
         let now = ctx.hub.clock().now();
@@ -119,7 +136,21 @@ impl Unit for Release {
                 if repo.is_none() {
                     return refused("it names no repository");
                 }
-                self.preparer.wake();
+                kept(self.preparer.landed(msg).await)
+            }
+            "evt.roles.receipt" => kept(self.preparer.receipt(msg).await),
+            "evt.forge.issue" => match repo {
+                Some(repo) => kept(self.preparer.issue(repo, &msg.body).await),
+                None => refused("it names no repository"),
+            },
+            // The records say what came of it.
+            "evt.builder.built"
+            | "evt.builder.not_run"
+            | "evt.tester.verdict"
+            | "evt.tester.not_run" => {
+                if proof::is_release(&msg.body) {
+                    self.preparer.wake();
+                }
                 Handled::Done
             }
             "evt.release.published" => {
@@ -186,6 +217,12 @@ pub async fn start(hub: Arc<dyn Hub>, preparer: Preparer, syncer: Syncer) -> hub
             "evt.scheduler.tick",
             "evt.lander.landed",
             "evt.release.published",
+            "evt.roles.receipt",
+            "evt.forge.issue",
+            "evt.builder.built",
+            "evt.builder.not_run",
+            "evt.tester.verdict",
+            "evt.tester.not_run",
         ])
         .start(unit)
         .await

@@ -122,6 +122,11 @@ impl View {
         self.line.get(self.from()..=cut).unwrap_or_default()
     }
 
+    /// What is out: the line up to the last release.
+    pub fn released(&self) -> &[Landing] {
+        &self.line[..self.from()]
+    }
+
     /// Whether something landed since. A release that is cut before its version landing
     /// leaves that landing behind it: alone it is not new.
     pub async fn is_new(&self, forge: &dyn Forge, r: &Entry) -> Result<bool> {
@@ -146,12 +151,14 @@ impl View {
     }
 
     /// The version that has landed and is to be released, with the place of its cut on the
-    /// line. `None`: it has not landed, or not whole.
+    /// line. `None`: it has not landed, or not whole. `after`: the place that a new cut has
+    /// to be at or after, and the first one there counts.
     pub async fn landed(
         &self,
         forge: &dyn Forge,
         r: &Entry,
         abandoned: &[String],
+        after: Option<usize>,
     ) -> Result<Option<(String, usize)>> {
         let scheme = scheme(r)?;
         let free = |v: &str| scheme.after(self.version(), v) && !abandoned.iter().any(|a| a == v);
@@ -159,8 +166,13 @@ impl View {
         let from = self.from().saturating_sub(1);
         let line: Vec<&Landing> = self.line[from..].iter().collect();
         let versions = first_file(forge, r, &line).await?;
+        let min = after.unwrap_or_default();
         if r.cut == Cut::BeforeVersionLanding {
-            for at in (1..line.len()).rev() {
+            let mut places: Vec<_> = (1..line.len()).filter(|at| from + at > min).collect();
+            if after.is_none() {
+                places.reverse();
+            }
+            for at in places {
                 let (Some(version), Some(next)) = (&versions[at - 1], &versions[at]) else {
                     continue;
                 };
@@ -181,7 +193,7 @@ impl View {
         let same = versions.iter().rev();
         let same = same.take_while(|v| v.as_ref() == Some(version)).count();
         for (at, landing) in line.iter().enumerate().skip(line.len() - same) {
-            if whole(forge, r, &landing.commit, version).await? {
+            if from + at >= min && whole(forge, r, &landing.commit, version).await? {
                 return Ok(Some((version.clone(), from + at)));
             }
         }
@@ -272,7 +284,7 @@ pub async fn changes(
 
 /// The words of a landing's subject, and its pull request. v3's lander writes only
 /// `Merge pull request #N`: the words are then the pull request's title.
-fn headline(subject: &str) -> (Option<&str>, Option<u64>) {
+pub(crate) fn headline(subject: &str) -> (Option<&str>, Option<u64>) {
     if let Some(rest) = subject.strip_prefix("Merge pull request #") {
         let number = rest.split(' ').next().and_then(|n| n.parse().ok());
         if number.is_some() {
