@@ -1014,3 +1014,394 @@ fn no_removal_loses_an_edit_below_a_path_that_git_quotes() {
     assert!(patch.contains("+ours"), "{patch}");
     assert!(!tree.exists());
 }
+
+/// A second forge of `core`, with what the first one has now.
+fn mirror(w: &World) -> PathBuf {
+    let from = w.f.root.join("core.git");
+    let to = w.f.root.join("moved.git");
+    let clone = ["clone", "--quiet", "--bare"];
+    let paths = [from.to_str().unwrap(), to.to_str().unwrap()];
+    w.f.git
+        .run(&w.f.root, clone.into_iter().chain(paths))
+        .unwrap();
+    to
+}
+/// Name `url` for `core` in the `.gitmodules` of `repo`, and nothing else.
+fn readdress(w: &World, repo: &Path, url: &Path) {
+    let key = format!("submodule.{CORE}.url");
+    let args = ["config", "--file", ".gitmodules", &key];
+    w.f.git
+        .run(repo, args.into_iter().chain([url.to_str().unwrap()]))
+        .unwrap();
+    w.f.git.run(repo, ["add", ".gitmodules"]).unwrap();
+}
+fn origin(w: &World, tree: &Path) -> String {
+    let at = tree.join("src").join(CORE);
+    let url = w.f.git.run(&at, ["config", "remote.origin.url"]).unwrap();
+    url.trim().to_owned()
+}
+/// Only the ordinary files of [`files_instead`] stand in the place of the submodule.
+fn only_ordinary(w: &World, tree: &Path) {
+    let src = tree.join("src");
+    let mut names: Vec<_> = fs::read_dir(src.join(CORE))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["README", "own"]);
+    for name in names {
+        let text = fs::read_to_string(src.join(CORE).join(name)).unwrap();
+        assert_eq!(text, "ordinary");
+    }
+    let status = ["status", "--porcelain", "--ignored"];
+    assert_eq!(w.f.git.run(&src, status).unwrap(), "");
+}
+
+/// #4717: Git's own `sync` passes over the repository of a submodule without a directory.
+#[test]
+fn a_submodule_that_comes_back_follows_its_changed_address() {
+    for new_pin in [true, false] {
+        let w = world();
+        let f = &w.f;
+        let key = format!("{KEY}=debug");
+        let tree = dir(&f.ok(&["copy"], copy("debug", &f.head)));
+        let mut pin = w.at(&tree, CORE);
+        f.free(&key, turn("debug"));
+        f.git.run(&f.seed, ["checkout", "topic"]).unwrap();
+        f.git.run(&f.seed, ["rm", "--quiet", CORE]).unwrap();
+        let bare = record(f, &f.seed);
+        push(f, &f.seed, "topic");
+        f.ok(&["copy"], copy("debug", &bare));
+        assert!(!tree.join("src").join(CORE).exists());
+        f.free(&key, turn("debug"));
+
+        let moved = mirror(&w);
+        if new_pin {
+            let to = ["remote", "set-url", "origin", moved.to_str().unwrap()];
+            f.git.run(&w.core, to).unwrap();
+            pin = w.next_core_again();
+        }
+        f.git
+            .run(&f.seed, ["checkout", &f.head, "--", ".gitmodules"])
+            .unwrap();
+        readdress(&w, &f.seed, &moved);
+        let entry = format!("160000,{pin},{CORE}");
+        f.git
+            .run(&f.seed, ["update-index", "--add", "--cacheinfo", &entry])
+            .unwrap();
+        let head = record(f, &f.seed);
+        push(f, &f.seed, "topic");
+        // The first forge is gone: nothing may ask it.
+        w.hide("core");
+        f.ok(&["copy"], copy("debug", &head));
+        assert_eq!(w.at(&tree, CORE), pin);
+        assert_eq!(origin(&w, &tree), moved.to_str().unwrap());
+        w.proved(&tree);
+    }
+}
+
+/// Ruling on #4685: the forge that `.gitmodules` names now decides at a removal.
+#[test]
+fn a_removal_asks_the_new_forge_of_a_submodule_without_a_directory() {
+    for deinit in [false, true] {
+        let w = world();
+        let f = &w.f;
+        let tree = f.topic();
+        let src = tree.join("src");
+        let core = src.join(CORE);
+        let moved = mirror(&w);
+        let start = rev(f, &core, "HEAD");
+        f.git.run(&core, ["checkout", "-b", "mine"]).unwrap();
+        commit(&f.git, &core, "mine", "mine", "mine");
+        f.git.run(&core, ["push", "origin", "mine"]).unwrap();
+        f.git.run(&core, ["checkout", "--detach", &start]).unwrap();
+        readdress(&w, &src, &moved);
+        record(f, &src);
+        push(f, &src, "topic");
+        if deinit {
+            f.git
+                .run(&src, ["submodule", "deinit", "--force", CORE])
+                .unwrap();
+        } else {
+            fs::remove_dir_all(&core).unwrap();
+        }
+        f.free(KEY, turn("impl"));
+        // Git cannot take the new address: the old forge is no answer.
+        let lock = f.root.join("work/clones/demo/config.lock");
+        fs::write(&lock, "held").unwrap();
+        let why = w.error(&["remove", KEY], Value::Null, "tree");
+        assert!(why.contains("submodule spec/core"), "{why}");
+        fs::remove_file(lock).unwrap();
+        let why = w.error(&["remove", KEY], Value::Null, "not-on-forge");
+        assert!(why.contains("commit in submodule spec/core"), "{why}");
+        let first = f.root.join("core.git");
+        f.git
+            .run(&first, ["push", moved.to_str().unwrap(), "mine"])
+            .unwrap();
+        f.ok(&["remove", KEY], Value::Null);
+        assert!(!tree.exists());
+    }
+}
+
+/// Review of #4821: the address of a nested submodule is relative to its parent's.
+#[test]
+fn a_removal_resolves_a_nested_address_against_the_new_forge() {
+    let w = world();
+    let f = &w.f;
+    let args = ["config", "--file", ".gitmodules"];
+    let relative = ["submodule.spec/deep.url", "../deep.git"];
+    f.git
+        .run(&w.core, args.into_iter().chain(relative))
+        .unwrap();
+    f.git.run(&w.core, ["add", ".gitmodules"]).unwrap();
+    let pin = record(f, &w.core);
+    push(f, &w.core, "main");
+    w.pin("topic", &pin);
+    let tree = f.topic();
+    let src = tree.join("src");
+    let deep = src.join(DEEP);
+    let other = f.root.join("other");
+    for repo in ["core.git", "deep.git"] {
+        let paths = [f.root.join(repo), other.join(repo)];
+        let clone = ["clone", "--quiet", "--bare"].into_iter();
+        f.git
+            .run(
+                &f.root,
+                clone.chain(paths.iter().map(|p| p.to_str().unwrap())),
+            )
+            .unwrap();
+    }
+    let start = rev(f, &deep, "HEAD");
+    f.git.run(&deep, ["checkout", "-b", "mine"]).unwrap();
+    commit(&f.git, &deep, "mine", "mine", "mine");
+    f.git.run(&deep, ["push", "origin", "mine"]).unwrap();
+    f.git.run(&deep, ["checkout", "--detach", &start]).unwrap();
+    readdress(&w, &src, &other.join("core.git"));
+    record(f, &src);
+    push(f, &src, "topic");
+    fs::remove_dir_all(src.join(CORE)).unwrap();
+    f.free(KEY, turn("impl"));
+    let why = w.error(&["remove", KEY], Value::Null, "not-on-forge");
+    assert!(
+        why.contains(&format!("commit in submodule {DEEP}")),
+        "{why}"
+    );
+    let to = other.join("deep.git");
+    f.git
+        .run(
+            &f.root.join("deep.git"),
+            ["push", to.to_str().unwrap(), "mine"],
+        )
+        .unwrap();
+    f.ok(&["remove", KEY], Value::Null);
+    assert!(!tree.exists());
+}
+
+/// #4717: a review tree becomes the worker's at a branch with files in the submodule's place.
+#[test]
+fn a_conversion_leaves_nothing_of_a_replaced_submodule() {
+    let w = world();
+    let f = &w.f;
+    f.git.run(&f.seed, ["checkout", "topic"]).unwrap();
+    fs::write(f.seed.join(".gitignore"), "/build/\n").unwrap();
+    fs::write(f.seed.join("CMakeLists.txt"), "").unwrap();
+    f.git
+        .run(&f.seed, ["add", ".gitignore", "CMakeLists.txt"])
+        .unwrap();
+    let head = record(f, &f.seed);
+    push(f, &f.seed, "topic");
+    let tree = dir(&f.ok(&["make"], review(&head)));
+    f.free(KEY, turn("review"));
+    let pin = w.at(&tree, CORE);
+    files_instead(&w);
+    fs::create_dir_all(f.seed.join("build")).unwrap();
+    fs::write(f.seed.join("build/out"), "tracked").unwrap();
+    f.git.run(&f.seed, ["add", "--force", "build/out"]).unwrap();
+    let next = record(f, &f.seed);
+    push(f, &f.seed, "topic");
+
+    // Git overwrites no ignored file. The refused move leaves the tree as it was.
+    let own = tree.join("src/build/out");
+    fs::create_dir_all(own.parent().unwrap()).unwrap();
+    fs::write(&own, "mine").unwrap();
+    let before = f.head(&tree);
+    w.error(&["make"], again(), "tree");
+    assert_eq!(fs::read_to_string(&own).unwrap(), "mine");
+    assert_eq!(f.head(&tree), before);
+    assert_eq!(w.at(&tree, CORE), pin);
+    w.proved(&tree);
+
+    fs::remove_dir_all(own.parent().unwrap()).unwrap();
+    let made = f.ok(&["make"], again());
+    assert_eq!(made["file"]["review"], false);
+    assert_eq!(dir(&made), tree);
+    assert_eq!(f.head(&tree), next);
+    only_ordinary(&w, &tree);
+}
+
+/// #4717: so does the restore of a worker's detached checkout, also from a commit that
+/// has no such submodule while its directory still stands there.
+#[test]
+fn a_restore_leaves_nothing_of_a_replaced_submodule() {
+    for leftover in [false, true] {
+        let w = world();
+        let f = &w.f;
+        let tree = f.topic();
+        let src = tree.join("src");
+        let head = files_instead(&w);
+        let mut at = f.head.clone();
+        if leftover {
+            f.git
+                .run(&f.seed, ["checkout", "-B", "bare", &f.head])
+                .unwrap();
+            f.git
+                .run(&f.seed, ["rm", "--quiet", "--cached", CORE])
+                .unwrap();
+            at = record(f, &f.seed);
+            push(f, &f.seed, "bare");
+            f.git.run(&src, ["fetch", "origin", "bare"]).unwrap();
+        }
+        f.git.run(&src, ["checkout", "--detach", &at]).unwrap();
+        assert!(src.join(CORE).join(".git").is_file());
+        // The branch cannot move: the checkout goes back, and the directory as it was.
+        let pin = w.at(&tree, CORE);
+        let lock = f.root.join("work/clones/demo/refs/heads/topic.lock");
+        fs::write(&lock, "held").unwrap();
+        w.error(&["make"], again(), "not-clean");
+        assert_eq!(f.head(&tree), at);
+        assert!(src.join(CORE).join(".git").is_file());
+        assert_eq!(w.at(&tree, CORE), pin);
+        assert!(src.join(DEEP).join("README").is_file());
+        if !leftover {
+            w.proved(&tree);
+        }
+        fs::remove_file(lock).unwrap();
+        f.ok(&["make"], again());
+        assert_eq!(f.head(&tree), head);
+        let on = f.git.run(&src, ["symbolic-ref", "--short", "HEAD"]);
+        assert_eq!(on.unwrap().trim(), "topic");
+        only_ordinary(&w, &tree);
+    }
+}
+
+/// Review of #4821: without an entry in `.gitmodules` nothing names the forge to ask.
+#[test]
+fn a_removal_is_refused_where_no_entry_names_the_forge() {
+    for gone in [false, true] {
+        let w = world();
+        let f = &w.f;
+        let tree = f.topic();
+        let src = tree.join("src");
+        let section = format!("submodule.{CORE}");
+        let args = ["config", "--file", ".gitmodules", "--remove-section"];
+        f.git
+            .run(&src, args.into_iter().chain([section.as_str()]))
+            .unwrap();
+        f.git.run(&src, ["add", ".gitmodules"]).unwrap();
+        record(f, &src);
+        push(f, &src, "topic");
+        if gone {
+            fs::remove_dir_all(src.join(CORE)).unwrap();
+        }
+        f.free(KEY, turn("impl"));
+        let why = w.error(&["remove", KEY], Value::Null, "tree");
+        assert!(why.contains("submodule spec/core: no entry"), "{why}");
+        assert!(tree.exists());
+        readdress(&w, &src, &f.root.join("core.git"));
+        let path = [format!("{section}.path"), CORE.to_owned()];
+        let args = ["config", "--file", ".gitmodules"].into_iter();
+        f.git
+            .run(&src, args.chain(path.iter().map(String::as_str)))
+            .unwrap();
+        f.git.run(&src, ["add", ".gitmodules"]).unwrap();
+        record(f, &src);
+        push(f, &src, "topic");
+        f.ok(&["remove", KEY], Value::Null);
+    }
+}
+
+/// Review of #4821: a new pin is not fetched from the address that was set before.
+#[test]
+fn a_pin_without_an_address_is_not_fetched() {
+    let w = world();
+    let f = &w.f;
+    let tree = f.topic();
+    let before = w.at(&tree, CORE);
+    let next = w.next_core_again();
+    w.pin("topic", &next);
+    let key = format!("submodule.{CORE}.url");
+    f.git
+        .run(
+            &f.seed,
+            ["config", "--file", ".gitmodules", "--unset", &key],
+        )
+        .unwrap();
+    f.git.run(&f.seed, ["add", ".gitmodules"]).unwrap();
+    record(f, &f.seed);
+    push(f, &f.seed, "topic");
+    let why = w.error(&["make"], again(), "tree");
+    assert!(why.contains("submodule spec/core: no address"), "{why}");
+    assert_eq!(w.at(&tree, CORE), before);
+    readdress(&w, &f.seed, &f.root.join("core.git"));
+    record(f, &f.seed);
+    push(f, &f.seed, "topic");
+    f.ok(&["make"], again());
+    assert_eq!(w.at(&tree, CORE), next);
+    w.proved(&tree);
+}
+
+/// Review of #4821: only a turn gets a tree whose `.gitmodules` needs a repair, and nothing
+/// is filled below the submodule that has no address.
+#[test]
+fn only_a_turn_gets_a_tree_with_a_submodule_without_an_address() {
+    let w = world();
+    let f = &w.f;
+    let tree = f.topic();
+    let src = tree.join("src");
+    let pin = w.at(&tree, CORE);
+    let key = format!("submodule.{CORE}.url");
+    f.git
+        .run(&src, ["config", "--file", ".gitmodules", "--unset", &key])
+        .unwrap();
+    f.git.run(&src, ["add", ".gitmodules"]).unwrap();
+    record(f, &src);
+    push(f, &src, "topic");
+    fs::remove_dir_all(src.join(DEEP)).unwrap();
+    f.ok(&["make"], again());
+    assert_eq!(w.at(&tree, CORE), pin);
+    assert!(!src.join(DEEP).join("README").exists());
+    f.free(KEY, turn("impl"));
+    let mut next = again();
+    next["user"] = build();
+    let why = w.error(&["make"], next.clone(), "tree");
+    assert!(why.contains("submodule spec/core: no address"), "{why}");
+    readdress(&w, &src, &f.root.join("core.git"));
+    record(f, &src);
+    push(f, &src, "topic");
+    f.ok(&["make"], next);
+    w.proved(&tree);
+}
+
+/// Review of #4821: a turn gets no tree either if Git fails to take the new address.
+#[test]
+fn a_failure_to_take_an_address_is_no_repair() {
+    let w = world();
+    let f = &w.f;
+    let tree = f.topic();
+    let src = tree.join("src");
+    let moved = mirror(&w);
+    let module = f
+        .git
+        .run(&src.join(CORE), ["rev-parse", "--absolute-git-dir"])
+        .unwrap();
+    readdress(&w, &src, &moved);
+    record(f, &src);
+    push(f, &src, "topic");
+    let lock = PathBuf::from(module.trim()).join("config.lock");
+    fs::write(&lock, "held").unwrap();
+    let why = w.error(&["make"], again(), "tree");
+    assert!(why.contains("submodule spec/core"), "{why}");
+    fs::remove_file(lock).unwrap();
+    f.ok(&["make"], again());
+    assert_eq!(origin(&w, &tree), moved.to_str().unwrap());
+}
