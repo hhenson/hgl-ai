@@ -615,6 +615,7 @@ async fn a_message_beside_the_record_is_mended() {
         "another whole",
         "a seat's",
         "other words",
+        "a link",
         "no id",
         "a number",
     ] {
@@ -649,6 +650,11 @@ async fn a_message_beside_the_record_is_mended() {
                 let mut message = message.clone();
                 message["body"] = json!("Not the owner's.");
                 json!({ "message": message, "n": 0 })
+            }
+            "a link" => {
+                let mut message = message.clone();
+                message["links"] = json!([{ "to": "demo#99" }]);
+                json!({ "message": message, "n": "?" })
             }
             _ => {
                 let mut message = other("");
@@ -741,6 +747,50 @@ async fn a_number_is_no_id() {
             (&json!("owner"), &json!("Well.")),
         ]
     );
+}
+
+/// A message with no id was dropped before, and is kept by its number alone. A message whose id is
+/// that number comes, short or long: both stay, also through a close.
+#[tokio::test]
+async fn a_dropped_message_makes_room_for_an_id() {
+    for words in ["Short.".to_owned(), "w".repeat(20 << 10)] {
+        let fleet = Fleet::new().await;
+        let one = Tuning {
+            messages_kept: 1,
+            ..Tuning::default()
+        };
+        let started = service::start(fleet.owner(), Arc::new(Live::fixed(one))).await;
+        let mut up = started.unwrap();
+        fleet.question(&mut up).await;
+        fleet.said("r-1", say(Q, "First.")).await;
+        let at = fleet.thread(Q).await["messages"][0]["at"].clone();
+        let old = json!({ "message": { "sender": "impl-demo#12", "at": at, "body": "An old one." },
+            "n": 0 });
+        let name = format!("doc.owner.thread.{Q}");
+        fleet.breaks(&name, json!({ "older": 1 })).await;
+        let hub = fleet.owner();
+        let kept = format!("doc.owner.whole.{Q}.0");
+        hub.doc_create(&kept, old.clone()).await.unwrap();
+
+        fleet.said("0", say(Q, &words)).await;
+        let mut all = vec!["An old one.", "First.", words.as_str()];
+        let bodies = async || {
+            let shown = fleet.show(&["show", Q]).await.unwrap().value;
+            let messages = shown["messages"].as_array().unwrap().clone();
+            assert_eq!(messages[0]["sender"], "impl-demo#12");
+            assert_eq!(messages[2]["sender"], "owner");
+            let body = |m: &Value| m["body"].as_str().unwrap().to_owned();
+            messages.iter().map(body).collect::<Vec<_>>()
+        };
+        assert!(bodies().await == all);
+        assert_eq!(fleet.closes("o-1", Q).await.state, State::Done);
+        all.push("closed by the operator: it waits");
+        assert!(bodies().await == all);
+        let moved = format!("doc.owner.whole.{Q}.n.0");
+        assert_eq!(hub.doc_get(&moved).await.unwrap().unwrap().value, old);
+        let own = hub.doc_get(&kept).await.unwrap().unwrap().value;
+        assert_eq!((&own["message"]["id"], &own["n"]), (&json!("0"), &json!(2)));
+    }
 }
 
 /// The whole answer beside the record gives back what the record shortened, and never another

@@ -101,19 +101,31 @@ pub(crate) fn is_its_own(name: &str, whole: &Whole, messages: &[Message], older:
     if let Some(id) = &message.id {
         return id == key && of_key.all(|m| m.is_of(message));
     }
-    // One with no id is kept by its number, before [`NUMBERED`] under that alone. A message whose
-    // id is that number has the key then.
-    let Ok(n) = key.strip_prefix(NUMBERED).unwrap_or(key).parse::<u64>() else {
+    // One with no id is kept by its number, and was dropped, or is about to be.
+    let Some(n) = number(key).filter(|n| whole.n == Some(*n)) else {
         return false;
     };
-    let at = n.checked_sub(older).and_then(|at| usize::try_from(at).ok());
-    let there = at.and_then(|at| messages.get(at));
-    let mut there = there.into_iter().filter(|m| m.id.is_none());
-    of_key.next().is_none() && whole.n.is_none_or(|own| own == n) && there.all(|m| m.is_of(message))
+    let Some(at) = n.checked_sub(older) else {
+        return true;
+    };
+    let there = usize::try_from(at).ok().and_then(|at| messages.get(at));
+    there.is_some_and(|m| m.id.is_none() && m.is_of(message))
 }
 
 /// Before the number in the key of a message that has no id: no id has a dot, so none is such a key.
+/// It was the number alone before, which can be the id of another.
 pub(crate) const NUMBERED: &str = "n.";
+
+/// The number of the message with no id that is kept by `key`: `n.<number>`, more after a dot where
+/// that was taken, or the number alone.
+fn number(key: &str) -> Option<u64> {
+    let digits = match key.strip_prefix(NUMBERED) {
+        Some(rest) => rest.split('.').next()?,
+        None => key,
+    };
+    let n = digits.parse::<u64>().ok()?;
+    (n.to_string() == digits).then_some(n)
+}
 
 /// What the document `name` beside a record is kept by there: the id of a message, say.
 fn key(name: &str) -> Option<&str> {
@@ -133,17 +145,22 @@ enum Mend {
 
 /// A message or a decision stays only as a whole: with a part of it left out it could say
 /// something else, such as that a struck decision stands. One of another key, or that is
-/// not the same in the record `t`, goes. What is lost of its place in the thread is left out.
+/// not the same in the record `t`, goes. What is lost of its place in the thread is
+/// left out, unless its key has it.
 fn mend(name: &str, value: &Value, t: &Thread) -> Mend {
     fn read<T: DeserializeOwned>(value: &Value) -> Option<T> {
         serde_json::from_value(value.clone()).ok()
     }
     let (good, new) = if name.starts_with(WHOLE) {
-        let n = value["n"].as_u64();
-        let new = read::<Message>(&value["message"]).map(|message| Whole { message, n });
-        let new = new.filter(|whole| is_its_own(name, whole, &t.messages, t.older));
-        let good = new.is_some() && read::<Whole>(value).is_some();
-        (good, new.as_ref().map(encode))
+        let own = |whole: &Whole| is_its_own(name, whole, &t.messages, t.older);
+        let new = read::<Message>(&value["message"]).map(|message| {
+            // The key has the number of one with no id.
+            let of_key = key(name).filter(|_| message.id.is_none()).and_then(number);
+            let n = value["n"].as_u64().or(of_key);
+            Whole { message, n }
+        });
+        let good = read::<Whole>(value).is_some_and(|whole| own(&whole));
+        (good, new.filter(own).as_ref().map(encode))
     } else if name.starts_with(DECISION) {
         // Any that the record has is newer.
         let own = |d: &Decision| key(name) == Some(d.id.as_str());
@@ -345,9 +362,9 @@ mod tests {
         let mut legacy = message("m-1");
         legacy.as_object_mut().unwrap().remove("id");
         let by_id = format!("{WHOLE}{ID}.123");
-        let by_number = format!("{WHOLE}{ID}.124");
+        let not_dropped = format!("{WHOLE}{ID}.124");
         let numbered = format!("{WHOLE}{ID}.n.123");
-        let t = json!({ "messages": [message("m-1"), message("123")] });
+        let t = json!({ "older": 124, "messages": [message("m-1"), message("123")] });
         let t = mended(ID, &t, None, AT).unwrap();
         let mut seats = message("m-1");
         seats["sender"] = json!("seat-a");
@@ -383,25 +400,18 @@ mod tests {
                 json!({ "decision": struck, "of": 4 }),
                 Mend::Removed,
             ),
-            // One with no id, by its number, and not under the id that another message has.
+            // One with no id, by the number that it was dropped with, also where that is the id of
+            // another message by now.
+            (&by_id, json!({ "message": legacy, "n": 123 }), Mend::Good),
             (
                 &by_id,
                 json!({ "message": legacy, "n": "?" }),
-                Mend::Removed,
+                Mend::Anew(json!({ "message": legacy, "n": 123 })),
             ),
+            (&by_id, json!({ "message": legacy, "n": 3 }), Mend::Removed),
             (
-                &by_id,
-                json!({ "message": legacy, "n": 123 }),
-                Mend::Removed,
-            ),
-            (
-                &by_number,
+                &not_dropped,
                 json!({ "message": legacy, "n": 124 }),
-                Mend::Good,
-            ),
-            (
-                &by_number,
-                json!({ "message": legacy, "n": 3 }),
                 Mend::Removed,
             ),
             (

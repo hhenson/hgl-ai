@@ -635,6 +635,8 @@ const LINE_MAX: usize = 1024;
 /// What a record leaves out, to be kept whole beside it.
 #[derive(Debug, Default, PartialEq)]
 pub struct Left {
+    /// The number of the record's first message before any was dropped.
+    pub older: u64,
     /// Messages whose text or links the record shortens, whole.
     pub cut: Vec<Message>,
     /// Messages that the record no longer holds, as it held them, by their number.
@@ -674,7 +676,21 @@ pub fn shorten_with(s: &mut String, max: usize, marker: &str) -> bool {
 /// Whether `short` is `whole`, or what a record has of it.
 fn is_of(short: &str, whole: &str) -> bool {
     let start = short.strip_suffix(SHORTENED);
-    short == whole || start.is_some_and(|start| whole.starts_with(start))
+    let cut = |start: &str| whole.len() > short.len() && whole.starts_with(start);
+    short == whole || start.is_some_and(cut)
+}
+
+/// The least bytes that a record can be set to keep of a text or of a message's links.
+const TEXT_MIN: usize = 1024;
+
+/// Whether `short` is `whole`, or what a record has of it: then the next link had no room.
+fn are_of(short: &[Link], whole: &[Link]) -> bool {
+    let more = whole.strip_prefix(short).and_then(|more| more.first());
+    let no_room = |next: &Link| {
+        let with: Vec<_> = short.iter().chain([next]).collect();
+        serde_json::to_vec(&with).map_or(true, |v| v.len() > TEXT_MIN)
+    };
+    short == whole || more.is_some_and(no_room)
 }
 
 /// The first of `links` that are at most `max` bytes, encoded; whether some went.
@@ -708,9 +724,7 @@ impl Message {
             let (id, sender) = (m.id.clone(), m.sender.clone());
             (id, sender, m.user.clone(), m.at.clone(), m.relayed)
         };
-        by(self) == by(whole)
-            && is_of(&self.body, &whole.body)
-            && whole.links.starts_with(&self.links)
+        by(self) == by(whole) && is_of(&self.body, &whole.body) && are_of(&self.links, &whole.links)
     }
 }
 
@@ -732,7 +746,10 @@ impl Thread {
     /// decisions and the changes written last, fewer if they are still too large, and
     /// always the last one of each. Returns what is left out.
     pub fn bound(&mut self, limits: &Limits) -> Left {
-        let mut left = Left::default();
+        let mut left = Left {
+            older: self.older,
+            ..Left::default()
+        };
         let mut cut = false;
         cut |= shorten(&mut self.context, limits.text);
         cut |= shorten(&mut self.question, limits.text);

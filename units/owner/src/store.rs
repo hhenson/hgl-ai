@@ -317,17 +317,41 @@ fn not_its_own(name: &str) -> Error {
     .into()
 }
 
-/// The document that keeps `m`, the message number `n` of the thread `id`, which has no id of its
-/// own: the one under the number alone, where that has it already.
-async fn numbered(hub: &dyn Hub, id: &str, m: &model::Message, n: u64) -> Result<String> {
-    let old = format!("{WHOLE}{id}.{n}");
-    match whole_at(hub, &old, std::slice::from_ref(m), n).await {
-        Ok(Some((whole, _))) if whole.message.id.is_none() => Ok(old),
-        Ok(_) | Err(Error::Hub(HubError::Invalid(_))) => {
-            Ok(format!("{WHOLE}{id}.{}{n}", mend::NUMBERED))
-        }
-        Err(e) => Err(e),
+/// Before a message of the thread `id` is kept by its own id `key`: move the one with no id that was
+/// kept by that number before, so that both stay. `older` is the number of the record's first
+/// message. What is no such message stays, for [`whole_at`] to refuse.
+async fn make_room(hub: &dyn Hub, id: &str, key: &str, older: u64) -> Result<()> {
+    let name = format!("{WHOLE}{id}.{key}");
+    // Only a number can be such a key.
+    if key.parse::<u64>().is_err() {
+        return Ok(());
     }
+    while let Some(doc) = hub.doc_get(&name).await? {
+        let whole = serde_json::from_value::<Whole>(doc.value.clone());
+        let moves = |w: &Whole| w.message.id.is_none() && mend::is_its_own(&name, w, &[], older);
+        if !whole.is_ok_and(|whole| moves(&whole)) {
+            break;
+        }
+        // The first is taken where a stop came before the delete, and then has the same.
+        let first = format!("{WHOLE}{id}.{}{key}", mend::NUMBERED);
+        let other = format!("{first}.{}", doc.revision.0);
+        for new in [first, other] {
+            if create(hub, &new, &doc.value).await?
+                || hub
+                    .doc_get(&new)
+                    .await?
+                    .is_some_and(|d| d.value == doc.value)
+            {
+                break;
+            }
+        }
+        match hub.doc_delete(&name, doc.revision).await {
+            Ok(()) => break,
+            Err(HubError::Conflict { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 /// Keep beside the record what it leaves out, before it is written over `of`.
@@ -366,17 +390,21 @@ pub(crate) async fn keep(hub: &dyn Hub, id: &str, left: &Left, of: Option<Revisi
         };
         // One that is there is this message, kept before it was shortened.
         let name = format!("{WHOLE}{id}.{message}");
+        make_room(hub, id, message, left.older).await?;
         if !create(hub, &name, &whole).await? {
             whole_at(hub, &name, std::slice::from_ref(m), 0).await?;
         }
     }
     for (n, m) in &left.dropped {
-        let name = match &m.id {
-            Some(message) => format!("{WHOLE}{id}.{message}"),
-            None => numbered(hub, id, m, *n).await?,
+        let (name, first) = match &m.id {
+            Some(message) => {
+                make_room(hub, id, message, left.older).await?;
+                (format!("{WHOLE}{id}.{message}"), 0)
+            }
+            None => (format!("{WHOLE}{id}.{}{n}", mend::NUMBERED), *n),
         };
         loop {
-            let there = whole_at(hub, &name, std::slice::from_ref(m), *n).await?;
+            let there = whole_at(hub, &name, std::slice::from_ref(m), first).await?;
             let revision = there.as_ref().map(|(_, r)| *r);
             let there = there.map(|(whole, _)| whole);
             // The text is whole there, and the rest is newer in the record.
@@ -2069,7 +2097,13 @@ async fn whole(hub: &dyn Hub, t: Thread) -> Result<Thread> {
                 m.body = whole.message.body;
                 m.links = whole.message.links;
             }
-            (None, Some(n)) if n < t.older => dropped.push((n, whole.message)),
+            (None, Some(n)) if n < t.older => {
+                // One with no id is there twice where a stop came while it was moved.
+                let one = (n, whole.message);
+                if !dropped.contains(&one) {
+                    dropped.push(one);
+                }
+            }
             // Of an event that was refused in the end.
             _ => {}
         }
