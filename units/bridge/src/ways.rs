@@ -154,6 +154,38 @@ pub(super) async fn release(
     Ok(Release::Nothing)
 }
 
+/// Whether the handoff that the seat of `record` names is the newest one. The hub keeps
+/// few revisions, so before a try writes another, one that an earlier try left there
+/// makes way: the named one is written again and named so. False: look again.
+async fn newest_handoff(bus: &Bus, record: &mut Record) -> Result<bool> {
+    let Some(at) = record.value["handoff"]["revision"].as_u64() else {
+        return Ok(true);
+    };
+    let key = work::handoff_doc(seat::name_of(&record.name));
+    let Some(live) = bus.hub.doc_get(&key).await? else {
+        return Ok(true);
+    };
+    if live.revision.0 == at {
+        return Ok(true);
+    }
+    let Some(named) = bus.hub.doc_get_at(&key, Revision(at)).await? else {
+        return Ok(true);
+    };
+    let revision = if live.value == named.value {
+        // Of a try that did not get to name it.
+        live.revision
+    } else {
+        match bus.put(&key, named.value, Some(live.revision)).await {
+            Err(HubError::Conflict { .. }) => return Ok(false),
+            other => other?,
+        }
+    };
+    let mut next = record.value.clone();
+    next["handoff"]["revision"] = json!(revision.0);
+    record.save_if_current(bus, next).await?;
+    Ok(false)
+}
+
 fn push(note: &mut Value, field: &str, row: Value) -> Result<()> {
     let fields = note.as_object_mut().context("invalid note document")?;
     let rows = fields.entry(field).or_insert(json!([]));
@@ -664,6 +696,9 @@ impl Ways {
                     Release::Nothing => return Ok(true),
                     Release::Later => return Ok(false),
                     Release::Ends(mut next, found) => {
+                        if !newest_handoff(&self.bus, &mut record).await? {
+                            continue;
+                        }
                         let ask = &found.ask["id"];
                         marked(ask).await?;
                         if !work::unlist(&self.bus, &record, &mut next, ask).await? {
@@ -673,7 +708,7 @@ impl Ways {
                         // written for a wait that goes on after all is read by nobody.
                         let of = (key.as_str(), &record.value);
                         if !replies::stands(&self.bus, of, None, msg, &found).await? {
-                            continue;
+                            return Ok(false);
                         }
                         if record.save_if_current(&self.bus, next).await? {
                             return Ok(true);

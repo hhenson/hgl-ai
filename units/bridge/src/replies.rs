@@ -751,6 +751,21 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
             return Ok(None);
         }
     }
+    // The reads above take time, and a `fresh` can replace the work in it. So the
+    // records of the work itself are the last that are read.
+    let run_id = run.as_ref().map(|_| named);
+    for (of, id) in run_id
+        .map(|id| (RUNS, id))
+        .into_iter()
+        .chain([(BUILDS, build_id)])
+    {
+        let Some(now) = record(bus, of, id).await? else {
+            return Ok(None);
+        };
+        if !in_force(bus, of, &now).await? {
+            return Ok(None);
+        }
+    }
     // An older row recovers its scope from the request, omitted selectors too.
     let mut row = ask.clone();
     if row.get("expected").is_none() {
