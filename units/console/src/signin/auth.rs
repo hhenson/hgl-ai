@@ -32,7 +32,7 @@ use webauthn_rs::prelude::{
 use super::{
     jwt,
     settings::{AppleOAuth, GithubOAuth, Identity, Person, SignIn, Unresolved},
-    store::{Files, Known, StoredPasskey, StoredUser, guarded, passkey_id, read_secret},
+    store::{Files, Known, StoredPasskey, StoredUser, passkey_id, read_secret},
 };
 use crate::settings::{Live, OPEN_FIX, Settings};
 
@@ -251,9 +251,7 @@ impl Auth {
             Some(open) if open.dir == dir => open.clone(),
             _ => files.insert(Arc::new(Files::open(&dir)?)).clone(),
         };
-        if let Some(host_file) = self.live.path() {
-            guarded(host_file)?;
-        }
+        self.live.guarded()?;
         Ok(open)
     }
 
@@ -295,10 +293,7 @@ impl Auth {
                 Check::ok(NAME, format!("{keys} passkeys, {sessions} sessions"))
             }
             Err(e) => {
-                let open = self
-                    .live
-                    .path()
-                    .is_some_and(|file| guarded(file).is_err_and(|e| e.open));
+                let open = self.live.guarded().is_err_and(|e| e.open);
                 let fix = if open {
                     OPEN_FIX
                 } else {
@@ -1330,7 +1325,7 @@ pub fn apple_client_secret(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::signin::{passkeys, remove_passkey, settings::Person};
+    use crate::signin::{below_open, passkeys, remove_passkey, settings::Person};
     use hgl_ai_kit::ScriptedClock;
     use std::path::Path;
     use webauthn_authenticator_rs::{WebauthnAuthenticator as _, softpasskey::SoftPasskey};
@@ -1700,24 +1695,24 @@ mod tests {
 
     #[test]
     fn a_longer_time_brings_back_no_used_sign_in() {
-        let d = tempfile::tempdir().unwrap();
-        let file = d.path().join("host.toml");
+        let (_open, d) = below_open();
+        let file = d.join("host.toml");
         let write = |minutes: u32| {
             let text = format!(
                 "[console]\nport = 0\nurl = 'https://console.example.com'\n[console.sign_in]\n\
                  dir = '{}'\nusers = [{{ email = '{OWNER}' }}]\npending_minutes = {minutes}\n",
-                d.path().join("own").display()
+                d.join("own").display()
             );
             std::fs::write(&file, text).unwrap();
         };
         write(10);
         #[cfg(unix)]
-        for (path, mode) in [(d.path(), 0o700), (file.as_path(), 0o600)] {
+        for (path, mode) in [(d.as_path(), 0o700), (file.as_path(), 0o600)] {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
         }
         let clock = ScriptedClock::at_epoch();
-        let live = Arc::new(Live::at(file.clone()));
+        let live = Arc::new(Live::below(&d, file.clone()));
         let a = Auth::new(live, Arc::new(clock.clone())).unwrap();
         let (mut own, _) = device(&a);
         let (ask, login) = a.login_start().unwrap();
@@ -1751,21 +1746,21 @@ mod tests {
     #[test]
     fn a_host_file_that_others_can_write_turns_the_sign_in_off() {
         use std::os::unix::fs::PermissionsExt as _;
-        let d = tempfile::tempdir().unwrap();
-        let file = d.path().join("host.toml");
+        let (_open, d) = below_open();
+        let file = d.join("host.toml");
         let text = format!(
             "[console]\nport = 0\nurl = 'https://console.example.com'\n[console.sign_in]\n\
              dir = '{}'\nusers = [{{ email = '{OWNER}' }}]\n",
-            d.path().join("own").display()
+            d.join("own").display()
         );
         std::fs::write(&file, &text).unwrap();
         let set = |path: &Path, mode| {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
         };
         let chmod = |mode| set(&file, mode);
-        set(d.path(), 0o755);
+        set(&d, 0o755);
         chmod(0o644);
-        let live = Arc::new(Live::at(file.clone()));
+        let live = Arc::new(Live::below(&d, file.clone()));
         let a = Auth::new(live, Arc::new(ScriptedClock::at_epoch())).unwrap();
         let (_, s) = device(&a);
         // As the browser has them since the sign-in.

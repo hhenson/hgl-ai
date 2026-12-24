@@ -359,7 +359,8 @@ jwks_url = "{base}/keys/google"
 
     /// Serve the console on loopback; returns its base URL.
     pub async fn serve(&self) -> String {
-        let live = Arc::new(Live::at(self.file.clone()));
+        let top = self.dir.path().canonicalize().unwrap();
+        let live = Arc::new(Live::below(&top, self.file.clone()));
         assert!(
             !live.check().detail.contains("; in force"),
             "{:?}",
