@@ -17,9 +17,6 @@ use hgl_ai_cap::{CapCommand, CapSpec, Method, STATUS_KILL, STATUS_TERM};
 
 const HELPER: &str = "HGL_AI_CAP_TEST_HELPER";
 const MIB: u64 = 1 << 20;
-/// Names the `TMPDIR` that the command of an admitted cap removes.
-#[cfg(target_os = "linux")]
-const REMOVED: &str = "HGL_AI_CAP_TEST_REMOVED";
 
 /// Its cgroup, and the memory limit of the slice that is in.
 #[cfg(target_os = "linux")]
@@ -114,15 +111,16 @@ fn helper() {
             let code = hgl_ai_cap::run_admitted(&spec, &argv, &share.admitted()).unwrap();
             std::process::exit(code);
         }
-        // Inside an admitted cap: a larger cap's cgroup.
+        // Inside an admitted cap: a larger cap's cgroup. Then it removes the directory that
+        // the mode names, if any, which is the test's own.
         #[cfg(target_os = "linux")]
-        ["within"] => {
+        ["within", ref removed @ ..] => {
             let argv = ["sh", "-c", WHERE].map(Into::into);
             hgl_ai_cap::run(&CapSpec::new(2048 * MIB), &argv).unwrap();
             let share = std::env::var(hgl_ai_cap::SHARE_ENV).unwrap();
             assert!(share.ends_with("/slice"), "no slice was made: {share}");
-            if let Some(dir) = std::env::var_os(REMOVED) {
-                std::fs::remove_dir_all(dir).unwrap();
+            if !removed.is_empty() {
+                std::fs::remove_dir_all(removed.join(":")).unwrap();
             }
             std::process::exit(0);
         }
@@ -763,12 +761,15 @@ fn an_admitted_cap_holds_the_caps_inside_it() {
     let space = format!("hgl-ai-cap-within-{}", std::process::id());
     for removed in [false, true] {
         let temp = tempfile::tempdir().unwrap();
-        let mut cmd = helper_cmd(&format!("admitted:{space}:within"));
-        cmd.env("TMPDIR", temp.path()).stderr(Stdio::piped());
+        let mut mode = format!("admitted:{space}:within");
         if removed {
-            cmd.env(REMOVED, temp.path());
+            mode = format!("{mode}:{}", temp.path().to_str().unwrap());
         }
-        let out = cmd.output().unwrap();
+        let out = helper_cmd(&mode)
+            .env("TMPDIR", temp.path())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
         let text = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{text}");
         assert_eq!(temp.path().exists(), !removed, "{text}");
