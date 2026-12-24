@@ -84,6 +84,10 @@ pub(super) fn version(role: &str, kind: &str) -> Option<u32> {
         {
             Some(1)
         }
+        // Only these versions list issues, read one whole and close one. Every other
+        // role keeps version 1, which an older forge adaptor takes too.
+        "req.forge.find" if role == "triage" => Some(2),
+        "req.forge.write" if role == "triage" => Some(3),
         "req.tester.run" | "req.builder.log" | "req.tester.log" | "req.forge.find"
         | "req.forge.write" | "evt.roles.blocked" | "evt.roles.asked" | "evt.roles.question" => {
             Some(1)
@@ -861,10 +865,12 @@ mod relay_tests {
             "controller",
             "architect",
             "designer",
-            "triage",
         ] {
             assert_eq!(version(role, "req.forge.find"), Some(1), "{role}");
+            assert_eq!(version(role, "req.forge.write"), Some(1), "{role}");
         }
+        assert_eq!(version("triage", "req.forge.find"), Some(2));
+        assert_eq!(version("triage", "req.forge.write"), Some(3));
     }
 
     fn relay(role: &str) -> (Player, Handler) {
@@ -1079,26 +1085,57 @@ mod relay_tests {
         assert!(p.hub.stored().is_empty() && p.hub.sent_calls().is_empty());
     }
 
-    /// A control seat's write goes out as it stands, whatever its op.
+    /// A control seat's request goes out as it stands, whatever its op, in the
+    /// version of its role and with the role that the bridge stamps.
     #[tokio::test(start_paused = true)]
-    async fn a_control_seats_forge_writes_are_not_a_workers() {
-        let (mut p, handler) = relay("triage");
-        let forge = p.connect(&p.identity("forge"));
-        let mut requests = forge.requests("forge").await.unwrap();
-        let (examples, _) = p.contracts.examples("req.forge.write.v1").unwrap();
-        let bodies: Vec<_> = examples.iter().map(|e| e.value["body"].clone()).collect();
-        for body in bodies {
-            let answer = async {
-                let d = requests.next().await.unwrap().unwrap();
-                let m = d.message.clone().unwrap();
-                assert_eq!(m.body, body);
-                let reply = Reply::refused("not now").body(&m.env.id);
-                forge.answer(&m, reply).await.unwrap();
-                d.ack().await.unwrap();
-            };
-            let asked = [json!({"send":{"kind":"req.forge.write","body":body}})];
-            let (reply, ()) = tokio::join!(replies(&mut p, &handler, &asked), answer);
-            assert_eq!(reply[0]["ok"]["state"], "refused");
+    async fn a_control_seats_forge_requests_go_in_its_roles_version() {
+        for (role, kind, v) in [
+            ("architect", "req.forge.find", 1),
+            ("architect", "req.forge.write", 1),
+            ("triage", "req.forge.find", 2),
+            ("triage", "req.forge.write", 3),
+        ] {
+            let (mut p, handler) = relay(role);
+            let forge = p.connect(&p.identity("forge"));
+            let mut requests = forge.requests("forge").await.unwrap();
+            let (examples, _) = p.contracts.examples(&format!("{kind}.v{v}")).unwrap();
+            let bodies: Vec<_> = examples.iter().map(|e| e.value["body"].clone()).collect();
+            assert!(!bodies.is_empty());
+            for body in bodies {
+                let answer = async {
+                    let d = requests.next().await.unwrap().unwrap();
+                    let m = d.message.clone().unwrap();
+                    assert_eq!((m.env.kind.as_str(), m.env.v), (kind, v));
+                    assert_eq!(m.env.role.as_deref(), Some(role));
+                    assert_eq!(m.body, body);
+                    let reply = Reply::refused("not now").body(&m.env.id);
+                    forge.answer(&m, reply).await.unwrap();
+                    d.ack().await.unwrap();
+                };
+                let asked = [json!({"send":{"kind":kind,"body":body}})];
+                let (reply, ()) = tokio::join!(replies(&mut p, &handler, &asked), answer);
+                assert_eq!(reply[0]["ok"]["state"], "refused");
+            }
+            let errors = p.check_published(&UnitToml::load(Path::new("unit.toml")).unwrap());
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+    }
+
+    /// Version 1 has no such op, and no list of issues.
+    #[tokio::test(start_paused = true)]
+    async fn only_triage_closes_an_issue_or_lists_them() {
+        let close = json!({"op":"close_issue","key":"desk:close:demo-31","repo":"demo",
+            "number":31,"comment":"A duplicate of demo#12."});
+        let list = json!({"repos":["demo"],"state":"open"});
+        for role in ["architect", "controller", "designer"] {
+            let (mut p, handler) = relay(role);
+            for (kind, body) in [("req.forge.write", &close), ("req.forge.find", &list)] {
+                let asked = [json!({"send":{"kind":kind,"body":body}})];
+                let said = replies(&mut p, &handler, &asked).await;
+                let why = format!("the body breaks the contract {kind}.v1");
+                assert_eq!(said[0], json!({"error":why}), "{role}");
+            }
+            assert!(p.hub.stored().is_empty() && p.hub.sent_calls().is_empty());
         }
     }
 
