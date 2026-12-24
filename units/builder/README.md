@@ -350,7 +350,8 @@ each is retired or no longer in the host file. A read or retry of work on a
 builder whose sign is too old is refused with the reason. One without its
 executor still gives its logs and artifacts. The kit keeps the first
 destination of a request, so one passed on just before its builder goes down
-gets no answer: ask again under a new envelope id. Update all builders
+gets no answer: ask again under a new envelope id. Of a `log` or `artifact`
+request, which only reads, it keeps no document (#4858). Update all builders
 together, as one from before this rule gives no sign of life.
 
 The sign was at `doc.builder.alive.<host>` before, which is now the kit's
