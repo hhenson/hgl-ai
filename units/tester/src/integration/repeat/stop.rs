@@ -94,7 +94,7 @@ async fn serve_ends_with_its_run_or_at_the_second_signal() {
         let mut record = h.doc_watch(&run).await.unwrap();
         p.give_raw("evt.builder.built.v1", &built).unwrap();
         until(&mut record, runs_unit).await;
-        // cap's double leaves the program of an ended run behind.
+        // The signal finds the program at its gate.
         gate.reached().await;
         signal.unbounded_send(()).unwrap();
         if again {
