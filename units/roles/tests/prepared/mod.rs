@@ -4,9 +4,10 @@ use super::*;
 use std::{
     io::Read as _,
     net::{TcpListener, TcpStream},
-    process::{Child, ChildStdin},
+    os::unix::process::ExitStatusExt as _,
+    process::{Child, ChildStdin, Output},
     sync::{
-        atomic::Ordering::SeqCst,
+        Arc, Mutex,
         mpsc::{self, RecvTimeoutError},
     },
     thread,
@@ -19,16 +20,62 @@ const FIRST: &str = "20261219T100000Z-host-a-impl-demo-12-1-1";
 const SECOND: &str = "20261219T110000Z-host-a-impl-demo-12-1-2";
 const THIRD: &str = "20261219T120000Z-host-a-impl-demo-12-1-3";
 
+/// A child that one thread waits for and another can kill. It is reaped under the lock
+/// alone, so a kill reaches it or nobody.
+#[derive(Clone, Default)]
+pub struct Shared(Arc<Mutex<Option<Child>>>);
+
+impl Shared {
+    /// Nothing where there is no child, or where it is reaped.
+    fn kill(&self) -> std::io::Result<()> {
+        self.0.lock().unwrap().as_mut().map_or(Ok(()), Child::kill)
+    }
+
+    fn set(&self, child: Child) {
+        *self.0.lock().unwrap() = Some(child);
+    }
+
+    /// As [`Child::wait_with_output`], with the lock free until the child has ended.
+    fn output(&self) -> Output {
+        let (pid, mut out, mut err) = {
+            let mut held = self.0.lock().unwrap();
+            let child = held.as_mut().unwrap();
+            let (out, err) = (child.stdout.take(), child.stderr.take());
+            (child.id(), out.unwrap(), err.unwrap())
+        };
+        let stderr = thread::spawn(move || {
+            let mut text = Vec::new();
+            err.read_to_end(&mut text).unwrap();
+            text
+        });
+        let mut stdout = Vec::new();
+        out.read_to_end(&mut stdout).unwrap();
+        let stderr = stderr.join().unwrap();
+        // SAFETY: waitid(2) writes only `info`, for which zeros are valid. With WNOWAIT the
+        // child stays unreaped, and its id its own.
+        let seen = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT)
+        };
+        assert_eq!(seen, 0, "{}", std::io::Error::last_os_error());
+        let status = self.0.lock().unwrap().as_mut().unwrap().wait().unwrap();
+        Output {
+            status,
+            stdout,
+            stderr,
+        }
+    }
+}
+
 /// The role that waits for its reply.
 pub struct Asking {
-    pid: i32,
+    role: Shared,
     stdin: ChildStdin,
 }
 
 impl Asking {
     pub fn kill(&self) {
-        // SAFETY: the child is not reaped before it is dead.
-        assert_eq!(unsafe { libc::kill(self.pid, libc::SIGKILL) }, 0);
+        self.role.kill().unwrap();
     }
 }
 
@@ -111,15 +158,15 @@ impl Fixture {
             .spawn()
             .unwrap();
         let mut asking = Asking {
-            pid: role.id() as i32,
+            role: self.asking.clone(),
             stdin: role.stdin.take().unwrap(),
         };
-        self.asking.store(asking.pid, SeqCst);
-        let running = self.asking.clone();
+        // Before the reply, which can kill it.
+        self.asking.set(role);
+        let role = self.asking.clone();
         // Its end wakes the listener, whether it asked or not.
         let done = thread::spawn(move || {
-            let output = role.wait_with_output().unwrap();
-            running.store(0, SeqCst);
+            let output = role.output();
             drop(TcpStream::connect(address).unwrap());
             output
         });
@@ -482,18 +529,33 @@ fn within_or<T: Send + 'static>(
     }
 }
 
-/// The first role. Its end, also that of a failed test, kills and reaps it, and lets the
-/// `tree free` that it leaves behind go on.
+/// The first role, until [`First::end`].
 struct First {
-    role: Child,
+    role: Option<Child>,
     hold: fs::File,
 }
 
+impl First {
+    /// Kill it while it waits for its `tree free`, and then let that go on.
+    fn end(mut self) {
+        let role = self.role.as_mut().unwrap();
+        role.kill().unwrap();
+        let status = role.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{status}");
+        self.hold.write_all(b"go\n").unwrap();
+        self.role = None;
+    }
+}
+
+/// A failed test leaves neither the role nor its `tree free`, as far as it can. It waits for
+/// neither: that could keep back the failure.
 impl Drop for First {
     fn drop(&mut self) {
-        let _ = self.role.kill();
-        let _ = self.role.wait();
-        let _ = self.hold.write_all(b"go\n");
+        if let Some(mut role) = self.role.take() {
+            let _ = role.kill();
+            let _ = self.hold.write_all(b"go\n");
+            let _ = thread::Builder::new().spawn(move || role.wait());
+        }
     }
 }
 
@@ -520,11 +582,12 @@ fn a_writer_that_died_after_its_push_is_still_named() {
     let mut cmd = f.bound_command(&turn(FIRST, None), &listener);
     let first = First {
         hold: hold.try_clone().unwrap(),
-        role: cmd
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap(),
+        role: Some(
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        ),
     };
     within("the first role asks the bridge", move || {
         serve(&listener, accept).unwrap()
@@ -535,7 +598,7 @@ fn a_writer_that_died_after_its_push_is_still_named() {
         assert_eq!(line, "held\n");
         started
     });
-    within("the killed role ends", move || drop(first));
+    within("the killed role ends", move || first.end());
     // The orphaned `tree free` ends before the next turn. From here on it alone has
     // `started` open for writing; `hold` stays open here, so that its line is not lost.
     drop(both);
@@ -551,11 +614,7 @@ fn a_writer_that_died_after_its_push_is_still_named() {
     });
     let asking = f.asking.clone();
     let stop = || {
-        let pid = asking.load(SeqCst);
-        if pid > 0 {
-            // SAFETY: kill(2) reads and writes no memory. The id is cleared once reaped.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-        }
+        let _ = asking.kill();
     };
     let (f, r, p) = within_or("the second turn ends", stop, move || {
         let (r, p) = f.accepted(&turn(SECOND, Some(json!({"turn":"evt-first"}))));

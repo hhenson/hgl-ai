@@ -224,8 +224,7 @@ async fn a_roll_under_way_for_the_console_or_slack_is_finished() {
         f.seed().await;
         let order = order_main(&f).await.flight.unwrap().id().to_owned();
         running.stop().await.unwrap();
-        let running = Deploy::new(f.opts(), key.keypair())
-            .unwrap()
+        let running = deploy(f.opts(), &key)
             .start(
                 f.clients["deploy"].clone(),
                 parse_stamp(BOOT).unwrap(),
