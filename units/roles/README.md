@@ -8,6 +8,8 @@ connection. Soft warnings go to stdout while the model runs. Decisions come
 from the bridge on stdin.
 
 The role pairs each successful `tree make` with `tree free` for the same user.
+The turn request's `life`, which a task has once its issue was opened again,
+goes to `tree make` as it came, for a reviewer and a control seat too.
 An account-local task lock covers both commands so a concurrent retry
 cannot release the active turn's claim. Beside it is a second lock that
 only the capped run holds, by inheritance. It outlives a killed role, so

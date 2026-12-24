@@ -13,6 +13,9 @@ use std::{
 mod beside;
 #[path = "tests/first.rs"]
 mod first;
+#[cfg(target_os = "linux")]
+#[path = "tests/mounted.rs"]
+mod mounted;
 #[path = "tests/pins.rs"]
 mod pins;
 #[path = "tests/reload.rs"]
@@ -1536,6 +1539,11 @@ async fn the_consoles_key_goes_to_its_own_login_and_still_asks_nothing() -> Resu
         let (keys, _, _) = host.audit(&settings)?;
         assert_eq!(keys.apart, [("console".to_owned(), key.clone())]);
         assert_eq!(crate::components::apart(&host), ["console"]);
+        // The user manager still has the old service, which must not come back.
+        let wait = std::time::Duration::ZERO;
+        let start = crate::start::run(&host, &["console"], wait, |args| panic!("{args:?}"));
+        let why = start.await.unwrap_err().to_string();
+        assert!(why.contains("a login of its own here"), "{why}");
         fs::remove_file(&file)?;
         assert!(console::files(&own, &files).await.is_err());
         let again = console::key(&own, "console")?;
@@ -1547,6 +1555,26 @@ async fn the_consoles_key_goes_to_its_own_login_and_still_asks_nothing() -> Resu
     console::files(&own, &files).await?;
     assert!(connect(&given).await.is_err());
     assert_eq!((manager.reloads.get(), manager.starts.get()), (4, starts));
+
+    // Root takes the console away from this hub (hgl-ai#4193). It is as before the handover:
+    // a key of this login, by a reload, which asks nothing.
+    let last = Credential::load("console", &file)?;
+    fs::remove_file(&kept)?;
+    run(&p, &manager, Mode::Prepare).await?;
+    assert!(!creds.join("console.cred").exists());
+    run(&p, &manager, Mode::Apply).await?;
+    run(&p, &manager, Mode::Verify).await?;
+    assert_eq!((manager.reloads.get(), manager.starts.get()), (6, starts));
+    assert!(connect(&last).await.is_err());
+    let back = Credential::load("console", &creds.join("console.cred"))?;
+    assert!(denied(&ask(&back, "req.owner.answer").await?));
+    // The key of any other service has to be restored.
+    let lost = creds.join("rules.cred");
+    let text = fs::read_to_string(&lost)?;
+    fs::remove_file(&lost)?;
+    let why = run(&p, &manager, Mode::Prepare).await.unwrap_err();
+    assert!(why.to_string().contains("missing issued key"), "{why}");
+    write(&lost, &text)?;
     Ok(())
 }
 
@@ -1620,5 +1648,17 @@ async fn the_releases_key_is_never_in_the_hubs_login_and_joins_a_running_hub() -
     let rows = crate::components::rows(&settings, &Default::default(), &apart);
     let own = rows.iter().filter(|c| c.name == "release service");
     assert_eq!((own.count(), rows.len()), (1, hub::APPLICATIONS.len() + 1));
+    drop(host);
+
+    // To take it away: root's file goes, and the hub's key with it once the services stop.
+    fs::remove_file(&kept)?;
+    let why = run(&p, &manager, Mode::Prepare).await.unwrap_err();
+    assert!(why.to_string().contains("the key of release"), "{why}");
+    manager.busy.replace(vec![]);
+    run(&p, &manager, Mode::Apply).await?;
+    run(&p, &manager, Mode::Verify).await?;
+    assert!(!line(&conf()?));
+    let host = crate::client::Host::open_at(p.home.clone(), false)?;
+    assert!(crate::components::apart(&host).is_empty());
     Ok(())
 }

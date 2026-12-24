@@ -660,6 +660,53 @@ fn a_stage_of_the_limits_alone_changes_the_hubs_store_in_the_host_file() {
     assert_eq!(store(), stated(70, 90));
 }
 
+// The volumes that the bridge reports (hgl-ai#4151).
+#[test]
+fn a_stage_writes_the_volumes_and_every_later_one_keeps_them() {
+    let f = Fixture::new();
+    f.adaptor("codex");
+    let stage = |tables: &str| {
+        let text = format!(
+            "host='one'\nuser='{}'\nmachine='{}'\nendpoint='nats://127.0.0.1:0'\n{tables}",
+            f.user,
+            identity("uname", "-n")
+        );
+        run(&f.home, &["install", "stage"], &text)
+    };
+    let load = || {
+        let own: toml::Table = toml::from_str(&fs::read_to_string(&f.file).unwrap()).unwrap();
+        own.get("load").cloned()
+    };
+    assert_eq!(load(), None);
+    let given = "[load]\nvolumes = [{ name = 'system', path = '/' }, \
+                 { name = 'builds', path = '~/builds' }]\n";
+    let out = stage(given);
+    ok(&out);
+    let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("system (/), builds (~/builds)"), "{said}");
+    let wanted: toml::Table = toml::from_str(given).unwrap();
+    assert_eq!(load().as_ref(), wanted.get("load"));
+    // Another stage says nothing of them, and a bad list changes nothing.
+    ok(&stage("[limits]\nadaptor_seconds=600\n"));
+    f.adaptor("codex");
+    assert_eq!(load().as_ref(), wanted.get("load"));
+    let before = fs::read_to_string(&f.file).unwrap();
+    for bad in [
+        "volumes = [{ name = 'A', path = '/' }]",
+        "volumes = [{ name = 'a', path = 'srv' }]",
+        "volume = []",
+        "",
+    ] {
+        assert!(
+            !stage(&format!("[load]\n{bad}\n")).status.success(),
+            "{bad}"
+        );
+    }
+    assert_eq!(fs::read_to_string(&f.file).unwrap(), before);
+    ok(&stage("[load]\nvolumes = []\n"));
+    assert_eq!(load().unwrap()["volumes"].as_array().unwrap().len(), 0);
+}
+
 #[test]
 fn unreviewed_archive_files_are_refused_and_interrupted_ones_adopted() {
     let f = Fixture::new();
