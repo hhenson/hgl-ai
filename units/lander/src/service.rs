@@ -13,7 +13,7 @@ use crate::{
     journal::{Asked, Gate, GateUnit, Journal, Stuck, Works},
     landing::{MAIN, Remotes, Staged, pull_ref},
     loss::{self, Lost},
-    overrides::{Aside, SKIP_MERGE},
+    overrides::{Aside, SET_ASIDE, SKIP_MERGE},
     plan::{self, State, Told},
     queue::{LandAsk, NotNow, Withdrawal, public_key},
     redact::redact,
@@ -327,7 +327,7 @@ impl Lander {
     pub async fn start(self: &Arc<Self>, service: Service) -> hub::Result<Running> {
         service
             .consume(&["evt.>"])
-            .ways(&["merge", "drop", SKIP_MERGE])
+            .ways(&["merge", "drop", SET_ASIDE, SKIP_MERGE])
             .override_versions(&[1, 2])
             .start(Front(self.clone()))
             .await
@@ -548,11 +548,11 @@ impl Lander {
         Ok(visits::came_back(facts.iter(), change, after))
     }
 
-    /// The way `drop`.
+    /// The ways `drop` and `set-aside`.
     async fn drop_(&self, req: &Message, ov: &Override) -> Result<Changed> {
         let s = self.settings.current();
         let (_, repo) = permitted(&s, req, ov)?;
-        let aside = match Aside::of(&ov.item)? {
+        let aside = match Aside::of(&ov.way, &ov.item)? {
             Some(named) => Some((named, self.own_remotes(repo, &s, None).await?)),
             None => None,
         };
