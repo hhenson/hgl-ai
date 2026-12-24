@@ -536,6 +536,9 @@ proxy are yours to check before the command, which cannot see them (#4030):
 - **On v2's host name the browser sends v2's session cookie to the console.** So the proxy
   never gives that name to a console under the hub's login, where agents run. The console
   takes other services' cookies off each request before it reads one.
+- **One service for each login:** the command refuses the login or the home of the release, and
+  `install release` those of the console, before any change (#4646). Each would write its own
+  `host.toml` over the other's.
 - **The service** is the host's own, `hgl-v3-console.service`: `systemctl status`, and its
   log with `journalctl -u`. Doctor has the rows `console service` and `console login`. The
   second fails if the hub's login can open the console's files.
