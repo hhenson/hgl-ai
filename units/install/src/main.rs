@@ -34,6 +34,7 @@ mod places;
 mod plan;
 mod reader;
 mod receiver;
+mod release;
 mod requests;
 mod start;
 mod store;
@@ -348,6 +349,16 @@ async fn install(args: &[&str]) -> Result<()> {
             owner::stop_by_signals();
             return owner.console(file.as_ref());
         }
+        ["install", "release", file] => {
+            let owner = owner::Owner {
+                sys: &sys::RealSystem,
+                uid: 0,
+                base: "/".into(),
+                installer: std::env::current_exe()?,
+            };
+            owner::stop_by_signals();
+            return whole(owner.release(file.as_ref()));
+        }
         ["install", "pairs", file] => {
             let owner = owner::Owner {
                 sys: &sys::RealSystem,
@@ -369,23 +380,53 @@ async fn install(args: &[&str]) -> Result<()> {
             }
             return whole(pair::switch(root, &host, unit, rest.get(1).copied(), &io));
         }
-        // The parts of `console`: two as its login, two as the hub's.
-        ["install", "console-key"] => {
-            let key = console::key(&home()?)?;
+        // The parts of `release` that `console` has not: as its login, or as the forge's user.
+        ["install", "release-check"] => return whole(release::check(&home()?, &request()?)),
+        ["install", "release-files"] => {
+            return whole(release::files(&home()?, &request()?).await);
+        }
+        ["install", "release-forge"] => {
+            let request: access::release::Request = request()?;
+            return whole(request.run(&request.door.limits.system()));
+        }
+        ["install", "release-token", label] => {
+            let request: access::release::Request = request()?;
+            let (system, user) = (request.door.limits.system(), &request.user);
+            let made = request
+                .door
+                .generate(&system, &user.name, label, &user.scopes);
+            return whole(made.map(|token| print!("{token}")));
+        }
+        ["install", "release-token-lacks", path] => {
+            let request: access::release::Request = request()?;
+            let token = client::secret(&home()?, path.as_ref())?;
+            let system = request.door.limits.system();
+            for scope in request.door.lacks(&system, &request.user, &token)? {
+                report!("{scope}");
+            }
+            return Ok(());
+        }
+        // The parts of both: the key as its own login, the rest as the hub's.
+        ["install", part @ ("console-key" | "release-key")] => {
+            let key = console::key(&home()?, own(part))?;
             report!("{key}");
             return Ok(());
         }
         ["install", "console-files"] => {
             return whole(console::files(&home()?, &request()?).await);
         }
-        ["install", "console-handover"] => {
+        ["install", part @ ("console-handover" | "release-handover")] => {
             let host = client::Host::open()?;
             let manager = console::manager(&host);
-            return whole(console::hand_over(&host, &request()?, manager));
+            return whole(console::hand_over(&host, own(part), &request()?, manager));
         }
-        ["install", "console-health", wait] => {
+        [
+            "install",
+            part @ ("console-health" | "release-health"),
+            wait,
+        ] => {
             let wait = hgl_ai_kit::settings::parse_duration(wait).context("invalid wait")?;
-            return whole(console::health(&client::Host::open()?, wait).await);
+            return whole(console::health(&client::Host::open()?, own(part), wait).await);
         }
         // The parts of `landing`, each run as the user whose files it handles.
         ["install", "profile"] => {
@@ -430,17 +471,21 @@ async fn install(args: &[&str]) -> Result<()> {
         ["install", "receiver"] => return whole(receiver::run(&request()?).await),
         ["install", "access"] => {
             let request: access::Request = request()?;
-            return whole(request.run(&request.limits.system()));
+            return whole(request.run(&request.door.limits.system()));
         }
         ["install", "token", user, label] => {
             let request: access::Request = request()?;
-            let made = request.issue(&request.limits.system(), user, label);
+            let made = request.issue(&request.door.limits.system(), user, label);
             return whole(made.map(|token| print!("{token}")));
         }
         ["install", "token-lacks", path] => {
             let request: access::Request = request()?;
             let token = client::secret(&home()?, path.as_ref())?;
-            for scope in request.lacks(&request.limits.system(), &request.adaptor, &token)? {
+            for scope in
+                request
+                    .door
+                    .lacks(&request.door.limits.system(), &request.adaptor, &token)?
+            {
                 report!("{scope}");
             }
             return Ok(());
@@ -448,8 +493,11 @@ async fn install(args: &[&str]) -> Result<()> {
         ["install", "token-lacks", path, "--git"] => {
             let request: access::Request = request()?;
             let user = &request.worker;
-            let token = worker::token(&home()?, path.as_ref(), &request.api, &user.name)?;
-            for scope in request.lacks(&request.limits.system(), user, &token)? {
+            let token = worker::token(&home()?, path.as_ref(), &request.door.api, &user.name)?;
+            for scope in request
+                .door
+                .lacks(&request.door.limits.system(), user, &token)?
+            {
                 report!("{scope}");
             }
             return Ok(());
@@ -547,7 +595,7 @@ async fn install(args: &[&str]) -> Result<()> {
         }
         ["help", "install"] | ["install", "--help"] | ["help", "doctor"] => {
             report!(
-                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall landing FILE [--undo|--policy] (as root)\ninstall console FILE (as root)\ninstall pairs FILE (as root)\ninstall pair UNIT [--release COMMIT.BUILD|--back]\ninstall recover-removal --quiesced --effects-settled < profile\ninstall migrate-workers [--quiesced --effects-settled]\ninstall switch --quiesced --effects-settled < profile\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--json]"
+                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall landing FILE [--undo|--policy] (as root)\ninstall console FILE (as root)\ninstall release FILE (as root)\ninstall pairs FILE (as root)\ninstall pair UNIT [--release COMMIT.BUILD|--back]\ninstall recover-removal --quiesced --effects-settled < profile\ninstall migrate-workers [--quiesced --effects-settled]\ninstall switch --quiesced --effects-settled < profile\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--json]"
             );
             return Ok(());
         }
@@ -557,6 +605,11 @@ async fn install(args: &[&str]) -> Result<()> {
     profile.validate()?;
     let host = linux::Host::open(&profile)?;
     plan::run(&profile, &host, mode).await
+}
+
+/// Whose part it is of those that the console and the release share.
+fn own(part: &str) -> &str {
+    part.split_once('-').map_or(part, |(name, _)| name)
 }
 
 /// With every cause: the owner sees only this line of a step's failure.

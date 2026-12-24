@@ -7,7 +7,7 @@ use tokio::sync::Notify;
 const API: &str = "https://forge.example/api/v1";
 const COMMIT: &str = "89abcdef0123456789abcdef0123456789abcdef";
 const AT: &str = "2026-12-24T06:55:00+01:00";
-const LABELLED: &str = "issues?state=open&type=issues&labels=release-blocker&limit=50";
+const OPEN: &str = "issues?state=open&type=issues&limit=50";
 const LABELS: &str = "labels?limit=50";
 
 fn own(path: &str) -> String {
@@ -172,10 +172,13 @@ async fn the_issues_of_every_page_are_given_by_number() {
     // The forge gives the newest first.
     let all: Vec<Value> = (1..=51).rev().map(blocker).collect();
     let page = |rows: &[Value]| json!(rows).to_string();
-    let second = format!("{LABELLED}&page=2");
-    let script = new()
-        .page(&own(LABELLED), &page(&all[..50]), 51, None)
-        .page(&own(&second), &page(&all[50..]), 51, None);
+    let second = format!("{OPEN}&page=2");
+    let script = new().page(&own(OPEN), &page(&all[..50]), 51, None).page(
+        &own(&second),
+        &page(&all[50..]),
+        51,
+        None,
+    );
     let given = value(script, of_label("release-blocker")).await;
     let numbers = given["issues"].as_array().unwrap().iter();
     let numbers: Vec<u64> = numbers.map(|i| i["issue"].as_u64().unwrap()).collect();
@@ -187,7 +190,7 @@ async fn the_issues_of_every_page_are_given_by_number() {
     );
     // The second page is away: the first alone is no answer.
     let script = new()
-        .page(&own(LABELLED), &page(&all[..50]), 51, None)
+        .page(&own(OPEN), &page(&all[..50]), 51, None)
         .status(&own(&second), 503);
     refused(script, of_label("release-blocker")).await;
 }
@@ -195,11 +198,11 @@ async fn the_issues_of_every_page_are_given_by_number() {
 #[tokio::test(start_paused = true)]
 async fn a_list_that_changes_is_read_once_more() {
     let body = json!([blocker(1)]).to_string();
-    let second = own(&format!("{LABELLED}&page=2"));
+    let second = own(&format!("{OPEN}&page=2"));
     let script = new()
-        .page(&own(LABELLED), &body, 2, None)
+        .page(&own(OPEN), &body, 2, None)
         .page(&second, "[]", 1, None)
-        .page(&own(LABELLED), &body, 1, None);
+        .page(&own(OPEN), &body, 1, None);
     let given = value(script, of_label("release-blocker")).await;
     assert_eq!(given["issues"].as_array().unwrap().len(), 1);
 }
@@ -207,17 +210,17 @@ async fn a_list_that_changes_is_read_once_more() {
 #[tokio::test(start_paused = true)]
 async fn no_issue_is_said_only_of_a_label_that_is_there() {
     let label = |name: &str| json!({"id":name.len(),"name":name});
-    let none = || list(new(), LABELLED, &[]);
+    let none = || list(new(), OPEN, &[]);
     let script = list(none(), LABELS, &[label("P1"), label("release-blocker")]);
     let given = value(script, of_label("release-blocker")).await;
     assert_eq!(given["issues"], json!([]));
 
-    // Forgejo passes over a label that it does not know, and gives every issue.
+    // The name is compared exactly, and a pull request is no issue.
     let mut other = blocker(7);
     other["labels"] = json!([label("Release-Blocker")]);
     let mut pull = blocker(8);
     pull["pull_request"] = json!({});
-    let every = list(new(), LABELLED, &[pull, other]);
+    let every = list(new(), OPEN, &[pull, other]);
     let script = list(every, LABELS, &[label("Release-Blocker")]);
     let why = refused(script, of_label("release-blocker")).await;
     assert!(why.contains("no label"), "{why}");
@@ -229,7 +232,7 @@ async fn no_issue_is_said_only_of_a_label_that_is_there() {
 #[tokio::test(start_paused = true)]
 async fn issues_that_cannot_be_read_are_refused() {
     for status in [401, 404, 429, 503] {
-        let script = new().status(&own(LABELLED), status);
+        let script = new().status(&own(OPEN), status);
         let why = refused(script, of_label("release-blocker")).await;
         assert!(!why.contains("secret-in-body"), "{why}");
     }
@@ -243,29 +246,32 @@ async fn issues_that_cannot_be_read_are_refused() {
     ] {
         let mut row = blocker(1);
         row[field] = bad;
-        let script = list(new(), LABELLED, &[row]);
+        let script = list(new(), OPEN, &[row]);
         refused(script, of_label("release-blocker")).await;
     }
     let mut long = blocker(1);
     long["title"] = json!("x".repeat(hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES));
-    let script = list(new(), LABELLED, &[long]);
+    let script = list(new(), OPEN, &[long]);
     let why = refused(script, of_label("release-blocker")).await;
     assert!(why.contains("too large"), "{why}");
 }
 
+// The forge's own filter wants both of two labels with one name, and splits one at a comma.
 #[tokio::test(start_paused = true)]
-async fn a_label_goes_to_the_forge_as_one_name() {
-    let mut row = blocker(5);
-    row["labels"] = json!([{"id":9,"name":"a&b c"},{"id":10,"name":"x,y"}]);
-    let path = "issues?state=open&type=issues&labels=a%26b+c&limit=50";
-    let script = list(new(), path, std::slice::from_ref(&row));
-    let given = value(script, of_label("a&b c")).await;
-    assert_eq!(given["issues"][0]["issue"], 5);
-    // The forge would split this one, so it is not asked for it.
-    let path = "issues?state=open&type=issues&limit=50";
-    let script = list(new(), path, &[blocker(4), row]);
-    let given = value(script, of_label("x,y")).await;
-    assert_eq!(given["issues"].as_array().unwrap().len(), 1);
+async fn an_issue_with_either_of_two_labels_of_one_name_is_found() {
+    let label = |id: u64, name: &str| json!({"id":id,"name":name});
+    let mut rows = [blocker(6), blocker(5), blocker(4)];
+    rows[0]["labels"] = json!([label(3, "release-blocker")]);
+    rows[1]["labels"] = json!([label(9, "release-blocker")]);
+    rows[2]["labels"] = json!([label(10, "x,y")]);
+    let script = Arc::new(list(new(), OPEN, &rows));
+    for (name, expected) in [("release-blocker", vec![5, 6]), ("x,y", vec![4])] {
+        let given = asked(&script, of_label(name)).await.value.unwrap();
+        let numbers = given["issues"].as_array().unwrap().iter();
+        let numbers: Vec<u64> = numbers.map(|i| i["issue"].as_u64().unwrap()).collect();
+        assert_eq!(numbers, expected, "{name}");
+    }
+    assert!(script.calls().iter().all(|url| !url.contains("labels")));
 }
 
 #[tokio::test(start_paused = true)]

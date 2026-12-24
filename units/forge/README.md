@@ -1082,8 +1082,9 @@ a label (`open_issues`), asked of the forge each time and not of a copy (hgl-ai#
   the answer does not fit in one message. It is not kept: a new request reads again.
 - **Statuses:** the newest of each context. A state that the contract does not name is
   `error`. One without a known setter has the whole answer refused, since a reader checks it.
-- **Issues:** no pull requests, the lowest number first. The label's name is compared
-  exactly. A list that changes while it is read is read once more.
+- **Issues:** no pull requests, the lowest number first. Every open issue is
+  read and the label's name compared exactly here: the forge's own filter misses an issue
+  where two labels have one name. A list that changes while it is read is read once more.
 - **Empty** is given only once the forge showed that it has the commit, or the label as one
   of the repository's own.
 
@@ -1191,6 +1192,7 @@ remain on #2392.
 `cargo test --locked` runs the unit and contract tests. With
 `--features integration` the integration binary also tests the HTTP transport
 on loopback and runs the program against JetStream and a loopback API
-fixture, including restart and redelivery. The receiver tests start a real Forgejo
+fixture, including restart and redelivery, and a worker's issue search and new issue
+as its bridge asks for them. The receiver tests start a real Forgejo
 with a protected `main` and play the lander. The release test binaries embed
 the contract fixtures and hub layout for use outside a checkout.

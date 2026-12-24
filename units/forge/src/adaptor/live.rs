@@ -5,7 +5,6 @@ use super::{Ingress, later, pulls::checks, sync::date};
 use crate::{Error, ForgejoForge, MAX_JSON, redact::redact, schema};
 use hgl_ai_kit::{Hub, Message, Reply, Time, clock::utc_stamp, hub::nats::MAX_MESSAGE_BYTES};
 use serde_json::{Value, json};
-use url::form_urlencoded::byte_serialize;
 
 pub(super) const REQUEST: &str = "req.forge.read";
 /// The most bytes of an answer's value: the envelope around it needs some of a message.
@@ -158,19 +157,14 @@ fn status(row: &Value) -> Option<Value> {
 
 async fn issues(repo: &ForgejoForge, label: &str) -> Result<Vec<Value>, String> {
     let api = repo.repo_api(&repo.repo).map_err(unread)?;
-    let mut path = format!("{api}/issues?state=open&type=issues");
-    // Forgejo takes a comma as the end of a name. All open issues are read then.
-    if !label.contains(',') {
-        path.push_str("&labels=");
-        path.extend(byte_serialize(label.as_bytes()));
-    }
+    // All of them, and each row's own labels count. The forge's `labels` filter can hide
+    // an issue: of two labels with one name it wants both, and it splits a name at a comma.
+    let path = format!("{api}/issues?state=open&type=issues");
     let rows = match repo.list("open issues", &path).await {
         // One was opened or closed meanwhile.
         Err(Error::ListingChanged(_)) => repo.list("open issues", &path).await,
         read => read,
     };
-    // Forgejo passes over a label that it does not know and gives every issue, so each
-    // row's own labels count.
     let mut found = Vec::new();
     for row in rows.map_err(unread)? {
         if let Some(issue) = issue(&row, label).ok_or(UNUSABLE)? {
