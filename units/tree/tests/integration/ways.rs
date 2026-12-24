@@ -294,7 +294,7 @@ fn no_way_takes_a_tree_from_its_user() {
     ];
     for (args, ask) in asks {
         f.err(args, ask.clone(), "user-unknown");
-        stalled(&f, args, ask, "move the tree's user.json away on the host");
+        stalled(&f, args, ask, "move user.json out of that tree on the host");
     }
     assert!(user.is_file() && tree.join("src/README").is_file());
     fs::rename(&user, f.root.join("user.json")).unwrap();

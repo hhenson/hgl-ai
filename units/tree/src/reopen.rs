@@ -55,7 +55,7 @@ impl Place {
     pub fn life(&self) -> Result<Life> {
         if let Some(life) = read(&self.root.join(LIFE))? {
             if !life["life"].is_u64() {
-                return Err(invalid("the place's record names no life"));
+                return Err(invalid("the record of the place names no life"));
             }
             return place::parse(&life);
         }

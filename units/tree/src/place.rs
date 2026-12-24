@@ -61,7 +61,7 @@ pub(crate) enum Actor {
 /// The way past a claim that no service will end. The bridge and the builder have no
 /// override for it yet (hgl-ai#4780).
 const RELEASE: &str = "if neither its bridge, its builder nor its tester runs anything in the \
-                       tree, move the tree's user.json away on the host";
+                       tree, move user.json out of that tree on the host";
 
 impl User {
     pub fn read(v: &Value) -> Result<Self> {
@@ -116,7 +116,7 @@ impl User {
         let end = match self {
             Self::Turn { .. } => {
                 format!(
-                    "the turn's end frees it, or the start of its host's bridge. No command \
+                    "the end of the turn frees it, or the start of the bridge on its host. No command \
                      does it by hand: {RELEASE}"
                 )
             }
