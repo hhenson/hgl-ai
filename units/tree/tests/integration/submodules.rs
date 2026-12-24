@@ -1283,3 +1283,69 @@ fn a_restore_leaves_nothing_of_a_replaced_submodule() {
         only_ordinary(&w, &tree);
     }
 }
+
+/// Review of #4821: without an entry in `.gitmodules` nothing names the forge to ask.
+#[test]
+fn a_removal_is_refused_where_no_entry_names_the_forge() {
+    for gone in [false, true] {
+        let w = world();
+        let f = &w.f;
+        let tree = f.topic();
+        let src = tree.join("src");
+        let section = format!("submodule.{CORE}");
+        let args = ["config", "--file", ".gitmodules", "--remove-section"];
+        f.git
+            .run(&src, args.into_iter().chain([section.as_str()]))
+            .unwrap();
+        f.git.run(&src, ["add", ".gitmodules"]).unwrap();
+        record(f, &src);
+        push(f, &src, "topic");
+        if gone {
+            fs::remove_dir_all(src.join(CORE)).unwrap();
+        }
+        f.free(KEY, turn("impl"));
+        let why = w.error(&["remove", KEY], Value::Null, "tree");
+        assert!(why.contains("submodule spec/core: no entry"), "{why}");
+        assert!(tree.exists());
+        readdress(&w, &src, &f.root.join("core.git"));
+        let path = [format!("{section}.path"), CORE.to_owned()];
+        let args = ["config", "--file", ".gitmodules"].into_iter();
+        f.git
+            .run(&src, args.chain(path.iter().map(String::as_str)))
+            .unwrap();
+        f.git.run(&src, ["add", ".gitmodules"]).unwrap();
+        record(f, &src);
+        push(f, &src, "topic");
+        f.ok(&["remove", KEY], Value::Null);
+    }
+}
+
+/// Review of #4821: a new pin is not fetched from the address that was set before.
+#[test]
+fn a_pin_without_an_address_is_not_fetched() {
+    let w = world();
+    let f = &w.f;
+    let tree = f.topic();
+    let before = w.at(&tree, CORE);
+    let next = w.next_core_again();
+    w.pin("topic", &next);
+    let key = format!("submodule.{CORE}.url");
+    f.git
+        .run(
+            &f.seed,
+            ["config", "--file", ".gitmodules", "--unset", &key],
+        )
+        .unwrap();
+    f.git.run(&f.seed, ["add", ".gitmodules"]).unwrap();
+    record(f, &f.seed);
+    push(f, &f.seed, "topic");
+    let why = w.error(&["make"], again(), "tree");
+    assert!(why.contains("submodule spec/core: no address"), "{why}");
+    assert_eq!(w.at(&tree, CORE), before);
+    readdress(&w, &f.seed, &f.root.join("core.git"));
+    record(f, &f.seed);
+    push(f, &f.seed, "topic");
+    f.ok(&["make"], again());
+    assert_eq!(w.at(&tree, CORE), next);
+    w.proved(&tree);
+}

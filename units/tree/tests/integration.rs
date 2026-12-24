@@ -1937,3 +1937,67 @@ fn a_place_is_not_opened_by_hand_while_the_forge_lacks_an_earlier_tip() {
     f.git.run(&f.seed, ["push", "origin", "topic"]).unwrap();
     f.ok(&REOPEN, Value::Null);
 }
+
+/// The mark as a removal before this change wrote it: it names only the first file.
+fn unname_salvage(f: &Fixture) {
+    let path = f.root.join("work/.tasks/.removed-demo#12");
+    let mut mark: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    mark.as_object_mut().unwrap().remove("saved").unwrap();
+    fs::write(path, mark.to_string()).unwrap();
+}
+
+/// Review of #4821: a pipe in the place of a saved patch is reported and never read.
+#[test]
+fn a_pipe_in_the_place_of_a_salvage_is_not_read() {
+    let f = Fixture::new();
+    let worker = dir(&f.ok(&["make"], make()));
+    fs::write(worker.join("src/draft"), "save this edit").unwrap();
+    f.free(KEY, turn("impl"));
+    let saved = f.ok(&["remove", KEY, "--salvage"], Value::Null);
+    let patch = PathBuf::from(saved["salvage"].as_str().unwrap());
+    unname_salvage(&f);
+    fs::remove_file(&patch).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&patch)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (code, refused) = f.call(&REOPEN, Value::Null);
+    assert_eq!((code, &refused["code"]), (1, &json!("not-on-forge")));
+    let name = patch.file_name().unwrap().to_str().unwrap();
+    assert!(refused["error"].as_str().unwrap().contains(name));
+}
+
+/// Review of #4821: a commit message can name the salvage of another task.
+#[test]
+fn a_commit_message_names_no_file_of_a_salvage() {
+    for named in [true, false] {
+        let f = Fixture::new();
+        let src = dir(&f.ok(&["make"], make())).join("src");
+        let salvage = f.root.join("work/salvage");
+        fs::create_dir_all(&salvage).unwrap();
+        let other = salvage.join("other.patch");
+        let head = f.head(src.parent().unwrap());
+        let text = format!(
+            "# hgl-ai salvage of task demo#99 at 20261224T000000Z\n# staged changes against {head}\n"
+        );
+        fs::write(&other, text).unwrap();
+        let message = format!("mine\n\n# staged patch: {}\n", other.display());
+        commit(&f.git, &src, "mine", "mine", &message);
+        fs::write(src.join("draft"), "draft").unwrap();
+        f.free(KEY, turn("impl"));
+        let saved = f.ok(&["remove", KEY, "--salvage"], Value::Null);
+        let patch = PathBuf::from(saved["salvage"].as_str().unwrap());
+        let held = fs::read_to_string(&patch).unwrap();
+        assert!(held.contains("\n# staged patch: "), "{held}");
+        if !named {
+            unname_salvage(&f);
+        }
+        let (_, refused) = f.call(&REOPEN, Value::Null);
+        let why = refused["error"].as_str().unwrap();
+        assert!(why.contains(patch.file_name().unwrap().to_str().unwrap()));
+        assert!(!why.contains("other.patch"), "{why}");
+    }
+}

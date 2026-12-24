@@ -33,7 +33,10 @@ error `tree` and names the submodule. The next `make` or `copy` finishes it.
 A first clone that was stopped is made anew. A repository whose directory is gone
 follows a changed address too, before a fetch and before `remove` asks its forge.
 Where the next commit has ordinary files in the place of a clean submodule, its
-directory stands aside, and comes back as it was if the move is refused.
+directory stands aside. It comes back as it was if a worker's tree is refused the
+move. Another tree can lose the directory, and the next `make` or `copy` fills it.
+A submodule without an entry and address in `.gitmodules` is neither fetched nor
+proved, and `remove` refuses a tree that has its repository.
 
 A submodule follows the pin while it stands, without an edit, at a commit that
 its forge gave or still has on a branch or tag. An object that only the tree

@@ -29,7 +29,7 @@ pub(crate) enum Fill {
     Gate,
 }
 
-const NO_ADDRESS: &str = "no address in .gitmodules";
+const NO_ENTRY: &str = "no entry in .gitmodules";
 
 struct Link {
     path: String,
@@ -111,8 +111,10 @@ impl Trees {
         for link in self.gitlinks(src)? {
             let at = src.join(&link.path);
             if self.found(src, &link.path)? == Found::Own && self.rev(&at, "HEAD")? == link.pin {
-                self.sync_address(src, &link)?;
-                self.note_placed(&at, &link.pin)?;
+                match self.sync_address(src, &link) {
+                    Ok(()) => self.note_placed(&at, &link.pin)?,
+                    Err(e) => tracing::warn!(at = %at.display(), "no forge to ask: {e}"),
+                }
                 self.note_submodules(&at)?;
             }
         }
@@ -133,19 +135,28 @@ impl Trees {
             Found::Own => {}
         }
         clear_stale_index_lock(&at);
-        self.sync_address(src, link)?;
+        // Without its address nothing is fetched or proved. A worker can still have to
+        // repair .gitmodules, and gets a tree whose submodule needs neither.
+        let address = self.sync_address(src, link);
         if how == Fill::Gate {
             self.git.run(&at, ["reset", "--quiet", "--hard", "HEAD"])?;
             self.git.run(&at, ["clean", "--quiet", "-ffdx"])?;
         }
         let head = self.rev(&at, "HEAD")?;
         if head == link.pin {
-            self.note_placed(&at, &head)?;
+            match address {
+                Ok(()) => self.note_placed(&at, &head)?,
+                Err(e) if how == Fill::Worker => {
+                    tracing::warn!(at = %at.display(), "no forge to ask: {e}");
+                }
+                Err(e) => return Err(e),
+            }
             return Ok(true);
         }
         if how != Fill::Gate && self.placed(&at)?.as_deref() != Some(&head) {
             return left(link, how, "stands at another commit");
         }
+        address?;
         // Its own paths are still those of a stopped fill in it.
         self.drop_unfinished(&at)?;
         let held = self.has_commit(&at, &link.pin)?;
@@ -182,7 +193,7 @@ impl Trees {
         let at = src.join(&link.path);
         let name = self
             .module_name(src, &link.path)?
-            .ok_or_else(|| invalid("no entry in .gitmodules"))?;
+            .ok_or_else(|| invalid(NO_ENTRY))?;
         let module = self.modules(src)?.join(&name);
         let marker = self.filling_file(src)?;
         let fresh = !real_dir(&module)?;
@@ -197,9 +208,7 @@ impl Trees {
             self.keep_detached(&module, &link.pin)?;
             held = self.has_commit(&module, &link.pin)?;
         }
-        if !self.sync_address(src, link)? && !fresh {
-            return Err(invalid(NO_ADDRESS));
-        }
+        self.sync_address(src, link)?;
         self.git.run(
             src,
             [
@@ -661,15 +670,18 @@ impl Trees {
                 work.insert(format!("files in the place of submodule {label}"));
                 continue;
             }
+            let entry = self.module_name(src, &link.path);
+            if entry.map_err(|e| named(&label, e))?.is_none()
+                && (found == Found::Own || !self.module_dirs(src)?.is_empty())
+            {
+                // One of the repositories can be its own, and nothing names its forge.
+                return Err(named(&label, invalid(NO_ENTRY)));
+            }
             let Some(module) = self.repository(src, &link)? else {
                 continue;
             };
-            let known = self
-                .sync_address(src, &link)
+            self.sync_address(src, &link)
                 .map_err(|e| named(&label, e))?;
-            if !known {
-                return Err(named(&label, invalid(NO_ADDRESS)));
-            }
             if found == Found::Own {
                 self.foreign_files(&module, task, &inner, work)?;
             } else if real_dir(&module.join("modules"))? {
@@ -840,7 +852,14 @@ impl Trees {
             .collect()
     }
 
+    /// `None`: `.gitmodules` has no entry for `path`. One that Git cannot read is an error.
     fn module_name(&self, src: &Path, path: &str) -> Result<Option<String>> {
+        let file = src.join(".gitmodules");
+        match file.symlink_metadata() {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(TreeError::io(&file, e)),
+        }
         let args = [
             "config",
             "--file",
@@ -850,6 +869,13 @@ impl Trees {
             r"^submodule\..*\.path$",
         ];
         let out = self.git.output(src, args)?;
+        if !matches!(out.code, Some(0 | 1)) {
+            return Err(TreeError::Git {
+                args: "config --file .gitmodules".into(),
+                code: out.code,
+                stderr: out.stderr.trim().to_owned(),
+            });
+        }
         out.stdout
             .split('\0')
             .filter_map(|entry| entry.split_once('\n'))
@@ -872,16 +898,16 @@ impl Trees {
         Ok(module.join("HEAD").is_file().then_some(module))
     }
 
-    /// Follow the address in `.gitmodules`; `false` where the entry has none. Git does
-    /// nothing for a submodule not yet known, and passes over the repository of one whose
-    /// directory is gone.
-    fn sync_address(&self, src: &Path, link: &Link) -> Result<bool> {
-        let Some(name) = self.module_name(src, &link.path)? else {
-            return Ok(true);
-        };
+    /// Follow the address in `.gitmodules`; an error where it names none. Git does nothing
+    /// for a submodule not yet known, and passes over the repository of one whose directory
+    /// is gone.
+    fn sync_address(&self, src: &Path, link: &Link) -> Result<()> {
+        let name = self
+            .module_name(src, &link.path)?
+            .ok_or_else(|| invalid(NO_ENTRY))?;
         let key = format!("submodule.{name}.url");
         if self.value(src, &["--file", ".gitmodules"], &key)?.is_none() {
-            return Ok(false);
+            return Err(invalid("no address in .gitmodules"));
         }
         let path = literal(&link.path);
         let repository = self.repository(src, link)?;
@@ -899,7 +925,7 @@ impl Trees {
             let set = ["config", "--replace-all", "remote.origin.url", &url];
             self.git.run(&at, set)?;
         }
-        Ok(true)
+        Ok(())
     }
 
     /// The value of `key` in Git's configuration. `None` where it is absent or empty.

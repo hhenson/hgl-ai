@@ -229,16 +229,11 @@ impl Trees {
         Ok(true)
     }
 
-    /// The files of the salvage at `file`, a patch or an index of patches: each patch, the
-    /// bundle beside it and the separate patch of staged changes that it names.
-    pub(crate) fn salvaged(&self, file: &Path) -> Result<Vec<PathBuf>> {
-        let load = |path: &Path| match std::fs::read(path) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(TreeError::io(path, e)),
-        };
+    /// The files of the salvage at `file`, a patch or an index of patches, for a record that
+    /// does not name them: each patch, the bundle beside it and its patch of staged changes.
+    fn salvaged(&self, file: &Path) -> Result<Vec<PathBuf>> {
         let patches: Vec<PathBuf> = if file.extension().is_some_and(|e| e == "json") {
-            let Some(index) = load(file)? else {
+            let Some(index) = saved_text(file)? else {
                 return Ok(Vec::new());
             };
             serde_json::from_slice::<BTreeMap<String, PathBuf>>(&index)
@@ -251,26 +246,71 @@ impl Trees {
         } else {
             vec![file.to_owned()]
         };
-        let dir = self.layout.salvage_dir();
         let mut files = Vec::new();
         for patch in patches {
             let bundle = patch.with_extension("bundle");
             if bundle.symlink_metadata().is_ok() {
                 files.push(bundle);
             }
-            let text = load(&patch)?.unwrap_or_default();
-            files.extend(
-                text.split(|&b| b == b'\n')
-                    .filter_map(|line| line.strip_prefix(STAGED_PATCH.as_bytes()))
-                    .filter_map(|path| std::str::from_utf8(path).ok())
-                    .map(PathBuf::from)
-                    // A commit message in the patch can have such a line too.
-                    .filter(|path| path.parent() == Some(dir.as_path())),
-            );
+            if let Some(text) = saved_text(&patch)? {
+                files.extend(self.staged_beside(&text)?);
+            }
             files.push(patch);
         }
         Ok(files)
     }
+
+    /// The patch of staged changes that the salvage patch `text` names after its commits. A
+    /// commit message can have such a line too, so the file must say that it is of the same
+    /// tree and checkout.
+    fn staged_beside(&self, text: &[u8]) -> Result<Option<PathBuf>> {
+        let lines = || text.split(|&b| b == b'\n');
+        let named = lines()
+            .rev()
+            .find_map(|line| line.strip_prefix(STAGED_PATCH.as_bytes()))
+            .and_then(|path| std::str::from_utf8(path).ok())
+            .map(PathBuf::from)
+            .filter(|path| path.parent() == Some(self.layout.salvage_dir().as_path()));
+        let checkout = lines()
+            .nth(2)
+            .and_then(|line| line.strip_prefix(b"# checkout: "));
+        let (Some(path), Some(checkout)) = (named, checkout) else {
+            return Ok(None);
+        };
+        let Some(staged) = saved_text(&path)? else {
+            return Ok(None);
+        };
+        let mut theirs = staged.split(|&b| b == b'\n');
+        let same_tree = salvage_of(theirs.next()) == salvage_of(lines().next());
+        let base = theirs
+            .next()
+            .and_then(|line| line.strip_prefix(b"# staged changes against "));
+        Ok((same_tree && base == Some(checkout)).then_some(path))
+    }
+}
+
+/// The first line of a salvage patch without its time.
+fn salvage_of(line: Option<&[u8]>) -> Option<&[u8]> {
+    let line = line?.strip_prefix(b"# hgl-ai salvage of ")?;
+    let end = line.windows(4).rposition(|w| w == b" at ")?;
+    Some(&line[..end])
+}
+
+/// What a file of a salvage says. `None` where it is gone or no regular file: one that
+/// stands there still refuses the opening, unread.
+fn saved_text(path: &Path) -> Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    match path.symlink_metadata() {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(TreeError::io(path, e)),
+    }
+    let mut text = Vec::new();
+    open_regular(path)
+        .and_then(|mut file| file.read_to_end(&mut text))
+        .map_err(|e| TreeError::io(path, e))?;
+    Ok(Some(text))
 }
 
 /// The salvage that the record of a removal names, with the files that belong to it.
