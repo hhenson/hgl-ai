@@ -481,6 +481,14 @@ A step has no named Unix socket on Linux. One with `sockets = true` in
 `tests.toml` gets them below its own `TMPDIR` and nowhere else: the tester
 passes that directory to cap as `--sockets` (hgl-ai#3463). It is for Linux;
 cap refuses the flag elsewhere, so such a step names its `platforms`.
+
+A step cannot open a pseudo-terminal on Linux. One with `terminal = true` in
+`tests.toml` can, as a debugger needs: the tester passes `--terminal` to cap
+(hgl-ai#3633). **Such a step reaches every terminal of the tester's account**, and can
+read what is typed there and write to it, so nobody should log in as that account while
+it runs. On macOS the flag changes nothing, so the step may name any platform. A
+`terminal` that is not a boolean is refused.
+
 A step cannot use rootless Podman or map users: `newuidmap` gains no privilege
 in cap's profile. Such a test stays out of `tests.toml` and belongs in the
 integration tier, `sh ci/v3-gate.sh --integration` from a checkout (hgl-ai#3921).
