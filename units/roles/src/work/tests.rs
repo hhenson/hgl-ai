@@ -951,12 +951,16 @@ fn conflict_markers_that_a_plain_text_diff_does_not_show_are_refused() {
         let sizes = &e.record().merging.unwrap().markers["c.txt"];
         assert_eq!(sizes, &BTreeSet::from([7]), "{attributes}");
         let pushed = e.pushes();
+        // The markers alone take more than the limit of `rules`.
+        let mut rules = rules();
+        rules.max_file_bytes = 1000;
         // Unmerged in the index, then marked as resolved.
         for add in [false, true] {
             if add {
                 e.git.run(&e.src(), ["add", "c.txt"]).unwrap();
             }
-            match e.turn_end().unwrap_err() {
+            let end = e.trees.work_turn_end(&e.dir, &e.file, &rules);
+            match end.now().unwrap().unwrap_err() {
                 Refused::Conflict(n) => assert_eq!(n.items[0], "c.txt:1", "{n:?}"),
                 other => panic!("{other:?}"),
             }

@@ -13,8 +13,9 @@
 //!   status (`128 + signal` for a signal).
 //! - `token PID`: print the start token of PID, the `leader` of a session record:
 //!   `p:<starttime>` (Linux) or `u:<unique id>` (macOS). Exit 1 when it cannot be read.
-//! - `drain SID GRACE`: from inside the live session SID, TERM every other member, KILL
-//!   what is left after GRACE seconds. Exit 1 if some still run.
+//! - `drain SID GRACE NONCE`: from inside the live session SID, TERM every other member and
+//!   every process that carries NONCE (Linux) in any session, KILL what is left after GRACE
+//!   seconds. Exit 1 if some still run.
 //! - `kill SID LEADER NONCE GRACE`: the takeover's kill of a recorded session; prints
 //!   `killed=<n> left=<n>`, `left` the command's processes that still run. A process is
 //!   signalled only on proof: the recorded leader lives with its token, or the process
@@ -36,7 +37,7 @@ use crate::procs::{self, Process};
 /// The first argument that selects the remote helper in the hgl-ai binary.
 pub const ARG: &str = "__remote-helper";
 /// The helper's protocol: raised when an operation changes its arguments or output.
-pub const PROTOCOL: u32 = 4;
+pub const PROTOCOL: u32 = 5;
 /// How often a drain looks at the session again.
 const POLL: Duration = Duration::from_millis(50);
 /// How long KILL is given to take effect.
@@ -66,8 +67,8 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> i32 {
             }
             None => 1,
         },
-        Some("drain") => match (text(0).parse(), seconds(text(1))) {
-            (Ok(sid), Some(grace)) => i32::from(!drain(sid, grace)),
+        Some("drain") if valid_nonce(text(2)) => match (text(0).parse(), seconds(text(1))) {
+            (Ok(sid), Some(grace)) => i32::from(!drain(sid, grace, text(2))),
             _ => usage(),
         },
         Some("kill") if valid_nonce(text(2)) => match (text(0).parse(), seconds(text(3))) {
@@ -176,14 +177,13 @@ fn members(sid: u32, keep: &dyn Fn(&Process) -> bool) -> Vec<Process> {
         .collect()
 }
 
-/// TERM to `members`, KILL to those left after `grace`; the pids signalled.
+/// TERM to those that `find` finds, KILL to those left after `grace`; the pids signalled.
 fn empty(
-    sid: u32,
-    keep: &dyn Fn(&Process) -> bool,
+    find: &dyn Fn() -> Vec<Process>,
     grace: Duration,
     signalled: &mut std::collections::BTreeSet<u32>,
 ) {
-    let first = members(sid, keep);
+    let first = find();
     if first.is_empty() {
         return;
     }
@@ -192,13 +192,13 @@ fn empty(
             signalled.insert(p.pid());
         }
     }
-    wait_while(grace, || !members(sid, keep).is_empty());
-    for p in members(sid, keep) {
+    wait_while(grace, || !find().is_empty());
+    for p in find() {
         if p.signal(libc::SIGKILL).is_ok() {
             signalled.insert(p.pid());
         }
     }
-    wait_while(KILL_WAIT, || !members(sid, keep).is_empty());
+    wait_while(KILL_WAIT, || !find().is_empty());
 }
 
 fn wait_while(limit: Duration, mut busy: impl FnMut() -> bool) {
@@ -208,14 +208,24 @@ fn wait_while(limit: Duration, mut busy: impl FnMut() -> bool) {
     }
 }
 
-/// `drain SID GRACE`: run by the session's own leader, which lives, so every member is
-/// its command's. Whether none is left.
-fn drain(sid: u32, grace: Duration) -> bool {
+/// `drain SID GRACE NONCE`: run by the session's own leader, which lives, so every member
+/// is its command's. Whether none is left.
+fn drain(sid: u32, grace: Duration, nonce: &str) -> bool {
     if sid <= 1 {
         return true;
     }
-    empty(sid, &|_| true, grace, &mut Default::default());
-    members(sid, &|_| true).is_empty()
+    let find = || {
+        let mut found = members(sid, &|_| true);
+        // One that left the session still has the nonce. So has the leader, which goes on.
+        found.extend(
+            nonce_carriers(nonce)
+                .into_iter()
+                .filter(|p| p.pid() != sid && !p.session().is_ok_and(|s| s == sid)),
+        );
+        found
+    };
+    empty(&find, grace, &mut Default::default());
+    find().is_empty()
 }
 
 /// What a kill did: the processes it signalled, and the command's that still run.
@@ -245,7 +255,7 @@ fn kill(sid: u32, leader: &str, nonce: &str, grace: Duration) -> Killed {
         let _ = p.signal(libc::SIGSTOP);
     }
     let keep = |p: &Process| ours || p.carries(NONCE_ENV, nonce).unwrap_or(false);
-    empty(sid, &keep, grace, &mut signalled);
+    empty(&|| members(sid, &keep), grace, &mut signalled);
     if lives()
         && let Ok(p) = Process::open(sid)
         && p.signal(libc::SIGKILL).is_ok()
@@ -342,7 +352,8 @@ mod tests {
         assert_eq!(run(&["session"]), 2);
         assert_eq!(run(&["session", NONCE]), 2);
         assert_eq!(run(&["session", "/bin/sh", "-c", "exit 0"]), 2);
-        assert_eq!(run(&["drain", "x", "5"]), 2);
+        assert_eq!(run(&["drain", "x", "5", NONCE]), 2);
+        assert_eq!(run(&["drain", "42", "5"]), 2);
         assert_eq!(run(&["kill", "42", "", NONCE, "soon"]), 2);
         assert_eq!(run(&["kill", "42", "", "not a nonce", "5"]), 2);
         assert_eq!(run(&["kill-record", "/nonexistent", "x"]), 2);
@@ -358,7 +369,7 @@ mod tests {
     fn the_probe_names_protocol_os_and_arch() {
         assert_eq!(
             probe_line("linux", "x86_64"),
-            "hgl-ai-remote-helper protocol=4 os=linux arch=x86_64"
+            "hgl-ai-remote-helper protocol=5 os=linux arch=x86_64"
         );
     }
 }

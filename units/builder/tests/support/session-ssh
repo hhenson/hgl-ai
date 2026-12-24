@@ -46,6 +46,8 @@ case $* in
 esac
 # A login shell runs its last command in its own process.
 case $* in *"__remote-helper session"*) set -- "exec $*" ;; esac
+# A login may set it, and `ls` then quotes each name.
+export QUOTING_STYLE=c
 exec 3<&0
 setsid sh -c "$*" <&3 3<&- &
 wait "$!"
