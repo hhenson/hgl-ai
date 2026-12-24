@@ -209,10 +209,10 @@ impl Checkout {
     /// Merge the main of a conflict sent back, or bring the branch up to date where the
     /// turn begins or repairs the work. From here a run can have seen the merge.
     async fn merge(&self, env: &Env, j: &Job) -> Result<Option<prompt::Merge>> {
-        let not = if let Some(why) = self.stale_conflict(j)? {
-            Some(prompt::Merge::Without(why, vec![]))
-        } else if let Some(base) = j.conflict() {
-            match self.trees.merge_main(&self.dir, base, false)? {
+        let not = if let Some(base) = j.conflict() {
+            let stale = |head: &str| j.stale_conflict(head);
+            match self.trees.merge_conflict(&self.dir, base, &stale)? {
+                Merged::Stale(why) => Some(prompt::Merge::Without(why, vec![])),
                 Merged::No(why) => Some(prompt::Merge::Failed(base.to_owned(), why)),
                 _ => None,
             }
@@ -236,21 +236,6 @@ impl Checkout {
             }
         })?;
         Ok(merge)
-    }
-
-    /// Why no merge begins for the conflict sent back, where that is not of this head. One
-    /// that waits or is in the branch already is no new merge.
-    fn stale_conflict(&self, j: &Job) -> Result<Option<String>> {
-        let Some(base) = j.conflict() else {
-            return Ok(None);
-        };
-        let head = self.trees.head()?;
-        if self.trees.merging(&self.dir)?.is_some()
-            || self.trees.holds(&self.trees.checkout, &head, base)?
-        {
-            return Ok(None);
-        }
-        Ok(j.stale_conflict(&head))
     }
 
     /// The run that was shown the merge ended well: what it left is its resolution, also
@@ -279,7 +264,9 @@ impl Checkout {
         };
         Ok(match self.trees.merge_main(&self.dir, &tip, true)? {
             Merged::Yes => None,
-            Merged::No(why) => Some((format!("{tip} was not merged, because {why}"), vec![])),
+            Merged::No(why) | Merged::Stale(why) => {
+                Some((format!("{tip} was not merged, because {why}"), vec![]))
+            }
             Merged::Conflicts(conflicts) => Some((
                 format!("{tip} conflicts with it, and the merge was undone"),
                 conflicts,
@@ -629,14 +616,14 @@ async fn execute(
     if j.closes() {
         return crate::distil::turn(env, j, out, control).await;
     }
-    if j.escalated() {
-        return crate::escalate::turn(env, j, out, control).await;
-    }
     if j.triage.is_some() {
         return crate::triage::turn(env, j, out, control).await;
     }
     if j.has_lines() {
         return crate::lines::turn(env, j, out, control).await;
+    }
+    if j.apart() {
+        return crate::escalate::turn(env, j, out, control).await;
     }
     let key = j.key();
     let _claim = claim_lock(env, &key)?;
@@ -1375,7 +1362,7 @@ async fn review_turn(
         result["why"] = json!("allowance spent");
     } else if let Err(e) = scope.check(&ck.trees, review) {
         fail(j, &mut result, &e.to_string(), None);
-    } else if messages.is_empty() {
+    } else if messages.iter().all(ask::is_words) {
         let why = match review.kind {
             Kind::Review => "missing review receipt",
             Kind::Signoff => "missing sign-off",
@@ -1384,7 +1371,8 @@ async fn review_turn(
         fail(j, &mut result, &way::with(why, &way::unanswered(j)), None);
     }
     if result["outcome"] != "clean" {
-        messages.clear();
+        // What a control seat said to the owner is no answer to the request, and stands.
+        messages.retain(ask::is_words);
     }
     if let Some(proof) = run.proof.take() {
         result["run"] = proof;

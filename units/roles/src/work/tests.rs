@@ -944,10 +944,44 @@ fn conflict_markers_in_a_file_without_a_text_diff_are_refused() {
             other => panic!("{other:?}"),
         }
         assert_eq!((e.head(), e.pushes()), (before.clone(), pushed));
+        // Another size for later merges changes nothing of the markers that are there.
+        let wider = "c.txt -diff merge=text conflict-marker-size=10\n";
+        e.write(".gitattributes", wider);
     }
     e.write("c.txt", "both\n");
     assert!(e.turn_end().unwrap().pushed);
     assert_eq!(e.rev(&e.src(), "HEAD^2"), base);
+}
+
+/// hgl-ai#4879: another Git does not take the work lock, and can move the branch before the
+/// merge or in it.
+#[cfg(feature = "integration")]
+#[test]
+fn a_conflict_is_merged_only_onto_the_head_that_it_is_of() {
+    let e = env();
+    e.write("both.txt", "ours\n");
+    e.turn_end().unwrap();
+    commit(&e.git, &e.seed, "both.txt", "theirs\n", "main moved");
+    let base = e.land(&[]);
+    let head = e.head();
+    let stale = |now: &str| (now != head).then(|| format!("now at {now}"));
+    // The checkout's status is read after its head.
+    e.at(
+        "status",
+        &e.user_git("commit --quiet --allow-empty -m moved"),
+    );
+    for _ in 0..2 {
+        let merged = e.trees.merge_conflict(&e.dir, &base, &stale).unwrap();
+        let now = e.head();
+        assert_ne!(now, head);
+        assert_eq!(merged, Merged::Stale(format!("now at {now}")));
+        assert_eq!((e.record().merging, e.status()), (None, String::new()));
+        assert!(!e.git_dir().join("MERGE_HEAD").exists());
+    }
+    let at = e.head();
+    let stale = |now: &str| (now != at).then(|| "moved".to_owned());
+    let merged = e.trees.merge_conflict(&e.dir, &base, &stale).unwrap();
+    assert_eq!(merged, Merged::Yes);
 }
 
 /// Review 14993 P2: no hook runs in a step, the fetch of origin's head included.

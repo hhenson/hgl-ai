@@ -1,4 +1,5 @@
-//! An implementor's words to the owner, from its turn (hgl-ai#3860).
+//! The words of an implementor (hgl-ai#3860) and of a control seat (hgl-ai#3867) to the
+//! owner, from their turns.
 use super::*;
 
 const QUESTION: &str = "evt.roles.question";
@@ -41,7 +42,7 @@ fn an_implementor_asks_replies_and_withdraws() {
         "hgl-ai ask withdraw $(head -n 1 second) --reason 'settled' --json >withdrawn\n",
         &refused("withdraw $(head -n 1 second)", "again"),
         &refused("withdraw q-feedf00d", "foreign"),
-        &refused("reply c-89ab4567 --body Yes", "conversation"),
+        &refused("withdraw c-89ab4567", "conversation"),
         &refused(
             "--title T --priority p2 --question Q --suggest z",
             "suggested",
@@ -156,7 +157,7 @@ fn a_reviewer_does_not_ask() {
     assert_eq!(r["outcome"], "clean", "{r}");
     assert!(questions(&r).is_empty());
     let why = f.said("asked");
-    assert!(why.contains("a review or a sign-off cannot ask"), "{why}");
+    assert!(why.contains("a review cannot ask"), "{why}");
 }
 
 const BUILD: &str = "req.builder.run";

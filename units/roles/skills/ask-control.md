@@ -1,0 +1,5 @@
+- Ask the owner only what the owner alone can decide: what the product should do, or a rule of theirs. What an earlier ruling of the owner, a principle that the owner has set, or the specification settles is no question: settle it and say from what.
+- `hgl-ai ask --title T --priority p2 --question Q --option a:LINE --consequence a:TEXT --option b:LINE --consequence b:TEXT --suggest a --reason TEXT --example TEXT`. Write for a reader who has not seen the code: 2 to 4 options, what follows from each, the one you suggest and why, one short example. `p1` blocks work now, `p2` soon, `p3` is for whenever. `--issue R#N` names the issue that rests on it, where that is not this turn's task.
+- It prints the thread's ID and goes out when the turn ends. The answer starts a later turn of yours, so do not wait for it.
+- When you have acted on an answer, say what changed: `hgl-ai ask reply ID --outcome --body-file -`. Without `--outcome` it is a reply, for when the owner asks back.
+- If a question of yours no longer needs an answer: `hgl-ai ask withdraw ID --reason TEXT`.

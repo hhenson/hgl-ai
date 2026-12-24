@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 pub struct Binding {
     pub host: String,
     /// 0 where the request has none, as a control seat's turn without a topic. Every other turn
-    /// has one, and [`crate::lines`]'s takes one from its note.
+    /// has one, and [`Job::take_seat`] takes one from the note.
     #[serde(default)]
     pub number: u64,
     /// This and the next three are empty for the pin updater, whose binding has none.
@@ -161,7 +161,11 @@ impl Job {
         } else if lines {
             j.take_seat(v)?;
         } else if control {
-            j.take_topic(&v["topic"])?;
+            if v["topic"].is_null() && j.owners_words() {
+                j.take_seat(v)?;
+            } else {
+                j.take_topic(&v["topic"])?;
+            }
         }
         let b = &j.binding;
         let worker = j.seat["role"].as_str().unwrap_or_default();
@@ -267,13 +271,15 @@ impl Job {
         if reviewer || control {
             if j.closes() {
                 crate::distil::check(&j)?;
+            } else if j.owners_words() {
+                crate::said::check(&j)?;
             } else if j.escalated() {
                 crate::escalate::check(&j)?;
             } else {
                 j.review = Some(crate::review::Review::parse(&j)?);
             }
             ensure!(
-                j.resume().is_some() || j.thread.is_some(),
+                j.inbox() || j.resume().is_some() || j.thread.is_some(),
                 "new session needs the task thread"
             );
             return Ok(j);
@@ -403,27 +409,38 @@ impl Job {
     pub fn control(&self) -> bool {
         self.seat["kind"] == "topic" || self.taskless()
     }
-    /// Whether a control seat runs the turn without a topic, and so without a task.
+    /// Whether a control seat runs the turn without a topic, and so without a task: a triage
+    /// pass, lines for a layer, or the owner's words that name no task.
     pub fn taskless(&self) -> bool {
         self.seat["kind"] == "control"
     }
+    /// Whether the turn is for the owner's words that name no task.
+    pub fn inbox(&self) -> bool {
+        self.taskless() && self.owners_words()
+    }
+    /// Whether a control seat's turn brings the owner's words (hgl-ai#3867). It has no
+    /// checkout. A worker gets them in its task's tree, as any other note.
+    pub fn owners_words(&self) -> bool {
+        matches!(self.role.as_str(), "architect" | "designer" | "controller")
+            && self.items().iter().any(|i| {
+                let kind = &i.note["env"]["kind"];
+                kind == "note.answer" || kind == "note.said"
+            })
+    }
     /// Whether the architect runs the turn, for one `note.distil`.
     pub fn has_lines(&self) -> bool {
-        self.taskless() && self.triage.is_none()
+        self.taskless() && self.triage.is_none() && !self.owners_words()
     }
-    /// Why the turn may send no note and no question, if it may not.
+    /// Why the turn may send no note and no question, if it may send neither.
     pub fn silent(&self) -> Option<&'static str> {
         if self.has_lines() {
             return Some(crate::lines::NOTHING_SENT);
         }
-        if self.closes() {
-            return Some(crate::distil::NOTHING_SENT);
-        }
-        self.escalated().then_some(crate::escalate::NOTHING_SENT)
+        self.closes().then_some(crate::distil::NOTHING_SENT)
     }
     /// Whether the controller runs the turn, for one `note.escalate`. It has no checkout.
     pub fn escalated(&self) -> bool {
-        self.role == "controller" && !self.closes()
+        self.role == "controller" && !self.owners_words() && !self.closes()
     }
     /// Whether the note ends the task of a control seat's topic (hgl-ai#3424). The turn
     /// has no checkout.
@@ -433,7 +450,7 @@ impl Job {
     }
     /// Whether the turn has no checkout, and so no round end.
     pub fn apart(&self) -> bool {
-        self.escalated() || self.closes() || self.taskless()
+        self.escalated() || self.owners_words() || self.closes() || self.taskless()
     }
     /// Whether the run may write the task's tree.
     pub fn writes(&self) -> bool {
@@ -489,16 +506,28 @@ impl Job {
     pub fn session_name(&self) -> String {
         hgl_ai_kit::adaptor::binding::session_name(&self.binding.model, &self.serves())
     }
+    /// Null in a turn without a task.
     pub fn task(&self) -> Value {
+        if self.taskless() {
+            return Value::Null;
+        }
         json!({"repo":self.repo(),"issue":self.issue()})
     }
     /// What the turn's messages are about: its task, or for a triage pass the repository.
-    /// [`Job::has_lines`]'s are about nothing, and leave it out.
+    /// Null in any other turn without a task, whose messages leave it out ([`Job::told`]).
     pub fn about(&self) -> Value {
         match &self.triage {
             Some(pass) => json!({"repo":pass.repo}),
             None => self.task(),
         }
+    }
+    /// `message` with what it is about, where the turn has that.
+    pub fn told(&self, mut message: Value) -> Value {
+        let about = self.about();
+        if !about.is_null() {
+            message["about"] = about;
+        }
+        message
     }
     /// The binding as the seat adaptors take it. A triage pass has no number, and they need
     /// one: its session is forgotten after each turn, so it is always the first.

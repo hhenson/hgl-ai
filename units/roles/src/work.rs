@@ -187,7 +187,14 @@ pub struct Merging {
     /// left it is nobody's resolution.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub accepted: bool,
+    /// The size of the markers that Git wrote in each conflicted file, by its path in
+    /// [`path_key`]'s form. The attribute can change while the merge waits.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub markers: MarkerSizes,
 }
+
+/// See [`Merging::markers`].
+pub type MarkerSizes = BTreeMap<String, usize>;
 
 /// A commit and the head it was made on, journaled before the branch moves to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,6 +235,8 @@ pub(crate) enum Merged {
     Yes,
     /// Nothing was merged, and why.
     No(String),
+    /// Nothing was merged: the branch is not at the head that the merge is for, and why.
+    Stale(String),
     /// Nothing was merged: a clean merge was asked for, and these conflict.
     Conflicts(Vec<Conflict>),
 }
@@ -912,6 +921,9 @@ impl Trees {
                 .map(<[u8]>::to_vec)
                 .collect()
         });
+        let own = rec.merging.as_ref();
+        let own = own.filter(|m| merge.as_deref() == Some(std::slice::from_ref(&m.base)));
+        let written = own.map(|m| m.markers.clone()).unwrap_or_default();
         let prepared = self.prepare_commit(
             &src,
             &git_dir,
@@ -923,6 +935,7 @@ impl Trees {
             excluded,
             stamp.pins().then_some(pins),
             &rec.behind,
+            &written,
         );
         let journal = match prepared {
             Ok(Ok(Some(j))) => Some(Journal { settles, ..j }),
@@ -1538,6 +1551,7 @@ impl Trees {
         excluded: Option<std::collections::BTreeSet<Vec<u8>>>,
         pins: Option<&[Want]>,
         behind: &Behind,
+        written: &MarkerSizes,
     ) -> Result<std::result::Result<Option<Journal>, Refused>> {
         let index_hash = file_hash(&git_dir.join("index"))?;
         let env = [("GIT_INDEX_FILE", staged.as_os_str())];
@@ -1556,7 +1570,7 @@ impl Trees {
         if let Some(mut paths) = excluded {
             // Keep rejected and unresolved paths out of the old snapshot.
             // Use exact path bytes, never the bounded diagnostic labels.
-            let _ = self.check_staged(src, before, merge, rules, &env, &mut paths)?;
+            let _ = self.check_staged(src, before, merge, written, rules, &env, &mut paths)?;
             if let [theirs] = merge {
                 paths.extend(self.only_merged(src, before, theirs, &env)?);
             }
@@ -1582,9 +1596,8 @@ impl Trees {
         if !changed && (merge.is_empty() || repair) {
             return Ok(Ok(None));
         }
-        if let Err(r) =
-            self.check_staged(src, before, merge, rules, &env, &mut Default::default())?
-        {
+        let mut none = Default::default();
+        if let Err(r) = self.check_staged(src, before, merge, written, rules, &env, &mut none)? {
             return Ok(Err(r));
         }
         let tree = self.git.run_env(src, args(&["write-tree"]), &env)?;
@@ -1842,11 +1855,14 @@ impl Trees {
 
     /// The staged change against `base`: hygiene files and lines, sizes, conflict markers.
     /// What a merge takes unchanged from its other side is not this branch's to answer for.
+    /// `written` are the markers' sizes in the files of the role's own merge.
+    #[allow(clippy::too_many_arguments)]
     fn check_staged(
         &self,
         src: &Path,
         base: &str,
         merge: &[String],
+        written: &MarkerSizes,
         rules: &Rules,
         env: &[(&str, &OsStr)],
         excluded: &mut std::collections::BTreeSet<Vec<u8>>,
@@ -1884,15 +1900,17 @@ impl Trees {
                 excluded.insert(path);
             }
         }
-        // In a merge, conflict markers of each path's own size (`conflict-marker-size`), also
-        // in a file that Git shows as binary (`-diff`): a text merge writes them there too.
+        // In a merge, conflict markers of the size that Git wrote in the file, else of the
+        // path's own (`conflict-marker-size`), also in a file that Git shows as binary
+        // (`-diff`): a text merge writes them there too.
         let mut markers = Named::default();
         let paths: Vec<_> = changed.into_iter().filter(|_| merging).collect();
         for chunk in paths.chunks(200) {
             let names: Vec<_> = chunk.iter().map(Vec::as_slice).collect();
             let sizes = self.marker_sizes(src, &names, env)?;
             for (path, line, text) in self.own_lines(src, base, theirs, Some(chunk), env)? {
-                if is_marker(&text, sizes.get(&path).copied().unwrap_or(7)) {
+                let size = written.get(&path_key(&path)).or(sizes.get(&path));
+                if is_marker(&text, size.copied().unwrap_or(7)) {
                     markers.push(&format!("{}:{line}", String::from_utf8_lossy(&path)));
                     excluded.insert(path);
                 }
@@ -2062,16 +2080,30 @@ impl Trees {
     pub(crate) fn merge_main(&self, dir: &Path, base: &str, clean: bool) -> Result<Merged> {
         let _lock = WorkLock::take(dir, LOCK_WAIT)?;
         let mut rec = read_work(dir)?;
-        self.merge_locked(dir, &mut rec, base, clean)
+        self.merge_locked(dir, &mut rec, base, clean, &|_| None)
     }
 
-    /// [`Trees::merge_main`] under the work lock.
+    /// [`Trees::merge_main`] for a conflict that was sent back. `stale` says why it is not
+    /// one of a head. One that waits already, or a base that the branch has, is no new merge.
+    pub(crate) fn merge_conflict(
+        &self,
+        dir: &Path,
+        base: &str,
+        stale: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Merged> {
+        let _lock = WorkLock::take(dir, LOCK_WAIT)?;
+        let mut rec = read_work(dir)?;
+        self.merge_locked(dir, &mut rec, base, false, stale)
+    }
+
+    /// [`Trees::merge_main`] and [`Trees::merge_conflict`] under the work lock.
     fn merge_locked(
         &self,
         dir: &Path,
         rec: &mut WorkRecord,
         base: &str,
         clean: bool,
+        stale: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Merged> {
         let src = &self.checkout;
         let Some(git_dir) = self.git.checkout_git_dir(src)? else {
@@ -2088,6 +2120,9 @@ impl Trees {
             } else {
                 Merged::No(format!("a {op} is in progress"))
             });
+        }
+        if let Some(why) = stale(&head) {
+            return Ok(Merged::Stale(why));
         }
         // Undoing the merge must not take anybody's work.
         let mut status = args(&["status", "--porcelain", "-z", "--untracked-files=all"]);
@@ -2113,6 +2148,7 @@ impl Trees {
             tree: None,
             shown: false,
             accepted: false,
+            markers: MarkerSizes::new(),
         });
         write_work(dir, rec)?;
         let out = self.git.output(
@@ -2130,7 +2166,13 @@ impl Trees {
                 base,
             ]),
         )?;
-        let not = if merge_heads(&git_dir)?.as_deref() != Some(&[base.to_string()]) {
+        // A Git of somebody else does not take the work lock: only a merge onto the head that
+        // was checked above stays.
+        let now = self.rev(src, "HEAD")?;
+        let not = if now != head {
+            let moved = || format!("the branch moved from {head} to {now} during the merge");
+            Merged::Stale(stale(&now).unwrap_or_else(moved))
+        } else if merge_heads(&git_dir)?.as_deref() != Some(&[base.to_string()]) {
             let why = out.stderr.lines().find(|l| !l.trim().is_empty());
             Merged::No(single_line(why.unwrap_or("git merge failed").trim(), 300))
         } else {
@@ -2146,13 +2188,42 @@ impl Trees {
                 rec.behind = self.still_behind(src, &rec.behind)?;
                 rec.behind.extend(self.left_behind(src)?);
                 let tree = self.work_tree(src, &git_dir, &rec.behind)?;
-                rec.merging.as_mut().expect("set above").tree = Some(tree);
+                let merging = rec.merging.as_mut().expect("set above");
+                merging.tree = Some(tree);
+                merging.markers = self.written_markers(src, base)?;
                 write_work(dir, rec)?;
                 return Ok(Merged::Yes);
             }
         };
         self.undo_merge(dir, rec)?;
         Ok(not)
+    }
+
+    /// The size of the markers in each conflicted file, as the merge of `base` just wrote
+    /// them: the last one of a conflict ends with that name.
+    fn written_markers(&self, src: &Path, base: &str) -> Result<MarkerSizes> {
+        let out = self.git.run_bytes_env(
+            src,
+            args(&["diff", "--name-only", "--diff-filter=U", "-z"]),
+            &[],
+        )?;
+        let mut sizes = MarkerSizes::new();
+        for path in crate::nul_paths(&out).filter(|p| !p.is_empty()) {
+            let file = src.join(os_path(path));
+            if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            let text = std::fs::read(&file).map_err(|e| TreeError::io(&file, e))?;
+            let size = text.split(|b| *b == b'\n').find_map(|line| {
+                let size = line.iter().take_while(|b| **b == b'>').count();
+                let name = line[size..].strip_prefix(b" ")?;
+                (size > 0 && name.starts_with(base.as_bytes())).then_some(size)
+            });
+            if let Some(size) = size {
+                sizes.insert(path_key(path), size);
+            }
+        }
+        Ok(sizes)
     }
 
     /// Undo the role's merge where nobody has worked on it: before a launch showed it, or
@@ -2219,9 +2290,9 @@ impl Trees {
         }
         still(wanted)?;
         self.undo_merge(dir, &mut rec)?;
-        let not = match self.merge_locked(dir, &mut rec, &base, false) {
+        let not = match self.merge_locked(dir, &mut rec, &base, false, &|_| None) {
             Ok(Merged::Yes) => None,
-            Ok(Merged::No(why)) => Some(why),
+            Ok(Merged::No(why) | Merged::Stale(why)) => Some(why),
             Ok(Merged::Conflicts(_)) => Some("it conflicts".into()),
             Err(e) => Some(e.to_string()),
         };
@@ -2842,6 +2913,11 @@ fn os_path(p: &[u8]) -> PathBuf {
     {
         PathBuf::from(String::from_utf8_lossy(p).into_owned())
     }
+}
+
+/// A path's exact bytes as text, for the journal.
+fn path_key(path: &[u8]) -> String {
+    path.escape_ascii().to_string()
 }
 
 /// Asked right before the first change of a merge-again.
