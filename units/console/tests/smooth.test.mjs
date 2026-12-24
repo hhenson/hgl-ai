@@ -535,7 +535,8 @@ test("without a table of powers the cards still show, and the page does not send
   const page = await theDeputy(t);
   const part = (name) => page.run((n) => document.querySelector(`[data-part="${n}"]`).textContent, name);
   assert.match(await part("powers"), /ask the deputy for it.*each of its last 20 cards unchanged/);
-  assert.match(await part("wakes"), /within 5 min are one wake.*one note at most tells of it.*is not on this page yet/);
+  assert.match(await part("wakes"), /within 5 min are one wake.*one note at most tells of it/);
+  assert.match(await part("counts"), /counted together.*evt\.deploy\.rolled_backcountcounts only250.*kind is stuck_bridgebeside.*at least 2at least 3at least 1.*their sum\.beside.*314410$/);
   const docs = deputy();
   delete docs["doc.rules.rules"].powers;
   page.say(update(docs));
@@ -544,14 +545,29 @@ test("without a table of powers the cards still show, and the page does not send
   assert.match(await part("powers"), /no table of powers.*cannot propose a change.*operator can change it/);
 });
 
+test("the page says that no wake is counted yet, or why the counts cannot be shown", options, async (t) => {
+  const page = await theDeputy(t);
+  const says = () => page.run(() => document.querySelector('[data-part="counts"]').textContent);
+  page.say(update({ "doc.notifier.wakes": null }));
+  await page.run(() => until(() => !document.querySelector(".counts")));
+  assert.match(await says(), /No wake is counted yet/);
+  const { status } = whole({ draw_ms: 0 });
+  page.say({ ...update({}), status: { ...status, refused: ["doc.notifier.wakes"] } });
+  await page.run(() => until(() => document.querySelector('[data-part="counts"]').textContent.includes("cannot be shown")));
+  assert.match(await says(), /not what their contract says/);
+});
+
 test("the page of the deputy fits in light, in dark and on a phone", options, async (t) => {
   for (const [name, scheme, width] of [["light", "light", 1280], ["dark", "dark", 1280], ["phone", "light", 390]]) {
     const page = await theDeputy(t, { width, height: 1800, media: [{ name: "prefers-color-scheme", value: scheme }] });
     await page.run(() => rest());
     assert.ok(await page.run(() => document.documentElement.scrollWidth <= innerWidth), name);
-    assert.deepEqual(await page.run(() => [document.querySelectorAll('[data-part="turns"] > .card tbody tr').length, document.querySelectorAll('[data-part="turns"] details tbody tr').length, document.querySelectorAll(".wakes li").length]), [14, 2, 2]);
+    assert.deepEqual(await page.run(() => [document.querySelectorAll('[data-part="turns"] > .card tbody tr').length, document.querySelectorAll('[data-part="turns"] details tbody tr').length, document.querySelectorAll(".wakes li").length, document.querySelectorAll(".counts tbody tr").length]), [14, 2, 2, 4]);
     if (!process.env.HGL_AI_TEST_PICTURES) continue;
-    const { data } = await page.call("Page.captureScreenshot", { format: "png" });
-    writeFileSync(join(process.env.HGL_AI_TEST_PICTURES, `deputy-${name}.png`), Buffer.from(data, "base64"));
+    for (const part of ["deputy", "counts"]) {
+      if (part === "counts") await page.run(() => { document.querySelector('[data-part="counts"]').scrollIntoView(); return frame(); });
+      const { data } = await page.call("Page.captureScreenshot", { format: "png" });
+      writeFileSync(join(process.env.HGL_AI_TEST_PICTURES, `${part}-${name}.png`), Buffer.from(data, "base64"));
+    }
   }
 });

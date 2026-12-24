@@ -61,7 +61,7 @@ export const question = (id, minutes, issue) => ({
 /** The rules with these ways of working, by their ids. */
 export const ways = (lines) => ({ "doc.rules.rules": { ways: lines } });
 
-/** What the deputy may do, with `more` rows, how its cards did, its turns and what wakes it. The
+/** What the deputy may do, with `more` rows, how its cards did, its turns, what wakes it and what was counted. The
  *  figures are invented. */
 export const deputy = (more = {}) => ({
   "doc.rules.rules": {
@@ -80,6 +80,12 @@ export const deputy = (more = {}) => ({
     { act: "task", cards: 20, unchanged: 20, declined: 0, replaced: 0, undone: 0, offer: true },
     { act: "rule", cards: 7, unchanged: 4, declined: 2, replaced: 1, undone: 1, offer: false },
   ] },
+  "doc.notifier.wakes": { days: {
+    20261222: [{ event: "evt.watcher.stall", when: { "(rows)": ["others"] }, stage: "beside", wakes: 31, events: 44, notes: 10 },
+      { event: "evt.watcher.stall", when: { kind: ["stuck_bridge"] }, stage: "beside", wakes: 2, events: 3, notes: 1 }],
+    20261223: [{ event: "evt.deploy.rolled_back", stage: "count", wakes: 2, events: 5, notes: 0 },
+      { event: "evt.watcher.stall", when: { kind: ["stuck_bridge"] }, stage: "beside", wakes: 12, events: 17, notes: 10 }],
+  } },
   "doc.usage.seat.control.aide_5f1": { days: range(1, 16).flatMap((n) => {
     const day = `2026-12-${String(24 - n).padStart(2, "0")}`;
     return [
