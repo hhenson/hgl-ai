@@ -327,13 +327,55 @@ impl Issues {
     }
 }
 
-struct Adaptor(Issues, Option<String>);
+/// What `req.forge.read` answers from: the open issues with their labels, and the statuses
+/// of each commit.
+#[derive(Default)]
+pub struct Board {
+    pub open: BTreeMap<u64, (String, Vec<String>)>,
+    /// Each as the contract has it, by commit.
+    pub statuses: BTreeMap<String, Vec<Value>>,
+    /// The labels that the repository does not have.
+    pub no_label: Vec<String>,
+}
+
+struct Adaptor(Issues, Option<String>, Arc<Mutex<Board>>);
+
+impl Adaptor {
+    fn read(&self, body: &Value) -> Reply {
+        let board = self.2.lock().unwrap();
+        let mut value = json!({ "repo": body["repo"], "as_of": "20261224T060000Z" });
+        if body["op"] == "commit_statuses" {
+            let commit = body["commit"].as_str().unwrap();
+            value["commit"] = json!(commit);
+            value["statuses"] = json!(board.statuses.get(commit).cloned().unwrap_or_default());
+            return Reply::value(value);
+        }
+        let label = body["label"].as_str().unwrap();
+        if board.no_label.iter().any(|l| l == label) {
+            return Reply::refused(format!("the repository has no label {label}"));
+        }
+        let open = board.open.iter();
+        let open = open.filter(|(_, (_, labels))| labels.iter().any(|l| l == label));
+        let row = |(n, (title, labels)): (&u64, &(String, Vec<String>))| {
+            json!({
+                "issue": n, "title": title, "labels": labels,
+                "updated_at": "20261224T041000Z",
+            })
+        };
+        value["label"] = json!(label);
+        value["issues"] = open.map(row).collect();
+        Reply::value(value)
+    }
+}
 
 #[async_trait]
 impl Unit for Adaptor {
     async fn request(&self, _ctx: &Ctx, msg: &Message) -> Reply {
         if let Some(why) = &self.1 {
             return Reply::refused(why.clone());
+        }
+        if msg.env.kind == "req.forge.read" {
+            return self.read(&msg.body);
         }
         let mut issues = self.0.0.lock().unwrap();
         let known = issues.iter().position(|i| i["key"] == msg.body["key"]);
@@ -356,6 +398,7 @@ pub struct Bench {
     pub clock: ScriptedClock,
     pub world: World,
     pub issues: Issues,
+    pub board: Arc<Mutex<Board>>,
     pub list: Arc<List>,
     dir: OwnedDir,
 }
@@ -379,6 +422,7 @@ impl Bench {
             clock,
             world: World::default(),
             issues: Issues::default(),
+            board: Arc::default(),
             list: Arc::new(list),
             dir: OwnedDir::new("release-prepare").unwrap(),
         };
@@ -439,7 +483,8 @@ impl Bench {
 
     /// Serve the forge adaptor; with `refuses` it refuses every write.
     pub async fn adaptor(&self, refuses: Option<&str>) -> Running {
-        let unit = Adaptor(self.issues.clone(), refuses.map(str::to_owned));
+        let refuses = refuses.map(str::to_owned);
+        let unit = Adaptor(self.issues.clone(), refuses, self.board.clone());
         let hub = Arc::new(self.bus.connect("forge"));
         Service::new("forge", "0.1.0", hub)
             .start(unit)

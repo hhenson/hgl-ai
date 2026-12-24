@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use anyhow::{Context as _, Result, anyhow, bail};
 use chrono::Duration;
 use hgl_ai_kit::{
-    Answer, Draft, Hub, Reply,
+    Answer, Draft, Hub, HubError, Reply,
     clock::whole_second_up,
     command::{Done, WithValue},
     way::{Check, Level},
@@ -16,9 +16,11 @@ use serde_json::{Value, json};
 
 use crate::{
     list::{List, Names},
+    prepare::waits_of,
     redact::line,
     run::{self, Doc, ProofState, Run, State, StepState},
     sync::CHECK,
+    waits::Waits,
 };
 
 /// What keeps a run from going on.
@@ -43,7 +45,7 @@ impl Stall {
 
 /// Every stop of a run: the one that it recorded, then what it waits for. A run that is
 /// over has none.
-pub fn stalls(run: &Run, list: &List) -> Vec<Stall> {
+pub fn stalls(run: &Run, waits: &Waits, list: &List) -> Vec<Stall> {
     if run.state.over() {
         return Vec::new();
     }
@@ -88,20 +90,36 @@ pub fn stalls(run: &Run, list: &List) -> Vec<Stall> {
             }
         }));
     }
-    if run.state == State::Preparing && !run.done("proof") {
+    if run.state != State::Preparing {
+        return out;
+    }
+    let publish = run.commit.as_ref().map(|c| {
+        let repo = &run.repo;
+        format!("hgl-ai release override publish {repo} {c} --reason REASON")
+    });
+    let issue_of = |key: &str| {
+        let cause = waits.causes.iter().find(|cause| cause.key == key)?;
+        Some(format!(" Issue {}#{} asks for it.", run.repo, cause.issue?))
+    };
+    if !run.done("proof") {
         out.extend(run.proofs.iter().filter_map(|proof| {
             let on = &proof.platform;
+            let issue = issue_of(&format!("proof:{on}")).unwrap_or_default();
             let (reason, command) = match proof.state {
                 // One that is open, or whose fresh attempt is, ends by itself.
                 ProofState::Open | ProofState::Passed | ProofState::Replaced => return None,
                 ProofState::Failed => (
-                    format!("The proof on {on} failed. The command asks the owner without it."),
-                    run.commit.as_ref().map(|c| {
-                        format!(
-                            "hgl-ai release override publish {} {c} --reason REASON",
-                            run.repo
-                        )
-                    }),
+                    format!(
+                        "The proof on {on} failed.{issue} The command asks the owner without it."
+                    ),
+                    publish.clone(),
+                ),
+                ProofState::NotRun if proof.status.is_some() => (
+                    format!(
+                        "The commit status for {on} is missing.{issue} The command asks the \
+                         owner without it."
+                    ),
+                    publish.clone(),
                 ),
                 ProofState::NotRun => (
                     format!("The proof on {on} was not run."),
@@ -115,6 +133,38 @@ pub fn stalls(run: &Run, list: &List) -> Vec<Stall> {
             Some(Stall::new("proof", reason, command))
         }));
     }
+    for step in ["reviews", "blockers"] {
+        let causes = waits.causes.iter().filter(|cause| cause.step == step);
+        let (named, unnamed): (Vec<_>, Vec<_>) = causes.partition(|cause| cause.issue.is_some());
+        for cause in named {
+            let issue = match step {
+                "blockers" => {
+                    let n = cause.issue.unwrap_or_default();
+                    format!(" It is {}#{n}.", run.repo)
+                }
+                _ => issue_of(&cause.key).unwrap_or_default(),
+            };
+            let what = format!(
+                "{}.{issue} The command asks the owner without it.",
+                cause.what
+            );
+            out.push(Stall::new(step, what, publish.clone()));
+        }
+        if let Some(first) = unnamed.first() {
+            let more = match unnamed.len() - 1 {
+                0 => String::new(),
+                n => format!(", and {n} more"),
+            };
+            let what = format!(
+                "{}{more}: no issue yet, since `max_issues` of [release.prepare] are open or \
+                 the forge has not taken it. The command asks the owner without it.",
+                first.what
+            );
+            out.push(Stall::new(step, what, publish.clone()));
+        }
+    }
+    let notes = waits.notes.iter();
+    out.extend(notes.map(|note| Stall::new(&note.step, &note.reason, None)));
     out
 }
 
@@ -159,6 +209,16 @@ fn describe(run: &Run) -> String {
             write!(text, ", {}", line(url)).unwrap();
         }
         text.push('\n');
+    }
+    let open = run.proofs.iter().filter(|p| p.state == ProofState::Open);
+    for proof in open.filter(|_| run.state == State::Preparing) {
+        let by = match (&proof.run, &proof.build, &proof.status) {
+            (Some(id), ..) => format!("the test run {id}"),
+            (None, Some(id), _) => format!("the build {id}"),
+            (None, None, Some(context)) => format!("the commit status {}", line(context)),
+            (None, None, None) => "a build that is not asked for yet".into(),
+        };
+        writeln!(text, "  proof on {}: waits for {by}", proof.platform).unwrap();
     }
     if let Some(question) = &run.question {
         match &question.withdrawn {
@@ -269,7 +329,17 @@ pub async fn status(hub: &dyn Hub, list: &List, synced: &Synced) -> Result<Done>
                 run: Ok(run),
                 ..
             }) => {
-                let stops = stalls(&run, list);
+                // The run is shown without them where they cannot be read.
+                let waits = match waits_of(hub, &run).await {
+                    Ok(waits) => waits,
+                    Err(e) if e.is::<HubError>() => return Err(e),
+                    Err(e) => {
+                        writeln!(text, "what it waits for cannot be read: {e:#}").unwrap();
+                        unread.push(repo.clone());
+                        Waits::default()
+                    }
+                };
+                let stops = stalls(&run, &waits, list);
                 text.push_str(&describe(&run));
                 text.push_str(&render(&stops));
                 row["run"] = value;

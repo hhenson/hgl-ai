@@ -1,0 +1,140 @@
+//! What a run waits for at its proofs, reviews and blockers (hgl-ai#4352), in a document of
+//! its own, `doc.release.waits.<repo>`: the causes, each with its issue, and the landing
+//! that the next cut has to hold. The run's document says what is proven; this one keeps a
+//! restart from asking twice. No other unit reads it.
+
+use std::collections::BTreeMap;
+
+use anyhow::{Context as _, Result};
+use hgl_ai_kit::{Hub, hub::Revision, key_token};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::run::Run;
+
+const PREFIX: &str = "doc.release.waits.";
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Waits {
+    /// The run that they are of. Those of an earlier one count for nothing.
+    pub run: String,
+    /// The cut that is proven, and since when.
+    pub cut: String,
+    pub since: String,
+    /// The landing that closed an issue of this run: the cut is there or later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    pub causes: Vec<Cause>,
+    /// How many issues each cause has had, by its key.
+    pub filed: BTreeMap<String, u64>,
+    pub notes: Vec<Note>,
+}
+
+/// One thing that is missing, which a change or an answer of the agents mends.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Cause {
+    /// `proof:PLATFORM`, `review:COMMIT` or `issue:NUMBER`.
+    pub key: String,
+    pub step: String,
+    pub what: String,
+    /// The issue that asks for it, or that is itself the blocker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<u64>,
+    /// The issue to file, as it was first asked: asking again is then the same write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<Asked>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<Ended>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Asked {
+    pub key: String,
+    pub title: String,
+    pub body: String,
+}
+
+/// The issue of a cause holds nothing up any more.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Ended {
+    pub at: String,
+    pub how: How,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum How {
+    Closed,
+    /// Its label was taken off.
+    Unlabelled,
+    /// It is not in the forge's answer, and no event has said why yet.
+    Gone,
+}
+
+/// What only a person can put right, such as a setting.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Note {
+    pub step: String,
+    pub reason: String,
+}
+
+impl Waits {
+    /// Take up another cut. The issues that are open stay asked for.
+    pub fn take_up(&mut self, cut: &str, now: &str) {
+        if self.cut != cut {
+            (self.cut, self.since) = (cut.into(), now.into());
+            self.notes.clear();
+        }
+    }
+}
+
+/// The document as it was read, for its next write.
+pub struct Held {
+    pub waits: Waits,
+    saved: Option<(Waits, Revision)>,
+    key: String,
+}
+
+fn key(repo: &str) -> Result<String> {
+    Ok(format!(
+        "{PREFIX}{}",
+        key_token(repo).map_err(anyhow::Error::msg)?
+    ))
+}
+
+/// What the run waits for. One that has none yet, or an earlier run's, is empty.
+pub async fn of(hub: &dyn Hub, run: &Run) -> Result<Held> {
+    let key = key(&run.repo)?;
+    let saved = match hub.doc_get(&key).await? {
+        None => None,
+        Some(doc) => {
+            let waits: Waits = serde_json::from_value(doc.value)
+                .with_context(|| format!("{key} cannot be read"))?;
+            Some((waits, doc.revision))
+        }
+    };
+    let own = saved.as_ref().filter(|(waits, _)| waits.run == run.id);
+    let waits = own
+        .map(|(waits, _)| waits.clone())
+        .unwrap_or_else(|| Waits {
+            run: run.id.clone(),
+            ..Waits::default()
+        });
+    Ok(Held { waits, saved, key })
+}
+
+impl Held {
+    /// Write what has changed, over the revision that was read.
+    pub async fn save(&mut self, hub: &dyn Hub) -> Result<()> {
+        let revision = match &self.saved {
+            Some((saved, _)) if *saved == self.waits => return Ok(()),
+            Some((_, revision)) => {
+                hub.doc_update(&self.key, json!(self.waits), *revision)
+                    .await?
+            }
+            None => hub.doc_create(&self.key, json!(self.waits)).await?,
+        };
+        self.saved = Some((self.waits.clone(), revision));
+        Ok(())
+    }
+}
