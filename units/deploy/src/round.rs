@@ -599,9 +599,9 @@ impl Deployer<'_, '_> {
         }
         if self.record.at_rest()
             && (self.ended || !self.record.journal.taken(id))
-            && self.superseded().await?
+            && let Some(why) = self.superseded().await?
         {
-            tracing::warn!(named = id, "an order from before a later one");
+            tracing::warn!(named = id, "does not begin the order: {why}");
             return Ok(());
         }
         if let Err(why) = f.signed.verify(&op.host, keys) {
@@ -760,30 +760,38 @@ impl Deployer<'_, '_> {
         self.reconcile(true).await
     }
 
-    /// A later order was taken since, and this unit never began this one: the set was
-    /// restored. The next round of the service drops it.
-    async fn superseded(&self) -> Result<bool> {
+    /// Why this unit does not begin the order now. A later one was taken since: the set was
+    /// restored, and the next round of the service drops it. Or a report that could show a
+    /// later one cannot be read: the next pass looks again.
+    async fn superseded(&self) -> Result<Option<String>> {
+        let later = || Ok(Some("a later one was taken since".into()));
         let id = self.flight.id();
         let sequence = crate::prune::sequence(id);
         let own = self.store.host.newest().max(self.record.newest());
         if sequence.is_some_and(|n| n < own) {
-            return Ok(true);
+            return later();
         }
         // An ended one is only given up here, whatever the other hosts have had.
         if self.ended {
-            return Ok(false);
+            return Ok(None);
         }
         if self.plan.old_flight.as_deref() == Some(id) {
-            return Ok(true);
+            return later();
         }
         // An order from elsewhere has the place of the set's newest one. An older service
         // leaves none.
         let place = sequence.unwrap_or(self.plan.orders);
-        // The service rolls nothing while a report is unreadable, so that one is left out.
-        let hosts = self.proof.hosts().await?;
-        let others = hosts.values().filter_map(|h| h.as_ref().ok());
-        let newest = others.map(crate::Host::newest).max().unwrap_or_default();
-        Ok(place != 0 && place < newest.max(own))
+        let mut newest = own;
+        for (name, host) in self.proof.hosts().await? {
+            match host {
+                Ok(host) => newest = newest.max(host.newest()),
+                Err(e) => return Ok(Some(format!("cannot read the report of {name}: {e}"))),
+            }
+        }
+        if place != 0 && place < newest {
+            return later();
+        }
+        Ok(None)
     }
 
     /// The agent has done nothing for this order, and has nothing else under way.

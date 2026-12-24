@@ -322,12 +322,24 @@ async fn a_host_that_returns_to_a_restored_set_does_not_begin_its_ended_order() 
     let h = f.hub("deploy");
     let (_, rev) = Plan::load(h).await.unwrap();
     first.save(h, rev).await.unwrap();
+    // Only the other host's report shows the later order, and at first nobody can read it.
+    let report = h.doc_get(OTHER).await.unwrap().unwrap().value;
+    edit(&f, OTHER, |v| v["updated_at"] = json!("unreadable")).await;
+    let p = f.tick().await;
+    assert_eq!(p.flight.as_ref().unwrap().id(), id);
+    let why = p.blocked.as_ref().unwrap();
+    assert!(why.contains("unreadable host reports for other"), "{why}");
     let local = Fake::new(false);
-    f.apply(&first, &local).await.unwrap();
-    assert!(local.calls.lock().unwrap().is_empty());
-    let r = unit(&f).await;
-    assert_eq!((&r["state"], &r["build"]), (&json!("idle"), &json!(BASE)));
-    assert!(r["completed"].is_null());
+    for readable in [false, true] {
+        if readable {
+            edit(&f, OTHER, |v| *v = report.clone()).await;
+        }
+        f.apply(&p, &local).await.unwrap();
+        assert!(local.calls.lock().unwrap().is_empty(), "{readable}");
+        let r = unit(&f).await;
+        assert_eq!((&r["state"], &r["build"]), (&json!("idle"), &json!(BASE)));
+        assert!(r["completed"].is_null() && r["order"].is_null());
+    }
     let p = f.tick().await;
     assert!(p.flight.is_none() && p.asks.is_empty());
     assert_eq!(p.closed[0].id, request);
