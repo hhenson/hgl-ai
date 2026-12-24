@@ -64,14 +64,15 @@ what the wake was published for, where a plain watch can still be behind it.
   hold nothing up.
 - It waits or gives an error, and never what it had before. After an error call it again: also
   where the hub is written to faster than it is read.
-- With nothing written to the bucket it costs one question about its state. Else it costs four
-  calls and reads what was written under the prefix since the call before.
+- With nothing written to the bucket it costs one question about its state. Else it costs five
+  calls, and one or two more where the bucket is written to meanwhile, and reads what was
+  written under the prefix since the call before.
 - It reads all again where it cannot show that it goes on in the same bucket: one made again or
   put back from an older copy, a key purged by hand, and where the last document that it was
   given is deleted, or written more often between two calls than the bucket keeps revisions.
 - Not seen: one revision taken out by hand with an older one of its key kept, where something
-  else was written to the bucket before the next call. No unit may do it. The next write of that
-  document mends it.
+  else was written to the bucket during the call before or since. No unit may do it. The next
+  write of that document mends it.
 - The answer is a map by name that later calls do not change. The same `Arc` as in the last
   answer is a document not written since, so `Arc::ptr_eq` shows what need not be parsed again.
   After all was read again each is a new one.
