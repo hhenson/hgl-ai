@@ -21,8 +21,12 @@ fn drive(recipe: &str, script: &str) -> (tempfile::TempDir, crate::build::Summar
     let program = root.join("pack/tests/check");
     std::fs::write(&program, script).unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Outside of the workspaces, for a script that tells its attempts apart.
+    let mark = path("mark");
+    let mut launcher = Launcher::recorded(root.join("records"), crate::cap::Method::Rlimit);
+    launcher.marks.push(root.join("mark"));
     let exec = Local {
-        launcher: Launcher::recorded(root.join("records"), crate::cap::Method::Rlimit),
+        launcher,
         input_root: root.clone(),
         inputs: Default::default(),
         sdk: Default::default(),
@@ -34,6 +38,7 @@ fn drive(recipe: &str, script: &str) -> (tempfile::TempDir, crate::build::Summar
         times: 1,
         keep_going: true,
         log_dir: root,
+        env: vec![("MARK".into(), mark)],
         ..Default::default()
     };
     let done = crate::driver::drive_at_width::<1>(
@@ -56,7 +61,7 @@ fn a_report_of_a_prerequisite_does_not_judge_the_first_attempt() {
     let fail = "<testsuite><testcase name=\"x\"><failure/></testcase></testsuite>";
     let pass = "<testsuite><testcase name=\"x\"/></testsuite>";
     // What each step does, the result, and the artifacts of the first attempt.
-    let cases: [(&str, &str, StepStatus, &[&str]); 12] = [
+    let cases: [(&str, &str, StepStatus, &[&str]); 13] = [
         (":", ":", Pass, &["note.txt"]),
         (
             ":",
@@ -90,6 +95,13 @@ fn a_report_of_a_prerequisite_does_not_judge_the_first_attempt() {
             "chmod 700 sub",
             NotRun,
             &["note.txt"],
+        ),
+        // What the step writes in the same directory is its own.
+        (
+            "mkdir sub; mv report.xml sub; chmod 0 sub",
+            "chmod 700 sub; rm sub/report.xml; echo \"$fail\" >sub/own.xml",
+            Fail,
+            &["note.txt", "own.xml"],
         ),
         // One file with two names, of which one is no report.
         ("ln -f report.xml note.txt", ":", Pass, &["note.txt"]),
@@ -144,5 +156,39 @@ fn a_report_of_a_prerequisite_does_not_judge_the_first_attempt() {
                 .collect();
             assert_eq!(kept, artifacts, "{case}: {judged:?}");
         }
+    }
+}
+
+/// The pass is of the prerequisite, from a directory that was closed before the retry.
+#[test]
+fn a_report_moved_out_of_a_closed_directory_clears_no_failure() {
+    for parser in ["junit", "catch2"] {
+        let recipe = format!(
+            "repo='fixture'\n[[step]]\nname='seed'\nrun='tests/check seed'\n\
+             [[step]]\nname='judged'\nrun='tests/check judged'\nneeds=['step:seed']\n\
+             parser='{parser}'\nartifacts=['*.xml', 'sub/*.xml']\n"
+        );
+        let script = r#"#!/bin/sh
+set -eu
+if test "$1" = seed; then
+  mkdir sub
+  echo '<testsuite><testcase name="x"/></testsuite>' >sub/old.xml
+  chmod 0 sub
+  exit
+fi
+chmod 700 sub
+if mkdir "$MARK/first" 2>/dev/null; then
+  rm sub/old.xml
+  echo '<testsuite><testcase name="x"><failure/></testcase></testsuite>' >result.xml
+else
+  mv sub/old.xml result.xml
+fi
+"#;
+        let (_dir, summary) = drive(&recipe, script);
+        let judged = &summary.steps[1];
+        assert_eq!(judged.exit, Some(0), "{judged:?}");
+        assert!(judged.first_attempt.is_some(), "{judged:?}");
+        assert_eq!(judged.status, StepStatus::NotRun, "{judged:?}");
+        assert!(!judged.flaky && judged.artifacts.is_empty(), "{judged:?}");
     }
 }

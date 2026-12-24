@@ -225,9 +225,6 @@ pub type FileVersion = (u64, u64, u64, i64, i64);
 #[derive(Default)]
 pub struct ArtifactVersions {
     pub files: std::collections::BTreeMap<FileVersion, Seen>,
-    /// Directories that could not be listed before the attempt. Nothing shows whether
-    /// it wrote a report that is in one later.
-    pub unlisted: std::collections::BTreeSet<PathBuf>,
 }
 
 impl ArtifactVersions {
@@ -247,6 +244,8 @@ pub struct Seen {
     /// Of the bytes copied, if they were. A program can write other bytes of
     /// one length and put the time back, so the version alone proves nothing.
     pub digest: Option<[u8; 32]>,
+    /// The bytes were compared after the attempt, by one of the names, and are the same.
+    pub unchanged: bool,
 }
 
 /// What becomes of the names of a [`Seen`] file that are no reports.

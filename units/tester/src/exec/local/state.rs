@@ -3,7 +3,7 @@
 //! with the changes its declared prerequisites made. A step that is not
 //! declared as a prerequisite, and an earlier attempt, leave nothing behind.
 use crate::{
-    exec::{Cancel, StepSpec, Workspace},
+    exec::{Cancel, FileVersion, StepSpec, Workspace},
     lane::cleanup,
 };
 use std::{
@@ -89,6 +89,22 @@ impl States {
             .unwrap()
             .insert(step.name.clone(), (root, tree));
         Ok(own)
+    }
+
+    /// Every file that the attempt in the workspace `ws` found there, with its version.
+    pub fn files(&self, ws: &Workspace) -> Vec<(PathBuf, FileVersion)> {
+        let started = self.started.lock().unwrap();
+        let own = |(root, _): &&(PathBuf, Tree)| root.join("pack") == Path::new(&ws.src);
+        let Some((root, tree)) = started.values().find(own) else {
+            return Vec::new();
+        };
+        let files = tree.iter().filter_map(|(path, entry)| match entry.kind {
+            Kind::File { id, len, mtime, .. } => {
+                Some((root.join(path), (id.0, id.1, len, mtime.0, mtime.1)))
+            }
+            _ => None,
+        });
+        files.collect()
     }
 
     /// Make the new workspace `root` and list what is in it.
