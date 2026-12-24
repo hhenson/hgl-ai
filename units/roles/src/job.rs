@@ -337,7 +337,7 @@ impl Job {
         Ok(j)
     }
     /// Whether the seat is a control seat with a turn from its own inbox.
-    fn from_inbox(&self) -> bool {
+    fn in_own_inbox(&self) -> bool {
         let name = self.seat["name"].as_str();
         self.seat["kind"] == "control"
             && name.is_some_and(|s| matches(s, r"^[a-z0-9][a-z0-9_-]{0,31}$"))
@@ -347,7 +347,7 @@ impl Job {
     /// no binding of a number.
     fn take_seat(&mut self, v: &Value) -> Result<()> {
         ensure!(
-            self.from_inbox() && v["topic"].is_null() && self.binding.number == 0,
+            self.in_own_inbox() && v["topic"].is_null() && self.binding.number == 0,
             "expected the control seat's own turn, without a topic"
         );
         self.binding.number = crate::distil::NUMBER;
@@ -360,7 +360,7 @@ impl Job {
         let seat = &topic["seat"];
         let name = &self.seat["name"];
         ensure!(
-            self.from_inbox()
+            self.in_own_inbox()
                 && seat["kind"] == "topic"
                 && seat["name"] == *name
                 && seat["repo"]
