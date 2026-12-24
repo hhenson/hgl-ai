@@ -496,7 +496,7 @@ impl Bridge {
         };
         let mut late = tokio::select! {
             biased;
-            Some(done) = stops.recv() => return stopped(done).await,
+            Some(done) = stops.recv() => return self.stopped(&mut requests, done).await,
             late = start => late?,
         };
         let mut beat = clock.now() + chrono::Duration::seconds(30);
@@ -515,7 +515,7 @@ impl Bridge {
                     // A stop: what this bridge holds goes back to the hub.
                     Some(done) = stops.recv() => {
                         self.give_back().await;
-                        stopped(done).await?;
+                        self.stopped(&mut requests, done).await?;
                     }
                     () = clock.until(beat) => {
                         beat = clock.now() + chrono::Duration::seconds(30);
@@ -616,14 +616,23 @@ impl Bridge {
     }
 }
 
-/// Say that the loop has done what a stop asks of it, and wait for the service
-/// to end its task: an end of the loop itself is the service's failure.
-async fn stopped(done: oneshot::Sender<()>) -> Result<()> {
-    let _ = done.send(());
-    std::future::pending().await
-}
-
 impl Bridge {
+    /// Say that the loop has done what a stop asks of it, and wait for the service
+    /// to end its task: an end of the loop itself is the service's failure. The
+    /// service waits for each request that it is at, so none may wait for this loop
+    /// any more: without its reply it is answered by what the hub shows.
+    async fn stopped(
+        &mut self,
+        requests: &mut mpsc::Receiver<RunRequest>,
+        done: oneshot::Sender<()>,
+    ) -> Result<()> {
+        requests.close();
+        while requests.recv().await.is_some() {}
+        self.binds.clear();
+        let _ = done.send(());
+        std::future::pending().await
+    }
+
     /// Bound what the queued notes hold in memory.
     fn trim(&mut self) {
         let window = self.state.tuning.held_notes;
