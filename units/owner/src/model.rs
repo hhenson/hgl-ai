@@ -470,7 +470,7 @@ pub struct Change {
 
 impl Change {
     /// `27 Nov 14:05, by command: <what> (fleet.open_prs.demo, revision 45)`
-    fn shown(&self) -> String {
+    pub fn shown(&self) -> String {
         let mut s = format!("{}, by {}: {}", short(&self.at), self.by, self.what);
         let repo = self.repo.as_deref().unwrap_or_default();
         let number = self.issue.or(self.pr).map(|n| format!("#{n}"));

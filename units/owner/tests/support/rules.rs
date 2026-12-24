@@ -1,5 +1,7 @@
 //! The gate and the rules: a change goes out on the value that the card showed.
 
+use std::collections::HashMap;
+
 use futures::StreamExt as _;
 use hgl_ai_kit::{Message, clock::utc_stamp};
 
@@ -89,14 +91,23 @@ impl Gate {
         self.fleet.set_rules(rules).await;
     }
 
-    /// Unit rules answers from here on, also what waits.
+    /// Unit rules answers from here on, also what waits. It answers an id once: the hub gives a
+    /// request that is settled to it again, and then its receipt says what was done.
     fn rules(&self) {
         let hub = self.fleet.bus.connect("rules");
         tokio::spawn(async move {
             let mut asked = hub.requests("rules").await.unwrap();
+            let mut receipts = HashMap::<String, Reply>::new();
             while let Some(Ok(d)) = asked.next().await {
                 let m = d.message.clone().unwrap();
-                let reply = answer(&hub, &m).await;
+                let reply = match receipts.get(&m.env.id) {
+                    Some(reply) => reply.clone().repeated(),
+                    None => answer(&hub, &m).await,
+                };
+                // As unit rules, which keeps none of a refusal.
+                if reply.state == State::Done {
+                    receipts.insert(m.env.id.clone(), reply.clone());
+                }
                 hub.answer(&m, reply.body(&m.env.id)).await.unwrap();
                 d.ack().await.unwrap();
             }

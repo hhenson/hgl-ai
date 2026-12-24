@@ -43,6 +43,7 @@ impl Job {
             turn,
             request,
             delivered: false,
+            ready: false,
         }
     }
 

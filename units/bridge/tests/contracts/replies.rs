@@ -656,6 +656,33 @@ async fn a_seats_own_test_of_a_gate_build_ends_its_wait() {
     }
 }
 
+/// The builder copies the asker's parts whole. A field of a later kit is no part of a
+/// seat's identity, so the record still names the seat that asked.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_new_field_in_the_target_of_a_record_leaves_no_wait_pending() {
+    let mut h = H::new(json!([])).await;
+    let to = json!({"kind":"topic","name":"desk","repo":"demo","issue":12});
+    let row = build_row("ask-a", BUILDS[0], "build");
+    let bridge = h.p.connect(&h.p.identity("bridge"));
+    let own = json!({"seat":desk(),"asks":[],"topics":[to]});
+    bridge.doc_create(SEAT, own).await.unwrap();
+    let topic = json!({"seat":to,"repo":"demo","issue":12,"bindings":[],"turns":[],"asks":[row]});
+    bridge.doc_create(TOPIC, topic).await.unwrap();
+    let note = builder_wrote(&h.p, &to, "ask-a", &row, "pass").await;
+    amend(&h, "builder", &build_doc(BUILDS[0]), |record| {
+        record["notify_parts"]["later"] = json!("field");
+    })
+    .await;
+    let running = h.start().await;
+    let place = reply_to(&h, &to, "builder", "built", "note.build", "ask-a", &note).await;
+    h.ack(&place).await;
+    assert_eq!(ids(&h.doc(TOPIC).await), json!([]));
+    assert_eq!(h.roles.runs().len(), 1);
+    running.stop().await.unwrap();
+    h.check();
+}
+
 /// The notes of the turns that started, in their order.
 fn started(h: &H) -> Vec<String> {
     let events = h.events("evt.bridge.turn").into_iter();

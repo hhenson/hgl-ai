@@ -384,6 +384,7 @@ impl Order<'_> {
             turn,
             request,
             delivered: false,
+            ready: false,
         }))
     }
 }
@@ -484,6 +485,9 @@ pub(super) async fn begin(
         let Some(reply) = replies::admit(bus, (&doc.name, &doc.value), parent, msg).await? else {
             return Ok(Begun::Not);
         };
+        if job.ready && !replies::makes_ready(msg, reply.as_ref()) {
+            return Ok(Begun::Not);
+        }
         found = reply;
     }
     let mut next = doc.value.clone();
@@ -2247,6 +2251,7 @@ mod tests {
         }));
         let job = Job {
             delivered: false,
+            ready: false,
             id: "20261218T000000Z-one-impl-1".into(),
             turn: json!({"id":"20261218T000000Z-one-impl-1","binding":1,"started_at":"20261218T000000Z",
                 "notes":[],"end_id":"t1-end","task":{"repo":"demo","issue":12},

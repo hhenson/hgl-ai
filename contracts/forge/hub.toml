@@ -6,11 +6,11 @@ identity = "forge"
 
 # Page 3, "Who may ask what". A bridge asks for any of its roles. The grant is of the
 # subject, whatever the version: which op a sender may ask is the adaptor's check
-# (req.forge.write.v2).
+# (req.forge.write.v3).
 [[request]]
 name = "req.forge.write"
 senders = ["bridge", "release", "owner", "operator"]
-note = "From owner the adaptor takes a new issue without `ready`, `priority` or a label that lowers the risk, a comment, and `priority` set or taken off. Only the operator sets or removes a dependency (v2). The adaptor checks the proved sender before it looks up a key or writes."
+note = "From owner the adaptor takes a new issue without `ready`, `priority` or a label that lowers the risk, a comment, and `priority` set or taken off. Only the operator sets or removes a dependency (v2). Only the operator, and a bridge for its triage role, closes an issue (v3). The adaptor checks the proved sender before it looks up a key or writes."
 
 [[request]]
 name = "req.forge.refresh-risk"

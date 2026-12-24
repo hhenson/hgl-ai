@@ -13,6 +13,7 @@ pub mod release;
 pub mod schema;
 pub mod service;
 pub mod settings;
+pub mod since;
 pub mod store;
 pub mod terminal;
 pub mod text;
