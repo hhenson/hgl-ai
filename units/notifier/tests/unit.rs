@@ -454,8 +454,7 @@ async fn each_stop_of_a_release_is_told_once() {
     let sent = fleet.attempts.recv().await.unwrap();
     assert_eq!(
         sent.title,
-        "hgraph: the release run stopped: PyPI did not answer until the limit; to go on: \
-         hgl-ai release again hgraph"
+        "hgraph: release stopped: PyPI did not answer until the limit; hgl-ai release again hgraph"
     );
     assert_eq!(sent.priority, Priority::Urgent);
     let first = "01JFX456400000000000000001";
@@ -508,7 +507,7 @@ async fn a_stop_without_a_command_says_what_to_put_right() {
     fleet.stopped(&stop("run-without-a-version-or-a-command"));
     assert_eq!(
         fleet.attempts.recv().await.unwrap().title,
-        "hgraph_spec: the release run stopped: The repository has no label release-blocker."
+        "hgraph_spec: release stopped: The repository has no label release-blocker."
     );
 }
 
@@ -520,9 +519,9 @@ async fn a_long_reason_of_a_stop_is_cut_and_its_command_is_whole() {
     fleet.stopped(&event);
     let title = fleet.attempts.recv().await.unwrap().title;
     assert_eq!(title.chars().count(), 200, "{title}");
-    let start = "hgraph: the sync with GitHub stopped: GitHub's main of hgraph is at ";
+    let start = "hgraph: sync stopped: GitHub's main of hgraph is at ";
     assert!(title.starts_with(start), "{title}");
-    let end = "…; to go on: hgl-ai release sync hgraph";
+    let end = "…; hgl-ai release sync hgraph";
     assert!(title.ends_with(end), "{title}");
     // Masked, on one line, and a field's name at the end of the reason masks no command.
     let path = ["", "home", "someone", "key"].join("/");
@@ -531,22 +530,23 @@ async fn a_long_reason_of_a_stop_is_cut_and_its_command_is_whole() {
     fleet.stopped(&event);
     assert_eq!(
         fleet.attempts.recv().await.unwrap().title,
-        "hgraph: the sync with GitHub stopped: It cannot read [redacted] with token:; \
-         to go on: hgl-ai release sync hgraph"
+        "hgraph: sync stopped: It cannot read [redacted] with token:; hgl-ai release sync hgraph"
     );
 }
 
 /// A part of a command is never shown.
 #[tokio::test]
 async fn a_stop_in_a_short_title_has_its_whole_command_or_none() {
-    let head = "hgraph: the sync with GitHub stopped";
-    let whole = format!("{head}; to go on: hgl-ai release sync hgraph");
+    let head = "hgraph: sync stopped";
+    let whole = format!("{head}; hgl-ai release sync hgraph");
     let least = whole.chars().count();
-    let without = format!("{head}: GitHub's hgraph has no main, and t…");
+    let some = format!("{head}: GitHub'…; hgl-ai release sync hgraph");
+    let without = "hgraph: sync stopped: GitHub's hgraph has no m…".to_owned();
     for (chars, title) in [
+        (least + 10, some),
         (least, whole),
         (least - 1, without),
-        (20, "hgraph: the sync wi…".into()),
+        (20, head.into()),
     ] {
         let mut fleet = Fleet::new(&[]).await;
         let mut settings = settings();

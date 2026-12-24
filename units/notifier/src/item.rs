@@ -336,21 +336,21 @@ fn title(msg: &Message, max: usize) -> String {
 
 /// What stopped, why, and the command that goes on. Where that is too long the reason is
 /// cut. A part of a command is none, so one that does not fit even without the reason is
-/// left out.
+/// left out. No word here is there for style alone: it would take that room.
 fn stopped(on: &str, body: &Value, max: usize) -> String {
     let text = |field: &str| body[field].as_str().unwrap_or_default();
     let count = |s: &str| s.chars().count();
     let what = match text("what") {
-        "sync" => "sync with GitHub",
-        _ => "release run",
+        "sync" => "sync",
+        _ => "release",
     };
-    let head = shown(&format!("{on}: the {what} stopped"), max);
+    let head = shown(&format!("{on}: {what} stopped"), max);
     let left = max - count(&head);
     // Each part is masked by itself, so that no part's mask takes in the next.
     let command = shown(text("command"), usize::MAX);
     let mut end = String::new();
     if !command.is_empty() {
-        end = format!("; to go on: {command}");
+        end = format!("; {command}");
     }
     if count(&end) > left {
         end.clear();
