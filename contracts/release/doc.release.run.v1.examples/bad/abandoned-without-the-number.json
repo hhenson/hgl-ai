@@ -1,0 +1,10 @@
+{
+  "repo": "hgraph",
+  "id": "tick-release-prepare-1766500000000000000-g3-12",
+  "state": "abandoned",
+  "started_at": "20261224T050000Z",
+  "version": "0.9.42",
+  "commit": "89abcdef0123456789abcdef0123456789abcdef",
+  "ended_at": "20261224T110000Z",
+  "reason": "The workflow failed after the tag."
+}
