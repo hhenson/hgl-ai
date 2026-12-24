@@ -274,6 +274,11 @@
             }
           ]
         },
+        "life": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Added (hgl-ai#4464): the life of the task that the turn is of, by the place in EVT of the event that opened its issue again (the coordinator's). The task is `target`'s, or for a control seat `topic.seat`'s. Roles gives it to `hgl-ai tree make` as `life` (cmd.tree.make.v1) in every turn that takes the tree, a reviewer's at a head too. Absent: the task's first life. Not `binding.number`, which each worker counts for itself."
+        },
         "notes": {
           "type": "array",
           "items": {
@@ -737,7 +742,7 @@
         "binding",
         "target"
       ],
-      "description": "The turn request: v2 Job (crates/bridge/src/turn.rs), less its in-process handles. Added: `binding`, as v2 Job.seat and Job.binding_idx resolve it; `role`; `rules`; `override`. Left out: `stop`, `stop_control`, `soft_limit_replies` (the control exchange below), `slot`, `tick_notes` and `resolved_receipts`. Added (#2445): the seat by its parts, the worker's binding, the handoff record in force, for a new session the task's text and the earlier notes, a probe's answer to expect, an owed round end, and a control seat's topic and open topics. Gone with the reviewer's copy: `copies` and `tree_gone`. Added (hgl-ai#3953), for the deputy: `owner_thread` and `since`. Added (hgl-ai#3983): `ways`.",
+      "description": "The turn request: v2 Job (crates/bridge/src/turn.rs), less its in-process handles. Added: `binding`, as v2 Job.seat and Job.binding_idx resolve it; `role`; `rules`; `override`. Left out: `stop`, `stop_control`, `soft_limit_replies` (the control exchange below), `slot`, `tick_notes` and `resolved_receipts`. Added (#2445): the seat by its parts, the worker's binding, the handoff record in force, for a new session the task's text and the earlier notes, a probe's answer to expect, an owed round end, and a control seat's topic and open topics. Gone with the reviewer's copy: `copies` and `tree_gone`. Added (hgl-ai#3953), for the deputy: `owner_thread` and `since`. Added (hgl-ai#3983): `ways`. Added (hgl-ai#4464): `life`.",
       "oneOf": [
         {
           "required": [
