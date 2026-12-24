@@ -5,8 +5,7 @@ use crate::lane::Prepared;
 
 const COMPILER: &str = "hgl-compiler";
 /// Passes only with the compiler that the case needs.
-const RUN: &str =
-    r#"test "$(git --git-dir="$HGL_AI_GIT_COMPILER" show pinned:version)" = "$(cat cases/needs)""#;
+const RUN: &str = r#"test "$(git --git-dir="$HGL_AI_GIT_COMPILER" show pinned:version)" = "$(cat cases/needs)" && echo built"#;
 
 struct Pins {
     place: tempfile::TempDir,
@@ -25,7 +24,7 @@ fn pin(name: &str, repo: &str, rev: &str) -> String {
 fn recipe(pins: &str) -> String {
     format!(
         "repo='{STD}'\nunit='repository'\nenv={{MODE='main'}}\n{pins}\
-         [[step]]\nname='cases'\nneeds=['git:compiler']\nrun='''{RUN}'''\n"
+         [[step]]\nname='pins'\nneeds=['git:compiler']\nrun='''{RUN}'''\n"
     )
 }
 
@@ -127,7 +126,7 @@ impl Pins {
     fn log(&self, row: &Value) -> Option<String> {
         let id = field(row, "id").unwrap();
         let dir = self.site.worker.lane.log_dir(id).unwrap();
-        fs::read_to_string(dir.join("pins.log")).ok()
+        fs::read_to_string(dir.join(crate::lane::pins::LOG)).ok()
     }
 }
 
@@ -142,6 +141,9 @@ async fn a_raised_pin_is_built_with_the_case_that_needs_it() {
         repo.log(&row).unwrap(),
         format!("compiler ({COMPILER}): main has {old}, this build uses {new}\n")
     );
+    // The step has the name of the other log, and keeps its own.
+    let dir = repo.site.worker.lane.log_dir(FIRST).unwrap();
+    assert_eq!(fs::read_to_string(dir.join("pins.log")).unwrap(), "built\n");
     // The record names the recipe that ran, which is the one that lands.
     let landed = recipe(&pin("compiler", COMPILER, new));
     let landed = crate::Recipe::parse(&landed).unwrap();
@@ -223,6 +225,45 @@ async fn a_failed_fetch_is_not_told_as_a_pin_that_has_not_landed() {
     assert_eq!(row["status"], "not-run", "{row}");
     let why = format!("Git dependency compiler: cannot fetch main of {COMPILER}");
     assert_eq!(row["reason"], why);
+}
+
+/// The other repository hangs: Git waits for its HEAD, which nobody writes.
+#[tokio::test]
+async fn a_cancel_ends_the_fetch_of_a_pinned_repository() {
+    let repo = Pins::new().await;
+    let dir = |name: &str| {
+        let dir = repo.place.path().canonicalize().unwrap().join(name);
+        fs::create_dir(&dir).unwrap();
+        dir
+    };
+    let (mirror, hung) = (dir("mirror"), dir("hung"));
+    git(&mirror, &["init", "-q", "--bare"]);
+    for name in ["objects", "refs"] {
+        fs::create_dir(hung.join(name)).unwrap();
+    }
+    let head = hung.join("HEAD");
+    let made = std::process::Command::new("mkfifo").arg(&head).status();
+    assert!(made.unwrap().success());
+    let refspec = "+refs/heads/main:refs/heads/main";
+    let args = ["fetch", "--quiet", "--", hung.to_str().unwrap(), refspec];
+    let exec = repo.site.worker.lane.exec.clone();
+    let cancel = Cancel::default();
+    let open = || fs::File::options().read(true).write(true).open(&head);
+    let fetched = std::thread::scope(|s| {
+        let fetch = s.spawn(|| {
+            let fetched = exec.git_until(mirror.to_str().unwrap(), &args, &cancel);
+            // A fetch that never read it must not leave the test waiting.
+            (fetched, open())
+        });
+        // Opens once Git reads it.
+        let write = fs::File::options().write(true).open(&head).unwrap();
+        cancel.cancel();
+        // Only now can a fetch that nobody ended go on, and say that this is no repository.
+        drop(write);
+        fetch.join().unwrap().0
+    });
+    let stopped = crate::exec::HostError::Failed("Git stopped".into());
+    assert_eq!(fetched.err(), Some(stopped));
 }
 
 #[tokio::test]

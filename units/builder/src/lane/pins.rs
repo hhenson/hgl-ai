@@ -8,8 +8,9 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 
-/// In the build's log directory: each pin that is not main's.
-pub(crate) const LOG: &str = "pins.log";
+/// In the build's log directory: each pin that is not main's. No step has this name, and
+/// the log of each ends in `.log`.
+pub(crate) const LOG: &str = "@pins.txt";
 const MAIN: &str = "refs/heads/main";
 
 /// A pin with another `rev` in the commit than on main.
@@ -84,30 +85,32 @@ impl Lane {
                 })
             };
             let refspec = format!("+{MAIN}:{MAIN}");
-            for args in [
-                &["init", "--quiet", "--bare", "--template="][..],
-                &[
-                    "fetch",
-                    "--quiet",
-                    "--no-tags",
-                    "--no-write-fetch-head",
-                    "--no-recurse-submodules",
-                    "--",
-                    url,
-                    &refspec,
-                ],
-            ] {
-                ensure!(!cancel.is_cancelled(), "ended");
-                if !git(args)?.ok {
-                    // Git's own message can hold the URL.
-                    let why = format!(
-                        "Git dependency {}: cannot fetch main of {}",
-                        pin.name, pin.repo
-                    );
-                    return Err(HostFault(why).into());
-                }
-            }
+            let fetch = [
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--no-recurse-submodules",
+                "--",
+                url,
+                &refspec,
+            ];
+            let made = git(&["init", "--quiet", "--bare", "--template="])?.ok;
             ensure!(!cancel.is_cancelled(), "ended");
+            // All of main's history can take long, so a cancel ends it.
+            let fetched = self.exec.git_until(&mirror, &fetch, cancel);
+            ensure!(!cancel.is_cancelled(), "ended");
+            if !made || !fetched.as_ref().is_ok_and(|out| out.ok) {
+                // Git's own message can hold the URL.
+                let why = fetched.err().map(|e| format!(": {e:?}"));
+                return Err(HostFault(format!(
+                    "Git dependency {}: cannot fetch main of {}{}",
+                    pin.name,
+                    pin.repo,
+                    why.unwrap_or_default()
+                ))
+                .into());
+            }
             // A commit of another branch did not come with main. Each command ends with 1
             // for its "no", and with another code for a fault.
             let commit = format!("{}^{{commit}}", pin.used);

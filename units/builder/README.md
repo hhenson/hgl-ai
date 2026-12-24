@@ -54,7 +54,7 @@ the key and never its value.
 | `reread` | `30s` | 1 s to 1 h | between two reads of this table |
 | `kept_retry` | `30s` | 1 s to 1 h | between two tries to free a checkout that a remote command may still write |
 | `owner_retry` | `30s` | 1 s to 1 h | between two tries to take a queued build, or to state what it waits for, after the hub did not answer |
-| `fetch_main` | `10m` | 10 s to 1 h | for one fetch of main, which other builds of the repository wait for; a running fetch keeps the one it started with |
+| `fetch_main` | `10m` | 10 s to 1 h | for one fetch of main, which other builds of the repository wait for, and of main of a pinned repository; a running fetch keeps the one it started with |
 | `remote_grace` | `10s` | 6 s to 20 s | between TERM and KILL for what a remote command left; a running command keeps the one it started with |
 | `step_output` | `5s` | 1 s to 60 s | for the rest of a remote step's output once its session has ended; an error about a missing cap result names it if it ran out |
 | `cap_grace` | `25s` | 21 s to 5 min | for a former builder's cap to end its command after a TERM, at a start |
@@ -534,7 +534,8 @@ raise a pin together with the cases that need it.
 - **It has landed:** where the `rev` is not main's, the commit must be in the history of
   `main` of the pinned repository, else the build ends as not run and names both. An
   older commit is allowed, for a revert. `iterate` and `custom` builds do not check it.
-- **Log:** `pins.log` names each pin that is not main's, with both commits.
+- **Log:** `@pins.txt` among the build's logs names each pin that is not main's, with both
+  commits. No step's log can have that name.
 - **SDK:** the installer pins stay those of the activated recipe (Grants).
 - A reviewed plan takes no pin from the commit. Ready keys from before this rule
   (`ready.v3`) answer no gate.
