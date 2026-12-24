@@ -68,6 +68,40 @@ async fn the_33rd_ended_wait_drops_the_oldest_receipt() {
     h.check();
 }
 
+/// Two requests with a field that no contract bounds: each fits a message of the
+/// hub, and both together no document.
+#[tokio::test(start_paused = true)]
+async fn large_cancellations_leave_a_small_document_and_are_still_known() {
+    let mut h = H::new(json!([])).await;
+    waits(&h, 2).await;
+    let mut running = h.start().await;
+    let mut ids = Vec::new();
+    for ask in ["ask-0", "ask-1"] {
+        let mut body = cancel(ask, "desk");
+        body["later"] = json!("x".repeat(600_000));
+        let id = h.p.ask("bridge", "run", body).unwrap();
+        running.wait(|s| s.answered.contains(&id)).await;
+        let reply = h.p.reply(&id).unwrap().body;
+        assert_eq!(reply["state"], "done", "{reply}");
+        ids.push(id);
+    }
+    assert_receipts(&h, &ids).await;
+    let record = h.record().await;
+    assert_eq!(record["asks"], json!([]));
+    let written = h.p.hub.writes();
+    let seat = written.iter().filter(|w| w.name == SEAT);
+    let most = seat.map(|w| w.value.to_string().len()).max().unwrap();
+    assert!(most < 10_000, "{most}");
+    for id in &ids {
+        let reply = again(&h, &mut running, id).await;
+        assert_eq!(reply["state"], "done", "{reply}");
+        assert_eq!(reply["repeated"], true, "{reply}");
+    }
+    assert_eq!(h.record().await, record);
+    running.stop().await.unwrap();
+    h.check();
+}
+
 /// The seat's lease is written again at each beat, after the figures are read.
 async fn beat(h: &H) {
     let leases = |hub: &MemoryHub| hub.writes().iter().filter(|w| w.name == SEAT).count();
