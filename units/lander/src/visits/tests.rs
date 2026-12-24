@@ -188,7 +188,7 @@ async fn of_unreadable_visits_the_rows_that_read_stay_and_the_others_are_noted_a
     let raw = doc.value.clone();
     lander.doc_update(name, doc.value, doc.revision).await?;
 
-    let mut visits = Visits::load(lander.clone(), "demo").await?;
+    let visits = Visits::load(lander.clone(), "demo").await?;
     assert!(visits.mended().unwrap().1.contains("1 rows stay"));
     let kept = lander.doc_keys("doc.lander.unread.visits.demo.").await?;
     assert_eq!(kept.len(), 1);
