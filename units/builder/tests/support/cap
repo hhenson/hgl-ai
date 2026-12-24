@@ -16,7 +16,13 @@ stopped() {
 # the clone, and a checkout's runs in a worktree of it. An SDK installer's start
 # two levels below the directory that names it (hgl-ai#3810).
 for dir in . ../.. "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; do
-  if [ -f "$dir/real-cap" ]; then exec "$(cat "$dir/real-cap")" cap "$@"; fi
+  if [ -f "$dir/real-cap" ]; then
+    real=$(cat "$dir/real-cap")
+    # From here on a TERM ends this shell. One from before was only noted.
+    trap - TERM
+    [ -z "$stop" ] || stopped
+    exec "$real" cap "$@"
+  fi
 done
 # Exercise actual children in the integration tier. The cap boundary supplies
 # the command result as cmd.cap.run would.
