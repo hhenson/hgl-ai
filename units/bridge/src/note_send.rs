@@ -2,7 +2,12 @@
 //! through the same authorization, stamping and ask journal.
 use super::*;
 use futures::stream::FuturesUnordered;
-use std::{future::Future, pin::Pin};
+use sha2::{Digest, Sha256};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -22,6 +27,10 @@ pub(super) struct Handler {
     pub turn: String,
     /// The command's turn, which its warnings name.
     pub job: String,
+    /// What the answer is about, where the turn was given a contract read.
+    pub read: Option<kit::About>,
+    /// Its answer went out, or may have.
+    answered: AtomicBool,
     warning: Arc<Mutex<Option<String>>>,
     said: Mutex<Said>,
 }
@@ -154,6 +163,11 @@ fn check_proposal(name: &str, role: &str, task: (&str, u64), body: &mut Value) -
     Ok(())
 }
 
+/// The two words that answer a contract read.
+fn is_answer(kind: &str) -> bool {
+    matches!(kind, "evt.roles.done" | "evt.roles.blocked")
+}
+
 /// Whether the error of a write leaves open that the hub made it.
 fn perhaps_written(error: &anyhow::Error) -> bool {
     matches!(
@@ -176,6 +190,8 @@ impl Handler {
             doc,
             turn,
             job,
+            read: None,
+            answered: AtomicBool::new(false),
             warning,
             said: Default::default(),
         }
@@ -241,6 +257,12 @@ impl Handler {
             return self.read(read).await;
         }
         if let Some(send) = request.get("send") {
+            // Roles checks the model's answer and its checkout first, and gives it with
+            // the turn's result.
+            ensure!(
+                self.read.is_none() || !is_answer(send["kind"].as_str().unwrap_or_default()),
+                "the answer to a contract read goes out with the turn's result"
+            );
             return self.send(send).await;
         }
         // Legacy drafts carry role notes (report/distil), which require a
@@ -277,11 +299,57 @@ impl Handler {
         seat::stamp(draft, &self.cfg.name, &self.cfg.role, self.login().as_ref())
     }
 
+    /// Whether `message` is the done of a contract read whose turn did not end clean.
+    pub fn unfinished(&self, message: &Value, outcome: &str) -> bool {
+        self.read.is_some() && message["kind"] == "evt.roles.done" && outcome != "clean"
+    }
+
+    /// Bind a designer's done or blocked to the contract read that the turn was given:
+    /// the bridge fills what it is about, and refuses any other request, pull request or
+    /// head. True: this is that read's answer. Without a read it may name no step and no
+    /// ask, by which the coordinator would match it.
+    fn answers(&self, kind: &str, about: &mut kit::About) -> Result<bool> {
+        if self.cfg.role != "designer" || !is_answer(kind) {
+            return Ok(false);
+        }
+        let Some(read) = &self.read else {
+            ensure!(
+                about.step.is_none() && about.ask.is_none(),
+                "this turn was given no contract read to answer"
+            );
+            return Ok(false);
+        };
+        let (stated, given) = (json!(&*about), json!(read));
+        let mut stated = stated.as_object().into_iter().flatten();
+        ensure!(
+            stated.all(|(key, value)| given.get(key) == Some(value)),
+            "the answer is about another request than this turn's"
+        );
+        *about = read.clone();
+        Ok(true)
+    }
+
+    /// The document `value` still shows the turn that took the read in, under the
+    /// binding that it runs with.
+    fn holds_read(&self, read: &kit::About, value: &Value) -> bool {
+        let (turn, ours) = (&value["turn"], &self.cfg.binding);
+        turn["notes"][0].as_str() == read.ask.as_deref()
+            && turn["binding"] == ours["number"]
+            && bindings::in_force(value)
+                .is_some_and(|b| b["number"] == ours["number"] && b["host"] == ours["host"])
+    }
+
     /// Once a bind has written a turn over, nothing it says goes out.
     async fn publish(&self, draft: Draft, to: Option<kit::hub::Seat>) -> Result<()> {
         let _turn = if seat::is_bound(&self.cfg.name) {
             let doc = self.bus.record(&self.doc).await?;
             self.may_send(&doc.value["turn"])?;
+            if let Some(read) = self.read.as_ref().filter(|_| is_answer(&draft.kind)) {
+                ensure!(
+                    self.holds_read(read, &doc.value),
+                    "the contract read is not this turn's"
+                );
+            }
             Some(doc)
         } else {
             None
@@ -291,6 +359,23 @@ impl Handler {
             None => self.bus.hub.publish(draft).await?,
         };
         Ok(())
+    }
+
+    /// Publish the one answer to the turn's contract read. Where the hub's
+    /// acknowledgement is lost it goes again under its id, which is stored once.
+    async fn answer(&self, draft: Draft) -> Result<()> {
+        ensure!(
+            !self.answered.swap(true, Ordering::Relaxed),
+            "the contract read has its answer"
+        );
+        let id = draft.id.clone().context("an answer needs an id")?;
+        match self.publish(draft.clone(), None).await {
+            Err(error) if perhaps_written(&error) => self
+                .publish(draft, None)
+                .await
+                .map_err(|_| requests::Unknown(id).into()),
+            sent => sent,
+        }
     }
 
     /// A worker speaks of its own task only, and from its own tree.
@@ -439,6 +524,7 @@ impl Handler {
             ensure!(body.is_object(), "invalid body");
             self.check_worker(&seat, kind, message.get("tree"), &mut about, &mut body)?;
         }
+        let answer = self.answers(kind, &mut about)?;
         if kind == "evt.roles.done" && !worker {
             ensure!(
                 body.get("for").is_none() && body.get("ask").is_none(),
@@ -505,6 +591,8 @@ impl Handler {
         let once = stable.is_some();
         let id = match &made {
             Some(made) => made.id.clone(),
+            // The turn has one answer, so that a second try stores no other.
+            None if answer => format!("answer-{:x}", Sha256::digest(&self.turn)),
             None => stable.unwrap_or_else(new_id),
         };
         let ask = match kind {
@@ -643,7 +731,11 @@ impl Handler {
             if once && self.bus.hub.fetch(&id).await?.is_some() {
                 return Ok(json!({"id":id}));
             }
-            self.publish(draft, to).await?;
+            if answer {
+                self.answer(draft).await?;
+            } else {
+                self.publish(draft, to).await?;
+            }
             if let Some(made) = &made {
                 // The hub stores nothing under an id that another message took meanwhile.
                 ensure!(made.sent(&self.bus).await?, "the Ready is not on the hub");
@@ -1425,6 +1517,162 @@ mod relay_tests {
         assert_eq!(event.body["model"], handler.cfg.binding["model"]);
         let errors = p.contracts.check("evt.roles.signoff.v2", &event.to_json());
         assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    const READ_TOPIC: &str = "topic.designer.demo.12";
+
+    /// A designer's topic whose turn took the coordinator's request for a contract read,
+    /// and what its answer is about.
+    async fn reader() -> (Player, Handler, Value) {
+        let (p, mut handler) = bound_relay().await;
+        let about = json!({"repo":"demo","issue":12,"pr":40,"head":"1".repeat(40),
+            "step":"read-41-7-demo-12","ask":"note-read-41-7-demo-12"});
+        handler.cfg.name = READ_TOPIC.into();
+        handler.cfg.role = "designer".into();
+        handler.read = Some(serde_json::from_value(about.clone()).unwrap());
+        let key = seat::document(READ_TOPIC);
+        let value = json!({"seat":handler.cfg.seat(),"repo":"demo","issue":12,
+            "bindings":[{"number":1,"host":kit::testing::player::PLAYED_HOST}],
+            "turn":{"id":BOUND_TURN,"end_id":"t1-end","notes":[about["ask"]],"prepared":{},
+                "started_at":"20261219T120000Z","binding":1}});
+        handler.bus.hub.doc_create(&key, value).await.unwrap();
+        handler.doc.lock().await.name = key;
+        (p, handler, about)
+    }
+
+    fn answer(kind: &str, about: &Value) -> Value {
+        json!({"kind":kind,"about":about,"body":{"text":"Read whole."}})
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_answer_to_a_contract_read_is_bound_to_the_request_of_its_turn() {
+        for (kind, v) in [("evt.roles.done", 2), ("evt.roles.blocked", 1)] {
+            let (mut p, handler, about) = reader().await;
+            for (key, value) in [
+                ("repo", json!("other")),
+                ("issue", json!(13)),
+                ("pr", json!(41)),
+                ("head", json!("2".repeat(40))),
+                ("step", json!("read-40-7-demo-12")),
+                ("ask", json!("note-read-40-7-demo-12")),
+                ("note", json!("note-read-41-7-demo-12")),
+            ] {
+                let mut other = about.clone();
+                other[key] = value;
+                let refused = handler.send(&answer(kind, &other)).await.unwrap_err();
+                let why = "the answer is about another request than this turn's";
+                assert_eq!(refused.to_string(), why, "{kind} {key}");
+            }
+            // The run itself has no way past the checks that roles makes at its end.
+            let relayed = json!({"token":"t","send":answer(kind, &about)});
+            let refused = handler.handle(&relayed).await.unwrap_err();
+            let why = "the answer to a contract read goes out with the turn's result";
+            assert_eq!(refused.to_string(), why);
+            assert!(p.hub.stored().is_empty());
+
+            // What it leaves out, the bridge fills.
+            let sent = handler.send(&answer(kind, &json!({}))).await.unwrap();
+            let id = sent["id"].as_str().unwrap();
+            let event = handler.bus.hub.fetch(id).await.unwrap().unwrap();
+            assert_eq!((event.env.kind.as_str(), event.env.v), (kind, v));
+            assert_eq!(json!(event.env.about), about);
+            assert_eq!(event.env.role.as_deref(), Some("designer"));
+            assert_eq!(json!(event.env.from_seat()), handler.cfg.seat());
+            assert_eq!(event.body, json!({"text":"Read whole."}));
+            for again in ["evt.roles.done", "evt.roles.blocked"] {
+                let refused = handler.send(&answer(again, &about)).await.unwrap_err();
+                assert_eq!(refused.to_string(), "the contract read has its answer");
+            }
+            assert_eq!(p.hub.stored().len(), 1);
+            let errors = p.check_published(&UnitToml::load(Path::new("unit.toml")).unwrap());
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_contract_read_is_no_helpers_completion_and_no_sign_off() {
+        let (p, handler, about) = reader().await;
+        let mut helper = answer("evt.roles.done", &about);
+        helper["body"]["for"] = json!("debug");
+        helper["body"]["ask"] = about["ask"].clone();
+        let refused = handler.send(&helper).await.unwrap_err();
+        assert_eq!(refused.to_string(), "worker completion");
+        let refused = handler.send(&answer("evt.roles.signoff", &about)).await;
+        let refused = refused.unwrap_err().to_string();
+        assert_eq!(refused, "a designer may not send evt.roles.signoff");
+        assert!(p.hub.stored().is_empty());
+        let done = answer("evt.roles.done", &about);
+        assert!(handler.unfinished(&done, "failed") && !handler.unfinished(&done, "clean"));
+        assert!(!handler.unfinished(&answer("evt.roles.blocked", &about), "failed"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_designers_other_turn_names_no_step_and_no_ask() {
+        let (p, mut handler, about) = reader().await;
+        handler.read = None;
+        for kind in ["evt.roles.done", "evt.roles.blocked"] {
+            for key in ["step", "ask"] {
+                let mut named = json!({"repo":"demo","issue":12});
+                named[key] = about[key].clone();
+                let refused = handler.send(&answer(kind, &named)).await.unwrap_err();
+                let why = "this turn was given no contract read to answer";
+                assert_eq!(refused.to_string(), why, "{kind} {key}");
+            }
+        }
+        assert!(p.hub.stored().is_empty());
+        // A done that answers nothing goes out as it did.
+        let done = answer("evt.roles.done", &json!({"repo":"demo","issue":12}));
+        handler.send(&done).await.unwrap();
+        assert_eq!(p.hub.stored().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_contract_read_is_answered_only_under_the_binding_that_took_it() {
+        type Change = fn(&mut Value);
+        let changes: [(&str, Change); 3] = [
+            ("rebound", |doc| {
+                let host = doc["bindings"][0]["host"].clone();
+                let bindings = doc["bindings"].as_array_mut().unwrap();
+                bindings.push(json!({"number":2,"host":host}));
+            }),
+            ("another note", |doc| {
+                doc["turn"]["notes"] = json!(["note-read-50-7-demo-12"])
+            }),
+            ("another turn", |doc| {
+                doc["turn"]["id"] = json!("20261219T130000Z-one-designer-demo-12-1")
+            }),
+        ];
+        for (what, change) in changes {
+            let (p, handler, about) = reader().await;
+            let key = seat::document(READ_TOPIC);
+            let live = handler.bus.hub.doc_get(&key).await.unwrap().unwrap();
+            let mut next = live.value;
+            change(&mut next);
+            let hub = &handler.bus.hub;
+            hub.doc_update(&key, next, live.revision).await.unwrap();
+            let sent = handler.send(&answer("evt.roles.done", &about)).await;
+            assert!(sent.is_err(), "{what}");
+            assert!(p.hub.stored().is_empty(), "{what}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_whose_acknowledgement_is_lost_is_stored_once() {
+        let (p, handler, about) = reader().await;
+        let done = answer("evt.roles.done", &about);
+        p.hub.cut("evt.roles.done", 0);
+        let sent = handler.send(&done).await.unwrap();
+        assert_eq!(p.hub.stored().len(), 1);
+        // The hub had it after all, and the turn sends it again.
+        handler.answered.store(false, Ordering::Relaxed);
+        assert_eq!(handler.send(&done).await.unwrap(), sent);
+        assert_eq!(p.hub.stored().len(), 1);
+        // Neither try is confirmed: the outcome is unknown, not refused.
+        let (p, handler, about) = reader().await;
+        p.hub.cut("evt.roles.done", 0);
+        p.hub.cut("evt.roles.done", 0);
+        let lost = handler.send(&answer("evt.roles.done", &about)).await;
+        assert!(lost.unwrap_err().is::<requests::Unknown>());
     }
 
     /// Usage puts a run's cost on the turn that the bridge names, never on one

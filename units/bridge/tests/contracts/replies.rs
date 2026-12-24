@@ -312,6 +312,67 @@ async fn only_the_proven_reply_of_a_wait_ends_it_once() {
     h.check();
 }
 
+/// Two units are built at one commit, so the summaries differ in the ID alone. A build
+/// whose record is of another unit, or is not there yet, ends no wait, and its note is
+/// kept: once the record proves it, the same note ends the wait. One is a Ready that
+/// failed, which no test record follows.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_build_ends_its_wait_once_its_record_is_of_the_unit_asked_for() {
+    let mut h = H::new(json!([])).await;
+    let a = build_row("ask-a", BUILDS[0], "build");
+    let mut b = build_row("ask-b", BUILDS[1], "release");
+    b["purpose"] = json!("ready");
+    waiting(&h, json!([a, b, held()])).await;
+    let first = builder_wrote(&h.p, &desk(), "ask-a", &a, "pass").await;
+    amend(&h, "builder", &build_doc(BUILDS[0]), |build| {
+        build["unit"] = json!("other")
+    })
+    .await;
+    let mut second = first.clone();
+    second["id"] = json!(BUILDS[1]);
+    second["status"] = json!("fail");
+    second["steps"][0]["status"] = json!("fail");
+    let running = h.start().await;
+    h.state("waiting", None).await;
+    let of_a = reply(&h, "builder", "of-a", "note.build", "ask-a", &first).await;
+    let of_b = reply(&h, "builder", "of-b", "note.build", "ask-b", &second).await;
+    // Both are here, and a beat has looked at them again.
+    h.p.hub
+        .until(|hub| {
+            let events = messages(hub, "evt.bridge.note");
+            ["of-a", "of-b"]
+                .iter()
+                .all(|id| events.iter().any(|e| e.body["note"] == *id))
+        })
+        .await;
+    let seen = h.p.hub.writes().len();
+    h.p.clock.advance(chrono::Duration::seconds(31));
+    h.p.hub.until(|hub| hub.writes().len() > seen).await;
+    assert!(!taken(&h, &of_a) && !taken(&h, &of_b));
+    assert_eq!(
+        ids(&h.record().await),
+        json!(["ask-a", "ask-b", "ask-held"])
+    );
+    assert!(h.roles.runs().is_empty());
+
+    let wrote = builder_wrote(&h.p, &desk(), "ask-b", &b, "fail").await;
+    assert_eq!(wrote, second);
+    h.p.clock.advance(chrono::Duration::seconds(31));
+    h.ack(&of_b).await;
+    assert!(!taken(&h, &of_a));
+    amend(&h, "builder", &build_doc(BUILDS[0]), |build| {
+        build["unit"] = json!("demo")
+    })
+    .await;
+    h.p.clock.advance(chrono::Duration::seconds(31));
+    h.ack(&of_a).await;
+    assert_eq!(ids(&h.record().await), json!(["ask-held"]));
+    assert_eq!(h.roles.runs().len(), 2);
+    running.stop().await.unwrap();
+    h.check();
+}
+
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_delayed_note_of_a_replaced_build_leaves_the_wait_for_its_successor() {

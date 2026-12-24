@@ -389,8 +389,8 @@ read, and every write is guarded by its revision.
   wait for a build or test run, a worker's, a topic's or the control seat's,
   holds it from all work. A topic's record written here is read, not the
   watch's copy; a control document being written holds every tree a pass.
-  An architect's sign-off reads the same tree as a review, under the same claim
-  of roles, so each waits, with its note unspent, while the other runs, and
+  An architect's sign-off and a designer's contract read use the same tree as a
+  review, under the same claim of roles, so each waits, with its note unspent, while the other runs, and
   starts at its end. It waits as a worker's note does, but for the waits of its
   own seat and topic, which have their own rules. A topic's close holds the tree
   while it runs, and waits for none: one that ends busy runs again. Other turns
@@ -421,6 +421,12 @@ read, and every write is guarded by its revision.
   topic's binding still names. It asks for runs of its own task only.
   Its sign-off is of its own task and is stamped as the control seat's, which
   the sign-off names as its reviewer (#3383).
+  A contract read is the coordinator's `note.assign` to the designer's topic, whose
+  ID is `note-` and its step (#2691). Its done or blocked goes out with the turn's
+  result, once, under the binding that took the note. The bridge fills `about` (task,
+  pull request, head, step, and the note as `ask`) and refuses any other. A done of a
+  turn that did not end clean is not sent. In any other turn a designer's done or
+  blocked names no step and no ask.
   Without a last turn the clearing drops the ending note. A topic's close
   that ended busy or was cut short runs again under the seat's lease, unless
   the seat or the topic is held; the topic takes no other note until it
@@ -687,8 +693,9 @@ shell or a scripted adaptor (hgl-ai#3362). The live hub test is there too.
 A reply is from the builder's or the tester's identity in the contracts' hub
 files (singleton or per host; a host must own the work that it states), is
 addressed to the exact seat, and agrees with the request and with the builder's
-or the tester's record of the work. A reply that the bridge cannot prove stays
-queued and the wait stays.
+or the tester's record of the work. The build's record has to be of the unit and
+purpose of the request, which a `note.build` does not state (#2691). A reply that
+the bridge cannot prove stays queued and the wait stays.
 
 An ask's row keeps `expected` (`build`, `release` or `custom`), `for` and
 `of_build`; roles does not see them. A successful build that awaits tests keeps

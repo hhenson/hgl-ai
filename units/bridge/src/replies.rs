@@ -680,6 +680,14 @@ fn frozen(event: &Value, request: &Value, build: &Value) -> bool {
             .all(|of| event["purpose"] == of["purpose"])
 }
 
+/// Whether `build` is of the target that `request` names. A `note.build` states no unit
+/// and no purpose, so only the record can show another one at the same head.
+fn on_target(build: &Value, request: &Value) -> bool {
+    ["repo", "head", "purpose", "unit", "platform", "arch"]
+        .iter()
+        .all(|key| request.get(*key).is_none_or(|asked| build[*key] == *asked))
+}
+
 /// The original record of the work that `ask` waits for: of its reference, or
 /// for an older row the one that the reply names.
 async fn origin(
@@ -774,10 +782,11 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
         let Some(first) = origin(bus, BUILDS, value, ask, build_id).await? else {
             return Ok(None);
         };
-        if !succeeds(bus, BUILDS, &first, &build).await? {
+        let request = first["asked"]["request"]["body"].clone();
+        if !succeeds(bus, BUILDS, &first, &build).await? || !on_target(&build, &request) {
             return Ok(None);
         }
-        (first["asked"]["request"]["body"].clone(), build_id)
+        (request, build_id)
     };
     // The selector agrees everywhere that names it, absence included.
     let selector = build["asked"]["request"]["body"].get("for");

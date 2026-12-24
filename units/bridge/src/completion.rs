@@ -44,6 +44,7 @@ impl Job {
             request,
             delivered: false,
             ready: false,
+            read: None,
         }
     }
 
