@@ -48,7 +48,7 @@ impl Queue {
     /// Take an unsent item in, once, and wake the sender.
     pub fn add(&self, item: &Item, now: Time) {
         self.entries().entry(item.name()).or_insert_with(|| Entry {
-            seq: item.source.as_ref().map_or(0, |s| s.seq),
+            seq: item.source.as_ref().and_then(|s| s.seq).unwrap_or(0),
             next_at: item.next_at.unwrap_or(now),
             tried: 0,
             title: item.title.clone(),

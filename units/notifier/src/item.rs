@@ -29,7 +29,8 @@ pub enum ItemState {
 pub struct Source {
     pub kind: String,
     pub id: String,
-    pub seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -76,7 +77,7 @@ impl Item {
             source: Some(Source {
                 kind: msg.env.kind.clone(),
                 id: msg.env.id.clone(),
-                seq: msg.place.seq,
+                seq: Some(msg.place.seq),
             }),
             state: ItemState::Unsent,
             channel: None,
