@@ -209,14 +209,17 @@ pub struct Message {
     /// The owner's, and all of the terminal: where they were said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<Via>,
-    /// This one and the three below are kept as they are: nothing here writes them yet
-    /// (hgl-ai#3958).
+    /// A seat's: the records that it rests on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<Link>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unknown: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asks_back: bool,
+    /// A seat's: it is for the thread alone, and the owner gets no word of it elsewhere.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub thread_only: bool,
+    /// A seat's: the model that said it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Pasted text was left out of it.
@@ -408,7 +411,7 @@ pub struct Thread {
     /// The repositories that the thread is about, sorted ([`Thread::find_projects`]).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub projects: BTreeSet<String>,
-    /// The owner's choice of a model, kept as it is (hgl-ai#3958).
+    /// The owner's choice of a model for the thread, a row of the deputy's menu.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// The day whose words of the terminal this conversation holds.
@@ -444,7 +447,8 @@ pub struct Limits {
     /// The decisions and the changes a record keeps, of each those written last.
     pub decisions: usize,
     pub changes: usize,
-    /// A message body, the context or the question in a record, at most (bytes).
+    /// A message body, a message's links, the context or the question in a record, each at
+    /// most (bytes).
     pub text: usize,
     /// A record's size at most, encoded: well inside the bucket's value limit.
     pub record: usize,
@@ -459,7 +463,7 @@ const LINE_MAX: usize = 1024;
 /// What a record leaves out, to be kept whole beside it.
 #[derive(Debug, Default, PartialEq)]
 pub struct Left {
-    /// Messages whose text the record shortens, whole.
+    /// Messages whose text or links the record shortens, whole.
     pub cut: Vec<Message>,
     /// Messages that the record no longer holds, as it held them, by their number.
     pub dropped: Vec<(u64, Message)>,
@@ -491,6 +495,20 @@ pub fn shorten_with(s: &mut String, max: usize, marker: &str) -> bool {
     s.truncate(end);
     s.push_str(marker);
     true
+}
+
+/// The first of `links` that are at most `max` bytes, encoded; whether some went.
+fn fewer(links: &mut Vec<Link>, max: usize) -> bool {
+    // The brackets, less the comma that the last one lacks.
+    let mut size = 1;
+    let fit = links.iter().take_while(|link| {
+        size += serde_json::to_vec(link).map_or(max, |v| v.len()) + 1;
+        size <= max
+    });
+    let fit = fit.count();
+    let cut = fit < links.len();
+    links.truncate(fit);
+    cut
 }
 
 /// `s`, or at most `max` bytes of it marked as shortened.
@@ -527,7 +545,7 @@ impl Thread {
         }
         for m in &mut self.messages {
             let whole = m.clone();
-            if shorten(&mut m.body, limits.text) {
+            if shorten(&mut m.body, limits.text) | fewer(&mut m.links, limits.text) {
                 cut = true;
                 left.cut.push(whole);
             }
