@@ -4,8 +4,8 @@ use super::{
     *,
 };
 use crate::exec::{
-    ArtifactTarget, Checkout, Collected, Executor, HostError, Out, Prep, Probe, StepRun, StepSpec,
-    Workspace,
+    ArtifactTarget, CargoPaths, Checkout, Collected, Executor, HostError, Out, Prep, Probe,
+    StepRun, StepSpec, Workspace,
 };
 use crate::integration::LinkedFixture;
 use std::{fs, path::Path};
@@ -180,6 +180,124 @@ async fn a_handover_ends_while_a_build_waits_for_a_queued_fresh_build() {
     let follower = site.saved(SECOND).await;
     assert_eq!(follower["status"], "pass", "{follower}");
     assert_eq!(follower["reused"]["from"], THIRD);
+}
+
+/// hgl-ai#3229: a handover through `builder serve`, both on one root. The outgoing one
+/// has the root to the end of its last step, and an admission beside it counts that step.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_handover_through_serve_keeps_one_root_and_one_ledger() {
+    use std::io::{BufRead, Write};
+    const MIB: u64 = 1 << 20;
+    const CONTROL: &str = "doc.builder.control.host-a";
+    let dir = tempfile::tempdir().unwrap();
+    // Open for both ends, so that a step left by a failed test comes to its end.
+    let [_up, mut go] = ["up", "go"].map(|name| {
+        let path = dir.path().join(name);
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        let both = fs::File::options().read(true).write(true).open(path);
+        both.unwrap()
+    });
+    // Only the first build's step waits.
+    let recipe = format!(
+        "[[step]]\nname='lint'\n\
+         run='if mkdir {0}/held; then echo up > {0}/up; read -r _ < {0}/go; fi'\n",
+        dir.path().display()
+    );
+    let mut site = Site::with(&recipe, |r| {
+        r.step_reserve_gib = Some(0);
+        r.step_unmeasured_gib = Some(1);
+    })
+    .await;
+    // With an identity of its host a builder shows when it stops taking requests.
+    site.memory = MemoryHub::scripted().0;
+    site.memory.rights(&crate::rights(true));
+    site.h = Arc::new(site.memory.connect("builder.host-a"));
+    let h = site.h.as_ref();
+    let serve = || {
+        let cfg = site.fixture.lane.cfg.clone();
+        crate::cli::administer(site.h.clone(), cfg, "serve", &[])
+    };
+    let reserved = |row: &Value| {
+        assert_eq!(row["status"], "pass", "{row}");
+        let steps = row["steps"].as_array().unwrap();
+        let lint = steps.iter().find(|s| s["name"] == "lint").unwrap();
+        lint["reserved_bytes"].clone()
+    };
+
+    h.doc_create(&key(FIRST), site.ask(FIRST)).await.unwrap();
+    let up = dir.path().join("up");
+    let up = tokio::task::spawn_blocking(move || {
+        let mut line = String::new();
+        let mut up = std::io::BufReader::new(fs::File::open(up).unwrap());
+        up.read_line(&mut line).unwrap();
+        line
+    });
+    let mut outgoing = std::pin::pin!(serve());
+    tokio::select! {
+        ended = &mut outgoing => panic!("{:?}", ended.err()),
+        row = site.ended(FIRST) => panic!("{row}"),
+        line = up => assert_eq!(line.unwrap(), "up\n"),
+    }
+
+    let handover = json!({"state":"handover"});
+    owner::replace(h, CONTROL, handover.clone()).await.unwrap();
+    let mut signs = h.doc_watch("doc.builder.sign.host-a").await.unwrap();
+    let withdrawn =
+        async { while signs.next().await.unwrap().unwrap().value["holds_secs"] != 0 {} };
+    tokio::select! {
+        ended = &mut outgoing => panic!("{:?}", ended.err()),
+        () = withdrawn => {}
+    }
+    let mut second = site.ask(SECOND);
+    second["replaces"] = FIRST.into();
+    h.doc_create(&key(SECOND), second).await.unwrap();
+
+    // The successor comes too early. It takes neither the lane nor the handover.
+    let owner = owner::owner_doc("host-a");
+    let before = h.doc_get(&owner).await.unwrap().unwrap().revision;
+    let refused = serve().await.err().unwrap();
+    assert_eq!(refused.to_string(), "already serving");
+    assert_eq!(h.doc_get(&owner).await.unwrap().unwrap().revision, before);
+    let control = h.doc_get(CONTROL).await.unwrap().unwrap();
+    assert_eq!(control.value, handover);
+    assert_eq!(site.saved(FIRST).await["status"], "running");
+
+    // The pool of another lane on that root. It gives all of its memory only to a step
+    // that is alone.
+    let pool = site.worker.lane.pool().unwrap().clone();
+    let mut incoming = tokio::task::spawn_blocking(move || {
+        let wait = crate::exec::ResourceWait::unbounded("the test", &Cancel::default());
+        let (_, all) = pool.figures();
+        let admitted = pool.build().provision(all, &wait, &mut |_| ());
+        admitted.map(drop)
+    });
+    let pool = site.worker.lane.pool().unwrap();
+    tokio::select! {
+        ended = &mut outgoing => panic!("{:?}", ended.err()),
+        early = &mut incoming => panic!("not held back by the running step: {early:?}"),
+        () = pool.blocked.notified() => {}
+    }
+
+    go.write_all(b"go\n").unwrap();
+    outgoing.await.unwrap();
+    incoming.await.unwrap().unwrap();
+    assert_eq!(reserved(&site.saved(FIRST).await), 1024 * MIB);
+    assert_eq!(site.saved(SECOND).await["status"], "queued");
+
+    let mut successor = std::pin::pin!(serve());
+    let row = tokio::select! {
+        ended = &mut successor => panic!("{:?}", ended.err()),
+        row = site.ended(SECOND) => row,
+    };
+    // As the outgoing one measured the step.
+    assert_eq!(reserved(&row), (64 + 256) * MIB, "{row}");
+    assert!(row["reused"].is_null(), "{row}");
+    let control = h.doc_get(CONTROL).await.unwrap().unwrap();
+    assert_eq!(control.value, json!({"state":"active"}));
+    owner::replace(h, CONTROL, handover).await.unwrap();
+    successor.await.unwrap();
 }
 
 /// hgl-ai#4399: a builder that starts with an empty disk knows from the hub's records what
@@ -683,6 +801,18 @@ impl Executor for Dropping {
     fn prepare(&self, c: &Checkout) -> Result<Workspace, Prep> {
         self.0.prepare(c)
     }
+    fn fetch_dependencies(
+        &self,
+        ws: &Workspace,
+        dir: &str,
+        cargo: Option<&CargoPaths>,
+        sources: &[crate::recipe::Source],
+        log_dir: &Path,
+        cancel: &Cancel,
+    ) -> Result<Vec<(String, String)>, String> {
+        self.0
+            .fetch_dependencies(ws, dir, cargo, sources, log_dir, cancel)
+    }
     fn prepare_step_dirs(&self, ws: &Workspace, indices: &[usize]) -> Result<String, HostError> {
         self.0.prepare_step_dirs(ws, indices)
     }
@@ -771,7 +901,8 @@ async fn a_record_keeps_the_failure_whose_retry_lost_the_host() {
             "{lint}"
         );
         let why = "the retry could not start: the remote dropped";
-        assert_eq!(lint["reason"], why, "{lint}");
+        // On macOS the end of the failed step's output comes first.
+        assert!(lint["reason"].as_str().unwrap().ends_with(why), "{lint}");
         site.worker.drained().await;
     }
 }
@@ -1323,6 +1454,11 @@ async fn a_held_step_starts_when_the_rules_document_changes_its_figure() {
     assert_eq!(row["in_force"], start["in_force"]);
     let why = "step_poll_ms must be from 100 to 60000, not 0";
     assert_eq!(row["refused"], json!({"rules_revision":bad,"error":why}));
+    let mut contracts = Contracts::built().unwrap();
+    for row in [&start, &row] {
+        let errors = contracts.check_value("doc.builder.resources.v1", row);
+        assert!(errors.is_empty(), "{errors:?}: {row}");
+    }
 
     // Each built-in check asks for 32 GiB. Another step holds 1 to the end of the test.
     let pool = site.worker.lane.pool().unwrap();

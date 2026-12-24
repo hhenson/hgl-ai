@@ -70,6 +70,8 @@ mod rights;
 mod units;
 #[path = "roll/versions.rs"]
 mod versions;
+#[path = "roll/ways.rs"]
+mod ways;
 
 const OLD: &str = "1111111111111111111111111111111111111111";
 const MAIN: &str = "2222222222222222222222222222222222222222";
@@ -572,6 +574,8 @@ struct Fake {
     authorised: Option<tokio::sync::Barrier>,
     stop: Option<tokio::sync::Notify>,
     busy: bool,
+    // It ends after this many more looks.
+    busy_looks: Mutex<usize>,
     unavailable: Mutex<(usize, bool)>,
     // The agent still runs the program that this helper replaced.
     replaced: bool,
@@ -583,6 +587,10 @@ struct Fake {
     halfway: bool,
     // How often the service cannot be put back.
     unsettled: Mutex<usize>,
+    // The helper gives no status before an install.
+    mute: bool,
+    // When each inspection with a deadline began, and that deadline.
+    looks: Mutex<Vec<[tokio::time::Instant; 2]>>,
     // The health command of MAIN: it was asked, and it answers.
     answer: Option<[tokio::sync::Notify; 2]>,
 }
@@ -608,12 +616,15 @@ impl Fake {
             authorised: None,
             stop: None,
             busy: false,
+            busy_looks: Mutex::new(0),
             unavailable: Mutex::new((0, false)),
             replaced: false,
             unsynced: Mutex::new(vec![]),
             killed: false,
             halfway: false,
             unsettled: Mutex::new(0),
+            mute: false,
+            looks: Mutex::new(vec![]),
             answer: None,
         }
     }
@@ -623,16 +634,22 @@ impl Fake {
 }
 #[async_trait::async_trait]
 impl Helper for Fake {
-    async fn inspect_before(&self, _: tokio::time::Instant) -> Result<Inspection> {
-        let restored = self.calls.lock().unwrap().contains(&"rollback");
+    async fn inspect_before(&self, deadline: tokio::time::Instant) -> Result<Inspection> {
+        let look = [tokio::time::Instant::now(), deadline];
+        self.looks.lock().unwrap().push(look);
+        anyhow::ensure!(!self.mute, "no status");
+        let done = |what| self.calls.lock().unwrap().contains(&what);
+        let (installed, restored) = (done("install"), done("rollback"));
         let mut probe = self.unavailable.lock().unwrap();
-        if probe.1 == restored && probe.0 > 0 {
+        // The look before an install does not count.
+        if installed && probe.1 == restored && probe.0 > 0 {
             probe.0 -= 1;
             anyhow::bail!("busy");
         }
         Ok(self.image.lock().unwrap().clone())
     }
     async fn inspect(&self) -> Result<Inspection> {
+        anyhow::ensure!(!self.mute, "no status");
         Ok(self.image.lock().unwrap().clone())
     }
     async fn check(
@@ -692,6 +709,11 @@ impl Helper for Fake {
         Ok(())
     }
     fn install_in_flight(&self) -> Result<bool> {
+        let mut looks = self.busy_looks.lock().unwrap();
+        if *looks > 0 {
+            *looks -= 1;
+            return Ok(true);
+        }
         Ok(self.busy)
     }
     fn runs_here(&self) -> bool {
@@ -1395,6 +1417,8 @@ async fn provider_waits_for_both_installed_and_kept_consumers() {
     let p = f.tick().await;
     assert!(p.flight.is_none());
     assert!(p.blocked.unwrap().contains("still consumes"));
+    let way = format!("hgl-ai deploy override roll builder@{MAIN} --reason TEXT");
+    assert_eq!(p.ways["builder"], way);
     running.stop().await.unwrap();
 }
 
@@ -2825,7 +2849,9 @@ async fn still_in_force_retires_only_the_refused_attempt() {
         f.reply(
             "tester",
             "req.tester.again",
-            Reply::refused("run is still in force"),
+            Reply::refused(format!(
+                "run is still in force: `hgl-ai test override fresh {RUN} --reason TEXT`"
+            )),
         )
     };
     let (p, retry) = tokio::join!(f.tick(), refuse());
@@ -3492,6 +3518,11 @@ async fn packed_maker_requires_a_gate_with_base_or_ready_without_base() {
 #[tokio::test(start_paused = true)]
 async fn replaced_packed_maker_retries_the_landed_ask_and_waits_for_repacking() {
     check_signed_repack(Reply::refused("build is still in force")).await;
+    // As the builder says it now.
+    let why = format!(
+        "build is still in force; `hgl-ai build override fresh {PACKAGE} --reason TEXT` replaces it"
+    );
+    check_signed_repack(Reply::refused(why)).await;
     check_signed_repack(Reply::value(json!({"id":"20261218-191002-abcdef"}))).await;
 }
 
