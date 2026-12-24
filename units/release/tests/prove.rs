@@ -1629,6 +1629,151 @@ async fn an_issue_that_is_closed_by_hand_after_findings_gets_one_more_review() {
     );
 }
 
+/// The issue is closed while its review is out, which ends that: the review is asked for again,
+/// under a new id, once `look_every` has passed. It is the same if the issue was opened again
+/// before the unit looked, if the first request had no answer yet, and if the coordinator hears
+/// of the closing later than the unit.
+#[tokio::test]
+async fn a_closing_while_the_review_is_out_asks_for_it_again() {
+    for (first, quick) in [
+        (Says::Asked, false),
+        (Says::Asked, true),
+        (Says::NotServed, false),
+        (Says::NotServed, true),
+    ] {
+        let case = Case::new().await;
+        case.bench.reviews.say(first);
+        case.by_hand(4).await;
+        case.prepare().await;
+        let old = landing(&case).await["request"]["id"].clone();
+        case.bench.clock.advance(Duration::minutes(30));
+        case.close(800).await;
+        if quick {
+            case.issue("issue-opened", 800, &[]).await;
+        }
+        case.bench.reviews.say(Says::Closed);
+        let before = case.bench.reviews.taken().len();
+        case.look().await;
+        assert_eq!(case.bench.reviews.taken().len(), before);
+        let text = case.status().await;
+        let stands = if quick {
+            "is open again"
+        } else {
+            "has to be opened again"
+        };
+        assert!(text.contains(stands), "{quick}: {text}");
+
+        if !quick {
+            // The coordinator says so itself, until it is open.
+            case.bench.clock.advance(Duration::hours(1));
+            case.look().await;
+            let text = case.status().await;
+            assert!(text.contains("is closed: open it again"), "{text}");
+            case.issue("issue-opened", 800, &[]).await;
+        }
+        case.bench.reviews.say(Says::Asked);
+        for _ in 0..3 {
+            case.bench.clock.advance(Duration::hours(1));
+            case.look().await;
+        }
+        let taken = case.bench.reviews.taken();
+        assert_eq!(taken.len(), before + 1 + usize::from(!quick), "{quick}");
+        let last = &taken.last().unwrap();
+        assert_ne!(json!(last.0), old);
+        assert_eq!(last.2.get("closing"), None);
+        assert!(case.status().await.contains("A reviewer is asked for it"));
+        case.receipt(receipt(4, 800, "clean")).await;
+        assert_eq!(states(&case.look().await)[1], "done");
+        assert_eq!(case.reviews().len(), 1);
+    }
+}
+
+/// The closing is told between the sending of the request and its answer: that answer is of a
+/// review that has ended.
+#[tokio::test]
+async fn a_closing_before_the_answer_is_kept_over_it() {
+    let case = Case::new().await;
+    case.by_hand(4).await;
+    // The issue before and after it is filed, and the request.
+    let gates = [(); 3].map(|()| case.bench.bus.gate("wrote:doc.release.landing.hgraph.4"));
+    gates[..2].iter().for_each(|gate| gate.open());
+    let unit = case.bench.preparer();
+    unit.start("hgraph", "ask-1", None).await.unwrap();
+    let close = async {
+        gates[2].reached().await;
+        let (hub, at) = (case.bench.unit(), case.time());
+        // As the service does it, beside the look.
+        hgl_ai_release::reviews::closing(&hub, "hgraph", 800, Some(&at), 100)
+            .await
+            .unwrap();
+        gates[2].open();
+    };
+    tokio::join!(unit.advance_all(), close);
+    let row = landing(&case).await;
+    assert_eq!(case.bench.reviews.taken().len(), 1);
+    assert_eq!(row["request"]["tried"]["answer"]["is"], "closed");
+    case.bench.clock.advance(Duration::hours(1));
+    case.look().await;
+    assert_eq!(case.bench.reviews.taken().len(), 2);
+}
+
+/// After findings the issue is closed by hand. The coordinator wants it open: the closing stays
+/// in each request, also in the one that is made once the issue is open again. It is the same
+/// where the coordinator takes the first one before it hears of the closing, and so ends it.
+#[tokio::test]
+async fn a_closing_after_findings_stays_in_the_request_once_the_issue_is_open_again() {
+    for late in [false, true] {
+        let case = unreviewed().await;
+        case.receipt(receipt(4, 800, "findings")).await;
+        let place = case.seq.get();
+        case.look().await;
+        case.bench.clock.advance(Duration::minutes(1));
+        case.bench
+            .reviews
+            .say(if late { Says::Asked } else { Says::Closed });
+        let at = case.time();
+        case.close(800).await;
+        case.look().await;
+        assert_eq!(case.bench.reviews.taken().len(), 2);
+        // Also without an opening it does not rest on that review.
+        case.bench.reviews.say(Says::Closed);
+        case.bench.clock.advance(Duration::hours(1));
+        case.look().await;
+        assert_eq!(case.bench.reviews.taken().len(), 3, "{late}");
+        let text = case.status().await;
+        assert!(text.contains("is closed: open it again"), "{text}");
+
+        case.issue("issue-opened", 800, &[]).await;
+        case.bench.reviews.say(Says::Asked);
+        for _ in 0..3 {
+            case.bench.clock.advance(Duration::hours(1));
+            case.look().await;
+        }
+        let taken = case.bench.reviews.taken();
+        assert_eq!(taken.len(), 4, "{late}");
+        let body = json!({
+            "base": case.first, "findings": [place], "closing": { "closed_at": at },
+        });
+        assert!(taken[1..].iter().all(|t| t.2 == body), "{taken:?}");
+    }
+}
+
+/// What a clean receipt has settled is not asked for again.
+#[tokio::test]
+async fn a_closing_after_a_clean_receipt_asks_for_nothing() {
+    let case = unreviewed().await;
+    case.receipt(receipt(4, 800, "clean")).await;
+    case.close(800).await;
+    for _ in 0..2 {
+        let run = case.look().await;
+        assert_eq!(states(&run)[1], "done");
+        case.bench.clock.advance(Duration::hours(2));
+    }
+    let row = landing(&case).await;
+    assert_eq!(row["request"]["tried"]["answer"]["is"], "asked");
+    assert_eq!(case.bench.reviews.taken().len(), 1);
+}
+
 /// Closed while no run was open, or opened again before the unit looked.
 #[tokio::test]
 async fn a_closing_is_kept_without_a_run_and_ends_with_a_reopening() {

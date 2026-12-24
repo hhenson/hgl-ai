@@ -67,6 +67,8 @@ enum Answer {
     Asked {
         decision: String,
     },
+    /// The issue was closed before the review was done, which ended it.
+    Closed,
 }
 
 /// The landing whose review is asked for.
@@ -154,6 +156,25 @@ impl Row {
         request.filter(|r| r.issue == issue && r.head == head)
     }
 
+    /// The issue was closed or opened again: the review that is out has ended. An id that has no
+    /// answer yet goes too, since the coordinator can have taken it, and then keeps its answer.
+    pub(super) fn give_up(&mut self, issue: u64, at: String) {
+        let Some(request) = self.request.as_mut().filter(|r| r.issue == issue) else {
+            return;
+        };
+        let mut own = self.verdicts.iter();
+        let came = own.any(|r| r.head == request.head && r.issue == issue && r.seq > request.after);
+        let answer = request.tried.as_ref().map(|tried| &tried.answer);
+        let out = matches!(
+            answer,
+            None | Some(Answer::None { .. } | Answer::Asked { .. })
+        );
+        if out && !came {
+            let answer = Answer::Closed;
+            request.tried = Some(Tried { at, answer });
+        }
+    }
+
     fn next(&self, came: &Came, head: &str, base: &str, of: &Follow<'_>, now: Time) -> Next {
         let closing = self.closing.as_ref().filter(|closing| {
             // One before the findings does not answer them.
@@ -193,10 +214,14 @@ impl Row {
             Answer::Asked { .. } | Answer::Refused { .. } if came.lost(last) => {
                 new(last.closing.clone())
             }
-            Answer::Asked { .. } | Answer::Refused { .. } => Next::Rest,
+            // Of a closed issue no review stays out: the coordinator had not heard of it yet.
+            Answer::Asked { .. } if self.closing.is_none() => Next::Rest,
+            Answer::Refused { .. } => Next::Rest,
             _ if now < due => Next::Wait(due),
             Answer::None { .. } => Next::Send(last.clone()),
-            Answer::NotYet { .. } => new(last.closing.clone()),
+            Answer::Asked { .. } | Answer::NotYet { .. } | Answer::Closed => {
+                new(last.closing.clone())
+            }
         }
     }
 
@@ -228,6 +253,16 @@ impl Row {
             }
             Answer::Asked { decision } => {
                 format!("A reviewer is asked for it since {at} (decision {decision})")
+            }
+            Answer::Closed => {
+                let now = match self.closing {
+                    Some(_) => "has to be opened again for it",
+                    None => "is open again",
+                };
+                format!(
+                    "The issue was closed before its review was done, and {now}. The coordinator \
+                     is asked again"
+                )
             }
         };
         format!("{gone}{said}")
@@ -400,7 +435,8 @@ pub async fn follow(hub: &dyn Hub, of: &Follow<'_>) -> Result<Followed> {
                 answer,
             };
             change(hub, key.clone(), |row| {
-                let sent = row.request.as_mut().filter(|r| r.id == request.id);
+                // The issue can have been closed meanwhile, and the request given up.
+                let sent = row.request.as_mut().filter(|r| **r == request);
                 if let Some(sent) = sent {
                     sent.tried = Some(tried);
                 }

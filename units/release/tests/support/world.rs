@@ -481,6 +481,8 @@ impl Unit for Adaptor {
 pub enum Says {
     Asked,
     NotYet,
+    /// Not yet, since the issue is closed.
+    Closed,
     Refused,
     /// It is a version that does not serve the request.
     NotServed,
@@ -533,6 +535,10 @@ impl Unit for Reviews {
                 ..Reply::accepted()
             },
             Says::NotYet => refused("no reviewer is free", true),
+            Says::Closed => refused(
+                "hgraph#800 is closed: open it again, and the review is asked for",
+                true,
+            ),
             _ => refused("the writers of the pull request are not known", false),
         };
         answers.insert(msg.env.id.clone(), answer.clone());

@@ -317,6 +317,8 @@ pub async fn asked(
 
 /// Keep that the issue of a review was closed at the forge's time `closed_at`, by the event at
 /// the place `seq`, or with no time that it was opened again. Whether it is one of a review.
+/// A closing ends the review that is out, so its request is given up in the same write: a quick
+/// closing and opening is not missed.
 pub async fn closing(
     hub: &dyn Hub,
     repo: &str,
@@ -329,10 +331,14 @@ pub async fn closing(
     };
     let key = of.value["row"].as_str().context("it names no row")?;
     let at = closed_at.map(str::to_owned);
+    let now = utc_stamp(hub.clock().now());
     change(hub, key.to_owned(), |row| {
         // The same closing told again stays at its place.
         if row.closing.as_ref().map(|c| &c.at) != at.as_ref() {
             row.closing = at.map(|at| Closing { at, seq });
+            // Also at the opening: the coordinator can have taken a request before it heard of
+            // the closing, which then ended that review too.
+            row.give_up(issue, now);
         }
     })
     .await?;
@@ -437,8 +443,10 @@ fn words(pr: u64, head: &str, body: &Value, most: usize) -> String {
         "The review of #{pr} at {head}, which has landed, has findings. The forge adaptor writes \
          the whole receipt on #{pr}.\n\nThis issue needs an author now. Land the change that \
          mends them, reviewed as any other, with this issue as its task: the two together stand \
-         for a clean receipt. Where there is nothing to mend, say why here and close this issue: \
-         the unit then asks for one more review, with these findings and the closing.\n\n\
+         for a clean receipt.\n\nWhere there is nothing to mend, say why here, take off the label \
+         that gives this issue to an author, and close it. Once `hgl-ai release status` says \
+         that it has to be opened again, open it: the unit then asks for one more review, with \
+         these findings and the closing.\n\n\
          From `{model}`:\n\n{fence}text\n{said}\n{fence}"
     )
 }

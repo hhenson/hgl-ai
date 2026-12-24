@@ -474,8 +474,9 @@ impl Preparer {
                     let body = format!(
                         "Wanted: a reviewer's clean receipt for the head of #{pr} that landed, \
                          {head}, with this issue as its task. No other receipt counts. It \
-                         counts also after this issue is closed. The unit asks the coordinator \
-                         for that review, so this issue needs no author now.\n\nWhere the \
+                         counts also after this issue is closed, but the review runs only while \
+                         it is open. The unit asks the coordinator for that review, so this \
+                         issue needs no author now.\n\nWhere the \
                          review finds something, the unit writes it here. Then this issue needs \
                          an author: land the change that mends it, reviewed as any other, with \
                          this issue as its task. The two together stand for the clean \
