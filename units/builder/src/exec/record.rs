@@ -193,16 +193,17 @@ impl Records {
 
     /// Every record as it is now, whoever holds it. Nothing is locked or changed: a lock
     /// taken here could hide the record from a builder that starts.
+    /// One that cannot be looked at is an error: it may name any place.
     pub(crate) fn seen(&self) -> io::Result<Vec<Dead>> {
         let mut seen = Vec::new();
         for nonce in self.nonces()? {
             let json = file(&self.dir, &nonce, "json");
-            if !json.exists() {
+            if !json.try_exists()? {
                 continue;
             }
             let found = self.look(nonce, None);
             // It can have been removed before it was read.
-            if found.record.is_some() || json.exists() {
+            if found.record.is_some() || json.try_exists()? {
                 seen.push(found);
             }
         }
@@ -249,7 +250,7 @@ impl Records {
             };
             let _ = std::fs::remove_file(file(&self.dir, &nonce, "part"));
             let json = file(&self.dir, &nonce, "json");
-            if !json.exists() {
+            if !json.try_exists()? {
                 // Its command never started, or was proven gone.
                 remove(&self.dir, &nonce, &lock)?;
                 continue;
@@ -602,6 +603,18 @@ mod tests {
         }
         assert!(records.dead().unwrap().is_empty());
         assert_eq!(std::fs::read_dir(records.dir()).unwrap().count(), 0);
+    }
+
+    /// hgl-ai#3219: it is there, so it is neither left out nor removed.
+    #[test]
+    fn a_record_that_cannot_be_looked_at_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = Records::new(dir.path().to_path_buf());
+        let json = dir.path().join(format!("{A}.json"));
+        std::os::unix::fs::symlink(&json, &json).unwrap();
+        assert!(records.seen().is_err());
+        assert!(records.dead().is_err());
+        assert!(json.symlink_metadata().is_ok());
     }
 
     #[test]

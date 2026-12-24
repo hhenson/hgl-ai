@@ -59,6 +59,17 @@ pub(super) fn away(h: &dyn Hub, r: &mut Value, builder: &BuilderRecord, reason: 
     not_run(h, r, reason, None);
 }
 
+/// Leave out each builder that can make no new checkout, where another one that could serve
+/// has its platform and CPU.
+fn prefer_able(rows: &mut Vec<BuilderRecord>, refusing: &BTreeSet<String>) {
+    let refuses = |row: &BuilderRecord| refusing.contains(&row.label);
+    let able: Vec<_> = rows.iter().filter(|r| !refuses(r)).cloned().collect();
+    rows.retain(|row| {
+        let equal = |r: &BuilderRecord| r.platform == row.platform && r.arch == row.arch;
+        !refuses(row) || !able.iter().any(equal)
+    });
+}
+
 /// The state that the operator gave the builder of `host`.
 pub(super) async fn control(h: &dyn Hub, host: &str) -> Result<String> {
     match h.doc_get(&format!("doc.builder.control.{host}")).await? {
@@ -343,15 +354,9 @@ impl Worker {
         if rows.is_empty() {
             return Ok(Placement::Unsupported);
         }
-        // One that can make no new checkout goes behind its equals. A release goes where
-        // its inputs are all the same.
+        // For a release the inputs come first (below).
         if b["unit"] != "release" {
-            let refuses = |row: &BuilderRecord| refusing.contains(&row.label);
-            let able: Vec<_> = rows.iter().filter(|r| !refuses(r)).cloned().collect();
-            rows.retain(|row| {
-                let equal = |r: &BuilderRecord| r.platform == row.platform && r.arch == row.arch;
-                !refuses(row) || !able.iter().any(equal)
-            });
+            prefer_able(&mut rows, &refusing);
         }
         // A peer may have seen SDK requirements we haven't fetched yet.
         // Sibling affinity alone cannot undo its election. Releases still
@@ -378,6 +383,9 @@ impl Worker {
             }
             if b["unit"] == "release" || b["purpose"] == "artifact" && pin.is_none() {
                 missing = !self.prefer_packages(b, &mut rows, &saved, &packages)?;
+            }
+            if b["unit"] == "release" && !missing {
+                prefer_able(&mut rows, &refusing);
             }
             // Keep a still-eligible owner with the best package affinity.
             // Load changes alone must not bounce an election between peers.

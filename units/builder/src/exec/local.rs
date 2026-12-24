@@ -2059,6 +2059,10 @@ cargo fetch --offline --locked --target "$host""#;
         self.launcher.unsettled()
     }
 
+    fn kept_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.launcher.kept_changes()
+    }
+
     fn keeps(&self, nonce: &str) -> Result<bool, HostError> {
         self.launcher
             .keeps(nonce)

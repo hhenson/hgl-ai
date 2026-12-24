@@ -320,6 +320,23 @@ impl Worker {
         }
     }
 
+    /// Look at once whether this host can still make a new checkout, each time a command is
+    /// kept as not proven gone, or no longer. The sign of life follows.
+    pub(super) async fn follow_kept(&self) {
+        let Some(mut kept) = self.lane.exec.kept_changes() else {
+            return std::future::pending().await;
+        };
+        loop {
+            let lane = self.lane.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || lane.look_new()).await {
+                tracing::warn!(%error, "cannot look whether a new checkout can be made");
+            }
+            if kept.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+        }
+    }
+
     async fn free_kept_build(&self, h: &dyn Hub, id: &str) -> Result<bool> {
         if !self.free_owned(id).await? {
             return Ok(false);
@@ -511,6 +528,7 @@ impl Worker {
                 () = waits => unreachable!("the waits are read for ever"),
                 () = kept => unreachable!("the kept checkouts are retried for ever"),
                 () = worker.tell_faults(h.as_ref()) => unreachable!("faults are told for ever"),
+                () = worker.follow_kept() => unreachable!("the kept commands are followed for ever"),
                 () = worker.beats(h.as_ref()) => unreachable!("the beats go on for ever"),
             }
         }))

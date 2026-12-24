@@ -322,6 +322,49 @@ async fn work_that_the_proxy_of_a_lost_executor_takes_ends_as_away() {
     ended_away(&memory, h, &id, why).await;
 }
 
+/// hgl-ai#3219: a command is kept while the builder serves. Its peers know it at once, not
+/// after the next try to free what is kept.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_kept_command_changes_the_sign_at_once() {
+    use crate::exec::record::{Container, Record, Records};
+    let (memory, _) = fleet();
+    let linux = Site::new(&memory, LINUX).await;
+    let (worker, h) = (&linux.worker, linux.h.as_ref());
+    worker.admit();
+    let mut signs = h.doc_watch("doc.builder.sign.host-a").await.unwrap();
+    signs.next().await.unwrap().unwrap();
+    let (beats, kept) = (worker.beats(h), worker.follow_kept());
+    tokio::pin!(beats, kept);
+    let mut next = async || {
+        tokio::select! {
+            sign = signs.next() => sign.unwrap().unwrap().value,
+            () = &mut beats => unreachable!(),
+            () = &mut kept => unreachable!(),
+        }
+    };
+    assert!(next().await["refuses"].is_null());
+    let record = Record {
+        nonce: "a".repeat(32),
+        what: "fetch".into(),
+        owner: 1,
+        container: Container::Session {
+            sid: Some(std::process::id()),
+            leader: Some(1),
+        },
+        roots: vec![linux.root.path().join("clone").display().to_string()],
+        boot: crate::procs::boot_id(),
+        slice: None,
+    };
+    let lane = &worker.lane;
+    let records = Records::new(lane.cfg.root.join("records"));
+    drop(records.create(record).unwrap());
+    lane.exec.take_over(&Cancel::default()).unwrap();
+    assert_eq!(next().await["refuses"], true);
+    lane.exec.set_aside(&"a".repeat(32)).unwrap();
+    assert!(next().await["refuses"].is_null());
+}
+
 /// hgl-ai#3219: a former command keeps host-a from making a new checkout. It would refuse
 /// the build, and its peer can run it.
 #[tokio::test(start_paused = true)]

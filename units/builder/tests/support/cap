@@ -87,10 +87,13 @@ elif [ "$op" = write-tree ] || [ "$op" = merge-tree ]; then
 elif [ "$op" = status ]; then
   [ "$optional" = off ] || exit 1
 fi
-trap 'kill "$child" 2>/dev/null; wait "$child"; exit 143' TERM
+trap 'kill "$child" 2>/dev/null; wait "$child"
+printf "%s\n" "{\"cap\":\"result\",\"status\":143,\"command_status\":143,\"memory_limit\":false,\"time_limit\":false,\"stopped\":true}" >&2
+exit 143' TERM
 "$@" &
 child=$!
 wait "$child"
 status=$?
+trap '' TERM
 printf '{"cap":"result","status":%s,"command_status":%s,"memory_limit":false,"time_limit":false,"stopped":false,"peak_bytes":67108864}\n' "$status" "$status" >&2
 exit "$status"

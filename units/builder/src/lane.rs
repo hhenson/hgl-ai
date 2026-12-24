@@ -138,7 +138,9 @@ pub struct Lane {
     releases: std::sync::Mutex<BTreeMap<String, Arc<std::sync::Mutex<()>>>>,
     admission: Option<Arc<driver::admission::Host>>,
     /// At the last look a former command kept this host from making a new checkout.
-    refuses: std::sync::atomic::AtomicBool,
+    refuses: tokio::sync::watch::Sender<bool>,
+    /// Held during a look, so that an older one does not have the last word.
+    looking: std::sync::Mutex<()>,
     pub(crate) artifact_limit: crate::exec::ArtifactLimit,
 }
 
@@ -402,6 +404,7 @@ impl Lane {
             arch,
             admission,
             refuses: Default::default(),
+            looking: Default::default(),
             artifact_limit: crate::exec::ArtifactLimit::of(artifacts),
         };
         lane.check_site().await?;
@@ -660,18 +663,24 @@ impl Lane {
     /// Look whether a former command keeps this host from making a new checkout. A remote
     /// executor ends its commands itself.
     pub(crate) fn look_new(&self) {
+        let _one = self.looking.lock().unwrap_or_else(|e| e.into_inner());
         let free = || {
             let listed = self.checkouts()?.into_iter();
             self.settle_new(listed.filter_map(|(_, dir)| dir.ok()).collect())
         };
         let refuses = self.ssh.is_none() && self.exec.unsettled() && free().is_err();
         self.refuses
-            .store(refuses, std::sync::atomic::Ordering::SeqCst);
+            .send_if_modified(|was| std::mem::replace(was, refuses) != refuses);
     }
 
     /// Whether it did at the last look, and may still.
     pub(crate) fn refuses(&self) -> bool {
-        self.refuses.load(std::sync::atomic::Ordering::SeqCst) && self.exec.unsettled()
+        *self.refuses.borrow() && self.exec.unsettled()
+    }
+
+    /// Its `changed` returns when a look found otherwise than the one before.
+    pub(crate) fn refusal_changes(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.refuses.subscribe()
     }
 
     /// This lane as the proxy of an executor that is not connected.

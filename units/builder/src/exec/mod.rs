@@ -836,6 +836,10 @@ pub trait Executor: Send + Sync {
     fn unsettled(&self) -> bool {
         false
     }
+    /// Its `changed` returns when `unsettled` may have changed, where that is told.
+    fn kept_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        None
+    }
     /// Whether this executor keeps the record `nonce` of a former command that is not
     /// proven gone. An error: a process of it still runs.
     fn keeps(&self, _nonce: &str) -> Result<bool, HostError> {

@@ -133,6 +133,8 @@ struct Recorder {
     /// Held while one of them is judged and removed: a second caller would find its
     /// files gone, and take that for no proof.
     settling: std::sync::Mutex<()>,
+    /// Changes when a record is kept, or no longer.
+    changes: tokio::sync::watch::Sender<()>,
 }
 
 /// The profiles that this unit asks cap for. A launch takes only one of these, so the
@@ -205,6 +207,7 @@ impl Launcher {
                 slice,
                 kept: Default::default(),
                 settling: Default::default(),
+                changes: Default::default(),
             })),
             ..Launcher::default()
         }
@@ -323,13 +326,22 @@ impl Launcher {
             kept.extend(dead.into_iter().map(Arc::new));
             kept.clone()
         };
+        r.changes.send_replace(());
         // Nothing gets a signal for a record of an earlier start of the host.
         let running: Vec<_> = found.iter().filter(|dead| !dead.past()).collect();
+        let sessions: Vec<_> = running.iter().map(|dead| dead.session()).collect();
+        // A gate whose owner is gone closes by itself, and says so. A TERM that comes first
+        // would leave no word that nothing ran.
+        let closed = Instant::now() + grace;
+        for session in sessions.iter().flatten() {
+            while at_gate(session) && Instant::now() < closed {
+                std::thread::sleep(crate::POLL);
+            }
+        }
         // Each cap gets its TERM first, so that they end their commands side by side. Each
         // one's grace counts from its own TERM.
         let mut stopping = Vec::new();
-        for dead in &running {
-            let session = dead.session();
+        for session in sessions {
             let end = session
                 .as_ref()
                 .is_some_and(container::stop_leader)
@@ -385,6 +397,11 @@ impl Launcher {
             r.drop_slices();
         }
         Ok(s)
+    }
+
+    /// Its `changed` returns when a command is kept as not proven gone, or no longer.
+    pub fn kept_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.recorder.as_ref().map(|r| r.changes.subscribe())
     }
 
     /// Whether some former holder's command is not proven gone.
@@ -553,12 +570,14 @@ impl Recorder {
         let dead = held.into_dead();
         tracing::warn!(record = %dead.path().display(), "cap was cut off, and its command may still run");
         self.kept().push(Arc::new(dead));
+        self.changes.send_replace(());
     }
 
     /// It stays kept if its files cannot be removed.
     fn remove(&self, dead: &Dead) -> io::Result<()> {
         dead.remove()?;
         self.kept().retain(|k| k.nonce() != dead.nonce());
+        self.changes.send_replace(());
         Ok(())
     }
 }
@@ -891,7 +910,7 @@ impl Launch {
         mut r: StepRun,
     ) -> StepRun {
         use std::io::Write;
-        use std::os::unix::process::{CommandExt, ExitStatusExt as _};
+        use std::os::unix::process::CommandExt;
         #[cfg(all(test, feature = "integration"))]
         let mut command = Command::new(
             std::path::Path::new("tests/support/cap")
@@ -1017,17 +1036,13 @@ impl Launch {
             *pid.lock().unwrap() = None;
             let swept = self.sweep(exited.is_ok().then_some(&child));
             let status = reap(&child);
+            let line = report.rewind().and_then(|()| cap_output(report, stderr));
             if let Some((held, recorder)) = swept {
-                // cap takes a TERM from before it starts the command until this has ended.
-                // Any other signal ends cap alone, and the command may run on in its own
-                // session.
-                let ended = status.as_ref().is_ok_and(|(status, _)| {
-                    status.signal().is_none_or(|signal| signal == libc::SIGTERM)
-                });
+                let ended = status
+                    .as_ref()
+                    .is_ok_and(|(status, _)| command_ended(*status, &line));
                 recorder.release(held, exited.is_ok() && ended);
             }
-            report.rewind()?;
-            let line = cap_output(report, stderr);
             exited?;
             let (status, used) = status?;
             cpu = Some(used);
@@ -1339,6 +1354,22 @@ fn apply_reply(r: &mut StepRun, status: i32, reply: CapReply) -> io::Result<()> 
     Ok(())
 }
 
+/// Whether the end of cap and what it said show that its command has ended or never ran.
+/// The command is in a session of its own, where it can outlive cap.
+fn command_ended(status: std::process::ExitStatus, reply: &io::Result<CapReply>) -> bool {
+    use std::os::unix::process::ExitStatusExt as _;
+    match reply {
+        // cap gives it last, once it has cleaned up.
+        Ok(CapReply::Result(_)) => true,
+        // Bad arguments, no room on the host, or a command that could not be started. A 1
+        // is for all else, also for processes that are still there after their KILL.
+        Ok(CapReply::Error(_)) => matches!(status.code(), Some(2 | 125 | 126 | 127)),
+        // cap takes a TERM from before it starts the command until this has ended. Any
+        // other signal ends cap alone.
+        Err(_) => status.signal() == Some(libc::SIGTERM),
+    }
+}
+
 /// If cap's messages end with its result: whether it ran the command in a scope.
 pub(super) fn cap_result(report: impl io::Read) -> Option<bool> {
     match cap_output(report, Box::new(io::sink())) {
@@ -1424,6 +1455,21 @@ fn leader_token(pid: u32) -> io::Result<u64> {
 /// where cap would have reported ([`gate_closed`]).
 const GATE: &str = r#"IFS= read -r go && [ "$go" = go ] || { echo 'hgl-ai-gate: closed' >&2; exit 125; }; exec "$@" </dev/null"#;
 
+/// The name of the gate's shell, by which it is told from the cap that it becomes.
+const GATE_NAME: &str = "hgl-ai-gate";
+
+/// Whether the session's leader is still the gate.
+fn at_gate(session: &container::Session) -> bool {
+    crate::procs::Process::open(session.sid).is_ok_and(|leader| {
+        leader
+            .start_token()
+            .is_ok_and(|token| session.leader == Some(token))
+            && leader
+                .identity()
+                .is_ok_and(|id| id.args.get(3).is_some_and(|name| name == GATE_NAME))
+    })
+}
+
 /// Whether the report is that of a gate that never became cap.
 pub(super) fn gate_closed(report: impl io::Read) -> io::Result<bool> {
     const CLOSED: &[u8] = b"hgl-ai-gate: closed\n";
@@ -1440,7 +1486,7 @@ fn gate(cmd: &Command) -> Command {
     let mut g = Command::new("/bin/sh");
     g.arg("-c")
         .arg(GATE)
-        .arg("hgl-ai-gate")
+        .arg(GATE_NAME)
         .arg(cmd.get_program())
         .args(cmd.get_args());
     for (k, v) in cmd.get_envs() {
@@ -2260,6 +2306,65 @@ mod tests {
         assert!(gate_closed(&*out.stderr).unwrap(), "{out:?}");
     }
 
+    /// hgl-ai#3219: the gate has not run since its owner died, and a TERM that came before
+    /// its word would end it without one.
+    #[cfg(all(feature = "integration", target_os = "linux"))]
+    #[test]
+    fn a_takeover_waits_for_the_word_of_a_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let nonce = new_nonce().unwrap();
+        let records = dir.path().join("records");
+        std::fs::create_dir(&records).unwrap();
+        let report = std::fs::File::create(records.join(format!("{nonce}.out"))).unwrap();
+        let mut gated = gate(&Command::new("/usr/bin/true"));
+        gated.stdin(Stdio::piped()).stderr(report);
+        let mut child = in_own_session(&mut gated).spawn().unwrap();
+        let sid = child.id();
+        let send = |signal| {
+            // SAFETY: the child is not reaped yet, so the id is its own.
+            assert_eq!(unsafe { libc::kill(sid as i32, signal) }, 0);
+        };
+        send(libc::SIGSTOP);
+        let token = leader_token(sid).unwrap();
+        let record = left(dir.path(), &nonce, sid, Some(token));
+        let [launcher, _] = launchers(dir.path());
+        let stdin = child.stdin.take();
+        std::thread::scope(|scope| {
+            let takeover = scope.spawn(|| launcher.take_over().unwrap());
+            drop(stdin);
+            send(libc::SIGCONT);
+            takeover.join().unwrap();
+        });
+        assert_eq!(child.wait().unwrap().code(), Some(125));
+        launcher.settle(None).unwrap();
+        assert!(!record.exists());
+    }
+
+    /// hgl-ai#3219: also a cap that ends by itself can leave its command.
+    #[test]
+    fn only_a_word_of_cap_shows_that_its_command_has_ended() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let still = "hgl-ai cap: a process is still there after KILL\n";
+        let exit = |code: i32| code << 8;
+        for (status, said, ended) in [
+            (exit(143), RESULT, true),
+            (exit(1), still, false),
+            (exit(101), "panicked\n", false),
+            (exit(0), "", false),
+            (exit(2), "hgl-ai cap: invalid arguments\n", true),
+            (exit(125), "hgl-ai cap: the command did not run\n", true),
+            (exit(126), "hgl-ai cap: permission denied\n", true),
+            (exit(127), "hgl-ai cap: command not found\n", true),
+            (libc::SIGTERM, "", true),
+            (libc::SIGTERM, still, false),
+            (libc::SIGKILL, "", false),
+        ] {
+            let reply = cap_output(said.as_bytes(), Box::new(io::sink()));
+            let status = std::process::ExitStatus::from_raw(status);
+            assert_eq!(command_ended(status, &reply), ended, "{status}: {said:?}");
+        }
+    }
+
     /// hgl-ai#3219: the builder stays up while its cap is killed.
     #[cfg(feature = "integration")]
     #[test]
@@ -2276,12 +2381,13 @@ mod tests {
             let log = dir.path().join("log");
             launch.run(&cmd, CapSpec::new(1 << 30), &log, &Cancel::default())
         };
+        let kept = launcher.kept_changes().unwrap();
         assert_eq!(run("exit 3").exit, Some(3));
-        assert!(!launcher.unsettled());
+        assert!(!launcher.unsettled() && !kept.has_changed().unwrap());
         // The step's parent is its cap.
         let ran = run("kill -9 $PPID");
         assert!(ran.error.is_some() && ran.exit.is_none(), "{ran:?}");
-        assert!(launcher.unsettled());
+        assert!(launcher.unsettled() && kept.has_changed().unwrap());
         assert!(launcher.settle(place.to_str()).is_err());
         launcher.settle(other.to_str()).unwrap();
         drop(launcher);

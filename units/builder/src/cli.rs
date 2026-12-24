@@ -201,6 +201,12 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
     // First, so that no recovered build starts under the host file's figures alone. To
     // the end of the process, so that a change reaches the steps of a handover too.
     let resources = worker.follow_resources(h.clone()).await;
+    // Before the start, which runs again what a former builder had queued: a stop that is
+    // asked meanwhile is taken after it, and waits for those builds.
+    let mut stop = [
+        signal(SignalKind::terminate())?,
+        signal(SignalKind::interrupt())?,
+    ];
     let mut ownership = worker.start(h.clone()).await?;
     // Deploy takes a new version only from an `up` with the boot that its agent read.
     let boot = way::boot().context("cannot read boot")?;
@@ -210,8 +216,6 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
             .boot(boot, Some(&host))
             .start(builder.clone())
     };
-    // Before the first sign of life, so that no stop leaves one behind.
-    let mut term = signal(SignalKind::terminate())?;
     let mut running = Some(start().await?);
     worker.admit();
     let served: Result<()> = async {
@@ -222,7 +226,7 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
         loop {
             tokio::select! {
                 result = &mut ownership => { result??; break }
-                asked = asked_to_stop(&mut term) => { asked?; break }
+                () = asked_to_stop(&mut stop) => break,
                 ended = &mut requests => return ended,
                 update = control.next() => {
                     let d = update.context("control stream ended")??;
@@ -257,11 +261,12 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
     served?;
     display(json!({"stopped":true}))
 }
-/// A stop by the operator (INT) or by the service manager (TERM).
-async fn asked_to_stop(term: &mut Signal) -> std::io::Result<()> {
+/// A stop by the service manager (TERM) or by the operator (INT), also one from before this
+/// is awaited.
+async fn asked_to_stop([term, int]: &mut [Signal; 2]) {
     tokio::select! {
-        interrupted = tokio::signal::ctrl_c() => interrupted,
-        _ = term.recv() => Ok(()),
+        _ = term.recv() => {}
+        _ = int.recv() => {}
     }
 }
 /// Serve requests until a failure that is not the hub's own. The hub, full or away, ends
@@ -902,10 +907,14 @@ mod tests {
     #[cfg(feature = "integration")]
     #[tokio::test]
     async fn a_term_is_an_orderly_stop() {
-        let mut term = signal(SignalKind::terminate()).unwrap();
-        // SAFETY: raise has no memory-safety preconditions, and the signal is caught.
-        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
-        asked_to_stop(&mut term).await.unwrap();
+        for number in [libc::SIGTERM, libc::SIGINT] {
+            let mut stop = [SignalKind::terminate(), SignalKind::interrupt()]
+                .map(|kind| signal(kind).unwrap());
+            // SAFETY: raise has no memory-safety preconditions, and the signal is caught.
+            assert_eq!(unsafe { libc::raise(number) }, 0);
+            // It came before the wait, as during a start.
+            asked_to_stop(&mut stop).await;
+        }
     }
 
     /// The command with `env`, and with a host file that is not there.

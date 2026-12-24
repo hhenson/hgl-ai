@@ -197,6 +197,7 @@ impl Worker {
         let mut changes = waits.changes();
         let mut open = self.admits.subscribe();
         let mut executor = self.lane.connection_changes();
+        let mut refuses = self.lane.refusal_changes();
         loop {
             let _ = open.wait_for(|open| *open).await;
             if let Err(error) = self.beat(h).await {
@@ -218,6 +219,7 @@ impl Worker {
                 () = clock.until(due) => {}
                 _ = changes.changed() => {}
                 _ = open.changed() => {}
+                _ = refuses.changed() => {}
                 () = connection => {}
             }
         }
