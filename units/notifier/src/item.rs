@@ -11,6 +11,7 @@ use serde_json::Value;
 use crate::{
     notify::{Notification, Priority},
     redact::redact,
+    release,
     settings::Settings,
 };
 
@@ -66,14 +67,23 @@ pub struct Item {
 use hgl_ai_kit::clock::compact::option as stamp;
 
 impl Item {
-    /// An urgent item of `msg`, to be sent now. Written so before the first attempt, it
-    /// shows as not delivered until a channel took it (PROTO-26, rule 12).
-    pub fn urgent(msg: &Message, settings: &Settings, now: Time) -> Self {
+    /// The item of `msg`, to be sent now. Written so before the first attempt, it shows as
+    /// not delivered until a channel took it (PROTO-26, rule 12). A release that is out is
+    /// news and no alarm; every other event here is one that a row makes urgent.
+    pub fn new(msg: &Message, settings: &Settings, now: Time) -> Self {
+        let (title, priority, link) = if msg.env.kind == release::KIND {
+            let (text, link) = release::message(msg, settings);
+            (text, Priority::Normal, link)
+        } else {
+            let title = shown(&title(msg), settings.tuning.title_chars as usize);
+            let link = settings.link(msg.env.about.as_ref());
+            (title, Priority::Urgent, link)
+        };
         Self {
             id: msg.env.id.clone(),
-            title: shown(&title(msg), settings.tuning.title_chars as usize),
-            priority: Priority::Urgent,
-            link: settings.link(msg.env.about.as_ref()),
+            title,
+            priority,
+            link,
             source: Some(Source {
                 kind: msg.env.kind.clone(),
                 id: msg.env.id.clone(),
@@ -229,7 +239,7 @@ fn title(msg: &Message) -> String {
 
 /// Fit to leave the fleet: known secrets and home paths masked, on one line, and at most
 /// `max` characters. The parts of a title are written by agents.
-fn shown(title: &str, max: usize) -> String {
+pub(crate) fn shown(title: &str, max: usize) -> String {
     let masked = redact(title);
     let words = masked.split(|c: char| c.is_whitespace() || c.is_control());
     let line = words

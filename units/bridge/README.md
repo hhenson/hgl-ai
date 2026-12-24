@@ -98,8 +98,9 @@ wakes the loop. The turn needs:
 
 A seat that waits for its login is `limited` where the allowance is spent, else
 `held` with the reason and no hold id. While the first reading is out it is as it
-was. Round ends that run alone and a worker's close run no model and pass. A
-topic has a turn at its close only where its role distils, and that waits.
+was. Round ends that run alone and a worker's close run no model and pass. So does
+the release pass that is proven to answer a worker's Ready build: `roles` makes Ready
+of it. A topic has a turn at its close only where its role distils, and that waits.
 
 The check does not prove that the turn reaches its login: `usage` runs outside
 cap. `roles` asks the adaptor's `where` for the binding's directory and runs under
@@ -199,7 +200,7 @@ No host file can set `played`, which answers a test's readings of a login in pla
 of that program, `played_tree`, which answers for `hgl-ai tree`, or `tree`, a test's contracts directory in place of the built-in ones.
 `[bridge.tuning]` sets these figures, none of them 0:
 `close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10),
-`late_note_s` (30), `held_notes` (64), `return_after_s` (1), `hub_retry_s` (2, at most 30), `usage_every_s` (900),
+`late_note_s` (30), `held_notes` (64), `return_after_s` (1, at most 300, the hub's acknowledgement wait), `hub_retry_s` (2, at most 30), `usage_every_s` (900),
 `usage_min_s` (60), `usage_limit_s` (300), `usage_age_s` (3600), `load_every_s` (30, at
 most `load_history_every_s`), `load_history_every_s` (600), `load_history_s` (86400, at
 most 288 times `load_history_every_s`), `host_every_s` (600), `hub_store_wait_s` (5, in
@@ -303,12 +304,18 @@ so a reply or a closure passes the notes that wait (#2538).
 
 - The first `held_notes` waiting notes of each inbox stay whole in memory,
   replies and closures apart. A later one keeps its envelope, and is read
-  again at its place when a turn takes it (`held.rs`).
+  again at its place when a turn takes it (`held.rs`). Where another record is at that
+  place, as in a stream made again, the note is read by its id; one that the hub no
+  longer has is gone.
+- A note that is given again replaces the handle of the one that waits, and the old
+  handle returns nothing to the hub.
+- Ordinary notes that wait for one topic are judged by one look at it in each pass.
 - A stop of `Bridge::serve` returns every held delivery, so that the next
   start is given each soon. It comes again after `return_after_s`: the hub
   may hear that the inbox closed after it hears of the return, and a note
   that came at once could go to the stopping process. A stop does not wait
-  for a hub that does not answer.
+  for a hub that does not answer. A request that the loop has not answered yet, as a
+  bind during the start, is let go first: it is answered by what its document shows.
 - After a bridge that did not return them, they come again when their
   acknowledgement wait ends (five minutes). Until all have, only replies and
   closures pass, so that the other notes keep their order.

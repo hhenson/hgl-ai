@@ -1,4 +1,4 @@
-//! The service: each event that a row of the rules makes urgent becomes one
+//! The service: each release, and each event that a row of the rules makes urgent, becomes one
 //! `doc.notifier.item.<id>`, written before the event is acknowledged, which the
 //! [`Sender`] delivers. The [`Waker`] then counts it where a row of `wakes` names it.
 
@@ -15,7 +15,7 @@ use serde_json::{Value, json, to_value};
 
 use crate::{
     item::{Item, ItemState, PREFIX, Row, rows},
-    schema,
+    release, schema,
     sender::{Channels, Queue, Sender},
     settings::{Live, Tuning},
     wake::Waker,
@@ -26,8 +26,17 @@ const QUESTION: &str = "evt.roles.question";
 const ROLLED_BACK: &str = "evt.deploy.rolled_back";
 const REPORT: &str = "evt.receiver.report";
 const FAULT: &str = "evt.builder.fault";
+const RELEASE: &str = release::KIND;
 const OVERRIDES: &str = "evt.*.override";
-const READ: [&str; 6] = [DECISION, QUESTION, ROLLED_BACK, REPORT, FAULT, OVERRIDES];
+const READ: [&str; 7] = [
+    DECISION,
+    QUESTION,
+    ROLLED_BACK,
+    REPORT,
+    FAULT,
+    RELEASE,
+    OVERRIDES,
+];
 
 const RULES: &str = "doc.rules.rules";
 /// Since when this hub has a notifier: `{ "from": STAMP }`, written once.
@@ -45,7 +54,7 @@ fn is_override(kind: &str) -> bool {
 fn contract(kind: &str) -> Option<(String, u32)> {
     match kind {
         DECISION => Some((format!("{kind}.v2"), 2)),
-        QUESTION | ROLLED_BACK | REPORT | FAULT => Some((format!("{kind}.v1"), 1)),
+        QUESTION | ROLLED_BACK | REPORT | FAULT | RELEASE => Some((format!("{kind}.v1"), 1)),
         kind if is_override(kind) => Some(("override-record.v1".into(), 1)),
         _ => None,
     }
@@ -94,7 +103,7 @@ pub async fn start(
     Ok((running, sender))
 }
 
-/// The time from which urgent events are sent. The hub gives a new reader all that it
+/// The time from which events are sent, releases too. The hub gives a new reader all that it
 /// holds, 14 days, and the first start is not to send the owner all of that.
 async fn begun(hub: &dyn Hub, tuning: &Tuning) -> hub::Result<Time> {
     let from = hub.clock().now() - Duration::minutes(tuning.first_start_minutes.into());
@@ -151,7 +160,7 @@ impl Notify {
     /// item, and one that is not delivered is still tried.
     async fn tell(&self, hub: &dyn Hub, msg: &Message) -> hub::Result<()> {
         let now = hub.clock().now();
-        let item = Item::urgent(msg, &self.live.refresh(), now);
+        let item = Item::new(msg, &self.live.refresh(), now);
         let name = item.name();
         let value = to_value(&item).expect("an item is JSON");
         let item = match hub.doc_create(&name, value).await {
@@ -213,7 +222,10 @@ impl Unit for Notify {
             Ok((_, rows)) => {
                 let (read, not): (Vec<_>, Vec<_>) =
                     rows.into_iter().map(|r| r.event).partition(|k| reads(k));
-                let mut detail = format!("sent at once by the rules: {}", list(read));
+                let mut detail = format!(
+                    "sent at once: each release, and by the rules: {}",
+                    list(read)
+                );
                 if !not.is_empty() {
                     detail += &format!("; not read by this version: {}", list(not));
                 }
@@ -245,17 +257,27 @@ impl Unit for Notify {
         if msg.accepted_at().is_some_and(|at| at < self.from) {
             return Handled::Done;
         }
+        // The owner first: what wakes the deputy holds nothing back. The owner is told of
+        // every release (hgl-ai#4341), whatever the rows are.
+        let release = kind == RELEASE;
+        if release && let Err(e) = self.tell(hub, msg).await {
+            return Handled::Stuck(e.to_string());
+        }
         let (rules, rows) = match urgent_rows(hub).await {
             Ok(read) => read,
+            // Told already. Only whether it wakes the deputy is not known.
+            Err(why) if release => {
+                tracing::warn!("a release is not counted as a wake: {why}");
+                return Handled::Done;
+            }
             // Not known to be urgent or not, so it waits for the rules.
             Err(why) => return Handled::Stuck(why),
         };
-        let urgent = rows.iter().any(|r| r.matches(kind, &msg.body));
-        // The owner first: what wakes the deputy holds nothing back.
+        let urgent = !release && rows.iter().any(|r| r.matches(kind, &msg.body));
         if urgent && let Err(e) = self.tell(hub, msg).await {
             return Handled::Stuck(e.to_string());
         }
-        match self.waker.take(&rules, msg, urgent).await {
+        match self.waker.take(&rules, msg, release || urgent).await {
             Ok(()) => Handled::Done,
             Err(e) => Handled::Stuck(e.to_string()),
         }

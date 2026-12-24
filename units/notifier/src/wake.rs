@@ -359,7 +359,9 @@ impl Waker {
         let settings = self.live.refresh();
         let now = self.hub.clock().now();
         // As the owner gets it.
-        let told = Item::urgent(msg, &settings, now);
+        let told = Item::new(msg, &settings, now);
+        // A release's message has more lines, and its first is its title.
+        let title = told.notification().headline().to_owned();
         let link = match told.link.is_empty() {
             true => format!("{} {}", msg.env.kind, msg.env.id),
             false => told.link,
@@ -369,7 +371,7 @@ impl Waker {
             woke: Woke {
                 kind: msg.env.kind.clone(),
                 id: msg.env.id.clone(),
-                title: told.title,
+                title,
                 link,
             },
             at: msg.accepted_at().unwrap_or(now),

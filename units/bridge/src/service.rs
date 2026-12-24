@@ -650,6 +650,82 @@ mod tests {
         }
     }
 
+    /// The service's own stop waits for the request that it is at, so the loop lets go
+    /// of every request before it says that it has stopped.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_the_start_lets_go_of_a_bind_that_waits() {
+        use kit::testing::player::{PLAYED_HOST, Player};
+        let dir = tempfile::tempdir().unwrap();
+        let opts = Options {
+            host: PLAYED_HOST.into(),
+            roles: "roles".into(),
+            data_dir: dir.path().into(),
+            staged: None,
+            tree: None,
+            models: Default::default(),
+            adaptors: Default::default(),
+            tuning: Default::default(),
+            hub: None,
+            logins: Default::default(),
+            file: None,
+            played: None,
+            played_tree: None,
+        };
+        let p = Player::new(&["../../contracts".into()]).unwrap();
+        let hub = p.connect(&p.identity("bridge"));
+        let bus = Bus {
+            hub: hub.clone(),
+            contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        let ask = || {
+            let (env, body) = Draft::new("req.bridge.bind", json!({}))
+                .stamp("coordinator", &kit::ScriptedClock::at_epoch());
+            let place = kit::Place::new("requests", 1);
+            let (reply, asked) = oneshot::channel();
+            let msg = Message { env, body, place };
+            (RunRequest { msg, reply }, asked)
+        };
+        let (unknown, mut again) = ask();
+        let bridge = Bridge {
+            shown: Default::default(),
+            waiting: Default::default(),
+            accounts: Default::default(),
+            drain: Drain::load(&bus, PLAYED_HOST).await.unwrap(),
+            opts,
+            bus,
+            boot: utc_stamp(hub.clock().now()),
+            seats: BTreeMap::new(),
+            state: RunState::default(),
+            bound: BTreeMap::new(),
+            astray: Default::default(),
+            binds: vec![unknown],
+            chores: Default::default(),
+            turns: Turns::new(),
+        };
+        let rules = hub.doc_watch(RULES).await.unwrap();
+        let (requests, waiting) = mpsc::channel(16);
+        let (stops, stopped) = mpsc::channel(1);
+        let starts = p.hub.gate(&format!("get:{RULES}"));
+        let serving = tokio::spawn(bridge.serve_inbox(rules, waiting, stopped));
+        starts.reached().await;
+        let (bind, mut asked) = ask();
+        assert!(requests.send(bind).await.is_ok());
+        let (done, given) = oneshot::channel();
+        stops.send(done).await.unwrap();
+        given.await.unwrap();
+        // Closed, and not only empty: nobody waits for a reply any more.
+        for reply in [&mut asked, &mut again] {
+            let left = reply.try_recv().unwrap_err();
+            assert_eq!(left, oneshot::error::TryRecvError::Closed);
+        }
+        assert!(requests.send(ask().0).await.is_err());
+        serving.abort();
+    }
+
     #[derive(Clone, Copy)]
     enum ReplayPhase {
         Proposing,

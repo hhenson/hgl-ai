@@ -51,7 +51,7 @@ impl Queue {
             seq: item.source.as_ref().and_then(|s| s.seq).unwrap_or(0),
             next_at: item.next_at.unwrap_or(now),
             tried: 0,
-            title: item.title.clone(),
+            title: item.notification().headline().to_owned(),
             why: String::new(),
             took: None,
         });
@@ -93,19 +93,19 @@ impl Queue {
         }
     }
 
-    /// What v2's console showed while an urgent notification was undelivered.
+    /// What v2's console showed while a notification was undelivered.
     pub fn check(&self) -> Check {
         // The sender reads the settings again too: new channels are used at once.
         self.wake.notify_one();
         let entries = self.entries();
         let waiting: Vec<_> = entries.values().filter(|e| e.took.is_none()).collect();
         let Some(oldest) = waiting.iter().min_by_key(|e| e.seq) else {
-            return Check::ok("delivery", "no urgent item waits");
+            return Check::ok("delivery", "no item waits");
         };
         Check::warn(
             "delivery",
             format!(
-                "{} urgent, not delivered yet and tried again; the oldest: {} ({})",
+                "{} not delivered yet and tried again; the oldest: {} ({})",
                 waiting.len(),
                 oldest.title,
                 match oldest.why.as_str() {

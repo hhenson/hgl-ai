@@ -23,13 +23,14 @@ use serde_json::{Value, json};
 mod inputs;
 use inputs::CONTRACTS;
 
-const UNITS: [&str; 8] = [
+const UNITS: [&str; 9] = [
     "common",
     "coordinator",
     "roles",
     "deploy",
     "receiver",
     "builder",
+    "release",
     "rules",
     "notifier",
 ];
@@ -66,8 +67,8 @@ impl Deliver for Taken {
     }
 }
 
-/// Every good example is taken and every bad one refused. Each kind is urgent here, so
-/// each good example leaves an item, checked against its contract.
+/// Every good example is taken and every bad one refused. Each kind is urgent here, and
+/// a release needs no row, so each good example leaves an item, checked against its contract.
 #[tokio::test]
 async fn the_service() {
     let dir = staged();
@@ -88,7 +89,11 @@ async fn the_service() {
     rules["urgent"] = json!(rows);
     // Each wakes the deputy too, at once: its notes are checked against their contract.
     let wake = |k: &&str| json!({ "event": k, "stage": "beside", "per_day": 1000 });
-    let rows: Vec<_> = kinds.iter().map(wake).collect();
+    let rows: Vec<_> = kinds
+        .iter()
+        .chain(&["evt.release.published"])
+        .map(wake)
+        .collect();
     rules["wakes"] = json!({ "rows": rows, "gather_minutes": 0 });
     rules["deputy"] = json!({ "host": "host-a", "default": "quick", "models": {
         "quick": { "model": "model-a", "accounts": ["claude-a"] } } });

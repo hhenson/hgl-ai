@@ -1,0 +1,17 @@
+{
+  "issue": {
+    "repo": "demo",
+    "issue": 31,
+    "title": "A drain answer is lost",
+    "state": "open",
+    "labels": [],
+    "created_at": "20261225T051000Z",
+    "updated_at": "20261225T051000Z",
+    "texts": [
+      {
+        "text": ""
+      }
+    ]
+  },
+  "as_of": "20261225T060000Z"
+}
