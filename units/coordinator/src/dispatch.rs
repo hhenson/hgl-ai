@@ -410,15 +410,30 @@ impl Journal {
         crate::evidence::save(hub, KEY, rev, serde_json::to_value(self)?).await
     }
 
+    /// The snapshot for a step of the row's task. There is none while a seat
+    /// document of that task cannot be read.
     async fn snapshot(&mut self, hub: &dyn Hub) -> Result<Snapshot> {
-        let mut s = Snapshot::default();
-        for doc in documents(hub, "doc.bridge.seat.").await? {
-            s.seat(doc)?;
+        let s = self.taken(hub).await?;
+        match self.unread(&s) {
+            Some(unread) => Err(unread.into()),
+            None => Ok(s),
         }
+    }
+
+    fn unread(&self, s: &Snapshot) -> Option<Unreadable> {
+        s.unread.get(&self.row.task).cloned().map(Unreadable)
+    }
+
+    /// The places taken, also by the workers whose documents cannot be read.
+    async fn taken(&mut self, hub: &dyn Hub) -> Result<Snapshot> {
+        let mut s = seats(hub).await?;
         // Only a bind is settled by the bridge consuming its number. A worker
         // can still show as cleared while its next lifetime's bind is open.
-        self.reservations
-            .retain(|(w, b)| s.workers.get(w).is_none_or(|h| h.last_number < b.number));
+        // A document that cannot be read settles none.
+        self.reservations.retain(|(w, b)| {
+            s.unread.contains_key(&w.task)
+                || s.workers.get(w).is_none_or(|h| h.last_number < b.number)
+        });
         s.pending.extend(self.reservations.iter().cloned());
         for r in &self.reserved_asks {
             s.pending.insert(r.worker.clone(), r.binding.clone());
@@ -458,6 +473,15 @@ impl Journal {
                 .insert(ask.into());
         }
     }
+}
+
+/// Every seat that the bridges have on record.
+async fn seats(hub: &dyn Hub) -> Result<Snapshot> {
+    let mut s = Snapshot::default();
+    for (key, doc) in keyed(hub, "doc.bridge.seat.").await? {
+        s.take(&key, &doc);
+    }
+    Ok(s)
 }
 
 async fn documents(hub: &dyn Hub, prefix: &str) -> Result<Vec<Value>> {
@@ -507,10 +531,11 @@ async fn reconcile(
         let mut fenced = doc["cleared"] == true && !step.again;
         for entry in doc["bindings"].as_array().into_iter().flatten() {
             if entry["step"] == step.id {
-                ensure!(
-                    serde_json::from_value::<Binding>(entry.clone())? == *binding,
-                    "conflicting binding for step"
-                );
+                let written = Binding::deserialize(entry).map_err(|e| {
+                    let seat = step.worker.seat().written();
+                    Unreadable(format!("the binding of {seat} cannot be read: {e}"))
+                })?;
+                ensure!(written == *binding, "conflicting binding for step");
                 if entry["void"] == true {
                     return Ok(Evidence::Voided);
                 }
@@ -561,14 +586,10 @@ async fn rows(hub: &dyn Hub) -> Result<Option<(Vec<Row>, Revision)>> {
 /// records are written and tidied by the steps that run beside it.
 pub(crate) async fn places(hub: &dyn Hub) -> Result<Snapshot> {
     let Some(doc) = hub.doc_get(KEY).await? else {
-        let mut s = Snapshot::default();
-        for doc in documents(hub, "doc.bridge.seat.").await? {
-            s.seat(doc)?;
-        }
-        return Ok(s);
+        return seats(hub).await;
     };
     let mut journal: Journal = crate::evidence::decode(hub, doc.value).await?;
-    let mut s = journal.snapshot(hub).await?;
+    let mut s = journal.taken(hub).await?;
     let own = &journal.row.task;
     let bound = s.workers.iter().filter(|(_, h)| !h.cleared);
     let bound = bound.map(|(w, _)| w).chain(s.pending.keys());
@@ -630,6 +651,19 @@ impl std::fmt::Display for Unanswered {
 }
 
 impl std::error::Error for Unanswered {}
+
+/// A seat document of the task cannot be read. The task waits until it can,
+/// and no other task waits for it (#4394).
+#[derive(Debug)]
+struct Unreadable(String);
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unreadable {}
 
 /// Whether a worker was bound anew, which frees its place on the account that
 /// it had. A first binding frees none.
@@ -788,7 +822,20 @@ impl Dispatch {
         }
     }
 
-    /// List a bind that got no answer for its next try. Any other error stays.
+    /// List a task for its next try, whose seat document cannot be read.
+    async fn read_later(
+        &self,
+        hub: &dyn Hub,
+        task: &Task,
+        trigger: u64,
+        Unreadable(why): &Unreadable,
+    ) -> Result<()> {
+        let why = crate::redact::single_line(why, self.tuning.get().escalation_bytes);
+        again::unread(hub, task, trigger, self.step_due(hub), &why).await
+    }
+
+    /// List a bind that got no answer for its next try, or a task whose seat
+    /// document cannot be read. Any other error stays.
     async fn bind_later(
         &self,
         hub: &dyn Hub,
@@ -796,6 +843,9 @@ impl Dispatch {
         trigger: u64,
         e: anyhow::Error,
     ) -> Result<()> {
+        if let Some(unread) = e.downcast_ref::<Unreadable>() {
+            return self.read_later(hub, task, trigger, unread).await;
+        }
         let Some(Unanswered { host, why, asked }) = e.downcast_ref() else {
             return Err(e);
         };
@@ -818,7 +868,8 @@ impl Dispatch {
     async fn bind_again(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
         let reads = self.tuning.get().history_reads;
         let (mut j, mut rev) = Journal::load(hub, task, None, reads).await?;
-        if let Some(mut at) = rev.filter(|_| j.row.reopens_after_bind()) {
+        // One that was opened again is still ended only if something held that up.
+        if let Some(mut at) = rev.filter(|_| j.row.work.ended && j.row.reopens()) {
             if let Err(e) = Box::pin(self.reopen(hub, &mut j, &mut at, trigger)).await {
                 return self.bind_later(hub, task, trigger, e).await;
             }
@@ -1469,7 +1520,8 @@ impl Dispatch {
         (trigger, freed): (u64, bool),
         previous_class: Option<Complexity>,
     ) -> Result<usize> {
-        let mut snapshot = journal.snapshot(hub).await?;
+        let mut snapshot = journal.taken(hub).await?;
+        let unread = journal.unread(&snapshot);
         let row = &mut journal.row;
         row.deferred = None;
         row.wants_room = false;
@@ -1479,6 +1531,10 @@ impl Dispatch {
         // ready. A held task keeps its last complete class and its slot.
         if row.work.control.is_some() || snapshot.in_hand().contains(&row.task) {
             row.work.class = row.work.class.or(previous_class);
+        } else if let Some(unread) = unread {
+            // The event is folded all the same. The next try offers the room.
+            row.wants_room = true;
+            self.read_later(hub, &row.task, trigger, &unread).await?;
         } else if row.work.class.is_some() || trigger > row.work.labels_at {
             // A skipped relabel before a turn end can restore the class.
             row.pending = self
@@ -1941,9 +1997,9 @@ impl Dispatch {
         let attempt = match fact {
             Fact::Seat(w) => {
                 let mut observed = Snapshot::default();
-                let key = w.seat().key().map_err(anyhow::Error::msg)?;
-                if let Some(d) = hub.doc_get(&format!("doc.bridge.seat.{key}")).await? {
-                    observed.seat(d.value)?;
+                let key = closing::doc_key(&w.seat())?;
+                if let Some(d) = hub.doc_get(&key).await? {
+                    observed.take(&key, &d.value);
                 }
                 row.proofs.seat(m, &w, observed.workers.get(&w));
                 false

@@ -528,3 +528,82 @@ async fn a_bind_that_the_bridge_states_late_is_finished_by_its_event() {
     assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Ok);
     assert!(answering.findings().is_empty());
 }
+
+/// The worker's document as its bridge wrote it, with this put in.
+async fn seat_doc(p: &Player, issue: u64, bindings: Value, with: Value) -> String {
+    let key = format!("doc.bridge.seat.worker.impl.hgl-ai.{issue}");
+    let mut doc = json!({"seat":{"kind":"worker","role":"impl","repo":"hgl-ai","issue":issue},
+        "repo":"hgl-ai","issue":issue,"bindings":bindings});
+    for (name, value) in with.as_object().unwrap() {
+        doc[name] = value.clone();
+    }
+    let bridge = p.connect("bridge.host-a");
+    bridge.doc_create(&key, doc).await.unwrap();
+    key
+}
+
+/// The bad document's place still counts, and other tasks go on (#4394).
+#[tokio::test]
+async fn a_seat_document_that_cannot_be_read_stops_no_other_task() {
+    for bad in [
+        json!({"voided":[1]}),
+        json!({"turns":"none"}),
+        json!({"bindings":"none"}),
+    ] {
+        let (mut p, unit, ctx, _) = full().await;
+        let mut binding = bind_requests(&p)[0].body.clone();
+        binding.as_object_mut().unwrap().remove("worker");
+        let key = seat_doc(&p, FIRST, json!([binding]), bad.clone()).await;
+        let before = ctx.hub.doc_get(&key).await.unwrap().unwrap();
+        let answering = p.answer_requests(&unit).await;
+        let e = example("rules/evt.rules.changed.v1.examples/ok/set.json");
+        let e = serde_json::to_vec(&e).unwrap();
+        for (seq, n, want) in [
+            (10, 1, vec![FIRST]),
+            (11, 2, vec![FIRST, 77]),
+            (12, 3, vec![FIRST, 77, 66]),
+        ] {
+            revise(&p, "rules", "doc.rules.rules", |r| {
+                r["tasks_in_hand"] = json!(n);
+            })
+            .await;
+            let mut changed = Message::decode(&e, Place::new("EVT", seq)).unwrap();
+            changed.env.id = format!("rules-{seq}");
+            assert_eq!(dispatch().handle(&ctx, &changed).await, Handled::Done);
+            assert_eq!(assigned(&p), want, "{bad}");
+        }
+        assert_eq!(ctx.hub.doc_get(&key).await.unwrap(), Some(before));
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+/// Its own event is done too, or it would hold back all that follow it.
+#[tokio::test]
+async fn a_task_with_a_bad_seat_document_starts_once_it_can_be_read() {
+    let (mut p, unit, ctx, m) = setup().await;
+    roomy(&p, 3).await;
+    let answering = p.answer_requests(&unit).await;
+    let key = seat_doc(&p, 77, json!([]), json!({"voided":"none"})).await;
+    let held = label(&p, &m, 2, ("hgl-ai", 77)).await;
+    let other = label(&p, &m, 3, ("hgl-ai", 66)).await;
+    for m in [&m, &held, &other] {
+        assert_eq!(dispatch().handle(&ctx, m).await, Handled::Done);
+    }
+    assert_eq!(assigned(&p), [FIRST, 66]);
+    let (level, detail) = open_binds(&ctx).await;
+    assert_eq!(level, hgl_ai_kit::Level::Warn);
+    let why = format!("hgl-ai#77: {key} cannot be read");
+    assert!(detail.contains(&why), "{detail}");
+
+    revise(&p, "bridge.host-a", &key, |doc| doc["voided"] = json!([])).await;
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 1).await.remove(0);
+    for _ in 0..2 {
+        assert_eq!(dispatch().handle(&ctx, &due).await, Handled::Done);
+        assert_eq!(assigned(&p), [FIRST, 66, 77]);
+    }
+    assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Ok);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}

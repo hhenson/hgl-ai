@@ -173,7 +173,7 @@ impl Dispatch {
             return Ok(false);
         };
         let mut seats = Snapshot::default();
-        seats.seat(doc.clone())?;
+        seats.take(&closing::doc_key(&worker.seat())?, &doc);
         seats.set_aside(&row.task, &row.work.prior, row.reopened());
         let history = seats.workers.get(&worker).filter(|h| !h.cleared);
         let bound = history.and_then(|h| h.current.as_ref());
