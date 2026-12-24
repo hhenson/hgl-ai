@@ -1,123 +1,24 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     time::Duration,
 };
-#[derive(Default, Debug, Clone, Deserialize)]
-#[serde(default)]
+/// `resources`: the figures of the step admission rules by the host file
+/// (`driver::figures`). An absent one has its default, and a misspelt one is refused.
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Builder {
+    /// Runs at a time. A restart applies a change.
     pub concurrency: u32,
     pub step_pool_gib: Option<u32>,
     pub step_reserve_gib: Option<u32>,
     pub step_backfill_seconds: Option<u32>,
-    /// The least jobs of a step whose recipe sets no `min_jobs`.
     pub step_min_jobs: Option<u32>,
-    /// How much memory a step reserves. The running service reads these again.
-    #[serde(flatten)]
-    pub reserve: Reserve,
-}
-
-/// What a step reserves in the pool (hgl-ai#4398). Its limit is the recipe's alone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(default)]
-pub struct Reserve {
-    /// How many of a step's last measured runs count. 0: none, so each step reserves
-    /// what one without a measured run does.
-    pub step_peak_runs: u32,
-    /// Added to the highest peak of those runs, in percent of it.
-    pub step_peak_margin_percent: u32,
-    /// The least that is added.
-    pub step_peak_margin_mib: u32,
-    /// For a step without a measured run whose recipe sets no `memcap_gb`.
-    pub step_unmeasured_gib: u32,
-}
-impl Default for Reserve {
-    fn default() -> Self {
-        Self {
-            step_peak_runs: 10,
-            step_peak_margin_percent: 10,
-            step_peak_margin_mib: 256,
-            step_unmeasured_gib: LIMIT_GIB,
-        }
-    }
-}
-/// The limit of a step without `memcap_gb`.
-const LIMIT_GIB: u32 = crate::recipe::DEFAULT_MEMCAP_GB as u32;
-pub(crate) const MOST_PEAK_RUNS: u32 = 1000;
-
-impl Reserve {
-    pub(crate) fn check(&self) -> Result<(), String> {
-        for (name, value, least, most) in [
-            ("step_peak_runs", self.step_peak_runs, 0, MOST_PEAK_RUNS),
-            (
-                "step_peak_margin_percent",
-                self.step_peak_margin_percent,
-                0,
-                1000,
-            ),
-            (
-                "step_peak_margin_mib",
-                self.step_peak_margin_mib,
-                0,
-                1 << 20,
-            ),
-            // More than its limit no step can use.
-            (
-                "step_unmeasured_gib",
-                self.step_unmeasured_gib,
-                1,
-                LIMIT_GIB,
-            ),
-        ] {
-            if !(least..=most).contains(&value) {
-                return Err(format!("resources.{name} is not {least} to {most}"));
-            }
-        }
-        Ok(())
-    }
-    pub(crate) fn above(&self, peak: u64) -> u64 {
-        let share = peak.saturating_mul(self.step_peak_margin_percent.into());
-        let least = u64::from(self.step_peak_margin_mib) << 20;
-        peak.saturating_add(share.div_ceil(100).max(least))
-    }
-    pub(crate) fn unmeasured(&self, step: &crate::Step) -> u64 {
-        match step.memcap_gb {
-            Some(_) => step.memcap_bytes(),
-            None => u64::from(self.step_unmeasured_gib) << 30,
-        }
-    }
-}
-impl std::fmt::Display for Reserve {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self {
-            step_peak_runs: runs,
-            step_peak_margin_percent: percent,
-            step_peak_margin_mib: least,
-            step_unmeasured_gib: unmeasured,
-        } = self;
-        write!(
-            f,
-            "step_peak_runs={runs} step_peak_margin_percent={percent} \
-             step_peak_margin_mib={least} step_unmeasured_gib={unmeasured}"
-        )
-    }
-}
-
-pub(crate) const DEFAULT_MIN_JOBS: u32 = 2;
-/// As the builder's setting of the same name (hgl-ai#3128).
-const MOST_MIN_JOBS: u32 = 1024;
-
-impl Builder {
-    pub(crate) fn min_jobs(&self) -> std::io::Result<u32> {
-        let jobs = self.step_min_jobs.unwrap_or(DEFAULT_MIN_JOBS);
-        if jobs > MOST_MIN_JOBS {
-            return Err(std::io::Error::other(format!(
-                "resources.step_min_jobs must be from 0 to {MOST_MIN_JOBS}, not {jobs}"
-            )));
-        }
-        Ok(jobs)
-    }
+    pub step_peak_runs: Option<u32>,
+    pub step_peak_margin_percent: Option<u32>,
+    pub step_peak_margin_mib: Option<u32>,
+    pub step_unmeasured_gib: Option<u32>,
 }
 /// What a tester runs: the OS and CPU of the artifacts, as builds name them.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -213,6 +114,9 @@ pub struct Figures {
     pub build_artifacts_gib: u32,
     /// After how long the hub gives a request again that a standby returned.
     pub standby_return_seconds: u32,
+    /// How long before the rules document is watched again after its watch ended, and
+    /// between two tries to show the step figures in force.
+    pub rules_retry_seconds: u32,
     /// The variables that a step takes over from the tester's own environment.
     pub step_env: Vec<String>,
     /// The `RUSTUP_HOME` of a step where the tester's environment has none with toolchains.
@@ -233,6 +137,7 @@ impl Default for Figures {
             step_artifacts_mib: 256,
             build_artifacts_gib: 16,
             standby_return_seconds: 2,
+            rules_retry_seconds: 30,
             step_env: vec![RUSTUP_HOME.into()],
             rustup_home: None,
             failed: Failed::default(),
@@ -259,6 +164,9 @@ impl Figures {
         }
         if !(1..=300).contains(&self.standby_return_seconds) {
             return Err("standby_return_seconds is not 1 to 300".into());
+        }
+        if !(1..=3600).contains(&self.rules_retry_seconds) {
+            return Err("rules_retry_seconds is not 1 to 3600".into());
         }
         for name in &self.step_env {
             let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
@@ -362,6 +270,7 @@ impl std::fmt::Display for Figures {
             step_artifacts_mib: step,
             build_artifacts_gib: build,
             standby_return_seconds: standby,
+            rules_retry_seconds: rules,
             step_env,
             rustup_home,
             failed,
@@ -380,7 +289,8 @@ impl std::fmt::Display for Figures {
             "artifact_wait_seconds={artifact} artifact_tries={tries} \
              progress_wait_seconds={progress} \
              step_artifacts_mib={step} build_artifacts_gib={build} \
-             standby_return_seconds={standby} step_env={step_env} \
+             standby_return_seconds={standby} rules_retry_seconds={rules} \
+             step_env={step_env} \
              rustup_home={rustup_home} failed_tests={tests} \
              failed_lines={lines} failed_line_bytes={bytes}"
         )?;
@@ -402,47 +312,6 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
         _ => return None,
     };
     Some(Duration::from_secs(n.checked_mul(mult)?))
-}
-
-#[test]
-fn the_least_jobs_of_a_step_are_a_setting() {
-    let read = |text: &str| toml::from_str::<Builder>(text).unwrap().min_jobs();
-    assert_eq!(read("").unwrap(), 2);
-    for jobs in [0, 1, 6, 1024] {
-        assert_eq!(read(&format!("step_min_jobs={jobs}")).unwrap(), jobs);
-    }
-    let refused = read("step_min_jobs=1025").unwrap_err().to_string();
-    assert!(refused.contains("resources.step_min_jobs"), "{refused}");
-}
-
-#[test]
-fn what_a_step_reserves_is_a_setting() {
-    let read = |text: &str| toml::from_str::<Builder>(text).unwrap().reserve;
-    read("").check().unwrap();
-    assert_eq!(
-        read("").to_string(),
-        "step_peak_runs=10 step_peak_margin_percent=10 step_peak_margin_mib=256 \
-         step_unmeasured_gib=32"
-    );
-    // The share of a large peak, and at least the set amount of a small one.
-    assert_eq!(read("").above(20 << 30), 22 << 30);
-    assert_eq!(read("").above(100 << 20), 356 << 20);
-    for (name, good, bad) in [
-        ("step_peak_runs", &[0, 1, 1000][..], &[1001][..]),
-        ("step_peak_margin_percent", &[0, 1000], &[1001]),
-        ("step_peak_margin_mib", &[0, 1 << 20], &[(1 << 20) + 1]),
-        ("step_unmeasured_gib", &[1, 32], &[0, 33]),
-    ] {
-        for value in good {
-            let set = read(&format!("{name}={value}"));
-            set.check().unwrap();
-            assert!(set.to_string().contains(&format!("{name}={value}")));
-        }
-        for value in bad {
-            let why = read(&format!("{name}={value}")).check().unwrap_err();
-            assert!(why.starts_with(&format!("resources.{name}")), "{why}");
-        }
-    }
 }
 
 #[test]
@@ -480,6 +349,8 @@ fn the_limits_and_waits_are_settings() {
         ("build_artifacts_gib=1025", "build_artifacts_gib"),
         ("standby_return_seconds=0", "standby_return_seconds"),
         ("standby_return_seconds=301", "standby_return_seconds"),
+        ("rules_retry_seconds=0", "rules_retry_seconds"),
+        ("rules_retry_seconds=3601", "rules_retry_seconds"),
         ("failed_tests=0", "failed_tests"),
         ("failed_tests=21", "failed_tests"),
         ("failed_lines=0", "failed_lines"),

@@ -84,3 +84,41 @@ async fn a_later_run_reserves_what_the_records_show_also_after_a_restart() {
     let errors = p.check_published(&manifest);
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+/// hgl-ai#3191: a figure holds a step back, and its change lets the step start in the same
+/// process.
+#[tokio::test]
+async fn a_held_step_starts_when_the_rules_document_changes_its_figure() {
+    const RULES: &str = "doc.rules.rules";
+    let e = Examples::new();
+    let manifest = UnitToml::load(&e.manifest()).unwrap();
+    let mut p = Player::new(&e.roots()).unwrap();
+    p.limit_reads(&manifest);
+    let recipe = b"repo='demo'\nunit='builder'\n[[step]]\nname='unit'\nrun='tests/check'\n\
+        parser='cargo'\nmemcap_gb=2\n";
+    let own = BTreeMap::from([(RECIPE.to_owned(), recipe.to_vec())]);
+    let (built, server) = pack_with(&p, own).await;
+    let dir = tempfile::tempdir().unwrap();
+    settings(dir.path(), "step_pool_gib=2");
+    let rules = p.connect("rules");
+    let low = json!({"tester":{"step_pool_gib":{"test-a":1}}});
+    let low = rules.doc_create(RULES, low).await.unwrap();
+    let (w, mut service) = begin(&p, &e, dir.path()).await;
+    w.follow_figures(p.connect("tester")).await;
+
+    deliver_build(&mut p, &mut service, &built).await;
+    w.lane.pool().unwrap().blocked.notified().await;
+    assert!(events(&p, "evt.tester.verdict").is_empty());
+    assert!(events(&p, "evt.tester.not_run").is_empty());
+
+    rules.doc_update(RULES, json!({}), low).await.unwrap();
+    w.drained().await;
+    let verdicts = events(&p, "evt.tester.verdict");
+    assert_eq!(verdicts.len(), 1, "{:?}", events(&p, "evt.tester.not_run"));
+    assert_eq!(verdicts[0].body["status"], "pass");
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+    let errors = p.check_published(&manifest);
+    assert!(errors.is_empty(), "{errors:?}");
+}

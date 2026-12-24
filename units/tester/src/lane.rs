@@ -2,7 +2,7 @@
 use crate::{
     build::check_build_id,
     cap::Method,
-    config::{Figures, Peer, Reserve},
+    config::{Figures, Peer},
     driver::{self, peaks},
     exec::{Cancel, Workspace, launch::Launcher, local::Local},
     live::Live,
@@ -21,10 +21,12 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex},
 };
 
 pub(crate) mod cleanup;
+mod followed;
+use followed::Followed;
 
 #[derive(Deserialize)]
 pub struct Settings {
@@ -41,66 +43,6 @@ pub struct Settings {
     pub sdk: BTreeMap<String, String>,
     #[serde(default)]
     pub resources: crate::config::Builder,
-}
-/// The figures last read well, and why the host file was refused since.
-struct InForce {
-    figures: Figures,
-    reserve: Reserve,
-    refused: Option<String>,
-}
-impl std::fmt::Display for InForce {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} {}", self.reserve, self.figures)
-    }
-}
-/// The figures that the running service follows, with the file that it reads them from.
-struct Followed {
-    file: Option<PathBuf>,
-    now: Mutex<InForce>,
-}
-impl Followed {
-    /// The figures in force. A host file that cannot be read, or that has a
-    /// figure out of its range, leaves the last good ones.
-    fn read(&self) -> MutexGuard<'_, InForce> {
-        let mut now = self.now.lock().unwrap();
-        let Some(path) = &self.file else {
-            return now;
-        };
-        // All settings, so that a file cut short does not pass for defaults.
-        use hgl_ai_kit::settings::{ConfigError, load_from};
-        let read = load_from::<Settings>(path, "tester")
-            .map_err(|e| match e {
-                // The parser goes on to quote the line, whatever it holds.
-                ConfigError::Parse { source, .. } => {
-                    let text = source.to_string();
-                    text.lines().next().unwrap_or_default().to_owned()
-                }
-                e => e.to_string(),
-            })
-            .and_then(|s| {
-                s.figures.check()?;
-                s.resources.reserve.check()?;
-                Ok((s.figures, s.resources.reserve))
-            });
-        match read {
-            Ok((figures, reserve)) => {
-                if figures != now.figures || reserve != now.reserve {
-                    let from = now.to_string();
-                    (now.figures, now.reserve) = (figures, reserve);
-                    tracing::info!(%from, to = %*now, "settings changed");
-                }
-                now.refused = None;
-            }
-            Err(e) => {
-                let e = crate::redact::single_line(&e, crate::client::summary::HUB_MESSAGE);
-                if now.refused.as_ref() != Some(&e) {
-                    tracing::warn!(why = %e, in_force = %*now, "settings refused");
-                    now.refused = Some(e);
-                }
-            }
-        }
-        now
-    }
 }
 pub struct Lane {
     pub cfg: Settings,
@@ -377,20 +319,9 @@ impl Lane {
     }
     pub fn with_method(cfg: Settings, method: Method) -> Result<Self> {
         ensure!(hgl_ai_kit::hub::is_host(&cfg.host), "invalid host");
-        cfg.figures.check().map_err(anyhow::Error::msg)?;
         // Also without a pool, so that turning it on later cannot stop the start.
-        cfg.resources.min_jobs()?;
-        cfg.resources.reserve.check().map_err(anyhow::Error::msg)?;
-        let now = InForce {
-            figures: cfg.figures.clone(),
-            reserve: cfg.resources.reserve,
-            refused: None,
-        };
-        tracing::info!(figures = %now, "settings in force");
-        let followed = Arc::new(Followed {
-            file: cfg.host_file.clone(),
-            now: Mutex::new(now),
-        });
+        let ram = driver::admission::physical_memory()?;
+        let followed = Arc::new(Followed::new(&cfg, ram).map_err(anyhow::Error::msg)?);
         let rustup = cfg.figures.rustup_check(|name| std::env::var(name).ok());
         tracing::info!(check = %rustup.line(), "toolchain of the steps");
         fs::create_dir_all(&cfg.root)?;
@@ -405,10 +336,9 @@ impl Lane {
                 false,
                 #[cfg(target_os = "macos")]
                 crate::exec::record::Records::new(records.clone()),
-                cfg.resources.step_pool_gib.unwrap_or(u32::MAX),
-                &cfg.resources,
+                cfg.resources.concurrency,
                 &cfg.root.join("ledger"),
-                move || figures.read().reserve,
+                move || figures.read().rules,
             )?)
         } else {
             None
@@ -444,6 +374,31 @@ impl Lane {
                 "correct [tester] in the host file, the tester's log says why",
             ),
         }
+    }
+    /// Put what the rules document sets for this host in the place of the host file's step
+    /// figures. A bad set changes nothing, and the answer is why.
+    pub(crate) fn set_step_figures(&self, set: Value) -> std::result::Result<(), String> {
+        self.followed.set(set)?;
+        if let Some(pool) = self.admission.clone() {
+            // A step that asks meanwhile has them already. This wakes those that wait, and
+            // the pool's ledger is on disk.
+            tokio::task::spawn_blocking(move || pool.reread());
+        }
+        Ok(())
+    }
+    /// The step figures in force by name, and the bytes of the pool, if there is one.
+    pub(crate) fn step_figures(&self) -> (Value, Option<u64>) {
+        let rules = self.followed.read().rules;
+        let pool = self.admission.as_ref().map(|_| rules.total);
+        (rules.report(), pool)
+    }
+    /// Told when the host file changed a step figure.
+    pub(crate) fn step_figure_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.followed.changes()
+    }
+    #[cfg(all(test, feature = "integration"))]
+    pub(crate) fn pool(&self) -> Option<&Arc<driver::admission::Host>> {
+        self.admission.as_ref()
     }
     /// The steps of later runs reserve what these records show that theirs used.
     pub(crate) fn learn(&self, runs: &[Value]) {

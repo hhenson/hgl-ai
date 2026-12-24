@@ -365,27 +365,52 @@ platform and processor, passed or failed. A step that was stopped does not count
 The run's record has both for each step, `reserved_bytes` and `peak_bytes`, and `test
 status` shows them as `reserved` and `peak`, the latter with the limit.
 
-| Figure in `[tester.resources]` | Default | Range | |
+| Figure | Default | Range | |
 | --- | --- | --- | --- |
+| `step_pool_gib` | 0 | 0 to 65536 | The pool's size, at most what the reserve leaves. 0: only the reserve bounds it. |
+| `step_reserve_gib` | 24 on Linux (at most a quarter of memory), an eighth of memory on macOS | 0 to 65536 | Memory that the host keeps outside the pool. |
+| `step_backfill_seconds` | 120 | 0 to 4294967295 | How long smaller steps may pass a waiting one. 0: always. |
+| `step_min_jobs` | 2 | 0 to 1024 | The least jobs of a step whose recipe sets no `min_jobs`, while memory allows. On macOS a step gets its session's fixed share of the cores, or its recipe's `min_jobs` where that is more. |
 | `step_peak_runs` | 10 | 0 to 1000 | How many of the last measured runs count. A very high peak drops out after that many. 0: each step reserves as before its first run. |
 | `step_peak_margin_percent` | 10 | 0 to 1000 | The margin, in percent of the peak. |
 | `step_peak_margin_mib` | 256 | 0 to 1048576 | The least margin. |
 | `step_unmeasured_gib` | 32 | 1 to 32 | See above. |
 
-The running service reads these four as it does those under Running, also for a step that
-waits already. `health` shows them.
+These have the builder's names, defaults and meaning of 0 (hgl-ai#3191). Each can be set in
+`[tester.resources]` of the host file, which the running service reads again as it does the
+settings under Running. A misspelt name there is refused. The owner's channels and the
+operator change one with a command, and that goes over the host file's figure:
+
+    hgl-ai rules set tester.step_backfill_seconds.HOST 60 --reason TEXT
+
+`null` in place of the value brings the host file's figure back. The tester follows
+`doc.rules.rules` and applies a change to waiting steps at once, with no restart. A running
+step keeps its grant. All of a host's figures are checked together: with a bad one, or with
+`tester` or a known figure in another shape, the last good set stays in force, also after a
+restart. A change of `concurrency` needs a restart.
+
+A step that asks for more than the pool ends as not run only if the pool was never that
+large since the tester started. Where a figure made the pool smaller, the step waits for a
+larger one and holds no other step back.
+
+`hgl-ai test resources [HOST]` shows `doc.tester.resources.<host>`: the figures in force,
+since when and from which revision of the rules, what those `set`, the pool's bytes, what
+was refused of the rules and why, and the names there that this version does not know. A row
+that the hub does not take is written again after `rules_retry_seconds`, and the figures
+change all the same. `health` shows the figures too, and whether the host file is refused.
 
 Steps that wait for memory stand in one line. A smaller one that fits passes a larger one
-that does not, until the larger one has waited `step_backfill_seconds` (default 120, read
-at the start). From then on none passes it. This is on purpose: otherwise small steps
-could keep the pool too full for the large one for ever.
+that does not, until the larger one has waited `step_backfill_seconds`. From then on none
+passes it. This is on purpose: otherwise small steps could keep the pool too full for the
+large one for ever.
 
 On Linux less than the pool may be free also when no step runs. A step that is alone in
 the pool therefore waits for no more than comes free (hgl-ai#4604):
 
 - What comes free is the whole pool, until a waiting step has seen the pool without steps
   for 30 minutes. Then it is the most that was free in that time, where that is at least
-  half of the pool. More that is free later counts at once.
+  half of the pool. More that is free later counts at once. A change of the pool's size or
+  of the reserve begins this anew.
 - The step waits for its measured peak if that comes free, and else for seven eighths of
   what does, but at least half of the pool. If it asked for more than is free, it gets
   what is free, with the jobs for that, and no other step starts beside it.
@@ -408,7 +433,8 @@ how long an ended run waits for its last progress events.
 files that one test step leaves may take together. `build_artifacts_gib` (1 to
 1024, default 16) is what a run takes of one build. `standby_return_seconds` (1
 to 300, default 2) is after how long a request that a standby gave back is given
-again. `failed_tests` (1 to 20, default 10) is how many failed tests of a step show the
+again. `rules_retry_seconds` (1 to 3600, default 30) is how long before the rules document
+is watched again after its watch ended. `failed_tests` (1 to 20, default 10) is how many failed tests of a step show the
 end of their output, `failed_lines` (1 to 1000, default 40) how many lines each, and
 `failed_line_bytes` (40 to 4096, default 300) how much of a line. One test shows at most
 64 KiB. The builder has its own
@@ -417,18 +443,13 @@ than a tester takes. The refusal then names the file, its size and this limit.
 `step_env` (default `["RUSTUP_HOME"]`) names the variables that a step takes over from the
 tester's own environment, and `rustup_home` (an absolute path, default none) is the
 `RUSTUP_HOME` of a step where the tester has none set, or one without `toolchains`.
-The running service reads these eleven, and `peers`, again before each use, so a
+The running service reads these twelve, and `peers`, again before each use, so a
 change needs no restart. A run keeps the `step_artifacts_mib` and the `failed_`
 figures that it started with. A value out of range, or a file that does not load, keeps the last
 good ones; a tester that starts has none, so a bad value, a `step_env` that names
 `CARGO_HOME` among them, stops its start.
 The service's own `health` shows the values in force, and the log has each
-change. `resources.step_min_jobs` (0 to 1024, default 2) is the least jobs
-of a step whose recipe sets no `min_jobs`, while memory allows. A value out
-of range stops the start. The tester logs the value at its start if
-`resources.concurrency` is set, and a restart applies a change. On macOS a
-step gets its session's fixed share of the cores, or its recipe's `min_jobs`
-where that is more. `HGL_AI_CAP` selects the cap program.
+change. `HGL_AI_CAP` selects the cap program.
 Each attempt of a step gets a new, empty `HOME` of its own, below the run's directory and
 removed when the step ends (hgl-ai#4342). It is never the home of the tester's account,
 and a recipe cannot set it. Of the tester's environment a step gets `PATH` and what

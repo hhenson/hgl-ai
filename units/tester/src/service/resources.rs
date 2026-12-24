@@ -1,0 +1,435 @@
+//! The figures of the step admission rules, changed while the tester runs (hgl-ai#3191).
+//! The owner's channels and the operator set one with
+//! `hgl-ai rules set tester.<figure>.<host> VALUE --reason TEXT`. Only the tester that has
+//! `tester.lock` follows the document, so each host's row has one writer.
+use super::*;
+use crate::driver::figures;
+use hgl_ai_kit::Revisions;
+
+const RULES: &str = "doc.rules.rules";
+/// By host: the figures in force, and what was refused.
+pub(crate) const IN_FORCE: &str = "doc.tester.resources.";
+
+struct Following {
+    lane: Arc<Lane>,
+    /// The set in force: its figures and its pool, with when and by which revision of the
+    /// rules document it came, and what that document `set` for this host.
+    good: Value,
+    refused: Value,
+    unknown: Vec<String>,
+    written: Option<Value>,
+}
+
+/// A watch of the rules document and the revision that is applied already. The hub's
+/// revisions start again when it is built anew, so they only compare within one watch.
+type Watch = (Revisions, Option<Revision>);
+
+impl Worker {
+    /// Take the figures that the rules document has now, then each change to them, until
+    /// the shutdown. A hub that does not answer leaves the figures as they are.
+    pub(crate) async fn follow_figures(&self, h: Bus) {
+        let mut following = Following {
+            lane: self.lane.clone(),
+            good: Value::Null,
+            refused: Value::Null,
+            unknown: Vec::new(),
+            written: None,
+        };
+        let mut watch = following.open(h.as_ref()).await;
+        let task = tokio::spawn(async move {
+            loop {
+                let error = match watch {
+                    Ok(watch) => following.follow(h.as_ref(), watch).await,
+                    Err(error) => error,
+                };
+                tracing::warn!(%error, "following the step figures needs retry");
+                following.pause(h.as_ref()).await;
+                watch = following.open(h.as_ref()).await;
+            }
+        });
+        if let Some(former) = self.figures.lock().unwrap().replace(task) {
+            former.abort();
+        }
+    }
+}
+
+impl Following {
+    /// Watch the document and take it as it is now. The watch is there first: one that
+    /// begins without a document may begin after a first one that is written meanwhile.
+    async fn open(&mut self, h: &dyn Hub) -> Result<Watch> {
+        let changes = h.doc_watch(RULES).await;
+        let now = h.doc_get(RULES).await?;
+        self.take(h, now.as_ref()).await?;
+        Ok((changes?, now.map(|d| d.revision)))
+    }
+
+    /// Take each change until the watch ends, which is why it returns. A write of the row
+    /// that failed is tried again meanwhile, and stops no change.
+    async fn follow(&mut self, h: &dyn Hub, (mut changes, applied): Watch) -> anyhow::Error {
+        let mut file = self.lane.step_figure_changes();
+        // The file may have changed since the document was taken.
+        self.reread(h).await;
+        loop {
+            tokio::select! {
+                doc = changes.next() => {
+                    let doc = match doc {
+                        Some(Ok(doc)) => doc,
+                        Some(Err(error)) => return error.into(),
+                        None => return anyhow::anyhow!("the watch of {RULES} ended"),
+                    };
+                    // The watch begins with a value that may be older than the one taken.
+                    let old = !doc.is_deleted() && applied.is_some_and(|a| doc.revision < a);
+                    if !old && let Err(error) = self.take(h, Some(&doc)).await {
+                        return error;
+                    }
+                }
+                Ok(()) = file.changed() => self.reread(h).await,
+                () = self.pause(h), if self.owes() => self.show(h).await,
+            }
+        }
+    }
+
+    async fn pause(&self, h: &dyn Hub) {
+        let wait = self.lane.figures().rules_retry_seconds;
+        let clock = h.clock();
+        let until = clock.now() + chrono::Duration::seconds(wait.into());
+        clock.until(until).await;
+    }
+
+    async fn take(&mut self, h: &dyn Hub, doc: Option<&Doc>) -> Result<()> {
+        // A document that is gone reads as null.
+        let doc = doc.filter(|d| !d.value.is_null());
+        let revision = json!(doc.map(|d| d.revision.0));
+        let section = match doc.map(|d| &d.value) {
+            Some(Value::Object(rules)) => rules.get("tester").cloned().unwrap_or_default(),
+            other => other.cloned().unwrap_or_default(),
+        };
+        let applied = figures::of_host(&section, &self.lane.cfg.host).and_then(|(set, unknown)| {
+            self.lane.set_step_figures(set.clone())?;
+            Ok((set, unknown))
+        });
+        match applied {
+            Ok((set, unknown)) => {
+                (self.refused, self.unknown) = (Value::Null, unknown);
+                self.adopt(h, set, revision);
+            }
+            Err(error) => {
+                if self.good.is_null() {
+                    self.restore(h).await?;
+                }
+                if self.refused["error"] != error {
+                    tracing::warn!(
+                        %revision,
+                        "step figures refused, the last good set stays: {error}"
+                    );
+                    self.refused = json!({"rules_revision":revision,"error":error});
+                }
+                self.unknown.clear();
+            }
+        }
+        self.show(h).await;
+        Ok(())
+    }
+
+    /// After a start with a bad set in the rules: what a former start had in force by them
+    /// goes over the host file's figures as they are now, if this host can have it.
+    async fn restore(&mut self, h: &dyn Hub) -> Result<()> {
+        let row = h.doc_get(&self.name()).await?;
+        let last = row.map(|mut d| d.value["in_force"].take());
+        let (mut set, mut revision) = (json!({}), Value::Null);
+        if let Some(mut last) = last.filter(|last| last["set"].is_object()) {
+            match self.lane.set_step_figures(last["set"].clone()) {
+                Ok(()) => (set, revision) = (last["set"].take(), last["rules_revision"].take()),
+                Err(error) => tracing::warn!("the last good step figures: {error}"),
+            }
+        }
+        self.adopt(h, set, revision);
+        Ok(())
+    }
+
+    /// Take down what is in force now, which `set` of the document's `revision` is part of.
+    /// Another change of the document leaves it as it was.
+    fn adopt(&mut self, h: &dyn Hub, set: Value, revision: Value) {
+        let (figures, pool_bytes) = self.lane.step_figures();
+        let before = &self.good;
+        if before["figures"] == figures && before["set"] == set {
+            return;
+        }
+        for (name, value) in figures.as_object().into_iter().flatten() {
+            let was = &before["figures"][name];
+            if !was.is_null() && was != value {
+                tracing::info!(%revision, "{name}: {was} -> {value}");
+            }
+        }
+        self.good = json!({"figures":figures,"pool_bytes":pool_bytes,
+            "since":utc_stamp(h.clock().now()),"rules_revision":revision,"set":set});
+    }
+
+    /// The host file changed.
+    async fn reread(&mut self, h: &dyn Hub) {
+        let (set, revision) = (&self.good["set"], &self.good["rules_revision"]);
+        let (set, revision) = (set.clone(), revision.clone());
+        self.adopt(h, set, revision);
+        self.show(h).await;
+    }
+
+    fn name(&self) -> String {
+        format!("{IN_FORCE}{}", self.lane.cfg.host)
+    }
+
+    fn row(&self) -> Value {
+        json!({"host":self.lane.cfg.host,"in_force":self.good,"refused":self.refused,
+            "unknown":self.unknown})
+    }
+
+    /// Whether the row still has to be written.
+    fn owes(&self) -> bool {
+        self.written.as_ref() != Some(&self.row())
+    }
+
+    /// Write the row when it changed, so other changes to the rules write nothing.
+    async fn show(&mut self, h: &dyn Hub) {
+        if !self.owes() {
+            return;
+        }
+        let row = self.row();
+        match replace(h, &self.name(), &row).await {
+            Ok(()) => self.written = Some(row),
+            Err(error) => tracing::warn!(%error, "showing the step figures needs retry"),
+        }
+    }
+}
+
+async fn replace(h: &dyn Hub, name: &str, v: &Value) -> Result<()> {
+    loop {
+        let wrote = match h.doc_get(name).await? {
+            Some(d) => h.doc_update(name, v.clone(), d.revision).await,
+            None => h.doc_create(name, v.clone()).await,
+        };
+        match wrote {
+            Ok(_) => return Ok(()),
+            Err(HubError::Conflict { .. }) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hgl_ai_kit::{
+        Clock, ScriptedClock, Time,
+        hub::memory::{MemoryClient, MemoryHub},
+    };
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+
+    const ROW: &str = "doc.tester.resources.test-a";
+
+    /// A scripted clock that tells how long each wait is, once it is armed.
+    struct Waits {
+        clock: ScriptedClock,
+        armed: tokio::sync::mpsc::UnboundedSender<chrono::Duration>,
+    }
+
+    #[async_trait]
+    impl Clock for Waits {
+        fn now(&self) -> Time {
+            self.clock.now()
+        }
+        async fn until(&self, time: Time) {
+            let _ = self.armed.send(time - self.clock.now());
+            self.clock.until(time).await;
+        }
+    }
+
+    /// A hub with the rules unit on it, and a tester's host file.
+    struct Site {
+        memory: MemoryHub,
+        clock: ScriptedClock,
+        waits: UnboundedReceiver<chrono::Duration>,
+        rules: MemoryClient,
+        h: Bus,
+        dir: tempfile::TempDir,
+    }
+
+    impl Site {
+        fn new() -> Self {
+            let clock = ScriptedClock::at_epoch();
+            let (armed, waits) = unbounded_channel();
+            let memory = MemoryHub::new(Arc::new(Waits {
+                clock: clock.clone(),
+                armed,
+            }));
+            let site = Self {
+                rules: memory.connect("rules"),
+                h: Arc::new(memory.connect("tester")),
+                dir: tempfile::tempdir().unwrap(),
+                memory,
+                clock,
+                waits,
+            };
+            site.file("");
+            site
+        }
+
+        fn file(&self, resources: &str) {
+            let dir = self.dir.path();
+            let text = format!(
+                "[tester]\nhost='test-a'\nroot={dir:?}\nrules_retry_seconds=60\n\
+                 [tester.resources]\nconcurrency=1\nstep_reserve_gib=0\n{resources}\n"
+            );
+            std::fs::write(dir.join("host.toml"), text).unwrap();
+        }
+
+        fn start(&self) -> Worker {
+            let path = self.dir.path().join("host.toml");
+            let mut cfg: crate::lane::Settings =
+                hgl_ai_kit::settings::load_from(&path, "tester").unwrap();
+            cfg.host_file = Some(path);
+            Worker::new(Lane::new(cfg).unwrap())
+        }
+
+        async fn set(&self, tester: Value) -> u64 {
+            let value = json!({"tester":tester,"builder":{"step_min_jobs":"not read"}});
+            match self.rules.doc_get(RULES).await.unwrap() {
+                Some(d) => self.rules.doc_update(RULES, value, d.revision).await,
+                None => self.rules.doc_create(RULES, value).await,
+            }
+            .unwrap()
+            .0
+        }
+
+        async fn row(&self) -> Value {
+            self.h.doc_get(ROW).await.unwrap().unwrap().value
+        }
+    }
+
+    fn min_jobs(row: &Value) -> &Value {
+        &row["in_force"]["figures"]["step_min_jobs"]
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_is_taken_and_shown_and_a_bad_one_keeps_the_last_good_set() {
+        let site = Site::new();
+        let w = site.start();
+        w.follow_figures(site.h.clone()).await;
+        let mut rows = site.h.doc_watch(ROW).await.unwrap();
+        let mut next = async || rows.next().await.unwrap().unwrap().value;
+        let start = next().await;
+        assert_eq!(*min_jobs(&start), 2, "{start}");
+        assert_eq!(start["in_force"]["rules_revision"], Value::Null);
+
+        let good = site
+            .set(json!({"step_min_jobs":{"test-a":4,"test-b":7},"later":{"test-a":1}}))
+            .await;
+        let row = next().await;
+        assert_eq!((min_jobs(&row), &row["refused"]), (&json!(4), &Value::Null));
+        assert_eq!(row["in_force"]["rules_revision"], good);
+        assert_eq!(row["in_force"]["set"], json!({"step_min_jobs":4}));
+        assert_eq!(row["unknown"], json!(["later"]));
+
+        // A good value beside a bad one is not taken either.
+        let bad = json!({"step_min_jobs":{"test-a":5},"step_peak_runs":{"test-a":1001}});
+        let bad = site.set(bad).await;
+        let refused = next().await;
+        assert_eq!(refused["in_force"], row["in_force"]);
+        let why = "step_peak_runs must be from 0 to 1000, not 1001";
+        assert_eq!(
+            refused["refused"],
+            json!({"rules_revision":bad,"error":why})
+        );
+        assert_eq!(w.lane.step_figures().0["step_min_jobs"], 4);
+
+        // The command shows what the tester wrote.
+        let args = ["test-a".to_owned()];
+        let shown = crate::cli::client(site.h.as_ref(), "resources", &args, None);
+        assert_eq!(shown.await.unwrap().value, json!([refused]));
+        let all = crate::cli::client(site.h.as_ref(), "resources", &[], None);
+        assert_eq!(all.await.unwrap().value, json!([refused]));
+
+        // Without a value the host file's figure is in force again.
+        site.set(json!({})).await;
+        assert_eq!(
+            next().await["in_force"]["figures"],
+            start["in_force"]["figures"]
+        );
+        w.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_host_file_counts_where_the_rules_set_nothing() {
+        let site = Site::new();
+        site.set(json!({"step_min_jobs":{"test-a":4}})).await;
+        let w = site.start();
+        w.follow_figures(site.h.clone()).await;
+        let mut rows = site.h.doc_watch(ROW).await.unwrap();
+        let before = rows.next().await.unwrap().unwrap().value;
+        assert_eq!(*min_jobs(&before), 4);
+
+        site.file("step_min_jobs=9\nstep_backfill_seconds=60");
+        // As each request of a step reads it.
+        assert!(w.lane.figures_check().line().contains(" step_min_jobs=4 "));
+        let row = rows.next().await.unwrap().unwrap().value;
+        assert_eq!(*min_jobs(&row), 4);
+        assert_eq!(row["in_force"]["figures"]["step_backfill_seconds"], 60);
+        assert_eq!(
+            row["in_force"]["rules_revision"],
+            before["in_force"]["rules_revision"]
+        );
+
+        // A misspelt figure is refused, and changes nothing.
+        site.file("step_backfil_seconds=5");
+        let line = w.lane.figures_check().line();
+        assert!(line.contains("step_backfill_seconds=60"), "{line}");
+        assert!(line.contains("host file is refused"), "{line}");
+        w.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_with_a_bad_set_in_the_rules_has_the_last_good_one() {
+        let site = Site::new();
+        let good = site.set(json!({"step_min_jobs":{"test-a":4}})).await;
+        let w = site.start();
+        w.follow_figures(site.h.clone()).await;
+        w.shutdown().await;
+        let bad = site.set(json!({"step_min_jobs":{"test-a":"4"}})).await;
+
+        site.file("step_peak_runs=7");
+        let w = site.start();
+        w.follow_figures(site.h.clone()).await;
+        let row = site.row().await;
+        assert_eq!(*min_jobs(&row), 4, "{row}");
+        assert_eq!(row["in_force"]["figures"]["step_peak_runs"], 7);
+        assert_eq!(row["in_force"]["rules_revision"], good);
+        assert_eq!(row["refused"]["rules_revision"], bad);
+        w.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_figure_changes_while_the_row_cannot_be_written_and_the_row_follows() {
+        let mut site = Site::new();
+        let w = site.start();
+        w.follow_figures(site.h.clone()).await;
+        let mut rows = site.h.doc_watch(ROW).await.unwrap();
+        rows.next().await.unwrap().unwrap();
+        site.memory.cut(ROW, 0);
+        site.set(json!({"step_min_jobs":{"test-a":4}})).await;
+        // Armed once the write has failed.
+        let retry = site.waits.recv().await.unwrap();
+        assert_eq!(retry, chrono::Duration::seconds(60));
+        assert_eq!(w.lane.step_figures().0["step_min_jobs"], 4);
+        assert_eq!(*min_jobs(&site.row().await), 2);
+        site.clock.advance(retry);
+        let row = rows.next().await.unwrap().unwrap().value;
+        assert_eq!(*min_jobs(&row), 4);
+
+        // The bucket is made again: its revisions start again below the one in force.
+        site.memory.remake_stream("KV_doc_rules");
+        site.set(json!({"step_min_jobs":{"test-a":6}})).await;
+        site.waits.recv().await.unwrap();
+        site.clock.advance(retry);
+        let row = rows.next().await.unwrap().unwrap().value;
+        assert_eq!(*min_jobs(&row), 6);
+        w.shutdown().await;
+    }
+}
