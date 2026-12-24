@@ -11,6 +11,7 @@
   },
   "body": {
     "what": "run",
+    "cause": "stopped",
     "command": "hgl-ai release again hgraph",
     "at": "20261224T103000Z",
     "run": "tick-release-prepare-1766500000000000000-g3-12",

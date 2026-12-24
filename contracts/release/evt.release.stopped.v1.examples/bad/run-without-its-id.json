@@ -11,6 +11,7 @@
   },
   "body": {
     "what": "run",
+    "cause": "stopped",
     "reason": "PyPI did not answer until the limit.",
     "command": "hgl-ai release again hgraph",
     "at": "20261224T103000Z",

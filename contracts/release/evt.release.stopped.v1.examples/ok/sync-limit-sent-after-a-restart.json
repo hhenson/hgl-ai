@@ -1,6 +1,6 @@
 {
   "env": {
-    "id": "01JFX456400000000000000005",
+    "id": "01JFX456400000000000000011",
     "kind": "evt.release.stopped",
     "v": 1,
     "time": "20261224T121500Z",
@@ -11,9 +11,10 @@
   },
   "body": {
     "what": "sync",
-    "reason": "the forge cannot be read (tried until the limit)",
+    "cause": "limit",
+    "of": "push-forge",
+    "reason": "the forge did not take main (tried until the limit)",
     "command": "hgl-ai release sync homebrew-hgraph",
-    "at": "20261224T103000Z",
-    "cause": "limit"
+    "at": "20261224T103000Z"
   }
 }

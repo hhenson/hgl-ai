@@ -11,10 +11,10 @@
   },
   "body": {
     "what": "sync",
+    "cause": "foreign_commit",
+    "of": "",
     "reason": "GitHub's main holds 0123456789abcdef0123456789abcdef01234567, which the forge's lacks. Issue hgraph#4120 says how to put it right",
     "command": "hgl-ai release sync hgraph",
-    "at": "20261224T103000Z",
-    "cause": "pin",
-    "waits_for": "hhenson/hgraph_spec"
+    "at": "20261224T103000Z"
   }
 }

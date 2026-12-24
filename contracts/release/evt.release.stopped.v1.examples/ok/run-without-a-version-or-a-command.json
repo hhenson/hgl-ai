@@ -1,6 +1,6 @@
 {
   "env": {
-    "id": "01JFX456400000000000000002",
+    "id": "01JFX456400000000000000006",
     "kind": "evt.release.stopped",
     "v": 1,
     "time": "20261224T103001Z",
@@ -11,9 +11,11 @@
   },
   "body": {
     "what": "run",
-    "reason": "main has no version that can be read in VERSION",
+    "cause": "setting",
+    "of": "release-blocker",
+    "reason": "The repository has no label release-blocker.",
     "at": "20261224T103000Z",
     "run": "tick-release-prepare-1766500000000000000-g3-12",
-    "step": "version"
+    "step": "blockers"
   }
 }
