@@ -860,20 +860,17 @@ async fn an_old_message_is_moved_once() {
     let hub = fleet.owner();
     let kept = format!("doc.owner.whole.{Q}.0");
     let moved = format!("doc.owner.whole.{Q}.n.0");
-    let held = fleet.bus.gate(&format!("wrote:{moved}"));
+    // Past its first look at what is unfinished, the event of `r-1` goes on with no input.
+    fleet.notes(1).await;
     fleet.bus.cut(&kept, 0);
     let words = "w".repeat(20 << 10);
-    let mut all = vec![("impl-demo#12", "An old one."), ("owner", "First.")];
-    let looks = async {
-        held.reached().await;
-        for name in [&kept, &moved] {
-            assert_eq!(hub.doc_get(name).await.unwrap().unwrap().value, old);
-        }
-        assert!(all_said(&fleet).await == saying(&all));
-        held.open();
-    };
-    let (said, ()) = tokio::join!(fleet.owner_says("console", "0", say(Q, &words)), looks);
+    let said = fleet.owner_says("console", "0", say(Q, &words)).await;
     assert_eq!(said.state, State::Accepted, "{said:?}");
+    let mut all = vec![("impl-demo#12", "An old one."), ("owner", "First.")];
+    for name in [&kept, &moved] {
+        assert_eq!(hub.doc_get(name).await.unwrap().unwrap().value, old);
+    }
+    assert!(all_said(&fleet).await == saying(&all));
     fleet.said("r-2", say(Q, "Last.")).await;
     all.extend([("owner", words.as_str()), ("owner", "Last.")]);
     assert!(all_said(&fleet).await == saying(&all));
