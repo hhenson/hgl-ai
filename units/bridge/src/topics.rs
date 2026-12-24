@@ -692,11 +692,6 @@ impl SeatRt {
             return Ok(Taken::Waits);
         }
         let topics = own["topics"].clone();
-        let Some(msg) = held::whole(bus, &msg).await? else {
-            tracing::warn!("a note of {name} is gone from the hub");
-            self.pending.remove(i).unwrap().term().await?;
-            return Ok(Taken::Over);
-        };
         let order = work::Order {
             cfg: &cfg,
             value: &value,

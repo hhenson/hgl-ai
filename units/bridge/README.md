@@ -201,7 +201,7 @@ No host file can set `played`, which answers a test's readings of a login in pla
 of that program, `played_tree`, which answers for `hgl-ai tree`, or `tree`, a test's contracts directory in place of the built-in ones.
 `[bridge.tuning]` sets these figures, none of them 0:
 `close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10), `state_beats` (20),
-`late_note_s` (30), `held_notes` (64), `return_after_s` (1, at most 300, the hub's acknowledgement wait), `hub_retry_s` (2, at most 30), `usage_every_s` (900),
+`late_note_s` (30), `return_after_s` (1, at most 300, the hub's acknowledgement wait), `hub_retry_s` (2, at most 30), `usage_every_s` (900),
 `usage_min_s` (60), `usage_limit_s` (300), `usage_age_s` (3600), `load_every_s` (30, at
 most `load_history_every_s`), `load_history_every_s` (600), `load_history_s` (86400, at
 most 288 times `load_history_every_s`), `host_every_s` (600), `hub_store_wait_s` (5, in
@@ -317,11 +317,11 @@ A worker's inbox, and a control seat's with its topics', gives later notes
 while earlier ones are unacknowledged (kit `note_inbox` and `control_inbox`),
 so a reply or a closure passes the notes that wait (#2538).
 
-- The first `held_notes` waiting notes of each inbox stay whole in memory,
-  replies and closures apart. A later one keeps its envelope, and is read
-  again at its place when a turn takes it (`held.rs`). Where another record is at that
-  place, as in a stream made again, the note is read by its id; one that the hub no
-  longer has is gone.
+- Each waiting note stays whole in memory until it has its end (`held.rs`), so a
+  running bridge gives it to its turn also where the hub, which keeps a note for 14
+  days, has dropped it. Only the number of waiting notes bounds that memory, at
+  1 MiB each at most. A restart loses a waiting note that the hub has dropped.
+  `held_notes` in `[bridge.tuning]` has no effect any more, and is still taken.
 - A note that is given again replaces the handle of the one that waits, and the old
   handle returns nothing to the hub.
 - Ordinary notes that wait for one topic are judged by one look at it in each pass.

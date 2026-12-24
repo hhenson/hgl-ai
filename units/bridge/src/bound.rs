@@ -731,10 +731,6 @@ impl Bound {
         self.ack_settled(bus).await
     }
 
-    pub fn trim(&mut self, window: u32) {
-        held::trim(&mut self.pending, window);
-    }
-
     /// Close the inbox for a stop, and give every delivery that is held.
     pub fn give_up(&mut self) -> Vec<Delivery> {
         self.inbox = None;
@@ -1007,11 +1003,7 @@ impl Bound {
                 i += 1;
                 continue;
             }
-            let Some(whole) = held::whole(bus, msg).await? else {
-                tracing::warn!("a note of {} is gone from the hub", self.name);
-                self.pending.remove(i).unwrap().term().await?;
-                continue;
-            };
+            let whole = msg.clone();
             let (msg, delivered) = (&whole, d.delivered);
             let order = work::Order {
                 cfg: &cfg,
