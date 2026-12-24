@@ -13,7 +13,10 @@
 //! new entry needs an origin: here, a new property needs an `ok` example that carries it).
 //! Comparing two schemas has no v2 source (`schema.rs`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use anyhow::Result;
 use hgl_ai_kit::command::{Ctx, Done};
@@ -73,13 +76,22 @@ fn base_has_links(input: &Input) -> Result<bool> {
     Ok(has_links(&entries))
 }
 
-/// The same of the checkout, from its index.
-fn head_has_links(input: &Input) -> Result<bool> {
+/// The same for the head, whose links can redirect a base reference: a link in the index
+/// or on the disk, also one in the place of a directory. None is followed.
+fn head_has_links(input: &Input, paths: &[String]) -> Result<bool> {
     let Some((root, _)) = &input.git else {
         return Ok(false);
     };
     let entries = git(root, &["ls-files", "-s", "-z", "--", DIR])?;
-    Ok(has_links(&entries))
+    if has_links(&entries) {
+        return Ok(true);
+    }
+    let places: BTreeSet<&Path> = paths
+        .iter()
+        .flat_map(|path| Path::new(path).ancestors())
+        .filter(|place| !place.as_os_str().is_empty())
+        .collect();
+    Ok(places.iter().any(|place| root.join(place).is_symlink()))
 }
 
 fn has_links(entries: &str) -> bool {
@@ -303,7 +315,7 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
         .iter()
         .map(|(&path, schema)| (path, schema))
         .collect();
-    let head_aliases = if head_has_links(input)? {
+    let head_aliases = if head_has_links(input, &head_paths)? {
         None
     } else {
         aliases(head, &present, &new_schemas)?
@@ -318,9 +330,16 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
     // A caller can start to constrain its target in this change.
     let mut shared = schema::shared_targets(&old_schemas);
     shared.extend(schema::shared_targets(&new_schemas));
-    let callers = (!unresolved).then(|| Callers {
-        old: Tree::new(&old_schemas),
-        new: Tree::new(&new_schemas),
+    let callers = (!unresolved).then(|| {
+        let old = Tree::new(&old_schemas);
+        let mut new = Tree::new(&new_schemas);
+        // No comparison reads an alias, so one can lead its callers elsewhere.
+        for (path, was) in base_aliases.iter().flatten() {
+            if let Some(now) = new_schemas.get(path.as_str()) {
+                shared.extend(new.redirect(was, now));
+            }
+        }
+        Callers { old, new }
     });
     for path in touched {
         if !present.contains(path) || !was.contains(path) {
@@ -1073,6 +1092,63 @@ mod tests {
             let caller = "contracts/demo/caller.v1.schema.json";
             let bare = json!({"$ref": name}).to_string();
             assert!(rules(with(head, caller, &bare), Some(with(base, caller, &bare))).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_changed_alias_can_lead_an_old_caller_to_the_new_one_of() {
+        let old = r#"{"type":"object","properties":{"a":{}}}"#;
+        let grown = r#"{"type":"object","properties":{"a":{},"b":{}}}"#;
+        let exclusion =
+            r#"{"type":"object","properties":{"a":{},"b":{}},"oneOf":[{},{"required":["a","b"]}]}"#;
+        let redirect = r#"{"$ref":"evt.demo.done.v1.schema.json"}"#;
+        let documented = r#"{"$ref":"evt.demo.done.v1.schema.json","description":"doc"}"#;
+        let described = r#"{"type":"object","properties":{"a":{}},"description":"doc"}"#;
+        let literal = r#"{"enum":[{},{"$ref":"evt.demo.done.v1.schema.json"}]}"#;
+        let elsewhere = r#"{"properties":{"x":{},"y":{"$ref":"evt.demo.done.v1.schema.json"}}}"#;
+        let x = r#"{"$ref":"elsewhere#/properties/x"}"#;
+        let y = r#"{"$ref":"elsewhere#/properties/y"}"#;
+        let part = r#"{"$ref":"evt.demo.done.v1.schema.json#/properties/a"}"#;
+        let spaced = old.replace(':', ": ");
+        let constrained = r#"{"$ref":"../demo/alias","required":["b"]}"#;
+        let bare = r#"{"$ref":"../demo/alias"}"#;
+        for (caller, was, now, target, expected) in [
+            (constrained, old, redirect, exclusion, vec!["stricter"]),
+            (constrained, old, redirect, grown, vec![]),
+            // The alias itself knew the field.
+            (bare, grown, redirect, exclusion, vec!["stricter"]),
+            // It still leads to the target, or not to it, whatever else it says.
+            (bare, redirect, documented, exclusion, vec![]),
+            (
+                constrained,
+                redirect,
+                documented,
+                exclusion,
+                vec!["stricter"],
+            ),
+            (constrained, old, described, exclusion, vec![]),
+            // A value in a literal is no reference.
+            (bare, r#"{"enum":[{}]}"#, literal, exclusion, vec![]),
+            // Only what a pointer names is reached.
+            (bare, grown, x, exclusion, vec![]),
+            (bare, grown, y, exclusion, vec!["stricter"]),
+            (bare, grown, part, exclusion, vec![]),
+            (constrained, old, old, exclusion, vec![]),
+            (constrained, old, spaced.as_str(), exclusion, vec![]),
+        ] {
+            let alias = "contracts/demo/alias";
+            let mut base = contract(old);
+            base.extend(
+                contract(caller)
+                    .into_iter()
+                    .map(|(path, text)| (path.replace(ID, "contracts/other/caller.v1"), text)),
+            );
+            base.push((alias.into(), was.into()));
+            base.push(("contracts/demo/elsewhere".into(), elsewhere.into()));
+            let head = with(base.clone(), &format!("{ID}.schema.json"), target);
+            let head = with(head, alias, now);
+            let head = with(head, &format!("{ID}.examples/ok/two.json"), r#"{"b":"y"}"#);
+            assert_eq!(rules(head, Some(base)), expected, "{caller} {now} {target}");
         }
     }
 

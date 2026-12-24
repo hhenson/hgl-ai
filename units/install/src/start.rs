@@ -21,8 +21,13 @@ pub async fn first_event_is_there(js: &async_nats::jetstream::Context) -> Result
 }
 
 /// Stop the hub for a snapshot, or start it again. Starting waits until it is
-/// ready. No service may lose it: `free` only checks that.
-pub fn hub(verb: &str, control: impl Fn(&[&str]) -> Result<String>) -> Result<()> {
+/// ready. No service may lose it: `free` only checks that. `apart` gives those that use it
+/// under a login of their own, which this login's manager does not know.
+pub fn hub(
+    verb: &str,
+    control: impl Fn(&[&str]) -> Result<String>,
+    apart: impl Fn() -> Result<Vec<String>>,
+) -> Result<()> {
     if verb != "start" {
         for name in hub::APPLICATIONS {
             let slots = crate::pair::SLOTS.map(|s| crate::pair::slot(name, s));
@@ -35,6 +40,12 @@ pub fn hub(verb: &str, control: impl Fn(&[&str]) -> Result<String>) -> Result<()
                 "{name} uses the hub. Stop and disable the v3 services first"
             );
         }
+        let apart = apart()?;
+        ensure!(
+            apart.is_empty(),
+            "the hub is in use by {}. As root, stop and disable what is named first",
+            apart.join(", ")
+        );
     }
     if verb == "free" {
         return Ok(());
@@ -264,19 +275,31 @@ mod tests {
                 Ok(if args.join(" ") == busy { "active" } else { "" }.into())
             }
         };
-        let why = super::hub("stop", control("is-active hgl-v3-rules.service")).unwrap_err();
+        let none = || -> Result<Vec<String>> { Ok(vec![]) };
+        let why = super::hub("stop", control("is-active hgl-v3-rules.service"), none).unwrap_err();
         assert!(why.to_string().contains("rules uses the hub"));
         assert!(!calls.take().iter().any(|c| c.starts_with("stop")));
-        super::hub("stop", control("none")).unwrap();
+        // Nor while one with a login of its own does, or while that is not known.
+        let console = || -> Result<Vec<String>> { Ok(vec!["console (the host's own)".into()]) };
+        let unknown = || -> Result<Vec<String>> { bail!("no answer") };
+        for verb in ["free", "stop"] {
+            let why = super::hub(verb, control("none"), console).unwrap_err();
+            assert!(why.to_string().contains("in use by console"), "{why}");
+            assert!(super::hub(verb, control("none"), unknown).is_err());
+        }
+        super::hub("free", control("none"), none).unwrap();
+        assert!(!calls.take().iter().any(|c| c.starts_with("stop")));
+        super::hub("stop", control("none"), none).unwrap();
         assert_eq!(calls.take().last().unwrap(), "stop hgl-v3-nats.service");
         // Starting it again never depends on the services.
-        super::hub("start", control("is-active hgl-v3-rules.service")).unwrap();
+        let rules = control("is-active hgl-v3-rules.service");
+        super::hub("start", rules, unknown).unwrap();
         assert_eq!(calls.take(), ["start hgl-v3-nats.service"]);
     }
 
     #[test]
     fn the_readers_of_the_policy_are_seen_to_run_or_to_be_stopped() {
-        // The state of each service, and whether a stop works.
+        // The state of each service, and whether a stop works. The forge adaptor runs.
         let go = |verb: &str, lander: &str, coordinator: &str, enabled: bool, stops: bool| {
             let stopped = RefCell::new(vec![]);
             let found = readers(
@@ -288,6 +311,7 @@ mod tests {
                     let state = match service.as_str() {
                         "hgl-v3-lander.service" => lander,
                         "hgl-v3-coordinator.service" => coordinator,
+                        "hgl-v3-forge.service" => "active",
                         _ => panic!("{args:?}"),
                     };
                     Ok(match args[0] {
@@ -305,9 +329,9 @@ mod tests {
             );
             (found.map_err(|e| e.to_string()), stopped.into_inner().len())
         };
-        let all = Ok(vec!["lander", "coordinator"]);
+        let all = Ok(vec!["lander", "coordinator", "forge"]);
         assert_eq!(go("running", "active", "active", true, true), (all, 0));
-        let one = Ok(vec!["coordinator"]);
+        let one = Ok(vec!["coordinator", "forge"]);
         assert_eq!(go("running", "failed", "active", true, true), (one, 0));
         let why = go("running", "active", "active", false, true).0;
         assert!(why.unwrap_err().contains("not enabled"));
@@ -315,7 +339,7 @@ mod tests {
         let why = go("running", "activating", "active", true, true).0;
         assert!(why.unwrap_err().contains("neither running nor stopped"));
         let none = Ok(vec![]);
-        assert_eq!(go("stop", "active", "activating", true, true), (none, 2));
+        assert_eq!(go("stop", "active", "activating", true, true), (none, 3));
         assert!(go("stop", "active", "active", true, false).0.is_err());
         let none = readers(
             "stop",

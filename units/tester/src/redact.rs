@@ -284,13 +284,13 @@ static LOCAL_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(^|[\s"'`(=\[:])/[^/\s"'`<>(),:;][^\s"'`<>(),:;]*"#).expect("path pattern")
 });
 
-/// The part of a word after which an absolute path can start: a separator, an escaped line
+/// The end of a text after which an absolute path can start: a separator, an escaped line
 /// end, a colour, the start of a file URL, or a compiler's option as in `-I/srv/x`. After
 /// anything else it goes on a longer path or a URL.
 static BEFORE_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r#"(?:^|["'`(=\[:,;<>{|&@!]|\\[nrt]|\x1b\[[0-9;]*m|\bfile://[^/]*"#,
-        r#"|(?:^|["'`(=\[:,;]|\\[nrt])--?[A-Za-z][A-Za-z0-9_-]*)$"#,
+        r#"(?:^|[\s"'`(=\[:,;<>{|&@!]|\\[nrt]|\x1b\[[0-9;]*m|\bfile://[^/\s]*"#,
+        r#"|(?:^|[\s"'`(=\[:,;]|\\[nrt])--?[A-Za-z][A-Za-z0-9_-]*)$"#,
     ))
     .expect("path start pattern")
 });
@@ -316,16 +316,15 @@ fn name_paths(s: &str, known: &[(&std::path::Path, &str)]) -> String {
         let path = path.trim_end_matches('/');
         let mut named = String::new();
         let mut at = 0;
-        // Nothing that lets a path start reaches back into the path before. So each look
-        // back ends at the last character of that one, and a long list is read once.
-        let last = path.chars().next_back().map_or(0, char::len_utf8);
-        let mut back = 0;
-        // Only looked at: what is around one path can also be around the next.
+        // What lets a path start holds at most one earlier path, in `file://HOST`. So each
+        // look back ends two paths before, and a long list is read a bounded number of times.
+        // It is into the whole text: a cut would look like the start of a word.
+        let (mut back, mut before) = (0, 0);
         for (from, _) in s.match_indices(path) {
             let end = from + path.len();
-            let word = s[back..from].rsplit(char::is_whitespace).next();
-            back = end - last;
-            if BEFORE_PATH.is_match(word.unwrap_or_default()) && AFTER_PATH.is_match(&s[end..]) {
+            let starts = BEFORE_PATH.is_match_at(&s[..from], back);
+            (back, before) = (before, from);
+            if starts && AFTER_PATH.is_match(&s[end..]) {
                 named.push_str(&s[at..from]);
                 named.push_str(name);
                 at = end;
@@ -663,6 +662,19 @@ pub(crate) mod tests {
         for text in ["/mnt/srv/a/srv/a", "/mnt/srv/a-I/srv/a"] {
             assert_eq!(shared_lines(text, &[root]), text);
         }
+        // What is left of the word before is no start of one, whatever the root ends with.
+        let root = std::path::Path::new("/srv/test-");
+        for (text, told) in [
+            ("/srv/test-old/srv/test-/x", "/srv/test-old/srv/test-/x"),
+            ("/srv/test-/x -old/srv/test-/x", "[path]/x -old[path]/x"),
+        ] {
+            assert_eq!(shared_lines(text, &[root]), told);
+        }
+        let root = std::path::Path::new("/srv");
+        assert_eq!(
+            shared_lines("file://srv/srv/x", &[root]),
+            "file://srv[path]/x"
+        );
     }
 
     #[test]
