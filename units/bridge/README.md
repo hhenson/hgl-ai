@@ -344,7 +344,9 @@ without its group is one of these.
   is made from the request's, so it goes out once.
 - `tree remove` and `tree set-branch` run `hgl-ai tree` for at most `tree_limit_s`. A key of
   v2 (`<host>.<seat>.<repo>-<issue>[-review]`) runs `remove SEAT REPO ISSUE [--review]`, which
-  always saves the work; the record's `after` names the place (`salvage`).
+  always saves the work; the record's `after` names the place (`salvage`). `set-branch`
+  takes a task's tree alone: a main tree stands at `main`, a test, debug or gate tree at a
+  commit.
 - `turns` leaves out what is no end of the document's own seat and task: `left_out` in the record.
 
 ## Notes that wait
@@ -730,6 +732,7 @@ its asker `note.report.v2`, once for each ask, which says that no report came an
 whether a helper is bound to the task. It ends the wait and starts the asker's turn.
 An ask that is still a draft, or whose report is already queued here, is left alone.
 A report that comes later starts a turn as any other note does.
+The coordinator's `note.report.v3`, its refusal of the ask, ends the wait at once.
 
 Where a turn's events need a sender's seat name, a note from no seat under an
 identity with a dot (per host) is named by its unit (`seat-ref.v1`).
