@@ -177,14 +177,21 @@ struct Need {
     capped: bool,
     /// `None` without a job estimate.
     job_bytes: Option<u64>,
-    /// Its session must reserve the enforced limit.
+    /// It reserves its limit, as a former builder on macOS does (hgl-ai#4486). That one
+    /// cannot read a request without this.
     limit: bool,
 }
 
 impl Need {
-    /// An estimated session step may use a smaller pool exclusively.
-    fn exclusive(&self, rules: &Rules) -> bool {
-        self.limit && self.cap > rules.total && self.job_bytes.is_some()
+    fn new(scope: &str, step: &Step) -> Self {
+        Self {
+            repo: scope.to_owned(),
+            step: step.name.clone(),
+            cap: step.memcap_bytes(),
+            capped: step.memcap_gb.is_some(),
+            job_bytes: step.memory_per_job_mib.map(|_| step.job_bytes()),
+            limit: false,
+        }
     }
 
     /// What it reserves with a number of jobs.
@@ -195,7 +202,7 @@ impl Need {
             most: u64::MAX,
         };
         if self.limit {
-            let whole = self.job_bytes.filter(|_| self.exclusive(rules));
+            let whole = self.job_bytes.filter(|_| self.cap > rules.total);
             return fixed(whole.map_or(self.cap, |job| rules.total.max(job)));
         }
         let runs = peaks.recent(&self.repo, &self.step, rules.peak_runs);
@@ -709,9 +716,7 @@ impl Host {
         (host.ram, host.share) = (ram, share);
         host.check = Some(crate::lane::largest_check());
         let peaks = &mut host.state.get_mut().unwrap().peaks;
-        if session.is_none() {
-            peaks.share(ledger.join(PEAKS));
-        }
+        peaks.share(ledger.join(PEAKS));
         peaks.kept = rules.peaks_kept;
         Ok(pool)
     }
@@ -887,8 +892,9 @@ impl Host {
         Ok(())
     }
 
-    /// A session must reserve its enforced limit, even with per-step profiles.
-    fn reserves_limit(&self) -> bool {
+    /// Nothing but its cap bounds a step where there is no cgroup, so its limit is no more
+    /// than the pool.
+    fn limits_to_pool(&self) -> bool {
         self.profiles || self.session_jobs.is_some()
     }
 
@@ -1621,18 +1627,20 @@ impl Client {
         }
         state.peaks.refresh();
         let rules = self.host.rules();
-        let need = Need {
-            repo: scope.to_owned(),
-            step: step.name.clone(),
-            cap: step.memcap_bytes(),
-            capped: step.memcap_gb.is_some(),
-            job_bytes: step.memory_per_job_mib.map(|_| step.job_bytes()),
-            limit: self.host.reserves_limit(),
-        };
-        // Its enforced limit is lowered to that same grant at dispatch.
-        let exclusive = need.exclusive(&rules);
+        let need = Need::new(scope, step);
         let reserves = need.reserves(&state.peaks, &rules);
         let minimum = reserves.with(1);
+        // The other ready steps, with the least that each one asks for. Only a build with
+        // profiles uses it, and one that is serial here stays so.
+        let profiling = self.profiling();
+        let others: Vec<_> = ready
+            .iter()
+            .filter(|_| profiling)
+            .map(|s| {
+                let least = Need::new(scope, s).reserves(&state.peaks, &rules).with(1);
+                (*s, least)
+            })
+            .collect();
         // Once queued, retries already include time spent taking the lock.
         let key = (self.id, index);
         if !state.queue.iter().any(|w| w.key == key) {
@@ -1651,7 +1659,9 @@ impl Client {
             )));
         }
         // The part of its size that follows the capacity, as the closure below grants it.
-        let sizing = (!self.host.reserves_limit() && step.memory_per_job_mib.is_some())
+        let sizing = step
+            .memory_per_job_mib
+            .is_some()
             .then(|| Sizing::new(step, starting));
         let need = Some(need);
         let ask = Ask {
@@ -1665,13 +1675,9 @@ impl Client {
                 // The recipe's check keeps `min_jobs` within the step's memory.
                 Some(share) => {
                     let most = share.max(step.min_jobs.map_or(0, |n| n as usize));
-                    if exclusive {
-                        free.jobs(step, 1, rules.min_jobs).min(most)
-                    } else {
-                        step.job_budget_mib.map_or(most, |mib| {
-                            most.min(((u64::from(mib) << 20) / step.job_bytes()) as usize)
-                        })
-                    }
+                    step.job_budget_mib.map_or(most, |mib| {
+                        most.min(((u64::from(mib) << 20) / step.job_bytes()) as usize)
+                    })
                 }
                 None if self.profiling() => {
                     let mut bytes = free.bytes - minimum;
@@ -1681,12 +1687,12 @@ impl Client {
                             .unwrap_or_else(|| "default".to_owned())
                     };
                     let mut groups = std::collections::HashSet::from([group(step)]);
-                    for candidate in ready {
+                    for (candidate, least) in &others {
                         if groups.len() >= starting {
                             break;
                         }
-                        if candidate.memcap_bytes() <= bytes && groups.insert(group(candidate)) {
-                            bytes -= candidate.memcap_bytes();
+                        if *least <= bytes && groups.insert(group(candidate)) {
+                            bytes -= least;
                         }
                     }
                     free.jobs(step, groups.len(), rules.min_jobs)
@@ -2067,11 +2073,11 @@ impl SliceRegistration {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn profile(&self, nonce: &str, cap: u64) -> std::io::Result<()> {
+    pub fn profile(&self, nonce: &str, reserved: u64) -> std::io::Result<()> {
         self.register(|r| {
-            if cap != r.bytes {
+            if reserved != r.bytes {
                 return Err(std::io::Error::other(
-                    "profile cap differs from its reservation",
+                    "profile record differs from its reservation",
                 ));
             }
             r.profile = Some(nonce.to_owned());
@@ -2165,7 +2171,7 @@ pub struct Permit {
 
 impl Permit {
     pub(super) fn session_limit(&self, cap: u64) -> u64 {
-        if self.host.reserves_limit() {
+        if self.host.limits_to_pool() {
             cap.min(self.pool)
         } else {
             cap
@@ -2413,7 +2419,7 @@ impl Ledger {
 
     fn publish_details(&self, state: &State) -> std::io::Result<()> {
         let mut entries: Vec<_> = state.running.values().collect();
-        // Preserve each real profile's exact cap for takeover checks.
+        // Preserve each real profile's exact reservation for takeover checks.
         let remainder;
         let charge = state.charge();
         if charge > state.reserved {
@@ -3007,7 +3013,6 @@ mod tests {
 
     /// hgl-ai#3154: a builder that started before the only run measuring a step
     /// ended asked for the step's whole cap until its own first pass.
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_running_builder_uses_the_peak_its_peer_measured() {
         let dir = tempfile::tempdir().unwrap();
@@ -3017,7 +3022,16 @@ mod tests {
             step_reserve_gib: Some(0),
             ..Default::default()
         };
-        let open = || Host::native(false, &cfg, dir.path()).unwrap();
+        let open = || {
+            Host::native(
+                cfg!(target_os = "macos"),
+                #[cfg(target_os = "macos")]
+                crate::exec::record::Records::new(dir.path().join("records")),
+                &cfg,
+                dir.path(),
+            )
+            .unwrap()
+        };
         let (outgoing, incoming) = (open(), open());
         let step = step("");
         let client = incoming.build().client(|| {});
@@ -3032,6 +3046,105 @@ mod tests {
         outgoing.record("demo", "20261222-084810-e20dc0", &done);
         // Now the pool can hold it, whatever the host has free at this moment.
         assert!(client.admit(0, "demo", &step, 1).is_ok());
+    }
+
+    /// A request that a former builder on macOS publishes asks for its whole limit there,
+    /// so a step of this one that fits beside its peak alone must not go first.
+    #[test]
+    fn a_former_builders_request_counts_with_the_limit_it_reserves() {
+        let mut peaks = Peaks::default();
+        let mut ran = crate::build::StepSummary::new("compile", crate::build::StepStatus::Pass);
+        (ran.peak_bytes, ran.peak_at_us) = (Some(1 << 30), Some(1));
+        assert!(peaks.record("demo", "run", &ran));
+        let rules = Rules::of(48 << 30);
+        let ours = serde_json::to_value(Need::new("demo", &step(""))).unwrap();
+        // It cannot read a request that lacks this.
+        assert_eq!(ours["limit"], false);
+        let mut former = ours.clone();
+        former["limit"] = true.into();
+        let least = |need| {
+            let need: Need = serde_json::from_value(need).unwrap();
+            need.reserves(&peaks, &rules).with(1)
+        };
+        assert_eq!(least(ours), (1 << 30) + (256 << 20));
+        assert_eq!(least(former), 40 << 30);
+    }
+
+    /// hgl-ai#4486: a former builder compares each profile's record with what its step
+    /// reserves, by the check that is still here. Where the two differ it stops its pool
+    /// for good. A step that reserves less than its limit must not do that.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_step_that_reserves_its_peak_leaves_a_former_builders_pool_running() {
+        use crate::exec::record::{Container, Record, Records};
+        let dir = tempfile::tempdir().unwrap();
+        let records = Records::new(dir.path().join("records"));
+        let pool = || {
+            let (total, ledger) = (48 << 30, Ledger::open(dir.path()).unwrap());
+            let sample = move || {
+                Ok(Capacity {
+                    idle_measured: true,
+                    since: None,
+                    bytes: total,
+                    cores: 8,
+                })
+            };
+            let mut host = Host::with_ledger(total, sample, false, Some(ledger));
+            let pool = Arc::get_mut(&mut host).unwrap();
+            pool.profiles = true;
+            pool.records = Some(records.clone());
+            host
+        };
+        let (former, next) = (pool(), pool());
+        let mut ran = crate::build::StepSummary::new("compile", crate::build::StepStatus::Pass);
+        (ran.peak_bytes, ran.peak_at_us) = (Some(1 << 30), Some(1));
+        next.record("demo", "run", &ran);
+        let (old, new) = (former.build().client(|| {}), next.build().client(|| {}));
+        let step = step("");
+        // As the builder records a step now, and with the record of a profile.
+        for profile in [false, true] {
+            // The former one's step has its limit.
+            let running = old.take(40 << 30, false).unwrap();
+            let held = new.admit(0, "demo", &step, 1).unwrap().unwrap();
+            let reserved = (1 << 30) + (256 << 20);
+            assert_eq!(held.reserved, reserved);
+            assert_eq!(held.session_limit(step.memcap_bytes()), 40 << 30);
+            let nonce = "0123456789abcdef0123456789abcdef";
+            let container = if profile {
+                held.registration().profile(nonce, reserved).unwrap();
+                Container::Profile {
+                    sid: 123,
+                    leader: 456,
+                    cap_bytes: reserved,
+                }
+            } else {
+                Container::Session {
+                    sid: Some(123),
+                    leader: Some(456),
+                }
+            };
+            let record = records
+                .create(Record {
+                    nonce: nonce.into(),
+                    what: "step".into(),
+                    owner: std::process::id(),
+                    roots: vec![],
+                    boot: None,
+                    slice: None,
+                    container,
+                })
+                .unwrap();
+            former.repair().unwrap();
+            assert!(former.fence.get().is_none() && former.cleanup_pending().is_none());
+            // Its next step starts beside this one, unless a profile holds the whole pool.
+            let beside = old.take(1 << 30, false);
+            assert_eq!(beside.is_some(), !profile);
+            drop(beside);
+            record.remove().unwrap();
+            drop((held, running));
+            assert!(old.take(48 << 30, false).is_some());
+            assert!(former.fence.get().is_none());
+        }
     }
 
     /// A failed read after a good sample, on either side of the MemAvailable
@@ -3980,7 +4093,7 @@ mod tests {
         for client in [&next, &first] {
             let second = client.admit(1, "demo", &step, 1).unwrap().unwrap();
             assert_eq!(second.jobs, 4);
-            assert_eq!(second.free.bytes, 40 << 30);
+            assert_eq!(second.free.bytes, 76 << 30);
         }
         drop(grant);
         assert_eq!(next.admit(1, "demo", &step, 1).unwrap().unwrap().jobs, 8);
@@ -4142,7 +4255,7 @@ mod tests {
     }
 
     #[test]
-    fn an_estimated_session_step_can_use_a_smaller_pool_exclusively() {
+    fn an_estimated_session_step_can_use_a_pool_smaller_than_its_limit() {
         let mut step = step("memory_per_job_mib=2816\njob_budget_mib=21504");
         step.memcap_gb = Some(28);
         for profiles in [false, true] {
@@ -4152,20 +4265,19 @@ mod tests {
             pool.profiles = profiles;
             let a = host.build().client(|| {});
             let b = host.build().client(|| {});
-            let busy = b.take(1, false).unwrap();
-            assert!(a.admit(0, "demo", &step, 1).unwrap().is_none());
-            drop(busy);
             let held = a.admit(0, "demo", &step, 1).unwrap().unwrap();
-            assert_eq!(held.jobs, 7);
-            let cap = held.session_limit(step.memcap_bytes());
-            assert_eq!(cap, 24 << 30);
+            let reserved = (7 * 2816) << 20;
+            assert_eq!((held.jobs, held.reserved), (7, reserved));
+            assert_eq!(held.session_limit(step.memcap_bytes()), 24 << 30);
             #[cfg(target_os = "macos")]
             if profiles {
                 held.registration()
-                    .profile("0123456789abcdef0123456789abcdef", cap)
+                    .profile("0123456789abcdef0123456789abcdef", reserved)
                     .unwrap();
             }
-            assert!(b.take(1, false).is_none());
+            let rest = (24 << 30) - reserved;
+            assert!(b.take(rest + 1, false).is_none());
+            assert!(b.take(rest, false).is_some());
         }
     }
 
@@ -4508,7 +4620,7 @@ mod tests {
     }
 
     #[test]
-    fn session_lanes_keep_their_cap_and_cpu_share_and_cold_linux_falls_back_to_cap() {
+    fn session_lanes_keep_their_cpu_share_and_a_cold_step_falls_back_to_its_cap() {
         let mut host = Host::new(64 << 30, 32, false);
         Arc::get_mut(&mut host).unwrap().session_jobs = Some(8);
         let a = host.build().client(|| {});
@@ -4517,9 +4629,10 @@ mod tests {
             .admit(0, "demo", &step("memory_per_job_mib=512"), 1)
             .unwrap()
             .unwrap();
-        assert_eq!(held.jobs, 8);
-        assert!(b.admit(0, "demo", &step(""), 1).unwrap().is_none());
-        drop(held);
+        assert_eq!((held.jobs, held.reserved), (8, 4 << 30));
+        let cold = b.admit(0, "demo", &step(""), 1).unwrap().unwrap();
+        assert_eq!(cold.reserved, 40 << 30);
+        drop((held, cold));
         let limited = b
             .admit(
                 0,

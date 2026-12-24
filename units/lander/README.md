@@ -516,7 +516,8 @@ Several asks have their gates at once, and landings stay one at a time (#4751, `
   whatever the earlier one answers.
 - **They land in queue order.** An ask whose gate is under way lands before each ask after it.
   One of those with its pass waits, and line 1 names the pull request ahead. An ask that lacks
-  other evidence, or whose gate the builder does not take, holds up no other.
+  other evidence, or whose gate the builder does not take, holds up no other. A gate runs once
+  the builder has its record: a lost reply or a lower `gates_ahead` costs it no place.
 - **Which asks:** those that lack only their gate, in queue order. One with its pass takes no
   place. Of two asks for one unit both have a gate, and the landing of the first asks for that
   of the second again: no gate is on the staged merge of the asks before it yet.

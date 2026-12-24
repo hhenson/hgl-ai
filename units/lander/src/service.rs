@@ -110,7 +110,7 @@ struct Lane {
     words: BTreeMap<String, String>,
     /// The main of each gate, as the journal has it.
     gates: Vec<AskedOn>,
-    /// The asks whose last gate request the builder did not take.
+    /// The asks with a gate request that the builder refused or did not answer.
     untaken: BTreeSet<String>,
     /// The landed merge that the second host is still to have on `main`, with the forge's
     /// identity, and the last one that it has.
@@ -170,6 +170,8 @@ struct Judged {
     /// A build is to be asked for or under way. A gate that cannot be
     /// planned is neither, and leaves the turn to a later ask.
     gating: bool,
+    /// The builder or the tester has work of it now.
+    running: bool,
 }
 
 impl Judged {
@@ -974,8 +976,8 @@ impl Lander {
     }
 
     /// Look at every ask once. `true`: look again now. An ask that waits for
-    /// evidence holds up no other. One whose gate is under way lands before those after it. Those that lack their gate alone get one, in
-    /// queue order ([Ahead]).
+    /// evidence holds up no other. One whose gate is under way lands before those after
+    /// it. Those that lack their gate alone get one, in queue order ([Ahead]).
     async fn round(&self, lane: &mut Lane) -> Result<(bool, Option<String>)> {
         let s = self.settings.current();
         let r = self.repo(&lane.repo);
@@ -1399,8 +1401,10 @@ impl Lander {
         let lacks_gate = waits && judged.gating && judged.standing.only_gate_open();
         let gates = lacks_gate && ahead.left > 0;
         ahead.left -= u32::from(gates);
-        // Without a builder that takes it, its gate can stay out for long.
-        if gates && !lane.untaken.contains(&ask.request) {
+        // One that runs keeps its place, whatever the figure is now or the last reply was.
+        // Without a builder that takes it, a gate can stay out for long.
+        let next = gates && !lane.untaken.contains(&ask.request);
+        if lacks_gate && judged.running || next {
             ahead.first.get_or_insert(ask.pr);
         }
         // Judging took a while. A drop or a newer ask can have come since.
@@ -1752,6 +1756,7 @@ impl Lander {
                     Err(e) if !many => {
                         // A gate that cannot be planned whole claims no turn.
                         j.gating = false;
+                        j.running = false;
                         j.open.clear();
                         j.held = None;
                         return Err(e);
@@ -1771,17 +1776,22 @@ impl Lander {
                         j.work.insert((unit.to_owned(), platform.clone()), work);
                     }
                     State::Testing(id) => {
-                        j.gating = true;
+                        (j.gating, j.running) = (true, true);
                         waits.push(format!("{on}: tests of {id} not in"));
                     }
                     State::Building(id) => {
-                        j.gating = true;
+                        (j.gating, j.running) = (true, true);
                         waits.push(format!("{on}: build {id} asked{}", past()));
                     }
                     State::Held(why) => {
                         j.gating = true;
                         j.held = Some(why);
                         waits.push(format!("{on}: no build yet{}", past()));
+                    }
+                    State::Unheard(request) => {
+                        (j.gating, j.running) = (true, true);
+                        j.open.push(*request);
+                        waits.push(format!("{on}: no reply of the builder yet{}", past()));
                     }
                     State::Open(request) => {
                         j.gating = true;

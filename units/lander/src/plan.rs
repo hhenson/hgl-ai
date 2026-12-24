@@ -244,6 +244,8 @@ pub enum State {
     Pass(Work),
     /// Send this request.
     Open(Box<Draft>),
+    /// Send this request again. The builder took it, and its reply did not arrive.
+    Unheard(Box<Draft>),
     /// The builder did not take the last request, for this reason. The next is
     /// not due yet.
     Held(String),
@@ -490,6 +492,10 @@ impl Gate<'_> {
             else {
                 let sent = request.id.as_ref().and_then(|id| self.asked.get(id));
                 match sent.map(|(_, told)| told) {
+                    // The builder records a build before it replies.
+                    None if recorded(hub, &id).await? => {
+                        return Ok(State::Unheard(Box::new(request)));
+                    }
                     None => {
                         let now = hub.clock().now();
                         return Ok(match held {
@@ -552,6 +558,10 @@ impl Gate<'_> {
 
 const BUILD: &str = "doc.builder.build";
 const RUN: &str = "doc.tester.run";
+
+async fn recorded(hub: &dyn Hub, build: &str) -> Result<bool> {
+    Ok(hub.doc_get(&format!("{BUILD}.{build}")).await?.is_some())
+}
 
 async fn record(hub: &dyn Hub, kind: &str, id: &str) -> Result<Value> {
     let doc = hub.doc_get(&format!("{kind}.{id}")).await?;

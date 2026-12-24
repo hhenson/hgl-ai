@@ -345,15 +345,18 @@ async fn a_main_that_cannot_be_compared_stops_no_gate_on_the_next() -> Result<()
     Ok(())
 }
 
+/// This pull request has its pass, and waits for the gate of `first`.
+fn behind(hub: &MemoryHub, pr: u64, first: u64) -> bool {
+    let ahead = format!("#{first} is ahead");
+    let waits = |m: &Message| row(m, 1).1.contains(&ahead) && row(m, 5).0 == "holds";
+    told(hub, pr).iter().any(waits)
+}
+
 /// The gates of the second and the third are in before that of the first.
 #[tokio::test]
 async fn a_gate_that_is_in_first_does_not_land_first() -> Result<()> {
     let run = asked(Work::Slow("demo"), THREE, 6).await?;
-    let waits = |hub: &MemoryHub, pr: u64| {
-        let behind = |m: &Message| row(m, 1).1.contains("#34 is ahead") && row(m, 5).0 == "holds";
-        told(hub, pr).iter().any(behind)
-    };
-    run.until(|hub| !landings(hub).is_empty() || waits(hub, 35) && waits(hub, 36))
+    run.until(|hub| !landings(hub).is_empty() || behind(hub, 35, 34) && behind(hub, 36, 34))
         .await?;
     assert!(landings(&run.hub).is_empty());
     finish(&run, "demo", Work::Pass).await?;
@@ -369,6 +372,48 @@ async fn a_gate_that_is_in_first_does_not_land_first() -> Result<()> {
 #[tokio::test]
 async fn a_gate_that_no_builder_takes_holds_up_no_landing() -> Result<()> {
     let run = asked(Work::Late("demo"), THREE, 6).await?;
+    run.until_or_refused(|hub| landings(hub).len() == 2).await?;
+    assert_eq!(landings(&run.hub), [35, 36]);
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// The builder took the gate of the first, and the lander has no reply that says so.
+#[tokio::test]
+async fn a_gate_whose_reply_was_lost_keeps_its_place() -> Result<()> {
+    for built in [false, true] {
+        let run = asked(Work::Lost("demo", built), THREE, 6).await?;
+        run.until(|hub| !landings(hub).is_empty() || behind(hub, 35, 34) && behind(hub, 36, 34))
+            .await?;
+        assert!(landings(&run.hub).is_empty(), "built: {built}");
+        finish(&run, "demo", Work::Pass).await?;
+        run.until_or_refused(|hub| landings(hub).len() == 3).await?;
+        assert_eq!(landings(&run.hub), [34, 35, 36], "built: {built}");
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
+/// The first, which no builder takes, has the only place left. The gate of the second
+/// runs since before that.
+#[tokio::test]
+async fn a_running_gate_keeps_its_place_when_the_figure_falls() -> Result<()> {
+    let run = asked(Work::LateAndSlow("demo", "next"), THREE, 3).await?;
+    let of_first = |hub: &MemoryHub| gates(hub).iter().filter(|(pr, _)| *pr == 34).count();
+    let lowered = std::cell::Cell::new(None);
+    // The loops go on over the change. A round looks at every ask before it sends, so
+    // the second request after it comes from a round that had the new figure.
+    run.until(|hub| {
+        if lowered.get().is_none() && behind(hub, 36, 35) {
+            figure(&run.fleet, 1).unwrap();
+            lowered.set(Some(of_first(hub)));
+        }
+        let looked = lowered.get().is_some_and(|n| of_first(hub) >= n + 2);
+        looked || !landings(hub).is_empty()
+    })
+    .await?;
+    assert!(landings(&run.hub).is_empty());
+    finish(&run, "next", Work::Pass).await?;
     run.until_or_refused(|hub| landings(hub).len() == 2).await?;
     assert_eq!(landings(&run.hub), [35, 36]);
     run.running.stop().await?;
