@@ -2,13 +2,14 @@
 //! own executable, private stage and A/B journal. No message supplies a path.
 use super::*;
 use base64::Engine;
+use limits::{Limits, Live};
 use slots::{Selection, Slot};
-use std::{fs::File, io::Write, path::Path, time::Duration};
+use std::{fs::File, io::Write, path::Path};
 use tokio::{process::Command, time::Instant};
 
+/// Of a command's output. No setting: a receipt is two lines and a health answer one
+/// document, so more than this is no answer.
 const LIMIT: u64 = 128 * 1024;
-/// The most time for one call of a helper: the longest single wait of an agent.
-pub(crate) const HELPER_WAIT: Duration = Duration::from_secs(600);
 
 #[derive(Deserialize)]
 pub struct Config {
@@ -26,6 +27,9 @@ pub struct Local {
     pub service: bool,
     #[serde(skip)]
     pub(crate) host_file: PathBuf,
+    /// Those in force, which the agent reads again at each pass.
+    #[serde(skip)]
+    pub(crate) live: Live,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Image {
@@ -201,6 +205,7 @@ async fn invoke(
     reservation: Option<File>,
     until: Instant,
     authority: Option<Authority>,
+    limits: &Limits,
 ) -> Result<String> {
     ensure!(path.is_absolute(), "helper must be absolute");
     let mut cmd = sys::Cmd::new("/usr/bin/sudo").args([
@@ -217,6 +222,7 @@ async fn invoke(
     let cmd = cmd
         .arg(verb)
         .bounded_output(LIMIT)
+        .exit_poll(limits.exit_poll())
         .finish_by(until.into_std());
     let out = tokio::task::spawn_blocking(move || {
         // After the wait for a thread: the last look before the program starts.
@@ -248,7 +254,9 @@ fn supervised(verb: &str, out: sys::Output) -> Result<String> {
 
 impl Local {
     async fn helper(&self, verb: &str) -> Result<String> {
-        invoke(&self.helper, verb, None, Instant::now() + HELPER_WAIT, None).await
+        let limits = self.live.get();
+        let until = Instant::now() + limits.helper_wait();
+        invoke(&self.helper, verb, None, until, None, &limits).await
     }
     pub async fn verify_helper(&self) -> Result<()> {
         ensure!(
@@ -287,7 +295,12 @@ impl Local {
         let mut hash = Sha256::new();
         loop {
             let body = json!({"id":main.build,"step":self.artifact,"bytes":format!("{offset}-{}",offset+65536)});
-            let reply = ask(h, Draft::new("req.builder.artifact", body)).await?;
+            let reply = ask(
+                h,
+                self.live.get().ask_wait(),
+                Draft::new("req.builder.artifact", body),
+            )
+            .await?;
             let n = reply["size"].as_u64().context("missing artifact size")?;
             ensure!(
                 (1..=512 * 1024 * 1024).contains(&n)
@@ -320,18 +333,13 @@ impl Local {
 #[async_trait::async_trait]
 impl Helper for Local {
     async fn inspect(&self) -> Result<Inspection> {
-        self.inspect_before(Instant::now() + Duration::from_secs(15))
+        self.inspect_before(Instant::now() + self.live.get().inspect_once())
             .await
     }
     async fn inspect_before(&self, deadline: Instant) -> Result<Inspection> {
-        let s = invoke(
-            &self.helper,
-            "status",
-            None,
-            deadline.min(Instant::now() + Duration::from_secs(15)),
-            None,
-        )
-        .await?;
+        let limits = self.live.get();
+        let until = deadline.min(Instant::now() + limits.inspect_once());
+        let s = invoke(&self.helper, "status", None, until, None, &limits).await?;
         parse(&s)
     }
     async fn check(
@@ -365,12 +373,15 @@ impl Helper for Local {
     async fn install(&self) -> Result<()> {
         let reservation = File::open(&self.binary)?;
         reservation.try_lock()?;
+        let limits = self.live.get();
+        let until = Instant::now() + limits.helper_wait();
         invoke(
             &self.helper,
             "install",
             Some(reservation),
-            Instant::now() + HELPER_WAIT,
+            until,
             None,
+            &limits,
         )
         .await?;
         Ok(())
@@ -401,10 +412,11 @@ impl Helper for Local {
         match self.selection().await? {
             Selection::Active(slot) => {
                 // One command deadline, taken before the save and the read of the set that
-                // follow, covers all three: nothing starts later than `HELPER_WAIT` after the
+                // follow, covers all three: nothing starts later than `helper_seconds` after the
                 // save began, and no service round can end the flight for a report that
                 // has just been saved before then (hgl-ai#4658, ruling).
-                let until = Instant::now() + HELPER_WAIT;
+                let limits = self.live.get();
+                let until = Instant::now() + limits.helper_wait();
                 report.before_start().await?;
                 // Its end goes with the request, and the start itself asks it again.
                 let authority = report.authority()?;
@@ -412,7 +424,7 @@ impl Helper for Local {
                     Slot::A => "start-a",
                     Slot::B => "start-b",
                 };
-                invoke(&self.helper, verb, None, until, Some(authority)).await?;
+                invoke(&self.helper, verb, None, until, Some(authority), &limits).await?;
             }
             Selection::Starting(_) | Selection::Switching(_) => {}
             Selection::Legacy => bail!("unpaired service"),
@@ -428,7 +440,7 @@ impl Helper for Local {
     }
     async fn command_health(&self) -> Result<Value> {
         let out = tokio::time::timeout(
-            Duration::from_secs(30),
+            self.live.get().command_health(),
             Command::new(&self.binary)
                 .args(["--json", "health"])
                 .env_clear()
@@ -450,15 +462,9 @@ impl Helper for Local {
     }
 }
 
-pub async fn reboot(path: &Path) -> Result<()> {
-    invoke(
-        path,
-        "reboot",
-        None,
-        Instant::now() + Duration::from_secs(30),
-        None,
-    )
-    .await?;
+pub async fn reboot(path: &Path, limits: &Limits) -> Result<()> {
+    let until = Instant::now() + limits.reboot_wait();
+    invoke(path, "reboot", None, until, None, limits).await?;
     Ok(())
 }
 
@@ -486,8 +492,9 @@ mod tests {
         authority.permit().unwrap();
         clock.advance(chrono::Duration::seconds(31));
         let path = Path::new("/no/such/helper");
-        let until = Instant::now() + HELPER_WAIT;
-        let error = invoke(path, "start-a", None, until, Some(authority))
+        let limits = Limits::default();
+        let until = Instant::now() + limits.helper_wait();
+        let error = invoke(path, "start-a", None, until, Some(authority), &limits)
             .await
             .unwrap_err();
         assert!(error.is::<Deferred>(), "{error:#}");
@@ -519,6 +526,7 @@ mod tests {
             artifact: "program".into(),
             service: false,
             host_file: PathBuf::new(),
+            live: Live::default(),
         };
         let size = 3 * 65536 + 1;
         let build = json!({"steps":[{"status":"pass","artifacts":["program"]}]});
@@ -557,6 +565,7 @@ mod tests {
             artifact: "program".into(),
             service: false,
             host_file: PathBuf::new(),
+            live: Live::default(),
         };
         assert!(local.runs_here());
         // The same bytes in another file: the version put back, or a new one.

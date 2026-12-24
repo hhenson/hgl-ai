@@ -128,11 +128,12 @@ fn open(value: &Value) -> bool {
 impl Bridge {
     /// At each beat, by the figure in force now: every seat that this bridge
     /// serves, and its topics. A seat whose notes given before a restart are
-    /// still to come may have its report among them, and waits.
+    /// still to come may have its report among them, and waits. So does one that is
+    /// held, and a topic whose document cannot be read.
     pub(super) async fn tell_unreported(&mut self) {
         let (bus, limit) = (&self.bus, self.state.tuning.helper_report_s);
         let now = bus.hub.clock().now();
-        let told = &mut self.state.told;
+        let (told, unread) = (&mut self.state.told, &self.state.unread);
         for (name, worker) in &mut self.bound {
             if let Some(pending) = worker.asks_here(&self.opts.host, now)
                 && open(&worker.seen)
@@ -142,11 +143,34 @@ impl Bridge {
             }
         }
         for (name, seat) in &mut self.seats {
-            if seat.retiring || seat.owed.out(now) {
+            if seat.retiring || seat.held.is_some() || !seat.owed.current(now) {
                 continue;
             }
-            for doc in std::iter::once(&seat.doc).chain(seat.topics.values()) {
-                let value = doc.lock().await.value.clone();
+            let mut docs = vec![seat.doc.clone()];
+            for (topic, doc) in &seat.topics {
+                // The reader that follows the topic can know before this seat does. Its
+                // record keeps the last value where the new one is no JSON.
+                let bound = self.bound.get(topic);
+                if !seat.unread.contains_key(topic)
+                    && !unread.contains_key(topic)
+                    && bound.is_none_or(|b| b.unread.is_none())
+                {
+                    docs.push(doc.clone());
+                }
+            }
+            for doc in docs {
+                let value = {
+                    let doc = doc.lock().await;
+                    // A topic's record is shared: another reader can have loaded a
+                    // revision that nobody can go by, and this seat not know it yet.
+                    let name = seat::name_of(&doc.name);
+                    if doc.revision.is_some()
+                        && seat::check(bus, name, doc.revision, &doc.value).is_err()
+                    {
+                        continue;
+                    }
+                    doc.value.clone()
+                };
                 if open(&value)
                     && let Err(error) = tell(bus, &value, seat.pending.iter(), limit, told).await
                 {

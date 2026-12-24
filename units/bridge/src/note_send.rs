@@ -932,7 +932,8 @@ mod relay_tests {
         let key = seat::document(name);
         let value = json!({"seat":cfg.seat(),"repo":"demo","issue":12,
             "bindings":[{"number":1,"host":host}],
-            "turn":{"id":BOUND_TURN,"end_id":"t1-end","notes":["one"],"started_at":"20261219T120000Z"}});
+            "turn":{"id":BOUND_TURN,"end_id":"t1-end","notes":["one"],"binding":1,
+                "started_at":"20261219T120000Z"}});
         bus.hub.doc_create(&key, value).await.unwrap();
         let doc = Arc::new(tokio::sync::Mutex::new(Record {
             name: key,
@@ -1145,7 +1146,7 @@ mod relay_tests {
         let key = seat::document("worker.debug.demo.12");
         let live = handler.bus.hub.doc_get(&key).await.unwrap().unwrap();
         let mut moved = live.value.clone();
-        moved["turn"]["id"] = json!("t2");
+        moved["turn"]["id"] = json!("20261219T120000Z-one-debug-demo-12-1");
         handler
             .bus
             .hub
@@ -1367,7 +1368,7 @@ mod relay_tests {
         let value = json!({"seat":handler.cfg.seat(),"repo":"demo","issue":12,
             "bindings":[{"number":1,"host":kit::testing::player::PLAYED_HOST}],
             "turn":{"id":BOUND_TURN,"end_id":"t1-end","notes":["one"],"prepared":{},
-                "started_at":"20261219T120000Z"}});
+                "started_at":"20261219T120000Z","binding":1}});
         handler.bus.hub.doc_create(&key, value).await.unwrap();
         handler.doc.lock().await.name = key;
         let (examples, _) = p.contracts.examples("evt.roles.signoff.v2").unwrap();
@@ -1606,7 +1607,7 @@ mod relay_tests {
         let key = seat::document("worker.debug.demo.12");
         let live = handler.bus.hub.doc_get(&key).await.unwrap().unwrap();
         let mut moved = live.value;
-        moved["turn"]["id"] = json!("t2");
+        moved["turn"]["id"] = json!("20261219T120000Z-one-debug-demo-12-1");
         let hub = &handler.bus.hub;
         hub.doc_update(&key, moved, live.revision).await.unwrap();
         let send = json!({"send":{"kind":"evt.roles.blocked","body":{"text":"why"}}});
@@ -1941,6 +1942,11 @@ mod relay_tests {
 
         let dir = tempfile::tempdir().unwrap();
         let mut seat = SeatRt {
+            unread: Default::default(),
+            ends: Default::default(),
+            held: None,
+            renewed: false,
+            done: None,
             known: Default::default(),
             cfg: handler.cfg.clone(),
             _lock: FileLock::try_exclusive(&dir.path().join("desk.lock"))
@@ -2051,6 +2057,11 @@ mod relay_tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let mut seat = SeatRt {
+            unread: Default::default(),
+            ends: Default::default(),
+            held: None,
+            renewed: false,
+            done: None,
             known: Default::default(),
             cfg: handler.cfg.clone(),
             _lock: FileLock::try_exclusive(&dir.path().join("desk.lock"))
@@ -2254,6 +2265,11 @@ mod relay_tests {
                 let id = &attempted["asks"][0]["event_id"];
                 let dir = tempfile::tempdir().unwrap();
                 let mut seat = SeatRt {
+                    unread: Default::default(),
+                    ends: Default::default(),
+                    held: None,
+                    renewed: false,
+                    done: None,
                     known: Default::default(),
                     cfg: handler.cfg.clone(),
                     _lock: FileLock::try_exclusive(&dir.path().join("desk.lock"))
