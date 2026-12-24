@@ -103,10 +103,14 @@ line of its message as the title.
 - `doc.notifier.wakes`, this unit's own, holds the counts and what still gathers, so a
   restart loses and repeats nothing. A process killed after a note and before its record
   sends the note again under its id, which the hub stores once within its duplicate window.
-- That record has at most 1 MiB, as the hub refuses a larger one. Where it would have more,
-  the counts stay and gatherings end early, those whose note still waits last; a log line
-  says how many. A later event of such a subject counts as a new wake. Only where that is not
-  enough are the oldest days dropped.
+- The unit keeps that record to 1 MiB. The hub takes 64 KiB more and refuses a larger document
+  whole, and with it the count. A row of more than 1024 bytes is kept as its event and a digest.
+  Where the record would still have more, these give way in turn, and a log line says how many:
+  1. Gatherings end early, those whose note still waits last. A later event of such a subject
+     counts as a new wake.
+  2. The rows of a day with one event and stage are counted together, as `(rows)=others`, the
+     oldest day first. The limit of a day then counts the notes of all of them.
+  3. The oldest days are dropped.
 - `hgl-ai notifier wakes` shows each day by row, for `keep_days`. The health check `wakes`
   shows today and seven days. A row at another stage is counted as another row.
 

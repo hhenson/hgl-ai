@@ -596,6 +596,7 @@ async fn unread_worker(hub: &dyn Hub, w: &Worker) -> Result<Option<Unreadable>> 
 async fn unread_by(hub: &dyn Hub, m: &Message) -> Result<Option<Unreadable>> {
     let seat = match &m.env.seat_parts {
         Some(parts) if m.env.kind == "evt.roles.blocked" => serde_json::to_value(&parts.seat)?,
+        _ if m.env.kind == "evt.builder.not_run" => m.body["notify_parts"].clone(),
         _ => m.body["seat"].clone(),
     };
     match serde_json::from_value::<Worker>(seat) {
@@ -1056,6 +1057,12 @@ impl Dispatch {
                 observed.seat(d.value)?;
             }
             row.proofs.seat(m, &w, observed.workers.get(&w));
+            return Ok(());
+        }
+        if m.env.kind == "evt.builder.not_run" {
+            if let Fact::NotRun(work) = fact(m)? {
+                Box::pin(self.not_run(hub, row, m.place.seq, *work)).await?;
+            }
             return Ok(());
         }
         self.halted(hub, row, m).await?;
@@ -2486,6 +2493,11 @@ impl Dispatch {
                 false
             }
             Fact::Blocked(_) => {
+                self.judge_or_keep(hub, row, m).await?;
+                false
+            }
+            // It goes back to its worker, whose document has to show it bound.
+            Fact::NotRun(work) if work.refused_change() => {
                 self.judge_or_keep(hub, row, m).await?;
                 false
             }

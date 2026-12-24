@@ -136,6 +136,34 @@ async fn an_oversized_record_counts_on() {
     assert!(record.to_string().len() <= MAX_MESSAGE_BYTES);
 }
 
+/// Three rows of one day, each of which nearly fills a document of the rules.
+#[tokio::test]
+async fn long_rows_of_one_day_are_all_counted() {
+    let mut fleet = Fleet::waking(json!([]), 5).await;
+    let mut up = fleet.start().await;
+    for id in ["e1", "e2", "e3"] {
+        let mut units: Vec<_> = (0..40_000).map(|n| format!("{id}-{n:05}")).collect();
+        units.push("bridge".into());
+        let row = json!({ "event": BACK, "when": { "unit": units }, "stage": "count" });
+        assert!(row.to_string().len() > 400_000);
+        fleet.rule("wakes", json!({ "rows": [row] })).await;
+        fleet.rolled_back(id, "bridge").await;
+        fleet.attempts.recv().await.unwrap();
+        assert_eq!(handled(&mut up, id).await, Handled::Done);
+        // Health finds the count of the row in force, and does not list its units.
+        let (level, detail) = fleet.check("wakes").await;
+        assert_eq!(level, Level::Ok);
+        assert!(detail.ends_with(" (count): 1 today, 1 in 7 days"));
+        assert!(detail.len() < 1000);
+    }
+    let hub = fleet.notifier();
+    let record = hub.doc_get(wake::RECORD).await.unwrap().unwrap().value;
+    assert!(record.to_string().len() <= MAX_MESSAGE_BYTES);
+    let rows = record["days"]["20261218"].as_array().unwrap();
+    let counts: Vec<_> = rows.iter().map(|r| (&r["wakes"], &r["events"])).collect();
+    assert_eq!(counts, [(&json!(1), &json!(1)); 3]);
+}
+
 #[tokio::test]
 async fn the_stage_beside_sends_one_note_for_a_subject() {
     let rows = json!([{ "event": BACK, "stage": "beside", "per_day": 10 }]);

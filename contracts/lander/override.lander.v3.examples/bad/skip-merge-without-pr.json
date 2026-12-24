@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "ov-20261224-020",
+    "kind": "req.lander.override",
+    "v": 3,
+    "time": "20261224T080000Z",
+    "sender": "operator",
+    "until": "20261224T080500Z",
+    "reply": "_INBOX.operator.ov-20261224-020"
+  },
+  "body": {
+    "way": "skip-merge",
+    "item": {
+      "repo": "hgl-ai",
+      "id": "merged-5f60718293a4b5c6d7e8f90a"
+    },
+    "reason": "main was rewritten, so this merge is not on it"
+  }
+}

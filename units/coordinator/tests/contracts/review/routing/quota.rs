@@ -46,10 +46,16 @@ async fn read_again(p: &Player, ctx: &Ctx, login: &str) {
     .await;
 }
 
+/// As the bridge states it: the turn `ended`, and only a failed one has an
+/// `ending`.
 fn on_quota(m: &mut Message, account: &str) {
     let b = &mut m.body;
+    b["phase"] = json!("ended");
     b["outcome"] = json!("quota");
-    b["ending"] = json!({"kind":"allowance-spent"});
+    b["duration_ms"] = json!(1_800_000);
+    for field in ["ending", "progress", "retry"] {
+        b.as_object_mut().unwrap().remove(field);
+    }
     b["account"] = json!(account);
     b["started_at"] = json!("20261205T043000Z");
     b["ended_at"] = json!(ENDED);

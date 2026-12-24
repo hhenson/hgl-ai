@@ -4,7 +4,7 @@
 
 use std::{collections::BTreeMap, fmt};
 
-use hgl_ai_kit::{About, Message, Time};
+use hgl_ai_kit::{About, Message, Time, adaptor::stamp::sha256_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -142,7 +142,40 @@ pub struct Row {
     when: BTreeMap<String, Vec<String>>,
 }
 
+/// The longest text, or row as JSON, that the record of wakes keeps as it is, in bytes.
+const LONG: usize = 1024;
+
+/// `text`, or its digest where it is long: the same text always gives the same.
+pub(crate) fn short(text: String) -> String {
+    match text.len() <= LONG {
+        true => text,
+        false => format!("sha256:{}", sha256_hex(text.as_bytes())),
+    }
+}
+
 impl Row {
+    /// The row as the record of wakes names it: itself, or its event and a digest where it
+    /// is long, since the rules can give one row nearly a whole document.
+    pub(crate) fn kept(&self) -> Self {
+        let whole = serde_json::to_string(self).expect("a row is JSON");
+        match whole.len() <= LONG {
+            true => self.clone(),
+            false => Self::named(&self.event, "(row)", short(whole)),
+        }
+    }
+
+    /// What stands for several rows of `event` that are counted together.
+    pub(crate) fn others(event: &str) -> Self {
+        Self::named(event, "(rows)", "others".into())
+    }
+
+    fn named(event: &str, field: &str, value: String) -> Self {
+        Self {
+            event: event.to_owned(),
+            when: BTreeMap::from([(field.to_owned(), vec![value])]),
+        }
+    }
+
     /// Whether the row names this event: each field that it names has one of its
     /// values.
     pub fn matches(&self, kind: &str, body: &Value) -> bool {
