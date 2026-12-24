@@ -24,8 +24,9 @@ const DECISION: &str = "evt.coordinator.decision";
 const QUESTION: &str = "evt.roles.question";
 const ROLLED_BACK: &str = "evt.deploy.rolled_back";
 const REPORT: &str = "evt.receiver.report";
+const FAULT: &str = "evt.builder.fault";
 const OVERRIDES: &str = "evt.*.override";
-const READ: [&str; 5] = [DECISION, QUESTION, ROLLED_BACK, REPORT, OVERRIDES];
+const READ: [&str; 6] = [DECISION, QUESTION, ROLLED_BACK, REPORT, FAULT, OVERRIDES];
 
 const RULES: &str = "doc.rules.rules";
 /// Since when this hub has a notifier: `{ "from": STAMP }`, written once.
@@ -43,7 +44,7 @@ fn is_override(kind: &str) -> bool {
 fn contract(kind: &str) -> Option<(String, u32)> {
     match kind {
         DECISION => Some((format!("{kind}.v2"), 2)),
-        QUESTION | ROLLED_BACK | REPORT => Some((format!("{kind}.v1"), 1)),
+        QUESTION | ROLLED_BACK | REPORT | FAULT => Some((format!("{kind}.v1"), 1)),
         kind if is_override(kind) => Some(("override-record.v1".into(), 1)),
         _ => None,
     }

@@ -166,6 +166,7 @@ fn title(msg: &Message) -> String {
             text("reason")
         ),
         "evt.receiver.report" => format!("landing on {on}: {}", text("text")),
+        "evt.builder.fault" => format!("{on} {}: {}", text("step"), text("text")),
         // `evt.<unit>.override`.
         kind => {
             let unit = kind.split('.').nth(1).unwrap_or_default();
