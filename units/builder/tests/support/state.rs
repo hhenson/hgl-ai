@@ -1,6 +1,12 @@
 //! Existing builds for the log, artifact, again and override requests.
 use anyhow::{Result, ensure};
 use hgl_ai_builder::{
+    cap::Method,
+    exec::{
+        Cancel,
+        local::Local,
+        record::{Container, Record, Records},
+    },
     lane::Lane,
     service::{Admin, Worker},
     store,
@@ -13,10 +19,35 @@ use std::{fs, path::Path};
 pub async fn seed(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
     let cfg=serde_json::from_value(json!({"host":"host-a","root":root,"tree":"unused","checks":"unused","toolchain":"fixture"})).unwrap();
     // A drained contract worker needs no child launcher or Linux cap probe.
-    let lane = Lane::for_shell(cfg).await.unwrap();
+    let mut lane = Lane::for_shell(cfg).await.unwrap();
+    // For `settle`: a former start left this command, and nothing proves that it ended.
+    let left = Record {
+        nonce: "0f6b1c2d3e4a59687788990a1b2c3d4e".into(),
+        what: "step".into(),
+        owner: 1,
+        container: Container::Session {
+            sid: Some(std::process::id()),
+            leader: Some(1),
+        },
+        roots: vec![root.join("former").display().to_string()],
+        boot: None,
+        slice: None,
+    };
+    drop(Records::new(root.join("records")).create(left).unwrap());
+    let local = Local::new(root.to_owned(), Default::default(), Default::default())
+        .rust(false)
+        .on_host("host-a")
+        .recorded_with(Method::Rlimit)
+        .unwrap();
+    lane.exec = Arc::new(local);
+    lane.exec.take_over(&Cancel::default()).unwrap();
     // Exercise admission and replay on a drained worker. No process may
     // run in this tier. The integration test serves a running worker.
     hub.doc_create("doc.builder.control.host-a", json!({"state":"draining"}))
+        .await
+        .unwrap();
+    // For `resume`, and then `retire`.
+    hub.doc_create("doc.builder.control.host-b", json!({"state":"draining"}))
         .await
         .unwrap();
     let (examples, _) = c.examples("req.builder.run.v2").unwrap();
@@ -42,6 +73,9 @@ pub async fn seed(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
     let artifact_id = "20261218-160000-7a6b5c";
     let replaced = "20261126-101500-6c3d1e";
     let fresh = "20261218-153000-2b9d4f";
+    // What v3 of the ways names, as v2 has replaced its own.
+    let fresh_v3 = "20261224-064500-4c8e21";
+    let artifact_v3 = "20261224-065200-91d3b7";
     let replacement = gate["replaced"]["by"].as_str().unwrap();
     for id in [
         gate_id,
@@ -52,12 +86,14 @@ pub async fn seed(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
         replaced,
         replacement,
         fresh,
+        fresh_v3,
+        artifact_v3,
     ] {
         let mut doc = gate.clone();
         let mut ask = match id {
-            i if [replaced, replacement, fresh].contains(&i) => request(gate_id),
+            i if [replaced, replacement, fresh, fresh_v3].contains(&i) => request(gate_id),
             i if i == skipped_id => request(clippy_id),
-            i if i == artifact_id => request("20261218-171920-5d1a08"),
+            i if [artifact_id, artifact_v3].contains(&i) => request("20261218-171920-5d1a08"),
             _ => request(id),
         };
         ask["body"]["id"] = id.into();
@@ -113,7 +149,8 @@ pub async fn seed(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
 struct Played(Mutex<std::collections::BTreeSet<&'static str>>);
 impl Played {
     fn new() -> Self {
-        Self(Mutex::new(["host-a=hgl-ai=2387", "host-a=demo=12"].into()))
+        let idle = ["host-a=hgl-ai=2387", "host-a=demo=12", "host-a=demo=47"];
+        Self(Mutex::new(idle.into()))
     }
 }
 impl Admin for Played {

@@ -1,9 +1,11 @@
 name = "usage"
 job = "Counts what each account has left and what work costs."
 platforms = ["linux-x86_64", "linux-arm64"]
-provides = ["doc.usage.account.v1", "override.usage.v1", "evt.usage.cost.v1"]
+provides = [
+  "doc.usage.account.v1", "override.usage.v1", "evt.usage.cost.v1", "doc.usage.seat.v1",
+]
 consumes = [
   "up.v1", "override-record.v1", "evt.bridge.account.v1", "evt.roles.run.v2",
-  "evt.bridge.seat.v1",
+  "evt.bridge.seat.v1", "evt.bridge.turn.v2",
 ]
 commands = ["usage"]

@@ -966,7 +966,7 @@ impl Step {
             trigger: self.trigger,
             worker: &self.worker,
             binding: &self.choice.as_ref().unwrap().binding,
-            again: false,
+            life: None,
             over: self.asked.as_ref().is_some_and(|a| a.over),
         }
     }
@@ -1024,15 +1024,16 @@ pub(crate) struct Bind<'a> {
     pub trigger: u64,
     pub worker: &'a Worker,
     pub binding: &'a crate::Binding,
-    /// The task's issue was opened again: a cleared worker can be bound.
-    pub again: bool,
+    /// The EVT place of the event that opened the task's issue again. None in
+    /// the first life. With one, a cleared worker can be bound.
+    pub life: Option<u64>,
     /// Write over what a host that does not answer left open.
     pub over: bool,
 }
 
 impl Bind<'_> {
-    pub fn again(self, again: bool) -> Self {
-        Self { again, ..self }
+    pub fn of_life(self, life: Option<u64>) -> Self {
+        Self { life, ..self }
     }
     pub fn parts(&self) -> Value {
         let mut body = json!(self.binding);
@@ -1042,8 +1043,9 @@ impl Bind<'_> {
     pub fn bind(&self) -> Draft {
         let mut body = self.parts();
         body["step"] = json!(self.id);
-        if self.again {
+        if let Some(life) = self.life {
             body["again"] = json!(true);
+            body["life"] = json!(life);
         }
         if self.over {
             body["over"] = json!(true);
@@ -1068,6 +1070,7 @@ impl Bind<'_> {
         body.remove("account");
         body.remove("model");
         body.remove("again");
+        body.remove("life");
         body.remove("over");
         body.insert("void".into(), json!(true));
         request

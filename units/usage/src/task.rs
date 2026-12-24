@@ -37,11 +37,35 @@ impl Task {
 }
 
 /// One run's tokens in and out, as reported: `None` is unknown and stays so.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tokens(pub Option<u64>, pub Option<u64>);
 
+impl Tokens {
+    /// Add the known readings of `more`: a side stays unknown until one is known.
+    pub(crate) fn add(&mut self, more: Self) -> Result<(), String> {
+        let sum = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(a), Some(b)) => plus(a, b).map(Some),
+            (a, b) => Ok(a.or(b)),
+        };
+        *self = Self(sum(self.0, more.0)?, sum(self.1, more.1)?);
+        Ok(())
+    }
+
+    /// `None` while either side is unknown, since `figure.v1` has no unknown and a zero
+    /// would claim one.
+    fn known(self) -> Option<Figure> {
+        let (input, output) = self.0.zip(self.1)?;
+        Some(Figure { input, output })
+    }
+
+    /// `figure.v1`, tokens only.
+    pub(crate) fn figure(self) -> Option<Value> {
+        self.known().map(Figure::value)
+    }
+}
+
 /// Runs by the id of their event.
-type Runs = BTreeMap<String, Tokens>;
+pub(crate) type Runs = BTreeMap<String, Tokens>;
 
 /// Where a binding is, as its bridge stated it. The pin updater's is of the host alone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,20 +133,13 @@ struct Figure {
 }
 
 impl Figure {
-    /// The sum of the known readings; `None` while either side has none, since `figure.v1`
-    /// has no unknown and a zero would claim one.
+    /// The sum of the known readings; `None` while either side has none.
     fn of(runs: &Runs) -> Result<Option<Self>, String> {
-        let sum = |side: fn(&Tokens) -> Option<u64>| {
-            let mut known = runs.values().filter_map(side);
-            let Some(first) = known.next() else {
-                return Ok(None);
-            };
-            known.try_fold(first, plus).map(Some)
-        };
-        let (input, output) = (sum(|t| t.0)?, sum(|t| t.1)?);
-        Ok(input
-            .zip(output)
-            .map(|(input, output)| Self { input, output }))
+        let mut sum = Tokens::default();
+        for tokens in runs.values() {
+            sum.add(*tokens)?;
+        }
+        Ok(sum.known())
     }
 
     fn add(sum: &mut Option<Self>, more: Self) -> Result<(), String> {
@@ -144,7 +161,7 @@ impl Figure {
 
 fn plus(a: u64, b: u64) -> Result<u64, String> {
     a.checked_add(b)
-        .ok_or_else(|| "the task's tokens are too many to count".into())
+        .ok_or_else(|| "the tokens are too many to count".into())
 }
 
 /// The host whose bridge sent `msg`. Each host's bridge has its own identity, which the hub
@@ -468,6 +485,45 @@ impl Missed {
     }
 }
 
+/// The events of some kinds that the hub still has, up to its last one at the open.
+pub(crate) struct Earlier {
+    kinds: Vec<String>,
+    at: Place,
+    pub(crate) tail: Place,
+    /// Places that the hub no longer holds, of any kind of event.
+    pub(crate) gone: u64,
+    /// Events of these kinds that the kit cannot read.
+    pub(crate) unread: u64,
+}
+
+impl Earlier {
+    pub(crate) async fn open(hub: &dyn Hub, kinds: &[&str]) -> Result<Self> {
+        Ok(Self {
+            kinds: kinds.iter().map(|kind| (*kind).to_owned()).collect(),
+            at: Place::new(EVENTS, 0),
+            tail: hub.events_tail().await?,
+            gone: 0,
+            unread: 0,
+        })
+    }
+
+    pub(crate) async fn next(&mut self, hub: &dyn Hub) -> Result<Option<Message>> {
+        loop {
+            let step = hub.event_next(&self.kinds, &self.at, &self.tail).await?;
+            let Some(place) = step.place() else {
+                return Ok(None);
+            };
+            self.at = place.clone();
+            match step {
+                EventStep::Event(msg) => return Ok(Some(*msg)),
+                EventStep::Gap { first, last } => self.gone += last.seq - first.seq + 1,
+                EventStep::Unread(_) => self.unread += 1,
+                EventStep::Passed(_) | EventStep::End => {}
+            }
+        }
+    }
+}
+
 /// Once: count the events that the hub still has from before usage read these kinds. The
 /// unit's durable reader had passed them by, and a worker that stays bound over the
 /// upgrade states its binding no second time. The marker is written last, so a stop on
@@ -479,29 +535,10 @@ pub async fn count_history(hub: &dyn Hub) -> Result<Option<Missed>> {
     }
     let mut missed = Missed::default();
     let mut stated = BTreeSet::new();
-    let kinds = [RUN.to_owned(), SEAT.to_owned()];
-    let tail = hub.events_tail().await?;
-    let mut at = Place::new(EVENTS, 0);
+    let mut earlier = Earlier::open(hub, &[RUN, SEAT]).await?;
     let mut last = BTreeMap::new();
     let mut unreadable = BTreeSet::new();
-    loop {
-        let step = hub.event_next(&kinds, &at, &tail).await?;
-        let Some(place) = step.place() else {
-            break;
-        };
-        at = place.clone();
-        let msg = match step {
-            EventStep::Event(msg) => msg,
-            EventStep::Gap { first, last } => {
-                missed.gone += last.seq - first.seq + 1;
-                continue;
-            }
-            EventStep::Unread(_) => {
-                missed.unread += 1;
-                continue;
-            }
-            EventStep::Passed(_) | EventStep::End => continue,
-        };
+    while let Some(msg) = earlier.next(hub).await? {
         let (task, change) = match read(&msg) {
             Ok(Some(read)) => read,
             Ok(None) => continue,
@@ -547,10 +584,11 @@ pub async fn count_history(hub: &dyn Hub) -> Result<Option<Missed>> {
             stated => stated?,
         }
     }
+    (missed.gone, missed.unread) = (earlier.gone, earlier.unread);
     missed.unbound.retain(|binding| !stated.contains(binding));
     missed.warn();
     match hub
-        .doc_create(HISTORY, json!({ "through": tail.seq }))
+        .doc_create(HISTORY, json!({ "through": earlier.tail.seq }))
         .await
     {
         Ok(_) | Err(HubError::Conflict { .. }) => Ok(Some(missed)),
