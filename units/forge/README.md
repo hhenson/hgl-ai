@@ -807,6 +807,11 @@ comes first and refuses both refs, or follows both.
   another identity, so older attempts stay refused. While a push has not
   recorded how it ended, a ref that has not moved is refused too: the push may
   have landed and a backup come back.
+- **Two pushes at once:** Git may run the hooks of a push even for a ref that it
+  refused to that push, because another push moved or locked it. So `prepared`
+  takes a move only if the ref is at the push's old value and Git's lock file has
+  its new one. Otherwise, and while another push that passed its check still runs,
+  the push is refused with "Try again" and the record stays as it was (#4292).
 - **A push with no recorded end:** Git's `committed` or `aborted` hook records the
   end. If the push was killed first, the process that keeps a landing's locks
   looks at both refs. It records a landing if both are where the push would put

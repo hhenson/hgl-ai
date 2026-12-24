@@ -2,7 +2,7 @@
 //! back in place has the same directory and so the same identity, but its refs
 //! are not where this receiver left them.
 use super::{MARK, Place, Update, hold, none, refs};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs::File, os::fd::OwnedFd, path::PathBuf};
 
@@ -25,6 +25,35 @@ pub(super) struct Record {
     moves: BTreeMap<String, Move>,
     push: u32,
     _one: File,
+}
+
+/// A guarded ref as the repository has it.
+struct Seen {
+    now: String,
+    /// What Git's lock file on the ref says it will become. `None` without one.
+    lock: Option<String>,
+}
+
+fn see(name: &str) -> Result<Seen> {
+    let dir = PathBuf::from(std::env::var_os("GIT_DIR").context("not run by Git")?);
+    let lock = match std::fs::read_to_string(dir.join(format!("{name}.lock"))) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        text => Some(text?.trim().to_owned()),
+    };
+    Ok(Seen {
+        now: at(name)?,
+        lock,
+    })
+}
+
+/// Git may run the hooks of a push for a ref that it has already refused to that
+/// push, because another push moved the ref or has it locked. The move is this
+/// push's own only if the ref is where the push expects it and Git's lock has
+/// the push's value. Git writes that before the `prepared` hook, but not for a
+/// deletion or for the value that the ref has.
+fn holds(u: &Update, seen: &Seen) -> bool {
+    (none(&u.old) || u.old == seen.now)
+        && (none(&u.new) || u.new == seen.now || seen.lock.as_ref() == Some(&u.new))
 }
 
 fn at(name: &str) -> Result<String> {
@@ -63,11 +92,23 @@ impl Record {
         super::replace(&self.file, &serde_json::to_string(&self.moves)?)
     }
 
-    /// Main and the mark are where this receiver last saw them go.
+    /// No other push is open, and main and the mark are where this receiver last
+    /// saw them go.
     pub fn check(&self, main: &str) -> Result<()> {
+        self.alone(self.running(Some(self.push))?.is_some())?;
         for name in [main, MARK] {
             self.allows(name, &at(name)?)?;
         }
+        Ok(())
+    }
+
+    /// Even where the open push has moved its refs already, only its own hook
+    /// writes down how it ended.
+    fn alone(&self, other: bool) -> Result<()> {
+        ensure!(
+            !other,
+            "another push to main or the mark has passed its check and has not ended. Try again"
+        );
         Ok(())
     }
 
@@ -93,23 +134,47 @@ impl Record {
         Ok(())
     }
 
-    /// Under Git's locks on the refs of `all`, before it commits them.
+    /// Under Git's locks on the refs of `all`, before it commits them. An error
+    /// leaves the record as it was.
     pub fn prepare(&mut self, main: &str, all: &[Update]) -> Result<()> {
-        self.check(main)?;
-        let started = Some(hold::started(self.push)?);
-        for name in [main, MARK] {
+        let started = hold::started(self.push)?;
+        let other = self.running(Some(self.push))?.is_some();
+        self.take(
+            [(main, see(main)?), (MARK, see(MARK)?)],
+            all,
+            started,
+            other,
+        )
+    }
+
+    /// `prepare` with what it read: the refs, when this push started, and
+    /// whether another push is open.
+    fn take(
+        &mut self,
+        seen: [(&str, Seen); 2],
+        all: &[Update],
+        started: u64,
+        other: bool,
+    ) -> Result<()> {
+        self.alone(other)?;
+        for (name, seen) in &seen {
+            self.allows(name, &seen.now)?;
+            ensure!(
+                all.iter().all(|u| u.name != *name || holds(u, seen)),
+                "another push to {name} came first or has it locked. Try again"
+            );
+        }
+        for (name, seen) in seen {
             let moved = all.iter().find(|u| u.name == name);
-            // An earlier push that never said it committed has: `check` found
+            // An earlier push that never said it committed has: `allows` found
             // the ref where that push put it.
             let open = self.moves.get(name).is_none_or(|m| m.next.is_some());
             if moved.is_some() || open {
                 let next = moved.map(|u| (value(&u.new), self.push));
-                let last = at(name)?;
-                let started = started.filter(|_| next.is_some());
                 let m = Move {
-                    last,
+                    last: seen.now,
+                    started: next.is_some().then_some(started),
                     next,
-                    started,
                 };
                 self.moves.insert(name.to_owned(), m);
             }
@@ -161,9 +226,11 @@ impl Record {
     }
 
     /// A push that has prepared a move and still runs, so Git may yet commit it.
-    pub fn running(&self) -> Result<Option<(u32, OwnedFd)>> {
+    /// `but` is a push that does not count.
+    pub fn running(&self, but: Option<u32>) -> Result<Option<(u32, OwnedFd)>> {
         for m in self.moves.values() {
             if let Some((_, push)) = &m.next
+                && Some(*push) != but
                 && let Some(process) = hold::running(*push, m.started)?
             {
                 return Ok(Some((*push, process)));
@@ -183,10 +250,10 @@ impl Record {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::updates, *};
 
     fn moved(name: &str, new: &str) -> Vec<Update> {
-        super::super::updates(&format!("{} {new} {name}\n", "0".repeat(40)))
+        updates(&format!("{} {new} {name}\n", "0".repeat(40)))
     }
 
     #[test]
@@ -260,7 +327,187 @@ mod tests {
                 started: Some(started),
             };
             r.moves.insert(MARK.into(), m);
-            assert_eq!(r.running().unwrap().is_some(), runs);
+            assert_eq!(r.running(None).unwrap().is_some(), runs);
+            assert!(r.running(Some(push)).unwrap().is_none());
+        }
+    }
+
+    const MAIN: &str = "refs/heads/main";
+
+    /// Two pushes to main from the same place, as Git shows them to the hooks.
+    struct Two {
+        dir: tempfile::TempDir,
+        base: String,
+        /// Main itself, and the push that has Git's lock on it.
+        now: String,
+        lock: Option<u32>,
+        /// The pushes that passed their check and have not ended.
+        open: Vec<u32>,
+    }
+
+    impl Two {
+        fn new() -> Self {
+            let base = "0a".repeat(20);
+            let two = Self {
+                dir: tempfile::tempdir().unwrap(),
+                now: base.clone(),
+                base,
+                lock: None,
+                open: Vec::new(),
+            };
+            // An earlier push has left main at the base.
+            let mut r = two.record(9);
+            let m = Move {
+                last: two.base.clone(),
+                next: None,
+                started: None,
+            };
+            r.moves.insert(MAIN.into(), m);
+            r.save().unwrap();
+            drop(r);
+            two
+        }
+
+        fn record(&self, push: u32) -> Record {
+            let place = Place {
+                file: self.dir.path().join("receiver.toml"),
+                state: self.dir.path().into(),
+                push,
+                nonce: Default::default(),
+            };
+            Record::open(&place, 7).unwrap()
+        }
+
+        fn text(&self) -> String {
+            std::fs::read_to_string(self.dir.path().join("7.refs")).unwrap()
+        }
+
+        fn value(push: u32) -> String {
+            push.to_string().repeat(40)
+        }
+
+        fn update(&self, push: u32) -> Vec<Update> {
+            updates(&format!("{} {} {MAIN}\n", self.base, Self::value(push)))
+        }
+
+        /// Git takes its lock if it can. It runs the hook even if it cannot.
+        fn prepare(&mut self, push: u32) -> Result<()> {
+            if self.lock.is_none() && self.now == self.base {
+                self.lock = Some(push);
+            }
+            let main = Seen {
+                now: self.now.clone(),
+                lock: self.lock.map(Self::value),
+            };
+            let mark = Seen {
+                now: String::new(),
+                lock: None,
+            };
+            let other = self.open.iter().any(|p| *p != push);
+            let all = self.update(push);
+            self.record(push)
+                .take([(MAIN, main), (MARK, mark)], &all, 1, other)?;
+            self.open.push(push);
+            Ok(())
+        }
+
+        /// Git moves main and gives up its lock before it runs the hook.
+        fn finish(&mut self, push: u32, commits: bool) {
+            if self.lock == Some(push) {
+                self.lock = None;
+                if commits {
+                    self.now = Self::value(push);
+                }
+            }
+        }
+
+        fn hook(&mut self, push: u32, committed: bool) {
+            let all = self.update(push);
+            self.record(push).settle(&all, committed).unwrap();
+            self.open.retain(|p| *p != push);
+        }
+    }
+
+    /// The first push has the lock. The second one comes at each point of the
+    /// first one's way, and the first one commits or aborts.
+    #[test]
+    fn two_pushes_to_main_in_any_order_leave_the_record_right() {
+        for commits in [true, false] {
+            for point in 0..=3 {
+                let why = format!("commits: {commits}, point: {point}");
+                let second = |two: &mut Two, at: i32| {
+                    if at != point {
+                        return;
+                    }
+                    let before = two.text();
+                    let free = two.lock.is_none() && two.now == two.base && two.open.is_empty();
+                    let taken = two.prepare(2);
+                    if free {
+                        taken.unwrap();
+                        two.finish(2, true);
+                        two.hook(2, true);
+                        return;
+                    }
+                    let said = taken.expect_err(&why).to_string();
+                    assert!(said.contains("Try again"), "{why}: {said}");
+                    // Git aborts it and runs that hook too.
+                    two.finish(2, false);
+                    two.hook(2, false);
+                    assert_eq!(two.text(), before, "{why}");
+                };
+                let mut two = Two::new();
+                // Git has locked main for the first push, whose hook comes next.
+                two.lock = Some(1);
+                second(&mut two, 0);
+                two.prepare(1).unwrap();
+                second(&mut two, 1);
+                two.finish(1, commits);
+                second(&mut two, 2);
+                two.hook(1, commits);
+                second(&mut two, 3);
+                let lands = match (commits, point) {
+                    (true, _) => Two::value(1),
+                    (false, 3) => Two::value(2),
+                    (false, _) => two.base.clone(),
+                };
+                assert_eq!(two.now, lands, "{why}");
+                let r = two.record(3);
+                r.allows(MAIN, &two.now).unwrap();
+                assert_eq!(r.moves[MAIN].last, two.now, "{why}");
+                assert_eq!(r.moves[MAIN].next, None, "{why}");
+                // A backup from before the landing still locks.
+                if two.now != two.base {
+                    assert!(r.allows(MAIN, &two.base).is_err(), "{why}");
+                }
+            }
+        }
+    }
+
+    /// With no other push in the record, Git's own state must tell.
+    #[test]
+    fn a_push_takes_only_a_ref_that_git_has_locked_for_it() {
+        let oids = ["a", "b", "c", "0"].map(|x| x.repeat(40));
+        let [a, b, c, z] = oids.each_ref().map(String::as_str);
+        for (old, new, now, lock, own) in [
+            (a, b, a, Some(b), true),
+            // Another push has the lock, or has moved the ref.
+            (a, b, a, Some(c), false),
+            (a, b, a, None, false),
+            (a, b, c, None, false),
+            (a, b, c, Some(b), false),
+            // A first value.
+            (z, b, "", Some(b), true),
+            (z, b, "", Some(c), false),
+            // Git writes no value for a deletion, or for one that is there.
+            (a, z, a, Some(""), true),
+            (b, b, b, Some(""), true),
+        ] {
+            let u = &updates(&format!("{old} {new} {MAIN}\n"))[0];
+            let seen = Seen {
+                now: now.to_owned(),
+                lock: lock.map(str::to_owned),
+            };
+            assert_eq!(holds(u, &seen), own, "{u:?} {now} {lock:?}");
         }
     }
 }
