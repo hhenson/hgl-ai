@@ -1,0 +1,24 @@
+{
+  "release": [
+    {
+      "repo": "demo",
+      "version": {
+        "scheme": "semver",
+        "tag": "{version}",
+        "next": "tag",
+        "sources": []
+      },
+      "trigger": {
+        "kind": "none",
+        "timeout": "10m"
+      },
+      "needs": [
+        {
+          "repo": "other",
+          "path": "pin",
+          "names": "branch"
+        }
+      ]
+    }
+  ]
+}

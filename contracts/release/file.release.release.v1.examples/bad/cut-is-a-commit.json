@@ -1,0 +1,18 @@
+{
+  "release": [
+    {
+      "repo": "demo",
+      "version": {
+        "scheme": "semver",
+        "tag": "{version}",
+        "next": "tag",
+        "sources": []
+      },
+      "trigger": {
+        "kind": "none",
+        "timeout": "10m"
+      },
+      "cut": "89abcdef0123456789abcdef0123456789abcdef"
+    }
+  ]
+}

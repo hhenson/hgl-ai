@@ -17,7 +17,7 @@ const here = import.meta.dirname;
 const web = existsSync(join(here, "web")) ? join(here, "web") : join(here, "../web");
 const { pace } = await import(pathToFileURL(join(web, "smooth.js")));
 const program = browser();
-const options = { skip: program ? false : "there is no browser here" };
+const options = { skip: program ? false : "there is no browser that this run may start" };
 const chrome = program && start(program);
 after(() => chrome?.close());
 
