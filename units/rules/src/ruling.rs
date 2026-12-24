@@ -44,13 +44,16 @@ pub fn check(rule: &ScreenRule, id: &str, thread: Option<&Value>, since: &str) -
         .unwrap_or_default();
     let [said, note, mut chosen] =
         [text("text"), text("note"), chosen].map(|text| Words::of(thread, text));
+    // Where the note is cut, what follows the line in the message is not known: the message
+    // is not read then.
     if chosen.cut
+        && !note.cut
         && let Some(label) = option
         && let Some(more) = from_message(
             thread,
             &format!("Answer: {choice} {label}: "),
             &chosen,
-            &note,
+            note.text,
         )
     {
         chosen = more;
@@ -108,12 +111,7 @@ impl<'a> Words<'a> {
 /// The chosen option's line, of which the record has `kept`, from the message that recorded
 /// the answer: `head`, the line and [`tail`]. A message has more room than an option, and
 /// can be cut too. `None`: the record no longer has it.
-fn from_message<'a>(
-    thread: &'a Value,
-    head: &str,
-    kept: &Words,
-    note: &Words,
-) -> Option<Words<'a>> {
+fn from_message<'a>(thread: &'a Value, head: &str, kept: &Words, note: &str) -> Option<Words<'a>> {
     let answer = &thread["answer"];
     let line = thread["messages"]
         .as_array()?
@@ -138,13 +136,13 @@ fn from_message<'a>(
 }
 
 /// What unit owner writes after the line, ` (note: NOTE) [WHO, 18 Dec 10:00]`. The line does
-/// not say it. A note that is cut itself is longer than what a cut message has of it.
-fn tail(answer: &Value, note: &Words) -> String {
+/// not say it. `note` is whole.
+fn tail(answer: &Value, note: &str) -> String {
     let who = answer["handle"].as_str().or(answer["user"].as_str());
     let at = answer["at"].as_str().unwrap_or_default();
     let at =
         parse_stamp(at).map_or_else(|| at.to_owned(), |at| at.format("%-d %b %H:%M").to_string());
-    let note = match note.text.trim() {
+    let note = match note.trim() {
         "" => String::new(),
         text => format!(" (note: {text})"),
     };
@@ -313,6 +311,39 @@ mod tests {
             for id in ["thread", "dec"] {
                 assert!(why(id, &t).contains("is shortened"), "{end} {id}");
             }
+        }
+    }
+
+    /// Unit owner cuts the note as it was given, and the message with the note trimmed: the
+    /// message can have more of the note than the answer has.
+    #[test]
+    fn with_a_shortened_note_the_message_is_not_read() {
+        let line = "x".repeat(1100);
+        let head = format!("Answer: option a: {line} tidy");
+        for (note, said) in [
+            // Much of the note in the message, little of it in the answer.
+            (
+                format!("{}{}", " ".repeat(2000), "y".repeat(14_000)),
+                format!("{head} (note: {}", "y".repeat(15_000)),
+            ),
+            // Only the spaces before the note's words are left in the answer.
+            (
+                " ".repeat(16_000),
+                format!("{head} (note: yes) [thread, 18 Dec "),
+            ),
+        ] {
+            let said = format!("{said}{SHORTENED}");
+            let mut t = cut_option(&line[..900], &said);
+            t["answer"]["note"] = json!(format!("{note}{SHORTENED}"));
+            for id in ["note", "thread", "dec", "yes", "tidy"] {
+                assert!(why(id, &t).contains("is shortened"), "{id}");
+            }
+            // The words left of the line and of the note still count.
+            t["options"][0]["line"] = json!(format!("Let tidy act {SHORTENED}"));
+            check(&rule(), ID, Some(&t), SINCE).unwrap();
+            t["options"][0]["line"] = json!(format!("x{SHORTENED}"));
+            t["answer"]["note"] = json!(format!("tidy may act{SHORTENED}"));
+            check(&rule(), ID, Some(&t), SINCE).unwrap();
         }
     }
 
