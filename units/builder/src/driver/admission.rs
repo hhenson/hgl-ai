@@ -1630,9 +1630,12 @@ impl Client {
         let need = Need::new(scope, step);
         let reserves = need.reserves(&state.peaks, &rules);
         let minimum = reserves.with(1);
-        // The other ready steps, with the least that each one asks for.
+        // The other ready steps, with the least that each one asks for. Only a build with
+        // profiles uses it, and one that is serial here stays so.
+        let profiling = self.profiling();
         let others: Vec<_> = ready
             .iter()
+            .filter(|_| profiling)
             .map(|s| {
                 let least = Need::new(scope, s).reserves(&state.peaks, &rules).with(1);
                 (*s, least)
