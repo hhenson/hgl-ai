@@ -103,7 +103,8 @@ impl Client {
         let commit = git.join(repo, &seen, main, by, &message(main)).await;
         let commit = At::Push.of(commit)?;
         At::Push.of(sync.put("heads/main", &commit, Some(&seen)).await)?;
-        let there = At::After.of(sync.main_at().await)?;
+        // Also where there is none now: it took the push.
+        let there = sync.main_at().await.context(At::After)?;
         At::After.of(sync.same_tree(&there, main).await)?;
         Ok(there)
     }

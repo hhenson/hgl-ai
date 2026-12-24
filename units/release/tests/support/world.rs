@@ -59,7 +59,7 @@ struct Repo {
     wrong: Option<(&'static str, Option<String>)>,
     /// The status by which GitHub refuses a push.
     refuses: Option<u16>,
-    /// The one read that fails: `pins`, `is_synced` or `on_main`.
+    /// The one read that fails: `pins`, `is_synced` or `on_main`; or `after`, that after a push.
     fails: Option<&'static str>,
 }
 
@@ -393,6 +393,9 @@ impl Github for World {
         if let Some(status) = of.refuses {
             let why = format!("GitHub answered {status}");
             return At::Push.of(Err(Answered { status, why }.into()));
+        }
+        if of.fails == Some("after") {
+            return Err(wrong_by("no_main", None, "GitHub has no main").context(At::After));
         }
         let line = of.line.iter().map(|c| c.landing.commit.clone());
         of.pushed.extend(line);

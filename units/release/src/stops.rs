@@ -11,7 +11,7 @@ use chrono::Duration;
 use hgl_ai_kit::{
     Draft, Hub, Time,
     clock::{parse_stamp, utc_stamp},
-    hub::{About, new_id},
+    hub::{About, Revision, new_id},
     key_token,
 };
 use serde::{Deserialize, Serialize};
@@ -127,32 +127,59 @@ impl Row {
     }
 }
 
-/// Take what is met now. A stop that is new begins. One ends when each check that met it is
-/// past, as `past` says, and does not meet it now. Then send the event of each that is due,
-/// also of one that ended before it could go out. When the next one is due.
-pub async fn tell(
+/// The record as it was read, for its next write.
+struct Held {
+    key: String,
+    record: Record,
+    saved: Option<(Record, Revision)>,
+}
+
+impl Held {
+    async fn read(hub: &dyn Hub, of: &Of<'_>) -> Result<Self> {
+        let what = if of.run.is_some() { "run" } else { "sync" };
+        let repo = key_token(of.repo).map_err(anyhow::Error::msg)?;
+        let key = format!("{PREFIX}{what}.{repo}");
+        let saved = hub.doc_get(&key).await?.map(|doc| {
+            // An alert too many is better than none ever again.
+            let record = serde_json::from_value(doc.value).unwrap_or_else(|_| {
+                tracing::warn!(%key, "it cannot be read, so its stops are taken as new");
+                Record::default()
+            });
+            (record, doc.revision)
+        });
+        let record = saved.as_ref().map(|(record, _)| record.clone());
+        let record = record.unwrap_or_default();
+        Ok(Self { key, record, saved })
+    }
+
+    async fn save(&mut self, hub: &dyn Hub) -> Result<()> {
+        let stops = &mut self.record.stops;
+        stops.retain(|row| !row.ended || row.due && !row.told);
+        let value = json!(self.record);
+        let revision = match &self.saved {
+            Some((saved, _)) if *saved == self.record => return Ok(()),
+            None if self.record.stops.is_empty() => return Ok(()),
+            Some((_, revision)) => hub.doc_update(&self.key, value, *revision).await?,
+            None => hub.doc_create(&self.key, value).await?,
+        };
+        self.saved = Some((self.record.clone(), revision));
+        Ok(())
+    }
+}
+
+/// Write down what is met now. A stop that is new begins. One ends when each check that met it
+/// is past, as `past` says, and does not meet it now. When the next one is due that is not yet.
+pub async fn keep(
     hub: &dyn Hub,
     of: &Of<'_>,
     met: &[Stop],
     past: impl Fn(&str) -> bool,
 ) -> Result<Option<Time>> {
-    let what = if of.run.is_some() { "run" } else { "sync" };
-    let repo = key_token(of.repo).map_err(anyhow::Error::msg)?;
-    let key = format!("{PREFIX}{what}.{repo}");
     let now = hub.clock().now();
-    let doc = hub.doc_get(&key).await?;
-    let mut revision = doc.as_ref().map(|doc| doc.revision);
-    let mut saved = Record::default();
-    if let Some(doc) = doc {
-        // An alert too many is better than none ever again.
-        saved = serde_json::from_value(doc.value).unwrap_or_else(|_| {
-            tracing::warn!(%key, "it cannot be read, so its stops are taken as new");
-            Record::default()
-        });
-    }
-    let mut held = saved.clone();
+    let mut held = Held::read(hub, of).await?;
+    let stops = &mut held.record.stops;
     let run = of.run.as_ref().map(|run| run.id);
-    for row in &mut held.stops {
+    for row in &mut *stops {
         let meets = |check: &str| met.iter().any(|stop| stop.check == check && row.is(stop));
         let mut left = row.checks.clone();
         left.retain(|check| meets(check) || !past(check));
@@ -160,15 +187,15 @@ pub async fn tell(
         row.checks = left;
     }
     for stop in met.iter().filter(|stop| stop.when != When::Held) {
-        match held.stops.iter_mut().find(|row| row.is(stop)) {
+        match stops.iter_mut().find(|row| row.is(stop)) {
             Some(row) => {
                 row.checks.insert(stop.check.clone());
             }
-            None => held.stops.push(Row::new(of, stop, now)),
+            None => stops.push(Row::new(of, stop, now)),
         }
     }
     let mut next: Option<Time> = None;
-    for row in held.stops.iter_mut().filter(|row| !row.due) {
+    for row in stops.iter_mut().filter(|row| !row.due) {
         match met.iter().find(|stop| row.is(stop)).map(|stop| stop.when) {
             // What is not met now can be gone.
             None | Some(When::Held) => {}
@@ -183,20 +210,16 @@ pub async fn tell(
             }
         }
     }
-    let mut save = async |held: &mut Record| -> Result<()> {
-        held.stops.retain(|row| !row.ended || row.due && !row.told);
-        if *held != saved {
-            let value = json!(held);
-            revision = Some(match revision {
-                Some(revision) => hub.doc_update(&key, value, revision).await?,
-                None => hub.doc_create(&key, value).await?,
-            });
-            saved = held.clone();
-        }
-        Ok(())
-    };
-    save(&mut held).await?;
-    while let Some(row) = held.stops.iter_mut().find(|row| row.due && !row.told) {
+    held.save(hub).await?;
+    Ok(next)
+}
+
+/// Send the event of each stop that is due, in their order, also of one that ended before it
+/// could go out.
+pub async fn send(hub: &dyn Hub, of: &Of<'_>) -> Result<()> {
+    let mut held = Held::read(hub, of).await?;
+    let unsent = |row: &&mut Row| row.due && !row.told;
+    while let Some(row) = held.record.stops.iter_mut().find(unsent) {
         ensure!(
             schema::accepts(&format!("{KIND}.v1"), &row.body),
             "the event of a stop does not match its contract"
@@ -208,7 +231,7 @@ pub async fn tell(
         let event = Draft::new(KIND, row.body.clone()).id(&row.id).about(about);
         hub.publish(event).await?;
         row.told = true;
-        save(&mut held).await?;
+        held.save(hub).await?;
     }
-    Ok(next)
+    Ok(())
 }

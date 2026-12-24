@@ -539,7 +539,9 @@ impl Preparer {
             }),
         };
         // The documents say what the last look found, so what is not there is gone.
-        stops::tell(hub, &of, &met, |check| known || check != WAITS).await
+        let next = stops::keep(hub, &of, &met, |check| known || check != WAITS).await?;
+        stops::send(hub, &of).await?;
+        Ok(next)
     }
 
     /// Whether what the run needs comes without a person: by a run of the other repository, or

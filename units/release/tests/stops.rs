@@ -426,6 +426,16 @@ async fn a_push_that_fails_ends_what_kept_it_from_being_tried() {
     }
     let told = [&*foreign, "limit push-github:403", &*foreign];
     assert_eq!(bench.causes(), told);
+    // Also a push after which GitHub has no `main`.
+    world.refuses("hgraph", None);
+    world.own("hgraph", Some(OWN));
+    go().await;
+    world.own("hgraph", None);
+    world.fails("hgraph", Some("after"));
+    go().await;
+    world.own("hgraph", Some(OWN));
+    go().await;
+    assert_eq!(bench.causes()[3..], [&*foreign, "no_main", &*foreign]);
 }
 
 /// What was to be told of is, also where the next try finds it gone.
@@ -462,6 +472,31 @@ async fn an_event_that_could_not_go_out_goes_out_though_its_stop_has_ended() {
         tick(&bench, &syncer).await;
         assert_eq!(bench.causes()[2..], ["no_main"], "{name}");
     }
+}
+
+/// Documents can be written and no event can go out. What a later pass finds is written down all
+/// the same, so a restart sends each, in their order.
+#[tokio::test]
+async fn a_later_stop_is_kept_while_an_earlier_event_cannot_go_out() {
+    let bench = synced(&["hgraph"]);
+    // Two sends a pass: after the try, and at its end.
+    for _ in 0..4 {
+        bench.bus.cut("evt.release.stopped", 0);
+    }
+    let syncer = bench.syncer();
+    for wrong in [("no_main", None), ("other_tree", Some(OWN))] {
+        bench.world.wrong("hgraph", Some(wrong));
+        syncer.ask_all();
+        assert!(syncer.pass().await.is_some());
+        assert!(bench.alerts().is_empty());
+        bench.clock.advance(Duration::minutes(5));
+    }
+    bench.world.wrong("hgraph", None);
+    tick(&bench, &bench.syncer()).await;
+    tick(&bench, &bench.syncer()).await;
+    let alerts = bench.alerts();
+    assert_eq!(bench.causes(), ["no_main", &format!("other_tree {OWN}")]);
+    assert_ne!(alerts[0].2["at"], alerts[1].2["at"]);
 }
 
 #[tokio::test]

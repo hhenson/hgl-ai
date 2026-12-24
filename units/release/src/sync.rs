@@ -155,6 +155,8 @@ struct Stand {
     end: Option<End>,
     /// What each try found, until it is written down.
     news: Vec<News>,
+    /// Since something was, not every event of its stops has gone out.
+    unsent: bool,
 }
 
 /// What keeps a sync from passing, as `evt.release.stopped` knows it: the cause and what it
@@ -242,6 +244,9 @@ impl Try {
             (_, Some(At::After)) => "after",
             (_, None) => self.checks[0],
         };
+        if error.downcast_ref() == Some(&At::After) {
+            self.way.past.extend(["read-both", "foreign", "push"]);
+        }
         if let Some(at) = self.checks.iter().position(|check| *check == word) {
             self.way.past.extend(&self.checks[..at]);
         }
@@ -434,32 +439,41 @@ impl Syncer {
         next.chain(again).min()
     }
 
-    /// Tell the operator of each stop, once, by what each try found in their order. Whether all
-    /// could be.
+    /// Tell the operator of each stop, once. Whether all could be.
     async fn tell(&self) -> bool {
-        let next = |repo: &str| self.stands().get(repo)?.news.first().cloned();
         let repos: Vec<_> = self.stands().keys().cloned().collect();
         let mut told = true;
         for repo in repos {
-            while let Some(news) = next(&repo) {
-                let of = Of {
-                    repo: &repo,
-                    run: None,
-                };
-                let past = |check: &str| news.way.is_past(check);
-                let went = stops::tell(self.hub.as_ref(), &of, news.stop.as_slice(), past);
-                if let Err(e) = went.await {
-                    let why = line(&format!("{e:#}"));
-                    tracing::warn!(%repo, %why, "how its sync stands is not written down");
-                    told = false;
-                    break;
-                }
-                if let Some(stand) = self.stands().get_mut(&repo) {
-                    stand.news.remove(0);
-                }
+            if let Err(e) = self.tell_of(&repo).await {
+                let why = line(&format!("{e:#}"));
+                tracing::warn!(%repo, %why, "a stop of its sync is not told of yet");
+                told = false;
             }
         }
         told
+    }
+
+    /// All that the tries found is written down first, in their order. So a restart loses none
+    /// of it while an event cannot go out.
+    async fn tell_of(&self, repo: &str) -> Result<()> {
+        let (hub, of) = (self.hub.as_ref(), Of { repo, run: None });
+        let next = || self.stands().get(repo)?.news.first().cloned();
+        while let Some(news) = next() {
+            let past = |check: &str| news.way.is_past(check);
+            stops::keep(hub, &of, news.stop.as_slice(), past).await?;
+            if let Some(stand) = self.stands().get_mut(repo) {
+                stand.news.remove(0);
+                stand.unsent = true;
+            }
+        }
+        let unsent = self.stands().get(repo).is_some_and(|stand| stand.unsent);
+        if unsent {
+            stops::send(hub, &of).await?;
+            if let Some(stand) = self.stands().get_mut(repo) {
+                stand.unsent = false;
+            }
+        }
+        Ok(())
     }
 
     /// Whether the sync brings what `repo` lacks on GitHub since `since`, or tells why not. It
