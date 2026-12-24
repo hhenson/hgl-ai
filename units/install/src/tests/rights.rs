@@ -119,6 +119,10 @@ async fn doctor_takes_the_rights_of_the_record_for_the_hubs() -> Result<()> {
     // Without the record it is a drift.
     fs::remove_file(live.paths.root.join(rights::FILE))?;
     assert!(host.audit(&settings).is_err());
+    // As long as it is open, it holds the hub's lock.
+    let why = live.give(request(&[1], &[])?).await.unwrap_err();
+    assert!(why.to_string().contains("another installer owns"), "{why}");
+    drop(host);
     let why = live.give(request(&[1], &[])?).await.unwrap_err();
     assert!(why.to_string().contains("other rights than this"), "{why}");
     Ok(())
