@@ -1640,6 +1640,16 @@ impl Executor for Local {
         self.capture_git(&cmd).map(Out::from).map_err(fail)
     }
 
+    fn git_until(&self, cwd: &str, args: &[&str], cancel: &Cancel) -> Result<Out, HostError> {
+        let dir = Path::new(cwd);
+        let limit = self.waits.get().fetch_main;
+        self.launcher
+            .start("fetch", &[dir], &[])
+            .and_then(|l| l.capture_within(&self.git_command(dir, args), limit, cancel))
+            .map(Out::from)
+            .map_err(|e| HostError::Failed(e.to_string()))
+    }
+
     fn index_tree(&self, src: &str, repo: &str) -> Result<Out, HostError> {
         self.proof_tree(Path::new(src), repo, super::INDEX_TREE)
             .map(Out::from)

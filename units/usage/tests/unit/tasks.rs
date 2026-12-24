@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use super::fixture;
 
 #[path = "../support/inputs.rs"]
-mod inputs;
+pub mod inputs;
 
 const RECORD: &str = "doc.usage.task.demo.12";
 

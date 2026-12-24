@@ -695,6 +695,11 @@ pub trait Executor: Send + Sync {
     }
     /// Run Git on this executor's host.
     fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError>;
+    /// [`Executor::git`] for a fetch, which writes only `cwd`. It has the limit
+    /// `waits.fetch_main`, and a cancel ends it: no command of it writes there then.
+    fn git_until(&self, cwd: &str, args: &[&str], _cancel: &Cancel) -> Result<Out, HostError> {
+        self.git(cwd, args)
+    }
     /// Read the tree represented by the checkout's index.
     fn index_tree(&self, src: &str, _repo: &str) -> Result<Out, HostError> {
         self.git(src, INDEX_TREE)
@@ -710,8 +715,8 @@ pub trait Executor: Send + Sync {
         self.git(src, &merge_tree_args(start, head))
     }
     /// Update origin/main in a checkout registered by tree.
-    fn fetch_main(&self, src: &str, _repo: &str, _cancel: &Cancel) -> Result<(), HostError> {
-        if self.git(src, FETCH_MAIN)?.ok {
+    fn fetch_main(&self, src: &str, _repo: &str, cancel: &Cancel) -> Result<(), HostError> {
+        if self.git_until(src, FETCH_MAIN, cancel)?.ok {
             Ok(())
         } else {
             Err(HostError::Failed("cannot fetch origin/main".into()))
