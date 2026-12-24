@@ -17,6 +17,9 @@ use hgl_ai_cap::{CapCommand, CapSpec, Method, STATUS_KILL, STATUS_TERM};
 
 const HELPER: &str = "HGL_AI_CAP_TEST_HELPER";
 const MIB: u64 = 1 << 20;
+/// Names the `TMPDIR` that the command of an admitted cap removes.
+#[cfg(target_os = "linux")]
+const REMOVED: &str = "HGL_AI_CAP_TEST_REMOVED";
 
 /// Its cgroup, and the memory limit of the slice that is in.
 #[cfg(target_os = "linux")]
@@ -118,6 +121,9 @@ fn helper() {
             hgl_ai_cap::run(&CapSpec::new(2048 * MIB), &argv).unwrap();
             let share = std::env::var(hgl_ai_cap::SHARE_ENV).unwrap();
             assert!(share.ends_with("/slice"), "no slice was made: {share}");
+            if let Some(dir) = std::env::var_os(REMOVED) {
+                std::fs::remove_dir_all(dir).unwrap();
+            }
             std::process::exit(0);
         }
         // Inside an admitted cap: this many caps run in it until stdin closes.
@@ -743,7 +749,7 @@ fn shares() -> bool {
 }
 
 /// An admitted cap's slice has its limit and holds the caps inside it, larger
-/// ones too; the slice goes with the cap.
+/// ones too; the slice goes with the cap, also where the command removed its `TMPDIR`.
 #[cfg(target_os = "linux")]
 #[test]
 fn an_admitted_cap_holds_the_caps_inside_it() {
@@ -755,19 +761,25 @@ fn an_admitted_cap_holds_the_caps_inside_it() {
         return;
     }
     let space = format!("hgl-ai-cap-within-{}", std::process::id());
-    let out = helper_cmd(&format!("admitted:{space}:within"))
-        .stderr(Stdio::piped())
-        .output()
-        .unwrap();
-    let text = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{text}");
-    let inner = text.lines().find_map(|l| l.strip_prefix("0::")).unwrap();
-    let slice = std::path::Path::new(inner).parent().unwrap();
-    let name = slice.file_name().unwrap().to_str().unwrap();
-    assert!(name.contains("-hgl_ai_cap_"), "{text}");
-    assert!(text.contains(&format!("limit {}", 1024 * MIB)), "{text}");
-    let dir = format!("/sys/fs/cgroup{}", slice.display());
-    assert!(!std::path::Path::new(&dir).exists(), "{dir}");
+    for removed in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cmd = helper_cmd(&format!("admitted:{space}:within"));
+        cmd.env("TMPDIR", temp.path()).stderr(Stdio::piped());
+        if removed {
+            cmd.env(REMOVED, temp.path());
+        }
+        let out = cmd.output().unwrap();
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{text}");
+        assert_eq!(temp.path().exists(), !removed, "{text}");
+        let inner = text.lines().find_map(|l| l.strip_prefix("0::")).unwrap();
+        let slice = std::path::Path::new(inner).parent().unwrap();
+        let name = slice.file_name().unwrap().to_str().unwrap();
+        assert!(name.contains("-hgl_ai_cap_"), "{text}");
+        assert!(text.contains(&format!("limit {}", 1024 * MIB)), "{text}");
+        let dir = format!("/sys/fs/cgroup{}", slice.display());
+        assert!(!std::path::Path::new(&dir).exists(), "{dir}");
+    }
 }
 
 /// A cap that outlives the killed one it is in keeps that one's share of the host, and

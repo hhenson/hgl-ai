@@ -420,20 +420,38 @@ fn run_quiet(cmd: &mut Command, wait: Duration) -> bool {
     child.is_ok_and(|mut child| succeeds(&mut child, after(wait)))
 }
 
-/// What a helper has written, up to [`SMALL_READ`], when it succeeds before `expired`. It
-/// writes to a file: a pipe has no end while a process that the helper left holds it.
+/// What a helper has written, less than a pipe holds, when it succeeds before `expired`.
 fn output_before(cmd: &mut Command, expired: impl FnMut() -> bool) -> Option<String> {
-    let out = tempfile::NamedTempFile::new().ok()?;
     let mut child = cmd
         .stdin(Stdio::null())
-        .stdout(out.reopen().ok()?)
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
     if !succeeds(&mut child, expired) {
         return None;
     }
-    read_limited(out.path(), SMALL_READ).ok()
+    written(child.stdout.take()?)
+}
+
+/// What is in `pipe` now, up to [`SMALL_READ`]. It does not wait for the end, which does not
+/// come while a process that the writer left holds the pipe.
+fn written(pipe: impl io::Read + std::os::fd::AsRawFd) -> Option<String> {
+    use std::io::Read as _;
+    let fd = pipe.as_raw_fd();
+    // SAFETY: `fd` is open, as `pipe` owns it; this changes only how it is read.
+    let set = unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
+    };
+    if !set {
+        return None;
+    }
+    let mut out = Vec::new();
+    match pipe.take(SMALL_READ).read_to_end(&mut out) {
+        Err(e) if e.kind() != io::ErrorKind::WouldBlock => None,
+        _ => Some(String::from_utf8_lossy(&out).into_owned()),
+    }
 }
 
 /// Whether `wait` from now is over.
@@ -2648,6 +2666,15 @@ mod tests {
         assert!(!with(""));
     }
 
+    #[test]
+    fn output_is_read_while_another_still_holds_the_pipe() {
+        use std::io::Write as _;
+        let (mut held, pipe) = std::os::unix::net::UnixStream::pair().unwrap();
+        held.write_all(b"/a.slice\n").unwrap();
+        assert_eq!(written(pipe).as_deref(), Some("/a.slice\n"));
+        drop(held);
+    }
+
     /// The scope of a cap inside is beside this cap's own, in the same slice.
     #[test]
     fn a_kill_in_a_cap_inside_counts_when_the_outer_caps_slice_was_full() {
@@ -2893,16 +2920,6 @@ mod tests {
             assert_eq!(left, -1);
             assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
             drop(input);
-        }
-
-        #[test]
-        fn a_process_that_a_helper_leaves_does_not_hold_up_its_output() {
-            let mut helper = Command::new("sh");
-            helper.args(["-c", "tail -f /dev/null & echo $!"]);
-            let out = output_before(&mut helper, || false).unwrap();
-            let left: libc::pid_t = out.trim().parse().unwrap();
-            // SAFETY: the process still runs, as only a signal ends it.
-            assert_eq!(unsafe { libc::kill(left, libc::SIGKILL) }, 0);
         }
 
         #[cfg(target_os = "linux")]
