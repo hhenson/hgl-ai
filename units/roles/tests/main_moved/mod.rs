@@ -217,8 +217,14 @@ fn a_turn_that_takes_main_starts_with_the_conflict_and_settles_it() {
 
 #[test]
 fn a_mark_left_beside_a_fix_loses_neither_the_fix_nor_the_merge() {
-    // The second has no lines in a patch, and Git merges its text all the same.
-    for attributes in [None, Some("both -diff\n")] {
+    // The others have no lines in a patch, and Git merges their text all the same. The last
+    // is moved with its marks.
+    let hidden = Some("both -diff\nmoved -diff\n");
+    for (attributes, moves, marked) in [
+        (None, "", "both"),
+        (hidden, "", "both"),
+        (hidden, "mv both moved;", "moved"),
+    ] {
         let f = Fixture::new();
         let main = if let Some(attributes) = attributes {
             f.shared(&[(".gitattributes", attributes), ("both", "base\n")]);
@@ -229,16 +235,20 @@ fn a_mark_left_beside_a_fix_loses_neither_the_fix_nor_the_merge() {
             f.conflicting()
         };
         let before = f.head();
-        f.model(&format!("echo fix >own; {READY}"));
+        f.model(&format!("echo fix >own; {moves} {READY}"));
         let mut j = findings();
         let r = f.turn(&j);
         let refusal = r["round_end"]["refusal"].as_str().unwrap();
-        assert!(refusal.contains("unresolved conflict: both:"), "{refusal}");
+        let why = format!("unresolved conflict: {marked}:");
+        assert!(refusal.contains(&why), "{refusal}");
         assert_eq!(r["round_end"]["pushed"], false, "{r}");
         assert!(find(&r, "req.builder.run").is_none(), "{r}");
         assert_eq!((f.head(), f.merges()), (before.clone(), 0));
 
-        f.model("cat own >../../../kept; cp both ../../../seen; echo settled >both");
+        f.model(
+            "cat own >../../../kept; test ! -e moved || mv moved both; \
+             cp both ../../../seen; echo settled >both",
+        );
         j["owed"] = json!({"turn":"evt-first","refusal":refusal});
         j["turn_id"] = LATER.into();
         let r = f.turn(&j);
@@ -247,8 +257,10 @@ fn a_mark_left_beside_a_fix_loses_neither_the_fix_nor_the_merge() {
         let said = |file: &str| fs::read_to_string(f.root.join(file)).unwrap();
         assert_eq!(said("kept"), "fix\n");
         assert!(said("seen").contains("\nmain\n>>>>>>> "));
-        assert!(f.told().contains("- both: both sides changed it\n"));
+        assert!(f.told().contains("- both: both sides changed it"));
         assert_eq!((f.rev("HEAD^2"), f.merges()), (Some(main), 1));
+        assert!(f.rev("HEAD^1:moved").is_none());
+        assert_eq!(f.at(&["show", "HEAD^1:both"]), "task\n");
         assert_eq!(f.rev("HEAD^1^"), Some(before));
         assert_eq!(f.at(&["show", "HEAD:both"]), "settled\n");
         assert_eq!(f.at(&["show", "HEAD:own"]), "fix\n");

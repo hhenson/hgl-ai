@@ -1954,6 +1954,11 @@ impl Trees {
         // Every file section of the patch, in its order: section `i` is `names[i]`.
         let (diff, names) = self.staged_patch(src, base, env)?;
         let (mut added, _) = added_lines(&diff);
+        // The paths whose lines both patches show. A `-diff` or binary one has none in them.
+        let mut shown: std::collections::BTreeSet<Vec<u8>> = added
+            .iter()
+            .filter_map(|(i, _, _)| names.get(*i).cloned())
+            .collect();
         if let Some(theirs) = theirs {
             let (diff, own_names) = self.staged_patch(src, theirs, env)?;
             let own: std::collections::HashSet<(&[u8], &str)> = added_lines(&diff)
@@ -1961,6 +1966,8 @@ impl Trees {
                 .into_iter()
                 .filter_map(|(i, _, text)| Some((own_names.get(i)?.as_slice(), text)))
                 .collect();
+            let there: std::collections::HashSet<&[u8]> = own.iter().map(|(p, _)| *p).collect();
+            shown.retain(|p| there.contains(p.as_slice()));
             added.retain(|(i, _, text)| {
                 names
                     .get(*i)
@@ -1980,7 +1987,6 @@ impl Trees {
             Default::default()
         };
         let mut markers = Named::default();
-        let mut marked = std::collections::BTreeSet::new();
         for (i, line, text) in &added {
             let Some(path) = names.get(*i) else {
                 return Err(TreeError::Invalid(
@@ -1995,14 +2001,13 @@ impl Trees {
             if merging && is_marker(text, sizes.get(path).copied().unwrap_or(7)) {
                 excluded.insert(path.clone());
                 markers.push(&format!("{name}:{line}"));
-                marked.insert(path);
             }
         }
         if merging {
-            // Git merges the text of a `-diff` path too, and its patch has no lines.
-            let mut unmerged = self.unmerged(src)?;
-            unmerged.retain(|p| changed.contains(p) && !marked.contains(p));
-            for (path, line) in self.new_markers(src, base, theirs, &unmerged, env)? {
+            // Git merges the text of a `-diff` path too, and a worker can move the file: every
+            // changed path that a patch hides is read, conflicted or not.
+            let hidden: Vec<_> = changed.difference(&shown).cloned().collect();
+            for (path, line) in self.new_markers(src, base, theirs, &hidden, env)? {
                 markers.push(&format!("{}:{line}", String::from_utf8_lossy(&path)));
                 excluded.insert(path);
             }
