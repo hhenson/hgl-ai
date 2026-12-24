@@ -411,8 +411,6 @@ impl Waiting {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Running {
-    #[serde(skip)]
-    client: u64,
     bytes: u64,
     jobs: usize,
     slice: Option<String>,
@@ -1646,7 +1644,6 @@ impl Client {
         state.running.insert(
             id,
             Running {
-                client: self.id,
                 bytes,
                 jobs,
                 slice: None,
@@ -2014,7 +2011,6 @@ impl Ledger {
         let charge = state.charge();
         if charge > state.reserved {
             remainder = Running {
-                client: 0,
                 bytes: charge - state.reserved,
                 jobs: 0,
                 slice: None,
