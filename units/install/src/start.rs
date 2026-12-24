@@ -1,10 +1,10 @@
 //! Start staged services and wait for each one's own health report.
 use crate::{
     client::{Host, Settings},
-    hub,
+    hub, release,
 };
-use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{Hub, UtcClock, hub::nats::NatsHub, testing::layout::Layout, way::Level};
+use anyhow::{Context, Result, bail, ensure};
+use hgl_ai_kit::{Check, Hub, UtcClock, hub::nats::NatsHub, testing::layout::Layout, way::Level};
 use std::{sync::Arc, time::Duration};
 
 /// The lander judges by every event from the first one (#2410). It must start
@@ -145,8 +145,34 @@ pub async fn healthy(
                 wait.as_secs()
             )
         })?;
+    settled(name, &checks)
+}
+
+/// Name what is not ready. Only one failed check is an error: the release's own of its list
+/// (hgl-ai#4459). The rights on the forge came from the installed list, so the two differ.
+fn settled(name: &str, checks: &[Check]) -> Result<()> {
+    let own_list = |c: &Check| {
+        name == release::NAME && c.level == Level::Fail && c.name == format!("{name} list")
+    };
+    let mut failed = None;
+    let mut others = vec![];
     for check in checks.iter().filter(|c| c.level != Level::Ok) {
-        report!("  not ready yet: {}", check.line());
+        if own_list(check) {
+            failed = Some(check.line());
+        } else {
+            others.push(format!("  not ready yet: {}", check.line()));
+        }
+    }
+    if let Some(line) = failed {
+        // A failed step passes on its error alone, so that holds the others too.
+        others.insert(
+            0,
+            format!("{name} runs, but its check of the list failed: {line}"),
+        );
+        bail!("{}", others.join("\n"));
+    }
+    for line in others {
+        report!("{line}");
     }
     Ok(())
 }
@@ -186,6 +212,46 @@ async fn each(
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn a_failed_list_check_of_the_release_is_an_error_and_no_other_is() {
+        // What `install` makes of a unit's report, and the lines that it prints.
+        let go = |unit: &str, rows: &[(&str, &str)]| {
+            let row = |(name, level): &(&str, &str)| {
+                serde_json::json!({
+                    "name": name, "level": level, "detail": "why", "fix": "mend"
+                })
+            };
+            let rows: Vec<_> = rows.iter().map(row).collect();
+            let report = serde_json::json!({"version": "1", "checks": rows}).to_string();
+            let output = crate::sys::Output::success(report);
+            let checks = crate::doctor::command_summary(unit, &output).unwrap();
+            crate::MESSAGES.set(Some(vec![]));
+            let ended = settled(unit, &checks).map_err(|e| e.to_string());
+            (ended, crate::MESSAGES.take().unwrap())
+        };
+        let shown = |line: &str| vec![format!("  not ready yet: {line}: why; fix: mend")];
+
+        let why = go("release", &[("prepare", "fail"), ("list", "fail")]).0;
+        let why = why.unwrap_err();
+        assert!(why.contains("FAIL release list: why; fix: mend"), "{why}");
+        // The other one is not lost.
+        assert!(why.contains(&shown("FAIL release prepare")[0]), "{why}");
+
+        // Any other failed check is printed, and so is a list that is only warned of.
+        for (unit, rows, line) in [
+            (
+                "release",
+                &[("list", "ok"), ("prepare", "fail")][..],
+                "FAIL release prepare",
+            ),
+            ("release", &[("list", "warn")], "warn release list"),
+            ("rules", &[("list", "fail")], "FAIL rules list"),
+        ] {
+            assert_eq!(go(unit, rows), (Ok(()), shown(line)));
+        }
+        assert_eq!(go("release", &[("list", "ok")]), (Ok(()), vec![]));
+    }
 
     #[test]
     fn the_hub_stops_only_while_no_service_uses_it() {
