@@ -544,6 +544,8 @@ struct Fake {
     unavailable: Mutex<(usize, bool)>,
     // The agent still runs the program that this helper replaced.
     replaced: bool,
+    // For each removal of the marker, if the disk then fails to take it. Later ones work.
+    unsynced: Mutex<Vec<bool>>,
     // The install gives up halfway.
     halfway: bool,
     // How often the service cannot be put back.
@@ -570,6 +572,7 @@ impl Fake {
             busy: false,
             unavailable: Mutex::new((0, false)),
             replaced: false,
+            unsynced: Mutex::new(vec![]),
             halfway: false,
             unsettled: Mutex::new(0),
         }
@@ -649,6 +652,15 @@ impl Helper for Fake {
     }
     fn runs_here(&self) -> bool {
         !self.replaced
+    }
+    fn unmark(&self, marker: &std::path::Path) -> Result<()> {
+        match std::fs::remove_file(marker) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        let mut plan = self.unsynced.lock().unwrap();
+        anyhow::ensure!(plan.is_empty() || !plan.remove(0), "not synced");
+        Ok(())
     }
     async fn rollback(&self) -> Result<()> {
         self.log("rollback");

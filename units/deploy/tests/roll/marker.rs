@@ -251,6 +251,73 @@ async fn the_order_is_not_over_while_the_marker_cannot_go() {
     running.stop().await.unwrap();
 }
 
+/// Neither can the marker be written nor what is in its place removed. Once it can, the
+/// refusal is still one, and the order is not given again.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_stays_one_while_the_marker_cannot_go() {
+    let (f, running, p, local) = own().await;
+    std::fs::create_dir(path(&f)).unwrap();
+    for _ in 0..2 {
+        f.apply(&p, &local).await.unwrap();
+        let open = unit(&f).await;
+        assert_eq!(open["state"], "installing");
+        assert_ne!(open["completed"], json!(p.flight.as_ref().unwrap().id()));
+    }
+    std::fs::remove_dir(path(&f)).unwrap();
+    f.apply(&p, &local).await.unwrap();
+    let ended = unit(&f).await;
+    assert_eq!(
+        (&ended["state"], &ended["installed"]),
+        (&json!("idle"), &json!(OLD))
+    );
+    let why = ended["reason"].as_str().unwrap();
+    assert!(why.starts_with("cannot note the roll: "), "{why}");
+    assert_eq!(ended["interrupted"], Value::Null);
+    assert_eq!(*local.calls.lock().unwrap(), ["check"]);
+    running.stop().await.unwrap();
+}
+
+/// The answer to `override end` goes out with the end of the order, also where the disk
+/// fails at any removal of the marker.
+#[tokio::test(start_paused = true)]
+async fn a_repair_is_answered_once_the_marker_is_gone() {
+    // The repair left the new version, or the one before, of an order that failed or was
+    // taken back.
+    for (version, withdrawn) in [(MAIN, false), (OLD, false), (OLD, true)] {
+        for unsynced in [vec![true], vec![false, true]] {
+            let case = format!("{version}, withdrawn: {withdrawn}, {unsynced:?}");
+            let (f, mut running, p, mut local) = own().await;
+            let flight = p.flight.as_ref().unwrap().id().to_owned();
+            (local.fail, local.broken) = (true, true);
+            f.apply(&p, &local).await.unwrap();
+            assert_eq!(unit(&f).await["state"], "broken", "{case}");
+            let h = f.hub("deploy");
+            let mut doc = h.doc_get(HOST).await.unwrap().unwrap();
+            doc.value["units"]["deploy"]["withdrawn"] = json!(withdrawn);
+            h.doc_update(HOST, doc.value, doc.revision).await.unwrap();
+
+            (local.fail, local.replaced) = (false, false);
+            *local.image.lock().unwrap() = complete(version == MAIN);
+            *local.unsynced.lock().unwrap() = unsynced;
+            ends::asked(&f, &mut running, "e1", &flight).await;
+            let p = f.tick().await;
+            for _ in 0..2 {
+                round(&f, &p, &local).await;
+            }
+            let ended = unit(&f).await;
+            assert_eq!(
+                (&ended["state"], &ended["installed"], &ended["completed"]),
+                (&json!("idle"), &json!(version), &json!(flight)),
+                "{case}"
+            );
+            f.tick().await;
+            let answer = ends::outcome(&f, &mut running, "e1", &flight).await;
+            assert_eq!(answer["refusal"], Value::Null, "{case}");
+            running.stop().await.unwrap();
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn without_a_marker_nothing_is_installed() {
     let (mut f, running, p, local) = own().await;
@@ -463,20 +530,23 @@ impl Cut {
         }
     }
 
-    /// The agent that runs takes its next round, and ends if it changed its program.
+    /// The agent that runs takes its next round.
     async fn round(&mut self) {
         self.local.replaced = false;
-        let (f, p, local) = (&self.f, &self.p, &self.local);
-        // Only a failed version is pinned.
-        let pinned = async {
-            f.answer("rules", "req.rules.set", json!({"changed":1}))
-                .await;
-            std::future::pending().await
-        };
-        tokio::select! {
-            ended = f.apply(p, local) => ended.unwrap(),
-            () = pinned => {}
-        }
+        round(&self.f, &self.p, &self.local).await;
+    }
+}
+
+/// A round of the agent. Rules answer if it asks for a pin.
+async fn round(f: &Fleet, p: &Plan, local: &Fake) {
+    let pinned = async {
+        f.answer("rules", "req.rules.set", json!({"changed":1}))
+            .await;
+        std::future::pending().await
+    };
+    tokio::select! {
+        ended = f.apply(p, local) => ended.unwrap(),
+        () = pinned => {}
     }
 }
 
