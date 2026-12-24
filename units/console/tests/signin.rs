@@ -536,8 +536,9 @@ async fn a_passkeys_answer_made_on_another_port_is_refused() {
     let mut b = Browser::new(&base);
     let start = "/auth/passkey/login/start";
     let r = b.post_json(start, &serde_json::json!({})).await;
-    let ask: webauthn_rs::prelude::RequestChallengeResponse = r.json().await.unwrap();
-    let answer = serde_json::to_value(device.do_authentication(there(), ask).unwrap()).unwrap();
+    let (ask, started) = challenge(r).await;
+    let answer = device.do_authentication(there(), ask).unwrap();
+    let answer = serde_json::json!({ "started": started, "credential": answer });
     let r = b.post_json("/auth/passkey/login/finish", &answer).await;
     assert_eq!(r.status(), 400);
     assert!(r.text().await.unwrap().contains("not accepted"));
@@ -572,13 +573,12 @@ async fn a_passkey_of_the_same_host_on_another_port_signs_in() {
     let r = b
         .post_json_from(start, &serde_json::json!({}), origin)
         .await;
-    let rcr: webauthn_rs::prelude::RequestChallengeResponse = r.json().await.unwrap();
+    let (rcr, started) = challenge(r).await;
     use webauthn_authenticator_rs::WebauthnAuthenticator as _;
     let at = webauthn_rs::prelude::Url::parse(origin).unwrap();
     let cred = key.do_authentication(at, rcr).unwrap();
-    let r = b
-        .post_json_from(finish, &serde_json::to_value(&cred).unwrap(), origin)
-        .await;
+    let answer = serde_json::json!({ "started": started, "credential": cred });
+    let r = b.post_json_from(finish, &answer, origin).await;
     assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
 }
 
@@ -676,12 +676,15 @@ async fn refusals() {
         ))
         .await;
     assert_eq!(r.status(), 400);
-    let r = b
-        .get(&format!(
-            "/auth/github/callback?code=good-hhenson&state={state}"
-        ))
-        .await;
-    assert_eq!(r.status(), 400, "the flow was spent by the first attempt");
+    // Which does not end it for the browser that started it. That one uses it once.
+    for status in [200, 400] {
+        let r = b
+            .get(&format!(
+                "/auth/github/callback?code=good-hhenson&state={state}"
+            ))
+            .await;
+        assert_eq!(r.status(), status);
+    }
     let r = b
         .get("/auth/github/callback?code=good-hhenson&state=forged")
         .await;

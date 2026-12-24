@@ -125,7 +125,7 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
 - **A new device** is let in by GitHub, Sign in with Apple or Google, as in v2, each only if
   it is set up, or by a passkey that is known already: sign in with the phone's, then "Add a
   passkey for this device". That is offered for `pending_minutes` after such a sign-in, not
-  for the whole session. **No header of the network lets anyone in.**
+  for the whole session, and is to be done by then. **No header of the network lets anyone in.**
 - **Only `users`** get in. One who is taken off the list is out at once. But a `users` with a
   mistake in it is not taken, and the list before stays: look at the health check `settings`.
 - **A lost device:**
@@ -135,7 +135,9 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
      use here, since the platform syncs it or since the phone's signed that device in, remove
      that one too. It signs this device out as well.
   2. The passkey and every sign-in that began with it are over at once, without a restart. So
-     they are when it is taken out of `passkeys.json` by hand.
+     they are when it is taken out of `passkeys.json` by hand. But such an edit takes no turn
+     with the service, and a sign-in at the same moment can write the passkey back. So use the
+     page or the command, or look into the file once more after the edit.
   3. Sign the device out at GitHub, Apple and Google, or it can enrol a new passkey by them, or
      be given a new one that is synced.
   4. Then sign in with another passkey, or by a provider and add a new one. While no provider
@@ -172,9 +174,24 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
   in as anyone. So the service belongs to a login **under which no agent runs**, which
   `hgl-ai install console` sets up (`units/install`). The console cannot check that. It
   refuses a `dir` or a file in it that group or others may open. While
-  the host file or its directory can be written by group or others, or belongs to a login other
-  than root and the console's, it lets nobody in and reads no `[console.sign_in]` from it.
+  the host file, or a directory or link on the way to it, can be written by group or others, or
+  belongs to a login other than root and the console's, it lets nobody in and reads no
+  `[console.sign_in]` from it. A directory above may be as `/tmp` is, with the sticky bit.
   This login is one condition of several for the right to send: see "The owner's answer".
+- **A host file that was open** still holds what others wrote, and the console takes it as soon
+  as the file is closed. And who had it open for writing can go on writing after its mode is
+  right. So:
+  1. Stop the console.
+  2. Let only root or the console's login write each directory on the way to the file.
+  3. Copy the file. In the copy read all of `[console.sign_in]`: `users`, `dir` and each
+     provider's addresses. Take out what is not yours. Give the copy its owner and mode, and
+     move it into the place of the old file (`mv`). Do not write into the old one.
+  4. `hgl-ai console passkeys`: remove each that is not yours. Somebody may have registered one
+     while the file named him or a provider of his.
+  5. Start the console.
+- **A started sign-in** is kept by the browser that started it, signed or sealed by the console,
+  so no number of others ends it (hgl-ai#4044). The console keeps only which ones were used. A
+  restart ends those that are under way.
 - **Cookies of other services** (hgl-ai#3931). On v2's host name the browser sends v2's session
   here too: a cookie knows no port, and v2's has the path `/`. So the first thing done with a
   request is to take off every cookie but the console's three, by name
@@ -279,7 +296,7 @@ defaults in v2's `crates/config/src/console.rs`; Apple's issuer is the origin of
 | --- | --- | --- | --- |
 | `session_days` | 30 | 1 to 365 | How long a sign-in lasts; v2 has 7 |
 | `pending_minutes` | 10 | 1 to 60 | How long a started sign-in stays valid, and how long after one another passkey can be added |
-| `pending_most` | 1000 | 10 to 100000 | How many started sign-ins of a kind are kept; one more ends the oldest |
+| `pending_most` | 1000 | 10 to 100000 | How many enrolments are kept, and how many used links of a provider; one more ends the oldest |
 | `provider_seconds` | 15 | 1 to 120 | How long a provider's answer is waited for |
 | `keys_hours` | 24 | 1 to 168 | How long a provider's signing keys are kept at most |
 | `keys_unstated_minutes` | 60 | 1 to 1440 | The same where the provider states no time |
@@ -297,7 +314,7 @@ Looked at `7e7fb5aa4897f95bbdd8ff064d8382f447ba4eeb`; the sign-in at
 | The headers and the embedded files of `crates/console/src/lib.rs` | `src/web.rs` | No route of an owner action |
 | The rule for `listen` in `crates/config/src/console.rs` | `src/settings.rs` | `port`: loopback alone, with no certificate of its own |
 | The tokens of `crates/console/web/src/index.css` | `web/app.css` | Dark by the browser's setting |
-| `crates/console/src/auth.rs` | `src/signin/auth.rs`, `store.rs` | The hub's clock and the settings in force; the files are opened once there are users, and the passkeys read at each use; a session ends with its passkey; a known passkey may add another |
+| `crates/console/src/auth.rs` | `src/signin/auth.rs`, `store.rs` | The hub's clock and the settings in force; the files are opened once there are users, and the passkeys read at each use; a session ends with its passkey; a known passkey may add another; a started sign-in is kept by its browser |
 | `crates/console/src/jwt.rs` | `src/signin/jwt.rs` | Its times are settings |
 | `pages.rs`, `html.rs`, and `poster` and `session_info` of `api.rs` there | `src/signin/pages.rs` | The page is read without a sign-in; a set-up error names no path; a page key in place of `csrf`, and no ticket in a cookie |
 | `restore` and `persist_loop` of `service.rs` there | `src/signin/keep.rs` | Sessions alone, as documents. A stop does not wait for a write under way, since a sign-out is kept in `dir` |

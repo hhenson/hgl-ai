@@ -9,7 +9,8 @@
 //!
 //! The OAuth flows bind the browser that started them with a short-lived cookie that is
 //! `SameSite=None`, because Apple returns with a cross-site form POST; that cookie only
-//! ever names a pending flow, never a session.
+//! ever names a pending flow, never a session. A started sign-in is kept by its browser
+//! alone, so no number of others ends it (hgl-ai#4044).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -19,6 +20,7 @@ use base64::Engine as _;
 use chrono::Duration;
 use hgl_ai_kit::{Check, Clock, Time, clock::utc_stamp};
 use hmac::{Hmac, Mac};
+use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use webauthn_rs::prelude::{
@@ -32,7 +34,7 @@ use super::{
     settings::{AppleOAuth, GithubOAuth, Identity, Person, SignIn, Unresolved},
     store::{Files, Known, StoredPasskey, StoredUser, guarded, passkey_id, read_secret},
 };
-use crate::settings::{Live, Settings};
+use crate::settings::{Live, OPEN_FIX, Settings};
 
 // Not v2's names: a cookie knows no port, so beside v2's console on one host name each
 // would overwrite the other's.
@@ -70,14 +72,18 @@ fn bad(m: impl Into<String>) -> AuthError {
     AuthError::Bad(m.into())
 }
 
-/// 32 random bytes as hex.
-pub fn random_hex() -> String {
+fn random() -> [u8; 32] {
     use std::io::Read as _;
     let mut b = [0u8; 32];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut b))
         .expect("reading /dev/urandom");
-    hex::encode(b)
+    b
+}
+
+/// 32 random bytes as hex.
+pub fn random_hex() -> String {
+    hex::encode(random())
 }
 
 /// Whether two texts are the same, in constant time over equal lengths.
@@ -128,13 +134,21 @@ pub enum Provider {
     Google,
 }
 
+/// What a started OAuth flow sends to the provider. It is computed from the flow cookie
+/// ([`Auth::flow`]), so nothing is kept for a flow.
 struct Flow {
-    provider: Provider,
-    binding: String,
+    state: String,
     nonce: String,
     /// PKCE `code_verifier` (Google).
     verifier: String,
-    started: Time,
+}
+
+/// A started sign-in by a passkey, as the browser keeps it.
+pub struct Login {
+    /// In the login cookie.
+    pub id: String,
+    /// In the page: the challenge and its end, for the console alone to read.
+    pub sealed: String,
 }
 
 struct Enrolment {
@@ -183,9 +197,16 @@ pub struct Auth {
     /// By [`session_key`].
     sessions: Mutex<HashMap<String, Session>>,
     persist: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Persist>>>,
-    flows: Mutex<HashMap<String, Flow>>,
+    /// Of this run alone, so a started sign-in ends with it. Anyone who reaches the page can
+    /// start one, so the browser keeps it: what is kept here for each could be crowded out.
+    started: [u8; 32],
+    /// The `state` of each flow that came back, until it would have ended. A provider takes
+    /// its code once too, so the oldest can make room.
+    used_flows: Mutex<HashMap<String, Time>>,
     enrolments: Mutex<HashMap<String, Enrolment>>,
-    logins: Mutex<HashMap<String, (PasskeyAuthentication, Time)>>,
+    /// Each sign-in that a passkey has finished, until it would have ended. Only a known
+    /// passkey adds one, so none makes room.
+    used_logins: Mutex<HashMap<String, Time>>,
     http: reqwest::Client,
     jwks: jwt::JwksCache,
 }
@@ -205,9 +226,10 @@ impl Auth {
             files: Mutex::default(),
             sessions: Mutex::default(),
             persist: Mutex::default(),
-            flows: Mutex::default(),
+            started: random(),
+            used_flows: Mutex::default(),
             enrolments: Mutex::default(),
-            logins: Mutex::default(),
+            used_logins: Mutex::default(),
             http,
             jwks: jwt::JwksCache::default(),
         })
@@ -272,11 +294,18 @@ impl Auth {
                 );
                 Check::ok(NAME, format!("{keys} passkeys, {sessions} sessions"))
             }
-            Err(e) => Check::warn(
-                NAME,
-                format!("nobody can sign in: {e}"),
-                "correct [console.sign_in], or the files it names; no restart is needed",
-            ),
+            Err(e) => {
+                let open = self
+                    .live
+                    .path()
+                    .is_some_and(|file| guarded(file).is_err_and(|e| e.open));
+                let fix = if open {
+                    OPEN_FIX
+                } else {
+                    "correct [console.sign_in], or the files it names; no restart is needed"
+                };
+                Check::warn(NAME, format!("nobody can sign in: {e}"), fix)
+            }
         }
     }
 
@@ -322,11 +351,9 @@ impl Auth {
         self.clock.now() - started < self.set().figures.pending()
     }
 
-    /// Add what was started, in the place of the oldest where there are `pending_most`:
-    /// anyone who reaches the page can start one.
-    fn start<V>(&self, all: &Mutex<HashMap<String, V>>, id: String, v: V, at: fn(&V) -> Time) {
+    /// Add `v`, in the place of the oldest where there are `pending_most`.
+    fn add<V>(&self, all: &mut HashMap<String, V>, id: String, v: V, at: fn(&V) -> Time) {
         let most = self.set().figures.pending_most as usize;
-        let mut all = all.lock().expect("started");
         while all.len() >= most {
             let oldest = all
                 .iter()
@@ -335,6 +362,31 @@ impl Auth {
             all.remove(&oldest.expect("at least one"));
         }
         all.insert(id, v);
+    }
+
+    /// 32 bytes that only this run of the console can compute.
+    fn derived(&self, what: &str, of: &str) -> [u8; 32] {
+        let mut m = <Hmac<Sha256> as Mac>::new_from_slice(&self.started).expect("any key length");
+        m.update(what.as_bytes());
+        m.update(b"=");
+        m.update(of.as_bytes());
+        m.finalize().into_bytes().into()
+    }
+
+    /// When what starts now ends (UTC seconds). The browser keeps it with the rest, so a
+    /// later `pending_minutes` brings back nothing that was used and forgotten.
+    fn end(&self) -> i64 {
+        (self.clock.now() + self.set().figures.pending()).timestamp()
+    }
+
+    /// The end `at` (UTC seconds) of a started sign-in, while it is still to come.
+    fn ahead(&self, at: i64) -> Option<Time> {
+        Time::from_timestamp(at, 0).filter(|end| self.clock.now() < *end)
+    }
+
+    /// When a sign-in began that did so at `at` (UTC seconds), while it is pending.
+    fn pending_since(&self, at: i64) -> Option<Time> {
+        Time::from_timestamp(at, 0).filter(|at| self.pending(*at))
     }
 
     // ---- cookies ----
@@ -534,18 +586,14 @@ impl Auth {
     }
 
     fn sweep(&self) {
-        self.flows
-            .lock()
-            .expect("flows")
-            .retain(|_, f| self.pending(f.started));
+        for used in [&self.used_flows, &self.used_logins] {
+            let mut used = used.lock().expect("used");
+            used.retain(|_, end| self.clock.now() < *end);
+        }
         self.enrolments
             .lock()
             .expect("enrolments")
             .retain(|_, e| self.pending(e.started));
-        self.logins
-            .lock()
-            .expect("logins")
-            .retain(|_, (_, t)| self.pending(*t));
         let mut gone = Vec::new();
         self.sessions.lock().expect("sessions").retain(|k, s| {
             let keep = self.holds(k, s).unwrap_or(true);
@@ -570,16 +618,28 @@ impl Auth {
         Ok(format!("{}/auth/{provider}/callback", self.origin()?))
     }
 
+    /// The flow of the browser with this flow cookie.
+    fn flow(&self, p: Provider, binding: &str) -> Flow {
+        let of = |what: &str| self.derived(&format!("{what} {p:?}"), binding);
+        Flow {
+            state: hex::encode(of("state")),
+            nonce: hex::encode(of("nonce")),
+            verifier: b64(&of("verifier")),
+        }
+    }
+
     /// Start an OAuth flow: the provider URL to send the browser to, and the value of the
     /// flow cookie that binds the browser.
     pub fn oauth_start(&self, p: Provider) -> Result<(String, String), AuthError> {
         self.ready()?;
         self.sweep();
         let set = self.set();
-        let state = random_hex();
-        let binding = random_hex();
-        let nonce = random_hex();
-        let verifier = b64(&hex::decode(random_hex()).expect("hex"));
+        let binding = format!("{}-{}", self.end(), random_hex());
+        let Flow {
+            state,
+            nonce,
+            verifier,
+        } = self.flow(p, &binding);
         let redirect = self.redirect_uri(p)?;
         let url = match p {
             Provider::Github => {
@@ -638,14 +698,6 @@ impl Auth {
                 u.to_string()
             }
         };
-        let flow = Flow {
-            provider: p,
-            binding: binding.clone(),
-            nonce,
-            verifier,
-            started: self.clock.now(),
-        };
-        self.start(&self.flows, state, flow, |f| f.started);
         Ok((url, binding))
     }
 
@@ -655,21 +707,22 @@ impl Auth {
         state: &str,
         binding: Option<&str>,
     ) -> Result<Flow, AuthError> {
-        let f = self
-            .flows
-            .lock()
-            .expect("flows")
-            .remove(state)
-            .ok_or_else(|| bad("this sign-in link is unknown or used; start again"))?;
-        if f.provider != p || !self.pending(f.started) {
-            return Err(bad("this sign-in expired; start again"));
+        let (binding, flow) = binding
+            .map(|b| (b, self.flow(p, b)))
+            .filter(|(_, flow)| same(&flow.state, state))
+            .ok_or_else(|| {
+                bad("this sign-in link is unknown, or of another browser; start again")
+            })?;
+        let end = binding.split_once('-').and_then(|(at, _)| at.parse().ok());
+        let end = end
+            .and_then(|at| self.ahead(at))
+            .ok_or_else(|| bad("this sign-in expired; start again"))?;
+        let mut used = self.used_flows.lock().expect("used");
+        if used.contains_key(state) {
+            return Err(bad("this sign-in link is used; start again"));
         }
-        if binding != Some(f.binding.as_str()) {
-            return Err(bad(
-                "this sign-in was started in another browser; start again",
-            ));
-        }
-        Ok(f)
+        self.add(&mut used, state.to_owned(), end, |end| *end);
+        Ok(flow)
     }
 
     /// GitHub's callback: the user behind `code`, by login or by a verified email.
@@ -858,35 +911,41 @@ impl Auth {
     /// After a provider vouched for `user`: an enrolment ticket. Who holds it registers a
     /// passkey, so it goes to the page and never into a cookie.
     pub fn enrol_ticket(&self, user: String, via: &Identity) -> String {
-        self.ticket(user, via.to_string(), None)
+        self.ticket(user, via.to_string(), None, self.clock.now())
     }
 
     /// Whether `s` may add a passkey: it was itself begun by one just now. An older
     /// session may not, so that a stolen one does not become a way in for good.
     pub fn may_enrol(&self, s: &Session) -> bool {
-        let began = Time::from_timestamp(s.began_at, 0);
-        s.via == PASSKEY && began.is_some_and(|at| self.pending(at))
+        self.enrol_since(s).is_some()
     }
 
-    /// The ticket for one more passkey, after a sign-in by a known one.
+    fn enrol_since(&self, s: &Session) -> Option<Time> {
+        let known = s.via == PASSKEY;
+        known.then(|| self.pending_since(s.began_at)).flatten()
+    }
+
+    /// The ticket for one more passkey, after a sign-in by a known one. Its time runs from
+    /// that sign-in, so asking late gives no longer.
     pub fn enrol_known(&self, s: &Session) -> Result<String, AuthError> {
-        if !self.may_enrol(s) {
-            return Err(bad("sign out and in again with a passkey first"));
-        }
+        let began = self
+            .enrol_since(s)
+            .ok_or_else(|| bad("sign out and in again with a passkey first"))?;
         let asked = Some(session_key(&s.id));
-        Ok(self.ticket(s.user.clone(), PASSKEY.into(), asked))
+        Ok(self.ticket(s.user.clone(), PASSKEY.into(), asked, began))
     }
 
-    fn ticket(&self, user: String, via: String, session: Option<String>) -> String {
+    fn ticket(&self, user: String, via: String, session: Option<String>, began: Time) -> String {
         let t = random_hex();
         let e = Enrolment {
             user,
             via,
             session,
             reg: None,
-            started: self.clock.now(),
+            started: began,
         };
-        self.start(&self.enrolments, t.clone(), e, |e| e.started);
+        let mut all = self.enrolments.lock().expect("enrolments");
+        self.add(&mut all, t.clone(), e, |e| e.started);
         t
     }
 
@@ -910,7 +969,7 @@ impl Auth {
     pub fn register_start(&self, ticket: &str) -> Result<CreationChallengeResponse, AuthError> {
         let user = self
             .enrolling(ticket)
-            .ok_or_else(|| bad("this enrolment expired; sign in with a provider again"))?;
+            .ok_or_else(|| bad("this enrolment expired; sign in again"))?;
         let (uuid, exclude) = {
             let st = self.files()?.store()?;
             match st.users.iter().find(|u| u.user == user) {
@@ -943,7 +1002,7 @@ impl Auth {
         ticket: &str,
         cred: &RegisterPublicKeyCredential,
     ) -> Result<Session, AuthError> {
-        let expired = || bad("this enrolment expired; sign in with a provider again");
+        let expired = || bad("this enrolment expired; sign in again");
         let (user, via, (uuid, reg)) = {
             let mut all = self.enrolments.lock().expect("enrolments");
             let e = all.get_mut(ticket).ok_or_else(expired)?;
@@ -1005,8 +1064,26 @@ impl Auth {
         Ok(())
     }
 
-    /// A passkey challenge over every allowed user's passkeys, and the login cookie value.
-    pub fn login_start(&self) -> Result<(RequestChallengeResponse, String), AuthError> {
+    /// The key of one started sign-in by a passkey. It seals one text, so a fixed nonce does.
+    fn seal(&self, id: &str) -> LessSafeKey {
+        let key = self.derived("login", id);
+        LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &key).expect("32 bytes"))
+    }
+
+    /// What [`Self::login_start`] sealed, and its end, while that is to come.
+    fn unseal(&self, login: &Login) -> Option<(PasskeyAuthentication, Time)> {
+        let sealed = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&login.sealed);
+        let mut text = sealed.ok()?;
+        let nonce = Nonce::assume_unique_for_key([0; NONCE_LEN]);
+        let key = self.seal(&login.id);
+        let text = key.open_in_place(nonce, Aad::empty(), &mut text).ok()?;
+        let (end, st) = serde_json::from_slice(text).ok()?;
+        Some((st, self.ahead(end)?))
+    }
+
+    /// A passkey challenge over every allowed user's passkeys, and what the browser keeps
+    /// of it.
+    pub fn login_start(&self) -> Result<(RequestChallengeResponse, Login), AuthError> {
         self.sweep();
         let set = self.set();
         let keys: Vec<Passkey> = {
@@ -1027,29 +1104,32 @@ impl Auth {
             .start_passkey_authentication(&keys)
             .map_err(|e| bad(format!("starting the sign-in: {e}")))?;
         let id = random_hex();
-        let login = (st, self.clock.now());
-        self.start(&self.logins, id.clone(), login, |(_, at)| *at);
-        Ok((rcr, id))
+        let mut text = serde_json::to_vec(&(self.end(), st))
+            .map_err(|e| bad(format!("starting the sign-in: {e}")))?;
+        let nonce = Nonce::assume_unique_for_key([0; NONCE_LEN]);
+        self.seal(&id)
+            .seal_in_place_append_tag(nonce, Aad::empty(), &mut text)
+            .map_err(|_| bad("starting the sign-in: it was not sealed"))?;
+        let sealed = b64(&text);
+        Ok((rcr, Login { id, sealed }))
     }
 
     pub fn login_finish(
         &self,
-        login: &str,
+        login: &Login,
         cred: &PublicKeyCredential,
     ) -> Result<Session, AuthError> {
-        let (st, started) = self
-            .logins
-            .lock()
-            .expect("logins")
-            .remove(login)
-            .ok_or_else(|| bad("this sign-in expired; try again"))?;
-        if !self.pending(started) {
-            return Err(bad("this sign-in expired; try again"));
-        }
+        let expired = || bad("this sign-in expired; try again");
+        let (st, end) = self.unseal(login).ok_or_else(expired)?;
         let res = self
             .webauthn()?
             .finish_passkey_authentication(cred, &st)
             .map_err(|e| bad(format!("the passkey was not accepted: {e}")))?;
+        let mut used = self.used_logins.lock().expect("used");
+        if used.insert(login.id.clone(), end).is_some() {
+            return Err(expired());
+        }
+        drop(used);
         let user = self.files()?.change(|store| {
             // As the file has it now: one that was removed since the start is unknown.
             let is = |p: &StoredPasskey| p.passkey.cred_id() == res.cred_id();
@@ -1439,9 +1519,11 @@ mod tests {
         let (mut own, s) = device(&a);
         assert!(a.enrol_known(&s).is_err(), "not by a passkey");
         let s = sign_in(&a, &mut own).unwrap();
+        // Asked for late, it ends when the sign-in is no longer fresh all the same.
+        clock.advance(Duration::minutes(9));
         let t = a.enrol_known(&s).unwrap();
         assert_eq!(a.enrolling(&t), Some(OWNER.into()));
-        clock.advance(Duration::minutes(10));
+        clock.advance(Duration::minutes(1));
         assert_eq!(a.enrolling(&t), None);
         assert!(a.enrol_known(&s).is_err(), "no longer fresh");
 
@@ -1536,7 +1618,95 @@ mod tests {
     }
 
     #[test]
-    fn the_oldest_started_sign_in_makes_room() {
+    fn no_number_of_started_sign_ins_ends_another() {
+        let d = tempfile::tempdir().unwrap();
+        let mut few = settings(d.path());
+        few.sign_in.figures.pending_most = 2;
+        few.sign_in.github = Some(GithubOAuth {
+            client_id: "id".into(),
+            secret_file: "none".into(),
+            authorize_url: "https://github.example/authorize".into(),
+            token_url: "https://github.example/token".into(),
+            api_url: "https://github.example".into(),
+        });
+        let (clock, a) = with(few);
+        let (mut own, _) = device(&a);
+        let flow = || {
+            let (url, binding) = a.oauth_start(Provider::Github).unwrap();
+            let url = Url::parse(&url).unwrap();
+            let state = url.query_pairs().find(|(k, _)| k == "state").unwrap().1;
+            (state.into_owned(), binding)
+        };
+        let take = |(state, binding): &(String, String)| {
+            let taken = a.take_flow(Provider::Github, state, Some(binding));
+            taken.map(drop).map_err(|e| e.to_string())
+        };
+        let (first, late) = (flow(), flow());
+        let (ask, login) = a.login_start().unwrap();
+        let (_, late_login) = a.login_start().unwrap();
+        let answer = own.do_authentication(origin(), ask).unwrap();
+        for _ in 0..5 {
+            clock.advance(Duration::seconds(1));
+            a.login_start().unwrap();
+            // Those that come back do not end it either.
+            take(&flow()).unwrap();
+        }
+        take(&first).unwrap();
+        a.login_finish(&login, &answer).unwrap();
+
+        // Each serves once, for its own browser and provider, and in time.
+        assert!(take(&first).unwrap_err().contains("used"));
+        assert!(a.login_finish(&login, &answer).is_err());
+        assert!(take(&(late.0.clone(), first.1.clone())).is_err());
+        let other = a.take_flow(Provider::Google, &late.0, Some(&late.1));
+        assert!(other.is_err());
+        assert!(a.unseal(&late_login).is_some());
+        let mixed = Login {
+            id: login.id.clone(),
+            sealed: late_login.sealed.clone(),
+        };
+        assert!(a.unseal(&mixed).is_none());
+        clock.advance(Duration::minutes(10));
+        assert!(take(&late).unwrap_err().contains("expired"));
+        assert!(a.unseal(&late_login).is_none());
+    }
+
+    #[test]
+    fn a_longer_time_brings_back_no_used_sign_in() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("host.toml");
+        let write = |minutes: u32| {
+            let text = format!(
+                "[console]\nport = 0\nurl = 'https://console.example.com'\n[console.sign_in]\n\
+                 dir = '{}'\nusers = [{{ email = '{OWNER}' }}]\npending_minutes = {minutes}\n",
+                d.path().join("own").display()
+            );
+            std::fs::write(&file, text).unwrap();
+        };
+        write(10);
+        #[cfg(unix)]
+        for (path, mode) in [(d.path(), 0o700), (file.as_path(), 0o600)] {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let clock = ScriptedClock::at_epoch();
+        let live = Arc::new(Live::at(file.clone()));
+        let a = Auth::new(live, Arc::new(clock.clone())).unwrap();
+        let (mut own, _) = device(&a);
+        let (ask, login) = a.login_start().unwrap();
+        let answer = own.do_authentication(origin(), ask).unwrap();
+        a.login_finish(&login, &answer).unwrap();
+        clock.advance(Duration::minutes(11));
+        a.sweep();
+        assert!(a.used_logins.lock().unwrap().is_empty());
+        write(60);
+        a.live.refresh();
+        assert_eq!(a.set().figures.pending_minutes, 60);
+        assert!(a.login_finish(&login, &answer).is_err());
+    }
+
+    #[test]
+    fn the_oldest_enrolment_makes_room() {
         let d = tempfile::tempdir().unwrap();
         let mut few = settings(d.path());
         few.sign_in.figures.pending_most = 2;
@@ -1579,15 +1749,34 @@ mod tests {
         assert_eq!(held(&a), None);
         assert!(a.oauth_start(Provider::Github).is_err());
         assert!(a.check().detail.contains("host.toml"), "{:?}", a.check());
-        // What others wrote while they could is not taken, and is named.
+        // That alone ends no session.
+        chmod(0o644);
+        assert!(held(&a).is_some());
+        // What others wrote is not taken while they can, and is named.
+        chmod(0o664);
         std::fs::write(&file, text.replace(OWNER, "eve@example.com")).unwrap();
         a.live.refresh();
         assert!(a.member("eve@example.com").is_none());
         assert!(a.live.check().detail.contains("sign_in is not read"));
-        std::fs::write(&file, &text).unwrap();
+        // Once the file is closed it is taken, so each check says to put another in its place.
+        for check in [a.live.check(), a.check()] {
+            let check = format!("{check:?}");
+            assert!(check.contains("as a new file"), "{check}");
+        }
         chmod(0o644);
         a.live.refresh();
-        assert!(held(&a).is_some());
+        assert!(a.member("eve@example.com").is_some());
+        assert_eq!(held(&a), None);
+        std::fs::write(&file, &text).unwrap();
+        a.live.refresh();
+        assert!(a.member("eve@example.com").is_none() && a.member(OWNER).is_some());
+        // One that is not there is not one that others can write.
+        std::fs::remove_file(&file).unwrap();
+        for check in [a.live.check(), a.check()] {
+            let check = format!("{check:?}");
+            assert!(!check.contains("as a new file"), "{check}");
+        }
+        assert!(a.check().detail.contains("host.toml"), "{:?}", a.check());
     }
 
     #[test]
