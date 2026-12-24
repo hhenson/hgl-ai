@@ -761,20 +761,21 @@ impl Bound {
         if let Err(error) = self.known.refuse(bus).await {
             tracing::warn!("a deliver to {} is refused later: {error:#}", self.name);
         }
-        if let Err(error) = self.refuse_ready(bus).await {
+        if let Err(error) = self.refuse_ready(bus, ways::STOPPED).await {
             tracing::warn!("a ready of {} is refused later: {error:#}", self.name);
         }
     }
 
-    async fn refuse_ready(&mut self, bus: &Bus) -> Result<()> {
+    async fn refuse_ready(&mut self, bus: &Bus, why: &str) -> Result<()> {
         let host = bus.host()?;
         if !self.here(host) || ways::readies(&self.seen).is_none() {
             return Ok(());
         }
         let mut doc = self.doc.lock().await;
         doc.amend(bus, &|value: &Value| {
+            let mut next = value.clone();
             let here = bindings::host(value) == Some(host);
-            Ok(ways::refuse_ready(value).filter(|_| here))
+            Ok((here && ways::refuse_ready(&mut next, why)).then_some(next))
         })
         .await?;
         drop(doc);
@@ -874,11 +875,25 @@ impl Bound {
                 .is_ok_and(|m| work::ends_task(m, &self.seat))
         };
         let closing = self.seen.get("closing").is_some() || self.pending.iter().any(closes);
+        // A `ready` comes after neither: it would pass a hold that keeps them back, or
+        // wait for them behind it.
+        if ways::readies(&self.seen).is_some() {
+            let ends = |m: &Message| work::ends_task(m, &self.seat);
+            let why = if ways::over(&self.seen) || self.waiting_here().any(ends) {
+                Some(ways::OVER)
+            } else {
+                let mut owes = bindings::owing(&self.seen, host);
+                owes.next().map(|_| ways::OWES)
+            };
+            if let Some(why) = why {
+                self.refuse_ready(bus, why).await?;
+            }
+        }
         // A note that a `deliver` names passes the hold, and so does the round
         // end that must run before it.
         self.known.confirm(bus, &self.name).await?;
         // So does the turn of a `ready`, which runs no model.
-        let ready = ways::readies(&self.seen);
+        let ready = ways::readies(&self.seen).filter(|_| !cut && tree == Tree::Free);
         let passes = ready.is_some() || self.waiting_here().any(|msg| self.known.delivers(msg));
         let debt = bindings::due(&self.seen, host, now, closing, state.tuning.debt_retry());
         let owes = bindings::owing(&self.seen, host).next().is_some();
@@ -889,7 +904,6 @@ impl Bound {
             && tree == Tree::Free
             && !self.over()
             && self.seen.get("closing").is_none();
-        let ready = ready.filter(|_| !owes && !closing && !self.over() && tree == Tree::Free);
         if (cut && self.seen["turn"]["round"] != true)
             || (!cut && debt.is_none() && !notes && again.is_none() && ready.is_none())
         {
@@ -926,7 +940,7 @@ impl Bound {
                 control: None,
                 note: None,
                 owing: debt,
-                ready: ready.filter(|_| debt.is_none()),
+                ready,
                 again: false,
                 rules,
             };
@@ -1162,7 +1176,7 @@ impl Bound {
         } else if state.stopped {
             "stopped"
         } else if state.invalid {
-            body["held"] = json!({"reason":"the rules could not be read","queued":queued});
+            body["held"] = json!({"reason":passed::UNREAD,"queued":queued});
             "held"
         } else if let Some(h) = hold {
             body["held"] =

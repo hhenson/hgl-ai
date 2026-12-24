@@ -661,8 +661,7 @@ impl SeatRt {
         } else if state.stopped {
             "stopped"
         } else if state.invalid {
-            body["held"] =
-                json!({"reason":"the rules could not be read","queued":self.pending.len()});
+            body["held"] = json!({"reason":passed::UNREAD,"queued":self.pending.len()});
             "held"
         } else if let Some(h) = state.holding(&self.cfg, &Value::Null).or_else(|| {
             self.pending

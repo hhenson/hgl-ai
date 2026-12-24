@@ -249,6 +249,8 @@ pub(super) fn bind(
     let mut binding = json!({"number":number,"host":host,"step":request["step"],"request":id});
     if again {
         binding["again"] = json!(true);
+        // An override of the life before is not of this one.
+        ways::refuse_ready(&mut next, ways::OVER);
         let fields = next.as_object_mut().context("invalid seat")?;
         // An ask of the life before would hold the notes of this one.
         for key in [

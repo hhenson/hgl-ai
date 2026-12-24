@@ -7,6 +7,9 @@ use super::*;
 use kit::Check;
 use std::collections::BTreeSet;
 
+/// Why every seat is held while the rules are not to be read.
+pub(super) const UNREAD: &str = "the rules could not be read";
+
 /// What the documents of a seat's waiting notes last said, by the notes' ids.
 #[derive(Default)]
 pub(super) struct Known {
@@ -276,7 +279,7 @@ pub(super) fn held_back(
         return Some("stopped until its host restarts".into());
     }
     if state.invalid {
-        return Some("the rules could not be read".into());
+        return Some(UNREAD.into());
     }
     if let Some(hold) = state.holding(cfg, task) {
         return Some(format!("held by hold {} ({})", hold.id, hold.reason));

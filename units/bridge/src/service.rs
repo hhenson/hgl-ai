@@ -275,16 +275,26 @@ fn unsure_mark(host: &str) -> String {
     format!("doc.bridge.drains-unsure.{host}")
 }
 
-/// The rows of a drain record. None: it cannot be read, or a row of it could not be
-/// answered or published as it is.
-fn drain_rows(bus: &Bus, value: &Value) -> Option<BTreeMap<u64, Value>> {
+/// The rows of the drain record of `host`. None: it cannot be read, or a row of it does
+/// not say what its answer is, or could not be published as it is.
+fn drain_rows(bus: &Bus, host: &str, value: &Value) -> Option<BTreeMap<u64, Value>> {
     let rows: BTreeMap<u64, Value> = serde_json::from_value(value.clone()).ok()?;
     let whole = |(hold, row): (&u64, &Value)| {
-        let body = &row["body"];
-        let owed = body.get("outcome").is_some() && row.get("published").is_none();
-        row["id"].as_str().is_some_and(kit::hub::is_id)
+        let mut body = row["body"].clone();
+        let decided = body.get("outcome").is_some();
+        let marked = match row.get("published") {
+            None => true,
+            Some(mark) => *mark == true && decided,
+        };
+        // One that is not decided yet has all but its outcome.
+        if let (false, Some(body)) = (decided, body.as_object_mut()) {
+            body.insert("outcome".into(), json!("not-stopped"));
+        }
+        marked
+            && row["id"].as_str().is_some_and(kit::hub::is_id)
             && body["hold"] == *hold
-            && (!owed || bus.check("evt.bridge.drain.v2", body).is_ok())
+            && body["host"] == host
+            && bus.check("evt.bridge.drain.v2", &body).is_ok()
     };
     rows.iter().all(whole).then_some(rows)
 }
@@ -307,7 +317,7 @@ impl Drain {
             rebuilt: None,
         };
         if let Some(doc) = doc {
-            match drain_rows(bus, &doc.value) {
+            match drain_rows(bus, host, &doc.value) {
                 Some(rows) => drain.rows = rows,
                 None => drain.rebuild(bus, host, boot, doc).await?,
             }

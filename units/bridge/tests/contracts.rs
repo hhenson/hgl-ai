@@ -752,7 +752,14 @@ async fn a_drain_record_that_cannot_be_read_is_kept_and_written_again() {
 /// again, and no turn starts. One of the boot before stops nothing.
 #[tokio::test(start_paused = true)]
 async fn a_rebuilt_drain_record_has_the_answers_that_were_published() {
-    for (of_this_boot, state) in [(true, "stopped"), (false, "idle")] {
+    // Each has a row that JSON reads: an answer with no boot, and one still to give
+    // that names no host.
+    let bad = [
+        json!({"7":{"id":"drain-seven","published":true,
+            "body":{"hold":7,"host":PLAYED_HOST,"outcome":"stopped"}}}),
+        json!({"9":{"id":"drain-nine","body":{"hold":9,"boot":"20250101T000000Z"}}}),
+    ];
+    for ((of_this_boot, state), bad) in [(true, "stopped"), (false, "idle")].into_iter().zip(bad) {
         let mut h = H::new(json!([])).await;
         let boot = match of_this_boot {
             true => kit::clock::utc_stamp(h.p.clock.now()),
@@ -761,12 +768,13 @@ async fn a_rebuilt_drain_record_has_the_answers_that_were_published() {
         answered(&h, "drain-seven", 7, &boot).await;
         let key = format!("doc.bridge.drains.{PLAYED_HOST}");
         let bridge = h.p.connect(&h.p.identity("bridge"));
-        bridge.doc_create(&key, json!([])).await.unwrap();
+        bridge.doc_create(&key, bad).await.unwrap();
         let running = h.start().await;
         h.state(state, None).await;
         let record = h.doc(&key).await;
         assert_eq!(record["7"]["id"], "drain-seven");
         assert_eq!(record["7"]["published"], true);
+        assert!(record.get("9").is_none());
         assert_eq!(h.events("evt.bridge.drain").len(), 1);
         running.stop().await.unwrap();
         h.check();

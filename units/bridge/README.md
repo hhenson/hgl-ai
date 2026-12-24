@@ -282,6 +282,8 @@ the command that gets past it.
 - It reads every place of the event stream once, many at a time (`src/feed.rs`).
 - A host's `memcap_gb` is 0, as v3 has no such figure, and `work_root_free_gb` is from
   `doc.bridge.load.<host>`. A bridge is away after three missed signs (`alive.v1`).
+- An ask whose reply waits here is no cause: to end that wait would lose the reply. Whether
+  the reply is of the right work is not checked.
 - A note for which the hub shows no cause is `busy`, and its text says so.
 
 A note's way acts on its document at the revision `--at` (`none`: it has no document
@@ -291,7 +293,7 @@ without its group is one of these.
 
 | What stalls | Where it shows | The way past it |
 | --- | --- | --- |
-| A dispatch hold | `evt.bridge.seat` `held`, `notes` | `hgl-ai hold clear`, or `deliver` one note |
+| A dispatch hold | `evt.bridge.seat` `held`, `notes` | `hgl-ai hold clear ID`, or `deliver` one note |
 | A login is spent, signed out, or its reading is too old | `held`, `notes`, the login's check | It ends at the reset or the sign-in, or `deliver` one note |
 | The bridge answered `stopped` to a restart hold | `stopped`, `notes` | Restart the host. `drop` and `move` still go; `deliver` is refused |
 | The rules cannot be read | `held`, `notes` | Correct them: `hgl-ai rules`. No note passes them |
@@ -331,7 +333,9 @@ without its group is one of these.
   login, and the turn's end decides the request: done where its Ready went out, else refused
   with the turn's reason. It is refused before that for another pull request or head than
   `doc.state.pr` has, with no binding in force, and while the seat waits for a run or owes a
-  round end. A restart that cuts the turn short refuses it, unless the Ready is out: its id
+  round end. A closure or a debt that comes while it is queued refuses it too, and it is of
+  one life of its task. The bridge looks at the pull request again before it publishes, and
+  sends only a Ready of the override's own head, pull request and request. A restart that cuts the turn short refuses it, unless the Ready is out: its id
   is made from the request's, so it goes out once.
 - `tree remove` and `tree set-branch` run `hgl-ai tree` for at most `tree_limit_s`. A key of
   v2 (`<host>.<seat>.<repo>-<issue>[-review]`) runs `remove SEAT REPO ISSUE [--review]`, which

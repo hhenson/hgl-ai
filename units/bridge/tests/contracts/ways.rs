@@ -1064,8 +1064,9 @@ async fn ready_publishes_the_ready_that_a_test_holds_back_under_a_hold() {
     assert!(why.contains("made no Ready: push refused"), "{why}");
     assert!(w.h.events("evt.roles.ready").is_empty());
 
-    let about = json!({"repo":"demo","issue":12,"pr":44,"head":H1});
+    let about = json!({"repo":"demo","issue":12,"head":H1});
     let body = json!({"text":"[codex] Ready: demo#44\n","branch":"q12","override":"r2"});
+    // Roles names no pull request that no note named to it: the bridge does.
     let ready = json!({"kind":"evt.roles.ready","about":about,"body":body});
     w.roles
         .answer(3, json!({"outcome":"clean","messages":[ready]}));
@@ -1073,6 +1074,7 @@ async fn ready_publishes_the_ready_that_a_test_holds_back_under_a_hold() {
     let sent = w.h.events("evt.roles.ready");
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].body, body);
+    assert_eq!(sent[0].env.about.as_ref().unwrap().pr, Some(44));
     assert_eq!(
         sent[0].env.about.as_ref().unwrap().head.as_deref(),
         Some(H1)
@@ -1119,6 +1121,29 @@ async fn ready_is_refused_for_another_pull_request_or_head_and_where_no_turn_can
         assert!(why.contains(says), "{why}");
     }
     assert!(!ever(&h, DOC, |d| d.get("overrides").is_some()));
+    running.stop().await.unwrap();
+    h.check();
+}
+
+/// The task's closure waits under the hold. A `ready` that comes after it is refused, and
+/// opens the hold for neither.
+#[tokio::test(start_paused = true)]
+async fn a_ready_after_the_closure_of_its_task_is_refused_under_a_hold() {
+    let mut h = H::new(json!([hold_all()])).await;
+    implementor(&h, PLAYED_HOST, json!([])).await;
+    let running = h.start().await;
+    let closed = Draft::new("note.closed", json!({}))
+        .id("closed")
+        .about(demo());
+    let hub = h.p.connect("coordinator");
+    hub.send_note_to(&worker("impl"), closed).await.unwrap();
+    let taken = |hub: &MemoryHub| !messages(hub, "evt.bridge.note").is_empty();
+    h.p.hub.until(taken).await;
+    let why = refused(&h, "r1", ready_at(H1, None)).await;
+    assert!(why.contains("the task is over"), "{why}");
+    assert_eq!(h.doc(DOC).await["overrides"][0]["outcome"], "refused");
+    assert!(h.roles.runs().is_empty());
+    assert!(h.events("evt.bridge.turn").is_empty());
     running.stop().await.unwrap();
     h.check();
 }

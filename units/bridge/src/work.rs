@@ -1433,6 +1433,9 @@ pub(super) fn ended(
             next.as_object_mut().unwrap().remove("closing");
         }
     }
+    if ways::over(&next) {
+        ways::refuse_ready(&mut next, ways::OVER);
+    }
     Ok(next)
 }
 
