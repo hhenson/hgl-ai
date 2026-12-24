@@ -745,6 +745,79 @@ async fn closure_converges_with_publication_and_answers_logs_from_its_tombstone(
     assert_eq!(w.request(h.as_ref(), &log).await.unwrap(), reply);
 }
 
+/// hgl-ai#3206: the closure stopped with a part of the output removed.
+#[tokio::test]
+async fn a_log_that_a_closure_removed_in_part_is_gone_and_a_wrong_request_is_still_told() {
+    let examples = Examples::new();
+    let p = Player::new(&examples.roots()).unwrap();
+    let h = p.connect("tester");
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path());
+    let (run, mut summary) = running(&p, h.as_ref(), false).await;
+    let id = field(&run, "id").unwrap();
+    let dir = w.lane.take(&run).unwrap();
+    summary.steps = ["first", "second"]
+        .map(|name| {
+            let mut row = crate::build::StepSummary::new(name, crate::build::StepStatus::Pass);
+            row.log = Some(format!("{name}.log"));
+            std::fs::write(dir.join(format!("{name}.log")), name).unwrap();
+            row
+        })
+        .into();
+    crate::store::write_final(&dir, &summary).unwrap();
+    let example = p
+        .contracts
+        .examples("req.tester.log.v1")
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|e| e.file.ends_with("step.json"))
+        .unwrap()
+        .value;
+    let ask = async |step: &str, bytes: Option<&str>| {
+        let mut log = example.clone();
+        log["body"] = json!({"id":id,"step":step});
+        if let Some(bytes) = bytes {
+            log["body"]["bytes"] = bytes.into();
+        }
+        let place = hgl_ai_kit::Place::new("examples", 1);
+        let log = Message::decode(&serde_json::to_vec(&log).unwrap(), place).unwrap();
+        w.request(h.as_ref(), &log).await
+    };
+    let t = task(&run).unwrap();
+    let gone = Reply::value(json!({"gone":"with-task","task":t}));
+
+    // A lost log alone is no closure.
+    std::fs::remove_file(dir.join("first.log")).unwrap();
+    assert!(ask("first", None).await.is_err());
+    h.doc_create(&closed(&t), t.clone()).await.unwrap();
+    assert_eq!(ask("first", None).await.unwrap(), gone);
+    // What is left is still served, and tells a wrong request.
+    let left = ask("second", None).await.unwrap().value.unwrap();
+    assert!(left["data"].is_string(), "{left}");
+    for step in ["first", "second"] {
+        assert!(ask(step, Some("wrong")).await.is_err());
+    }
+    let e = ask("third", None).await.unwrap_err();
+    assert!(e.is::<crate::log::NoStep>(), "{e}");
+    let e = ask("artifacts/first/other.xml", None).await.unwrap_err();
+    assert!(!e.is::<crate::log::Gone>(), "{e}");
+
+    let status = dir.join(crate::store::STATUS_FILE);
+    let saved = std::fs::read(&status).unwrap();
+    // One that is there and cannot be read was not removed.
+    std::fs::write(&status, "{").unwrap();
+    assert!(ask("second", None).await.is_err());
+    // A long one is read through its index.
+    std::fs::write(&status, vec![b' '; crate::log::MAX_STATUS as usize + 1]).unwrap();
+    assert_eq!(ask("second", None).await.unwrap(), gone);
+    std::fs::write(&status, saved).unwrap();
+    assert!(ask("second", None).await.is_ok());
+    std::fs::remove_file(&status).unwrap();
+    assert!(dir.exists());
+    assert_eq!(ask("second", None).await.unwrap(), gone);
+}
+
 /// Make `run` one that an event started for `purpose`. No seat asks for it.
 fn planned_for(run: &mut Value, purpose: &str) {
     run["purpose"] = purpose.into();
