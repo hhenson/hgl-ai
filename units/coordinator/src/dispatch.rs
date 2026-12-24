@@ -681,6 +681,9 @@ async fn reconcile(
                 if entry["void"] == true {
                     return Ok(Evidence::Voided);
                 }
+                // Also one with no `life`, from a coordinator that sent none
+                // (#4450). It is in force: as void, its worker would get no
+                // end note, and each new pick would ask for its number again.
                 return Ok(Evidence::Written);
             }
             fenced |= entry["number"]
