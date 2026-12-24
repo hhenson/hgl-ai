@@ -34,7 +34,7 @@ pub(super) async fn route(bus: &Bus, msg: &Message) -> Result<Option<Reply>> {
             continue;
         };
         if msg.body.get("wait").is_some() {
-            if let Some(reply) = service::replay_wait(&doc.value, msg) {
+            if let Some(reply) = service::replay_wait(bus, &doc.value, msg).await? {
                 return Ok(Some(reply));
             }
         } else if doc.value["turn"]["id"] != msg.body["turn"] {

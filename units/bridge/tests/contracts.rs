@@ -1514,6 +1514,37 @@ async fn a_wait_cancellation_replays_its_durable_reply_after_a_cut() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_seat_keeps_only_the_receipt_of_its_last_ended_wait() {
+    let mut h = H::new(json!([])).await;
+    let task = json!({"repo":"demo","issue":12});
+    let asks = ["a", "b", "c"].map(|id| json!({"kind":"build","id":id,"task":task}));
+    let bridge = h.p.connect(&h.p.identity("bridge"));
+    let seat = json!({"seat":{"kind":"control","name":"desk"},"asks":asks});
+    bridge.doc_create(SEAT, seat).await.unwrap();
+    let mut running = h.start().await;
+    h.state("waiting", None).await;
+    let mut ended: Vec<String> = Vec::new();
+    for ask in ["a", "b", "c"] {
+        let id = h.p.ask("bridge", "run", cancel(ask, "desk")).unwrap();
+        running.wait(|s| s.answered.contains(&id)).await;
+        assert_eq!(h.p.reply(&id).unwrap().body["state"], "done");
+        let record = h.record().await;
+        let held = record["wait_ends"].as_object().unwrap();
+        assert_eq!(held.keys().collect::<Vec<_>>(), [&id]);
+        for earlier in &ended {
+            let key = format!("doc.bridge.wait-end.{earlier}");
+            let filed = bridge.doc_get(&key).await.unwrap().unwrap();
+            assert_eq!(filed.value["env"]["id"], earlier.as_str());
+            assert_eq!(filed.value["reply"]["state"], "done");
+        }
+        ended.push(id);
+    }
+    assert_eq!(h.record().await["asks"], json!([]));
+    running.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_mixed_go_on_and_wait_never_cancels_an_ask() {
     let mut h = H::new(json!([])).await;
     h.p.connect(&h.p.identity("bridge"))

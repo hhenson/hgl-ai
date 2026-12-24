@@ -536,6 +536,9 @@ uses the recovery journal. The lease ages across retries, and settlement
 can free space before release. A restart hold
 is durable before its first held beat. Wait cancellations save the
 request identity and reply in the seat revision that removes the ask.
+The seat keeps only the receipt of its last ended wait: before the next one
+is written, the earlier ones move to `doc.bridge.wait-end.<request>`, where a
+replay under the original ID still finds them.
 
 The shared request consumer locates a turn or wait by the serving seat
 document. A remote owner receives the request by revision through

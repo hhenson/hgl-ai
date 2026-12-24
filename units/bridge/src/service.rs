@@ -481,9 +481,10 @@ impl Bridge {
             } else {
                 doc.reconcile(&self.bus).await?;
             }
-            if let Some(reply) = replay_wait(&doc.value, msg) {
+            if let Some(reply) = replay_wait(&self.bus, &doc.value, msg).await? {
                 return Ok(reply);
             }
+            file_receipts(&self.bus, &mut doc).await?;
             let mut next = doc.value.clone();
             let Some(asks) = next.get_mut("asks").and_then(Value::as_array_mut) else {
                 return Ok(Reply::refused("seat is not waiting"));
@@ -565,16 +566,65 @@ async fn desk(bus: &Bus, doc: Document) -> Result<tokio::sync::OwnedMutexGuard<R
     Ok(desk)
 }
 
-pub(super) fn replay_wait(value: &Value, msg: &Message) -> Option<Reply> {
-    let saved = value.get("wait_ends")?.get(&msg.env.id)?;
-    if saved["env"] == msg.env.fixed()
-        && saved["body"] == msg.body
-        && saved["reply"]["state"] == "done"
-    {
-        Some(Reply::done().repeated())
-    } else {
-        Some(Reply::refused("request ID already used"))
+/// The document of one wait's receipt, once it has left the seat's.
+fn receipt_key(request: &str) -> String {
+    format!("doc.bridge.wait-end.{request}")
+}
+
+/// Give each receipt in the seat's document one of its own, so that the seat
+/// holds only that of its last ended wait. A receipt leaves the seat after its
+/// own document is there, so a cut between the two writes loses none.
+async fn file_receipts(bus: &Bus, doc: &mut Record) -> Result<()> {
+    let Some(receipts) = doc.value["wait_ends"].as_object() else {
+        return Ok(());
+    };
+    let mut kept = receipts.clone();
+    for (id, receipt) in receipts {
+        let key = receipt_key(id);
+        match bus.put(&key, receipt.clone(), None).await {
+            Ok(_) => {}
+            // Filed before a cut. Another one under this ID stays in the seat.
+            Err(kit::HubError::Conflict { .. }) => {
+                let filed = bus.hub.doc_get(&key).await?;
+                if filed.is_none_or(|filed| filed.value != *receipt) {
+                    continue;
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+        kept.remove(id);
     }
+    let mut next = doc.value.clone();
+    if kept.is_empty() {
+        next.as_object_mut().unwrap().remove("wait_ends");
+    } else {
+        next["wait_ends"] = json!(kept);
+    }
+    if next == doc.value {
+        return Ok(());
+    }
+    doc.save(bus, next).await
+}
+
+/// The answer to a request that already ended a wait. `value` is read before
+/// this looks for a filed receipt, so one that is being filed is found.
+pub(super) async fn replay_wait(bus: &Bus, value: &Value, msg: &Message) -> Result<Option<Reply>> {
+    let id = &msg.env.id;
+    let saved = match value["wait_ends"].get(id) {
+        Some(saved) => saved.clone(),
+        None => match bus.hub.doc_get(&receipt_key(id)).await? {
+            Some(filed) => filed.value,
+            None => return Ok(None),
+        },
+    };
+    let same = saved["env"] == msg.env.fixed()
+        && saved["body"] == msg.body
+        && saved["reply"]["state"] == "done";
+    Ok(Some(if same {
+        Reply::done().repeated()
+    } else {
+        Reply::refused("request ID already used")
+    }))
 }
 
 impl RunningTurn {
@@ -606,6 +656,77 @@ impl RunningTurn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn filed_wait_receipts_leave_the_seat_and_still_answer_a_replay() {
+        let contracts = PathBuf::from("../../contracts");
+        let p = kit::testing::player::Player::new(std::slice::from_ref(&contracts)).unwrap();
+        let bus = Bus {
+            hub: p.connect(&p.identity("bridge")),
+            contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        let request = |id: &str, ask: &str| {
+            let message = json!({"env":{"id":id,"kind":"req.bridge.run","v":1,
+                    "time":"20261219T120000Z","sender":"operator"},
+                "body":{"wait":{"seat":{"kind":"control","name":"desk"},
+                        "task":{"repo":"demo","issue":12},"ask":ask},
+                    "decision":{"action":"end"},"reason":"cancel"}});
+            let bytes = serde_json::to_vec(&message).unwrap();
+            Message::decode(&bytes, kit::Place::new("requests", 0)).unwrap()
+        };
+        let receipt =
+            |msg: &Message| json!({"env":msg.env.fixed(),"body":msg.body,"reply":Reply::done()});
+        let sent = ["r1", "r2", "r3"].map(|id| request(id, &format!("ask-{id}")));
+        let mut receipts = json!({});
+        for msg in &sent {
+            receipts[&msg.env.id] = receipt(msg);
+        }
+        let key = "doc.bridge.seat.control.desk";
+        let value = json!({"seat":{"kind":"control","name":"desk"},"asks":[],
+            "wait_ends":receipts});
+        let revision = bus.put(key, value.clone(), None).await.unwrap();
+        // A cut came after the first was filed. The third's ID has another receipt.
+        bus.put(&receipt_key("r1"), receipt(&sent[0]), None)
+            .await
+            .unwrap();
+        let other = receipt(&request("r3", "another"));
+        bus.put(&receipt_key("r3"), other.clone(), None)
+            .await
+            .unwrap();
+        let mut doc = Record {
+            name: key.into(),
+            revision: Some(revision),
+            value,
+            writing: None,
+        };
+        file_receipts(&bus, &mut doc).await.unwrap();
+        let live = bus.hub.doc_get(key).await.unwrap().unwrap();
+        assert_eq!(live.value, doc.value);
+        assert_eq!(live.value["wait_ends"], json!({"r3":receipt(&sent[2])}));
+        for msg in &sent {
+            let reply = replay_wait(&bus, &live.value, msg).await.unwrap().unwrap();
+            let reply = json!(reply);
+            assert_eq!(reply["state"], "done", "{reply}");
+            assert_eq!(reply["repeated"], true, "{reply}");
+        }
+        let foreign = request("r1", "another");
+        let reply = replay_wait(&bus, &live.value, &foreign).await.unwrap();
+        assert_eq!(json!(reply.unwrap())["state"], "refused");
+        let new = request("r4", "ask-r4");
+        assert!(
+            replay_wait(&bus, &live.value, &new)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // Nothing is left to file, so nothing is written.
+        file_receipts(&bus, &mut doc).await.unwrap();
+        assert_eq!(doc.revision, Some(live.revision));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_lost_bind_is_done_only_for_the_binding_that_its_step_wrote() {
