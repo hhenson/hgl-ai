@@ -244,6 +244,11 @@ that is done. The first look begins at the start of EVT, so older merges are rec
   event is gone, the merge is known by its committer and by the mark on the forge that states
   its attempt: the log names it, and nothing is recorded. v2's lander has the same committer
   and no such mark, so its merge is recorded.
+- Another pull request whose head came onto `main` with the lander's landing, as an earlier
+  one of a stack, landed as that one did (#4366). Its record ends its task. It has the mark
+  of that landing, with the override's record if it was one, no review, and empty `units`:
+  the record of the landing names them. If that record is gone from EVT, the mark on the
+  forge tells of a landing by the rules; for an override's the log alone names the merge.
 - `resulting_main` is `main` as it is when the merge is recorded, which can be later than
   `merge_commit`: the coordinator and deploy take the last landing stated for the present one.
 - `units` and `previous_main` are as [above](#a-followed-repository), at that `main`. A unit
@@ -255,7 +260,7 @@ that is done. The first look begins at the start of EVT, so older merges are rec
   starts no new lifetime. If work is to go on, open the issue again after the record; if it
   is still open, close it first.
 - A merge that git does not show on `main` waits, with those after it, and the health check
-  `landing` names it. It holds up no ask.
+  `landing` names it, after the trouble of an ask or of an unsettled push. It holds up no ask.
 - **The event of the merge is gone from EVT.** Have the forge adaptor read the pull request
   again: its override `read` with `{"repo": REPO, "number": PR}` states the merge anew.
 

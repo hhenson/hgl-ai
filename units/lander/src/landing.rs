@@ -5,7 +5,7 @@ use hgl_ai_kit::{clock::Time, hub};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    attempt::{Answer, Attempt, question},
+    attempt::{Answer, Attempt, Land, question},
     git::{CommitIdentity, GitEndpoint, GitWorkspace, Pushed, full_head},
     standing::gone,
 };
@@ -102,29 +102,33 @@ impl Remotes {
             .await
     }
 
-    /// Whether this lander made the merge. v2's lander commits by the same address,
-    /// so a mark on the forge has to state the attempt as well.
-    pub(crate) async fn made(&self, pr: u64, merge: &str) -> Result<bool> {
+    /// The attempts of this lander that the merge can be of, the newest first; none if it
+    /// did not make it. v2's lander commits by the same address, so a mark on the forge has
+    /// to state the attempt as well. The pull request that Forge names the merge for can be
+    /// another one, whose head it brought.
+    pub(crate) async fn made(&self, merge: &str) -> Result<Vec<Land>> {
         ensure!(full_head(merge), "invalid merge commit");
         let args = ["show", "-s", "--format=%ce", merge];
         let by = self.ws.run_checked(&args, None, None).await?;
         if by.trim() != lander_identity().email {
-            return Ok(false);
+            return Ok(Vec::new());
         }
         let parents = self.ws.parents_of(merge).await?;
         let [base, head] = parents.as_slice() else {
-            return Ok(false);
+            return Ok(Vec::new());
         };
         let Some(mark) = self.current_mark().await? else {
-            return Ok(false);
+            return Ok(Vec::new());
         };
         let of = format!("--grep={head}");
         let args = ["log", "-z", "--format=%B", "--fixed-strings", &of, &mark];
         let marks = self.ws.run_checked(&args, None, None).await?;
-        let mut lands = marks
+        let lands = marks
             .split('\0')
             .filter_map(|text| Attempt::of_message(text).ok()?.land);
-        Ok(lands.any(|land| land.pr == pr && land.base == *base && land.head == *head))
+        Ok(lands
+            .filter(|land| land.base == *base && land.head == *head)
+            .collect())
     }
 
     /// The first Git action on startup or takeover: no older push can land

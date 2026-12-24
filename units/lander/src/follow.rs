@@ -3,6 +3,7 @@
 //! and does not serve (hgl-ai#3111) another lander moves `main`: the mark is
 //! `followed`. On a served one a person merged by hand (hgl-ai#4328): `owner`.
 use crate::{
+    attempt::{self, Land},
     git::{GitWorkspace, full_head},
     journal::{GateUnit, landed_id},
     landing::{MAIN, Remotes},
@@ -224,9 +225,22 @@ async fn record(
         ws.is_ancestor(main, &now).await?,
         "the merge of #{pr} is not on main: {main}"
     );
-    // Its event is gone from EVT, or an operator set the attempt aside as missed.
-    if by == By::Owner && remotes.made(pr, merge).await? {
-        tracing::warn!(repo, pr, merge, "this lander's merge has no landed event");
+    let lands = match by {
+        By::Owner => remotes.made(merge).await?,
+        By::Followed => Vec::new(),
+    };
+    if let Some(land) = lands.first() {
+        let Some(mut body) = brought(hub, repo, pr, merge, &lands).await? else {
+            // Its event is gone from EVT, or an operator set the attempt aside as missed.
+            tracing::warn!(repo, pr, merge, "this lander's merge has no landed event");
+            return Ok((main.into(), true));
+        };
+        body["merge"] = json!({
+            "merge_commit": merge,
+            "resulting_main": now,
+            "previous_main": land.base
+        });
+        state(hub, m, id, body).await?;
         return Ok((main.into(), true));
     }
     // A reader takes the last landing stated for the present `main`. This one can
@@ -252,6 +266,45 @@ async fn record(
     if previous {
         body["merge"]["previous_main"] = json!(base);
     }
+    state(hub, m, id, body).await?;
+    Ok((main.into(), true))
+}
+
+/// The mark of a pull request whose head came onto `main` inside this lander's landing
+/// of another one, as an earlier one of a stack (hgl-ai#4366): it landed as that one did.
+/// The units are named there alone. `None`: the merge is its own landing, or an
+/// override's whose record is gone.
+async fn brought(
+    hub: &dyn Hub,
+    repo: &str,
+    pr: u64,
+    merge: &str,
+    lands: &[Land],
+) -> Result<Option<Value>> {
+    for land in lands.iter().filter(|land| land.pr != pr) {
+        let id = landed_id(repo, land.pr, merge);
+        if !stated(hub, &id, merge).await? {
+            continue;
+        }
+        let landing = hub.fetch(&id).await?.context("lost landing")?;
+        let mark = landing.body.get("mark").cloned();
+        let mut body = json!({"units": [], "mark": mark.unwrap_or(json!("rules"))});
+        if let Some(record) = landing.body.get("override") {
+            body["override"] = record.clone();
+        }
+        return Ok(Some(body));
+    }
+    // Only the mark on the forge tells of the landing.
+    let own = lands.iter().any(|land| land.pr == pr);
+    let rules = lands.iter().all(|land| land.by == attempt::By::Rules);
+    Ok((!own && rules).then(|| json!({"units": [], "mark": "rules"})))
+}
+
+/// Publish the record of the merge that `m` tells of.
+async fn state(hub: &dyn Hub, m: &Message, id: String, body: Value) -> Result<()> {
+    let about = m.env.about.as_ref().context("missing merge target")?;
+    let merge = body["merge"]["merge_commit"].as_str();
+    let merge = merge.context("missing merge")?.to_owned();
     ensure!(
         schema::accepts("evt.lander.landed.v1", &body),
         "invalid landed event"
@@ -259,16 +312,16 @@ async fn record(
     let event = Draft::new(LANDED, body)
         .id(id.clone())
         .about(hgl_ai_kit::About {
-            repo: Some(repo.into()),
-            pr: Some(pr),
+            repo: about.repo.clone(),
+            pr: about.pr,
             issue: about.issue,
-            head: Some(head.into()),
+            head: about.head.clone(),
             ..Default::default()
         });
     if hub.publish(event).await?.duplicate {
-        ensure!(stated(hub, &id, merge).await?, "lost event {id}");
+        ensure!(stated(hub, &id, &merge).await?, "lost event {id}");
     }
-    Ok((main.into(), true))
+    Ok(())
 }
 
 /// Whether a later step of `main` names the unit in its own landing. Two landings

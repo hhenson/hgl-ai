@@ -125,6 +125,8 @@ impl Lane {
     }
 }
 
+/// In the health check, before the reason.
+const UNRECORDED: &str = "a merge by hand is not recorded";
 /// Line 1 until the forge has read the risk again for the attempt.
 const UNPROVEN: &str = "the forge is to read the risk again for the landing";
 /// Line 1 while no attempt can start. The reason can be another at each look, so the
@@ -828,8 +830,7 @@ impl Lander {
                     }
                     // A person can land by hand because of this very push.
                     if waits && let Err(unread) = self.by_hand(&lane.repo, remotes, &file).await {
-                        let why = redact(&format!("{unread:#}"));
-                        tracing::warn!(repo = lane.repo, %why, "merges by hand not recorded");
+                        e = anyhow::anyhow!("{e:#}; {UNRECORDED}: {unread:#}");
                     }
                     return Err(e);
                 }
@@ -873,11 +874,11 @@ impl Lander {
         // As soon as a head is known: evidence counts only from here on.
         let unseen = self.see(&mut lane.visits, &lane.repo, remotes).await;
         // Before any landing of this round, so that the events keep the order of `main`.
-        let more = match self.by_hand(&lane.repo, remotes, &file).await {
-            Ok(more) => more,
+        let (more, unrecorded) = match self.by_hand(&lane.repo, remotes, &file).await {
+            Ok(more) => (more, None),
             Err(e) => {
-                trouble.get_or_insert(format!("a merge by hand is not recorded: {e:#}"));
-                false
+                let why = format!("{UNRECORDED}: {e:#}");
+                (false, Some(why))
             }
         };
         let mut gating = false;
@@ -892,8 +893,18 @@ impl Lander {
             }
         }
         let trouble = trouble.or(unseen.err().map(|e| format!("{e:#}")));
+        // It can stay for long, so it stands beside the trouble of an ask and hides none.
+        let trouble = match (trouble, unrecorded) {
+            (Some(why), Some(merge)) => Some(format!("{why}; {merge}")),
+            (why, merge) => why.or(merge),
+        };
         // After an error the rest is read at the next look.
-        Ok((more && trouble.is_none(), trouble))
+        let more = more && trouble.is_none();
+        if more {
+            // `keep` runs the next round at once and does not say that this one was well.
+            self.note(&lane.repo, None);
+        }
+        Ok((more, trouble))
     }
 
     /// Record what a person merged on a served repository (#4328). `true`: there is
@@ -1755,6 +1766,16 @@ async fn caught_up(hub: &dyn Hub, history: (Time, u64, Option<Lost>), tail: u64)
     }
 }
 
+/// The health check `landing`, with the trouble of each repository.
+fn deferred(trouble: &BTreeMap<String, String>) -> Check {
+    if trouble.is_empty() {
+        return Check::ok("landing", "no landing deferred by an error");
+    }
+    let each = trouble.iter().map(|(repo, why)| format!("{repo}: {why}"));
+    let all = each.collect::<Vec<_>>().join("; ");
+    Check::warn("landing", all, "see hgl-ai land pending")
+}
+
 #[async_trait]
 impl Unit for Front {
     async fn checks(&self, _: &Ctx) -> Vec<Check> {
@@ -1793,14 +1814,7 @@ impl Unit for Front {
             ),
         });
         let trouble = lander.trouble.lock().expect("trouble");
-        checks.push(match trouble.iter().next() {
-            None => Check::ok("landing", "no landing deferred by an error"),
-            Some((repo, why)) => Check::warn(
-                "landing",
-                format!("{repo}: {why}"),
-                "see hgl-ai land pending",
-            ),
-        });
+        checks.push(deferred(&trouble));
         checks
     }
 
