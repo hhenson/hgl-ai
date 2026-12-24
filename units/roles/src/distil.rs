@@ -36,7 +36,7 @@ pub const NOTHING_SENT: &str = "the last turn on a task sends no note and no que
 
 /// The first line of a task that this turn opens. The closing turn of such a task proposes
 /// nothing more.
-const MARKER: &str = "<!-- hgl-ai:layer-change -->";
+pub const MARKER: &str = "<!-- hgl-ai:layer-change -->";
 const RULES: &str = "doc.rules.rules";
 /// How often the close is tried up to the model's answer, and then how often its write is
 /// sent. Else a fault that stays would keep the topic for good.
