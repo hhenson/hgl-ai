@@ -484,19 +484,28 @@ impl Writers {
     }
 
     /// The control seat whose topic wrote the change at this head, for a task
-    /// with no implementor bound. A topic that moved no head wrote nothing.
-    pub fn control(&self, head: &str) -> Option<String> {
-        let author = self.unassigned_author(head).ok()?;
-        let Seat::Topic { name, .. } = &author else {
-            return None;
-        };
-        let wrote = self.ends.iter().any(|(id, turn)| {
+    /// with no implementor bound. With no open pull request there is no head,
+    /// and the last topic that wrote has the task. A topic that moved no head
+    /// wrote nothing.
+    pub fn control(&self, head: Option<&str>) -> Option<String> {
+        let author = head.map(|h| self.unassigned_author(h)).transpose().ok()?;
+        let mut last = None;
+        for (id, turn) in &self.ends {
+            let seat: Seat = serde_json::from_value(turn.seat.clone()).ok()?;
+            let name = match &seat {
+                Seat::Topic { name, .. } => name.clone(),
+                Seat::Worker { role, .. } if role == "pin" => continue,
+                // An implementor wrote too, so the task is no control seat's own.
+                _ => return None,
+            };
             let done = self.done.get(id).and_then(|d| d.end_head.as_ref());
             let end = done.or(turn.end_head.as_ref());
-            let seat = serde_json::from_value::<Seat>(turn.seat.clone());
-            seat.is_ok_and(|s| s == author) && end.is_some() && end != turn.start_head.as_ref()
-        });
-        wrote.then(|| name.clone())
+            let wrote = end.is_some() && end != turn.start_head.as_ref();
+            if wrote && author.as_ref().is_none_or(|a| *a == seat) {
+                last = last.max(Some((turn.started_at.clone(), id, name)));
+            }
+        }
+        last.map(|(_, _, name)| name)
     }
 
     pub fn author(&self, name: &str, role: &str, rules: &Rules) -> bool {

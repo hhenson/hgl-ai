@@ -84,7 +84,20 @@ pub(super) struct User {
     pub(super) uid: u32,
     pub(super) gid: u32,
     pub(super) home: PathBuf,
+    shell: String,
+    /// `x` where the password is in the shadow file.
+    password: String,
 }
+
+/// What a login that nobody signs in to has as its shell.
+const NO_SHELL: [&str; 6] = [
+    "/usr/sbin/nologin",
+    "/sbin/nologin",
+    "/usr/bin/nologin",
+    "/bin/nologin",
+    "/usr/bin/false",
+    "/bin/false",
+];
 
 impl Plan {
     fn read(path: &Path, uid: u32) -> Result<Self> {
@@ -155,7 +168,7 @@ impl Owner<'_> {
             "this host has no user {name}. This command makes none"
         );
         let fields: Vec<_> = out.stdout.trim().split(':').collect();
-        let [_, _, uid, gid, _, home, _] = fields[..] else {
+        let [_, password, uid, gid, _, home, shell] = fields[..] else {
             bail!("unreadable entry of the user {name}");
         };
         ensure!(
@@ -172,7 +185,28 @@ impl Owner<'_> {
             uid: uid.parse()?,
             gid: gid.parse()?,
             home: home.into(),
+            shell: shell.into(),
+            password: password.into(),
         })
+    }
+
+    /// Nobody can sign in as this login: `useradd --system` with no shell makes it so. No
+    /// message shows what stands for its password.
+    fn no_sign_in(&self, login: &str, own: &User) -> Result<()> {
+        ensure!(
+            NO_SHELL.contains(&&*own.shell),
+            "{login} has the login shell {:?}. Take it away: usermod --shell /usr/sbin/nologin \
+             {login}",
+            own.shell
+        );
+        let out = self.sys.run(&Cmd::new("getent").args(["shadow", login]))?;
+        let hash = out.stdout.trim().split(':').nth(1);
+        let hash = hash.filter(|_| out.ok() && own.password == "x");
+        ensure!(
+            hash.is_some_and(|h| h.starts_with(['!', '*'])),
+            "{login} may have a usable password. Lock it: usermod --lock {login}"
+        );
+        Ok(())
     }
 
     /// The login of a service and that of the hub: two users, with homes apart.
@@ -204,6 +238,7 @@ impl Owner<'_> {
             groups.trim() == own.gid.to_string(),
             "{login} is in further groups. It may have its own alone"
         );
+        self.no_sign_in(login, own)?;
         let rule = format!("/etc/sudoers.d/hgl-v3-{login}");
         ensure!(
             self.at(Path::new(&rule)).symlink_metadata().is_err(),
@@ -224,6 +259,12 @@ impl Owner<'_> {
             .with_context(|| format!("cannot read {PRIVILEGED}"))?;
         let first: i64 = first.trim().parse()?;
         ensure!(
+            first > 1,
+            "any program of this host can listen on every port, since {PRIVILEGED} is {first}. So \
+             one could stand in for the page while the console is stopped. Set it back first: \
+             sysctl net.ipv4.ip_unprivileged_port_start=1024, and where the host sets it at boot"
+        );
+        ensure!(
             (1..first).contains(&port),
             "settings.port is {port}. It must be from 1 to {}: any program of this host can \
              listen on the others, and stand in for the page while the console is stopped",
@@ -241,12 +282,44 @@ impl Owner<'_> {
                 .create(&at)
                 .with_context(|| format!("cannot make {}", own.home.display()))?;
         }
-        let m = at.symlink_metadata()?;
-        // Also what an interrupted run left before the next line.
-        if m.is_dir() && m.uid() == self.uid && fs::read_dir(&at)?.next().is_none() {
+        if self.unclaimed(own)? {
             chown(&at, Some(own.uid), Some(own.gid))?;
         }
         self.closed_home(own)
+    }
+
+    /// An empty home of root's, as a run leaves it that is interrupted before the `chown`.
+    fn unclaimed(&self, own: &User) -> Result<bool> {
+        let at = self.at(&own.home);
+        let m = at.symlink_metadata()?;
+        Ok(m.is_dir()
+            && m.uid() == self.uid
+            && m.mode() & 0o7777 == 0o700
+            && fs::read_dir(&at)?.next().is_none())
+    }
+
+    /// What a provider gave the owner: a plain file of the login's own, in its home, that it
+    /// alone can read.
+    fn secret_file(&self, own: &User, path: &Path) -> Result<()> {
+        let inside = path.strip_prefix(&own.home).ok().filter(|rest| {
+            let plain = |part| matches!(part, std::path::Component::Normal(_));
+            rest.components().next().is_some() && rest.components().all(plain)
+        });
+        let home = own.home.display();
+        let inside = inside.with_context(|| format!("it is not in {home}"))?;
+        let whole = fs::canonicalize(self.at(&own.home)).and_then(|home| {
+            let real = fs::canonicalize(self.at(path))?;
+            Ok((real == home.join(inside), real.symlink_metadata()?))
+        });
+        let Ok((straight, m)) = whole else {
+            bail!("it is not there");
+        };
+        ensure!(straight, "it is reached by a link");
+        ensure!(
+            m.is_file() && m.nlink() == 1 && m.uid() == own.uid && m.mode() & 0o477 == 0o400,
+            "it must be a plain file of the login's own, with mode 0600"
+        );
+        Ok(())
     }
 
     pub(super) fn closed_home(&self, own: &User) -> Result<()> {
@@ -412,12 +485,20 @@ impl Owner<'_> {
         let (own, hubs) = self.apart(login, account)?;
         self.no_way_in(login, &own, account, &plan.agents)?;
         self.protected(&own.home)?;
-        if self.at(&own.home).symlink_metadata().is_ok() {
-            let empty = fs::read_dir(self.at(&own.home))?.next().is_none();
-            if !empty {
-                self.closed_home(&own)?;
+        if self.at(&own.home).symlink_metadata().is_ok() && !self.unclaimed(&own)? {
+            self.closed_home(&own)?;
+        }
+        let mut wrong = vec![];
+        for (what, path) in plan.secrets(&own.home) {
+            if let Err(e) = self.secret_file(&own, &path) {
+                wrong.push(format!("{what} ({}): {e:#}", path.display()));
             }
         }
+        ensure!(
+            wrong.is_empty(),
+            "{}. The owner puts these there, this command does not make them",
+            wrong.join("; ")
+        );
         let there = self.own_service(NAME)?;
 
         let mut made = Made::default();
@@ -427,18 +508,6 @@ impl Owner<'_> {
         let this = text(&this)?;
         let v3 = || Ok::<_, anyhow::Error>(self.as_user(account, None, text(&hubs.home)?));
         let page = || Ok::<_, anyhow::Error>(self.as_user(login, None, text(&own.home)?));
-        let mut unread = vec![];
-        for (what, path) in plan.secrets(&own.home) {
-            let cmd = page()?.args(["/usr/bin/test", "-r"]).arg(text(&path)?);
-            if !self.sys.run(&cmd)?.ok() {
-                unread.push(format!("{what} ({})", path.display()));
-            }
-        }
-        ensure!(
-            unread.is_empty(),
-            "{login} cannot read: {}. This command does not make these",
-            unread.join(", ")
-        );
         let hub = self.hub(
             v3()?.arg(this),
             account,
@@ -517,6 +586,8 @@ mod tests {
         groups: Cell<&'static str>,
         sudo: Cell<&'static str>,
         home: Cell<&'static str>,
+        shell: Cell<&'static str>,
+        shadow: Cell<&'static str>,
         key: String,
     }
     use std::cell::Cell;
@@ -537,7 +608,10 @@ mod tests {
             } else if line == "getent passwd page" {
                 let home = self.home.get();
                 let gid = unsafe { libc::getegid() };
-                Output::success(format!("page:x:{me}:{gid}::{home}:/usr/sbin/nologin\n"))
+                let shell = self.shell.get();
+                Output::success(format!("page:x:{me}:{gid}::{home}:{shell}\n"))
+            } else if line == "getent shadow page" {
+                Output::success(format!("page:{}:20000::::::\n", self.shadow.get()))
             } else if line.starts_with("id -G ") {
                 let own = unsafe { libc::getegid() };
                 Output::success(format!("{own}{}\n", self.groups.get()))
@@ -564,10 +638,7 @@ mod tests {
             } else if words.is_some() {
                 Output::success(r#"{"ok":true,"messages":[]}"#)
             } else {
-                assert!(
-                    line.starts_with("systemctl ") || line.contains(" /usr/bin/test -r "),
-                    "{line}"
-                );
+                assert!(line.starts_with("systemctl "), "{line}");
                 Output::success("")
             };
             self.ran.borrow_mut().push((line, input));
@@ -589,6 +660,8 @@ mod tests {
                 groups: Default::default(),
                 sudo: Default::default(),
                 home: Cell::new("/var/lib/page"),
+                shell: Cell::new("/usr/sbin/nologin"),
+                shadow: Cell::new("!"),
                 key: hgl_ai_kit::hub::cred::Credential::generate(NAME)
                     .unwrap()
                     .public_key(),
@@ -604,12 +677,13 @@ mod tests {
             }
             fs::write(host.file("installer"), "installer").unwrap();
             fs::write(host.file("console"), "console 1").unwrap();
-            // The console is for Linux alone, and these tests run on every host.
-            let manifest = include_str!("../../../console/unit.toml");
-            let mut manifest: toml::Table = toml::from_str(manifest).unwrap();
-            let here = crate::client::platform();
-            manifest.insert("platforms".into(), vec![here].into());
-            fs::write(host.file("unit.toml"), manifest.to_string()).unwrap();
+            // One of this test's own: the console's is for Linux alone, and may change.
+            let manifest = format!(
+                "name = \"console\"\njob = \"Shows the fleet.\"\nplatforms = [\"{}\"]\n\
+                 provides = []\nconsumes = []\ncommands = [\"console\"]\n",
+                crate::client::platform()
+            );
+            fs::write(host.file("unit.toml"), manifest).unwrap();
             host.plan(&format!("port = 900\n{USERS}"));
             host
         }
@@ -681,7 +755,7 @@ mod tests {
         let host = Host::new();
         let steps = host.run().unwrap();
         assert_eq!(
-            steps[4..],
+            steps[5..],
             [
                 "svc: profile",
                 "svc: prepare",
@@ -789,15 +863,24 @@ mod tests {
         ] {
             refused(&|h| h.plan(&format!("port = 900\n{none}")), "names no user");
         }
-        let secret =
-            &format!("port = 900\n{USERS}[settings.sign_in.github]\nsecret_file = '~/github'\n");
         refused(
-            &|h| {
-                h.plan(secret);
-                h.refuse.set(Some("test -r /var/lib/page/github"));
-            },
-            "sign_in.github.secret_file (/var/lib/page/github)",
+            &|h| h.plan("port = 900\n[settings.sign_in]\nusers = [{ email = '' }]\n"),
+            "without an email",
         );
+        let every = |h: &Host, first: &str| {
+            fs::write(h.file("base").join(&PRIVILEGED[1..]), first).unwrap()
+        };
+        for first in ["0\n", "1\n"] {
+            refused(&|h| every(h, first), "can listen on every port");
+        }
+        // Nobody signs in as it.
+        refused(&|h| h.shell.set("/bin/bash"), "login shell \"/bin/bash\"");
+        refused(&|h| h.shell.set(""), "login shell \"\"");
+        for hash in ["", "$y$j9T$secret"] {
+            let why = "may have a usable password. Lock it: usermod --lock page";
+            refused(&|h| h.shadow.set(hash), why);
+        }
+        refused(&|h| h.refuse.set(Some("shadow page")), "usable password");
         refused(&|h| h.refuse.set(Some("install prepare")), "prepare");
         refused(
             &|h| fs::write(h.file("console"), "another").unwrap(),
@@ -813,6 +896,62 @@ mod tests {
         fs::write(host.file(HOME).join("x"), "").unwrap();
         fs::set_permissions(host.file(HOME), fs::Permissions::from_mode(0o750)).unwrap();
         assert!(host.run().unwrap_err().contains("mode 0700"));
+    }
+
+    #[test]
+    fn a_home_that_is_not_the_logins_own_is_refused_with_the_checks() {
+        let host = Host::new();
+        let home = host.file(HOME);
+        fs::create_dir(&home).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(host.run().unwrap_err().contains("mode 0700"));
+        let ran = host.ran.borrow();
+        assert!(!ran.iter().any(|(l, _)| l.contains(" install ")));
+        drop(ran);
+        // As an interrupted run leaves it.
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        host.run().unwrap();
+    }
+
+    /// Each is refused, with why, before anything changes.
+    #[test]
+    fn a_providers_secret_is_a_file_of_the_logins_own_in_its_home() {
+        let host = Host::new();
+        let home = host.file(HOME);
+        fs::create_dir(&home).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        let put = |path: &Path, mode| {
+            fs::write(path, "s3cret").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let elsewhere = host.file("base/var/lib/other");
+        put(&elsewhere, 0o600);
+        put(&home.join("open"), 0o640);
+        std::os::unix::fs::symlink(&elsewhere, home.join("link")).unwrap();
+        put(&home.join("own"), 0o600);
+        let go = |path: &str| {
+            host.plan(&format!(
+                "port = 900\n{USERS}[settings.sign_in.github]\nsecret_file = '{path}'\n"
+            ));
+            host.run()
+        };
+        for (path, why) in [
+            ("/var/lib/other", "not in /var/lib/page"),
+            ("/var/lib/page/../other", "not in /var/lib/page"),
+            ("other", "not in /var/lib/page"),
+            ("~/none", "not there"),
+            ("~/link", "by a link"),
+            ("~/open", "mode 0600"),
+        ] {
+            let said = go(path).unwrap_err();
+            assert!(
+                said.contains("sign_in.github.secret_file") && said.contains(why),
+                "{path}: {said}"
+            );
+            assert!(!said.contains("s3cret") && !host.file(KEPT).exists());
+        }
+        go("~/own").unwrap();
+        go("/var/lib/page/own").unwrap();
     }
 
     #[test]

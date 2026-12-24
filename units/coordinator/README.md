@@ -64,8 +64,10 @@ it ends. It waits if the seat document of one of its workers has an open
 while no worker of the task runs a turn, waits for a build, a test run or a
 helper, or is about to be bound. The end of the turn that leaves it so offers the
 room to the tasks that wait. So does a question that comes while the task is
-idle: the watcher publishes one `owner-question-asked` decision for each question
-and each task with a worker that it holds. The task keeps its worker, that worker's
+idle: the watcher publishes an `owner-question-asked` decision for each hold of a
+task with a worker, also for one that began with another event, such as a pull
+request that became the task's. A question that is taken out of the text and named
+again is a new hold. The task keeps its worker, that worker's
 place on the account and its pull request's place in the repository cap. The
 bridge starts the turn of the answer at once, without asking the coordinator. The
 task then counts again, so more tasks than N can be in hand for a time, and no
@@ -96,7 +98,7 @@ still told of a worker that stands still. What came meanwhile is kept, and count
 after the answer.
 
 `doc.coordinator.held` lists the tasks that are held. The watcher follows it, the
-questions and the texts that name one, and publishes an `owner-question-over`
+questions and the texts of the issues, and publishes an `owner-question-over`
 decision when a question of a task is over. The coordinator then looks again. If
 none is left, work in hand goes on, and a task that has yet to start is offered
 room with the others, in the usual order.

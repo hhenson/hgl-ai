@@ -386,12 +386,17 @@ impl Row {
     }
 
     /// The control seat that works the task itself: its topic wrote the change,
-    /// and no implementor is bound or about to be.
+    /// and no implementor is bound or about to be. It stays that seat's while its
+    /// pull request is closed and the issue is not.
     fn control(&self, s: &Snapshot) -> Option<String> {
         if s.bindings(&self.task.worker("impl")).next().is_some() {
             return None;
         }
-        self.review.writers.control(&self.review.visit()?.head)
+        // A push alone, with no pull request yet, does not claim the task.
+        self.review.numbers().next()?;
+        let now = self.review.visit();
+        let head = now.as_ref().map(|v| v.head.as_str());
+        self.review.writers.control(head)
     }
 
     /// Whether an earlier lifetime of the task ended before this one.
@@ -729,6 +734,51 @@ pub(crate) async fn places(hub: &dyn Hub) -> Result<Snapshot> {
         s.tasks.insert(task, row.work);
     }
     Ok(s)
+}
+
+/// Read a record of the coordinator beside the steps that write it. A write can
+/// collect the parts of the revision that is read here: then read the next one.
+async fn beside<T: serde::de::DeserializeOwned>(hub: &dyn Hub, key: &str) -> Result<Option<T>> {
+    loop {
+        let Some(doc) = hub.doc_get(key).await? else {
+            return Ok(None);
+        };
+        match crate::evidence::decode(hub, doc.value).await {
+            Ok(record) => return Ok(Some(record)),
+            Err(e) => {
+                let now = hub.doc_get(key).await?;
+                if now.is_none_or(|now| now.revision == doc.revision) {
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
+/// Those of these open questions that hold each of these tasks, by every pull
+/// request that the coordinator knows of it. This only reads.
+pub(crate) async fn holding(
+    hub: &dyn Hub,
+    open: &[Value],
+    tasks: BTreeSet<Task>,
+) -> Result<Vec<(Task, Vec<crate::question::Question>)>> {
+    let mut found = Vec::new();
+    if tasks.is_empty() {
+        return Ok(found);
+    }
+    let pool = beside::<Journal>(hub, KEY).await?.map(|j| j.row);
+    for task in tasks {
+        let questions = match &pool {
+            Some(row) if row.task == task => row.asks_of(hub, open).await?,
+            _ => {
+                let saved = beside::<Archive>(hub, &Row::key(&task)).await?;
+                let row = saved.map_or_else(|| Row::new(&task), |saved| saved.row);
+                row.asks_of(hub, open).await?
+            }
+        };
+        found.push((task, questions));
+    }
+    Ok(found)
 }
 
 /// A bridge gave no answer to a bind, or to its void. The outcome is not known,

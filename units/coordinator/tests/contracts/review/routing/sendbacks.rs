@@ -346,20 +346,37 @@ async fn a_control_seats_own_task_counts_with_its_reviewer_and_gets_no_implement
     .await;
     play(&ctx, &queued(&p, 10, 77).await).await;
     assert_eq!(assigned(&p), [66]);
-    let parks = decisions(&p, "park");
-    let why = parks.last().unwrap().body["reason"].as_str().unwrap();
-    assert!(
-        why.contains("tasks in hand: 2 of 2 (demo#12, demo#66)"),
-        "{why}"
-    );
+    let counted = || {
+        let parks = decisions(&p, "park");
+        let why = parks.last().unwrap().body["reason"].as_str().unwrap();
+        assert!(
+            why.contains("tasks in hand: 2 of 2 (demo#12, demo#66)"),
+            "{why}"
+        );
+    };
+    let refused = async |id: &str| {
+        let assign = super::ask_again::step(id, |b| {
+            b["item"] = json!({"repo":"demo","issue":12});
+            b["value"] = json!({"step":"assign"});
+        });
+        let outcome = super::ask_again::take(&service(), &ctx, &assign).await;
+        let why = crate::step::refusal(outcome);
+        assert!(why.contains("control seat designer works"), "{why}");
+    };
+    counted();
+    refused("ov-1").await;
 
-    let assign = super::ask_again::step("ov-1", |b| {
-        b["item"] = json!({"repo":"demo","issue":12});
-        b["value"] = json!({"step":"assign"});
-    });
-    let outcome = super::ask_again::take(&service(), &ctx, &assign).await;
-    let why = crate::step::refusal(outcome);
-    assert!(why.contains("control seat designer works"), "{why}");
+    // The task goes on without its pull request, and its reviewer stays bound.
+    let binds = all(&p, "req.bridge.bind");
+    let bound = binds.iter().find(|b| b.body["worker"]["issue"] == 12);
+    bridge_wrote(&p, bound.unwrap()).await;
+    let mut close = pr(11, "opened", HEAD, None);
+    close.body = json!({"kind":"pull-request-closed","closed_at":"2026-12-20T09:00:00Z"});
+    play(&ctx, &close).await;
+    play(&ctx, &queued(&p, 12, 88).await).await;
+    assert_eq!(assigned(&p), [66]);
+    counted();
+    refused("ov-2").await;
     let mut binds = all(&p, "req.bridge.bind");
     binds.retain(|b| b.body["worker"]["issue"] == 12);
     assert_eq!(binds.len(), 1);
