@@ -95,7 +95,8 @@ is under [Past a stall](#past-a-stall).
 For `run`, `again` and `log`, the request deadline stops both in-flight
 reads and retries. A `run` or `again` whose submission was saved in time
 keeps its answer when it is delivered again after the deadline: the same
-run, and no second one. Without a saved submission it is refused as late.
+run, and no second one. Without a saved submission it is refused as late, and
+an expiry marker then shuts out a write that is still on its way.
 Before queuing work, `run` and `again` save the submission with the request
 ID in a private hub document. After a lost acknowledgement, an empty
 read can race a delayed write. At expiry the tester tries to write an
@@ -151,6 +152,7 @@ is worked out beside the program, so a run that ends at once can lack it.
 
 Progress is sent beside the run, in order and under fixed IDs. While the
 program runs, an event the hub did not take is retried on the hub clock.
+A suite that ends without a start is counted out of `suites_left` too.
 At the program's end each one left gets one attempt, all of them within
 `progress_wait_seconds`, and is then dropped. None of this can change the
 outcome or stop the program.
@@ -223,7 +225,12 @@ an otherwise passing attempt inconclusive. If the joined output of a repeated
 step cannot be saved, its row names no log and its ranges into it are 0-0. The same applies to JUnit
 and Catch2 when a matching XML report is missing during collection,
 unreadable or truncated. A flaky pass requires complete evidence from
-both attempts and a fresh pass for each failed XML case. Matching uses
+both attempts and a fresh pass for each failed XML case. A report that
+an attempt finds in its workspace, from the pack or a prerequisite, and
+does not write again judges no attempt. One that could not be read before
+the attempt makes its evidence incomplete, unless the attempt replaces it. A step gets the changes of its
+prerequisites in this run: one that `--steps` leaves out hands nothing on,
+not even from the steps that it needs. Matching uses
 suite, class and case names with XML attribute whitespace normalized
 before character references are decoded. Anonymous `<testsuites>`
 wrappers leave the suite identity unchanged. Each failed case needs a
@@ -257,6 +264,7 @@ needs its own matching close.
 The host keeps the full report inventory and streams individual entries
 from a separate index when status exceeds 4 MiB. Shared diagnostics use
 a short reference for report paths that would be clipped or redacted.
+No shared text names the tester's root, and a reason names no path of the host.
 Pass the published source unchanged to `hgl-ai test log --step`.
 
 ## In a seat's turn
@@ -270,7 +278,8 @@ A worker reads the logs of its own task alone (hgl-ai#4334): the run that it nam
 of its task. A reused result is read under the ID of the task's own run. An artifact,
 release, nightly or rehearsal run is of no task. A control seat, a topic and the operator
 read any log. A `log` for a step that has none is refused with the names of the steps that
-have one. `hgl-ai test --help` prints the commands and reads no settings.
+have one. Once a task is closed, a log that is removed already is answered as gone with
+its task, also while other files of the run are left. `hgl-ai test --help` prints the commands and reads no settings.
 
 ## A tester on each host
 
@@ -305,7 +314,9 @@ does not name is unknown there: that host would end its artifacts as not run.
   not pass an override on. One sent without a host can reach another tester,
   which refuses it and changes nothing of the run, unless that one is gone
   ([Past a stall](#past-a-stall)).
-- The builder finds an artifact's owner itself, so reads name no host.
+- Each read of an artifact names the host that did the build's work, also for a
+  build that reuses another's (hgl-ai#4855). So no builder passes it on, and the
+  hub keeps no `request-host` document for it.
 
 A tester that is down keeps the runs that it owns until it starts again, and
 no other takes them over by itself. A request passed to it gets no answer until then.
@@ -443,7 +454,9 @@ A step cannot use rootless Podman or map users: `newuidmap` gains no privilege
 in cap's profile. Such a test stays out of `tests.toml` and belongs in the
 integration tier, `sh ci/v3-gate.sh --integration` from a checkout (hgl-ai#3921).
 A step that needs `sdk:NAME` may read that SDK's directory from `[tester.sdk]` and
-not write it: the tester passes the directory to cap as `--readable`. `HGL_SDK_<NAME>`
+not write it: the tester passes the directory to cap as `--readable`. A path there that is
+not absolute, or whose directory holds the tester's `root`, is refused: the step is not run,
+with that reason. `HGL_SDK_<NAME>`
 is set for every configured SDK. A step is not given one that it does not need, and can
 read it only where cap lets every step read, as below `/usr`.
 Packed runs use a directory per run under the tester root. Task runs
@@ -453,6 +466,9 @@ records paths. An applied close or landing drains the runs and removes
 their directories and index entries, and the task directory once it is empty.
 A run that began after the task was given out again keeps its output
 (hgl-ai#4642). The hub keeps the results.
+Of the runs outside a task the last 100 that passed keep their logs. One that ages out
+is renamed to `RUN.pruned` first, so that the next prune can finish a removal that a
+stop cut short. A start removes the lock files that no process holds.
 
 On upgrade, keep the `tree` executable setting until all tasks with old
 runs have closed or landed. Recovery retries a busy place lock and

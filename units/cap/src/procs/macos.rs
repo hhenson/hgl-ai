@@ -30,6 +30,11 @@ pub struct StepTree {
 
 pub(crate) const MAX_INCOMPLETE: usize = 8;
 
+/// How long the counts after the leader's exit may stay incomplete. Forks in other
+/// builds can spoil eight in a row within half a second (hgl-ai#4807). It outlasts the
+/// default TERM grace, so leftovers that churn are killed and counted again first.
+pub(crate) const EXIT_LIMIT: Duration = Duration::from_secs(15);
+
 /// While the leader handles an interrupt or hangup, preserve that signal.
 /// After its exit, or once TERM was requested, drain new workers on each sweep.
 #[derive(Default)]
@@ -83,13 +88,15 @@ pub struct IncompleteCensus {
     run: u32,
     /// The last complete count, from the step's start; at first the start itself.
     complete_at: Duration,
+    /// The first count after the leader's exit.
+    exited_at: Option<Duration>,
     stopping: bool,
     /// The limit that a running step reached.
     limit: Option<Duration>,
 }
 
-/// The figures for the census of a running step, read again at each count. A stop
-/// keeps its own strict ones.
+/// The figures for the census of a running step, read again at each count. A stop and
+/// the leader's exit have their own.
 #[derive(Clone, Copy, Debug)]
 pub struct CensusFigures {
     /// The longest time without a complete count; `None` never stops the step for it.
@@ -134,7 +141,9 @@ impl IncompleteCensus {
 
     /// While the leader runs, an incomplete count is a lower bound that the memory
     /// cap still applies to: only `figures.limit` without a complete one loses the census
-    /// (hgl-ai#3182). A stop, or the leader's exit, starts its own strict count.
+    /// (hgl-ai#3182). A stop, or the leader's exit, starts its own strict count of
+    /// [`MAX_INCOMPLETE`]. After the exit that count must also have lasted for
+    /// `figures.limit`, if there is one, since the exit or the last complete count.
     pub(crate) fn observe(
         &mut self,
         sample: &Sample,
@@ -148,9 +157,13 @@ impl IncompleteCensus {
         if kill_overdue && (leader_live || !sample.members.is_empty()) {
             return Err(io::Error::other("step profile did not drain after KILL"));
         }
+        if !leader_live {
+            self.exited_at.get_or_insert(now);
+        }
         let Some(gap) = sample.gap else {
             *self = Self {
                 complete_at: now,
+                exited_at: self.exited_at,
                 ..Self::default()
             };
             return Ok(None);
@@ -159,6 +172,7 @@ impl IncompleteCensus {
             *self = Self {
                 stopping,
                 complete_at: self.complete_at,
+                exited_at: self.exited_at,
                 ..Self::default()
             };
         }
@@ -168,7 +182,11 @@ impl IncompleteCensus {
         self.gaps.push(gap);
         self.run = self.run.saturating_add(1);
         let lost = if stopping {
-            self.gaps.len() == MAX_INCOMPLETE
+            let since = self.exited_at.map(|at| at.max(self.complete_at));
+            let waited = since
+                .zip(figures.limit)
+                .is_none_or(|(since, limit)| now.saturating_sub(since) >= limit);
+            self.gaps.len() == MAX_INCOMPLETE && waited
         } else {
             let blind = now.saturating_sub(self.complete_at);
             self.limit = figures.limit.filter(|t| blind >= *t);
@@ -672,7 +690,9 @@ mod tests {
         #[test]
         fn cleanup_gaps_preserve_established_memory_and_time_limits() {
             for timeout in [false, true] {
-                let (_dir, child) = child_with_missing_marker(&std::process::Command::new("cat"));
+                let (_dir, mut child) =
+                    child_with_missing_marker(&std::process::Command::new("cat"));
+                child.exit_limit = Duration::ZERO;
                 let mut first = true;
                 let paused = std::cell::Cell::new(false);
                 let mut removals = 0;
@@ -792,9 +812,9 @@ mod tests {
             assert!(error.get_ref().unwrap().is::<IncompleteCensus>());
         }
 
-        #[test]
-        fn a_limit_first_seen_after_the_exit_does_not_replace_the_lost_census() {
-            let (_dir, mut child) = child_with_missing_marker(&std::process::Command::new("cat"));
+        /// A leader that has exited with 0 and is not reaped.
+        fn exited_child() -> (tempfile::TempDir, crate::CapChild) {
+            let (dir, mut child) = child_with_missing_marker(&std::process::Command::new("cat"));
             drop(child.take_stdin());
             let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
             // SAFETY: waitid writes only to `info`; WNOWAIT leaves the child to reap.
@@ -807,6 +827,99 @@ mod tests {
                 )
             };
             assert_eq!(rc, 0);
+            (dir, child)
+        }
+
+        #[test]
+        fn a_finished_step_outlasts_more_than_eight_incomplete_counts() {
+            let (_dir, child) = exited_child();
+            let churn = MAX_INCOMPLETE + 4;
+            let counts = std::cell::Cell::new(0);
+            let mut lost = false;
+            let (out, _) = child
+                .supervise_profile(
+                    None,
+                    |_| false,
+                    |_, _| {
+                        counts.set(counts.get() + 1);
+                        if counts.get() > churn {
+                            Sample::new()
+                        } else {
+                            gap(Gap::Unpinned)
+                        }
+                    },
+                    || NO_LIMIT,
+                    Some(&mut |_| lost = true),
+                    || {
+                        // Only the complete, empty count releases the reservation.
+                        assert_eq!(counts.get(), churn + 1);
+                        true
+                    },
+                )
+                .unwrap();
+            assert_eq!(out.status, 0);
+            assert!(!out.limit_reached() && !out.stopped && !out.killed && !lost);
+        }
+
+        /// As the builder waits: a loss pauses admission, and supervision goes on.
+        #[test]
+        fn a_finished_step_lost_after_its_exit_keeps_its_reservation_until_proved_empty() {
+            let (_dir, mut child) = exited_child();
+            child.exit_limit = Duration::ZERO;
+            let churn = 2 * MAX_INCOMPLETE + 2;
+            let counts = std::cell::Cell::new(0);
+            let mut paused_at = Vec::new();
+            let mut retired = 0;
+            let error = child
+                .supervise_profile(
+                    None,
+                    |_| false,
+                    |_, _| {
+                        counts.set(counts.get() + 1);
+                        if counts.get() > churn {
+                            Sample::new()
+                        } else {
+                            gap(Gap::Unpinned)
+                        }
+                    },
+                    || NO_LIMIT,
+                    Some(&mut |_| paused_at.push(counts.get())),
+                    || {
+                        // Neither the loss nor the gaps after it release the reservation.
+                        assert_eq!(counts.get(), churn + 1);
+                        retired += 1;
+                        true
+                    },
+                )
+                .unwrap_err();
+            assert!(error.get_ref().unwrap().is::<IncompleteCensus>());
+            // The first loss pauses admission, and eight more gaps repeat the pause.
+            assert_eq!(paused_at, [MAX_INCOMPLETE, 2 * MAX_INCOMPLETE]);
+            assert_eq!(retired, 1);
+        }
+
+        /// As the `cap` command waits, which has no reservation: the loss is its result.
+        #[test]
+        fn the_cap_command_refuses_a_finished_step_that_is_never_proved_empty() {
+            let (_dir, mut child) = exited_child();
+            child.exit_limit = Duration::ZERO;
+            let error = child
+                .supervise_profile(
+                    None,
+                    |_| false,
+                    |_, _| gap(Gap::Unpinned),
+                    || NO_LIMIT,
+                    None,
+                    || panic!("retired without a complete, empty count"),
+                )
+                .unwrap_err();
+            assert!(error.get_ref().unwrap().is::<IncompleteCensus>());
+        }
+
+        #[test]
+        fn a_limit_first_seen_after_the_exit_does_not_replace_the_lost_census() {
+            let (_dir, mut child) = exited_child();
+            child.exit_limit = Duration::ZERO;
             let mut counts = 0;
             let error = child
                 .supervise_profile(
@@ -1101,7 +1214,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_or_an_exited_leader_loses_the_census_after_eight_gaps_of_its_own() {
+    fn a_stop_or_an_exit_without_a_limit_loses_the_census_after_eight_gaps_of_its_own() {
         let missing = gap(Gap::Unpinned);
         for leader_live in [true, false] {
             let mut census = IncompleteCensus::default();
@@ -1126,6 +1239,44 @@ mod tests {
             }
             assert!(see(true).is_some());
         }
+    }
+
+    #[test]
+    fn after_the_exit_the_gaps_must_also_last_for_the_limit() {
+        let figures = CensusFigures {
+            limit: Some(EXIT_LIMIT),
+            retries: 0,
+        };
+        let missing = gap(Gap::Unpinned);
+        let ms = Duration::from_millis;
+        let exit = Duration::from_secs(5000);
+        let mut census = IncompleteCensus::default();
+        let mut see = |sample: &Sample, leader_live, at| {
+            let lost = census.observe(sample, false, leader_live, true, at, figures);
+            lost.unwrap()
+        };
+        // Gaps of a stop before the exit do not use up the time after it.
+        for _ in 1..MAX_INCOMPLETE {
+            assert!(see(&missing, true, exit - ms(50)).is_none());
+        }
+        for n in 0..100 {
+            assert!(see(&missing, false, exit + ms(50 * n)).is_none());
+        }
+        // A complete count that still shows a tree starts the time again.
+        let complete = exit + EXIT_LIMIT - ms(1);
+        assert!(see(&Sample::new(), false, complete).is_none());
+        for _ in 0..MAX_INCOMPLETE {
+            assert!(see(&missing, false, complete + EXIT_LIMIT - ms(1)).is_none());
+        }
+        let lost = see(&missing, false, complete + EXIT_LIMIT).unwrap();
+        // It is not the running step's limit.
+        assert!(!lost.limited());
+        // One slow count is not enough, however late it comes.
+        assert!(see(&Sample::new(), false, exit * 2).is_none());
+        for _ in 1..MAX_INCOMPLETE {
+            assert!(see(&missing, false, exit * 3).is_none());
+        }
+        assert!(see(&missing, false, exit * 3).is_some());
     }
 
     #[test]

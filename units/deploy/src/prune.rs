@@ -737,6 +737,26 @@ impl Plan {
         for (id, reason) in ended {
             self.close(&id, &reason, &at);
         }
+        // One that has yet to set the target is too late if another version
+        // landed since it was taken.
+        let late: Vec<_> = self
+            .asks
+            .iter()
+            .filter(|(_, r)| r.signed.is_none() && r.force.is_none() && r.set_at.is_none())
+            .filter_map(|(id, r)| {
+                self.wanted.get(&r.unit).filter(|now| **now != r.version)?;
+                let places = self.places.as_ref()?;
+                let found = places.found.get(&r.unit);
+                let own = |version: &String| found.is_none_or(|found| !found.contains(version));
+                let landings = self.landings_to(&r.unit, u64::MAX);
+                let (last, place) = landings.into_iter().find(|(version, _)| own(version))?;
+                (*last != r.version && place > r.taken_at?)
+                    .then(|| (id.clone(), format!("{last} landed later")))
+            })
+            .collect();
+        for (id, reason) in late {
+            self.end(&id, &reason, &at);
+        }
         // The roll of a request stands until a later landing or roll. Its
         // place stays, as that landing can turn out to be an earlier one.
         let replaced: Vec<_> = self

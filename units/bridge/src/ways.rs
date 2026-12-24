@@ -212,6 +212,22 @@ impl Found {
     }
 }
 
+/// Why a closure whose close has begun is not dropped: the seat's waits are over by
+/// it, and its topic may be. That holds while no bridge serves the seat too, as the
+/// next one goes on with the close.
+fn closes(found: &Found) -> Option<String> {
+    let doc = found.read()?;
+    if !topics::close_begun(&doc.value) || doc.value.get("end").is_some() {
+        return None;
+    }
+    let (id, at) = (&found.id, doc.revision.0);
+    Some(format!(
+        "the close of its task has begun with {id}, so it is not dropped any more. The \
+         bridge that serves its seat, now or next, ends it: \
+         `hgl-ai bridge override deliver {id} --at {at}` takes it past a hold or a login"
+    ))
+}
+
 pub(super) struct Ways {
     bus: Bus,
     tree: Box<dyn Adaptor>,
@@ -281,6 +297,11 @@ impl Ways {
                 && row(&doc.value, request).is_some()
             {
                 return self.written(req, ov, &found).await;
+            }
+            if ov.way == DROP
+                && let Some(why) = closes(&found)
+            {
+                return refused(why);
             }
             if let Some(why) = self.stands_off(&found, ov) {
                 return refused(why);
@@ -659,7 +680,7 @@ impl Ways {
             let record = self.bus.bound.open(name);
             let mut record = record.lock().await;
             loop {
-                record.reload(&self.bus).await?;
+                seat::read(&self.bus, &mut record).await?;
                 match release(&self.bus, &key, &record.value, msg).await? {
                     Release::Nothing => return Ok(true),
                     Release::Later => return Ok(false),
@@ -679,6 +700,7 @@ impl Ways {
         let Some(doc) = self.bus.hub.doc_get(&key).await? else {
             return Ok(true);
         };
+        seat::check(&self.bus, name, Some(doc.revision), &doc.value)?;
         let (next, found) = match release(&self.bus, &key, &doc.value, msg).await? {
             Release::Nothing => return Ok(true),
             Release::Later => return Ok(false),

@@ -246,7 +246,8 @@ impl Trees {
                     self.check_worker_input(&p, &p.file(task)?)?;
                 }
                 let made = self.worker(&p, task, &ask, request, delivery)?;
-                self.fill_place(&p, Fill::Worker)?;
+                // Only a turn can repair what it finds.
+                self.fill_place(&p, if non_turn { Fill::Copy } else { Fill::Worker })?;
                 result["reused"] = made.reused.into();
                 if non_turn {
                     self.check_worker_input(&p, &made.file)?;
@@ -275,7 +276,9 @@ impl Trees {
     fn fill_place(&self, place: &Place, how: Fill) -> Result<()> {
         let _guard = self.lock_clone(&place.repo)?;
         self.verify_checkout(&place.dir, &place.repo)?;
-        self.fill_submodules(&place.dir.join("src"), how)
+        let src = place.dir.join("src");
+        self.guard_stash(&self.layout.clone_dir(&place.repo)?, &src)?;
+        self.fill_submodules(&src, how)
     }
 
     /// Before anything moves the checkout: its paths are still those of the stopped fill.
@@ -319,7 +322,7 @@ impl Trees {
             let head = self.clean_head(&place.dir, &place.repo)?;
             let src = place.dir.join("src");
             let (_, tips) = self.pushed_heads(&src, &place.repo, "")?;
-            if !self.partial_pushed(&src, &head, &tips)? {
+            if !self.partial_pushed(&src, &place.repo, &head, &tips)? {
                 return Err(TreeError::BranchBlocked(
                     "unpushed HEAD in partial tree".into(),
                 ));
@@ -330,9 +333,38 @@ impl Trees {
     }
 
     /// A stop after a detached merge may leave no task.json to vouch for
-    /// its start. Require both advertised parents and reproduce the tree.
-    pub(crate) fn partial_pushed(&self, src: &Path, head: &str, tips: &[String]) -> Result<bool> {
-        Ok(self.is_pushed(src, head, tips)? || self.exact_merge(src, head, None, tips)?)
+    /// its start. Require both parents on the forge and reproduce the tree. A stop before
+    /// the merge leaves the base itself, which perhaps no branch holds.
+    pub(crate) fn partial_pushed(
+        &self,
+        src: &Path,
+        repo: &str,
+        head: &str,
+        tips: &[String],
+    ) -> Result<bool> {
+        Ok(self.is_pushed(src, head, tips)?
+            || self.exact_merge(src, repo, head, None, tips)?
+            || self.serves(src, repo, head)?)
+    }
+
+    /// Whether the forge of `repo` hands over `commit` by its id, on a branch or not.
+    fn serves(&self, src: &Path, repo: &str, commit: &str) -> Result<bool> {
+        let dir = src.parent().ok_or_else(|| invalid("missing checkout"))?;
+        self.served(dir, &self.remote.clone_url_for(repo), &[commit.to_owned()])
+    }
+
+    /// Bring a merge base that no branch holds into the clone, if the forge serves it. The
+    /// clone's own copy proves nothing.
+    fn take_served_base(&self, clone: &Path, dir: &Path, repo: &str, base: &str) -> Result<()> {
+        mkdir(&dir.join("tmp"))?;
+        if !self.serves(&dir.join("src"), repo, base)? {
+            return Err(TreeError::BranchBlocked(
+                "requested base is not on the forge".into(),
+            ));
+        }
+        let url = self.remote.clone_url_for(repo);
+        self.fetch_commits(clone, &url, &[base.to_owned()])
+            .map_err(|_| TreeError::BranchBlocked("could not fetch the requested base".into()))
     }
 
     /// With a task record, a merge must also join the commits it names, in
@@ -349,17 +381,23 @@ impl Trees {
         }
         match (&file.main, &file.head) {
             (Some(base), Some(topic)) if file.review && head == file.start && base != topic => {
-                self.exact_merge(src, head, Some((base, topic)), tips)
+                if head == base {
+                    // The base already had the topic, so there was nothing to merge.
+                    return self.serves(src, &file.repo, base);
+                }
+                self.exact_merge(src, &file.repo, head, Some((base, topic)), tips)
             }
             _ => Ok(false),
         }
     }
 
-    /// Whether `head` is the unchanged merge that `add_review` makes of two
-    /// pushed parents: those `named`, or else the ones `head` itself has.
+    /// Whether `head` is the unchanged merge that `add_review` makes of a pushed
+    /// topic and a base that is pushed or that the forge serves by its id: those
+    /// `named`, or else the parents that `head` itself has.
     fn exact_merge(
         &self,
         src: &Path,
+        repo: &str,
         head: &str,
         named: Option<(&str, &str)>,
         tips: &[String],
@@ -385,7 +423,6 @@ impl Trees {
             || check_head(base).is_err()
             || check_head(topic).is_err()
             || *subject != format!("Review merge of {} onto {}", &topic[..12], &base[..12])
-            || !self.is_pushed(src, base, tips)?
             || !self.is_pushed(src, topic, tips)?
         {
             return Ok(false);
@@ -400,7 +437,9 @@ impl Trees {
                 topic,
             ],
         )?;
-        Ok(merged.ok && merged.stdout.trim() == *tree)
+        Ok(merged.ok
+            && merged.stdout.trim() == *tree
+            && (self.is_pushed(src, base, tips)? || self.serves(src, repo, base)?))
     }
 
     fn branch_for(
@@ -592,16 +631,24 @@ impl Trees {
             let at = ask.at.as_ref().ok_or_else(|| invalid("missing head"))?;
             (at, at)
         };
+        let dir = &p.dir;
         let replay = ask.merge.is_some() && matches!(p.suffix, Some("test" | "debug"));
         let (main, tips) =
             self.pushed_heads(&clone, &task.repo, if replay { "main" } else { "" })?;
         self.prove_pushed(&clone, head, &tips, "requested head is not pushed")?;
         if replay {
             self.prove_pushed(&clone, base, &[main], "gate replay base is not on main")?;
-        } else if base != head {
-            self.prove_pushed(&clone, base, &tips, "requested base is not pushed")?;
+        } else if base != head
+            // Every tip is in the clone now, and so is what a branch holds.
+            && !(self.has_commit(&clone, base)? && self.is_pushed(&clone, base, &tips)?)
+        {
+            let taken = self.take_served_base(&clone, dir, &task.repo, base);
+            if !reused {
+                // Only the scratch of the question: a refusal leaves no tree.
+                let _ = self.remove_dir(dir);
+            }
+            taken?;
         }
-        let dir = &p.dir;
         let old = if reused {
             let f = p.file(task)?;
             if p.suffix.is_none() && f.branch.is_some() {
@@ -620,9 +667,7 @@ impl Trees {
                 self.git
                     .run(&dir.join("src"), ["reset", "--hard", "HEAD"])?;
                 self.git.run(&dir.join("src"), ["clean", "-ffdx"])?;
-                for next in [base, head] {
-                    self.vacate_submodules(&dir.join("src"), next, Fill::Gate)?;
-                }
+                self.vacating(&dir.join("src"), &[base, head], Fill::Gate, || Ok(()))?;
             } else {
                 self.safe_to_move(dir, &f, &tips)?;
             }
@@ -706,11 +751,8 @@ impl Trees {
         let src = p.dir.join("src");
         if reused {
             self.clean_head(&p.dir, &p.repo)?;
-            self.vacate_submodules(&src, start, Fill::Copy)?;
-            self.git.run(
-                &src,
-                ["checkout", "--no-overwrite-ignore", "--detach", start],
-            )?;
+            let args = ["checkout", "--no-overwrite-ignore", "--detach", start];
+            self.vacating(&src, &[start], Fill::Copy, || self.git.run(&src, args))?;
         } else {
             for sub in ["build", "tmp"] {
                 mkdir(&p.dir.join(sub))?

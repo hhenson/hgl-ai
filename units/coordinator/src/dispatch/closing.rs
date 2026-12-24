@@ -375,6 +375,7 @@ impl Row {
             }
         }
         next.review.issue_state = self.review.issue_state;
+        next.landed_answers = std::mem::take(&mut self.landed_answers);
         next.closing.retired = std::mem::take(&mut self.closing.retired);
         next.closing.merged = std::mem::take(&mut self.closing.merged);
         let landing = self.closing.end.as_ref().and_then(|e| e.landing.as_ref());

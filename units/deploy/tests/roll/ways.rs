@@ -177,6 +177,24 @@ async fn an_install_that_does_not_end_can_be_ended() {
     running.stop().await.unwrap();
 }
 
+/// Its time follows the setting for one call of the helper.
+#[tokio::test(start_paused = true)]
+async fn an_install_may_take_twice_the_time_of_one_call_of_the_helper() {
+    let (f, running) = memory().await;
+    let (p, mut local) = interrupted(&f).await;
+    limits::write_limits(&f, "helper_seconds = 300");
+    local.busy = true;
+    f.apply(&p, &local).await.unwrap();
+    assert_eq!(builder(&f).await["state"], "installing");
+    let clock = &f.memory.as_ref().unwrap().1;
+    clock.advance(chrono::Duration::seconds(600));
+    f.apply(&p, &local).await.unwrap();
+    let r = builder(&f).await;
+    assert_eq!(r["state"], "broken");
+    assert_eq!(r["reason"], "the install does not end");
+    running.stop().await.unwrap();
+}
+
 async fn lose_the_flight(f: &Fleet) {
     let h = f.hub("deploy");
     let (mut set, rev) = Plan::load(h).await.unwrap();

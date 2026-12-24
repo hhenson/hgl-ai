@@ -1,11 +1,21 @@
 //! Progress that cannot be published leaves the run's outcome alone.
 use super::*;
+use tokio::{io::AsyncReadExt, net::unix::pipe};
 
 const PROGRESS: &str = "evt.tester.progress";
 const CHECK: &str = "artifacts/pack/tests/check";
 
 fn ids(p: &Player) -> Vec<String> {
     events(p, PROGRESS).into_iter().map(|m| m.env.id).collect()
+}
+
+fn suites_left(p: &Player) -> Vec<u64> {
+    let left = |m: &Message| {
+        let fields = m.body["fields"].as_array().unwrap();
+        let left = fields.iter().find(|f| f["name"] == "suites_left").unwrap();
+        left["value"].as_u64().unwrap()
+    };
+    events(p, PROGRESS).iter().map(left).collect()
 }
 
 /// The ids that a run's progress has, in order and without a gap.
@@ -77,16 +87,50 @@ async fn an_end_still_stops_a_run_whose_progress_is_not_published() {
     let e = Examples::new();
     let mut p = Player::new(&e.roots()).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    // A line that never comes. The pipe is inside the step's own workspace.
-    let wait = b"#!/bin/sh\nmkfifo never && read line <never\n".to_vec();
-    let (built, server) = pack_with(&p, BTreeMap::from([(CHECK.to_owned(), wait)])).await;
+    let pipes = tempfile::tempdir().unwrap();
+    let pipe = |name: &str| {
+        let at = pipes.path().join(name);
+        let path = std::ffi::CString::new(at.to_str().unwrap()).unwrap();
+        // SAFETY: a valid path that ends in NUL.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        // Open at both ends, so that neither side waits for the other to open.
+        let end = pipe::OpenOptions::new().open_receiver(&at).unwrap();
+        let other = std::fs::OpenOptions::new().write(true).open(&at).unwrap();
+        (end, other, at)
+    };
+    // The program has `held` open for as long as it runs. No line comes on `never`,
+    // and a test that fails closes it, which ends a program that is left.
+    let (mut held, held_here, held_at) = pipe("held");
+    let (_never, _never_here, never_at) = pipe("never");
+    let wait = format!(
+        "#!/bin/sh\nexec 3>'{}' 4<'{}'\necho >&3\nread line <&4\n",
+        held_at.display(),
+        never_at.display()
+    );
+    let own = BTreeMap::from([(CHECK.to_owned(), wait.into_bytes())]);
+    let (built, server) = pack_with(&p, own).await;
     for _ in 0..50 {
         p.hub.cut(PROGRESS, 0);
     }
     let hub = cut::Cut::new(p.connect("tester"));
-    let (w, mut service) = start_on(hub.clone(), &e, dir.path()).await;
+    let mut lane = lane(dir.path());
+    // The step may open the pipes, also under the real cap.
+    lane.launcher.marks.push(pipes.path().into());
+    let w = Worker::new(lane);
+    w.start(hub.clone()).await.unwrap();
+    let mut service = serve(hub.clone(), &e, &w).await;
     deliver_build(&mut p, &mut service, &built).await;
-    hub.publish_failed.notified().await;
+    let started = async {
+        hub.publish_failed.notified().await;
+        held.read_exact(&mut [0]).await.unwrap();
+    };
+    tokio::select! {
+        biased;
+        _ = started => {}
+        _ = w.drained() => panic!("{:?}", events(&p, "evt.tester.not_run")),
+    }
+    // From here on only the step has it open to write.
+    drop(held_here);
     let id = "20261219-101502-3cb902";
     let mut end = fixture(&p, "override.tester.v2", "end.json");
     end["body"]["item"]["id"] = id.into();
@@ -98,6 +142,12 @@ async fn an_end_still_stops_a_run_whose_progress_is_not_published() {
     assert_eq!(ended[0].body["reason"], "ended");
     assert_eq!(ended[0].body["not_run_cause"], "ended");
     assert!(events(&p, "evt.tester.verdict").is_empty());
+    // hgl-ai#3739: the pipe has its end once no process of the step is left.
+    let mut rest = Vec::new();
+    let left = held.read_to_end(&mut rest);
+    // test-sleeps: exception: guards a hang if a process is left, the event is the pipe's end
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(180), left).await;
+    ended.expect("a process of the step is left").unwrap();
     server.abort();
 }
 
@@ -118,17 +168,67 @@ async fn a_step_that_the_trigger_leaves_out_is_no_suite_that_remains() {
     let note = &events(&p, "note.test")[0].body;
     assert_eq!(note["steps"][1]["name"], "night");
     assert_eq!(note["steps"][1]["status"], "skipped");
-    let left: Vec<_> = events(&p, PROGRESS)
-        .iter()
-        .map(|m| {
-            let fields = m.body["fields"].as_array().unwrap();
-            let left = fields.iter().find(|f| f["name"] == "suites_left").unwrap();
-            left["value"].as_u64().unwrap()
-        })
-        .collect();
+    let left = suites_left(&p);
     assert_eq!(left.first(), Some(&1), "{left:?}");
     assert_eq!(left.last(), Some(&0), "{left:?}");
     service.stop().await.unwrap();
     w.shutdown().await;
     server.abort();
+}
+
+/// hgl-ai#3570: `last` never starts, once for a step that the trigger leaves out and
+/// once for one whose program could not start.
+#[tokio::test]
+async fn a_suite_that_ends_without_a_start_does_not_remain() {
+    for (needed, sdk_present) in [("night", true), ("unit", false)] {
+        let e = Examples::new();
+        let mut p = Player::new(&e.roots()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let recipe = format!(
+            "repo='demo'
+unit='builder'
+[[step]]
+name='unit'
+run='tests/check'
+parser='cargo'
+needs=['sdk:demo-kit']
+[[step]]
+name='night'
+on=['nightly']
+run='tests/check'
+parser='cargo'
+[[step]]
+name='last'
+run='tests/check'
+parser='cargo'
+needs=['step:{needed}']
+"
+        );
+        let own = BTreeMap::from([("artifacts/pack/tests.toml".into(), recipe.into_bytes())]);
+        let (built, server) = pack_with(&p, own).await;
+        let sdks = tempfile::tempdir().unwrap();
+        let sdk = sdks.path().join("demo-kit");
+        if sdk_present {
+            std::fs::create_dir(&sdk).unwrap();
+        }
+        let mut lane = lane(dir.path());
+        let sdk = sdk.display().to_string();
+        lane.cfg.sdk.insert("demo-kit".into(), sdk);
+        let w = Worker::new(lane);
+        let h = p.connect("tester");
+        w.start(h.clone()).await.unwrap();
+        let mut service = serve(h, &e, &w).await;
+        let mut request = requests::custom(&p, &built);
+        request["body"]["steps"] = json!(["unit", "night", "last"]);
+        request["body"]["worktree_trigger"] = "full".into();
+        request["body"].as_object_mut().unwrap().remove("times");
+        let reply = ask(&mut p, &mut service, "req.tester.run.v1", &request).await;
+        assert_eq!(reply.state, State::Accepted, "{reply:?}");
+        w.drained().await;
+        assert_eq!(suites_left(&p), [2, 2, 1, 0], "{needed}");
+        assert!(numbered(&ids(&p)));
+        service.stop().await.unwrap();
+        w.shutdown().await;
+        server.abort();
+    }
 }

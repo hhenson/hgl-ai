@@ -462,7 +462,7 @@ pub(super) async fn begin(
     parent: Option<(&str, &Value)>,
 ) -> Result<Begun> {
     let mut doc = doc.lock().await;
-    doc.reload(bus).await?;
+    seat::read(bus, &mut doc).await?;
     let host = bus.host()?;
     let ready = bindings::in_force(&doc.value)
         .is_some_and(|b| b["host"] == host && b["number"] == job.turn["binding"])
@@ -546,7 +546,7 @@ pub(super) async fn begin(
         // A run alone states no start. Its end says all of it. A bind may
         // have taken the turn after its write: the command starts only for
         // the document's own turn.
-        doc.reload(bus).await?;
+        seat::read(bus, &mut doc).await?;
         if doc.value["turn"]["id"] != job.id {
             return Ok(Begun::Over);
         }
@@ -586,7 +586,7 @@ pub(super) async fn begin(
     replies::matched(job, &doc.value["turn"]);
     // Its start is stated once it is prepared, or with its end.
     completion::publish_notice(bus, &job.turn).await?;
-    doc.reload(bus).await?;
+    seat::read(bus, &mut doc).await?;
     if doc.value["turn"]["id"] != job.id {
         return Ok(Begun::Over);
     }
@@ -836,7 +836,7 @@ pub(super) async fn cut(bus: &Bus, value: &Value, rules: &Value) -> Result<Optio
 pub(super) async fn recover(bus: &Bus, doc: &Document, rules: &Value) -> Result<()> {
     let value = {
         let mut doc = doc.lock().await;
-        doc.reload(bus).await?;
+        seat::read(bus, &mut doc).await?;
         publish_ends(bus, &mut doc).await?;
         sweep_handoff(bus, &mut doc).await?;
         doc.value.clone()
@@ -883,7 +883,7 @@ pub(super) async fn first(
 ) -> Result<Option<(String, Job)>> {
     let value = {
         let mut doc = doc.lock().await;
-        doc.reload(bus).await?;
+        seat::read(bus, &mut doc).await?;
         doc.value.clone()
     };
     let turn = &value["turn"];
@@ -935,7 +935,9 @@ pub(super) async fn finish(
     waits: bool,
 ) -> Result<bool> {
     let mut doc = doc.lock().await;
-    doc.reload(bus).await?;
+    // Only a document that can be read says whose the turn is. Nothing is written on
+    // another, here or at a later try.
+    seat::read(bus, &mut doc).await?;
     if doc.value["turn"]["id"] != id {
         return Ok(false);
     }
@@ -1053,7 +1055,7 @@ pub(super) async fn write_handoff(
         // after the turn is seen fails this write, where a later read would
         // find no record and create it again.
         let live = bus.hub.doc_get(&key).await?;
-        doc.reload(bus).await?;
+        seat::read(bus, doc).await?;
         if doc.value["turn"]["id"] != id {
             return Ok(None);
         }
@@ -1446,6 +1448,64 @@ pub(super) async fn closing_note(
     Ok(msg)
 }
 
+/// The parts of a decided end that are not stated yet: the end, and its round end done.
+fn unstated(end: &Value) -> impl Iterator<Item = &Value> {
+    let parts = [Some(end), end["owed"].get("done")].into_iter().flatten();
+    parts.filter(|part| part["published"] != true)
+}
+
+/// Whether `body`, a start or an end, is of a turn of the seat of `value`.
+fn own(value: &Value, body: &Value) -> bool {
+    body["seat"] == value["seat"] && body["binding"].is_u64()
+}
+
+/// Whether the start that the row `end` still holds is of this seat and of that end's turn.
+fn begun(value: &Value, end: &Value, began: &Value) -> bool {
+    let (start, body) = (&began["start"], &end["body"]);
+    own(value, start)
+        && ["id", "binding", "started_at", "notes"]
+            .iter()
+            .all(|key| start[*key] == body[*key])
+}
+
+/// Whether what a worker's or a topic's document still has to state can be: what
+/// [`publish_ends`] and [`recover`] would refuse. A turn that prepared nothing states
+/// its start with its end, so its start is read too.
+pub(super) fn readable(bus: &Bus, value: &Value) -> bool {
+    let stated = |body: &Value| own(value, body) && bus.check("evt.bridge.turn.v2", body).is_ok();
+    let ends = |turn: &Value| {
+        completion::dated(turn)
+            && match turn.get("start") {
+                Some(start) => own(value, start) && completion::startable(bus, turn),
+                None => {
+                    let mut bindings = list(value, "bindings").iter();
+                    completion::noticed(bus, turn)
+                        && turn["binding"].is_u64()
+                        && bindings.any(|b| b["number"] == turn["binding"])
+                }
+            }
+    };
+    // The run alone of a round end that the turn owes ([`first`]) has a turn of its own,
+    // with its start. Its end is written after this one's.
+    let turn = value.get("turn");
+    let alone = turn.and_then(|turn| turn.get("first")).is_none_or(|first| {
+        let turn = &value["turn"];
+        turn["round"] == true
+            && turn.get("start").is_some()
+            && first.get("start").is_some()
+            && first["end_id"].as_str().is_some_and(kit::hub::is_id)
+            && first["end_id"] != turn["end_id"]
+            && ends(first)
+    });
+    alone
+        && turn.is_none_or(ends)
+        && list(value, "turns").iter().all(|end| {
+            let began = end.get("began").filter(|_| end["published"] != true);
+            began.is_none_or(|began| begun(value, end, began) && completion::startable(bus, began))
+                && unstated(end).all(|part| stated(&part["body"]))
+        })
+}
+
 /// Publish each end and each round end done under its own id, then mark it.
 /// The start that a row still holds goes before its end.
 /// Any bridge may do so: the id and the body are the document's.
@@ -1455,16 +1515,11 @@ pub(super) async fn publish_ends(bus: &Bus, doc: &mut Record) -> Result<()> {
         if turn["published"] != true
             && let Some(began) = turn.get("began")
         {
+            ensure!(begun(&doc.value, turn, began), "foreign start");
             completion::publish_start(bus, began).await?;
         }
-        for part in [Some(turn), turn["owed"].get("done")].into_iter().flatten() {
-            if part["published"] == true {
-                continue;
-            }
-            ensure!(
-                part["body"]["seat"] == doc.value["seat"] && part["body"]["binding"].is_u64(),
-                "foreign turn"
-            );
+        for part in unstated(turn) {
+            ensure!(own(&doc.value, &part["body"]), "foreign turn");
             let id = part["id"].as_str().context("no end id")?;
             bus.publish_once("evt.bridge.turn", 2, id, &part["body"])
                 .await?;
@@ -1495,6 +1550,7 @@ pub(super) async fn publish_ends(bus: &Bus, doc: &mut Record) -> Result<()> {
 mod tests {
     use super::*;
 
+    const T1: &str = "20261218T000000Z-one-impl-1";
     const H1: &str = "1111111111111111111111111111111111111111";
     const H2: &str = "2222222222222222222222222222222222222222";
     const H3: &str = "3333333333333333333333333333333333333333";
@@ -1944,7 +2000,9 @@ mod tests {
         let key = seat::document(name);
         let host = kit::testing::player::PLAYED_HOST;
         let value = json!({"seat":{"kind":"worker","role":"impl","repo":"demo","issue":12},
-            "bindings":[{"number":1,"host":host}],"turn":{"id":"t1"}});
+            "repo":"demo","issue":12,"bindings":[{"number":1,"host":host}],
+            "turn":{"id":T1,"started_at":"20261218T000000Z","notes":[],"end_id":"t1-end",
+                "binding":1}});
         let made = bus.hub.doc_create(&key, value.clone()).await.unwrap();
         let mut doc = Record {
             name: key.clone(),
@@ -1958,10 +2016,10 @@ mod tests {
         .unwrap();
         // A replacement's turn is in force by the time this writer retries.
         let mut moved = value;
-        moved["turn"]["id"] = json!("t2");
+        moved["turn"]["id"] = json!("20261218T000100Z-one-impl-2");
         bus.hub.doc_update(&key, moved, made).await.unwrap();
         assert!(
-            write_handoff(&bus, &mut doc, "t1", &record)
+            write_handoff(&bus, &mut doc, T1, &record)
                 .await
                 .unwrap()
                 .is_none()
@@ -2011,12 +2069,12 @@ mod tests {
         doc.save(&bus, staged(true)).await.unwrap();
         let closed = note("note.closed", "coordinator", Some(12));
         // A replay marked the send: the closing note waits for it.
-        let settled = topics::settle_parent(&bus, &mut doc, &closed).await;
+        let settled = topics::settle_parent(&bus, &mut doc, &closed, false).await;
         assert_eq!(settled.unwrap(), topics::Settled::Later);
         assert_eq!(list(&doc.value, "asks").len(), 1);
         // Not marked, the ask and its draft go together.
         doc.save(&bus, staged(false)).await.unwrap();
-        let settled = topics::settle_parent(&bus, &mut doc, &closed).await;
+        let settled = topics::settle_parent(&bus, &mut doc, &closed, false).await;
         assert_eq!(settled.unwrap(), topics::Settled::Done);
         assert!(list(&doc.value, "asks").is_empty() && doc.value.get("events").is_none());
     }

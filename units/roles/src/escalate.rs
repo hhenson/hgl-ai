@@ -2,21 +2,17 @@
 //! not decide. It takes no tree and has no round end. Its finding is the summary of the
 //! turn's record, and what it settles goes out through the relay while it runs.
 use crate::{
-    Env, Git, Trees,
+    Env,
+    bare::Bare,
     job::{Job, id},
-    launch::{self, Run},
     limits::Limits,
-    note_send::TurnHandler,
-    prepared, prompt, record,
-    redact::single_line,
-    run_lock::RunLock,
+    prompt,
     soft_limit::Control,
-    turn::{claim_lock, fail, session},
-    work::WorkRecord,
+    turn::session,
 };
 use anyhow::{Result, ensure};
-use serde_json::{Value, json};
-use std::{fs::Permissions, io::Write, os::unix::fs::PermissionsExt as _};
+use serde_json::Value;
+use std::io::Write;
 
 /// Why `note send` and `ask` are refused. State would show a `blocked` in place of the
 /// escalation's reason, and the answer to a question comes to no turn of this seat.
@@ -65,70 +61,20 @@ pub async fn turn(
     out: &mut dyn Write,
     control: &mut Control<'_>,
 ) -> Result<Value> {
-    // Not the key of the task's tree: a worker can have its turn there meanwhile.
-    let seat = j.seat["name"].as_str().unwrap_or_default();
-    let key = format!("{}={}={}={seat}", j.binding.host, j.repo(), j.issue());
-    let _claim = claim_lock(env, &key)?;
-    let idle = RunLock::new(env, &key)?.settle().await?;
-    let private = tempfile::Builder::new()
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir()?;
-    let cwd = private.path().canonicalize()?;
-    let draft = record::Draft::new(j);
-    let mut result = json!({"outcome":"clean","messages":[]});
-
-    let prepared = prepared::request((&j.turn_id, j.binding.number), false, None, session(j));
-    let refused = control.prepare(&prepared).await.denied();
-    let ended = control.ended();
-    if refused.is_some() || ended.is_some() {
-        if let Some((why, ending)) = ended {
-            fail(j, &mut result, &why, Some(ending));
-        } else {
-            result["outcome"] = "prep-failed".into();
-            result["why"] = json!(single_line(&refused.unwrap_or_default(), 512));
-        }
-        result["record"] = draft.finish(j, &result, "", &cwd, None);
-        return Ok(result);
+    let (bare, idle) = Bare::take(env, j).await?;
+    if let Some(result) = bare.refused(j, control, session(j)).await {
+        return Ok(bare.finish(j, result, None));
     }
-
-    // The handler of every turn has a checkout. This one's is the empty directory, and no
-    // operation that would use it as one is open to the controller.
-    let trees = Trees::new(cwd.clone(), Git::default());
-    let handler = TurnHandler {
-        job: j,
-        trees: &trees,
-        dir: &cwd,
-        scope: None,
-        kept: &WorkRecord::default(),
-        out: Default::default(),
-    };
     let prompt = prompt::escalate(j, &Limits::read(env), control.bridge.is_some());
-    let mut run = Run::default();
-    let launched = launch::launch(env, &handler, &cwd, prompt, idle, out, control, &mut run);
-    if let Err(e) = launched.await {
-        run.failed(e);
-    }
-    if let Some(why) = &run.error {
-        fail(j, &mut result, why, run.ending.take());
-    } else if run.quota {
-        result["outcome"] = json!("quota");
-        result["why"] = json!("allowance spent");
-    }
-    if let Some(proof) = run.proof.take() {
-        result["run"] = proof;
-    }
-    if run.launched {
-        result["messages"] = json!([record::usage(j, &run)]);
-    }
-    let ran = run.launched.then_some(&run);
-    result["record"] = draft.finish(j, &result, "", &cwd, ran);
-    Ok(result)
+    let (result, run) = bare.run(env, j, prompt, idle, out, control).await;
+    Ok(bare.finish(j, result, Some(&run)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::job::{contract, example};
+    use serde_json::json;
 
     const WITH_PR: &str = "review-route";
     const WITHOUT_PR: &str = "unavailable-fact-no-pr";

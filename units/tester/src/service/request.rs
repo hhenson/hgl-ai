@@ -117,11 +117,12 @@ impl Worker {
         match self.lane.log(id, &m.body) {
             Ok(bytes) => Ok(Reply::value(json!({"data":STANDARD.encode(bytes)}))),
             Err(e) => {
-                // Closure removes the output first and marks the run after. Its tombstone
-                // is older than both. A task can be open again: then only the runs that
+                // Closure removes the output first, one file after another, and marks the run
+                // after. Its tombstone is older than both. What the files that are left show
+                // to be a wrong request is still told. A task can be open again: then only the runs that
                 // the closure found are gone with it.
                 if let Some(t) = task(&leader)
-                    && !self.lane.has_output(id)?
+                    && (e.is::<crate::log::Gone>() || !self.lane.has_output(id)?)
                     && (leader["closed"] == true || closing::is_closed(h, &t).await?)
                 {
                     return Ok(gone());
@@ -425,11 +426,33 @@ fn submission_of(m: &Message, mut first: Value) -> Result<(String, Value)> {
     Ok((id, run))
 }
 
-/// What an earlier delivery of a late request saved. An expiry marker, or
-/// a binding with no submission, leaves nothing to answer with.
+/// What an earlier delivery of a late request saved. A binding with no
+/// submission leaves nothing to answer with, and neither does an absent one
+/// or an expiry marker. The write of an earlier delivery can still be on its
+/// way to either of these, so a marker on the same precondition shuts it out
+/// before the request is refused. If that write won, it is the answer.
 async fn saved_submission(h: &dyn Hub, m: &Message) -> Result<Option<Value>> {
     let name = binding_name(m);
-    let doc = retry_unreachable(h, &m.env.id, || async { Ok(h.doc_get(&name).await?) }).await?;
+    let settle = || async {
+        loop {
+            let before = match h.doc_get(&name).await? {
+                None => None,
+                Some(doc) if doc.value["expired"] == true => Some(doc.revision),
+                saved => return Ok(saved),
+            };
+            let marker = json!({"expired":true});
+            let written = match before {
+                None => h.doc_create(&name, marker).await,
+                Some(rev) => h.doc_update(&name, marker, rev).await,
+            };
+            match written {
+                Ok(_) => return Ok(None),
+                Err(HubError::Conflict { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    };
+    let doc = retry_unreachable(h, &m.env.id, settle).await?;
     let Some(doc) = doc.filter(|d| d.value["submission"].is_object()) else {
         return Ok(None);
     };

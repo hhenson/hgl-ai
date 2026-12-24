@@ -9,7 +9,8 @@ report and stalls follow ("Left", below).
   `override` with `skip` and `unskip`.
 - Consumes `evt.coordinator.decision.v2`, `evt.roles.question.v1`,
   `evt.deploy.rolled_back.v1`, `evt.receiver.report.v1`, `evt.builder.fault.v1`,
-  `evt.release.published.v1`, every `evt.<unit>.override` (`override-record.v1`) and `doc.rules.v2`.
+  `evt.release.published.v1`, `evt.release.stopped.v1`, every `evt.<unit>.override`
+  (`override-record.v1`) and `doc.rules.v2`.
 - Commands: `hgl-ai notifier serve`, `health`, `wakes`, `override skip|unskip MESSAGE --reason ...`.
 
 ## What is sent
@@ -26,6 +27,12 @@ these rows for v3, among v2's ([rules](../rules/README.md), "Urgent events"):
 ```
 
 The row `{ "event": "evt.builder.fault" }` sends a fault that the builder finds in main.
+
+The row `{ "event": "evt.release.stopped" }` sends each stop of a release run or of a sync with
+GitHub that a person has to end, once ([release](../release/README.md), "What the operator is
+told"). Its title names the repository, what stopped, the reason and the command that goes on. A
+long reason is cut and the command stays whole. A command that does not fit in `title_chars` even
+without the reason is left out: `hgl-ai release status` shows it.
 
 A hub that already has a rules document keeps its own rows. `hgl-ai rules set urgent JSON
 --reason TEXT` replaces the whole list, so send every row.

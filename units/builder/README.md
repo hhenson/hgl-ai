@@ -141,6 +141,8 @@ the three times in milliseconds, which are never off.
 | `step_poll_ms` | 1000 | How often a waiting build looks again for what another builder process released. |
 | `step_reprobe_heartbeats` | 32 | macOS: the longest wait between two probes of a serial pool. 0: no probe. |
 | `step_artifacts_mib` | 256 | What the artifacts of one step may take together, and each packed program or test file alone. 0: no limit. |
+| `step_wait_report_gib` | 4 | How far a memory figure of the pool moves before a waiting build writes its record again. 0: each move counts. |
+| `step_wait_report_cores` | 16 | The same for the idle cores. |
 
 With a step pool a step reserves what it was measured to use (hgl-ai#4399): the highest
 `peak_bytes` of its recent runs and the margin, but no more than its limit or the pool.
@@ -153,6 +155,9 @@ purpose on this host, passed or failed. A step that was stopped does not count.
 - A peak counts with the jobs of its run: with that estimate, each job that a step gets
   beyond those of a measured run adds it to that run's figure (hgl-ai#4461). It gets no
   more jobs than fit in what is free.
+- A step whose peak is above the pool reserves the whole pool. On Linux with
+  `step_pool_gib` 0 that much is never free, so such a step starts with what is free
+  once no other step runs in either builder of a handover (#4491).
 - The limit that ends a step stays `memcap_gb` (32 GiB without it), on macOS at most the
   pool. A step that uses more than it reserved goes on, and its new peak counts from the
   next run.
@@ -219,7 +224,9 @@ While the first ready step of a running build waits for memory, the build's
 or a cleanup), what it asks for and the pool's figures. A figure that was
 not measured is left out. The builder logs the same as one `waiting:` line.
 Both change only when the step or the reason changes or a figure moves by
-4 GiB or 16 cores. `build status` reads the hub's record, which has no live
+`step_wait_report_gib` or `step_wait_report_cores`. An SDK installation that
+waits for memory before the first step shows the same, as the step
+`SDK installation`. `build status` reads the hub's record, which has no live
 step state, so it does not show the wait.
 
 ## What a pending record states
@@ -255,7 +262,11 @@ of the dependency fetch.
   own checks program. Unlike v2, a step cannot write its checkout.
 - On Linux the Cargo home is `cargo-home` in the checkout's build directory. The
   builder makes it before the first step. The first build of a checkout downloads
-  its crates, and later ones reuse them. No two branches share it. A step cannot
+  its crates, and later ones reuse them. No two branches share it. Before the first
+  step of each build the builder removes `config.toml`, `config`, `bin` and
+  `registry/src` from it, so that nothing of these that a step left changes a later
+  build (#3563). It follows no link there: one in place of the home or of a directory
+  is removed. If an entry cannot be removed, the whole home goes. A step cannot
   read the account's Cargo home, except its `bin`, so the account's Cargo
   settings and registry credentials do not apply.
 - The fetch of main runs in the shared clone and writes only that. It gets no
@@ -264,8 +275,9 @@ of the dependency fetch.
 - On macOS the dependency fetch of a unit reads the whole checkout, but no `.git` in it,
   as the unit's manifest names packages beside the unit. It also reads the rustup home.
   Where the Cargo on `PATH` is no rustup proxy, it reads that Cargo's distribution
-  instead: the directory above its `bin`, if it holds `lib/rustlib`, and never the home
-  or a directory above it.
+  instead: its `bin`, and `lib` and `libexec` beside it, if there is a `lib/rustlib`. It
+  reads nothing else in the directory above them, which can be `$HOME/.local` or
+  `$HOME/.cargo`, and nothing where that is the home or a directory above it.
 - On macOS a step has the real compiler of Xcode or the Command Line Tools, whichever
   `xcode-select -p` names, right before `/usr/bin` on its PATH, and `SDKROOT`. Apple's
   `/usr/bin/cc` needs the account's own temporary directory, which no step has. So does a
@@ -315,7 +327,8 @@ builder. Set `platform` (`linux` or `macos`), `arch` (`x86_64` or
 `aarch64`), `slots` (default one) and `sdks` (an array of SDK keys,
 default empty). Match the peer's actual settings. The local row comes
 from the executor. Drain is a queue fallback. Retired and handing-over
-builders take no new work.
+builders take no new work. Work that only a builder in handover could run ends as
+work whose builder is away does (below): its successor is about to start (#3219).
 
 While it takes requests, a builder writes `doc.builder.sign.<host>` every
 `waits.alive_every`, and at once when its waits or its remote executor
@@ -425,6 +438,14 @@ installed `checks` knows the rules of its last update only.
 - With several builders on one platform, only the one that built the artifact has it. The
   others use an older one of theirs, or the installed one.
 
+**Past a landed program that cannot judge** (it fails on every tree, so its repair and its
+revert fail too): name its version in `checks_skip` of `[builder]`, a list of commits with
+12 to 40 digits each, and restart the builder. The program before it judges then, or the
+installed one. A refusal of `checks change` names the program and its version, and `build
+list` has the artifacts of `checks`. Do so on each host that has the artifact. Remove the
+entry after the repair has landed: it only names that version. The builder never goes past
+a program by itself, since it cannot tell a fault of the program from one of the change.
+
 A step runs the program as `$HGL_AI_CHECKS`, which no recipe can set, and cannot write it.
 
 **A fault of main:** when `checks-contracts`, `checks-units` or `checks-literals` finds
@@ -435,14 +456,19 @@ program, and its `exit` stays 3. The log of the comparison is `<step>@main`, whi
 `req.builder.log` serves by that name. The builder
 passes such a step and does not end the build as not run: main has the fault with or without
 the change, and the repair of a wrong rule must pass too. A build of main itself has no file
-of a change, so its findings never fail an artifact. Any other finding fails the step as
-before, and so does a program that could not judge.
+of a change, so its findings never fail an artifact or a release: a release packs what has
+landed, and a new rule that an older file breaks must not hold it up. The alert below tells
+it. Any other finding fails the step as before, and so does a program that could not judge.
+If the first run judged nothing or its comparison did not finish, the findings of the retry
+are compared in the same way. The retry and each comparison share the time of one attempt.
 
 **One alert:** the builder sends `evt.builder.fault` for such a fault, once.
 
 - A fault is known by its repository, its step and the finding's rule, file and message, and
   not by its line, the commit, the build or the program. `doc.builder.fault.<repo>.<step>`
   holds what was told, so that holds for every build, builder and start.
+- The message is redacted and cut at 16 KiB before its key is made. So two findings with the
+  same rule and file whose messages differ only after that count as one.
 - An event names only the findings that were not told before. A fault that no build met for
   `waits.fault_known` is forgotten.
 - `main` in the event is the commit that the change starts from, and the text names it. It
@@ -457,8 +483,10 @@ before, and so does a program that could not judge.
   again keeps its id. So neither the hub nor a restart loses a fault that a build with a
   result met, while the disk of the builder stays. A build that was cut short tells
   nothing, and the next one that meets the fault does.
-- An event shows at most 256 KiB of findings, and `total` counts all of them. Where a
-  document has no room for more keys, the findings left out are told again.
+- An event shows at most 256 KiB of findings, and `total` counts all of them.
+- A document holds the keys of 20,889 findings, those met last. One left out is new to the
+  next build that meets it. So where one step finds more than that in main, each later build
+  that meets them sends one more alert, until main or the rule is mended.
 
 **Reuse:** the program is an input of the work, by its version and build, or the installed
 one by its content. A Ready pass answers a gate only while the same programs are there.
@@ -567,11 +595,22 @@ raise a pin together with the cases that need it.
 
 Deploy verifies a roll by `running_commit` in the started service's `up`.
 An artifact build of `hgl-ai` compiles with `HGL_AI_BUILD_COMMIT` set to
-the unit's version, taken from the verified checkout of main. A recipe
-cannot set it. No other build has it. The stamp is part of the work and
-admission identity: a gate's pass does not answer for the artifact, and
-a later request for the same version and tree reuses the stamped work.
-Other repositories have no stamp, so a gate answers for their artifacts.
+the unit's version, taken from the verified checkout of main. No other build
+has it. The stamp is part of the work and admission identity: a gate's pass
+does not answer for the artifact, and a later request for the same version
+and tree reuses the stamped work. Other repositories have no stamp, so a gate
+answers for their artifacts.
+
+Only the builder sets the variable. It drops it from a recipe's `env`, and
+refuses, before a step runs, a unit whose recipe names it in a step's `run`, or
+which has a tracked `*.sh` that names it. A gate and a Ready build of `hgl-ai`
+refuse this too, so that no such change lands.
+
+A script can still change the variable without its name, as `env -i` does. So
+the `pack` step also fails if the program `hgl-ai-<unit>` of a service, from
+Cargo's messages or a step's `artifacts`, does not hold the stamp. A unit is a
+service where its `contracts/<unit>/hub.toml` has an `identity`. This finds a
+lost stamp. It does not prove which commit `up` reports.
 
 The build record holds the stamp in `stamp`. At its start a builder replaces
 each of its host's passing `hgl-ai` artifacts without one, as `fresh` does,

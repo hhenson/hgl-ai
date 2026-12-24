@@ -218,7 +218,11 @@ struct Row {
     // The open questions to the owner that the last decision on them names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     questions: Vec<crate::question::Question>,
-    // Whether one is open now, so that nothing new goes out. Set for each route,
+    // The first answer to each request for the review of a landed change, by the
+    // request's ID (#4638). It outlives the lifetime that it was given in.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    landed_answers: BTreeMap<String, routing::Said>,
+    // Whether a question is open now, so that nothing new goes out. Set for each route,
     // and never saved.
     #[serde(skip)]
     held: bool,
@@ -306,6 +310,7 @@ impl Row {
             unbuilt: None,
             followed: false,
             questions: Vec::new(),
+            landed_answers: BTreeMap::new(),
             held: false,
             forge_conflicts: false,
         }
@@ -1269,7 +1274,9 @@ impl Dispatch {
         all.retain(|r| !r.work.ended);
         let reviews = all.iter().any(|r| r.routing.waits_for_room());
         let room = |r: &Row| r.wants_room && (task || r.parked == Some(For::Room));
-        let starts = all.iter().any(room);
+        // The review of a landed change is not among the reviews above.
+        let landed = |r: &Row| r.routing.landed.is_some() && r.routing.quota.is_some();
+        let starts = all.iter().any(|r| room(r) || landed(r));
         if reviews {
             self.route_reviews(hub, trigger, None, None, None).await?;
         }
@@ -1681,6 +1688,11 @@ impl Dispatch {
             .await?
             .starts(&row.task.repo, row.review.labels())
         {
+            row.wants_room = true;
+            return Ok(None);
+        }
+        if row.routing.landed.is_some() {
+            // The receipt of the landed change's review offers the room.
             row.wants_room = true;
             return Ok(None);
         }
@@ -2164,6 +2176,7 @@ impl Dispatch {
         let bound = seat.is_some();
         let opened = matches!(fact, Fact::Reopened(_));
         let answered = matches!(fact, Fact::Done(..));
+        let receipt = matches!(fact, Fact::Receipt(..));
         let result = Box::pin(self.fold(hub, m, fact, task.clone(), staged)).await?;
         // Any event of the task can finish the reading of a new lifetime.
         let (ended, began) = self.ended_or_began(hub, &task, m.place.seq).await?;
@@ -2193,8 +2206,13 @@ impl Dispatch {
             self.route_reviews(hub, m.place.seq, None, None, None)
                 .await?;
         }
+        // The review of a landed change held back the task's own author.
+        let freed = receipt && {
+            let row = Box::pin(Row::newest(hub, &task)).await?;
+            row.wants_room && !row.work.ended && row.routing.landed.is_none()
+        };
         // A label of the new lifetime can have come before it began.
-        if ended || opened || began || answered {
+        if ended || opened || began || answered || freed {
             Box::pin(self.fill_room(hub, m.place.seq, false)).await?;
         }
         Ok(result)
@@ -2313,7 +2331,7 @@ impl Dispatch {
             };
             let issue = &mut journal.row.review.issue_state;
             let newer = match fact {
-                Fact::Closed(_, None) => issue.close(trigger),
+                Fact::Closed(_, None) => issue.close(trigger, &m.body["closed_at"]),
                 Fact::Reopened(_) => issue.open(trigger),
                 _ => false,
             };
@@ -2502,7 +2520,7 @@ impl Dispatch {
                 false
             }
             Fact::Closed(_, None) => {
-                changed = row.review.issue_state.close(trigger);
+                changed = row.review.issue_state.close(trigger, &m.body["closed_at"]);
                 if row.review.over() {
                     changed |= row.reconcile_pulls(hub).await?;
                 }
@@ -2729,6 +2747,9 @@ impl Unit for Dispatch {
     }
     async fn request(&self, ctx: &Ctx, req: &Message) -> Reply {
         self.tuning.refresh();
+        if req.env.kind == "req.coordinator.review" {
+            return Box::pin(self.take_review(ctx.hub.as_ref(), req)).await;
+        }
         Box::pin(self.take_again(ctx.hub.as_ref(), req)).await
     }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {

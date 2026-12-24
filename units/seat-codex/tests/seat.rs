@@ -456,6 +456,25 @@ fn two_bindings_keep_two_copies_and_forgetting_one_keeps_the_other() {
     assert_eq!(list().count(), 0);
 }
 
+/// #4824: the triage control seat, which has no topic, has a directory of its own.
+#[test]
+fn where_and_forget_take_a_control_seat_without_a_topic() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let req = json!({"account": "codex-a",
+                     "binding": {"seat": {"kind": "control", "name": "triage"}, "number": 1}});
+    let out = h.request("where", req.clone());
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let dir = PathBuf::from(out.result()["dir"].as_str().unwrap());
+    assert!(dir.ends_with("sessions/control.triage.1"), "{dir:?}");
+    assert!(dir.is_dir());
+
+    let out = h.request("forget", req);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.result(), &json!({"forgotten": true}));
+    assert!(!dir.exists());
+}
+
 #[test]
 fn export_protects_sibling_logins_and_refuses_a_truncated_rollout() {
     let h = Host::new();
