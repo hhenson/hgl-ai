@@ -107,7 +107,11 @@ async fn end_is_refused_once_the_run_has_a_result() {
     let mut ov = fixture(&p, "override.tester.v2", "end.json");
     ov["body"]["item"]["id"] = verdict["id"].clone();
     let reply = ask(&mut p, &mut service, "override.tester.v2", &ov).await;
-    assert_eq!(reply, Reply::refused("run already has a result"));
+    let why = reply.reason.clone().unwrap();
+    assert!(
+        why.starts_with("run already has a result: `hgl-ai test override fresh"),
+        "{why}"
+    );
     assert_eq!(
         ask(&mut p, &mut service, "override.tester.v2", &ov).await,
         reply.repeated()
