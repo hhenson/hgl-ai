@@ -323,7 +323,8 @@ async fn a_control_seats_own_task_counts_with_its_reviewer_and_gets_no_implement
     counts(&p, 1).await;
     revise(&p, "rules", "doc.rules.rules", |r| {
         let seats = r["seat"].as_array_mut().unwrap();
-        seats.push(json!({"name":"designer","role":"designer"}));
+        seats.push(json!({"name":"designer","role":"designer",
+            "account":"codex-b","model":"gpt-6.2-sol"}));
     })
     .await;
     let mut w = writer(7);
@@ -336,7 +337,9 @@ async fn a_control_seats_own_task_counts_with_its_reviewer_and_gets_no_implement
     assert_eq!(assigned(&p), [66]);
     // Its review does not wait for one.
     play(&ctx, &ready(9, HEAD, Some(40))).await;
-    assert_eq!(asks(&p).len(), 1);
+    let said = decisions(&p, "escalate");
+    let said: Vec<_> = said.iter().map(|m| &m.body["reason"]).collect();
+    assert_eq!(asks(&p).len(), 1, "{said:?}");
     revise(&p, "rules", "doc.rules.rules", |r| {
         r["tasks_in_hand"] = json!(2);
     })
