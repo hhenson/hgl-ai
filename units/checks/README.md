@@ -28,9 +28,14 @@ after: beside the reference, or in a choice or reference around it (`src/callers
 hgl-ai#3095). A caller that has `additionalProperties` there, or that cannot be read, names
 every property.
 
-`recipe` also refuses the recipe of a unit with the feature `integration` where no step of a
-pull request runs `cargo clippy --all-targets --all-features --locked -- -D warnings`: a lint
-error in the integration tests would land (hgl-ai#4320).
+`recipe` also refuses the recipe of a unit with the feature `integration` where, on a platform
+of its `unit.toml`, no step of a pull request runs exactly
+`cargo clippy --all-targets --all-features --locked -- -D warnings` and fails with it: a lint
+error in the integration tests would land (hgl-ai#4320, hgl-ai#4712). Such a step runs in the
+unit's directory, has no `target` or `package`, and holds only plain `cargo` commands, joined
+by `&&` or on lines of their own, with comment lines and a first line `set -e` allowed. Without
+`set -e` the lint is on the last line; with it, it may also end an earlier one. Put anything
+else in a step of its own.
 
 `literals` takes the names of repositories in `units/release/release.toml`, the release list,
 and in no other file (hgl-ai#4348). Every other literal there is a finding.

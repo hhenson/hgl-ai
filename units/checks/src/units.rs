@@ -2,7 +2,7 @@
 //! consumed and that no unit provides is reported; a lock file takes its third-party
 //! packages only at versions that the root `Cargo.lock` names; third-party versions that
 //! lag are reported; each unit has a `recipe.toml` and a `tests.toml` of the right form,
-//! and its recipe lints its integration tests.
+//! and its recipe lints its integration tests on each platform of the unit.
 //! The platform and release list checks of page 5 come with the release unit.
 //!
 //! Rules: `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `lock-source`
@@ -19,7 +19,7 @@ use crate::{
     finding::{Finding, Report},
     locks,
     options::Options,
-    recipe::{Recipe, Run, StepTrigger},
+    recipe::{Arch, Platform, Recipe, StepTrigger},
     source::{Input, Source},
 };
 
@@ -59,15 +59,21 @@ fn name_ok(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
-fn platform_ok(p: &str) -> bool {
-    p.split_once('-').is_some_and(|(os, arch)| {
-        ["linux", "macos", "windows"].contains(&os) && ["x86_64", "arm64"].contains(&arch)
-    })
+/// A platform of a `unit.toml`, `linux-arm64`, as a recipe's step names its two parts.
+fn platform(p: &str) -> Option<(Platform, Arch)> {
+    let (os, arch) = p.split_once('-')?;
+    let arch = match arch {
+        "x86_64" => Arch::X86_64,
+        "arm64" => Arch::Aarch64,
+        _ => return None,
+    };
+    Some((os.parse().ok()?, arch))
 }
 
 /// What a `unit.toml` says that the other rules read.
 #[derive(Default)]
 struct UnitToml {
+    platforms: Vec<String>,
     provides: Vec<String>,
     consumes: Vec<String>,
 }
@@ -101,13 +107,14 @@ fn unit_toml(dir: &str, text: &str) -> Result<UnitToml, String> {
             .collect(),
         Some(_) => Err(format!("`{key}` is not a list")),
     };
-    list("platforms", true, &platform_ok)?;
+    let platforms = list("platforms", true, &|p| platform(p).is_some())?;
     list("commands", false, &|c| {
         c.starts_with(|ch: char| ch.is_ascii_lowercase())
             && c.chars()
                 .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
     })?;
     Ok(UnitToml {
+        platforms,
         provides: list("provides", false, &id_ok)?,
         consumes: list("consumes", false, &id_ok)?,
     })
@@ -123,31 +130,66 @@ fn has_integration(manifest: &str) -> bool {
     })
 }
 
-/// Whether a build of a change lints every target with every feature.
-fn lints_every_feature(recipe: &Recipe) -> bool {
-    let lints = |run: &String| {
-        run.split(['\n', ';'])
-            .flat_map(|line| line.split("&&"))
-            .any(|command| {
-                let words: Vec<&str> = command.split_whitespace().collect();
-                words.starts_with(&["cargo", "clippy"])
-                    && words.contains(&"--all-targets")
-                    && words.contains(&"--all-features")
-                    && words.ends_with(&["--", "-D", "warnings"])
-            })
-    };
-    recipe
-        .steps
+/// The lint that a recipe must run, word for word.
+const LINT: &str = "cargo clippy --all-targets --all-features --locked -- -D warnings";
+
+/// Whether `run`, a script of `sh -c`, runs [`LINT`] and fails where it fails. It reads
+/// only plain `cargo` commands joined by `&&` or on lines of their own, comment lines and
+/// a first line `set -e`. Any other script is refused, since its status is not known.
+fn fails_with_the_lint(run: &str) -> bool {
+    let mut lines: Vec<&str> = run
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    let stops = lines.first() == Some(&"set -e");
+    if stops {
+        lines.remove(0);
+    }
+    let lists: Vec<Vec<Vec<&str>>> = lines
         .iter()
-        .filter(|step| {
-            step.on
-                .as_ref()
-                .is_none_or(|on| on.contains(&StepTrigger::PullRequest))
+        .map(|line| {
+            line.split("&&")
+                .map(|command| command.split_whitespace().collect())
+                .collect()
         })
-        .any(|step| match &step.run {
-            Run::One(run) => lints(run),
-            Run::PerPlatform(runs) => !runs.is_empty() && runs.values().all(lints),
-        })
+        .collect();
+    let plain = |word: &&str| {
+        word.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_=./,:+@".contains(c))
+    };
+    if !lists
+        .iter()
+        .flatten()
+        .all(|command| command.first() == Some(&"cargo") && command.iter().all(plain))
+    {
+        return false;
+    }
+    let lint: Vec<&str> = LINT.split_whitespace().collect();
+    lists.iter().enumerate().any(|(at, list)| {
+        if at + 1 == lists.len() {
+            // The status of the last line is the script's.
+            list.contains(&lint)
+        } else {
+            // `set -e` stops only at a failure of the last command of an `&&` list.
+            stops && list.last() == Some(&lint)
+        }
+    })
+}
+
+/// Whether a build of a change on this platform fails where the integration tests do not
+/// pass the lint.
+fn lints_every_feature(recipe: &Recipe, (os, arch): (Platform, Arch)) -> bool {
+    recipe.steps.iter().any(|step| {
+        step.on
+            .as_ref()
+            .is_none_or(|on| on.contains(&StepTrigger::PullRequest))
+            // The unit's own package, in a step that no `left_out` can name.
+            && step.cwd == "."
+            && step.target.is_none()
+            && step.package.is_none()
+            && step.run_on(os, arch).is_some_and(fails_with_the_lint)
+    })
 }
 
 /// A file of a unit that must be there and of the right form.
@@ -254,19 +296,29 @@ pub fn check(input: &Input) -> Result<Report> {
             Recipe::parse(t)
         })?;
         // Without it, a lint error in these tests lands and v2's gate then fails on main
-        // (hgl-ai#4320).
-        if let Some(recipe) = recipe
-            && !lints_every_feature(&recipe)
+        // (hgl-ai#4320). A unit.toml that cannot be read has a finding of its own.
+        if let (Some(recipe), Some(toml)) = (recipe, parsed.get(unit))
             && head
                 .read(&format!("units/{unit}/Cargo.toml"))?
                 .is_some_and(|manifest| has_integration(&manifest))
         {
-            out.push(Finding::new(
-                "recipe",
-                format!("units/{unit}/recipe.toml"),
-                "no step lints the integration tests: run \
-                 `cargo clippy --all-targets --all-features --locked -- -D warnings`",
-            ));
+            let without: Vec<&str> = toml
+                .platforms
+                .iter()
+                .map(String::as_str)
+                .filter(|p| platform(p).is_some_and(|p| !lints_every_feature(&recipe, p)))
+                .collect();
+            if !without.is_empty() {
+                out.push(Finding::new(
+                    "recipe",
+                    format!("units/{unit}/recipe.toml"),
+                    format!(
+                        "no step lints the integration tests and fails with the lint on {}: \
+                         run `{LINT}`, joined to other cargo commands only by `&&`",
+                        without.join(", ")
+                    ),
+                ));
+            }
         }
         form(&mut out, head, unit, "tests.toml", "tests", |t| {
             Recipe::parse_tests(t)
@@ -508,6 +560,10 @@ mod tests {
             format!("run = \"\"\"\nset -e\n{PLAIN}\n{FULL}\n\"\"\""),
             format!("run = \"{FULL}\"\non = [\"pull-request\"]"),
             format!("run = {{ linux = \"{FULL}\", default = \"{FULL}\" }}"),
+            format!("run = {{ linux = \"{FULL}\", default = \"{PLAIN}\" }}"),
+            format!("run = \"{FULL} && {PLAIN}\""),
+            format!("run = \"\"\"\n# Both forms.\n{PLAIN}\n{FULL}\n\"\"\""),
+            format!("run = \"\"\"\nset -e\n{FULL}\n{PLAIN}\n\"\"\""),
         ] {
             assert_eq!(judge(tier, &step), [], "{step}");
         }
@@ -517,12 +573,87 @@ mod tests {
             format!("run = \"{FULL} || true\""),
             format!("run = \"echo {FULL}\""),
             format!("run = \"{FULL}\"\non = [\"nightly\"]"),
-            format!("run = {{ linux = \"{FULL}\", default = \"{PLAIN}\" }}"),
+            format!("run = {{ linux = \"{PLAIN}\", default = \"{FULL}\" }}"),
+            format!("run = {{ macos = \"{FULL}\" }}"),
+            // The script passes where the lint fails, or never runs it.
+            format!("run = \"{FULL}; true\""),
+            format!("run = \"{FULL} &\""),
+            format!("run = \"{FULL} | cat\""),
+            format!("run = \"! {FULL}\""),
+            format!("run = \"{PLAIN} # && {FULL}\""),
+            format!("run = \"true || {PLAIN} && {FULL}\""),
+            format!("run = \"\"\"\n{FULL}\n{PLAIN}\n\"\"\""),
+            format!("run = \"\"\"\nset -e\n{FULL} && {PLAIN}\n{PLAIN}\n\"\"\""),
+            format!("run = \"\"\"\nexit 0\n{FULL}\n\"\"\""),
+            format!("run = \"\"\"\nif false; then\n{FULL}\nfi\n\"\"\""),
+            // Not the lint: the lock may move, or another package is read.
+            "run = \"cargo clippy --all-targets --all-features -- -D warnings\"".into(),
+            format!("run = \"{FULL}\"\ncwd = \"fuzz\""),
+            // A step that `left_out` can name.
+            format!("run = \"{FULL}\"\ntarget = \"x86_64-unknown-linux-gnu\""),
         ] {
             assert_eq!(judge(tier, &step), found, "{step}");
         }
         // A unit without that tier has nothing more to lint.
         assert_eq!(judge("[package]\n", &format!("run = \"{PLAIN}\"")), []);
+    }
+
+    /// The lint runs on each platform that the unit has, in one step or in several.
+    #[test]
+    fn a_recipe_lints_the_integration_tests_on_each_platform_of_its_unit() {
+        const PLAIN: &str = "cargo clippy --all-targets --locked -- -D warnings";
+        const FULL: &str = "cargo clippy --all-targets --all-features --locked -- -D warnings";
+        // The messages of the findings, where each step after the first has the lint.
+        let judge = |platforms: &str, steps: &[&str]| {
+            let mut recipe =
+                format!("repo = \"r\"\n[[step]]\nname = \"clippy\"\nrun = \"{PLAIN}\"\n");
+            for (n, only) in steps.iter().enumerate() {
+                recipe += &format!("[[step]]\nname = \"full-{n}\"\nrun = \"{FULL}\"\n{only}\n");
+            }
+            let mut tree = with("units/tree/recipe.toml", Some(&recipe));
+            tree.0.insert(
+                "units/tree/Cargo.toml".into(),
+                "[package]\n[features]\nintegration = []\n".into(),
+            );
+            tree.0.insert(
+                "units/tree/unit.toml".into(),
+                format!(
+                    "name = \"tree\"\njob = \"x\"\nplatforms = [{platforms}]\n\
+                     provides = [\"evt.tree.changed.v1\"]\n"
+                ),
+            );
+            let input = Input {
+                head: Box::new(tree),
+                base: None,
+                git: None,
+            };
+            let report = check(&input).unwrap();
+            let messages = report.findings().iter().map(|f| f.message.clone());
+            messages.collect::<Vec<String>>()
+        };
+        let linux = "\"linux-x86_64\", \"linux-arm64\"";
+        let all = "\"linux-x86_64\", \"linux-arm64\", \"macos-arm64\"";
+        let clean = |platforms: &str, steps: &[&str]| {
+            let found = judge(platforms, steps);
+            assert!(found.is_empty(), "{steps:?}: {found:?}");
+        };
+        clean(all, &[""]);
+        clean(linux, &["platforms = [\"linux\"]"]);
+        clean(linux, &["arch = [\"x86_64\"]", "arch = [\"aarch64\"]"]);
+        clean(all, &["platforms = [\"linux\"]", "platforms = [\"macos\"]"]);
+        for (platforms, only, without) in [
+            (
+                linux,
+                "platforms = [\"windows\"]",
+                " on linux-x86_64, linux-arm64: ",
+            ),
+            (linux, "arch = [\"x86_64\"]", " on linux-arm64: "),
+            (all, "platforms = [\"linux\"]", " on macos-arm64: "),
+        ] {
+            let found = judge(platforms, &[only]);
+            assert_eq!(found.len(), 1, "{only}: {found:?}");
+            assert!(found[0].contains(without), "{only}: {found:?}");
+        }
     }
 
     #[test]
