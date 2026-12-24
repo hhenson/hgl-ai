@@ -8,7 +8,7 @@ const WITHOUT_PR: &str = "unavailable-fact-no-pr";
 const FINDING: &str = "The builder is asked again. A login is missing: the operator has to add it.";
 
 impl Fixture {
-    fn controller() -> Self {
+    pub fn controller() -> Self {
         let f = Self::new();
         script(
             &f.root.join("bin/seat-claude"),
@@ -58,12 +58,16 @@ exec run/program "$@"
         req
     }
 
-    /// The adaptor's capture has the model's last words.
     fn finds(&self, req: &Value) {
-        let captures = self.root.join(session(req)).join("captures");
+        self.last_words(&session(req), FINDING);
+    }
+
+    /// The adaptor's capture has the model's last words.
+    pub fn last_words(&self, session: &str, words: &str) {
+        let captures = self.root.join(session).join("captures");
         fs::create_dir_all(&captures).unwrap();
         let file = captures.join("turn.json");
-        fs::write(&file, json!({"summary":FINDING}).to_string()).unwrap();
+        fs::write(&file, json!({"summary":words}).to_string()).unwrap();
         fs::write(self.root.join("capture"), json!(file).to_string()).unwrap();
     }
 
