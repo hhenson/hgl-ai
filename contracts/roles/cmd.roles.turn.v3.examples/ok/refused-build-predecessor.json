@@ -1,0 +1,77 @@
+{
+  "args": ["--request", "turn.json", "--json"],
+  "exit": 1,
+  "request": {
+    "turn_id": "20261220T101200Z-host-a-impl-demo-7-1-9",
+    "seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 7},
+    "role": "implementor",
+    "binding": {
+      "runtime": "claude",
+      "family": "claude",
+      "model": "vendor/model-1",
+      "number": 1,
+      "host": "host-a",
+      "account": "worker-a",
+      "session": "vendor/model-1-[impl-demo#7]"
+    },
+    "target": {"kind": "tree", "repo": "demo", "issue": 7},
+    "notes": [
+      {
+        "seq": 120088,
+        "delivery": 1,
+        "note": {
+          "env": {
+            "id": "build-20261220-100100-ab0007",
+            "kind": "note.build",
+            "v": 1,
+            "time": "20261220T101130Z",
+            "sender": "builder",
+            "about": {
+              "repo": "demo",
+              "issue": 7,
+              "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+              "ask": "ask-ended-ready"
+            },
+            "to_parts": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 7}
+          },
+          "body": {
+            "v": 1,
+            "id": "20261220-100100-ab0007",
+            "purpose": "ready",
+            "repo": "demo",
+            "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+            "host": "build-a",
+            "platform": "linux",
+            "arch": "x86_64",
+            "executor": "local",
+            "started_at": "20261220T100100Z",
+            "log_dir": "",
+            "status": "fail",
+            "steps": [{"name": "compile", "status": "fail", "exit": 1}]
+          }
+        },
+        "matched": {
+          "id": "ask-ended-ready",
+          "kind": "build",
+          "ref": "20261220-101100-ab0008",
+          "turn": "20261220T095000Z-host-a-impl-demo-7-1-8",
+          "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+          "purpose": "ready",
+          "platform": "linux",
+          "arch": "x86_64"
+        }
+      }
+    ],
+    "handoff": {
+      "revision": 8,
+      "record": {
+        "role": {
+          "turn": "20261220T095000Z-host-a-impl-demo-7-1-8",
+          "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+          "asked": ["ask-ended-ready"]
+        }
+      }
+    }
+  },
+  "result": {"code": "request", "error": "The original build no longer answers this ask."}
+}
