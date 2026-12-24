@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, getpgid, kill_process_group, waitid};
 use serde_json::{Map, Value, json};
 
 use super::command::{TurnInput, command};
@@ -359,14 +359,13 @@ async fn turn(
     (success, Value::Object(result))
 }
 
-/// End the run now. On Linux the CLI's process group is killed, and whatever has the run's
-/// marker; the kit's own cleanup of a run that ended then checks both. Elsewhere only the
-/// kit knows the group: dropping the run kills it, and nobody checks that.
+/// End the run now: the CLI's process group is killed, and on Linux whatever has the run's
+/// marker. The kit then reads what the CLI had written, and its own cleanup of a run that
+/// ended checks the rest. Where the group is not found, dropping the run kills it: nobody
+/// checks that, and lines not yet read are lost.
 async fn stopped(running: impl Future<Output = Run>, marker: &str, grace: Duration) -> Run {
     // The marker alone does not do: the CLI's environment may not be readable.
-    if cfg!(target_os = "linux")
-        && let Ok(groups) = child_groups()
-    {
+    if let Ok(groups) = child_groups() {
         for group in groups {
             // One that has just ended is no error.
             let _ = kill_process_group(group, Signal::KILL);
@@ -388,39 +387,45 @@ async fn stopped(running: impl Future<Output = Run>, marker: &str, grace: Durati
     }
 }
 
-/// The process groups that children of this process lead, from `/proc`: the run's CLI, or
-/// none once it has ended. No other child is alive during a run.
+/// The process groups that live children of this process lead: the run's CLI, or none once
+/// it has ended. No other child is alive during a run. The kernel answers for each child by
+/// its id, whatever else of it can be read. The error: there is a child that was not found.
 fn child_groups() -> std::io::Result<Vec<Pid>> {
-    let me = std::process::id().to_string();
+    let look = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+    let mut found = false;
     let mut groups = Vec::new();
-    for entry in std::fs::read_dir("/proc")? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(pid) = name.to_str().filter(|n| n.parse::<i32>().is_ok()) else {
+    for pid in candidates()?.into_iter().filter_map(Pid::from_raw) {
+        // An error: no child of this process.
+        let Ok(ended) = waitid(WaitId::Pid(pid), look) else {
             continue;
         };
-        // One that went in between.
-        let Ok(stat) = std::fs::read(entry.path().join("stat")) else {
-            continue;
-        };
-        if leads_as_child(&String::from_utf8_lossy(&stat), pid, &me) {
-            groups.extend(pid.parse().ok().and_then(Pid::from_raw));
+        found = true;
+        if ended.is_none() && getpgid(Some(pid)).is_ok_and(|group| group == pid) {
+            groups.push(pid);
         }
+    }
+    if !found && waitid(WaitId::All, look).is_ok() {
+        return Err(std::io::ErrorKind::NotFound.into());
     }
     Ok(groups)
 }
 
-/// Whether the `stat` line of `pid` (`pid (name) state ppid pgrp ...`, where the name may
-/// hold anything) is of a live child of `parent` that leads its process group.
-fn leads_as_child(stat: &str, pid: &str, parent: &str) -> bool {
-    let Some((_, rest)) = stat.rsplit_once(')') else {
-        return false;
-    };
-    let mut fields = rest.split_ascii_whitespace();
-    let state = fields.next();
-    !matches!(state, None | Some("Z" | "X"))
-        && fields.next() == Some(parent)
-        && fields.next() == Some(pid)
+/// The ids that a child can have: on Linux those in `/proc`, elsewhere every one, since a
+/// sandbox can refuse the list (macOS: up to 99999).
+fn candidates() -> std::io::Result<Vec<i32>> {
+    if !cfg!(target_os = "linux") {
+        return Ok((2..100_000).collect());
+    }
+    let mut pids = Vec::new();
+    for entry in std::fs::read_dir("/proc")? {
+        pids.extend(
+            entry?
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<i32>().ok()),
+        );
+    }
+    Ok(pids)
 }
 
 /// A run whose processes could not be verified to have ended is no success, whatever
@@ -626,20 +631,6 @@ mod tests {
         );
         let dir = binding_dir(&ready.login, &ready.binding);
         assert!(!dir.exists());
-    }
-
-    #[test]
-    fn the_cli_is_the_live_child_that_leads_its_group() {
-        for (stat, is) in [
-            ("77 (claude) S 5 77 77 0", true),
-            ("77 (a) Z 1 (b) R 5 77 77 0", true),
-            ("77 (claude) Z 5 77 77 0", false),
-            ("77 (claude) S 6 77 77 0", false),
-            ("77 (claude) S 5 5 5 0", false),
-            ("77 (cla", false),
-        ] {
-            assert_eq!(leads_as_child(stat, "77", "5"), is, "{stat}");
-        }
     }
 
     /// #3020: the CLI's own success does not cover a process that it left behind.

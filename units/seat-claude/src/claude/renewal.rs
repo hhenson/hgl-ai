@@ -110,11 +110,11 @@ impl SignIn {
     }
 
     /// Whether this copy says that it is a renewal of `old`. Every renewal has an access
-    /// token of its own; the same one with another end is no news.
+    /// token of its own; the same one with another end is no news, unless `old` lost its end.
     fn says_newer(&self, old: &SignIn) -> bool {
         self.renewable()
             && self.ends().unwrap_or(0) > old.ends().unwrap_or(0).max(ENDED)
-            && self.token("accessToken") != old.token("accessToken")
+            && (self.token("accessToken") != old.token("accessToken") || old.ends().is_none())
     }
 }
 

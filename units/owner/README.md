@@ -20,7 +20,8 @@ recorded on it once, and its seat gets the answer as a note. Conversations too.
 ## From an answer to its note
 
 1. `req.owner.answer` is checked in full before anything is written: who asks, the thread's
-   state, the option, and that its note fits the hub's largest message.
+   state, the option, that its note fits the hub's largest message, and that its words with the
+   option's text fit the hub's largest document.
 2. `doc.owner.pending.<request>` holds the request.
 3. The thread's record is written by revision, so of two answers one is taken and the other
    refused. Each message has the id of its request, so the same request is recorded once.
@@ -193,7 +194,8 @@ since. It follows the days that unit state writes. A plain scan, no search engin
 - **Words:** each one is in the thread, in any order, also inside a longer word; a phrase in
   quotes. Case, accents and line breaks do not count. Searched are the title, the question with its
   options, the issue, the id, every message (also those that the record left out), the decisions and
-  the answer. Hits show messages and decisions; words found elsewhere give a row with no hit.
+  the answer. Hits show messages and decisions; words found elsewhere give a row with no hit. A row
+  has no more hits than one answer holds, and fewer of its projects where they do not fit beside them.
 - **Time:** a thread is found by each time at which something was said, decided or changed in it, and
   stands at the newest of them inside `from` and `to`. With `around` the rows nearest to that time
   are chosen, and go by time too.
@@ -325,7 +327,11 @@ hgl-ai thread import FILE
   A record that v2 has shortened is refused: `thread show ID --json` has it whole.
 - **An open thread stays v2's.** A message in it says so, and v3 takes no words for it. Once v2 has the
   answer, a new file brings it in, as it does the later words of an answered thread. What was put into
-  a thread here stays. After v2 is retired, `override close` ends one that is left.
+  a thread here stays, its proposals too, and an older file takes no answer back. v2's new words go
+  behind what is there, in steps where a record cannot keep them all, so a reader of a stopped import
+  sees only words that are in a record. An open thread is v2's also once its record has dropped that
+  message. After v2 is retired, `override close` ends one that is left. Where a part of the thread here
+  is missing or cannot be read, the row is refused and nothing is written.
 - **A decision** goes into its thread, or into the conversation of its day, with a message that has the
   link. The threads of a file go first, then the decisions by their time.
 - **Once:** the same row again changes nothing, also where the owner has struck the decision since. An
@@ -338,7 +344,7 @@ events for 14 days only, and `thread show` puts it together again.
 
 | Document | Holds |
 | --- | --- |
-| `doc.owner.opened.<thread>` | The seat by its parts, whether it is the deputy, the task, the version and commit of a release, and the question whole; of a thread of v2 the digest of what came in |
+| `doc.owner.opened.<thread>` | The seat by its parts, whether it is the deputy, the task, the version and commit of a release, and the question whole; of a thread of v2 the digest of what came in, and whether it has its end there |
 | `doc.owner.whole.<thread>.<message id>` | A message that the record shortened or dropped |
 | `doc.owner.answered.<thread>` | An answer that the record shortened |
 | `doc.owner.decision.<thread>.<decision>` | A decision that the record dropped, and the revision that had it |

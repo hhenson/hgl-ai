@@ -400,18 +400,21 @@ fn a_login_file_that_cannot_be_read_comes_back_from_a_binding() {
     }
 }
 
-/// hgl-ai#3730: the login kept its refresh token alone. The binding's whole copy of the
-/// same sign-in brings it back.
+/// hgl-ai#3730: the login kept its refresh token alone, or lost only its end. The binding's
+/// whole copy of the same sign-in brings it back.
 #[test]
 fn a_partly_cleared_login_comes_back_from_a_binding() {
-    let h = Host::new();
-    let login = login(&h, FAR, "refresh-0");
-    let one = h.where_("claude-a", 1);
-    write(&login, &sign_in("", "refresh-0", 0));
-    h.where_("claude-a", 2);
-    assert_eq!(copy(&login), renewed(1));
-    assert_eq!(copy(&one), renewed(1));
-    assert_eq!(vendor(&h), ["renewed"]);
+    let no_end = json!({"claudeAiOauth": {"accessToken": "access-0", "refreshToken": "refresh-0"}});
+    for left in [sign_in("", "refresh-0", 0), no_end] {
+        let h = Host::new();
+        let login = login(&h, FAR, "refresh-0");
+        let one = h.where_("claude-a", 1);
+        write(&login, &left);
+        h.where_("claude-a", 2);
+        assert_eq!(copy(&login), renewed(1), "{left}");
+        assert_eq!(copy(&one), renewed(1), "{left}");
+        assert_eq!(vendor(&h), ["renewed"], "{left}");
+    }
 }
 
 /// 14:03:49 of the issue: a CLI in the login's own directory was refused and cleared it.

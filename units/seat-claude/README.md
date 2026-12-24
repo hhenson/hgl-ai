@@ -144,7 +144,7 @@ They are not MCP servers, so the switches above leave them (hgl-ai#3684).
   process of the run is left: roles takes this as proof that nothing was written. Else it
   is a failed run, `exited` with `result_ok: false`, as with a hook's event before it, any
   line after it, or a later event that lists the tool (hgl-ai#3730). Off Linux it always
-  is, since the adaptor cannot check there in full that the run is gone.
+  is, since a process that left the CLI's group is not found there.
 - `started` goes out at the CLI's `init` event, not at one of a `SessionStart` hook.
 - `SendMessage` stays, for a run's own subagents. Without `ListAgents` it still reaches a
   session whose name it is given, and the CLI has no rule for that part. A `PreToolUse`

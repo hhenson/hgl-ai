@@ -810,6 +810,60 @@ async fn a_stop_leaves_no_act_half_done() {
     }
 }
 
+/// The health check finishes a tap that a lost hub left between its steps: its act goes out
+/// with no other message or request after it.
+#[tokio::test]
+async fn an_act_goes_out_after_a_health_check() {
+    let mut gate = Gate::new().await;
+    gate.forge(filed);
+    gate.proposes(task("p-1")).await;
+    gate.fleet.check("h-1", "inputs").await;
+    let doing = format!("doc.owner.doing.{}.p-1", gate.thread);
+    gate.fleet.bus.cut(&doing, 0);
+    assert_eq!(gate.accepts("t-1", "p-1").await.state, State::Accepted);
+    assert!(gate.fleet.sent(WRITE).is_empty());
+    let (level, detail) = gate.fleet.check("h-2", "inputs").await;
+    assert_eq!(level, Level::Ok, "{detail}");
+    gate.becomes("p-1", "done").await;
+    assert_eq!(gate.fleet.sent(WRITE).len(), 1);
+}
+
+/// Proposals from before the thread was known to be v2's: none is accepted, a tap that was
+/// taken is still known, and one can be declined.
+#[tokio::test]
+async fn no_proposal_of_v2s_thread_is_accepted() {
+    let mut gate = Gate::new().await;
+    gate.forge(filed);
+    for id in ["p-1", "p-2"] {
+        gate.proposes(task(id)).await;
+    }
+    assert_eq!(gate.accepts("t-1", "p-1").await.state, State::Done);
+    gate.becomes("p-1", "done").await;
+    gate.fleet.check("h-1", "inputs").await;
+    // An open import whose record has dropped the mark.
+    let hub = gate.fleet.owner();
+    for (doc, field, value) in [
+        ("opened", "import", json!("import-1")),
+        ("thread", "older", json!(1)),
+    ] {
+        let name = format!("doc.owner.{doc}.{}", gate.thread);
+        let there = hub.doc_get(&name).await.unwrap().unwrap();
+        let mut new = there.value;
+        new[field] = value;
+        hub.doc_update(&name, new, there.revision).await.unwrap();
+    }
+    assert!(refusal(&gate.accepts("t-2", "p-2").await).contains("v2's until v2 is retired"));
+    let Handled::Refused(why) = gate.proposes(task("p-3")).await else {
+        panic!("proposed")
+    };
+    assert!(why.contains("v2's until v2 is retired"), "{why}");
+    assert_ne!(gate.accepts("t-1", "p-1").await.state, State::Refused);
+    let no = json!({ "session": "ses-1" });
+    let done = gate.taps("console", "t-3", "decline", "p-2", no).await;
+    assert_eq!(done.state, State::Done);
+    assert_eq!(gate.fleet.sent(WRITE).len(), 1);
+}
+
 /// A refusal that says only that the outcome is not known is no end: the same write goes out
 /// again under its key, so the forge makes it once. Each time it is a new request, since the
 /// real hub drops an id that it has seen and gives the old reply again.
