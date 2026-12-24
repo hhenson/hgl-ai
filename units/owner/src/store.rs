@@ -301,6 +301,25 @@ pub(crate) async fn keep(hub: &dyn Hub, id: &str, left: &Left, of: Option<Revisi
     Ok(())
 }
 
+/// Before the first record of `t`: take the number from each message that an import which was
+/// stopped left there, and that `t` does not have.
+pub(crate) async fn unplace(hub: &dyn Hub, t: &Thread) -> Result<()> {
+    for name in hub.doc_keys(&format!("{WHOLE}{}.", t.id)).await? {
+        while let Some(doc) = hub.doc_get(&name).await? {
+            let revision = doc.revision;
+            let mut whole: Whole = decode(doc)?;
+            let own = whole.message.id.as_deref().is_some_and(|id| t.has(id));
+            if own || whole.n.take().is_none() {
+                break;
+            }
+            if written(hub.doc_update(&name, encode(&whole), revision).await)? {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A thread before and after an event, and the revision that has it.
 pub struct Recorded {
     /// `None`: the event was recorded before.
@@ -1704,12 +1723,12 @@ async fn whole(hub: &dyn Hub, t: Thread) -> Result<Thread> {
     }
     gate::whole(hub, &mut t).await?;
     // An import once gave the messages new numbers, and left the mark of a thread that was no
-    // longer v2's under one that another message had then. One that was stopped can have left
-    // more.
+    // longer v2's under one that another message had then.
     let more = dropped.len() as u64 > t.older;
     t.older = t.older.saturating_sub(dropped.len() as u64);
     // The mark keeps its number, and is shown while it holds.
-    if more || how.is_some_and(|how| how.ended) {
+    let ended = matches!(t.state, ThreadState::Answered | ThreadState::Withdrawn);
+    if more || ended || how.is_some_and(|how| how.ended) {
         let mark = mark_id(&t.id);
         dropped.retain(|(_, m)| m.id.as_ref() != Some(&mark));
     }

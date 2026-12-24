@@ -50,6 +50,8 @@ struct Plan {
     record: Option<(Thread, Option<Revision>)>,
     /// The decision that this one replaces, and itself.
     replaces: Option<(DecisionRef, DecisionRef)>,
+    /// It is a step on the way ([`step`]): look again after it.
+    more: bool,
 }
 
 /// Look what the import of `body` would write, and write nothing. `has` gives the thread that
@@ -58,10 +60,11 @@ async fn plan(
     hub: &dyn Hub,
     body: &Value,
     has: impl Fn(&str) -> Option<String>,
+    limits: &Limits,
 ) -> store::Result<Plan> {
     let old: Old = serde_json::from_value(body.clone()).map_err(|e| refuse(e.to_string()))?;
     match (old.thread, old.decision) {
-        (Some(t), None) => thread(hub, *t).await,
+        (Some(t), None) => thread(hub, *t, limits).await,
         (None, Some(row)) => decision(hub, *row, has).await,
         _ => Err(refuse("it is one thread or one decision").into()),
     }
@@ -75,10 +78,12 @@ pub async fn take(
     limits: &Limits,
 ) -> store::Result<Taken> {
     loop {
-        let plan = plan(hub, body, &has).await?;
+        let plan = plan(hub, body, &has, limits).await?;
+        let more = plan.more;
         match write(hub, plan, limits).await {
             // Something was written meanwhile: look again.
             Err(Error::Hub(HubError::Conflict { .. })) => {}
+            Ok(_) if more => {}
             done => return done,
         }
     }
@@ -98,6 +103,9 @@ async fn write(hub: &dyn Hub, plan: Plan, limits: &Limits) -> store::Result<Take
         store::put(hub, &name, &opening, None).await?;
     }
     if let Some((mut t, revision)) = plan.record {
+        if revision.is_none() {
+            store::unplace(hub, &t).await?;
+        }
         store::keep(hub, id, &t.bound(limits), revision).await?;
         store::put(hub, &format!("{THREAD}{id}"), &t, revision).await?;
     }
@@ -112,7 +120,7 @@ async fn write(hub: &dyn Hub, plan: Plan, limits: &Limits) -> store::Result<Take
 
 // ---- Threads ----
 
-async fn thread(hub: &dyn Hub, old: Thread) -> store::Result<Plan> {
+async fn thread(hub: &dyn Hub, old: Thread, limits: &Limits) -> store::Result<Plan> {
     let id = old.id.clone();
     if old.partial() {
         let whole = "it is not whole here: take it from `hgl-ai thread show ID --json`";
@@ -140,6 +148,7 @@ async fn thread(hub: &dyn Hub, old: Thread) -> store::Result<Plan> {
         opening: None,
         record: None,
         replaces: None,
+        more: false,
     };
     if there.as_ref().map_or(record.is_some(), |(o, _)| o.by != by) {
         return Err(refuse(format!("{id} is another thread here")).into());
@@ -167,6 +176,13 @@ async fn thread(hub: &dyn Hub, old: Thread) -> store::Result<Plan> {
                 .await?
                 .unwrap_or_else(|| t.clone());
             stays(&mut new, &t, there, v2s);
+            if let Some(step) = step(&t, &new, limits) {
+                return Ok(Plan {
+                    record: Some((step, Some(revision))),
+                    more: true,
+                    ..nothing(false)
+                });
+            }
             (new, Some(revision))
         }
     };
@@ -226,6 +242,35 @@ fn stays(new: &mut Thread, record: &Thread, there: Thread, v2s: bool) {
     new.projects.extend(there.projects);
     new.updated_at = new.updated_at.clone().max(there.updated_at);
     new.seq = there.seq;
+}
+
+/// Where the record cannot keep all of v2's new words at once: `now` with as many of them as
+/// it can. So each message is in a record before one is written that drops it, and nothing
+/// stands beside the record that a stopped import never brought in.
+fn step(now: &Thread, new: &Thread, limits: &Limits) -> Option<Thread> {
+    let there = |m: &&model::Message| m.id.as_deref().is_none_or(|id| now.has(id));
+    let fresh: Vec<_> = new.messages.iter().skip_while(there).cloned().collect();
+    // They stand last, and the record keeps the last ones.
+    let kept = |t: &Thread| {
+        let mut t = t.clone();
+        t.bound(limits);
+        t.messages.len()
+    };
+    let mut n = kept(new);
+    if n >= fresh.len() {
+        return None;
+    }
+    loop {
+        let mut t = now.clone();
+        t.messages.extend_from_slice(&fresh[..n]);
+        t.find_projects();
+        // The last one is always kept, so this ends.
+        let fit = kept(&t).max(1);
+        if fit >= n {
+            return Some(t);
+        }
+        n = fit;
+    }
 }
 
 /// The id of the message that says that a thread is v2's.
@@ -432,6 +477,7 @@ async fn decision(
             opening: None,
             record: None,
             replaces,
+            more: false,
         });
     }
     if let Some((older, _)) = &replaces {
@@ -454,5 +500,6 @@ async fn decision(
         opening,
         record: Some((t, revision)),
         replaces,
+        more: false,
     })
 }

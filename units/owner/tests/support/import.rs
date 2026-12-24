@@ -723,9 +723,11 @@ async fn a_stopped_answer_loses_no_message() {
         assert!(!ok, "{doc}: {v}");
         up.stop().await.unwrap();
         let _up = fleet.start().await;
-        if !doc.contains("opened") {
-            let now = fleet.show(&["show", Q]).await.unwrap().value;
-            assert_eq!(now, before, "{doc}");
+        let now = fleet.show(&["show", Q]).await.unwrap().value;
+        match doc.contains("opened") {
+            // The answer is in, and nothing says any more that v2 takes it.
+            true => assert_eq!(bodies(&now), long_answered()),
+            false => assert_eq!(now, before, "{doc}"),
         }
         let (v, ok) = fleet.brings(&answer, false).await;
         assert!(ok && counts(&v, "threads") == [1, 0, 0], "{doc}: {v}");
@@ -735,6 +737,87 @@ async fn a_stopped_answer_loses_no_message() {
         assert_eq!(full["answer"]["note"], json!(note), "{doc}");
         assert_eq!(full["decisions"].as_array().unwrap().len(), 61, "{doc}");
     }
+}
+
+/// A record of one message, and the operator closes the thread after v2's answer was stopped
+/// on its way: no word is shown that did not come in, and the thread stays v2's until then.
+#[tokio::test]
+async fn a_stopped_answer_and_then_a_close() {
+    let tuning = Tuning {
+        messages_kept: 1,
+        ..Tuning::default()
+    };
+    let words = ["Answer: accept a: The first", "Done in demo#13."];
+    let closed = "closed by the operator: over";
+    for after in [0, 1] {
+        let fleet = Fleet::new().await;
+        let live = Arc::new(Live::fixed(tuning));
+        let _up = service::start(fleet.owner(), live).await.unwrap();
+        fleet.brings(&text(&[open(Q)]), false).await;
+        fleet.bus.cut(&format!("doc.owner.thread.{Q}"), after);
+        let (v, ok) = fleet.brings(&text(&[answered(Q)]), false).await;
+        assert!(!ok, "{after}: {v}");
+        let close = json!({ "way": "close", "item": { "id": Q }, "reason": "over" });
+        fleet
+            .request("operator", "req.owner.override", "o-1", close)
+            .await;
+        // The words that came in, and then the close.
+        let full = fleet.show(&["show", Q]).await.unwrap().value;
+        let said = bodies(&full);
+        assert!(said[1].contains("v2 takes the answer"), "{said:?}");
+        let mut want = words[..after].to_vec();
+        want.push(closed);
+        assert_eq!(said[0], "Why two?");
+        assert_eq!(said[2..], want, "{after}");
+        let refused = fleet.owner_says("console", "r-1", say(Q, "Well.")).await;
+        assert!(refusal(&refused).contains("v2's until v2 is retired"));
+
+        let (v, ok) = fleet.brings(&text(&[answered(Q)]), false).await;
+        assert!(ok, "{after}: {v}");
+        let full = fleet.show(&["show", Q]).await.unwrap().value;
+        let mut want = vec!["Why two?"];
+        want.extend(&words[..after]);
+        want.push(closed);
+        want.extend(&words[after..]);
+        assert_eq!(bodies(&full), want, "{after}");
+        assert!(full["state"] == "answered" && full["older"].is_null());
+    }
+}
+
+/// A first import is stopped before its record, and an older and shorter file comes in: none
+/// of the words that only the longer one had is shown.
+#[tokio::test]
+async fn a_shorter_file_after_a_stopped_one() {
+    let long = |n: u32| {
+        let mut t = answered(Q);
+        let said = (3..n).map(
+            |n| json!({ "sender": "w7", "at": "20261201T100000Z", "body": format!("message {n}") }),
+        );
+        t["messages"].as_array_mut().unwrap().extend(said);
+        t
+    };
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    fleet.bus.cut(&format!("doc.owner.thread.{Q}"), 0);
+    assert!(!fleet.brings(&text(&[long(150)]), false).await.1);
+    let mut rows = vec![long(60)];
+    rows.extend((0..60).map(|n| {
+        let at = format!("20261202T0800{n:02}Z");
+        row(&format!("dec-{n}"), Q, &format!("Line {n}."), &at)
+    }));
+    let (v, ok) = fleet.brings(&text(&rows), false).await;
+    assert!(ok, "{v}");
+    let full = fleet.show(&["show", Q]).await.unwrap().value;
+    let said = bodies(&full);
+    assert_eq!((said.len(), &said[60..]), (120, &long_lines()[..]));
+    assert_eq!(said[59], "message 59");
+    // The longer one brings its words after all, in more than one step.
+    let (v, ok) = fleet.brings(&text(&[long(150)]), false).await;
+    assert!(ok, "{v}");
+    let full = fleet.show(&["show", Q]).await.unwrap().value;
+    let said = bodies(&full);
+    let want: Vec<_> = (60..150).map(|n| format!("message {n}")).collect();
+    assert_eq!((said.len(), &said[120..]), (210, &want[..]));
 }
 
 /// A file from before the answer, after one that had it.

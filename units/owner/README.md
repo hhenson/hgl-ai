@@ -328,9 +328,9 @@ hgl-ai thread import FILE
 - **An open thread stays v2's.** A message in it says so, and v3 takes no words for it. Once v2 has the
   answer, a new file brings it in, as it does the later words of an answered thread. What was put into
   a thread here stays, its proposals too, and an older file takes no answer back. v2's new words go
-  behind what is there, so a stopped import changes nothing that a reader sees. An open thread is v2's
-  also once its record has dropped that message. After v2 is retired, `override close` ends one that is
-  left.
+  behind what is there, in steps where a record cannot keep them all, so a reader of a stopped import
+  sees only words that are in a record. An open thread is v2's also once its record has dropped that
+  message. After v2 is retired, `override close` ends one that is left.
 - **A decision** goes into its thread, or into the conversation of its day, with a message that has the
   link. The threads of a file go first, then the decisions by their time.
 - **Once:** the same row again changes nothing, also where the owner has struck the decision since. An
