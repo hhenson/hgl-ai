@@ -225,6 +225,58 @@ async fn a_bounded_read_makes_no_consumer() {
     assert_eq!(state().await, before);
 }
 
+/// A fetch reads each header of a stream once: one of an id that is known makes no reader,
+/// nor does one of an unknown id while nothing is new. The first message of an id counts,
+/// and one that is gone, or whose stream was made again, is not found (hgl-ai#4308).
+#[tokio::test]
+async fn a_fetch_reads_a_stream_from_its_start_only_once() {
+    let f = Nats::start().await;
+    let hub = f.connect("fetch").await;
+    let sent = async |id: &str| {
+        let event = Draft::new("evt.fetch.x", json!({})).id(id);
+        hub.publish(event).await.unwrap().place
+    };
+    let readers = async || {
+        let mut stream = f.hub.admin().get_stream("EVT").await.unwrap();
+        stream.info().await.unwrap().state.consumer_count
+    };
+    let place = async |id: &str| hub.fetch(id).await.unwrap().map(|m| m.place.seq);
+    let (a, b) = (sent("a").await, sent("b").await);
+    assert_eq!(place("b").await, Some(b.seq));
+    let before = readers().await;
+    for _ in 0..3 {
+        assert_eq!(place("a").await, Some(a.seq));
+        assert_eq!(place("none").await, None);
+    }
+    assert!(readers().await <= before);
+    // What came later is found, and does not take the place of an earlier one.
+    let c = sent("c").await;
+    let raw = f.hub.admin().get_stream("EVT").await.unwrap();
+    let raw = raw.get_raw_message(a.seq).await.unwrap();
+    let mut again = async_nats::HeaderMap::new();
+    again.insert("Nats-Msg-Id", "d");
+    let subject = "evt.fetch.x".to_owned();
+    let copy = f
+        .hub
+        .admin()
+        .publish_with_headers(subject, again, raw.payload);
+    let d = copy.await.unwrap().await.unwrap().sequence;
+    assert_eq!(place("c").await, Some(c.seq));
+    assert_eq!(place("d").await, Some(d));
+    // Deleted, the last one too.
+    f.remove(&b).await;
+    f.remove(&Place::new("EVT", d)).await;
+    assert_eq!(place("b").await, None);
+    assert_eq!(place("d").await, None);
+    assert_eq!(place("a").await, Some(a.seq));
+    // Other messages at the same places.
+    f.remake("EVT").await;
+    let c = sent("c").await;
+    assert_eq!(c.seq, a.seq);
+    assert_eq!(place("a").await, None);
+    assert_eq!(place("c").await, Some(c.seq));
+}
+
 /// The hub's own text of the time, to the nanosecond, and never what a kept handle of
 /// the bucket says: a bucket that is gone is an error at once.
 #[tokio::test]
