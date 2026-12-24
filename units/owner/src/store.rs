@@ -12,7 +12,7 @@
 //! says is fixed in the pending document before the record is written, since the record then
 //! no longer shows what a correction changed.
 //!
-//! The owner's tap on a proposal is an input too, and its steps are the gate's
+//! The owner's tap on a proposal or on a plain button is an input too, and its steps are the gate's
 //! ([`crate::gate`]).
 //!
 //! Words of the terminal are recorded on the thread of their day, and that is all: they have
@@ -363,8 +363,10 @@ pub async fn record(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Record
     loop {
         let old = thread_doc(hub, &ev.thread).await?;
         // A thread's own first event is not a message of a question's record.
-        let first = matches!(ev.body, Body::Ask(_) | Body::Start { .. })
-            && opened.as_ref().is_some_and(|o| o.by == ev.id);
+        let first = matches!(
+            ev.body,
+            Body::Ask(_) | Body::Start { .. } | Body::Act { .. }
+        ) && opened.as_ref().is_some_and(|o| o.by == ev.id);
         let (base, revision) = match old {
             Some((t, revision)) if first || has(hub, &t, &ev.id).await? => {
                 return Ok(Recorded {
@@ -820,9 +822,6 @@ struct Input {
 
 async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
     let bad = |e: serde_json::Error| refuse(e.to_string());
-    if msg.body["type"] == "act" {
-        return Err(refuse("the plain button of a page is not taken here yet").into());
-    }
     let body: Body = serde_json::from_value(msg.body.clone()).map_err(bad)?;
     let mut signed: Signed = serde_json::from_value(msg.body.clone()).map_err(bad)?;
     signed.via = match msg.env.sender.as_str() {
@@ -849,7 +848,7 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
         (false, true) => return Err(refuse("only the operator relays the owner's words").into()),
         _ => {}
     }
-    if matches!(body, Body::Accept { .. }) {
+    if matches!(body, Body::Accept { .. } | Body::Act { .. }) {
         gate::proved(msg)?;
     }
     let id = &msg.env.id;
@@ -869,6 +868,34 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
                         issue: Some(issue),
                         ..About::default()
                     }),
+                    ask: None,
+                    import: None,
+                    release: None,
+                };
+                (thread, Some(how))
+            }
+        },
+        Body::Act { .. } if msg.body["id"].is_string() => {
+            let thread = msg.body["id"].as_str().unwrap_or_default();
+            check_id(thread).map_err(refuse)?;
+            match thread_doc(hub, thread).await? {
+                None => return Err(refuse(format!("no thread {thread}")).into()),
+                Some((t, _)) if t.is_v2s() => {
+                    return Err(refuse(format!("{thread} is v2's until v2 is retired")).into());
+                }
+                Some(_) => (thread.to_owned(), None),
+            }
+        }
+        // It gets a conversation of its own, in which the owner can go on.
+        Body::Act { .. } => match conversation(hub, id).await? {
+            (thread, true) => (thread, None),
+            (thread, false) => {
+                let (seat, deputy) = conversation_seat(hub, None).await?;
+                let how = Opened {
+                    by: id.clone(),
+                    seat,
+                    deputy,
+                    about: None,
                     ask: None,
                     import: None,
                     release: None,
@@ -985,6 +1012,14 @@ async fn check(hub: &dyn Hub, i: &Input, limits: &Limits) -> Result<()> {
         Some(how) => Some(how.clone()),
         None => opened(hub, &i.ev.thread).await?,
     };
+    if let Some(button) = button(i) {
+        let seat = opened.as_ref().map(|o| o.seat.written());
+        let t = match old {
+            Some(t) => t,
+            None => fold(None, &i.ev, seat.as_deref().unwrap_or_default())?,
+        };
+        return gate::may_press(hub, &t, &button, limits).await;
+    }
     if matches!(i.ev.body, Body::Start { .. }) && old.is_some() {
         return Ok(());
     }
@@ -1019,6 +1054,19 @@ async fn check(hub: &dyn Hub, i: &Input, limits: &Limits) -> Result<()> {
         .into());
     }
     Ok(())
+}
+
+/// The plain button that the input is.
+fn button(i: &Input) -> Option<gate::Button> {
+    let Body::Act { act, request } = &i.ev.body else {
+        return None;
+    };
+    Some(gate::Button {
+        request: i.ev.id.clone(),
+        user: i.signed.user.clone().filter(|user| !user.is_empty()),
+        act: *act,
+        asks: request.clone(),
+    })
 }
 
 /// The input's thread, and whether it was recorded before.
@@ -1146,6 +1194,17 @@ async fn steps(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<Taken> {
         && opened(hub, &thread).await?.map(|o| o.by).as_ref() != Some(&how.by)
     {
         return Err(HubError::Invalid(format!("{thread} was opened meanwhile")).into());
+    }
+    if let Some(button) = button(&i) {
+        if thread_doc(hub, &thread).await?.is_none() {
+            record(hub, &i.ev, limits).await?;
+        }
+        let repeated = gate::press(hub, &thread, &button, limits).await?;
+        return Ok(Taken {
+            thread,
+            repeated,
+            decision: None,
+        });
     }
     let recorded = record(hub, &i.ev, limits).await?;
     let taken = Taken {

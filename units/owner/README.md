@@ -9,7 +9,12 @@ recorded on it once, and its seat gets the answer as a note. Conversations too.
 - Consumes `evt.roles.question.v1`, `evt.release.question.v1`, `evt.bridge.note.v1` (what became of its notes),
   `evt.rules.changed.v1` (one that names a thread), `doc.rules.v2` (the control seats that a
   conversation can go to, and the deputy's menu of models), `doc.state.day.v1` (the lines of the day, for the search), `evt.roles.proposed.v1` and
-  `doc.state.task.v1` (the gate), and its own first two events. It sends `req.forge.write.v2`.
+  `doc.state.task.v1` (the gate), and its own first two events. For the acts of other units:
+  `doc.state.pr.v1`, `doc.state.thread.v2` and `doc.deploy.host.v1` (the cards),
+  `evt.lander.landed.v1`, `evt.lander.refused.v1`, `evt.deploy.rolled.v1` and
+  `evt.deploy.rolled_back.v1` (what came of them).
+- Sends `req.forge.write.v2`, `req.builder.again.v2`, `req.tester.again.v1`, `req.bridge.run.v1`,
+  `req.lander.land.v1` and `req.deploy.roll.v1`.
 - Commands: the group `thread` (below).
 
 ## From an answer to its note
@@ -65,8 +70,6 @@ with what is missing first, and a `context` of the question's own comes after th
 - **The limit:** the hub and this unit run in the hub's login, and a yes is not signed. A program
   in that login could forge one.
 
-`accept`, `decline` and `act` of v2 are refused until hgl-ai#3969 and hgl-ai#3974.
-
 ## What a thread records for search
 
 - **`projects`:** the repositories of the thread's issue, or of the release that it asks about,
@@ -96,9 +99,9 @@ does it as the act's row in `powers` of the rules says. Design: page 9, "What it
 - **The column** is the unit's own finding: `asked` where the proposal's `note` is one that this unit
   sent with the owner's words, else `alone`. No row: never. Past `deputy.limits` of a day, in UTC,
   an act waits for a tap. A tap is not counted.
-- **The acts here:** `task` (a new issue or a comment), `priority`, `pass` and `decision`. Each other
-  one is recorded as refused. A write of another act than the proposal's is refused, since each act
-  has its own row.
+- **The acts here:** `task` (a new issue or a comment), `priority`, `pass` and `decision`, and those
+  of other units (below). `rule` and `way` are recorded as refused. A write of another act than the
+  proposal's is refused, since each act has its own row.
 - **`pass` and `decision`** rest on a message of the owner in that thread; with any other they are
   refused in both columns. The note has that message whole, and the deputy's sentence apart.
   Nothing is passed on from the question of a release, in which no seat speaks.
@@ -118,6 +121,37 @@ does it as the act's row in `powers` of the rules says. Design: page 9, "What it
   with who wrote it and its thread, as a link where `[owner] console_url` is set.
 - **The card of a priority** has `now`, whether the issue has it. It has no title: `doc.state.task`
   holds none.
+
+### The acts of other units
+
+`again`, `end_run`, `land` and `deploy` (`src/ask.rs`). Only what the act needs goes out.
+
+- **`land`** goes through the lander's gate as any ask. It has the pull request, its head, its task,
+  and the thread as the owner's word: builds that the proposal names are left out.
+- **The head** is the card's. Where `doc.state.pr` has another by the time of the tap, nothing is
+  asked, the tap is refused with the reason, and a new card with the new head replaces the old one.
+  A pull request that is not known there is refused.
+- **The title** on the card is that of the pull request's task: no document has its own.
+- **`deploy`** shows the version now (a list, where the hosts differ) and then. `prior` goes along
+  where all hosts have one version. An order to one host is refused.
+- **`end_run`** ends a run or a wait. Another decision is refused.
+- **The end:** `again` and `end_run` end with the reply. `land` ends with `evt.lander.landed` of that
+  head, or with the `evt.lander.refused` of that ask that has no `retry`. `deploy` ends once
+  `evt.deploy.rolled` came from each host that had another version, or with the first
+  `evt.deploy.rolled_back`. Until then the act is `doing`, also over a restart.
+- **No answer** within `act_wait_seconds` ends it as refused, and the reason says that the outcome is
+  not known. A fault of the lander (`again` in its reply) and a request that came too late are asked
+  again under a new id.
+- **Not heard of:** an ask that the operator drops at the lander, and a roll that unit deploy gives up
+  after it accepted it, have no event that is read here. Such a card stays `doing`.
+
+### A plain button
+
+`act` of `req.owner.answer.v2` is a proposal that has had its tap, with a sentence of the unit's own.
+It is taken as an `accept` is: from the page with a passkey session, or relayed. The act's row must
+let it, in the column `asked`. One that cannot be done is refused before anything is written. Where
+it names no thread it gets a conversation of its own, and no seat gets a note of it. A button for a
+rule is refused for now.
 
 ## Search
 
@@ -252,7 +286,7 @@ events for 14 days only, and `thread show` puts it together again.
 | `doc.owner.pending.<request>` | An input that is not finished, and what a decision's event says |
 | `doc.owner.note.<note>` | The thread and the message that a note carries, the model chosen, and the proposal that passed it on |
 | `doc.owner.proposed.<thread>.<proposal>` | A proposal whole, what the rules made of it, and its tap; its last state once the record has dropped it |
-| `doc.owner.doing.<thread>.<proposal>` | An act on its way, as it goes out |
+| `doc.owner.doing.<thread>.<proposal>` | An act on its way, as it goes out, and what its events said so far |
 | `doc.owner.count.<act>` | What was done at once on the last day that had such an act |
 
 A question's `consequence`, `reason` and `example`, and a message's `outcome`, are kept as the

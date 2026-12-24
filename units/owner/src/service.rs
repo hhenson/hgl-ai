@@ -17,6 +17,7 @@ use hgl_ai_kit::{
 use serde_json::{Value, json, to_value};
 
 use crate::{
+    ask::{LANDED, NOT_LANDED, ROLLED, ROLLED_BACK},
     event::{Body, Event, Sender},
     find,
     gate::{self, Work},
@@ -36,7 +37,7 @@ const NOTE: &str = "evt.bridge.note";
 const RULES_CHANGED: &str = "evt.rules.changed";
 /// What the deputy wants done.
 const PROPOSED: &str = "evt.roles.proposed";
-const READ: [&str; 7] = [
+const READ: [&str; 11] = [
     QUESTION,
     RELEASE_QUESTION,
     ANSWER,
@@ -44,6 +45,10 @@ const READ: [&str; 7] = [
     NOTE,
     RULES_CHANGED,
     PROPOSED,
+    LANDED,
+    NOT_LANDED,
+    ROLLED,
+    ROLLED_BACK,
 ];
 const INPUT: &str = "req.owner.answer";
 const FIND: &str = "req.owner.find";
@@ -229,6 +234,7 @@ impl Unit for Owner {
             QUESTION | RELEASE_QUESTION => store::question(hub, msg, &limits).await,
             NOTE => store::ended(hub, msg).await,
             RULES_CHANGED => store::rules_changed(hub, msg, &limits).await,
+            LANDED | NOT_LANDED | ROLLED | ROLLED_BACK => gate::came(hub, msg, &limits).await,
             PROPOSED => {
                 let console = self.live.console();
                 let done = gate::proposed(hub, msg, &limits, console.as_deref()).await;

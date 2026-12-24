@@ -100,7 +100,8 @@ impl Fleet {
     async fn without_notes() -> Self {
         let (bus, clock) = MemoryHub::scripted();
         for unit in [
-            "common", "owner", "bridge", "release", "rules", "state", "forge",
+            "common", "owner", "bridge", "release", "rules", "state", "forge", "lander", "deploy",
+            "builder", "tester",
         ] {
             let text = &CONTRACTS[&format!("{unit}/hub.toml")];
             let mut rights: Value = toml::from_str(text).unwrap();
