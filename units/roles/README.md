@@ -328,7 +328,7 @@ are kept (#4107). The prompt then says how many are left out, names the
 newest ten of those, and says that no command of the turn reads them.
 
 Triage's rule on bundles is `skills/triage.md` (#4061), from ROLE-28 of
-`docs/roles.md` at `766572612`. `relay::commands` gives it to the role triage
+`docs/roles.md` at `8d2e0a130`. `relay::commands` gives it to the role triage
 with the figures in force. Nothing uses it yet: roles refuses a triage turn,
 as it does a controller's, no unit starts one on a schedule or by a count of
 new issues, and a turn cannot write to the forge.
