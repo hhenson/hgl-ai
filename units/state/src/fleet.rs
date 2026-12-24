@@ -88,13 +88,13 @@ fn fullest(reading: &Value, model: &str, now: &str) -> Option<String> {
     Some(format!("{scope} {window} is {level}, {reset}"))
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Binding {
     pub row: Value,
     pub place: u64,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Fleet {
     hosts: BTreeMap<String, Value>,
     seats: BTreeMap<String, Value>,

@@ -162,29 +162,59 @@ time is lost. The saved picture is far smaller than the index, but it grows with
 the history too: it keeps the ID and place of every event, and what is known of
 each note. A start loads all of it, and the names of all entries.
 
+A new pull request can have events before the one that names its task: the forge
+states its reviews before its opening. That late link decides who owned those
+events (hgl-ai#4445). Before the first event of a pull request without a task,
+state keeps a copy of the picture in memory, for the last 8 of them. It shares
+the tasks and documents that do not change. The link then folds again from there:
+the events of that pull request, and whatever came between. The result is that of
+a full fold, and the saved picture stays. If the picture was saved in between, it
+is saved again. With no copy, such as after a restart, the saved picture serves in
+the same way if it is from before those events.
+
 A full read of the index takes minutes. State does one when
 
 - the build folds otherwise: the digest of its fold sources, of the schemas and
   of the kit's `hub`, `hub/seat`, `clock` and `way` is not that of the saved picture. So a
   roll that changes the fold still reads everything, and mends old rows by that;
-- a `skip`, an `unskip`, an event at an earlier place or a late link of a pull
-  request changes what earlier events mean;
+- a `skip`, an `unskip` or an event at an earlier place changes what earlier
+  events mean;
+- a late link names the task of a pull request whose first events are before
+  every copy: more than 8 others without a task came since, or state started or
+  read everything since, and the saved picture has them already;
+- a late link of one head moves an event from one task to another, and state
+  has not read everything since its start: the old task can have documents
+  that only a full read finds;
+- a turn, a decision or a notice after a late link contradicts the notes known;
+- no saved picture fits: there is none yet, a part of it is missing, or the index
+  has another event in what it covers;
 - a build from before the saved picture ran in between, such as after a roll
   back. It claims the writer without naming its fold;
-- a `rebuild` was asked for: the next event, or start, reads everything and
-  corrects every document. This is how to ask for a full read.
+- a `rebuild` was asked for: it reads everything, and so does the next event, or
+  start, which corrects every document. This is how to ask for a full read.
+
+Each writes one line to the log, `folds the whole history again`, with its reason
+and the event that caused it.
 
 The service answers `health` while it starts. It publishes `up` only once the
 start is done, so `deploy` waits for that and takes no version that cannot
 restore its picture. The check `picture` fails until then. Its detail counts,
-as `picture: reads its history: 12800 of 72007 events read`. A start that works
+as `picture: reads its history: 12800 of 72007 events read`, and gives the reason
+of a full read. A start that works
 gives another detail from one ask to a later one, and one that hangs gives the
 same. Three steps have no count and keep the detail before them: the hub lists
 the index, it lists the stored documents of a kind, and state encodes the picture
 that it saves. Each can take seconds, so judge by more than that. No event is taken
 before the end, a `rebuild` waits for it, and an `unskip` is refused with that
-reason. A full read after the start is part of one event, and `health` waits for
-that as before. A picture that cannot be saved is the warning `saved picture`.
+reason.
+
+A full read after the start is part of one event. State does it as the event
+comes, before the kit takes it, so `health` answers: `picture` is a warning with
+the same count, the reason and the event. A `rebuild` and an `unskip` wait or are
+refused as at the start. `health` still waits for the full read of a `rebuild`, of
+an `unskip` and of an event that is tried again after it was stuck. Only the log
+tells of those. A stop does not wait for a full read: the event comes again.
+A picture that cannot be saved is the warning `saved picture`.
 Where an event that state did not finish is the reason, it names the place.
 
 ## Recovery and limits
