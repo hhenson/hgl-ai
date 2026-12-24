@@ -71,13 +71,13 @@ of `hgl-ai status`. A title is shown as a sentence: without its priority, its un
 issues that it names. The unit stands behind it. A landed one whose title has a priority
 (`[P2]`, `P2 —`) is a fault, and "Fixed" stands before it. `for: room` is in the queue and is
 never shown as a question to a person. `for: owner` is one for a person, with a worker or
-without, and `state.detail` stands beside it. `for: owner` with the
-detail `blocked` is "Reported as blocked": state writes that word for each `evt.roles.blocked`,
-without its text, so nobody can tell here whether other work or a person ends it. It is not
-counted for a person. With an open question about the task it waits for the answer. Open issues that are not labelled ready are counted, not
-listed. A state, a reason or an event that this version does not know is shown as it is
-stated. A document that is not as its contract has it is named on the page and not shown.
-Known secrets and home paths are masked.
+without, and `state.detail` stands beside it. `for: owner` with the detail `blocked` is
+"Reported as blocked": state writes that word for each `evt.roles.blocked`, without its text, so
+nobody can tell here whether other work or a person ends it. It is not counted for a person.
+With an open question about the task it waits for the answer. Open issues that are not labelled
+ready are counted, not listed. A state, a reason or an event that this version does not know is
+shown as it is stated. A document that is not as its contract has it is named on the page and
+not shown. Known secrets and home paths are masked.
 
 Missing in the documents, asked for on hgl-ai#3825:
 
