@@ -29,7 +29,9 @@ The test covers, in order:
 2. An event is stored between the lander's last read and the receiver's check.
    The receiver refuses both refs, and the lander counts the refusal by the place.
 3. The next attempt moves `main` and the mark, and `evt.lander.landed` follows. The
-   adaptor closes the issue and the pull request, with one comment (hgl-ai#3695).
+   adaptor closes the issue and the pull request, which has two comments: the
+   review's receipt, there before the ask (hgl-ai#3767), and one with the landed
+   commit (hgl-ai#3695).
 4. A second task, of the other unit, gets its issue, branch and worker only now. It
    gets its pull request, its own unit's gate and its landing too. The adaptor is
    stopped while the lander pushes. Started again, it closes both before it serves,
