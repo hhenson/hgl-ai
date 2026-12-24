@@ -448,11 +448,6 @@ impl Auth {
         format!("{name}=; Path={path}; HttpOnly; Secure; SameSite=Strict; Max-Age=0")
     }
 
-    /// The first verified value of cookie `name` in a `Cookie` header.
-    pub fn cookie(&self, header: Option<&str>, name: &str) -> Option<String> {
-        self.cookies(header, name).next()
-    }
-
     /// Every verified value of cookie `name`. A browser sends several of one name if their
     /// paths differ, and a service on another port of the host name can have set one again.
     fn cookies(&self, header: Option<&str>, name: &str) -> impl Iterator<Item = String> {
@@ -710,15 +705,20 @@ impl Auth {
         Ok((url, binding))
     }
 
+    /// The flow that `state` came back for, by whichever flow cookie of the browser started it.
     fn take_flow(
         &self,
         p: Provider,
         state: &str,
-        binding: Option<&str>,
+        cookie_header: Option<&str>,
     ) -> Result<Flow, AuthError> {
-        let (binding, flow) = binding
-            .map(|b| (b, self.flow(p, b)))
-            .filter(|(_, flow)| same(&flow.state, state))
+        let (binding, flow) = self
+            .cookies(cookie_header, FLOW_COOKIE)
+            .map(|b| {
+                let flow = self.flow(p, &b);
+                (b, flow)
+            })
+            .find(|(_, flow)| same(&flow.state, state))
             .ok_or_else(|| {
                 bad("this sign-in link is unknown, or of another browser; start again")
             })?;
@@ -739,9 +739,9 @@ impl Auth {
         &self,
         code: &str,
         state: &str,
-        binding: Option<&str>,
+        cookie_header: Option<&str>,
     ) -> Result<(String, Identity), AuthError> {
-        self.take_flow(Provider::Github, state, binding)?;
+        self.take_flow(Provider::Github, state, cookie_header)?;
         let set = self.set();
         let g = set
             .github
@@ -770,9 +770,9 @@ impl Auth {
         &self,
         code: &str,
         state: &str,
-        binding: Option<&str>,
+        cookie_header: Option<&str>,
     ) -> Result<(String, Identity), AuthError> {
-        let flow = self.take_flow(Provider::Apple, state, binding)?;
+        let flow = self.take_flow(Provider::Apple, state, cookie_header)?;
         let set = self.set();
         let a = set
             .apple
@@ -816,9 +816,9 @@ impl Auth {
         &self,
         code: &str,
         state: &str,
-        binding: Option<&str>,
+        cookie_header: Option<&str>,
     ) -> Result<(String, Identity), AuthError> {
-        let flow = self.take_flow(Provider::Google, state, binding)?;
+        let flow = self.take_flow(Provider::Google, state, cookie_header)?;
         let set = self.set();
         let g = set
             .google
@@ -1123,6 +1123,20 @@ impl Auth {
         Ok((rcr, Login { id, sealed }))
     }
 
+    /// The sign-in that began with `sealed`, by whichever login cookie of the browser opens
+    /// it, while it is pending.
+    pub fn started_login(&self, cookie_header: Option<&str>, sealed: String) -> Option<Login> {
+        let id = String::new();
+        let mut login = Login { id, sealed };
+        for id in self.cookies(cookie_header, LOGIN_COOKIE) {
+            login.id = id;
+            if self.unseal(&login).is_some() {
+                return Some(login);
+            }
+        }
+        None
+    }
+
     pub fn login_finish(
         &self,
         login: &Login,
@@ -1404,8 +1418,8 @@ mod tests {
         );
         let header = format!("x=1; {SESSION_COOKIE}={v}");
         assert_eq!(
-            a.cookie(Some(&header), SESSION_COOKIE).as_deref(),
-            Some("abc")
+            a.cookies(Some(&header), SESSION_COOKIE).collect::<Vec<_>>(),
+            ["abc"]
         );
         assert!(
             a.pending_cookie(FLOW_COOKIE, "f")
@@ -1646,8 +1660,12 @@ mod tests {
             let state = url.query_pairs().find(|(k, _)| k == "state").unwrap().1;
             (state.into_owned(), binding)
         };
+        let cookie = |binding: &str| {
+            let signed = a.sign(FLOW_COOKIE, binding).unwrap();
+            format!("{FLOW_COOKIE}={signed}")
+        };
         let take = |(state, binding): &(String, String)| {
-            let taken = a.take_flow(Provider::Github, state, Some(binding));
+            let taken = a.take_flow(Provider::Github, state, Some(&cookie(binding)));
             taken.map(drop).map_err(|e| e.to_string())
         };
         let (first, late) = (flow(), flow());
@@ -1667,7 +1685,7 @@ mod tests {
         assert!(take(&first).unwrap_err().contains("used"));
         assert!(a.login_finish(&login, &answer).is_err());
         assert!(take(&(late.0.clone(), first.1.clone())).is_err());
-        let other = a.take_flow(Provider::Google, &late.0, Some(&late.1));
+        let other = a.take_flow(Provider::Google, &late.0, Some(&cookie(&late.1)));
         assert!(other.is_err());
         assert!(a.unseal(&late_login).is_some());
         let mixed = Login {
