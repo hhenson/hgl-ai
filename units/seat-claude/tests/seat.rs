@@ -444,14 +444,71 @@ fn a_run_starts_agents_on_this_host_alone() {
 fn a_run_that_starts_with_a_denied_tool_is_stopped() {
     let h = Host::new();
     h.signed_in("claude-a");
-    let out = h.run("claude-a", 1, OPUS, None, "denied, and hang");
+    // `unmarked`: found by its process group, as one whose environment cannot be read.
+    // `quick`: it ends by itself, before or after it is stopped.
+    for (n, how) in [(1, "hang"), (2, "unmarked"), (3, "quick")] {
+        let out = h.run("claude-a", n, OPUS, None, &format!("denied, {how}"));
+        assert_eq!(kinds(&out), ["result"], "{how}: {}", out.stdout);
+        assert_eq!(out.code, 1);
+        if cfg!(target_os = "linux") {
+            let ended = json!({"kind": "cannot-start", "why": DENIED});
+            assert_eq!(out.result()["ended"], ended, "{how}");
+        } else {
+            // A process that left the CLI's group is not found there.
+            failed_as_denied(&out);
+        }
+    }
+}
+
+const DENIED: &str = "the CLI started with the tool RemoteTrigger, which no run may have";
+
+fn failed_as_denied(out: &Out) {
+    let r = out.result();
+    assert_eq!(r["ended"]["kind"], "exited", "{}", out.stdout);
+    assert_eq!(r["result_ok"], false);
+    let error = r["error"].as_str().unwrap();
+    assert!(error.contains(DENIED), "{error}");
+    assert!(!error.contains("may still be running"), "{error}");
+}
+
+/// hgl-ai#3730: roles takes `cannot-start` as proof that nothing was written, so a run that
+/// may have worked, or whose hook may have, ends as a failed one.
+#[test]
+fn a_run_stopped_after_it_began_is_a_failed_one() {
+    let h = Host::new();
+    h.signed_in("claude-a");
+    let out = h.run("claude-a", 1, OPUS, None, "late, and hang");
+    assert_eq!(kinds(&out), ["started", "result"], "{}", out.stdout);
+    assert_eq!(out.result()["session_id"], out.lines[0]["session_id"]);
+    failed_as_denied(&out);
+    let out = h.run("claude-a", 2, OPUS, None, "hook, denied, and hang");
     assert_eq!(kinds(&out), ["result"], "{}", out.stdout);
-    assert_eq!(out.code, 1);
+    failed_as_denied(&out);
+    // What it wrote with its start event counts, and its tokens are not lost.
+    let out = h.run("claude-a", 4, OPUS, None, "denied, burst");
+    failed_as_denied(&out);
+    assert_eq!(kinds(&out), ["usage", "result"], "{}", out.stdout);
+    assert_eq!(out.result()["output_tokens"], 7);
+    // A hook alone is no reason to stop.
+    let out = h.run("claude-a", 3, OPUS, None, "hook");
     assert_eq!(
-        out.result()["ended"],
-        json!({"kind": "cannot-start",
-               "why": "the CLI started with the tool RemoteTrigger, which no run may have"})
+        kinds(&out),
+        ["started", "usage", "result"],
+        "{}",
+        out.stdout
     );
+    assert_eq!(out.code, 0);
+}
+
+/// A line that is too long is skipped, and may be a hook's event.
+#[test]
+fn a_denied_tool_after_a_skipped_line_is_a_failed_run() {
+    let h = Host::new();
+    h.signed_in("claude-a");
+    h.set("max_line = 4096");
+    let out = h.run("claude-a", 1, OPUS, None, "huge, denied, and hang");
+    assert_eq!(kinds(&out), ["result"], "{}", out.stdout);
+    failed_as_denied(&out);
 }
 
 #[test]

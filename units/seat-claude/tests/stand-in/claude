@@ -11,6 +11,12 @@
 #                                  `quota`, `refuse`, `crash`, else it ends well
 #                                  (`tool`: after a Bash call; `hang`: never)
 #                                  (`renew`: after it renewed its sign-in)
+#                                  (`denied`: its start event lists a denied tool;
+#                                  `late`: a later event does; `hook`: a hook's event
+#                                  comes before the start event, `huge`: a long one)
+#                                  (with `denied`, `quick`: it ends after its start event;
+#                                  `burst`: it wrote its result with that; `unmarked`: as
+#                                  `hang`, with no HGL_AI_TURN in its environment)
 # With `$HOME/vendor/refresh`, the one refresh token that the vendor takes, it renews a
 # sign-in as 2.1.354 does (hgl-ai#3797): from 5 minutes before its end, by a new file
 # renamed over the old one. A refused renewal clears the tokens in the same way.
@@ -207,9 +213,23 @@ mkdir -p "$project"
 file=$project/$session.jsonl
 
 init() {
+  case $prompt in *hook*) echo "{\"type\":\"system\",\"subtype\":\"hook_started\",\"session_id\":\"$session\"}" ;; esac
+  case $prompt in *huge*) echo "{\"type\":\"system\",\"subtype\":\"hook_started\",\"output\":\"$(printf %05000d 0)\"}" ;; esac
   # `denied`: a CLI that does not know the denied tool by the name it was given.
   case $prompt in *denied*) tools='"Bash","RemoteTrigger"' ;; *) tools='"Bash","SendMessage"' ;; esac
-  echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"$session\",\"claude_code_version\":\"$version\",\"model\":\"$model\",\"tools\":[$tools]}"
+  start="{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"$session\",\"claude_code_version\":\"$version\",\"model\":\"$model\",\"tools\":[$tools]}"
+  case $prompt in
+    *burst*)
+      # In one write, so that both lines are there when the first is read.
+      printf '%s\n%s\n' "$start" '{"type":"result","is_error":false,"result":"OK","usage":{"input_tokens":12,"output_tokens":7}}'
+      exit 0
+      ;;
+    # The marker is gone before the start event is out.
+    *unmarked*) exec env -u HGL_AI_TURN sh -c 'echo "$1"; exec tail -f /dev/null' sh "$start" ;;
+  esac
+  echo "$start"
+  case $prompt in *quick*) exit 0 ;; esac
+  case $prompt in *late*) echo "{\"type\":\"system\",\"subtype\":\"status\",\"session_id\":\"$session\",\"tools\":[\"RemoteTrigger\"]}" ;; esac
 }
 
 case $prompt in *renew*) renew now ;; *) renew ;; esac
