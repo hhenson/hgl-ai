@@ -444,15 +444,19 @@ fn a_run_starts_agents_on_this_host_alone() {
 fn a_run_that_starts_with_a_denied_tool_is_stopped() {
     let h = Host::new();
     h.signed_in("claude-a");
-    let out = h.run("claude-a", 1, OPUS, None, "denied, and hang");
-    assert_eq!(kinds(&out), ["result"], "{}", out.stdout);
-    assert_eq!(out.code, 1);
-    if cfg!(target_os = "linux") {
-        let ended = json!({"kind": "cannot-start", "why": DENIED});
-        assert_eq!(out.result()["ended"], ended);
-    } else {
-        // Nobody can check there that the run is gone.
-        failed_as_denied(&out);
+    // `unmarked`: found by its process group, as one whose environment cannot be read.
+    // `quick`: it ends by itself, before or after it is stopped.
+    for (n, how) in [(1, "hang"), (2, "unmarked"), (3, "quick")] {
+        let out = h.run("claude-a", n, OPUS, None, &format!("denied, {how}"));
+        assert_eq!(kinds(&out), ["result"], "{how}: {}", out.stdout);
+        assert_eq!(out.code, 1);
+        if cfg!(target_os = "linux") {
+            let ended = json!({"kind": "cannot-start", "why": DENIED});
+            assert_eq!(out.result()["ended"], ended, "{how}");
+        } else {
+            // Nobody can check there in full that the run is gone.
+            failed_as_denied(&out);
+        }
     }
 }
 
@@ -464,8 +468,9 @@ fn failed_as_denied(out: &Out) {
     assert_eq!(r["result_ok"], false);
     let error = r["error"].as_str().unwrap();
     assert!(error.contains(DENIED), "{error}");
-    let unchecked = error.contains("may still be running");
-    assert_eq!(unchecked, !cfg!(target_os = "linux"), "{error}");
+    if cfg!(target_os = "linux") {
+        assert!(!error.contains("may still be running"), "{error}");
+    }
 }
 
 /// hgl-ai#3730: roles takes `cannot-start` as proof that nothing was written, so a run that
@@ -481,6 +486,13 @@ fn a_run_stopped_after_it_began_is_a_failed_one() {
     let out = h.run("claude-a", 2, OPUS, None, "hook, denied, and hang");
     assert_eq!(kinds(&out), ["result"], "{}", out.stdout);
     failed_as_denied(&out);
+    // What it wrote with its start event counts, and its tokens are not lost.
+    let out = h.run("claude-a", 4, OPUS, None, "denied, burst");
+    failed_as_denied(&out);
+    if cfg!(target_os = "linux") {
+        assert_eq!(kinds(&out), ["usage", "result"], "{}", out.stdout);
+        assert_eq!(out.result()["output_tokens"], 7);
+    }
     // A hook alone is no reason to stop.
     let out = h.run("claude-a", 3, OPUS, None, "hook");
     assert_eq!(
@@ -490,6 +502,17 @@ fn a_run_stopped_after_it_began_is_a_failed_one() {
         out.stdout
     );
     assert_eq!(out.code, 0);
+}
+
+/// A line that is too long is skipped, and may be a hook's event.
+#[test]
+fn a_denied_tool_after_a_skipped_line_is_a_failed_run() {
+    let h = Host::new();
+    h.signed_in("claude-a");
+    h.set("max_line = 4096");
+    let out = h.run("claude-a", 1, OPUS, None, "huge, denied, and hang");
+    assert_eq!(kinds(&out), ["result"], "{}", out.stdout);
+    failed_as_denied(&out);
 }
 
 #[test]

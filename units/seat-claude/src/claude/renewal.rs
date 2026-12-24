@@ -210,11 +210,14 @@ impl<'a> Held<'a> {
 
     /// What the binding in `dir` offers: copies newer than the login's by their own word
     /// that the vendor has not refused. A renewal uses the refresh token up, so one that
-    /// still has the login's own is none, and holds nothing that the login has not.
+    /// still has the login's own is none, and holds nothing that the login has not. Where
+    /// the login's own copy cannot be renewed as it is, partly cleared, it does count.
     fn offers(&self, dir: &Path) -> Vec<SignIn> {
         let (own, refused) = (self.own().unwrap_or_else(SignIn::none), self.refused());
+        let whole = own.renewable() && own.ends().is_some();
         copies(dir)
-            .filter(|c| c.says_newer(&own) && c.refresh_id() != own.refresh_id())
+            .filter(|c| c.says_newer(&own))
+            .filter(|c| !(whole && c.refresh_id() == own.refresh_id()))
             .filter(|c| c.refresh_id().is_none_or(|id| !refused.contains(&id)))
             .collect()
     }

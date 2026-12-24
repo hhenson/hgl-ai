@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::{Map, Value, json};
 
 use super::command::{TurnInput, command};
@@ -259,23 +260,18 @@ async fn turn(
     let mut parser = Parser::new();
     let mut capture = Capture::new(r.capture);
     let mut started = false;
-    // Whether the CLI wrote a line before the one that lists a denied tool.
-    let mut spoke = false;
+    let mut lines = 0_usize;
     let mut usage = false;
     let mut limit: Option<Map<String, Value>> = None;
     let stop = tokio::sync::Notify::new();
     let on_line = |line: &str| {
-        if parser.denied_tool.is_some() {
-            return;
-        }
+        lines += 1;
         parser.line(line);
         super::capture::line(&mut capture, line);
+        // What the CLI wrote before it was stopped still counts.
         if parser.denied_tool.is_some() {
             stop.notify_one();
-            return;
-        }
-        spoke = true;
-        if !started
+        } else if !started
             && parser.init
             && let Some(id) = parser.session_id()
         {
@@ -322,9 +318,12 @@ async fn turn(
         .denied_tool
         .map(|tool| format!("the CLI started with the tool {tool}, which no run may have"));
     // Roles takes `cannot-start` as proof that nothing was written (hgl-ai#3730): only
-    // where the CLI had said nothing before, also of a hook, and none of it is left.
+    // where the CLI said nothing else, before or after, also of a hook or in a line that
+    // was too long, and none of it is left. Off Linux that is not checked in full.
     if let Some(why) = &denied
-        && !spoke
+        && cfg!(target_os = "linux")
+        && lines == 1
+        && ran.long_lines == 0
         && ran.reaped
     {
         return (false, cannot_start(why));
@@ -360,11 +359,18 @@ async fn turn(
     (success, Value::Object(result))
 }
 
-/// End the run now. On Linux its processes are killed by their marker, and the kit's own
-/// cleanup of a run that ended checks the rest. Elsewhere only the kit knows the process
-/// group: dropping the run kills it, and nobody checks that.
+/// End the run now. On Linux the CLI's process group is killed, and whatever has the run's
+/// marker; the kit's own cleanup of a run that ended then checks both. Elsewhere only the
+/// kit knows the group: dropping the run kills it, and nobody checks that.
 async fn stopped(running: impl Future<Output = Run>, marker: &str, grace: Duration) -> Run {
-    if cfg!(target_os = "linux") {
+    // The marker alone does not do: the CLI's environment may not be readable.
+    if cfg!(target_os = "linux")
+        && let Ok(groups) = child_groups()
+    {
+        for group in groups {
+            // One that has just ended is no error.
+            let _ = kill_process_group(group, Signal::KILL);
+        }
         let tree = TreeId {
             marker: Some(marker.into()),
             pgid: None,
@@ -380,6 +386,41 @@ async fn stopped(running: impl Future<Output = Run>, marker: &str, grace: Durati
         long_lines: 0,
         reaped: false,
     }
+}
+
+/// The process groups that children of this process lead, from `/proc`: the run's CLI, or
+/// none once it has ended. No other child is alive during a run.
+fn child_groups() -> std::io::Result<Vec<Pid>> {
+    let me = std::process::id().to_string();
+    let mut groups = Vec::new();
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().filter(|n| n.parse::<i32>().is_ok()) else {
+            continue;
+        };
+        // One that went in between.
+        let Ok(stat) = std::fs::read(entry.path().join("stat")) else {
+            continue;
+        };
+        if leads_as_child(&String::from_utf8_lossy(&stat), pid, &me) {
+            groups.extend(pid.parse().ok().and_then(Pid::from_raw));
+        }
+    }
+    Ok(groups)
+}
+
+/// Whether the `stat` line of `pid` (`pid (name) state ppid pgrp ...`, where the name may
+/// hold anything) is of a live child of `parent` that leads its process group.
+fn leads_as_child(stat: &str, pid: &str, parent: &str) -> bool {
+    let Some((_, rest)) = stat.rsplit_once(')') else {
+        return false;
+    };
+    let mut fields = rest.split_ascii_whitespace();
+    let state = fields.next();
+    !matches!(state, None | Some("Z" | "X"))
+        && fields.next() == Some(parent)
+        && fields.next() == Some(pid)
 }
 
 /// A run whose processes could not be verified to have ended is no success, whatever
@@ -585,6 +626,20 @@ mod tests {
         );
         let dir = binding_dir(&ready.login, &ready.binding);
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn the_cli_is_the_live_child_that_leads_its_group() {
+        for (stat, is) in [
+            ("77 (claude) S 5 77 77 0", true),
+            ("77 (a) Z 1 (b) R 5 77 77 0", true),
+            ("77 (claude) Z 5 77 77 0", false),
+            ("77 (claude) S 6 77 77 0", false),
+            ("77 (claude) S 5 5 5 0", false),
+            ("77 (cla", false),
+        ] {
+            assert_eq!(leads_as_child(stat, "77", "5"), is, "{stat}");
+        }
     }
 
     /// #3020: the CLI's own success does not cover a process that it left behind.

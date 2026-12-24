@@ -74,7 +74,8 @@ until a command outside does the rest (hgl-ai#3797, `src/claude/renewal.rs`).
   delete its binding. It goes once the vendor renews the login's own sign-in, which shows
   that the offer was no renewal of it (hgl-ai#3730).
 - An offer that still has the login's own refresh token is no renewal: the vendor is not
-  asked, and it is overwritten.
+  asked, and it is overwritten. It counts only where the login's own file is partly
+  cleared, with no access token or no end.
 - `where` and `usage` also renew a login once that ends within `renew_before`. A renewal is
   `claude auth status` in `<login>/renewal`, with a copy that says it has ended.
 - A running CLI reads its file again before each request, so a worker goes on under the
@@ -139,11 +140,11 @@ They are not MCP servers, so the switches above leave them (hgl-ai#3684).
   connectors, mail among them, even with the connectors off here. A run whose start event
   lists one of them all the same is stopped before its `started` line (hgl-ai#3686). A
   tool with a new name is not noticed.
-- Such a run ends as `cannot-start` only if that event was the CLI's first line and no
+- Such a run ends as `cannot-start` only if that event was the CLI's one line and no
   process of the run is left: roles takes this as proof that nothing was written. Else it
-  is a failed run, `exited` with `result_ok: false`, as after a hook's event or where a
-  later event lists the tool (hgl-ai#3730). Off Linux it always is, since the adaptor
-  cannot check there that the run is gone.
+  is a failed run, `exited` with `result_ok: false`, as with a hook's event before it, any
+  line after it, or a later event that lists the tool (hgl-ai#3730). Off Linux it always
+  is, since the adaptor cannot check there in full that the run is gone.
 - `started` goes out at the CLI's `init` event, not at one of a `SessionStart` hook.
 - `SendMessage` stays, for a run's own subagents. Without `ListAgents` it still reaches a
   session whose name it is given, and the CLI has no rule for that part. A `PreToolUse`
