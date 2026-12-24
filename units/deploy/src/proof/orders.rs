@@ -275,7 +275,7 @@ fn proof<'a>(hub: &'a dyn Hub, schemas: &'a Schemas) -> Proof<'a> {
         schemas,
         repo: REPO,
         files: files::Files {
-            archive: std::path::Path::new(""),
+            archive: None,
             taken: None,
             keep: false,
         },

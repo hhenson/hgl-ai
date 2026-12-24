@@ -11,11 +11,11 @@ pub(crate) type Hosts = Map<String, Host>;
 pub struct Options {
     pub repo: String,
     pub host: String,
-    /// What install staged, each file reviewed.
+    /// What install staged, each file reviewed. Empty: there is no archive.
     #[serde(default)]
     pub manifests: PathBuf,
     /// Deploy's own copies of what it took from build records. Where the host file does
-    /// not name it, `load` puts it beside `manifests`.
+    /// not name it, `load` puts it beside `manifests`, or beside the host file.
     #[serde(default)]
     pub taken: Option<PathBuf>,
     #[serde(default)]
@@ -38,8 +38,14 @@ impl Options {
                 local.host_file = path.to_owned();
             }
         }
-        if options.taken.is_none() && options.manifests.file_name().is_some() {
-            options.taken = Some(options.manifests.with_file_name("manifests-taken"));
+        if options.taken.is_none() {
+            let archive = &options.manifests;
+            let beside = if archive.as_os_str().is_empty() {
+                path
+            } else {
+                archive
+            };
+            options.taken = Some(beside.with_file_name("manifests-taken"));
         }
         options.file = Some(path.to_owned());
         Ok(options)
@@ -47,7 +53,7 @@ impl Options {
 
     pub(crate) fn files(&self) -> files::Files<'_> {
         files::Files {
-            archive: &self.manifests,
+            archive: (!self.manifests.as_os_str().is_empty()).then_some(&*self.manifests),
             taken: self.taken.as_deref(),
             keep: true,
         }

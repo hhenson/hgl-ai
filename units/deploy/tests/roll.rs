@@ -101,6 +101,8 @@ struct Fleet {
     opts: Options,
     schemas: Schemas,
     dir: tempfile::TempDir,
+    // Beside the archive, which is `dir`.
+    _taken: tempfile::TempDir,
 }
 
 enum LateVerdict {
@@ -111,6 +113,7 @@ enum LateVerdict {
 impl Fleet {
     fn new(clients: Vec<Arc<dyn Hub>>, key: String) -> Self {
         let dir = tempfile::tempdir().unwrap();
+        let taken = tempfile::tempdir().unwrap();
         let file = dir.path().join("host.toml");
         std::fs::write(&file, "[deploy]\nhost = 'demo'\n").unwrap();
         let opts = Options {
@@ -121,7 +124,7 @@ impl Fleet {
                 restart: vec![],
             },
             manifests: dir.path().to_owned(),
-            taken: Some(dir.path().join("taken")),
+            taken: Some(taken.path().to_owned()),
             hub: String::new(),
             credential: PathBuf::new(),
             signer: None,
@@ -138,6 +141,7 @@ impl Fleet {
             opts,
             schemas: Schemas::built().unwrap(),
             dir,
+            _taken: taken,
         }
     }
     fn opts(&self) -> Options {

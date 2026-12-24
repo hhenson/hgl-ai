@@ -5,17 +5,80 @@
 use super::*;
 use proof::{Plan, Proof};
 use std::io::{ErrorKind, Write};
-use std::path::Path;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 
-/// Both directories have `<landing>/<unit>/<name>`.
+/// Both directories have `<landing>/<unit>/<name>`, and neither is in the other.
 #[derive(Clone, Copy)]
 pub struct Files<'a> {
     /// What install staged. Deploy writes nothing there: each file in it was reviewed.
-    pub archive: &'a Path,
-    /// Deploy's own copies.
+    /// `None`: this host has no archive.
+    pub archive: Option<&'a Path>,
+    /// Deploy's own copies. Without a place for them nothing is taken from a record.
     pub taken: Option<&'a Path>,
     /// Whether to add to the copies. An operator's command only reads them.
     pub keep: bool,
+}
+
+impl<'a> Files<'a> {
+    /// The place of the copies. Looked at before each use, as a link can change: in the
+    /// archive a copy would pass for a reviewed file, and a staged file for a copy.
+    fn copies(&self) -> Result<Option<&'a Path>> {
+        if let (Some(archive), Some(taken)) = (self.archive, self.taken) {
+            let apart =
+                || std::io::Result::Ok(!within(taken, archive)? && !within(archive, taken)?);
+            ensure!(
+                apart().context("cannot compare `taken` with `manifests`")?,
+                "`taken` and `manifests` of [deploy] must be two directories, neither in the other"
+            );
+        }
+        Ok(self.taken)
+    }
+}
+
+/// The path with its links followed, as far as it exists.
+fn resolved(path: &Path) -> std::io::Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    for at in path.ancestors() {
+        let real = match at.canonicalize() {
+            Ok(real) => real,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let rest = path.strip_prefix(at).expect("one of its ancestors");
+        if rest.components().all(|c| matches!(c, Component::Normal(_))) {
+            return Ok(real.join(rest));
+        }
+        break;
+    }
+    Err(ErrorKind::InvalidInput.into())
+}
+
+/// Whether `inner` is `outer` or in it, by name or by another name of the same directory.
+fn within(inner: &Path, outer: &Path) -> std::io::Result<bool> {
+    let (inner, outer) = (resolved(inner)?, resolved(outer)?);
+    let id = |path: &Path| match path.metadata() {
+        Ok(m) => Ok(Some((m.dev(), m.ino()))),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    if inner.starts_with(&outer) {
+        return Ok(true);
+    }
+    let Some(outer) = id(&outer)? else {
+        return Ok(false);
+    };
+    for at in inner.ancestors() {
+        if id(at)? == Some(outer) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn denied(e: &anyhow::Error) -> bool {
+    let mut causes = e.chain().filter_map(|e| e.downcast_ref::<std::io::Error>());
+    causes.any(|e| e.kind() == ErrorKind::PermissionDenied)
 }
 
 fn read(path: &Path) -> std::io::Result<Option<String>> {
@@ -63,34 +126,44 @@ impl Proof<'_> {
             "invalid manifest name"
         );
         let place = Path::new(landing).join(unit).join(name);
-        let copy = self.files.taken.map(|dir| dir.join(&place));
-        let mut built = match &copy {
-            Some(path) => read(path).context("cannot read deploy's copy of a manifest")?,
+        let copy = self.files.copies().and_then(|dir| match dir {
+            Some(dir) => read(&dir.join(&place)).context("cannot read deploy's copy of a manifest"),
+            None => Ok(None),
+        });
+        // The copies are private to the service's login. An operator's command under
+        // another one goes by the live record.
+        let (copy, unread) = match copy {
+            Err(e) if !self.files.keep && denied(&e) => (None, Some(e)),
+            copy => (copy?, None),
+        };
+        let built = match copy {
+            Some(text) => Some(text),
+            None => self.built_file(plan, unit, version, name).await?,
+        };
+        let staged = match self.files.archive {
+            Some(dir) => read(&dir.join(&place))
+                .with_context(|| format!("cannot read the staged {name} of {unit} {version}"))?,
             None => None,
         };
-        if built.is_none() {
-            built = self.built_file(plan, unit, version, name).await?;
-            if let (Some(text), Some(path), true) = (&built, &copy, self.files.keep) {
-                keep(path, text)
-                    .with_context(|| format!("cannot keep {name} of {unit} {version}"))?;
-            }
-        }
-        let missing = || format!("missing manifest {unit} {version}: {name}");
-        let staged = std::fs::read_to_string(self.files.archive.join(&place));
         match (built, staged) {
-            (Some(built), Ok(staged)) => {
+            (Some(built), Some(staged)) => {
                 ensure!(
                     built == staged,
                     "the staged {name} of {unit} {version} differs from the one of its build"
                 );
                 Ok(built)
             }
-            (Some(built), Err(e)) if e.kind() == ErrorKind::NotFound => Ok(built),
-            (_, staged) => staged.with_context(missing),
+            (Some(text), None) | (None, Some(text)) => Ok(text),
+            (None, None) => {
+                let none = || anyhow::Error::from(std::io::Error::from(ErrorKind::NotFound));
+                let why = unread.unwrap_or_else(none);
+                Err(why.context(format!("missing manifest {unit} {version}: {name}")))
+            }
         }
     }
 
-    /// The same from the record of a build at that landing. `None`: no record says.
+    /// The same from the record of a build at that landing, kept before it is used.
+    /// `None`: no record says.
     /// Whether that build passed or was replaced does not matter, as the text is the
     /// commit's.
     async fn built_file(
@@ -131,6 +204,11 @@ impl Proof<'_> {
             let text = files.get(&path).and_then(|text| text.as_str());
             let text =
                 text.with_context(|| format!("build {id} says that {landing} has no {path}"))?;
+            if self.files.keep {
+                let dir = self.files.copies()?.context("no `taken` for a copy")?;
+                keep(&dir.join(landing).join(unit).join(name), text)
+                    .with_context(|| format!("cannot keep {name} of {unit} {version}"))?;
+            }
             return Ok(Some(text.into()));
         }
         Ok(None)
@@ -160,6 +238,113 @@ mod tests {
         ] {
             assert!(!expected("builder", path), "{path}");
         }
+    }
+
+    #[test]
+    fn the_copies_and_the_archive_are_two_places() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |path: &str| dir.path().join(path);
+        std::fs::create_dir_all(at("archive/inner")).unwrap();
+        std::os::unix::fs::symlink(at("archive"), at("alias")).unwrap();
+        let apart = |archive: &str, taken: &str| {
+            let (archive, taken) = (at(archive), at(taken));
+            let files = Files {
+                archive: Some(&archive),
+                taken: Some(&taken),
+                keep: true,
+            };
+            files.copies().is_ok()
+        };
+        for (archive, taken) in [
+            ("archive", "archive"),
+            ("archive", "archive/new/deep"),
+            ("archive", "alias"),
+            ("archive", "alias/new"),
+            ("archive", "gone/../archive"),
+            ("alias/inner", "archive"),
+            ("later", "later"),
+            ("later/inner", "later"),
+        ] {
+            assert!(!apart(archive, taken), "{archive} {taken}");
+        }
+        for (archive, taken) in [
+            ("archive", "archive-taken"),
+            ("alias", "taken/deep"),
+            ("later", "taken"),
+        ] {
+            assert!(apart(archive, taken), "{archive} {taken}");
+        }
+    }
+
+    #[test]
+    fn a_host_without_an_archive_has_a_place_for_the_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let text = "[deploy]\nrepo = 'hgl-ai'\nhost = 'demo'\nhub = ''\ncredential = ''\n";
+        std::fs::write(&file, text).unwrap();
+        let options = Options::load(&file).unwrap();
+        let files = options.files();
+        // Never the directory that the process runs in.
+        assert_eq!(files.archive, None);
+        assert_eq!(files.taken, Some(&*dir.path().join("manifests-taken")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_file_of_a_record_is_kept_or_not_used_and_an_operator_needs_no_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let example =
+            "../../contracts/builder/doc.builder.build.v2.examples/ok/artifact-files.json";
+        let d: Value = serde_json::from_str(&std::fs::read_to_string(example).unwrap()).unwrap();
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let (id, version, landing) = (string(&d["id"]), string(&d["version"]), string(&d["head"]));
+        let builder = hub.connect("builder");
+        let key = format!("doc.builder.build.{id}");
+        builder.doc_create(&key, d.clone()).await.unwrap();
+        let mut p = Plan::default();
+        p.heads.insert(
+            "tester".into(),
+            Map::from([(version.into(), landing.into())]),
+        );
+        let artifact = json!({"unit":"tester","version":version,"platform":"linux-x86_64",
+            "without":[],"passed":true,"evidence":"","seq":1});
+        p.builds
+            .insert(id.into(), serde_json::from_value(artifact).unwrap());
+        let hub = hub.connect("deploy");
+        let schemas = Schemas::built().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let taken = dir.path().join("taken");
+        let proof = |taken, keep| Proof {
+            hub: &hub,
+            schemas: &schemas,
+            repo: "hgl-ai",
+            files: Files {
+                archive: None,
+                taken,
+                keep,
+            },
+        };
+        let text = string(&d["files"]["units/tester/unit.toml"]);
+
+        let nowhere = proof(None, true);
+        let e = nowhere
+            .landed_file(&p, "tester", version, "unit.toml")
+            .await;
+        assert!(e.unwrap_err().to_string().contains("no `taken`"));
+        let service = proof(Some(taken.as_path()), true);
+        let got = service
+            .landed_file(&p, "tester", version, "unit.toml")
+            .await;
+        assert_eq!(got.unwrap(), text);
+
+        // A login that cannot read the copies. Root still can, with the same answer.
+        let closed = |mode| std::fs::set_permissions(&taken, PermissionsExt::from_mode(mode));
+        closed(0o000).unwrap();
+        let operator = proof(Some(taken.as_path()), false);
+        let got = operator
+            .landed_file(&p, "tester", version, "unit.toml")
+            .await;
+        closed(0o700).unwrap();
+        assert_eq!(got.unwrap(), text);
     }
 
     #[test]

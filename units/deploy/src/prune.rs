@@ -1870,7 +1870,7 @@ mod tests {
             schemas: &schemas,
             repo: "hgl-ai",
             files: files::Files {
-                archive: std::path::Path::new(""),
+                archive: None,
                 taken: None,
                 keep: false,
             },

@@ -75,6 +75,26 @@ async fn a_staged_file_that_differs_from_the_build_holds_the_roll() {
     running.stop().await.unwrap();
 }
 
+// Else the staged file would be compared with itself.
+#[tokio::test(start_paused = true)]
+async fn copies_in_the_archive_hold_the_roll() {
+    let (mut f, running) = memory().await;
+    f.seed_builder().await;
+    record(&f, BUILD, json!({"units/builder/unit.toml":manifest()})).await;
+    let p = f.tick().await;
+    assert!(p.flight.is_some(), "{:?}", p.blocked);
+    let file = staged(&f, "builder/unit.toml");
+    std::fs::write(file, manifest() + "commands = ['more']\n").unwrap();
+    f.opts.taken = Some(f.opts.manifests.clone());
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    let report = f.report().await;
+    let record = &report["units"]["builder"];
+    assert_eq!(record["build"], BASE);
+    let reason = record["reason"].as_str().unwrap();
+    assert!(reason.contains("two directories"), "{reason}");
+    running.stop().await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_record_without_the_file_or_with_a_foreign_one_holds_the_roll() {
     let (f, running) = memory().await;
@@ -127,7 +147,7 @@ fn the_copies_are_beside_the_archive_unless_the_host_file_names_them() {
         std::fs::write(&file, text).unwrap();
         Options::load(&file).unwrap().taken
     };
-    assert_eq!(load(""), None);
+    assert_eq!(load(""), Some(dir.path().join("manifests-taken")));
     assert_eq!(
         load("manifests = '/base/manifests'\n"),
         Some("/base/manifests-taken".into())
