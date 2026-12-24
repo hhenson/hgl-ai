@@ -521,6 +521,64 @@ async fn an_abandoned_number_outlives_what_was_lost_with_it() {
     }
 }
 
+/// The settings do not name the repository, and its run cannot be read: the operator is told
+/// once, over looks and restarts, and `health` says so with the command. The run is left as it
+/// is. Once it can be read that stop is over, so the next time is told anew.
+#[tokio::test]
+async fn an_unreadable_run_that_the_settings_do_not_name_is_told_once() {
+    let bench = hgraph();
+    bench.prepare("hgraph", "ask-1").await;
+    std::fs::write(bench.file(), "[release.prepare]\nserves = []\n").unwrap();
+    let good = bench.run("hgraph").await;
+    let of = |state: &str| json!({ "state": state, "version": "0.9.42", "id": "ask-1" });
+    for (times, state, ends) in [
+        (1, "no state", "hgl-ai release withdraw hgraph"),
+        (2, "publishing", "hgl-ai release abandon hgraph 0.9.42"),
+    ] {
+        spoil(&bench, RUN, of(state)).await;
+        // Each is the unit after a restart, and looks more than once.
+        for _ in 0..2 {
+            let unit = bench.preparer();
+            for _ in 0..2 {
+                unit.advance_all().await;
+                bench.clock.advance(Duration::hours(1));
+            }
+            let checks = unit.checks();
+            let check = checks.iter().find(|c| c.name == "run-hgraph").unwrap();
+            assert_eq!(check.fix.as_deref(), Some(ends));
+            assert!(check.detail.contains("cannot be read"), "{}", check.detail);
+            assert!(check.detail.contains("`serves`"), "{}", check.detail);
+        }
+        assert_eq!(bench.causes(), vec!["unread run"; times]);
+        assert_eq!(bench.alerts()[times - 1].2["command"], ends);
+        let doc = bench.unit().doc_get(RUN).await.unwrap().unwrap();
+        assert_eq!(doc.value, of(state));
+        spoil(&bench, RUN, good.clone()).await;
+        bench.preparer().advance_all().await;
+        assert_eq!(bench.causes().len(), times);
+    }
+}
+
+/// The hub goes away at each write around that alert: it still goes out once.
+#[tokio::test]
+async fn the_alert_of_a_run_that_is_not_named_goes_out_once_over_a_cut() {
+    let stops = "doc.release.stops.run.hgraph";
+    for (name, after) in [(stops, 0), ("evt.release.stopped", 0), (stops, 1)] {
+        let bench = hgraph();
+        bench.prepare("hgraph", "ask-1").await;
+        std::fs::write(bench.file(), "[release.prepare]\nserves = []\n").unwrap();
+        spoil(&bench, RUN, json!({ "state": "no state" })).await;
+        bench.bus.cut(name, after);
+        // Not left until `look_every`: it is tried again as what fails is.
+        let next = bench.preparer().advance_all().await;
+        assert_eq!(next, bench.now() + Duration::minutes(1), "{name} {after}");
+        for _ in 0..2 {
+            bench.preparer().advance_all().await;
+        }
+        assert_eq!(bench.causes(), ["unread run"], "{name} {after}");
+    }
+}
+
 // --- What no run's document says ------------------------------------------------------------
 
 /// Why no run could be started is in `status` with its command, and so is a run that the
@@ -677,6 +735,30 @@ async fn a_message_that_holds_the_others_is_set_aside_and_given_again() {
     }
     running.wait(|s| s.stuck.is_some()).await;
     let operator = bench.bus.connect("operator");
+    // `status` names it once, with the command as it is typed.
+    let show = async || {
+        let synced = status::synced(&operator, Duration::seconds(10)).await;
+        let done = status::status(&operator, &bench.list, &synced).await;
+        done.unwrap()
+    };
+    let shown = show().await;
+    let skip = "hgl-ai release override skip tick-a --reason REASON";
+    assert_eq!(shown.text.matches("tick-a").count(), 2, "{}", shown.text);
+    assert!(
+        shown.text.contains(&format!("    {skip}\n")),
+        "{}",
+        shown.text
+    );
+    let stuck = &shown.value["stuck"];
+    assert_eq!(
+        (&stuck["message"], &stuck["command"]),
+        (&json!("tick-a"), &json!(skip))
+    );
+    let reason = stuck["reason"].as_str().unwrap();
+    assert!(reason.contains("no route"), "{reason}");
+    assert!(shown.text.contains(reason), "{}", shown.text);
+    let typed: Vec<_> = skip.split(' ').skip(3).collect();
+    way::parse(&typed).unwrap();
     let order = |way: &str| {
         let words = [way, "tick-a", "--reason", "It holds the others."];
         way::parse(&words).unwrap()
@@ -686,6 +768,7 @@ async fn a_message_that_holds_the_others_is_set_aside_and_given_again() {
     running
         .wait(|s| s.handled.iter().any(|h| h.1 == "tick-b"))
         .await;
+    assert!(show().await.value["stuck"].is_null());
     bench.world.down(None);
     let done = way::send(&operator, &order("unskip")).await.unwrap();
     assert!(

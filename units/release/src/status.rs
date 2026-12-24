@@ -9,7 +9,8 @@ use hgl_ai_kit::{
     Answer, Draft, Hub, HubError, Reply,
     clock::whole_second_up,
     command::{Done, WithValue},
-    way::{Check, Level},
+    hub::is_id,
+    way::{Check, Level, SKIP},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -258,10 +259,23 @@ pub fn stalls(run: &Run, waits: &Result<Waits>, list: &List) -> Vec<Stall> {
     let steps = ["version", "needs", "proof", "reviews", "blockers"];
     let later = |step: &Step| !steps.contains(&step.name.as_str());
     if out.is_empty() && steps.iter().all(|step| run.done(step)) && !run.steps.iter().any(later) {
-        // Until the unit rehearses and publishes, a run comes no further.
-        let what = "Every check holds, and this version of the unit does not publish yet \
-                    (hgl-ai#4353 to hgl-ai#4356). Release it by the owner's own command \
-                    (hgl-ai#4340). The command then ends the run.";
+        // Until the unit rehearses and publishes, a run comes no further. Only the reviews are
+        // looked at again before hgl-ai#4354. The look that found the last of the three done
+        // looked at all three.
+        let looked = ["proof", "reviews", "blockers"].iter();
+        let looked = looked
+            .filter_map(|step| run.step(step)?.at.as_deref())
+            .max();
+        let repo = &run.repo;
+        let what = format!(
+            "Every check held at {}, and the unit has not looked at the proofs and the blockers \
+             since. This version does not publish yet (hgl-ai#4353 to hgl-ai#4356). First see \
+             that they hold now: no build or test run of the proofs was replaced or has failed \
+             since, each commit status is still `success`, and no open issue of {repo} has the \
+             label `release-blocker`, or `bug` with a title that starts with P1. Then release it \
+             by the owner's own command (hgl-ai#4340). The command here then ends the run.",
+            looked.unwrap_or("a time that is not known"),
+        );
         let command = format!("hgl-ai release withdraw {}", run.repo);
         let alert = Alert::Other {
             cause: "not_served".into(),
@@ -413,6 +427,34 @@ fn started(repo: &str, open: bool, synced: &Synced) -> Vec<Stall> {
     checks.filter_map(of).collect()
 }
 
+/// A message that the service cannot get past, which holds every later one.
+#[derive(Debug, Serialize)]
+struct Stuck {
+    /// Absent: `reason` is all that the service said.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+    reason: String,
+    command: String,
+}
+
+/// By the kit's check `messages`, whose `detail` alone has the id: "cannot get past ID: WHY".
+fn stuck(synced: &Synced) -> Option<Stuck> {
+    let mut checks = synced.iter().flatten();
+    let check = checks.find(|c| c.name == "messages" && c.level != Level::Ok)?;
+    let said = check.detail.strip_prefix("cannot get past ");
+    let said = said.and_then(|said| said.split_once(": "));
+    let (message, reason) = match said.filter(|(id, _)| is_id(id)) {
+        Some((id, why)) => (Some(id.to_owned()), why),
+        None => (None, check.detail.as_str()),
+    };
+    let id = message.as_deref().unwrap_or("MESSAGE");
+    Some(Stuck {
+        command: format!("hgl-ai release override {SKIP} {id} --reason REASON"),
+        reason: line(reason),
+        message,
+    })
+}
+
 /// Every repository of the list, in its order, first those that are released, then any
 /// other that has a run. A run that cannot be read is named with the others shown, and the
 /// command fails.
@@ -497,6 +539,17 @@ pub async fn status(hub: &dyn Hub, list: &List, synced: &Synced) -> Result<Done>
         rows.push(row);
     }
     let mut value = json!({ "releases": rows });
+    if let Some(stuck) = stuck(synced) {
+        let id = stuck.message.as_deref().unwrap_or("a message");
+        let (reason, command) = (&stuck.reason, &stuck.command);
+        writeln!(
+            text,
+            "The service cannot get past {id}, which holds every later message: {reason}"
+        )
+        .unwrap();
+        writeln!(text, "    {command}").unwrap();
+        value["stuck"] = json!(stuck);
+    }
     if let Err(why) = synced {
         writeln!(text, "How the sync stands is not known: {why}").unwrap();
         value["sync_unknown"] = json!(why);
