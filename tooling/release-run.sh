@@ -16,12 +16,13 @@
 #
 # The steps of each repository, the waits and the limits are in release-run.conf beside this
 # file. It calls the operator's scripts for their parts: the checks of a cut (the dry run of
-# release-forge.sh, whose --go would tag the sync commit), github-sync.sh, release-plugin.sh and
-# forge-tag-sync.sh. The two syncs exit 0 even when they failed, so it reads GitHub and the forge
-# after each and trusts no exit status alone.
+# release-forge.sh, whose --go would tag the sync commit), github-sync.sh and release-plugin.sh.
+# The sync exits 0 even when it failed, so it reads GitHub after it and trusts no exit status
+# alone.
 #
 # Without --go nothing changes on GitHub or the forge, and nothing is logged. The scripts'
-# own dry runs then refresh their local copies of the repositories.
+# own dry runs then refresh their local copies of the repositories, which a run with --go pushes
+# from. So one run at a time, with --go or without.
 #
 # Linux, bash 4 or later, gh, git, jq, curl and flock.
 # Exit 0: done, or nothing in the way. 1: stopped. 2: a usage error.
@@ -34,7 +35,14 @@ unset GH_TOKEN GITHUB_TOKEN
 # Nothing that is called may ask a question.
 export GH_PROMPT_DISABLED=1 GIT_TERMINAL_PROMPT=0 GH_NO_UPDATE_NOTIFIER=1
 
-say() { printf '%s\n' "$*"; }
+# plain: text without control characters (tab and line break stay) or marks that turn the
+# writing direction. Names and lines from GitHub are shown, and none may steer the terminal.
+# So all that is shown goes through say or helper.
+plain() {
+  LC_ALL=C sed -u -e 's/[\x01-\x08\x0b-\x1f\x7f]//g; s/\xc2[\x80-\x9f]//g' \
+    -e 's/\xe2\x80[\xaa-\xae]//g; s/\xe2\x81[\xa6-\xa9]//g' 9>&-
+}
+say() { printf '%s\n' "$*" | plain; }
 one_line() { tr -s '\r\n\t ' ' ' | sed 's/^ //; s/ $//' | cut -c1-600; }
 usage() {
   say "$*" >&2
@@ -68,7 +76,7 @@ good() { # good KEY VALUE: the value is one that KEY may have
     tap_repo) [[ $2 =~ ^[A-Za-z0-9._-]+$ ]] ;;
     index_url) [[ $2 =~ ^https?://[^[:space:]]+$ ]] ;;
     scripts_dir | forge_url | forge_header_file | log_file) true ;;
-    files | index_projects | index_files | tap_branch | tap_formulas) [[ -n $2 ]] ;;
+    files | index_projects | index_files | tap_branch | tap_formulas | tap_checks) [[ -n $2 ]] ;;
     *) return 1 ;;
   esac
 }
@@ -153,7 +161,7 @@ helper() {
   shift
   dir=$(setting scripts_dir)
   say "  > $name $*"
-  bash "${dir:-$here}/$name" "$@" < /dev/null 2>&1 | tee "$work/helper" 9>&- | sed -u 's/^/  | /' 9>&-
+  bash "${dir:-$here}/$name" "$@" < /dev/null 2>&1 | tee "$work/helper" 9>&- | plain | sed -u 's/^/  | /' 9>&-
   rc=${PIPESTATUS[0]}
   return "$rc"
 }
@@ -247,22 +255,35 @@ forge_git() (
   fi
   git "$@"
 )
-check_tag_back() {
-  local refs there
-  read_tag || return
+# read_forge_tag: the commit of the tag on the forge into THERE, or nothing if it has none.
+THERE=''
+read_forge_tag() {
+  local refs
   refs=$(forge_git ls-remote "$(setting forge_url)/$R.git" "refs/tags/$V" 2> "$work/err") ||
     { WHY="the forge could not be read: $(one_line < "$work/err")"; return 2; }
-  there=$(awk -v r="refs/tags/$V" '$2 == r { print $1 }' <<< "$refs")
-  [[ -n $there ]] || { WHY="copy the tag $V to the forge (forge-tag-sync.sh)"; return 1; }
-  [[ $there == "$SHA" ]] || { WHY="the forge has the tag $V at ${there:0:12}, not at the cut ${SHA:0:12}"; return 3; }
+  THERE=$(awk -v r="refs/tags/$V" '$2 == r { print $1 }' <<< "$refs")
+  [[ -z $THERE || $THERE == "$SHA" ]] ||
+    { WHY="the forge has the tag $V at ${THERE:0:12}, not at the cut ${SHA:0:12}"; return 3; }
+}
+# version_free: no change is made for a version that the forge has given to another commit.
+version_free() { [[ -z $(setting forge_url) ]] || read_forge_tag || stop "$WHY"; }
+check_tag_back() {
+  read_tag || return
+  read_forge_tag || return
+  [[ -n $THERE ]] || { WHY="copy the tag $V to the forge"; return 1; }
   WHY="the forge has the tag $V at the cut ${SHA:0:12}"
 }
+# This one tag and no other: on the forge a tag means "published". Never by force.
 act_tag_back() {
-  local line
-  helper forge-tag-sync.sh --go
-  line=$(grep "^$R\b" "$work/helper" | tail -1)
-  check_tag_back && return
-  stop "forge-tag-sync.sh ran, and the forge has no right tag $V: ${line:-it said nothing of $R}"
+  local url copy=$work/cut-$R.git
+  url=$(setting forge_url)/$R.git
+  [[ -d $copy ]] || git init -q --bare "$copy"
+  forge_git -C "$copy" fetch -q --no-tags "$url" +refs/heads/main:refs/forge/main 2> "$work/err" ||
+    stop "$R could not be read from the forge: $(one_line < "$work/err")"
+  git -C "$copy" merge-base --is-ancestor "$SHA" refs/forge/main 2> /dev/null ||
+    stop "the forge's main of $R does not hold the cut ${SHA:0:12}"
+  forge_git -C "$copy" push -q "$url" "$SHA:refs/tags/$V" 2> "$work/err" ||
+    stop "the forge did not take the tag $V: $(one_line < "$work/err")"
 }
 
 LIMIT=run_minutes
@@ -332,18 +353,20 @@ act_files() { wait_for check_files; }
 
 # formula_right NAME REF: each checksum of Formula/NAME.rb at REF is that of the published
 # file its URL names, and each URL is one of this release. Else 3, or 2 if it was not read.
+# A line that names an address or a checksum in any other form is refused.
 formula_right() {
   local name=$1 line want='' url base asset count=0 bottles=0
+  local word='(url|root_url|mirror|sha256)'
   github -H 'Accept: application/vnd.github.raw+json' "repos/$OWNER/$TAP/contents/Formula/$name.rb?ref=$2" || return 2
   base=$(jq -r '.assets[0] | .browser_download_url[:-(.name | length) - 1]' <<< "$RELEASE")
   while IFS= read -r line; do
-    if [[ $line =~ ^[[:space:]]*url[[:space:]]+\"([^\"]*)\" ]]; then
+    if [[ $line =~ ^[[:space:]]*url[[:space:]]+\"([^\"]*)\"$ ]]; then
       url=${BASH_REMATCH[1]}
       asset=$(jq -r --arg u "$url" '.assets[] | select(.browser_download_url == $u) | .name' <<< "$RELEASE")
       [[ -z $want && -n $asset ]] || { WHY="Formula/$name.rb names $url, which is no file of $R $V"; return 3; }
       want=$(digest_of "$asset")
       [[ $want =~ ^[0-9a-f]{64}$ ]] || { WHY="GitHub gives no checksum of $asset"; return 3; }
-    elif [[ $line =~ ^[[:space:]]*root_url[[:space:]]+\"([^\"]*)\" ]]; then
+    elif [[ $line =~ ^[[:space:]]*root_url[[:space:]]+\"([^\"]*)\"$ ]]; then
       [[ ${BASH_REMATCH[1]} == "$base" ]] || { WHY="Formula/$name.rb has its bottle at ${BASH_REMATCH[1]}, not at $R $V"; return 3; }
     elif [[ $line =~ ^[[:space:]]*sha256[[:space:]]+\"([0-9a-f]{64})\"$ ]]; then
       [[ ${BASH_REMATCH[1]} == "$want" ]] ||
@@ -354,7 +377,10 @@ formula_right() {
       [[ ${BASH_REMATCH[3]} == "$(digest_of "$asset")" ]] ||
         { WHY="Formula/$name.rb has the checksum ${BASH_REMATCH[3]:0:12} for $asset, which is not that of a published file"; return 3; }
       asset='' bottles=$((bottles + 1))
-    elif [[ $line =~ ^[[:space:]]*(url|root_url|sha256)[[:space:]] ]]; then
+    elif [[ $line =~ ^[[:space:]]*#([^{]|$) ]]; then
+      continue
+    # Not the middle of a hyphened word, as in the text <hub-url-from-server-install>.
+    elif [[ ${line//[A-Za-z0-9]-url-[A-Za-z0-9]/} =~ (^|[^A-Za-z0-9_])$word([^A-Za-z0-9_]|$) ]]; then
       WHY="Formula/$name.rb has a line that cannot be checked: $line"
       return 3
     fi
@@ -369,11 +395,13 @@ formulas_right() { # formulas_right REF
 }
 TAP='' PR='' HEAD='' FORMULAS=()
 check_tap() {
-  local branch prs count merged merge extra name allowed=''
+  local branch prs count merged merge extra files allowed
+  PR='' HEAD=''
   TAP=$(setting tap_repo)
   branch=$(setting tap_branch) branch=${branch//\{version\}/$V}
   read -ra FORMULAS <<< "$(setting tap_formulas)"
-  read_release || return
+  # Without the release there is nothing to check against: this is no "not done".
+  read_release || return $(($? == 1 ? 3 : 2))
   github "repos/$OWNER/$TAP/pulls?head=$OWNER:$branch&base=main&state=all&per_page=100" || return 2
   prs=$(jq -c '[.[] | select(.state == "open" or .merged_at != null)]' <<< "$JSON")
   count=$(jq length <<< "$prs")
@@ -385,10 +413,18 @@ check_tap() {
   [[ $count == 1 ]] || { WHY="$TAP has $count pull requests from $branch, open or merged"; return 3; }
   read -r PR HEAD merged merge < <(jq -r '.[0] | "\(.number) \(.head.sha) \(.merged_at != null) \(.merge_commit_sha)"' <<< "$prs")
 
-  for name in "${FORMULAS[@]}"; do allowed+="Formula/$name.rb"$'\n'; done
-  github --paginate "repos/$OWNER/$TAP/pulls/$PR/files?per_page=100" || return 2
-  extra=$(jq -rs 'add[] | if .status == "modified" or .status == "added" then .filename else "\(.filename) (\(.status))" end' <<< "$JSON" |
-    grep -vxF "${allowed%$'\n'}" | one_line)
+  allowed=("${FORMULAS[@]/#/Formula/}")
+  allowed=("${allowed[@]/%/.rb}")
+  # The files of HEAD itself: the branch may move between two reads. A merged one moves no more.
+  files=("repos/$OWNER/$TAP/compare/main...$HEAD")
+  [[ $merged != true ]] || files=(--paginate "repos/$OWNER/$TAP/pulls/$PR/files?per_page=100")
+  github "${files[@]}" || return 2
+  extra=$(jq -nr '[inputs | if type == "array" then .[] else .files[] end]
+    | if . == [] then error("it names no file") else . end
+    | map(select((.status | IN("modified", "added") | not) or (.filename | IN($ARGS.positional[]) | not))
+      | "\(.filename | tojson) (\(.status))") | join(" ")' \
+    --args "${allowed[@]}" <<< "$JSON" 2> "$work/err") ||
+    { WHY="the files of pull request #$PR of $TAP could not be read: $(one_line < "$work/err")"; return 2; }
   [[ -z $extra ]] || { WHY="pull request #$PR of $TAP changes more than the formulas of $V: $extra"; return 3; }
 
   if [[ $merged == true ]]; then HEAD=$merge; fi
@@ -397,7 +433,40 @@ check_tap() {
   WHY="merge pull request #$PR of $TAP at ${HEAD:0:12}: its checksums are those of the published files"
   return 1
 }
+# The tap's own checks of HEAD: --admin would merge over one that runs still or has failed.
+check_tap_checks() {
+  local name names status conclusion
+  github --paginate "repos/$OWNER/$TAP/commits/$HEAD/check-runs?per_page=100" || return 2
+  read -ra names <<< "$(setting tap_checks)"
+  for name in "${names[@]}"; do
+    LIMIT=run_minutes
+    read -r status conclusion < <(jq -nr --arg n "$name" '[inputs.check_runs[] | select(.name == $n)]
+      | max_by(.id) // empty | "\(.status) \(.conclusion)"' <<< "$JSON")
+    if [[ -z $status ]]; then
+      LIMIT=run_start_minutes
+      WHY="GitHub lists no check $name of pull request #$PR of $TAP at ${HEAD:0:12} yet"
+      return 1
+    fi
+    WHY="the check $name of pull request #$PR of $TAP is $status"
+    [[ $status == completed ]] || return 1
+    WHY="the check $name of pull request #$PR of $TAP ended as $conclusion (see: gh pr checks $PR -R $OWNER/$TAP)"
+    [[ $conclusion == success ]] || return 3
+  done
+  WHY="the checks of pull request #$PR of $TAP passed: ${names[*]}"
+}
+dry_tap() { say "  before it: these checks of that head must pass: $(setting tap_checks)"; }
 act_tap() {
+  local checked=$HEAD
+  [[ $PR =~ ^[0-9]+$ && $HEAD =~ ^[0-9a-f]{40}$ ]] || stop "no pull request of $TAP was checked, so none is merged"
+  wait_for check_tap_checks
+  # That may have taken long: look at all of it once more.
+  check_tap
+  case $? in
+    0) return ;;
+    1) [[ $HEAD == "$checked" ]] || stop "pull request #$PR of $TAP moved from ${checked:0:12} to ${HEAD:0:12} during its checks" ;;
+    *) stop "$WHY" ;;
+  esac
+  version_free
   # The head that was checked, and no later one.
   gh pr merge "$PR" -R "$OWNER/$TAP" --merge --admin --match-head-commit "$HEAD" > "$work/err" 2>&1 < /dev/null ||
     stop "pull request #$PR of $TAP was not merged: $(one_line < "$work/err")"
@@ -478,6 +547,7 @@ run_entry() {
     "check_$fn"
     rc=$?
     if [[ $rc == 1 ]]; then
+      version_free
       if [[ $GO != 1 ]]; then
         undone=1
         say "$R $V, $STEP: would: $WHY"
@@ -521,11 +591,10 @@ for entry in "${entries[@]}"; do
       forge-release) needs+=(release-forge.sh github-sync.sh) ;;
       plugin-release) needs+=(github-sync.sh release-plugin.sh) ;;
       tag-back | tap-back)
-        [[ $step == tap-back ]] || needs+=(forge-tag-sync.sh)
         [[ -n $(setting forge_url) ]] || stop 'forge_url is not set: put it in release-run.local.conf' ;;&
       files) [[ -n $(setting files)$(setting index_projects) ]] || stop 'neither files nor index_projects is set' ;;
-      tap | tap-back) [[ -n $(setting tap_repo) && -n $(setting tap_branch) && -n $(setting tap_formulas) ]] ||
-        stop 'tap_repo, tap_branch and tap_formulas are not all set' ;;
+      tap | tap-back) [[ -n $(setting tap_repo) && -n $(setting tap_branch) && -n $(setting tap_formulas) && -n $(setting tap_checks) ]] ||
+        stop 'tap_repo, tap_branch, tap_formulas and tap_checks are not all set' ;;
     esac
   done
   dir=$(setting scripts_dir)
@@ -543,16 +612,17 @@ if [[ -z $OWNER ]]; then
   OWNER=$(jq -r .login <<< "$JSON")
 fi
 
+LOG=$(setting log_file) LOG=${LOG:-$here/release-run.log}
+# The lock is on the log's folder: a dry run makes no log. A script that outlives a killed run
+# keeps the lock until it ends.
+{ exec 9< "$(dirname "$LOG")"; } 2> /dev/null || stop "the folder of the log $LOG cannot be read"
+flock -n 9 || stop 'another release-run is at work'
 if [[ $GO == 0 ]]; then
   failed=0
   for entry in "${entries[@]}"; do (trap - EXIT; run_entry "$entry") || failed=1; done
   say 'dry run: nothing was changed. Add --go to do it.'
   exit "$failed"
 fi
-LOG=$(setting log_file) LOG=${LOG:-$here/release-run.log}
 { : >> "$LOG"; } 2> /dev/null || stop "the log $LOG cannot be written"
-# A script that outlives a killed run keeps the lock until it ends.
-exec 9< "$LOG"
-flock -n 9 || stop 'another release-run is at work'
 for entry in "${entries[@]}"; do run_entry "$entry"; done
 say "done: ${entries[*]}"
