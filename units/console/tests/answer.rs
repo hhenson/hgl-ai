@@ -126,7 +126,8 @@ impl Desk {
         write(&own.join("passkeys.json"), &stored);
 
         let (hub, clock) = MemoryHub::scripted();
-        let live = Arc::new(Live::at(dir.path().join("host.toml")));
+        let top = dir.path().canonicalize().unwrap();
+        let live = Arc::new(Live::below(&top, top.join("host.toml")));
         let auth = Arc::new(Auth::new(live.clone(), Arc::new(clock.clone())).unwrap());
         let readers = devices.each_mut().map(|device| {
             let (asks, login) = auth.login_start().unwrap();
