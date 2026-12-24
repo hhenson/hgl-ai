@@ -854,13 +854,9 @@ impl Plan {
 
     /// Whether the server that runs as `running` still has to read its
     /// configuration again. A server of this name was started with the file, or
-    /// with one that had less. The journal then names it twice, until it has read
-    /// the file and shown that it knows every key.
+    /// with one that had less, which the journal shows ([`unread`]).
     fn reloads(&self, running: Option<&str>, name: &str) -> bool {
-        let unread = || {
-            let names = self.journal.as_deref().unwrap_or_default();
-            names.lines().eq([name, name])
-        };
+        let unread = || unread(self.journal.as_deref().unwrap_or_default(), name);
         running == Some(name) && (self.config_changed || unread())
     }
 
@@ -965,6 +961,16 @@ impl Plan {
         }
         Ok(())
     }
+}
+
+/// Whether the server `name` may not have read the file of its name. The journal names it
+/// twice from before the file changes until the server has read it and shown that it knows
+/// every key. A later change to another name that is cut off takes the place of that record.
+/// The file then still has this name, and the journal no longer ends with it: what the server
+/// has read is not known, so it reads the file again (hgl-ai#4646).
+fn unread(journal: &str, name: &str) -> bool {
+    let mut names = journal.lines().rev();
+    names.next() != Some(name) || names.any(|n| n == name)
 }
 
 pub fn per_host_workers(layout: &Layout) -> bool {
@@ -1271,6 +1277,26 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
         crate::requests::retire(&js, &req).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_a_journal_that_ends_with_the_name_once_says_that_the_file_was_read() {
+        for (journal, unread) in [
+            ("a", false),
+            // Started anew under this name.
+            ("b\na", false),
+            ("c\nb\na", false),
+            ("a\na", true),
+            ("b\na\na", true),
+            // Another change was cut off before its file.
+            ("a\nb", true),
+            ("b\na\nc", true),
+        ] {
+            assert_eq!(super::unread(journal, "a"), unread, "{journal:?}");
+        }
+    }
 }
 
 #[cfg(all(test, feature = "integration"))]
