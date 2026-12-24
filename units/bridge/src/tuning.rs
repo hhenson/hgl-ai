@@ -23,6 +23,10 @@ pub struct Tuning {
     pub debt_retry_s: u32,
     /// A cleared worker's inbox closes after this many beats with no note.
     pub quiet_beats: u32,
+    /// What a bound worker does now is stated at once when it changes, and
+    /// again after this many beats without a change. Every reader of the event
+    /// pays for each.
+    pub state_beats: u32,
     /// A late note for a clearing that is not marked yet is looked at again
     /// after this.
     pub late_note_s: u32,
@@ -81,6 +85,7 @@ impl Default for Tuning {
             close_again_s: 30,
             debt_retry_s: HOUR_S,
             quiet_beats: 10,
+            state_beats: 20,
             late_note_s: 30,
             hub_retry_s: 2,
             usage_every_s: 900,
@@ -104,11 +109,12 @@ impl Default for Tuning {
 }
 
 impl Tuning {
-    fn rows(&self) -> [(&'static str, u32); 21] {
+    fn rows(&self) -> [(&'static str, u32); 22] {
         [
             ("close_again_s", self.close_again_s),
             ("debt_retry_s", self.debt_retry_s),
             ("quiet_beats", self.quiet_beats),
+            ("state_beats", self.state_beats),
             ("late_note_s", self.late_note_s),
             ("hub_retry_s", self.hub_retry_s),
             ("usage_every_s", self.usage_every_s),

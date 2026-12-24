@@ -322,6 +322,10 @@ impl Entry {
             self.rehearsal == Rehearsal::None || !self.how.workflows().is_empty(),
             "there is no workflow to rehearse"
         );
+        ensure!(
+            self.pypi.is_empty() || !self.how.target_names().contains(&"pypi"),
+            "a target is named `pypi`, as the check of the PyPI packages is"
+        );
         if let Some(note) = &self.note {
             ensure!(
                 note.matches("{version}").count() == 1
@@ -507,7 +511,7 @@ impl Release {
         self.trigger.validate()?;
         unique(
             self.targets.iter().map(Target::name),
-            component,
+            target_name,
             "publish target names",
         )?;
         self.targets.iter().try_for_each(Target::validate)
@@ -718,6 +722,13 @@ impl How {
         }
     }
 
+    fn target_names(&self) -> Vec<&str> {
+        match self {
+            Self::Sources(r) => r.targets.iter().map(Target::name).collect(),
+            Self::Adapter(r) => r.target.iter().map(|t| t.name.as_str()).collect(),
+        }
+    }
+
     pub fn next(&self) -> Next {
         match self {
             Self::Sources(r) => r.version.next,
@@ -832,7 +843,7 @@ impl How {
         );
         unique(
             r.target.iter().map(|t| t.name.as_str()),
-            component,
+            target_name,
             "publish target names",
         )
     }
@@ -942,6 +953,12 @@ fn component(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
         && !s.ends_with('.')
         && !s.contains("..")
+}
+
+/// A target's name, so that `check-` and it is a step that the run, `settle` and the
+/// published event can all hold (`file.release.release.v1`).
+fn target_name(s: &str) -> bool {
+    component(s) && s.len() <= 94 && !s.starts_with('_')
 }
 
 fn dotted(key: &str) -> bool {

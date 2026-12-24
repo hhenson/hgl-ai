@@ -1117,6 +1117,27 @@ fn forget_keeps_the_transcript_for_the_time_that_is_set() {
     assert!(list().is_empty());
 }
 
+/// #4655: forget works after the native login is removed, and so what it kept has to go
+/// then too.
+#[test]
+fn a_transcript_goes_in_time_without_a_native_login() {
+    let h = Host::new();
+    let native = h.signed_in("agy-a");
+    let dir = h.where_("agy-a", 1);
+    fs::remove_dir_all(&native).unwrap();
+    let ended = dir.parent().unwrap().join(".ended");
+    let old = ended.join("worker.impl.demo.12.1.20200101T000000000Z");
+    let refused = |out: Out| {
+        assert_eq!(out.result()["code"], "no-login", "{}", out.stdout);
+        assert!(!old.exists());
+    };
+    private_dir(&old).unwrap();
+    refused(h.call(&["usage", "--account", "agy-a"], b""));
+    private_dir(&old).unwrap();
+    let req = json!({"account":"agy-a","binding":binding(1)});
+    refused(h.request("where", req));
+}
+
 #[test]
 fn forget_clears_the_store_after_native_login_removal() {
     let h = Host::new();

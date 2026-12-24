@@ -68,7 +68,8 @@ Git configuration and GitHub CLI configuration follow the binding home.
 `forget` moves the conversations of the binding (`<id>.pb`) to
 `<login>/sessions/.ended/<binding>.<end, UTC>/` and deletes the rest of the
 directory, the login names too (#4655). A person reads them there. No run
-continues them. Links, files with a second name and anything else there go.
+continues them. Links, files with a second name and anything else there go. A
+second end in the same millisecond is `<binding>.again-2.<end, UTC>`.
 
 - `forget`, `where` and `usage` delete what ended `keep_transcripts` ago or
   longer (default `14d`), also after the native login is removed. The bridge

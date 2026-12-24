@@ -11,7 +11,7 @@ use crate::{
     list::{Cut, Entry, How, List, Names, Scheme, Source},
     redact::line,
     run::{Change, Need, Run, Since},
-    sources::{Forge, Github, Landing, Seen, wrong},
+    sources::{Forge, Github, Landing, Seen, Tagged, wrong},
 };
 
 /// The last release: the highest tag on GitHub that was not abandoned.
@@ -21,7 +21,7 @@ pub struct Last {
     pub since: Since,
     pub at: hgl_ai_kit::Time,
     /// Its place on the forge's line. v2 tagged a sync commit that only GitHub has: that
-    /// stands for the last landing with its tree.
+    /// stands for the landing that it brought there.
     base: usize,
 }
 
@@ -77,15 +77,7 @@ pub async fn view(
                 .tagged(&r.repo, &tag)
                 .await
                 .with_context(|| format!("GitHub's tag {tag} cannot be read"))?;
-            let base = line
-                .iter()
-                .position(|l| l.commit == on.commit)
-                .or_else(|| line.iter().rposition(|l| l.tree == on.tree))
-                .ok_or_else(|| {
-                    wrong(format!(
-                        "GitHub's tag {tag} is at a commit that the forge's main never had"
-                    ))
-                })?;
+            let base = base(&line, &tag, &on)?;
             Some(Last {
                 version,
                 since: Since {
@@ -105,6 +97,33 @@ pub async fn view(
         last,
         tagged,
     })
+}
+
+/// The landing that a tag of GitHub stands for: its commit, or the second parent of a sync
+/// commit, which is the forge's side and has its tree. The first is what GitHub had before,
+/// and says nothing. A tree alone can be of several landings, as after a revert. None of
+/// those is guessed: what is taken for released is never reviewed.
+fn base(line: &[Landing], tag: &str, on: &Tagged) -> Result<usize> {
+    if let Some(at) = line.iter().position(|l| l.commit == on.commit) {
+        return Ok(at);
+    }
+    let like = line.iter().enumerate().filter(|(_, l)| l.tree == on.tree);
+    let like: Vec<_> = like.collect();
+    let parent = on.parents.get(1);
+    let parent = like.iter().find(|(_, l)| Some(&l.commit) == parent);
+    match (parent, &like[..]) {
+        (Some((at, _)), _) | (None, [(at, _)]) => Ok(*at),
+        (None, []) => Err(wrong(format!(
+            "GitHub's tag {tag} is at a commit that the forge's main never had"
+        ))),
+        (None, several) => {
+            let (n, first) = (several.len(), &several[0].1.commit);
+            Err(wrong(format!(
+                "GitHub's tag {tag} is at a commit of its own, and {n} landings of the forge's \
+                 main have its tree, the first {first}: which one was released is not known"
+            )))
+        }
+    }
 }
 
 impl View {

@@ -975,17 +975,19 @@ fn lock_ended(login: &Path) -> io::Result<Lock> {
 }
 
 /// Make the directory for what ended `now`, which no earlier transcript has: a second
-/// one of the same millisecond gets the next.
+/// one of the same millisecond is `<binding>.again-2.<end>`, with the same time to go.
 fn new_ended(login: &Path, binding: &str, now: DateTime<Utc>) -> io::Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt as _;
     let ended = ended_dir(login)?;
     private_dir(&ended)?;
-    let mut end = now;
+    let end = now.format(ENDED);
+    let mut to = ended.join(format!("{binding}.{end}"));
+    let mut n = 1;
     loop {
-        let to = ended.join(format!("{binding}.{}", end.format(ENDED)));
         match fs::DirBuilder::new().mode(0o700).create(&to) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                end += chrono::Duration::milliseconds(1);
+                n += 1;
+                to = ended.join(format!("{binding}.again-{n}.{end}"));
             }
             made => return made.map(|()| to),
         }
@@ -1237,19 +1239,24 @@ mod tests {
 
     /// A second end in the same millisecond replaces no transcript.
     #[test]
-    fn two_ends_at_one_time_keep_two_transcripts() {
+    fn ends_at_one_time_keep_a_transcript_each() {
         let root = tempfile::tempdir().unwrap();
         let login = root.path();
-        for text in ["C1\nfirst", "C1\nsecond"] {
+        for text in ["C1\nfirst", "C1\nsecond", "C1\nthird"] {
             import_as(login, text.as_bytes()).unwrap();
             assert!(forget(login, &worker()).unwrap());
         }
-        let kept: Vec<_> = ended(login)
+        let mut kept: Vec<_> = ended(login)
             .iter()
-            .map(|dir| fs::read(dir.join("C1.pb")).unwrap())
+            .map(|dir| fs::read_to_string(dir.join("C1.pb")).unwrap())
             .collect();
-        assert_eq!(kept, [&b"first"[..], b"second"]);
-        expire(login, Duration::ZERO, at(1)).unwrap();
+        kept.sort();
+        assert_eq!(kept, ["first", "second", "third"]);
+        // All have the same time to go.
+        let time = Duration::from_secs(60);
+        expire(login, time, at(59)).unwrap();
+        assert_eq!(ended(login).len(), 3);
+        expire(login, time, at(60)).unwrap();
         assert!(ended(login).is_empty());
     }
 

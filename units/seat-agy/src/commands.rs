@@ -901,30 +901,6 @@ mod tests {
         assert_eq!(e.to_string(), "the login agy-a is not signed in");
     }
 
-    /// #4655: forget works after the native login is removed, and so what it kept has
-    /// to go then too.
-    #[test]
-    fn a_transcript_goes_in_time_without_a_native_login() {
-        let d = tempfile::tempdir().unwrap();
-        let cfg = cfg(d.path());
-        let native = cfg.home.join(crate::agy::auth::NATIVE);
-        hgl_ai_kit::adaptor::login::private_dir(&native).unwrap();
-        let login = cfg.checked("agy-a").unwrap();
-        std::fs::remove_dir_all(&native).unwrap();
-        let old = login.join("sessions/.ended/worker.impl.demo.12.2.20200101T000000000Z");
-        let req = json!({"account": "agy-a", "binding": worker()});
-        for usage in [true, false] {
-            hgl_ai_kit::adaptor::login::private_dir(&old).unwrap();
-            let refused = if usage {
-                usage_of(&cfg, "agy-a")
-            } else {
-                where_(&cfg, &req)
-            };
-            assert_eq!(code(&refused.unwrap_err()), "no-login");
-            assert!(!old.exists());
-        }
-    }
-
     #[test]
     fn import_refuses_another_runtime_and_a_bundle_that_is_not_there() {
         let d = tempfile::tempdir().unwrap();

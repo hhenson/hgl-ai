@@ -29,6 +29,10 @@ pub struct Waits {
     /// How many issues each cause has had, by its key.
     pub filed: BTreeMap<String, u64>,
     pub notes: Vec<Note>,
+    /// The issues to comment on. Each stays until the forge adaptor has answered, also once
+    /// the run has gone on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<u64>,
 }
 
 /// One thing that is missing, which a change or an answer of the agents mends.
@@ -46,6 +50,14 @@ pub struct Cause {
     pub asked: Option<Asked>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<Ended>,
+    /// Of a blocker: the newest landing when it was last seen open. The closing by that one or
+    /// by one before it, whenever it is heard of, is no answer to it any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_at: Option<String>,
+    /// Of a blocker: the forge said that it was opened, and it was not seen open since. Which
+    /// landings came before that is not known.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reopened: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
