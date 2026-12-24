@@ -149,6 +149,16 @@ async fn pages(hub: &dyn Hub, not: &BTreeSet<String>, now: Time) -> Result<Vec<P
     Ok(found)
 }
 
+/// The pages that this head names, by itself or in what is left of its index.
+async fn named_by(hub: &Arc<dyn Hub>, head: &Value) -> Result<BTreeSet<String>> {
+    let root = part::<Ref>(head, "root");
+    let mut index = Index::new(hub.clone(), WIDE);
+    let rows = index.left(root.as_ref(), FACT).await?;
+    let listed = head["pages"].as_array().into_iter().flatten();
+    let all = listed.chain(rows.iter().map(|(_, page)| page));
+    Ok(all.filter_map(Value::as_str).map(str::to_owned).collect())
+}
+
 /// Read EVT from its first kept place to its tail. `shown`: the places of the pages.
 async fn read(hub: &dyn Hub, shown: &BTreeSet<u64>) -> Result<Evt> {
     let tail = hub.events_tail().await?;
@@ -349,14 +359,19 @@ pub(super) async fn mend(hub: &Arc<dyn Hub>, why: &anyhow::Error, most: usize) -
 
     let mut pages = pages(hub.as_ref(), &named, now).await?;
     if before.is_some() {
-        // No head names the page of a reader that lost, so one that does not say its EVT
-        // can be of one that is gone. Envelopes carry whole seconds, so a fact of the
-        // second in which EVT was made again shows nothing.
+        // A page that does not say its EVT can be of one that is gone, written by a reader
+        // that lost. Only the head of this EVT shows that it is not: the times in its
+        // envelopes are of the clocks of their senders.
+        let shown = match made == Some(now) {
+            true => named_by(hub, &raw).await?,
+            false => BTreeSet::new(),
+        };
         for page in pages.iter_mut().filter(|page| !page.of_now) {
-            let all = page.facts.len();
-            let of_now = |m: &Message| m.env.time.timestamp() > now.timestamp();
-            page.facts.retain(of_now);
-            page.whole &= page.facts.len() == all;
+            if !shown.contains(&page.id) {
+                page.facts.clear();
+            }
+            // Its facts go into new pages, which say it at the next repair.
+            page.whole = false;
         }
     }
     let rows = || pages.iter().flat_map(|page| &page.facts);

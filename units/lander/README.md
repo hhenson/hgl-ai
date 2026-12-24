@@ -389,8 +389,9 @@ The evidence head:
 
 - **Facts** are those of every page, except pages that a kept `doc.lander.evidence.before.*`
   names, and those that say they are of another EVT. A page from before #4713 does not say it:
-  once EVT was made again, only its facts from after that second count. The new head names
-  the last 16 pages, and a new index the others.
+  once EVT was made again, it counts only where the head of this EVT, or what is left of its
+  index, names it, and its facts go into new pages. The new head names the last 16 pages, and
+  a new index the others.
 - **Places.** EVT is read again from its first kept place. A place that neither EVT nor a page
   shows is missing, as is one that the old head missed. So what the hub no longer has can count
   as a [loss](#a-loss). Past 4096 ranges some are made one, and the facts between them are
