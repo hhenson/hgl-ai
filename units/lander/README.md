@@ -218,7 +218,9 @@ each ask and override, and at both checks of an attempt.
   it. Its platforms are the `verdicts` of its row. Without a row they are those of its
   `unit.toml`, and where the repository has `verdicts`, only the ones named there. Set
   one of the two if a `unit.toml` names a platform that has no builder. A refresh of the
-  kit's dependencies names no unit, as after a landing by the rules.
+  kit's dependencies names no unit, as after a landing by the rules. Of several pull
+  requests that came with one merge, the first one recorded names the units, and the others
+  have empty `units`.
 - `previous_main` is there for a merge commit of the head. After a squash, a rebase or a
   fast-forward it is not known. The units are then those of all that came since the
   newest recorded `main` below the merge, of the last 32, so also where Forge told of a
@@ -255,7 +257,10 @@ that is done. The first look begins at the start of EVT, so older merges are rec
   one of a stack, landed as that one did (#4366). Its record ends its task. It has the mark
   of that landing, with the override's record if it was one, no review, and empty `units`:
   the record of the landing names them. If that record is gone from EVT, the mark on the
-  forge tells of a landing by the rules; for an override's the log alone names the merge.
+  forge tells of a landing by the rules. An override's cannot be stated without its record:
+  the mark is then `owner`, and the log says so.
+- Forge can name the lander's merge for a pull request whose head did not come with it, as
+  when a person marks one as merged by hand. Its mark is `owner`, with empty `units`.
 - `resulting_main` is `main` as it is when the merge is recorded, which can be later than
   `merge_commit`: the coordinator and deploy take the last landing stated for the present one.
 - `units` and `previous_main` are as [above](#a-followed-repository), at that `main`. A unit
@@ -749,7 +754,8 @@ the next ask lands.
 
 `follow.rs` has a followed repository: a merge recorded once, over a restart and each write
 that fails, and asks, overrides and a line set in the middle of an attempt that move nothing.
-`byhand.rs` has merges by hand on a served one, and the lander's own landing beside them.
+`byhand.rs` has merges by hand on a served one, a stack among them, and the lander's own
+landing beside them, with others that Forge names the same merge for.
 
 `tests/integration/matrix.rs` does so for the kit and the contracts, with three units on two
 systems. `checks.sh` plays `hgl-ai-checks`. One result is withheld, one is of another
