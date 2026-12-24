@@ -243,13 +243,15 @@ impl Made {
 
     /// Whether it is on the hub. An error where another message has its id.
     pub async fn sent(&self, bus: &Bus) -> Result<bool> {
-        match bus.hub.fetch(&self.id).await? {
-            None => Ok(false),
-            Some(msg) if self.is(&msg) => Ok(true),
-            Some(_) => {
+        match bus.hub.fetch(&self.id).await {
+            Ok(None) => Ok(false),
+            Ok(Some(msg)) if self.is(&msg) => Ok(true),
+            // This bridge may read each Ready, so what it may not read is none.
+            Ok(Some(_)) | Err(HubError::Denied { .. }) => {
                 let why = format!("{} is another message's id: ask with a new --id", self.id);
                 Err(Unfit(why).into())
             }
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -1870,6 +1872,11 @@ mod tests {
             let sent = made.sent(&bus).await;
             assert_eq!(sent.is_ok_and(|sent| sent), ours, "{request}");
         }
+        // One that the bridge may not read is another's too: the way is refused, and
+        // not asked again for ever.
+        m.hub.reads("bridge", &[]);
+        let denied = made("r1").sent(&bus).await.unwrap_err();
+        assert!(denied.is::<Unfit>(), "{denied:#}");
     }
 
     /// The task was over and is opened again: an override of its last life starts nothing.

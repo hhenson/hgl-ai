@@ -453,3 +453,21 @@ async fn the_history_names_what_it_missed() {
     assert_eq!(said.len(), 1);
     assert_eq!(said[0].body["cost"], tokens(240_000, 12_800));
 }
+
+/// hgl-ai#4778: earlier figures of one task that do not fit the event kept the service from
+/// its start, where no message is there to skip.
+#[tokio::test]
+async fn figures_that_cannot_be_stated_do_not_stop_the_start() {
+    let (bus, hub, _, _) = fixture();
+    let bad = json!({"workers": {"Not A Role": {"1": {
+        "bound": {"host": "host-a", "account": "claude-a", "model": "m"},
+        "runs": {"r0": [1, 1]},
+    }}}});
+    hub.doc_create(RECORD, bad).await.unwrap();
+    publish(&bus, "t1", run("v3-topic")).await;
+    let running = hgl_ai_usage::start(Arc::new(hub.clone())).await.unwrap();
+    running.stop().await.unwrap();
+    assert!(costs(&bus).is_empty());
+    let done = hub.doc_get("doc.usage.task-history").await.unwrap();
+    assert!(done.is_some());
+}
