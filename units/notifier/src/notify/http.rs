@@ -7,7 +7,7 @@ use super::{Notification, Priority, chain, one_line, secret};
 /// Bound on the response text kept in a failure reason.
 const REASON_TEXT: usize = 200;
 
-/// `POST <url>`: the body is the title and the link; `Title`, `Priority`, `Click` and
+/// `POST <url>`: the body is the title and the link; `Title` (its first line), `Priority`, `Click` and
 /// `Tags` headers; a bearer token from `token_file` for a protected topic.
 pub(crate) async fn ntfy(
     http: &reqwest::Client,
@@ -17,7 +17,7 @@ pub(crate) async fn ntfy(
 ) -> Result<(), String> {
     let mut req = http
         .post(url)
-        .header("Title", header_text(&n.title))
+        .header("Title", header_text(n.headline()))
         .header("Priority", ntfy_priority(n.priority))
         .header("Click", header_url(&n.link))
         .header("Tags", "hgl-ai")

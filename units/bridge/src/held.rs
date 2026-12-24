@@ -42,12 +42,19 @@ pub(super) fn trim(queue: &mut VecDeque<Delivery>, window: u32) {
     }
 }
 
-/// `msg` with the body that [`trim`] let go. None: the hub holds it no longer.
+/// `msg` with the body that [`trim`] let go. None: the hub holds it no longer. A
+/// stream that was made again, or restored to an earlier position, can have
+/// another record at the note's place: then the note is found by its id.
 pub(super) async fn whole(bus: &Bus, msg: &Message) -> Result<Option<Message>> {
     if !msg.body.is_null() {
         return Ok(Some(msg.clone()));
     }
-    let read = bus.hub.read_at(&msg.place).await?;
+    let id = &msg.env.id;
+    let ours = |m: &Message| m.env.id == *id && m.env.kind.starts_with("note.");
+    let read = match bus.hub.read_at(&msg.place).await?.filter(ours) {
+        None => bus.hub.fetch(id).await?.filter(ours),
+        read => read,
+    };
     // The place stays the one that the delivery gave.
     Ok(read.map(|read| Message {
         body: read.body,
@@ -147,6 +154,41 @@ mod tests {
         notes.pop_front();
         trim(&mut notes, 2);
         assert_eq!(places(&notes)[..3], [(2, true), (3, false), (4, false)]);
+    }
+
+    /// The hub's stream was made again or restored: another note, or none, is at the
+    /// place that the delivery gave.
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_is_read_again_is_of_the_same_note() {
+        let paths = [PathBuf::from("../../contracts")];
+        let p = kit::testing::player::Player::new(&paths).unwrap();
+        let bus = Bus {
+            hub: p.connect(&p.identity("bridge")),
+            contracts: Arc::new(Mutex::new(Contracts::open(&paths).unwrap())),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        let coordinator = p.connect("coordinator");
+        let send = async |id: &str| {
+            let note = Draft::new("note.assign", json!({"text":id})).id(id);
+            coordinator.send_note("desk", note).await.unwrap().place
+        };
+        let (one, two) = (send("one").await, send("two").await);
+        let mut held = bus.hub.fetch("one").await.unwrap().unwrap();
+        held.body = Value::Null;
+        let read = whole(&bus, &held).await.unwrap().unwrap();
+        assert_eq!(read.body, json!({"text":"one"}));
+        for place in [two.clone(), kit::Place::new(&two.stream, two.seq + 1)] {
+            held.place = place.clone();
+            let read = whole(&bus, &held).await.unwrap().unwrap();
+            assert_eq!(read.body, json!({"text":"one"}));
+            assert_eq!((read.env.id.as_str(), &read.place), ("one", &place));
+        }
+        held.place = two;
+        p.hub.remove(&one);
+        assert!(whole(&bus, &held).await.unwrap().is_none());
     }
 
     #[test]

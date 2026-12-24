@@ -43,7 +43,7 @@
       "required": ["value"]
     },
     {
-      "description": "`recipe UNIT` (rewrite a record): take the unit's recipe from current `main` now. v2 `recipe_import` (`ImportedRecipe`). The item's `id` is the unit. Added (hgl-ai#3535): `repo`, the unit's repository, since the unit `repository` is one in each. Absent: `hgl-ai`.",
+      "description": "`recipe UNIT` (rewrite a record): take the unit's recipe from current `main` now. v2 `recipe_import` (`ImportedRecipe`). The item's `id` is the unit. Added (hgl-ai#3535): `repo`, the unit's repository, since the unit `repository` is one in each. Absent: `hgl-ai`. On a hub with per-host routing the override names the builder's host in the envelope (`env.host`), else the builder refuses it before it reads the recipe. The unaddressed form, as in recipe-repository, is for a hub without per-host routing.",
       "properties": {
         "way": {"const": "recipe"},
         "item": {

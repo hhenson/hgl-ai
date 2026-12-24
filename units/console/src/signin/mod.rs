@@ -17,8 +17,8 @@ use axum::{
 };
 
 pub use auth::{Auth, Session};
-pub(crate) use pages::only_own_cookies;
 pub use pages::{PAGE_KEY_HEADER, Refused, poster, session};
+pub(crate) use pages::{json_auth_error, only_own_cookies};
 pub use store::{Known, passkeys, remove_passkey};
 pub(crate) use store::{Unguarded, guarded};
 
@@ -50,6 +50,7 @@ pub fn routes() -> Router<Arc<App>> {
             file(css, include_str!("../../web/signin.css")),
         )
         .route("/key.js", file(js, include_str!("../../web/key.js")))
+        .route("/proof.js", file(js, include_str!("../../web/proof.js")))
         .route(
             "/passkey.js",
             file(js, include_str!("../../web/passkey.js")),
@@ -74,6 +75,7 @@ pub fn routes() -> Router<Arc<App>> {
         )
         .route("/auth/passkey/login/start", post(pages::login_start))
         .route("/auth/passkey/login/finish", post(pages::login_finish))
+        .route("/auth/passkey/touch/start", post(pages::touch_start))
         .route("/auth/passkey/enrol", post(pages::enrol_known))
         .route("/auth/device", get(pages::device))
         .route("/auth/passkeys", get(pages::passkeys))

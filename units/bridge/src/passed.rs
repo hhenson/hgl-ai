@@ -148,7 +148,8 @@ impl Known {
         let id = id_of(held).context("no note")?.to_owned();
         let was = self.moved.get(&id).cloned();
         if was == moved {
-            *held = d;
+            // Dropped, the old handle would have the hub give the note again at once.
+            std::mem::replace(held, d).into_acker().superseded();
         } else if was.is_none() {
             d.ack().await?;
         } else {
@@ -316,7 +317,17 @@ impl Bridge {
         let mut rows = Vec::new();
         for (name, seat) in &self.seats {
             rows.extend(seat.known.list(name, &seat.pending, |msg| {
-                held_back(state, &seat.cfg, &dispatch::task(msg), now)
+                let task = dispatch::task(msg);
+                held_back(state, &seat.cfg, &task, now).or_else(|| {
+                    // A hold can cover the note's topic alone. Its binding is the seat's.
+                    let topic = topics::name(name, msg).ok()??;
+                    let cfg = SeatConfig {
+                        name: topic.clone(),
+                        ..seat.cfg.clone()
+                    };
+                    let why = held_back(state, &cfg, &task, now)?;
+                    Some(format!("{topic} is {why}"))
+                })
             }));
         }
         for bound in self.bound.values() {

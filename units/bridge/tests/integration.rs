@@ -48,6 +48,11 @@ exec 3>&-
 [[ $reply == '{"accepted":'* ]] || exit 1
 echo "$session" >> "DIR/sessions"
 echo "$request" >> "DIR/requests"
+# The test hears that it was accepted and has written its request.
+if [[ $request =~ '"notes":[{'.*'"id":"gated"' ]] && [ -p "DIR/gated" ]; then
+  echo "$turn" > "DIR/gated"
+  rm "DIR/gated"
+fi
 # The test says when this one ends.
 if [[ $request =~ '"notes":[{'.*'"id":"gated"' ]]; then read -r _ < "DIR/go"; fi
 if [ "$session" = '"none"' ]; then
@@ -371,17 +376,24 @@ impl Rig {
         lines.iter().filter(taken).count()
     }
 
-    /// The ends published of the turns of the note `id`.
-    async fn ends(&self, id: &str) -> Vec<Message> {
-        let started = self.published("evt.bridge.turn").await;
-        let turn = started
-            .iter()
-            .find(|m| m.body["phase"] == "started" && m.body["notes"][0]["id"] == id)
-            .map(|m| m.body["id"].clone());
-        let ended = started
-            .into_iter()
-            .filter(|m| m.body["phase"] != "started" && Some(&m.body["id"]) == turn.as_ref());
-        ended.collect()
+    /// The turn of the note `gated`, once `roles` was accepted and is at its gate.
+    /// Only the first such turn says so.
+    fn at_gate(&self) -> tokio::task::JoinHandle<String> {
+        let pipe = self.pipe("gated");
+        tokio::task::spawn_blocking(move || fs::read_to_string(pipe).unwrap())
+    }
+
+    /// How many starts and how many ends are published of all turns of the note `id`.
+    async fn turns(&self, id: &str) -> (usize, usize) {
+        let all = self.published("evt.bridge.turn").await;
+        let names = |m: &&Message| {
+            let notes = m.body["notes"].as_array();
+            notes.is_some_and(|notes| notes.iter().any(|n| n["id"] == id))
+        };
+        let of: Vec<_> = all.iter().filter(names).map(|m| &m.body["id"]).collect();
+        let turns = all.iter().filter(|m| of.contains(&&m.body["id"]));
+        let (starts, ends): (Vec<_>, Vec<_>) = turns.partition(|m| m.body["phase"] == "started");
+        (starts.len(), ends.len())
     }
 
     fn lines(&self, name: &str) -> Vec<String> {
@@ -396,7 +408,8 @@ impl Drop for Rig {
         use std::{io::Write, os::unix::fs::OpenOptionsExt};
         let mut open = fs::OpenOptions::new();
         let open = open.write(true).custom_flags(libc::O_NONBLOCK);
-        for name in ["go", "trees"] {
+        // The test itself can be at the pipe `gated`, on a thread of its own.
+        for name in ["go", "trees", "gated"] {
             if let Ok(mut pipe) = open.open(self.dir.path().join(name)) {
                 let _ = pipe.write_all(b"go\n");
             }
@@ -1108,6 +1121,7 @@ fn of(body: &Value, phase: &str, id: &str) -> bool {
 async fn a_displaced_workers_note_gets_no_second_turn() {
     let rig = Rig::new().await;
     rig.gate();
+    let at_gate = rig.at_gate();
     let mut ups = rig.events("ups", "evt.bridge.up").await;
     let mut turns = rig.events("turns", "evt.bridge.turn").await;
     let first = Program::start(&rig);
@@ -1117,6 +1131,9 @@ async fn a_displaced_workers_note_gets_no_second_turn() {
     rig.bind().await;
     rig.note("gated", "note.assign").await;
     let started = next(&mut turns, |b| of(b, "started", "gated")).await;
+    // The start is stated before `roles` is answered: a bind that comes in between
+    // leaves it nothing to run.
+    assert_eq!(started.body["id"], at_gate.await.unwrap().trim());
 
     let over = json!({"worker":worker(),"number":2,"account":"other","model":"model-a",
         "host":OTHER,"step":"dec-2","over":true});
@@ -1133,7 +1150,7 @@ async fn a_displaced_workers_note_gets_no_second_turn() {
     let turn = started.body["id"].clone();
     next(&mut turns, |b| b["phase"] == "ended" && b["id"] == turn).await;
     assert_eq!((rig.runs("gated"), rig.runs("next")), (1, 1));
-    assert_eq!(rig.ends("gated").await.len(), 1);
+    assert_eq!(rig.turns("gated").await, (1, 1));
     assert!(first.stop().success());
     assert!(second.stop().success());
 }
@@ -1173,7 +1190,7 @@ async fn an_end_decided_before_a_restart_is_published_once_and_runs_nothing() {
     };
     assert_ne!(decided["published"], true, "{decided}");
     running.stop();
-    assert!(rig.ends("gated").await.is_empty());
+    assert_eq!(rig.turns("gated").await, (1, 0));
     assert_eq!(unsettled(&rig).await, 1);
     admin.update_stream(&kept).await.unwrap();
 
@@ -1189,7 +1206,7 @@ async fn an_end_decided_before_a_restart_is_published_once_and_runs_nothing() {
     next(&mut turns, |b| b["phase"] == "ended" && b["id"] == turn).await;
     rig.bind().await;
     assert_eq!((rig.runs("gated"), rig.runs("next")), (1, 1));
-    assert_eq!(rig.ends("gated").await.len(), 1);
+    assert_eq!(rig.turns("gated").await, (1, 1));
     assert_eq!(unsettled(&rig).await, 0);
     assert!(running.stop().success());
 }

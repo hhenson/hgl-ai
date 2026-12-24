@@ -41,7 +41,7 @@ fn decision(id: &str, message: &str) -> Value {
 }
 
 /// With the note that started the deputy's turn.
-fn of(mut body: Value, note: &str) -> Value {
+pub(super) fn of(mut body: Value, note: &str) -> Value {
     body["note"] = json!(note);
     body
 }
@@ -50,16 +50,16 @@ fn filed(_: &Message) -> Reply {
     Reply::value(json!({ "op": "create_issue", "key": "k", "number": 40, "created": true }))
 }
 
-struct Gate {
-    fleet: Fleet,
-    up: Running,
+pub(super) struct Gate {
+    pub(super) fleet: Fleet,
+    pub(super) up: Running,
     /// A thread of the deputy's, begun by the owner's message `r-1`, and that one's note.
-    thread: String,
-    note: String,
+    pub(super) thread: String,
+    pub(super) note: String,
 }
 
 impl Gate {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         Self::with(Live::default()).await
     }
 
@@ -79,7 +79,7 @@ impl Gate {
     }
 
     /// The deputy proposes `body`, and the unit has read it.
-    async fn proposes(&mut self, body: Value) -> Handled {
+    pub(super) async fn proposes(&mut self, body: Value) -> Handled {
         let event = format!("e-{}", self.fleet.bus.stored().len());
         self.comes("bridge.host-a", ("deputy", "deputy"), &event, body)
             .await
@@ -96,13 +96,13 @@ impl Gate {
         handled(&mut self.up, id).await
     }
 
-    async fn proposal(&self, id: &str) -> Value {
+    pub(super) async fn proposal(&self, id: &str) -> Value {
         let t = self.fleet.thread(&self.thread).await;
         named(&t, id).cloned().unwrap_or_default()
     }
 
     /// The proposal once its state is `state`.
-    async fn becomes(&self, id: &str, state: &str) -> Value {
+    pub(super) async fn becomes(&self, id: &str, state: &str) -> Value {
         let name = format!("doc.owner.thread.{}", self.thread);
         let is = |h: &MemoryHub| {
             let last = h.writes().into_iter().rfind(|w| w.name == name);
@@ -112,7 +112,14 @@ impl Gate {
         self.proposal(id).await
     }
 
-    async fn taps(&self, who: &str, id: &str, kind: &str, proposal: &str, with: Value) -> Reply {
+    pub(super) async fn taps(
+        &self,
+        who: &str,
+        id: &str,
+        kind: &str,
+        proposal: &str,
+        with: Value,
+    ) -> Reply {
         let mut body = json!({ "type": kind, "id": self.thread, "proposal": proposal });
         let with = with.as_object().unwrap().clone();
         body.as_object_mut().unwrap().extend(with);
@@ -126,7 +133,7 @@ impl Gate {
     }
 
     /// The owner's tap on the page.
-    async fn accepts(&self, id: &str, proposal: &str) -> Reply {
+    pub(super) async fn accepts(&self, id: &str, proposal: &str) -> Reply {
         let with = json!({ "session": "ses-1", "user": "github:owner-login" });
         self.taps("console", id, "accept", proposal, with).await
     }
@@ -138,9 +145,22 @@ impl Gate {
 
     /// [`Gate::forge`], which gives no reply where there is none.
     fn forge_or_not(&self, reply: impl Fn(&Message) -> Option<Reply> + Send + 'static) {
-        let hub = self.fleet.bus.connect("forge");
+        self.answers("forge", reply);
+    }
+
+    /// The unit whose identity is `who` answers each request with `reply`, where it gives one.
+    fn answers(&self, who: &str, reply: impl Fn(&Message) -> Option<Reply> + Send + 'static) {
+        let hub = self.fleet.bus.connect(who);
+        let unit = who.split('.').next().unwrap().to_owned();
+        // Another identity is given no request, and the test would wait for good.
+        let is = self.fleet.bus.unit_of(who);
+        assert_eq!(
+            is.as_ref(),
+            Some(&unit),
+            "{who} is not the identity of a unit"
+        );
         tokio::spawn(async move {
-            let mut asked = hub.requests("forge").await.unwrap();
+            let mut asked = hub.requests(&unit).await.unwrap();
             while let Some(Ok(d)) = asked.next().await {
                 let m = d.message.clone().unwrap();
                 let replied = reply(&m);
@@ -153,14 +173,19 @@ impl Gate {
     }
 
     async fn writes(&self, n: usize) -> Vec<(String, Value, Value)> {
-        let count = |h: &MemoryHub| h.stored().iter().filter(|m| m.subject == WRITE).count();
+        self.asked(WRITE, n).await
+    }
+
+    /// The requests of `kind`, once there are `n`.
+    async fn asked(&self, kind: &str, n: usize) -> Vec<(String, Value, Value)> {
+        let count = |h: &MemoryHub| h.stored().iter().filter(|m| m.subject == kind).count();
         self.fleet.bus.until(|h| count(h) >= n).await;
-        self.fleet.sent(WRITE)
+        self.fleet.sent(kind)
     }
 }
 
 /// The acts that are on their way.
-async fn leftovers(fleet: &Fleet) -> Vec<String> {
+pub(super) async fn leftovers(fleet: &Fleet) -> Vec<String> {
     let hub = fleet.owner();
     hub.doc_keys("doc.owner.doing.").await.unwrap()
 }
@@ -169,7 +194,7 @@ fn named<'a>(t: &'a Value, id: &str) -> Option<&'a Value> {
     t["proposals"].as_array()?.iter().find(|p| p["id"] == id)
 }
 
-fn why(p: &Value) -> &str {
+pub(super) fn why(p: &Value) -> &str {
     assert_eq!(p["state"], "refused", "{p}");
     p["reason"].as_str().unwrap()
 }
@@ -916,4 +941,772 @@ async fn every_proposal_is_kept() {
     };
     gate.fleet.seat_says(arc, &c, "m-1", words).await;
     assert_eq!(handled(&mut gate.up, "m-1").await, Handled::Done);
+}
+
+// ---- The acts of other units ----
+
+const LAND: &str = "req.lander.land";
+const ROLL: &str = "req.deploy.roll";
+const BUILD: &str = "req.builder.again";
+const TEST: &str = "req.tester.again";
+const RUN: &str = "req.bridge.run";
+const TURN: &str = "20261223T150000Z-host-a-impl-demo-12-1-1";
+
+fn commit(c: char) -> String {
+    c.to_string().repeat(40)
+}
+
+fn land(id: &str, head: &str) -> Value {
+    // The builds are evidence, which a tap is not.
+    json!({ "id": id, "act": "land", "sentence": "Land demo#16.",
+        "request": { "kind": LAND, "body": { "thread": "c-ffffffff", "builds": ["7f3a01"] },
+            "about": { "repo": "demo", "pr": 16, "head": head } } })
+}
+
+fn deploy(id: &str, version: &str) -> Value {
+    json!({ "id": id, "act": "deploy", "sentence": "Roll the bridge.",
+        "request": { "kind": ROLL, "body": { "unit": "bridge", "version": version } } })
+}
+
+fn again(id: &str) -> Value {
+    json!({ "id": id, "act": "again", "sentence": "Build it again.",
+        "request": { "kind": BUILD, "body": { "id": "20261223-150102-7f3a01" } } })
+}
+
+fn test_again(id: &str) -> Value {
+    json!({ "id": id, "act": "again", "sentence": "Test it again.",
+        "request": { "kind": TEST, "body": { "id": "20261223-151500-7f3a04" } } })
+}
+
+fn end_run(id: &str, action: &str) -> Value {
+    json!({ "id": id, "act": "end_run", "sentence": "End the run on demo#12.",
+        "request": { "kind": RUN, "body": { "turn": TURN, "warning": "soft-limit-1",
+            "decision": { "action": action, "after_secs": 60 }, "reason": "It is stuck." } } })
+}
+
+/// The lander's reply to an ask that is queued under the id `request`.
+fn queued(request: &str) -> Reply {
+    let mut reply = Reply::accepted();
+    reply.value = Some(json!({ "request": request }));
+    reply
+}
+
+impl Gate {
+    /// With the rows of these acts, which wait for a tap unless the owner asked and `asked`
+    /// says otherwise.
+    async fn acts(asked: &str) -> Self {
+        let gate = Self::new().await;
+        let row = json!({ "asked": asked, "alone": "tap" });
+        let table = json!({ "land": row, "deploy": row, "again": row, "end_run": row });
+        gate.fleet.table(table).await;
+        gate
+    }
+
+    async fn writes_doc(&self, who: &str, name: &str, value: Value) {
+        let hub = self.fleet.bus.connect(who);
+        match hub.doc_get(name).await.unwrap() {
+            Some(there) => hub.doc_update(name, value, there.revision).await.unwrap(),
+            None => hub.doc_create(name, value).await.unwrap(),
+        };
+    }
+
+    /// demo#16 of the task demo#12 has this head.
+    async fn head(&self, head: &str) {
+        let pull = json!({ "repo": "demo", "number": 16, "head": head,
+            "task": { "repo": "demo", "issue": 12 } });
+        self.writes_doc("state", "doc.state.pr.demo.16", pull).await;
+        let task = json!({ "issue_text": { "title": "The new release day" } });
+        let name = "doc.state.thread.demo.12";
+        self.writes_doc("state", name, task).await;
+    }
+
+    async fn runs(&self, host: &str, version: &str) {
+        let units = json!({ "units": { "bridge": { "installed": version } } });
+        let name = format!("doc.deploy.host.{host}");
+        self.writes_doc("deploy", &name, units).await;
+    }
+
+    async fn tells(&mut self, who: &str, kind: &str, head: Option<&str>, body: Value) {
+        let id = format!("e-{}", self.fleet.bus.stored().len());
+        publishes(&self.fleet, who, (kind, &id), head, body).await;
+        assert_eq!(handled(&mut self.up, &id).await, Handled::Done);
+    }
+
+    /// Wait until the unit has written down that the request of `id` was accepted.
+    async fn taken(&self, id: &str) {
+        let name = format!("doc.owner.doing.{}.{id}", self.thread);
+        let is = |h: &MemoryHub| {
+            let mut all = h.writes().into_iter();
+            all.any(|w| w.name == name && w.value["out"]["ask"]["taken"].is_string())
+        };
+        self.fleet.bus.until(is).await;
+    }
+
+    /// Wait until the card of `id`, which is on its way, says why it has no end.
+    async fn says(&self, id: &str) -> String {
+        let name = format!("doc.owner.thread.{}", self.thread);
+        let is = |h: &MemoryHub| {
+            let last = h.writes().into_iter().rfind(|w| w.name == name);
+            last.is_some_and(|w| named(&w.value, id).is_some_and(|p| p["reason"].is_string()))
+        };
+        self.fleet.bus.until(is).await;
+        let p = self.proposal(id).await;
+        assert_eq!(p["state"], "doing", "{p}");
+        p["reason"].as_str().unwrap().to_owned()
+    }
+
+    /// The owner's request `id` once more, as after a stop before its reply.
+    async fn again(&self, id: &str) -> store::Result<store::Outcome> {
+        let all = self.fleet.sent_requests();
+        let msg = all.iter().find(|m| m.env.id == id).unwrap();
+        let limits = Live::default().refresh().limits();
+        store::take(self.fleet.owner().as_ref(), msg, &limits, None).await
+    }
+
+    pub(super) async fn presses(&self, who: &str, id: &str, act: Value, with: Value) -> Reply {
+        let mut body = json!({ "type": "act", "act": act["act"], "request": act["request"] });
+        let with = with.as_object().unwrap().clone();
+        body.as_object_mut().unwrap().extend(with);
+        let draft = Draft::new("req.owner.answer", body).v(2).id(id);
+        self.fleet.ask(who, draft).await
+    }
+}
+
+/// The event `id` of `kind`; one of the lander is about demo#16 with the head `head`.
+async fn publishes(
+    fleet: &Fleet,
+    who: &str,
+    (kind, id): (&str, &str),
+    head: Option<&str>,
+    body: Value,
+) {
+    let mut draft = Draft::new(kind, body).id(id);
+    if let Some(head) = head {
+        draft = draft.about(About {
+            repo: Some("demo".into()),
+            pr: Some(16),
+            head: Some(head.into()),
+            ..About::default()
+        });
+    }
+    fleet.bus.connect(who).publish(draft).await.unwrap();
+}
+
+fn landed() -> Value {
+    json!({ "merge": { "merge_commit": commit('d'), "resulting_main": commit('d'),
+        "previous_main": commit('e') }, "units": [] })
+}
+
+fn not_landed(request: &str, line: &str, retry: bool) -> Value {
+    json!({ "failure": "checks_failed", "kind": "BLOCKED", "line": line, "retry": retry,
+        "request": request })
+}
+
+fn rolled(host: &str, version: &str) -> Value {
+    json!({ "host": host, "unit": "bridge", "version": version,
+        "build": "20261218-021501-7f3a01" })
+}
+
+/// By the tap and by the table: the ask has the head of the card and the owner's word alone,
+/// and it is done when the lander says that it landed.
+#[tokio::test]
+async fn a_landing_goes_through_the_landers_gate() {
+    for asked in ["tap", "at_once"] {
+        let mut gate = Gate::acts(asked).await;
+        let head = commit('a');
+        gate.head(&head).await;
+        gate.answers("lander", |m| Some(queued(&m.env.id)));
+        let note = gate.note.clone();
+        gate.proposes(of(land("p-1", &head), &note)).await;
+        let p = gate.proposal("p-1").await;
+        assert_eq!(
+            p["shows"],
+            json!({ "repo": "demo", "pr": 16, "head": head, "title": "The new release day" })
+        );
+        if asked == "tap" {
+            assert_eq!(p["state"], "waiting");
+            assert!(gate.fleet.sent(LAND).is_empty());
+            assert_eq!(gate.accepts("t-1", "p-1").await.state, State::Done);
+        }
+        gate.taken("p-1").await;
+        let (_, env, body) = gate.asked(LAND, 1).await.remove(0);
+        assert_eq!(body, json!({ "thread": gate.thread }));
+        assert_eq!(
+            env["about"],
+            json!({ "repo": "demo", "issue": 12, "pr": 16, "head": head })
+        );
+        assert_eq!(gate.proposal("p-1").await["state"], "doing");
+
+        gate.tells("lander", "evt.lander.landed", Some(&head), landed())
+            .await;
+        let p = gate.proposal("p-1").await;
+        let by = if asked == "tap" { "tap" } else { "table" };
+        assert_eq!((&p["state"], &p["by"]), (&json!("done"), &json!(by)));
+        let t = gate.fleet.thread(&gate.thread).await;
+        let change = &t["changes"][0];
+        assert_eq!(p["change"], change["id"]);
+        assert_eq!(
+            (&change["kind"], &change["pr"], &change["what"]),
+            (
+                &json!("land"),
+                &json!(16),
+                &json!("Landed demo#16: The new release day")
+            )
+        );
+        assert!(leftovers(&gate.fleet).await.is_empty());
+        assert_eq!(gate.fleet.sent(LAND).len(), 1);
+    }
+}
+
+/// The lander refuses at once, or later by its event, which is of this ask and is its end.
+#[tokio::test]
+async fn the_lander_says_why_it_does_not_land() {
+    let mut gate = Gate::acts("tap").await;
+    let head = commit('a');
+    gate.head(&head).await;
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    gate.answers("lander", move |m| {
+        let n = asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(match n {
+            0 => Reply::refused("no landing settings for this repository"),
+            _ => queued(&m.env.id),
+        })
+    });
+    gate.proposes(land("p-1", &head)).await;
+    gate.accepts("t-1", "p-1").await;
+    let p = gate.becomes("p-1", "refused").await;
+    assert!(why(&p).contains("no landing settings"));
+
+    gate.proposes(land("p-2", &head)).await;
+    gate.accepts("t-2", "p-2").await;
+    gate.taken("p-2").await;
+    let own = gate.asked(LAND, 2).await[1].1["id"].clone();
+    let own = own.as_str().unwrap().to_owned();
+    for (request, retry) in [("land-other", false), (own.as_str(), true)] {
+        let body = not_landed(request, "it waits", retry);
+        gate.tells("lander", "evt.lander.refused", Some(&head), body)
+            .await;
+        assert_eq!(gate.proposal("p-2").await["state"], "doing", "{request}");
+    }
+    let body = not_landed(&own, "demo#16: a check failed BLOCKED", false);
+    gate.tells("lander", "evt.lander.refused", Some(&head), body)
+        .await;
+    let p = gate.proposal("p-2").await;
+    assert_eq!(why(&p), "demo#16: a check failed BLOCKED");
+    assert!(gate.fleet.thread(&gate.thread).await["changes"].is_null());
+}
+
+/// The ask joined an earlier one, whose refusal is read before the reply that names it.
+#[tokio::test]
+async fn a_refusal_before_the_reply_is_not_lost() {
+    let mut gate = Gate::acts("tap").await;
+    let head = commit('a');
+    gate.head(&head).await;
+    let lander = gate.fleet.bus.connect("lander");
+    let mut asked = lander.requests("lander").await.unwrap();
+    gate.proposes(land("p-1", &head)).await;
+    gate.accepts("t-1", "p-1").await;
+    let d = asked.next().await.unwrap().unwrap();
+    let body = not_landed("land-0", "demo#16: a hold HOLD", false);
+    gate.tells("lander", "evt.lander.refused", Some(&head), body)
+        .await;
+    assert_eq!(gate.proposal("p-1").await["state"], "doing");
+    let m = d.message.clone().unwrap();
+    let reply = queued("land-0").body(&m.env.id);
+    lander.answer(&m, reply).await.unwrap();
+    d.ack().await.unwrap();
+    let p = gate.becomes("p-1", "refused").await;
+    assert_eq!(why(&p), "demo#16: a hold HOLD");
+}
+
+/// A fault of the lander is no end: it is asked again, under a new id.
+#[tokio::test]
+async fn a_fault_of_the_lander_is_asked_again() {
+    let mut gate = Gate::acts("tap").await;
+    let head = commit('a');
+    gate.head(&head).await;
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    gate.answers("lander", move |m| {
+        let first = asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0;
+        let mut reply = queued(&m.env.id);
+        if first {
+            reply = Reply::refused("the lease is lost");
+            reply.value = Some(json!({ "again": true }));
+        }
+        Some(reply)
+    });
+    gate.proposes(land("p-1", &head)).await;
+    gate.accepts("t-1", "p-1").await;
+    gate.fleet
+        .bus
+        .until(|h| {
+            h.replies()
+                .iter()
+                .any(|(_, m)| m.env.kind == "reply.lander.land")
+        })
+        .await;
+    let (_, detail) = gate.fleet.check("h-1", "proposals").await;
+    assert!(detail.contains("the lease is lost"), "{detail}");
+    assert_eq!(gate.proposal("p-1").await["state"], "doing");
+    gate.fleet.clock.advance(Duration::seconds(60));
+    gate.taken("p-1").await;
+    let asks = gate.fleet.sent(LAND);
+    assert_eq!(asks.len(), 2);
+    assert_ne!(asks[0].1["id"], asks[1].1["id"]);
+}
+
+/// A head that moved since the card is never landed by its tap: a new card shows it, and that
+/// one's tap asks for it.
+#[tokio::test]
+async fn a_moved_head_is_shown_again() {
+    let mut gate = Gate::acts("tap").await;
+    let (old, new) = (commit('a'), commit('b'));
+    gate.proposes(land("p-0", &old)).await;
+    assert!(why(&gate.proposal("p-0").await).contains("no open pull request"));
+    gate.head(&old).await;
+    gate.proposes(land("p-1", &new)).await;
+    assert!(why(&gate.proposal("p-1").await).contains("the head of demo#16"));
+    gate.proposes(land("p-2", &old)).await;
+    gate.head(&new).await;
+    let refused = gate.accepts("t-1", "p-2").await;
+    assert!(refusal(&refused).contains("the head has moved"));
+    assert_eq!(gate.proposal("p-2").await["state"], "replaced");
+    assert!(gate.fleet.sent(LAND).is_empty() && gate.fleet.pending().await.is_empty());
+    // The same tap after a stop that lost its reply is not answered as done.
+    let Err(store::Error::Refused(why)) = gate.again("t-1").await else {
+        panic!("taken")
+    };
+    assert!(why.0.contains("nothing was asked"), "{}", why.0);
+
+    let t = gate.fleet.thread(&gate.thread).await;
+    let card = t["proposals"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(card["state"], "waiting");
+    assert_eq!(
+        (&card["shows"]["head"], &card["request"]["about"]["head"]),
+        (&json!(new), &json!(new))
+    );
+    assert!(refusal(&gate.accepts("t-2", "p-2").await).contains("replaced"));
+    let id = card["id"].as_str().unwrap();
+    assert_eq!(gate.accepts("t-3", id).await.state, State::Done);
+    let asks = gate.asked(LAND, 1).await;
+    assert_eq!(asks[0].1["about"]["head"], json!(new));
+}
+
+/// A roll is done once each host that ran another version has it, and one that was rolled back
+/// is refused with the reason.
+#[tokio::test]
+async fn a_roll_ends_with_its_hosts() {
+    let (old, new) = (commit('a'), commit('b'));
+    for (back, asked) in [(false, "tap"), (true, "tap"), (false, "at_once")] {
+        let mut gate = Gate::acts(asked).await;
+        gate.proposes(deploy("p-0", &new)).await;
+        assert!(why(&gate.proposal("p-0").await).contains("no host"));
+        gate.runs("host-a", &old).await;
+        gate.runs("host-b", &old).await;
+        gate.answers("deploy", |_| Some(Reply::accepted()));
+        let note = gate.note.clone();
+        gate.proposes(of(deploy("p-1", &new), &note)).await;
+        assert_eq!(
+            gate.proposal("p-1").await["shows"],
+            json!({ "unit": "bridge", "now": old, "then": new })
+        );
+        if asked == "tap" {
+            assert_eq!(gate.proposal("p-1").await["state"], "waiting");
+            assert!(gate.fleet.sent(ROLL).is_empty());
+            gate.accepts("t-1", "p-1").await;
+        }
+        let body = gate.asked(ROLL, 1).await.remove(0).2;
+        assert_eq!(
+            body,
+            json!({ "unit": "bridge", "version": new, "prior": old })
+        );
+        // Another version and another host say nothing of it.
+        for (host, version) in [("host-a", &old), ("host-c", &new), ("host-a", &new)] {
+            gate.tells("deploy", "evt.deploy.rolled", None, rolled(host, version))
+                .await;
+            assert_eq!(gate.proposal("p-1").await["state"], "doing", "{host}");
+        }
+        let mut last = rolled("host-b", &new);
+        if back {
+            last["prior"] = json!(old);
+            last["prior_build"] = json!("20261218-021509-7f3a09");
+            last["reason"] = json!("health: hub check failed");
+            gate.tells("deploy", "evt.deploy.rolled_back", None, last)
+                .await;
+            let p = gate.proposal("p-1").await;
+            let said = why(&p);
+            assert!(said.contains("rolled back on host-b") && said.contains("hub check failed"));
+            assert!(said.contains("rolled on host-a"), "{said}");
+            continue;
+        }
+        gate.tells("deploy", "evt.deploy.rolled", None, last).await;
+        let p = gate.proposal("p-1").await;
+        let by = if asked == "tap" { "tap" } else { "table" };
+        assert_eq!((&p["state"], &p["by"]), (&json!("done"), &json!(by)));
+        let t = gate.fleet.thread(&gate.thread).await;
+        assert_eq!(
+            t["changes"][0]["what"],
+            "Rolled bridge to bbbbbbbbbbbb on host-a, host-b"
+        );
+    }
+}
+
+/// Hosts with several versions are all shown, and none of them is named as the one before.
+#[tokio::test]
+async fn a_roll_shows_what_each_host_has() {
+    let mut gate = Gate::acts("tap").await;
+    let (one, two, new) = (commit('a'), commit('b'), commit('c'));
+    gate.runs("host-a", &one).await;
+    gate.runs("host-b", &two).await;
+    gate.proposes(deploy("p-1", &new)).await;
+    assert_eq!(
+        gate.proposal("p-1").await["shows"]["now"],
+        json!([one, two])
+    );
+    gate.accepts("t-1", "p-1").await;
+    assert!(gate.asked(ROLL, 1).await[0].2["prior"].is_null());
+    let mut order = deploy("p-2", &new);
+    order["request"]["body"]["host"] = json!("host-a");
+    gate.proposes(order).await;
+    assert!(why(&gate.proposal("p-2").await).contains("one host"));
+}
+
+/// These have no event, so the reply is their end.
+#[tokio::test]
+async fn a_build_runs_again_and_a_run_is_ended() {
+    let mut gate = Gate::acts("at_once").await;
+    let mut reply = Reply::accepted();
+    reply.value = Some(json!({ "id": "20261224-080000-7f3a02" }));
+    gate.answers("builder.host-b", move |_| Some(reply.clone()));
+    gate.answers("bridge.host-b", |m| {
+        Some(match m.body["reason"] == "It is stuck." {
+            true => Reply::done(),
+            false => Reply::refused("no such turn"),
+        })
+    });
+    let note = gate.note.clone();
+    gate.proposes(of(again("p-1"), &note)).await;
+    assert_eq!(gate.becomes("p-1", "done").await["by"], "table");
+    let (_, env, body) = gate.asked(BUILD, 1).await.remove(0);
+    assert_eq!(
+        (&env["v"], &body),
+        (&json!(2), &json!({ "id": "20261223-150102-7f3a01" }))
+    );
+
+    gate.proposes(end_run("p-2", "end")).await;
+    assert_eq!(gate.proposal("p-2").await["state"], "waiting");
+    gate.accepts("t-2", "p-2").await;
+    gate.becomes("p-2", "done").await;
+    assert_eq!(
+        gate.asked(RUN, 1).await[0].2,
+        json!({ "turn": TURN, "decision": { "action": "end" }, "reason": "It is stuck." })
+    );
+    gate.proposes(of(end_run("p-3", "go-on"), &note)).await;
+    assert!(why(&gate.proposal("p-3").await).contains("only ended"));
+    let mut gone = end_run("p-4", "end");
+    gone["request"]["body"]["reason"] = json!("It is gone.");
+    gate.proposes(of(gone, &note)).await;
+    let p = gate.becomes("p-4", "refused").await;
+    assert_eq!(why(&p), "no such turn");
+
+    let t = gate.fleet.thread(&gate.thread).await;
+    let what = |n: usize| t["changes"][n]["what"].as_str().unwrap().to_owned();
+    assert_eq!(
+        what(0),
+        "Build 20261223-150102-7f3a01 runs again as 20261224-080000-7f3a02"
+    );
+    assert_eq!(what(1), format!("Ended the run {TURN}"));
+}
+
+/// Each of them at a tap and at once, a test run too.
+#[tokio::test]
+async fn the_acts_with_no_event_go_by_tap_and_by_table() {
+    for asked in ["tap", "at_once"] {
+        let mut gate = Gate::acts(asked).await;
+        for unit in ["builder.host-b", "tester.host-b"] {
+            gate.answers(unit, |_| {
+                let mut reply = Reply::accepted();
+                reply.value = Some(json!({ "id": "20261224-080000-7f3a02" }));
+                Some(reply)
+            });
+        }
+        gate.answers("bridge.host-b", |_| Some(Reply::done()));
+        let note = gate.note.clone();
+        let by = if asked == "tap" { "tap" } else { "table" };
+        for (id, act, kind, what) in [
+            (
+                "p-1",
+                again("p-1"),
+                BUILD,
+                "Build 20261223-150102-7f3a01 runs again as 20261224-080000-7f3a02".to_owned(),
+            ),
+            (
+                "p-2",
+                test_again("p-2"),
+                TEST,
+                "Test run 20261223-151500-7f3a04 runs again as 20261224-080000-7f3a02".to_owned(),
+            ),
+            (
+                "p-3",
+                end_run("p-3", "end"),
+                RUN,
+                format!("Ended the run {TURN}"),
+            ),
+        ] {
+            gate.proposes(of(act, &note)).await;
+            if asked == "tap" {
+                assert_eq!(gate.proposal(id).await["state"], "waiting");
+                assert!(gate.fleet.sent(kind).is_empty());
+                gate.accepts(&format!("t-{id}"), id).await;
+            }
+            assert_eq!(gate.becomes(id, "done").await["by"], by, "{kind}");
+            let t = gate.fleet.thread(&gate.thread).await;
+            assert_eq!(
+                t["changes"].as_array().unwrap().last().unwrap()["what"],
+                what
+            );
+            assert_eq!(gate.fleet.sent(kind).len(), 1);
+        }
+        let (_, env, body) = gate.fleet.sent(TEST).remove(0);
+        assert_eq!(
+            (&env["v"], &body),
+            (&json!(1), &json!({ "id": "20261223-151500-7f3a04" }))
+        );
+    }
+}
+
+/// With no answer in time an act that has no event ends, and the card says why.
+#[tokio::test]
+async fn an_unanswered_request_ends() {
+    let mut gate = Gate::acts("tap").await;
+    gate.answers("builder.host-b", |_| None);
+    gate.proposes(again("p-1")).await;
+    gate.accepts("t-1", "p-1").await;
+    gate.asked(BUILD, 1).await;
+    gate.fleet.clock.advance(Duration::seconds(61));
+    let p = gate.becomes("p-1", "refused").await;
+    assert!(why(&p).contains("unit builder gave no answer"));
+}
+
+/// A landing with no answer in time may have been taken, so its event still ends it.
+#[tokio::test]
+async fn an_unanswered_landing_is_still_heard() {
+    let mut gate = Gate::acts("tap").await;
+    let head = commit('a');
+    gate.head(&head).await;
+    gate.answers("lander", |_| None);
+    gate.proposes(land("p-1", &head)).await;
+    gate.accepts("t-1", "p-1").await;
+    gate.asked(LAND, 1).await;
+    gate.fleet.clock.advance(Duration::seconds(61));
+    let said = gate.says("p-1").await;
+    assert!(said.contains("unit lander gave no answer"), "{said}");
+    assert!(said.contains("still waited for"), "{said}");
+    gate.tells("lander", "evt.lander.landed", Some(&head), landed())
+        .await;
+    let p = gate.proposal("p-1").await;
+    assert_eq!((&p["state"], &p["reason"]), (&json!("done"), &Value::Null));
+    assert!(leftovers(&gate.fleet).await.is_empty());
+}
+
+/// A request that the unit got too late did nothing there, and is not sent again.
+#[tokio::test]
+async fn a_request_that_came_too_late_ends() {
+    let mut gate = Gate::acts("tap").await;
+    gate.runs("host-a", &commit('a')).await;
+    gate.answers("deploy", |_| {
+        Some(Reply::refused("late: received after its until"))
+    });
+    gate.proposes(deploy("p-1", &commit('b'))).await;
+    gate.accepts("t-1", "p-1").await;
+    let p = gate.becomes("p-1", "refused").await;
+    assert!(why(&p).contains("unit deploy got the request too late"));
+    assert_eq!(gate.fleet.sent(ROLL).len(), 1);
+}
+
+/// An accepted act whose event never comes is named by the health check, and the owner can end
+/// the wait. What its event says after that changes nothing.
+#[tokio::test]
+async fn the_owner_ends_the_wait_for_an_event() {
+    let mut gate = Gate::acts("tap").await;
+    let head = commit('a');
+    gate.head(&head).await;
+    gate.answers("lander", |m| Some(queued(&m.env.id)));
+    gate.proposes(land("p-1", &head)).await;
+    gate.accepts("t-1", "p-1").await;
+    gate.taken("p-1").await;
+    let (_, detail) = gate.fleet.check("h-1", "proposals").await;
+    let name = format!("{}.p-1", gate.thread);
+    assert!(
+        detail.contains("1 accepted and waiting") && detail.contains(&name),
+        "{detail}"
+    );
+    assert!(refusal(&gate.accepts("t-2", "p-1").await).contains("it is doing"));
+
+    let page = json!({ "session": "ses-1", "user": "github:owner-login" });
+    let done = gate
+        .taps("console", "t-3", "decline", "p-1", page.clone())
+        .await;
+    assert_eq!(done.state, State::Done, "{done:?}");
+    let p = gate.proposal("p-1").await;
+    assert_eq!(p["state"], "declined");
+    assert!(p["reason"].as_str().unwrap().contains("not taken back"));
+    assert!(leftovers(&gate.fleet).await.is_empty());
+    let same = gate.again("t-3").await;
+    assert!(matches!(same, Ok(store::Outcome::Taken(t)) if t.repeated));
+    let other = gate.taps("console", "t-4", "decline", "p-1", page).await;
+    assert!(refusal(&other).contains("declined"));
+    let (_, detail) = gate.fleet.check("h-2", "proposals").await;
+    assert!(detail.contains("has its end"), "{detail}");
+
+    gate.tells("lander", "evt.lander.landed", Some(&head), landed())
+        .await;
+    assert_eq!(gate.proposal("p-1").await, p);
+}
+
+/// The head moves between the checks of a button and its request: the card is shown again, and
+/// the same button after a stop is not answered as done.
+#[tokio::test]
+async fn a_button_whose_head_moves_asks_nothing() {
+    let gate = Gate::acts("tap").await;
+    let (old, new) = (commit('a'), commit('b'));
+    gate.head(&old).await;
+    let id = hgl_ai_owner::model::derived("button", "b-1");
+    let point = format!("create:doc.owner.proposed.{}.{id}", gate.thread);
+    let held = gate.fleet.bus.gate(&point);
+    let here = json!({ "session": "ses-1", "id": gate.thread });
+    let pressed = gate.presses("console", "b-1", land("", &old), here);
+    let moves = async {
+        held.reached().await;
+        gate.head(&new).await;
+        held.open();
+    };
+    let (refused, ()) = tokio::join!(pressed, moves);
+    assert!(refusal(&refused).contains("the head has moved"));
+    assert_eq!(gate.proposal(&id).await["state"], "replaced");
+    let t = gate.fleet.thread(&gate.thread).await;
+    let card = t["proposals"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(
+        (&card["state"], &card["shows"]["head"]),
+        (&json!("waiting"), &json!(new))
+    );
+    let Err(store::Error::Refused(why)) = gate.again("b-1").await else {
+        panic!("taken")
+    };
+    assert!(why.0.contains("nothing was asked"), "{}", why.0);
+    assert!(gate.fleet.sent(LAND).is_empty());
+}
+
+/// A task that a plain button files links the thread that it got.
+#[tokio::test]
+async fn a_buttons_task_links_its_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("host.toml");
+    let text = "[owner]\nconsole_url = \"https://console.example/\"\n";
+    std::fs::write(&path, text).unwrap();
+    let gate = Gate::with(Live::at(&path)).await;
+    let page = json!({ "session": "ses-1" });
+    let done = gate.presses("console", "b-1", task(""), page).await;
+    assert_eq!(done.state, State::Done, "{done:?}");
+    let thread = done.value.unwrap()["id"].as_str().unwrap().to_owned();
+    let body = gate.writes(1).await[0].2["body"].clone();
+    let first = format!(
+        "Written by the owner, from [thread {thread}](<https://console.example/t/{thread}>)."
+    );
+    assert!(body.as_str().unwrap().starts_with(&first), "{body}");
+}
+
+/// A plain button counts as the tap: from the page in a session of a passkey, and with a
+/// thread of its own where it names none.
+#[tokio::test]
+async fn a_button_counts_as_the_tap() {
+    let mut gate = Gate::acts("tap").await;
+    let head = commit('a');
+    gate.head(&head).await;
+    gate.answers("lander", |m| Some(queued(&m.env.id)));
+    let button = land("", &head);
+    let page = json!({ "session": "ses-1", "user": "github:owner-login" });
+    let threads = async |gate: &Gate| {
+        let hub = gate.fleet.owner();
+        hub.doc_keys("doc.owner.thread.").await.unwrap().len()
+    };
+    let before = threads(&gate).await;
+    for (id, who, with, why) in [
+        ("b-1", "console", json!({}), "passkey"),
+        ("b-2", "slack", json!({}), "not from slack"),
+        ("b-3", "slack", page.clone(), "only the page has a session"),
+        ("b-4", "operator", json!({}), "relayed"),
+    ] {
+        let refused = gate.presses(who, id, button.clone(), with).await;
+        assert!(refusal(&refused).contains(why), "{refused:?}");
+    }
+    let stale = land("", &commit('b'));
+    let refused = gate.presses("console", "b-5", stale, page.clone()).await;
+    assert!(refusal(&refused).contains("the head of demo#16"));
+    let mut unknown = page.clone();
+    unknown["id"] = json!("c-ffffffff");
+    let refused = gate
+        .presses("console", "b-6", button.clone(), unknown)
+        .await;
+    assert!(refusal(&refused).contains("no thread"));
+    assert_eq!(threads(&gate).await, before);
+    assert!(gate.fleet.sent(LAND).is_empty());
+
+    let first = gate.thread.clone();
+    let mut here = page.clone();
+    here["id"] = json!(first);
+    for (id, with) in [("b-7", page), ("b-8", here)] {
+        let named = with["id"].is_string();
+        let done = gate.presses("console", id, button.clone(), with).await;
+        assert_eq!(done.state, State::Done, "{done:?}");
+        gate.thread = done.value.unwrap()["id"].as_str().unwrap().to_owned();
+        assert_eq!(gate.thread == first, named);
+        let t = gate.fleet.thread(&gate.thread).await;
+        let p = &t["proposals"][0];
+        assert_eq!((&p["act"], &p["state"]), (&json!("land"), &json!("doing")));
+        assert_eq!(p["sentence"], "Land demo#16");
+        if !named {
+            assert_eq!(
+                (&t["title"], &t["seat"]),
+                (&json!("Land demo#16"), &json!("deputy"))
+            );
+        }
+        let id = p["id"].as_str().unwrap().to_owned();
+        gate.taken(&id).await;
+        gate.tells("lander", "evt.lander.landed", Some(&head), landed())
+            .await;
+        let p = gate.proposal(&id).await;
+        assert_eq!(
+            (&p["state"], &p["by"], &p["user"]),
+            (&json!("done"), &json!("tap"), &json!("github:owner-login"))
+        );
+    }
+    // No seat is told of a button.
+    assert_eq!(gate.fleet.sent("note.").len(), 1);
+    // An act with no row is never done.
+    gate.fleet.table(json!({})).await;
+    let with = json!({ "session": "ses-1" });
+    let refused = gate.presses("console", "b-9", button, with).await;
+    assert!(refusal(&refused).contains("no row"));
+}
+
+/// The unit is stopped between the request and its event: it reads the event at its next
+/// start, and asks for nothing again.
+#[tokio::test]
+async fn a_landing_is_heard_after_a_stop() {
+    let mut gate = Gate::acts("tap").await;
+    let head = commit('a');
+    gate.head(&head).await;
+    gate.answers("lander", |m| Some(queued(&m.env.id)));
+    gate.proposes(land("p-1", &head)).await;
+    gate.accepts("t-1", "p-1").await;
+    gate.taken("p-1").await;
+    gate.up.stop().await.unwrap();
+    let event = ("evt.lander.landed", "e-landed");
+    publishes(&gate.fleet, "lander", event, Some(&head), landed()).await;
+    gate.up = gate.fleet.start().await;
+    assert_eq!(handled(&mut gate.up, "e-landed").await, Handled::Done);
+    assert_eq!(gate.proposal("p-1").await["state"], "done");
+    assert_eq!(gate.fleet.sent(LAND).len(), 1);
+    assert!(leftovers(&gate.fleet).await.is_empty());
 }

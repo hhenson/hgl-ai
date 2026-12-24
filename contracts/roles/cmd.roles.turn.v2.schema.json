@@ -7,7 +7,7 @@
       "items": {
         "type": "string"
       },
-      "description": "The arguments after the command's name. Added (#2964): `--prepared-v1` on the invocation of a bound turn (a worker's or a topic's, whose request has `binding.number`): roles then sends exactly one `prepared` (cmd.bridge.prepared.v1) on the bridge's private endpoint before any effect of the turn, and launches, mutates or removes only after a matching `accepted`. An older roles binary accepts only the exact command and refuses the invocation, so it cannot write unprepared; a request field alone could be ignored. Without the flag the turn is the legacy form, which every earlier example is, and sends no `prepared`."
+      "description": "The arguments after the command's name. Added (#2964): `--prepared-v1` on the invocation of a bound turn (a worker's or a topic's, whose request has `binding.number`): roles then sends one `prepared` (cmd.bridge.prepared.v1) on the bridge's private endpoint before any effect of the turn's own work, and launches, mutates or removes only after a matching `accepted`. The recovery of the old writer's debt comes first, and a turn that stops after the owed round end sends none. An older roles binary accepts only the exact command and refuses the invocation, so it cannot write unprepared; a request field alone could be ignored. Without the flag the turn is the legacy form, which every earlier example is, and sends no `prepared`."
     },
     "request": {
       "type": "object",
@@ -273,6 +273,11 @@
               ]
             }
           ]
+        },
+        "life": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Added (hgl-ai#4464): the life of the task that the turn is of, by the place in EVT of the event that opened its issue again (the coordinator's). The task is `target`'s, or for a control seat `topic.seat`'s. Roles gives it to `hgl-ai tree make` as `life` (cmd.tree.make.v1) in every turn that takes the tree, a reviewer's at a head too. Absent: the task's first life. Not `binding.number`, which each worker counts for itself."
         },
         "notes": {
           "type": "array",
@@ -737,7 +742,7 @@
         "binding",
         "target"
       ],
-      "description": "The turn request: v2 Job (crates/bridge/src/turn.rs), less its in-process handles. Added: `binding`, as v2 Job.seat and Job.binding_idx resolve it; `role`; `rules`; `override`. Left out: `stop`, `stop_control`, `soft_limit_replies` (the control exchange below), `slot`, `tick_notes` and `resolved_receipts`. Added (#2445): the seat by its parts, the worker's binding, the handoff record in force, for a new session the task's text and the earlier notes, a probe's answer to expect, an owed round end, and a control seat's topic and open topics. Gone with the reviewer's copy: `copies` and `tree_gone`. Added (hgl-ai#3953), for the deputy: `owner_thread` and `since`. Added (hgl-ai#3983): `ways`.",
+      "description": "The turn request: v2 Job (crates/bridge/src/turn.rs), less its in-process handles. Added: `binding`, as v2 Job.seat and Job.binding_idx resolve it; `role`; `rules`; `override`. Left out: `stop`, `stop_control`, `soft_limit_replies` (the control exchange below), `slot`, `tick_notes` and `resolved_receipts`. Added (#2445): the seat by its parts, the worker's binding, the handoff record in force, for a new session the task's text and the earlier notes, a probe's answer to expect, an owed round end, and a control seat's topic and open topics. Gone with the reviewer's copy: `copies` and `tree_gone`. Added (hgl-ai#3953), for the deputy: `owner_thread` and `since`. Added (hgl-ai#3983): `ways`. Added (hgl-ai#4464): `life`.",
       "oneOf": [
         {
           "required": [

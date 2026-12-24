@@ -107,6 +107,64 @@ async fn a_signed_out_login_keeps_its_notes_and_lets_the_task_close() {
     w.check();
 }
 
+/// The pass of a Ready build's release tests makes Ready with no model, so it needs no
+/// login. A failure of them is work for the model, and waits.
+#[tokio::test(start_paused = true)]
+async fn a_signed_out_login_lets_the_pass_that_makes_ready_go() {
+    for passes in [true, false] {
+        let mut w = W::new().await;
+        says(&w, signed_out());
+        w.roles.answers(quiet());
+        let mut body = ready_pass(&w.h)["body"].clone();
+        let to = json!(worker("impl"));
+        tester_wrote(&w.h.p, &to, ASK, &body).await;
+        if !passes {
+            body["status"] = json!("fail");
+            body["tests"]["failed"] = json!(1);
+            let run = format!("doc.tester.run.{}", body["id"].as_str().unwrap());
+            replies::amend(&w.h, "tester", &run, |record| {
+                record["status"] = body["status"].clone();
+                record["tests"] = body["tests"].clone();
+            })
+            .await;
+        }
+        let row = json!({"kind":"build","id":ASK,"task":{"repo":"demo","issue":12},
+            "ref":body["build"],"head":body["head"],"purpose":"ready","expected":"release"});
+        let running = w.start().await;
+        w.bind("impl", 1).await;
+        running.stop().await.unwrap();
+        w.amend(PLAYED_HOST, DOC, |d| d["asks"] = json!([row]))
+            .await;
+        let running = w.start().await;
+        let work = w.assign("work").await;
+        w.kept("held", "login login: not signed in", 1).await;
+        let about = kit::About {
+            ask: Some(ASK.into()),
+            ..demo()
+        };
+        let note = Draft::new("note.test", body).id("tested").about(about);
+        let tester = w.h.p.connect(&w.h.p.identity("tester"));
+        let tested = tester.send_note_to(&worker("impl"), note).await;
+        let tested = tested.unwrap().place;
+        if passes {
+            w.h.ack(&tested).await;
+            let runs = w.roles.runs();
+            assert_eq!(notes_of(&runs), ["tested"]);
+            assert_eq!(runs[0]["notes"][0]["matched"]["purpose"], "ready");
+        } else {
+            w.kept("held", "login login: not signed in", 2).await;
+            w.beats(2).await;
+            assert!(w.roles.runs().is_empty());
+        }
+        // The work behind it still waits for the login.
+        w.beats(2).await;
+        assert!(!w.h.p.hub.events(&work).contains(&Ev::Ack));
+        assert_eq!(w.roles.runs().len(), usize::from(passes));
+        running.stop().await.unwrap();
+        w.check();
+    }
+}
+
 /// The rules name the account behind a login, and only that one takes the
 /// session of a worker bound to it.
 #[tokio::test(start_paused = true)]

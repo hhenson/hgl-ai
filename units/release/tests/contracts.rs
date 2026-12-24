@@ -12,8 +12,8 @@ use hgl_ai_kit::{
     way::Check,
 };
 use hgl_ai_release::{
-    List, command, figures::Live, prepare::Preparer, run::Run, service, sources::Absent,
-    sync::Syncer,
+    List, command, figures::Live, installed::Installed, prepare::Preparer, run::Run, service,
+    sources::Absent, sync::Syncer,
 };
 use serde_json::Value;
 
@@ -22,7 +22,17 @@ mod inputs;
 use inputs::CONTRACTS;
 
 /// The units whose contracts the player reads: this one's, and what it consumes.
-const UNITS: [&str; 5] = ["common", "release", "scheduler", "lander", "forge"];
+const UNITS: [&str; 9] = [
+    "common",
+    "release",
+    "scheduler",
+    "lander",
+    "forge",
+    "roles",
+    "bridge",
+    "builder",
+    "tester",
+];
 
 /// The kit's player reads a directory: the contracts of `UNITS` and the unit's manifest.
 fn staged() -> OwnedDir {
@@ -56,7 +66,7 @@ async fn the_service() {
         let synced = Arc::new(Live::new(None));
         let syncer = Syncer::new(hub.clone(), list.clone(), synced, none(), none());
         let preparer = Preparer::new(hub.clone(), list, figures, none(), none());
-        service::start(hub, preparer, syncer)
+        service::start(hub, preparer, syncer, Installed::new(None))
     })
     .await
     .assert_clean();

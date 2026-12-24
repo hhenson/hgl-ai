@@ -61,6 +61,7 @@ async fn each_repository_has_its_own_installed_recipe() {
 mod execution {
     use super::*;
     use crate::integration::git;
+    mod area;
     mod planned;
     mod rules;
     mod sdk;
@@ -304,40 +305,86 @@ mod execution {
         );
     }
 
-    /// Its landing deploys nothing, so the task's place waits for no build.
+    /// Its landing deploys nothing, so the task's place waits for no build. Older landings
+    /// name the kit and the contracts, which run nowhere.
     #[tokio::test]
-    async fn a_landing_without_units_frees_the_task_in_either_order() {
+    async fn a_landing_without_artifacts_frees_the_task_in_either_order() {
         let head = "a".repeat(40);
-        for landed_first in [true, false] {
-            let (memory, _) = fleet();
-            let site = Site::new(&memory, LINUX).await;
-            let root = site.root.path().canonicalize().unwrap();
-            let tree = Path::new("tests/support/tree").canonicalize().unwrap();
-            std::os::unix::fs::symlink(tree, root.join("tree")).unwrap();
-            fs::write(root.join("list.json"), "[]").unwrap();
-            let mut landing = landed(&head);
-            landing.env.about.as_mut().unwrap().repo = Some(STD.into());
-            landing.body["units"] = json!([]);
-            let about = landing.env.about.clone().unwrap();
-            let issue = about.issue.unwrap();
-            let end = json!({"env":{"id":"decision","kind":"evt.coordinator.decision","v":2,
-                "time":"20261218T172001Z","sender":"coordinator","about":{"repo":STD,"issue":issue}},
-                "body":{"action":"landed","state":"applied","trigger":0}});
-            let place = hgl_ai_kit::Place::new("EVT", 2);
-            let end = Message::decode(end.to_string().as_bytes(), place).unwrap();
-            let (first, second) = if landed_first {
-                (&landing, &end)
-            } else {
-                (&end, &landing)
-            };
-            site.worker.handle(site.h.clone(), first).await.unwrap();
-            assert!(!root.join("removed").exists());
-            site.worker.handle(site.h.clone(), second).await.unwrap();
-            assert_eq!(
-                fs::read_to_string(root.join("removed")).unwrap(),
-                format!("{LINUX}={STD}={issue}\n")
-            );
-            assert!(records(site.h.as_ref()).await.unwrap().is_empty());
+        let platforms = ["linux-x86_64", "macos-arm64"];
+        let area = |unit: &str| json!({"unit":unit,"platforms":platforms});
+        for (repo, units) in [
+            (STD, json!([])),
+            ("hgl-ai", json!([])),
+            ("hgl-ai", json!([area("kit")])),
+            ("hgl-ai", json!([area("contracts"), area("kit")])),
+        ] {
+            for (landed_first, restart) in
+                [(true, false), (false, false), (true, true), (false, true)]
+            {
+                let (memory, _) = fleet();
+                let mut site = Site::new(&memory, LINUX).await;
+                let root = site.root.path().canonicalize().unwrap();
+                let tree = Path::new("tests/support/tree").canonicalize().unwrap();
+                std::os::unix::fs::symlink(tree, root.join("tree")).unwrap();
+                fs::write(root.join("list.json"), "[]").unwrap();
+                let mut landing = landed(&head);
+                landing.env.about.as_mut().unwrap().repo = Some(repo.into());
+                landing.body["units"] = units.clone();
+                let about = landing.env.about.clone().unwrap();
+                let issue = about.issue.unwrap();
+                let end = json!({"env":{"id":"decision","kind":"evt.coordinator.decision","v":2,
+                    "time":"20261218T172001Z","sender":"coordinator","about":{"repo":repo,"issue":issue}},
+                    "body":{"action":"landed","state":"applied","trigger":0}});
+                let place = hgl_ai_kit::Place::new("EVT", 2);
+                let end = Message::decode(end.to_string().as_bytes(), place).unwrap();
+                let (first, second) = if landed_first {
+                    (&landing, &end)
+                } else {
+                    (&end, &landing)
+                };
+                site.worker.handle(site.h.clone(), first).await.unwrap();
+                assert!(!root.join("removed").exists());
+                if restart {
+                    let mut lane = Lane::for_shell(site.worker.lane.cfg.clone()).await.unwrap();
+                    lane.exec = site.worker.lane.exec.clone();
+                    site.worker = Worker::new(lane);
+                    site.worker.reconcile_runs(site.h.clone()).await.unwrap();
+                    assert!(!root.join("removed").exists());
+                }
+                // The hub gives an event again whose answer was lost.
+                for event in [second, second, first] {
+                    site.worker.handle(site.h.clone(), event).await.unwrap();
+                }
+                assert_eq!(
+                    fs::read_to_string(root.join("removed")).unwrap(),
+                    format!("{LINUX}={repo}={issue}\n"),
+                    "{units} {landed_first} {restart}"
+                );
+                assert!(records(site.h.as_ref()).await.unwrap().is_empty());
+                let claims = site.h.doc_keys(landing::CLAIMS).await.unwrap();
+                assert!(claims.is_empty(), "{claims:?}");
+            }
         }
+    }
+
+    /// Beside them a unit still gets its artifacts, on each of its platforms.
+    #[tokio::test]
+    async fn a_unit_that_lands_with_an_area_has_its_artifacts_alone() {
+        let (memory, _) = fleet();
+        let site = Site::new(&memory, LINUX).await;
+        site.control("draining").await;
+        let mut landing = landed(&"a".repeat(40));
+        landing.env.about.as_mut().unwrap().repo = Some("hgl-ai".into());
+        let platforms = ["linux-x86_64", "macos-arm64"];
+        landing.body["units"] = json!(
+            ["kit", "demo", "contracts"].map(|unit| json!({"unit":unit,"platforms":platforms}))
+        );
+        site.worker.handle(site.h.clone(), &landing).await.unwrap();
+        let mut claims = site.h.doc_keys(landing::CLAIMS).await.unwrap();
+        claims.sort();
+        let ids = platforms.map(|p| next_id(&landing, &format!("demo-{p}")));
+        let mut expected = ids.map(|id| landing::claim_doc(&id));
+        expected.sort();
+        assert_eq!(claims, expected);
     }
 }

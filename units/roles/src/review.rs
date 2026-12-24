@@ -797,6 +797,10 @@ mod tests {
         let job = Job::parse(&j).unwrap();
         assert_eq!(job.make()["at"], j["target"]["head"]);
         assert_eq!(job.make()["task"], json!({"repo":"demo","issue":12}));
+        assert!(job.make().get("life").is_none());
+        let mut later = j.clone();
+        later["life"] = json!(118204);
+        assert_eq!(Job::parse(&later).unwrap().make()["life"], 118204);
         for (path, value) in [
             ("/binding/number", json!(0)),
             ("/binding/model", Value::Null),
@@ -865,6 +869,9 @@ mod tests {
             json!({"task":{"repo":"demo","issue":12},"at":head,
                 "user":{"kind":"turn","seat":v["topic"]["seat"],"turn":v["turn_id"]}})
         );
+        let mut later = v.clone();
+        later["life"] = json!(118204);
+        assert_eq!(Job::parse(&later).unwrap().make()["life"], 118204);
         assert_eq!(j.serves(), "arch-demo#12");
         assert_eq!(j.reviewer(), v["seat"]);
         for (path, value) in [

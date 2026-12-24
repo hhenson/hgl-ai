@@ -1,0 +1,14 @@
+{
+  "repo": "demo",
+  "pass": {
+    "note": "note-triage-4549-04",
+    "cause": "after-release",
+    "at": "20261225T180000Z",
+    "place": 120977,
+    "ended": {
+      "at": "20261225T180500Z",
+      "how": "withdrawn"
+    }
+  },
+  "opened": []
+}

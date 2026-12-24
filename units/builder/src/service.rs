@@ -799,11 +799,6 @@ impl Worker {
         let (input, landed, cancel) = (r.clone(), landed.to_vec(), cancel.clone());
         let mut job =
             tokio::task::spawn_blocking(move || lane.prepare(&input, &landed, &cancel)).await??;
-        ensure!(
-            !crate::unit::is_area(field(r, "unit")?),
-            "the builder cannot pack {} yet (hgl-ai#2689)",
-            field(r, "unit")?
-        );
         if r["unit"] == "release" {
             self.resolve_packages(h, &mut job, r).await?;
         }
@@ -1673,6 +1668,15 @@ impl Worker {
             d.value["gone"] = true.into();
             if !retained {
                 d.value["removed"] = true.into();
+                // Thousands of names, which nobody can fetch any more, and each look at
+                // the records reads them all.
+                if d.value["unit"].as_str().is_some_and(crate::unit::is_area) {
+                    for step in d.value["steps"].as_array_mut().into_iter().flatten() {
+                        if let Some(step) = step.as_object_mut() {
+                            step.remove("artifacts");
+                        }
+                    }
+                }
             }
             match h.doc_update(&d.name, d.value, d.revision).await {
                 Ok(_) => break,
@@ -1741,6 +1745,10 @@ impl Worker {
             }
             for unit in units {
                 let name = field(unit, "unit")?;
+                // Older landings name them. They run nowhere, so there is no artifact.
+                if crate::unit::is_area(name) {
+                    continue;
+                }
                 for platform in unit["platforms"]
                     .as_array()
                     .into_iter()

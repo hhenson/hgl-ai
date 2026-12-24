@@ -151,6 +151,25 @@ async fn a_commit_that_only_github_has_stops_that_repository_and_is_one_issue() 
 }
 
 #[tokio::test]
+async fn a_commit_whose_time_is_still_to_come_is_one_issue_too() {
+    let bench = bench(&["hgl_spec"], "");
+    let _forge = bench.adaptor(None).await;
+    bench.world.own("hgl_spec", Some(OWN));
+    bench
+        .world
+        .own_at("hgl_spec", bench.now() + Duration::seconds(30));
+    let syncer = bench.syncer();
+    // Before that time, and after it.
+    for _ in 0..2 {
+        assert_eq!(all(&syncer).await, None);
+        let (_, detail, _) = stand(&syncer, "hgl_spec");
+        assert!(detail.contains("Issue hgl_spec#800"), "{detail}");
+        bench.clock.advance(Duration::minutes(1));
+    }
+    assert_eq!(bench.issues.all().len(), 1);
+}
+
+#[tokio::test]
 async fn an_issue_that_cannot_be_filed_is_tried_again() {
     let bench = bench(&["hgl_spec"], "");
     let forge = bench.adaptor(Some("the forge is closed")).await;
@@ -267,7 +286,7 @@ async fn the_settings_are_read_again_and_a_bad_one_changes_nothing() {
 async fn the_service_syncs_at_its_start_on_the_tick_and_when_it_is_asked() {
     let bench = bench(&["hgraph", "hgl_spec"], "");
     let hub = std::sync::Arc::new(bench.unit());
-    let mut running = service::start(hub, bench.preparer(), bench.syncer())
+    let mut running = service::start(hub, bench.preparer(), bench.syncer(), bench.installed())
         .await
         .unwrap();
     let operator = bench.bus.connect("operator");
@@ -281,6 +300,10 @@ async fn the_service_syncs_at_its_start_on_the_tick_and_when_it_is_asked() {
         assert!(check.detail.starts_with(&main), "{}", check.detail);
     };
     in_sync("hgraph").await;
+    // Its check of the installed list is among them: this host file names none.
+    let checks = status::synced(&operator, wait).await.unwrap();
+    let list = checks.iter().find(|c| c.name == "list").unwrap();
+    assert_eq!(list.level, Level::Warn);
 
     // A tick of another schedule, one that is too old, and the sync's own.
     bench.world.land("hgraph", "Second (#2)", &[]);

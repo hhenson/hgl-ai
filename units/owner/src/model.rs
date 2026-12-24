@@ -185,6 +185,19 @@ impl Proposal {
             }
         };
         texts(self.shows.as_mut());
+        // A value of the rules can be a whole section.
+        let shows = self.shows.as_mut().and_then(Value::as_object_mut);
+        let mut long = false;
+        for value in shows.into_iter().flat_map(|m| m.values_mut()) {
+            if !value.is_string() {
+                let mut text = value.to_string();
+                if text.len() > 4 * max {
+                    shorten(&mut text, max);
+                    *value = Value::String(text);
+                    long = true;
+                }
+            }
+        }
         let mut body = self.request.as_mut().and_then(|r| r.get_mut("body"));
         texts(body.as_deref_mut());
         if let Some(body) = body {
@@ -195,10 +208,11 @@ impl Proposal {
                 cut = true;
             }
         }
-        cut
+        cut | long
     }
 
-    /// `prop-1, 27 Nov 14:05, task done by tap: <sentence> (<reason>)`
+    /// `prop-1, 27 Nov 14:05, task done by tap: <sentence> (<reason>)`; a rule with its key,
+    /// `[tasks_in_hand: 6 -> 8]`
     fn shown(&self) -> String {
         let by = self.by.map(|by| format!(" by {by}")).unwrap_or_default();
         let mut s = format!(
@@ -209,6 +223,15 @@ impl Proposal {
             self.state,
             self.sentence
         );
+        if let (Act::Rule | Act::Way, Some(shows)) = (self.act, &self.shows) {
+            let [now, then] = ["now", "then"].map(|field| shows[field].to_string());
+            s.push_str(&format!(
+                " [{}: {} -> {}]",
+                shows["key"].as_str().unwrap_or_default(),
+                clipped(&now, LINE_MAX),
+                clipped(&then, LINE_MAX)
+            ));
+        }
         if let Some(why) = &self.reason {
             s.push_str(&format!(" ({why})"));
         }
@@ -447,7 +470,7 @@ pub struct Change {
 
 impl Change {
     /// `27 Nov 14:05, by command: <what> (fleet.open_prs.demo, revision 45)`
-    fn shown(&self) -> String {
+    pub fn shown(&self) -> String {
         let mut s = format!("{}, by {}: {}", short(&self.at), self.by, self.what);
         let repo = self.repo.as_deref().unwrap_or_default();
         let number = self.issue.or(self.pr).map(|n| format!("#{n}"));
@@ -602,6 +625,8 @@ pub struct Limits {
     /// The agent's text an owner note quotes (the question, the option chosen), at most
     /// (bytes): the owner's own words keep the rest of a note's room.
     pub quote: usize,
+    /// The age in seconds that a touch of the passkey can have, for a change of `powers`.
+    pub touch: i64,
 }
 
 /// An option's line, and its consequence, in a record, each at most (bytes).

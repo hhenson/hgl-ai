@@ -9,7 +9,12 @@ recorded on it once, and its seat gets the answer as a note. Conversations too.
 - Consumes `evt.roles.question.v1`, `evt.release.question.v1`, `evt.bridge.note.v1` (what became of its notes),
   `evt.rules.changed.v1` (one that names a thread), `doc.rules.v2` (the control seats that a
   conversation can go to, and the deputy's menu of models), `doc.state.day.v1` (the lines of the day, for the search), `evt.roles.proposed.v1` and
-  `doc.state.task.v1` (the gate), and its own first two events. It sends `req.forge.write.v2`.
+  `doc.state.task.v1` (the gate), and its own first two events. For the acts of other units:
+  `doc.state.pr.v1`, `doc.state.thread.v2` and `doc.deploy.host.v1` (the cards),
+  `evt.lander.landed.v1`, `evt.lander.refused.v1`, `evt.deploy.rolled.v1` and
+  `evt.deploy.rolled_back.v1` (what came of them).
+- Sends `req.forge.write.v2`, `req.rules.set.v1`, `req.builder.again.v2`, `req.tester.again.v1`,
+  `req.bridge.run.v1`, `req.lander.land.v1` and `req.deploy.roll.v1`.
 - Commands: the group `thread` (below).
 
 ## From an answer to its note
@@ -65,8 +70,6 @@ with what is missing first, and a `context` of the question's own comes after th
 - **The limit:** the hub and this unit run in the hub's login, and a yes is not signed. A program
   in that login could forge one.
 
-`accept`, `decline` and `act` of v2 are refused until hgl-ai#3969 and hgl-ai#3974.
-
 ## What a thread records for search
 
 - **`projects`:** the repositories of the thread's issue, or of the release that it asks about,
@@ -81,7 +84,8 @@ with what is missing first, and a `context` of the question's own comes after th
   replaced twice.
 - **`links`, `unknown`, `asks_back`, `thread_only`,** on a seat's message, as the seat gave them,
   and `model` from the envelope.
-- **`changes`:** each `evt.rules.changed` that names the thread, `by: command`.
+- **`changes`:** each `evt.rules.changed` that names the thread, `by: command`; and what the gate did.
+  The event of a rule that the gate set gives no second one: it has the gate's `request`.
 
 `decide`, `correct` and `strike` go as an answer does, with `evt.owner.decided` in step 4 and no
 note. What the event says is fixed in the pending document before the record is written. An
@@ -95,10 +99,10 @@ does it as the act's row in `powers` of the rules says. Design: page 9, "What it
 - **From whom:** the bridge of the deputy's host alone, for that role and seat.
 - **The column** is the unit's own finding: `asked` where the proposal's `note` is one that this unit
   sent with the owner's words, else `alone`. No row: never. Past `deputy.limits` of a day, in UTC,
-  an act waits for a tap. A tap is not counted.
-- **The acts here:** `task` (a new issue or a comment), `priority`, `pass` and `decision`. Each other
-  one is recorded as refused. A write of another act than the proposal's is refused, since each act
-  has its own row.
+  an act waits for a tap. A tap is not counted, nor a rule that became a card.
+- **The acts here:** `task` (a new issue or a comment), `priority`, `pass`, `decision`, `rule` and
+  `way`, and those of other units (below). A write of another act than the proposal's is refused,
+  since each act has its own row.
 - **`pass` and `decision`** rest on a message of the owner in that thread; with any other they are
   refused in both columns. The note has that message whole, and the deputy's sentence apart.
   Nothing is passed on from the question of a release, in which no seat speaks.
@@ -109,15 +113,76 @@ does it as the act's row in `powers` of the rules says. Design: page 9, "What it
 - **A stop:** the act is written down as it goes out before the record says `doing`, under an id made
   from the thread's and the proposal's. It goes out again as it was written down, and nothing is
   compared. One that has its end goes out no more.
+- **`rule` and `way`** change one key of the rules (`req.rules.set`); a hold is a rule, and `way` is for
+  the keys of `ways` alone. `by`, `thread`, `tapped` and the revision are the unit's, not the model's.
+  - The card has `key`, `now` and `then`, read here. At the tap that key is read again. With the same
+    value the change goes out at the revision just read. With another, or where the tap's `shown` is not
+    what the card has, nothing goes out: the proposal waits again with the new `now`, and that tap is
+    spent.
+  - An accept of the page without `shown` is refused. The operator's relayed one needs it (`--shown`)
+    once the card was shown again.
+  - An entry that says who made it (`by` of a hold, a schedule, a freeze, a pin) says the deputy, on
+    the card and in the rules. Such a section is set one entry at a time.
+  - A new hold has the next id. Where another took it, the proposal is refused with the id that is next.
+  - Each try is in `doc.owner.doing` before it goes, with its revision and `tapped`. Where unit rules
+    answers `stale`, the row and the key are looked at again: the next try, under an id of its own, or
+    the card, also where the table wants a tap by then.
+  - Where unit rules answers that the key needs a tap, an act of the table becomes a card. Which keys
+    these are, it alone knows.
+  - A change of `powers` needs `touched_at` of the page, at most `touch_seconds` old. The operator's
+    relayed word stands for it.
+  - Taking a change back is a proposal of the key's earlier value. `revert` is refused.
+  - Where the key had the value already, the proposal is `done` and the thread gets no change.
 - **The requests** are sent by a task of its own, side by side, so neither the owner's next words nor
   another act waits for one. A refusal that says only that the outcome is not known (`undecided`) is
   no end: the act stays `doing`, and the same write goes out again after `act_wait_seconds`, under
   the same key, so it is made once. That is a new request with an id of its own, since the hub drops
-  an id that it has seen and gives its old reply again. With no reply at all the id stays. The health check `proposals` warns of it.
+  an id that it has seen and gives its old reply again. With no reply at all the id stays. The
+  health check `proposals` warns of it.
 - **The key and `first_attempt`** of a write are the unit's, not the model's. A task's text begins
   with who wrote it and its thread, as a link where `[owner] console_url` is set.
 - **The card of a priority** has `now`, whether the issue has it. It has no title: `doc.state.task`
   holds none.
+
+### The acts of other units
+
+`again`, `end_run`, `land` and `deploy` (`src/ask.rs`). Only what the act needs goes out.
+
+- **`land`** goes through the lander's gate as any ask. It has the pull request, its head, its task,
+  and the thread as the owner's word: builds that the proposal names are left out.
+- **The head** is the card's. Where `doc.state.pr` has another by the time of the tap, nothing is
+  asked, the tap is refused with the reason, and a new card with the new head replaces the old one.
+  The same tap, when it comes again, is refused too. A pull request that is not known there is
+  refused.
+- **The title** on the card is that of the pull request's task: no document has its own.
+- **`deploy`** shows the version now (a list, where the hosts differ) and then. `prior` goes along
+  where all hosts have one version. An order to one host is refused.
+- **`end_run`** ends a run or a wait. Another decision is refused.
+- **The end:** `again` and `end_run` end with the reply. `land` ends with `evt.lander.landed` of that
+  head, or with the `evt.lander.refused` of that ask that has no `retry`. `deploy` ends once
+  `evt.deploy.rolled` came from each host that had another version, or with the first
+  `evt.deploy.rolled_back`. Until then the act is `doing`, also over a restart.
+- **No answer** within `act_wait_seconds`: the outcome is not known, and the card says so. `again` and
+  `end_run` end with that, as refused. `land` and `deploy` stay `doing`, since their event can still
+  come, and are asked again under the same id. A fault of the lander (`again` in its reply) is
+  asked again under a new id. A request that the unit got too late did nothing there, and ends as
+  refused.
+- **Not heard of:** no event that is read here tells of an ask that the operator drops at the lander,
+  of one that an ask for a newer head replaces there, or of a roll that unit deploy gives up after it
+  accepted it. Such a card stays `doing`, and counts as open. The health check `proposals` lists each
+  act that was accepted and has no end.
+- **The way out:** `decline` of a landing or a roll that is `doing` ends the wait: the card is
+  `declined`. The request is not taken back, and what its event says later is not recorded on the
+  card.
+
+### A plain button
+
+`act` of `req.owner.answer.v2` is a proposal that has had its tap, with a sentence of the unit's own.
+It is taken as an `accept` is: from the page with a passkey session, or relayed. The act's row must
+let it, in the column `asked`. One that cannot be done is refused before anything is written. Where
+it names no thread it gets a conversation of its own, and no seat gets a note of it. An issue or a
+comment that it files links that thread. A button for a rule or a
+way is refused for now: it does not say which value its page showed.
 
 ## Search
 
@@ -169,9 +234,9 @@ when the hub got it, and after such a gap the order can differ. `thread health` 
 
 ### The mod of the operator's session
 
-`terminal/` is a mod for Claude Code, 2.1.333 or newer, that hands the words to `thread record`. It
-is loaded with the session and records nothing until it is switched on, which holds for the next
-sessions too:
+`terminal/` is a mod for Claude Code, 2.1.333 or newer, that hands the words to `thread record`, and
+gives the session what the chat did (below). It is loaded with the session and records nothing until
+it is switched on, which holds for the next sessions too:
 
 ```
 D=/path/to/hgl-ai/units/owner/terminal   # absolute, so that it holds in any directory
@@ -200,14 +265,42 @@ paste shows as typed there, it stays off, and the operator enters decisions by c
 
 - **Where it is not sure it leaves out,** and counts: a text from the history, one cut and put back,
   a completion, keys that come in one bundle.
-- **It holds up nothing.** A failure is one line. What the command could not even keep stays in the
+- **The record holds up nothing.** A failure is one line. What the command could not even keep stays in the
   session's memory and goes with the next words; it is lost where the session ends before.
+- **The chat's list** goes with each message of the owner, switched on or not, for the model to read
+  and not on the screen: `thread since`, after the last list. Each session keeps what its last one gave,
+  and a new session begins with the last that any had. **A message waits for it,** `list_wait_ms` at
+  most. With no list in time, or no hub, the message goes without, one line says so, no message waits
+  again for `list_again_seconds`, and the next list has it all.
 - **Options** in the settings of Claude Code, `pluginConfigs` under `owner-terminal`: `command`
-  (`hgl-ai`), and `undo_steps` (5000), the texts of one message for which an undo keeps the words.
+  (`hgl-ai`), `undo_steps` (5000), the texts of one message for which an undo keeps the words,
+  `list_wait_ms` (5000), the longest that a message waits for the chat's list, and
+  `list_again_seconds` (60), the pause after a failure of it.
 - **Tests:** `tests/terminal.mjs` plays a session, with 22 cases of the box, in the integration tier
   (node). The program itself is not run there. Tried by hand in 2.1.354 with a stand-in for the
   model and for `hgl-ai`: typed words, a short and a long paste, a line break, the history, a
   message that waits for a running turn, a form.
+
+## What the chat did since
+
+`hgl-ai thread since` (`src/since.rs`) lists what is new in the threads from D on, in the last 24 hours, or
+after an earlier list: one line, with its ids, for each decision that was made, corrected or struck, each change, and each
+thread in which something was said. The newest come first. It prints nothing where there is nothing.
+
+- **An open card on a rule** stands before them in every list until it has its end, however old it
+  is, so that nobody changes the same key unseen.
+- **The terminal's own words** are left out. A decision in the thread of a day is not.
+- **`next`,** with `--json`, is for the next list, in the file of `--after-file` (`-` for standard
+  input): the ids and the counts of what each thread had. So nothing comes twice, and what the unit writes
+  down late is not passed over. A list from D goes by the times alone and has neither promise. A `next`
+  that cannot be read gives the last 24 hours. Over 3 MiB, some 30000 threads, `next` is null: the mod
+  goes on from the one before, so things come again and none is lost.
+- **Past the bound** the last line says how much more there is, how much of it is open cards, and the
+  command that shows it all.
+- **A thread that cannot be read** is one line, once, and `unreadable` with `--json`. What is new in it
+  comes once it can be read.
+- It reads the threads' records, as `thread list` does: `req.owner.find` gives neither changes nor
+  proposals. 4 are read at the same time, as the relay of a control seat's turn takes 8 at most.
 
 ## What is old comes in once
 
@@ -251,8 +344,8 @@ events for 14 days only, and `thread show` puts it together again.
 | `doc.owner.change.<thread>.<change>` | A change that the record dropped |
 | `doc.owner.pending.<request>` | An input that is not finished, and what a decision's event says |
 | `doc.owner.note.<note>` | The thread and the message that a note carries, the model chosen, and the proposal that passed it on |
-| `doc.owner.proposed.<thread>.<proposal>` | A proposal whole, what the rules made of it, and its tap; its last state once the record has dropped it |
-| `doc.owner.doing.<thread>.<proposal>` | An act on its way, as it goes out |
+| `doc.owner.proposed.<thread>.<proposal>` | A proposal whole, what the rules made of it, its tap, and the taps after which its card was shown again; its last state once the record has dropped it |
+| `doc.owner.doing.<thread>.<proposal>` | An act on its way, as it goes out, and what its events said so far |
 | `doc.owner.count.<act>` | What was done at once on the last day that had such an act |
 
 A question's `consequence`, `reason` and `example`, and a message's `outcome`, are kept as the
@@ -266,11 +359,13 @@ hgl-ai thread list [--open] [--kind question|conversation] [--search TEXT]
 hgl-ai thread show ID [--at MESSAGE [--before N] [--after N]]
 hgl-ai thread find [WORDS...] [--from D] [--to D] [--around D] [--project REPO] [--changed KIND]
                    [--decided] [--via page|slack|terminal] [--limit N] [--after NEXT]
+hgl-ai thread since [D | --after-file FILE] [--limit N]
 hgl-ai thread answer ID accept|reject|option LABEL|other [--body TEXT | --body-file FILE] [--note TEXT]
 hgl-ai thread say ID --body TEXT
 hgl-ai thread start --title TEXT --body TEXT [--seat SEAT] [--issue REPO#N]
 hgl-ai thread close ID
-hgl-ai thread accept|decline ID PROPOSAL
+hgl-ai thread accept ID PROPOSAL [--shown JSON]
+hgl-ai thread decline ID PROPOSAL
 hgl-ai thread decide ID --line TEXT [--issue REPO#N] [--replaces THREAD/DECISION] [--message MESSAGE]
 hgl-ai thread correct ID DECISION [--line TEXT] [--issue REPO#N]
 hgl-ai thread strike ID DECISION
@@ -293,6 +388,8 @@ ask again with the `--id` that the command prints.
 In a control seat's turn a command goes by the turn's relay. The bridge may read
 `doc.owner.thread` alone, so there `show` has a long thread as its record does, and says so. `find`
 and `show --at` need the bridge to let the role send `req.owner.find` (hgl-ai#3960).
+
+`since` is described in "What the chat did since".
 
 `override close` closes any open thread, a question too, and states no word of the owner.
 `thread health` shows the settings. The service's own checks are in `req.owner.health`.
@@ -319,8 +416,10 @@ shows the values in force.
 | `find_side_chars` | 200 | 1 to 2000 | A hit's sentence on each side of it |
 | `find_messages` | 20 | 1 to 1000 | The messages on each side of a place, where it names no number, and at most |
 | `find_slow_ms` | 500 | 1 to 60000 | The health check `search` warns from here; it gives the slowest search since the last check |
+| `since_lines` | 20 | 1 to 500 | The lines of `thread since`, where it names no `--limit`; it says how many more there are |
 | `days_again_seconds` | 30 | 1 to 3600 | Until the lines of the day are followed again, where the hub ended that |
 | `act_wait_seconds` | 60 | 5 to 3600 | The wait for the reply to an act's request, and until it is asked again |
+| `touch_seconds` | 60 | 5 to 600 | The age that a touch of the passkey can have, for a change of `powers` |
 
 `[owner] console_url`, with no default, is the console's address, for the link to a thread.
 
