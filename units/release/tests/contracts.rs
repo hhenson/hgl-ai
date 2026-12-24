@@ -3,6 +3,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use hgl_ai_kit::{
@@ -10,14 +11,17 @@ use hgl_ai_kit::{
     testing::{contract, hub_process::OwnedDir},
     way::Check,
 };
-use hgl_ai_release::{List, command, run::Run, service};
+use hgl_ai_release::{
+    List, command, figures::Live, prepare::Preparer, run::Run, service, sources::Absent,
+};
 use serde_json::Value;
 
 #[path = "support/inputs.rs"]
 mod inputs;
 use inputs::CONTRACTS;
 
-const UNITS: [&str; 2] = ["common", "release"];
+/// The units whose contracts the player reads: this one's, and what it consumes.
+const UNITS: [&str; 5] = ["common", "release", "scheduler", "lander", "forge"];
 
 /// The kit's player reads a directory: the contracts of `UNITS` and the unit's manifest.
 fn staged() -> OwnedDir {
@@ -43,11 +47,14 @@ fn roots(staged: &Path) -> Vec<PathBuf> {
 #[tokio::test]
 async fn the_service() {
     let dir = staged();
-    contract::service(
-        &roots(dir.path()),
-        &dir.path().join("unit.toml"),
-        service::start,
-    )
+    contract::service(&roots(dir.path()), &dir.path().join("unit.toml"), |hub| {
+        // The examples' repositories are not served, so nothing is read of them.
+        let none = || Arc::new(Absent("the player has no forge"));
+        let list = Arc::new(List::own().unwrap());
+        let figures = Arc::new(Live::new(None));
+        let preparer = Preparer::new(hub.clone(), list, figures, none(), none());
+        service::start(hub, preparer)
+    })
     .await
     .assert_clean();
 }
@@ -61,7 +68,7 @@ impl Command for Program {
         env!("CARGO_PKG_VERSION")
     }
     fn checks(&self, _ctx: &Ctx) -> Vec<Check> {
-        vec![service::check()]
+        vec![service::check(&List::own())]
     }
     fn run(&self, _ctx: &Ctx) -> anyhow::Result<Done> {
         command::plan(&List::own()?, "hgraph")
