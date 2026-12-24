@@ -16,7 +16,9 @@ result() {
   printf '{"cap":"result","status":%s,"command_status":%s,"memory_limit":false,"time_limit":false,"stopped":%s,"peak_bytes":67108864}\n' "$1" "$1" "$2" >&2
   exit "$1"
 }
-trap 'kill "$child" 2>/dev/null; wait "$child"; result 143 true' TERM
+# As the real cap, end all that was started, also what the child started. This
+# shell leads their session, so the group holds nothing else.
+trap 'trap "" TERM; kill 0; wait "$child"; result 143 true' TERM
 # Preserve the permit pipe across the shell's background stdin redirect.
 exec 3<&0
 "$@" <&3 3<&- &

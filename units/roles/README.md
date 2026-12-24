@@ -3,9 +3,10 @@
 `roles turn --request FILE --json` runs one implementor or reviewer turn, or an
 architect's turn for one sign-off, or a designer's for one read of a contract
 change, or the controller's for one escalation, or one of these three for the
-owner's words, or the triage seat's for one pass over a repository's issues. The
-bridge supplies the binding, deliveries and task context. It publishes the
-returned messages and merges the returned parts of the handoff. The role has no hub
+owner's words or for its last turn on a task, or the triage seat's for one pass
+over a repository's issues. The bridge supplies the binding, deliveries and task
+context. It publishes the returned messages and merges the returned parts of the
+handoff. The role has no hub
 connection. Soft warnings go to stdout while the model runs. Decisions come
 from the bridge on stdin.
 
@@ -108,6 +109,7 @@ the bridge's endpoint or token. Without the flag nothing is asked.
 | Ready pass, `ready` override | false | the head checked | `none` |
 | close | false | null | `none` |
 | escalation, the owner's words in a topic | false | null | `new` or `resume` |
+| last turn of a control seat | false | null | `new` or `resume`, or `none` where no model runs |
 
 Only an `accepted` that repeats the request lets the turn go on. Then come
 the merge of `main`, the launch and the round end. A close sends its lines
@@ -264,7 +266,8 @@ they are.
 
 ## Asking the owner
 
-Inside a turn of an implementor (#3860) or of a control seat (#3867):
+Inside a turn of an implementor (#3860), or of an architect, a designer or a
+controller (#3867):
 
 ```
 hgl-ai ask --title T --priority p1|p2|p3 --question Q [--issue R#N]
@@ -316,7 +319,8 @@ owner unit refuses a withdrawal by a seat that did not ask. At a sign-off or a
 contract read a question is no answer to the request: the turn still needs one,
 and fails without it. The question goes out all the same.
 
-A reviewer is refused, and so is a triage pass. Their turns never get the answer.
+A reviewer is refused, and so are a triage pass and a control seat's last turn
+on a task. Their turns never get the answer.
 
 ## Reaching the hub from a turn
 
@@ -337,8 +341,9 @@ Anything else is refused here with its reason. Events go out with
 `hgl-ai note send`, and none from a controller's turn. The prompt names the
 commands of the row. The turns of a control seat so far are an architect's
 sign-off, a designer's contract read, a controller's escalation, the turn of each
-for the owner's words, and a triage pass, which has the relay without the flag.
-The owner's words that name no task come without the flag, and have no relay.
+for the owner's words, the last turn of each on a task, and a triage pass, which
+has the relay without the flag. The owner's words that name no task come without
+the flag, and have no relay.
 
 Where the bridge gives no line within `relay_answer`:
 
@@ -449,6 +454,51 @@ earlier turn named one. Otherwise, or while a question to the owner holds the
 task, the turn fails with the reason. The Ready has the request in `override`,
 and its text says that no pass is stated. No bridge starts this turn yet.
 
+## Ways out
+
+Each state in which the unit refuses, waits or stops, against the card in
+`design/v3/3-contracts.md` (#4781). A role is a command and serves no way itself.
+`src/way.rs` has the texts that name one; where long names would cut a text, it names the
+place once and then says KEY and REPO#N. `anew` stands for this, with KEY as
+`HOST=REPO=ISSUE`. Each `override` takes `--reason TEXT` too.
+
+1. `hgl-ai bridge override tree remove KEY` saves the work on the host. It refuses while a
+   submodule has work that its forge lacks: see the row on that.
+2. Push what it saved to the task's branch, and move the saved file away.
+3. `hgl-ai tree reopen KEY --reason TEXT`. The next turn makes the place at the pushed head.
+
+| State | Way past it |
+| --- | --- |
+| A release test or a check at fault holds back the Ready | `hgl-ai bridge override ready REPO#N HEAD`. Roles runs that turn; the bridge refuses the way so far |
+| An open question to the owner holds the Ready, or that override | The answer. One that nothing will answer: `hgl-ai thread override close ID`, then `hgl-ai coordinator override step REPO#N assign` for a turn that withdraws it |
+| HEAD is off the task's branch, an operation of Git is in progress, history was rewritten, or tree refuses the checkout as `not-clean` | The next writer's repair where its turn begins, else `anew` |
+| The journal cannot be read, names a writer that the bridge does not, or has another commit than the bridge | `anew` |
+| An owed commit is not in a place that was made anew | Push it to the task's branch. The round end then finds it on the forge and is paid. A note's turn that meets the debt pays it and ends; the next one goes on |
+| The forge refuses a push | It is tried again. Mend the cause at the forge, or `anew` with the work pushed by hand |
+| The forge can never take an owed commit | **None yet**: the bridge has to set the debt aside |
+| Hygiene or the size limit refuses a file that the change needs | **None yet**: it needs a way of the bridge and a field of the turn request |
+| Tree refuses a turn as `removed`: the place is gone while its task goes on | `hgl-ai tree reopen KEY --reason TEXT` |
+| The same, and `reopen` says `not-removed`: the turn is of an earlier life of the task | `hgl-ai bridge override drop NOTE --at REVISION` where the note still waits. For what the task needs now: `hgl-ai coordinator override step REPO#N assign`, or `review` as below at the head of now. For a sign-off or a contract read `hgl-ai coordinator why REPO#N` shows it; the old head is not landed |
+| A submodule has edits, or commits that its forge lacks, so that no removal goes | In the checkout on the host: push them to the submodule's forge, or drop them. Then `tree remove` again |
+| The tree is at another branch than the request's | `anew`: the new place is made at the request's branch. Only where the clean checkout is on that branch already, and the forge has it, does `hgl-ai bridge override tree set-branch KEY BRANCH` do |
+| A closing turn cannot remove the place, or its round end is owed | `hgl-ai bridge override tree remove KEY`, or `anew` for the debt |
+| A merge of `main` was spoiled | The worker's own `hgl-ai roles merge-again` |
+| Another Git process, a held lock, or a tree in use | None is needed: it is tried again |
+| A process of an earlier run survives KILL (`in-use`) | None here: restart the host |
+| A run does not end, or fails | Its limits end it, and no command ends it sooner yet (#4388). Then `hgl-ai coordinator override step REPO#N assign`, or `review` as below |
+| A review gives no receipt | `hgl-ai coordinator override step REPO#N review --pr PR --head HEAD` |
+| A sign-off or a contract read gives no answer | `hgl-ai land override merge REPO#PR HEAD`: no step asks for one again |
+| The diff of a review, a sign-off or a read is over 16 MiB | A smaller change, or `hgl-ai land override merge REPO#PR HEAD`. Asked again, it fails again |
+| `hgl-ai issue new` is refused, or gets no answer | The worker puts right what the reason names, or sends the same command again |
+| A pin's turn fails, as where the pin moved since its note | None is needed: the coordinator gives the update to an implementor |
+| A triage pass fails | None is needed: the schedule or enough new issues start another. Where the reason is that the host has no clone of the repository, the next worker's turn there for a task of it makes one and frees its tree: `hgl-ai coordinator override step REPO#N assign` for a task whose worker is on that host |
+| A triage pass waits and does not start | `hgl-ai bridge override drop NOTE --at REVISION`, or `--at none` where the note has no document. The next cause starts another |
+| A triage pass runs and does not end | Its limits end it. `drop` is refused once a turn has the note. **No command yet** ends the turn sooner: `req.bridge.run` with `end` does, and nothing lets an operator send it (#4388) |
+| A request that does not fit its contract | None here: `hgl-ai bridge override drop NOTE --at REVISION`, then `hgl-ai coordinator override step REPO#N assign` |
+
+The round end takes an owed commit as paid without a push only in a place with no
+journal of its own, and only where the task's branch on the forge holds that commit.
+
 ## Review
 
 A reviewer takes the task by issue at the head of one `note.review.v2`.
@@ -492,7 +542,7 @@ round end runs.
 An architect's turn takes one `note.signoff.v1` from the coordinator, in the
 architect's topic of the task (#3383). The request has the control seat, its
 topic and an inbox target. The topic holds the tree, the binding and the
-session. Any other note but the owner's words is refused.
+session. Any other note but the owner's words and the task's end is refused.
 
 The checkout, its checks and the writable session are a review's, at the
 exact head of the note. The diff is always the whole change from the merge
@@ -513,8 +563,8 @@ leaves only after a successful run and a final checkout check.
 A designer's turn takes one `note.assign.v1` from the coordinator, its request
 for the read of a contract change, in the designer's topic of the task
 (#2692). Its `about` has the step, the pull request and the head, and the
-note's ID is `note-` and the step. Any other note but the owner's words is
-refused.
+note's ID is `note-` and the step. Any other note but the owner's words and the
+task's end is refused.
 
 The checkout, the diff, the sandbox and the session are a sign-off's. A change
 that touches no file of `contracts/`, or whose `main` is not on the forge, is
@@ -541,8 +591,8 @@ passes `about` on as it is and does not check the step yet (#2691).
 A controller's turn takes one `note.escalate.v1` from the coordinator, in the
 controller's topic of the task (#3642). `to` names the seat, and `about` the
 task and, as `step`, the coordinator's decision. A pull request and a head can
-be missing. Any other note but the owner's words is refused, and any other
-sender or seat, as is a note without the decision or with a text over the
+be missing. Any other note but the owner's words and the task's end is refused,
+and any other sender or seat, as is a note without the decision or with a text over the
 contract's 8192 characters.
 
 It takes no tree, so a worker of the task can have its turn at the same time.
@@ -621,8 +671,8 @@ last turn. The note comes alone, names the task by repository and issue
 (a landing's PR number is its own) and the coordinator as sender. It names
 its recipient once: a legacy seat name in `to`, or `to_parts` naming
 this worker by kind, role, repository and issue. Parts a reader does not
-know are ignored (V5). A
-control seat, another task or recipient, or another sender is refused,
+know are ignored (V5).
+Another task or recipient, or another sender is refused,
 as is a handoff record that a turn would refuse. The turn runs no model
 or seat adaptor and starts no checkout. Implementors, reviewers and pin
 workers close from the task's tree, a debugger and a test writer from
@@ -647,6 +697,42 @@ failed close returns them too, since a builder or tester may remove the
 place later and no worker turn follow (workflow 5). Only a busy turn,
 which comes again, returns none. The bridge publishes once, forgets and
 clears (#2489).
+
+### A control seat's last turn
+
+The same note at an architect, a designer or a controller is for a topic whose
+role distils (#3424, workflow 13): the bridge clears any other without a turn.
+The run is as an escalation's, without tree or checkout, in the topic's session.
+The model proposes at most ten lines for its role's layer, or none, as JSON in
+its last words (`skills/distil.md`). `note send` and `ask` are refused.
+
+The role reads the layer's place from `context.layers` of the rules, and
+opens the task there with one `req.forge.write`. Both go through the bridge's
+relay, so the turn needs `--prepared-v1`. Nothing is pushed.
+
+| Case | Outcome | Model |
+| --- | --- | --- |
+| no place for the role's layer, or the task was itself opened by such a turn | `clean`, the reason in `summary` | none |
+| no line proposed | `clean` | ran |
+| the task is open | `clean`, its number in `summary` | ran |
+| the answer cannot be read, or its proposal is too long for `summary` | `clean` with `why` | ran |
+| the task is not known to be open: no answer, or a refusal, which can also mean "not confirmed yet" | `busy`, the proposal in `summary`; the bridge runs the close again, which sends the same write | none in the later run |
+| the same after ten tries, and the forge's search does not have the task | `clean` with `why`, the proposal in `summary` | none |
+| the rules or the task's thread cannot be read | `prep-failed`; after ten tries `clean`, the reason in `summary` | none |
+| the run fails before it has a session | `failed`; after ten tries `clean`, the reason in `summary` | none after ten tries |
+
+`closing-NOTE.json` in the role's state directory has the tries, the write and
+how the close ended, for a bridge that runs it again. A close removes those that
+are 30 days old. The write's `key` is a digest of the note and the seat alone.
+The forge binds a key to one text and one sender. So a run on another host, where
+the file is not, makes no second task: its write is refused, and at the last try
+the role searches for the first one: the one issue there with the title of such a
+task whose own text has the note's line. The search leaves out private
+repositories. A run that finds ten tries spent only searches.
+
+The run may read and look up only, a controller's too: no rule, hold or retry. A
+task opened this way starts with the line `<!-- hgl-ai:layer-change -->`. The
+prompt does not have the layer's text: no session loads the layers yet.
 
 ## Source
 

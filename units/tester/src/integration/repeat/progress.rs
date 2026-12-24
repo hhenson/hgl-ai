@@ -1,5 +1,6 @@
 //! Progress that cannot be published leaves the run's outcome alone.
 use super::*;
+use tokio::{io::AsyncReadExt, net::unix::pipe};
 
 const PROGRESS: &str = "evt.tester.progress";
 const CHECK: &str = "artifacts/pack/tests/check";
@@ -77,16 +78,50 @@ async fn an_end_still_stops_a_run_whose_progress_is_not_published() {
     let e = Examples::new();
     let mut p = Player::new(&e.roots()).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    // A line that never comes. The pipe is inside the step's own workspace.
-    let wait = b"#!/bin/sh\nmkfifo never && read line <never\n".to_vec();
-    let (built, server) = pack_with(&p, BTreeMap::from([(CHECK.to_owned(), wait)])).await;
+    let pipes = tempfile::tempdir().unwrap();
+    let pipe = |name: &str| {
+        let at = pipes.path().join(name);
+        let path = std::ffi::CString::new(at.to_str().unwrap()).unwrap();
+        // SAFETY: a valid path that ends in NUL.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        // Open at both ends, so that neither side waits for the other to open.
+        let end = pipe::OpenOptions::new().open_receiver(&at).unwrap();
+        let other = std::fs::OpenOptions::new().write(true).open(&at).unwrap();
+        (end, other, at)
+    };
+    // The program has `held` open for as long as it runs. No line comes on `never`,
+    // and a test that fails closes it, which ends a program that is left.
+    let (mut held, held_here, held_at) = pipe("held");
+    let (_never, _never_here, never_at) = pipe("never");
+    let wait = format!(
+        "#!/bin/sh\nexec 3>'{}' 4<'{}'\necho >&3\nread line <&4\n",
+        held_at.display(),
+        never_at.display()
+    );
+    let own = BTreeMap::from([(CHECK.to_owned(), wait.into_bytes())]);
+    let (built, server) = pack_with(&p, own).await;
     for _ in 0..50 {
         p.hub.cut(PROGRESS, 0);
     }
     let hub = cut::Cut::new(p.connect("tester"));
-    let (w, mut service) = start_on(hub.clone(), &e, dir.path()).await;
+    let mut lane = lane(dir.path());
+    // The step may open the pipes, also under the real cap.
+    lane.launcher.marks.push(pipes.path().into());
+    let w = Worker::new(lane);
+    w.start(hub.clone()).await.unwrap();
+    let mut service = serve(hub.clone(), &e, &w).await;
     deliver_build(&mut p, &mut service, &built).await;
-    hub.publish_failed.notified().await;
+    let started = async {
+        hub.publish_failed.notified().await;
+        held.read_exact(&mut [0]).await.unwrap();
+    };
+    tokio::select! {
+        biased;
+        _ = started => {}
+        _ = w.drained() => panic!("{:?}", events(&p, "evt.tester.not_run")),
+    }
+    // From here on only the step has it open to write.
+    drop(held_here);
     let id = "20261219-101502-3cb902";
     let mut end = fixture(&p, "override.tester.v2", "end.json");
     end["body"]["item"]["id"] = id.into();
@@ -98,6 +133,12 @@ async fn an_end_still_stops_a_run_whose_progress_is_not_published() {
     assert_eq!(ended[0].body["reason"], "ended");
     assert_eq!(ended[0].body["not_run_cause"], "ended");
     assert!(events(&p, "evt.tester.verdict").is_empty());
+    // hgl-ai#3739: the pipe has its end once no process of the step is left.
+    let mut rest = Vec::new();
+    let left = held.read_to_end(&mut rest);
+    // test-sleeps: exception: guards a hang if a process is left, the event is the pipe's end
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(180), left).await;
+    ended.expect("a process of the step is left").unwrap();
     server.abort();
 }
 

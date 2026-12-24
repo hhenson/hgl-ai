@@ -246,7 +246,8 @@ impl Trees {
                     self.check_worker_input(&p, &p.file(task)?)?;
                 }
                 let made = self.worker(&p, task, &ask, request, delivery)?;
-                self.fill_place(&p, Fill::Worker)?;
+                // Only a turn can repair what it finds.
+                self.fill_place(&p, if non_turn { Fill::Copy } else { Fill::Worker })?;
                 result["reused"] = made.reused.into();
                 if non_turn {
                     self.check_worker_input(&p, &made.file)?;
@@ -275,7 +276,9 @@ impl Trees {
     fn fill_place(&self, place: &Place, how: Fill) -> Result<()> {
         let _guard = self.lock_clone(&place.repo)?;
         self.verify_checkout(&place.dir, &place.repo)?;
-        self.fill_submodules(&place.dir.join("src"), how)
+        let src = place.dir.join("src");
+        self.guard_stash(&self.layout.clone_dir(&place.repo)?, &src)?;
+        self.fill_submodules(&src, how)
     }
 
     /// Before anything moves the checkout: its paths are still those of the stopped fill.
@@ -620,9 +623,7 @@ impl Trees {
                 self.git
                     .run(&dir.join("src"), ["reset", "--hard", "HEAD"])?;
                 self.git.run(&dir.join("src"), ["clean", "-ffdx"])?;
-                for next in [base, head] {
-                    self.vacate_submodules(&dir.join("src"), next, Fill::Gate)?;
-                }
+                self.vacating(&dir.join("src"), &[base, head], Fill::Gate, || Ok(()))?;
             } else {
                 self.safe_to_move(dir, &f, &tips)?;
             }
@@ -706,11 +707,8 @@ impl Trees {
         let src = p.dir.join("src");
         if reused {
             self.clean_head(&p.dir, &p.repo)?;
-            self.vacate_submodules(&src, start, Fill::Copy)?;
-            self.git.run(
-                &src,
-                ["checkout", "--no-overwrite-ignore", "--detach", start],
-            )?;
+            let args = ["checkout", "--no-overwrite-ignore", "--detach", start];
+            self.vacating(&src, &[start], Fill::Copy, || self.git.run(&src, args))?;
         } else {
             for sub in ["build", "tmp"] {
                 mkdir(&p.dir.join(sub))?

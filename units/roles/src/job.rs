@@ -250,7 +250,9 @@ impl Job {
             return Ok(j);
         }
         if reviewer || control {
-            if j.owners_words() {
+            if j.closes() {
+                crate::distil::check(&j)?;
+            } else if j.owners_words() {
                 crate::said::check(&j)?;
             } else if j.escalated() {
                 crate::escalate::check(&j)?;
@@ -408,11 +410,17 @@ impl Job {
     }
     /// Whether the controller runs the turn, for one `note.escalate`. It has no checkout.
     pub fn escalated(&self) -> bool {
-        self.role == "controller" && !self.owners_words()
+        self.role == "controller" && !self.owners_words() && !self.closes()
+    }
+    /// Whether the note ends the task of a control seat's topic (hgl-ai#3424). The turn
+    /// has no checkout.
+    pub fn closes(&self) -> bool {
+        let closing = |i: &Item| crate::close::closing_kind(&i.note);
+        self.control() && self.items().iter().any(closing)
     }
     /// Whether the turn has no checkout, and so no round end.
     pub fn apart(&self) -> bool {
-        self.escalated() || self.owners_words() || self.triage.is_some()
+        self.escalated() || self.owners_words() || self.closes() || self.triage.is_some()
     }
     /// Whether the run may write the task's tree.
     pub fn writes(&self) -> bool {
@@ -437,6 +445,10 @@ impl Job {
             return None;
         }
         self.binding.session.as_deref()
+    }
+    /// The task's place on the binding's host, as tree names it.
+    pub fn key(&self) -> String {
+        format!("{}={}={}", self.binding.host, self.repo(), self.issue())
     }
     pub fn repo(&self) -> &str {
         match &self.triage {

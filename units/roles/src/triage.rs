@@ -3,9 +3,10 @@
 //! goes out through the relay while it runs, and its count goes out after it. It reads the
 //! code of `main` in its private directory.
 use crate::{
-    Env, Git, check_head,
+    Env, Git,
+    bare::run_apart,
+    check_head,
     child::Stop,
-    escalate::run_apart,
     job::{Job, id, matches},
     launch,
     limits::{Limits, host_table},

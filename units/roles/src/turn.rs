@@ -14,6 +14,7 @@ use crate::{
     run_lock::{Idle, RunLock},
     soft_limit::Control,
     target::Ask,
+    way,
     work::{
         self, Checkpoint, Conflict, Hits, Merged, Refused, Rules, Stamp, Successor, Unsent, Until,
         WorkRecord,
@@ -86,6 +87,8 @@ enum Unmade {
     Refused(Hits),
     /// Another git held the checkout. The next round end can pass.
     Busy,
+    /// The checkout or its journal is not as a round end needs it, and no turn has Git.
+    Blocked,
 }
 
 impl Checkout {
@@ -96,7 +99,7 @@ impl Checkout {
             file.repo == j.repo()
                 && file.issue == j.issue()
                 && (j.review.is_some() || (!file.review && file.branch.is_some()))
-                && made["key"] == format!("{}={}={}", j.binding.host, j.repo(), j.issue())
+                && made["key"] == j.key()
                 && file.branch.as_deref() != Some(""),
             "wrong tree"
         );
@@ -106,7 +109,7 @@ impl Checkout {
         {
             ensure!(
                 create["branch"] == meta["branch"],
-                "wrong pull request branch"
+                way::with("wrong pull request branch", &way::renew(&j.key()))
             );
         }
         let root = launch::task_dir(made)?.canonicalize()?;
@@ -308,6 +311,7 @@ impl Checkout {
         self.unmade.replace(match result {
             Ok(Err(Refused::Hygiene(hits))) => Some(Unmade::Refused(hits)),
             Ok(Err(Refused::Busy(_))) | Err(TreeError::Busy(_)) => Some(Unmade::Busy),
+            Ok(Err(Refused::Blocked(_))) => Some(Unmade::Blocked),
             _ => None,
         });
         let end = self.ended(start, committed.as_deref(), refusal, until == Until::Push);
@@ -320,6 +324,8 @@ impl Checkout {
             .trees
             .push_checkpoint(&self.dir, &self.file, committed)
             .await;
+        let blocked = matches!(pushed, Ok(Err(Refused::Blocked(_))));
+        self.unmade.replace(blocked.then_some(Unmade::Blocked));
         let refusal = match pushed {
             Ok(Ok(_)) => None,
             Ok(Err(e)) => Some(e.to_string()),
@@ -537,6 +543,9 @@ fn unpaid_end(j: &Job, result: &mut Value, why: &str, unmade: Option<&Unmade>) {
     let outcome = match unmade {
         Some(Unmade::Refused(_)) => "blocked",
         Some(Unmade::Busy) => "busy",
+        Some(Unmade::Blocked) => {
+            return fail(j, result, &way::with(why, &way::renew(&j.key())), None);
+        }
         None => return fail(j, result, why, None),
     };
     result["outcome"] = outcome.into();
@@ -577,13 +586,16 @@ async fn execute(
     out: &mut dyn Write,
     control: &mut Control<'_>,
 ) -> Result<Value> {
+    if j.closes() {
+        return crate::distil::turn(env, j, out, control).await;
+    }
     if j.triage.is_some() {
         return crate::triage::turn(env, j, out, control).await;
     }
     if j.apart() {
         return crate::escalate::turn(env, j, out, control).await;
     }
-    let key = format!("{}={}={}", j.binding.host, j.repo(), j.issue());
+    let key = j.key();
     let _claim = claim_lock(env, &key)?;
     // A role can be killed while its run goes on. End that run before tree
     // refreshes the checkout or a round end commits what it is still writing.
@@ -604,7 +616,15 @@ async fn execute(
         // An ended make can have taken the tree: free it below.
         _ if control.ended().is_some() => Err(anyhow::anyhow!("ended before the run")),
         Ok(made) => run_held(env, j, &made, (&runs, idle), out, control).await,
-        Err(e) => return Err(e),
+        Err(e) => {
+            let why = e.to_string();
+            let way = match e.downcast_ref::<launch::Refusal>().map(|r| r.code.as_str()) {
+                Some("removed") => way::removed(j),
+                Some("not-clean") => way::renew(&j.key()),
+                _ => return Err(e),
+            };
+            anyhow::bail!(way::with(&why, &way));
+        }
     };
     let early = control.ended();
     // Even a rejected task file or a busy local lock owes this user a free.
@@ -685,13 +705,16 @@ async fn run_held(
     }
     let mut draft = record::Draft::new(j);
     let mut result = json!({"outcome":"clean","messages":[]});
-    let prior = ck.reconcile(j)?;
+    let prior = ck.reconcile(j).map_err(|e| way::unread(e, &j.key()))?;
     let mut start = ck.trees.head()?;
     // A local writer id is not its bridge end envelope id. Leave the
     // durable journal alone until the bridge supplies the latter.
     ensure!(
         prior.active.is_none() || j.owed.is_some(),
-        "unfinished writer needs the bridge's owed.turn end id"
+        way::with(
+            "unfinished writer needs the bridge's owed.turn end id",
+            &way::renew(&j.key())
+        )
     );
     // Nobody has seen a merge that a dead role left before its launch. One that it was
     // committing is its round end's.
@@ -708,7 +731,7 @@ async fn run_held(
             .trees
             .off_branch(&ck.trees.checkout, ck.file.local().unwrap())?
     {
-        anyhow::bail!("{reason}");
+        anyhow::bail!(way::with(&reason, &way::renew(&j.key())));
     }
     let mut held = j
         .owed
@@ -732,7 +755,10 @@ async fn run_held(
         let kept = kept.map(|c| c.committed);
         ensure!(
             owed.committed.is_none() || kept.is_none() || owed.committed == kept,
-            "the owed round end has another commit in the journal than at the bridge"
+            way::with(
+                "the owed round end has another commit in the journal than at the bridge",
+                &way::renew(&j.key())
+            )
         );
         ck.recover(j, &writer)?;
         let (mut end, mut committed) = match owed.committed.as_ref().or(kept.as_ref()) {
@@ -823,6 +849,10 @@ async fn run_held(
                     fail(j, &mut result, &format!("{left}: {reason}"), None);
                 } else if told.is_some() && bound {
                     fail(j, &mut result, &reason, None);
+                } else if end["pushed"] == true {
+                    // The journal or the checkout is of another turn's work, and the debt is
+                    // paid all the same: a new place would change nothing.
+                    fail(j, &mut result, &way::with(&reason, &way::paid(j)), None);
                 } else {
                     unpaid_end(j, &mut result, &reason, unmade.as_ref());
                 }
@@ -909,7 +939,10 @@ async fn run_held(
             // Its head is checked, and an open question holds it as it does a pass. The
             // operator asked, so the turn says that no Ready went out.
             Cause::Override(..) if waiting.is_empty() => Ok(()),
-            Cause::Override(..) => Err(anyhow::anyhow!(ask::refusal(&waiting))),
+            Cause::Override(..) => {
+                let why = way::question(&waiting, j.repo(), j.issue());
+                Err(anyhow::anyhow!(why))
+            }
         };
         match (fits, &ck.file.branch) {
             (Err(e), _) => fail(j, &mut result, &e.to_string(), None),
@@ -1222,7 +1255,7 @@ async fn review_turn(
     out: &mut dyn Write,
     control: &mut Control<'_>,
 ) -> Result<Value> {
-    let prior = work::read_work(&ck.dir)?;
+    let prior = work::read_work(&ck.dir).map_err(|e| way::unread(e.into(), &j.key()))?;
     ensure!(
         prior.active.is_none()
             && prior.held.is_none()
@@ -1292,7 +1325,7 @@ async fn review_turn(
             Kind::Signoff => "missing sign-off",
             Kind::Read => "missing answer to the contract read",
         };
-        fail(j, &mut result, why, None);
+        fail(j, &mut result, &way::with(why, &way::unanswered(j)), None);
     }
     if result["outcome"] != "clean" {
         // What a control seat said to the owner is no answer to the request, and stands.
