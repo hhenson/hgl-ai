@@ -433,7 +433,8 @@ and writes no handoff.
   the event's draft, which a restart sends, and taken out if the hub refuses the event. A
   turn that dies while all of them are drafts leaves a row in `undecided`: its note waits until
   the drafts are settled. With every one refused the note runs again; else the end gets its
-  `died`, and `untold` until that is published.
+  `died`, and `untold` until that is published. A seat that is served no more settles this
+  before its release.
 - **It may send** `evt.roles.question`, `evt.roles.run`, `req.forge.find` and the two requests
   for a log, and nothing else. The bridge writes the id of the turn's note into each of its
   messages, and refuses one of any role in which the role wrote an id.

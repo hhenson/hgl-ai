@@ -555,6 +555,52 @@ async fn a_restart_after_the_turn_spoke_ends_its_note() {
     w.check();
 }
 
+/// A stop came between the draft of the message and its publication, and the section went
+/// meanwhile. No seat is served, and the draft and what follows it go out all the same.
+#[tokio::test(start_paused = true)]
+async fn a_seat_that_is_gone_still_states_that_its_turn_died() {
+    let mut w = chat(chat_rules()).await;
+    w.roles.hold(1);
+    let running = w.start().await;
+    w.said("first", CHAT, None).await;
+    w.h.p
+        .hub
+        .until(|hub| !messages(hub, "evt.bridge.turn").is_empty())
+        .await;
+    running.stop().await.unwrap();
+    w.amend(PLAYED_HOST, DEPUTY, |d| {
+        let mut draft = message("Yes.");
+        draft["body"]["note"] = json!("first");
+        draft["id"] = json!("draft");
+        draft["v"] = json!(1);
+        draft["turn"] = d["turn"]["id"].clone();
+        draft["sender"] = json!(format!("bridge.{PLAYED_HOST}"));
+        draft["role"] = json!("deputy");
+        d["events"] = json!([draft]);
+        d["turn"]["spoke"] = json!(["draft"]);
+    })
+    .await;
+    w.h.change(worker_rules()).await;
+    let running = w.start().await;
+    let told = |d: &Value| {
+        d.get("serving").is_none()
+            && d["turns"][0].get("died").is_some()
+            && d["turns"][0].get("untold").is_none()
+    };
+    w.until(DEPUTY, told).await;
+    assert_eq!(w.h.events("evt.roles.question").len(), 1);
+    assert_eq!(w.turns("failed").len(), 1);
+    let stated = w.unanswered();
+    assert_eq!(stated.len(), 1);
+    let why = stated[0]["reason"].as_str().unwrap();
+    assert!(why.contains("after it had published"), "{why}");
+    let doc = w.h.doc(DEPUTY).await;
+    assert_eq!(doc["turns"][0]["died"], stated[0]);
+    assert!(doc.get("undecided").is_none());
+    running.stop().await.unwrap();
+    w.check();
+}
+
 /// Without the section there is no seat, and taking it out ends the one there is.
 #[tokio::test(start_paused = true)]
 async fn rules_without_the_section_start_no_seat() {

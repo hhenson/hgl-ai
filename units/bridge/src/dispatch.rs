@@ -191,6 +191,11 @@ impl Bridge {
 impl Record {
     async fn release(&mut self, bus: &Bus) -> Result<bool> {
         ensure!(events::pending(&self.value)?.is_empty(), "unsettled events");
+        // Its drafts are settled, and with them what they left open of a deputy's death.
+        match deputy::settle(bus, self).await {
+            Err(error) if lost(&error) => return Ok(false),
+            settled => settled?,
+        };
         let mut released = self.value.clone();
         let fields = released.as_object_mut().unwrap();
         fields.remove("serving");
@@ -202,17 +207,18 @@ impl Record {
     pub(super) async fn save_if_current(&mut self, bus: &Bus, value: Value) -> Result<bool> {
         match self.save(bus, value).await {
             Ok(()) => Ok(true),
-            Err(e)
-                if matches!(
-                    e.downcast_ref::<kit::HubError>(),
-                    Some(kit::HubError::Conflict { .. })
-                ) =>
-            {
-                Ok(false)
-            }
+            Err(e) if lost(&e) => Ok(false),
             Err(e) => Err(e),
         }
     }
+}
+
+/// Whether a write failed as another one was first.
+fn lost(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<kit::HubError>(),
+        Some(kit::HubError::Conflict { .. })
+    )
 }
 
 pub(super) fn task(msg: &Message) -> Value {
@@ -1055,6 +1061,50 @@ mod tests {
         let live = bus.hub.doc_get(key).await.unwrap().unwrap();
         assert_eq!(live.revision, refreshed);
         assert_eq!(live.value, claimed);
+    }
+
+    /// Nobody may serve the seat again, so a release leaves nothing of a deputy's death
+    /// open. The end of its turn was confirmed long ago, and is not stated again.
+    #[tokio::test(start_paused = true)]
+    async fn a_release_states_what_a_settled_draft_left_open() {
+        let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+        let bus = Bus {
+            hub: p.connect("bridge.first"),
+            contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        let id = "20261219T120000Z-first-deputy-1";
+        let seat = json!({"kind":"control","name":"deputy"});
+        let end = json!({"phase":"failed","id":id,"host":"first","seat":seat,
+            "role":deputy::ROLE,"family":"gpt","can_write":false,"notes":[{"id":"one"}],
+            "started_at":"20261219T120000Z","ended_at":"20261219T120000Z","duration_ms":0,
+            "outcome":"failed","ending":{"kind":"restart"}});
+        let notice = json!({"note":"one","seat":seat,"kind":"note.said","sender":"owner",
+            "state":"ended","end":"turn","turn":id,"reason":"why"});
+        let value = json!({"seat":seat,"serving":"first",
+            "turns":[{"id":"end","body":end,"model_ran":false,"published":true}],
+            "undecided":[{"note":"one","turn":id,"events":["sent"],"notice":notice}]});
+        let name = seat::document("deputy");
+        let revision = bus.hub.doc_create(&name, value.clone()).await.unwrap();
+        let mut doc = Record {
+            name: name.clone(),
+            revision: Some(revision),
+            value,
+            writing: None,
+        };
+        assert!(doc.release(&bus).await.unwrap());
+        let stored = p.hub.stored();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].decode().unwrap().body, notice);
+        let live = bus.hub.doc_get(&name).await.unwrap().unwrap().value;
+        assert_eq!(live["turns"][0]["died"], notice);
+        for gone in ["serving", "undecided"] {
+            assert!(live.get(gone).is_none(), "{gone}");
+        }
+        assert!(live["turns"][0].get("untold").is_none());
     }
 
     #[test]

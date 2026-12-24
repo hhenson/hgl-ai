@@ -509,7 +509,7 @@ fn own(value: &Value, body: &Value) -> bool {
 }
 
 /// Whether a decided end, or what became of its note since, is still to be published.
-fn unstated(end: &Value) -> bool {
+pub(super) fn unstated(end: &Value) -> bool {
     end["published"] == false || end["untold"] == true
 }
 
@@ -542,8 +542,11 @@ pub(super) async fn publish_owed(bus: &Bus, doc: &mut Record) -> Result<()> {
     for (i, end) in ends.iter().enumerate().filter(|(_, e)| unstated(e)) {
         let id = end["id"].as_str().context("no end id")?;
         ensure!(own(&doc.value, &end["body"]), "foreign turn");
-        bus.publish_once("evt.bridge.turn", 2, id, &end["body"])
-            .await?;
+        // One that the hub confirmed can have left it since, and is not stated twice.
+        if end["published"] == false {
+            bus.publish_once("evt.bridge.turn", 2, id, &end["body"])
+                .await?;
+        }
         if let Some(notice) = end.get("died") {
             let id = format!("died-{:x}", Sha256::digest(id));
             bus.publish_once("evt.bridge.note", 1, &id, notice).await?;

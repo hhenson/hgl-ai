@@ -476,15 +476,7 @@ impl SeatRt {
     /// Gives the notes of the others.
     async fn settle_deaths(&mut self, bus: &Bus) -> Result<Vec<Value>> {
         let mut doc = bus.record(&self.doc).await?;
-        if list(&doc.value, "undecided").is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut next = doc.value.clone();
-        let over = resolve(&mut next);
-        if next != doc.value {
-            doc.save(bus, next).await?;
-        }
-        completion::publish_owed(bus, &mut doc).await?;
+        let over = settle(bus, &mut doc).await?;
         let rows = list(&doc.value, "undecided").iter();
         let left = rows.map(|row| row["note"].clone()).collect();
         drop(doc);
@@ -640,6 +632,23 @@ pub(super) fn leaves(next: &mut Value, binding: &Value) {
         sessions.push(session);
     }
     next["sessions"] = json!(sessions);
+}
+
+/// Decide in the document what [`resolve`] can, and publish what that leaves to state. Gives
+/// the notes that are over. A seat that is served does so at each step, and one that is not
+/// before its release: nobody may serve it again.
+pub(super) async fn settle(bus: &Bus, doc: &mut Record) -> Result<Vec<String>> {
+    let open = !list(&doc.value, "undecided").is_empty();
+    if !open && !list(&doc.value, "turns").iter().any(completion::unstated) {
+        return Ok(Vec::new());
+    }
+    let mut next = doc.value.clone();
+    let over = resolve(&mut next);
+    if next != doc.value {
+        doc.save(bus, next).await?;
+    }
+    completion::publish_owed(bus, doc).await?;
+    Ok(over)
 }
 
 /// What follows a turn of the deputy that died.

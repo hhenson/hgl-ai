@@ -352,6 +352,7 @@ impl StepContext<'_> {
             time: step.time_limit(),
             address_limit: step.address_limit.unwrap_or(true),
             sockets: step.sockets,
+            terminal: step.terminal,
             sdks,
             macos_debug: step.macos_debug.unwrap_or(false),
         })
