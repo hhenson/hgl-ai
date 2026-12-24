@@ -699,11 +699,13 @@ impl Helper for Fake {
             stage.wait().await;
         }
         report.before_start().await?;
+        let authority = report.authority()?;
+        // The start waits in a queue, as `invoke` does, and asks again where it starts.
         if let Some(stage) = &self.authorised {
             stage.wait().await;
             stage.wait().await;
         }
-        report.fresh()?;
+        authority.permit()?;
         Ok(())
     }
     async fn settle(&self, success: bool) -> Result<()> {

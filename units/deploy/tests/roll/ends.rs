@@ -502,9 +502,10 @@ async fn an_override_ends_where_only_a_gone_host_is_left() {
     running.stop().await.unwrap();
 }
 
-/// The agent is suspended between its last look at the set and the start of the incoming
-/// slot, and the operator ends the flight meanwhile (hgl-ai#4647). The reply it held is
-/// stale on resuming: nothing starts, no build fails, and the next pass sees the end.
+/// The look at the set has passed, and the start waits in a queue of the helper while the
+/// operator ends the flight (hgl-ai#4647). The start carries the end of its authorisation
+/// and asks it where it starts, after the wait: nothing starts, no build fails, and the
+/// next pass sees the end.
 #[tokio::test(start_paused = true)]
 async fn a_look_at_the_set_that_went_stale_before_the_slot_starts_is_looked_at_again() {
     let (f, running) = memory().await;
