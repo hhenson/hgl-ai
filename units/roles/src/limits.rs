@@ -105,6 +105,48 @@ const ALL: [&Wait; 9] = [
     &CHECKOUT_GIT_RETRY,
 ];
 
+/// One number of triage's rule on bundles (hgl-ai#4061).
+pub struct Count {
+    name: &'static str,
+    default: u64,
+    least: u64,
+    most: u64,
+}
+
+/// How often triage goes through a repository's open issues, in a day.
+pub const BUNDLE_PASSES: Count = Count {
+    name: "bundle_passes",
+    default: 1,
+    least: 1,
+    most: 24,
+};
+/// How many new open issues in one repository start a pass in between.
+pub const BUNDLE_NEW_ISSUES: Count = Count {
+    name: "bundle_new_issues",
+    default: 10,
+    least: 1,
+    most: 1000,
+};
+/// The size of a bundle, in issues.
+pub const BUNDLE_LEAST: Count = Count {
+    name: "bundle_least",
+    default: 4,
+    least: 2,
+    most: 50,
+};
+pub const BUNDLE_MOST: Count = Count {
+    name: "bundle_most",
+    default: 8,
+    least: 2,
+    most: 50,
+};
+const COUNTS: [&Count; 4] = [
+    &BUNDLE_PASSES,
+    &BUNDLE_NEW_ISSUES,
+    &BUNDLE_LEAST,
+    &BUNDLE_MOST,
+];
+
 /// Something that is done unless the host file says no.
 pub struct Switch {
     name: &'static str,
@@ -113,7 +155,7 @@ pub struct Switch {
 /// The role's own merge of main into the task's branch (hgl-ai#3793).
 pub const MERGE_MAIN: Switch = Switch { name: "merge_main" };
 
-/// Seconds of a wait, or a switch's boolean.
+/// Seconds of a wait, a count, or a switch's boolean.
 type Set = BTreeMap<String, Value>;
 
 /// The settings in force now.
@@ -154,6 +196,16 @@ impl Limits {
         Duration::from_secs(set.unwrap_or(wait.default))
     }
 
+    pub fn count(&self, count: &Count) -> u64 {
+        count.of(&self.set)
+    }
+
+    /// The counts in force, for the prompt that has them.
+    pub fn counts(&self) -> String {
+        let each = COUNTS.map(|c| format!("{} is {}", c.name, self.count(c)));
+        self.last_good(format!("[roles] {}", each.join(", ")))
+    }
+
     /// Why the switch is off, if it is.
     pub fn off(&self, switch: &Switch) -> Option<String> {
         (self.set.get(switch.name)? == false)
@@ -175,6 +227,22 @@ impl Limits {
         }
         text
     }
+}
+
+impl Count {
+    fn of(&self, set: &Set) -> u64 {
+        let set = set.get(self.name).and_then(Value::as_u64);
+        set.unwrap_or(self.default)
+    }
+}
+
+/// Each size of a bundle has a range of its own, and together they are one.
+fn sizes(set: &Set) -> Result<(), String> {
+    if BUNDLE_LEAST.of(set) > BUNDLE_MOST.of(set) {
+        let (least, most) = (BUNDLE_LEAST.name, BUNDLE_MOST.name);
+        return Err(format!("{least} is more than {most}"));
+    }
+    Ok(())
 }
 
 fn host_table(env: &Env) -> Result<BTreeMap<String, Value>, String> {
@@ -218,6 +286,16 @@ fn of(table: &BTreeMap<String, Value>) -> Result<Set, String> {
             set.insert(key.clone(), value.clone());
             continue;
         }
+        if let Some(Count { least, most, .. }) = COUNTS.iter().find(|c| c.name == key) {
+            if !value
+                .as_u64()
+                .is_some_and(|n| (*least..=*most).contains(&n))
+            {
+                return Err(format!("{key} is not a number from {least} to {most}"));
+            }
+            set.insert(key.clone(), value.clone());
+            continue;
+        }
         let wait = ALL
             .iter()
             .find(|w| w.name == key)
@@ -233,6 +311,7 @@ fn of(table: &BTreeMap<String, Value>) -> Result<Set, String> {
         }
         set.insert(key.clone(), seconds.into());
     }
+    sizes(&set)?;
     Ok(set)
 }
 
@@ -252,12 +331,16 @@ impl Kept {
     fn last(&self) -> Option<Set> {
         let set: Set = serde_json::from_str(&read_file(&self.dir.join(KEPT)).ok()?).ok()?;
         let fits = |(key, value): (&String, &Value)| match value.as_u64() {
-            Some(seconds) => ALL
-                .iter()
-                .any(|w| w.name == key && (w.least..=w.most).contains(&seconds)),
+            Some(n) => {
+                let waits = ALL.iter().map(|w| (w.name, w.least..=w.most));
+                let counts = COUNTS.iter().map(|c| (c.name, c.least..=c.most));
+                waits
+                    .chain(counts)
+                    .any(|(name, range)| name == key && range.contains(&n))
+            }
             None => key == MERGE_MAIN.name && value.is_boolean(),
         };
-        set.iter().all(fits).then_some(set)
+        (set.iter().all(fits) && sizes(&set).is_ok()).then_some(set)
     }
     fn keep(&self, set: &Set) -> io::Result<()> {
         // No kept file reads as the defaults.
@@ -326,5 +409,63 @@ mod tests {
         assert!(why.ends_with("merge_main is not true or false"), "{why}");
         std::fs::write(&file, "[roles]\nmerge_main = true\n").unwrap();
         assert_eq!(off(), None);
+    }
+
+    #[test]
+    fn a_bad_count_keeps_the_last_good_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let env: Env = [
+            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
+            ("XDG_STATE_HOME".into(), dir.path().into()),
+        ]
+        .into();
+        let now = |table: &str| {
+            std::fs::write(&file, format!("[roles]\n{table}\n")).unwrap();
+            Limits::read(&env).counts()
+        };
+        let text = |passes, new, least, most| {
+            format!(
+                "[roles] bundle_passes is {passes}, bundle_new_issues is {new}, bundle_least is {least}, bundle_most is {most}"
+            )
+        };
+        assert_eq!(now(""), text(1, 10, 4, 8));
+        assert_eq!(now("bundle_least = 9\nbundle_most = 9"), text(1, 10, 9, 9));
+        let good = text(2, 25, 3, 6);
+        let set = "bundle_passes = 2\nbundle_new_issues = 25\nbundle_least = 3\nbundle_most = 6";
+        assert_eq!(now(set), good);
+        for (bad, why) in [
+            (
+                "bundle_passes = 0",
+                "bundle_passes is not a number from 1 to 24",
+            ),
+            (
+                "bundle_passes = \"s3cret\"",
+                "bundle_passes is not a number from 1 to 24",
+            ),
+            (
+                "bundle_new_issues = -1",
+                "bundle_new_issues is not a number from 1 to 1000",
+            ),
+            (
+                "bundle_least = 1",
+                "bundle_least is not a number from 2 to 50",
+            ),
+            (
+                "bundle_most = 51",
+                "bundle_most is not a number from 2 to 50",
+            ),
+            (
+                "bundle_most = 6.5",
+                "bundle_most is not a number from 2 to 50",
+            ),
+            // Against the default of the other one.
+            ("bundle_most = 3", "bundle_least is more than bundle_most"),
+            ("bundle_least = 9", "bundle_least is more than bundle_most"),
+        ] {
+            let refused = format!("{good}, the last good value; the host file is refused: {why}");
+            assert_eq!(now(bad), refused, "{bad}");
+        }
+        assert_eq!(now("bundle_new_issues = 5"), text(1, 5, 4, 8));
     }
 }
