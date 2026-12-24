@@ -1,0 +1,292 @@
+//! hgl-ai#4140: a gate or Ready build has the pins of the commit that it builds, and the
+//! rest of the recipe from main.
+use super::*;
+use crate::lane::Prepared;
+
+const COMPILER: &str = "hgl-compiler";
+/// Passes only with the compiler that the case needs.
+const RUN: &str = r#"test "$(git --git-dir="$HGL_AI_GIT_COMPILER" show pinned:version)" = "$(cat cases/needs)" && echo built"#;
+
+struct Pins {
+    place: tempfile::TempDir,
+    site: Site,
+    origin: std::path::PathBuf,
+    /// Two commits of the compiler's main, and one of a branch.
+    old: String,
+    new: String,
+    side: String,
+}
+
+fn pin(name: &str, repo: &str, rev: &str) -> String {
+    format!("[[git]]\nname='{name}'\nrepo='{repo}'\nrev='{rev}'\n")
+}
+
+fn recipe(pins: &str) -> String {
+    format!(
+        "repo='{STD}'\nunit='repository'\nenv={{MODE='main'}}\n{pins}\
+         [[step]]\nname='pins'\nneeds=['git:compiler']\nrun='''{RUN}'''\n"
+    )
+}
+
+impl Pins {
+    /// Main pins the old compiler and has a case for it.
+    async fn new() -> Self {
+        let place = tempfile::tempdir().unwrap();
+        let compiler = place.path().join(COMPILER);
+        write(&compiler, "version", "old\n");
+        git(&compiler, &["init", "-q", "-b", "main"]);
+        let old = commit(&compiler, "old");
+        git(&compiler, &["switch", "-qc", "side"]);
+        write(&compiler, "version", "side\n");
+        let side = commit(&compiler, "side");
+        git(&compiler, &["switch", "-q", "main"]);
+        write(&compiler, "version", "new\n");
+        let new = commit(&compiler, "new");
+
+        let (memory, _) = fleet();
+        let mut site = Site::new(&memory, LINUX).await;
+        let mut cfg = site.worker.lane.cfg.clone();
+        cfg.git_urls = [(COMPILER.to_owned(), compiler.display().to_string())].into();
+        let mut lane = Lane::for_shell(cfg).await.unwrap();
+        lane.exec = site.worker.lane.exec.clone();
+        lane.arch = site.worker.lane.arch.clone();
+        site.worker = Worker::new(lane);
+
+        let origin = place.path().join(STD);
+        let steps = "[[step]]\nname='unit'\nrun='true'\n";
+        let tests = format!("repo='{STD}'\nunit='repository'\n{steps}");
+        write(&origin, "tests.toml", &tests);
+        write(
+            &origin,
+            "recipe.toml",
+            &recipe(&pin("compiler", COMPILER, &old)),
+        );
+        write(&origin, "cases/needs", "old\n");
+        git(&origin, &["init", "-q", "-b", "main"]);
+        commit(&origin, "first");
+        Self {
+            place,
+            site,
+            origin,
+            old,
+            new,
+            side,
+        }
+    }
+
+    /// A commit of the branch `topic` from main, which stays checked out.
+    fn change(&self, files: &[(&str, &str)]) -> String {
+        git(&self.origin, &["switch", "-qC", "topic", "main"]);
+        for (path, text) in files {
+            write(&self.origin, path, text);
+        }
+        let head = commit(&self.origin, "change");
+        git(&self.origin, &["switch", "-q", "main"]);
+        head
+    }
+
+    /// A change that pins `rev` and has the case for `version`.
+    fn raise(&self, rev: &str, version: &str) -> String {
+        let recipe = recipe(&pin("compiler", COMPILER, rev));
+        self.change(&[("recipe.toml", &recipe), ("cases/needs", version)])
+    }
+
+    fn asked(&self, purpose: &str, id: &str, head: &str) -> Value {
+        let key = format!("{LINUX}={STD}=12");
+        if purpose == "gate" {
+            let base = git(&self.origin, &["rev-parse", "main"]);
+            git(&self.origin, &["switch", "-qC", "merged", "main"]);
+            let merge = ["merge", "-q", "--no-ff", "-m", "gate", head];
+            git(&self.origin, &merge);
+            let merged = git(&self.origin, &["rev-parse", "HEAD"]);
+            git(&self.origin, &["switch", "-q", "main"]);
+            self.site.give(&self.origin, STD, &key, &merged);
+            return json!({"request":gate(STD, id, head, &base).to_json()});
+        }
+        self.site.give(&self.origin, STD, &key, head);
+        let mut b = ask(STD, id, head);
+        b["purpose"] = purpose.into();
+        json!({"request":{"body":b}})
+    }
+
+    async fn build(&self, purpose: &str, id: &str, head: &str) -> Value {
+        self.site.build(self.asked(purpose, id, head)).await
+    }
+
+    /// What a build of it would run, without the run.
+    fn prepare(&self, purpose: &str, head: &str) -> Prepared {
+        let worker = &self.site.worker;
+        let asked = self.asked(purpose, FIRST, head);
+        let row = worker.initial(self.site.h.as_ref(), FIRST, asked);
+        let job = worker.lane.prepare(&row, &[], &Default::default());
+        assert!(worker.lane.free_owned(FIRST).unwrap());
+        job.unwrap()
+    }
+
+    fn log(&self, row: &Value) -> Option<String> {
+        let id = field(row, "id").unwrap();
+        let dir = self.site.worker.lane.log_dir(id).unwrap();
+        fs::read_to_string(dir.join(crate::lane::pins::LOG)).ok()
+    }
+}
+
+#[tokio::test]
+async fn a_raised_pin_is_built_with_the_case_that_needs_it() {
+    let repo = Pins::new().await;
+    let head = repo.raise(&repo.new, "new\n");
+    let row = repo.build("gate", FIRST, &head).await;
+    assert_eq!(row["status"], "pass", "{row}");
+    let (old, new) = (&repo.old, &repo.new);
+    assert_eq!(
+        repo.log(&row).unwrap(),
+        format!("compiler ({COMPILER}): main has {old}, this build uses {new}\n")
+    );
+    // The step has the name of the other log, and keeps its own.
+    let dir = repo.site.worker.lane.log_dir(FIRST).unwrap();
+    assert_eq!(fs::read_to_string(dir.join("pins.log")).unwrap(), "built\n");
+    // The record names the recipe that ran, which is the one that lands.
+    let landed = recipe(&pin("compiler", COMPILER, new));
+    let landed = crate::Recipe::parse(&landed).unwrap();
+    let rev = crate::lane::digest(&serde_json::to_vec(&landed).unwrap());
+    assert_eq!(row["recipe_rev"], rev);
+}
+
+#[tokio::test]
+async fn all_but_the_rev_stays_mains() {
+    let repo = Pins::new().await;
+    let (old, new) = (&repo.old, &repo.new);
+    let main = pin("compiler", COMPILER, old) + &pin("core", CORE, old);
+    write(&repo.origin, "recipe.toml", &recipe(&main));
+    commit(&repo.origin, "two pins");
+    let main = crate::Recipe::parse(&recipe(&main)).unwrap();
+    let source = format!(
+        "[[source]]\nname='date'\nurl='https://archive.example/date.tar'\nsha256='{}'\n",
+        "a".repeat(64)
+    );
+    let raised = pin("compiler", COMPILER, new);
+    let edited = recipe(&(source + &raised + "cargo=true\n" + &pin("more", CORE, new)))
+        .replace("MODE='main'", "MODE='own'")
+        .replace("needs=['git:compiler']", "paths=['none']")
+        .replace(RUN, "true");
+    let elsewhere = recipe(&pin("compiler", CORE, new)).replace("git:compiler", "tool:git");
+    for (own, rev) in [(edited, new), (elsewhere, old)] {
+        let head = repo.change(&[("recipe.toml", &own)]);
+        for purpose in ["gate", "ready"] {
+            let job = repo.prepare(purpose, &head);
+            let mut want = main.clone();
+            want.git_dependencies[0].rev = rev.clone();
+            assert_eq!(job.recipe.git_dependencies, want.git_dependencies);
+            assert_eq!(
+                (&job.recipe.env, &job.recipe.sources),
+                (&want.env, &want.sources)
+            );
+            let [step] = &job.recipe.steps[..] else {
+                panic!("{:?}", job.recipe.steps);
+            };
+            let landed = &want.steps[0];
+            assert_eq!(
+                (&step.run, &step.needs, &step.paths),
+                (&landed.run, &landed.needs, &landed.paths)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_proof_needs_a_pin_that_has_landed_and_an_iteration_does_not() {
+    let repo = Pins::new().await;
+    let head = repo.raise(&repo.side, "side\n");
+    let why = format!(
+        "Git dependency compiler: {} is not in the history of main of {COMPILER}",
+        repo.side
+    );
+    for (purpose, id) in [("gate", FIRST), ("ready", SECOND)] {
+        let row = repo.build(purpose, id, &head).await;
+        assert_eq!(row["status"], "not-run", "{row}");
+        assert_eq!(row["reason"], why);
+        assert!(row["taking_tree"].is_null());
+    }
+    let row = repo.build("iterate", THIRD, &head).await;
+    assert_eq!(row["status"], "pass", "{row}");
+    assert!(
+        repo.log(&row)
+            .unwrap()
+            .ends_with(&format!("{}\n", repo.side))
+    );
+}
+
+#[tokio::test]
+async fn a_failed_fetch_is_not_told_as_a_pin_that_has_not_landed() {
+    let repo = Pins::new().await;
+    let head = repo.raise(&repo.new, "new\n");
+    let compiler = repo.place.path().join(COMPILER);
+    fs::rename(&compiler, repo.place.path().join("away")).unwrap();
+    let row = repo.build("gate", FIRST, &head).await;
+    assert_eq!(row["status"], "not-run", "{row}");
+    let why = format!("Git dependency compiler: cannot fetch main of {COMPILER}");
+    assert_eq!(row["reason"], why);
+}
+
+/// The other repository hangs: Git waits for its HEAD, which nobody writes.
+#[tokio::test]
+async fn a_cancel_ends_the_fetch_of_a_pinned_repository() {
+    let repo = Pins::new().await;
+    let dir = |name: &str| {
+        let dir = repo.place.path().canonicalize().unwrap().join(name);
+        fs::create_dir(&dir).unwrap();
+        dir
+    };
+    let (mirror, hung) = (dir("mirror"), dir("hung"));
+    git(&mirror, &["init", "-q", "--bare"]);
+    for name in ["objects", "refs"] {
+        fs::create_dir(hung.join(name)).unwrap();
+    }
+    let head = hung.join("HEAD");
+    let made = std::process::Command::new("mkfifo").arg(&head).status();
+    assert!(made.unwrap().success());
+    let refspec = "+refs/heads/main:refs/heads/main";
+    let args = ["fetch", "--quiet", "--", hung.to_str().unwrap(), refspec];
+    let exec = repo.site.worker.lane.exec.clone();
+    let cancel = Cancel::default();
+    let open = || fs::File::options().read(true).write(true).open(&head);
+    let fetched = std::thread::scope(|s| {
+        let fetch = s.spawn(|| {
+            let fetched = exec.git_until(mirror.to_str().unwrap(), &args, &cancel);
+            // A fetch that never read it must not leave the test waiting.
+            (fetched, open())
+        });
+        // Opens once Git reads it.
+        let write = fs::File::options().write(true).open(&head).unwrap();
+        cancel.cancel();
+        // Only now can a fetch that nobody ended go on, and say that this is no repository.
+        drop(write);
+        fetch.join().unwrap().0
+    });
+    let stopped = crate::exec::HostError::Failed("Git stopped".into());
+    assert_eq!(fetched.err(), Some(stopped));
+}
+
+#[tokio::test]
+async fn a_branch_from_before_a_raise_is_gated_with_mains_pin() {
+    let repo = Pins::new().await;
+    let head = repo.change(&[("README.md", "change\n")]);
+    let raised = recipe(&pin("compiler", COMPILER, &repo.new));
+    write(&repo.origin, "recipe.toml", &raised);
+    write(&repo.origin, "cases/needs", "new\n");
+    commit(&repo.origin, "raise");
+    let row = repo.build("gate", FIRST, &head).await;
+    assert_eq!(row["status"], "pass", "{row}");
+    assert_eq!(repo.log(&row), None);
+    // Ready builds the head alone, whose older pin main of the compiler still holds.
+    let row = repo.build("ready", SECOND, &head).await;
+    assert_eq!(row["status"], "pass", "{row}");
+    assert!(
+        repo.log(&row)
+            .unwrap()
+            .ends_with(&format!("{}\n", repo.old))
+    );
+    // A change can also take the raise back.
+    let head = repo.raise(&repo.old, "old\n");
+    let row = repo.build("gate", THIRD, &head).await;
+    assert_eq!(row["status"], "pass", "{row}");
+}

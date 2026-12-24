@@ -688,6 +688,67 @@ async fn a_damaged_copy_never_replaces_an_intact_journal() {
 }
 
 #[tokio::test]
+async fn an_intact_record_of_another_request_is_never_the_answer() {
+    let task = "doc.state.task.hgl-ai.2399";
+    let thread = "doc.state.thread.demo.99";
+    for key in [task, thread] {
+        for takeover in [false, true] {
+            for record in ["rebuild", "rebuild-copy"] {
+                let (_, c) = context();
+                let p = Projector::default();
+                apply(&p, &c, labelled(2399), 1).await;
+                stray_thread(&c).await;
+                put(&c, key, json!({"damaged":1})).await;
+                let other = rebuild(&p, &c, key, "other").await;
+                put(&c, key, json!({"damaged":"again"})).await;
+                let change = rebuild(&p, &c, key, "once").await;
+                assert_ne!(other.before, change.before);
+                if takeover {
+                    apply(&Projector::default(), &c, labelled(2400), 2).await;
+                }
+                let misplaced = get(&c, &format!("{record}.other")).await;
+                put(&c, &format!("doc.state.{record}.once"), misplaced).await;
+                put(&c, key, json!({"damaged":"later"})).await;
+                // The second finds the record that the first has mended.
+                for _ in 0..2 {
+                    let again = rebuild(&Projector::default(), &c, key, "once").await;
+                    assert_eq!(again, change, "{key} {record} {takeover}");
+                }
+                assert_eq!(parts(&c, key).await[key]["damaged"], "later");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_result_of_another_key_in_the_copys_place_does_not_hold_a_rebuild_in_parts() {
+    let (bus, c) = context();
+    let (first, second) = (Projector::default(), Projector::default());
+    apply(&first, &c, labelled(2399), 1).await;
+    let (task, _) = stray_task(&c).await;
+    let key = stray_thread(&c).await;
+    rebuild(&first, &c, task, "other").await;
+    let foreign = get(&c, "rebuild-copy.other").await;
+    let wrote = bus.gate(&format!("wrote:{key}.3"));
+    let (change, late) = tokio::join!(rebuild(&first, &c, key, "once"), async {
+        wrote.reached().await;
+        put(&c, "doc.state.rebuild-copy.once", foreign).await;
+        // It finds the unfinished journal, and finishes.
+        let late = rebuild(&second, &c, key, "once").await;
+        wrote.open();
+        late
+    });
+    assert_eq!(late, change);
+    assert_eq!(get(&c, "rebuild-copy.once").await["change"], json!(change));
+    assert!(
+        parts(&c, key)
+            .await
+            .values()
+            .all(|v| v["withdrawn"] == true)
+    );
+}
+
+#[tokio::test]
 async fn a_late_attempt_in_parts_leaves_the_copy_of_the_result() {
     let (bus, c) = context();
     let (first, second) = (Projector::default(), Projector::default());

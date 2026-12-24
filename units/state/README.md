@@ -317,9 +317,10 @@ also a refusal, is in `doc.state.rebuild-copy.<request>` before the kit has it a
 before the writer's copy goes. A rebuild of a thread or a timeline writes that
 document before its first part too. A copy of a result is never replaced. A
 redelivery takes a lost or damaged journal from it. The journal and both copies
-have a digest, `sum`, that tells a damaged one. With no copy, as from an
-earlier build, a request that the writer names is refused as of unknown outcome and
-never acts again. Only the loss of both records lets the same ID start afresh.
+have a digest, `sum`, of the record and its request's ID. It tells a damaged one,
+and one of another request. With no copy, as from an earlier build, a request that
+the writer names is refused as of unknown outcome and never acts again. Only the
+loss of both records lets the same ID start afresh.
 
 ### Ways past a stall
 
