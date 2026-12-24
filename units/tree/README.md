@@ -26,6 +26,17 @@ Test and debug copies use a pushed commit or replay a gate with
 commits against Git and requires the replay base to be on the forge's
 `main`. It has no hub identity and stores no build records.
 
+Git keeps one stash for all worktrees of a clone, so one task could take the
+entry of another. `make` and `copy` put a `reference-transaction` hook in the
+shared clone. It refuses `git stash` in every task tree, before Git touches an
+edit (hgl-ai#3136). An autostash that Git cannot apply again gets a ref of its
+own, `refs/hgl-ai/stash/<commit>`, and is in no stash list. Git prints the
+commit, and `git stash apply COMMIT` takes it. The next `make` or `copy` that
+fetches the clone also sets aside the entries from before the hook, and those
+of a Git without hooks, as **roles** runs it. Nothing deletes these refs. A
+`core.hooksPath` in Git's configuration switches the hook off. A submodule's
+stash is its tree's own.
+
 After each checkout `make` and `copy` put every submodule, nested ones too, at
 its commit (#4597). The address is the one in `.gitmodules`. A login's Git
 configuration can rewrite it (`url.<base>.insteadOf`). A failed fetch is the
@@ -76,6 +87,16 @@ A Git bundle beside a patch holds unpublished commits. A patch names a
 separate staged patch if the index has different edits. Gate copies are
 disposable. Renaming the whole place commits removal. A retry finishes
 Git cleanup and leaves a mark for the task.
+
+Files directly in the place, or directly in a task, test or debug tree beside
+`src`, are in no Git. A removal copies them to `salvage/files-<task>-*` unless
+the task's work landed, that is, `main` on the forge has its head as a merged
+commit. Without an answer from the forge they are copied. The result's `kept`
+has the directory `dir`, the copied `files`, and those `left`: a file over
+10 MiB or past 50 MiB for the place, a link, or one that cannot be read. `kept`
+is absent if there was no such file or the work landed. Everything else outside
+Git is lost with the place: files that are `left`, `tmp`, `build`, other
+directories and the gate tree. The removal of a legacy tree copies none.
 
 The mark refuses `make` and `copy` for that task from then on. It keeps the
 life of the task that ended: `life` in the request, the place in EVT at which

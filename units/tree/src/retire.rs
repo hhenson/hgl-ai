@@ -37,6 +37,13 @@ impl Trees {
         }
         let _guard = self.lock_clone(&p.repo)?;
         let clone = self.layout.clone_dir(&p.repo)?;
+        // A gate tree is scratch: what it holds is never saved.
+        let kept_of: Vec<_> = trees
+            .iter()
+            .filter(|tree| tree.suffix != Some("gate"))
+            .map(|tree| tree.dir.clone())
+            .collect();
+        let mut work = None;
         let mut tips = None;
         let mut branch = None;
         let mut local = None;
@@ -83,6 +90,11 @@ impl Trees {
             let head = self
                 .head_and_state(&src)
                 .map_err(TreeError::BranchBlocked)?;
+            if tree.suffix.is_none()
+                && let Some(file) = &file
+            {
+                work = tip.clone().or(file.head.clone()).or(Some(head.clone()));
+            }
             // The proof covers exactly HEAD. A detached checkout can also
             // own a different local branch tip, which still needs live proof.
             let kept = !salvage && recorded && tree.kept_head(&head);
@@ -151,15 +163,23 @@ impl Trees {
             ));
         }
         let saved = self.salvage_path(patches)?;
+        let kept = if p.task.is_some() {
+            self.keep_evidence(&p, &kept_of, &clone, work.as_deref())?
+        } else {
+            None
+        };
         let life = if p.task.is_some() {
             p.life()?
         } else {
             Default::default()
         };
         let branch = branch.or(life.branch);
-        let receipt = json!({"key":key,"dir":p.root,"branch":branch,"local_branch":local,
+        let mut receipt = json!({"key":key,"dir":p.root,"branch":branch,"local_branch":local,
             "freed_bytes":dir_size(&p.root),"trees":copies,"salvage":saved,
             "deregistered":false,"marked":p.task.is_some()});
+        if let Some(kept) = kept {
+            receipt["kept"] = kept;
+        }
         // A task's journal moves with the whole place so its permanent mark
         // cannot precede the rename. Main has no tombstone and its root is
         // the checkout itself, which must stay retryable until the rename.

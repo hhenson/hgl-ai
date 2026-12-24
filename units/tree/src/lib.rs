@@ -2,6 +2,7 @@
 mod checkout;
 pub mod command;
 mod confined;
+mod evidence;
 mod lock;
 mod model;
 mod place;
@@ -17,6 +18,7 @@ pub mod layout;
 mod remove;
 mod restore;
 pub mod slug;
+mod stash;
 mod submodule;
 
 use std::collections::{BTreeMap, HashSet};
@@ -1764,6 +1766,7 @@ impl Trees {
         } else {
             self.git.run(&clone, ["remote", "add", "origin", &url])?;
         }
+        self.guard_stash(&clone)?;
         // No `--prune`: a merged branch deleted upstream keeps its tracking ref, so its
         // pushed commits do not look unpushed at removal.
         self.git.run(&clone, ["fetch", "--quiet", "origin"])?;
