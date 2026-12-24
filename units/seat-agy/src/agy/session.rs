@@ -3,6 +3,7 @@
 mod transaction;
 
 use super::{auth, kept};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use hgl_ai_kit::adaptor::{
     binding::{Binding, model_ok},
     login::{self, private_dir},
@@ -18,6 +19,7 @@ use std::{
         unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
+    time::Duration,
 };
 pub const TAG: &str = "hgl-session.json";
 /// What turns saved and could not clear from the forgotten record: an empty
@@ -956,10 +958,172 @@ struct Message {
     content: String,
 }
 
+/// Where the transcripts of ended tasks are, each in `<binding's directory>.<its end>`.
+fn ended_dir(login: &Path) -> io::Result<PathBuf> {
+    local(login, Path::new("sessions/.ended"))
+}
+
+/// The end of a task in a directory's name, in UTC: `20261223T153856123Z`.
+const ENDED: &str = "%Y%m%dT%H%M%S%3fZ";
+
+/// Held while a transcript moves in and while old ones are deleted, so that a time of
+/// `0d` takes none from under its move. No binding's key begins with a dot.
+fn lock_ended(login: &Path) -> io::Result<Lock> {
+    let file = local(login, Path::new("sessions/.locks/.ended"))?;
+    private_dir(file.parent().unwrap())?;
+    Lock::wait(open_lock(&file)?)
+}
+
+/// Make the directory for what ended `now`, which no earlier transcript has: a second
+/// one of the same millisecond is `<binding>.again-2.<end>`, with the same time to go.
+fn new_ended(login: &Path, binding: &str, now: DateTime<Utc>) -> io::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let ended = ended_dir(login)?;
+    private_dir(&ended)?;
+    let end = now.format(ENDED);
+    let mut to = ended.join(format!("{binding}.{end}"));
+    let mut n = 1;
+    loop {
+        match fs::DirBuilder::new().mode(0o700).create(&to) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                n += 1;
+                to = ended.join(format!("{binding}.again-{n}.{end}"));
+            }
+            made => return made.map(|()| to),
+        }
+    }
+}
+
+/// Give the owner all permissions on `name` in `at`, and never on what a link there
+/// leads to. rustix has no such chmod for Linux; libc's works there and on macOS.
+fn open_up_at(at: &OwnedFd, name: &std::ffi::OsStr) -> io::Result<()> {
+    use std::os::{fd::AsRawFd as _, unix::ffi::OsStrExt as _};
+    let name = std::ffi::CString::new(name.as_bytes())?;
+    // SAFETY: the descriptor is open and the name is a valid C string.
+    let done = unsafe {
+        libc::fchmodat(
+            at.as_raw_fd(),
+            name.as_ptr(),
+            0o700,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if done == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// The held binding's conversations, opened without following a link, and with the
+/// permissions that a turn took from the owner. `None`: a turn left no directory there.
+fn open_conversations(dir: &Held) -> io::Result<Option<OwnedFd>> {
+    use rustix::{
+        fs::{Mode, fchmod, openat},
+        io::Errno,
+    };
+    let mut at = dir.lock.0.as_fd().try_clone_to_owned()?;
+    for name in Path::new(CONVERSATIONS) {
+        let open = || openat(&at, name, DIR, Mode::empty());
+        let opened = match open() {
+            // The second open tells what is there if this fails, as on a link.
+            Err(Errno::ACCESS) => {
+                if let Err(e) = open_up_at(&at, name) {
+                    tracing::warn!("the permissions of the conversations: {e}");
+                }
+                open()
+            }
+            opened => opened,
+        };
+        let next = match opened {
+            Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => return Ok(None),
+            opened => opened?,
+        };
+        fchmod(&next, Mode::RWXU)?;
+        at = next;
+    }
+    Ok(Some(at))
+}
+
+/// Move the conversations out of the held binding, before that goes, and nothing else:
+/// it is the turn's whole home. A link among them could lead a reader to a file that it
+/// must not see, and a second name can be that of a sign-in.
+fn keep(login: &Path, dir: &Held, now: DateTime<Utc>) -> io::Result<()> {
+    use rustix::fs::{AtFlags, Dir, FileType, renameat, statat};
+    let Some(from) = open_conversations(dir)? else {
+        return Ok(());
+    };
+    let mut files = Vec::new();
+    for entry in Dir::read_from(&from)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        if !name.strip_suffix(".pb").is_some_and(id_ok) {
+            continue;
+        }
+        let stat = statat(&from, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        // Counted before any moves: removing one of two names leaves the other single.
+        if FileType::from_raw_mode(stat.st_mode as _) == FileType::RegularFile && stat.st_nlink == 1
+        {
+            files.push(name.to_owned());
+        }
+    }
+    if files.is_empty() {
+        return Ok(());
+    }
+    // The binding's directory name, which also tells keys apart that differ in case.
+    let name = dir.file_name().unwrap().to_string_lossy();
+    let _lock = lock_ended(login)?;
+    let to = new_ended(login, &name, now)?;
+    for name in files {
+        let kept = to.join(&name);
+        renameat(&from, &name, rustix::fs::CWD, &kept)?;
+        // No turn reaches it here, so what it is now stays so.
+        let meta = kept.symlink_metadata()?;
+        if meta.is_file() && meta.nlink() == 1 {
+            fs::set_permissions(&kept, fs::Permissions::from_mode(0o600))?;
+        } else {
+            transaction::remove(&kept)?;
+        }
+    }
+    // Only an empty one goes.
+    let _ = fs::remove_dir(&to);
+    Ok(())
+}
+
+/// Delete the transcripts of the tasks that ended `keep` or longer before `now`. One that
+/// cannot be deleted holds up no other.
+pub fn expire(login: &Path, keep: Duration, now: DateTime<Utc>) -> io::Result<()> {
+    let entries = match fs::read_dir(ended_dir(login)?) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    let _lock = lock_ended(login)?;
+    let mut failed = Ok(());
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let ended = name
+            .to_str()
+            .and_then(|n| NaiveDateTime::parse_from_str(n.rsplit('.').next()?, ENDED).ok());
+        // An end in the future has no age.
+        let age = ended.and_then(|e| (now - e.and_utc()).to_std().ok());
+        if age.is_some_and(|age| age >= keep) {
+            match transaction::remove(&entry.path()) {
+                // Another command deleted it before this one had the lock.
+                Err(e) if e.kind() != io::ErrorKind::NotFound => failed = Err(e),
+                _ => {}
+            }
+        }
+    }
+    failed
+}
+
 /// Remove the binding's copy: its directory, and nothing of another binding. The names
-/// it held are noted, so that a forgotten session is not continued. `false`: there was
-/// nothing to forget.
-pub fn forget(login: &Path, b: &Binding) -> std::io::Result<bool> {
+/// it held are noted, so that a forgotten session is not continued, and its conversations
+/// are kept until [`expire`] deletes them. `false`: there was nothing to forget.
+pub fn forget(login: &Path, b: &Binding, now: DateTime<Utc>) -> std::io::Result<bool> {
     let Some(dir) = hold(login, b)? else {
         return Ok(false);
     };
@@ -981,6 +1145,7 @@ pub fn forget(login: &Path, b: &Binding) -> std::io::Result<bool> {
             .open(&mark)?;
         writeln!(f, "{}\n{}", tag.name, tag.id)?;
     }
+    keep(login, &dir, now)?;
     transaction::remove(&dir)?;
     Ok(true)
 }
@@ -989,6 +1154,168 @@ pub fn forget(login: &Path, b: &Binding) -> std::io::Result<bool> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// `s` seconds after the day that these tests play in began.
+    fn at(s: i64) -> DateTime<Utc> {
+        let day = DateTime::parse_from_rfc3339("2026-12-23T00:00:00Z").unwrap();
+        day.with_timezone(&Utc) + chrono::Duration::seconds(s)
+    }
+
+    fn forget(login: &Path, b: &Binding) -> io::Result<bool> {
+        super::forget(login, b, at(0))
+    }
+
+    /// The directories of the kept transcripts, by name.
+    fn ended(login: &Path) -> Vec<PathBuf> {
+        let dirs = ended_dir(login).unwrap().read_dir();
+        let mut dirs: Vec<_> = dirs
+            .into_iter()
+            .flatten()
+            .map(|e| e.unwrap().path())
+            .collect();
+        dirs.sort();
+        dirs
+    }
+
+    /// #4655, on a played clock: read until its time is up, and gone after it.
+    #[test]
+    fn a_forgotten_transcript_is_kept_for_its_time_and_not_continued() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let days = |n: u64| Duration::from_secs(n * 86_400);
+        let b = worker();
+        import_as(login, b"C1\nfirst").unwrap();
+        let dir = directory(login, &b).unwrap();
+        // Nothing else of the turn's home is kept, whatever name it has.
+        let secret = login.join("secret");
+        fs::write(&secret, "secret").unwrap();
+        fs::write(dir.join(auth::NATIVE).join(auth::UNIFIED), "a sign-in").unwrap();
+        let conversations = dir.join(CONVERSATIONS);
+        fs::write(conversations.join(auth::UNIFIED), "a sign-in").unwrap();
+        fs::write(conversations.join("cache.bin"), "cache").unwrap();
+        fs::create_dir(conversations.join("D1.pb")).unwrap();
+        std::os::unix::fs::symlink(&secret, conversations.join("L1.pb")).unwrap();
+        fs::hard_link(&secret, conversations.join("H1.pb")).unwrap();
+        // Two names of one file, both here.
+        fs::write(conversations.join("T1.pb"), "twice").unwrap();
+        fs::hard_link(conversations.join("T1.pb"), conversations.join("T2.pb")).unwrap();
+        // An earlier conversation of the task is one too.
+        let earlier = conversations.join("C0.pb");
+        fs::write(&earlier, "earlier").unwrap();
+        fs::set_permissions(&earlier, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(forget(login, &b).unwrap());
+        assert!(!dir.exists());
+        let first = ended(login);
+        let name = first[0].file_name().unwrap().to_str().unwrap();
+        assert_eq!(name, "worker.impl.demo.12.1.20261223T000000000Z");
+        assert_eq!(first[0].read_dir().unwrap().count(), 2);
+        assert_eq!(fs::read(first[0].join("C1.pb")).unwrap(), b"first");
+        assert_eq!(fs::read(first[0].join("C0.pb")).unwrap(), b"earlier");
+        assert_eq!(fs::read(&secret).unwrap(), b"secret");
+        let again = resume(login, &b, "C1", "model").err().unwrap();
+        assert_eq!(again.code, Some("forgotten"));
+
+        // The binding again, ended a day later: a transcript of its own.
+        import_as(login, b"C1\nsecond").unwrap();
+        assert!(super::forget(login, &b, at(86_400)).unwrap());
+        // One that no session ran in leaves none.
+        drop(prepare(login, &b).unwrap());
+        assert!(super::forget(login, &b, at(90_000)).unwrap());
+        assert_eq!(ended(login).len(), 2);
+
+        let end = 14 * 86_400;
+        expire(login, days(14), at(end - 1)).unwrap();
+        assert_eq!(ended(login).len(), 2);
+        expire(login, days(14), at(end)).unwrap();
+        let left = ended(login);
+        assert_eq!(left.len(), 1);
+        assert_eq!(fs::read(left[0].join("C1.pb")).unwrap(), b"second");
+        // A longer time holds for what is there already, and so does a shorter one.
+        expire(login, days(30), at(end + 86_400)).unwrap();
+        assert_eq!(ended(login).len(), 1);
+        expire(login, days(14), at(end + 86_400)).unwrap();
+        assert!(ended(login).is_empty());
+    }
+
+    /// A second end in the same millisecond replaces no transcript.
+    #[test]
+    fn ends_at_one_time_keep_a_transcript_each() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        for text in ["C1\nfirst", "C1\nsecond", "C1\nthird"] {
+            import_as(login, text.as_bytes()).unwrap();
+            assert!(forget(login, &worker()).unwrap());
+        }
+        let mut kept: Vec<_> = ended(login)
+            .iter()
+            .map(|dir| fs::read_to_string(dir.join("C1.pb")).unwrap())
+            .collect();
+        kept.sort();
+        assert_eq!(kept, ["first", "second", "third"]);
+        // All have the same time to go.
+        let time = Duration::from_secs(60);
+        expire(login, time, at(59)).unwrap();
+        assert_eq!(ended(login).len(), 3);
+        expire(login, time, at(60)).unwrap();
+        assert!(ended(login).is_empty());
+    }
+
+    /// With a time of `0d`, a command that deletes never fails a forget.
+    #[test]
+    fn deleting_waits_for_a_transcript_that_moves_in() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for _ in 0..200 {
+                    expire(login, Duration::ZERO, at(60)).unwrap();
+                }
+            });
+            for _ in 0..50 {
+                import_as(login, b"C1\ndata").unwrap();
+                assert!(forget(login, &worker()).unwrap());
+            }
+        });
+        expire(login, Duration::ZERO, at(60)).unwrap();
+        assert!(ended(login).is_empty());
+    }
+
+    /// The repair of a directory's permissions stops at a link in its place.
+    #[test]
+    fn permissions_are_given_back_to_a_directory_and_not_through_a_link() {
+        let root = tempfile::tempdir().unwrap();
+        let at = OwnedFd::from(fs::File::open(root.path()).unwrap());
+        let mode = |name: &str| root.path().join(name).metadata().unwrap().mode() & 0o777;
+        for name in ["taken", "outside"] {
+            let dir = root.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        std::os::unix::fs::symlink("outside", root.path().join("link")).unwrap();
+        open_up_at(&at, "taken".as_ref()).unwrap();
+        // An error on Linux; on macOS the link's own permissions change.
+        let _ = open_up_at(&at, "link".as_ref());
+        assert_eq!((mode("taken"), mode("outside")), (0o700, 0o500));
+    }
+
+    /// A turn can put a link in the place of any parent of its conversations.
+    #[test]
+    fn a_redirected_conversation_directory_leaves_no_transcript() {
+        for parent in [".gemini", ".gemini/antigravity-cli", CONVERSATIONS] {
+            let root = tempfile::tempdir().unwrap();
+            let login = root.path();
+            import_as(login, b"C1\ndata").unwrap();
+            let dir = directory(login, &worker()).unwrap();
+            let outside = login.join("outside");
+            fs::rename(dir.join(parent), &outside).unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join(parent)).unwrap();
+            assert!(forget(login, &worker()).unwrap(), "{parent}");
+            assert!(!dir.exists() && ended(login).is_empty(), "{parent}");
+            let rest = Path::new(CONVERSATIONS).strip_prefix(parent).unwrap();
+            let file = outside.join(rest).join("C1.pb");
+            assert_eq!(fs::read(file).unwrap(), b"data", "{parent}");
+        }
+    }
 
     #[test]
     fn failure_after_both_replacements_restores_the_prior_files() {
@@ -1169,6 +1496,14 @@ mod tests {
                 if forgets {
                     assert!(forget(login, &worker()).expect(name), "{name}");
                     assert!(!dir.exists(), "{name}");
+                    // What else a turn left does not cost the transcript.
+                    let found = ended(login);
+                    if ["conversation is a link", "conversation is a directory"].contains(&name) {
+                        assert!(found.is_empty(), "{name}");
+                    } else {
+                        let text = fs::read(found[0].join("C1.pb")).expect(name);
+                        assert_eq!(text, b"original", "{name}");
+                    }
                 } else {
                     import_as(login, b"C1\nnew").expect(name);
                     let out = login.join("bundle");

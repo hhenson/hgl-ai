@@ -77,16 +77,13 @@ struct Landed {
     /// When the lander said so. None: the document is from before #3716.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     at: Option<Time>,
-    /// Until it is settled. None also in a document from before #4307.
+    /// Until it is settled. None also in a document from before #4307. The comment on an
+    /// override is made from it: a second copy of the reason can exceed a document's limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     given: Option<Given>,
     /// A skip settled it, so an unskip still has to close what it names.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     skipped: bool,
-    /// What the comment says of an override, masked. None: it landed by no override, or
-    /// this is settled by no skip, and the forge has it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    set_aside: Option<String>,
 }
 
 impl Landed {
@@ -101,6 +98,12 @@ impl Landed {
     /// In the comment, so that a repeat finds it.
     fn marker(&self) -> String {
         format!("<!-- forge-landed-{} -->", self.merge)
+    }
+
+    /// The lander's record of the override by which it landed.
+    fn by_override(&self) -> Option<&Value> {
+        let body = &self.given.as_ref()?.message["body"];
+        (body["mark"] == "override").then(|| &body["override"])
     }
 }
 
@@ -131,7 +134,6 @@ fn landed(msg: &Message) -> Result<Landed, Handled> {
             message: msg.to_json(),
         }),
         skipped: false,
-        set_aside: (msg.body["mark"] == "override").then(|| set_aside(&msg.body["override"])),
     })
 }
 
@@ -321,7 +323,11 @@ async fn unskip(ingress: &Ingress, hub: &dyn Hub, given: Landed) -> Handled {
     // Without a document the kit skipped it before it was saved.
     let (mut landed, revision) = match doc {
         Some(doc) => match serde_json::from_value::<Landed>(doc.value) {
-            Ok(landed) => (landed, Some(doc.revision)),
+            Ok(mut landed) => {
+                // The skip took it out of the document.
+                landed.given = given.given;
+                (landed, Some(doc.revision))
+            }
             Err(_) => return Handled::Stuck("its document is not readable".into()),
         },
         None => (given, None),
@@ -334,7 +340,6 @@ async fn unskip(ingress: &Ingress, hub: &dyn Hub, given: Landed) -> Handled {
         Err(why) => return Handled::Stuck(why),
     }
     (landed.settled, landed.skipped, landed.given) = (true, false, None);
-    landed.set_aside = None;
     let saved = match revision {
         Some(revision) => hub.doc_update(&key, json!(landed), revision).await,
         None => hub.doc_create(&key, json!(landed)).await,
@@ -504,10 +509,6 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
     }
     landed.settled = true;
     landed.given = None;
-    // An unskip still has to say it.
-    if !landed.skipped {
-        landed.set_aside = None;
-    }
     // The document is written anew now, so keep the time that it had.
     landed.at = landed.at.or(Some(doc.created));
     match hub.doc_update(key, json!(landed), doc.revision).await {
@@ -594,7 +595,7 @@ async fn close(
     }
     let head = sha_at(&pull, "/head/sha").ok_or(PULL)?;
     // One that the forge shows as merged has the commit already, but no mark of an override.
-    if !pull["merged"].as_bool().ok_or(PULL)? || landed.set_aside.is_some() {
+    if !pull["merged"].as_bool().ok_or(PULL)? || landed.by_override().is_some() {
         comment(repo, &api, writer, main, landed, head, held.as_deref_mut()).await?;
     }
     if is_open(&pull).ok_or(PULL)? {
@@ -644,8 +645,9 @@ async fn comment(
     if live != head {
         text += &format!(" The branch has moved since: {live} has not landed.");
     }
-    if let Some(set_aside) = &landed.set_aside {
-        text += &format!("\n\n**Landed by an override**, not by the landing rules.\n\n{set_aside}");
+    if let Some(record) = landed.by_override() {
+        let said = set_aside(record);
+        text += &format!("\n\n**Landed by an override**, not by the landing rules.\n\n{said}");
     }
     comment_once(repo, api, writer, landed.pr, &text, &landed.marker(), held).await
 }
