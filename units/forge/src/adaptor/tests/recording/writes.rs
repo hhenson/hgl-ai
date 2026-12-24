@@ -912,6 +912,25 @@ async fn secrets_and_private_paths_are_masked() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_key_that_reads_as_the_marker_of_another_is_a_write_of_its_own() {
+    let secret = "ghp_abcdefghijklmnop0123";
+    let named = format!("sha256:{}", crate::fact::digest(&secret));
+    for keys in [[secret, named.as_str()], [named.as_str(), secret]] {
+        let rig = Rig::new();
+        for (n, key) in keys.into_iter().enumerate() {
+            let value = rig.done(&format!("a{n}"), "operator", &comment(key, 12));
+            assert_eq!(value["outcome"], "posted");
+            assert_eq!(rig.writes().len(), n + 1, "{key}");
+        }
+        // The key that was masked keeps the marker that it had.
+        let line = format!("<!-- hgl-ai-key:{named} -->");
+        let own = |row: &&Value| row["body"].as_str().unwrap().contains(&line);
+        let found = rig.board(|b| b.comments[&12].iter().filter(own).count());
+        assert_eq!(found, 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn labels_that_are_not_there_or_are_ambiguous_are_refused_and_not_guessed_at() {
     let rig = Rig::new();
     rig.board(|b| b.labels.push((50, "Codex".into())));

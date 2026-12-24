@@ -6,7 +6,9 @@ use super::{
 };
 use crate::fact::{Event, ForgeFact, digest, timestamp};
 use axum::http::StatusCode;
-use hgl_ai_kit::{About, Draft, Hub, Message, Place, Revision, hub::nats::MAX_MESSAGE_BYTES};
+use hgl_ai_kit::{
+    About, Draft, Hub, Message, Place, Revision, hub::EVENTS, hub::nats::MAX_MESSAGE_BYTES,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -364,6 +366,55 @@ pub(super) async fn superseded(
             .await
             .map_err(|_| UNAVAILABLE)?
             .is_some())
+}
+
+// Whether this is an edit that a read assumes of a comment whose two times are
+// equal, and no published text differs from it. After a published edit the
+// cursor decides. Before one, the text is compared with the creation's event.
+// Once EVT no longer holds that event, nothing shows an edit.
+async fn unedited(
+    hub: &dyn Hub,
+    repo: &ForgejoForge,
+    event: &Event,
+    payload: &Value,
+) -> Outcome<bool> {
+    let ForgeFact::CommentEdited {
+        number, comment, ..
+    } = event.forge
+    else {
+        return Ok(false);
+    };
+    let Some(row) = &event.comment else {
+        return Ok(false);
+    };
+    let at = |field: &str| row[field].as_str().and_then(timestamp);
+    if at("created_at") != at("updated_at") {
+        return Ok(false);
+    }
+    let mut made = ForgeFact::CommentCreated { number, comment }
+        .into_event(&event.repo, event.pr, None)
+        .map_err(|_| BAD)?;
+    made.comment = Some(row.clone());
+    let mut made = draft(hub, repo, made, payload, None).await?;
+    let edit = state_key(&made.about, &format!("edit-{comment}"));
+    if hub.doc_get(&edit).await.map_err(lookup_error)?.is_some() {
+        return Ok(false);
+    }
+    // Without a receipt the creation is in this batch, with the text of now.
+    let receipt = hub.doc_get(&made.receipt()).await.map_err(lookup_error)?;
+    let Some(seq) = receipt.and_then(|doc| doc.value.as_u64()) else {
+        return Ok(true);
+    };
+    let place = Place::new(EVENTS, seq);
+    let told = hub.read_at(&place).await.map_err(lookup_error)?;
+    // In a stream that was made again the place can be another event's.
+    let Some(told) = told.filter(|told| told.env.id == made.id) else {
+        return Ok(true);
+    };
+    // Cut as the published one was.
+    made.fit(hub)?;
+    let same = |field: &str| told.body.get(field) == made.body.get(field);
+    Ok(["body", "cut", "wire_cut"].into_iter().all(same))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -971,6 +1022,9 @@ pub(super) async fn publish(
     let mut batch = Vec::new();
     let mut staged = BTreeMap::new();
     for event in events {
+        if unedited(hub, repo, &event, payload).await? {
+            continue;
+        }
         let terminal = matches!(
             event.forge,
             ForgeFact::PullRequestClosed { .. } | ForgeFact::PullRequestMerged { .. }

@@ -1,6 +1,7 @@
 //! What has landed is closed on the forge (#3695).
 use super::skip::{fault::FailReads, stall::Stall};
 use super::*;
+use hgl_ai_kit::hub::nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES};
 use hgl_ai_kit::{Answer, Clock, Running};
 use std::sync::atomic::Ordering;
 use tokio::task::JoinHandle;
@@ -633,13 +634,36 @@ async fn a_landing_by_an_override_is_marked_with_what_did_not_hold() {
         );
         assert_eq!(rig.comments(), [text], "merged {merged}");
         assert_eq!(rig.trouble(), QUIET);
-        // The hub keeps no second copy of what the forge has.
+        // The hub keeps no copy of what the forge has.
         let key = crate::fact::digest(&("demo", 40, MERGE));
         let key = format!("doc.forge.landed.{key}");
         let doc = rig.ingress.hub.doc_get(&key).await.unwrap().unwrap();
         assert_eq!(doc.value["settled"], true);
-        assert!(doc.value.get("set_aside").is_none(), "{}", doc.value);
+        assert!(doc.value.get("given").is_none(), "{}", doc.value);
     }
+}
+
+/// The scripted hub has no limits of size, so the test holds them itself.
+#[tokio::test(start_paused = true)]
+async fn the_longest_reason_of_an_override_fits_in_the_document() {
+    let mut rig = Rig::bound().await;
+    let draft = by_override(|record| record["reason"] = json!("\u{1f600}".repeat(240_000)));
+    let sent = message(&rig.clock, draft.clone()).encode().len();
+    assert!(sent <= MAX_MESSAGE_BYTES, "{sent}");
+    rig.forge(|f| f.write_answers = vec![Some(503)]);
+    assert_eq!(rig.hear(draft).await, Handled::Done);
+    let key = crate::fact::digest(&("demo", 40, MERGE));
+    let key = format!("doc.forge.landed.{key}");
+    let doc = rig.ingress.hub.doc_get(&key).await.unwrap().unwrap();
+    assert_eq!(doc.value["settled"], false);
+    let size = doc.value.to_string().len();
+    // An event of the full size has room too.
+    assert!(size <= sent + MAX_DOC_BYTES - MAX_MESSAGE_BYTES, "{size}");
+    rig.restart().await;
+    let text = rig.comments().pop().unwrap();
+    assert!(text.contains("**Landed by an override**"));
+    assert!(text.contains("Reason:\n\u{1f600}"));
+    assert_eq!(rig.states(), ["closed", "closed"]);
 }
 
 #[tokio::test(start_paused = true)]

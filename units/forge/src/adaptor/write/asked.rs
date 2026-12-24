@@ -261,10 +261,11 @@ impl Asked {
     }
 
     /// v2's marker line, by which a repeat finds the write. The key stands in public
-    /// text, so one that looks like a secret is named by its digest.
+    /// text, so one that looks like a secret is named by its digest. So is one that begins
+    /// as such a name does: as it stands it could be the marker of another key.
     pub fn marker(&self) -> String {
         let key = &self.key;
-        if redact(key) == *key {
+        if redact(key) == *key && !key.starts_with("sha256:") {
             format!("<!-- hgl-ai-key:{key} -->")
         } else {
             format!("<!-- hgl-ai-key:sha256:{} -->", digest(key))

@@ -583,7 +583,9 @@ issue is written.
 `doc.forge.write.*`. It stays bound: that document is never removed. The same again is the
 same write, under any request id. Anything else under the key is refused.
 
-**Once.** A new issue and a comment end with the line `<!-- hgl-ai-key:KEY -->`. They are
+**Once.** A new issue and a comment end with the line `<!-- hgl-ai-key:KEY -->`. For a
+key that looks like a secret, or that begins with `sha256:`, KEY there is `sha256:` and
+the key's digest, so no two keys have one line (#4633). They are
 found again by that last line and the account, a new issue among those updated since its
 `first_attempt`. A change of a label or a dependency is found by the state of the issue
 and, if somebody changed it back since, by the account's own row in the timeline, which is
@@ -1148,7 +1150,9 @@ on closed items. Open and reopen deliveries include current labels in the
 same batch when the corresponding label subscription is enabled.
 An open item that is read, at the start or later, also states the plain comments
 that it has already, oldest first and before its labels (#4079): each creation
-that is not published yet, and the last edit if that is not. An explicit `read`
+that is not published yet, and the last edit if that is not. An edit in the second of
+the creation shows in no time of the forge, so the text is compared with the last one
+published, for as long as EVT keeps the creation (#4633). An explicit `read`
 repeats none. A reopening webhook does the same when the
 corresponding comment subscription is enabled. If it cannot read them, the
 item is read again. A comment that was deleted while the adaptor was down gets no

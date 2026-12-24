@@ -114,6 +114,53 @@ async fn a_comment_edited_while_down_is_published_again_once() {
     }
 }
 
+/// The times of the forge are in whole seconds, so such an edit shows only in the text.
+#[tokio::test(start_paused = true)]
+async fn an_edit_in_the_second_of_the_creation_is_published_once() {
+    let (bus, _) = MemoryHub::scripted();
+    let mut told = vec![json!(["comment-created", 8, "one"])];
+    // The last one is as the comment was made, and is an edit all the same.
+    for text in ["one", "two", "three", "one"] {
+        if told.last().unwrap()[2] != text {
+            told.push(json!(["comment-edited", 8, text]));
+        }
+        let row = comment(8, text, EARLIER);
+        for _ in 0..2 {
+            let restarted = scripted(
+                &bus,
+                forge(std::slice::from_ref(&row))
+                    .ok("repos/Owner/alpha/issues/comments/8", &row.to_string()),
+            );
+            restarted.reconcile().await.unwrap();
+            assert_eq!(comments(&bus), told);
+            if told.len() > 1 {
+                // The webhook of that same edit adds nothing.
+                let hook = json!({"action":"edited","issue":issue(12),"comment":row});
+                delivery(&restarted, signed("issue_comment", hook))
+                    .await
+                    .unwrap();
+                assert_eq!(comments(&bus), told);
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_comment_that_was_cut_is_not_taken_as_edited() {
+    // The first is cut by its length, the second by its escapes in the event.
+    for text in ["a".repeat(300_000), "\u{1}".repeat(200_000)] {
+        let (bus, _) = MemoryHub::scripted();
+        for _ in 0..2 {
+            let ingress = scripted(&bus, forge(&[comment(8, &text, EARLIER)]));
+            ingress.reconcile().await.unwrap();
+            assert_eq!(comments(&bus).len(), 1);
+        }
+        let ingress = scripted(&bus, forge(&[comment(8, "short", EARLIER)]));
+        ingress.reconcile().await.unwrap();
+        assert_eq!(comments(&bus)[1..], [json!(["comment-edited", 8, "short"])]);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_comment_known_only_by_an_edit_gets_its_creation() {
     let (bus, _) = MemoryHub::scripted();
