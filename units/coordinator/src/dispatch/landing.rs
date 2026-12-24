@@ -209,6 +209,11 @@ impl Land {
                     }
                 }
             }
+            // An ask that a refusal ended was not in the queue any more.
+            What::SetAside(_) if own && self.open() => {
+                self.state = Standing::Dropped;
+                self.entry = a.request.clone();
+            }
             What::Dropped(_)
                 if own && !matches!(self.state, Standing::Landed(_) | Standing::Closed(_)) =>
             {
@@ -625,13 +630,20 @@ impl Dispatch {
         };
         // The answer to the entry can have come before the step knew it.
         let mut changed = false;
-        if let (Standing::Queued, Some(entry)) = (&land.state, &land.entry)
+        let drops = row.refusals.drops(now, issue);
+        if let Some(entry) = &land.entry
+            && match land.state {
+                Standing::Queued => true,
+                // Set aside, and then its refusal came: that is what ended it.
+                // A plain drop holds, whatever comes after it.
+                Standing::Dropped => drops.is_empty() && row.refusals.only_set_aside(entry),
+                _ => false,
+            }
             && let Some(r) = row.refusals.ended(now, entry)
         {
             land.end(r);
             changed = true;
         }
-        let drops = row.refusals.drops(now, issue);
         match listed {
             Some(e) if e.live(&row.refusals, now, &drops) => {
                 if land.other(&e.request) {
@@ -753,6 +765,10 @@ impl Dispatch {
         let drops = j.row.refusals.drops(&now, task.issue);
         if land.dropped_by(&drops, entry.as_ref()) {
             land.state = Standing::Dropped;
+            // A refusal of that entry can still follow its set-aside.
+            if land.entry.as_ref().is_none_or(|e| !drops.contains(e)) {
+                land.entry = drops.first().cloned();
+            }
             put(hub, j, &land, rev).await?;
             self.show_drop(hub, &j.row).await?;
             return Ok(Asked::Settled);

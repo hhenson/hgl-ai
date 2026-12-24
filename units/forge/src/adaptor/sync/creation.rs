@@ -383,11 +383,12 @@ impl<'a> Feed<'a> {
             rows => rows,
         };
         let mut tips = vec![feed.initial.clone()];
-        for action in updates {
+        for (index, action) in updates.iter().enumerate() {
             let tip = tips.last().ok_or(UPSTREAM)?;
             let next = transition(action, tip).map_err(|status| {
                 // Rows past the read limit are unread, not missing.
-                let hole = (!feed.cut).then(|| hole(action, tip)).flatten();
+                let later = &updates[index + 1..];
+                let hole = (!feed.cut).then(|| hole(action, tip, later)).flatten();
                 hole.map_or(Unplaced::Status(status), Unplaced::Hole)
             })?;
             tips.push(next);
@@ -710,9 +711,14 @@ fn edge(action: &Value) -> Option<(String, String)> {
 }
 
 /// The row starts at another head than `previous`, where the row before it ended.
-fn hole(action: &Value, previous: &str) -> Option<Hole> {
+/// A push to that head among the `later` rows can be out of order, so none is missing.
+fn hole(action: &Value, previous: &str, later: &[Value]) -> Option<Hole> {
     let (missing, after) = edge(action)?;
-    (missing != previous && exact_commit(&missing)).then(|| Hole {
+    let shown = later
+        .iter()
+        .filter_map(edge)
+        .any(|(_, head)| head == missing);
+    (missing != previous && !shown && exact_commit(&missing)).then(|| Hole {
         before: previous.to_owned(),
         missing,
         after,
@@ -966,6 +972,18 @@ mod tests {
                 Err(UPSTREAM)
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_push_that_the_feed_shows_out_of_order_is_not_missing() {
+        let (repo, pull, seen) = restart(
+            json!({"through":0,"moves":[]}),
+            C,
+            json!([push(82, B), push(84, C)]),
+            vec![action(15, A, B), action(13, B, C)],
+        );
+        let found = super::super::current_position(&repo, 7, &pull, &seen, true, None).await;
+        assert_eq!(found.err(), Some(Unplaced::Status(UPSTREAM)));
     }
 
     #[tokio::test(start_paused = true)]
