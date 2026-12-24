@@ -9,52 +9,47 @@ use std::io::{Read as _, Write as _};
 const FILE_BYTES: u64 = 10 << 20;
 const PLACE_BYTES: u64 = 50 << 20;
 
-/// The farm's own files in a tree and beside the trees.
-const RECORDS: [&str; 10] = [
+/// The farm's own files directly in a tree.
+const TREE_RECORDS: [&str; 8] = [
     TASK_FILE,
     REMOVING_FILE,
     clean::CLEANING_FILE,
-    "task.json.tmp",
     "user.json",
     "pushed-head.json",
     "turn.lock",
     "work.json",
     "work.lock",
-    "life.json",
 ];
+/// Those beside the trees. The second is of a removal that stopped.
+const PLACE_RECORDS: [&str; 2] = ["life.json", ".removal.json"];
 
 impl Trees {
     /// Copy the files directly in the place and in its `trees` to the salvage directory.
     /// The result names the copies, and the files that were `left` and go with the place.
-    /// `None` where there is no such file, or where the work at `head` landed.
+    /// `None` where there is no such file, or where all of `work` landed: the
+    /// commit that the task's tree stands at, and its local branch.
     pub(crate) fn keep_evidence(
         &self,
         p: &Place,
         trees: &[PathBuf],
         clone: &Path,
-        head: Option<&str>,
+        work: &[String],
     ) -> Result<Option<Value>> {
         let mut found = Vec::new();
-        for dir in std::iter::once(&p.root).chain(trees) {
-            for entry in read_dir(dir)? {
-                let name = entry.file_name();
-                let shown = name.to_string_lossy();
-                // `.tmp*` and `.removal.json` are of a write or a removal that stopped.
-                let own = RECORDS.contains(&shown.as_ref())
-                    || shown.starts_with(".tmp")
-                    || shown == ".removal.json";
-                let kind = entry
-                    .file_type()
-                    .map_err(|e| TreeError::io(&entry.path(), e))?;
-                if !own && !kind.is_dir() {
-                    found.push(entry.path());
+        let places = std::iter::once((&p.root, &PLACE_RECORDS[..]));
+        for (dir, records) in places.chain(trees.iter().map(|dir| (dir, &TREE_RECORDS[..]))) {
+            for entry in std::fs::read_dir(dir).map_err(|e| TreeError::io(dir, e))? {
+                let entry = entry.map_err(|e| TreeError::io(dir, e))?;
+                let path = entry.path();
+                let kind = entry.file_type().map_err(|e| TreeError::io(&path, e))?;
+                let own = records.iter().any(|name| entry.file_name() == *name);
+                if !kind.is_dir() && !(own && kind.is_file()) {
+                    found.push(path);
                 }
             }
         }
         // The forge is asked only where something is at stake. Without its answer, keep.
-        if found.is_empty()
-            || head.is_some_and(|head| self.landed(clone, &p.repo, head).unwrap_or(false))
-        {
+        if found.is_empty() || self.landed(clone, &p.repo, work).unwrap_or(false) {
             return Ok(None);
         }
         found.sort();
@@ -87,17 +82,22 @@ impl Trees {
         Ok(Some(json!({"dir":dir,"files":files,"left":left})))
     }
 
-    /// Whether `main` on the forge has `head` as merged work. A commit of main's own line
-    /// is where a tree without a commit stands, and no landing.
-    fn landed(&self, clone: &Path, repo: &str, head: &str) -> Result<bool> {
-        let (main, _) = self.pushed_heads(clone, repo, "main")?;
-        if !self.is_pushed(clone, head, std::slice::from_ref(&main))? {
+    /// Whether `main` on the forge has all of `work` as merged work. A commit of main's own
+    /// line is where a tree without a commit stands, and no landing.
+    fn landed(&self, clone: &Path, repo: &str, work: &[String]) -> Result<bool> {
+        if work.is_empty() {
             return Ok(false);
+        }
+        let (main, _) = self.pushed_heads(clone, repo, "main")?;
+        for commit in work {
+            if !self.is_pushed(clone, commit, std::slice::from_ref(&main))? {
+                return Ok(false);
+            }
         }
         let line = self
             .git
             .run(clone, ["rev-list", "--first-parent", &main, "--"])?;
-        Ok(!line.lines().any(|commit| commit == head))
+        Ok(!line.lines().any(|own| work.iter().any(|w| w == own)))
     }
 }
 

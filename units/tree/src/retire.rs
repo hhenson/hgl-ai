@@ -43,7 +43,7 @@ impl Trees {
             .filter(|tree| tree.suffix != Some("gate"))
             .map(|tree| tree.dir.clone())
             .collect();
-        let mut work = None;
+        let mut work = Vec::new();
         let mut tips = None;
         let mut branch = None;
         let mut local = None;
@@ -93,7 +93,12 @@ impl Trees {
             if tree.suffix.is_none()
                 && let Some(file) = &file
             {
-                work = tip.clone().or(file.head.clone()).or(Some(head.clone()));
+                // The unchanged merge of a review stands for the head that it reviews.
+                work.push(match &file.head {
+                    Some(topic) if file.review && head == file.start => topic.clone(),
+                    _ => head.clone(),
+                });
+                work.extend(tip.clone());
             }
             // The proof covers exactly HEAD. A detached checkout can also
             // own a different local branch tip, which still needs live proof.
@@ -164,7 +169,7 @@ impl Trees {
         }
         let saved = self.salvage_path(patches)?;
         let kept = if p.task.is_some() {
-            self.keep_evidence(&p, &kept_of, &clone, work.as_deref())?
+            self.keep_evidence(&p, &kept_of, &clone, &work)?
         } else {
             None
         };

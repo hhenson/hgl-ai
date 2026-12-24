@@ -27,15 +27,21 @@ commits against Git and requires the replay base to be on the forge's
 `main`. It has no hub identity and stores no build records.
 
 Git keeps one stash for all worktrees of a clone, so one task could take the
-entry of another. `make` and `copy` put a `reference-transaction` hook in the
-shared clone. It refuses `git stash` in every task tree, before Git touches an
-edit (hgl-ai#3136). An autostash that Git cannot apply again gets a ref of its
-own, `refs/hgl-ai/stash/<commit>`, and is in no stash list. Git prints the
-commit, and `git stash apply COMMIT` takes it. The next `make` or `copy` that
-fetches the clone also sets aside the entries from before the hook, and those
-of a Git without hooks, as **roles** runs it. Nothing deletes these refs. A
-`core.hooksPath` in Git's configuration switches the hook off. A submodule's
-stash is its tree's own.
+entry of another. Before a user has a tree, `make` and `copy` see to it that
+the shared clone has a `reference-transaction` hook that refuses every stash
+entry (hgl-ai#3136). `git stash` leaves the edits as they were. The refused
+entry gets a ref of its own first, `refs/hgl-ai/stash/<commit>`, since an
+autostash can hold an edit that is no longer in the checkout. Git prints the
+commit, and `git stash apply COMMIT` takes it. Entries already in the shared
+list, from before the hook or of a Git without hooks, as **roles** runs it, are
+set aside under such refs too. While one cannot be, no tree is given out.
+Nothing deletes these refs. A submodule's stash is its tree's own.
+
+The clone's own `core.hooksPath` names its `hooks` directory, so one in a
+login's or the system's Git configuration does not hold in a task tree, and
+`make` puts back one that a task's tools changed. A worktree setting that
+switches the hook off, or another `reference-transaction` hook in the clone, is
+kept and refused with the error `tree`: remove it and ask again.
 
 After each checkout `make` and `copy` put every submodule, nested ones too, at
 its commit (#4597). The address is the one in `.gitmodules`. A login's Git
@@ -90,8 +96,8 @@ Git cleanup and leaves a mark for the task.
 
 Files directly in the place, or directly in a task, test or debug tree beside
 `src`, are in no Git. A removal copies them to `salvage/files-<task>-*` unless
-the task's work landed, that is, `main` on the forge has its head as a merged
-commit. Without an answer from the forge they are copied. The result's `kept`
+the task's work landed, that is, `main` on the forge has both the commit that
+the task's tree stands at and its local branch as merged commits. Without an answer from the forge they are copied. The result's `kept`
 has the directory `dir`, the copied `files`, and those `left`: a file over
 10 MiB or past 50 MiB for the place, a link, or one that cannot be read. `kept`
 is absent if there was no such file or the work landed. Everything else outside
