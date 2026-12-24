@@ -946,7 +946,7 @@ async fn the_service_starts_runs_and_takes_them_on() {
     compiler(&bench);
     let _forge = bench.adaptor(None).await;
     let hub = std::sync::Arc::new(bench.unit());
-    let mut running = service::start(hub, bench.preparer(), bench.syncer())
+    let mut running = service::start(hub, bench.preparer(), bench.syncer(), bench.installed())
         .await
         .unwrap();
     let operator = bench.bus.connect("operator");
@@ -1020,7 +1020,7 @@ async fn a_tick_that_cannot_be_acted_on_is_named_in_health() {
     only_hgraph(&bench, "");
     bench.world.down(Some("no route"));
     let hub = std::sync::Arc::new(bench.unit());
-    let mut running = service::start(hub, bench.preparer(), bench.syncer())
+    let mut running = service::start(hub, bench.preparer(), bench.syncer(), bench.installed())
         .await
         .unwrap();
     let scheduler = bench.bus.connect("scheduler");

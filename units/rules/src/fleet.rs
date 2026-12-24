@@ -127,11 +127,15 @@ fn issue_ok(s: &str) -> bool {
     })
 }
 
-/// The owner-only actions of OWN-7 when `owner_only` is not set.
+/// The owner-only actions of OWN-7 when `owner_only` is not set. The controller's prompt
+/// has them as they are, so those on releases hold whether or not unit release serves a
+/// repository yet.
 pub fn default_owner_only() -> Vec<String> {
     [
         "specification and language rulings",
-        "release tags",
+        "a release tag of a repository that unit release does not serve",
+        "the yes to a release by unit release, only for `approval = \"owner\"` and \
+         `override publish` (any other goes out without a question once every proof is there)",
         "registering and requesting owner-authored merges through the sole lander",
         "installs and credentials",
         "budget and mode changes",
@@ -308,6 +312,26 @@ mod tests {
         assert_eq!(parse_hours("22:00-06:00"), Some((1320, 360)));
         let back: Config = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
         assert_eq!(back.fleet, c.fleet);
+    }
+    /// Unit release asks for the owner's yes in two cases only (hgl-ai#4509).
+    #[test]
+    fn default_owner_only_leaves_a_proven_release_to_unit_release() {
+        let fleet = Fleet::default();
+        fleet.validate().unwrap();
+        let releases: Vec<_> = fleet
+            .owner_only
+            .iter()
+            .filter(|a| a.contains("release"))
+            .collect();
+        assert_eq!(
+            releases,
+            [
+                "a release tag of a repository that unit release does not serve",
+                "the yes to a release by unit release, only for `approval = \"owner\"` and \
+                 `override publish` (any other goes out without a question once every proof \
+                 is there)",
+            ]
+        );
     }
     #[test]
     fn fleet_policy_rejects_bad_values() {

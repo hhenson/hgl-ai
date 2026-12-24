@@ -7,6 +7,7 @@ use std::{collections::BTreeMap, fmt, io::Read as _, os::unix::fs::MetadataExt a
 
 use anyhow::{Context as _, Result, anyhow, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use chrono::Duration;
 use hgl_ai_kit::{Time, settings::expand};
 use rustls::{
     SignatureScheme,
@@ -15,7 +16,7 @@ use rustls::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::figures::App;
+use super::figures::{App, Public};
 
 /// By the name of a right, `read` or `write`.
 pub type Rights = BTreeMap<String, String>;
@@ -118,8 +119,9 @@ pub(super) fn wanted(repo: &str, rights: &Rights) -> Value {
 }
 
 /// The token of GitHub's answer, if it is for this repository, with these rights and no
-/// others, for an hour at most.
+/// others, with the time left that `figures` allow.
 pub(super) fn token(
+    figures: &Public,
     body: &str,
     owner: &str,
     repo: &str,
@@ -163,9 +165,9 @@ pub(super) fn token(
         "GitHub's token has not the form of one"
     );
     // An hour, and what the two clocks may differ.
-    let left = (grant.expires_at - now).num_seconds();
+    let left = grant.expires_at - now;
     ensure!(
-        (60..=3900).contains(&left),
+        (figures.min_life..=Duration::hours(1) + figures.clock_skew).contains(&left),
         "GitHub's token does not end within the hour, or has ended"
     );
     Ok(Token {
@@ -181,7 +183,6 @@ mod key;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
 
     fn app(file: std::path::PathBuf) -> App {
         App {
@@ -242,7 +243,10 @@ mod tests {
             "permissions": { "contents": "write", "metadata": "read" },
             "repositories": [{ "full_name": "Some/Lib" }],
         });
-        let read = |answer: &Value| token(&answer.to_string(), "some", "lib", &rights, now);
+        let read_by = |figures: &Public, answer: &Value| {
+            token(figures, &answer.to_string(), "some", "lib", &rights, now)
+        };
+        let read = |answer: &Value| read_by(&Public::default(), answer);
         assert_eq!(read(&good).unwrap().secret.0, secret);
         for (field, value) in [
             ("repositories", json!([])),
@@ -267,6 +271,25 @@ mod tests {
             bad[field] = value;
             let error = format!("{:?}", read(&bad).err().expect(field));
             assert!(!error.contains(secret), "{error}");
+        }
+        // The time that it may have left is a setting.
+        let others = Public {
+            min_life: Duration::minutes(2),
+            clock_skew: Duration::minutes(10),
+            ..Public::default()
+        };
+        for (left, by_default, by_others) in [
+            (59, false, false),
+            (60, true, false),
+            (120, true, true),
+            (3900, true, true),
+            (4200, false, true),
+            (4201, false, false),
+        ] {
+            let mut answer = good.clone();
+            answer["expires_at"] = json!(now + Duration::seconds(left));
+            assert_eq!(read(&answer).is_ok(), by_default, "{left}");
+            assert_eq!(read_by(&others, &answer).is_ok(), by_others, "{left}");
         }
     }
 }

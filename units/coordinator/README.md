@@ -322,7 +322,9 @@ repository there nothing starts and nothing is counted. A pass starts
 - once `new_issues` issues that were opened since the last pass are still open. An
   issue is new if the coordinator has heard of no earlier opening or closure of it,
   since the forge states an issue that is opened again as `issue-opened` too. One
-  that the forge made before the last pass's `since` is not new either.
+  that was made before the last pass started is not new either: that pass reads all
+  that are open. Before the first pass, the time when `doc.rules` was last written
+  stands in for it.
 
 One pass of a repository runs at a time. It ends when a turn that names its note
 ends or fails (`evt.bridge.turn`), or when the note is dropped (`evt.bridge.note`). A
@@ -338,8 +340,9 @@ if the rules have changed since.
 
 The health check `triage` shows the seat, the figures and each repository's pass. It
 warns if no seat or more than one has the role: then nothing is sent, and what
-was counted is kept. If a pass does not end, `hgl-ai bridge override drop NOTE`
-ends it.
+was counted is kept. If a pass does not end,
+`hgl-ai bridge override drop NOTE --at REVISION|none --reason TEXT` ends it (Ways out
+in the bridge's README).
 
 ## The state of each account
 

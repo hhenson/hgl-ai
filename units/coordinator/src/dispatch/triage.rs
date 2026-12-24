@@ -60,11 +60,15 @@ fn note_id(cause: &str, repo: &str) -> String {
     format!("{NOTE}{}", &digest[..32])
 }
 
-/// The rules as they are now. Before there are any, no pass starts.
-async fn rules_now(hub: &dyn Hub) -> Result<Rules> {
+/// The rules as they are now, and when they were written. Before there are any,
+/// no pass starts.
+async fn rules_now(hub: &dyn Hub) -> Result<(Rules, Option<String>)> {
     Ok(match hub.doc_get(RULES).await? {
-        Some(doc) => serde_json::from_value(doc.value)?,
-        None => Rules::default(),
+        Some(doc) => {
+            let written = utc_stamp(doc.created);
+            (serde_json::from_value(doc.value)?, Some(written))
+        }
+        None => (Rules::default(), None),
     })
 }
 
@@ -236,7 +240,7 @@ impl Dispatch {
 
     /// Start a pass for each repository that the rules name.
     async fn tick(&self, hub: &dyn Hub, m: &Message) -> Result<()> {
-        let rules = rules_now(hub).await?;
+        let (rules, _) = rules_now(hub).await?;
         let not_after = m.body["not_after"].as_str().and_then(parse_stamp);
         let late = not_after.is_none_or(|at| hub.clock().now() > at);
         if late || m.body["schedule"] != rules.triage.schedule {
@@ -251,7 +255,7 @@ impl Dispatch {
     }
 
     async fn issue(&self, hub: &dyn Hub, m: &Message, task: Task, opened: bool) -> Result<()> {
-        let rules = rules_now(hub).await?;
+        let (rules, written) = rules_now(hub).await?;
         let (mut passes, revision) = Passes::read(hub, &task.repo).await?;
         if passes.covers(m.place.seq) {
             return Ok(());
@@ -261,9 +265,12 @@ impl Dispatch {
             // Also while the rules do not name the repository.
             passes.opened.remove(&task.issue);
         } else if rules.triage.repos.contains(&task.repo) {
-            let since = passes.pass.as_ref().and_then(|p| p.since.as_ref());
-            // The forge states an issue that is opened again the same way.
-            if !made_before(m, since)
+            // The forge states an old issue the same way, when it is opened again
+            // or first read. The last pass reads each one that was open when it
+            // began. Before the first pass the bound is when the rules were
+            // written: they can only have named the repository by then.
+            let bound = passes.pass.as_ref().map(|p| &p.at).or(written.as_ref());
+            if !made_before(m, bound)
                 && Box::pin(Row::newest(hub, &task))
                     .await?
                     .review
@@ -293,7 +300,7 @@ impl Dispatch {
                     how: how.to_owned(),
                 });
             }
-            let rules = rules_now(hub).await?;
+            let (rules, _) = rules_now(hub).await?;
             self.settle_passes(hub, &rules, (before, passes), Some(revision), m)
                 .await?;
         }

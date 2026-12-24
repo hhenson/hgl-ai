@@ -246,15 +246,38 @@ async fn enough_new_issues_start_a_pass_without_the_closed_and_the_reopened() {
 }
 
 #[tokio::test]
-async fn an_old_issue_that_is_first_heard_of_when_reopened_is_not_new() {
+async fn old_issues_that_are_first_heard_of_now_are_not_new() {
+    // Before the first pass, during it, after it and after the second.
+    for (passes, ended) in [(0, true), (1, false), (1, true), (2, true)] {
+        let r = Rig::new().await;
+        for n in 0..passes {
+            r.play(&mut r.tick(&format!("tick-{n}"))).await;
+            if ended || n + 1 < passes {
+                r.end(&r.notes()[n], "clean").await;
+            }
+        }
+        // As many as start a pass, read late or opened again.
+        for number in 1..=3 {
+            let mut old = r.issue("demo", number, "issue-opened");
+            old.body["at"] = json!("2026-01-02T03:04:05Z");
+            r.play(&mut old).await;
+        }
+        assert_eq!(r.notes().len(), passes);
+        r.open(4).await;
+        assert_eq!(r.doc().await["opened"], json!([4]), "{passes} {ended}");
+        if !ended {
+            r.end(&r.notes()[0], "clean").await;
+        }
+        assert_eq!(r.notes().len(), passes);
+    }
+}
+
+#[tokio::test]
+async fn an_issue_from_before_the_last_pass_that_is_heard_of_late_is_not_new() {
     let r = Rig::new().await;
+    let mut late = r.issue("demo", 1, "issue-opened");
     r.play(&mut r.tick("tick-1")).await;
-    r.end(&r.notes()[0], "clean").await;
-    r.play(&mut r.tick("tick-2")).await;
-    r.end(&r.notes()[1], "clean").await;
-    let mut old = r.issue("demo", 1, "issue-opened");
-    old.body["at"] = json!("2026-01-02T03:04:05Z");
-    r.play(&mut old).await;
+    r.play(&mut late).await;
     r.open(2).await;
     assert_eq!(r.doc().await["opened"], json!([2]));
 }
