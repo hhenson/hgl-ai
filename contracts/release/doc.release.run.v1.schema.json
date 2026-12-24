@@ -365,6 +365,11 @@
         "at": {
           "type": "string",
           "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+        },
+        "id": {
+          "description": "Added (hgl-ai#4564): this stop's own id, new each time the run stops and written with it. It is the envelope id of the `evt.release.stopped` that tells of it, so that a restart sends no second one. Absent in a stop from before.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$"
         }
       }
     },
