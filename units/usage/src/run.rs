@@ -38,6 +38,9 @@ pub struct ProviderTurnUsage {
     pub task: Option<Task>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<u64>,
+    /// The turn that the run was in, as its bridge stamped it. Absent on an older run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
 }
 
 impl ProviderTurnUsage {
