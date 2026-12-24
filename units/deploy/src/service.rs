@@ -11,9 +11,13 @@ pub(crate) type Hosts = Map<String, Host>;
 pub struct Options {
     pub repo: String,
     pub host: String,
-    pub contracts: PathBuf,
+    /// What install staged, each file reviewed. Empty: there is no archive.
     #[serde(default)]
     pub manifests: PathBuf,
+    /// Deploy's own copies of what it took from build records. Where the host file does
+    /// not name it, `load` puts it beside `manifests`, or beside the host file.
+    #[serde(default)]
+    pub taken: Option<PathBuf>,
     #[serde(default)]
     pub keys: proto::HostKeys,
     pub hub: String,
@@ -34,8 +38,25 @@ impl Options {
                 local.host_file = path.to_owned();
             }
         }
+        if options.taken.is_none() {
+            let archive = &options.manifests;
+            let beside = if archive.as_os_str().is_empty() {
+                path
+            } else {
+                archive
+            };
+            options.taken = Some(beside.with_file_name("manifests-taken"));
+        }
         options.file = Some(path.to_owned());
         Ok(options)
+    }
+
+    pub(crate) fn files(&self) -> files::Files<'_> {
+        files::Files {
+            archive: (!self.manifests.as_os_str().is_empty()).then_some(&*self.manifests),
+            taken: self.taken.as_deref(),
+            keep: true,
+        }
     }
 
     // Only an operator can request fresh work for a still-current parent.
@@ -47,12 +68,16 @@ impl Options {
             "expected ID and reason"
         );
         let (p, _) = Plan::load(h).await?;
-        let schemas = Schemas::open(self.contracts.clone())?;
+        let schemas = Schemas::built()?;
         let proof = Proof {
             hub: h,
             schemas: &schemas,
             repo: &self.repo,
-            manifests: &self.manifests,
+            // The copies are the service's, which can have another login.
+            files: files::Files {
+                keep: false,
+                ..self.files()
+            },
         };
         let draft = proof.fresh_request(&p, id, reason).await?;
         ask(h, draft).await
@@ -84,7 +109,7 @@ impl Deploy {
             "not an install key"
         );
         Ok(Self {
-            schemas: Arc::new(Schemas::open(options.contracts.clone())?),
+            schemas: Arc::new(Schemas::built()?),
             options,
             signer,
         })
@@ -133,7 +158,7 @@ impl Deploy {
             hub: h,
             schemas: &self.schemas,
             repo: &self.options.repo,
-            manifests: &self.options.manifests,
+            files: self.options.files(),
         }
     }
 
@@ -435,7 +460,9 @@ impl Deploy {
         let rules = self.schemas.doc(h, RULES, "doc.rules.v2").await?.value;
         if let Some(roll) = override_roll {
             for host in hosts.values().filter(|h| h.units.contains_key(&roll.unit)) {
-                proof.target_manifest(p, &roll.unit, &roll.version, &host.platform)?;
+                proof
+                    .target_manifest(p, &roll.unit, &roll.version, &host.platform)
+                    .await?;
             }
         } else {
             if let Some((id, r)) = &request {
@@ -615,8 +642,10 @@ impl Deploy {
                     build,
                 };
                 if !forced {
-                    let judged = allowed(&op, r, &rules, &stamp(h))
-                        .and_then(|_| proof.compatible(&op, &hosts, p));
+                    let judged = match allowed(&op, r, &rules, &stamp(h)) {
+                        Ok(()) => proof.compatible(&op, &hosts, p).await,
+                        Err(e) => Err(e),
+                    };
                     match judged {
                         Ok(contracts) => unprovided = contracts,
                         Err(e) => {
@@ -878,23 +907,14 @@ impl Proof<'_> {
         Ok(())
     }
 
-    // The archive has one directory for each landing.
-    fn manifest(
+    async fn manifest(
         &self,
         plan: &Plan,
         unit: &str,
         version: &str,
     ) -> Result<hgl_ai_kit::testing::player::UnitToml> {
-        ensure!(
-            hgl_ai_kit::hub::is_head(version) && hgl_ai_kit::hub::is_id(unit),
-            "invalid manifest name"
-        );
-        let landing = self.manifests.join(plan.head(unit, version));
-        let path = landing.join(unit).join("unit.toml");
-        let value: toml::Value = toml::from_str(
-            &std::fs::read_to_string(path)
-                .with_context(|| format!("missing manifest {unit} {version}"))?,
-        )?;
+        let text = self.landed_file(plan, unit, version, "unit.toml").await?;
+        let value: toml::Value = toml::from_str(&text)?;
         self.schemas.check("file.unit.v1", &json!(value))?;
         let manifest: hgl_ai_kit::testing::player::UnitToml = value.try_into()?;
         ensure!(manifest.name == unit, "wrong manifest");
@@ -902,7 +922,7 @@ impl Proof<'_> {
     }
 
     // A gate can prove platforms where this version is never installed.
-    pub(crate) fn target_manifest(
+    pub(crate) async fn target_manifest(
         &self,
         plan: &Plan,
         unit: &str,
@@ -916,7 +936,7 @@ impl Proof<'_> {
                 .is_some_and(|platforms| platforms.iter().any(|p| p == platform)),
             "{unit} {version} not landed on {platform}"
         );
-        let manifest = self.manifest(plan, unit, version)?;
+        let manifest = self.manifest(plan, unit, version).await?;
         ensure!(
             manifest.platforms.iter().any(|p| p == platform),
             "unsupported platform {platform} for {unit} {version}"
@@ -926,14 +946,17 @@ impl Proof<'_> {
 
     /// The contracts that the target consumes and no other unit is known to
     /// provide. An error holds the roll.
-    fn compatible(
+    async fn compatible(
         &self,
         op: &Operation,
         hosts: &Map<String, Host>,
         plan: &Plan,
     ) -> Result<Set<String>> {
-        let new = self.target_manifest(plan, &op.unit, &op.version, &hosts[&op.host].platform)?;
-        let old = self.manifest(plan, &op.unit, &op.prior)?;
+        let platform = &hosts[&op.host].platform;
+        let new = self
+            .target_manifest(plan, &op.unit, &op.version, platform)
+            .await?;
+        let old = self.manifest(plan, &op.unit, &op.prior).await?;
         // No external requirement and no withdrawn contract means there
         // is no dependency on another unit's manifest.
         if new
@@ -969,7 +992,7 @@ impl Proof<'_> {
             if *name == op.unit {
                 continue;
             }
-            let target = self.manifest(plan, name, version)?;
+            let target = self.manifest(plan, name, version).await?;
             providers.insert(name, offered(&target.provides));
         }
         let still_consumes = |name: &str, consumes: &[String]| -> Result<()> {
@@ -996,19 +1019,15 @@ impl Proof<'_> {
                     && let Some(over) = ended.filter(|over| over.unit == *name)
                 {
                     for version in [&over.version, &over.prior].into_iter().chain(&r.prior) {
-                        let kept = self.manifest(plan, name, version)?;
+                        let kept = self.manifest(plan, name, version).await?;
                         known.extend(offered(&kept.provides));
                         still_consumes(name, &kept.consumes)?;
                     }
                     continue;
                 }
-                let installed = self.manifest(
-                    plan,
-                    name,
-                    r.installed
-                        .as_deref()
-                        .context("unknown installed version")?,
-                )?;
+                let installed = r.installed.as_deref();
+                let installed = installed.context("unknown installed version")?;
+                let installed = self.manifest(plan, name, installed).await?;
                 // An untouched provider can satisfy the same contract, and
                 // a wanted downgrade can hide one that is installed.
                 // Discover all installed versions before checking any.
@@ -1016,11 +1035,10 @@ impl Proof<'_> {
                     .entry(name)
                     .or_default()
                     .extend(offered(&installed.provides));
-                let prior = r
-                    .prior
-                    .as_ref()
-                    .map(|v| self.manifest(plan, name, v))
-                    .transpose()?;
+                let prior = match &r.prior {
+                    Some(version) => Some(self.manifest(plan, name, version).await?),
+                    None => None,
+                };
                 if let Some(prior) = &prior {
                     known.extend(offered(&prior.provides));
                 }
@@ -1201,7 +1219,9 @@ impl Unit for Deploy {
             for key in h.doc_keys("doc.deploy.host.").await? {
                 let host = proof.host(&key).await?;
                 if host.units.contains_key(unit) {
-                    proof.target_manifest(&p, unit, version, &host.platform)?;
+                    proof
+                        .target_manifest(&p, unit, version, &host.platform)
+                        .await?;
                     targets.insert(host.platform);
                 }
             }

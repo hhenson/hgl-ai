@@ -2,6 +2,7 @@
 //! for the fleet. The host revision fences every local state transition.
 pub mod agent;
 mod end;
+mod files;
 pub mod limits;
 pub mod local;
 mod marker;
@@ -114,18 +115,18 @@ async fn ask(h: &dyn Hub, draft: Draft) -> Result<Value> {
     Ok(value)
 }
 
-// The contracts, and the IDs in `common` that every unit shares.
+// The contracts that this program was built with, and the IDs in `common` that every
+// unit shares.
 pub struct Schemas(std::sync::Mutex<Contracts>, Set<String>);
 impl Schemas {
-    pub fn open(path: PathBuf) -> Result<Self> {
-        let mut common = Set::new();
-        for entry in std::fs::read_dir(path.join("common")).context("no common contracts")? {
-            let name = entry?.file_name();
-            if let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".schema.json")) {
-                common.insert(id.to_owned());
-            }
-        }
-        let contracts = Contracts::open(&[path]).map_err(anyhow::Error::msg)?;
+    pub fn built() -> Result<Self> {
+        let contracts = Contracts::built().map_err(anyhow::Error::msg)?;
+        let shared = |id: &&str| {
+            let path = contracts.schema(id);
+            path.is_some_and(|path| path.starts_with("contracts/common"))
+        };
+        let common: Set<_> = contracts.ids().filter(shared).map(String::from).collect();
+        ensure!(!common.is_empty(), "no common contracts");
         Ok(Self(std::sync::Mutex::new(contracts), common))
     }
     /// No unit's manifest provides a contract that every unit shares.
