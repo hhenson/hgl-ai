@@ -217,6 +217,7 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
         ("doc.builder.build", "doc.builder.build.v2"),
         ("doc.tester.run", "doc.tester.run.v2"),
         ("doc.usage.account", "doc.usage.account.v1"),
+        ("doc.usage.seat", "doc.usage.seat.v1"),
         ("doc.bridge.load", "doc.bridge.load.v1"),
         ("doc.owner.thread", "doc.owner.thread.v1"),
     ] {
@@ -237,6 +238,10 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
                 }
                 continue;
             }
+            // Of a seat only the turns by day.
+            if contract == "doc.usage.seat.v1" && doc.get("days").is_none() {
+                continue;
+            }
             let status = doc["status"].as_str();
             if status.is_none_or(|s| ["queued", "paused", "running"].contains(&s)) {
                 others.insert(name, doc);
@@ -244,7 +249,14 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
         }
         assert!(others.len() > before, "{of}");
     }
-    // One document, which is its own name.
+    // Two that are one document each, which is its own name.
+    let (_, acts) = examples("doc.owner.acts.v1")
+        .find(|(n, _)| n == "two-acts")
+        .unwrap();
+    let owner = connect("owner").await.unwrap();
+    let name = "doc.owner.acts";
+    owner.doc_create(name, acts.clone()).await.unwrap();
+    others.insert(name.into(), acts);
     let (_, accounts) = examples("doc.coordinator.accounts.v1")
         .find(|(n, _)| n == "every-other-cause")
         .unwrap();

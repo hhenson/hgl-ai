@@ -1,13 +1,13 @@
 // How the page changes, in a real browser. Run by tests/integration.rs with node, and by hand:
 // `node --test tests/smooth.test.mjs`. HGL_AI_TEST_BROWSER names another browser than the first
-// Chrome on PATH. HGL_AI_TEST_PICTURES names a directory for pictures of the page "How you work".
+// Chrome on PATH. HGL_AI_TEST_PICTURES names a directory for pictures of the pages "How you work" and "The deputy".
 import assert from "node:assert/strict";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { after, mock, test } from "node:test";
 import { browser, open, start } from "./browser.mjs";
-import { burst, proposal, question, update, ways, whole } from "./burst.mjs";
+import { burst, deputy, proposal, question, update, ways, whole } from "./burst.mjs";
 
 /** The most layout shift, as the browser counts it, over a burst. It counts none for an element
  *  that was made again, so the test holds the elements too. */
@@ -499,5 +499,46 @@ test("the page fits in light, in dark and on a phone", options, async (t) => {
     if (!process.env.HGL_AI_TEST_PICTURES) continue;
     const { data } = await page.call("Page.captureScreenshot", { format: "png" });
     writeFileSync(join(process.env.HGL_AI_TEST_PICTURES, `ways-${name}.png`), Buffer.from(data, "base64"));
+  }
+});
+
+/** The page "The deputy". */
+async function theDeputy(t, settings = {}) {
+  const page = await shown(t, { draw_ms: 0 }, settings);
+  page.say(update(deputy()));
+  await page.run(async () => {
+    location.hash = "#deputy";
+    window.act = (name) => document.querySelector(`[data-part="powers"] [data-row="${name}"]`)?.textContent;
+    await until(() => act("task"));
+  });
+  return page;
+}
+
+test("a row with enough says so until it is at once, and there is no button that would be refused", options, async (t) => {
+  for (const session of [{ sign_in: true }, OWNER.session]) {
+    const page = await theDeputy(t, { session });
+    const [task, rule, deploy] = await page.run(() => [act("task"), act("rule"), act("deploy")]);
+    assert.match(task, /at once, up to 20 a day.*on your tap.*20 cards: 20 taken unchanged.*Enough to let it/);
+    assert.match(rule, /7 cards: 4 taken unchanged \(1 undone within a week\), 2 declined, 1 replaced/);
+    assert.doesNotMatch(rule, /Enough/);
+    assert.match(deploy, /nevernever/);
+    assert.equal(await page.run(() => document.querySelectorAll("main button").length), 0);
+    page.say(update(deputy({ task: { asked: "at_once", alone: "at_once" } })));
+    await page.run(() => until(() => !act("task").includes("Enough")));
+    // Taken back.
+    page.say(update(deputy()));
+    await page.run(() => until(() => act("task").includes("Enough")));
+  }
+});
+
+test("the page of the deputy fits in light, in dark and on a phone", options, async (t) => {
+  for (const [name, scheme, width] of [["light", "light", 1280], ["dark", "dark", 1280], ["phone", "light", 390]]) {
+    const page = await theDeputy(t, { width, height: 1800, media: [{ name: "prefers-color-scheme", value: scheme }] });
+    await page.run(() => rest());
+    assert.ok(await page.run(() => document.documentElement.scrollWidth <= innerWidth), name);
+    assert.deepEqual(await page.run(() => [document.querySelectorAll('[data-part="turns"] > .card tbody tr').length, document.querySelectorAll('[data-part="turns"] details tbody tr').length, document.querySelectorAll(".wakes li").length]), [14, 2, 2]);
+    if (!process.env.HGL_AI_TEST_PICTURES) continue;
+    const { data } = await page.call("Page.captureScreenshot", { format: "png" });
+    writeFileSync(join(process.env.HGL_AI_TEST_PICTURES, `deputy-${name}.png`), Buffer.from(data, "base64"));
   }
 });

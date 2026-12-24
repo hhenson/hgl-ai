@@ -69,7 +69,7 @@ pub fn sources() -> impl Iterator<Item = Source> {
     SOURCES.into_iter().chain(alive)
 }
 
-const SOURCES: [Source; 11] = [
+const SOURCES: [Source; 13] = [
     all("doc.state.task.", "doc.state.task.v1", &[]),
     // The issue's title alone, of a task's whole text.
     all(
@@ -80,7 +80,14 @@ const SOURCES: [Source; 11] = [
     all(
         "doc.rules.rules",
         "doc.rules.v2",
-        &["queue_priority", "ways"],
+        &[
+            "queue_priority",
+            "ways",
+            "powers",
+            "wakes",
+            "deputy.name",
+            "deputy.limits",
+        ],
     ),
     all("doc.state.host.", "doc.state.host.v1", &["host", "units"]),
     all("doc.deploy.host.", "doc.deploy.host.v1", &["units"]),
@@ -134,6 +141,10 @@ const SOURCES: [Source; 11] = [
         without: LOGIN,
         ..all(ASKED, "doc.owner.thread.v1", &[])
     },
+    // One document: how each act of the deputy did by its cards.
+    all("doc.owner.acts", "doc.owner.acts.v1", &["rows"]),
+    // The turns of each day. The page shows the deputy's, whose name is in the rules.
+    all("doc.usage.seat.", "doc.usage.seat.v1", &["days"]),
     all(
         "doc.usage.account.",
         "doc.usage.account.v1",
