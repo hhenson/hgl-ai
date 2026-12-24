@@ -7699,11 +7699,12 @@ async fn a_landing_says_that_its_gate_was_not_run() {
 async fn a_refused_landing_names_a_clash_with_main() {
     let clash = "demo#18: the head conflicts with main CONFLICT";
     let long = format!("{clash} {}", "x".repeat(300));
+    let other = "demo#18: not landed BLOCKED";
     for (kind, failure, line, detail) in [
         ("CONFLICT", "blocked", clash, clash),
         ("CONFLICT", "blocked", long.as_str(), clash),
-        ("BLOCKED", "blocked", "demo#18: already on main BLOCKED", "blocked"),
-        ("BLOCKED", "unresolved", "demo#18: 1 thread BLOCKED", "unresolved"),
+        ("BLOCKED", "blocked", other, "blocked"),
+        ("BLOCKED", "unresolved", other, "unresolved"),
     ] {
         let (_, c) = context();
         let p = Projector::default();
