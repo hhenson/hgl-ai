@@ -348,9 +348,13 @@ impl Standing {
         // The way out (#4306), where it can land this head.
         if !self.holds() && !self.gone {
             let (repo, pr, head) = (&ask.repo, ask.pr, &ask.head);
-            asked += &format!(
+            let way = format!(
                 ". Past what is unmet: hgl-ai land override merge {repo}#{pr} {head} --reason TEXT"
             );
+            // The command stays whole. The end of the owner's thread goes first.
+            let room = LINE.saturating_sub(way.len());
+            asked = line(&asked).chars().take(room).collect();
+            asked += &way;
         }
         let asked = line(&asked);
         let rows: Vec<_> = (1..=9)
@@ -440,6 +444,33 @@ pub fn refused(ask: &LandAsk, end: End, why: &str, main: Option<&str>) -> Value 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each name of the greatest length.
+    #[test]
+    fn the_command_that_lands_an_unmet_ask_stays_whole() {
+        let ask = LandAsk {
+            repo: "r".repeat(100),
+            pr: 1_234_567,
+            issue: None,
+            head: "a".repeat(40),
+            asked_at: hgl_ai_kit::Time::UNIX_EPOCH,
+            request: "i".repeat(160),
+            revision: 1,
+            under_way: false,
+        };
+        let standing = Standing {
+            word: Some(format!("operator, thread {}", "t".repeat(128))),
+            ..Default::default()
+        };
+        let body = standing.status(&ask, None, &[], (1, 1));
+        let said = body["lines"][7]["record"].as_str().unwrap();
+        assert!(said.len() <= LINE, "{said}");
+        let by = format!(" by {}, at the owner's word from operator", ask.request);
+        assert!(said.contains(&by), "{said}");
+        let (repo, head) = (&ask.repo, &ask.head);
+        let end = format!("hgl-ai land override merge {repo}#1234567 {head} --reason TEXT");
+        assert!(said.ends_with(&end), "{said}");
+    }
 
     #[test]
     fn a_reason_is_masked_before_it_is_cut_and_the_command_shows_it() {

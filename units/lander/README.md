@@ -100,8 +100,9 @@ until the kit reads it (#2649).
 
 Each state in which the lander refuses, waits or stops, against the card in
 `design/v3/3-contracts.md` (#4306). `merge` stands for
-`hgl-ai land override merge REPO#PR HEAD --reason TEXT`, which line 8 of a status names
-while a line is unmet and `merge` could land that head. `drop` stands for
+`hgl-ai land override merge REPO#PR HEAD --reason TEXT`, which line 8 of a status names, always
+whole, while a line is unmet and `merge` could land that head. Where line 1 has the command
+of another way, line 8 names none. `drop` stands for
 `hgl-ai land override drop`.
 
 | State | Shown | Way past it |
@@ -144,8 +145,8 @@ while a line is unmet and `merge` could land that head. `drop` stands for
   other lines or another `main`, or if the kit asks again and nothing has landed. `evt.lander.landed` has the mark
   `override`, who asked, the reason, each line that did not hold and each unit that the
   change touches. A line that was not judged counts as one that did not hold.
-- **The queue.** The pull request needs no ask. One that waits leaves the queue with the
-  landing.
+- **The queue.** The pull request needs no ask. One that waits for the same head leaves the
+  queue with the landing. One for another head is judged next, and `evt.lander.refused` ends it.
 - **Refused** is final: send a new one. That is after three tries, as `main` can move
   between the judgement and the push, and at once for a head that moved or conflicts.
 - **No answer yet.** The lander takes other requests and events when an override takes

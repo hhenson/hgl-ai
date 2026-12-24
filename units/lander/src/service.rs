@@ -549,7 +549,7 @@ impl Lander {
         let s = self.settings.current();
         let (_, repo) = permitted(&s, req, ov)?;
         let aside = match Aside::of(&ov.item)? {
-            Some(named) => Some((named, self.own_remotes(repo, &s).await?)),
+            Some(named) => Some((named, self.own_remotes(repo, &s, None).await?)),
             None => None,
         };
         let r = self.repo(repo);
@@ -600,10 +600,16 @@ impl Lander {
         })
     }
 
-    /// Remotes with a workspace of their own, beside the one of the loop.
-    async fn own_remotes(&self, repo: &str, s: &Settings) -> Result<Remotes> {
-        let remotes = self.site.remotes(repo, s, None).await?;
-        let mut remotes = remotes.context("no Git remotes")?;
+    /// Remotes with a workspace of their own, beside the one of the loop: those `held`
+    /// where they still fit.
+    async fn own_remotes(
+        &self,
+        repo: &str,
+        s: &Settings,
+        held: Option<Remotes>,
+    ) -> Result<Remotes> {
+        let new = self.site.remotes(repo, s, held.as_ref()).await?;
+        let mut remotes = new.or(held).context("no Git remotes")?;
         let limit = std::time::Duration::from_secs(s.figures.git_seconds.into());
         remotes.ws.set_timeout(limit);
         Ok(remotes)
@@ -798,7 +804,7 @@ impl Lander {
                     let e = said.unwrap_or(e);
                     let is_over = |a: &mut (LandAsk, _)| Some(&a.0) == refusing.as_ref();
                     let over: Vec<_> = asks.extract_if(.., is_over).collect();
-                    let told = self.tell_all(&mut lane.told, &lane.words, &over, &e, false);
+                    let told = self.tell_all(&mut lane.told, &lane.words, &over, &e);
                     if let Err(untold) = told.await {
                         let why = redact(&untold.to_string());
                         tracing::warn!(repo = lane.repo, %why, "status not sent");
@@ -812,7 +818,7 @@ impl Lander {
                         if let Ok(now) = remotes.identity().await {
                             e = journal.stuck(&e, &now).into();
                         }
-                        let told = self.tell_all(&mut lane.told, &lane.words, &asks, &e, true);
+                        let told = self.tell_all(&mut lane.told, &lane.words, &asks, &e);
                         if let Err(untold) = told.await {
                             let why = redact(&untold.to_string());
                             tracing::warn!(repo = lane.repo, %why, "status not sent");
@@ -1156,19 +1162,18 @@ impl Lander {
         Ok(place)
     }
 
-    /// Each ask waits for the same reason, before any of it is judged. `gone`: an
-    /// override does not land it either.
+    /// Each ask waits for the same reason, before any of it is judged. Line 1 has
+    /// the command past that, so line 8 names no other.
     async fn tell_all(
         &self,
         told: &mut BTreeMap<String, Value>,
         words: &BTreeMap<String, String>,
         asks: &[(LandAsk, (usize, usize))],
         why: &anyhow::Error,
-        gone: bool,
     ) -> Result<()> {
         for (ask, place) in asks {
             let mut judged = Judged::default();
-            judged.standing.gone = gone;
+            judged.standing.gone = true;
             judged.standing.word = words.get(&ask.request).cloned();
             let body = judged.unproven(ask, *place, &format!("{why:#}"))?;
             if told.get(&ask.request) != Some(&body) {

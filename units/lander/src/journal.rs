@@ -1257,10 +1257,10 @@ impl Journal {
         self.end_fences(record.ask.pr).await?;
         let mut kept = self.kept.clone();
         if let Some(over) = &record.over {
-            // An ask for the pull request has what it asked for. One whose refusal is
-            // still to be stated ends by that.
+            // An ask for this head has what it asked for. One whose refusal is still to
+            // be stated ends by that.
             let refusing = self.refusing().map(|a| a.request.as_str());
-            kept.queue.landed(record.ask.pr, refusing);
+            kept.queue.landed(record.ask.pr, &record.ask.head, refusing);
             let landed = Ended::Landed(Merged {
                 merge: record.staged.merge.clone(),
                 previous_main: record.staged.main.clone(),
