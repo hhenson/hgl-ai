@@ -54,17 +54,8 @@ fn fixtures(player: &mut Player) {
     let event = labelled();
     let mut ready = example("state/doc.state.task.v1.examples/ok/ready.json");
     ready["issue"] = event["body"]["number"].clone();
-    let mut rules = example("rules/doc.rules.v2.examples/ok/v3-accounts-mix-and-holds.json");
+    let mut rules = example("rules/doc.rules.v2.examples/ok/v3-mix-with-model-families.json");
     rules["mix"][0]["class"] = json!("complex");
-    for (i, offer) in rules["mix"][0]["models"]
-        .clone()
-        .as_array()
-        .unwrap()
-        .iter()
-        .enumerate()
-    {
-        rules["models"][offer["model"].as_str().unwrap()] = json!({"family":format!("family-{i}")});
-    }
     let mut f = Fixtures::new()
         .doc("doc.state.task.v1", "ready", ready)
         .doc("doc.rules.v2", "rules", rules.clone())

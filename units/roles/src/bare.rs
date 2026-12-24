@@ -33,7 +33,7 @@ impl Bare {
         // Not the key of the task's tree: a worker can have its turn there meanwhile.
         // Without a task the repository in it is empty, so it is no task's.
         let seat = j.seat["name"].as_str().unwrap_or_default();
-        let key = format!("{}={}={}={seat}", j.binding.host, j.repo(), j.issue());
+        let key = format!("{}={seat}", j.key());
         let claim = claim_lock(env, &key)?;
         let idle = RunLock::new(env, &key)?.settle().await?;
         let private = tempfile::Builder::new()
@@ -61,7 +61,8 @@ impl Bare {
         stopped(j, control, refused)
     }
 
-    /// The model's run, and the result of the turn so far.
+    /// The model's run, and the result of the turn so far. What the seat said to the owner
+    /// goes out whatever became of the run, as a worker's does: the seat has the ids.
     pub async fn run(
         &self,
         env: &Env,
@@ -71,7 +72,12 @@ impl Bare {
         out: &mut dyn Write,
         control: &mut Control<'_>,
     ) -> (Value, Run) {
-        let (result, run, _) = run_apart(env, j, &self.cwd, prompt, idle, out, control).await;
+        let run = run_apart(env, j, &self.cwd, prompt, idle, out, control);
+        let (mut result, run, mut messages) = run.await;
+        if let Some(usage) = result["messages"].as_array_mut() {
+            messages.append(usage);
+        }
+        result["messages"] = json!(messages);
         (result, run)
     }
 

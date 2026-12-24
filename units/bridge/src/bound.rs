@@ -164,10 +164,13 @@ pub(super) fn seat_event(name: &str, binding: &Value, rules: &Value, state: &str
 }
 
 pub(super) fn control_role(rules: &Value, name: &str) -> Value {
-    list(rules, "seat")
-        .iter()
-        .find(|row| row["name"] == name)
-        .map_or(json!("designer"), |row| row["role"].clone())
+    let mut rows = list(rules, "seat").iter();
+    match rows.find(|row| row["name"] == name) {
+        Some(row) => row["role"].clone(),
+        // It has a section of its own in place of a row.
+        None if deputy::name_in(rules) == Some(name) => json!(deputy::ROLE),
+        None => json!("designer"),
+    }
 }
 
 async fn state_bound(bus: &Bus, name: &str, binding: &Value, rules: &Value) -> Result<()> {
@@ -776,11 +779,30 @@ impl Bound {
         rows
     }
 
-    /// No `deliver` starts a turn after a stopped answer in this boot.
-    pub(super) async fn refuse_delivers(&mut self, bus: &Bus) {
+    /// No `deliver` and no `ready` starts a turn after a stopped answer in this boot.
+    pub(super) async fn refuse_ways(&mut self, bus: &Bus) {
         if let Err(error) = self.known.refuse(bus).await {
             tracing::warn!("a deliver to {} is refused later: {error:#}", self.name);
         }
+        if let Err(error) = self.refuse_ready(bus, ways::STOPPED).await {
+            tracing::warn!("a ready of {} is refused later: {error:#}", self.name);
+        }
+    }
+
+    async fn refuse_ready(&mut self, bus: &Bus, why: &str) -> Result<()> {
+        let host = bus.host()?;
+        if !self.here(host) || ways::readies(&self.seen).is_none() {
+            return Ok(());
+        }
+        let mut doc = self.doc.lock().await;
+        doc.amend(bus, &|value: &Value| {
+            let mut next = value.clone();
+            let here = bindings::host(value) == Some(host);
+            Ok((here && ways::refuse_ready(&mut next, why)).then_some(next))
+        })
+        .await?;
+        drop(doc);
+        self.look(bus).await
     }
 
     /// Whether a note for the worker waits here, or may: a closed inbox gave
@@ -883,10 +905,26 @@ impl Bound {
                 .is_ok_and(|m| work::ends_task(m, &self.seat))
         };
         let closing = self.seen.get("closing").is_some() || self.pending.iter().any(closes);
+        // A `ready` comes after neither: it would pass a hold that keeps them back, or
+        // wait for them behind it.
+        if ways::readies(&self.seen).is_some() {
+            let ends = |m: &Message| work::ends_task(m, &self.seat);
+            let why = if ways::over(&self.seen) || self.waiting_here().any(ends) {
+                Some(ways::OVER)
+            } else {
+                let mut owes = bindings::owing(&self.seen, host);
+                owes.next().map(|_| ways::OWES)
+            };
+            if let Some(why) = why {
+                self.refuse_ready(bus, why).await?;
+            }
+        }
         // A note that a `deliver` names passes the hold, and so does the round
         // end that must run before it.
         self.known.confirm(bus, &self.name).await?;
-        let passes = self.waiting_here().any(|msg| self.known.delivers(msg));
+        // So does the turn of a `ready`, which runs no model.
+        let ready = ways::readies(&self.seen).filter(|_| !cut && tree == Tree::Free);
+        let passes = ready.is_some() || self.waiting_here().any(|msg| self.known.delivers(msg));
         let debt = bindings::due(&self.seen, host, now, closing, state.tuning.debt_retry());
         let owes = bindings::owing(&self.seen, host).next().is_some();
         let again = self.seen.get("closing").filter(|c| {
@@ -897,7 +935,7 @@ impl Bound {
             && !self.over()
             && self.seen.get("closing").is_none();
         if (cut && self.seen["turn"]["round"] != true)
-            || (!cut && debt.is_none() && !notes && again.is_none())
+            || (!cut && debt.is_none() && !notes && again.is_none() && ready.is_none())
         {
             return Ok(());
         }
@@ -925,13 +963,14 @@ impl Bound {
             }
             return self.look(bus).await;
         }
-        if let Some(debt) = debt {
+        if debt.is_some() || ready.is_some() {
             let order = work::Order {
                 cfg: &cfg,
                 value: &self.seen,
                 control: None,
                 note: None,
-                owing: Some(debt),
+                owing: debt,
+                ready,
                 again: false,
                 rules,
             };
@@ -960,6 +999,7 @@ impl Bound {
                 control: None,
                 note: Some((&msg, 1)),
                 owing: None,
+                ready: None,
                 again: true,
                 rules,
             };
@@ -1019,6 +1059,7 @@ impl Bound {
                 control: None,
                 note: Some((msg, delivered)),
                 owing: if last { None } else { owing },
+                ready: None,
                 again: false,
                 rules,
             };
@@ -1165,7 +1206,7 @@ impl Bound {
         } else if state.stopped {
             "stopped"
         } else if state.invalid {
-            body["held"] = json!({"reason":"the rules could not be read","queued":queued});
+            body["held"] = json!({"reason":passed::UNREAD,"queued":queued});
             "held"
         } else if let Some(h) = hold {
             body["held"] =

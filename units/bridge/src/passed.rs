@@ -8,7 +8,10 @@ use kit::Check;
 use std::collections::BTreeSet;
 
 /// Why a note waits whose document cannot be read.
-pub(super) const UNREAD: &str = "its document cannot be read, and only a drop gets past it";
+pub(super) const NOTE_UNREAD: &str = "its document cannot be read, and only a drop gets past it";
+
+/// Why every seat is held while the rules are not to be read.
+pub(super) const UNREAD: &str = "the rules could not be read";
 
 /// What the documents of a seat's waiting notes last said, by the notes' ids.
 #[derive(Default)]
@@ -278,7 +281,7 @@ impl Known {
                 continue;
             }
             let why = if self.unread.contains(id) {
-                Some(UNREAD.into())
+                Some(NOTE_UNREAD.into())
             } else {
                 held(msg).or_else(|| self.why.get(id).cloned())
             };
@@ -303,7 +306,7 @@ pub(super) fn held_back(
         return Some("stopped until its host restarts".into());
     }
     if state.invalid {
-        return Some("the rules could not be read".into());
+        return Some(UNREAD.into());
     }
     if let Some(hold) = state.holding(cfg, task) {
         return Some(format!("held by hold {} ({})", hold.id, hold.reason));

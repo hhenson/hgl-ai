@@ -14,6 +14,12 @@ pub(super) fn is(cfg: &SeatConfig) -> bool {
     cfg.role == ROLE
 }
 
+/// The name of the deputy's seat, where the rules have one.
+pub(super) fn name_in(rules: &Value) -> Option<&str> {
+    let section = rules.get("deputy")?;
+    Some(section["name"].as_str().unwrap_or(ROLE))
+}
+
 /// The seat of the rules' section, where it is of `host`. A fault in the section holds no
 /// other seat. While no turn runs the seat shows the binding of the menu's default.
 pub(super) fn config(rules: &Value, host: &str) -> Option<SeatConfig> {
@@ -21,7 +27,7 @@ pub(super) fn config(rules: &Value, host: &str) -> Option<SeatConfig> {
     if section["host"] != host {
         return None;
     }
-    let name = section["name"].as_str().unwrap_or(ROLE);
+    let name = name_in(rules)?;
     if !kit::hub::is_seat(name) || list(rules, "seat").iter().any(|row| row["name"] == name) {
         tracing::warn!("the deputy is not served: {name} is no name for it");
         return None;
@@ -370,7 +376,7 @@ impl SeatRt {
                 row: row_of(&state.rules, msg),
                 picked: named(&state.rules, msg).is_some(),
                 stuck: if self.known.unread(msg) {
-                    Some(passed::UNREAD)
+                    Some(passed::NOTE_UNREAD)
                 } else if undecided.iter().any(|id| *id == msg.env.id) {
                     Some("whether its last turn published is not known yet")
                 } else {

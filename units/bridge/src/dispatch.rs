@@ -696,8 +696,7 @@ impl SeatRt {
         } else if state.stopped {
             "stopped"
         } else if state.invalid {
-            body["held"] =
-                json!({"reason":"the rules could not be read","queued":self.pending.len()});
+            body["held"] = json!({"reason":passed::UNREAD,"queued":self.pending.len()});
             "held"
         } else if deputy::is(&self.cfg) {
             let (status, held) = self.desk.status(state, &self.cfg, self.pending.len());

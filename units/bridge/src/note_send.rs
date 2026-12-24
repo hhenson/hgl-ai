@@ -503,6 +503,8 @@ impl Handler {
                 "usage of another binding"
             );
             body["seat"] = self.cfg.seat();
+            // The `id` of evt.bridge.turn, whatever roles gave (#3991).
+            body["turn"] = json!(self.turn);
             for key in ["runtime", "host", "family", "model"] {
                 body[key] = self.cfg.binding[key].clone();
             }
@@ -511,9 +513,25 @@ impl Handler {
                 body["binding"] = self.cfg.binding["number"].clone();
             }
         }
+        // The Ready of an override is the one that was asked for, and goes out once,
+        // whichever of its turns sends it.
+        let mut made = None;
+        if kind == ways::MADE {
+            let seat = self.bus.record(&self.doc).await?.value.clone();
+            made = ways::Made::fit(&seat, &mut about, &body)?;
+        }
+        if let Some(made) = &made {
+            if made.sent(&self.bus).await? {
+                return Ok(json!({"id":made.id}));
+            }
+            made.stands(&self.bus).await?;
+        }
         let stable = stable.filter(|_| kind.starts_with("note."));
         let once = stable.is_some();
-        let id = stable.unwrap_or_else(new_id);
+        let id = match &made {
+            Some(made) => made.id.clone(),
+            None => stable.unwrap_or_else(new_id),
+        };
         let ask = match kind {
             "req.builder.run" | "req.tester.run" => {
                 ensure!(
@@ -651,6 +669,10 @@ impl Handler {
                 return Ok(json!({"id":id}));
             }
             self.publish(draft, to).await?;
+            if let Some(made) = &made {
+                // The hub stores nothing under an id that another message took meanwhile.
+                ensure!(made.sent(&self.bus).await?, "the Ready is not on the hub");
+            }
             Ok(json!({"id":id}))
         }
     }
@@ -1446,6 +1468,37 @@ mod relay_tests {
         let mut bodies = examples.iter().map(|e| &e.value["body"]);
         let own = bodies.find(|body| body["type"] == kind && body.get("note").is_none());
         own.unwrap()
+    }
+
+    /// Usage puts a run's cost on the turn that the bridge names, never on one
+    /// that roles names (#3991).
+    #[tokio::test(start_paused = true)]
+    async fn a_run_carries_its_turns_id_and_not_one_from_roles() {
+        let control = relay("deputy");
+        let worker = bound_relay().await;
+        prepare(&worker.1).await;
+        let cases = [(control, "v3-control-no-task"), (worker, "v3-binding-1")];
+        for ((mut p, mut handler), example) in cases {
+            handler.cfg.binding["runtime"] = json!("codex");
+            handler.cfg.binding["host"] = json!(kit::testing::player::PLAYED_HOST);
+            let (examples, _) = p.contracts.examples("evt.roles.run.v2").unwrap();
+            let file = format!("ok/{example}.json");
+            let found = examples.iter().find(|e| e.file.ends_with(&file)).unwrap();
+            let mut body = found.value["body"].clone();
+            assert!(body.get("turn").is_none());
+            for supplied in [None, Some("20261219T120000Z-host-a-other-9")] {
+                if let Some(turn) = supplied {
+                    body["turn"] = json!(turn);
+                }
+                let message = json!({"kind":"evt.roles.run","body":body});
+                let sent = handler.send(&message).await.unwrap();
+                let id = sent["id"].as_str().unwrap();
+                let event = handler.bus.hub.fetch(id).await.unwrap().unwrap();
+                assert_eq!(event.body["turn"], handler.turn, "{example} {supplied:?}");
+                let errors = p.contracts.check("evt.roles.run.v2", &event.to_json());
+                assert!(errors.is_empty(), "{errors:?}");
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
