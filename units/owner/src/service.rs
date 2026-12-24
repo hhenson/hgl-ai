@@ -354,10 +354,10 @@ impl Unit for Owner {
         };
         let limits = self.live.refresh().limits();
         let hub = &self.noted(ctx);
-        Some(match store::record(hub, &ev, &limits).await {
+        Some(match store::close_thread(hub, &ev, &limits).await {
             Ok(r) => {
                 // The task that sends the acts does it too, once it comes to them.
-                if let Err(e) = gate::clear(hub, &r.after).await {
+                if let Err(e) = gate::clear(hub, &r.now).await {
                     tracing::warn!(
                         thread = ev.thread,
                         "an ended act is not cleared up yet: {e}"
@@ -369,7 +369,7 @@ impl Unit for Owner {
                 WayOutcome::Done(Changed {
                     before: r.before,
                     after: to_value(&r.after).ok(),
-                    revision: Some(r.revision.0),
+                    revision: r.revision,
                     ..Changed::default()
                 })
             }

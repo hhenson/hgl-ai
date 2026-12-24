@@ -239,8 +239,11 @@ Each state in which the unit refuses, waits or stops, against the card in
 - **`close` ends the open proposals of its thread,** those on their way too. Whether such an act was
   done is not known: its request is not taken back, and what its event says later is not recorded.
   The same tap or button again is told so. Where the record lost the card of an act, its end is
-  written first, and `hgl-ai thread show` has it. Where the hub goes away meanwhile, the same close
-  goes on by itself once it is back.
+  written first, and `hgl-ai thread show` has it, unless the proposal itself is gone. Where the hub
+  goes away meanwhile, the same close goes on by itself once it is back.
+- **What `close` changes** is written down before it is done (`doc.owner.closing.<request>` and
+  `doc.owner.closed-over.<request>`), so the override's record is exact also after a stop. Both go
+  with a later `close`, once that record is there.
 - **How a thread ended stays.** On one that is answered, withdrawn or closed `close` ends only what is
   still open in it, or mends its record. With neither it is refused.
 - **To mend** (`src/mend.rs`) is to write the record anew from each part that can be read. The record
@@ -392,6 +395,9 @@ events for 14 days only, and `thread show` puts it together again.
 | `doc.owner.note.<note>` | The thread and the message that a note carries, the model chosen, and the proposal that passed it on |
 | `doc.owner.proposed.<thread>.<proposal>` | A proposal whole, what the rules made of it, its tap, and the taps after which its card was shown again; its last state once the record has dropped it |
 | `doc.owner.doing.<thread>.<proposal>` | An act on its way, as it goes out, and what its events said so far |
+| `doc.owner.gone.<thread>.<proposal>` | The end that a `close` gave to an act whose proposal is gone or cannot be read, so that it is not asked for anew |
+| `doc.owner.closing.<request>` | The record that a `close` writes, and the revision that it writes over |
+| `doc.owner.closed-over.<request>` | The thread's record before that `close`, as the hub had it |
 | `doc.owner.count.<act>` | What was done at once on the last day that had such an act |
 
 A question's `consequence`, `reason` and `example`, and a message's `outcome`, are kept as the

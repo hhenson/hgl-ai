@@ -56,6 +56,8 @@ use crate::{
 const PROPOSED: &str = "doc.owner.proposed.";
 /// `<thread>.<proposal>`: an act on its way ([`Doing`]).
 const DOING: &str = "doc.owner.doing.";
+/// `<thread>.<proposal>`: an act that the operator's close ended ([`Gone`]).
+const GONE: &str = "doc.owner.gone.";
 /// `<act>`: what was done at once today ([`Count`]).
 const COUNT: &str = "doc.owner.count.";
 const TASK: &str = "doc.state.task.";
@@ -182,6 +184,15 @@ struct Passed {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     about: Option<About>,
     body: Value,
+}
+
+/// The end of an act whose proposal is gone or cannot be read. It stands for that one, so that
+/// what asked for the act does not ask for it anew.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Gone {
+    at: String,
+    /// The operator's close that ended it.
+    closed_by: String,
 }
 
 /// The proposals of one act that were done at once on `day`, in UTC.
@@ -476,6 +487,7 @@ pub async fn proposed(
     let s = match there {
         Some(s) => s,
         None => {
+            not_gone(hub, &thread, id).await?;
             let (rules, _) = rules(hub).await?;
             let deputy = from_deputy(&rules, msg)?;
             let Some((t, _)) = thread_doc(hub, &thread).await? else {
@@ -1064,14 +1076,32 @@ fn not_asked(thread: &str, p: &Proposal) -> Option<String> {
             "nothing was asked: proposal {id} is replaced, see the newer card in {thread}"
         )),
         // The operator closed the thread while it was on its way.
-        ProposalState::Closed if p.reason.is_some() => Some(format!(
-            "proposal {id} is {}. Look whether it was done before you ask for it again",
-            p.reason.as_deref().unwrap_or_default()
-        )),
+        ProposalState::Closed if p.reason.is_some() => {
+            Some(unsure(id, p.reason.as_deref().unwrap_or_default()))
+        }
         ProposalState::Closed => Some(format!(
             "nothing was asked: proposal {id} is closed with {thread}"
         )),
         _ => None,
+    }
+}
+
+/// The answer where nobody knows whether the proposal `id` was done.
+fn unsure(id: &str, reason: &str) -> String {
+    format!("proposal {id} is {reason}. Look whether it was done before you ask for it again")
+}
+
+async fn is_gone(hub: &dyn Hub, thread: &str, id: &str) -> Result<bool> {
+    let there = hub.doc_get(&format!("{GONE}{thread}.{id}")).await?;
+    Ok(there.is_some())
+}
+
+/// Refused where the operator ended the act of the proposal `id`, which is no longer there
+/// ([`Gone`]).
+async fn not_gone(hub: &dyn Hub, thread: &str, id: &str) -> Result<()> {
+    match is_gone(hub, thread, id).await? {
+        true => Err(refuse(unsure(id, ENDED)).into()),
+        false => Ok(()),
     }
 }
 
@@ -1144,7 +1174,7 @@ async fn end(
 }
 
 /// Delete the document of an act that has its end.
-async fn forget(hub: &dyn Hub, name: &str) -> Result<()> {
+pub(crate) async fn forget(hub: &dyn Hub, name: &str) -> Result<()> {
     if let Some(doc) = hub.doc_get(name).await? {
         match hub.doc_delete(name, doc.revision).await {
             Ok(()) | Err(HubError::Conflict { .. }) => {}
@@ -1186,8 +1216,11 @@ async fn known(hub: &dyn Hub, thread: &str, id: &str) -> Result<Option<Proposed>
     }
 }
 
-/// Whether the record of `thread` dropped the proposal `id`, which has its end then.
+/// Whether the proposal `id`, for which the record of `thread` has no card, has its end.
 async fn dropped(hub: &dyn Hub, thread: &str, id: &str) -> Result<bool> {
+    if is_gone(hub, thread, id).await? {
+        return Ok(true);
+    }
     let s = known(hub, thread, id).await?;
     Ok(s.and_then(|s| s.last).is_some_and(|p| p.state.ended()))
 }
@@ -1226,6 +1259,15 @@ pub(crate) async fn end_lost(hub: &dyn Hub, t: &Thread, request: &str) -> Result
     let mut any = false;
     for id in cardless(hub, PROPOSED, t).await? {
         any |= lost(hub, t, &id, request).await?;
+    }
+    for id in cardless(hub, DOING, t).await? {
+        if known(hub, &t.id, &id).await?.is_none() {
+            let gone = Gone {
+                at: t.updated_at.clone(),
+                closed_by: request.to_owned(),
+            };
+            create(hub, &format!("{GONE}{}.{id}", t.id), &gone).await?;
+        }
     }
     Ok(any)
 }
@@ -1674,8 +1716,9 @@ pub(crate) async fn may_press(
     limits: &Limits,
     console: Option<&str>,
 ) -> Result<()> {
-    let name = proposed_name(&t.id, &pressed_id(&b.request));
-    if hub.doc_get(&name).await?.is_none() {
+    let id = pressed_id(&b.request);
+    if hub.doc_get(&proposed_name(&t.id, &id)).await?.is_none() {
+        not_gone(hub, &t.id, &id).await?;
         pressed(hub, t, b, limits, console).await?;
     }
     Ok(())
@@ -1689,12 +1732,14 @@ pub(crate) async fn press(
     limits: &Limits,
     console: Option<&str>,
 ) -> Result<bool> {
-    let name = proposed_name(thread, &pressed_id(&b.request));
+    let id = pressed_id(&b.request);
+    let name = proposed_name(thread, &id);
     let there = read::<Proposed>(hub, &name).await?;
     let repeated = there.is_some();
     let s = match there {
         Some(s) => s,
         None => {
+            not_gone(hub, thread, &id).await?;
             let Some((t, _)) = thread_doc(hub, thread).await? else {
                 return Err(refuse(format!("no thread {thread}")).into());
             };
@@ -1817,8 +1862,9 @@ impl Work {
     }
 
     pub async fn check(&self, hub: &dyn Hub) -> Check {
-        let waiting = match accepted_ones(hub).await {
-            Ok(waiting) => waiting,
+        let read = async { Ok::<_, Error>((accepted_ones(hub).await?, stranded(hub).await?)) };
+        let (waiting, stranded) = match read.await {
+            Ok(read) => read,
             Err(e) => {
                 let why = format!("what is on its way cannot be read: {e}");
                 return Check::warn(
@@ -1828,6 +1874,19 @@ impl Work {
                 );
             }
         };
+        if let Some((thread, id)) = stranded.first() {
+            return Check::warn(
+                "proposals",
+                format!(
+                    "{} on their way with no card in their thread, first {thread}.{id}: whether \
+                     it was done is not known ({} ends it)",
+                    stranded.len(),
+                    close(thread)
+                ),
+                "end each such thread, also one that is answered: `hgl-ai thread override close \
+                 ID --reason TEXT`",
+            );
+        }
         let late = self.late();
         match late.first_key_value() {
             None if waiting.is_empty() => {
@@ -1944,6 +2003,28 @@ async fn accepted_ones(hub: &dyn Hub) -> Result<Vec<String>> {
     Ok(all)
 }
 
+/// The acts, each with its thread, that nothing goes on with: the record has no card for them,
+/// and no end is kept. No other of the unit's calls runs meanwhile, which could be about to write
+/// the card. A record that cannot be read is told of by the check `texts`.
+async fn stranded(hub: &dyn Hub) -> Result<Vec<(String, String)>> {
+    let mut all = Vec::new();
+    for name in hub.doc_keys(DOING).await? {
+        let key = name.strip_prefix(DOING).unwrap_or_default();
+        let Some((thread, id)) = key.split_once('.') else {
+            continue;
+        };
+        let t = match thread_doc(hub, thread).await {
+            Ok(Some((t, _))) => t,
+            Ok(None) | Err(Error::Hub(HubError::Invalid(_))) => continue,
+            Err(e) => return Err(e),
+        };
+        if t.proposal(id).is_none() && !dropped(hub, thread, id).await? {
+            all.push((thread.to_owned(), id.to_owned()));
+        }
+    }
+    Ok(all)
+}
+
 /// What the health check says of [`accepted_ones`]; nothing where there are none.
 fn waited_for(waiting: &[String]) -> String {
     if waiting.is_empty() {
@@ -2026,8 +2107,13 @@ async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Sent
         }
         Err(e) => return Err(e),
     };
-    let Some(s) = read::<Proposed>(hub, &proposed_name(thread, id)).await? else {
-        return Err(HubError::Invalid(format!("no proposal {id} in {thread}")).into());
+    let Some(s) = known(hub, thread, id).await? else {
+        if now.is_none() && dropped(hub, thread, id).await? {
+            forget(hub, &name).await?;
+            return Ok(Sent::Ended);
+        }
+        let why = format!("no proposal {id} in {thread} that can be read");
+        return Err(HubError::Invalid(why).into());
     };
     // The record can have dropped it.
     let now = now.or(s.last.as_ref().map(|last| last.state));

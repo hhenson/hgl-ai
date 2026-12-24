@@ -368,6 +368,15 @@ async fn a_close_goes_on_under_its_own_request() {
                     "thread" => format!("doc.owner.thread.{Q}"),
                     _ => format!("doc.owner.proposed.{Q}.p-1"),
                 };
+                // The missing card of a good record shows in the health check alone.
+                if matches!(how, Lost::Absent) {
+                    let (level, said) = gate.fleet.check("h-1", "proposals").await;
+                    let way = format!("hgl-ai thread override close {Q}");
+                    assert!(
+                        level == Level::Warn && said.contains(&way),
+                        "{case}: {said}"
+                    );
+                }
                 gate.fleet.bus.cut(&point, 0);
                 let (fleet, up) = (&gate.fleet, &mut gate.up);
                 let back = async {
@@ -403,9 +412,16 @@ async fn a_close_goes_on_under_its_own_request() {
                 assert_eq!(card["state"], "closed", "{case}: {shown}");
                 assert!(card["reason"].as_str().unwrap().contains("is not known"));
                 assert_eq!(card["request"], task("p-1", "Slow")["request"], "{case}");
+                let (level, said) = gate.fleet.check("h-2", "proposals").await;
+                assert_eq!(level, Level::Ok, "{case}: {said}");
                 // It has nothing left to end.
                 let more = gate.fleet.closes("o-2", Q).await;
                 assert!(refusal(&more).contains("it is answered"), "{case}");
+                // The kit has the record, so what the first close wrote down is gone.
+                let hub = gate.fleet.owner();
+                for prefix in ["doc.owner.closing.", "doc.owner.closed-over."] {
+                    assert!(hub.doc_keys(prefix).await.unwrap().is_empty(), "{case}");
+                }
             }
         }
     }
@@ -457,4 +473,96 @@ async fn the_end_of_a_long_lost_card_fits() {
     let card = &shown["proposals"][0];
     assert_eq!(card["state"], "closed");
     assert!(card["request"] == long["request"]);
+}
+
+/// The record is written, and then the hub's answer is lost with a stop, or the kit's record of
+/// the override is not written. Something else is written meanwhile. The same request still says
+/// exactly what it changed.
+#[tokio::test]
+async fn a_close_stopped_after_its_write_has_an_exact_record() {
+    for lost in ["the answer", "the override's record"] {
+        let gate = with_a_lost_card(task("p-1", "Slow"), Lost::Malformed).await;
+        let Gate { fleet, up, .. } = gate;
+        let hub = fleet.owner();
+        let name = format!("doc.owner.thread.{Q}");
+        let damaged = fleet.thread(Q).await;
+        let held = match lost {
+            "the answer" => Some(fleet.bus.gate(&format!("wrote:{name}"))),
+            _ => {
+                fleet.bus.cut("doc.owner.override.o-1", 0);
+                None
+            }
+        };
+        let stops = async {
+            match held {
+                Some(held) => {
+                    held.reached().await;
+                    assert!(up.stop_unless(async {}).await.is_none());
+                }
+                None => assert!(up.join().await.is_err()),
+            }
+            assert!(fleet.sent("evt.owner.override").is_empty(), "{lost}");
+            let mended = hub.doc_get(&name).await.unwrap().unwrap();
+            let mut value = mended.value.clone();
+            let mut later = value["messages"][0].clone();
+            later["id"] = json!("m-9");
+            value["messages"].as_array_mut().unwrap().push(later);
+            hub.doc_update(&name, value, mended.revision).await.unwrap();
+            (mended, fleet.start().await)
+        };
+        let (done, (mended, _up)) = tokio::join!(fleet.closes("o-1", Q), stops);
+        assert_eq!(done.state, State::Done, "{lost}: {done:?}");
+        let records = fleet.sent("evt.owner.override");
+        assert_eq!(records.len(), 1, "{lost}");
+        let record = &records[0].2;
+        assert_eq!(record["before"], damaged, "{lost}");
+        assert_eq!(record["after"], mended.value, "{lost}");
+        assert_eq!(record["revision"], mended.revision.0, "{lost}");
+    }
+}
+
+/// The card of a plain button's act and its proposal are gone, and only the act is there. After
+/// the close the button that comes again asks for nothing.
+#[tokio::test]
+async fn an_act_without_its_proposal_is_not_asked_for_again() {
+    for readable in [true, false] {
+        let mut gate = Gate::new().await;
+        gate.forge_or_not(|_| None);
+        gate.fleet.question(&mut gate.up).await;
+        gate.fleet.said("r-2", accept(Q)).await;
+        let with = json!({ "id": Q, "session": "ses-1" });
+        let act = task("p-1", "Slow");
+        let pressed = gate.presses("console", "b-1", act, with).await;
+        assert_eq!(pressed.state, State::Done, "{pressed:?}");
+        gate.writes(1).await;
+        let hub = gate.fleet.owner();
+        let proposed = hub.doc_keys("doc.owner.proposed.").await.unwrap();
+        assert_eq!(proposed.len(), 1);
+        let doc = hub.doc_get(&proposed[0]).await.unwrap().unwrap();
+        hub.doc_delete(&proposed[0], doc.revision).await.unwrap();
+        let name = format!("doc.owner.thread.{Q}");
+        let doc = hub.doc_get(&name).await.unwrap().unwrap();
+        let mut value = doc.value;
+        value.as_object_mut().unwrap().remove("proposals").unwrap();
+        hub.doc_update(&name, value, doc.revision).await.unwrap();
+        if !readable {
+            let doing = leftovers(&gate.fleet).await.remove(0);
+            gate.fleet.breaks(&doing, json!({ "by": "?" })).await;
+        }
+
+        let (level, said) = gate.fleet.check("h-1", "proposals").await;
+        let way = format!("hgl-ai thread override close {Q}");
+        assert!(level == Level::Warn && said.contains(&way), "{said}");
+        assert_eq!(gate.fleet.closes("o-1", Q).await.state, State::Done);
+        assert!(leftovers(&gate.fleet).await.is_empty());
+        let (level, said) = gate.fleet.check("h-2", "proposals").await;
+        assert_eq!(level, Level::Ok, "{said}");
+
+        let Err(store::Error::Refused(why)) = gate.again("b-1").await else {
+            panic!("taken")
+        };
+        assert!(why.0.contains("whether it was done is not known"), "{why}");
+        assert_eq!(gate.fleet.sent(WRITE).len(), 1);
+        assert_eq!(gate.fleet.thread(Q).await["state"], "answered");
+    }
 }
