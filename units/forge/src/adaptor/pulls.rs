@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
 mod bot;
-mod checks;
+pub(super) mod checks;
 
 /// `[forge.read]` of the host file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
