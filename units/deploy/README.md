@@ -27,11 +27,11 @@ Both files come from `files` in the record of an artifact build of that landing
 setting it is `manifests-taken` beside `manifests`, or beside the host file where there
 is no `manifests`. A file that cannot be kept is not used. `manifests` is the
 archive that install stages, with the same layout. Neither directory may be in the
-other, also not through a link: every roll then waits. Deploy never writes to the
-archive, and
-judges by it a version whose record has no `files`. Where the archive also has a file
-that the record or the copy has, both must be equal, else the roll waits with that
-reason.
+other, also not through a link: every roll then waits. So does each roll that needs a
+landing, unit or file in `taken` that is a link, or that the archive shares. Deploy
+never writes to the archive, and judges by it a version whose record has no `files`.
+Where the archive also has a file that the record or the copy has, both must be equal,
+else the roll waits with that reason.
 
 The service stores the current set, proof references, pending requests and
 one signed order in `doc.deploy.set`. Each scheduler tick admits ordinary

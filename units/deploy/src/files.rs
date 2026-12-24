@@ -20,29 +20,66 @@ pub struct Files<'a> {
     pub keep: bool,
 }
 
-impl<'a> Files<'a> {
-    /// The place of the copies. Looked at before each use, as a link can change: in the
-    /// archive a copy would pass for a reviewed file, and a staged file for a copy.
-    fn copies(&self) -> Result<Option<&'a Path>> {
-        if let (Some(archive), Some(taken)) = (self.archive, self.taken) {
-            let apart =
-                || std::io::Result::Ok(!within(taken, archive)? && !within(archive, taken)?);
+impl Files<'_> {
+    /// Where the copy of the file at `place` is. Looked at before each use, as a link can
+    /// change: in the archive a copy would pass for a reviewed file, and a staged file
+    /// for a copy.
+    fn copy(&self, place: &Path) -> Result<Option<PathBuf>> {
+        let Some(taken) = self.taken else {
+            return Ok(None);
+        };
+        if let Some(archive) = self.archive {
+            let mixed = within(taken, archive).and_then(|mixed| {
+                Ok(mixed || within(archive, taken)? || within(&archive.join(place), taken)?)
+            });
             ensure!(
-                apart().context("cannot compare `taken` with `manifests`")?,
+                !mixed.context("cannot compare `taken` with `manifests`")?,
                 "`taken` and `manifests` of [deploy] must be two directories, neither in the other"
             );
         }
-        Ok(self.taken)
+        // Deploy makes no link here. So below `taken` nothing leads out of it.
+        let mut below = PathBuf::new();
+        for part in place {
+            below.push(part);
+            let at = taken.join(&below);
+            let link = match at.symlink_metadata() {
+                Ok(m) => m.is_symlink(),
+                Err(e) if e.kind() == ErrorKind::NotFound => break,
+                Err(e) => return Err(e).context("cannot look at deploy's copies"),
+            };
+            ensure!(!link, "a link in `taken` of [deploy]: {}", below.display());
+            // A hard link or a mount.
+            if let Some(archive) = self.archive {
+                let staged = id(&archive.join(&below)).context("cannot look at `manifests`")?;
+                ensure!(
+                    staged.is_none() || staged != id(&at)?,
+                    "`taken` and `manifests` of [deploy] share {}",
+                    below.display()
+                );
+            }
+        }
+        Ok(Some(taken.join(place)))
     }
 }
 
-/// The path with its links followed, as far as it exists.
+/// What a path leads to, whatever its name. `None`: nothing is there.
+fn id(path: &Path) -> std::io::Result<Option<(u64, u64)>> {
+    match path.metadata() {
+        Ok(m) => Ok(Some((m.dev(), m.ino()))),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The path with its links followed, as far as it exists. A link to nothing is refused:
+/// what it names can come later.
 fn resolved(path: &Path) -> std::io::Result<PathBuf> {
     let path = std::path::absolute(path)?;
     for at in path.ancestors() {
         let real = match at.canonicalize() {
             Ok(real) => real,
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound && !at.is_symlink() => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => break,
             Err(e) => return Err(e),
         };
         let rest = path.strip_prefix(at).expect("one of its ancestors");
@@ -57,11 +94,6 @@ fn resolved(path: &Path) -> std::io::Result<PathBuf> {
 /// Whether `inner` is `outer` or in it, by name or by another name of the same directory.
 fn within(inner: &Path, outer: &Path) -> std::io::Result<bool> {
     let (inner, outer) = (resolved(inner)?, resolved(outer)?);
-    let id = |path: &Path| match path.metadata() {
-        Ok(m) => Ok(Some((m.dev(), m.ino()))),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    };
     if inner.starts_with(&outer) {
         return Ok(true);
     }
@@ -126,8 +158,8 @@ impl Proof<'_> {
             "invalid manifest name"
         );
         let place = Path::new(landing).join(unit).join(name);
-        let copy = self.files.copies().and_then(|dir| match dir {
-            Some(dir) => read(&dir.join(&place)).context("cannot read deploy's copy of a manifest"),
+        let copy = self.files.copy(&place).and_then(|path| match path {
+            Some(path) => read(&path).context("cannot read deploy's copy of a manifest"),
             None => Ok(None),
         });
         // The copies are private to the service's login. An operator's command under
@@ -205,8 +237,9 @@ impl Proof<'_> {
             let text =
                 text.with_context(|| format!("build {id} says that {landing} has no {path}"))?;
             if self.files.keep {
-                let dir = self.files.copies()?.context("no `taken` for a copy")?;
-                keep(&dir.join(landing).join(unit).join(name), text)
+                let place = Path::new(landing).join(unit).join(name);
+                let copy = self.files.copy(&place)?.context("no `taken` for a copy")?;
+                keep(&copy, text)
                     .with_context(|| format!("cannot keep {name} of {unit} {version}"))?;
             }
             return Ok(Some(text.into()));
@@ -253,7 +286,7 @@ mod tests {
                 taken: Some(&taken),
                 keep: true,
             };
-            files.copies().is_ok()
+            files.copy(Path::new("landing/builder/unit.toml")).is_ok()
         };
         for (archive, taken) in [
             ("archive", "archive"),
@@ -274,6 +307,57 @@ mod tests {
         ] {
             assert!(apart(archive, taken), "{archive} {taken}");
         }
+    }
+
+    // Two roots that are apart, joined below them from either side.
+    #[test]
+    fn no_landing_unit_or_file_of_the_copies_is_one_of_the_archive() {
+        use std::os::unix::fs::symlink;
+        let place = Path::new("landing/builder/unit.toml");
+        for level in place.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            for (from, to) in [("taken", "archive"), ("archive", "taken")] {
+                for there in [true, false] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let at = |root: &str| dir.path().join(root);
+                    let (archive, taken) = (at("archive"), at("taken"));
+                    let files = Files {
+                        archive: Some(&archive),
+                        taken: Some(&taken),
+                        keep: true,
+                    };
+                    let (link, target) = (at(from).join(level), at(to).join(level));
+                    for path in [&link, &target] {
+                        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    }
+                    assert!(files.copy(place).is_ok());
+                    if there {
+                        keep(&at(to).join(place), "").unwrap();
+                    }
+                    symlink(&target, &link).unwrap();
+                    let case = format!("{from} {} {there}", level.display());
+                    assert!(files.copy(place).is_err(), "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_hard_link_to_a_staged_file_is_no_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let (archive, taken) = (dir.path().join("archive"), dir.path().join("taken"));
+        let place = Path::new("landing/builder/unit.toml");
+        let files = Files {
+            archive: Some(&archive),
+            taken: Some(&taken),
+            keep: true,
+        };
+        for root in [&archive, &taken] {
+            keep(&root.join(place), "").unwrap();
+        }
+        assert_eq!(files.copy(place).unwrap(), Some(taken.join(place)));
+        std::fs::remove_file(taken.join(place)).unwrap();
+        std::fs::hard_link(archive.join(place), taken.join(place)).unwrap();
+        assert!(files.copy(place).is_err());
     }
 
     #[test]

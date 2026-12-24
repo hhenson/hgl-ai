@@ -97,6 +97,34 @@ async fn copies_in_the_archive_hold_the_roll() {
     running.stop().await.unwrap();
 }
 
+// The roots are apart, and only this landing is one directory.
+#[tokio::test(start_paused = true)]
+async fn a_landing_linked_to_the_archive_holds_the_roll() {
+    let (f, running) = memory().await;
+    f.seed_builder().await;
+    record(&f, BUILD, json!({"units/builder/unit.toml":manifest()})).await;
+    let link = f.opts.taken.as_ref().unwrap().join(MAIN);
+    std::os::unix::fs::symlink(f.opts.manifests.join(MAIN), &link).unwrap();
+    let file = staged(&f, "builder/unit.toml");
+    let held = |p: &Plan| {
+        assert!(p.flight.is_none());
+        assert!(p.stalled["builder"].contains("a link"), "{:?}", p.stalled);
+    };
+    // It differs from the record, and is not taken for a copy.
+    std::fs::write(&file, manifest() + "commands = ['more']\n").unwrap();
+    held(&f.tick().await);
+    // Nothing is written through the link.
+    std::fs::remove_file(&file).unwrap();
+    held(&f.tick().await);
+    assert!(!file.exists());
+
+    std::fs::remove_file(link).unwrap();
+    let p = f.tick().await;
+    assert!(p.flight.is_some(), "{:?}", p.blocked);
+    assert!(!file.exists() && taken(&f, "builder/unit.toml").exists());
+    running.stop().await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_record_without_the_file_or_with_a_foreign_one_holds_the_roll() {
     let (f, running) = memory().await;
