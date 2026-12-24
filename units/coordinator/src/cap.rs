@@ -224,24 +224,20 @@ impl Snapshot {
             .is_some_and(|asks| !asks.is_empty())
     }
 
+    /// The tasks that hold a place of `tasks_in_hand`: those with a worker
+    /// bound or about to be. The implementor's binding holds it. A task that a
+    /// control seat works has none, so there any worker but the pin updater's does.
     pub fn in_hand(&self) -> BTreeSet<Task> {
-        let controls = self
-            .tasks
-            .iter()
-            .filter(|(_, w)| w.control.is_some())
-            .map(|(t, _)| t);
+        let control = |t: &Task| self.tasks.get(t).is_some_and(|w| w.control.is_some());
         let bound = self
             .workers
             .iter()
             .filter(|(_, h)| !h.cleared && h.current.is_some())
             .map(|(w, _)| w);
-        controls
-            .chain(
-                bound
-                    .chain(self.pending.keys())
-                    .filter(|w| w.role == "impl")
-                    .map(|w| &w.task),
-            )
+        bound
+            .chain(self.pending.keys())
+            .filter(|w| w.role == "impl" || (w.role != "pin" && control(&w.task)))
+            .map(|w| &w.task)
             .filter(|t| !self.ended(t))
             .cloned()
             .collect()
@@ -339,7 +335,11 @@ impl Pool<'_> {
             .tasks_in_hand
             .ok_or_else(|| Refusal::wrong("no tasks_in_hand configured"))?;
         if active.len() >= limit {
-            let why = format!("tasks in hand: {} of {limit}", active.len());
+            let mut why = format!("tasks in hand: {} of {limit}", active.len());
+            if !active.is_empty() {
+                let names = active.iter().map(|t| format!("{}#{}", t.repo, t.issue));
+                why += &format!(" ({})", names.collect::<Vec<_>>().join(", "));
+            }
             return Err(Refusal::limit(limit, why));
         }
         let repo = &task.repo;

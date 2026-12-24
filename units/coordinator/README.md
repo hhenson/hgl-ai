@@ -45,6 +45,13 @@ The watcher follows the document and publishes a `task-caught-up` decision
 once state has folded that far. The coordinator then picks the worker. The
 health check `task-documents` names the tasks that wait, and does not fail.
 
+A task takes a place of `tasks_in_hand` while its implementor is bound or about
+to be bound, with a turn running or not, until the task ends or the worker is
+cleared. So a blocked task with a bound implementor holds its place. A task
+that a control seat works holds one only while it has a worker other than the
+pin updater's. No control holds a place without a worker, also not during a
+push. The refusal, which `why` shows, names the tasks that it counted.
+
 A task that is refused, as for `tasks_in_hand` or the repository cap, has no
 later event of its own. Neither has one whose first bind the bridge refuses
 while no turn runs. So the end of any task, a helper's finished ask, a change of

@@ -205,7 +205,7 @@ fn a_full_count_is_a_wait_for_room_and_never_hides_what_is_wrong() {
     let mut f = alone(&["a"]);
     f.bound(2, "impl", "b", "balanced");
     f.rules.tasks_in_hand = Some(1);
-    assert_eq!(refused(&f).why, "tasks in hand: 1 of 1");
+    assert_eq!(refused(&f).why, "tasks in hand: 1 of 1 (demo#2)");
     says(&f, For::Room);
     f.rules.mix.clear();
     let refusal = refused(&f);

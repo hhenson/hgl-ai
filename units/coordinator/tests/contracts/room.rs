@@ -112,6 +112,12 @@ pub(super) async fn roomy(p: &Player, n: u64) {
 async fn an_end_admits_the_task_that_has_waited_longest() {
     for landed in [true, false] {
         let (mut p, unit, ctx, m) = full().await;
+        // `coordinator why` shows this reason, with the task that has the place.
+        let sent = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+        for park in sent.filter(|m| m.body["action"] == "park") {
+            let why = park.body["reason"].as_str().unwrap();
+            assert!(why.contains("tasks in hand: 1 of 1 (hgl-ai#2385)"), "{why}");
+        }
         let answering = p.answer_requests(&unit).await;
         let end = end(&m, 9, landed);
         assert_eq!(dispatch().handle(&ctx, &end).await, Handled::Done);

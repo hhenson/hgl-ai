@@ -521,12 +521,57 @@ fn control_assignments_count_separately_from_their_seats_and_pins() {
         },
     );
     f.rules.tasks_in_hand = Some(1);
-    assert!(f.select(2, "impl").is_err());
+    assert!(f.select(2, "impl").is_ok());
     let pin = f.select(2, "pin").unwrap();
     assert_eq!((&pin.account, &pin.model), (&None, &None));
     f.snapshot.pending.insert(task(2).worker("pin"), pin);
-    assert_eq!(f.snapshot.in_hand().len(), 1);
+    assert!(f.snapshot.in_hand().is_empty());
     assert_eq!(f.select(3, "pin").unwrap().host, "b");
+}
+
+#[test]
+fn a_control_takes_a_place_only_with_a_worker_bound_or_about_to_be() {
+    let mut f = fixtures();
+    f.rules.mix.truncate(1);
+    f.rules.tasks_in_hand = Some(2);
+    f.rules.seat.push(Control {
+        name: "ctl".into(),
+        model: Some("balanced".into()),
+        ..Default::default()
+    });
+    for n in 1..=5 {
+        let work = f.snapshot.tasks.entry(task(n)).or_default();
+        work.control = Some("ctl".into());
+        work.class = Some(CLASS);
+    }
+    assert!(f.snapshot.in_hand().is_empty());
+    assert!(f.select(9, "impl").is_ok());
+
+    f.bound(1, "impl", "a", "balanced");
+    assert!(f.select(9, "impl").is_ok());
+    // A reviewer that is about to be bound is a worker of the task too.
+    let reviewer = Binding {
+        number: 1,
+        host: "c".into(),
+        account: Some("c".into()),
+        model: Some("frontier".into()),
+    };
+    f.snapshot
+        .pending
+        .insert(task(2).worker("review"), reviewer);
+    assert_eq!(f.snapshot.in_hand(), [task(1), task(2)].into());
+    assert_eq!(
+        f.select(9, "impl").unwrap_err(),
+        "tasks in hand: 2 of 2 (demo#1, demo#2)"
+    );
+
+    f.snapshot
+        .workers
+        .get_mut(&task(1).worker("impl"))
+        .unwrap()
+        .cleared = true;
+    assert_eq!(f.snapshot.in_hand(), [task(2)].into());
+    assert!(f.select(9, "impl").is_ok());
 }
 
 #[test]
