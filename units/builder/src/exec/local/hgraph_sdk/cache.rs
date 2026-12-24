@@ -311,6 +311,7 @@ impl Cache {
             adopted
                 .commits
                 .iter()
+                .filter(|(tag, _)| !self.known_damaged(tag))
                 .filter(|(tag, sha)| self.legacy_stamp(tag).as_ref() == Some(*sha))
                 .map(|(tag, sha)| (tag.clone(), sha.clone()))
                 .collect()
@@ -361,9 +362,7 @@ impl Cache {
     pub fn startup(&self) -> io::Result<()> {
         let adopted = self.adopt();
         for tag in entries(&self.root, PREFIX).into_iter().flatten() {
-            if self.complete(&tag).is_some() {
-                self.whole(&tag);
-            }
+            self.whole(&tag);
         }
         adopted
     }
@@ -811,6 +810,26 @@ mod tests {
         };
         assert_eq!(select(TAG).unwrap(), Some((TAG.into(), SHA.into())));
         assert!(select("2.3.4").unwrap_err().contains("read-only"));
+        // A copy of an SDK can have its list and no marker. A selection and a start check it.
+        let library = sdk.join("libhgraph.a");
+        fs::write(&library, "archive").unwrap();
+        write_list(&sdk, FILES_LIMIT).unwrap();
+        assert_eq!(select(TAG).unwrap(), Some((TAG.into(), SHA.into())));
+        fs::remove_file(&library).unwrap();
+        assert_eq!(local.hgraph_inventory().unwrap()[TAG], SHA);
+        let refused = crate::request::missing_tag_reason(TAG);
+        assert_eq!(select(TAG).unwrap_err(), refused);
+        assert!(local.hgraph_inventory().is_none());
+        let next = Cache {
+            root: c.root.clone(),
+            deps: c.deps.clone(),
+            adoption: Default::default(),
+        };
+        next.startup().unwrap();
+        assert!(next.inventory().is_none());
+        fs::write(&library, "archive").unwrap();
+        assert_eq!(select(TAG).unwrap(), Some((TAG.into(), SHA.into())));
+        assert_eq!(local.hgraph_inventory().unwrap()[TAG], SHA);
         assert!(cache.prepare().is_err());
         let file = sdk.join("hgl-sdk.txt");
         let text = fs::read_to_string(&file).unwrap();
