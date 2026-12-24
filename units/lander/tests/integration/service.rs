@@ -14,6 +14,7 @@ use hgl_ai_lander::{
 };
 use std::sync::Mutex;
 
+mod ahead;
 mod attempt;
 mod byhand;
 mod follow;
@@ -150,6 +151,10 @@ pub(super) enum Work {
     Planned(&'static str, &'static [(&'static str, bool)]),
     /// Passes all but this target on this system, which stays silent.
     Without(&'static str, &'static str),
+    /// Passes all, and none before it was asked for this many.
+    Together(usize),
+    /// Passes all but this target, whose build is recorded and does not end.
+    Slow(&'static str),
     /// Passes, with another test recipe for this target.
     Swapped(&'static str),
 }
@@ -270,7 +275,7 @@ impl Fleet {
             connect("tester"),
             work,
             gates.clone(),
-            rig.staged.tree.clone(),
+            rig.primary.clone(),
         );
         let builder = tokio::spawn(async move { play.await.expect("played gate") });
         let (adaptor, _playing) = adaptor::Adaptor::play(connect("forge"), adaptor::Events::Hub);
@@ -431,9 +436,10 @@ async fn play_gate(
     tester: Arc<dyn Hub>,
     work: Work,
     gates: Arc<Mutex<Vec<Message>>>,
-    tree: String,
+    ws: Arc<GitWorkspace>,
 ) -> Result<()> {
     let mut requests = builder.requests("builder").await?;
+    let mut waiting = Vec::new();
     while let Some(delivery) = requests.next().await {
         let delivery = delivery?;
         let m = delivery.message.clone().unwrap();
@@ -460,15 +466,31 @@ async fn play_gate(
             .doc_get(&format!("doc.builder.build.{id}"))
             .await?
             .is_some();
+        let slow = matches!(work, Work::Slow(unit) if m.body["unit"] == unit);
+        // As the builder does, before its answer.
+        if slow && !known {
+            let queued = json!({"id":id,"status":"queued"});
+            let key = format!("doc.builder.build.{id}");
+            builder.doc_create(&key, queued).await?;
+        }
         builder.answer(&m, reply.body(&m.env.id)).await?;
         delivery.ack().await?;
         let silent = match work {
             Work::Silent => true,
+            Work::Slow(_) => slow,
             Work::Without(unit, os) => m.body["unit"] == unit && m.body["platform"] == os,
             Work::LinuxAsX86 => m.body["platform"] != "linux",
             _ => false,
         };
         if !known && !silent {
+            waiting.push((m, id));
+        }
+        if matches!(work, Work::Together(all) if nth < all) {
+            continue;
+        }
+        for (m, id) in waiting.drain(..) {
+            let [base, head] = ["base", "head"].map(|k| m.body[k].as_str().unwrap());
+            let tree = ws.merge_tree(base, head).await?.unwrap();
             answer_gate(builder.as_ref(), tester.as_ref(), work, &m, &id, &tree).await?;
         }
     }
@@ -2301,17 +2323,23 @@ async fn a_later_platform_that_cannot_be_planned_leaves_the_turn_to_the_next() -
 
 /// The facts of PR 34 and task 12, as those of PR 35 and task 13.
 fn for_35(facts: &[Message], from: &str, head: &str) -> Vec<Message> {
+    for_other(facts, from, head, 1)
+}
+
+/// The same, as those of the pull request and the task this many after them.
+fn for_other(facts: &[Message], from: &str, head: &str, n: u64) -> Vec<Message> {
+    let (pr, task) = (34 + n, 12 + n);
     let one = |m: &Message| {
         let mut v = m.to_json();
-        v["env"]["id"] = json!(format!("{}-b", m.env.id));
+        v["env"]["id"] = json!(format!("{}-other-{n}", m.env.id));
         let text = v.to_string().replace(from, head);
         let text = text
-            .replace("\"pr\":34", "\"pr\":35")
-            .replace("\"issue\":12", "\"issue\":13");
-        let text = text.replace("\"number\":12", "\"number\":13");
+            .replace("\"pr\":34", &format!("\"pr\":{pr}"))
+            .replace("\"issue\":12", &format!("\"issue\":{task}"));
+        let text = text.replace("\"number\":12", &format!("\"number\":{task}"));
         let text = text
-            .replace("\"request\":20", "\"request\":21")
-            .replace("-demo-12", "-demo-13");
+            .replace("\"request\":20", &format!("\"request\":{}", 20 + n))
+            .replace("-demo-12", &format!("-demo-{task}"));
         Message::decode(text.as_bytes(), m.place.clone()).unwrap()
     };
     facts.iter().map(one).collect()

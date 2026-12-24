@@ -6,6 +6,7 @@ use crate::{
     evidence::{Target, earlier},
     journal::{Work, current_visit},
     landing::Staged,
+    past::{Base, Past},
     queue::LandAsk,
     standing::{self, Status, Unmet, blocked, ends, fails},
 };
@@ -220,6 +221,8 @@ pub struct Gate<'a> {
     /// The EVT place that began the head's current visit.
     pub after: u64,
     pub asked: &'a Asked,
+    /// The gates on earlier `main`s. `None`: only one on the staged main counts.
+    pub past: Option<&'a Past<'a>>,
 }
 
 pub enum State {
@@ -236,21 +239,29 @@ pub enum State {
 }
 
 impl Gate<'_> {
-    fn target(&self) -> Target<'_> {
+    fn target<'a>(&'a self, main: &'a str) -> Target<'a> {
         Target {
             repo: &self.ask.repo,
             pr: self.ask.pr,
             issue: self.ask.task(),
             head: &self.ask.head,
-            main: &self.staged.main,
+            main,
         }
     }
 
-    fn request(&self, platform: &str, after: &str) -> Result<Draft> {
+    /// The earlier main of a gate, if that counts on the staged one.
+    async fn earlier_main(&self, main: &str) -> Result<Option<Base>> {
+        match self.past {
+            Some(past) if main != self.staged.main => past.counts(main, self.unit).await,
+            _ => Ok(None),
+        }
+    }
+
+    fn request(&self, main: &str, platform: &str, after: &str) -> Result<Draft> {
         let key = [
             self.ask.request.as_str(),
             &self.ask.head,
-            &self.staged.main,
+            main,
             self.unit,
             platform,
             after,
@@ -270,7 +281,7 @@ impl Gate<'_> {
             "id":id,
             "repo":self.ask.repo,
             "head":self.ask.head,
-            "base":self.staged.main,
+            "base":main,
             "issue":self.ask.pr,
             // `false` lets the builder leave out steps by their `paths`.
             "full":self.unit != REPOSITORY,
@@ -302,7 +313,8 @@ impl Gate<'_> {
             .filter(|m| current_visit(m, self.originals, self.after))
     }
 
-    /// A pass of this head on this main, whoever asked for it. The newest
+    /// A pass of this head on this main, or on an earlier one that still counts
+    /// ([Past]), whoever asked for it. The newest
     /// that still stands: the records behind both statements are read. If none
     /// does, why the newest pass of each build was refused, by the build's id.
     async fn pass(
@@ -327,12 +339,18 @@ impl Gate<'_> {
                     .or_insert_with(|| "its build names no recipe".into());
                 continue;
             };
+            let on = built.body["base_sha"].as_str().unwrap_or_default();
+            let base = self.earlier_main(on).await?;
+            let (main, tree) = match &base {
+                Some(base) => (&base.main, &base.tree),
+                None => (&self.staged.main, &self.staged.tree),
+            };
             let packed = BTreeMap::new();
             let want = Want {
-                target: self.target(),
+                target: self.target(main),
                 unit: self.unit,
                 platform,
-                tree: &self.staged.tree,
+                tree,
                 build_recipe,
                 test_recipe: self.test_recipe,
                 packed: &packed,
@@ -346,6 +364,7 @@ impl Gate<'_> {
                         build_recipe,
                         test_recipe: self.test_recipe,
                         packed,
+                        base,
                     }));
                 }
                 // Unread is not refuted: the next look reads it again.
@@ -386,12 +405,65 @@ impl Gate<'_> {
             Ok(work) => return Ok(State::Pass(work)),
             Err(refusals) => refusals,
         };
+        let main = &self.staged.main;
+        let state = self.work(hub, platform, main, &refusals).await?;
+        // Only one that was never asked for on this main can be under way on another.
+        let first = self.request(main, platform, "")?.id;
+        if !matches!(&state, State::Open(request) if request.id == first) {
+            return Ok(state);
+        }
+        let earlier = Box::pin(self.under_way(hub, platform, &refusals)).await?;
+        Ok(earlier.unwrap_or(state))
+    }
+
+    /// The gate that was asked for on an earlier main, before that moved, if it still
+    /// counts and has not answered. `Err` is as for one on the main of now: the same
+    /// inputs failed. One to be asked for again is asked for on the main of now.
+    async fn under_way(
+        &self,
+        hub: &dyn Hub,
+        platform: &str,
+        refusals: &BTreeMap<String, String>,
+    ) -> Result<Option<State>> {
+        let Some(past) = self.past.filter(|_| self.unit != REPOSITORY) else {
+            return Ok(None);
+        };
+        for main in past.mains().await? {
+            let request = self.request(&main, platform, "")?;
+            let known = request.id.as_ref().and_then(|id| self.asked.get(id));
+            // After a restart the builder's record alone tells of it.
+            let id = request.body["id"].as_str().expect("build id");
+            if known.is_none() && hub.doc_get(&format!("{BUILD}.{id}")).await?.is_none() {
+                continue;
+            }
+            if self.earlier_main(&main).await?.is_none() {
+                return Ok(None);
+            }
+            return match self.work(hub, platform, &main, refusals).await {
+                Ok(state @ (State::Building(_) | State::Testing(_))) => Ok(Some(state)),
+                Ok(_) => Ok(None),
+                Err(e) if e.is::<HubError>() => Err(e),
+                Err(e) if e.downcast_ref::<Unmet>().is_some_and(Unmet::is_end) => Err(e),
+                Err(_) => Ok(None),
+            };
+        }
+        Ok(None)
+    }
+
+    /// Where the work stands that was asked for on this main.
+    async fn work(
+        &self,
+        hub: &dyn Hub,
+        platform: &str,
+        main: &str,
+        refusals: &BTreeMap<String, String>,
+    ) -> Result<State> {
         let mut after = String::new();
         let mut seen = BTreeSet::new();
         let mut refused = false;
         let mut held = None;
         loop {
-            let request = self.request(platform, &after)?;
+            let request = self.request(main, platform, &after)?;
             let id = request.body["id"].as_str().expect("build id").to_owned();
             ensure!(seen.insert(id.clone()), "gate work replaced in a circle");
             if let Some(b) = self
@@ -406,6 +478,10 @@ impl Gate<'_> {
             else {
                 let sent = request.id.as_ref().and_then(|id| self.asked.get(id));
                 match sent.map(|(_, told)| told) {
+                    // Its record is there ([Self::under_way]).
+                    None if main != self.staged.main && after.is_empty() => {
+                        return Ok(State::Building(id));
+                    }
                     None => {
                         let now = hub.clock().now();
                         return Ok(match held {
@@ -788,8 +864,9 @@ mod tests {
                 originals: &[],
                 after: visit,
                 asked: &Asked::new(),
+                past: None,
             }
-            .request(platform, after)
+            .request(&staged(main).main, platform, after)
             .unwrap()
         };
         let gate = |main: &str, platform: &str, after: &str| gate_in(3, main, platform, after);
@@ -847,6 +924,7 @@ mod tests {
                 originals: &originals,
                 after,
                 asked: &Asked::new(),
+                past: None,
             };
             gate.earlier(&platform)
         };
@@ -889,6 +967,7 @@ mod tests {
                 originals: &[],
                 after: 0,
                 asked,
+                past: None,
             };
             gate.state(&hub, "linux-x86_64").await
         };
@@ -965,6 +1044,7 @@ mod tests {
                 originals: &[],
                 after: 0,
                 asked: &asked,
+                past: None,
             };
             let State::Open(first) = gate.state(&hub.connect("lander"), "linux-x86_64").await?
             else {

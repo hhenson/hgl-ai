@@ -36,6 +36,9 @@ struct Proved {
     platform: String,
     build: u64,
     verdict: u64,
+    /// The earlier main that it was on, whose gate still counts ([crate::past]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    main: Option<String>,
     records: BTreeMap<String, u64>,
 }
 

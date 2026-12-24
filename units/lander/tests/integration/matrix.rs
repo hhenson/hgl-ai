@@ -42,7 +42,7 @@ const DEFAULT: &str = "verdicts=['linux','mac']\n";
 
 /// A main with three units, the kit, the contracts and the plans of both, and a
 /// head that writes these files.
-async fn rig(files: &[&str]) -> Result<Rig> {
+pub(super) async fn rig(files: &[&str]) -> Result<Rig> {
     let files: Vec<_> = files.iter().map(|path| (*path, "2\n")).collect();
     rig_with(&[], &files).await
 }
@@ -91,7 +91,7 @@ async fn rig_with(more: &[(&str, &str)], files: &[(&str, &str)]) -> Result<Rig> 
 }
 
 /// Install the played `checks` and name it in the host's settings.
-fn install_checks(fleet: &Fleet) -> Result<()> {
+pub(super) fn install_checks(fleet: &Fleet) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let program = fleet.dir.path().join("checks");
     std::fs::write(&program, include_str!("checks.sh"))?;

@@ -15,6 +15,7 @@ use crate::{
     landing::{MAIN, Remotes, Staged, pull_ref},
     loss::{self, Lost},
     overrides::{Aside, SET_ASIDE, SKIP_MERGE},
+    past::{Past, area_of, rests_on},
     plan::{self, State, Told},
     queue::{LandAsk, NotNow, Queue, public_key},
     redact::redact,
@@ -182,8 +183,38 @@ impl Judged {
     }
 }
 
+/// The gates that one round has given out, in queue order.
+struct Ahead {
+    /// How many more asks can have one.
+    left: u32,
+    /// What the asks before this one change that have a gate or are ready.
+    areas: BTreeSet<String>,
+}
+
+impl Ahead {
+    /// Without `checks` no gate counts on a later `main`, so only one is asked for.
+    fn new(s: &Settings) -> Self {
+        Self {
+            left: s.checks.as_ref().map_or(1, |_| s.figures.gates_ahead),
+            areas: BTreeSet::new(),
+        }
+    }
+
+    /// Whether a gate of these can still count once the asks before it have landed.
+    fn admits(&self, targets: &[GateUnit]) -> bool {
+        let voids = |t: &GateUnit| self.areas.iter().any(|area| rests_on(&t.unit, area));
+        self.left > 0 && !targets.iter().any(voids)
+    }
+
+    fn add(&mut self, targets: &[GateUnit]) {
+        self.areas.extend(targets.first().map(|t| area_of(&t.unit)));
+    }
+}
+
 enum Next {
     Waits,
+    /// Its gate was asked for. The asks after it are looked at first.
+    Asked,
     /// Something changed: look at the whole queue again.
     Again,
 }
@@ -956,8 +987,8 @@ impl Lander {
     }
 
     /// Look at every ask once. `true`: look again now. An ask that waits for
-    /// evidence holds up no other. The first that lacks its gate alone gets
-    /// one: a gate for a later ask would be on a `main` about to move.
+    /// evidence holds up no other. Those that lack their gate alone get one, in
+    /// queue order ([Ahead]).
     async fn round(&self, lane: &mut Lane) -> Result<(bool, Option<String>)> {
         let s = self.settings.current();
         let r = self.repo(&lane.repo);
@@ -1136,16 +1167,21 @@ impl Lander {
                 (false, Some(why))
             }
         };
-        let mut gating = false;
+        let (mut ahead, mut sent) = (Ahead::new(&s), false);
         for (ask, place) in &asks {
             self.keep_lease(&lane.repo, &r, &s).await?;
-            match self.consider(lane, &r, &s, ask, *place, &mut gating).await {
+            match self.consider(lane, &r, &s, ask, *place, &mut ahead).await {
                 Ok(Next::Waits) => {}
+                Ok(Next::Asked) => sent = true,
                 Ok(Next::Again) => return Ok((true, None)),
                 Err(e) => {
                     trouble.get_or_insert(format!("{}#{}: {e:#}", ask.repo, ask.pr));
                 }
             }
+        }
+        // Each status is to name the build that was asked for.
+        if sent {
+            return Ok((true, None));
         }
         let trouble = trouble.or(unseen.err().map(|e| format!("{e:#}")));
         let trouble = trouble.or(behind);
@@ -1354,7 +1390,7 @@ impl Lander {
         s: &Settings,
         ask: &LandAsk,
         place: (usize, usize),
-        gating: &mut bool,
+        ahead: &mut Ahead,
     ) -> Result<Next> {
         self.same_evt().await?;
         let (asked, mut view, mut judged) = self.look(lane, s, ask).await?;
@@ -1364,8 +1400,12 @@ impl Lander {
         let end = judged.standing.end();
         let waits = end.is_none() && !judged.standing.holds();
         let news = lane.told.get(&ask.request) != Some(&body);
-        let gates = waits && judged.gating && judged.standing.only_gate_open() && !*gating;
-        *gating |= gates;
+        let lacks_gate = waits && judged.gating && judged.standing.only_gate_open();
+        let gates = lacks_gate && ahead.admits(&judged.targets);
+        ahead.left -= u32::from(gates);
+        if gates || (end.is_none() && !waits) {
+            ahead.add(&judged.targets);
+        }
         let held = judged.held.take().filter(|_| gates);
         if waits && !news && !(gates && !judged.open.is_empty()) {
             return not_taken(held);
@@ -1597,7 +1637,9 @@ impl Lander {
         let gate = match Box::pin(source.targets(&unit)).await {
             Ok(targets) => {
                 j.targets = targets;
-                self.gate(lane, ask, asked, view, &staged, &mut j).await
+                let past = Past::new(ws, s.checks.as_deref(), &staged);
+                self.gate(lane, ask, asked, view, (&staged, &past), &mut j)
+                    .await
             }
             Err(e) => Err(e),
         };
@@ -1645,7 +1687,7 @@ impl Lander {
         ask: &LandAsk,
         asked: Result<&Asked, &str>,
         view: &View,
-        staged: &Staged,
+        (staged, past): (&Staged, &Past<'_>),
         j: &mut Judged,
     ) -> Result<()> {
         let targets = j.targets.clone();
@@ -1689,6 +1731,7 @@ impl Lander {
                 originals: &originals,
                 after,
                 asked: &lane.asked,
+                past: Some(past),
             };
             for platform in &target.platforms {
                 let on = match many {
@@ -1809,7 +1852,7 @@ impl Lander {
         }
         match failed {
             Some(e) => Err(e),
-            None if sent => Ok(Next::Again),
+            None if sent => Ok(Next::Asked),
             None => not_taken(held),
         }
     }
