@@ -183,6 +183,10 @@ pub struct Merging {
     /// Set before a launch. Until then nobody else wrote: the merge can be undone.
     #[serde(default)]
     pub shown: bool,
+    /// Where it conflicts: the local files and directories that were ignored before it.
+    /// What settles a `.gitignore` can bare them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored: Vec<String>,
 }
 
 /// A commit and the head it was made on, journaled before the branch moves to it.
@@ -320,6 +324,8 @@ pub enum Refused {
     Busy(String),
     /// Unmerged paths, or conflict markers in a merge's resolution.
     Conflict(Named),
+    /// Local files that were ignored before the role's merge, and are not now.
+    Bared(Named),
     /// Files or added lines `[github] hygiene_*` match.
     Hygiene(Hits),
     /// Files over `[bridge] max_file_bytes`.
@@ -435,6 +441,10 @@ impl fmt::Display for Refused {
             Refused::Message(why) => write!(f, "no commit: {why}"),
             Refused::Blocked(why) | Refused::Busy(why) => write!(f, "no commit: {why}"),
             Refused::Conflict(n) => write!(f, "no commit: unresolved conflict: {n}"),
+            Refused::Bared(n) => write!(
+                f,
+                "no commit: the merge no longer ignores local files: {n}. Ignore them again in .gitignore, or remove them"
+            ),
             Refused::Hygiene(hits) => write!(f, "no commit: hygiene: {hits}"),
             Refused::Size(n) => write!(f, "no commit: over [bridge] max_file_bytes: {n}"),
             Refused::Push { local, remote, why } => write!(
@@ -867,12 +877,8 @@ impl Trees {
             return Ok(Err(Refused::Blocked(format!("a {op} is in progress"))));
         }
         let mut unmerged = Named::default();
-        let out = self.git.run_bytes_env(
-            &src,
-            args(&["diff", "--name-only", "--diff-filter=U", "-z"]),
-            &[],
-        )?;
-        for p in crate::nul_paths(&out).filter(|p| !p.is_empty()) {
+        let conflicted = self.unmerged(&src)?;
+        for p in &conflicted {
             unmerged.push(&String::from_utf8_lossy(p));
         }
         // The model has no Git to stage with. In the role's own merge its files settle the
@@ -911,12 +917,12 @@ impl Trees {
             Err(r) => return Ok(Err(r)),
         };
         let staged = private_index(&git_dir, "staged");
-        let excluded = repair.then(|| {
-            crate::nul_paths(&out)
-                .filter(|p| !p.is_empty())
-                .map(<[u8]>::to_vec)
-                .collect()
-        });
+        let excluded = repair.then(|| conflicted.into_iter().collect());
+        let ignored = rec
+            .merging
+            .as_ref()
+            .filter(|m| merge.as_deref() == Some(std::slice::from_ref(&m.base)))
+            .map_or(Default::default(), |m| m.ignored.as_slice());
         let prepared = self.prepare_commit(
             &src,
             &git_dir,
@@ -928,6 +934,7 @@ impl Trees {
             excluded,
             stamp.pins().then_some(pins),
             &rec.behind,
+            ignored,
         );
         let journal = match prepared {
             Ok(Ok(Some(j))) => Some(Journal { settles, ..j }),
@@ -1543,6 +1550,7 @@ impl Trees {
         excluded: Option<std::collections::BTreeSet<Vec<u8>>>,
         pins: Option<&[Want]>,
         behind: &Behind,
+        ignored: &[String],
     ) -> Result<std::result::Result<Option<Journal>, Refused>> {
         let index_hash = file_hash(&git_dir.join("index"))?;
         let env = [("GIT_INDEX_FILE", staged.as_os_str())];
@@ -1557,8 +1565,17 @@ impl Trees {
             staging_copy(git_dir, staged)?;
             self.stage_all(src, &env, behind)?;
         }
+        let bared = self.bared(src, ignored)?;
         let repair = excluded.is_some();
+        if !repair && !bared.is_empty() {
+            let mut named = Named::default();
+            for path in &bared {
+                named.push(&String::from_utf8_lossy(path));
+            }
+            return Ok(Err(Refused::Bared(named)));
+        }
         if let Some(mut paths) = excluded {
+            paths.extend(bared);
             // Keep rejected and unresolved paths out of the old snapshot.
             // Use exact path bytes, never the bounded diagnostic labels.
             let _ = self.check_staged(src, before, merge, rules, &env, &mut paths)?;
@@ -1615,6 +1632,46 @@ impl Trees {
             settles: false,
             pins: pins.is_some(),
         })))
+    }
+
+    /// The untracked files of `ignored`, or in a directory of it, that are ignored no more.
+    fn bared(&self, src: &Path, ignored: &[String]) -> Result<Vec<Vec<u8>>> {
+        if ignored.is_empty() {
+            return Ok(vec![]);
+        }
+        let out = self.untracked(src)?;
+        let was = |path: &[u8]| {
+            let path = String::from_utf8_lossy(path);
+            ignored
+                .iter()
+                .any(|i| *i == path || (i.ends_with('/') && path.starts_with(i.as_str())))
+        };
+        Ok(crate::nul_paths(&out)
+            .filter(|path| was(path))
+            // A repository of its own is named with a slash, and staged without.
+            .map(|path| path.strip_suffix(b"/").unwrap_or(path).to_vec())
+            .collect())
+    }
+
+    /// The local files and directories that an ignore rule matches. A directory that one
+    /// matches ends in a slash and stands for all that is in it.
+    fn ignored(&self, src: &Path) -> Result<Vec<String>> {
+        let out = self.git.run_bytes_env(
+            src,
+            args(&[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--ignored=matching",
+                "--ignore-submodules=all",
+            ]),
+            &[],
+        )?;
+        Ok(crate::nul_paths(&out)
+            .filter_map(|entry| entry.strip_prefix(b"!! "))
+            .map(|path| String::from_utf8_lossy(path).into_owned())
+            .collect())
     }
 
     /// The staged paths that hold just what the merge of `theirs` made of them: nobody's
@@ -1800,6 +1857,62 @@ impl Trees {
         Ok(sizes)
     }
 
+    /// The paths that the tree's own index has unmerged.
+    fn unmerged(&self, src: &Path) -> Result<Vec<Vec<u8>>> {
+        let out = self.git.run_bytes_env(
+            src,
+            args(&["diff", "--name-only", "--diff-filter=U", "-z"]),
+            &[],
+        )?;
+        Ok(crate::nul_paths(&out).map(<[u8]>::to_vec).collect())
+    }
+
+    /// Each conflict marker in the staged files at `paths` that neither side of the merge
+    /// has, with its line: read from the files, whatever their patch shows.
+    fn new_markers(
+        &self,
+        src: &Path,
+        base: &str,
+        theirs: Option<&str>,
+        paths: &[Vec<u8>],
+        env: &[(&str, &OsStr)],
+    ) -> Result<Vec<(Vec<u8>, usize)>> {
+        let names: Vec<&[u8]> = paths.iter().map(Vec::as_slice).collect();
+        let sizes = self.marker_sizes(src, &names, env)?;
+        let blob = |of: &str, path: &[u8]| {
+            let mut name = std::ffi::OsString::from(of);
+            name.push(os_path(path));
+            [OsStr::new("cat-file").to_owned(), "blob".into(), name]
+        };
+        let mut found = vec![];
+        for path in paths {
+            // A repository put in the file's place is staged as a commit.
+            if std::fs::symlink_metadata(src.join(os_path(path))).is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            let staged = self.git.run_bytes_env(src, blob(":0:", path), env)?;
+            let staged = String::from_utf8_lossy(&staged);
+            let size = sizes.get(path).copied().unwrap_or(7);
+            let mut lines: Vec<(usize, &str)> = (1..)
+                .zip(staged.lines())
+                .filter(|(_, text)| is_marker(text, size))
+                .collect();
+            for side in [Some(base), theirs].into_iter().flatten() {
+                if lines.is_empty() {
+                    break;
+                }
+                // A side without the file has none of its lines.
+                let side = self
+                    .git
+                    .output(src, blob(&format!("{side}:"), path))?
+                    .stdout;
+                lines.retain(|(_, text)| !side.lines().any(|l| l == *text));
+            }
+            found.extend(lines.into_iter().map(|(line, _)| (path.clone(), line)));
+        }
+        Ok(found)
+    }
+
     /// The staged change against `base`: hygiene files and lines, sizes, conflict markers.
     /// What a merge takes unchanged from its other side is not this branch's to answer for.
     fn check_staged(
@@ -1823,14 +1936,14 @@ impl Trees {
             changed.retain(|p| own.contains(p));
         }
         let (mut hygiene, mut size) = (Hits::default(), Named::default());
-        for p in changed {
-            let name = String::from_utf8_lossy(&p);
+        for p in &changed {
+            let name = String::from_utf8_lossy(p);
             if let Some(rule) = rules.files.iter().find(|r| r.finds.is_match(&name)) {
                 excluded.insert(p.clone());
                 hygiene.push(rule, &name, None);
             }
             // A file's bytes; a gitlink's directory is no file.
-            if let Ok(m) = std::fs::symlink_metadata(src.join(os_path(&p)))
+            if let Ok(m) = std::fs::symlink_metadata(src.join(os_path(p)))
                 && !m.is_dir()
                 && m.len() > rules.max_file_bytes
             {
@@ -1867,6 +1980,7 @@ impl Trees {
             Default::default()
         };
         let mut markers = Named::default();
+        let mut marked = std::collections::BTreeSet::new();
         for (i, line, text) in &added {
             let Some(path) = names.get(*i) else {
                 return Err(TreeError::Invalid(
@@ -1881,6 +1995,16 @@ impl Trees {
             if merging && is_marker(text, sizes.get(path).copied().unwrap_or(7)) {
                 excluded.insert(path.clone());
                 markers.push(&format!("{name}:{line}"));
+                marked.insert(path);
+            }
+        }
+        if merging {
+            // Git merges the text of a `-diff` path too, and its patch has no lines.
+            let mut unmerged = self.unmerged(src)?;
+            unmerged.retain(|p| changed.contains(p) && !marked.contains(p));
+            for (path, line) in self.new_markers(src, base, theirs, &unmerged, env)? {
+                markers.push(&format!("{}:{line}", String::from_utf8_lossy(&path)));
+                excluded.insert(path);
             }
         }
         Ok(if !markers.is_empty() {
@@ -2007,13 +2131,15 @@ impl Trees {
         Ok(named)
     }
 
+    /// The untracked files that no rule ignores, each ended by a NUL.
+    fn untracked(&self, src: &Path) -> Result<Vec<u8>> {
+        let list = args(&["ls-files", "--others", "--exclude-standard", "-z"]);
+        self.git.run_bytes_env(src, list, &[])
+    }
+
     /// The untracked files after a merge into a clean checkout: ignored until then.
     fn no_longer_ignored(&self, src: &Path) -> Result<Option<Named>> {
-        let out = self.git.run_bytes_env(
-            src,
-            args(&["ls-files", "--others", "--exclude-standard", "-z"]),
-            &[],
-        )?;
+        let out = self.untracked(src)?;
         let mut named = Named::default();
         for path in crate::nul_paths(&out) {
             named.push(&String::from_utf8_lossy(path));
@@ -2092,10 +2218,12 @@ impl Trees {
         if let Some(why) = lost {
             return Ok(Merged::No(why));
         }
+        let ignored = self.ignored(src)?;
         rec.merging = Some(Merging {
             base: base.to_string(),
             tree: None,
             shown: false,
+            ignored: vec![],
         });
         write_work(dir, rec)?;
         let out = self.git.output(
@@ -2133,7 +2261,11 @@ impl Trees {
                 rec.behind = self.still_behind(src, &rec.behind)?;
                 rec.behind.extend(self.left_behind(src)?);
                 let tree = self.work_tree(src, &git_dir, &rec.behind)?;
-                rec.merging.as_mut().expect("set above").tree = Some(tree);
+                let merging = rec.merging.as_mut().expect("set above");
+                merging.tree = Some(tree);
+                if !conflicts.is_empty() {
+                    merging.ignored = ignored;
+                }
                 write_work(dir, rec)?;
                 return Ok(Merged::Yes);
             }

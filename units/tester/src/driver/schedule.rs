@@ -250,7 +250,6 @@ impl<'a> Schedule<'a> {
             st.reserved_bytes = Some(permit.reserved);
             st.cmake_jobs = (cmake < permit.jobs).then_some(cmake);
             spec.mem_bytes = permit.session_limit(spec.mem_bytes);
-            // Preparation can predate a lane's switch to serial steps.
             spec.track_profile = permit.track_profile;
             spec.slice = Some(permit.registration());
         }
@@ -351,12 +350,11 @@ impl<'a> Schedule<'a> {
                 }
                 return Err(Idle::Retry);
             }
-            let Some((policy, client)) = admission else {
+            let Some((_, client)) = admission else {
                 return Ok(self.dispatch(i, None));
             };
-            match client.admit_ready(i, &ctx.opts.measured_as, step, starting, &ready, width) {
+            match client.admit_ready(i, &ctx.opts.measured_as, step, starting, &ready) {
                 Ok(Some(permit)) => return Ok(self.dispatch(i, Some(permit))),
-                Ok(None) if policy.width() != width => return Err(Idle::Retry),
                 Ok(None) => blocked = true,
                 Err(HostError::Unreachable(reason)) => {
                     self.summary.reason = Some(reason);
@@ -535,9 +533,9 @@ pub(super) fn run(
         let _on_stop = external.hook(wake());
         let admission = ctx.opts.admission.as_ref().zip(client.as_ref());
         let shared = ctx.opts.admission.as_ref().is_some_and(|a| a.host.shared());
+        let width = admission.map_or(width, |(policy, _)| policy.width());
         let mut running = 0;
         loop {
-            let width = admission.map_or(width, |(policy, _)| policy.width());
             let (work, event) = match rx.try_recv() {
                 Ok(event) => (None, event),
                 Err(_) => {
@@ -618,7 +616,7 @@ pub(super) fn run(
             }
 
             let step = state.slots[index].step;
-            // A serial shared pool also needs the coordinator's ledger
+            // A shared pool of width one also needs the coordinator's ledger
             // wakes while its one worker runs. Width still limits dispatch.
             if width == 1 && !shared {
                 drop(guard);

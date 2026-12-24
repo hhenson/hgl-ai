@@ -175,8 +175,8 @@ which cap does not grant. For a conflict that a `note.sendback` names in
 `conflict.base`, the role checks that the commit is on origin's `main` and
 merges exactly it before launch, without a commit. The prompt lists each
 conflicted file and its kind. The round end stages what the model left and
-makes the merge commit. It refuses while a conflict marker is left. A
-conflict without markers takes the file as it stands, or its deletion.
+makes the merge commit. It refuses while a conflict marker is left, also in a
+file that `.gitattributes` keeps out of the diff. A conflict without markers takes the file as it stands, or its deletion.
 Hygiene and size rules skip what comes unchanged from `main`. A merge that
 no model was shown, or that a failed run left untouched, is undone. One
 whose commit is in the journal stays, and the next step finishes that commit.
@@ -230,7 +230,9 @@ the same.
 No merge replaces an untracked local file. Git would overwrite an ignored
 one silently, so the role looks first and names what is in the way. Nor does
 a merge of its own stay where `main` stops ignoring a file that is there:
-the round end would commit it.
+the round end would commit it. Where the merge conflicts, the journal keeps
+what was ignored before it. The round end is refused, with the names, while
+the settled `.gitignore` bares any of that, and a checkpoint leaves it out.
 
 ## Asking for a Ready build
 

@@ -217,32 +217,42 @@ fn a_turn_that_takes_main_starts_with_the_conflict_and_settles_it() {
 
 #[test]
 fn a_mark_left_beside_a_fix_loses_neither_the_fix_nor_the_merge() {
-    let f = Fixture::new();
-    let main = f.conflicting();
-    let before = f.head();
-    f.model(&format!("echo fix >own; {READY}"));
-    let mut j = findings();
-    let r = f.turn(&j);
-    let refusal = r["round_end"]["refusal"].as_str().unwrap();
-    assert!(refusal.contains("unresolved conflict: both:"), "{refusal}");
-    assert_eq!(r["round_end"]["pushed"], false, "{r}");
-    assert!(find(&r, "req.builder.run").is_none(), "{r}");
-    assert_eq!((f.head(), f.merges()), (before.clone(), 0));
+    // The second has no lines in a patch, and Git merges its text all the same.
+    for attributes in [None, Some("both -diff\n")] {
+        let f = Fixture::new();
+        let main = if let Some(attributes) = attributes {
+            f.shared(&[(".gitattributes", attributes), ("both", "base\n")]);
+            f.commit_files(&[("both", "task\n")]);
+            f.at(&["push", "-q", "origin", "q12-fix"]);
+            f.land(&[("both", "main\n")])
+        } else {
+            f.conflicting()
+        };
+        let before = f.head();
+        f.model(&format!("echo fix >own; {READY}"));
+        let mut j = findings();
+        let r = f.turn(&j);
+        let refusal = r["round_end"]["refusal"].as_str().unwrap();
+        assert!(refusal.contains("unresolved conflict: both:"), "{refusal}");
+        assert_eq!(r["round_end"]["pushed"], false, "{r}");
+        assert!(find(&r, "req.builder.run").is_none(), "{r}");
+        assert_eq!((f.head(), f.merges()), (before.clone(), 0));
 
-    f.model("cat own >../../../kept; cp both ../../../seen; echo settled >both");
-    j["owed"] = json!({"turn":"evt-first","refusal":refusal});
-    j["turn_id"] = LATER.into();
-    let r = f.turn(&j);
-    assert_eq!(r["outcome"], "clean", "{r}");
-    f.pushed(&r);
-    let said = |file: &str| fs::read_to_string(f.root.join(file)).unwrap();
-    assert_eq!(said("kept"), "fix\n");
-    assert!(said("seen").contains("\nmain\n>>>>>>> "));
-    assert!(f.told().contains("- both: both sides changed it\n"));
-    assert_eq!((f.rev("HEAD^2"), f.merges()), (Some(main), 1));
-    assert_eq!(f.rev("HEAD^1^"), Some(before));
-    assert_eq!(f.at(&["show", "HEAD:both"]), "settled\n");
-    assert_eq!(f.at(&["show", "HEAD:own"]), "fix\n");
+        f.model("cat own >../../../kept; cp both ../../../seen; echo settled >both");
+        j["owed"] = json!({"turn":"evt-first","refusal":refusal});
+        j["turn_id"] = LATER.into();
+        let r = f.turn(&j);
+        assert_eq!(r["outcome"], "clean", "{r}");
+        f.pushed(&r);
+        let said = |file: &str| fs::read_to_string(f.root.join(file)).unwrap();
+        assert_eq!(said("kept"), "fix\n");
+        assert!(said("seen").contains("\nmain\n>>>>>>> "));
+        assert!(f.told().contains("- both: both sides changed it\n"));
+        assert_eq!((f.rev("HEAD^2"), f.merges()), (Some(main), 1));
+        assert_eq!(f.rev("HEAD^1^"), Some(before));
+        assert_eq!(f.at(&["show", "HEAD:both"]), "settled\n");
+        assert_eq!(f.at(&["show", "HEAD:own"]), "fix\n");
+    }
 }
 
 #[test]
@@ -476,6 +486,54 @@ fn a_file_that_main_no_longer_ignores_is_not_committed() {
             told.contains("no longer ignores local files: local"),
             "{told}"
         );
+    }
+}
+
+/// The conflicted `.gitignore` still ignores the file. The settled one does not.
+#[test]
+fn a_file_that_the_settled_conflict_no_longer_ignores_is_not_committed() {
+    let f = Fixture::new();
+    f.shared(&[(".gitignore", "/local\n/dir/\n")]);
+    f.commit_files(&[(".gitignore", "/local\n/dir/\n/task\n")]);
+    f.at(&["push", "-q", "origin", "q12-fix"]);
+    fs::write(f.src.join("local"), "mine\n").unwrap();
+    fs::create_dir(f.src.join("dir")).unwrap();
+    fs::write(f.src.join("dir/file"), "mine\n").unwrap();
+    let main = f.land(&[(".gitignore", "/other\n")]);
+    let before = f.head();
+    f.model("echo /other >.gitignore; echo fix >own");
+    let mut j = findings();
+    let r = f.turn(&j);
+    let refusal = r["round_end"]["refusal"].as_str().unwrap();
+    assert!(
+        refusal.contains("no longer ignores local files: dir/file, local."),
+        "{refusal}"
+    );
+    assert_eq!(r["round_end"]["pushed"], false, "{r}");
+    assert_eq!(f.head(), before);
+
+    // The checkpoint of that turn has its own file alone.
+    f.model("printf '/local\\n/dir/\\n/other\\n/task\\n' >.gitignore");
+    j["owed"] = json!({"turn":"evt-first","refusal":refusal});
+    j["turn_id"] = LATER.into();
+    let r = f.turn(&j);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    f.pushed(&r);
+    assert!(f.told().contains("no longer ignores local files"));
+    assert_eq!(
+        (f.rev("HEAD^2"), f.rev("HEAD^1^")),
+        (Some(main), Some(before))
+    );
+    assert_eq!(f.at(&["show", "HEAD^1:own"]), "fix\n");
+    for commit in ["HEAD^1", "HEAD"] {
+        let files = f.at(&["ls-tree", "-r", "--name-only", commit]);
+        assert!(
+            !files.lines().any(|p| p == "local" || p == "dir/file"),
+            "{commit}: {files}"
+        );
+    }
+    for file in ["local", "dir/file"] {
+        assert_eq!(fs::read_to_string(f.src.join(file)).unwrap(), "mine\n");
     }
 }
 
