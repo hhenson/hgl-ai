@@ -45,7 +45,7 @@ async fn a_waived_change_without_a_receipt_lands_after_restarts() -> Result<()> 
             .is_err()
     );
     let saved = journal.record().unwrap().clone();
-    let revision = saved.review.revision.unwrap();
+    let revision = saved.review.as_ref().unwrap().revision.unwrap();
     assert_eq!(
         json!(saved.review),
         json!({"revision":revision,"outcome":{"waived":{"tier":2}}})

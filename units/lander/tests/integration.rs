@@ -898,7 +898,8 @@ async fn a_repository_freeze_blocks_before_save_until_its_exact_end() -> Result<
     assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
     clock.advance(chrono::Duration::seconds(1));
     dispatch(&mut journal).await?;
-    assert_eq!(journal.record().unwrap().review.revision, Some(rev.0));
+    let review = journal.record().unwrap().review.as_ref().unwrap();
+    assert_eq!(review.revision, Some(rev.0));
     journal.finish(&r.remote).await?;
     assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.merge);
     Ok(())
