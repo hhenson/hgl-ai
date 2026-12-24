@@ -135,6 +135,32 @@ async fn a_helper_without_a_status_does_not_hold_the_others() {
     running.stop().await.unwrap();
 }
 
+/// Else the last look could still have the helper's lock when the order has ended.
+#[tokio::test(start_paused = true)]
+async fn no_look_before_an_install_may_run_past_the_time_for_all_of_them() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let p = f.tick().await;
+    limits::write_limits(
+        &f,
+        "inspect_seconds = 20\ninspect_every_seconds = 10\ninspect_once_seconds = 15",
+    );
+    let mut local = Fake::new(false);
+    local.mute = true;
+    f.apply(&p, &local).await.unwrap();
+    let r = builder(&f).await;
+    assert!(r["reason"].as_str().unwrap().contains("no install status"));
+    let looks = local.looks.lock().unwrap().clone();
+    let seconds = std::time::Duration::from_secs;
+    let [first, end] = looks[0];
+    assert!(end <= first + seconds(20), "{looks:?}");
+    assert!(looks.iter().all(|[_, until]| *until == end), "{looks:?}");
+    // One of them began with less than its own time left.
+    let [last, _] = looks[looks.len() - 1];
+    assert!(last + seconds(15) > end, "{looks:?}");
+    running.stop().await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_install_that_does_not_end_can_be_ended() {
     let (f, mut running) = memory().await;

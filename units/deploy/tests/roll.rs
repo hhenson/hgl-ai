@@ -566,6 +566,8 @@ struct Fake {
     unsettled: Mutex<usize>,
     // The helper gives no status before an install.
     mute: bool,
+    // When each inspection with a deadline began, and that deadline.
+    looks: Mutex<Vec<[tokio::time::Instant; 2]>>,
     // The health command of MAIN: it was asked, and it answers.
     answer: Option<[tokio::sync::Notify; 2]>,
 }
@@ -599,6 +601,7 @@ impl Fake {
             halfway: false,
             unsettled: Mutex::new(0),
             mute: false,
+            looks: Mutex::new(vec![]),
             answer: None,
         }
     }
@@ -608,10 +611,15 @@ impl Fake {
 }
 #[async_trait::async_trait]
 impl Helper for Fake {
-    async fn inspect_before(&self, _: tokio::time::Instant) -> Result<Inspection> {
-        let restored = self.calls.lock().unwrap().contains(&"rollback");
+    async fn inspect_before(&self, deadline: tokio::time::Instant) -> Result<Inspection> {
+        let look = [tokio::time::Instant::now(), deadline];
+        self.looks.lock().unwrap().push(look);
+        anyhow::ensure!(!self.mute, "no status");
+        let done = |what| self.calls.lock().unwrap().contains(&what);
+        let (installed, restored) = (done("install"), done("rollback"));
         let mut probe = self.unavailable.lock().unwrap();
-        if probe.1 == restored && probe.0 > 0 {
+        // The look before an install does not count.
+        if installed && probe.1 == restored && probe.0 > 0 {
             probe.0 -= 1;
             anyhow::bail!("busy");
         }

@@ -683,12 +683,9 @@ impl Deployer<'_, '_> {
         let (main, base) = self.change();
         let known = self.record.build == base.build
             && self.record.installed.as_ref() == Some(&base.version);
-        self.before_wait().await?;
-        // An error here ends the agent, and its next start would come to the same one.
-        let local = self.local;
-        let look = || async { local.inspect().await.ok() };
-        let (budget, every) = self.inspect_wait();
-        let Some(found) = wait_for_evidence(budget, every, look).await else {
+        // An error of the helper here would end the agent, and its next start would come
+        // to the same one.
+        let Some(found) = self.inspect().await? else {
             return self
                 .cancel("no install status before the install", true)
                 .await;

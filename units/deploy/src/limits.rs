@@ -93,7 +93,7 @@ pub struct Limits {
     /// One call of the helper, such as an install: the most for each single wait of
     /// an agent but `health_seconds`.
     pub helper_seconds: u64,
-    /// For an inspection after an install or a roll-back, with its retries, the
+    /// For an inspection before or after an install or after a roll-back, with its retries, the
     /// time between two of them, and the most for one.
     pub inspect_seconds: u64,
     pub inspect_every_seconds: u64,
