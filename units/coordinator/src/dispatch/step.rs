@@ -585,6 +585,10 @@ impl Dispatch {
                 asked.supersedes = bound_by(&doc).map(str::to_owned);
             }
         }
+        let open = j.row.asks_owner(hub).await?;
+        if !open.is_empty() {
+            set_aside.push(format!("the task {}", crate::question::waits(&open)));
+        }
         let class = j.row.work.class;
         if ask.account.is_none()
             && let Some(b) = history.and_then(|h| h.current.as_ref())

@@ -279,6 +279,35 @@ async fn the_operator_asks_for_the_landing_again_without_a_new_review() {
     keeps_contracts(&mut p, &unit);
 }
 
+/// An open question holds back each try but the operator's own (#4503).
+#[tokio::test]
+async fn a_step_lands_a_change_that_a_question_to_the_owner_holds() {
+    use crate::question::{answer, ask};
+    let (mut p, unit, ctx, _a) = queued(carries).await;
+    ends(&p, &ctx, 42).await;
+    ask(&p, "q-0123abcd", Some("demo#12")).await;
+    p.clock.advance(seconds(60));
+    give(&ctx, &changed(43)).await;
+    assert_eq!(asked(&p).len(), 1);
+
+    take(&ctx, &wants("ov-1", 40, HEAD)).await.unwrap();
+    assert_eq!((asked(&p).len(), asks(&p).len()), (2, 1));
+    // It was that one step. The next try waits for the answer again.
+    queue(&p, asked(&p).last()).await;
+    ends(&p, &ctx, 44).await;
+    p.clock.advance(seconds(60));
+    give(&ctx, &changed(45)).await;
+    assert_eq!(asked(&p).len(), 2);
+    answer(&p, "q-0123abcd", "answered").await;
+    // The wait of a gate that was not run begins once nothing holds it.
+    give(&ctx, &changed(46)).await;
+    assert_eq!(asked(&p).len(), 2);
+    p.clock.advance(seconds(60));
+    give(&ctx, &changed(47)).await;
+    assert_eq!((asked(&p).len(), asks(&p).len()), (3, 1));
+    keeps_contracts(&mut p, &unit);
+}
+
 #[tokio::test]
 async fn a_landing_is_not_asked_for_against_an_answer_that_stands() {
     for (end, part) in [

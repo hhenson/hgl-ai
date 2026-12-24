@@ -702,6 +702,11 @@ impl Dispatch {
         self.judge_kept(hub, &mut j, &mut rev).await?;
         // A repeated request takes its place before anything is judged by it.
         rev = Box::pin(self.finish_review(hub, &mut j, rev, trigger)).await?;
+        let told = j.row.questions.clone();
+        j.row.held = Box::pin(self.hold(hub, &mut j.row, trigger, false)).await?;
+        if j.row.questions != told {
+            rev = j.save(hub, Some(rev)).await?;
+        }
         // The NOTE write can have succeeded just before a lost reply or
         // failed pool save. Recover its request even when today's policy
         // would choose a different reviewer, or the PR has moved on.
@@ -781,6 +786,12 @@ impl Dispatch {
         if wait.is_some() || j.row.review.step.is_none() {
             return Ok(None);
         }
+        // Nothing new goes out while a question to the owner is open, but for a
+        // landing that the operator's step asks for.
+        let held = j.row.held;
+        if held && !j.row.routing.lands_by_step(j.row.review.visit().as_ref()) {
+            return Ok(None);
+        }
         let rules_doc = hub.doc_get(RULES).await?.context("missing rules")?;
         let rules: Rules = serde_json::from_value(rules_doc.value.clone())?;
         let mut candidate = j
@@ -843,7 +854,7 @@ impl Dispatch {
         }
         if let Some(c) = candidate.as_ref() {
             // Failed work goes back, so nobody is asked to read it.
-            let at = sendback.is_none().then_some(trigger);
+            let at = (sendback.is_none() && !held).then_some(trigger);
             let by = (&rules, rules_doc.revision);
             let read = Box::pin(self.contract_read(hub, &mut j, &mut rev, c, by, at)).await?;
             let read = read.as_ref();
@@ -1095,7 +1106,8 @@ impl Dispatch {
             limits: Limits::new(&rules, &tuning),
             now: hub.clock().now(),
         });
-        if let (Some(ask), Some(now)) = (&ask, &visit)
+        if !held
+            && let (Some(ask), Some(now)) = (&ask, &visit)
             && let dropped = !j.row.refusals.drops(now, task.issue).is_empty()
             && let Some(why) = j.row.routing.attention(task, ask, visit.as_ref(), dropped)
         {
@@ -1112,6 +1124,9 @@ impl Dispatch {
             (Slot::Sendback, sendback),
             (Slot::Review, review),
         ] {
+            if held {
+                break;
+            }
             let reviewing = slot == Slot::Review;
             let old = j.row.routing.slot(slot).clone();
             // What was asked for this head stands until the read is there. Else

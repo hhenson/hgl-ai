@@ -205,6 +205,13 @@ struct Row {
     // Once they serve it, the next route takes it up (#3110).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     followed: bool,
+    // The open questions to the owner that the last decision on them names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    questions: Vec<crate::question::Question>,
+    // Whether one is open now, so that nothing new goes out. Set for each route,
+    // and never saved.
+    #[serde(skip)]
+    held: bool,
     // Whether the figures in force let the forge's word on a conflict send work
     // back by itself. Set for each route, and never saved.
     #[serde(skip)]
@@ -286,6 +293,8 @@ impl Row {
             failures: BTreeMap::new(),
             refused_commit: None,
             followed: false,
+            questions: Vec::new(),
+            held: false,
             forge_conflicts: false,
         }
     }
@@ -339,6 +348,20 @@ impl Row {
     fn stopped(&self) -> bool {
         let binds = self.pending.as_ref().is_some_and(|p| p.resent.is_some());
         !self.work.ended && (binds || self.spent.is_some() || self.routing.quota.is_some())
+    }
+
+    /// Whether work of the task has begun, by a note or by a change.
+    fn begun(&self) -> bool {
+        self.last_note.is_some() || self.review.step.is_some() || !self.work.writers.is_empty()
+    }
+
+    /// The questions to the owner that hold this task now (question.rs).
+    async fn asks_owner(&self, hub: &dyn Hub) -> Result<Vec<crate::question::Question>> {
+        if self.work.ended {
+            return Ok(Vec::new());
+        }
+        let pulls: Vec<_> = self.review.numbers().collect();
+        crate::question::open(hub, &self.task, &pulls).await
     }
 
     /// Whether an earlier lifetime of the task ended before this one.
@@ -939,6 +962,31 @@ impl Dispatch {
         Ok(())
     }
 
+    /// Whether an open question to the owner holds the task. It is listed for the
+    /// answer, and a decision names the questions once: at the `start` that they
+    /// stop, or for work in hand. The caller saves the row.
+    async fn hold(&self, hub: &dyn Hub, row: &mut Row, trigger: u64, start: bool) -> Result<bool> {
+        use crate::question;
+        let open = row.asks_owner(hub).await?;
+        question::set(hub, &row.task, trigger, &open).await?;
+        if open.is_empty() {
+            // Whatever it waits for next is news, also a word of the owner's.
+            if !row.questions.is_empty() && row.parked == Some(For::Owner) {
+                row.parked = None;
+            }
+            row.questions.clear();
+            return Ok(false);
+        }
+        if (start || row.begun()) && row.questions != open {
+            question::tell(hub, &row.task, trigger, &open, start).await?;
+            row.questions = open;
+        }
+        if start {
+            row.parked = Some(For::Owner);
+        }
+        Ok(true)
+    }
+
     /// List a task for its next try, whose seat document cannot be read.
     async fn read_later(
         &self,
@@ -1485,6 +1533,11 @@ impl Dispatch {
             row.wants_room = true;
             return Ok(None);
         }
+        if Box::pin(self.hold(hub, row, trigger, true)).await? {
+            // Offered with the others once the last question is over.
+            row.wants_room = true;
+            return Ok(None);
+        }
         s.tasks.insert(row.task.clone(), row.work.clone());
         let worker = row.task.worker("impl");
         let choice = self.recommend(hub, &worker, class, s).await?;
@@ -1863,6 +1916,13 @@ impl Dispatch {
             if !again::held(&BIND, hub).await?.contains(task) {
                 Box::pin(self.bind_again(hub, task, m.place.seq)).await?;
             }
+            return Ok(Handled::Done);
+        }
+        if let Fact::Answered(task) = &fact {
+            // Work in hand goes on, and a task that has yet to start takes its
+            // turn among those that wait.
+            Box::pin(self.route(hub, task, m.place.seq)).await?;
+            Box::pin(self.fill_room(hub, m.place.seq, true)).await?;
             return Ok(Handled::Done);
         }
         // A review that waits for the login alone is not listed, so the sign-in
@@ -2368,7 +2428,8 @@ impl Dispatch {
             | Fact::Landed(_)
             | Fact::Bound(..)
             | Fact::StepAgain(_)
-            | Fact::BindAgain(_) => {
+            | Fact::BindAgain(_)
+            | Fact::Answered(_) => {
                 return Ok(Handled::Done);
             }
         };

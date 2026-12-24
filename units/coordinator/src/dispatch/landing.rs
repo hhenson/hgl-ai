@@ -536,6 +536,14 @@ impl routing::Routing {
         })
     }
 
+    /// Whether a landing of this visit that the operator asked for has yet to
+    /// reach the lander.
+    pub(super) fn lands_by_step(&self, now: Option<&Visit>) -> bool {
+        self.step(now).is_some_and(|l| {
+            l.wanted.is_some() || (l.asked.is_some() && matches!(l.state, Standing::Asking))
+        })
+    }
+
     /// Let the operator's word renew the step of this visit, or say what
     /// stands in the way.
     pub(super) fn want_landing(

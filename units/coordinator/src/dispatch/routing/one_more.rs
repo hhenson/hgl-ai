@@ -330,6 +330,11 @@ impl Dispatch {
                 "the issue was opened again and its events are still being read".into(),
             );
         }
+        let open = j.row.asks_owner(hub).await?;
+        if !open.is_empty() {
+            let waits = crate::question::waits(&open);
+            return refused(format!("the task {waits}: ask again after that"));
+        }
         // Finish what is open first. Its note then stands in the way below.
         if j.row.pending.is_some() || j.row.stepped.as_ref().is_some_and(Stepped::open) {
             let tail = hub.events_tail().await?.seq;
