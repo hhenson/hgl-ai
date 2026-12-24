@@ -1,0 +1,273 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "override.lander, v3 (hgl-ai#4370): the ways of `req.lander.override`, the body of the request: `override.v2` (contracts/common), by `$ref`, with what each way names. The lander obeys it only from a sender that the landing settings name. v2's ways are unchanged. New, which a closed list takes only with the next number: `queue-renew`. The bounds are override.v2's. `skip` and `unskip` are every service's and are listed here too. v1 and v2 stay while a unit.toml names them. Commands: `hgl-ai land override WAY ...`, each with `--reason TEXT [--thread ID] [--id ID]`.",
+  "$ref": "../common/override.v2.schema.json",
+  "type": "object",
+  "properties": {
+    "way": {
+      "type": "string",
+      "enum": [
+        "merge",
+        "drop",
+        "set-aside",
+        "skip-merge",
+        "queue-renew",
+        "skip",
+        "unskip"
+      ]
+    },
+    "item": {
+      "description": "merge: `repo`, `pr`, `head`. drop: `repo`, `pr`, `head`, `at`, `id`. set-aside: those of `drop`, with `attempt`, `was`, `receiver` and, where it is needed, `outcome`. skip-merge: `repo`, `pr`, `id`. queue-renew: `repo`, `at`, `receiver`. skip, unskip: `id`.",
+      "type": "object"
+    }
+  },
+  "oneOf": [
+    {
+      "description": "`merge REPO#PR HEAD` (override a constraint): the head lands whatever evidence it lacks.",
+      "properties": {
+        "way": {
+          "const": "merge"
+        },
+        "item": {
+          "type": "object",
+          "required": [
+            "repo",
+            "pr",
+            "head"
+          ],
+          "properties": {
+            "repo": {
+              "description": "The repository.",
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+            },
+            "pr": {
+              "description": "The pull request.",
+              "type": "integer",
+              "minimum": 1
+            },
+            "head": {
+              "description": "Checked against the pull request.",
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "`drop REPO#PR HEAD --at REVISION --ask-id LAND_ID` (rewrite a record): one ask leaves the queue. It is named as `hgl-ai land pending` lists it, and dropped only where all of it still matches. It leaves the last attempt as it is: `set-aside` is for that.",
+      "properties": {
+        "way": {
+          "const": "drop"
+        },
+        "item": {
+          "type": "object",
+          "required": [
+            "repo",
+            "pr",
+            "head",
+            "at",
+            "id"
+          ],
+          "properties": {
+            "repo": {
+              "description": "The repository.",
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+            },
+            "pr": {
+              "description": "The pull request.",
+              "type": "integer",
+              "minimum": 1
+            },
+            "head": {
+              "description": "The head that the ask was made for.",
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "at": {
+              "description": "`--at REVISION`: the revision of the ask's entry.",
+              "type": "integer",
+              "minimum": 1
+            },
+            "id": {
+              "description": "The ask's request. A revision counts only within one entry: an ask made again for the same head is a new entry, whose revision can be 1 again.",
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$"
+            },
+            "attempt": {
+              "description": "Absent: no value passes an empty enum. v1's lander set an attempt aside by this field, so a `drop` that has it is refused and not taken for a plain one.",
+              "enum": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "`set-aside REPO#PR HEAD --at REVISION --ask-id LAND_ID --attempt NONCE --was OLD_ID --receiver NEW_ID [--outcome landed|missed]` (rewrite a record): the repository's last landing attempt holds up no other any more, where the lander cannot settle it, as after the forge's repository got another identity (hgl-ai#4297). The lander shows the whole command. By it the operator vouches that the forge is the right repository and no copy. Refused where the last attempt or the forge's identity is not the one named. The attempt's own ask leaves the queue, and the other asks stay. It passes no test, review or hold.",
+      "properties": {
+        "way": {
+          "const": "set-aside"
+        },
+        "item": {
+          "type": "object",
+          "required": [
+            "repo",
+            "pr",
+            "head",
+            "at",
+            "id",
+            "attempt",
+            "was",
+            "receiver"
+          ],
+          "properties": {
+            "repo": {
+              "description": "The repository.",
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+            },
+            "pr": {
+              "description": "The attempt's pull request.",
+              "type": "integer",
+              "minimum": 1
+            },
+            "head": {
+              "description": "The attempt's head.",
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "at": {
+              "description": "`--at REVISION`: the revision of the attempt's ask.",
+              "type": "integer",
+              "minimum": 1
+            },
+            "id": {
+              "description": "`--ask-id`: the request of the attempt's ask, or the override that made the attempt.",
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$"
+            },
+            "attempt": {
+              "description": "The attempt: `nonce` of landing-attempt.v1.",
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$"
+            },
+            "was": {
+              "description": "The identity of the forge's receiver that the attempt was made for.",
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$"
+            },
+            "receiver": {
+              "description": "The identity that the forge's receiver has now. It can be the same as `was`.",
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$"
+            },
+            "outcome": {
+              "description": "What became of an attempt that is not over. Absent: the attempt is over; for one that is not, the way is refused, and the refusal says whether `main` holds the landing. Present for one that is over: refused. `landed`: only where `main` holds the landing, which the lander then states as its own. `missed`: taken whatever `main` shows, and no landing is stated. Either way the mark moves first, so no late push of the attempt can land.",
+              "type": "string",
+              "enum": [
+                "landed",
+                "missed"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "`skip-merge REPO#PR EVENT` (bypass a control): sets aside one merge event (`evt.forge.pr`) that the lander cannot record as `evt.lander.landed`; the merges after it are recorded again. The lander first tries once more to record it. Refused where that works, where the event is not the one that the lander stands at, where `repo` or `pr` is not the event's, where the reason is a fetch that failed, which passes by itself, and where it is the lander's own push that is not settled, which `set-aside` is for. It states no landing: the task of that pull request does not end by it, and deploy is told of no unit by it. The event stays set aside, also where EVT is made again: the lander knows it by its id, not by its place. It holds for a served and for a followed repository: the lander writes only its own document. No `head` and no `at`: an event does not change, so its id is exact.",
+      "properties": {
+        "way": {
+          "const": "skip-merge"
+        },
+        "item": {
+          "type": "object",
+          "required": [
+            "repo",
+            "pr",
+            "id"
+          ],
+          "properties": {
+            "repo": {
+              "description": "The repository.",
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+            },
+            "pr": {
+              "description": "The pull request that the event names.",
+              "type": "integer",
+              "minimum": 1
+            },
+            "id": {
+              "description": "EVENT: the envelope id of the `evt.forge.pr` that the lander stands at.",
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$"
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "`queue-renew REPO --at REVISION --receiver ID` (rewrite a record): gets past a `doc.lander.dispatch.<repo>` that cannot be read, which stops the repository's landings. The raw document, without its lease, is kept whole: it is the record's `before`. The mark moves first, so no push of an earlier attempt can land. The attempt stays unchanged if it and its own ask pass today's checks, and is then settled as always; if that ask is under way and `dropping` cannot be read, `dropping` is written again from that ask in the same write, so a push that missed ends in a drop and not in a new try. Otherwise a `state` that reads as missed or finished stands, and any other attempt is settled from git: if `main` holds its merge, it landed, and the lander states that where no `evt.lander.landed` does; else it missed. An ask stays if its row and its row in `accepted` both read, with two exceptions, which leave the queue. One is an ask that already has its `evt.lander.refused`. The other is the ask of an attempt that did not stay, if that attempt landed, or if `dropping` names the ask or cannot be read: the operator may have dropped it, and a dropped ask never comes back by this way. If neither holds, that ask waits again, with `under_way` off and its revision raised. An ask is lost if the raw document or `doc.lander.queue.<repo>` names it and it neither stays nor leaves so. Each lost ask is refused: `evt.lander.refused` with `blocked`, `BLOCKED` and `retry` false, whose line says that the queue was lost and to ask again. If the result still cannot be read, the queue is empty and every ask is lost, so the way always gets past. The record's `set_aside` names each dropped part, each lost ask and what became of the attempt. Nothing lands by it: every ask that stays is judged as always. Refused where the lander can read the document; where there is none, or it is not at `at` (the refusal states its revision now); where the forge's receiver is not `receiver`; where the repository is followed or the landing settings do not name the sender, as for `drop`; and where the forge or the hub cannot be reached and nothing is written yet. It waits for the end of another lander's lease and is not refused for it. It is not for `doc.lander.evidence`, which the lander builds again by itself.",
+      "properties": {
+        "way": {
+          "const": "queue-renew"
+        },
+        "item": {
+          "type": "object",
+          "required": [
+            "repo",
+            "at",
+            "receiver"
+          ],
+          "properties": {
+            "repo": {
+              "description": "The repository.",
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+            },
+            "at": {
+              "description": "`--at REVISION`: the revision of `doc.lander.dispatch.<repo>` as the operator read it.",
+              "type": "integer",
+              "minimum": 1
+            },
+            "receiver": {
+              "description": "The identity that the forge's receiver has now. By it the operator vouches that the forge is the right repository and no copy.",
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$"
+            }
+          }
+        },
+        "value": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum. An operator who could write this document could write a landing."
+        }
+      }
+    },
+    {
+      "description": "`skip MESSAGE`, `unskip MESSAGE`: every service's, which the kit serves. They reach only a message that the kit could not hand to the lander, so no merge event that `skip-merge` is for.",
+      "properties": {
+        "way": {
+          "enum": [
+            "skip",
+            "unskip"
+          ]
+        },
+        "item": {
+          "type": "object",
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "id": {
+              "description": "The message's envelope id.",
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

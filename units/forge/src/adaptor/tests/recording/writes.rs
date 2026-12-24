@@ -963,59 +963,89 @@ fn clashing() -> [String; 2] {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_write_from_before_the_separate_markers_is_found_and_not_made_again() {
+async fn a_write_from_before_the_separate_markers_is_not_made_again() {
     let [secret, named] = clashing();
-    for (key, line) in [
-        ("sha256:demo", "sha256:demo"),
-        (secret.as_str(), named.as_str()),
-        (named.as_str(), named.as_str()),
-        ("k", "k"),
+    for (key, line, sure) in [
+        ("sha256:demo", "sha256:demo", true),
+        ("k", "k", true),
+        (secret.as_str(), named.as_str(), false),
+        (named.as_str(), named.as_str(), false),
     ] {
         // Somebody has changed the text since, and the marker stands.
         let rig = Rig::new();
         rig.old_comment("findings, and more", line);
         let body = comment(key, 12);
         rig.old_document(&body, None).await;
-        assert_eq!(rig.done("a", "operator", &body)["outcome"], "posted");
+        if sure {
+            assert_eq!(rig.done("a", "operator", &body)["outcome"], "posted");
+        } else {
+            // The other key can have made it without a document here.
+            let why = rig.refused("a", "operator", &body);
+            assert!(why.contains("comment 50 on the forge"), "{why}");
+        }
         assert_eq!((rig.writes().len(), rig.waited()), (0, 0), "{key}");
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_issue_with_an_old_marker_is_found_without_a_document() {
+async fn an_issue_with_an_old_marker_is_found_or_refused_and_not_made_again() {
     let [secret, named] = clashing();
-    for (key, line, sure) in [
-        ("sha256:demo", "sha256:demo", true),
-        (secret.as_str(), named.as_str(), false),
-        (named.as_str(), named.as_str(), false),
-    ] {
+    let old = |line: &str| {
         let rig = Rig::new();
         rig.board(|b| {
             let row = b.issues.get_mut(&13).unwrap();
             row["user"] = json!({"id":WRITER});
             row["body"] = json!(format!("details\n\n<!-- hgl-ai-key:{line} -->\n"));
         });
-        let body = new_issue(key, &[]);
-        if sure {
-            let value = rig.done("a", "release", &body);
-            assert_eq!(
-                (&value["number"], &value["created"]),
-                (&json!(13), &json!(false))
-            );
-        } else {
-            let why = rig.refused("a", "release", &body);
-            assert!(why.contains("issue 13 on the forge"), "{why}");
+        rig
+    };
+    let rig = old("sha256:demo");
+    let value = rig.done("a", "operator", &new_issue("sha256:demo", &[]));
+    assert_eq!(value["number"], 13);
+    assert_eq!(value["created"], false);
+    assert!(rig.writes().is_empty());
+    for (key, other) in [(&secret, &named), (&named, &secret)] {
+        let (body, theirs) = (new_issue(key, &[]), new_issue(other, &[]));
+        // Whether this key's write went out, and what is known of the other key's: no
+        // document, no answer, or issue 13, which can be of another repository.
+        for own in [false, true] {
+            for known in [None, Some(None), Some(Some(13))] {
+                let rig = old(&named);
+                if own {
+                    rig.old_document(&body, None).await;
+                }
+                if let Some(made) = known {
+                    rig.old_document(&theirs, made).await;
+                }
+                let why = rig.refused("a", "operator", &body);
+                assert!(why.contains("issue 13 on the forge"), "{why}");
+                assert!(rig.writes().is_empty(), "{key} {own} {known:?}");
+            }
         }
+        // The other one was settled by the row that it found, and made none.
+        let rig = old(&named);
+        rig.old_document(&body, None).await;
+        rig.old_document(&theirs, None).await;
+        let name = format!("doc.forge.write.{}", crate::fact::digest(other));
+        let hub = rig.bus.connect(ROLE);
+        let mut doc = hub.doc_get(&name).await.unwrap().unwrap();
+        doc.value.as_object_mut().unwrap().remove("sent");
+        doc.value["settled"] = json!({"request":"b","value":{"number":13,"created":false}});
+        hub.doc_update(&name, doc.value, doc.revision)
+            .await
+            .unwrap();
+        let why = rig.refused("a", "operator", &body);
+        assert!(why.contains("issue 13 on the forge"), "{why}");
         assert!(rig.writes().is_empty(), "{key}");
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_old_marker_of_another_key_settles_no_write() {
+async fn a_comment_that_the_forge_named_to_another_key_settles_no_write() {
     let [secret, named] = clashing();
     for (key, other) in [(&secret, &named), (&named, &secret)] {
         for old in [false, true] {
-            // The other key's comment has the same text and the line that both had.
+            // It has the same text and the line that both had.
             let rig = Rig::new();
             rig.old_comment("findings", &named);
             rig.old_document(&comment(other, 12), Some(50)).await;

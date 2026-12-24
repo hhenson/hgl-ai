@@ -568,6 +568,30 @@ pub(super) async fn pin_update(n: u64) -> (Player, UnitToml, Ctx, Message) {
 /// A pin update at HEAD, ready, with room for `n` tasks in hand.
 async fn pin_ready(n: u64) -> (Player, UnitToml, Ctx, Message) {
     let (p, unit, ctx, _) = setup_candidate(19, true, false, Some(MAIN), None).await;
+    pin_worker(&p, &ctx, n).await;
+    (p, unit, ctx, pin_updater_ready(9, HEAD, Some(40)))
+}
+
+/// The same with no Ready yet, where the forge never states the comparison.
+pub(super) async fn unconfirmed_pin(n: u64) -> (Player, UnitToml, Ctx) {
+    let (p, unit, ctx) = setup_unopened(19, true, Some(MAIN), None).await;
+    pushed(&ctx).await;
+    pin_worker(&p, &ctx, n).await;
+    (p, unit, ctx)
+}
+
+/// A push to HEAD with no comparison.
+async fn pushed(ctx: &Ctx) {
+    let mut push = pr(5, "synchronized", HEAD, Some(12));
+    push.body["push"] = json!(5);
+    // The forge has not checked the new head yet, so this counts for nothing.
+    push.body["mergeable"] = json!(false);
+    play(ctx, &push).await;
+    play(ctx, &pr(6, "read", HEAD, Some(12))).await;
+}
+
+/// The pin worker that wrote HEAD, and rules that offer an implementor.
+async fn pin_worker(p: &Player, ctx: &Ctx, n: u64) {
     let pin = json!({"kind":"worker","role":"pin","repo":"demo","issue":12});
     p.connect("bridge.host-a")
         .doc_create(
@@ -576,7 +600,7 @@ async fn pin_ready(n: u64) -> (Player, UnitToml, Ctx, Message) {
         )
         .await
         .unwrap();
-    revise(&p, "rules", "doc.rules.rules", |r| {
+    revise(p, "rules", "doc.rules.rules", |r| {
         r["tasks_in_hand"] = json!(n);
         r["accounts"]["claude-a"]["models"][OPUS]["workers"] = json!(4);
         // The pin update's own PR fills the repository.
@@ -590,8 +614,7 @@ async fn pin_ready(n: u64) -> (Player, UnitToml, Ctx, Message) {
         .doc_create("doc.state.pr.demo.40", open)
         .await
         .unwrap();
-    play(&ctx, &pinned(7)).await;
-    (p, unit, ctx, pin_updater_ready(9, HEAD, Some(40)))
+    play(ctx, &pinned(7)).await;
 }
 
 const PIN: &str = "doc.bridge.seat.worker.pin.demo.12";

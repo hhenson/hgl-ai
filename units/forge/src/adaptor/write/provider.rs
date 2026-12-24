@@ -1,11 +1,11 @@
 //! The writes on Forgejo: v2's `forgejo/write.rs`, each with the read that finds it again,
 //! the two of a dependency, which v2 only reads, and the close with its reason.
-use super::asked::{Asked, Clash, Op};
+use super::asked::{Asked, Op};
 use super::{Record, Sent, Stop};
 use crate::adaptor::ForgejoForge;
 use crate::{
     Error, MAX_JSON, MAX_LIST, PAGE_LIMIT, Result,
-    fact::{digest, timestamp},
+    fact::timestamp,
     http::{self, Method, Request},
     not_found, resp,
 };
@@ -64,16 +64,6 @@ pub(super) struct Target<'a> {
     pub hub: &'a dyn Hub,
 }
 
-/// What another key's write can have to do with an old marker.
-enum Other {
-    /// It made no row with it.
-    None,
-    /// It made this one, and no more.
-    Made(u64),
-    /// It can have made one.
-    Unknown,
-}
-
 fn unread(error: Error) -> Stop {
     let why = format!("the forge could not be read: {error}");
     match error {
@@ -130,12 +120,12 @@ impl Target<'_> {
     }
 
     /// The row that this key's write made, of rows whose number or ID is in `id`. An old
-    /// marker that another key had too counts only if that key's document rules it out.
+    /// marker that another key can have had too proves nothing: such a row is refused,
+    /// unless the forge named it in its answer to the other key.
     async fn own(
         &self,
         mut rows: Vec<Value>,
         id: &str,
-        record: &Record,
     ) -> std::result::Result<Option<Value>, Stop> {
         let marker = self.asked.marker();
         if let Some(row) = rows.iter().find(|row| self.marked(row, &marker)) {
@@ -143,71 +133,33 @@ impl Target<'_> {
         }
         let marker = self.asked.old_marker();
         rows.retain(|row| self.marked(row, &marker));
-        if rows.is_empty() {
+        let Some(clash) = self.asked.clash().filter(|_| !rows.is_empty()) else {
+            return Ok(rows.into_iter().next());
+        };
+        // The number of an issue is of one repository, which no document names.
+        if id == "id"
+            && let Some(made) = self.comment_of(&clash).await?
+        {
+            rows.retain(|row| row["id"] != made);
+        }
+        let Some(row) = rows.first() else {
             return Ok(None);
-        }
-        let mut others = false;
-        if let Some(clash) = self.asked.clash() {
-            match self.other(&clash, id == "number").await? {
-                Other::None => (),
-                Other::Made(made) => rows.retain(|row| row[id] != made),
-                Other::Unknown => others = true,
-            }
-            // Without a write of its own that went out, a row is no proof of one.
-            if record.separate && (others || rows.is_empty()) {
-                return Ok(None);
-            }
-            if let Some(row) = rows.first()
-                && (record.separate || others)
-            {
-                return Err(Stop::Refused(format!(
-                    "{} {} on the forge ends with the old marker of this key, which is also \
-                     another key's, and nothing shows whose it is: if it is not this write, \
-                     ask under a new key",
-                    if id == "number" { "issue" } else { "comment" },
-                    row[id]
-                )));
-            }
-        }
-        Ok(rows.into_iter().next())
+        };
+        Err(Stop::Refused(format!(
+            "{} {} on the forge ends with the old marker of this key, which is also another \
+             key's, and nothing shows whose it is: if it is not this write, ask under a new key",
+            if id == "number" { "issue" } else { "comment" },
+            row[id]
+        )))
     }
 
-    /// What the other key that had the same old marker wrote with it.
-    async fn other(&self, clash: &Clash, issues: bool) -> std::result::Result<Other, Stop> {
-        let doc = self.hub.doc_get(&clash.document).await;
-        let Some(doc) = doc.map_err(|_| Stop::Again(super::HUB.into()))? else {
-            return Ok(Other::None);
-        };
-        let Ok(record) = serde_json::from_value::<Record>(doc.value) else {
-            return Ok(Other::Unknown);
-        };
-        // A key that is no secret had its marker as it stands.
-        let plain = clash.masked && self.asked.key == format!("sha256:{}", digest(&record.key));
-        let kind = match record.op.as_str() {
-            "create_issue" => issues,
-            "post_comment" | "close_issue" => !issues,
-            _ => false,
-        };
-        if plain || !kind || record.separate {
-            return Ok(Other::None);
-        }
-        // The `sent` after it is of the close.
-        if record.commented {
-            return Ok(Other::Unknown);
-        }
-        let settled = record.settled.as_ref().map(|settled| &settled.value);
-        let made = record.sent.as_ref().and_then(|sent| sent.made);
-        if let Some(made) = made.or_else(|| settled?["number"].as_u64()) {
-            return Ok(Other::Made(made));
-        }
-        let declined = settled.is_some_and(|value| value["outcome"] == "declined");
-        // A comment or an issue can also be settled by a row that was found.
-        let found = settled.is_some() && record.op != "close_issue";
-        Ok(if declined || (record.sent.is_none() && !found) {
-            Other::None
-        } else {
-            Other::Unknown
-        })
+    /// The comment that the forge said it made for the key with this document.
+    async fn comment_of(&self, document: &str) -> std::result::Result<Option<u64>, Stop> {
+        let doc = self.hub.doc_get(document).await;
+        let doc = doc.map_err(|_| Stop::Again(super::HUB.into()))?;
+        let record = doc.and_then(|doc| serde_json::from_value::<Record>(doc.value).ok());
+        let record = record.filter(|r| matches!(r.op.as_str(), "post_comment" | "close_issue"));
+        Ok(record.and_then(|record| record.sent?.made))
     }
 
     pub async fn look(&self, record: &Record, wrote: bool) -> std::result::Result<Look, Stop> {
@@ -290,7 +242,7 @@ impl Target<'_> {
         let mut rows = self.repo.list("issues", &path).await.map_err(unread)?;
         rows.retain(|row| row["pull_request"].is_null());
         rows.sort_by_key(|row| row["number"].as_u64());
-        self.own(rows, "number", record).await
+        self.own(rows, "number").await
     }
 
     /// The labels that the new issue never got. One that it had and lost since has its
@@ -332,7 +284,7 @@ impl Target<'_> {
         // With no such issue the write itself is declined.
         let rows = self.repo.list_opt("issue comments", &path).await;
         let rows = rows.map_err(unread)?.unwrap_or_default();
-        self.own(rows, "id", record).await
+        self.own(rows, "id").await
     }
 
     fn new_comment(&self, number: u64, body: &str) -> std::result::Result<Plan, Stop> {
