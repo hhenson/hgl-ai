@@ -26,11 +26,13 @@ use sha2::Digest;
 use crate::clock::{Clock, Time, compact};
 
 pub mod cred;
+mod held;
 pub mod memory;
 pub mod nats;
 pub mod relay;
 pub(crate) mod returns;
 mod seat;
+pub use held::{Held, HeldDocs};
 pub use seat::{EnvelopeSeat, Seat, SeatKind, key_token, read_key_token};
 
 /// The streams of `contracts/common/hub.toml`.
@@ -1184,6 +1186,15 @@ pub trait Hub: Send + Sync {
     /// can come before a document's current one, in their order.
     async fn doc_watch_all(&self, _prefix: &str) -> Result<Revisions> {
         Err(HubError::Invalid("watching a prefix is unsupported".into()))
+    }
+
+    /// Hold a copy of every document under `prefix`, whole tokens and a last dot as in
+    /// [`Self::doc_watch_all`]. [`Held::newest`] gives it with everything that the hub held
+    /// when it was asked, and reads only what was written since the call before. Nothing is
+    /// read until the first, which reads them all, as does one that cannot show that it goes
+    /// on in the same bucket.
+    async fn doc_hold(&self, _prefix: &str) -> Result<Held> {
+        Err(HubError::Invalid("holding a prefix is unsupported".into()))
     }
 
     /// The names of the documents under `prefix` (`doc.bridge.note.`), in order

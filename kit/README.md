@@ -56,6 +56,38 @@ its consumer lost, a watch goes on after the last revision that it gave.
 `Hub::doc_watch_all("doc.state.task.")` does the same for every document under a prefix,
 with one reader on the hub: the current value of each, then each write and deletion.
 
+`Hub::doc_hold("doc.state.task.")` holds a copy of those documents in memory, and
+`Held::newest()` is the only way to read it. **It returns only when the copy has everything
+that the hub held under the prefix when it was called.** So a unit that takes a wake finds
+what the wake was published for, where a plain watch can still be behind it.
+
+- A deleted document is not in it. Revisions that a later one replaced before they were read
+  hold nothing up.
+- It waits or gives an error, and never what it had before. After an error call it again: also
+  where the hub is written to faster than it is read.
+- With nothing written to the bucket it costs one question about its state. Else it costs five
+  calls, and two or three more where the bucket is written to meanwhile, and reads what was
+  written under the prefix since the call before.
+- It keeps the bucket's state for that one question only where the state was the same before and
+  after the read, in one life of the bucket: the same creation time, on the same connection.
+  The hub gives a bucket that it restores a new creation time, and must stop for files that are
+  put back in its store. Never swap those under a server that runs.
+- It reads all again where it cannot show that it goes on in the same life of the bucket: one
+  made again or restored, and each time that the connection was made again. So too after a key
+  was purged by hand, and where the last document that it was given is deleted, or written more
+  often between two calls than the bucket keeps revisions.
+- Not seen: one revision taken out by hand with an older one of its key kept, where something
+  else was written to the bucket during the call before or since. No unit may do it. The next
+  write of that document mends it.
+- The answer is a map by name that later calls do not change. The same `Arc` as in the last
+  answer is a document not written since, so `Arc::ptr_eq` shows what need not be parsed again.
+  After all was read again each is a new one.
+- One that the hub holds and that is not JSON is an error at each call, until it is mended.
+- Nothing is asked of a consumer that stands: the hub answers a write before it counts it as
+  pending for its consumers, and a reader of some keys has no right to a consumer's state.
+- In a test, `MemoryHub::gate("newest:doc.state.task.")` holds the next call back, and `cut`
+  with that name fails it. A hub of a unit's own around the kit's passes `doc_hold` on.
+
 `Place` now has private reader metadata. Replace `Place { stream, seq }`
 literals with `Place::new(&stream, seq)` and match with `Place { stream, seq, .. }`.
 Serialized places still contain only `stream` and `seq`. A bare place has no
