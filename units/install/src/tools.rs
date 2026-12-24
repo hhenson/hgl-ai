@@ -16,8 +16,6 @@ use std::{
 };
 
 const NAME: &str = "test tools";
-/// Main as the tree's shared clone last fetched it.
-const MAIN: &str = "refs/remotes/origin/main";
 /// Where a host's owner often puts a tool. No launcher looks there.
 const OWNERS: &str = "/usr/local/bin";
 
@@ -48,16 +46,18 @@ impl Step {
 /// Each tool, with the steps that need it.
 type Needs = BTreeMap<String, BTreeSet<String>>;
 
-/// Add what the test steps on main of the bare clone `clone` need.
-fn read(sys: &dyn System, clone: &Path, repo: &str, needs: &mut Needs) -> Result<()> {
+/// Add what the test steps on `main` of the bare clone `clone` need, as the tree's shared
+/// clone last fetched it.
+fn read(sys: &dyn System, clone: &Path, main: &str, repo: &str, needs: &mut Needs) -> Result<()> {
+    let main = &format!("refs/remotes/origin/{main}");
     let git = |args: &[&str]| -> Result<String> {
         let clone = clone.to_str().context("bad path")?;
         let cmd = Cmd::new("git").args(["--git-dir", clone]);
         let out = sys.run(&cmd.args(args.iter().copied()).bounded_output(16 << 20))?;
-        ensure!(out.ok(), "cannot read {MAIN}");
+        ensure!(out.ok(), "cannot read {main}");
         Ok(out.stdout)
     };
-    let files = git(&["ls-tree", "-r", "--name-only", MAIN, "tests.toml", "units/"])?;
+    let files = git(&["ls-tree", "-r", "--name-only", main, "tests.toml", "units/"])?;
     for file in files.lines() {
         let unit = match file.strip_suffix("tests.toml") {
             Some("") => "repository",
@@ -67,7 +67,7 @@ fn read(sys: &dyn System, clone: &Path, repo: &str, needs: &mut Needs) -> Result
             },
             None => continue,
         };
-        let text = git(&["show", &format!("{MAIN}:{file}")])?;
+        let text = git(&["show", &format!("{main}:{file}")])?;
         let tests: Tests =
             toml::from_str(&text).map_err(|_| anyhow::anyhow!("{file} is not valid"))?;
         for step in tests.step.iter().filter(|s| s.runs_here()) {
@@ -138,10 +138,20 @@ pub fn checks(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
     let work = Path::new(work.and_then(|v| v.as_str()).unwrap_or_default());
     let link = host.home.join(".local/bin");
     let path = host.service_path();
-    found(sys, work, &path, Path::new(OWNERS), &link)
+    // Only the adaptor's settings name it. Without them here it has its default.
+    let adaptor = crate::doctor::adaptor(host).unwrap_or_default();
+    let main = crate::doctor::main_branch(&adaptor);
+    found(sys, work, main, &path, Path::new(OWNERS), &link)
 }
 
-fn found(sys: &dyn System, work: &Path, path: &str, owners: &Path, link: &Path) -> Vec<Check> {
+fn found(
+    sys: &dyn System,
+    work: &Path,
+    main: &str,
+    path: &str,
+    owners: &Path,
+    link: &Path,
+) -> Vec<Check> {
     let unknown = |why: String| Check::warn(NAME, why, "run doctor again after the first task");
     let clones = match clones(work) {
         Ok(clones) if clones.is_empty() => {
@@ -153,7 +163,7 @@ fn found(sys: &dyn System, work: &Path, path: &str, owners: &Path, link: &Path) 
     let (mut needs, mut out) = (Needs::new(), vec![]);
     for clone in clones {
         let repo = clone.file_name().unwrap_or_default().to_string_lossy();
-        if let Err(e) = read(sys, &clone, &repo, &mut needs) {
+        if let Err(e) = read(sys, &clone, main, &repo, &mut needs) {
             out.push(unknown(format!("not known for {repo}: {e:#}")));
         }
     }
@@ -184,8 +194,12 @@ mod tests {
                 return Ok(Output::failure(128, ""));
             };
             Ok(Output::success(match cmd.args[2].as_str() {
+                "ls-tree" if cmd.args[5] != "refs/remotes/origin/trunk" => panic!("{:?}", cmd.args),
                 "ls-tree" => files.keys().map(|f| format!("{f}\n")).collect(),
-                "show" => files[cmd.args[3].strip_prefix(&format!("{MAIN}:")).unwrap()].clone(),
+                "show" => files[cmd.args[3]
+                    .strip_prefix("refs/remotes/origin/trunk:")
+                    .unwrap()]
+                .clone(),
                 other => panic!("{other}"),
             }))
         }
@@ -212,7 +226,7 @@ mod tests {
         put(owners.join("nats-server"), 0o755);
         put(owners.join("jq"), 0o755);
         let path = format!("{}:{}", bin.display(), own.display());
-        let go = |git: &Git| found(git, tmp.path(), &path, &owners, &own);
+        let go = |git: &Git| found(git, tmp.path(), "trunk", &path, &owners, &own);
 
         // Before the first task the tree has cloned nothing.
         let rows = go(&Git([].into()));

@@ -36,7 +36,9 @@ pub enum Step {
     Pushes,
     /// The users and what they may do in each repository, not yet with main.
     Users,
-    /// Whose pushes the adaptor's user cannot see. It changes nothing.
+    /// Whose activity the adaptor's user cannot see. It changes nothing. It asks the forge
+    /// as that user and, for its settings, as each account that may write or has missing
+    /// rows, the owner's own included.
     Feed,
     /// The webhook that feeds the adaptor.
     Hook,
@@ -133,7 +135,7 @@ pub fn token(text: &str) -> Result<&str> {
 /// repository's collaborators, protection and webhooks.
 const ADMIN_SCOPES: &str = "read:user,write:repository";
 
-/// Before each account whose pushes the adaptor's user cannot see.
+/// Before each account whose activity the adaptor's user cannot see.
 pub const WARNING: &str = "WARNING: ";
 
 /// Marks the temporary administrators, the only users that this command deletes.
@@ -292,6 +294,10 @@ impl<'a> Api<'a> {
         path: &str,
         body: Option<&Value>,
     ) -> Result<(u16, Value)> {
+        ensure!(
+            user.is_none() || method == "GET",
+            "as another user this command only reads"
+        );
         let mut text = line("url", &format!("{}{path}", self.base.trim_end_matches('/')))?;
         text += &line("request", method)?;
         text += &line(
@@ -391,10 +397,28 @@ fn kept_out(repo: &str, main: &str, rule: &Value, users: &[&str]) -> Result<()> 
          there. Switch it on, with those who may merge",
         users[0]
     );
-    for (key, list, may) in [
-        ("merge_whitelist_usernames", "merge whitelist", "merge"),
-        ("push_whitelist_usernames", "push whitelist", "push it"),
+    for (key, teams, list, may) in [
+        (
+            "merge_whitelist_usernames",
+            "merge_whitelist_teams",
+            "merge whitelist",
+            "merge",
+        ),
+        (
+            "push_whitelist_usernames",
+            "push_whitelist_teams",
+            "push whitelist",
+            "push it",
+        ),
     ] {
+        // Who is in a team is not asked, and can change later.
+        let teams = listed(rule, teams);
+        ensure!(
+            teams.is_empty(),
+            "the {list} of {main} in {repo} names the teams {}. A user of v3 in one could {may}. \
+             Name users in place of teams",
+            teams.join(", ")
+        );
         let listed = listed(rule, key);
         for user in users {
             ensure!(
@@ -1045,9 +1069,8 @@ impl Request {
         Ok(())
     }
 
-    /// The pushes in the newest rows of the activity feed as `user` sees it, by
-    /// row and account, and the last row read. It reads `feed_rows` rows, or down
-    /// to the row `until`.
+    /// The newest rows of the activity feed as `user` sees it, by row and account, and
+    /// the last row read. It reads `feed_rows` rows, or down to the row `until`.
     fn feed(
         &self,
         api: &Api,
@@ -1055,7 +1078,7 @@ impl Request {
         user: Option<&str>,
         until: Option<u64>,
     ) -> Result<(BTreeMap<u64, String>, u64)> {
-        let (mut pushes, mut read, mut last) = (BTreeMap::new(), 0, 0);
+        let (mut found, mut read, mut last) = (BTreeMap::new(), 0, 0);
         for page in 1.. {
             let path = format!("/repos/{repo}/activities/feeds?limit=50&page={page}");
             let rows = api.get_as(user, &path)?;
@@ -1063,11 +1086,11 @@ impl Request {
             let rows = rows.with_context(|| format!("the forge shows no activity of {repo}"))?;
             for row in rows {
                 last = row["id"].as_u64().context("a row of activity has no id")?;
-                // The pushes of a deleted account count for nothing.
+                // The rows of a deleted account count for nothing.
                 let account = &row["act_user"];
-                if row["op_type"] == "commit_repo" && account["id"].as_u64().is_some() {
-                    let name = account["login"].as_str().context("a push of nobody")?;
-                    pushes.insert(last, name.to_owned());
+                if account["id"].as_u64().is_some() {
+                    let name = account["login"].as_str().context("a row of nobody")?;
+                    found.insert(last, name.to_owned());
                 }
             }
             read += rows.len();
@@ -1079,82 +1102,123 @@ impl Request {
                 break;
             }
         }
-        Ok((pushes, last))
+        Ok((found, last))
     }
 
-    /// Why the forge keeps the pushes of `name` from others, and the repair.
-    fn hidden(&self, api: &Api, name: &str) -> Result<Vec<&'static str>> {
+    /// Why the forge keeps the activity of `name` from others, with the repair, and what
+    /// it does not say. Only the account itself is told whether it hides its activity.
+    fn hidden(&self, api: &Api, name: &str) -> Result<(Vec<&'static str>, Option<String>)> {
         let user = api.get(&format!("/users/{name}"))?.unwrap_or_default();
         let (status, settings) = api.call_as(Some(name), "GET", "/user/settings", None)?;
         let mut why = Vec::new();
         if user["visibility"] == "private" {
             why.push("its visibility is private, set it to `limited`");
         }
-        // One that must change its password first, for example, is refused.
-        if status != 200 {
-            why.push("the forge does not show whether it hides its activity");
-        } else if settings["hide_activity"] == true {
+        if settings["hide_activity"] == true {
             why.push("it hides its activity, switch that off in its own settings");
         }
-        Ok(why)
+        // One that must change its password first, for example, is refused.
+        let unknown = (status != 200).then(|| {
+            format!("the forge does not show whether it hides its activity (it answered {status})")
+        });
+        Ok((why, unknown))
     }
 
-    /// The adaptor proves the opening of a pull request from the branch's pushes
-    /// in the activity feed. The forge leaves out those of an account whose
-    /// activity the reader may not see, without an error (#3657). So compare what
-    /// both see, and ask about each account that may write and has no push there.
+    /// The adaptor proves the opening of a pull request from the branch's pushes and the
+    /// opening itself in the activity feed. The forge leaves out those of an account whose
+    /// activity the reader may not see, without an error (#3657). So compare what both see,
+    /// and ask about each account that may write and has nothing there. It asks the forge
+    /// as the adaptor's user, and as each account that it has to ask about.
     fn unseen(&self, api: &Api) -> Result<()> {
         let reader = &self.adaptor.name;
+        if self.adaptor.writes.is_empty() {
+            return Ok(());
+        }
+        // Without the header both reads would be the administrator's, and equal.
+        let me = api.get_as(Some(reader), "/user")?.unwrap_or_default();
+        let me = me["login"].as_str().unwrap_or("nobody");
+        ensure!(
+            same(me, reader),
+            "the forge answers as {me} where it is asked as {reader}"
+        );
         for repo in &self.adaptor.writes {
-            let (all, last) = self.feed(api, repo, None, None)?;
-            // Read second and as far down, so that a new row is not missing here.
-            let (seen, _) = self.feed(api, repo, Some(reader), Some(last))?;
-            let mut accounts = BTreeMap::<&str, usize>::new();
-            for (row, name) in &all {
-                *accounts.entry(name).or_default() += usize::from(!seen.contains_key(row));
-            }
-            let writers = api.get(&format!("/repos/{repo}/assignees"))?;
-            let writers = writers.as_ref().and_then(Value::as_array);
-            let writers =
-                writers.with_context(|| format!("the forge names no writer of {repo}"))?;
-            let writers = writers.iter().filter_map(|user| user["login"].as_str());
-            let mut quiet = Vec::new();
-            for name in writers {
-                let own = same(name, reader) || same(name, &self.lander.name);
-                if !own && !accounts.contains_key(name) {
-                    quiet.push(name);
-                }
-            }
-            let mut found = false;
-            let mut warn = |name: &str, why: String| {
-                found = true;
+            // One that cannot be read hides no other.
+            if let Err(e) = self.unseen_in(api, repo) {
                 report!(
-                    "{WARNING}{reader} cannot see the pushes of {name} in {repo}: {why}. A Ready \
-                     for a branch that {name} pushed would stay pending"
-                );
-            };
-            for (name, missing) in accounts.iter().filter(|(_, missing)| **missing > 0) {
-                let why = match self.hidden(api, name)? {
-                    none if none.is_empty() => "the forge does not say why".into(),
-                    some => some.join(", and "),
-                };
-                warn(
-                    name,
-                    format!("{missing} are missing in its activity feed; {why}"),
+                    "{WARNING}whether {reader} sees all activity of {repo} is not known: {e:#}"
                 );
             }
-            for name in quiet {
-                let why = self.hidden(api, name)?;
-                if !why.is_empty() {
-                    warn(name, why.join(", and "));
-                }
+        }
+        Ok(())
+    }
+
+    fn unseen_in(&self, api: &Api, repo: &str) -> Result<()> {
+        let reader = &self.adaptor.name;
+        let (all, last) = self.feed(api, repo, None, None)?;
+        // Read second and as far down, so that a new row is not missing here.
+        let (seen, _) = self.feed(api, repo, Some(reader), Some(last))?;
+        let mut accounts = BTreeMap::<&str, usize>::new();
+        for (row, name) in &all {
+            *accounts.entry(name).or_default() += usize::from(!seen.contains_key(row));
+        }
+        let mut found = false;
+        let mut warn = |line: String| {
+            found = true;
+            report!("{WARNING}{line}");
+        };
+        let pending = "A Ready for a branch that it pushed, or a pull request that it opened, \
+                       would stay pending";
+        let hidden = |name: &str| {
+            self.hidden(api, name)
+                .unwrap_or_else(|e| (vec![], Some(format!("{e:#}"))))
+        };
+        let mut asked = Vec::new();
+        for (name, missing) in accounts.iter().filter(|(_, missing)| **missing > 0) {
+            let (mut why, unknown) = hidden(name);
+            asked.push(*name);
+            why.extend(unknown.as_deref());
+            if why.is_empty() {
+                why.push("the forge does not say why");
             }
-            if !found {
-                report!(
-                    "{reader} sees every push in the newest {} rows of the activity feed of {repo}",
-                    self.feed_rows
-                );
+            warn(format!(
+                "{reader} cannot see all activity of {name} in {repo}: {missing} rows are \
+                 missing in its feed; {}. {pending}",
+                why.join(", and ")
+            ));
+        }
+        let writers = api.get(&format!("/repos/{repo}/assignees"))?;
+        let writers = writers.as_ref().and_then(Value::as_array);
+        let writers = writers.with_context(|| format!("the forge names no writer of {repo}"))?;
+        for name in writers.iter().filter_map(|user| user["login"].as_str()) {
+            let own = same(name, reader) || same(name, &self.lander.name);
+            if own || accounts.contains_key(name) {
+                continue;
             }
+            let (why, unknown) = hidden(name);
+            asked.push(name);
+            if !why.is_empty() {
+                warn(format!(
+                    "{reader} cannot see the activity of {name} in {repo}: {}. {pending}",
+                    why.join(", and ")
+                ));
+            } else if let Some(unknown) = unknown {
+                warn(format!(
+                    "whether {reader} can see the activity of {name} in {repo} is not known: \
+                     {unknown}. If it cannot: {pending}"
+                ));
+            }
+        }
+        if !asked.is_empty() {
+            report!(
+                "asked the forge as {} for the settings of each, for {repo}",
+                asked.join(", ")
+            );
+        }
+        if !found {
+            report!(
+                "{reader} sees all of the newest {} rows of the activity feed of {repo}",
+                self.feed_rows
+            );
         }
         Ok(())
     }
@@ -1625,6 +1689,16 @@ mod tests {
                 json!(["v2", "V3-Worker"]),
                 "names v3-worker, which must not push it",
             ),
+            (
+                "merge_whitelist_teams",
+                json!(["owners", "bots"]),
+                "names the teams owners, bots",
+            ),
+            (
+                "push_whitelist_teams",
+                json!(["bots"]),
+                "names the teams bots",
+            ),
         ] {
             let whole = forge.rule.borrow().clone();
             forge.rule.borrow_mut()[key] = value;
@@ -1909,6 +1983,8 @@ mod tests {
         hides: Vec<&'static str>,
         /// The forge refuses to answer for it.
         locked: Vec<&'static str>,
+        /// The header with the user does not reach the forge.
+        deaf: bool,
         asked: RefCell<Vec<String>>,
     }
     impl System for Activity {
@@ -1920,6 +1996,8 @@ mod tests {
             assert!(text.contains("request = \"GET\""), "it changes nothing");
             let user = text.split("Sudo: ").nth(1);
             let user = user.map(|rest| rest.split('"').next().unwrap());
+            let asked_as = user.is_some();
+            let user = user.filter(|_| !self.deaf);
             let path = text.split("http://f/api/v1").nth(1).unwrap();
             let path = path.split('"').next().unwrap();
             self.asked.borrow_mut().push(path.to_owned());
@@ -1940,6 +2018,11 @@ mod tests {
             } else if let Some(name) = path.strip_prefix("/users/") {
                 let private = self.private.contains(&name);
                 value = json!({"visibility": if private { "private" } else { "limited" }});
+                if name == "bad" {
+                    status = 500;
+                }
+            } else if path == "/user" && asked_as {
+                value = json!({"login": user.unwrap_or(TEMP)});
             } else if path == "/user/settings" {
                 let user = user.unwrap();
                 value = json!({"hide_activity": self.hides.contains(&user)});
@@ -1952,16 +2035,25 @@ mod tests {
     }
 
     #[test]
-    fn an_account_whose_pushes_the_adaptor_cannot_see_is_named() {
+    fn an_account_whose_activity_the_adaptor_cannot_see_is_named() {
         let (_dir, _forge, mut r) = setup();
         r.step = Step::Feed;
         let go = |r: &Request, forge: &Activity| {
             crate::MESSAGES.set(Some(vec![]));
             forge.asked.take();
-            r.run(forge).unwrap();
-            crate::MESSAGES.take().unwrap()
+            let done = r.run(forge);
+            let said = crate::MESSAGES.take().unwrap();
+            done.map(|()| said).map_err(|e| e.to_string())
         };
-        let push = "commit_repo";
+        let warned = |said: &[String], wanted: &[&str]| {
+            let lines = said.iter().filter_map(|l| l.strip_prefix(WARNING));
+            let lines: Vec<_> = lines.collect();
+            assert_eq!(lines.len(), wanted.len(), "{said:#?}");
+            for (line, start) in lines.iter().zip(wanted) {
+                assert!(line.starts_with(start), "{line}");
+            }
+        };
+        let (push, opened) = ("commit_repo", "create_pull_request");
         let mut forge = Activity {
             rows: vec![
                 (9, push, "ann"),
@@ -1970,50 +2062,86 @@ mod tests {
                 (6, push, "bob"),
                 (5, push, "Ghost"),
                 (4, push, "v3-forge"),
+                (3, opened, "fay"),
             ],
             private: vec![],
             hides: vec![],
             locked: vec![],
+            deaf: false,
             asked: Default::default(),
         };
-        // Only where the adaptor opens pull requests does it need the pushes.
-        assert_eq!(go(&r, &forge), Vec::<String>::new());
+        // Only where the adaptor opens pull requests does it need the activity.
+        assert_eq!(go(&r, &forge).unwrap(), Vec::<String>::new());
         r.adaptor.writes = vec!["o/one".into()];
-        let all = "v3-forge sees every push in the newest 100 rows of the activity feed of o/one";
-        assert_eq!(go(&r, &forge), [all]);
+        // Whom it asks as is said: here those who may write and have no row.
+        let asked = "asked the forge as dan, eve for the settings of each, for o/one";
+        let all = "v3-forge sees all of the newest 100 rows of the activity feed of o/one";
+        assert_eq!(go(&r, &forge).unwrap(), [asked, all]);
+        // Both reads would be the administrator's.
+        forge.deaf = true;
+        let why = go(&r, &forge).unwrap_err();
+        assert!(
+            why.contains("answers as hgl-v3-tmp-1 where it is asked as v3-forge"),
+            "{why}"
+        );
+        forge.deaf = false;
 
-        // `bob` has pushed, `cid` and `dan` may.
+        // `fay` may not write, and opens pull requests for what others push.
         forge.private = vec!["bob", "Ghost"];
-        forge.hides = vec!["bob", "cid"];
+        forge.hides = vec!["bob", "cid", "fay"];
         forge.locked = vec!["dan"];
-        let said = go(&r, &forge);
         let named = [
-            (
-                "bob",
-                "2 are missing in its activity feed; its visibility is private, set it to `limited`, and it hides",
-            ),
-            (
-                "cid",
-                "it hides its activity, switch that off in its own settings",
-            ),
-            ("dan", "the forge does not show whether it hides"),
+            "v3-forge cannot see all activity of bob in o/one: 2 rows are missing in its feed; \
+             its visibility is private, set it to `limited`, and it hides",
+            "v3-forge cannot see all activity of cid in o/one: 1 rows are missing in its feed; \
+             it hides its activity, switch that off in its own settings",
+            "v3-forge cannot see all activity of fay in o/one: 1 rows",
+            "whether v3-forge can see the activity of dan in o/one is not known: the forge does \
+             not show whether it hides its activity (it answered 403). If it cannot: A Ready",
         ];
-        assert_eq!(said.len(), named.len(), "{said:?}");
-        for (line, (name, why)) in said.iter().zip(named) {
-            let start =
-                format!("{WARNING}v3-forge cannot see the pushes of {name} in o/one: {why}");
-            assert!(line.starts_with(&start), "{line}");
-        }
+        warned(&go(&r, &forge).unwrap(), &named);
+        // A repository or an account that cannot be asked about hides no other.
+        r.adaptor.writes.insert(0, "o/two".into());
+        let mut both = vec!["whether v3-forge sees all activity of o/two is not known: the forge"];
+        both.extend(named);
+        warned(&go(&r, &forge).unwrap(), &both);
+        r.adaptor.writes.remove(0);
+        forge.rows.push((2, push, "bad"));
+        forge.hides.push("bad");
+        let mut both = vec![
+            "v3-forge cannot see all activity of bad in o/one: 1 rows are missing in its feed; \
+             the forge answered 500",
+        ];
+        both.extend(named);
+        warned(&go(&r, &forge).unwrap(), &both);
 
-        // No push yet: only the accounts themselves can tell.
+        // Nothing yet: only the accounts themselves can tell.
         forge.rows = vec![(1, "create_repo", "ann")];
-        assert_eq!(go(&r, &forge).len(), 3);
+        let none = "v3-forge cannot see the activity of";
+        let named = [
+            &format!("{none} bob"),
+            &format!("{none} cid"),
+            "whether v3-forge can see the activity of dan",
+        ];
+        warned(&go(&r, &forge).unwrap(), &named);
         // It reads no further than the figure says, and as far for both.
         forge.rows = (1..=9).rev().map(|id| (id, push, "ann")).collect();
         r.feed_rows = 3;
-        go(&r, &forge);
+        go(&r, &forge).unwrap();
         let pages = |n| format!("/repos/o/one/activities/feeds?limit=50&page={n}");
-        assert_eq!(forge.asked.borrow()[1..5], [1, 2, 1, 2].map(pages));
+        assert_eq!(forge.asked.borrow()[2..6], [1, 2, 1, 2].map(pages));
+    }
+
+    #[test]
+    fn as_another_user_it_only_reads() {
+        let (_dir, forge, r) = setup();
+        let api = r.door.api(&forge).unwrap();
+        let path = "/repos/o/one/hooks";
+        for method in ["POST", "PATCH", "PUT", "DELETE"] {
+            let why = api.call_as(Some("ann"), method, path, None).unwrap_err();
+            assert!(why.to_string().contains("only reads"), "{why}");
+        }
+        assert_eq!(forge.writes.take(), Vec::<String>::new());
     }
 
     #[test]
