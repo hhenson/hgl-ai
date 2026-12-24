@@ -10,6 +10,9 @@ use tokio::{process::Command, time::Instant};
 /// Of a command's output. No setting: a receipt is two lines and a health answer one
 /// document, so more than this is no answer.
 const LIMIT: u64 = 128 * 1024;
+/// In the stage of a service on a Mac: the PID of the process that the agent proved healthy.
+/// The drain keeps that process and no other.
+pub(crate) const PROVED: &str = "proved";
 
 #[derive(Deserialize)]
 pub struct Config {
@@ -63,7 +66,7 @@ pub enum Inspection {
         prior: Image,
     },
 }
-fn receipt(line: &str, verb: &str) -> Result<(Image, Image)> {
+pub(crate) fn receipt(line: &str, verb: &str) -> Result<(Image, Image)> {
     let Some((a, b)) = line
         .strip_prefix(verb)
         .and_then(|s| s.strip_prefix(' '))
@@ -74,7 +77,7 @@ fn receipt(line: &str, verb: &str) -> Result<(Image, Image)> {
 
     Ok((Image::parse(a)?, Image::parse(b)?))
 }
-fn parse(out: &str) -> Result<Inspection> {
+pub(crate) fn parse(out: &str) -> Result<Inspection> {
     let mut lines = out.lines();
     let first = lines.next().context("empty helper receipt")?;
     if first.starts_with("install ") || first.starts_with("rollback ") {
@@ -167,6 +170,17 @@ impl std::fmt::Display for Deferred {
 }
 impl std::error::Error for Deferred {}
 
+/// What the helper saw at the end of `Helper::settle`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settled {
+    Done,
+    /// Only one process of the unit is left: that of the version put back, which can be
+    /// running since before the roll.
+    Alone,
+    /// A process that was told to stop still works. Nothing failed: ask again.
+    Pending,
+}
+
 #[async_trait::async_trait]
 pub trait Helper: Send + Sync {
     async fn inspect(&self) -> Result<Inspection>;
@@ -184,7 +198,12 @@ pub trait Helper: Send + Sync {
     async fn install(&self) -> Result<()>;
     async fn rollback(&self) -> Result<()>;
     async fn hand_over(&self, report: &mut dyn Report) -> Result<()>;
-    async fn settle(&self, success: bool) -> Result<()>;
+    /// Name the process that was found healthy, right before `settle(true)`.
+    async fn prove(&self, _pid: u32) -> Result<()> {
+        Ok(())
+    }
+    /// End the hand-over, by the new version or by the one put back.
+    async fn settle(&self, success: bool) -> Result<Settled>;
     async fn command_health(&self) -> Result<Value>;
     fn install_in_flight(&self) -> Result<bool> {
         Ok(false)
@@ -199,7 +218,7 @@ pub trait Helper: Send + Sync {
     }
 }
 
-async fn invoke(
+pub(crate) async fn invoke(
     path: &Path,
     verb: &str,
     reservation: Option<File>,
@@ -263,6 +282,12 @@ impl Local {
             matches!(self.inspect().await?, Inspection::Complete { .. }),
             "incomplete helper"
         );
+        Ok(())
+    }
+    fn note_proved(&self, pid: u32) -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(&self.stage)?;
+        writeln!(file, "{pid}")?;
+        file.persist(self.stage.join(PROVED))?;
         Ok(())
     }
     async fn selection(&self) -> Result<Selection> {
@@ -394,12 +419,9 @@ impl Helper for Local {
             Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
         }
     }
-    // The link leads to the file that was started, also once another has its name.
-    #[cfg(target_os = "linux")]
     fn runs_here(&self) -> bool {
-        let of = |path: &Path| upgrade::BinaryId::of(path).ok();
-        let own = of(Path::new("/proc/self/exe"));
-        own.is_some() && own == of(&self.binary)
+        let own = upgrade::own_program();
+        own.is_some() && own == upgrade::BinaryId::of(&self.binary).ok()
     }
     async fn rollback(&self) -> Result<()> {
         self.helper("rollback").await?;
@@ -431,12 +453,25 @@ impl Helper for Local {
         }
         Ok(())
     }
-    async fn settle(&self, success: bool) -> Result<()> {
-        if self.service {
-            self.helper(if success { "drain" } else { "abandon" })
-                .await?;
+    async fn prove(&self, pid: u32) -> Result<()> {
+        // Linux's helper binds its drain to readiness, by the service manager.
+        if self.service && cfg!(target_os = "macos") {
+            self.note_proved(pid)?;
         }
         Ok(())
+    }
+    async fn settle(&self, success: bool) -> Result<Settled> {
+        if !self.service {
+            return Ok(Settled::Done);
+        }
+        let verb = if success { "drain" } else { "abandon" };
+        let out = self.helper(verb).await?;
+        // Linux's helper says neither, so there a new start is the only proof.
+        Ok(match out.as_str() {
+            "alone\n" => Settled::Alone,
+            "pending\n" => Settled::Pending,
+            _ => Settled::Done,
+        })
     }
     async fn command_health(&self) -> Result<Value> {
         let out = tokio::time::timeout(
@@ -554,7 +589,24 @@ mod tests {
         assert_eq!(parts.0, 3);
         assert_eq!(hash, hex::encode(Sha256::digest(vec![7; size])));
     }
-    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_proof_for_the_drain_is_the_newest_process() {
+        let stage = tempfile::tempdir().unwrap();
+        let local = Local {
+            helper: "/helper".into(),
+            stage: stage.path().into(),
+            binary: "/binary".into(),
+            artifact: "program".into(),
+            service: true,
+            host_file: PathBuf::new(),
+            live: Live::default(),
+        };
+        for pid in [471, 99_998] {
+            local.note_proved(pid).unwrap();
+            let noted = std::fs::read_to_string(stage.path().join(PROVED)).unwrap();
+            assert_eq!(noted, format!("{pid}\n"));
+        }
+    }
     #[test]
     fn a_process_knows_that_its_program_was_replaced() {
         let dir = tempfile::tempdir().unwrap();

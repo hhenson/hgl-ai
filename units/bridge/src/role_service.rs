@@ -19,6 +19,9 @@ pub(super) struct Job {
     /// The login is barred: only as the pass that makes Ready, which runs no model,
     /// does the note start it.
     pub ready: bool,
+    /// What the answer is about, where the note asks a designer's topic for a contract
+    /// read ([`work::contract_read`]).
+    pub read: Option<kit::About>,
 }
 
 pub(super) struct TurnOut {
@@ -88,6 +91,10 @@ pub(super) async fn turn(
         .and(job.turn["notes"][0].as_str().or(job.turn["again"].as_str()));
     let messages = result["messages"].as_array().context("missing messages")?;
     for (i, message) in messages.iter().enumerate() {
+        if handler.unfinished(message, &out.outcome) {
+            tracing::warn!("{} did not end clean: its done is not sent", job.id);
+            continue;
+        }
         let stable = closing.map(|note| {
             format!(
                 "close-{:x}",

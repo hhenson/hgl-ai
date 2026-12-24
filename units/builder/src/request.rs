@@ -52,7 +52,10 @@ pub fn missing_sdk(reason: &str) -> Option<&str> {
 }
 
 use anyhow::{Result, bail, ensure};
-use hgl_ai_kit::{Message, hub};
+use hgl_ai_kit::{
+    Message,
+    hub::{self, Seat},
+};
 use serde_json::{Value, json};
 
 /// req.builder.run keeps the body as received, including fields a newer
@@ -101,6 +104,14 @@ pub fn check(m: &Message) -> Result<()> {
                     && about.and_then(|a| a.issue) == b["issue"].as_u64(),
                 "role does not match task"
             );
+            if let Some(Seat::Worker { repo, issue, .. } | Seat::Topic { repo, issue, .. }) =
+                env.from_seat()
+            {
+                ensure!(
+                    b["repo"] == repo.as_str() && b["issue"].as_u64() == Some(issue),
+                    "the asking seat has another task"
+                );
+            }
             // Only a control seat may repeat its stamped name.
             ensure!(
                 b["notify"].is_null() || b["notify"].as_str() == env.seat.as_deref(),
