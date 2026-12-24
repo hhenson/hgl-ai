@@ -118,8 +118,8 @@ async fn only_the_owner_and_the_operator_set_it() {
     let one = set("one", "deputy.models.x", row.clone());
     let why = "only the owner and the operator may set deputy";
     refused(&ctx, &controller(whole.clone()), why).await;
-    let mut m = from("console", whole);
-    m.env.id = "console".into();
+    let mut m = tapped(whole);
+    m.env.id = "owner".into();
     let done = ok(&ctx, &m).await;
     refused(&ctx, &controller(one.clone()), why).await;
     let limit = set("limit", "deputy.limits.task", json!(99));

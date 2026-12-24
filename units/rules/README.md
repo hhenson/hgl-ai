@@ -47,11 +47,11 @@ reverts may not add or change a row that breaks one of these. A stored one can
 be corrected or removed and blocks no other edit, hold expiry or recovery.
 
 `SETTERS` in `src/edit.rs` is the one table of who may set which key. A key
-without a row is open to the owner (console, slack), the operator and the
-controller. The rows for the owner and the operator alone are `runbook`,
-`seat`, `context`, `screen_rules`, `review`, `deputy`, `builder` (the
-builder's figures), an account's host, user or runtime, `fleet.bridge_hosts` and
-`fleet.owner_only`. To widen one, add the asker to its row. The controller
+without a row is open to the owner, the operator and the controller. The rows
+for the owner and the operator alone are `runbook`, `seat`, `context`,
+`screen_rules`, `review`, `deputy`, `powers`, `ways`, `wakes`, `builder` (the
+builder's figures), an account's host, user or runtime, `fleet.bridge_hosts`
+and `fleet.owner_only`. To widen one, add the asker to its row. The controller
 may not name those keys. Its field edits, replacements and reverts must
 leave their effective values unchanged. Review rows compare in full because
 even an empty selector can name a group. Elsewhere absent, null and empty
@@ -59,6 +59,14 @@ maps are equal at any depth, screen rules compare with their defaults,
 bridge seats are sets, and an absent `owner_only` is the default list.
 A controller's change, and each hold it adds or restores, is recorded under
 its seat's name, whatever `by` the request gives. Holds in force keep theirs.
+
+Unit owner asks for the owner. With `tapped: true` it has the owner's rights,
+without it the controller's. A change that then needs the tap, by its key or by
+what it alters in the document, is refused with `value` `{"needs": "tap"}`.
+From any other sender `tapped` is refused, also `false`. The change's event and
+history entry carry `tapped: true` beside `by` and `thread`. Unit owner's `by`
+is taken as given. Console and slack may not change rules.
+
 Deploy can set a roll-back pin and manage its own restart holds. A bridge
 stamps the controller role. Holds expire on scheduler ticks.
 
