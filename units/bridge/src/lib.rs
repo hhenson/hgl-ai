@@ -299,7 +299,8 @@ impl Record {
     /// The live value of a worker's or a topic's document, whoever holds it.
     async fn reload(&mut self, bus: &Bus) -> Result<()> {
         loop {
-            let live = bus.hub.doc_get(&self.name).await?;
+            let live = bus.hub.doc_get(&self.name).await;
+            let live = live.map_err(|e| seat::Unread::undecoded(&self.name, e))?;
             let at = live.as_ref().map(|d| d.revision);
             if self.writing.is_some() && at.is_some() && at == self.revision {
                 // The write may still land. Settle its revision first.
@@ -384,6 +385,8 @@ struct SeatRt {
     activity: Activity,
     doc: Document,
     topics: BTreeMap<String, Document>,
+    /// The topics whose documents cannot be read, opened again at each beat.
+    unread: BTreeMap<String, seat::Unread>,
     inbox: kit::Deliveries,
     replays: requests::Replays,
     owed: held::Owed,
@@ -407,6 +410,9 @@ struct RunState {
     logins: accounts::Shown,
     unavailable: Vec<SeatConfig>,
     retiring_docs: Vec<String>,
+    /// The seats that are held as their documents cannot be read. A worker followed
+    /// here and a served seat's topics keep their own.
+    unread: BTreeMap<String, seat::Unread>,
     retirements: tokio::task::JoinSet<(String, Result<()>)>,
 }
 
@@ -687,11 +693,12 @@ impl Bridge {
                 Ok(reply) => {
                     let _ = r.reply.send(reply);
                 }
-                Err(_) if r.msg.env.until.is_none_or(|t| t <= now) => {
+                Err(error) if r.msg.env.until.is_none_or(|t| t <= now) => {
+                    let why = seat::Unread::of(&error).map_or(String::new(), |u| format!(": {u}"));
                     let reply = match service::bind_written(&self.bus, &r.msg).await {
                         Ok(true) => Reply::done(),
                         _ => Reply::refused(format!(
-                            "the outcome is not known: ask again for step {}",
+                            "the outcome is not known: ask again for step {}{why}",
                             r.msg.body["step"]
                         )),
                     };

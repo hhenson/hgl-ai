@@ -937,6 +937,8 @@ pub(super) async fn finish(
     let mut doc = doc.lock().await;
     doc.reload(bus).await?;
     if doc.value["turn"]["id"] != id {
+        // Only a document that can be read says that a bind took the turn.
+        seat::check(bus, seat::name_of(&doc.name), doc.revision, &doc.value)?;
         return Ok(false);
     }
     let key = handoff_doc(seat::name_of(&doc.name));

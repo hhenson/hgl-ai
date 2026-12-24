@@ -192,38 +192,79 @@ impl SeatRt {
         };
         let mut rules = None;
         for topic in listed {
-            let name = seat::key(&topic)?;
-            let doc = bus.bound.open(&name);
-            let value = {
-                let mut doc = doc.lock().await;
-                doc.reload(bus).await?;
-                doc.value.clone()
-            };
-            // A clearing that is not stated yet stays listed until it is.
-            if value.is_null() || value.get("cleared_by").is_some() {
-                self.close_topic(bus, &name).await?;
-                continue;
-            }
-            let here = bindings::host(&value) == Some(bus.host()?);
-            if value["cleared"] == true {
-                // Its clearing goes on here, by the binding's host or by the lease.
-            } else if here {
-                let rules = rules_doc(bus, &mut rules).await?;
-                self.settle_claim(bus, &doc).await?;
-                work::recover(bus, &doc, &rules.value).await?;
-            } else if value.get("turn").is_some()
-                || value.get("events").is_some()
-                || value.get("ended").is_some()
-                || list(&value, "asks")
-                    .iter()
-                    .any(|a| a.get("request").is_some())
-            {
-                let rules = rules_doc(bus, &mut rules).await?.clone();
-                self.follow(bus, &doc, &topic, &rules).await?;
-            }
-            self.topics.insert(name, doc);
+            self.open_topic(bus, &topic, &mut rules).await?;
         }
         Ok(())
+    }
+
+    /// One whose document cannot be read stays listed, and starts nothing.
+    async fn open_topic(&mut self, bus: &Bus, topic: &Seat, rules: &mut Option<Doc>) -> Result<()> {
+        let name = seat::key(topic)?;
+        let doc = bus.bound.open(&name);
+        let Some(value) = self.read_topic(bus, &name, &doc).await? else {
+            self.topics.insert(name, doc);
+            return Ok(());
+        };
+        // A clearing that is not stated yet stays listed until it is.
+        if value.is_null() || value.get("cleared_by").is_some() {
+            return self.close_topic(bus, &name).await;
+        }
+        let here = bindings::host(&value) == Some(bus.host()?);
+        if value["cleared"] == true {
+            // Its clearing goes on here, by the binding's host or by the lease.
+        } else if here {
+            let rules = rules_doc(bus, rules).await?;
+            self.settle_claim(bus, &doc).await?;
+            work::recover(bus, &doc, &rules.value).await?;
+        } else if value.get("turn").is_some()
+            || value.get("events").is_some()
+            || value.get("ended").is_some()
+            || list(&value, "asks")
+                .iter()
+                .any(|a| a.get("request").is_some())
+        {
+            let rules = rules_doc(bus, rules).await?.clone();
+            self.follow(bus, &doc, topic, &rules).await?;
+        }
+        self.topics.insert(name, doc);
+        Ok(())
+    }
+
+    /// Open again, as at the start, the topics whose documents could not be read. One
+    /// whose turn runs is left until that has its end.
+    pub(super) async fn reopen_topics(&mut self, bus: &Bus) -> Result<()> {
+        if self.retiring {
+            return Ok(());
+        }
+        let mut rules = None;
+        for name in self.unread.keys().cloned().collect::<Vec<_>>() {
+            let runs = self.running.as_ref().and_then(|r| r.topic.as_ref());
+            if runs.is_some_and(|doc| Arc::ptr_eq(doc, &bus.bound.open(&name))) {
+                continue;
+            }
+            let topic = seat::parts(&name)?;
+            self.open_topic(bus, &topic, &mut rules).await?;
+        }
+        Ok(())
+    }
+
+    /// The live document of a topic, null where it has none yet. None: it cannot be
+    /// read, which holds the topic and nothing else of the seat.
+    pub(super) async fn read_topic(
+        &mut self,
+        bus: &Bus,
+        name: &str,
+        doc: &Document,
+    ) -> Result<Option<Value>> {
+        let mut doc = doc.lock().await;
+        if let Err(error) = seat::read(bus, &mut doc).await {
+            let unread = error.downcast::<seat::Unread>()?;
+            tracing::warn!("{name} is held: {unread}");
+            self.unread.insert(name.into(), unread);
+            return Ok(None);
+        }
+        self.unread.remove(name);
+        Ok(Some(doc.value.clone()))
     }
 
     /// Finish a claim on a wait of the seat's own, from before its topics:
@@ -306,6 +347,7 @@ impl SeatRt {
         }
         // Only now: a removal that failed is made again.
         self.topics.remove(name);
+        self.unread.remove(name);
         Ok(())
     }
 
@@ -392,11 +434,13 @@ impl SeatRt {
             self.pending.remove(i);
             return Ok(Taken::Over);
         }
+        // Held until a beat has opened it again.
+        if self.unread.contains_key(name) {
+            return Ok(Taken::Waits);
+        }
         let doc = bus.bound.open(name);
-        let mut value = {
-            let mut doc = doc.lock().await;
-            doc.reload(bus).await?;
-            doc.value.clone()
+        let Some(mut value) = self.read_topic(bus, name, &doc).await? else {
+            return Ok(Taken::Waits);
         };
         if value["cleared"] == true {
             let Some(at) = value["cleared_by"]["revision"].as_u64() else {
@@ -602,10 +646,11 @@ impl SeatRt {
             .map(|(n, d)| (n.clone(), d.clone()))
             .collect();
         for (name, doc) in topics {
-            let value = {
-                let mut doc = doc.lock().await;
-                doc.reload(bus).await?;
-                doc.value.clone()
+            if self.unread.contains_key(&name) {
+                continue;
+            }
+            let Some(value) = self.read_topic(bus, &name, &doc).await? else {
+                continue;
             };
             let Some(closing) = value.get("closing") else {
                 continue;

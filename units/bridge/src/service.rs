@@ -40,6 +40,8 @@ impl Unit for Inbox {
             self.load.check(),
             self.room.check(),
             self.waiting.check(),
+            self.waiting
+                .check_seats(self.bus.host().unwrap_or_default()),
         ];
         checks.extend(self.accounts.checks());
         checks
@@ -304,6 +306,16 @@ impl Bridge {
         let bus = self.bus.waiting();
         let host = &self.opts.host;
         let mut changed = false;
+        // A seat that its document holds runs nothing, and keeps no host from its
+        // restart. The document is there after it.
+        let unread = |name: &str| {
+            self.state.unread.contains_key(name)
+                || self.bound.get(name).is_some_and(|b| b.unread.is_some())
+        };
+        let mut retiring = self.state.retiring_docs.iter();
+        let settled = self.astray.iter().all(|name| unread(name))
+            && self.state.unavailable.iter().all(|s| unread(&s.name))
+            && retiring.all(|key| unread(seat::name_of(key)));
         for (id, row) in &mut self.drain.rows {
             if row["body"].get("outcome").is_none() && !self.state.invalid {
                 if !self
@@ -321,9 +333,7 @@ impl Bridge {
                         .bound
                         .values()
                         .all(|b| b.settled_for_drain(host, &self.state.rules))
-                    && self.astray.is_empty()
-                    && self.state.unavailable.is_empty()
-                    && self.state.retiring_docs.is_empty()
+                    && settled
                     && self.state.retirements.is_empty()
                 {
                     row["body"]["boot"] = json!(self.boot);
@@ -421,6 +431,7 @@ impl Bridge {
             }
         }
         self.reconcile_bound(current && !self.state.stopped).await;
+        self.list_unread();
         Ok(())
     }
 
@@ -436,8 +447,11 @@ impl Bridge {
         if live.value["serving"] != self.opts.host {
             return Ok(());
         }
-        bus.check("doc.bridge.seat.v2", &live.value)?;
-        ensure!(live.value["seat"] == seat.cfg.seat(), "wrong retired seat");
+        let name = &seat.cfg.name;
+        if let Err(error) = seat::check(&bus, name, Some(live.revision), &live.value) {
+            self.state.retiring_docs.push(doc.name.clone());
+            return self.hold_unread(error);
+        }
         doc.value = live.value;
         doc.revision = Some(live.revision);
         doc.writing = None;

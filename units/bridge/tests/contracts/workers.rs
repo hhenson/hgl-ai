@@ -15,6 +15,9 @@ mod logins;
 #[path = "settling.rs"]
 mod settling;
 #[cfg(feature = "integration")]
+#[path = "unread.rs"]
+mod unread;
+#[cfg(feature = "integration")]
 #[path = "unreported.rs"]
 mod unreported;
 #[path = "ways.rs"]

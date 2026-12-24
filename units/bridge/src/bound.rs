@@ -53,6 +53,8 @@ pub(super) struct Bound {
     known: passed::Known,
     /// Why the seat was set aside, for health, until a step of it goes well.
     wrong: Option<String>,
+    /// Its document cannot be read: `seen` is the last one that could.
+    pub unread: Option<seat::Unread>,
     /// The waits that a note taken here ends, as last judged.
     ended: Vec<Value>,
     /// Those of them that an `assign` ends, their work being over with no result.
@@ -226,7 +228,7 @@ impl Admission {
             // An idle topic follows its desk at its next note only: until
             // then another host holds it, and its waits count as they are.
             let read = if all {
-                record.reload(bus).await
+                seat::read(bus, &mut record).await
             } else {
                 record.reconcile(bus).await
             };
@@ -323,6 +325,7 @@ impl Bound {
             pending: VecDeque::new(),
             known: Default::default(),
             wrong: None,
+            unread: None,
             settling: Vec::new(),
             ended: Vec::new(),
             given_up: Vec::new(),
@@ -369,6 +372,7 @@ impl Bound {
     fn kept(&self, host: &str) -> bool {
         let here = self.here(host);
         self.running.is_some()
+            || self.unread.is_some()
             // Each host's durable has its own copy of a note: this one's is
             // acknowledged here, once the turn's end is out.
             || !self.settling.is_empty()
@@ -390,6 +394,9 @@ impl Bound {
     async fn set_aside(&mut self, error: &anyhow::Error) {
         tracing::warn!("{} is set aside until the next beat: {error:#}", self.name);
         self.wrong = Some(format!("{error:#}"));
+        if let Some(unread) = seat::Unread::of(error) {
+            self.unread = Some(unread.clone());
+        }
         for d in self.pending.drain(..) {
             let _ = d.nak(std::time::Duration::ZERO).await;
         }
@@ -557,14 +564,17 @@ impl Bound {
         let mut doc = self.doc.lock().await;
         doc.reload(bus).await?;
         if let Some(at) = doc.revision.filter(|at| *at > self.at) {
+            seat::check(bus, &self.name, Some(at), &doc.value)?;
             self.at = at;
             self.seen = doc.value.clone();
         }
+        self.unread = None;
         Ok(())
     }
 
     async fn changed(&mut self, bus: &Bus, host: &str, doc: Doc) -> Result<()> {
         if doc.revision > self.at {
+            seat::check(bus, &self.name, Some(doc.revision), &doc.value)?;
             self.at = doc.revision;
             self.seen = doc.value;
         }
@@ -750,7 +760,8 @@ impl Bound {
             .and_then(|cfg| passed::held_back(state, &cfg, &task, now));
         let mut rows = self.known.list(&self.name, &self.pending, |_| held.clone());
         if self.worker() && !self.over() {
-            let wrong = self.wrong.as_ref();
+            // The check of the seats' documents names one that cannot be read.
+            let wrong = self.wrong.as_ref().filter(|_| self.unread.is_none());
             rows.extend(wrong.map(|why| format!("{}: {why}", self.name)));
         }
         rows
@@ -780,8 +791,15 @@ impl Bound {
             return Ok(());
         };
         let waits = self.notes_wait(bus.hub.clock().now());
-        if !work::finish(bus, &self.doc, &run.id, out, waits).await? {
-            tracing::warn!("a bind decided the end of {}", run.id);
+        let decided = work::finish(bus, &self.doc, &run.id, out, waits).await;
+        match decided {
+            Ok(true) => {}
+            Ok(false) => tracing::warn!("a bind decided the end of {}", run.id),
+            Err(error) => {
+                // Where the document cannot be read, that is why.
+                self.look(bus).await?;
+                return Err(error);
+            }
         }
         let run = self.running.take().unwrap();
         self.done = None;
@@ -1178,6 +1196,7 @@ impl Bound {
     pub(super) fn settled_for_drain(&self, host: &str, rules: &Value) -> bool {
         !self.here(host)
             || self.over()
+            || (self.running.is_none() && self.unread.is_some())
             || (self.running.is_none()
                 && !rules.is_null()
                 && work::config(&self.name, &self.seen, rules, None).is_err())
@@ -1193,6 +1212,7 @@ impl Bound {
         let here = self.here(host);
         let waits = here && self.awaits();
         if self.running.is_some()
+            || self.unread.is_some()
             || (here && self.seen.get("turn").is_some())
             || (!self.cleared() && waits)
         {
@@ -1358,21 +1378,32 @@ impl Bridge {
             self.astray.insert(name.to_owned());
             if let Some(bound) = self.bound.get_mut(name) {
                 bound.set_aside(&error).await;
+            } else if let Some(unread) = seat::Unread::of(&error) {
+                self.state.unread.insert(name.into(), unread.clone());
             }
         }
     }
 
     async fn try_track(&mut self, name: &str) -> Result<()> {
         self.astray.remove(name);
+        self.state.unread.remove(name);
         if !self.bound.contains_key(name) {
-            let doc = self.bus.hub.doc_get(&seat::document(name)).await?;
+            let worker = matches!(seat::parts(name)?, Seat::Worker { .. });
+            let key = seat::document(name);
+            let doc = self.bus.hub.doc_get(&key).await;
+            let doc = doc.map_err(|e| seat::Unread::undecoded(&key, e))?;
+            let read = doc.as_ref().map_or(Ok(()), |d| {
+                seat::check(&self.bus, name, Some(d.revision), &d.value)
+            });
             let (seen, at) = doc.map_or((Value::Null, Revision(0)), |d| (d.value, d.revision));
-            let seat = seat::parts(name)?;
-            ensure!(seen.is_null() || seen["seat"] == json!(seat), "wrong seat");
+            // A worker whose document does not say whose it is may have run here. A
+            // topic is its control seat's.
+            let unknown = worker && read.is_err() && bindings::host(&seen).is_none();
             let bound = Bound::open(&self.bus, name, seen, at, &self.opts);
-            if !bound.kept(&self.opts.host) && !self.listed().contains(name) {
+            if !unknown && !bound.kept(&self.opts.host) && !self.listed().contains(name) {
                 return Ok(());
             }
+            read?;
             self.bound.insert(name.into(), bound);
         }
         let bound = self.bound.get_mut(name).unwrap();
@@ -1515,7 +1546,8 @@ impl Bridge {
         let host = self.opts.host.clone();
         let listed = self.listed();
         for name in &listed {
-            if !self.bound.contains_key(name) {
+            // One that cannot be read is looked at again at the next beat.
+            if !self.bound.contains_key(name) && !self.state.unread.contains_key(name) {
                 self.track(name).await;
             }
         }
@@ -1560,7 +1592,8 @@ impl Bridge {
             {
                 entry.1 = now;
             }
-            if !self.state.stopped {
+            let read = bound.unread.is_none();
+            if read && !self.state.stopped {
                 self.start_chore(&name);
             }
         }
@@ -1592,6 +1625,19 @@ impl Bridge {
     /// Decide a bind. An error leaves its outcome unknown: the caller asks the
     /// document again, and only a write that is there is done.
     pub(super) async fn bind(&mut self, msg: &Message) -> Result<Reply> {
+        let decided = self.try_bind(msg).await;
+        // The worker is held here, also where nothing of it was followed yet.
+        if let Some(unread) = decided.as_ref().err().and_then(seat::Unread::of)
+            && !self.bound.contains_key(&unread.name)
+        {
+            let (name, unread) = (unread.name.clone(), unread.clone());
+            self.astray.insert(name.clone());
+            self.state.unread.insert(name, unread);
+        }
+        decided
+    }
+
+    async fn try_bind(&mut self, msg: &Message) -> Result<Reply> {
         if let Err(why) = self.bind_fits(msg) {
             return Ok(Reply::refused(why));
         }
@@ -1612,7 +1658,7 @@ impl Bridge {
             // stated, and the notes that came for it here are dropped.
             {
                 let mut doc = record.lock().await;
-                doc.reload(&self.bus).await?;
+                seat::read(&self.bus, &mut doc).await?;
                 let rules = &self.state.rules;
                 chores::state_clearing(&self.bus, &name, &mut doc, rules).await?;
             }
@@ -1624,7 +1670,7 @@ impl Bridge {
         {
             let mut doc = record.lock().await;
             loop {
-                doc.reload(&self.bus).await?;
+                seat::read(&self.bus, &mut doc).await?;
                 let mut old = doc.revision.is_some().then(|| doc.value.clone());
                 // A turn that `--over` writes over is settled first: its note
                 // is fenced, and the start of one that ran is published.

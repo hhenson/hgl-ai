@@ -52,6 +52,103 @@ pub(super) fn file(name: &str) -> String {
     }
 }
 
+/// A seat's document that cannot be read: the contract or this bridge's own reader
+/// refuses it. It holds that seat alone, and only the operator's way rewrites it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Unread {
+    pub name: String,
+    /// None where the hub's value is no JSON, which the way does not take.
+    at: Option<Revision>,
+    why: &'static str,
+}
+
+impl std::fmt::Display for Unread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", document(&self.name))?;
+        if let Some(at) = self.at {
+            write!(f, " at revision {}", at.0)?;
+        }
+        write!(f, " cannot be read: {}", self.why)
+    }
+}
+
+impl std::error::Error for Unread {}
+
+impl Unread {
+    pub fn of(error: &anyhow::Error) -> Option<&Self> {
+        error.downcast_ref()
+    }
+
+    /// The hub's error on a read of `document`, as one of these where it is.
+    pub fn undecoded(document: &str, error: kit::HubError) -> anyhow::Error {
+        if !matches!(error, kit::HubError::Invalid(_)) {
+            return error.into();
+        }
+        let unread = Self {
+            name: name_of(document).to_owned(),
+            at: None,
+            why: "it is no JSON",
+        };
+        unread.into()
+    }
+
+    /// The command that rewrites the document, on `host`.
+    fn way(&self, host: &str) -> String {
+        let Some(at) = self.at else {
+            return format!("no way takes {}, as it is no JSON", document(&self.name));
+        };
+        let key = parts(&self.name).ok().and_then(|seat| seat.key().ok());
+        let key = key.unwrap_or_else(|| self.name.clone());
+        format!(
+            "`hgl-ai bridge override seat renew {key} --at {} --host {host} --reason TEXT`",
+            at.0
+        )
+    }
+}
+
+/// Whether the document `value` of the seat `name` can be read. The error is an
+/// [`Unread`].
+pub(super) fn check(bus: &Bus, name: &str, at: Option<Revision>, value: &Value) -> Result<()> {
+    let why = if bus.check("doc.bridge.seat.v2", value).is_err() {
+        "it is not by its contract"
+    } else if !parts(name).is_ok_and(|seat| value["seat"] == json!(seat)) {
+        "it is of another seat"
+    } else if events::pending(value).is_err() {
+        "one of its events is malformed"
+    } else if !is_bound(name) && !completion::readable(value) {
+        "one of its turns is not its own"
+    } else {
+        return Ok(());
+    };
+    let name = name.to_owned();
+    Err(Unread { name, at, why }.into())
+}
+
+/// Read the live document of a worker or a topic into its record. One that is not
+/// there can be read.
+pub(super) async fn read(bus: &Bus, doc: &mut Record) -> Result<()> {
+    doc.reload(bus).await?;
+    match doc.revision {
+        Some(at) => check(bus, name_of(&doc.name), Some(at), &doc.value),
+        None => Ok(()),
+    }
+}
+
+/// For health: the seats that their documents hold, each with its way out.
+pub(super) fn health(unread: &[Unread], host: &str) -> kit::Check {
+    const NAME: &str = "seat-documents";
+    if unread.is_empty() {
+        return kit::Check::ok(NAME, "none holds its seat");
+    }
+    let rows = unread.iter().map(|u| format!("{} is held: {u}", u.name));
+    let ways = unread.iter().map(|u| u.way(host));
+    kit::Check::warn(
+        NAME,
+        rows.collect::<Vec<_>>().join("; "),
+        ways.collect::<Vec<_>>().join("; "),
+    )
+}
+
 /// The account and model of a worker's or a topic's binding.
 #[derive(Clone, PartialEq, serde::Serialize, Deserialize)]
 pub(super) struct Login {

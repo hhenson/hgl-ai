@@ -36,7 +36,8 @@ the hub cannot be reached (exit 10).
 `hgl-ai-bridge health` checks what a start needs without the hub: `settings`,
 `credential`, `contracts` and `programs`. A running bridge answers
 `req.bridge.health` with `seats`, `settings`, `programs`, `load`, `host`, `notes` (the
-notes that are kept back) and one check for each login. A missing `roles`
+notes that are kept back), `seat-documents` (the seats that their documents hold) and
+one check for each login. A missing `roles`
 fails; a missing adaptor is a warning, since only its runtime is out.
 
 `tests/integration.rs` runs the built program on a live hub with the contracts'
@@ -284,7 +285,8 @@ without its group is one of these.
 | A Ready that a faulty release test keeps back | the task's status | `ready` is refused until roles can run it (hgl-ai#4378). Ask the test again |
 | A tree outlived its task, or stands at the wrong branch | `hgl-ai tree list` | `tree remove` (its work is saved first), `tree set-branch`. Neither goes under a turn |
 | A reader's chain of a task's turns has a gap | the lander's status | `turns` |
-| A seat's document or the drain record cannot be read | the bridge ends with the error | **None yet**: it needs a contract (hgl-ai#4387) |
+| A seat's document cannot be read | `seat-documents`, with its revision and the command | `seat renew`, which no bridge serves yet (hgl-ai#4397) |
+| The drain record cannot be read | the bridge ends with the error | **None yet** (hgl-ai#4387) |
 | A message cannot be taken | the kit's check `messages` | `skip`, then `unskip` |
 | The hub cannot be reached | exit 10, `health` | None here: each way needs the hub |
 
@@ -450,7 +452,10 @@ A bridge ends its run whose turn a bind took over or back. A bind after a
 note's write settles its answers, and the note does not run. A handoff record
 that neither the live document nor a running turn names is removed at take.
 A run alone or a close run again starts only for the document's own turn. A worker
-whose document cannot be read holds its task's tree. A bind whose
+whose document cannot be read holds its task's tree. A document that the contract or
+the bridge's own reader refuses holds its own seat alone, a control seat, a worker or a
+topic (hgl-ai#4393): it starts no turn, its notes wait, the document stays as it is, and
+each beat looks at it again. A bind whose
 outcome a failure left unknown is answered at its deadline from
 the document. A cleared worker keeps its inbox for ten quiet beats, then
 marks `cleared_by.drained` and closes it. The bridge's `late-notes` inbox
@@ -460,7 +465,7 @@ whose turn's end is not yet published is acknowledged after it is, as is
 the note of a turn whose end a bind decided. A binding accepted at bind
 time is stated though the rules change; only a pin's host-alone rule is
 checked again. A restart drain answers stopped once each worker here is over, can
-run nothing, or has stated held.
+run nothing, or has stated held. A seat that its document holds can run nothing.
 
 A bind with `again` for a cleared worker starts its next life, after its issue was
 opened again (#3785). A clearing not yet stated is stated first, and the notes

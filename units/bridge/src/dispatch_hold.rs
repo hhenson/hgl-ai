@@ -215,7 +215,17 @@ impl Bridge {
             if let Some(seat) = self.seats.get_mut(&cfg.name) {
                 seat.retiring = false;
                 seat.cfg = cfg;
-            } else if let Some(seat) = SeatRt::take_seat(&self.opts, &bus, cfg.clone()).await? {
+                continue;
+            }
+            self.state.unread.remove(&cfg.name);
+            let taken = match SeatRt::take_seat(&self.opts, &bus, cfg.clone()).await {
+                Ok(taken) => taken,
+                Err(error) => {
+                    self.hold_unread(error)?;
+                    None
+                }
+            };
+            if let Some(seat) = taken {
                 self.seats.insert(seat.cfg.name.clone(), seat);
             } else {
                 // A helper can commit our claim before our seat CAS returns
@@ -227,6 +237,15 @@ impl Bridge {
                 self.state.unavailable.push(cfg);
             }
         }
+        Ok(())
+    }
+
+    /// A control seat whose document cannot be read is held alone, and looked at
+    /// again at each beat. Any other error is the loop's.
+    pub(super) fn hold_unread(&mut self, error: anyhow::Error) -> Result<()> {
+        let unread = error.downcast::<seat::Unread>()?;
+        tracing::warn!("{} is held: {unread}", unread.name);
+        self.state.unread.insert(unread.name.clone(), unread);
         Ok(())
     }
 }

@@ -19,95 +19,107 @@ impl Bridge {
                 self.state.retiring_docs.push(key);
                 continue;
             }
-            let Some(old) = bus.hub.doc_get(&key).await? else {
-                continue;
-            };
-            let pending = old.value["events"]
-                .as_array()
-                .is_some_and(|events| !events.is_empty());
-            let journal = if pending {
-                recovery::read(&bus, &key).await?
-            } else {
-                recovery::Journal::default()
-            };
-            let host = self.opts.host.as_str();
-            // A restart can leave our seal committed while the seat still
-            // shows the previous holder. Finish that exact claim before
-            // retiring the draft or allowing the drain to stop.
-            let sealed = journal.claimant(old.revision) == Some(host);
-            if !sealed && journal.owner(&old.value, Some(old.revision)) != Some(host) {
-                continue;
-            }
-            ensure!(
-                kit::hub::is_seat(name)
-                    && old.value["seat"] == json!({"kind":"control","name":name}),
-                "wrong retired seat"
-            );
-            let path = self
-                .opts
-                .data_dir
-                .join("seats")
-                .join(format!("{name}.lock"));
-            let Some(lock) = FileLock::try_exclusive(&path)? else {
+            self.state.unread.remove(name);
+            if let Err(error) = self.recover_seat(&bus, &key).await {
+                self.hold_unread(error)?;
                 self.state.retiring_docs.push(key);
-                continue;
-            };
-            let prepared = match completion::prepare(&bus, &old.value).await {
-                Ok(plan) => plan,
-                Err(error) => {
-                    tracing::warn!("retirement of {key} still pending: {error}");
-                    self.state.retiring_docs.push(key);
-                    continue;
-                }
-            };
-            let mut doc = Record {
-                name: key.clone(),
-                revision: Some(old.revision),
-                value: Value::Null,
-                writing: None,
-            };
-            // A retry with only events left can use this revision directly.
-            // Retirement, replay and release all compare the seat revision.
-            let only_events = old.value.get("turn").is_none()
-                && !old.value["turns"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|end| end["published"] == false)
-                && pending;
-            if only_events && !sealed {
-                bus.check("doc.bridge.seat.v2", &old.value)?;
-                doc.value = old.value;
-            } else {
-                let next = if sealed {
-                    recovery::claimed_value(&old.value, host)
-                } else {
-                    old.value
-                };
-                if !doc.save_if_current(&bus, next).await? {
-                    // A helper may have completed our sealed claim first.
-                    // Recheck the seat on the next pass.
-                    self.state.retiring_docs.push(key);
-                    continue;
-                }
             }
-            if !only_events {
-                let mut activity = Activity::load(
-                    self.opts
-                        .data_dir
-                        .join("activity")
-                        .join(format!("{name}.json")),
-                    bus.hub.clock().now(),
-                );
-                if !completion::recover(&bus, &mut doc, None, &mut activity, prepared).await? {
-                    self.state.retiring_docs.push(key);
-                    continue;
-                }
-            }
-            self.retire(Arc::new(tokio::sync::Mutex::new(doc)), lock)
-                .await?;
         }
         Ok(())
+    }
+
+    async fn recover_seat(&mut self, bus: &Bus, key: &str) -> Result<()> {
+        let name = &key[CONTROL.len()..];
+        let old = match bus.hub.doc_get(key).await {
+            // Nothing says whose it is. The host that has the seat now holds it.
+            Err(error @ kit::HubError::Invalid(_)) => {
+                tracing::warn!("{key} is not recovered here: {error}");
+                return Ok(());
+            }
+            old => old?,
+        };
+        let Some(old) = old else {
+            return Ok(());
+        };
+        let pending = old.value["events"]
+            .as_array()
+            .is_some_and(|events| !events.is_empty());
+        let journal = if pending {
+            recovery::read(bus, key).await?
+        } else {
+            recovery::Journal::default()
+        };
+        let host = self.opts.host.as_str();
+        // A restart can leave our seal committed while the seat still
+        // shows the previous holder. Finish that exact claim before
+        // retiring the draft or allowing the drain to stop.
+        let sealed = journal.claimant(old.revision) == Some(host);
+        if !sealed && journal.owner(&old.value, Some(old.revision)) != Some(host) {
+            return Ok(());
+        }
+        seat::check(bus, name, Some(old.revision), &old.value)?;
+        let path = self
+            .opts
+            .data_dir
+            .join("seats")
+            .join(format!("{name}.lock"));
+        let Some(lock) = FileLock::try_exclusive(&path)? else {
+            self.state.retiring_docs.push(key.to_owned());
+            return Ok(());
+        };
+        let prepared = match completion::prepare(bus, &old.value).await {
+            Ok(plan) => plan,
+            Err(error) => {
+                tracing::warn!("retirement of {key} still pending: {error}");
+                self.state.retiring_docs.push(key.to_owned());
+                return Ok(());
+            }
+        };
+        let mut doc = Record {
+            name: key.to_owned(),
+            revision: Some(old.revision),
+            value: Value::Null,
+            writing: None,
+        };
+        // A retry with only events left can use this revision directly.
+        // Retirement, replay and release all compare the seat revision.
+        let only_events = old.value.get("turn").is_none()
+            && !old.value["turns"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|end| end["published"] == false)
+            && pending;
+        if only_events && !sealed {
+            doc.value = old.value;
+        } else {
+            let next = if sealed {
+                recovery::claimed_value(&old.value, host)
+            } else {
+                old.value
+            };
+            if !doc.save_if_current(bus, next).await? {
+                // A helper may have completed our sealed claim first.
+                // Recheck the seat on the next pass.
+                self.state.retiring_docs.push(key.to_owned());
+                return Ok(());
+            }
+        }
+        if !only_events {
+            let mut activity = Activity::load(
+                self.opts
+                    .data_dir
+                    .join("activity")
+                    .join(format!("{name}.json")),
+                bus.hub.clock().now(),
+            );
+            if !completion::recover(bus, &mut doc, None, &mut activity, prepared).await? {
+                self.state.retiring_docs.push(key.to_owned());
+                return Ok(());
+            }
+        }
+        self.retire(Arc::new(tokio::sync::Mutex::new(doc)), lock)
+            .await
     }
 
     // A retired seat has no inbox and may never have another holder.
@@ -436,16 +448,13 @@ impl SeatRt {
         };
         let now = bus.hub.clock().now();
         let name = format!("doc.bridge.seat.control.{}", cfg.name);
-        let old = bus.hub.doc_get(&name).await?;
+        let old = bus.hub.doc_get(&name).await;
+        let old = old.map_err(|e| seat::Unread::undecoded(&name, e))?;
         let value = old
             .as_ref()
             .map(|d| d.value.clone())
             .unwrap_or_else(|| json!({"seat":cfg.seat(),"asks":[],"topics":[],"turns":[]}));
-        bus.check("doc.bridge.seat.v2", &value)?;
-        ensure!(
-            value["seat"]["kind"] == "control" && value["seat"]["name"] == cfg.name,
-            "wrong seat"
-        );
+        seat::check(bus, &cfg.name, old.as_ref().map(|d| d.revision), &value)?;
         // Local exclusion allows immediate same-host crash takeover. A new
         // host waits for retirement, release or expiry, then fences by revision.
         if let Some(d) = &old
@@ -515,6 +524,7 @@ impl SeatRt {
             activity,
             doc: Arc::new(tokio::sync::Mutex::new(record)),
             topics: BTreeMap::new(),
+            unread: BTreeMap::new(),
             inbox,
             replays: requests::Replays::new(),
             owed,
@@ -559,7 +569,7 @@ impl SeatRt {
                 d.ack().await?;
             }
         }
-        Ok(())
+        self.reopen_topics(bus).await
     }
 
     pub async fn on_delivery(&mut self, bus: &Bus, d: Delivery) -> Result<()> {

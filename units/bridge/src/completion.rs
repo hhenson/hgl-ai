@@ -397,6 +397,21 @@ async fn decide(bus: &Bus, doc: &mut Record, mut next: Value, out: TurnOut) -> R
     publish_owed(bus, doc).await
 }
 
+/// Whether `end` is one that a control seat's own turn left.
+fn own(value: &Value, end: &Value) -> bool {
+    end["body"]["seat"] == value["seat"]
+        && end["body"]["can_write"] == false
+        && end["body"].get("binding").is_none()
+}
+
+/// Whether the turns in a control seat's document can be recovered from it.
+pub(super) fn readable(value: &Value) -> bool {
+    let turns = list(value, "turns").iter();
+    let mut owed = turns.filter(|end| end["published"] == false);
+    owed.all(|end| own(value, end))
+        && (value.get("turn").is_none() || list(&value["turn"], "notes").len() == 1)
+}
+
 async fn publish_owed(bus: &Bus, doc: &mut Record) -> Result<()> {
     let Some(ends) = doc.value["turns"].as_array() else {
         return Ok(());
@@ -408,12 +423,7 @@ async fn publish_owed(bus: &Bus, doc: &mut Record) -> Result<()> {
         .filter(|(_, e)| e["published"] == false)
     {
         let id = end["id"].as_str().context("no end id")?;
-        ensure!(
-            end["body"]["seat"] == doc.value["seat"]
-                && end["body"]["can_write"] == false
-                && end["body"].get("binding").is_none(),
-            "foreign turn"
-        );
+        ensure!(own(&doc.value, end), "foreign turn");
         bus.publish_once("evt.bridge.turn", 2, id, &end["body"])
             .await?;
         next["turns"][i]["published"] = json!(true);

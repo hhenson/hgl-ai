@@ -287,13 +287,18 @@ pub(super) fn held_back(
     }
 }
 
-/// For health: the notes that are kept back here, as last looked at.
+/// For health: the notes that are kept back here, as last looked at, and the seats
+/// that their documents hold.
 #[derive(Clone, Default)]
-pub(super) struct Waiting(Arc<Mutex<Vec<String>>>);
+pub(super) struct Waiting(Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<seat::Unread>>>);
 
 impl Waiting {
     pub fn set(&self, rows: Vec<String>) {
         *self.0.lock().unwrap() = rows;
+    }
+
+    pub fn check_seats(&self, host: &str) -> Check {
+        seat::health(&self.1.lock().unwrap(), host)
     }
 
     pub fn check(&self) -> Check {
@@ -334,5 +339,17 @@ impl Bridge {
             rows.extend(bound.list_waiting(state, now));
         }
         self.waiting.set(rows);
+    }
+
+    /// Tell health which seats their documents hold.
+    pub(super) fn list_unread(&self) {
+        let mut rows: BTreeMap<&String, &seat::Unread> = self.state.unread.iter().collect();
+        for seat in self.seats.values() {
+            rows.extend(seat.unread.iter());
+        }
+        for (name, bound) in &self.bound {
+            rows.extend(bound.unread.as_ref().map(|u| (name, u)));
+        }
+        *self.waiting.1.lock().unwrap() = rows.into_values().cloned().collect();
     }
 }

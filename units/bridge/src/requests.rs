@@ -361,17 +361,22 @@ impl SeatRt {
         if self.retiring || !self.replays.is_empty() {
             return Ok(());
         }
-        let running = self.running.as_ref().map(|r| r.id.as_str());
-        resume(bus, &self.cfg.name, &self.doc, running, &mut self.replays).await?;
-        for (name, doc) in &self.topics {
+        let running = self.running.as_ref().map(|r| r.id.clone());
+        let turn = running.as_deref();
+        resume(bus, &self.cfg.name, &self.doc, turn, &mut self.replays).await?;
+        let topics: Vec<_> = self
+            .topics
+            .iter()
+            .filter(|(name, _)| !self.unread.contains_key(*name))
+            .map(|(name, doc)| (name.clone(), doc.clone()))
+            .collect();
+        for (name, doc) in topics {
             // A topic that another host held moves here with its next note.
-            let here = {
-                let mut doc = doc.lock().await;
-                doc.reload(bus).await?;
-                bindings::host(&doc.value) == Some(bus.host()?)
-            };
-            if here {
-                resume(bus, name, doc, running, &mut self.replays).await?;
+            let value = self.read_topic(bus, &name, &doc).await?;
+            let host = bus.host()?;
+            if value.is_some_and(|value| bindings::host(&value) == Some(host)) {
+                let running = running.as_deref();
+                resume(bus, &name, &doc, running, &mut self.replays).await?;
             }
         }
         Ok(())
