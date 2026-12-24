@@ -263,7 +263,11 @@ impl Unit for Tester {
     async fn checks(&self, _: &Ctx) -> Vec<hgl_ai_kit::Check> {
         use hgl_ai_kit::Check;
         let lane = &self.jobs.lane;
-        let mut checks = vec![Check::ok("tester", &lane.cfg.host), lane.figures_check()];
+        let mut checks = vec![
+            Check::ok("tester", &lane.cfg.host),
+            lane.figures_check(),
+            lane.rustup_check(),
+        ];
         if self.jobs.serving.lock().unwrap().is_none() {
             checks.push(Check::ok("standby", "no work until the other tester ends"));
         }

@@ -1,5 +1,6 @@
 //! The operator's `merge`: one head lands whatever it lacks (#4306).
 use super::renew::{aside, attempt_of, record, refusal, renew, second_change};
+use super::repository::{change, set_up};
 use super::*;
 
 fn over(fleet: &Fleet, id: &str) -> Draft {
@@ -313,6 +314,64 @@ async fn an_override_that_is_no_longer_allowed_is_not_pushed() -> Result<()> {
     assert!(attempts(&fleet.rig.primary).is_empty());
     assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
     assert!(stated(&hub, LANDED).is_empty());
+    running.stop().await?;
+    Ok(())
+}
+
+/// The hub does not answer a read of the judgement. The front takes other requests
+/// meanwhile, and the head lands.
+#[tokio::test]
+async fn an_override_lands_what_cannot_be_judged_in_time() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    let (lander, mut running) = fleet.start(fleet.site()).await?;
+    let judging = hub.gate(&format!("get:{}", adaptor::key(34)));
+    let act = async {
+        let ask = fleet.ask("operator", over(&fleet, "merge-1"));
+        let held = async {
+            judging.reached().await;
+            fleet.clock.advance(seconds(5));
+            running.wait(|s| !s.deferred.is_empty()).await;
+            health(&fleet).await?;
+            assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+            // The judgement is over, and the kit asks again.
+            fleet.clock.advance(seconds(60));
+            Ok::<_, anyhow::Error>(())
+        };
+        let (reply, held) = tokio::join!(ask, held);
+        held?;
+        reply
+    };
+    let reply = serving(&lander, act).await?;
+    assert_eq!(reply.state, Said::Done, "{reply:?}");
+    let events = stated(&hub, LANDED);
+    assert_eq!(events.len(), 1);
+    let unmet = events[0].body["override"]["unmet"].to_string();
+    assert!(unmet.contains("not judged in time"), "{unmet}");
+    assert_eq!(attempts(&fleet.rig.primary).len(), 1);
+    running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_override_of_a_change_that_crosses_units_names_each() -> Result<()> {
+    let rows = "[github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n\
+                [github.gate.demo.units.next]\nverdicts=['linux-x86_64','macos-arm64']\n";
+    let files = ["units/demo/b", "units/next/unit.toml"];
+    let rig = change("demo", Some("units/demo/unit.toml"), &files).await?;
+    let (fleet, hub) = set_up(rig, rows, Work::Silent).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let ask = fleet.ask("operator", over(&fleet, "merge-1"));
+    let reply = serving(&lander, ask).await?;
+    assert_eq!(reply.state, Said::Done, "{reply:?}");
+    let events = stated(&hub, LANDED);
+    assert_eq!(events.len(), 1);
+    let units = json!([
+        {"unit":"demo","platforms":["linux-x86_64"]},
+        {"unit":"next","platforms":["linux-x86_64","macos-arm64"]}
+    ]);
+    assert_eq!(events[0].body["units"], units);
+    let unmet = events[0].body["override"]["unmet"].to_string();
+    assert!(unmet.contains("the change crosses units"), "{unmet}");
     running.stop().await?;
     Ok(())
 }

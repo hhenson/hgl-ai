@@ -88,6 +88,7 @@ fn daemon(live: &LaidOut, identity: &str, host: &str, dir: &Path, more: &str) ->
         ),
     )
     .unwrap();
+    fs::create_dir_all(place("rustup/toolchains")).unwrap();
     let mut log = fs::OpenOptions::new();
     let log = log.create(true).append(true).open(place("log")).unwrap();
     let program = Command::new(program())
@@ -242,7 +243,6 @@ async fn each_step_has_an_empty_home_of_its_own_and_no_variable_that_is_not_name
 
         let dir = tempfile::tempdir().unwrap();
         let at = dir.path().canonicalize().unwrap();
-        fs::create_dir_all(at.join("rustup/toolchains")).unwrap();
         fs::create_dir(at.join("account")).unwrap();
         let unset: String = NOT_PASSED_ON[1..]
             .iter()

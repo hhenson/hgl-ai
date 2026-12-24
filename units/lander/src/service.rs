@@ -198,6 +198,8 @@ pub struct Lander {
     /// Each `merge` from the front to [Self::merges], which holds the other end.
     jobs: mpsc::UnboundedSender<merge::Job>,
     merging: Mutex<mpsc::UnboundedReceiver<merge::Job>>,
+    /// Each `merge` that was not over when the front stopped waiting for it.
+    late: std::sync::Mutex<BTreeMap<String, merge::Answer>>,
 }
 
 struct Front(Arc<Lander>);
@@ -299,6 +301,7 @@ impl Lander {
         Ok(Arc::new(Self {
             jobs,
             merging: Mutex::new(merging),
+            late: Default::default(),
             history: Mutex::new(history),
             remade: Notify::new(),
             // Envelopes carry whole seconds.
@@ -544,13 +547,7 @@ impl Lander {
         let s = self.settings.current();
         let (_, repo) = permitted(&s, req, ov)?;
         let aside = match Aside::of(&ov.item)? {
-            Some(named) => {
-                let remotes = self.site.remotes(repo, &s, None).await?;
-                let mut remotes = remotes.context("no Git remotes")?;
-                let limit = std::time::Duration::from_secs(s.figures.git_seconds.into());
-                remotes.ws.set_timeout(limit);
-                Some((named, remotes))
-            }
+            Some(named) => Some((named, self.own_remotes(repo, &s).await?)),
             None => None,
         };
         let r = self.repo(repo);
@@ -599,6 +596,15 @@ impl Lander {
             after: Some(after),
             ..Default::default()
         })
+    }
+
+    /// Remotes with a workspace of their own, beside the one of the loop.
+    async fn own_remotes(&self, repo: &str, s: &Settings) -> Result<Remotes> {
+        let remotes = self.site.remotes(repo, s, None).await?;
+        let mut remotes = remotes.context("no Git remotes")?;
+        let limit = std::time::Duration::from_secs(s.figures.git_seconds.into());
+        remotes.ws.set_timeout(limit);
+        Ok(remotes)
     }
 
     /// The repositories with a loop: those of the landing settings, served or

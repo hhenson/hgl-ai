@@ -200,6 +200,27 @@ impl Figures {
     }
 }
 impl Figures {
+    /// The toolchain of the steps on this host, for those who ask the running service.
+    /// It names no path.
+    pub(crate) fn rustup_check(&self, own: impl Fn(&str) -> Option<String>) -> hgl_ai_kit::Check {
+        use hgl_ai_kit::Check;
+        const NAME: &str = "steps' rustup home";
+        if !self.step_env.iter().any(|name| name == RUSTUP_HOME) {
+            return Check::ok(NAME, "none, as step_env does not name RUSTUP_HOME");
+        }
+        let why = match self.taken_over(own) {
+            (_, Some(_)) => return Check::ok(NAME, "has toolchains"),
+            (taken, None) if taken.iter().any(|(name, _)| name == RUSTUP_HOME) => {
+                "has no toolchains directory that the tester can read"
+            }
+            _ => "none: a step that runs rustup's cargo finds no toolchain",
+        };
+        Check::warn(
+            NAME,
+            why,
+            "set rustup_home in [tester] of the host file, or RUSTUP_HOME of the service",
+        )
+    }
     /// What a step takes over from the tester's environment, which `own` reads, and the
     /// rustup home in it, which the step may then read.
     pub(crate) fn taken_over(
@@ -379,6 +400,22 @@ fn a_step_takes_over_only_the_variables_that_the_settings_name() {
         assert_eq!(taken, [pair("RUSTUP_HOME", real_text)]);
         assert_eq!(readable.as_ref(), Some(&real));
         assert_eq!(read("").taken_over(own(unset)), (vec![], None));
+    }
+    let shown = |text: &str, rustup: Option<&Path>| {
+        let line = read(text).rustup_check(own(rustup)).line();
+        assert!(!line.contains(root.to_str().unwrap()), "{line}");
+        line
+    };
+    for (text, rustup, ok, says) in [
+        ("", Some(real.as_path()), true, "has toolchains"),
+        (named.as_str(), None, true, "has toolchains"),
+        ("", Some(root.as_path()), false, "no toolchains directory"),
+        ("", None, false, "finds no toolchain"),
+        ("step_env=[]", None, true, "does not name RUSTUP_HOME"),
+    ] {
+        let line = shown(text, rustup);
+        assert_eq!(line.starts_with("ok"), ok, "{line}");
+        assert!(line.contains(says), "{line}");
     }
     let list = read(&format!("step_env=['OTHER','ABSENT']\n{named}"));
     list.check().unwrap();

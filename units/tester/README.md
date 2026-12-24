@@ -320,7 +320,9 @@ and a recipe cannot set it. Of the tester's environment a step gets `PATH` and w
 refused there. Leave `CARGO_HOME` out: it can hold a registry sign-in. If `RUSTUP_HOME`
 has a `toolchains` directory, a step may read it, and not write it. Without that variable
 rustup's `cargo` looks in the new `HOME` and finds no toolchain, so a host whose tester
-does not have it set needs `rustup_home`.
+does not have it set needs `rustup_home`. The service that `hgl-ai install pair` writes
+does not set it. The check `steps' rustup home` of `health` warns if a step gets none, or
+one without toolchains, and the log says the same at the start.
 A step has no named Unix socket on Linux. One with `sockets = true` in
 `tests.toml` gets them below its own `TMPDIR` and nowhere else: the tester
 passes that directory to cap as `--sockets` (hgl-ai#3463). It is for Linux;

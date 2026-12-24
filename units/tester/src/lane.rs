@@ -291,6 +291,8 @@ impl Lane {
         // Also without a pool, so that turning it on later cannot stop the start.
         cfg.resources.min_jobs()?;
         tracing::info!(figures = %cfg.figures, "settings in force");
+        let rustup = cfg.figures.rustup_check(|name| std::env::var(name).ok());
+        tracing::info!(check = %rustup.line(), "toolchain of the steps");
         fs::create_dir_all(&cfg.root)?;
         let records = cfg.root.join("records");
         let logs = cfg.root.join("logs");
@@ -368,6 +370,9 @@ impl Lane {
                 "correct [tester] in the host file, the tester's log says why",
             ),
         }
+    }
+    pub(crate) fn rustup_check(&self) -> hgl_ai_kit::Check {
+        self.figures().rustup_check(|name| std::env::var(name).ok())
     }
     /// After how long the hub gives a request again that a standby returned.
     pub(crate) fn standby_return(&self) -> std::time::Duration {
