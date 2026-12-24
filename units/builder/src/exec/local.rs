@@ -583,6 +583,10 @@ impl Local {
         readable.extend(step.cxx_seed.iter().filter(|p| p.is_dir()).cloned());
         readable.extend(self.toolchain_dir().filter(|p| p.is_dir()));
         readable.extend(self.programs.iter().flat_map(|p| super::program_dirs(p)));
+        let judge = Path::new(&ws.tmp).join(super::JUDGE_DIR);
+        if judge.is_dir() {
+            readable.push(judge.canonicalize()?);
+        }
         let mut roots = vec![PathBuf::from(&ws.build)];
         if let Some(path) = &step.scratch {
             let scratch = Path::new(path);

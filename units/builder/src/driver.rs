@@ -17,6 +17,7 @@ pub mod admission;
 pub use admission::{BuildAdmission, SliceRegistration};
 mod capacity;
 pub(crate) mod figures;
+pub mod known;
 #[cfg(target_os = "macos")]
 mod mac_cpu;
 pub(crate) mod peaks;
@@ -86,6 +87,8 @@ pub struct Options {
     pub only: Option<Vec<String>>,
     /// The plan that the lane made, by step name. A step without a row runs.
     pub plan: Option<BTreeMap<String, selection::StepPlan>>,
+    /// The main whose own faults the built-in checks do not hold against the change.
+    pub main: Option<std::sync::Arc<known::Main>>,
     /// Keep an explicit omission visible in the plan and in the receipt.
     pub without: Option<String>,
     pub left_out: BTreeSet<String>,

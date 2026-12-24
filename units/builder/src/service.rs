@@ -505,10 +505,14 @@ impl Worker {
     }
     async fn ready_gate(&self, h: &dyn Hub, r: &Value) -> Result<Option<(Summary, Value)>> {
         let b = asked_body(&r["asked"]);
-        let Some(k) = self.lane.ready_key(b, field(r, "base")?) else {
+        let rows = records(h).await?;
+        let landed = self.landed_checks(&rows);
+        let (lane, repo) = (self.lane.clone(), field(r, "repo")?.to_owned());
+        let checks = tokio::task::spawn_blocking(move || lane.checks_choice(&repo, &landed));
+        let Some(k) = self.lane.ready_key(b, field(r, "base")?, &checks.await??) else {
             return Ok(None);
         };
-        for proof in records(h).await?.into_iter().rev() {
+        for proof in rows.into_iter().rev() {
             if proof["purpose"] == "ready"
                 && proof["ready_key"] == k
                 && proof["status"] == "pass"
@@ -614,7 +618,9 @@ impl Worker {
         r["taking_tree"] = true.into();
         self.save(h.as_ref(), &mut d).await?;
         let r = &mut d.value;
-        let mut job = self.prepare(h.as_ref(), r, cancel).await?;
+        // One choice of the checks program for the whole build.
+        let landed = self.landed_checks_for(h.as_ref(), r).await?;
+        let mut job = self.prepare(h.as_ref(), r, &landed, cancel).await?;
         let mut tree_key = job.tree_key.clone();
         if r["unit"] == "release" {
             r["packed"] = job.packed.clone();
@@ -704,7 +710,7 @@ impl Worker {
             };
             let _permit = acquire(&self.slots, cancel).await?;
             if released {
-                job = self.prepare(h.as_ref(), r, cancel).await?;
+                job = self.prepare(h.as_ref(), r, &landed, cancel).await?;
                 ensure!(
                     job.identity.key() == name,
                     "build inputs changed while waiting"
@@ -761,13 +767,38 @@ impl Worker {
         }
         self.conclude(h, d, None).await
     }
-    async fn prepare(&self, h: &dyn Hub, r: &Value, cancel: &Cancel) -> Result<Prepared> {
+    /// The programs of `units/checks` that passed as landed and are here, the newest last.
+    fn landed_checks(&self, rows: &[Value]) -> Vec<crate::lane::Landed> {
+        let home = json!({"repo":crate::unit::HOME});
+        let (os, arch) = (self.lane.exec.platform(), self.lane.arch.as_str());
+        let here =
+            |r: &&Value| package_available(rows, r, &home, &self.lane.cfg.host, os.as_str(), arch);
+        let mut found: Vec<_> = rows.iter().filter(here).collect();
+        // The ids begin with the time of the ask.
+        found.sort_by_key(|r| r["id"].as_str());
+        let landed = found.into_iter();
+        landed
+            .filter_map(|r| self.lane.landed_checks(r, work(r)))
+            .collect()
+    }
+    async fn landed_checks_for(&self, h: &dyn Hub, r: &Value) -> Result<Vec<crate::lane::Landed>> {
+        if r["repo"] != crate::unit::HOME {
+            return Ok(Vec::new());
+        }
+        Ok(self.landed_checks(&records(h).await?))
+    }
+    async fn prepare(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        landed: &[crate::lane::Landed],
+        cancel: &Cancel,
+    ) -> Result<Prepared> {
         self.free_kept(h, Some(&owner::place(r))).await;
         let lane = self.lane.clone();
-        let (input, cancel) = (r.clone(), cancel.clone());
+        let (input, landed, cancel) = (r.clone(), landed.to_vec(), cancel.clone());
         let mut job =
-            tokio::task::spawn_blocking(move || lane.prepare(&input, Value::Null, &cancel))
-                .await??;
+            tokio::task::spawn_blocking(move || lane.prepare(&input, &landed, &cancel)).await??;
         ensure!(
             !crate::unit::is_area(field(r, "unit")?),
             "the builder cannot pack {} yet (hgl-ai#2689)",

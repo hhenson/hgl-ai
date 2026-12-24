@@ -1,5 +1,6 @@
 //! The execution half of v2 service::Lane and execute_job. The caller owns
 //! publication. A tree is taken through its command, never a second clone.
+mod checks;
 pub(crate) mod compare;
 mod files;
 mod placement;
@@ -19,6 +20,7 @@ use crate::{
     request,
 };
 use anyhow::{Context, Result, bail, ensure};
+pub use checks::Landed;
 pub use reviewed::Reviewed;
 pub(crate) use reviewed::WrongTarget;
 use serde::Deserialize;
@@ -170,12 +172,7 @@ pub(crate) fn reserved_check(step: &crate::recipe::Step) -> bool {
     step.name.starts_with("checks-")
 }
 
-pub(crate) fn add_checks(
-    recipe: &mut Recipe,
-    purpose: &str,
-    main: &str,
-    checks: &str,
-) -> Result<()> {
+pub(crate) fn add_checks(recipe: &mut Recipe, purpose: &str, main: &str) -> Result<()> {
     let mut steps = Vec::new();
     for check in generated_checks(purpose) {
         let base = if matches!(check, "change" | "contracts") {
@@ -183,7 +180,7 @@ pub(crate) fn add_checks(
         } else {
             String::new()
         };
-        let run = format!("{checks} {check}{base}");
+        let run = format!("\"${}\" {check}{base}", driver::known::CHECKS_ENV);
         steps.push(check_step(check, &run)?);
     }
     ensure!(
@@ -815,8 +812,9 @@ impl Lane {
     // The policy version keeps a key written before base markers bound
     // Ready reuse (hgl-ai#2913), or before the change chose the target
     // (hgl-ai#2688), from answering a gate. The base pins a reviewed plan.
-    pub(crate) fn ready_key(&self, b: &Value, base: &str) -> Option<String> {
-        let mut input = json!([READY_POLICY, self.ready_input(b, base)?]);
+    // `checks`: see `checks_choice`.
+    pub(crate) fn ready_key(&self, b: &Value, base: &str, checks: &Value) -> Option<String> {
+        let mut input = json!([READY_POLICY, self.ready_input(b, base, checks)?]);
         // A pass from before hgl-ai#3595 has no plan of the tests, and `full` decides it.
         if b["unit"] == crate::unit::REPOSITORY {
             let full = b["full"] == true;
@@ -828,7 +826,7 @@ impl Lane {
         Some(hex::encode(Sha256::digest(input.to_string())))
     }
 
-    pub(crate) fn ready_input(&self, b: &Value, base: &str) -> Option<Value> {
+    pub(crate) fn ready_input(&self, b: &Value, base: &str, checks: &Value) -> Option<Value> {
         if b["unit"] == "release"
             || b["cold"] == true
             || b["measurement"] == true
@@ -846,7 +844,7 @@ impl Lane {
             self.platform(),
             self.cfg.toolchain,
             self.cfg.sdk,
-            self.checks().ok()?,
+            checks,
             self.cfg.rust_default,
             self.exec.hgraph_inventory(),
             b["keep_going"] == true
@@ -868,7 +866,14 @@ impl Lane {
         );
         Ok(recipe)
     }
-    pub fn prepare(&self, record: &Value, packed: Value, cancel: &Cancel) -> Result<Prepared> {
+    /// `programs`: those of `units/checks` that can judge it, the newest last.
+    pub fn prepare(
+        &self,
+        record: &Value,
+        programs: &[Landed],
+        cancel: &Cancel,
+    ) -> Result<Prepared> {
+        let packed = Value::Null;
         let b = request::asked_body(&record["asked"]);
         let head = field(record, "head")?;
         let unit = field(record, "unit")?;
@@ -916,8 +921,11 @@ impl Lane {
             &fetched_main
         };
         let proof = matches!(purpose, "gate" | "ready");
-        if proof && repo == crate::unit::HOME {
-            self.check_target(&ws, (unit, purpose), main, &tree)?;
+        let judge = (repo == crate::unit::HOME)
+            .then(|| self.judge(&ws, main, programs))
+            .transpose()?;
+        if let Some(judge) = judge.as_ref().filter(|_| proof) {
+            self.check_target(&ws, (unit, purpose), main, &tree, &judge.path)?;
         }
         let version = self.version(&ws.src, &crate::unit::dir(unit))?;
         let files = (purpose == "artifact")
@@ -1000,7 +1008,7 @@ impl Lane {
         // the root lock and every contract owner. Tree IDs also cover
         // merges of independent changes to the kit.
         let mut inputs = json!({"tree":tree,"left_out":left_out,"recipe":recipe_rev,
-            "checks":self.checks()?,
+            "checks":judge.as_ref().map(|j| &j.identity),
             "kit":self.git(&ws.src,&["ls-tree","HEAD","--","kit"])?});
         // The stamp is an input too, so that no program without it, or with
         // another one, answers this build.
@@ -1039,7 +1047,7 @@ impl Lane {
                 .git(&ws.src, &["merge-base", "--is-ancestor", main, "HEAD"])
                 .is_ok_and(|out| out.ok)
         {
-            self.ready_key(b, main)
+            self.ready_key(b, main, &self.checks_choice(repo, programs)?)
         } else {
             None
         };
@@ -1063,9 +1071,11 @@ impl Lane {
             let path = self.inputs(&ws, &against, [""])?;
             env.push(("HGL_AI_ARTIFACTS".into(), path));
         }
-        if repo == "hgl-ai" {
-            let checks = self.exec.step_dialect().quote(self.checks()?);
-            add_checks(&mut recipe, purpose, main, &checks)?;
+        let mut known = None;
+        if let Some(judge) = judge {
+            env.push((driver::known::CHECKS_ENV.into(), judge.path));
+            add_checks(&mut recipe, purpose, main)?;
+            known = self.known_main(&ws, main, &tree, judge.name)?.map(Arc::new);
         }
         let mut only = planning.only.clone();
         if let Some(only) = &mut only {
@@ -1092,6 +1102,7 @@ impl Lane {
             // Explicit steps are no implicit iteration: a guard among them runs.
             only,
             plan: whole.as_ref().map(|w| w.steps.clone()),
+            main: known,
             cxx_origin: self.cfg.git_urls.get(repo).map(|url| driver::CxxOrigin {
                 url: url.clone(),
                 active: matches!(purpose, "artifact" | "release"),
