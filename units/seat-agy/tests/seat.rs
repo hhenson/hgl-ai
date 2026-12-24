@@ -391,7 +391,7 @@ fn usage_errors_exit_2_with_no_result() {
 }
 
 #[test]
-fn where_and_forget_name_a_missing_login_and_refuse_a_control_seat() {
+fn where_and_forget_name_a_missing_login_and_take_a_control_seat_without_a_topic() {
     let h = Host::new();
     let req = json!({"account": "agy-z", "binding": binding(1)});
     for verb in ["where", "forget"] {
@@ -403,18 +403,15 @@ fn where_and_forget_name_a_missing_login_and_refuse_a_control_seat() {
         );
     }
     h.signed_in("agy-a");
+    // #4801: a control seat by its name alone has the directory `control.triage.1`.
     let control = json!({"account": "agy-a",
-                         "binding": {"seat": {"kind": "control", "name": "controller"}, "number": 1}});
-    for verb in ["where", "forget"] {
-        let out = h.request(verb, control.clone());
-        assert_eq!(out.code, 1, "{verb}");
-        assert!(
-            out.result()["error"]
-                .as_str()
-                .unwrap()
-                .contains("control seat alone")
-        );
-    }
+                         "binding": {"seat": {"kind": "control", "name": "triage"}, "number": 1}});
+    let out = h.request("where", control.clone());
+    assert_eq!(out.code, 0);
+    let dir = out.result()["dir"].as_str().unwrap().to_string();
+    assert!(dir.ends_with("sessions/control.triage.1"), "{dir}");
+    let out = h.request("forget", control);
+    assert_eq!((out.code, out.result()), (0, &json!({"forgotten": true})));
 }
 
 #[test]

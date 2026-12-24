@@ -578,7 +578,7 @@ mod tests {
             let err = check(&cfg, &Args::parse(&less).unwrap()).unwrap_err();
             assert!(err.starts_with(why), "{flag}: {err}");
         }
-        // A binding that is not one, another's serves, a control seat alone.
+        // A binding that is not one, another's serves, a control seat with a topic.
         let mut other = all.clone();
         let i = other.iter().position(|a| a == "--serves").unwrap();
         other[i + 1] = "impl-demo#13".into();
@@ -589,11 +589,11 @@ mod tests {
         );
         std::fs::write(
             &binding,
-            r#"{"seat":{"kind":"control","name":"controller"},"number":1}"#,
+            r#"{"seat":{"kind":"control","name":"triage","repo":"demo","issue":12},"number":1}"#,
         )
         .unwrap();
         let err = check(&cfg, &Args::parse(&all).unwrap()).unwrap_err();
-        assert!(err.contains("a control seat alone"), "{err}");
+        assert!(err.contains("a control seat has no"), "{err}");
         std::fs::write(&binding, "not json").unwrap();
         assert!(check(&cfg, &Args::parse(&all).unwrap()).is_err());
     }
