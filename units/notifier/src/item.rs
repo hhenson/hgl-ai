@@ -2,7 +2,7 @@
 //! the rules' `urgent` rows and the title (v2's `on_new_question` and `on_status_from`,
 //! `crates/console/src/service.rs`).
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 use hgl_ai_kit::{About, Message, Time};
 use serde::{Deserialize, Serialize};
@@ -57,6 +57,9 @@ pub struct Item {
     pub sent_at: Option<Time>,
     #[serde(default, with = "stamp", skip_serializing_if = "Option::is_none")]
     pub next_at: Option<Time>,
+    /// The `wake` note that the deputy got for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake: Option<String>,
 }
 
 use hgl_ai_kit::clock::compact::option as stamp;
@@ -81,6 +84,7 @@ impl Item {
             created_at: Some(now),
             sent_at: None,
             next_at: Some(now),
+            wake: None,
         }
     }
 
@@ -97,16 +101,16 @@ impl Item {
     }
 }
 
-/// A row of the rules' `urgent`.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+/// A row of the rules' `urgent`, and what names the events in one of `wakes`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Row {
     pub event: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     when: BTreeMap<String, Vec<String>>,
 }
 
 impl Row {
-    /// Whether the row makes this event urgent: each field that it names has one of its
+    /// Whether the row names this event: each field that it names has one of its
     /// values.
     pub fn matches(&self, kind: &str, body: &Value) -> bool {
         let has = |(field, values): (&String, &Vec<String>)| {
@@ -118,6 +122,17 @@ impl Row {
             values.contains(&given)
         };
         self.event == kind && self.when.iter().all(has)
+    }
+}
+
+/// `evt.x.y field=a|b`.
+impl fmt::Display for Row {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.event)?;
+        for (field, values) in &self.when {
+            write!(f, " {field}={}", values.join("|"))?;
+        }
+        Ok(())
     }
 }
 
@@ -141,6 +156,31 @@ fn about(about: Option<&About>) -> String {
         (Some(repo), Some(n), _) | (Some(repo), None, Some(n)) => format!("{repo}#{n}"),
         (Some(repo), None, None) => repo.into(),
         (None, ..) => "the fleet".into(),
+    }
+}
+
+/// What the event is of: events of one subject wake the deputy once. One that names
+/// nothing is a subject of its own.
+pub fn subject(msg: &Message) -> String {
+    let b = &msg.body;
+    let text = |field: &str| b[field].as_str().unwrap_or_default();
+    // One version put back on many hosts is one matter.
+    if msg.env.kind == "evt.deploy.rolled_back" {
+        return format!("unit {}", text("unit"));
+    }
+    let about = msg.env.about.as_ref();
+    let repo = about.and_then(|a| a.repo.as_deref());
+    if let Some(ask) = about.and_then(|a| a.ask.as_deref()) {
+        return format!("thread {ask}");
+    }
+    if let (Some(repo), Some(n)) = (repo, about.and_then(|a| a.issue.or(a.pr))) {
+        return format!("{repo}#{n}");
+    }
+    match (msg.env.kind.as_str(), repo, b["item"]["id"].as_str()) {
+        ("evt.builder.fault", Some(repo), _) => format!("{repo} {}", text("step")),
+        (_, _, Some(item)) => format!("message {item}"),
+        (_, Some(repo), None) => repo.into(),
+        (_, None, None) => format!("message {}", msg.env.id),
     }
 }
 

@@ -1,6 +1,6 @@
 //! The service: each event that a row of the rules makes urgent becomes one
 //! `doc.notifier.item.<id>`, written before the event is acknowledged, which the
-//! [`Sender`] delivers.
+//! [`Sender`] delivers. The [`Waker`] then counts it where a row of `wakes` names it.
 
 use std::sync::Arc;
 
@@ -11,13 +11,14 @@ use hgl_ai_kit::{
     clock::{parse_stamp, utc_stamp},
     hub,
 };
-use serde_json::{json, to_value};
+use serde_json::{Value, json, to_value};
 
 use crate::{
     item::{Item, ItemState, PREFIX, Row, rows},
     schema,
     sender::{Channels, Queue, Sender},
     settings::{Live, Tuning},
+    wake::Waker,
 };
 
 const DECISION: &str = "evt.coordinator.decision";
@@ -54,9 +55,11 @@ struct Notify {
     live: Arc<Live>,
     queue: Arc<Queue>,
     from: Time,
+    waker: Arc<Waker>,
 }
 
-/// Start the service on `hub`. The [`Sender`] is run beside it: without it nothing is sent.
+/// Start the service on `hub`. The [`Sender`] is run beside it: without it nothing is
+/// sent, to the owner or to the deputy.
 pub async fn start(
     hub: Arc<dyn Hub>,
     live: Arc<Live>,
@@ -66,10 +69,16 @@ pub async fn start(
     let tuning = live.refresh().tuning;
     let from = begun(hub.as_ref(), &tuning).await?;
     restore(hub.as_ref(), &queue, &tuning).await?;
+    let waker = Arc::new(Waker {
+        hub: hub.clone(),
+        live: live.clone(),
+        stir: Arc::default(),
+    });
     let unit = Notify {
         live: live.clone(),
         queue: queue.clone(),
         from,
+        waker: waker.clone(),
     };
     let running = Service::new("notifier", env!("CARGO_PKG_VERSION"), hub.clone())
         .consume(&READ)
@@ -80,6 +89,7 @@ pub async fn start(
         live,
         queue,
         channels,
+        waker,
     };
     Ok((running, sender))
 }
@@ -128,10 +138,12 @@ async fn restore(hub: &dyn Hub, queue: &Queue, tuning: &Tuning) -> hub::Result<(
     Ok(())
 }
 
-async fn urgent_rows(hub: &dyn Hub) -> Result<Vec<Row>, String> {
+/// The rules, and their `urgent` rows.
+async fn urgent_rows(hub: &dyn Hub) -> Result<(Value, Vec<Row>), String> {
     let doc = hub.doc_get(RULES).await.map_err(|e| e.to_string())?;
     let doc = doc.ok_or_else(|| format!("{RULES} is not there"))?;
-    rows(&doc.value)
+    let rows = rows(&doc.value)?;
+    Ok((doc.value, rows))
 }
 
 impl Notify {
@@ -198,7 +210,7 @@ impl Unit for Notify {
         let mut checks = self.live.checks();
         checks.push(match urgent_rows(ctx.hub.as_ref()).await {
             Err(why) => Check::warn("urgent", why, "see hgl-ai rules show"),
-            Ok(rows) => {
+            Ok((_, rows)) => {
                 let (read, not): (Vec<_>, Vec<_>) =
                     rows.into_iter().map(|r| r.event).partition(|k| reads(k));
                 let mut detail = format!("sent at once by the rules: {}", list(read));
@@ -209,6 +221,7 @@ impl Unit for Notify {
             }
         });
         checks.push(self.queue.check());
+        checks.push(self.waker.check(reads).await);
         checks
     }
 
@@ -232,15 +245,17 @@ impl Unit for Notify {
         if msg.accepted_at().is_some_and(|at| at < self.from) {
             return Handled::Done;
         }
-        let rows = match urgent_rows(hub).await {
-            Ok(rows) => rows,
+        let (rules, rows) = match urgent_rows(hub).await {
+            Ok(read) => read,
             // Not known to be urgent or not, so it waits for the rules.
             Err(why) => return Handled::Stuck(why),
         };
-        if !rows.iter().any(|r| r.matches(kind, &msg.body)) {
-            return Handled::Done;
+        let urgent = rows.iter().any(|r| r.matches(kind, &msg.body));
+        // The owner first: what wakes the deputy holds nothing back.
+        if urgent && let Err(e) = self.tell(hub, msg).await {
+            return Handled::Stuck(e.to_string());
         }
-        match self.tell(hub, msg).await {
+        match self.waker.take(&rules, msg, urgent).await {
             Ok(()) => Handled::Done,
             Err(e) => Handled::Stuck(e.to_string()),
         }

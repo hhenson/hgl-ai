@@ -25,6 +25,9 @@ use tokio::{sync::mpsc, task::JoinHandle};
 mod inputs;
 use inputs::CONTRACTS;
 
+#[path = "support/wakes.rs"]
+mod wakes;
+
 const RULES: &str = "doc.rules.rules";
 
 /// Tells the test of each attempt, and answers it as scripted: `Some(why)` fails, and

@@ -16,6 +16,7 @@ use crate::{
     item::{Failed, Item, ItemState},
     notify::{self, Notification, Notifier},
     settings::{Live, Settings},
+    wake::Waker,
 };
 
 /// A document of an item that waits for a channel.
@@ -145,11 +146,17 @@ pub struct Sender {
     pub(crate) live: Arc<Live>,
     pub(crate) queue: Arc<Queue>,
     pub(crate) channels: Channels,
+    pub(crate) waker: Arc<Waker>,
 }
 
 impl Sender {
-    /// Deliver what waits, for as long as the service runs.
+    /// Deliver what waits and send the wakes, for as long as the service runs. Neither
+    /// waits for the other.
     pub async fn run(self) {
+        tokio::join!(self.deliver(), self.waker.run());
+    }
+
+    async fn deliver(&self) {
         let clock = self.hub.clock();
         let mut settings = self.live.refresh();
         let mut channels = (self.channels)(&settings);
