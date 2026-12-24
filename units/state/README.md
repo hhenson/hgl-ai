@@ -48,6 +48,28 @@ report. It stays as long as the wait that the report began. Until that
 decision comes, the report's own reason is shown. `status REPO#N` shows the
 decision's reason in its line.
 
+While the bridge calls a seat `waiting`, an ask of it for a build or a test run
+has no answer, and an `assign` for that seat waits. `waits.detail` then says `an
+"assign" waits behind an unanswered ask`, and the line of `status` says `(assign
+waits)` (hgl-ai#4213). `state.detail` keeps the reason, in which each quote has a
+backslash, so no reason reads the same. The event does not say
+which ask it is, so with no report of the work `state.for` is `turn`. An `assign`
+that binds the worker again gives no note ID in its decision, so it is not shown.
+The start of a worker's turn with an `assign` ends the waits of its asks: the
+bridge admits one only when no ask can still have an answer. It judges by the
+records of the work, so the first report of such an ask can come later, and no
+event names the ask. After such a turn the bridge's `idle` ends each wait of the
+worker, since an idle worker awaits no work: the state of its seat, or `idle` in
+the end of its last turn. As the contract asks, a turn event with `idle` that is
+no worker's clean end with a note is refused, and one in an older index is left
+out of a full read. A report then starts no wait until the bridge says
+`busy` or `waiting`, or a turn starts. `limited`, `held` and `stopped` say
+nothing of asks and change nothing here. One gap is left: a late report starts a
+wait while the worker awaits another ask, until the next `idle`. To close it the
+bridge has to send the IDs of the asks that an `assign` ended. The description of
+`waits` in `doc.state.seat.v2` does not yet name these ends. Both are follow-ups
+that begin with a contracts change.
+
 When a landing is refused for a clash with main (kind `CONFLICT`),
 `state.detail` is the refusal's `line`. Any other refusal but `build_not_run`
 gives its `failure` (hgl-ai#4447).

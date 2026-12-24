@@ -647,6 +647,41 @@ async fn a_held_seat_keeps_its_notes_until_the_clear() {
     h.check();
 }
 
+/// The hub drops a note at the age limit of its stream, also one that a held seat has
+/// taken (#3539). Each still has its turn, with its text, however many wait.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_held_seat_gives_each_note_its_turn_though_the_hub_dropped_it() {
+    // One more than the notes that once stayed whole.
+    const NOTES: usize = 65;
+    let mut h = H::new(json!([hold()])).await;
+    let running = h.start().await;
+    let ids: Vec<String> = (0..NOTES).map(|n| format!("held-{n:02}")).collect();
+    let mut places = Vec::new();
+    for id in &ids {
+        places.push(h.send(id).await);
+    }
+    h.state("held", Some(NOTES as u64)).await;
+    for place in &places {
+        h.p.hub.remove(place);
+    }
+    h.change(rules(json!([]))).await;
+    for place in &places {
+        h.ack(place).await;
+    }
+    let runs = h.roles.runs();
+    assert_eq!(runs.len(), NOTES);
+    for (run, id) in runs.iter().zip(&ids) {
+        let run = run.to_string();
+        assert!(run.contains(id) && run.contains("private"), "{id}: {run}");
+    }
+    let ended = h.events("evt.bridge.note");
+    let ended = ended.iter().filter(|m| m.body["state"] == "ended");
+    assert_eq!(ended.count(), NOTES);
+    running.stop().await.unwrap();
+    h.check();
+}
+
 fn restart() -> Value {
     let mut h = hold();
     h.as_object_mut().unwrap().remove("seats");

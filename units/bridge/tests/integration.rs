@@ -769,15 +769,11 @@ async fn turns_of(turns: &mut Deliveries, count: usize) -> Vec<String> {
 }
 
 /// The built program on the live hub (#2538): a worker waits for its release
-/// tests while other notes of its inbox wait too, more than the program keeps
-/// whole. The reply passes them, though a restart comes between; they follow in
-/// their order, each with its text.
+/// tests while other notes of its inbox wait too. The reply passes them, though
+/// a restart comes between; they follow in their order, each with its text.
 #[tokio::test]
 async fn a_release_pass_passes_the_notes_that_wait_and_they_follow_in_order() {
     let rig = Rig::new().await;
-    let file = rig.dir.path().join("host.toml");
-    let text = fs::read_to_string(&file).unwrap();
-    fs::write(&file, format!("{text}[bridge.tuning]\nheld_notes = 1\n")).unwrap();
     let (builder, tester) = (rig.connect(BUILDER).await, rig.connect(TESTER).await);
     let mut requests = builder.requests("builder").await.unwrap();
     let mut ups = rig.events("ups", "evt.bridge.up").await;
@@ -1038,16 +1034,13 @@ async fn an_operator_takes_notes_past_a_hold_by_the_command() {
 }
 
 /// The built program on the live hub (#2538): a control seat's topic waits for
-/// its build while other notes of the task wait at the seat's inbox, more than
-/// the program keeps whole. The topic was not known when the inbox was opened.
+/// its build while other notes of the task wait at the seat's inbox. The topic
+/// was not known when the inbox was opened.
 /// The reply passes them, though a restart comes between; they follow in their
 /// order, each with its text.
 #[tokio::test]
 async fn a_reply_reaches_a_control_seats_topic_past_the_notes_that_wait() {
     let rig = Rig::new().await;
-    let file = rig.dir.path().join("host.toml");
-    let text = fs::read_to_string(&file).unwrap();
-    fs::write(&file, format!("{text}[bridge.tuning]\nheld_notes = 1\n")).unwrap();
     rig.desk().await;
     let builder = rig.connect(BUILDER).await;
     let mut requests = builder.requests("builder").await.unwrap();
