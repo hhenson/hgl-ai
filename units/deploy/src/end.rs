@@ -191,9 +191,33 @@ impl Plan {
             if unreadable.contains(host) {
                 return true;
             }
-            let record = hosts.get(host).and_then(|h| h.units.get(&f.op().unit));
-            record.is_some_and(|r| r.completed.as_deref() != Some(f.id()))
+            let unit = &f.op().unit;
+            let host = hosts.get(host).filter(|h| h.units.contains_key(unit));
+            host.is_some_and(|h| !h.past(unit, f.id()))
         });
+    }
+
+    /// A set that was lost or restored no longer has the order that a unit is in the middle
+    /// of, and can name another one for that host. The agent first gives up the one that it is
+    /// in the middle of, as one that ended while the host was gone.
+    pub(crate) fn take_lost(&mut self, hosts: &Hosts, at: &str) {
+        for (name, host) in hosts {
+            let open = host.units.values().filter(|r| !r.at_rest());
+            let open: Vec<_> = open
+                .filter_map(|r| r.order.as_ref())
+                .filter(|f| f.op().host == *name)
+                .collect();
+            let known = self.order_of(name).map(|(f, _)| f.id());
+            if open.iter().any(|f| Some(f.id()) == known) {
+                continue;
+            }
+            let Some(f) = open.first() else { continue };
+            if let Some(id) = &f.request {
+                let why = format!("the set was restored without its order for {name}");
+                self.close(id, &why, at);
+            }
+            self.ended.insert(name.clone(), (*f).clone());
+        }
     }
 
     /// The order that this host has to work on, and whether it has to give it up.

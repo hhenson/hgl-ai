@@ -640,8 +640,13 @@ impl Handler {
         }
         let draft = match &seat {
             // The reviewer that a sign-off names has to be its envelope's seat.
+            // The login stays the turn's own: by it a reader refuses the answer
+            // of an account that the seat has left.
             kit::hub::Seat::Topic { name, .. } if kind == "evt.roles.signoff" => {
-                draft.from_seat(name, &self.cfg.role)
+                let login = self.login().context("a sign-off without a login")?;
+                draft
+                    .from_seat(name, &self.cfg.role)
+                    .binding(login.account, login.model)
             }
             _ => self.stamp(draft)?,
         };
@@ -1403,6 +1408,8 @@ mod relay_tests {
         handler.cfg.name = "topic.architect.demo.12".into();
         handler.cfg.role = "architect".into();
         handler.confirmed.store(true, Ordering::Release);
+        // The turn's own login, which the seat's row may have left since.
+        handler.cfg.binding["account"] = json!("login-a");
         let key = seat::document(&handler.cfg.name);
         let value = json!({"seat":handler.cfg.seat(),"repo":"demo","issue":12,
             "bindings":[{"number":1,"host":kit::testing::player::PLAYED_HOST}],
@@ -1429,6 +1436,10 @@ mod relay_tests {
             let refused = handler.send(&other).await.unwrap_err();
             assert_eq!(refused.to_string(), "another task", "{path}");
         }
+        let login = handler.cfg.binding["account"].take();
+        let refused = handler.send(&message).await.unwrap_err();
+        assert_eq!(refused.to_string(), "a sign-off without a login");
+        handler.cfg.binding["account"] = login;
         assert!(p.hub.stored().is_empty());
         let sent = handler.send(&message).await.unwrap();
         let id = sent["id"].as_str().unwrap();
@@ -1439,6 +1450,8 @@ mod relay_tests {
         assert_eq!(event.env.from_seat(), Some(control.clone()));
         assert_eq!(event.body["reviewer"], json!(control));
         assert_eq!(event.env.role.as_deref(), Some("architect"));
+        assert_eq!(event.env.account.as_deref(), Some("login-a"));
+        assert_eq!(event.env.model.as_deref(), Some("model-a"));
         assert_eq!(event.body["model"], handler.cfg.binding["model"]);
         let errors = p.contracts.check("evt.roles.signoff.v2", &event.to_json());
         assert!(errors.is_empty(), "{errors:?}");
