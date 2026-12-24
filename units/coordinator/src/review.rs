@@ -49,6 +49,10 @@ pub(crate) struct IssueState {
 }
 
 impl IssueState {
+    /// Whether the forge has stated neither an opening nor a closure.
+    pub fn unknown(&self) -> bool {
+        self.opened == 0 && self.closed == 0
+    }
     pub fn closed(&self) -> bool {
         self.closed > self.opened
     }
