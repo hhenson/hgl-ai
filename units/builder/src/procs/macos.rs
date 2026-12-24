@@ -4,7 +4,7 @@
 //! missing path even under an allowed directory. A normal builder-step
 //! profile denies both files, an unconfined process allows both. Only
 //! this step allows metadata on its lock and denies it on its record.
-use super::{Process, get};
+use super::Process;
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::io;
@@ -28,81 +28,13 @@ pub struct StepTree {
     control: CString,
 }
 
-pub const MAX_INCOMPLETE: usize = 8;
+const MAX_INCOMPLETE: usize = 8;
 
-/// A blind sweep with no live leader has nobody to signal. Start the
-/// grace with the first actual target, then keep it across census gaps.
-#[derive(Default)]
-pub struct KillGrace(Option<Duration>);
-
-impl KillGrace {
-    pub fn started(&self) -> bool {
-        self.0.is_some()
-    }
-
-    pub fn record(&mut self, elapsed: Duration, leader_live: bool, workers: usize) {
-        if leader_live || workers != 0 {
-            self.0.get_or_insert(elapsed);
-        }
-    }
-
-    pub fn overdue(&self, elapsed: Duration) -> bool {
-        self.0
-            .is_some_and(|start| elapsed.saturating_sub(start) >= Duration::from_secs(5))
-    }
-}
-
-/// The watchdog lost visibility. The caller must still prove the profile
-/// empty before releasing its charge. Never include process data here.
-#[derive(Debug, Default, thiserror::Error)]
-#[error("incomplete step process or RSS census ({0:?})")]
-pub struct IncompleteCensus(Vec<Gap>);
-
-#[derive(Clone, Copy, Debug)]
-pub enum Gap {
-    EnumerationOrFiles(io::ErrorKind),
-    NewProcess,
-    Unpinned,
-    ProfileQuery,
-    IdentityChanged,
-    WorkerRss,
-    LeaderRss,
-}
-
-impl IncompleteCensus {
-    pub fn sweep_error(&self) -> Option<io::ErrorKind> {
-        self.0.iter().rev().find_map(|gap| match gap {
-            Gap::EnumerationOrFiles(kind) => Some(*kind),
-            _ => None,
-        })
-    }
-
-    pub fn observe(
-        &mut self,
-        sample: &Sample,
-        kill_overdue: bool,
-        leader_live: bool,
-    ) -> io::Result<Option<Self>> {
-        // A lower bound can prove a survivor even when it cannot prove emptiness.
-        if kill_overdue && (leader_live || !sample.members.is_empty()) {
-            return Err(io::Error::other("step profile did not drain after KILL"));
-        }
-        if let Some(gap) = sample.gap {
-            self.0.push(gap);
-            if self.0.len() >= MAX_INCOMPLETE {
-                return Ok(Some(std::mem::take(self)));
-            }
-        } else {
-            self.0.clear();
-        }
-        Ok(None)
-    }
-}
-
-pub struct Sample {
-    pub members: Vec<Process>,
-    pub rss: u64,
-    pub(super) gap: Option<Gap>,
+/// The step's processes that one census found.
+struct Sample {
+    members: Vec<Process>,
+    /// No process of the step can be missing from `members`.
+    complete: bool,
 }
 
 impl StepTree {
@@ -113,10 +45,6 @@ impl StepTree {
         };
         tree.check_files()?;
         Ok(tree)
-    }
-
-    pub fn marker(&self) -> &Path {
-        Path::new(std::ffi::OsStr::from_bytes(self.marker.to_bytes()))
     }
 
     fn check_files(&self) -> io::Result<()> {
@@ -140,9 +68,9 @@ impl StepTree {
     /// Fork churn in the builder's other builds keeps adding PIDs, so the
     /// census is the first listing whose every PID was bound before it
     /// was taken ([`settle`], hgl-ai#2364).
-    fn sweep(&self, leader: u32, gate: Option<(u32, u64)>) -> io::Result<Sample> {
+    fn sweep(&self, gate: Option<(u32, u64)>) -> io::Result<Sample> {
         self.check_files()?;
-        let (census, mut bound) = settle(leader, user_pids, |pid| {
+        let (census, mut bound) = settle(user_pids, |pid| {
             if let Some(birth) = super::imp::zombie_birth(pid) {
                 Bound::Zombie(birth)
             } else if let Ok(process) = Process::open(pid) {
@@ -151,11 +79,11 @@ impl StepTree {
                 Bound::Unbound
             }
         })?;
-        let mut sample = Sample::new();
+        let mut sample = Sample {
+            members: Vec::new(),
+            complete: true,
+        };
         for pid in census {
-            if pid == leader {
-                continue;
-            }
             let binding = bound.remove(&pid);
             if let Some(Bound::Pinned(p)) = binding {
                 // Recovery includes the recorded shell even if it had not
@@ -170,25 +98,17 @@ impl StepTree {
                     }),
                     _ => self.contains(pid),
                 };
-                let rss = matches!(matched, Ok(true)).then(|| get(pid)).flatten();
-                if matched.is_err() {
-                    sample.gap = Some(Gap::ProfileQuery);
-                } else if p.handle.still(pid).is_err() {
-                    sample.gap = Some(Gap::IdentityChanged);
+                if matched.is_err() || p.handle.still(pid).is_err() {
+                    sample.complete = false;
                 } else if matches!(matched, Ok(true)) {
                     sample.members.push(p);
-                    // get's BSD-only fallback has no task memory. Keep the
-                    // pinned signal target even when we cannot measure it.
-                    sample.add_rss(rss.map(|info| info.rss), Gap::WorkerRss);
                 }
             } else {
-                sample.gap = match binding {
-                    Some(Bound::Zombie(birth)) if super::imp::zombie_birth(pid) == Some(birth) => {
-                        continue;
-                    }
-                    Some(_) => Some(Gap::Unpinned),
-                    None => Some(Gap::NewProcess),
-                };
+                // An exited process can no longer fork. Any other could be the step's.
+                sample.complete &= matches!(
+                    binding,
+                    Some(Bound::Zombie(birth)) if super::imp::zombie_birth(pid) == Some(birth)
+                );
             }
         }
         // Missing inputs could hide a worker or misclassify the supervisor.
@@ -197,61 +117,19 @@ impl StepTree {
         Ok(sample)
     }
 
-    pub fn sample(&self, leader: u32) -> Sample {
-        self.sweep(leader, None).unwrap_or_else(|e| Sample {
-            gap: Some(Gap::EnumerationOrFiles(e.kind())),
-            ..Sample::new()
-        })
-    }
-
-    /// Verify the exact leader and worker of each of two concurrent
-    /// builder-step profiles, including RSS and permission to signal.
-    pub fn verify(&self, leader: u32, worker: u32) -> io::Result<()> {
-        verification_sample(|| self.sweep(0, None))
-            .and_then(|sample| sample.verify_pair(leader, worker))
-            .map_err(|e| io::Error::other(format!("{e}: {}", self.diagnostics(leader, worker))))
-    }
-
-    /// Only the probe's own processes. Never print argv, environment or nonces.
-    pub fn diagnostics(&self, leader: u32, worker: u32) -> String {
-        let pids = user_pids();
-        let mut report = format!(
-            "uid census={:?} files={:?}",
-            pids.as_ref().map(Vec::len),
-            self.check_files()
-        );
-        for (role, pid) in [
-            ("supervisor", std::process::id()),
-            ("leader", leader),
-            ("worker", worker),
-        ] {
-            use std::fmt::Write as _;
-            let listed = pids.as_ref().map(|list| list.contains(&pid));
-            let proc = get(pid);
-            let token = Process::open(pid).and_then(|p| p.start_token());
-            // SAFETY: a null operation with no filter queries confinement.
-            let sandbox = unsafe { sandbox_check(pid as i32, std::ptr::null(), 0) };
-            let marker = allows(pid, &self.marker);
-            let control = allows(pid, &self.control);
-            let _ = write!(
-                report,
-                "\n{role} pid={pid} listed={listed:?} process={proc:?} token={token:?} sandbox={sandbox} marker={marker:?} control={control:?}"
-            );
-        }
-        report
-    }
-
     /// The caller keeps the durable charge unless this returns success.
     pub fn recover(&self, gate: Option<(u32, u64)>) -> io::Result<usize> {
         let mut count = 0;
         let start = Instant::now();
         loop {
-            let sample = self.sweep(0, gate)?;
-            if sample.complete() && sample.members.is_empty() {
+            let sample = self.sweep(gate)?;
+            if sample.complete && sample.members.is_empty() {
                 return Ok(count);
             }
             count = count.max(sample.members.len());
-            sample.signal(libc::SIGKILL);
+            for p in &sample.members {
+                let _ = p.signal(libc::SIGKILL);
+            }
             if start.elapsed() >= Duration::from_secs(5) {
                 return Err(io::Error::other("cannot prove builder step profile empty"));
             }
@@ -276,71 +154,6 @@ fn allows(pid: u32, path: &CStr) -> io::Result<bool> {
     }
 }
 
-/// An outgoing build can fork or exit between the probe's two censuses.
-/// Retry only incomplete observations. A complete mismatch is conclusive.
-fn verification_sample(mut sweep: impl FnMut() -> io::Result<Sample>) -> io::Result<Sample> {
-    for _ in 0..MAX_INCOMPLETE {
-        let sample = sweep()?;
-        if sample.complete() {
-            return Ok(sample);
-        }
-    }
-    Err(io::Error::other("incomplete builder profile census"))
-}
-
-impl Sample {
-    fn new() -> Self {
-        Self {
-            members: Vec::new(),
-            rss: 0,
-            gap: None,
-        }
-    }
-
-    pub fn complete(&self) -> bool {
-        self.gap.is_none()
-    }
-
-    pub(super) fn verify_pair(&self, leader: u32, worker: u32) -> io::Result<()> {
-        if !self.complete()
-            || self.members.len() != 2
-            || leader == worker
-            || ![leader, worker]
-                .iter()
-                .all(|id| self.members.iter().any(|p| p.pid() == *id))
-        {
-            return Err(io::Error::other(format!(
-                "cannot distinguish and measure builder step trees ({} matches, {} bytes)",
-                self.members.len(),
-                self.rss
-            )));
-        }
-        // proc_signal_with_audittoken rejects signal zero (EINVAL). Both
-        // canary shells ignore WINCH before announcing readiness. Only
-        // exercise the pinned signal path after matching the exact pair.
-        for p in &self.members {
-            p.signal(libc::SIGWINCH).map_err(|e| {
-                io::Error::other(format!("profile probe SIGWINCH to PID {}: {e}", p.pid()))
-            })?;
-        }
-        Ok(())
-    }
-
-    pub fn add_rss(&mut self, rss: Option<u64>, gap: Gap) {
-        if let Some(bytes) = rss.filter(|n| *n > 0) {
-            self.rss = self.rss.saturating_add(bytes);
-        } else {
-            self.gap = Some(gap);
-        }
-    }
-
-    pub fn signal(&self, signal: i32) {
-        for p in &self.members {
-            let _ = p.signal(signal);
-        }
-    }
-}
-
 /// How a listed PID was bound before the listing that classifies it.
 enum Bound<P> {
     Pinned(P),
@@ -353,7 +166,7 @@ enum Bound<P> {
 /// The census listing and the binding of each PID [`settle`] tried to pin.
 type Settled<P> = (Vec<u32>, BTreeMap<u32, Bound<P>>);
 
-/// Bind every listed PID except the leader, then list again, until a listing
+/// Bind every listed PID, then list again, until a listing
 /// holds only PIDs bound before it was taken: that listing is the census, and
 /// every identity it classifies was pinned before it, as with a single pin
 /// pass. A process forked between two listings is pinned in the next round
@@ -361,13 +174,12 @@ type Settled<P> = (Vec<u32>, BTreeMap<u32, Bound<P>>);
 /// rather than a whole classification pass. After [`MAX_INCOMPLETE`] rounds
 /// the last listing is returned; its unbound PIDs are the caller's gaps.
 fn settle<P>(
-    leader: u32,
     mut list: impl FnMut() -> io::Result<Vec<u32>>,
     mut bind: impl FnMut(u32) -> Bound<P>,
 ) -> io::Result<Settled<P>> {
     let mut bound = BTreeMap::new();
     let ready = |bound: &BTreeMap<u32, Bound<P>>, pid: &u32| {
-        *pid == leader || matches!(bound.get(pid), Some(Bound::Pinned(_) | Bound::Zombie(_)))
+        matches!(bound.get(pid), Some(Bound::Pinned(_) | Bound::Zombie(_)))
     };
     let mut listed = list()?;
     for _ in 0..MAX_INCOMPLETE {
@@ -405,6 +217,8 @@ fn user_pids() -> io::Result<Vec<u32>> {
         }
         if n < bytes {
             pids.truncate(n as usize / 4);
+            // PID 0 is the kernel's, never a step's.
+            pids.retain(|pid| *pid != 0);
             if !pids.contains(&std::process::id()) {
                 return Err(io::Error::other("process list omits the builder"));
             }

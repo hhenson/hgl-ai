@@ -1,7 +1,10 @@
 //! How the tester names paths and lays out lines. The masking rule is the kit's.
 
-use hgl_ai_kit::redact::{credentials, escape, is_plain, redact};
-pub use hgl_ai_kit::redact::{cut, is_credential, redact_range, sensitive_ranges, single_line};
+use hgl_ai_kit::redact::credentials;
+pub use hgl_ai_kit::redact::{
+    cut, escape, is_credential, is_plain, redact, redact_patch, redact_range, sensitive_ranges,
+    single_line,
+};
 use regex::Regex;
 use std::sync::LazyLock;
 
