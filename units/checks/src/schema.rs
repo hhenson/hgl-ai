@@ -53,11 +53,15 @@ pub struct Comparison {
 
 pub fn compare(old: &Value, new: &Value) -> Comparison {
     // A standalone schema can still have references to its own fragments.
-    let was = BTreeMap::from([("", old)]);
-    let shared = shared_targets(&was).contains("");
+    let (was, now) = (BTreeMap::from([("", old)]), BTreeMap::from([("", new)]));
+    // A caller can start to constrain its target in this change.
+    let shared = [&was, &now]
+        .map(shared_targets)
+        .iter()
+        .any(|s| s.contains(""));
     let callers = Callers {
         old: Tree::new(&was),
-        new: Tree::new(&BTreeMap::from([("", new)])),
+        new: Tree::new(&now),
     };
     compare_in_context(old, new, shared, Some(&callers))
 }
@@ -1084,10 +1088,16 @@ mod tests {
             kinds(old.clone(), new.clone()),
             [(Kind::Stricter, "properties.target.oneOf".to_owned())]
         );
+        let naming = new.clone();
         for schema in [&mut old, &mut new] {
             schema["properties"]["caller"] = json!({"$ref": "#/properties/target"});
         }
-        assert!(kinds(old, new).is_empty());
+        assert!(kinds(old.clone(), new).is_empty());
+        // The caller names it first in this change: only then is the target shared.
+        assert_eq!(
+            kinds(old, naming),
+            [(Kind::Stricter, "properties.target.oneOf".to_owned())]
+        );
     }
 
     #[test]

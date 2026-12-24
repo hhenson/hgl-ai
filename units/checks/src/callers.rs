@@ -17,8 +17,8 @@ use crate::schema::target_path;
 enum Place<'a> {
     Property(&'a str),
     Items,
-    /// `additionalProperties`.
-    Values,
+    /// `additionalProperties` of this map: any property that the map does not declare.
+    Values(&'a Value),
     /// A branch of `oneOf`: it speaks of its holder's instance.
     Branch,
 }
@@ -26,6 +26,8 @@ enum Place<'a> {
 struct Node<'a> {
     file: &'a str,
     schema: &'a Value,
+    /// It is no schema but a value in a `const` or an `enum`, or a part of one.
+    literal: bool,
     holder: Option<(usize, Place<'a>)>,
     /// What its `$ref` leads to.
     target: Option<usize>,
@@ -58,16 +60,25 @@ impl<'a> Tree<'a> {
             tree.add(file, schema, None, &mut unread);
         }
         for id in 0..tree.nodes.len() {
-            let Node { file, schema, .. } = tree.nodes[id];
+            let Node {
+                file,
+                schema,
+                literal,
+                ..
+            } = tree.nodes[id];
             let Some(reference) = schema.get("$ref").and_then(Value::as_str) else {
                 continue;
             };
+            if literal {
+                continue;
+            }
             let (relative, pointer) = reference.split_once('#').unwrap_or((reference, ""));
             let path = target_path(file, relative);
             let target = schemas
                 .get(path.as_str())
                 .and_then(|schema| schema.pointer(pointer))
-                .and_then(|schema| tree.id(schema));
+                .and_then(|schema| tree.id(schema))
+                .filter(|target| !tree.nodes[*target].literal);
             if let Some(target) = target {
                 tree.nodes[id].target = Some(target);
                 tree.nodes[target].callers.push(id);
@@ -98,6 +109,7 @@ impl<'a> Tree<'a> {
         self.nodes.push(Node {
             file,
             schema,
+            literal: false,
             holder,
             target: None,
             callers: Vec::new(),
@@ -114,17 +126,23 @@ impl<'a> Tree<'a> {
                     self.add(file, value, Some((id, Place::Items)), unread);
                 }
                 ("additionalProperties", Value::Object(_)) => {
-                    self.add(file, value, Some((id, Place::Values)), unread);
+                    self.add(file, value, Some((id, Place::Values(schema))), unread);
                 }
                 ("oneOf", Value::Array(branches)) => {
                     for branch in branches {
                         self.add(file, branch, Some((id, Place::Branch)), unread);
                     }
                 }
-                ("$ref", Value::String(_)) | ("required" | "enum", Value::Array(_)) => {}
+                ("const", _) => self.add_literal(file, value),
+                ("enum", Value::Array(values)) => {
+                    for value in values {
+                        self.add_literal(file, value);
+                    }
+                }
+                ("$ref", Value::String(_)) | ("required", Value::Array(_)) => {}
                 (
-                    "$schema" | "description" | "type" | "const" | "pattern" | "minimum"
-                    | "maximum" | "minLength" | "maxLength",
+                    "$schema" | "description" | "type" | "pattern" | "minimum" | "maximum"
+                    | "minLength" | "maxLength",
                     _,
                 ) => {}
                 // No word of a contract, or not in its form: what it refers to is
@@ -134,6 +152,29 @@ impl<'a> Tree<'a> {
                     references_in(file, value, unread);
                 }
             }
+        }
+    }
+
+    /// An object or an array that a schema gives as a value, and those in it. Any other
+    /// value has no part and names nothing.
+    fn add_literal(&mut self, file: &'a str, value: &'a Value) {
+        let parts: Vec<&'a Value> = match value {
+            Value::Object(map) => map.values().collect(),
+            Value::Array(values) => values.iter().collect(),
+            _ => return,
+        };
+        self.ids.insert(from_ref(value), self.nodes.len());
+        self.nodes.push(Node {
+            file,
+            schema: value,
+            literal: true,
+            holder: None,
+            target: None,
+            callers: Vec::new(),
+            unread: false,
+        });
+        for part in parts {
+            self.add_literal(file, part);
         }
     }
 
@@ -159,6 +200,9 @@ impl<'a> Tree<'a> {
         if let Some(target) = node.target {
             self.brings(target, out);
         }
+        if node.literal {
+            return;
+        }
         for branch in list(node.schema, "oneOf") {
             if let Some(branch) = self.id(branch) {
                 self.brings(branch, out);
@@ -168,39 +212,31 @@ impl<'a> Tree<'a> {
 
     /// What the schemas of one instance say about a part of it.
     fn step(&self, from: &Set, place: Place, out: &mut Set) {
+        if matches!(place, Place::Branch) {
+            out.extend(from);
+            return;
+        }
         for &id in from {
             if id == UNREAD {
                 out.insert(UNREAD);
                 continue;
             }
-            let schema = self.nodes[id].schema;
-            // A literal that has the part says all about it, in no schema.
-            let literal = |value: &Value| match place {
-                Place::Property(name) => value.get(name).is_some(),
-                Place::Items => value.is_array(),
-                Place::Values => value.is_object(),
-                Place::Branch => false,
+            let Node {
+                schema, literal, ..
+            } = self.nodes[id];
+            let literals: Vec<&Value> = if literal {
+                vec![schema]
+            } else {
+                let named = schema.get("const").into_iter();
+                named.chain(list(schema, "enum")).collect()
             };
-            if schema.get("const").is_some_and(literal) || list(schema, "enum").any(literal) {
-                out.insert(UNREAD);
+            for part in literals.into_iter().flat_map(|v| literal_parts(v, place)) {
+                out.extend(self.id(part));
             }
-            let properties = schema.get("properties").and_then(Value::as_object);
-            let values = schema.get("additionalProperties");
-            let parts: Vec<&Value> = match place {
-                Place::Property(name) => properties
-                    .and_then(|all| all.get(name))
-                    .or(values)
-                    .into_iter()
-                    .collect(),
-                Place::Items => schema.get("items").into_iter().collect(),
-                Place::Values => properties
-                    .into_iter()
-                    .flat_map(|all| all.values())
-                    .chain(values)
-                    .collect(),
-                Place::Branch => vec![schema],
-            };
-            for part in parts {
+            if literal {
+                continue;
+            }
+            for part in schema_parts(schema, place) {
                 match self.id(part) {
                     Some(part) => self.brings(part, out),
                     None => _ = out.insert(UNREAD),
@@ -255,6 +291,9 @@ impl<'a> Tree<'a> {
         }
         let schema = self.nodes[id].schema;
         let literal = |value: &Value| value.get(name).is_some();
+        if self.nodes[id].literal {
+            return literal(schema);
+        }
         schema.get("additionalProperties").is_some()
             || schema.get("properties").is_some_and(literal)
             || list(schema, "required").any(|n| n == name)
@@ -266,6 +305,48 @@ impl<'a> Tree<'a> {
 fn list<'v>(schema: &'v Value, word: &str) -> impl Iterator<Item = &'v Value> {
     let values = schema.get(word).and_then(Value::as_array);
     values.into_iter().flatten()
+}
+
+fn declares(map: &Value, name: &str) -> bool {
+    map.get("properties").is_some_and(|p| p.get(name).is_some())
+}
+
+/// The schemas that `schema` itself has for a part of its instance.
+fn schema_parts<'v>(schema: &'v Value, place: Place) -> Vec<&'v Value> {
+    let properties = schema.get("properties").and_then(Value::as_object);
+    let values = schema.get("additionalProperties");
+    match place {
+        Place::Property(name) => properties
+            .and_then(|all| all.get(name))
+            .or(values)
+            .into_iter()
+            .collect(),
+        Place::Items => schema.get("items").into_iter().collect(),
+        Place::Values(map) => properties
+            .into_iter()
+            .flatten()
+            .filter(|(name, _)| !declares(map, name))
+            .map(|(_, part)| part)
+            .chain(values)
+            .collect(),
+        Place::Branch => vec![schema],
+    }
+}
+
+/// What a literal value has at a part of itself.
+fn literal_parts<'v>(value: &'v Value, place: Place) -> Vec<&'v Value> {
+    match place {
+        Place::Property(name) => value.get(name).into_iter().collect(),
+        Place::Items => value.as_array().into_iter().flatten().collect(),
+        Place::Values(map) => value
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(name, _)| !declares(map, name))
+            .map(|(_, part)| part)
+            .collect(),
+        Place::Branch => vec![value],
+    }
 }
 
 /// The files that any `$ref` in `value` names.

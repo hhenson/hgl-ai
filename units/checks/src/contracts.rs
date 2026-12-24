@@ -308,15 +308,17 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
     } else {
         aliases(head, &present, &new_schemas)?
     };
-    let unresolved = base_aliases.is_none();
+    let unresolved = base_aliases.is_none() || head_aliases.is_none();
     for (path, value) in base_aliases.iter().flatten() {
         old_schemas.insert(path, value);
     }
     for (path, value) in head_aliases.iter().flatten() {
         new_schemas.insert(path, value);
     }
-    let shared = schema::shared_targets(&old_schemas);
-    let callers = (!unresolved && head_aliases.is_some()).then(|| Callers {
+    // A caller can start to constrain its target in this change.
+    let mut shared = schema::shared_targets(&old_schemas);
+    shared.extend(schema::shared_targets(&new_schemas));
+    let callers = (!unresolved).then(|| Callers {
         old: Tree::new(&old_schemas),
         new: Tree::new(&new_schemas),
     });
@@ -333,7 +335,7 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
             if let (Some(old), Some(new)) = (before.get(path), head_schemas.get(path))
                 && old != new
             {
-                // An unresolved edge could lead to any target in the base.
+                // An unresolved edge could lead to any target in its tree.
                 let shared = unresolved || shared.contains(path);
                 let found = schema::compare_in_context(old, new, shared, callers.as_ref());
                 changed_schema(&mut report, found, path, &id, &new_examples);
@@ -717,6 +719,95 @@ mod tests {
         }
     }
 
+    /// The target is shared only once the change makes a caller say more, or leaves one
+    /// whose reference cannot be followed.
+    #[test]
+    fn a_caller_that_starts_to_name_the_new_field_makes_it_known() {
+        let path = "contracts/other/caller.v1";
+        let target = "../demo/evt.demo.done.v1.schema.json";
+        let tree = |schema: &Value, caller: &Value| {
+            let mut files = contract(&schema.to_string());
+            let other = contract(&caller.to_string()).into_iter();
+            files.extend(other.map(|(p, text)| (p.replace(ID, path), text)));
+            files
+        };
+        let plain = json!({"type": "object", "properties": {"a": {}}});
+        let mut choice = plain.clone();
+        choice["oneOf"] = json!([{}]);
+        for old in [plain, choice] {
+            let mut new = old.clone();
+            new["properties"]["b"] = json!({});
+            new["oneOf"] = json!([{}, {"required": ["a", "b"]}]);
+            for (caller, refused) in [
+                (json!({"$ref": target}), false),
+                (json!({"$ref": target, "properties": {"a": {}}}), false),
+                (json!({"$ref": target, "properties": {"b": {}}}), true),
+                (json!({"$ref": "gone.json"}), true),
+            ] {
+                let base = tree(&old, &json!({"$ref": target}));
+                let two = format!("{ID}.examples/ok/two.json");
+                let head = with(tree(&new, &caller), &two, r#"{"b":"y"}"#);
+                let rules: Vec<String> = found(head, Some(base))
+                    .into_iter()
+                    .filter(|(_, file)| file.starts_with(ID))
+                    .map(|(rule, _)| rule)
+                    .collect();
+                let expected: &[&str] = if refused { &["stricter"] } else { &[] };
+                assert_eq!(rules, expected, "{old} {caller}");
+            }
+        }
+    }
+
+    /// What a caller says of a part counts for the schema that the part goes through.
+    #[test]
+    fn a_map_and_a_list_are_judged_by_their_own_parts() {
+        let old = json!({"type": "object", "properties": {"a": {}}});
+        let mut new = old.clone();
+        new["properties"]["b"] = json!({});
+        new["oneOf"] = json!([{}, {"required": ["a", "b"]}]);
+        let value = json!({"$ref": "../demo/evt.demo.done.v1.schema.json", "type": "object"});
+        let names = json!({"required": ["b"]});
+        for (caller, refused) in [
+            // The map declares `fixed`, which so never goes through the target.
+            (
+                json!({"properties": {"fixed": names}, "additionalProperties": value}),
+                false,
+            ),
+            (
+                json!({"additionalProperties": value,
+                    "enum": [{"k": {"a": "x"}}, {"fixed": {"b": "y"}}],
+                    "properties": {"fixed": {}}}),
+                false,
+            ),
+            // A branch beside the map speaks of a name that the map does not declare.
+            (
+                json!({"additionalProperties": value,
+                    "oneOf": [{"properties": {"k": names}}]}),
+                true,
+            ),
+            (
+                json!({"additionalProperties": value, "const": {"k": {"b": "y"}}}),
+                true,
+            ),
+            (
+                json!({"items": value, "enum": [[{"a": "x"}], ["b"]]}),
+                false,
+            ),
+            (json!({"items": value, "enum": [[{"b": "y"}]]}), true),
+        ] {
+            let tree = |schema: &Value| {
+                let mut files = contract(&schema.to_string());
+                let other = contract(&caller.to_string()).into_iter();
+                files.extend(other.map(|(p, text)| (p.replace(ID, "contracts/other/c.v1"), text)));
+                files
+            };
+            let two = format!("{ID}.examples/ok/two.json");
+            let head = with(tree(&new), &two, r#"{"b":"y"}"#);
+            let expected: &[&str] = if refused { &["stricter"] } else { &[] };
+            assert_eq!(rules(head, Some(tree(&old))), expected, "{caller}");
+        }
+    }
+
     const ENVELOPE: &str = "contracts/common/envelope.v1";
 
     fn envelope() -> Value {
@@ -810,6 +901,13 @@ mod tests {
             let env = beside(words);
             let [old, new] = [&old, &new].map(|schema| callers(schema, &env, &none));
             assert!(refused(old, new, example).is_empty(), "{env}");
+        }
+        for request in [
+            json!({"enum": [{"env": {"kind": "req.demo.run"}}, {"host": "a"}, 1]}),
+            json!({"const": {"env": {"about": {"host": "a"}}}}),
+        ] {
+            let [old, new] = [&old, &new].map(|schema| callers(schema, &target, &request));
+            assert!(refused(old, new, example).is_empty(), "{request}");
         }
         let mut naming = vec![];
         for words in [
