@@ -266,7 +266,7 @@ impl Worker {
 
     async fn queue_saved(&self, h: &dyn Hub, mut doc: Doc, known: &BTreeSet<String>) -> Result<()> {
         let run = doc.value["submission"].take();
-        // Older bindings contain the ID and ask only.
+        // Another host's run is its own to queue, and an expiry marker holds none.
         if !self.owns(&run) {
             return Ok(());
         }
@@ -391,18 +391,11 @@ async fn bind(h: &dyn Hub, m: &Message, proposed: &str, plan: &Value) -> Result<
         "binding exceeds hub document limit"
     );
     let first = save_binding(h, m, &binding_name(m), binding).await?;
-    let (id, mut run) = submission_of(m, first)?;
-    if run.is_null() {
-        // Bindings from before startup recovery only froze the winning ID.
-        run = plan.clone();
-        run["id"] = id.clone().into();
-    }
-    ensure!(run["id"] == id, "binding names another run");
-    Ok(run)
+    submission_of(m, first)
 }
 
-/// The run id and submission that a binding holds, if it is for this ask.
-fn submission_of(m: &Message, mut first: Value) -> Result<(String, Value)> {
+/// The submission that a binding holds, if it is for this ask.
+fn submission_of(m: &Message, mut first: Value) -> Result<Value> {
     let id = field(&first, "id")?.to_owned();
     let run = first["submission"].take();
     let saved = if first["ask"].is_object() {
@@ -423,18 +416,17 @@ fn submission_of(m: &Message, mut first: Value) -> Result<(String, Value)> {
             "request id names another run"
         );
     }
-    Ok((id, run))
+    ensure!(run["id"] == id, "binding names another run");
+    Ok(run)
 }
 
-/// What an earlier delivery of a late request saved. An expiry marker, or
-/// a binding with no submission, leaves nothing to answer with.
+/// What an earlier delivery of a late request saved. An expiry marker
+/// leaves nothing to answer with.
 async fn saved_submission(h: &dyn Hub, m: &Message) -> Result<Option<Value>> {
     let name = binding_name(m);
     let doc = retry_unreachable(h, &m.env.id, || async { Ok(h.doc_get(&name).await?) }).await?;
-    let Some(doc) = doc.filter(|d| d.value["submission"].is_object()) else {
+    let Some(doc) = doc.filter(|d| d.value["expired"] != true) else {
         return Ok(None);
     };
-    let (id, run) = submission_of(m, doc.value)?;
-    ensure!(run["id"] == id, "binding names another run");
-    Ok(Some(run))
+    submission_of(m, doc.value).map(Some)
 }

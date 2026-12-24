@@ -466,13 +466,6 @@ Of the runs outside a task the last 100 that passed keep their logs. One that ag
 is renamed to `RUN.pruned` first, so that the next prune can finish a removal that a
 stop cut short. A start removes the lock files that no process holds.
 
-On upgrade, keep the `tree` executable setting until all tasks with old
-runs have closed or landed. Recovery retries a busy place lock and
-leaves a subsequent owner's claim intact. At closure, the tester uses
-`tree list --local` to locate the old task and removes only its own run
-directories. An unavailable listing or failed cleanup keeps the indexes
-for replay. New runs need no tree command, even after a crash.
-
 Cleanup uses the directory-handle traversal from tree at `89e6beef4`.
 It restores owner permissions on read-only directories and unlinks
 symlinks without following them.
@@ -482,8 +475,7 @@ Run `cargo test --locked` for unit and contract tests. With
 packed programs with the kit hub, a simulated builder and a cap double.
 On Linux `tests/cap.rs` builds `units/cap` with Cargo and asks it for the
 profile and the grants of a step. It needs a checkout, so `tests.toml` does not run it.
-Legacy recovery tests supply a tree double. Set `HGL_AI_TEST_CAP` to an absolute path to the v3
-cap command or its `hgl-ai` binary to exercise the real cap boundary,
-including takeover. Only `tests/hub.rs` uses live JetStream: it starts the
+Set `HGL_AI_TEST_CAP` to an absolute path to the v3 cap command or its `hgl-ai`
+binary to exercise the real cap boundary, including takeover. Only `tests/hub.rs` uses live JetStream: it starts the
 program, stops it with a signal, rolls it with a test running, kills it, and runs
 two of it as two hosts, on a `nats-server` from `PATH` (hgl-ai#3740).
