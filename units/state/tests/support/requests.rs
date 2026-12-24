@@ -1220,6 +1220,10 @@ async fn the_last_of_a_chain_of_retries_stands_at_its_seat_in_every_order() {
             }
         }
         for settled in [false, true] {
+            // The contract has no verdict of a custom test.
+            if settled && kind == "custom" {
+                continue;
+            }
             let events = chain(&stop, settled.then_some(&judged));
             for order in ORDERS {
                 let case = format!("{kind} {replaces} {settled} {order:?}");
@@ -1256,9 +1260,11 @@ async fn the_last_of_a_chain_of_retries_stands_at_its_change_in_every_order() {
     for gate in [true, false] {
         let [mut stop, mut judged] = gate_results(&push);
         if !gate {
-            // With no base it is no gate fact, and the task alone waits for it.
+            // With no pull request it is no gate fact: the task alone waits.
             for v in [&mut stop, &mut judged] {
-                v["body"].as_object_mut().unwrap().remove("base_sha");
+                let about = v["env"]["about"].as_object_mut().unwrap();
+                about.remove("pr");
+                about.insert("issue".into(), json!(17));
             }
         }
         for settled in [false, true] {
