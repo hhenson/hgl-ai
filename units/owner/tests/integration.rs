@@ -263,13 +263,13 @@ async fn a_question_is_answered_once_and_its_seat_is_told() {
     let mut asked = example(path, "release-1");
     let r = "q-43460001";
     asked.about.as_mut().unwrap().ask = Some(r.into());
-    let mut record = operator
+    let mut card = operator
         .doc_watch(&format!("doc.owner.thread.{r}"))
         .await
         .unwrap();
     let release = connect("release").await.unwrap();
     release.publish(asked).await.unwrap();
-    until(&mut record, |t| t["state"] == "open").await;
+    until(&mut card, |t| t["state"] == "open").await;
     let relayed = ["thread", "answer", r, "option", "yes"];
     let refused = command(&relayed).output().unwrap();
     assert_eq!(refused.status.code(), Some(1), "{refused:?}");
@@ -277,7 +277,7 @@ async fn a_question_is_answered_once_and_its_seat_is_told() {
         "user": "github:o", "session": "ses-1" });
     let yes = Draft::new("req.owner.answer", yes).v(2).id("yes-1");
     assert_eq!(thread_of(&ask(&console, yes).await), r);
-    until(&mut record, |t| t["answer"]["option"] == "yes").await;
+    until(&mut card, |t| t["answer"]["option"] == "yes").await;
 
     // The operator's commands.
     let list = text(&command(&["thread", "list"]).output().unwrap());

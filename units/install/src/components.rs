@@ -274,10 +274,16 @@ fn local(app: &str, before: &Units, now: &Units) -> Local {
     }
 }
 
+/// The applications, and what is in `apart` without being one of them.
+pub fn known<'a>(apart: &[&'a str]) -> Vec<&'a str> {
+    let further = apart.iter().filter(|app| !APPLICATIONS.contains(app));
+    APPLICATIONS.iter().chain(further).copied().collect()
+}
+
 /// One row for each application of the hub host, with the operator's next step.
 /// Those in `apart` belong to the host's own manager.
 pub fn rows(s: &Settings, found: &Units, apart: &[&str]) -> Vec<Check> {
-    APPLICATIONS
+    known(apart)
         .iter()
         .map(|app| {
             let stated = s.includes.get(*app).map_or(&[][..], Vec::as_slice);
