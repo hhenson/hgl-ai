@@ -103,29 +103,39 @@ impl Following {
                         Some(Err(error)) => return error.into(),
                         None => return anyhow::anyhow!("the watch of {RULES} ended"),
                     };
-                    // The watch begins with what was taken, or with what is older.
-                    match taken {
-                        // It was gone already.
-                        None if doc.is_deleted() => {}
-                        Some(at) if !doc.is_deleted() && doc.revision <= at => {}
-                        Some(_) if !doc.is_deleted() => {
-                            taken = Some(doc.revision);
-                            if let Err(error) = self.take(h, Some(&doc)).await {
-                                return error;
-                            }
-                        }
-                        // A deletion has no revision, and no document none to compare with.
-                        // A new watch leaves out what this one still holds of the past.
-                        _ => match self.open(h).await {
-                            Ok(watch) => (changes, taken) = watch,
-                            Err(error) => return error,
-                        },
+                    if let Err(error) = self.change(h, doc, &mut taken).await {
+                        return error;
                     }
                 }
                 Ok(()) = file.changed() => self.reread(h).await,
                 () = self.pause(h), if self.owes() => self.show(h).await,
             }
         }
+    }
+
+    /// Take the next change of a watch, in the order of the writes. The watch may still hold
+    /// what is older than the value `taken`, and what was deleted since. The hub tells, as a
+    /// deletion leaves none of the revisions before it. Each other one counts, so that a
+    /// good set before a bad one is the last good one.
+    async fn change(&mut self, h: &dyn Hub, doc: Doc, taken: &mut Option<Revision>) -> Result<()> {
+        if doc.is_deleted() {
+            let Some(at) = *taken else {
+                return Ok(());
+            };
+            if h.doc_get_at(RULES, at).await?.is_some() {
+                // It was made after this deletion.
+                return Ok(());
+            }
+            *taken = None;
+            return self.take(h, None).await;
+        }
+        if taken.is_some_and(|at| doc.revision <= at)
+            || h.doc_get_at(RULES, doc.revision).await?.is_none()
+        {
+            return Ok(());
+        }
+        *taken = Some(doc.revision);
+        self.take(h, Some(&doc)).await
     }
 
     async fn pause(&self, h: &dyn Hub) {
@@ -534,7 +544,8 @@ mod tests {
         // With the read of the second value, and of none.
         for taken in [Some(&read), None] {
             let held: Vec<_> = past.iter().cloned().map(Ok).collect();
-            let changes = stream::iter(held).chain(stream::pending()).boxed();
+            let later = h.doc_watch(RULES).await.unwrap();
+            let changes = stream::iter(held).chain(later).boxed();
             let mut following = Following::new(w.lane.clone());
             following.take(h, taken).await.unwrap();
             let mut rows = h.doc_watch(ROW).await.unwrap();
@@ -558,6 +569,38 @@ mod tests {
             site.rules.doc_delete(RULES, now.revision).await.unwrap();
             assert_eq!(*min_jobs(&next().await), 2);
         }
+        w.shutdown().await;
+    }
+
+    /// The document was not there when it was read, and both writes came before the first
+    /// change was taken.
+    #[tokio::test(start_paused = true)]
+    async fn a_good_first_set_counts_also_when_a_bad_one_follows_at_once() {
+        let site = Site::new();
+        let w = site.start();
+        let h = site.h.as_ref();
+        let mut following = Following::new(w.lane.clone());
+        let watch = following.open(h).await.unwrap();
+        let mut rows = h.doc_watch(ROW).await.unwrap();
+        assert_eq!(*min_jobs(&rows.next().await.unwrap().unwrap().value), 2);
+        let good = json!({"step_min_jobs":{"test-a":4}});
+        let good = site.set(good).await;
+        let bad = json!({"step_min_jobs":{"test-a":5},"step_peak_margin_percent":{"test-a":1001}});
+        let bad = site.set(bad).await;
+        let last = async {
+            loop {
+                let row = rows.next().await.unwrap().unwrap().value;
+                if row["refused"]["rules_revision"] == bad {
+                    break row;
+                }
+            }
+        };
+        let row = tokio::select! {
+            error = following.follow(h, watch) => panic!("{error}"),
+            row = last => row,
+        };
+        assert_eq!(*min_jobs(&row), 4, "{row}");
+        assert_eq!(row["in_force"]["rules_revision"], good);
         w.shutdown().await;
     }
 

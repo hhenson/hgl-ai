@@ -202,6 +202,8 @@ pub(crate) async fn serve(
 /// Take work, with `tester.lock` held. The step figures come first, however long the hub
 /// takes to give them, so that no queued run starts under those of the host file alone.
 pub(crate) async fn begin(worker: &Worker, h: &Arc<dyn Hub>) -> Result<()> {
+    // Before the host's row is written, which may be another host's.
+    worker.check_identity(h.as_ref())?;
     worker.follow_figures(h.clone()).await;
     worker.start(h.clone()).await
 }
