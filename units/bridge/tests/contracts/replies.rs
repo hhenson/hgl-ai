@@ -725,7 +725,7 @@ async fn about_the_task(h: &H, to: &Value, id: &str) -> Place {
 
 /// A control seat's inbox reads past the notes that wait, so the reply to the
 /// seat's own wait, and to its topic's, is not held behind them (#2538). Each
-/// then has its turn, in order, also past those kept whole in memory.
+/// then has its turn, in order.
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_reply_reaches_a_control_seat_past_the_notes_that_wait() {
@@ -733,7 +733,6 @@ async fn a_reply_reaches_a_control_seat_past_the_notes_that_wait() {
     for to in [desk(), parts] {
         let case = to["kind"].clone();
         let mut h = H::new(json!([])).await;
-        h.opts.tuning.held_notes = 1;
         let row = build_row("ask-a", BUILDS[0], "build");
         let bridge = h.p.connect(&h.p.identity("bridge"));
         if to["kind"] == "control" {
@@ -779,7 +778,6 @@ async fn a_reply_reaches_a_control_seat_past_the_notes_that_wait() {
 async fn a_closure_passes_a_topics_notes_that_wait_and_they_drop() {
     let to = json!({"kind":"topic","name":"desk","repo":"demo","issue":12});
     let mut h = H::new(json!([])).await;
-    h.opts.tuning.held_notes = 1;
     let bridge = h.p.connect(&h.p.identity("bridge"));
     let own = json!({"seat":desk(),"asks":[],"topics":[to]});
     bridge.doc_create(SEAT, own).await.unwrap();

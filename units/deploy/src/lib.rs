@@ -16,6 +16,7 @@ pub mod round;
 mod service;
 pub mod slots;
 pub mod upgrade;
+mod ways;
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::testing::player::Contracts;
 use hgl_ai_kit::{Answer, Draft, Hub, HubError, Message, Reply, Revision, clock::utc_stamp};
@@ -202,6 +203,33 @@ impl Host {
             id: self.boot_id.clone(),
         }
     }
+    /// The newest order that this host has taken or ended.
+    pub(crate) fn newest(&self) -> u64 {
+        let units = self.units.values().chain(self.left.values());
+        units.map(Record::newest).max().unwrap_or_default()
+    }
+    /// This host is done with the order, see `Record::past`, or has had a later one without
+    /// having begun it.
+    pub(crate) fn past(&self, unit: &str, id: &str) -> bool {
+        let older = prune::sequence(id).is_some_and(|n| n < self.newest());
+        let record = self.units.get(unit);
+        record.is_some_and(|r| r.past(id) || older && !r.open(id))
+    }
+    /// Why this host can take no order while none is under way. A set that was lost or
+    /// restored can leave a unit in the middle of one, see `Plan::take_lost`. This is for
+    /// a report that does not have the order, from an older agent.
+    pub(crate) fn busy(&self, name: &str) -> Option<String> {
+        if let Some(why) = &self.blocked {
+            return Some(format!("host {name} not idle: {why}"));
+        }
+        let (unit, r) = self.units.iter().find(|(_, r)| !r.at_rest())?;
+        let state = json!(r.state);
+        Some(format!(
+            "host {name} not idle: {unit} is {} and has not ended an order that is no longer \
+             under way",
+            string(&state)
+        ))
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -233,6 +261,10 @@ pub struct Record {
     #[serde(default)]
     pub switch_seq: u64,
     pub rollback: Option<Value>,
+    /// The order that this unit is in the middle of. The service takes it from here where
+    /// the set no longer has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<proof::Flight>,
     /// How often rules refused the pin of the roll-back that is pending.
     #[serde(default, skip_serializing_if = "proof::is_zero")]
     pub refused_pins: u32,
@@ -243,11 +275,33 @@ pub struct Record {
     /// was cut off. Its build did not fail.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub withdrawn: bool,
+    /// The unit broke before anybody could judge what its install left. An order that has
+    /// ended meanwhile is taken back, however many looks at it fail.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unjudged: bool,
 }
 impl Record {
     /// No order of the unit is under way, and nothing of one is still to be sent.
     fn at_rest(&self) -> bool {
         self.state == State::Idle && self.pending.is_none()
+    }
+    /// This unit is done with the order, also where later ones came after it: a restored set
+    /// can still name it. The agent refuses it for good.
+    fn past(&self, id: &str) -> bool {
+        self.completed.as_deref() == Some(id) || self.journal.taken(id) && !self.open(id)
+    }
+    /// The unit is in the middle of this order, or can be.
+    fn open(&self, id: &str) -> bool {
+        let under_way = match &self.order {
+            Some(order) => order.id() == id,
+            None => !self.at_rest(),
+        };
+        under_way || self.cancelling.as_deref() == Some(id)
+    }
+    /// The newest order that the unit has taken, or ended before it took it.
+    fn newest(&self) -> u64 {
+        let completed = self.completed.as_deref().and_then(prune::sequence);
+        self.journal.newest().max(completed.unwrap_or_default())
     }
     /// The agent forgot what is installed, as its settings no longer hold the unit.
     fn left(&self) -> bool {

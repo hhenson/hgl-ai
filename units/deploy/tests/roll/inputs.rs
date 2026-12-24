@@ -429,18 +429,12 @@ fn to_mac(doc: &mut Value, id: &str) {
     }
 }
 
-// A Mac package of MAIN that holds builder at `version`. All landing events
-// of builder have expired, and the set knows none of their places.
-async fn mac_package(f: &Fleet, version: &str) {
-    let input = "20261218-180005-123456";
+// A Mac build of builder at `version`, with its release tests.
+async fn mac_input(f: &Fleet, version: &str, input: &str, run: &str) {
     for (doc, id) in [("build", PACKED), ("run", PACKED_RUN)] {
         let unit = if doc == "build" { "builder" } else { "tester" };
         let mut d = f.work(unit, doc, id).await;
-        let new = if doc == "build" {
-            input
-        } else {
-            "20261218-180006-123456"
-        };
+        let new = if doc == "build" { input } else { run };
         to_mac(&mut d, new);
         for key in ["version", "head", "base_sha"] {
             if d.get(key).is_some() {
@@ -455,6 +449,13 @@ async fn mac_package(f: &Fleet, version: &str) {
         }
         f.result(d).await;
     }
+}
+
+// A Mac package of MAIN that holds builder at `version`. All landing events
+// of builder have expired, and the set knows none of their places.
+async fn mac_package(f: &Fleet, version: &str) {
+    let input = "20261218-180005-123456";
+    mac_input(f, version, input, "20261218-180006-123456").await;
     let mut package = f.work("builder", "build", PACKAGE).await;
     to_mac(&mut package, MAC_PACKAGE);
     package["packed"] = json!([{
@@ -566,4 +567,122 @@ async fn a_package_for_no_host_does_not_stop_an_override() {
         assert_eq!(op, Some(PACKAGE), "{:?}", p.blocked);
         running.stop().await.unwrap();
     }
+}
+
+// The release also runs on a Mac, and nothing but its proof holds it.
+async fn release_on_a_mac(f: &Fleet) {
+    let text = format!("name = 'release'\njob = 'demo'\nplatforms = ['linux-x86_64', '{MAC}']\n");
+    std::fs::write(f.dir.path().join(MAIN).join("release/unit.toml"), text).unwrap();
+    let mut mac = f.report().await;
+    mac["platform"] = json!(MAC);
+    let units = mac["units"].as_object_mut().unwrap();
+    units.retain(|unit, _| unit == "release");
+    let h = f.hub("deploy");
+    h.doc_create("doc.deploy.host.mac", mac).await.unwrap();
+    f.pin(&["builder", "deploy"]).await;
+}
+
+// The same package, made without a step.
+fn marked_package(mut package: Value, id: &str) -> Value {
+    to_mac(&mut package, id);
+    package["steps"][1] = json!({"name":"clippy","status":"skipped",
+        "reason":"left out by the override (without)"});
+    package["without"] = json!("clippy");
+    package
+}
+
+/// The Mac package failed, and builder made one without a step. It is named only where it
+/// holds the versions of the Linux package, also behind newer ones that do not.
+#[tokio::test(start_paused = true)]
+async fn deploy_status_names_only_packages_from_one_tree() {
+    const FAILED: &str = "20261218-180008-123456";
+    const MARKED: &str = "20261218-180009-123456";
+    for version in [OLD, NEXT] {
+        let (f, running) = two_platforms(version).await;
+        release_on_a_mac(&f).await;
+
+        let package = f.work("builder", "build", MAC_PACKAGE).await;
+        let mut failed = package.clone();
+        to_mac(&mut failed, FAILED);
+        failed["status"] = json!("fail");
+        failed["steps"][0]["status"] = json!("fail");
+        remove(&mut failed, "test");
+        f.result(failed).await;
+        let mut marked = marked_package(package, MARKED);
+        f.result(marked.clone()).await;
+        if version == OLD {
+            let input = "20261218-180020-123456";
+            mac_input(&f, NEXT, input, "20261218-180021-123456").await;
+            marked["packed"][0]["version"] = json!(NEXT);
+            marked["packed"][0]["build"] = json!(input);
+            for n in 0..4 {
+                to_mac(&mut marked, &format!("20261218-18001{n}-123456"));
+                f.result(marked.clone()).await;
+            }
+            f.tick().await;
+            let newest = "20261218-180013-123456";
+            let mixed = override_release(&f, &[PACKAGE, newest]).await;
+            let why = mixed.unwrap_err().to_string();
+            assert!(why.contains("cannot pack both builder"), "{why}");
+        }
+
+        let p = f.tick().await;
+        let way = &p.ways["release"];
+        let done = override_release(&f, &[PACKAGE, MARKED]).await;
+        if version == OLD {
+            let named = format!("--build {PACKAGE} --build {MARKED}");
+            assert!(way.contains(&named), "{way}");
+            done.unwrap();
+        } else {
+            let without = format!("hgl-ai build override without {FAILED} STEP --reason TEXT");
+            assert_eq!(*way, without);
+            let why = done.unwrap_err().to_string();
+            assert!(why.contains("cannot pack both builder"), "{why}");
+        }
+        running.stop().await.unwrap();
+    }
+}
+
+/// Both complete packages passed, from two trees. One without a step has the Linux versions.
+#[tokio::test(start_paused = true)]
+async fn deploy_status_names_a_marked_package_where_the_complete_ones_do_not_go_together() {
+    const MARKED: &str = "20261218-180009-123456";
+    let (f, running) = two_platforms(NEXT).await;
+    release_on_a_mac(&f).await;
+    let p = f.tick().await;
+    assert!(p.stalled["release"].contains("cannot pack both builder"));
+    assert!(!p.ways.contains_key("release"), "{:?}", p.ways);
+
+    let input = "20261218-180020-123456";
+    mac_input(&f, OLD, input, "20261218-180021-123456").await;
+    let package = f.work("builder", "build", MAC_PACKAGE).await;
+    let mut marked = marked_package(package, MARKED);
+    marked["packed"][0]["version"] = json!(OLD);
+    marked["packed"][0]["build"] = json!(input);
+    f.result(marked).await;
+    let p = f.tick().await;
+    let named = format!("--build {PACKAGE} --build {MARKED}");
+    assert!(p.ways["release"].contains(&named), "{:?}", p.ways);
+
+    // Also while the complete one is asked for again, and once builder has accepted that.
+    replace(
+        f.hub("builder"),
+        &format!("doc.builder.build.{MAC_PACKAGE}"),
+    )
+    .await;
+    let p = f.tick().await;
+    assert!(p.retries.contains_key(MAC_PACKAGE), "{:?}", p.retries);
+    assert!(p.ways["release"].contains(&named), "{:?}", p.ways);
+    let (p, asked) = tokio::join!(
+        f.tick(),
+        f.answer(
+            "builder",
+            "req.builder.again",
+            json!({"id":"20261218-191001-abcdef"})
+        )
+    );
+    assert_eq!(asked.body["id"], MAC_PACKAGE);
+    assert!(p.ways["release"].contains(&named), "{:?}", p.ways);
+    override_release(&f, &[PACKAGE, MARKED]).await.unwrap();
+    running.stop().await.unwrap();
 }

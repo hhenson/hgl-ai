@@ -385,6 +385,7 @@ impl Bound {
             // Each host's durable has its own copy of a note: this one's is
             // acknowledged here, once the turn's end is out.
             || !self.settling.is_empty()
+            || (here && !self.pending.is_empty())
             || (here && self.worker() && !drained(&self.seen))
             || (here && !self.worker() && self.seen.get("cleared_by").is_none())
             || bindings::unreleased(&self.seen).any(|b| b["host"] == host)
@@ -397,8 +398,9 @@ impl Bound {
         matches!(self.seat, Seat::Worker { .. })
     }
 
-    /// Set the seat aside after a failed step: what it took goes back to the
-    /// hub, and the next beat opens it again. A running turn goes on, and the
+    /// Set the seat aside after a failed step: the next beat opens it again. It
+    /// keeps the notes that wait, and its lock for them, as the hub can have
+    /// dropped its own copy (hgl-ai#3539). A running turn goes on, and the
     /// notes of turns that ran are held on: this host may take none again.
     async fn set_aside(&mut self, error: &anyhow::Error) {
         tracing::warn!("{} is set aside until the next beat: {error:#}", self.name);
@@ -406,13 +408,10 @@ impl Bound {
         if let Some(unread) = seat::Unread::of(error) {
             self.unread = Some(unread.clone());
         }
-        for d in self.pending.drain(..) {
-            let _ = d.nak(std::time::Duration::ZERO).await;
-        }
         self.inbox = None;
         self.aside = true;
         self.watch = None;
-        if self.running.is_none() {
+        if self.running.is_none() && self.pending.is_empty() {
             self._lock = None;
         }
         self.replays.abort_all();
@@ -452,7 +451,8 @@ impl Bound {
                             self.settling.remove(i);
                             continue;
                         }
-                        None if self.serves(bus.host()?) => {
+                        // Also while the seat is set aside: it keeps what it took.
+                        None if self.worker() && self.here(bus.host()?) => {
                             if !self.known.stays(msg) {
                                 completion::taken(bus, &self.name, msg).await?;
                             }
@@ -460,7 +460,7 @@ impl Bound {
                             held::queue(&mut self.pending, d);
                             continue;
                         }
-                        // The inbox gives it again once it is open here.
+                        // Another host's now, whose own inbox gives it.
                         None => {
                             d.nak(std::time::Duration::ZERO).await?;
                             self.settling.remove(i);
@@ -550,9 +550,13 @@ impl Bound {
         }
         let file = seat::file(&self.name);
         let path = opts.data_dir.join("seats").join(format!("{file}.lock"));
-        let Some(lock) = FileLock::try_exclusive(&path)? else {
+        // A seat that was set aside with notes has it still.
+        if self._lock.is_none() {
+            self._lock = FileLock::try_exclusive(&path)?;
+        }
+        if self._lock.is_none() {
             return Ok(());
-        };
+        }
         if self.seen.get("turn").is_some() {
             self.activity.turn_ended(bus.hub.clock().now());
         }
@@ -562,12 +566,25 @@ impl Bound {
         // notes again, and each one's document says whether it is over.
         let durable = format!("seat-{:x}", Sha256::digest(&self.name));
         let inbox = bus.hub.note_inbox(&durable, &self.seat).await?;
-        self.owed = held::Owed::open(&inbox, bus.hub.clock().now());
+        let now = bus.hub.clock().now();
+        let mut owed = held::Owed::open(&inbox, now);
+        // The inbox counts what was kept here while the seat was set aside, and does
+        // not give it again. One that the hub has dropped is not in that count: taken
+        // for one, it would hide another that is still to come.
+        let settling = self.settling.iter().map(|(_, d)| d);
+        for d in self.pending.iter().chain(settling) {
+            if !owed.out(now) {
+                break;
+            }
+            if let Some(seq) = self.known.stored(bus, d).await? {
+                owed.here(seq);
+            }
+        }
+        self.owed = owed;
         if std::mem::take(&mut self.aside) {
             self.owed.resumed(bus.hub.clock().now());
         }
         self.inbox = Some(inbox.deliveries);
-        self._lock = Some(lock);
         self.quiet = 0;
         self.resume(bus).await
     }
@@ -612,14 +629,13 @@ impl Bound {
     /// The next host's bridge reads the same notes. Give it at once what this
     /// one took and did not start.
     async fn leave(&mut self) -> Result<()> {
-        if self.inbox.is_some() {
-            for d in self.pending.drain(..) {
-                d.nak(std::time::Duration::ZERO).await?;
-            }
-            self.inbox = None;
-            if self.running.is_none() {
-                self._lock = None;
-            }
+        for d in self.pending.drain(..) {
+            d.nak(std::time::Duration::ZERO).await?;
+        }
+        if self.running.is_none() {
+            self._lock = None;
+        }
+        if self.inbox.take().is_some() {
             self.replays.abort_all();
             self.said = Value::Null;
         }
@@ -631,11 +647,27 @@ impl Bound {
             return Ok(());
         }
         self.look(bus).await?;
-        if !self.serves(bus.host()?) {
+        let host = bus.host()?;
+        if !self.here(host) {
             return self.leave().await;
+        }
+        if !self.serves(host) {
+            return Ok(());
         }
         let running = self.running.as_ref().map(|r| r.id.as_str());
         requests::resume(bus, &self.name, &self.doc, running, &mut self.replays).await
+    }
+
+    /// Read the documents of the notes that wait again, and settle those that
+    /// have their end elsewhere.
+    async fn look_at_notes(&mut self, bus: &Bus) -> Result<()> {
+        let running = self.running.as_ref().and_then(|r| r.delivery.as_ref());
+        let held = self.settling.iter().map(|(_, d)| d).chain(running);
+        let look = self.known.look(bus, &self.name, &mut self.pending, held);
+        for d in look.await? {
+            d.ack().await?;
+        }
+        Ok(())
     }
 
     async fn beat(&mut self, bus: &Bus, tuning: &Tuning) -> Result<()> {
@@ -647,16 +679,13 @@ impl Bound {
         {
             d.in_progress().await?;
         }
-        let running = self.running.as_ref().and_then(|r| r.delivery.as_ref());
-        let held = self.settling.iter().map(|(_, d)| d).chain(running);
-        let look = self.known.look(bus, &self.name, &mut self.pending, held);
-        for d in look.await? {
-            d.ack().await?;
-        }
+        let looked = self.look_at_notes(bus).await;
         self.chore.rested();
+        // The end of a turn waits for no document of another note.
         if self.done.is_some() {
             self.end(bus).await?;
         }
+        looked?;
         if self.serves(bus.host()?) {
             self.activity.serving(bus.hub.clock().now());
             self.unchanged += 1;
@@ -735,10 +764,6 @@ impl Bound {
         self.ack_settled(bus).await
     }
 
-    pub fn trim(&mut self, window: u32) {
-        held::trim(&mut self.pending, window);
-    }
-
     /// Close the inbox for a stop, and give every delivery that is held.
     pub fn give_up(&mut self) -> Vec<Delivery> {
         self.inbox = None;
@@ -806,8 +831,8 @@ impl Bound {
         self.look(bus).await
     }
 
-    /// Whether a note for the worker waits here, or may: a closed inbox gave
-    /// its notes back, one just opened has not had them all again, and a held
+    /// Whether a note for the worker waits here, or may: a closed inbox gives
+    /// none that came since, one just opened has not had them all again, and a held
     /// one is not read yet.
     fn notes_wait(&self, now: Time) -> bool {
         self.inbox.is_none()
@@ -846,7 +871,7 @@ impl Bound {
         if let Err(error) = self.ack_settled(bus).await {
             tracing::warn!("ack of a finished note: {error}");
         }
-        if self.inbox.is_none() {
+        if self.inbox.is_none() && self.pending.is_empty() {
             self._lock = None;
         }
         self.resume(bus).await
@@ -1048,11 +1073,7 @@ impl Bound {
                 i += 1;
                 continue;
             }
-            let Some(whole) = held::whole(bus, msg).await? else {
-                tracing::warn!("a note of {} is gone from the hub", self.name);
-                self.pending.remove(i).unwrap().term().await?;
-                continue;
-            };
+            let whole = msg.clone();
             let (msg, delivered) = (&whole, d.delivered);
             let order = work::Order {
                 cfg: &cfg,
