@@ -306,6 +306,11 @@ A build of main may install a missing SDK. So may a gate or Ready build of the u
 from main. The tag is that of the job's compiler. Without an activated recipe, and for
 any other build, a missing SDK ends the build as not run.
 
+An install writes the path and size of each of its files to `.hgl-ai-files` in the SDK.
+The builder compares them at its start and when a build selects the SDK, not at each
+heartbeat. It no longer offers a damaged SDK: a lane that can install it does so again.
+An SDK without the list is served unchecked.
+
 cap grants no home, and Git stops at an account configuration it cannot read.
 Git that the builder runs gets a private copy of the system's and the
 account's configuration, with the includes that hold for the command's
@@ -648,6 +653,10 @@ have none, and the builder does not add it to them.
 Rust steps have no compiler cache. The builder ignores a former `sccache`
 setting and passes no `RUSTC_WRAPPER` or `SCCACHE_*` of its own environment to
 a step.
+
+A C++ step can opt into ccache. Each call is keyed on its preprocessed source, so a hit
+still runs the preprocessor. A build never waits for a lock of the store of seeds: while
+another build has it, this one goes on without a seed, or keeps no candidate.
 
 Operator rule (#3101, #3894): on a builder host, or anywhere its steps can
 reach, run no server that starts programs for a client it does not
