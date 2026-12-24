@@ -186,8 +186,8 @@ Agreed by the owner:
     the owner is needed for each use. The console and
     Slack do not send one. The root-owned landing settings stay out of reach, and so does
     all that needs the owner's sudo.
-12. **A way out can also set aside the proof before a roll,** and at the owner's tag the
-    proof before a release. So reading 3 holds for what the rules move, and
+12. **A way out can also set aside the proof before a roll,** and, with the owner's yes,
+    the proof before a release. So reading 3 holds for what the rules move, and
     `hgl-ai deploy override roll` is its stated exception, a second step with its own
     record. The owner agreed the exception with this reading.
 
