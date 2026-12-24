@@ -76,6 +76,11 @@
       "$ref": "../bridge/seat-parts.v1.schema.json",
       "properties": {"kind": {"enum": ["worker", "topic"]}, "issue": {"maximum": 18446744073709551615}}
     },
+    "retry_of": {
+      "description": "Added (hgl-ai#2887): the run that this one retries directly. Absent where this run retries none.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
     "replaces": {
       "description": "Added (card, `fresh`): the run whose work this replaces.",
       "type": "string",
