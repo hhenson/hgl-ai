@@ -1,5 +1,6 @@
 //! `rebuild` of a thread or a timeline. It restores all the parts, and each case
 //! compares them with a fresh fold of the same events.
+//! At the end, `rebuild` and a start where a fault left a document or a record.
 use super::*;
 use hgl_ai_kit::{Hub, WayOutcome, hub::nats::MAX_MESSAGE_BYTES};
 
@@ -343,4 +344,671 @@ async fn a_key_of_a_part_or_with_no_event_is_refused() {
     old["env"]["v"] = json!(1);
     let refused = ask(&p, &c, &old).await;
     assert_eq!(refused, WayOutcome::Refused("invalid rebuild".into()));
+}
+
+fn labelled(issue: u64) -> Value {
+    let mut v = example("evt.forge.issue.v1", "labelled");
+    v["body"]["number"] = json!(issue);
+    v
+}
+
+/// A row that names an event which state never had.
+async fn misplace(c: &Ctx, key: &str) -> Value {
+    let good = c.hub.doc_get(key).await.unwrap().unwrap().value;
+    let mut bad = good.clone();
+    bad["folded"]["place"] = json!(900);
+    bad["priority"] = json!("of a fault");
+    put(c, key, bad).await;
+    good
+}
+
+#[tokio::test]
+async fn a_row_that_names_an_unknown_later_event_stops_no_rebuild_start_or_event() {
+    let key = "doc.state.task.hgl-ai.2399";
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, labelled(2399), 1).await;
+
+    let good = misplace(&c, key).await;
+    let change = rebuild(&p, &c, key, "misplaced").await;
+    assert_eq!(change.before.unwrap()["folded"]["place"], 900);
+    assert_eq!(parts(&c, key).await[key], good);
+
+    misplace(&c, key).await;
+    let service = hgl_ai_state::start(c.hub.clone()).await.unwrap();
+    service.stop().await.unwrap();
+    assert_eq!(parts(&c, key).await[key], good);
+
+    let p = Projector::default();
+    apply(&p, &c, labelled(2400), 2).await;
+    misplace(&c, key).await;
+    apply(&p, &c, labelled(2399), 3).await;
+    let row = &parts(&c, key).await[key];
+    assert_eq!(row["folded"]["place"], 3);
+    assert_ne!(row["priority"], "of a fault");
+}
+
+#[tokio::test]
+async fn a_row_with_no_event_is_withdrawn_by_a_rebuild_and_can_come_back() {
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, labelled(2399), 1).await;
+    let stray = "doc.state.task.hgl-ai.77";
+    let mut row = get(&c, "task.hgl-ai.2399").await;
+    row["issue"] = json!(77);
+    row["folded"] = json!({"id":"gone","place":900});
+    c.hub.doc_create(stray, row.clone()).await.unwrap();
+    let listed = async || {
+        let shown = command::run(c.hub.as_ref(), &args(&["status"]))
+            .await
+            .unwrap();
+        let tasks = shown.value["tasks"].as_array().unwrap().clone();
+        tasks.iter().any(|t| t["issue"] == 77)
+    };
+    assert!(listed().await);
+
+    let change = rebuild(&p, &c, stray, "stray").await;
+    assert_eq!(change.before, Some(row));
+    assert!(!listed().await);
+    let left = parts(&c, stray).await[stray].clone();
+    assert_eq!(left["withdrawn"], true);
+    assert_eq!(left["folded"], json!({"id":"event-1","place":1}));
+    assert_eq!(rebuild(&p, &c, stray, "stray").await.after, Some(left));
+
+    apply(&p, &c, labelled(77), 2).await;
+    assert!(listed().await);
+}
+
+#[tokio::test]
+async fn a_thread_with_no_event_is_withdrawn_with_all_its_parts() {
+    let (_, c) = context();
+    let p = Projector::default();
+    for (seq, v) in numbered((1..=5).map(comment)) {
+        apply(&p, &c, v, seq).await;
+    }
+    let good = parts(&c, THREAD).await;
+    let stray = "doc.state.thread.demo.99";
+    for (name, value) in &good {
+        let mut value = value.clone();
+        value["issue"] = json!(99);
+        value["folded"] = json!({"id":"gone","place":900});
+        let name = name.replacen(THREAD, stray, 1);
+        c.hub.doc_create(&name, value).await.unwrap();
+    }
+    let change = rebuild(&p, &c, stray, "stray").await;
+    assert!(change.revision.is_some());
+    let left = parts(&c, stray).await;
+    assert_eq!(left.len(), good.len());
+    assert!(left.values().all(|v| v["withdrawn"] == true));
+    assert!(parts(&c, THREAD).await == good);
+    assert_eq!(rebuild(&p, &c, stray, "stray").await, change);
+    let refused = ask(&p, &c, &request(stray, "again")).await;
+    assert_eq!(
+        refused,
+        WayOutcome::Refused("no events for that key".into())
+    );
+}
+
+/// A row of a task that no event gives.
+async fn stray_task(c: &Ctx) -> (&'static str, Value) {
+    let row = json!({"repo":"hgl-ai","issue":77,"state":{"name":"QUEUED"},
+        "folded":{"id":"gone","place":900}});
+    let key = "doc.state.task.hgl-ai.77";
+    c.hub.doc_create(key, row.clone()).await.unwrap();
+    (key, row)
+}
+
+/// Take the document away, or leave `left` of it.
+async fn damage(c: &Ctx, name: &str, left: Option<&Value>) {
+    match left {
+        Some(left) => put(c, name, left.clone()).await,
+        None => lose(c, name).await,
+    }
+}
+
+/// What a fault can leave of a record of `key`: nothing, no record, one with no
+/// change, one of another change, and one that does not fit its digest.
+fn left_of_journal(key: &str) -> [Option<Value>; 5] {
+    let other = json!({"before":1,"after":2,"revision":3});
+    [
+        None,
+        Some(json!({})),
+        Some(json!({"key":key,"change":{}})),
+        Some(json!({"key":key,"change":other})),
+        Some(json!({"key":key,"change":other,"sum":"0"})),
+    ]
+}
+
+#[tokio::test]
+async fn a_rebuild_whose_journal_is_lost_or_damaged_keeps_its_one_answer() {
+    let journal = "doc.state.rebuild.once";
+    let folded = "doc.state.task.hgl-ai.2399";
+    let stray = "doc.state.task.hgl-ai.77";
+    for key in [folded, stray] {
+        for left in left_of_journal(key) {
+            // As after a stop between the target's write and the result's, and
+            // as after one before the kit's record, once another event came.
+            for then in ["asked again", "an event", "a start", "after an event"] {
+                let at = format!("{key} {left:?} {then}");
+                let (_, c) = context();
+                let p = Projector::default();
+                apply(&p, &c, labelled(2399), 1).await;
+                if key == stray {
+                    stray_task(&c).await;
+                } else {
+                    put(&c, key, json!({"damaged":true})).await;
+                }
+                let change = rebuild(&p, &c, key, "once").await;
+                let written = parts(&c, key).await;
+                if then == "after an event" {
+                    apply(&Projector::default(), &c, labelled(2400), 2).await;
+                }
+                damage(&c, journal, left.as_ref()).await;
+                if then == "an event" {
+                    apply(&Projector::default(), &c, labelled(2400), 2).await;
+                } else if then == "a start" {
+                    let service = hgl_ai_state::start(c.hub.clone()).await.unwrap();
+                    service.stop().await.unwrap();
+                }
+                let again = rebuild(&Projector::default(), &c, key, "once").await;
+                assert_eq!(again, change, "{at}");
+                assert_eq!(parts(&c, key).await, written, "{at}");
+
+                // It does not act twice.
+                put(&c, key, json!({"damaged":"later"})).await;
+                let again = rebuild(&Projector::default(), &c, key, "once").await;
+                assert_eq!(again, change, "{at}");
+                assert_eq!(parts(&c, key).await[key]["damaged"], "later", "{at}");
+            }
+        }
+    }
+}
+
+/// A thread of three parts that no event gives.
+async fn stray_thread(c: &Ctx) -> &'static str {
+    let key = "doc.state.thread.demo.99";
+    for n in 1..=3 {
+        let name = if n == 1 {
+            key.to_owned()
+        } else {
+            format!("{key}.{n}")
+        };
+        let part = json!({"repo":"demo","issue":99,"part":n,"folded":{"id":"gone","place":900}});
+        c.hub.doc_create(&name, part).await.unwrap();
+    }
+    key
+}
+
+#[tokio::test]
+async fn a_rebuild_in_parts_whose_journal_is_lost_or_damaged_keeps_its_one_answer() {
+    let journal = "doc.state.rebuild.once";
+    for left in left_of_journal("doc.state.thread.demo.99") {
+        for running in [false, true] {
+            let (bus, c) = context();
+            let p = Projector::default();
+            apply(&p, &c, labelled(2399), 1).await;
+            let key = stray_thread(&c).await;
+            let change = if running {
+                let wrote = bus.gate(&format!("wrote:{key}.3"));
+                let (change, ()) = tokio::join!(rebuild(&p, &c, key, "once"), async {
+                    wrote.reached().await;
+                    damage(&c, journal, left.as_ref()).await;
+                    wrote.open();
+                });
+                change
+            } else {
+                let change = rebuild(&p, &c, key, "once").await;
+                damage(&c, journal, left.as_ref()).await;
+                change
+            };
+            let before = change.before.clone().unwrap();
+            let before = before.as_array().unwrap();
+            assert_eq!(before.len(), 3);
+            assert!(before.iter().all(|part| part["withdrawn"] == false));
+            put(&c, key, json!({"damaged":"later"})).await;
+            let again = rebuild(&Projector::default(), &c, key, "once").await;
+            assert_eq!(again, change, "{left:?} {running}");
+            assert_eq!(parts(&c, key).await[key]["damaged"], "later");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_rebuild_does_not_take_an_unfinished_journal_for_its_answer() {
+    let (bus, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, labelled(2399), 1).await;
+    let (key, row) = stray_task(&c).await;
+    let event = msg(labelled(2400), 2);
+    let other = Projector::default();
+    let wrote = bus.gate(&format!("wrote:{key}"));
+    let (answered, answer) = tokio::sync::oneshot::channel();
+    let (change, early) = tokio::join!(
+        async {
+            let change = rebuild(&p, &c, key, "once").await;
+            answered.send(()).unwrap();
+            change
+        },
+        async {
+            wrote.reached().await;
+            lose(&c, "doc.state.rebuild.once").await;
+            // The other has written the journal again, and not finished it.
+            let finishing = bus.gate(&format!("put:{key}"));
+            let (early, ()) = tokio::join!(other.handle(&c, &event), async {
+                finishing.reached().await;
+                wrote.open();
+                answer.await.unwrap();
+                finishing.open();
+            });
+            early
+        }
+    );
+    assert_eq!(change.before, Some(row));
+    assert_eq!(change.after.as_ref(), parts(&c, key).await.get(key));
+    // The rebuild took the writer over meanwhile, so the event comes again.
+    assert!(matches!(early, Handled::Stuck(_)));
+    assert_eq!(other.handle(&c, &event).await, Handled::Done);
+    assert_eq!(rebuild(&other, &c, key, "once").await, change);
+}
+
+#[tokio::test]
+async fn a_record_of_parts_that_is_too_large_says_whether_a_shorter_reason_helps() {
+    use hgl_ai_kit::hub::nats::MAX_DOC_BYTES;
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, labelled(2399), 1).await;
+    let key = stray_thread(&c).await;
+    let mut long = request(key, "long");
+    long["body"]["reason"] = json!("x".repeat(MAX_DOC_BYTES));
+    let WayOutcome::Refused(why) = ask(&p, &c, &long).await else {
+        panic!("the record cannot hold the reason")
+    };
+    assert!(why.contains("shorter reason"), "{why}");
+    for n in 4..=6_000 {
+        let part = json!({"repo":"demo","issue":99,"part":n,"folded":{"id":"gone","place":900}});
+        let name = format!("{key}.{n}");
+        c.hub.doc_create(&name, part).await.unwrap();
+    }
+    let WayOutcome::Refused(why) = ask(&p, &c, &request(key, "many")).await else {
+        panic!("the record cannot list the parts")
+    };
+    assert!(why.contains("no event gives this document"), "{why}");
+    assert!(!why.contains("shorter reason"), "{why}");
+}
+
+#[tokio::test]
+async fn a_journal_lost_or_damaged_under_a_running_rebuild_is_written_again() {
+    for left in left_of_journal("doc.state.task.hgl-ai.77") {
+        let (bus, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, labelled(2399), 1).await;
+        let (key, row) = stray_task(&c).await;
+        let wrote = bus.gate(&format!("wrote:{key}"));
+        let (change, ()) = tokio::join!(rebuild(&p, &c, key, "once"), async {
+            wrote.reached().await;
+            damage(&c, "doc.state.rebuild.once", left.as_ref()).await;
+            wrote.open();
+        });
+        assert_eq!(change.before, Some(row), "{left:?}");
+        assert_eq!(change.after.as_ref(), parts(&c, key).await.get(key));
+        let written = c.hub.doc_get(key).await.unwrap().unwrap();
+        assert_eq!(change.revision, Some(written.revision.0));
+    }
+}
+
+#[tokio::test]
+async fn a_damaged_copy_never_replaces_an_intact_journal() {
+    let copy = "doc.state.rebuild-copy.once";
+    let task = "doc.state.task.hgl-ai.77";
+    let thread = "doc.state.thread.demo.99";
+    for key in [task, thread] {
+        for left in left_of_journal(key) {
+            for takeover in [false, true] {
+                let (_, c) = context();
+                let p = Projector::default();
+                apply(&p, &c, labelled(2399), 1).await;
+                stray_task(&c).await;
+                stray_thread(&c).await;
+                let change = rebuild(&p, &c, key, "once").await;
+                if takeover {
+                    apply(&Projector::default(), &c, labelled(2400), 2).await;
+                }
+                damage(&c, copy, left.as_ref()).await;
+                let again = rebuild(&Projector::default(), &c, key, "once").await;
+                assert_eq!(again, change, "{key} {left:?}");
+                // It is mended, so it stands in for the journal again.
+                lose(&c, "doc.state.rebuild.once").await;
+                put(&c, key, json!({"damaged":"later"})).await;
+                let again = rebuild(&Projector::default(), &c, key, "once").await;
+                assert_eq!(again, change, "{key} {left:?}");
+                assert_eq!(parts(&c, key).await[key]["damaged"], "later");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_intact_record_of_another_request_is_never_the_answer() {
+    let task = "doc.state.task.hgl-ai.2399";
+    let thread = "doc.state.thread.demo.99";
+    for key in [task, thread] {
+        for takeover in [false, true] {
+            for record in ["rebuild", "rebuild-copy"] {
+                let (_, c) = context();
+                let p = Projector::default();
+                apply(&p, &c, labelled(2399), 1).await;
+                stray_thread(&c).await;
+                put(&c, key, json!({"damaged":1})).await;
+                let other = rebuild(&p, &c, key, "other").await;
+                put(&c, key, json!({"damaged":"again"})).await;
+                let change = rebuild(&p, &c, key, "once").await;
+                assert_ne!(other.before, change.before);
+                if takeover {
+                    apply(&Projector::default(), &c, labelled(2400), 2).await;
+                }
+                let misplaced = get(&c, &format!("{record}.other")).await;
+                put(&c, &format!("doc.state.{record}.once"), misplaced).await;
+                put(&c, key, json!({"damaged":"later"})).await;
+                // The second finds the record that the first has mended.
+                for _ in 0..2 {
+                    let again = rebuild(&Projector::default(), &c, key, "once").await;
+                    assert_eq!(again, change, "{key} {record} {takeover}");
+                }
+                assert_eq!(parts(&c, key).await[key]["damaged"], "later");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_result_of_another_key_in_the_copys_place_does_not_hold_a_rebuild_in_parts() {
+    let (bus, c) = context();
+    let (first, second) = (Projector::default(), Projector::default());
+    apply(&first, &c, labelled(2399), 1).await;
+    let (task, _) = stray_task(&c).await;
+    let key = stray_thread(&c).await;
+    rebuild(&first, &c, task, "other").await;
+    let foreign = get(&c, "rebuild-copy.other").await;
+    let wrote = bus.gate(&format!("wrote:{key}.3"));
+    let (change, late) = tokio::join!(rebuild(&first, &c, key, "once"), async {
+        wrote.reached().await;
+        put(&c, "doc.state.rebuild-copy.once", foreign).await;
+        // It finds the unfinished journal, and finishes.
+        let late = rebuild(&second, &c, key, "once").await;
+        wrote.open();
+        late
+    });
+    assert_eq!(late, change);
+    assert_eq!(get(&c, "rebuild-copy.once").await["change"], json!(change));
+    assert!(
+        parts(&c, key)
+            .await
+            .values()
+            .all(|v| v["withdrawn"] == true)
+    );
+}
+
+#[tokio::test]
+async fn a_late_attempt_in_parts_leaves_the_copy_of_the_result() {
+    let (bus, c) = context();
+    let (first, second) = (Projector::default(), Projector::default());
+    apply(&first, &c, labelled(2399), 1).await;
+    let key = stray_thread(&c).await;
+    let copy = "doc.state.rebuild-copy.once";
+    let wrote = bus.gate(&format!("wrote:{key}.3"));
+    let (answered, answer) = tokio::sync::oneshot::channel();
+    let (change, late) = tokio::join!(
+        async {
+            let change = rebuild(&first, &c, key, "once").await;
+            answered.send(()).unwrap();
+            change
+        },
+        async {
+            wrote.reached().await;
+            // The second has read the unfinished journal.
+            let reading = bus.gate(&format!("get:{copy}"));
+            let (late, ()) = tokio::join!(rebuild(&second, &c, key, "once"), async {
+                reading.reached().await;
+                wrote.open();
+                answer.await.unwrap();
+                reading.open();
+            });
+            late
+        }
+    );
+    assert_eq!(late, change);
+    assert_eq!(get(&c, "rebuild-copy.once").await["change"], json!(change));
+    lose(&c, "doc.state.rebuild.once").await;
+    put(&c, key, json!({"damaged":"later"})).await;
+    assert_eq!(rebuild(&second, &c, key, "once").await, change);
+    assert_eq!(parts(&c, key).await[key]["damaged"], "later");
+}
+
+#[tokio::test]
+async fn an_answer_in_parts_waits_for_its_copy() {
+    let (bus, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, labelled(2399), 1).await;
+    let key = stray_thread(&c).await;
+    // The first write is of the start, the second of the result.
+    bus.cut("doc.state.rebuild-copy.once", 1);
+    let change = rebuild(&p, &c, key, "once").await;
+    assert_eq!(get(&c, "rebuild-copy.once").await["change"], json!(change));
+    apply(&p, &c, labelled(2400), 2).await;
+    lose(&c, "doc.state.rebuild.once").await;
+    put(&c, key, json!({"damaged":"later"})).await;
+    assert_eq!(rebuild(&p, &c, key, "once").await, change);
+    assert_eq!(parts(&c, key).await[key]["damaged"], "later");
+}
+
+#[tokio::test]
+async fn an_answer_that_changed_nothing_also_outlives_its_journal() {
+    let journal = "doc.state.rebuild.once";
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, labelled(2399), 1).await;
+    let key = "doc.state.task.hgl-ai.2399";
+    let change = rebuild(&p, &c, key, "once").await;
+    assert_eq!(change.before, change.after);
+    lose(&c, journal).await;
+    put(&c, key, json!({"damaged":"later"})).await;
+    assert_eq!(rebuild(&p, &c, key, "once").await, change);
+    assert_eq!(parts(&c, key).await[key]["damaged"], "later");
+
+    // Refused, and then its events come.
+    for (key, event) in [
+        ("doc.state.task.hgl-ai.77", labelled(77)),
+        (THREAD, comment(1)),
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, labelled(2399), 1).await;
+        let refused = ask(&p, &c, &request(key, "once")).await;
+        let none = WayOutcome::Refused("no events for that key".into());
+        assert_eq!(refused, none, "{key}");
+        lose(&c, journal).await;
+        apply(&p, &c, event, 2).await;
+        put(&c, key, json!({"damaged":"later"})).await;
+        assert_eq!(ask(&p, &c, &request(key, "once")).await, none, "{key}");
+        assert_eq!(parts(&c, key).await[key]["damaged"], "later");
+    }
+}
+
+#[tokio::test]
+async fn a_lost_journal_with_no_copy_stops_nothing_and_spends_its_request() {
+    let key = "doc.state.task.hgl-ai.2399";
+    for unreadable in [false, true] {
+        let (_, c) = context();
+        apply(&Projector::default(), &c, labelled(2399), 1).await;
+        let good = parts(&c, key).await;
+        if unreadable {
+            let journal = "doc.state.rebuild.lost";
+            c.hub.doc_create(journal, json!({})).await.unwrap();
+        }
+        // As a build before the copy wrote it.
+        let named = json!({"rebuild":"lost","reject":false});
+        put(&c, "doc.state.event.writer", named).await;
+        put(&c, key, json!({"damaged":true})).await;
+        let service = hgl_ai_state::start(c.hub.clone()).await.unwrap();
+        service.stop().await.unwrap();
+        assert_eq!(parts(&c, key).await, good);
+
+        put(&c, key, json!({"damaged":true})).await;
+        let p = Projector::default();
+        let WayOutcome::Refused(why) = ask(&p, &c, &request(key, "lost")).await else {
+            panic!("a request of unknown outcome acted")
+        };
+        assert!(why.contains("is not known"), "{why}");
+        rebuild(&p, &c, key, "new").await;
+        assert_eq!(parts(&c, key).await, good);
+    }
+}
+
+#[tokio::test]
+async fn a_stray_row_is_withdrawn_also_with_an_empty_index() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let (key, row) = stray_task(&c).await;
+    let change = rebuild(&p, &c, key, "stray").await;
+    assert_eq!(change.before, Some(row.clone()));
+    let left = &parts(&c, key).await[key];
+    assert_eq!(left["withdrawn"], true);
+    assert_eq!(left["folded"], row["folded"]);
+    // The thread's parts go the same way.
+    let thread = "doc.state.thread.demo.99";
+    let part = json!({"repo":"demo","issue":99,"folded":row["folded"]});
+    c.hub.doc_create(thread, part).await.unwrap();
+    rebuild(&p, &c, thread, "stray-thread").await;
+    assert_eq!(parts(&c, thread).await[thread]["withdrawn"], true);
+
+    // One that names no event waits for the first that state folds.
+    let bare = "doc.state.task.hgl-ai.78";
+    let row = json!({"repo":"hgl-ai","issue":78});
+    c.hub.doc_create(bare, row).await.unwrap();
+    let WayOutcome::Refused(why) = ask(&p, &c, &request(bare, "early")).await else {
+        panic!("no event to name")
+    };
+    assert!(why.contains("folded no event yet"), "{why}");
+    apply(&p, &c, labelled(77), 1).await;
+    let back = &parts(&c, key).await[key];
+    assert_eq!(back["folded"]["place"], 1);
+    assert!(back.get("withdrawn").is_none());
+    rebuild(&p, &c, bare, "later").await;
+    assert_eq!(parts(&c, bare).await[bare]["withdrawn"], true);
+}
+
+#[tokio::test]
+async fn a_stray_row_too_large_for_the_record_is_not_said_to_mend_itself() {
+    use hgl_ai_kit::hub::nats::MAX_DOC_BYTES;
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, labelled(2399), 1).await;
+    let (key, mut row) = stray_task(&c).await;
+    row["pad"] = json!("");
+    let room = MAX_DOC_BYTES - serde_json::to_vec(&row).unwrap().len();
+    row["pad"] = json!("x".repeat(room - 32));
+    put(&c, key, row.clone()).await;
+    let WayOutcome::Refused(why) = ask(&p, &c, &request(key, "large")).await else {
+        panic!("the record cannot hold it")
+    };
+    assert!(why.contains("no event gives this document"), "{why}");
+    apply(&p, &c, labelled(2400), 2).await;
+    assert!(parts(&c, key).await[key] == row);
+}
+
+#[tokio::test]
+async fn a_reader_of_a_missing_part_names_the_rebuild_that_restores_it() {
+    let (_, c) = context();
+    let p = Projector::default();
+    for (seq, v) in numbered((1..=3).map(dropped_note)) {
+        apply(&p, &c, v, seq).await;
+    }
+    let good = parts(&c, TIMELINE).await;
+    let second = format!("{TIMELINE}.2");
+    let status = args(&["status", "demo#20"]);
+    let get_second = args(&["state", "get", &second]);
+    let whole = command::run(c.hub.as_ref(), &status).await.unwrap().value;
+    for (n, lost) in [second.as_str(), TIMELINE].into_iter().enumerate() {
+        lose(&c, lost).await;
+        for line in [&status, &get_second] {
+            let why = command::run(c.hub.as_ref(), line).await.unwrap_err();
+            let way = "`hgl-ai state override rebuild timeline.demo.20 ";
+            assert!(why.to_string().contains(way), "{line:?}: {why}");
+        }
+        rebuild(&p, &c, TIMELINE, &format!("part-{n}")).await;
+        assert!(parts(&c, TIMELINE).await == good);
+        let shown = command::run(c.hub.as_ref(), &status).await.unwrap();
+        assert!(shown.value == whole);
+    }
+
+    // A first part that is withdrawn while a later one is not.
+    let mut gone = good[TIMELINE].clone();
+    gone["withdrawn"] = json!(true);
+    put(&c, TIMELINE, gone.clone()).await;
+    for line in [&status, &get_second] {
+        let why = command::run(c.hub.as_ref(), line).await.unwrap_err();
+        let way = "`hgl-ai state override rebuild timeline.demo.20 ";
+        assert!(why.to_string().contains(way), "{line:?}: {why}");
+    }
+    rebuild(&p, &c, TIMELINE, "withdrawn-first").await;
+    assert!(parts(&c, TIMELINE).await == good);
+    for name in good.keys() {
+        put(&c, name, gone.clone()).await;
+    }
+    let why = command::run(c.hub.as_ref(), &status).await.unwrap_err();
+    assert_eq!(why.to_string(), "no such document");
+}
+
+#[tokio::test]
+async fn an_unskip_that_fails_asks_for_a_new_one_which_is_then_done() {
+    let (bus, c) = context();
+    bus.only("req.*.override", &["operator"]);
+    let mut service = hgl_ai_state::start(c.hub.clone()).await.unwrap();
+    let operator = bus.connect("operator");
+    let key = "doc.state.task.hgl-ai.2399";
+    let mut event = labelled(2399);
+    event["env"]["id"] = json!("held");
+    bus.cut(key, 0);
+    let place = bus.inject("evt.forge.issue", serde_json::to_vec(&event).unwrap());
+    let held = service.wait(|s| s.stuck.is_some()).await;
+    let why = held.stuck.clone().unwrap().1;
+    assert!(why.contains("override skip held "), "{why}");
+    let line = |way| args(&["state", "override", way, "held", "--reason", "x"]);
+    // State folds the record of each way, and refuses an unskip meanwhile.
+    let records = |s: &hgl_ai_kit::service::Status, n: usize| {
+        let later = s.handled.iter().filter(|(p, _, _)| p.seq > place.seq);
+        later.count() >= n
+    };
+    command::run(&operator, &line("skip")).await.unwrap();
+    service.wait(|s| records(s, 1)).await;
+
+    bus.cut(key, 0);
+    let why = command::run(&operator, &line("unskip")).await.unwrap_err();
+    let why = why.to_string();
+    assert!(why.contains("`hgl-ai state override unskip held "), "{why}");
+    assert!(!why.contains("override skip"), "{why}");
+    service.wait(|s| records(s, 2)).await;
+    command::run(&operator, &line("unskip")).await.unwrap();
+    assert_eq!(get(&c, "task.hgl-ai.2399").await["issue"], 2399);
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_stall_names_the_command_that_gets_past_it() {
+    let (bus, c) = context();
+    let p = Projector::default();
+    bus.cut("doc.state.task.hgl-ai.2399", 0);
+    let Handled::Stuck(why) = p.handle(&c, &msg(labelled(2399), 1)).await else {
+        panic!("the write was cut")
+    };
+    assert!(
+        why.contains("`hgl-ai state override skip event-1 "),
+        "{why}"
+    );
+    for key in ["usual.hgl-ai", "day.2026-12-22"] {
+        let line = args(&["state", "override", "rebuild", key, "--reason", "x"]);
+        let why = command::run(c.hub.as_ref(), &line).await.unwrap_err();
+        let why = why.to_string();
+        assert!(why.contains("`hgl-ai state override rebuild` of"), "{why}");
+    }
 }

@@ -421,6 +421,60 @@ async fn the_pinned_policy_follows_the_file_and_no_stage_replaces_it() -> Result
     let (rows, _) = crate::doctor::run(&host).await?;
     let row = rows.iter().find(|c| c.name == "landing");
     assert_eq!(row.context("landing")?.level, Level::Ok);
+    drop(host);
+
+    // The forge adaptor gets the path from the stage alone, by its own word for it.
+    let own = service(
+        "forge",
+        &list,
+        "[program.forge.settings]\nlanding_settings='/x'\n",
+    )?;
+    let e = f.stage(&own, true).unwrap_err().to_string();
+    assert!(
+        e.contains("reserved service setting landing_settings"),
+        "{e}"
+    );
+    f.stage(&service("forge", &list, "")?, true)?;
+    let mut host = Host::open_at(f.p.home.clone(), false)?;
+    let settings = host.settings()?;
+    let row = |host: &Host| crate::doctor::policy_row(host, &settings).context("landing");
+    let named = crate::doctor::adaptor(&host)?;
+    assert_eq!(named["landing_settings"].as_str(), policy.to_str());
+    let same = row(&host)?;
+    assert_eq!(same.level, Level::Ok, "{}", same.line());
+    // One that an earlier release staged has no path. Doctor names each that differs.
+    let file = f.base.join("services/forge.toml");
+    let text = fs::read_to_string(&file)?;
+    let less: Vec<_> = text
+        .lines()
+        .filter(|l| !l.starts_with("landing_settings"))
+        .collect();
+    let named = policy.display().to_string();
+    let elsewhere = text.replace(&named, "/elsewhere/landing.toml");
+    assert_ne!(elsewhere, text);
+    let ask = Repin {
+        path: policy.clone(),
+        now: digest(new.as_bytes()),
+        known: vec![],
+        write: false,
+    };
+    host.repin(&ask)?;
+    for (left, why) in [
+        (Some(less.join("\n")), "forge: divergent policy"),
+        (Some(elsewhere), "forge: divergent policy"),
+        (None, "forge: missing service file"),
+    ] {
+        match left {
+            Some(left) => write(&file, &left)?,
+            None => fs::remove_file(&file)?,
+        }
+        let other = row(&host)?;
+        assert_eq!(other.level, Level::Fail);
+        assert!(other.detail.contains(why), "{}", other.line());
+        // New rules wait for it: the first question of `--policy` is refused.
+        let e = host.repin(&ask).unwrap_err().to_string();
+        assert!(e.contains(why) && e.contains("replace = true"), "{e}");
+    }
     Ok(())
 }
 

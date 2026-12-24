@@ -443,6 +443,8 @@ before, and so does a program that could not judge.
 - A fault is known by its repository, its step and the finding's rule, file and message, and
   not by its line, the commit, the build or the program. `doc.builder.fault.<repo>.<step>`
   holds what was told, so that holds for every build, builder and start.
+- The message is redacted and cut at 16 KiB before its key is made. So two findings with the
+  same rule and file whose messages differ only after that count as one.
 - An event names only the findings that were not told before. A fault that no build met for
   `waits.fault_known` is forgotten.
 - `main` in the event is the commit that the change starts from, and the text names it. It
@@ -457,8 +459,10 @@ before, and so does a program that could not judge.
   again keeps its id. So neither the hub nor a restart loses a fault that a build with a
   result met, while the disk of the builder stays. A build that was cut short tells
   nothing, and the next one that meets the fault does.
-- An event shows at most 256 KiB of findings, and `total` counts all of them. Where a
-  document has no room for more keys, the findings left out are told again.
+- An event shows at most 256 KiB of findings, and `total` counts all of them.
+- A document holds the keys of 20,889 findings, those met last. One left out is new to the
+  next build that meets it. So where one step finds more than that in main, each later build
+  that meets them sends one more alert, until main or the rule is mended.
 
 **Reuse:** the program is an input of the work, by its version and build, or the installed
 one by its content. A Ready pass answers a gate only while the same programs are there.
@@ -628,6 +632,11 @@ release build is of no task. A reused result is read under the ID of the task's
 own build. A `log` for a step that is not there names the steps that have one.
 `override` alone lists the ways. Each takes `--thread ID`, the thread of the owner's
 direction, and `--id ID`, to ask again under the id of a request that got no answer.
+The repeat goes where the first one went: as the kit's record of it says once a builder
+has taken it, and before that as the id says that the command makes. With an id of your
+own say it yourself: `--host HOST` or `--any-host`, as the text of the lost answer does.
+A repeated `fresh` or `without` names the same new build: the time of the first request
+is kept in `doc.builder.first-asked.<id>`.
 Build and tree overrides follow the saved owner. Use `--host HOST` for
 recipe activation and `override recipe` on a per-host installation.
 
@@ -640,11 +649,16 @@ recipe activation and `override recipe` on a per-host installation.
 - Any other builder ends a build of one that will not come back: one that is retired
   (`override retire HOST`) or, with one hub identity for each builder, one that is
   no longer in the host file. Its sign of life must be too old. For a removed one name
-  the builder that is to act: `override end ID --host HOST`. `again` then places the
-  build anew, as it does one that such a builder had ended as not run.
+  the builder that is to act: `override end ID --host HOST`, as `way_out` does once the
+  build's own gives no sign of life. While that is not sure, `way_out` is the plain `end`
+  and `way_out_if_builder_gone` the form with `--host`. So it is too for a queued build
+  of a drained or retired builder, whose `way_out` is `override resume HOST`. `again`
+  then places the build anew, as it does one that such a builder had ended as not run.
 - A landed artifact that no builder has taken yet, such as a release that waits for its
   packages, has no build record. `build list` and `build status` show it all the same,
-  and `override end` ends it. `again` places it anew.
+  and `override end` ends it. `again` places it anew. One whose builder was lost before
+  it created the build is ended by another builder, as a build is.
+- An `end` that is written is not refused because the hub goes away: it waits for the hub.
 - A build of a former start that cannot be settled does not stop the start. A checkout
   that cannot be freed is tried again every `waits.kept_retry`.
 - `override settle RECORD --host HOST` sets aside the missing proof that a command of a
