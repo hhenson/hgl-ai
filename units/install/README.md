@@ -160,8 +160,11 @@ the command line.
    Stage replaces nothing that it staged before, unless the program's table
    says `replace = true`. Then the program and its settings become the ones in
    the table, which has to be complete. Stop a service before its program is
-   replaced (`systemctl --user stop hgl-v3-<component>.service`): stage refuses
-   while it is not seen stopped. Settings alone may change while it runs, and
+   replaced: stage refuses while it is not seen stopped. On Linux run
+   `systemctl --user stop hgl-v3-<component>.service`. In a Mac's seat home
+   empty `queue-bridge`, and have the launchd job `org.hgl-ai.v3.bridge`
+   stopped (`launchctl print system/org.hgl-ai.v3.bridge` says `not running`).
+   Settings alone may change while it runs, and
    those that it reads only at its start need a restart. The word may stay in
    the table. The contracts tree, the landing policy, the skills and
    `[tree]` cannot be replaced this way. The owner replaces the policy, see
@@ -314,6 +317,7 @@ doctor on the hub's host can ask, since the operator's key is there alone.
 | forge | The forge answers at `api_base`. | |
 | notifier | The rules' `urgent` has every row that the owner wants, see "The owner's notices". | |
 | console | It has a login of its own and a command of its own, see "The owner's page". | |
+| release | The same, see "The release". Stage takes its command alone, without the service, and deploy does not roll it. | |
 
 The installer cannot see what a build holds. Check it in a clone, with
 `git merge-base --is-ancestor <landing commit of the change> <commit of the
@@ -348,7 +352,8 @@ v3=$HOME/.local/share/hgl-v3
 HGL_AI_HOST_FILE=$v3/operator.toml $v3/bin/hgl-ai rules set KEY JSON --reason TEXT
 ```
 
-It serves `rules`, `hold`, `status`, `usage`, `build` and `test`. The lander's
+It serves `rules`, `hold`, `status`, `usage`, `build`, `test` and, once its command is
+staged (see "The release"), `release`. The lander's
 commands need its own program with the same file:
 `.local/bin/v3/units/lander/bin/hgl-ai-lander pending` or `override`.
 
@@ -495,11 +500,121 @@ proxy are yours to check before the command, which cannot see them (#4030):
   console, and nobody has to sign in again. After a failure run it again too.
 - For GitHub, Apple or Google, put the secret in the login's home, 0600 and its own, before
   the run that names it, and enter `<url>/auth/<provider>/callback` at the provider.
-- `install login` and `install root` refuse the console's login for an agent.
+- `install login` and `install root` refuse the login of the console, and of the release, for
+  an agent.
 
 **Whoever the network lets reach the page reads it, without a sign-in.** Never give it to
 `tailscale funnel`. `install stage` still takes the console, under the hub's login and
 without `sign_in`, for a page that is only read.
+
+**The release.** The unit release publishes to GitHub (design on #4341, section 4). What it
+publishes with is in **a login of its own**, as for the console, and no login with agents may
+run anything as it. `install release FILE`, run as root on the hub's host, puts it there:
+
+```toml
+account = "hgl-v3"                  # the v3 service login
+login = "hgl-v3-release"            # the default: the unit's, made before by root
+agents = ["v2-user"]                # further logins here with agents; default none
+health_wait = "60s"                 # these five have the defaults of `install console`
+step_wait = "10m"
+restart_wait = "10s"
+reload_seconds = 30
+reload_check_ms = 100
+
+[program]                           # the reviewed build
+path = "/reviewed/hgl-ai-release"
+sha256 = "..."
+manifest = "/reviewed/release/unit.toml"
+
+[list]                              # the reviewed release list
+path = "/reviewed/release/release.toml"
+sha256 = "..."
+
+[github]
+app_id = 123456                     # of the release App
+key_file = "github-app.pem"         # the default, in the home of the unit's login
+
+[forge]
+api_base = "https://forge.example/api/v1"
+owner = "OWNER"                     # the owner's user, whose repositories the list names
+user = "v3-release"                 # the default
+main = "main"                       # the default
+token_file = "forge.token"          # the default, there too; this command makes it
+service = "forgejo.service"         # the default
+# database: only where the forge's settings do not say it
+
+[limits]                            # as for `install landing`, with the same defaults
+[settings]                          # further ones of the unit; default none
+```
+
+The owner's steps before the first run, as root. `$dir` is the login's home, such as
+`hgl-v3-release` in `/var/lib`, and only root may write its parents:
+
+```sh
+useradd --system --user-group --no-create-home --home-dir "$dir" \
+  --shell /usr/sbin/nologin hgl-v3-release
+own="-o hgl-v3-release -g hgl-v3-release"
+install -d -m 0700 $own "$dir"
+install -m 0600 $own APP_KEY.pem "$dir/github-app.pem"
+hgl-ai-install install release FILE
+```
+
+On GitHub the App needs contents, workflows, pull requests, actions and issues (write) and
+checks (read), on the listed repositories and the tap, and a place in the bypass list of each
+`main` rule. **The command does not ask GitHub, so it checks none of this**, and not that the
+key is this App's: the unit's own proof is #4349.
+
+- **It checks first**, as `install console` does: the login, its home, sudo, the App's key (a
+  0600 file of the login's own in PEM form; no message shows what it holds) and the hub. Then
+  it makes a temporary administrator on the forge, as `install landing` does, and checks there.
+  A refusal has changed nothing, and the last line says that the administrator is gone.
+- **Program and list must come from the same commit.** The unit has the list built in, and
+  nothing compares the two yet (#4438): with another file the rights on the forge would not be
+  those that the unit works by.
+- **The rights come from the release list.** Each `[[release]]` repository: the user may write,
+  and its release tags are protected. Each `[[sync]]` row with `from = "github"`, the tap: it
+  may push `main`. Each other `[[sync]]` row: it may read. A repository that left the list is
+  only read after the next run.
+- **Release tags:** on the forge only `user` and `owner` may make, move or delete a tag that
+  begins with a digit, with `v` and a digit, or with the list's own prefix and a digit. The
+  forge takes a tag if **one** matching rule allows it. So the command refuses another tag rule
+  that names someone else, unless its pattern begins with a letter that no release tag has. A
+  tag that v2 or a person pushes there must come from `owner` from then on.
+- **No other `main`:** the `main` of every repository where the user may write must be protected
+  with a push and a merge whitelist, and only the tap's names it. After the right to write the
+  command asks the forge, as this user, whether it could move `main`. If so it takes the right
+  away and stops.
+- **The keys.** The hub's key is made in the unit's login. The hub knows no release until root
+  keeps the public half, in `/etc/hgl-v3/release-key.toml`, and takes it by a reload. The
+  forge's token goes there through a pipe. One that lacks a right is made anew: remove the
+  earlier one on the forge.
+- **What the unit reads:** `[release]` in `host.toml` of its login, named by
+  `HGL_AI_HOST_FILE`: `hub` (`url`, `credential`), `list` (the installed copy of the reviewed
+  list), `github` (`app_id`, `key_file`), `forge` (`api_base`, `owner`, `user`, `main`,
+  `token_file`), and the owner's `settings` beside them.
+- **The service** is the host's own, `hgl-v3-release.service`. The program must serve: the
+  command ends once it reports its health. Doctor has the rows `release service` and
+  `release login`.
+- **Again** for a new program, list or setting, with the whole file, and after a failure. A new
+  version of the unit is always this step of the owner's: a roll by deploy could reach the key.
+- **The operator's command** `hgl-ai release` is the step after, each time: `install stage` as
+  the v3 service login, with the same reviewed program.
+
+  ```toml
+  [program.release]
+  path = "/reviewed/hgl-ai-release"
+  sha256 = "..."
+  manifest = "/reviewed/release/unit.toml"
+  replace = true                    # for a newer program; no service has to stop
+  ```
+
+  It puts the command alone into that login: no service, no launcher, no settings (`settings`
+  is refused) and no key of the unit. The command asks the hub with the operator's key, by
+  `operator.toml`, see "The operator's commands". The stage also works before the first
+  `install release FILE`. No other home takes it. Doctor's row `release command` warns if the
+  service starts another build, and names this stage. The older command still reads meanwhile.
+- **To take it away:** `systemctl disable --now hgl-v3-release`, then delete the user
+  `v3-release` on the forge, and the App's key. The tag rules may stay.
 
 `sh real.sh` starts the real programs of this checkout from a stage on a hub of
 their own, with the row above, doctor, the operator's commands, a first review by
@@ -582,8 +697,9 @@ on another. Host, user, names, models and figures here are examples:
 when the rules unit, the coordinator and the lander that all run are builds that
 know it. An older rules unit refuses the field. An older coordinator or lander
 cannot read the review rules that have it, and the coordinator's `pool` row stays
-ok all the same. One that knows it has a `writer-family` row in doctor, which
-says `on` and names the stage.
+ok all the same. A coordinator that knows it has a `writer-family` row in doctor,
+which says `on` and names the stage. That is its reading alone: the lander has no
+such row and can still refuse the field. Check the lander's build apart.
 
 Set the keys in the order of the file, since each is checked against those
 before it:
@@ -598,8 +714,9 @@ done
 
 The mix needs a row for each class and role that the first task takes. The
 first stage of every path of `review` asks for the role `review`, whatever its
-`id`. A later stage asks for `review-<id>`. Without that row the task stops at
-its Ready.
+`id`. Without that row the task stops at its Ready. A later stage asks for
+`review-<id>`. Without that one the task stops only at that stage, after the
+receipts before it, and the coordinator escalates that it has no route.
 
 **Every login has a guard.** Only a guard names the vendor account behind a
 login. Without one, a login that was signed in as another account is not
@@ -625,8 +742,11 @@ noticed.
 Before its sign-in AGY needs its account selected, see step 5. Once their logins
 are signed in, add them the same way, from a second file.
 Its keys add to the maps and replace `review` and `mix`. From then on the
-reviewer is of another family. Wait until no review is open: one that is moves
-to a reviewer of the new rules:
+reviewer is of another family. Wait until no review and no Land ask is open
+(`.local/bin/v3/units/lander/bin/hgl-ai-lander pending`). An open review moves to
+a reviewer of the new rules.
+A clean receipt whose Land ask is open does not count under them, and the change
+is reviewed again:
 
 ```json
 {
@@ -728,7 +848,7 @@ More rows name what would stop or harm a task later:
   stop. It is read from the hub's monitor port, with no key and no request, and so shows
   on a full hub too. If the port does not answer, it warns. `doctor --json` has the same
   row for a program that watches the hub.
-- `test tools`, where the tester is staged. It reads each `tests.toml` on `main` of
+- `test tools`, where the tester is staged. It reads each `tests.toml` on `main_branch` of
   the tree's shared clones, as last fetched, and names each `tool:` that a step for
   this host needs and the launchers' `PATH` does not have, with those steps. The
   launchers do not look in `/usr/local/bin`: if the tool is there, link it in
@@ -866,24 +986,32 @@ service = "forgejo.service"         # the default
   It is never one of those who may push `main` or merge into it. Forgejo lets everyone
   who may write merge, unless the rule of `main` has a merge whitelist. So the command
   refuses a rule without one, or one that names the adaptor's user (#3689) or the
-  workers'.
+  workers'. It also refuses a rule that names teams in either whitelist, since a user of
+  v3 can be in one.
 - **A stored token that lacks a right.** Each run asks the forge what the adaptor's
   token may do. If it lacks a scope, or the forge no longer knows it, the run stops
   the adaptor, makes a new token, replaces the file and starts the adaptor. The old
-  token still works: remove it on the forge. A token that may do too much is not
-  noticed, and the lander's is not asked about. For those remove the file and run
-  the command again.
+  token still works, and the run names the one to keep: remove the user's others on
+  the forge. If the run ends before that start, its last line says that the adaptor
+  may stay stopped until a run ends well. Each new token is named as it is made. One
+  that reached no file is named again in the error, to be removed. A token that may do
+  too much is not noticed, and the lander's is not asked about. For those remove the
+  file and run the command again.
 - **Pushes that the adaptor cannot see.** The adaptor proves the opening of a pull
-  request from the branch's pushes in the repository's activity feed. Forgejo leaves
-  out, without an error, those of an account that is `private` or hides its activity,
-  and the Ready then stays pending (#3657). So each run compares the newest `feed_rows`
-  rows of the feed as the administrator and as the adaptor's user see it, in each
-  repository that a ready row names. For an account that may write and has no push
-  there, it asks for these two settings. Each account that it finds is named in a
-  `WARNING` line, there and again at the end. The run goes on, since not every account
-  pushes a task's branch. Set the account to `limited`: on Forgejo 15.0.12 a `PATCH` of
+  request from the branch's pushes and the opening itself in the repository's activity
+  feed. Forgejo leaves out, without an error, the rows of an account that is `private` or
+  hides its activity, and the Ready then stays pending (#3657). So each run compares the
+  newest `feed_rows` rows of the feed, of every kind, as the administrator and as the
+  adaptor's user see them, in each repository that a ready row names. It asks for the two
+  settings of each account with missing rows, and of each that may write and has no row.
+  Each that it finds, or cannot find out about, is named in a `WARNING` line, there and
+  again at the end. The run goes on, since not every account pushes a task's branch. Set
+  the account to `limited`: on Forgejo 15.0.12 a `PATCH` of
   the user to `public` answers 200 and changes nothing. Only the account itself can
   show its activity again. A pending Ready then goes on by itself.
+- **As whom it asks.** For that comparison the administrator asks the forge as others
+  (`Sudo`): as the adaptor's user, and for `GET /user/settings` as each account that it
+  asks about, the owner's own included. It names them. It only reads as another user.
 - **The webhook's secret.** Forgejo 15.0.12 answers 200 to a new secret for a webhook
   and keeps the old one. So a webhook with another secret than the adaptor's file gives
   way to a new one.

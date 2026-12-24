@@ -125,9 +125,11 @@ the three times in milliseconds, which are never off.
 | `step_small_total_mib` | 4096 | What the steps that passed one this way hold together, over both builders in a handover. 0: none passes. |
 | `step_growth_percent` | 25 | Linux: the pool and `MemAvailable` each hold back this share of the growth still expected of all running steps. |
 | `step_growth_largest_percent` | 100 | The least held back, as a share of the largest growth of one step. |
-| `step_peak_margin_percent` | 10 | Added to a step's highest recent peak to give what it asks for. |
-| `step_peak_runs` | 10 | The passing runs that count as recent, at most 1000. 0: a step asks for its cap. |
-| `step_peaks_kept` | 50 | The passing runs kept for each step, at most 1000 and never fewer than `step_peak_runs`. A higher value keeps more from then on; a lower one drops the oldest at the next run. |
+| `step_peak_margin_percent` | 10 | Added to a step's highest recent peak to give what it reserves, in percent of the peak. |
+| `step_peak_margin_mib` | 256 | The least that is added, at most 1048576. |
+| `step_unmeasured_gib` | 32 | What a step without a measured run reserves if its recipe sets no `memcap_gb`: 1 to 32. |
+| `step_peak_runs` | 10 | The measured runs that count as recent, at most 1000. A very high peak drops out after that many. 0: each step reserves as before its first run. |
+| `step_peaks_kept` | 50 | The measured runs kept for each step, at most 1000 and never fewer than `step_peak_runs`. A higher value keeps more from then on; a lower one drops the oldest at the next run. |
 | `step_min_jobs` | 2 | The least jobs of a step whose recipe sets no `min_jobs`. |
 | `step_sdk_jobs` | 4 | The most jobs of an SDK installation. |
 | `step_max_parallel` | 8 | The steps that one build runs at a time. |
@@ -136,6 +138,25 @@ the three times in milliseconds, which are never off.
 | `step_poll_ms` | 1000 | How often a waiting build looks again for what another builder process released. |
 | `step_reprobe_heartbeats` | 32 | macOS: the longest wait between two probes of a serial pool. 0: no probe. |
 | `step_artifacts_mib` | 256 | What the artifacts of one step may take together, and each packed program or test file alone. 0: no limit. |
+
+With a step pool a step reserves what it was measured to use (hgl-ai#4399): the highest
+`peak_bytes` of its recent runs and the margin, but no more than its limit or the pool.
+The runs that count are those of the same repository, unit, step and
+purpose on this host, passed or failed. A step that was stopped does not count.
+
+- Before its first measured run a step reserves its recipe's `memcap_gb`, and without
+  one `step_unmeasured_gib`. If the recipe has `memory_per_job_mib`, that times the
+  jobs is reserved instead.
+- A peak counts with the jobs of its run: with that estimate, each job that a step gets
+  beyond those of a measured run adds it to that run's figure (hgl-ai#4461). It gets no
+  more jobs than fit in what is free.
+- The limit that ends a step stays `memcap_gb` (32 GiB without it). A step that uses
+  more than it reserved goes on, and its new peak counts from the next run.
+- On macOS a step still reserves its limit: the record of its profile holds the two
+  together.
+
+The build's record has both for each step, `reserved_bytes` and `peak_bytes`, and `build
+status` shows them as `reserved` and `peak`, the latter with the limit.
 
 `step_artifacts_mib` is no admission rule. It also holds on a lane without a
 step pool, and for each step that ends after a change. A step passes only with
@@ -181,9 +202,9 @@ over, and a former builder writes it no more. The builder logs
 each change with the old and the new value. A row that the hub does not take
 is written again later, and the figures change all the same.
 
-The builder processes of a lane share the peaks of their steps in
-`ledger/.peaks`, so a handover loses none. The newest runs are those whose
-step completed last; its time is in the build's summary (`peak_at_us`). A
+A start reads the peaks from the hub's records of this host's builds. The builder
+processes of a lane share those of their steps in `ledger/.peaks`, so a handover
+loses none. The newest runs are those whose step ended last; its time is in the build's summary (`peak_at_us`). A
 write that fails is tried again at each admission check and before the
 process ends. Their waiting steps form one line, by the time each joined: an
 earlier step that fits goes before a small step that would pass a protected
@@ -228,8 +249,8 @@ of the dependency fetch.
 
 - A step writes its build directory, its scratch and its Cargo home. It reads
   its checkout, tree's shared clone, the pinned mirrors, the SDKs, a compiler
-  cache seed, the lane's toolchains and the directory of `checks`. Unlike v2,
-  a step cannot write its checkout.
+  cache seed, the lane's toolchains, the directory of `checks` and that of the build's
+  own checks program. Unlike v2, a step cannot write its checkout.
 - On Linux the Cargo home is `cargo-home` in the checkout's build directory. The
   builder makes it before the first step. The first build of a checkout downloads
   its crates, and later ones reuse them. No two branches share it. A step cannot
@@ -238,6 +259,9 @@ of the dependency fetch.
 - The fetch of main runs in the shared clone and writes only that. It gets no
   grant of the checkout, but the account's settings for the checkout and its
   branch apply. A standalone repository is fetched in its checkout.
+- On macOS the dependency fetch reads the rustup home. Where the Cargo on `PATH` is no
+  rustup proxy, it reads that Cargo's distribution instead: the directory above its
+  `bin`, if it holds `lib/rustlib`, and never the home or a directory above it.
 - A Git query reads a tree checkout and its clone, and writes neither.
 - The first SDK of an empty folder is installed in two runs. The first, `provision-hgraph-deps.log`,
   has the network and writes the new dependency directory. It needs `micromamba` on the
@@ -256,6 +280,18 @@ repository. Only a command that uses the network gets all of it. Any other gets 
 that configuration (`http.<url>.extraHeader`): a credential helper or a key
 file that needs the home does not work. A step gets
 `GIT_CONFIG_GLOBAL=/dev/null` unless its recipe sets another.
+
+## The Rust of a checkout
+
+On macOS, before the dependency fetch, the builder reads the channel of the checkout's
+`rust-toolchain.toml` (or `rust-toolchain`). With rustup it installs that channel.
+Without rustup, as in a Mac build home (`packaging/v3-macos`), it compares the channel
+with the `rustc` on its `PATH`. `1.100` allows each release `1.100.N`; `stable`, `beta`
+and `nightly` allow their own kind. A dated channel needs rustup, as `rustc` does not
+name its date. If they differ, or `rustc` does not run, the build ends as not run and
+its reason names both versions.
+Repair: put the named distribution in place of the old one and set
+`[builder].toolchain` to its fingerprint. A checkout without the file is not checked.
 
 ## Placement
 
@@ -342,8 +378,8 @@ removal is busy.
 ## The target of a change
 
 A gate or Ready build of `hgl-ai` is of the unit that the change is one of
-(#2688). The builder asks the installed `checks change` for the areas before it
-reads a recipe or reuses work of the tree. It sends the changed paths itself,
+(#2688). The builder asks `checks change`, of the program that judges the build (The
+rules of main), for the areas before it reads a recipe or reuses work of the tree. It sends the changed paths itself,
 from immutable Git objects: a gate's merged tree against its base, Ready's tree
 against the merge base of its head and the fetched main.
 
@@ -359,6 +395,37 @@ unit, a change that `checks change` refuses, one without a file, and an answer
 that names no areas. `iterate`, `custom`, `artifact` and `release` builds and
 other repositories have no such rule. Ready keys from before it (`ready.v2`)
 answer no gate.
+
+## The rules of main
+
+The built-in checks of a build of `hgl-ai` are those of its own main (#4453): of the base of
+a gate, of the fetched main for a role's build, and of the landed commit itself. The
+installed `checks` knows the rules of its last update only.
+
+- **Which program:** the newest passed artifact of `units/checks` on this host whose version
+  that main holds. If there is none, the installed one (`checks`, `remote.checks`).
+- **Why not built from the tree:** the artifact was built from main and is there already, and
+  its change passed its tests. A build of it would add a compile of the kit to the first
+  build after each landing, and could fail for a reason of the host.
+- **Until the artifact of a new rule is built** the one before it judges. What that finds
+  wrongly in main fails no build, by the next rule. In a file of the change it does.
+- With several builders on one platform, only the one that built the artifact has it. The
+  others use an older one of theirs, or the installed one.
+
+A step runs the program as `$HGL_AI_CHECKS`, which no recipe can set, and cannot write it.
+
+**A fault of main:** when `checks-contracts`, `checks-units` or `checks-literals` finds
+something, the builder runs the same program on the commit that the change starts from. If
+each finding is there too, and none is in a file that the change touches, the step passes.
+Its `reason` says that it is a fault of main or of the rules, names the files and the
+program, and its `exit` stays 3. The log of the comparison is `<step>@main`. The builder
+passes such a step and does not end the build as not run: main has the fault with or without
+the change, and the repair of a wrong rule must pass too. A build of main itself has no file
+of a change, so its findings never fail an artifact. Any other finding fails the step as
+before, and so does a program that could not judge.
+
+**Reuse:** the program is an input of the work, by its version and build, or the installed
+one by its content. A Ready pass answers a gate only while the same programs are there.
 
 ## Reviewed plans
 
@@ -486,8 +553,29 @@ it has asked for nothing since, is answered with the new result too (#3847). The
 override's record (`evt.builder.override`) names those builds in `after.answers`,
 and in `after.again` the old ones that this builder could not answer: run `build
 again` for each.
+`override` alone lists the ways. Each takes `--thread ID`, the thread of the owner's
+direction, and `--id ID`, to ask again under the id of a request that got no answer.
 Build and tree overrides follow the saved owner. Use `--host HOST` for
 recipe activation and `override recipe` on a per-host installation.
+
+## Past a stall
+
+`build status ID` names in `way_out` the command that gets past the build's state.
+
+- `override end ID` ends a pending build as not run. That is also one that no job runs
+  any more, since its last write failed or a start could not settle it.
+- Any other builder ends a build of one that will not come back: one that is retired
+  (`builder retire --host HOST`) or, with one hub identity for each builder, one that is
+  no longer in the host file. Its sign of life must be too old. For a removed one name
+  the builder that is to act: `override end ID --host HOST`. `again` then places the
+  build anew, as it does one that such a builder had ended as not run.
+- A landed artifact that no builder has taken yet, such as a release that waits for its
+  packages, has no build record. `build list` and `build status` show it all the same,
+  and `override end` ends it. `again` places it anew.
+- A build of a former start that cannot be settled does not stop the start. A checkout
+  that cannot be freed is tried again every `waits.kept_retry`.
+
+## At task end
 
 At task end the builder runs `tree remove KEY --json`. If tree reports
 `not-on-forge`, the builder acknowledges the event and saves the pending

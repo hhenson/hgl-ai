@@ -62,7 +62,7 @@ fn the_message_keeps_the_nanoseconds_and_a_fence_states_no_landing() -> Result<(
         head: "b".repeat(40),
         visit: "c".repeat(64),
         by: By::Rules,
-        evidence: Evidence {
+        evidence: Some(Evidence {
             issues: vec![7],
             facts: "d".repeat(64),
             hub: vec![Bound {
@@ -72,7 +72,7 @@ fn the_message_keeps_the_nanoseconds_and_a_fence_states_no_landing() -> Result<(
                 created: created.parse()?,
             }],
             settings: digest(b"[landing]\n"),
-        },
+        }),
     };
     let attempt = Attempt::new(RECEIVER, "n-1", Some(land));
     let text = attempt.message()?;
@@ -109,6 +109,7 @@ fn an_attempt_reads_as_its_contract_has_it_and_breaks_none() -> Result<()> {
         example!("lander/landing-attempt.v1.examples/ok/rules"),
         example!("lander/landing-attempt.v1.examples/ok/no-issues"),
         example!("lander/landing-attempt.v1.examples/ok/mark-alone"),
+        example!("lander/landing-attempt.v1.examples/ok/override"),
     ] {
         let attempt: Attempt = serde_json::from_value(example.clone())?;
         let text = attempt.message()?;
@@ -132,12 +133,16 @@ fn an_attempt_reads_as_its_contract_has_it_and_breaks_none() -> Result<()> {
         }
         assert_eq!(stated, example);
     }
-    // This lander has no override to state.
-    let other = example!("lander/landing-attempt.v1.examples/ok/override");
-    assert!(serde_json::from_value::<Attempt>(other).is_err());
 
     let good = example!("lander/landing-attempt.v1.examples/ok/rules");
     let mut bad: Attempt = serde_json::from_value(good)?;
+    // An override with evidence, and the rules without.
+    let mut mixed = bad.clone();
+    mixed.land.as_mut().unwrap().by = By::Override;
+    assert!(mixed.message().is_err());
+    let land = mixed.land.as_mut().unwrap();
+    (land.by, land.evidence) = (By::Rules, None);
+    assert!(mixed.message().is_err());
     bad.land.as_mut().unwrap().visit = "4c94".into();
     let why = bad.message().unwrap_err().to_string();
     assert_eq!(why, "the attempt breaks landing-attempt.v1");
@@ -209,4 +214,47 @@ fn answers_and_refusals_are_read_as_their_contracts_have_them() -> Result<()> {
         assert!(refusal(&none).is_none(), "{none}");
     }
     Ok(())
+}
+
+/// As the receiver prints an error, and Git passes it on.
+#[test]
+fn only_a_refusal_that_stays_is_kept() {
+    let lasts = |why: &str, cause: &str| {
+        let why = why.to_owned();
+        let e = match cause {
+            "" => anyhow::Error::msg(why),
+            cause => anyhow::Error::msg(cause.to_owned()).context(why),
+        };
+        let lines = format!("Error: {e:?}");
+        let lines: String = lines.lines().map(|l| format!("remote: {l}\n")).collect();
+        NoAnswer(format!("{lines}error: failed to push some refs\n")).lasts(12)
+    };
+    let gone = "the source branch refs/heads/a is gone";
+    let bare = "the source branch has no history";
+    let full = "Too many open files (os error 24)";
+    for (why, cause) in [
+        ("pull request 12 is not open onto main", ""),
+        ("pull request 12 has no source branch", ""),
+        (gone, "git failed: fatal: Needed a single revision"),
+        (bare, "No such file or directory (os error 2)"),
+        (
+            "the source branch's history is empty or expired: push a new commit to it",
+            "",
+        ),
+        ("the forge has no repository 7", ""),
+    ] {
+        assert!(lasts(why, cause), "{why}");
+    }
+    for (why, cause) in [
+        ("", ""),
+        ("pull request 13 is not open onto main", ""),
+        ("the source branch still moves: ask again", ""),
+        ("the branch history does not end at the head", ""),
+        (gone, full),
+        (bare, full),
+        ("database is locked", ""),
+    ] {
+        assert!(!lasts(why, cause), "{why}");
+    }
+    assert!(!NoAnswer("fatal: the remote end hung up unexpectedly\n".into()).lasts(12));
 }

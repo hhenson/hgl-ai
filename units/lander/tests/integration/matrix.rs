@@ -43,6 +43,12 @@ const DEFAULT: &str = "verdicts=['linux','mac']\n";
 /// A main with three units, the kit, the contracts and the plans of both, and a
 /// head that writes these files.
 async fn rig(files: &[&str]) -> Result<Rig> {
+    let files: Vec<_> = files.iter().map(|path| (*path, "2\n")).collect();
+    rig_with(&[], &files).await
+}
+
+/// The same main with these files too, and a head that writes these.
+async fn rig_with(more: &[(&str, &str)], files: &[(&str, &str)]) -> Result<Rig> {
     let mut r = Rig::new().await?;
     let ws = r.primary.clone();
     let mut base = unit_commit(&ws, &[], "", &[("a", "1\n")]).await?;
@@ -65,12 +71,16 @@ async fn rig(files: &[&str]) -> Result<Rig> {
     for path in ["kit/Cargo.toml", "kit/Cargo.lock", "contracts/a.json"] {
         there.push((path.into(), "1\n".into()));
     }
+    there.extend(
+        more.iter()
+            .map(|(path, text)| (path.to_string(), text.to_string())),
+    );
     for (path, text) in &there {
         base = with_text(&ws, &base, path, text).await?;
     }
     let mut head = base.clone();
-    for path in files {
-        head = with_text(&ws, &head, path, "2\n").await?;
+    for (path, text) in files {
+        head = with_text(&ws, &head, path, text).await?;
     }
     for (name, to) in [(MAIN, &base), (SOURCE, &head), ("refs/pull/34/head", &head)] {
         ws.run_checked(&["update-ref", name, to], None, None)
@@ -267,6 +277,93 @@ async fn an_unproved_inventory_asks_for_no_gate() -> Result<()> {
         }
         until(&lander, &hub, |hub| landed(hub) || ended(hub)).await;
         assert_eq!(stated(&hub, LANDED)[0].body["units"], json!([]));
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+const LIST: &str = "units/release/release.toml";
+const NO_ROWS: &str = "[[release]]\nrepo='demo'\n";
+const PACKS: &str = "[[release]]\nrepo='demo'\n[[release.platform]]\n\
+    name='linux-x86_64'\ntarget='x86_64-unknown-linux-musl'\nunits=['next']\n";
+
+/// The release unit on main, with this release list.
+fn release(list: Option<&'static str>) -> Vec<(&'static str, &'static str)> {
+    let manifest = "name='release'\nplatforms=['linux-x86_64']\n";
+    let mut files = vec![
+        ("units/release/unit.toml", manifest),
+        ("units/release/recipe.toml", TESTS),
+        ("units/release/tests.toml", TESTS),
+    ];
+    files.extend(list.map(|text| (LIST, text)));
+    files
+}
+
+fn rows_with_release() -> String {
+    rows("") + "[github.gate.demo.units.release]\nverdicts=['linux-x86_64']\n"
+}
+
+/// The list of the staged merge decides, not the one on main.
+#[tokio::test]
+async fn the_release_unit_lands_while_its_list_packs_no_unit() -> Result<()> {
+    let code = ("units/release/src/a", "2\n");
+    for (main, files) in [
+        (NO_ROWS, vec![code]),
+        // The change takes the last row away.
+        (PACKS, vec![(LIST, NO_ROWS)]),
+    ] {
+        let rig = rig_with(&release(Some(main)), &files).await?;
+        let (fleet, hub) = set_up(rig, &rows_with_release(), Work::Pass).await?;
+        let (lander, running) = begin(&fleet).await?;
+        until(&lander, &hub, |hub| landed(hub) || ended(hub)).await;
+        assert!(stated(&hub, REFUSED).is_empty(), "{files:?}");
+        let units = json!([{"unit":"release","platforms":["linux-x86_64"]}]);
+        assert_eq!(stated(&hub, LANDED)[0].body["units"], units);
+        assert_eq!(asked(&fleet), [("release".to_owned(), "linux".to_owned())]);
+        running.stop().await?;
+    }
+    let packed = "no packed inputs for the release unit";
+    for (main, files, why) in [
+        (Some(PACKS), vec![code], packed),
+        (Some(NO_ROWS), vec![(LIST, PACKS)], packed),
+        (
+            Some(NO_ROWS),
+            vec![(LIST, "release=")],
+            "release.toml is not a readable release list",
+        ),
+        (None, vec![code], "release.toml is missing"),
+    ] {
+        let rig = rig_with(&release(main), &files).await?;
+        let (fleet, hub) = set_up(rig, &rows_with_release(), Work::Pass).await?;
+        let (lander, running) = begin(&fleet).await?;
+        until(&lander, &hub, |hub| {
+            landed(hub) || ended(hub) || says(hub, 1, why)
+        })
+        .await;
+        assert!(!landed(&hub) && !ended(&hub), "{why}");
+        assert!(asked(&fleet).is_empty(), "{why}");
+        assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_kit_has_a_gate_with_a_release_unit_that_packs_nothing() -> Result<()> {
+    for (list, lands) in [(NO_ROWS, true), (PACKS, false)] {
+        let rig = rig_with(&release(Some(list)), &[("kit/src/lib.rs", "2\n")]).await?;
+        let (fleet, hub) = set_up(rig, &rows_with_release(), Work::Pass).await?;
+        install_checks(&fleet)?;
+        let (lander, running) = begin(&fleet).await?;
+        until(&lander, &hub, |hub| {
+            landed(hub) || ended(hub) || says(hub, 1, "no packed inputs for the release unit")
+        })
+        .await;
+        assert!(!ended(&hub));
+        assert_eq!(landed(&hub), lands);
+        let mut all = proofs();
+        all.push(("release".into(), "linux".into()));
+        assert_eq!(asked(&fleet), if lands { all } else { Vec::new() });
         running.stop().await?;
     }
     Ok(())
@@ -523,5 +620,52 @@ async fn a_waived_review_waives_no_designers_read() -> Result<()> {
     ));
     assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
     running.stop().await?;
+    Ok(())
+}
+
+/// Where the lander saw the branch at another visit before, a request that answers an
+/// event from before it saw this one is not proved to be of it.
+#[tokio::test]
+async fn a_read_asked_for_before_this_visit_was_seen_does_not_count() -> Result<()> {
+    for first in [true, false] {
+        let rig = rig(&["contracts/b.json"]).await?;
+        let (fleet, hub) = set_up(rig, &rows(""), Work::Pass).await?;
+        install_checks(&fleet)?;
+        designers(&fleet, &["designer"]).await?;
+        let (lander, running) = begin(&fleet).await?;
+        // No loop has read the visits yet.
+        let own = fleet.hub("lander");
+        let trigger = own.events_tail().await?.seq;
+        let mut doc = own.doc_get(VISITS).await?.unwrap();
+        doc.value["seen"]["34"]["after"] = json!(trigger);
+        doc.value["seen"]["34"]["first"] = json!(first);
+        own.doc_update(VISITS, doc.value, doc.revision).await?;
+        let note = json!({"stream":"NOTE","seq":19,"id":format!("note-{STEP}"),
+            "time":"20261219T145900Z"});
+        let request = json!({"trigger":trigger,"rule":"contract-read","action":"forward",
+            "to":"designer","reason":"a contract change","candidates":[],"state":"applied",
+            "note":note});
+        let request = Draft::new("evt.coordinator.decision", request);
+        let request = request.v(2).id(STEP).about(About {
+            repo: Some("demo".into()),
+            issue: Some(12),
+            pr: Some(34),
+            head: Some(fleet.rig.staged.head.clone()),
+            ..Default::default()
+        });
+        fleet.hub("coordinator").publish(request).await?;
+        let taken = "missing: the designer's read of the contract";
+        let old = format!(
+            "answers EVT {trigger}, and this visit is proved only from EVT {}",
+            trigger + 1
+        );
+        until(&lander, &hub, |hub| {
+            landed(hub) || ended(hub) || says(hub, 1, taken) || says(hub, 1, &old)
+        })
+        .await;
+        assert!(!landed(&hub) && !ended(&hub));
+        assert_eq!((says(&hub, 1, taken), says(&hub, 1, &old)), (first, !first));
+        running.stop().await?;
+    }
     Ok(())
 }

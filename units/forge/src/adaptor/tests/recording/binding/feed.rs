@@ -182,6 +182,39 @@ async fn a_feed_with_no_push_of_the_branch_says_so_and_goes_on_once_they_are_see
     }
 }
 
+// Neither history has the push to NEXT, but the next one starts from it (#4545).
+#[tokio::test(start_paused = true)]
+async fn a_push_missing_from_the_feed_is_named_with_those_on_both_sides() {
+    let (bus, state, ingress) = opened().await;
+    {
+        let mut f = state.lock().unwrap();
+        f.timeline = json!([push(81, HEAD), push(83, LAST)]);
+        f.ref_updates = vec![NEXT, LAST];
+        f.lost_push = Some(NEXT);
+    }
+    let last = at(&ingress, &state, LAST);
+    let Handled::Stuck(why) = apply(&ingress, &last).await else {
+        panic!("not stuck");
+    };
+    for part in [
+        format!("no push of branch {BRANCH} to commit {NEXT}"),
+        format!("the recorded push before it is to {HEAD}"),
+        format!("the next one goes from {NEXT} to {LAST}"),
+    ] {
+        assert!(why.contains(&part), "{why}");
+    }
+    assert!(!why.contains("no usable answer"), "{why}");
+    assert_eq!(snapshots(&bus).len(), 1);
+    // The forge shows the push after all.
+    {
+        let mut f = state.lock().unwrap();
+        f.timeline = json!([push(81, HEAD), push(82, NEXT), push(83, LAST)]);
+        f.lost_push = None;
+    }
+    assert_eq!(apply(&ingress, &last).await, Handled::Done);
+    assert_eq!(snapshots(&bus).last().unwrap().body["push"], 83);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_start_goes_on_past_an_open_pull_request_with_an_unseen_pusher() {
     let (bus, _) = MemoryHub::scripted();

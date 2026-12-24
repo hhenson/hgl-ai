@@ -39,6 +39,16 @@ pub struct Owed {
     pub committed: Option<String>,
 }
 
+/// The operator's way past a release test or a check that is itself at fault.
+#[derive(Deserialize)]
+pub struct Override {
+    pub request: String,
+    way: String,
+    repo: String,
+    issue: u64,
+    pub head: String,
+}
+
 #[derive(Deserialize)]
 pub struct Job {
     pub turn_id: String,
@@ -54,6 +64,9 @@ pub struct Job {
     pub create: Option<Value>,
     pub notes: Option<Vec<Item>>,
     pub owed: Option<Owed>,
+    /// The turn makes the Ready at its head, and nothing else (hgl-ai#4378).
+    #[serde(rename = "override")]
+    pub ready: Option<Override>,
     pub thread: Option<Value>,
     pub history: Option<Vec<Value>>,
     pub handoff: Option<Value>,
@@ -112,15 +125,15 @@ impl Job {
     pub fn parse(v: &Value) -> Result<Self> {
         let mut j: Self = serde_json::from_value(v.clone()).context("invalid worker request")?;
         let reviewer = j.role == "reviewer";
-        let signoff = j.role == "architect";
+        let control = matches!(j.role.as_str(), "architect" | "designer");
         let pins = j.role == "pin-updater";
-        if signoff {
+        if control {
             j.take_topic(&v["topic"])?;
         }
         let b = &j.binding;
         let worker = j.seat["role"].as_str().unwrap_or_default();
         ensure!(
-            signoff
+            control
                 || ((j.role == "implementor" && worker == "impl")
                     || (pins && worker == "pin")
                     || (reviewer && matches(worker, r"^review(-[a-z][a-z0-9-]{0,30})?$")))
@@ -162,12 +175,23 @@ impl Job {
             "invalid turn id or binding"
         );
         ensure!(
-            v["probe"].is_null()
-                && v["override"].is_null()
-                && (signoff || v["topic"].is_null())
-                && v["set_trees"].is_null(),
+            v["probe"].is_null() && (control || v["topic"].is_null()) && v["set_trees"].is_null(),
             "expected a task turn"
         );
+        if let Some(o) = &j.ready {
+            ensure!(
+                j.role == "implementor" && j.notes.is_none() && j.owed.is_none(),
+                "an override is an implementor's turn of its own"
+            );
+            ensure!(
+                id(&o.request)
+                    && o.way == "ready"
+                    && o.repo == j.repo()
+                    && o.issue == j.issue()
+                    && crate::check_head(&o.head).is_ok(),
+                "expected a `ready` override of this task"
+            );
+        }
         if let Some(owed) = &j.owed {
             ensure!(
                 id(&owed.turn)
@@ -195,7 +219,7 @@ impl Job {
                 "bad history"
             );
         }
-        if reviewer || signoff {
+        if reviewer || control {
             j.review = Some(crate::review::Review::parse(&j)?);
             ensure!(
                 j.resume().is_some() || j.thread.is_some(),
@@ -274,7 +298,10 @@ impl Job {
                 "new session needs the task thread"
             );
         } else {
-            ensure!(j.owed.is_some(), "no note or owed round end");
+            ensure!(
+                j.owed.is_some() || j.ready.is_some(),
+                "no note, owed round end or override"
+            );
         }
         Ok(j)
     }
@@ -295,7 +322,7 @@ impl Job {
                     .as_str()
                     .is_some_and(|s| matches(s, r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"))
                 && seat["issue"].as_u64().is_some_and(|n| n > 0),
-            "expected the architect's own topic of a task"
+            "expected the control seat's own topic of a task"
         );
         if let Some(session) = topic.get("session") {
             let session = session.as_str().context("invalid topic session")?;
@@ -319,11 +346,11 @@ impl Job {
     pub fn resume(&self) -> Option<&str> {
         // The bridge records every run, even if it produced no receipt.
         // A first review (including a retry) always starts with the thread.
-        // A sign-off has no rounds. The bridge gives its topic one or the other.
+        // A control seat has no rounds. The bridge gives its topic one or the other.
         if self
             .review
             .as_ref()
-            .is_some_and(|r| !r.signoff && r.stamp.round == 1)
+            .is_some_and(|r| r.kind == crate::review::Kind::Review && r.stamp.round == 1)
         {
             return None;
         }
@@ -357,6 +384,12 @@ impl Job {
     }
     pub fn items(&self) -> &[Item] {
         self.notes.as_deref().unwrap_or_default()
+    }
+    /// The task's pull request, where a note names it: this turn's before an earlier one.
+    pub fn pr(&self) -> Option<u64> {
+        let now = self.items().iter().rev().map(|i| &i.note);
+        now.chain(self.history.iter().flatten().rev())
+            .find_map(|n| n["env"]["about"]["pr"].as_u64().filter(|n| *n > 0))
     }
     /// The seat's outstanding asks before this turn.
     pub fn asked(&self) -> Vec<Value> {
@@ -498,6 +531,39 @@ mod tests {
         resume["binding"]["session"] = "continued".into();
         assert!(Job::parse(&resume).is_ok());
         assert!(Job::parse(&example("round-end-alone")).is_ok());
+    }
+
+    #[test]
+    fn an_override_is_of_the_implementors_own_task_and_comes_alone() {
+        let v = example("ready-override");
+        assert!(Job::parse(&v).unwrap().ready.is_some());
+        for (key, value) in [
+            ("request", json!("two words")),
+            ("way", json!("drop")),
+            ("repo", json!("other")),
+            ("issue", json!(25)),
+            ("head", json!("fa52335")),
+            ("head", Value::Null),
+        ] {
+            let mut bad = v.clone();
+            bad["override"][key] = value.clone();
+            assert!(Job::parse(&bad).is_err(), "{key} {value}");
+        }
+        for (key, value) in [
+            ("owed", json!({"turn":"evt-1"})),
+            ("notes", example("assign")["notes"].clone()),
+            ("probe", json!({})),
+        ] {
+            let mut bad = v.clone();
+            bad[key] = value;
+            assert!(Job::parse(&bad).is_err(), "{key}");
+        }
+        let mut pins = example("pin-worker");
+        pins.as_object_mut().unwrap().remove("notes");
+        pins["override"] = v["override"].clone();
+        pins["override"]["repo"] = pins["seat"]["repo"].clone();
+        pins["override"]["issue"] = pins["seat"]["issue"].clone();
+        assert!(Job::parse(&pins).is_err());
     }
 
     #[test]

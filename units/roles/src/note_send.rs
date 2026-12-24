@@ -1,10 +1,11 @@
 //! Inside a task turn the endpoint owns every header. It checks a review
-//! receipt or a sign-off here, and a Ready request at the writer's round end.
+//! receipt or a control seat's answer here, and a Ready request at the writer's round end.
 use crate::{
     Trees,
     endpoint::{self, ENDPOINT_ENV, TOKEN_ENV},
     job::{Job, build_id},
     redact::redact,
+    review::Kind,
     target::Choice,
     utc_now_stamp,
 };
@@ -160,16 +161,19 @@ fn check_target(d: &Draft, review: Option<&crate::review::Review>) -> Result<()>
         "--headline is for a Ready alone"
     );
     if let Some(review) = review {
-        let (kinds, expected): (&[&str], _) = if review.signoff {
-            (
+        let (kinds, expected): (&[&str], _) = match review.kind {
+            Kind::Signoff => (
                 &["signoff", "blocked"],
                 "expected a sign-off or a blocked note for the coordinator",
-            )
-        } else {
-            (
+            ),
+            Kind::Read => (
+                &["done", "blocked"],
+                "expected a done or a blocked note for the coordinator",
+            ),
+            Kind::Review => (
                 &["receipt"],
                 "expected a reviewer receipt for the coordinator",
-            )
+            ),
         };
         ensure!(
             kinds.contains(&d.kind.as_str())
@@ -240,6 +244,8 @@ pub struct TurnHandler<'a> {
     pub job: &'a Job,
     pub trees: &'a Trees,
     pub scope: Option<&'a crate::review::Scope>,
+    /// The journal as the turn began.
+    pub kept: &'a crate::work::WorkRecord,
     pub out: RefCell<Outbox>,
 }
 
@@ -267,7 +273,7 @@ impl TurnHandler<'_> {
             let scope = self.scope.context("no review checkout")?;
             ensure!(out.messages.is_empty(), "already answered the request");
             scope.check(self.trees, review)?;
-            about["pr"] = json!(review.pr);
+            about = review.about.clone();
             if d.kind != "blocked" {
                 body = scope.receipt(j, review, &d.body)?;
             }
@@ -277,6 +283,8 @@ impl TurnHandler<'_> {
             "signoff" => "evt.roles.signoff",
             "debug" | "write-tests" => bail!(no_helper(&d.kind)),
             "ready" => {
+                let waiting = crate::ask::waiting(j, &out, self.kept);
+                ensure!(waiting.is_empty(), crate::ask::refusal(&waiting));
                 ensure!(out.ready.is_none(), "already requested a Ready build");
                 let headline = headline(d.headline.as_deref())?;
                 let choice = Choice::new(d.unit, d.platform)?;
@@ -329,12 +337,20 @@ pub fn ready_build(job: &Job, head: &str, build: Value) -> Value {
     json!({"kind":"req.builder.run","about":about,"body":body})
 }
 
+/// Why a Ready goes out.
+pub enum Cause<'a> {
+    /// The note of the tester's matched release pass.
+    Pass(&'a Value),
+    /// The request of an override, which set the pass aside, and the task's pull request.
+    Override(&'a str, Option<u64>),
+}
+
 /// `branch` is the remote branch that has `head`. A first Ready has no pull request. The
 /// author's words, from the ask at this head, go to the reviewer with it (hgl-ai#3108).
 /// The headline comes first in them, and in a field of its own for the owner's page.
 pub fn stamp_ready(
     job: &Job,
-    note: &Value,
+    cause: &Cause<'_>,
     branch: &str,
     head: &str,
     said: Option<&str>,
@@ -342,7 +358,18 @@ pub fn stamp_ready(
 ) -> Value {
     let mut about = job.task();
     about["head"] = json!(head);
-    if let Some(pr) = note["env"]["about"]["pr"].as_u64().filter(|n| *n > 0) {
+    let (pr, tests) = match cause {
+        Cause::Pass(note) => {
+            let build = note["body"]["build"].as_str().unwrap();
+            let pr = note["env"]["about"]["pr"].as_u64().filter(|n| *n > 0);
+            (pr, format!("Release tests passed on build {build}."))
+        }
+        Cause::Override(request, pr) => {
+            let text = "The operator set the release tests aside with override";
+            (*pr, format!("{text} {request}: no pass is stated."))
+        }
+    };
+    if let Some(pr) = pr {
         about["pr"] = json!(pr);
     }
     let b = &job.binding;
@@ -352,18 +379,20 @@ pub fn stamp_ready(
     };
     let first = headline.map(|h| format!("{h}\n\n")).unwrap_or_default();
     let text = format!(
-        "[{}] {ready} {}#{} at {head}\n\n{first}Family {}, model {}. Release tests passed on build {}.\n\n{}",
+        "[{}] {ready} {}#{} at {head}\n\n{first}Family {}, model {}. {tests}\n\n{}",
         b.runtime,
         job.repo(),
         number,
         b.family,
         b.model,
-        note["body"]["build"].as_str().unwrap(),
         said.unwrap_or("The author's text for this head is not at hand.")
     );
     let mut body = json!({"text":text,"branch":branch});
     if let Some(headline) = headline {
         body["headline"] = json!(headline);
+    }
+    if let Cause::Override(request, _) = cause {
+        body["override"] = json!(request);
     }
     json!({"kind":"evt.roles.ready","about":about,"body":body})
 }

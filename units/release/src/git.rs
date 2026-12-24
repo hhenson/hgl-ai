@@ -1,0 +1,717 @@
+//! The unit's own bare copy of one repository. The commands and their
+//! environment are v3's lander's (`units/lander/src/git.rs`, from v2's
+//! `crates/forge/src/forge/git.rs`): no ambient configuration, no hooks, and a credential
+//! only in the environment of the one command that needs it. Here the copy stays between
+//! two runs. A push moves nothing but what it names, from where it was seen.
+//!
+//! One copy serves the forge and GitHub, since a sync needs the commits of both. What each
+//! has is under refs of its own, so GitHub's is never taken for the forge's, and a copy has
+//! one writer at a time ([`Shelf`]).
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    process::{Output, Stdio},
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
+
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use async_trait::async_trait;
+use hgl_ai_kit::{Time, hub::is_head};
+use tokio::{io::AsyncWriteExt as _, sync::RwLock};
+
+use crate::{
+    figures::Live,
+    github::figures::Public,
+    list::List,
+    redact::line,
+    sources::{Extra, Landing, Pin, Seen, wrong},
+};
+
+const MAIN: &str = "refs/forge/main";
+const TAGS: &str = "refs/forge/tags/";
+/// GitHub's `main`. Its tags are not fetched: they are asked of its API.
+const PUBLIC: &str = "refs/github/main";
+/// Where [`Copy::change`] and [`Copy::join`] keep their commit.
+const CHANGE: &str = "refs/release/change";
+/// Who makes a commit of the proof.
+const PROVER: &str = "hgl-ai release <release@example.invalid>";
+
+/// Where a repository is fetched from, with the value of its `Authorization` header.
+pub struct Remote {
+    pub url: String,
+    pub authorization: Option<String>,
+    /// Its main branch.
+    pub main: String,
+}
+
+/// What [`crate::github`] asks of Git. The unit's tests run on a scripted one.
+#[async_trait]
+pub trait Git: Send + Sync {
+    /// Bring GitHub's `main` into the copy of a repository, and say where it is.
+    async fn fetch(&self, repo: &str, remote: &Remote) -> Result<String>;
+
+    /// See [`Copy::beyond`].
+    async fn beyond(&self, repo: &str, of: &str, without: &str) -> Result<Vec<Extra>>;
+
+    /// See [`Copy::join`].
+    async fn join(
+        &self,
+        repo: &str,
+        onto: &str,
+        main: &str,
+        by: &str,
+        message: &str,
+    ) -> Result<String>;
+
+    /// The tree of a commit of the copy.
+    async fn tree(&self, repo: &str, commit: &str) -> Result<String>;
+
+    /// Make a commit in the copy: `onto` with these files, each `(path, text)`.
+    async fn change(
+        &self,
+        repo: &str,
+        onto: &str,
+        files: &[(&str, &str)],
+        subject: &str,
+    ) -> Result<String>;
+
+    /// Put `commit` of the copy under `name`, a whole `refs/...`, where the remote has it at
+    /// `from`, which `commit` follows. `None`: where the remote does not have it.
+    async fn push(
+        &self,
+        repo: &str,
+        remote: &Remote,
+        name: &str,
+        commit: &str,
+        from: Option<&str>,
+    ) -> Result<()>;
+}
+
+/// The copies in one directory, one for each repository. Whoever uses the directory shares
+/// this: a command that writes to a copy has it alone, and those that read it share it.
+pub struct Shelf {
+    dir: PathBuf,
+    locks: Mutex<BTreeMap<String, Arc<RwLock<()>>>>,
+}
+
+impl Shelf {
+    pub fn new(dir: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            dir,
+            locks: Mutex::default(),
+        })
+    }
+
+    /// `repo`: a name that was checked, since it is one part of a path. `wait`: how long
+    /// one command may take, once it has the copy.
+    pub fn copy(&self, repo: &str, wait: chrono::Duration) -> Copy {
+        let mut locks = self.locks.lock().unwrap_or_else(PoisonError::into_inner);
+        Copy {
+            dir: self.dir.join(format!("{repo}.git")),
+            lock: locks.entry(repo.to_owned()).or_default().clone(),
+            wait: wait.to_std().unwrap_or_default(),
+        }
+    }
+}
+
+/// GitHub's side of the copies.
+pub struct Copies {
+    shelf: Arc<Shelf>,
+    figures: Arc<Live<Public>>,
+    list: Arc<List>,
+}
+
+impl Copies {
+    pub fn new(shelf: Arc<Shelf>, figures: Arc<Live<Public>>, list: Arc<List>) -> Self {
+        Self {
+            shelf,
+            figures,
+            list,
+        }
+    }
+
+    fn copy(&self, repo: &str) -> Copy {
+        // The client has checked the name.
+        self.shelf.copy(repo, self.figures.now(&self.list).git_wait)
+    }
+}
+
+#[async_trait]
+impl Git for Copies {
+    async fn fetch(&self, repo: &str, remote: &Remote) -> Result<String> {
+        self.copy(repo).fetch_public(remote).await
+    }
+
+    async fn beyond(&self, repo: &str, of: &str, without: &str) -> Result<Vec<Extra>> {
+        self.copy(repo).beyond(of, without).await
+    }
+
+    async fn join(
+        &self,
+        repo: &str,
+        onto: &str,
+        main: &str,
+        by: &str,
+        message: &str,
+    ) -> Result<String> {
+        self.copy(repo).join(onto, main, by, message).await
+    }
+
+    async fn tree(&self, repo: &str, commit: &str) -> Result<String> {
+        self.copy(repo).tree(commit).await
+    }
+
+    async fn change(
+        &self,
+        repo: &str,
+        onto: &str,
+        files: &[(&str, &str)],
+        subject: &str,
+    ) -> Result<String> {
+        self.copy(repo).change(onto, files, subject).await
+    }
+
+    async fn push(
+        &self,
+        repo: &str,
+        remote: &Remote,
+        name: &str,
+        commit: &str,
+        from: Option<&str>,
+    ) -> Result<()> {
+        self.copy(repo).push(remote, name, commit, from).await
+    }
+}
+
+/// One copy. Each of its functions takes the lock once, and calls no other that does.
+pub struct Copy {
+    dir: PathBuf,
+    /// A writer has it alone.
+    lock: Arc<RwLock<()>>,
+    /// How long one command may take.
+    wait: Duration,
+}
+
+impl Copy {
+    /// Bring the copy up to the forge: its `main` and its tags.
+    pub async fn fetch(&self, remote: &Remote) -> Result<Seen> {
+        let _alone = self.lock.write().await;
+        let tags = format!("+refs/tags/*:{TAGS}*");
+        let main = self.bring(remote, MAIN, &[&tags]).await?;
+        let format = format!("--format=%(refname:lstrip={})", TAGS.matches('/').count());
+        let list = ["for-each-ref", &format, TAGS];
+        let tags = self.checked(&list, None, None).await?;
+        let tags = tags.lines().map(str::to_owned).collect();
+        Ok(Seen { main, tags })
+    }
+
+    /// Bring GitHub's `main` into the copy, and nothing of the forge's with it.
+    pub async fn fetch_public(&self, remote: &Remote) -> Result<String> {
+        let _alone = self.lock.write().await;
+        self.bring(remote, PUBLIC, &[]).await
+    }
+
+    /// Bring the remote's `main` to the ref `main`, with `more`, and give its commit. A copy
+    /// that cannot take what the remote has, such as one that a stopped fetch left locked,
+    /// is made anew once; one whose remote does not answer stays. A new copy has nothing of
+    /// the other side: what needs both fails then, and is right after the next look.
+    async fn bring(&self, remote: &Remote, main: &str, more: &[&str]) -> Result<String> {
+        if self.try_fetch(remote, main, more).await.is_err() {
+            self.make().await?;
+            let ask = ["ls-remote", "--heads", "--", &remote.url];
+            self.checked(&ask, Some(remote), None).await?;
+            tokio::fs::remove_dir_all(&self.dir)
+                .await
+                .context("the copy cannot be removed")?;
+            self.try_fetch(remote, main, more).await?;
+        }
+        self.commit_at(main).await
+    }
+
+    async fn commit_at(&self, name: &str) -> Result<String> {
+        let parse = ["rev-parse", "--verify", name];
+        let at = self.checked(&parse, None, None).await?;
+        let at = at.trim().to_owned();
+        ensure!(is_head(&at), "git gave no commit");
+        Ok(at)
+    }
+
+    async fn make(&self) -> Result<()> {
+        tokio::fs::create_dir_all(&self.dir)
+            .await
+            .context("the copy cannot be made")?;
+        let init = ["init", "--bare", "--quiet", "--template="];
+        self.checked(&init, None, None).await.map(drop)
+    }
+
+    async fn try_fetch(&self, remote: &Remote, main: &str, more: &[&str]) -> Result<()> {
+        self.make().await?;
+        let main = format!("+refs/heads/{}:{main}", remote.main);
+        // It takes away only what is gone under the refs that are named.
+        let fetch = ["fetch", "--quiet", "--no-tags", "--prune", "--"];
+        let fetch = [&fetch[..], &[&remote.url, &main], more].concat();
+        self.checked(&fetch, Some(remote), None).await.map(drop)
+    }
+
+    /// The first-parent line up to `upto`, the oldest first.
+    pub async fn line(&self, upto: &str) -> Result<Vec<Landing>> {
+        let _shared = self.lock.read().await;
+        ensure!(is_head(upto), "not a commit");
+        let format = "--format=%H %T %s";
+        let log = ["log", "--first-parent", "--reverse", format, upto, "--"];
+        let out = self.raw(&log, None, None).await?;
+        ensure!(out.status.success(), "git log failed");
+        // A subject need not be UTF-8.
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.lines()
+            .map(|line| {
+                let mut parts = line.splitn(3, ' ');
+                let mut next = || parts.next().unwrap_or_default().to_owned();
+                let landing = Landing {
+                    commit: next(),
+                    tree: next(),
+                    subject: next(),
+                };
+                let whole = is_head(&landing.commit) && is_head(&landing.tree);
+                whole.then_some(landing).context("git log gave no commit")
+            })
+            .collect()
+    }
+
+    /// The text of each `(commit, path)`. `None`: the commit has no such file. A commit that
+    /// the copy lacks, as one made anew for GitHub does, is an error: the next look brings it.
+    pub async fn texts(&self, files: &[(&str, &str)]) -> Result<Vec<Option<String>>> {
+        let _shared = self.lock.read().await;
+        let names: Vec<String> = files
+            .iter()
+            .map(|(at, path)| format!("{at}:{path}"))
+            .collect();
+        ensure!(
+            files.iter().all(|(at, _)| is_head(at)) && !names.iter().any(|n| n.contains('\n')),
+            "invalid Git object name"
+        );
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Of a commit that is not there, `cat-file` says the same as of a file that is not.
+        let commits: BTreeSet<_> = files.iter().map(|(at, _)| *at).collect();
+        let asked: String = commits
+            .iter()
+            .map(|at| format!("{at}^{{commit}}\n"))
+            .collect();
+        let args = ["cat-file", "--batch-check=%(objectname)"];
+        let held = self.checked(&args, None, Some(asked.as_bytes())).await?;
+        ensure!(
+            held.lines().eq(commits),
+            "the copy lacks a commit that is to be read"
+        );
+        let asked: String = names.iter().map(|name| format!("{name}\n")).collect();
+        let args = ["cat-file", "--batch=%(objecttype) %(objectsize)"];
+        let out = self.raw(&args, None, Some(asked.as_bytes())).await?;
+        ensure!(out.status.success(), "git cat-file failed");
+        read_batch(&out.stdout, &names)
+    }
+
+    /// The submodules of a commit: v2's `gitlinks_of` and `read_gitmodules`
+    /// (`crates/release/src/release_back/git.rs`).
+    pub async fn pins(&self, commit: &str) -> Result<Vec<Pin>> {
+        let _shared = self.lock.read().await;
+        ensure!(is_head(commit), "not a commit");
+        let tree = self
+            .raw(&["ls-tree", "-r", "-z", commit], None, None)
+            .await?;
+        ensure!(tree.status.success(), "git ls-tree failed");
+        let mut pins = Vec::new();
+        for entry in tree.stdout.split(|b| *b == 0) {
+            let Some(rest) = entry.strip_prefix(b"160000 commit ") else {
+                continue;
+            };
+            let text = std::str::from_utf8(rest).ok();
+            let (commit, path) = text
+                .and_then(|text| text.split_once('\t'))
+                .filter(|(commit, _)| is_head(commit))
+                .ok_or_else(|| wrong("the cut has a submodule that cannot be read"))?;
+            pins.push(Pin {
+                path: path.to_owned(),
+                commit: commit.to_owned(),
+                url: None,
+            });
+        }
+        if pins.is_empty() {
+            return Ok(pins);
+        }
+        let blob = format!("{commit}:.gitmodules");
+        let get = ["config", "--blob", &blob, "--null", "--get-regexp"];
+        let get = [&get[..], &[r"^submodule\..*\.(path|url)$"]].concat();
+        let out = self.raw(&get, None, None).await?;
+        let text = std::str::from_utf8(&out.stdout).ok();
+        let text = text
+            .filter(|_| out.status.success())
+            .ok_or_else(|| wrong("the cut has submodules and no .gitmodules that can be read"))?;
+        let mut modules = std::collections::BTreeMap::<&str, [Option<&str>; 2]>::new();
+        for (key, value) in text.split('\0').filter_map(|kv| kv.split_once('\n')) {
+            let Some((name, field)) = key.rsplit_once('.') else {
+                continue;
+            };
+            modules.entry(name).or_default()[usize::from(field == "url")] = Some(value);
+        }
+        for pin in &mut pins {
+            let module = modules.values().find(|m| m[0] == Some(&pin.path));
+            pin.url = module.and_then(|m| m[1]).map(str::to_owned);
+        }
+        Ok(pins)
+    }
+
+    /// The commits that `of` holds and `without` does not, the oldest first.
+    pub async fn beyond(&self, of: &str, without: &str) -> Result<Vec<Extra>> {
+        let _shared = self.lock.read().await;
+        ensure!(is_head(of) && is_head(without), "not a commit");
+        let not = format!("^{without}");
+        let format = "--format=%H %T %ct %P";
+        let log = ["log", "--topo-order", "--reverse", format, of, &not, "--"];
+        let log = self.checked(&log, None, None).await?;
+        let (mut all, mut second) = (Vec::new(), String::new());
+        for row in log.lines() {
+            let words: Vec<_> = row.split(' ').collect();
+            let [commit, tree, at, parents @ ..] = &words[..] else {
+                bail!("git log gave no commit")
+            };
+            let at = at.parse().ok().and_then(|at| Time::from_timestamp(at, 0));
+            if let Some(parent) = parents.get(1) {
+                second += &format!("{parent}^{{tree}}\n");
+            }
+            all.push(Extra {
+                commit: (*commit).to_owned(),
+                tree: (*tree).to_owned(),
+                at: at.context("git log gave no time")?,
+                second: parents.get(1).map(|p| ((*p).to_owned(), String::new())),
+            });
+        }
+        if second.is_empty() {
+            return Ok(all);
+        }
+        let ask = ["cat-file", "--batch-check=%(objectname)"];
+        let trees = self.checked(&ask, None, Some(second.as_bytes())).await?;
+        let mut trees = trees.lines();
+        for (_, tree) in all.iter_mut().filter_map(|extra| extra.second.as_mut()) {
+            let held = trees.next().filter(|tree| is_head(tree));
+            *tree = held.context("git gave no tree for a parent")?.to_owned();
+        }
+        Ok(all)
+    }
+
+    pub async fn tree(&self, commit: &str) -> Result<String> {
+        let _shared = self.lock.read().await;
+        ensure!(is_head(commit), "not a commit");
+        self.commit_at(&format!("{commit}^{{tree}}")).await
+    }
+
+    /// A commit on top of `onto` that has these files.
+    pub async fn change(
+        &self,
+        onto: &str,
+        files: &[(&str, &str)],
+        subject: &str,
+    ) -> Result<String> {
+        let _alone = self.lock.write().await;
+        let plain = |path: &str| !path.is_empty() && !path.contains(['\n', '"']);
+        ensure!(
+            files.iter().all(|(path, _)| plain(path)),
+            "not the path of a file"
+        );
+        let file = |(path, text): &(&str, &str)| format!("M 100644 inline {path}\n{}", data(text));
+        let files: String = files.iter().map(file).collect();
+        self.make_commit(onto, None, PROVER, subject, &files).await
+    }
+
+    /// A commit with the parents `onto` and `main` and the tree of `main`: it brings a
+    /// `main` at `onto` up to `main`, and both histories stay. `by`: `NAME <ADDRESS>`.
+    pub async fn join(&self, onto: &str, main: &str, by: &str, message: &str) -> Result<String> {
+        let _alone = self.lock.write().await;
+        ensure!(is_head(main), "not a commit");
+        let tree = self.commit_at(&format!("{main}^{{tree}}")).await?;
+        // The whole tree: an empty path is its root.
+        let whole = format!("M 040000 {tree} \"\"\n");
+        self.make_commit(onto, Some(main), by, message, &whole)
+            .await
+    }
+
+    /// Write a commit without a work tree.
+    async fn make_commit(
+        &self,
+        onto: &str,
+        merged: Option<&str>,
+        by: &str,
+        message: &str,
+        files: &str,
+    ) -> Result<String> {
+        ensure!(is_head(onto), "not a commit");
+        ensure!(is_person(by), "not NAME <ADDRESS>");
+        let merged = merged.map_or_else(String::new, |main| format!("merge {main}\n"));
+        let import = format!(
+            "commit {CHANGE}\ncommitter {by} now\n{}from {onto}\n{merged}{files}done\n",
+            data(message)
+        );
+        let args = [
+            "fast-import",
+            "--quiet",
+            "--force",
+            "--done",
+            "--date-format=now",
+        ];
+        self.checked(&args, None, Some(import.as_bytes())).await?;
+        self.commit_at(CHANGE).await
+    }
+
+    /// v2's `push` and `update_branch_if` (`crates/forge/src/forge/github/git.rs`): the
+    /// server refuses unless the ref is where `from` says. That option alone would also let
+    /// a branch be moved back, so it has to be behind `commit` first.
+    pub async fn push(
+        &self,
+        remote: &Remote,
+        name: &str,
+        commit: &str,
+        from: Option<&str>,
+    ) -> Result<()> {
+        // It changes nothing here, but the copy must stay while it runs.
+        let _shared = self.lock.read().await;
+        ensure!(is_head(commit) && from.is_none_or(is_head), "not a commit");
+        if let Some(from) = from {
+            let behind = ["merge-base", "--is-ancestor", from, commit];
+            let behind = self.raw(&behind, None, None).await?;
+            ensure!(
+                behind.status.success(),
+                "the new commit does not follow the one that is there"
+            );
+        }
+        let lease = format!("--force-with-lease={name}:{}", from.unwrap_or_default());
+        let what = format!("{commit}:{name}");
+        let push = ["push", "--porcelain", &lease, "--", &remote.url, &what];
+        let out = self.raw(&push, Some(remote), None).await?;
+        if out.status.success() {
+            return Ok(());
+        }
+        // Of its output only the line of the ref: another one has the address.
+        let said = String::from_utf8_lossy(&out.stdout);
+        let why = said.lines().find_map(|line| {
+            let line = line.strip_prefix("!\t")?;
+            line.split_once('\t').map(|(_, why)| why)
+        });
+        let why = line(why.unwrap_or("no reason was given"));
+        Err(anyhow!("git push failed: {why}"))
+    }
+
+    async fn checked(
+        &self,
+        args: &[&str],
+        remote: Option<&Remote>,
+        stdin: Option<&[u8]>,
+    ) -> Result<String> {
+        let out = self.raw(args, remote, stdin).await?;
+        // Its error output can name the address, so it is left out.
+        ensure!(out.status.success(), "git {} failed", args[0]);
+        String::from_utf8(out.stdout).map_err(|_| anyhow!("git produced non-UTF-8 output"))
+    }
+
+    async fn raw(
+        &self,
+        args: &[&str],
+        remote: Option<&Remote>,
+        stdin: Option<&[u8]>,
+    ) -> Result<Output> {
+        let name = args[0];
+        let mut cmd = command(&self.dir, remote)?;
+        cmd.args(args).stdin(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| anyhow!("could not run git {name}: {}", e.kind()))?;
+        let mut pipe = child.stdin.take().expect("stdin configured as piped");
+        let input = stdin.unwrap_or_default();
+        let write = async move {
+            // One that ends before it has read all says so by its status.
+            let _ = pipe.write_all(input).await;
+        };
+        let run = async { tokio::join!(write, child.wait_with_output()).1 };
+        // Dropped by the time-out, the child is killed.
+        tokio::time::timeout(self.wait, run)
+            .await
+            .map_err(|_| anyhow!("git {name} timed out"))?
+            .map_err(|e| anyhow!("git {name} failed: {}", e.kind()))
+    }
+}
+
+/// A text for `fast-import`, by its length.
+fn data(text: &str) -> String {
+    format!("data {}\n{text}\n", text.len())
+}
+
+/// Whether Git can write it as who made a commit: `NAME <ADDRESS>` on one line.
+pub fn is_person(by: &str) -> bool {
+    let parts = by.strip_suffix('>').and_then(|by| by.split_once(" <"));
+    let plain = |part: &str| {
+        !part.is_empty()
+            && part.trim() == part
+            && !part.contains(|c: char| c.is_control() || matches!(c, '<' | '>'))
+    };
+    parts.is_some_and(|(name, address)| {
+        plain(name) && plain(address) && !address.contains(char::is_whitespace)
+    })
+}
+
+fn command(dir: &Path, remote: Option<&Remote>) -> Result<tokio::process::Command> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.current_dir(dir).arg("--git-dir=.");
+    for setting in [
+        "core.hooksPath=/dev/null",
+        "core.attributesFile=/dev/null",
+        "credential.helper=",
+        "gc.autoDetach=false",
+        "maintenance.autoDetach=false",
+    ] {
+        cmd.args(["-c", setting]);
+    }
+    for name in [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_GRAFT_FILE",
+        "GIT_INDEX_FILE",
+        "GIT_SHALLOW_FILE",
+        "GIT_WORK_TREE",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_ATTR_SOURCE",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        // A trace can go to a file, and hold the credential.
+        "GIT_TRACE",
+        "GIT_TRACE_CURL",
+        "GIT_TRACE_PACKET",
+        "GIT_TRACE_REDACT",
+        "GIT_TRACE2",
+        "GIT_TRACE2_EVENT",
+        "GIT_TRACE2_PERF",
+        "GIT_CURL_VERBOSE",
+    ] {
+        cmd.env_remove(name);
+    }
+    cmd.env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    if let Some(remote) = remote
+        && let Some(authorization) = &remote.authorization
+    {
+        let url = url::Url::parse(&remote.url).map_err(|_| anyhow!("invalid forge address"))?;
+        let origin = url.origin().ascii_serialization();
+        ensure!(
+            matches!(url.scheme(), "http" | "https"),
+            "a credential goes over HTTP only"
+        );
+        // A redirect would take the header along.
+        cmd.args(["-c", "http.followRedirects=false"])
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", format!("http.{origin}/.extraHeader"))
+            .env(
+                "GIT_CONFIG_VALUE_0",
+                format!("Authorization: {authorization}"),
+            );
+    }
+    Ok(cmd)
+}
+
+/// The answer of `cat-file --batch` with a type and a size in each header. A file that is
+/// no UTF-8 is read as far as it can be: no version or name is in the rest.
+fn read_batch(out: &[u8], names: &[String]) -> Result<Vec<Option<String>>> {
+    let bad = || anyhow!("incomplete Git objects");
+    let mut rest = out;
+    let mut texts = Vec::new();
+    for name in names {
+        let end = rest.iter().position(|b| *b == b'\n').ok_or_else(bad)?;
+        let (header, tail) = (&rest[..end], &rest[end + 1..]);
+        if header.strip_prefix(name.as_bytes()) == Some(b" missing") {
+            texts.push(None);
+            rest = tail;
+            continue;
+        }
+        let header = std::str::from_utf8(header).map_err(|_| bad())?;
+        let (kind, size) = header.split_once(' ').ok_or_else(bad)?;
+        let size = size.parse().map_err(|_| bad())?;
+        let (text, tail) = tail.split_at_checked(size).ok_or_else(bad)?;
+        rest = tail.strip_prefix(b"\n").ok_or_else(bad)?;
+        // A directory is no file.
+        let text = String::from_utf8_lossy(text).into_owned();
+        texts.push((kind == "blob").then_some(text));
+    }
+    ensure!(rest.is_empty(), "unexpected Git objects");
+    Ok(texts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn who_makes_a_commit_is_one_name_and_one_address() {
+        assert!(is_person(PROVER) && is_person("A <a@b>"));
+        for bad in [
+            "",
+            "A",
+            "<a@b>",
+            " <a@b>",
+            "A <>",
+            "A <a b>",
+            "A <a@b> ",
+            "A\nB <a@b>",
+            "A <a@b>\nfrom x>",
+            "A <b> <a@b>",
+        ] {
+            assert!(!is_person(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_copy_has_one_writer_and_another_copy_does_not_wait_for_it() {
+        let wait = chrono::Duration::minutes(1);
+        let shelf = Shelf::new("none".into());
+        let (one, same) = (shelf.copy("a", wait), shelf.copy("a", wait));
+        let reads = one.lock.try_read().unwrap();
+        assert!(same.lock.try_read().is_ok() && same.lock.try_write().is_err());
+        drop(reads);
+        let _writes = one.lock.try_write().unwrap();
+        assert!(same.lock.try_read().is_err());
+        assert!(shelf.copy("b", wait).lock.try_write().is_ok());
+    }
+
+    #[test]
+    fn a_batch_has_one_whole_text_for_each_name() {
+        let names = [
+            "a:x".to_owned(),
+            "a:gone".into(),
+            "a:y".into(),
+            "a:d".into(),
+        ];
+        let whole = b"blob 4\nb\n\nc\na:gone missing\nblob 0\n\ntree 2\n\xff\n\n";
+        let texts = read_batch(whole, &names).unwrap();
+        assert_eq!(
+            texts,
+            [Some("b\n\nc".into()), None, Some(String::new()), None]
+        );
+        for bad in [
+            &b""[..],
+            b"blob 4\nb\n\nc\na:gone missing\n",
+            b"blob 9\nb\n\nc\na:gone missing\nblob 0\n\n",
+            b"blob 4\nb\n\nc\na:gone missing\nblob 0\n\nmore",
+        ] {
+            assert!(read_batch(bad, &names).is_err());
+        }
+        assert!(read_batch(b"a:x missing\nmore", &names[..1]).is_err());
+    }
+}

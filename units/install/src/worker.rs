@@ -667,20 +667,22 @@ mod fixtures {
         let program = ok(Command::new("sh").args(["-c", "command -v forgejo"]));
         let request = Request {
             step: Step::Open,
-            forge: program.into(),
-            config: dir.join("app.ini"),
-            work: dir.into(),
-            admin_token: dir.join(".admin"),
-            administrator: "hgl-v3-tmp-1".into(),
+            door: access::Door {
+                forge: program.into(),
+                config: dir.join("app.ini"),
+                work: dir.into(),
+                admin_token: dir.join(".admin"),
+                administrator: "hgl-v3-tmp-1".into(),
+                api: base.clone(),
+                limits: Default::default(),
+            },
             wait: 60,
-            api: base.clone(),
             main: "main".into(),
             lander: user("v3-lander", &["own/std"], &["own/std"]),
             adaptor: user("v3-forge", &["own/std"], &["own/std"]),
             worker: user("v3-worker", &["own/std", "own/core"], &["own/std"]),
             database: dir.join("forge.db"),
             feed_rows: 10,
-            limits: Default::default(),
             retires: true,
             hook: Hook {
                 url: "http://127.0.0.1:9/h".into(),
@@ -704,11 +706,14 @@ mod fixtures {
         step(Step::Users);
         let new = request.issue(&RealSystem, "v3-worker", "hgl-v3-1").unwrap();
         keep(&sys, &home, &file, &login("v3-worker", Some(&new))).unwrap();
-        let lacks = request.lacks(&RealSystem, &request.worker, &new).unwrap();
+        let lacks = request
+            .door
+            .lacks(&RealSystem, &request.worker, &new)
+            .unwrap();
         assert_eq!(lacks, Vec::<&str>::new());
         // It may not ask who it is, and still another user's is told from it.
         let other = forge.token("v3-lander", "t", "write:repository");
-        let why = request.lacks(&RealSystem, &request.worker, &other);
+        let why = request.door.lacks(&RealSystem, &request.worker, &other);
         let why = why.unwrap_err().to_string();
         assert!(why.contains("another user's token"), "{why}");
 
@@ -751,9 +756,14 @@ mod fixtures {
         assert!(git(&["ls-remote", "-q", &url("core"), "main"]));
         assert!(!git(&["ls-remote", "-q", &url("other"), "main"]));
 
-        // The adaptor's user sees that push, so a Ready does not stay pending.
+        // This forge answers as the adaptor's user, which sees each row that is there, and
+        // shows the settings of who has none. The push above may get its row only later.
         let feed = step(Step::Feed);
-        assert!(feed.contains("sees every push"), "{feed}");
+        assert!(
+            feed.contains("v3-forge sees all of the newest 10"),
+            "{feed}"
+        );
+        assert!(!feed.contains(access::WARNING), "{feed}");
 
         let worker = Worker {
             user: "v3-worker".into(),

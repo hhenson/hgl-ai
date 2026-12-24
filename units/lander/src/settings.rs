@@ -83,12 +83,26 @@ pub struct Figures {
     pub risk_seconds: u32,
     /// How long one Git command has, a push included.
     pub git_seconds: u32,
+    /// How long the front waits for an override that merges before it takes other
+    /// requests and events. The kit then asks again.
+    pub override_wait_seconds: u32,
+    /// How long one judgement of such an override can take. Each try has its own.
+    pub override_judge_seconds: u32,
+    /// How long its answer is kept in memory for the kit to ask again. The time that the
+    /// front waits for other overrides does not count.
+    pub override_late_seconds: u32,
     /// The size at which an evidence page is full.
     pub page_bytes: usize,
     /// How many of a repository's first landing attempts are counted.
     pub attempts_counted: u32,
+    /// Characters kept of the forge's reason for refusing one of them.
+    pub attempts_reason_chars: usize,
     /// The share of them that the hub may refuse before health warns.
     pub attempts_hub_percent: u32,
+    /// The age at which `pending` calls an open ask overdue.
+    pub overdue_seconds: u32,
+    /// How long the command `override` waits for the answer to its request.
+    pub override_request_seconds: u32,
     /// How many stage assignments the judge tries on one path of the review
     /// policy. This and the four below have the key, default and range of
     /// `[coordinator.tuning]`.
@@ -116,8 +130,14 @@ impl Default for Figures {
             ask_seconds: 30,
             risk_seconds: 60,
             git_seconds: 60,
+            override_wait_seconds: 5,
+            override_judge_seconds: 60,
+            override_late_seconds: 600,
             page_bytes: 128 << 10,
             attempts_counted: 20,
+            attempts_reason_chars: 200,
+            overdue_seconds: 30 * 60,
+            override_request_seconds: 300,
             attempts_hub_percent: 10,
             review_search_limit: judge.search,
             review_value_bytes: judge.value_bytes,
@@ -128,7 +148,36 @@ impl Default for Figures {
     }
 }
 
+/// The most that the counted attempts take of the dispatch document. The queue and
+/// the last attempt have the rest.
+const ATTEMPTS: usize = hgl_ai_kit::hub::nats::MAX_DOC_BYTES / 2;
+/// Bytes of one counted attempt beside its reason: the nonce, and the place in the hub.
+const ATTEMPT: usize = 512;
+/// Bytes of one character at most, as JSON writes it.
+const CHAR: usize = 6;
+
 impl Figures {
+    /// Of `[lander]` in the host file, for one run of a command. It has no last good
+    /// value to keep, and a bad figure must not hold up an operator, so it then goes by
+    /// the defaults. The error says why.
+    pub fn of_command(raw: Option<toml::Value>) -> (Self, Option<String>) {
+        let read = || -> Result<Self> {
+            let Some(raw) = raw else {
+                return Ok(Self::default());
+            };
+            let figures: Self = raw.try_into()?;
+            figures.check()?;
+            Ok(figures)
+        };
+        match read() {
+            Ok(figures) => (figures, None),
+            Err(e) => {
+                let why = crate::redact::redact(&format!("{e:#}"));
+                (Self::default(), Some(why))
+            }
+        }
+    }
+
     fn check(&self) -> Result<()> {
         for (name, value) in [
             ("lease_seconds", self.lease_seconds),
@@ -137,6 +186,10 @@ impl Figures {
             ("ask_seconds", self.ask_seconds),
             ("risk_seconds", self.risk_seconds),
             ("git_seconds", self.git_seconds),
+            ("override_wait_seconds", self.override_wait_seconds),
+            ("override_judge_seconds", self.override_judge_seconds),
+            ("overdue_seconds", self.overdue_seconds),
+            ("override_request_seconds", self.override_request_seconds),
         ] {
             ensure!(value > 0, "{name} is zero");
         }
@@ -144,15 +197,27 @@ impl Figures {
             (2..=self.lease_seconds.max(2)).contains(&self.lease_refreshes),
             "lease_refreshes is below 2 or above lease_seconds"
         );
+        // The hub gives the request again after that, while the front still waits.
+        ensure!(
+            u64::from(self.override_wait_seconds) < hgl_ai_kit::hub::nats::ACK_WAIT.as_secs(),
+            "override_wait_seconds is not below the hub's wait for an acknowledgement"
+        );
+        // The kit asks again every 30 s.
+        ensure!(
+            self.override_late_seconds >= 60,
+            "override_late_seconds is below 60"
+        );
         // The hub's own limit, not a choice of this unit.
         ensure!(
             (1..=hgl_ai_kit::hub::nats::MAX_DOC_BYTES).contains(&self.page_bytes),
             "page_bytes is zero or above a hub document"
         );
-        // Each attempt is a line of the dispatch document.
+        // The dispatch document keeps each attempt with its reason.
+        let each = self.attempts_reason_chars.saturating_mul(CHAR);
+        let each = each.saturating_add(ATTEMPT);
         ensure!(
-            self.attempts_counted <= 200,
-            "attempts_counted is above 200"
+            (self.attempts_counted as usize).saturating_mul(each) <= ATTEMPTS,
+            "attempts_counted with attempts_reason_chars is above half of a hub document"
         );
         ensure!(
             self.attempts_hub_percent <= 100,
@@ -190,7 +255,9 @@ impl Figures {
         format!(
             "lease_seconds {}, lease_refreshes {}, lease_retries {}, retry_seconds {}, \
              recheck_seconds {}, ask_seconds {}, risk_seconds {}, git_seconds {}, \
-             page_bytes {}, attempts_counted {}, attempts_hub_percent {}, \
+             override_wait_seconds {}, override_judge_seconds {}, override_late_seconds {}, \
+             page_bytes {}, attempts_counted {}, attempts_reason_chars {}, \
+             attempts_hub_percent {}, overdue_seconds {}, override_request_seconds {}, \
              review_search_limit {}, review_value_bytes {}, review_reason_bytes {}, \
              policy_id_bytes {}, policy_error_bytes {}",
             self.lease_seconds,
@@ -201,9 +268,15 @@ impl Figures {
             self.ask_seconds,
             self.risk_seconds,
             self.git_seconds,
+            self.override_wait_seconds,
+            self.override_judge_seconds,
+            self.override_late_seconds,
             self.page_bytes,
             self.attempts_counted,
+            self.attempts_reason_chars,
             self.attempts_hub_percent,
+            self.overdue_seconds,
+            self.override_request_seconds,
             self.review_search_limit,
             self.review_value_bytes,
             self.review_reason_bytes,
@@ -340,6 +413,14 @@ mod tests {
             "risk_seconds=0",
             "page_bytes=100000000",
             "lease_refreshes=1",
+            "override_wait_seconds=0",
+            "override_wait_seconds=300",
+            "override_judge_seconds=0",
+            "override_late_seconds=59",
+            "overdue_seconds=0",
+            "override_request_seconds=0",
+            "attempts_counted=100000",
+            "attempts_counted=200\nattempts_reason_chars=100000",
         ] {
             write(&format!("[lander.figures]\n{bad}\n"))?;
             assert_eq!(live.current().figures.retry_seconds, 7, "{bad}");
@@ -350,6 +431,35 @@ mod tests {
         write("[lander.figures]\nretry_seconds=9\n")?;
         assert_eq!(live.current().figures.retry_seconds, 9);
         assert!(live.shown().1.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn the_figures_that_were_compiled_in_can_be_set() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), FILE)?;
+        let live = Live::open(file.path())?;
+        let shown = |f: &Figures| {
+            (
+                f.overdue_seconds,
+                f.override_request_seconds,
+                f.attempts_counted,
+                f.attempts_reason_chars,
+            )
+        };
+        assert_eq!(shown(&live.current().figures), (1800, 300, 20, 200));
+        let set = "overdue_seconds=60\noverride_request_seconds=7\n\
+            attempts_counted=300\nattempts_reason_chars=100\n";
+        std::fs::write(file.path(), format!("{FILE}[lander.figures]\n{set}"))?;
+        assert_eq!(shown(&live.current().figures), (60, 7, 300, 100));
+        assert!(live.shown().1.is_none());
+        // A command has no last good figures, and a bad one does not stop it.
+        let of = |text: &str| Figures::of_command(Some(toml::from_str(text).unwrap()));
+        assert_eq!(shown(&of(set).0), (60, 7, 300, 100));
+        let (figures, why) = of("overdue_seconds=0");
+        assert_eq!(figures, Figures::default());
+        assert!(why.unwrap().contains("overdue_seconds"));
+        assert_eq!(Figures::of_command(None), (Figures::default(), None));
         Ok(())
     }
 

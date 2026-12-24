@@ -5,6 +5,7 @@ commands = ["land"]
 provides = [
   "req.lander.land.v1", "doc.lander.queue.v1", "evt.lander.status.v1",
   "evt.lander.landed.v1", "evt.lander.refused.v1", "override.lander.v1",
+  "override.lander.v2",
   "cmd.lander.pending.v1", "file.lander.landing.v1", "landing-attempt.v1",
   "receiver-question.v1"
 ]
@@ -18,5 +19,5 @@ consumes = [
   "evt.builder.built.v2", "evt.builder.not_run.v1", "doc.builder.build.v2",
   "evt.tester.verdict.v1", "evt.tester.not_run.v1", "doc.tester.run.v1",
   "doc.tester.run.v2", "req.tester.again.v1", "receiver-answer.v1",
-  "receiver-refusal.v1"
+  "receiver-refusal.v1", "file.release.release.v1"
 ]

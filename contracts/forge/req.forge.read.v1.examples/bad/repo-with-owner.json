@@ -1,0 +1,15 @@
+{
+  "env": {
+    "id": "01JFX434400000000000000031",
+    "kind": "req.forge.read",
+    "v": 1,
+    "time": "20261224T070000Z",
+    "sender": "release",
+    "until": "20261224T070500Z"
+  },
+  "body": {
+    "op": "commit_statuses",
+    "repo": "owner/hgraph",
+    "commit": "89abcdef0123456789abcdef0123456789abcdef"
+  }
+}

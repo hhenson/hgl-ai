@@ -1693,6 +1693,7 @@ mod relay_tests {
 
         let dir = tempfile::tempdir().unwrap();
         let mut seat = SeatRt {
+            known: Default::default(),
             cfg: handler.cfg.clone(),
             _lock: FileLock::try_exclusive(&dir.path().join("desk.lock"))
                 .unwrap()
@@ -1802,6 +1803,7 @@ mod relay_tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let mut seat = SeatRt {
+            known: Default::default(),
             cfg: handler.cfg.clone(),
             _lock: FileLock::try_exclusive(&dir.path().join("desk.lock"))
                 .unwrap()
@@ -2004,6 +2006,7 @@ mod relay_tests {
                 let id = &attempted["asks"][0]["event_id"];
                 let dir = tempfile::tempdir().unwrap();
                 let mut seat = SeatRt {
+                    known: Default::default(),
                     cfg: handler.cfg.clone(),
                     _lock: FileLock::try_exclusive(&dir.path().join("desk.lock"))
                         .unwrap()
@@ -2263,6 +2266,7 @@ mod relay_tests {
             logins: Default::default(),
             file: None,
             played: None,
+            played_tree: None,
         };
         let successor = Bus {
             hub: p.connect("bridge.second"),

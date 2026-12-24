@@ -1,6 +1,7 @@
 //! The parts of `install console FILE` that need no root (hgl-ai#3931). The console has a
 //! login of its own, under which no agent runs: only there does the owner's sign-in prove
-//! who asks. That login makes and keeps the key. Root keeps its public half.
+//! who asks. That login makes and keeps the key. Root keeps its public half. The unit
+//! release has the same (`crate::release`), and what takes a `name` serves both.
 use crate::{
     client::Host,
     files, hub, linux,
@@ -21,12 +22,20 @@ use std::{
 };
 
 pub const NAME: &str = "console";
-pub const SERVICE: &str = "hgl-v3-console.service";
-const KEY: &str = "console.cred";
 /// The console's settings, in its login's home.
 pub const HOST_FILE: &str = "host.toml";
 /// The passkeys and the key of the sign-in cookies, there too.
 const SIGN_IN: &str = "sign-in";
+
+/// Its service, which is the host's own.
+pub fn service(name: &str) -> String {
+    format!("hgl-v3-{name}.service")
+}
+
+/// The key of the hub, in the home of the login of `name`.
+pub fn key_file(name: &str) -> String {
+    format!("{name}.cred")
+}
 
 /// For the hub's login: whose key it is, and its public half.
 #[derive(Deserialize, Serialize)]
@@ -49,36 +58,38 @@ fn own(home: &Path) -> Result<Managed> {
     Ok(Managed::new(home, unsafe { libc::geteuid() }))
 }
 
-fn load(home: &Path) -> Result<Option<Credential>> {
-    let Some(text) = own(home)?.read(&home.join(KEY))? else {
+fn load(home: &Path, name: &str) -> Result<Option<Credential>> {
+    let file = key_file(name);
+    let Some(text) = own(home)?.read(&home.join(&file))? else {
         return Ok(None);
     };
-    let key = Credential::parse(&text).map_err(|_| anyhow::anyhow!("invalid {KEY}"))?;
-    ensure!(key.identity == NAME, "{KEY} is another identity's");
+    let key = Credential::parse(&text).map_err(|_| anyhow::anyhow!("invalid {file}"))?;
+    ensure!(key.identity == name, "{file} is another identity's");
     Ok(Some(key))
 }
 
-/// The public half of the console's key, which is made here once.
-pub fn key(home: &Path) -> Result<String> {
-    if let Some(key) = load(home)? {
+/// The public half of the key of `name`, which is made here once.
+pub fn key(home: &Path, name: &str) -> Result<String> {
+    if let Some(key) = load(home, name)? {
         return Ok(key.public_key());
     }
-    let key = Credential::generate(NAME)?;
-    own(home)?.write(&home.join(KEY), &key.render(), None)?;
+    let key = Credential::generate(name)?;
+    own(home)?.write(&home.join(key_file(name)), &key.render(), None)?;
     Ok(key.public_key())
 }
 
-/// Root keeps the public half now: give up the key of the hub's login, whose console stops
-/// for good. `apply` then tells the hub.
+/// Root keeps the public half now: give up the key of the hub's login, whose service `name`
+/// stops for good. `apply` then tells the hub.
 pub fn hand_over(
     host: &Host,
+    name: &str,
     given: &Handover,
     control: impl Fn(&[&str]) -> Result<String>,
 ) -> Result<()> {
     let key = hub::public_key(&given.key)?;
     ensure!(
-        hub::apart(&host.home, NAME)? == Some(key),
-        "root has not kept this key as the console's"
+        hub::apart(&host.home, name)? == Some(key),
+        "root has not kept this key as the one of {name}"
     );
     if host.tables.contains_key("install") {
         let logins = host.settings()?.logins;
@@ -87,25 +98,23 @@ pub fn hand_over(
             agent.is_none(),
             "agents run under {}: it has the sign-in {}",
             given.login,
-            agent.map_or("", |(name, _)| name)
+            agent.map_or("", |(account, _)| account)
         );
     }
-    let state = || control(&["show", "-p", "ActiveState", "--value", SERVICE]);
+    let service = &service(name);
+    let state = || control(&["show", "-p", "ActiveState", "--value", service]);
     let stopped = |s: &str| matches!(s, "inactive" | "failed");
-    if !stopped(&state()?) || control(&["is-enabled", SERVICE]).is_ok_and(|s| s == "enabled") {
-        control(&["disable", "--now", SERVICE])?;
-        report!("stopped the console of this login");
+    if !stopped(&state()?) || control(&["is-enabled", service]).is_ok_and(|s| s == "enabled") {
+        control(&["disable", "--now", service])?;
+        report!("stopped the {name} of this login");
     }
-    ensure!(
-        stopped(&state()?),
-        "the console of this login does not stop"
-    );
+    ensure!(stopped(&state()?), "the {name} of this login does not stop");
     let dir = host.credentials();
-    let whole = dir.join(KEY);
+    let whole = dir.join(key_file(name));
     if host.managed.read(&whole)?.is_some() {
         host.managed.remove_temp(&whole)?;
         host.managed.dir(&dir)?.sync_all()?;
-        report!("removed the earlier key of the console from this login");
+        report!("removed the earlier key of {name} from this login");
     }
     Ok(())
 }
@@ -130,7 +139,7 @@ fn settings(home: &Path, given: &Files) -> Result<toml::Table> {
     );
     let mut hub = toml::Table::new();
     hub.insert("url".into(), given.url.clone().into());
-    hub.insert("credential".into(), text(home.join(KEY))?);
+    hub.insert("credential".into(), text(home.join(key_file(NAME)))?);
     let known = "this command works it out";
     ensure!(
         table.insert("hub".into(), hub.into()).is_none(),
@@ -156,39 +165,50 @@ pub fn check(home: &Path, given: &Files) -> Result<()> {
 /// Write the settings, and reach the hub with the console's key from its login.
 pub async fn files(home: &Path, given: &Files) -> Result<()> {
     let table = settings(home, given)?;
-    let managed = own(home)?;
     files::child_dir(&files::directory(home, false)?, SIGN_IN, true)?;
-    let text = toml::to_string(&table)?;
-    let path = home.join(HOST_FILE);
+    write(home, HOST_FILE, &toml::to_string(&table)?)?;
+    reaches(home, NAME, &given.url).await
+}
+
+/// A file of this login alone.
+pub fn write(home: &Path, name: &str, text: &str) -> Result<()> {
+    let (managed, path) = (own(home)?, home.join(name));
     let old = managed.read(&path)?;
-    if old.as_ref() != Some(&text) {
-        managed.write(&path, &text, old.as_deref())?;
+    if old.as_deref() != Some(text) {
+        managed.write(&path, text, old.as_deref())?;
         report!("wrote {}", path.display());
     }
-    let key = load(home)?.context("the console has no key")?;
-    let hub = NatsHub::connect_with(&given.url, &key, Arc::new(UtcClock))
-        .await
-        .context("the hub does not take the console's key")?;
-    hub.doc_get("doc.console.install-check")
-        .await
-        .context("the console's key cannot read its own bucket")?;
-    report!("the hub takes the console's key from its own login");
     Ok(())
 }
 
-/// Ask the console for its health, as the operator.
-pub async fn health(host: &Host, wait: Duration) -> Result<()> {
-    let settings = host.checked()?;
-    let client = crate::start::operator(host, &settings).await?.1;
-    crate::start::healthy(&client, NAME, None, wait, "journalctl -u hgl-v3-console").await
+/// Reach the hub with the key of `name` from its own login.
+pub async fn reaches(home: &Path, name: &str, url: &str) -> Result<()> {
+    let key = load(home, name)?.with_context(|| format!("{name} has no key"))?;
+    let hub = NatsHub::connect_with(url, &key, Arc::new(UtcClock))
+        .await
+        .with_context(|| format!("the hub does not take the key of {name}"))?;
+    hub.doc_get(&format!("doc.{name}.install-check"))
+        .await
+        .with_context(|| format!("the key of {name} cannot read its own bucket"))?;
+    report!("the hub takes the key of {name} from its own login");
+    Ok(())
 }
 
-/// The login of the console on this host, which no agent may have.
-pub fn login() -> Result<Option<String>> {
-    match fs::read_to_string(Path::new("/etc/systemd/system").join(SERVICE)) {
+/// Ask the service `name` for its health, as the operator.
+pub async fn health(host: &Host, name: &str, wait: Duration) -> Result<()> {
+    let settings = host.checked()?;
+    let client = crate::start::operator(host, &settings).await?.1;
+    let log = format!("journalctl -u {}", service(name));
+    crate::start::healthy(&client, name, None, wait, &log).await
+}
+
+/// The login of `name` on this host, which no agent may have.
+pub fn login(name: &str) -> Result<Option<String>> {
+    let service = service(name);
+    match fs::read_to_string(Path::new("/etc/systemd/system").join(&service)) {
         Ok(text) => Ok(user_of(&text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).context("cannot read the console's service"),
+        Err(e) => Err(e).with_context(|| format!("cannot read {service}")),
     }
 }
 
@@ -198,20 +218,22 @@ fn user_of(unit: &str) -> Option<String> {
 }
 
 pub fn no_agent(user: &str) -> Result<()> {
-    ensure!(
-        login()?.as_deref() != Some(user),
-        "{user} is the console's own login: no agent may run under it (hgl-ai#3931)"
-    );
+    for name in hub::APART {
+        ensure!(
+            login(name)?.as_deref() != Some(user),
+            "{user} is the own login of {name}: no agent may run under it (hgl-ai#3931)"
+        );
+    }
     Ok(())
 }
 
 /// Whether the hub's login, and so any agent under it, is kept out of the console's files.
 pub fn closed(sys: &dyn System, app: &str, me: &str) -> Check {
     let name = format!("{app} login");
-    let fix = "as root: install console FILE again";
+    let fix = &format!("as root: install {app} FILE again");
     let shown = Cmd::new("/usr/bin/systemctl")
         .args(["show", "-p", "User,WorkingDirectory"])
-        .arg(format!("hgl-v3-{app}.service"))
+        .arg(service(app))
         .bounded_output(1 << 16);
     let shown = sys.run(&shown).ok().filter(|o| o.ok());
     let text = shown.map(|o| o.stdout).unwrap_or_default();
@@ -243,6 +265,8 @@ pub fn manager(host: &Host) -> impl Fn(&[&str]) -> Result<String> {
 mod tests {
     use super::*;
     use crate::sys::Output;
+    use hgl_ai_kit::testing::hub_process::OwnedDir;
+    use std::os::unix::fs::PermissionsExt;
 
     const USERS: &str = "[sign_in]\nusers = [{ email = 'o@example.com' }]\n";
 
@@ -290,12 +314,21 @@ mod tests {
             closed(&sys, NAME, "svc").level
         };
         use hgl_ai_kit::Level;
+        let made = OwnedDir::new("console-login").unwrap();
+        let of = |name: &str| made.path().join(name).to_str().unwrap().to_owned();
+        let (open, shut) = (of("open"), of("shut"));
+        for (dir, mode) in [(&open, 0o700), (&shut, 0o000)] {
+            fs::create_dir(dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        // The one good answer: reading is refused.
+        assert_eq!(level("own", &shut), Level::Ok);
         // This process can open it, so an agent beside it could too.
-        assert_eq!(level("own", "/"), Level::Fail);
-        assert_eq!(level("own", "/no/such/directory"), Level::Fail);
+        assert_eq!(level("own", &open), Level::Fail);
+        assert_eq!(level("own", &of("none")), Level::Fail);
         assert_eq!(level("own", ""), Level::Fail);
-        assert_eq!(level("", "/root"), Level::Fail);
-        assert_eq!(level("svc", "/root"), Level::Fail);
-        assert_eq!(level("root", "/root"), Level::Fail);
+        for user in ["", "svc", "root"] {
+            assert_eq!(level(user, &shut), Level::Fail, "{user}");
+        }
     }
 }

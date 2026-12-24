@@ -22,6 +22,7 @@ pub(crate) struct Observation {
     seq: u64,
     change: Change,
     text_only: bool,
+    mergeable: Option<bool>,
     files: Option<Vec<String>>,
 }
 
@@ -134,6 +135,12 @@ impl Observation {
             }
             _ => bail!("invalid PR event"),
         };
+        // A push is stated before the forge has checked its head against `main`,
+        // so what it says of that counts for nothing.
+        let mergeable = match change {
+            Change::Open { push: None, .. } => b["mergeable"].as_bool(),
+            _ => None,
+        };
         Ok(Self {
             id: m.env.id.clone(),
             indexed: false,
@@ -144,6 +151,7 @@ impl Observation {
             seq: m.place.seq,
             text_only: matches!(change, Change::Edit) && b["base_changed"] == false,
             change,
+            mergeable,
             files,
         })
     }
@@ -304,6 +312,9 @@ struct Stamp {
     // version still reads the row.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     text_only: bool,
+    // Whether the head merges with `main`, where the forge says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mergeable: Option<bool>,
     // Only a whole comparison found on EVT can be fetched again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source: Option<String>,
@@ -327,6 +338,9 @@ pub(crate) struct Current<'a> {
     /// head's first visit. History that comes late can set it, too.
     pub returned: u64,
     pub awaiting_push: bool,
+    /// Whether the head merges with `main`, as the forge said last, and the EVT
+    /// place that says so.
+    pub mergeable: Option<(u64, bool)>,
     // Visit history survives invalidation of the usable evidence below.
     had_binding_or_read: bool,
     issue: Option<u64>,
@@ -348,6 +362,7 @@ impl Current<'_> {
             return;
         }
         self.awaiting_push = true;
+        self.mergeable = None;
         self.comparison = None;
         self.read = None;
         self.labels = None;
@@ -412,6 +427,7 @@ impl Pull {
                 issue: o.issue,
                 change: o.change.clone(),
                 text_only: o.text_only,
+                mergeable: o.mergeable,
                 source: (o.indexed && o.files.is_some()).then(|| o.id.clone()),
             },
         );
@@ -703,6 +719,9 @@ impl Pull {
                     if *compared {
                         c.comparison = Some((at, stamp));
                     }
+                    if let Some(merges) = stamp.mergeable {
+                        c.mergeable = Some((at, merges));
+                    }
                 }
                 Change::Read(_) => {
                     pending_read = None;
@@ -715,6 +734,7 @@ impl Pull {
                     // draft, so each edit needs a new read (#3738).
                     if !stamp.text_only {
                         c.comparison = None;
+                        c.mergeable = None;
                     }
                     c.read = None;
                 }

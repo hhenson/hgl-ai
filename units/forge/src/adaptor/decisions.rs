@@ -413,7 +413,10 @@ impl Decisions {
         let mut fix = None;
         if let Some(((name, why), more)) = self.due.trouble() {
             detail += &format!("; owed: {name}: {why}; {more} more");
-            fix = Some("repair what it names, or use override forge skip for the event");
+            fix = Some(
+                "repair what it names, or run `hgl-ai forge override skip ID --reason TEXT` for \
+                 the event's ID",
+            );
         }
         let unread = self.unread.lock().unwrap();
         if let Some(first) = unread.first() {

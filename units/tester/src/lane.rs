@@ -2,8 +2,8 @@
 use crate::{
     build::check_build_id,
     cap::Method,
-    config::{Figures, Peer},
-    driver,
+    config::{Figures, Peer, Reserve},
+    driver::{self, peaks},
     exec::{Cancel, Workspace, launch::Launcher, local::Local},
     live::Live,
     recipe::Recipe,
@@ -21,7 +21,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 pub(crate) mod cleanup;
@@ -45,7 +45,62 @@ pub struct Settings {
 /// The figures last read well, and why the host file was refused since.
 struct InForce {
     figures: Figures,
+    reserve: Reserve,
     refused: Option<String>,
+}
+impl std::fmt::Display for InForce {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.reserve, self.figures)
+    }
+}
+/// The figures that the running service follows, with the file that it reads them from.
+struct Followed {
+    file: Option<PathBuf>,
+    now: Mutex<InForce>,
+}
+impl Followed {
+    /// The figures in force. A host file that cannot be read, or that has a
+    /// figure out of its range, leaves the last good ones.
+    fn read(&self) -> MutexGuard<'_, InForce> {
+        let mut now = self.now.lock().unwrap();
+        let Some(path) = &self.file else {
+            return now;
+        };
+        // All settings, so that a file cut short does not pass for defaults.
+        use hgl_ai_kit::settings::{ConfigError, load_from};
+        let read = load_from::<Settings>(path, "tester")
+            .map_err(|e| match e {
+                // The parser goes on to quote the line, whatever it holds.
+                ConfigError::Parse { source, .. } => {
+                    let text = source.to_string();
+                    text.lines().next().unwrap_or_default().to_owned()
+                }
+                e => e.to_string(),
+            })
+            .and_then(|s| {
+                s.figures.check()?;
+                s.resources.reserve.check()?;
+                Ok((s.figures, s.resources.reserve))
+            });
+        match read {
+            Ok((figures, reserve)) => {
+                if figures != now.figures || reserve != now.reserve {
+                    let from = now.to_string();
+                    (now.figures, now.reserve) = (figures, reserve);
+                    tracing::info!(%from, to = %*now, "settings changed");
+                }
+                now.refused = None;
+            }
+            Err(e) => {
+                let e = crate::redact::single_line(&e, crate::client::summary::HUB_MESSAGE);
+                if now.refused.as_ref() != Some(&e) {
+                    tracing::warn!(why = %e, in_force = %*now, "settings refused");
+                    now.refused = Some(e);
+                }
+            }
+        }
+        now
+    }
 }
 pub struct Lane {
     pub cfg: Settings,
@@ -56,7 +111,7 @@ pub struct Lane {
     admission: Option<Arc<driver::admission::Host>>,
     // Those that this program was built with.
     contracts: Mutex<Contracts>,
-    figures: Mutex<InForce>,
+    followed: Arc<Followed>,
 }
 
 pub const BUILDS: &str = "doc.builder.build.";
@@ -290,11 +345,24 @@ impl Lane {
         cfg.figures.check().map_err(anyhow::Error::msg)?;
         // Also without a pool, so that turning it on later cannot stop the start.
         cfg.resources.min_jobs()?;
-        tracing::info!(figures = %cfg.figures, "settings in force");
+        cfg.resources.reserve.check().map_err(anyhow::Error::msg)?;
+        let now = InForce {
+            figures: cfg.figures.clone(),
+            reserve: cfg.resources.reserve,
+            refused: None,
+        };
+        tracing::info!(figures = %now, "settings in force");
+        let followed = Arc::new(Followed {
+            file: cfg.host_file.clone(),
+            now: Mutex::new(now),
+        });
+        let rustup = cfg.figures.rustup_check(|name| std::env::var(name).ok());
+        tracing::info!(check = %rustup.line(), "toolchain of the steps");
         fs::create_dir_all(&cfg.root)?;
         let records = cfg.root.join("records");
         let logs = cfg.root.join("logs");
         let admission = if cfg.resources.concurrency > 0 {
+            let figures = followed.clone();
             Some(driver::admission::Host::native(
                 false,
                 #[cfg(target_os = "macos")]
@@ -302,7 +370,7 @@ impl Lane {
                 cfg.resources.step_pool_gib.unwrap_or(u32::MAX),
                 &cfg.resources,
                 &cfg.root.join("ledger"),
-                &logs,
+                move || figures.read().reserve,
             )?)
         } else {
             None
@@ -311,63 +379,36 @@ impl Lane {
             live: Live::new(&logs),
             here: Peer::here(),
             launcher: Launcher::recorded(records, method),
-            figures: Mutex::new(InForce {
-                figures: cfg.figures.clone(),
-                refused: None,
-            }),
+            followed,
             cfg,
             admission,
             contracts: Mutex::new(build_contracts()?),
         })
     }
-    /// The figures in force. A host file that cannot be read, or that has a
-    /// figure out of its range, leaves the last good ones.
+    /// The figures in force now.
     pub fn figures(&self) -> Figures {
-        let mut now = self.figures.lock().unwrap();
-        let Some(path) = &self.cfg.host_file else {
-            return now.figures.clone();
-        };
-        // All settings, so that a file cut short does not pass for defaults.
-        use hgl_ai_kit::settings::{ConfigError, load_from};
-        let read = load_from::<Settings>(path, "tester")
-            .map_err(|e| match e {
-                // The parser goes on to quote the line, whatever it holds.
-                ConfigError::Parse { source, .. } => {
-                    let text = source.to_string();
-                    text.lines().next().unwrap_or_default().to_owned()
-                }
-                e => e.to_string(),
-            })
-            .and_then(|s| s.figures.check().map(|()| s.figures));
-        match read {
-            Ok(figures) => {
-                if figures != now.figures {
-                    tracing::info!(from = %now.figures, to = %figures, "settings changed");
-                    now.figures = figures;
-                }
-                now.refused = None;
-            }
-            Err(e) => {
-                let e = crate::redact::single_line(&e, crate::client::summary::HUB_MESSAGE);
-                if now.refused.as_ref() != Some(&e) {
-                    tracing::warn!(why = %e, in_force = %now.figures, "settings refused");
-                    now.refused = Some(e);
-                }
-            }
-        }
-        now.figures.clone()
+        self.followed.read().figures.clone()
     }
     /// The figures in force, for those who ask the running service.
     pub fn figures_check(&self) -> hgl_ai_kit::Check {
-        let figures = self.figures().to_string();
-        match self.figures.lock().unwrap().refused {
-            None => hgl_ai_kit::Check::ok("figures", figures),
+        let now = self.followed.read();
+        match now.refused {
+            None => hgl_ai_kit::Check::ok("figures", now.to_string()),
             Some(_) => hgl_ai_kit::Check::warn(
                 "figures",
-                format!("{figures}: the last good ones, the host file is refused"),
+                format!("{now}: the last good ones, the host file is refused"),
                 "correct [tester] in the host file, the tester's log says why",
             ),
         }
+    }
+    /// The steps of later runs reserve what these records show that theirs used.
+    pub(crate) fn learn(&self, runs: &[Value]) {
+        if let Some(pool) = &self.admission {
+            pool.learn(peaks::Peaks::of(runs, &self.here));
+        }
+    }
+    pub(crate) fn rustup_check(&self) -> hgl_ai_kit::Check {
+        self.figures().rustup_check(|name| std::env::var(name).ok())
     }
     /// After how long the hub gives a request again that a standby returned.
     pub(crate) fn standby_return(&self) -> std::time::Duration {
@@ -746,6 +787,10 @@ impl Lane {
                 }
             }
         }
+        let figures = self.figures();
+        let (taken, rustup_home) = figures.taken_over(|name| std::env::var(name).ok());
+        // The last value of a name counts: the tester's and the recipe's come after these.
+        env = taken.into_iter().chain(env).collect();
         let tmp = dir.join("scratch");
         let out = dir.join("output");
         fs::create_dir(&tmp)?;
@@ -767,6 +812,7 @@ impl Lane {
         };
         let opts = driver::Options {
             admission: self.admission.as_ref().map(|h| h.build()),
+            measured_as: peaks::scope(r),
             release: r["kind"] == "release",
             times: crate::plan::times(&r["times"])?,
             only,
@@ -783,8 +829,8 @@ impl Lane {
             keep_going: r["kind"] == "release"
                 || r["asked"]["request"]["body"]["keep_going"] == true,
             env,
-            artifact_limit: self.figures().step_artifacts(),
-            failed: self.figures().failed,
+            artifact_limit: figures.step_artifacts(),
+            failed: figures.failed,
             log_dir: dir,
             ..Default::default()
         };
@@ -800,6 +846,7 @@ impl Lane {
             input_root: root,
             inputs,
             sdk: self.cfg.sdk.clone(),
+            rustup_home,
             states: Default::default(),
         };
         Ok(Prepared {

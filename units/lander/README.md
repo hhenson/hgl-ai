@@ -2,7 +2,8 @@
 
 The landing service of #2410. `hgl-ai-lander` runs it, `pending [REPO]` lists
 the open asks and `override` sends an operator's request. A forge without the
-receiver of #2962 gets no gate and no push. See the limits below before live use.
+receiver of #2962 gets no gate and no push. What can stall, and the way past it, is
+[below](#ways-out). See the limits too before live use.
 
 ## Service
 
@@ -15,7 +16,10 @@ One loop for each repository of the landing settings, beside the kit's service:
    A refusal with `"value": {"again": true}` is a fault of the lander: a lost
    lease, a hub fault, unusable landing settings, or an earlier push or refusal
    that is not settled. It says nothing of the change. Ask again later under a new
-   ID, as the hub keeps the answer to the old one (#3407).
+   ID, as the hub keeps the answer to the old one (#3407). There is no answer while
+   it is not known whether the ask was saved, as long as waiting can help. Where the
+   queue cannot be read for want of a right or as it is damaged, this refusal names
+   the fault, and the ask can be in the queue all the same.
    Only `coordinator`, `owner` and `operator` may ask. An ask from `owner` or
    `operator` is at the owner's word: line 8 of the status names the sender and the
    thread. It goes through the same gate. An ask that `console` or `slack` made
@@ -45,8 +49,10 @@ One loop for each repository of the landing settings, beside the kit's service:
    be the one that it states (#3839).
 5. **Land.** Have the forge read the risk again (below), check the evidence,
    save the attempt, check again, push `main`
-   and the mark together, mirror, publish `evt.lander.landed`, clear the entry, delete
-   the staged ref on the second host.
+   and the mark together, publish `evt.lander.landed`, clear the entry, delete
+   the staged ref on the second host and bring its `main` up. The landing does not wait
+   for the second host: while that is down, the health check `landing` says that it lacks
+   the last landing, and each look tries again.
    The mark commit states the attempt (`landing-attempt.v1`), and the receiver
    refuses both refs if any of it has changed.
    An attempt needs an unused mark on the forge. Without one a ready ask waits
@@ -74,7 +80,8 @@ request, the older joins it, or is refused where it names another head or task.
 moves to `doc.lander.spent.<repo>.<id>`: its place, its intake time, the entry that took
 it and a digest. `doc.lander.place.<repo>.<seq>` has the ID that came from a REQ place, and
 `doc.lander.newest.<repo>.<pr>` the newest one of a pull request. The fence of a dropped
-head moves to `doc.lander.fence.<repo>.<pr>.<task>.<head>`. Each write moves at most 32 of
+head moves to `doc.lander.fence.<repo>.<pr>.<task>.<head>`, and what an override dropped or set
+aside to `doc.lander.dropped.<repo>.<override id>`. Each write moves at most 32 of
 each, so the document of an earlier lander gets smaller step by step (#3776).
 
 `doc.lander.evidence` and its pages keep every fact the judge can use, saved
@@ -84,16 +91,94 @@ dropped. The head names up to 16 pages. The next one moves them into the index, 
 each subject, and what Forge told of each pull request. A start reads the head's pages, and
 a judgement the parts of the index and the pages with a fact of its change. A place that
 was never delivered stays missing until `unskip` delivers it ([below](#a-loss)). An
-`unskip` of a message from an EVT that is gone is refused, and it stays aside. The copy
-also keeps the time when the hub made `EVT`, saved before the first event is
-taken. It is compared at each start, before each event is taken, before each
-judgement and at each reading of the tail. A page or fact lost after it was saved stops
-the lander's start while the head names its page. Later it is an error when it is read, as
+`unskip` of a message from an EVT that is gone is refused, and it stays aside. Nor can
+`unskip` deliver one whose envelope the kit cannot read: the kit acknowledges that without
+the lander. The copy also keeps the time when the hub made `EVT`, saved before the first
+event is taken. It is compared at each start, before each event is taken, before each
+judgement and at each reading of the tail. A page or fact lost after it was saved is read
+again from EVT, or is missing, while the head names its page
+([below](#a-saved-document-that-cannot-be-read)). Later it is an error when it is read, as
 is a lost or changed part of the index: the changes that it concerns do not land.
-The health check `evidence` is ok only when the next place is empty and an own
-event of this run is within what was read; otherwise it says what is unproven.
-The place of the lander's own status event stands for the EVT tail
-until the kit reads it (#2649).
+The health check `evidence` is ok only when the next place is empty and the newest
+place that this run knows of was read; otherwise it says what is unproven. That place is
+of an own event, or of the EVT tail, which each check of an attempt reads.
+An end and a landing are decided only after EVT was read to its tail.
+
+A fact that names no change is news for every ask only where its kind can change a
+judgement so: an issue, a comment, a review, a build, a verdict or work that was not run.
+Of the other kinds, such as the turn of a control seat, the judge takes only what names the
+change, and one that names none wakes no loop (#4511).
+
+### Ways out
+
+Each state in which the lander refuses, waits or stops, against the card in
+`design/v3/3-contracts.md` (#4306). `merge` stands for
+`hgl-ai land override merge REPO#PR HEAD --reason TEXT`, which line 8 of a status names, always
+whole, while a line is unmet and `merge` could land that head. Where line 1 has the command
+of another way, line 8 names none. `drop` stands for
+`hgl-ai land override drop`, `set-aside` for `hgl-ai land override set-aside`, and
+`skip-merge` for `hgl-ai land override skip-merge REPO#PR EVENT --reason TEXT`.
+
+| State | Shown | Way past it |
+| --- | --- | --- |
+| Evidence is missing or fails: review, sign-off, findings, gate, risk, hold label, freeze, open question, closing keyword, hygiene, a change of two units, a loss | lines 1 to 7, or `evt.lander.refused` | supply it, or `merge` |
+| The settings have no fitting row for the change | line 1 or 5 | the owner sets the row, or `merge` |
+| The designer's read of a contract change is asked for at an older visit, as after a push of the same commit (#4305) | line 1, with both places | `merge` |
+| Evidence of the change cannot be read | the health checks `evidence` and `landing` | `merge` |
+| The head moved, conflicts with `main` or is on it, or the pull request is closed | `evt.lander.refused` or the override's refusal | none: ask for the new head |
+| An ask waits for a head that is gone | `hgl-ai land pending` | `drop` |
+| An operator dropped the head | the refusal of the ask | an ask from the owner or the operator, a new push, or `merge` |
+| A refusal cannot be stated | line 1 of its ask, with the command | `drop` of that ask |
+| The last attempt cannot be settled, or its mark is gone | line 1 of every ask, with the command; for an override its refusal or the health check `landing` | [`set-aside`](#an-attempt-that-holds-up-the-others) |
+| A merge by hand or by another lander cannot be recorded, and those after it wait | the health check `landing`, with the command | [`skip-merge`](#a-merge-event-that-holds-up-the-others) |
+| A message cannot be taken | the kit's health check `messages` | `skip`, then `unskip` |
+| A lease of a lander that stopped | none | it ends by itself |
+| The builder did not take a gate request | the health check `landing` | it is sent again by itself, or `merge` |
+| The forge gives no new mark | line 1, and the health check `landing` | the receiver's `renew` (`units/forge/README.md`) |
+| The forge, its receiver or the second host cannot be reached | the health check `landing` | none here: `merge` needs them too |
+| EVT was made again | the health check `evidence` | it starts again by itself |
+| `doc.lander.dispatch` cannot be read | the health check `landing` | **none yet**: a rewrite of it needs a contract (#4370, #4371) |
+| `doc.lander.evidence` or a page that it names, `doc.lander.visits`, `doc.lander.byhand` or `doc.lander.skipped` cannot be read | the health check `documents` | none needed: the lander [rebuilds it](#a-saved-document-that-cannot-be-read) and goes on. What no longer counts is supplied again, or `merge` |
+| One of those, a page too, is not JSON at all | the health check `landing`, or no start | **none yet**: the kit gives neither its bytes nor its revision, and the same error as for a failed read, after which nothing is rebuilt |
+| The landing file cannot be read, does not name the sender, or says `followed` | the refusal | none: it is the owner's alone |
+
+### An override that merges
+
+`merge` lands the named head whatever evidence it lacks (#4306).
+
+- **What still holds.** The sender is one that `landing.overriders` names. The head is the
+  pull request's own, it merges onto the current `main`, and the receiver checks identity,
+  base, head and visit under its locks. The attempt states `by: override` and no evidence,
+  so the receiver reads no hub place and no settings for it.
+- **Its turn.** It goes ahead of each ask that waits. It waits for a push that is under
+  way. An earlier push that cannot be settled refuses it, with the command that sets that
+  one aside. Overrides are served one at a time.
+- **Judged** for at most `figures.override_judge_seconds` in each try, so that evidence which
+  does not come holds up no override. Line 1 then says `not judged in time`. With three tries
+  a refusal can take over three times as long.
+- **The settings** are read again for each try and last before the push. An override that
+  they no longer allow is refused, unless its push was taken before that.
+- **The record.** An `evt.lander.status` has the lines as they stand. It is of the
+  override's request and has no place in the queue. Another one follows if a later try finds
+  other lines or another `main`, or if the kit asks again and nothing has landed. `evt.lander.landed` has the mark
+  `override`, who asked, the reason, each line that did not hold and each unit that the
+  change touches. A line that was not judged counts as one that did not hold.
+- **The queue.** The pull request needs no ask. One that waits for the same head leaves the
+  queue with the landing. One for another head is judged next, and `evt.lander.refused` ends it.
+- **Refused** is final: send a new one. That is after three tries, as `main` can move
+  between the judgement and the push, and at once for a head that moved or conflicts.
+  One that comes after the wait below is in memory only until the kit asks again. If the
+  lander restarts before that, or the kit does not ask within
+  `figures.override_late_seconds` and the answer goes, the same override gets three new
+  tries. It still lands the head once at most.
+- **No answer yet.** The lander takes other requests and events when an override takes
+  longer than `figures.override_wait_seconds`. Then, and while its own push is not settled,
+  or the hub or the lease is lost, the kit asks again every 30 s, also after the command has
+  stopped waiting. Repeat the command with `--id ID` to read the outcome. How an override
+  ended stays in `doc.lander.dispatch` until the kit has recorded it, whatever other
+  overrides follow.
+- A lander from before #4306 does not start on the saved attempt of an override, until an
+  attempt by the rules has followed it.
 
 ### An attempt that holds up the others
 
@@ -104,10 +189,11 @@ not over does: a copy of the repository has another identity too and must not se
 Other faults can hold up all as well, such as a backup without the attempt's mark.
 
 Line 1 of each ask that waits for this has the reason and the command that sets the
-attempt aside. It needs no change of the code or of the lander's documents:
+attempt aside. An error of the network passes by itself, so wait for the next look first.
+The command is always whole, and the reason is cut to what it leaves. It needs no change of the code or of the lander's documents:
 
 ```
-hgl-ai land override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID \
+hgl-ai land override set-aside REPO#PR HEAD --at REVISION --ask-id LAND_ID \
   --attempt NONCE --was OLD_ID --receiver NEW_ID [--outcome landed|missed] --reason TEXT
 ```
 
@@ -117,21 +203,58 @@ hgl-ai land override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID \
 2. Run it as line 1 has it. An attempt that is over is set aside at once. For one that is not
    over the answer is a refusal that says whether `main` holds its landing.
 3. Then run it again with `--outcome`. `landed` needs `main` to hold it, and the lander
-   states the landing. The second host gets it with the next one. `missed` is taken
+   states the landing. The second host gets it after that. `missed` is taken
    whatever `main` shows: if `main` does hold it, no `evt.lander.landed` tells of it. Either
-   way the mark moves first, so no late push of the attempt can land.
+   way the mark moves first, so no late push of the attempt can land. The kit's reply to a
+   way that is done has no text, so what `main` showed is in `evt.lander.override` alone.
 
 - The attempt's own ask leaves the queue, as after any `drop`: the owner or the operator can
   ask for that head again. The other asks stay.
+- Until #4324 is rolled the coordinator does not read this record, and takes its own ask for
+  one that still waits. Unless the attempt landed, it then says nothing and does not ask again,
+  and it refuses `override step` for that landing. After an attempt set aside as missed, or
+  one that was over with its ask still queued, the owner or the operator must ask for the head
+  again by hand, or a new head must come.
 - It passes no test, review or hold. Each ask is judged as always.
 - A head that is pushed while an attempt holds up the others is noted as always, so its
   evidence counts afterwards. That needs the receiver's answer. While the receiver refuses
   every question, as before `renew`, the lander cannot know the [visit](#attempt). A review,
   sign-off or build from that time does not count for such a head, and line 2, 3 or 5
   says that it is from before the branch's present visit: ask for it again.
-- `evt.lander.override` keeps who asked, when and why, the ask, the attempt with its merge,
-  both identities, what `main` showed and the outcome. A refused one is recorded too.
-- A `drop` without these options leaves the attempt as it is.
+- `evt.lander.override` has the way `set-aside` (`override.lander.v2`, #4321). It keeps
+  who asked, when and why, the ask, the attempt with its merge, both identities, what `main`
+  showed and the outcome. A refused one is recorded too.
+- A `drop` leaves the attempt as it is. One that has `attempt`, `was`, `receiver` or
+  `outcome` is refused, by v1 of the contract too, and not taken for a plain one.
+
+### A merge event that holds up the others
+
+A merge in a [followed repository](#a-followed-repository) or [by hand](#a-merge-by-hand)
+that can never be recorded stops the record of each merge after it: git does not show it on
+`main`, as after a rewrite of `main`, or another event has its ID. It holds up no landing, but
+the tasks of the later merges do not end. The health check `landing` has the reason and the
+whole command (#4375):
+
+```
+hgl-ai land override skip-merge REPO#PR EVENT --reason TEXT
+```
+
+- `EVENT` is the ID of the `evt.forge.pr` that the lander stands at. The lander tries once
+  more to record it, and sets it aside only if that fails.
+- It is for good, so only a fault of the merge itself is a reason: it or its commit is not on
+  `main`, another event has its ID, it has no parent, or its record would not be valid.
+- **Refused** if the merge is recorded now, and if the lander stands at another event or the
+  event is of another pull request.
+- **Refused**, and not named by the health check, for any other fault: the forge or the hub
+  cannot be read, a right on the hub is missing, or git fails on the lander's host. Mend that,
+  and the merge is recorded. So too for the lander's own push that is not settled:
+  [`set-aside`](#an-attempt-that-holds-up-the-others) is for that.
+- It states no landing. The task of that pull request does not end by it, and deploy is told
+  of no unit.
+- `doc.lander.skipped.<repo>` keeps the event by its ID, so it stays aside where EVT is made
+  again, and where the repository changes between served and followed. If Forge tells of the
+  merge again under another ID, that is another event.
+- It is for a followed repository too, as nothing moves on the forge.
 
 ### A followed repository
 
@@ -140,7 +263,8 @@ lander lands there. This one has no right on its `main`. The line is read at eac
 each ask and override, and at both checks of an attempt.
 
 - It only fetches from the forge. It sends no push: no mark, no question to the receiver and
-  no staged merge. A land ask and an override (`merge`, `drop`) are refused.
+  no staged merge. A land ask and an override (`merge`, `drop`, `set-aside`) are refused.
+  [`skip-merge`](#a-merge-event-that-holds-up-the-others) is not.
 - Each merge into `main` that `evt.forge.pr` tells of is recorded once as
   `evt.lander.landed` with the mark `followed`. `doc.lander.follow.<repo>` has the place up
   to which that is done. It is saved after the event, whose ID is of the merge.
@@ -148,7 +272,9 @@ each ask and override, and at both checks of an attempt.
   it. Its platforms are the `verdicts` of its row. Without a row they are those of its
   `unit.toml`, and where the repository has `verdicts`, only the ones named there. Set
   one of the two if a `unit.toml` names a platform that has no builder. A refresh of the
-  kit's dependencies names no unit, as after a landing by the rules.
+  kit's dependencies names no unit, as after a landing by the rules. Of several pull
+  requests that came with one merge, the first one recorded names the units, and the others
+  have empty `units`.
 - `previous_main` is there for a merge commit of the head. After a squash, a rebase or a
   fast-forward it is not known. The units are then those of all that came since the
   newest recorded `main` below the merge, of the last 32, so also where Forge told of a
@@ -159,7 +285,7 @@ each ask and override, and at both checks of an attempt.
   unit. A unit whose `unit.toml` is a directory, not UTF-8 or invalid is left out, and
   the log names an unreadable or invalid one.
 - A merge that git does not show on `main` waits, with those after it, and the health check
-  `landing` names it.
+  `landing` names it, with the [way past it](#a-merge-event-that-holds-up-the-others).
 - **The line is set on a served repository.** Merges count from the first look that finds
   it. Open asks stay, and nothing judges them until the line is out again. A push of this
   lander that is not settled then has to be settled first: take the line out until it is.
@@ -167,6 +293,43 @@ each ask and override, and at both checks of an attempt.
   look.
 - Settings that cannot be read leave a served repository served, where nothing can land
   without them. Else nothing is done until they can be read.
+
+### A merge by hand
+
+On a served repository each merge into `main` that `evt.forge.pr` tells of, and that this
+lander did not make, is recorded once as `evt.lander.landed` with the mark `owner` (#4328).
+The coordinator then ends the task. `doc.lander.byhand.<repo>` has the place up to which
+that is done. The first look begins at the start of EVT, so older merges are recorded too.
+
+- It is done before the landings of each round. One look reads at most 1000 events and
+  records one merge, and the next follows at once, so asks are judged in between.
+- The lander's own landing has its event under the same ID and gets no second one. If that
+  event is gone, the merge is known by its committer and by the mark on the forge that states
+  its attempt: the log names it, and nothing is recorded. v2's lander has the same committer
+  and no such mark, so its merge is recorded.
+- Another pull request whose head came onto `main` with the lander's landing, as an earlier
+  one of a stack, landed as that one did (#4366). Its record ends its task. It has the mark
+  of that landing, with the override's record if it was one, no review, and empty `units`:
+  the record of the landing names them. If that record is gone from EVT, the mark on the
+  forge tells of a landing by the rules. An override's cannot be stated without its record:
+  the mark is then `owner`, and the log says so.
+- Forge can name the lander's merge for a pull request whose head did not come with it, as
+  when a person marks one as merged by hand. Its mark is `owner`, with empty `units`.
+- `resulting_main` is `main` as it is when the merge is recorded, which can be later than
+  `merge_commit`: the coordinator and deploy take the last landing stated for the present one.
+- `units` and `previous_main` are as [above](#a-followed-repository), at that `main`. A unit
+  that a later step of `main` changed is left out, as the landing of that step names it. A
+  refresh of the kit's dependencies is no such step. If the later step was a push without a
+  pull request, no landing names the unit until it changes again.
+- **An issue opened again between the merge and its late record.** The record ends the task,
+  and the forge adaptor can close the issue again. The opening is older than the end, so it
+  starts no new lifetime. If work is to go on, open the issue again after the record; if it
+  is still open, close it first.
+- A merge that git does not show on `main` waits, with those after it, and the health check
+  `landing` names it, after the trouble of an ask or of an unsettled push, with the
+  [way past it](#a-merge-event-that-holds-up-the-others). It holds up no ask.
+- **The event of the merge is gone from EVT.** Have the forge adaptor read the pull request
+  again: its override `read` with `{"repo": REPO, "number": PR}` states the merge anew.
 
 ### A loss
 
@@ -185,7 +348,7 @@ places. No setting and no command declares it empty. A change lands past it only
    saved at the start is tried again every `recheck_seconds`.
 
 Any other change waits. Line 1 is `missing` and names the loss and the oldest turn that
-is not proved. The way out is a new task and pull request. `evidence` is a warning that
+is not proved. The way out is a new task and pull request, or the operator's `merge`. `evidence` is a warning that
 names the loss, and fails where point 3 does not hold: then nothing lands.
 
 **EVT made again.** The running lander takes none of the new events and ends with an
@@ -195,8 +358,45 @@ No old fact is judged and no old place is compared with a new one. A saved push 
 from Git first. A `through_seq` in `landing.revoked` is a place of the old EVT, so it shuts
 out too much: remove or renew the row. So does a drop that a lander from before #3257
 saved, which does not say of which EVT its place is: the coordinator's asks for that head
-stay refused until the new EVT is past that place. An ask from the operator admits
+stay refused until the new EVT is past that place. An ask from the owner or the operator admits
 the head. Do not reset the copy by hand.
+
+### A saved document that cannot be read
+
+The lander rebuilds its own document (#4370, #4478). Before that it keeps the old value whole
+as `doc.lander.unread.<name>.<digest>`. The health check `documents` is a warning that names
+both, until the lander starts again. An unreadable page is never written over, so it has no
+such copy.
+
+| Document | Rebuilt |
+| --- | --- |
+| `doc.lander.evidence`, the head | from the pages and EVT, as below. So too if it is gone, or a page that it names is unreadable or gone |
+| `doc.lander.visits.<repo>` | rows that read stay. The others are noted anew: older evidence for those pull requests no longer counts, and the visit is not taken for their first |
+| `doc.lander.byhand.<repo>` | from the start of EVT. What is stated is found under its ID |
+| `doc.lander.skipped.<repo>` | rows that read stay. For another one the health check `landing` names `skip-merge` again, once the lander stands at that event |
+
+The evidence head:
+
+- **Facts** are those of every page, except pages that a kept `doc.lander.evidence.before.*`
+  names. The new head names the pages, and they move into a new index step by step.
+- **Places.** EVT is read again from its first kept place. A place that neither EVT nor a page
+  shows is missing, as is one that the old head missed. So what the hub no longer has can count
+  as a [loss](#a-loss). Past 4096 ranges some are made one, and the facts between them are
+  given up: first the oldest from after the time in `seats` was saved, which the bridge's
+  documents cover. The earlier ones go only where they alone are 4096 or more.
+- **`made`.** If it cannot be read, or a kept `before` cannot, only what EVT still has counts.
+  The other pages are named by `doc.lander.evidence.before.pages-<digest>`, so that none counts
+  later. If `made` cannot be read and the pages do not show that EVT is the same, it counts as
+  made again.
+- **`seats`**, the time of the bridge's stream, stays if it reads and is never read anew. It
+  speaks for places from before it was saved only if the old head had read them, each fact that
+  the old head counted is found again, and none from before that time is given up. Else, as where
+  a page is lost whose places EVT no longer has, or `made` cannot be read, a loss of such places
+  is never got past: nothing lands but by `merge`.
+- A head that is gone is told from a first start by the other evidence documents, or by the
+  events that the hub has as acknowledged by the lander. Without a page it counts as an EVT made
+  again.
+- A start that rebuilds the head reads all of EVT first, one event at a time.
 
 ### Which gate
 
@@ -251,6 +451,11 @@ No ask, label or result adds to it or takes from it.
   the rows name exactly the units of the tree. If not, line 1 `fails` with the unit's name,
   no build is asked for and the ask waits. A change that adds or removes a unit or one of
   these files beside the kit ends the ask, with the unit's name.
+- **The release unit**, changed itself or as a unit of the kit's gate, has an ordinary gate
+  while no `[[release.platform]]` row of `units/release/release.toml` in the staged merge
+  names units. With one, line 1 is `missing` with `no packed inputs for the release unit`
+  (#4358). If the file is missing or unreadable, line 1 `fails` and says so. No build is
+  asked for then, and the ask waits.
 - **`checks change`** gets the changed paths of the merge, a rename by both names, as the
   builder sends them. Its areas have to be those that the lander sees. A refusal ends the
   ask. No answer, or another one, leaves line 1 `missing`. Where `lander.checks` is set it
@@ -273,8 +478,8 @@ holds, line 1 is `missing` and no gate is asked for. Each check asks all of this
   lander saw the receiver name another visit than before. The receiver names no push, so
   one that was told of before that place proves nothing. Of the first visit that the lander
   saw, the events alone decide. One that puts an older note on record does not count, and
-  line 1 names both places. The coordinator does not ask again yet, so such a change waits
-  until it sees another visit.
+  line 1 names both places. The coordinator does not ask again yet (#4305), so such a change
+  waits until it sees another visit, or until the operator's `merge`.
 - The designer is the only one that `doc.rules` names now.
 - That designer's topic of the task sent `evt.roles.done` with the PR, the head, the
   decision's ID as `about.step` and the note's ID as `about.ask`. A helper's completion
@@ -293,11 +498,14 @@ shows the order, the review does not count. The copy of the events has `review` 
 only from this version on. Where the settings waive the review, the read is needed all the
 same. An attempt binds these event kinds too then.
 
-**Do not add the rows `kit` and `contracts` yet.** The builder answers both as not run
-until it can pack them (#2689), and no role can send the designer's read
-(`units/coordinator/README.md`). The coordinator's note does not ask for `about.ask` yet
-either, and its own check does without: until both change, a done by the words of that note
-is held here. With a row, an ask would end or wait for good.
+**Do not add the rows `kit` and `contracts` yet.** The lander is ready for both. With a
+row, an ask would end or wait for good until the rest is done:
+
+- `kit`: the builder and the tester pack it (#2689, #2694). Until then the builder answers
+  it as not run.
+- `contracts`: the builder packs it (#2689), a role can complete the designer's read (#2692,
+  with the bridge's part #2691), and the coordinator's note asks for the `about.ask` that
+  the read needs here (#4544).
 
 ### A review that the settings waive
 
@@ -346,7 +554,8 @@ document shows its removal by the owner of the pull request's repository.
 - A moved issue counts under every name that the document gives it: for a
   `risk-high` once seen, for owner questions and for its events.
 - Before each attempt the lander sends one `req.forge.refresh-risk` under
-  its lease, with a new ID. Both checks of the attempt need the document of that
+  its lease, with a new ID. It takes other requests and events while it waits, and a `drop`
+  then ends the attempt before it begins. Both checks of the attempt need the document of that
   answer, at that revision, for this head and this stay at it. Its revision is
   the last thing read from the hub before the push. A retry or a restart
   before the push asks again. Recovery after a push does not.
@@ -383,15 +592,16 @@ document shows its removal by the owner of the pull request's repository.
   asks for no refresh then: a document left old waits for the adaptor's next
   read.
 
-`override drop` needs a sender that `landing.overriders` names. Its answer waits
-until the journal shows what was saved. The drop is kept for its pull request, task
+`override drop` or `set-aside` needs a sender that `landing.overriders` names. Its answer waits
+until the journal shows what was saved. Until then the kit asks again every 30 s, and
+the lander takes other messages. The drop is kept for its pull request, task
 and head (#3384). A request that the coordinator sent before it knew of the drop
 can come days later, so its asks for that head are refused. An ask from the
 owner or the operator admits the head again, and only for that ask. A push
 that leaves the head and a later one that returns to it end this, as they start
 another visit for the coordinator. A landing of the pull request ends it too. A drop of
-another head does not (#3468). `override merge` is
-refused until #2962.
+another head does not (#3468). An ask whose refusal cannot be stated is dropped in the
+same way, and that refusal is not tried again (#4306).
 
 ### Closing
 
@@ -416,8 +626,8 @@ the ask `blocked` with `retry` false, at line 1, before a gate is asked for.
 v2's `hygiene_files` and `hygiene_lines` with their defaults (`src/hygiene.rs`), on
 what the staged merge changes on `main`: generated files by name, and added lines
 with a path under a home directory or an agent's temporary directory. Line 1 `fails`
-and names them, and the ask ends `blocked`. There is no setting and no override: v2's
-`--hygiene-read` is not carried.
+and names them, and the ask ends `blocked`. There is no setting, and v2's
+`--hygiene-read` is not carried. `override merge` alone gets past it.
 
 ### Attempt
 
@@ -431,13 +641,23 @@ and names them, and the ask ends `blocked`. There is no setting and no override:
   also says whether it is the first visit that the lander saw. So a branch that left a head and came back needs its evidence again, also
   if no event told of it. Lines 2, 3 and 5 of the status then name the review, sign-off
   or build that is from before the branch's present visit, and the visit's place.
+- **No answer.** The receiver refuses a question about a PR that is not open onto `main`,
+  that was pushed to `refs/for/`, or whose source branch or its history is gone. The record
+  keeps that with the place that told of the head, and the log has what the push said. The
+  lander asks again once Forge tells of the head again or of an edit that can have moved the
+  base, or at each look while an ask names the PR. Only then does the health check `landing`
+  name it. These refusals are known by the receiver's words. Any other failure, such as a
+  lost connection or a branch that still moves, is asked about again after `retry_seconds`,
+  and `landing` names it until then.
 - **Issues.** The question names each issue of the risk document in the PR's own
   repository. If the refreshed document names one more,
   there is no attempt and the next look asks again.
 - **Count.** The first attempts of each repository are kept by outcome: landed,
   refused by the hub (with the place), refused for another reason, or unknown. An
-  unknown one counts as a hub refusal, since a refusal under the receiver's locks
-  may not reach the lander. The forge's log has its reason under the nonce. The
+  unknown one was pushed and counts as a hub refusal, since a refusal under the receiver's
+  locks may not reach the lander. The forge's log has its reason under the nonce. An
+  attempt that did not land, and whose lander stopped or lost its lease, is `not known
+  whether pushed`. It is one of those counted and no hub refusal. The
   health check `attempts` shows the count and warns above the share. Then ask
   the architect (#2410).
 
@@ -461,8 +681,14 @@ and names them, and the ask ends `blocked`. There is no setting and no override:
 | `figures.ask_seconds` | 30 | wait for the builder's reply |
 | `figures.risk_seconds` | 60 | wait for the forge to read the risk again, never past the lease |
 | `figures.git_seconds` | 60 | limit of one Git command |
-| `figures.attempts_counted` | 20 | how many first attempts of a repository are counted, at most 200 |
+| `figures.override_wait_seconds` | 5 | how long an override that merges keeps the lander from other requests and events, below 300 |
+| `figures.override_judge_seconds` | 60 | limit of one judgement of such an override. Each of its three tries has its own |
+| `figures.override_late_seconds` | 600 | how long its answer is kept in memory for the kit to ask again, at least 60. The time that the lander waits for other overrides does not count. An older one goes when another is kept |
+| `figures.attempts_counted` | 20 | how many first attempts of a repository are counted. With their reasons they take at most half of the hub's limit for a document: this times (6 x `attempts_reason_chars` + 512) bytes |
+| `figures.attempts_reason_chars` | 200 | characters kept of the forge's reason for refusing one of them |
 | `figures.attempts_hub_percent` | 10 | more hub refusals than this share of them is a warning |
+| `figures.overdue_seconds` | 1800 | age at which `pending` calls an ask overdue |
+| `figures.override_request_seconds` | 300 | how long the command `override` waits for its answer |
 | `figures.review_search_limit` | 100000 | stage assignments the review judge tries on one path, 1 to 10000000. Past it the review is `missing` and the line names the limit. A change counts from the next look. Keep it the same as `review_search_limit` in `[coordinator.tuning]`: a path that one judge proves within its limit can be missing in the other |
 | `figures.review_value_bytes` | 128 | bytes of a seat, model or other value, or a list of them, in the judge's text, 16 to 16384 |
 | `figures.review_reason_bytes` | 256 | bytes of one reason in the judge's text, 16 to 16384 |
@@ -472,7 +698,8 @@ and names them, and the ask ends `blocked`. There is no setting and no override:
 
 A change acts on the running service. A bad value keeps the last good one. The
 health check `settings` shows the figures and hold labels in force and the length of each held
-lease. `hub` needs a restart.
+lease. `hub` needs a restart. The commands `pending` and `override` read `figures` at each
+run. They have no last good value: with a bad one they go by the defaults and say so.
 
 The two `figures.review_*_bytes` and the two `figures.policy_*_bytes` bound only the text
 shown. For refused review rows a `policy_*_bytes` figure cuts before `review_reason_bytes`.
@@ -484,9 +711,11 @@ A status line has at most 512 characters, whatever these allow.
 passes on. `land` alone is refused and never starts the service.
 `override` alone lists the ways. Use `override merge REPO#PR HEAD` or
 `override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID` with the values
-from `pending`. With `--attempt` it
-[sets the last attempt aside](#an-attempt-that-holds-up-the-others). The kit also supports `skip ID` and `unskip ID`. Each request
-takes `--reason TEXT` and optionally `--thread ID`. Alternatively supply the
+from `pending`. `override set-aside`
+[sets the last attempt aside](#an-attempt-that-holds-up-the-others): line 1 of a status has
+its command. Use
+`override skip-merge REPO#PR EVENT` with the values from the health check `landing`. The kit
+also supports `skip ID` and `unskip ID`. Each request takes `--reason TEXT` and optionally `--thread ID`. Alternatively supply the
 whole body with `override --request FILE`. If the outcome is unknown, repeat
 the same request with `--id ID` using the override ID in the diagnostic.
 The service checks authority and applies the request.
@@ -631,12 +860,23 @@ and the gate request. Each write of a refusal fails in turn. Interrupted
 evidence writes are unit tests of `history.rs`. `loss.rs` has the changes that land
 past a loss and those that wait.
 
+`merge.rs` has the operator's `merge`: an ask that waits for good and lands by the command
+of its status, the refusals, a stop at each write, and an attempt of an override that is set
+aside. The played receiver takes it without evidence, as the forge's does by its own tests
+(`units/forge/tests/integration/receiver.rs`). The two together are the matter of
+`integration/landing`: a unit's tests have no other unit.
+
 `renew.rs` gives the played receiver another identity after a landing, and while an attempt
 is not over. There and where the mark is lost the operator sets the attempt aside, and
 the next ask lands.
 
 `follow.rs` has a followed repository: a merge recorded once, over a restart and each write
 that fails, and asks, overrides and a line set in the middle of an attempt that move nothing.
+`byhand.rs` has merges by hand on a served one, a stack among them, and the lander's own
+landing beside them, with others that Forge names the same merge for. `skip.rs` has a merge
+that cannot be recorded, on either: the way past it, its refusals and an EVT made again.
+`unread.rs` has each saved document that the lander rebuilds, from the unreadable value to the
+work going on.
 
 `tests/integration/matrix.rs` does so for the kit and the contracts, with three units on two
 systems. `checks.sh` plays `hgl-ai-checks`. One result is withheld, one is of another
@@ -658,8 +898,7 @@ both refs before the next holder reconciles the missed push.
 ## Limits before live use
 
 - The forge must run the receiver with `landing-attempt.v1` (#3358) and with
-  hub reads of every bound stream (`contracts/receiver/hub.toml`). `override merge`
-  stays closed.
+  hub reads of every bound stream (`contracts/receiver/hub.toml`).
 - Each refresh writes the risk document again, also when nothing changed. One
   between the last read and the push gives a hub refusal, which counts. The count
   keeps the refused subject.
@@ -670,13 +909,17 @@ both refs before the next holder reconciles the missed push.
   the risk again: after an event, at a reconciliation or for another asker.
 - A change on the forge that is neither published to the hub nor among the
   receiver's facts, and that came before the question, is not seen.
-- A PR that was open before the lander first ran needs its evidence again: nothing
-  shows how long its branch has been at this visit.
-- A push that failed before a restart is counted as unknown, though its reason may
-  have been shown.
-- The hub keeps the documents of each spent ask, pull request and dropped head, every
-  evidence page and the index. Their number grows, but no document does. An interrupted
-  write can leave parts of the index that nothing names.
+- Evidence for a head counts only if it was stored after the receiver first answered the
+  lander about it. What is older has to be made again, the review too: nothing shows how long
+  the branch has been at this visit. That is so for a PR that was open before the lander
+  first ran, and for each head whose evidence came while the lander was stopped or behind,
+  or while the receiver gave no answer.
+- A push that failed before a restart is counted as not known whether pushed, though its
+  reason may have been shown. A lander from before #4511 does not read a journal with such
+  an attempt in its count.
+- The hub keeps the documents of each spent ask, drop, pull request and dropped head,
+  every evidence page and the index. Their number grows, but no document does. An
+  interrupted write can leave parts of the index that nothing names.
 - A forge v1 review with `owner = true` identifies the reviewer. It cannot
   show whether the approval was dismissed, superseded or deleted. Until
   #2960 and the forge publisher (#2392) supply the current decision on this
@@ -693,8 +936,8 @@ both refs before the next holder reconciles the missed push.
   `verdicts`, is not reported: `linux-arm64` has no builder.
 - For a first unit the lander does not read the reviewed plan. The builder holds the
   change to it.
-- A change to `units/release/` has no gate, and with that unit in the tree the kit has
-  none either: its packed inputs are not planned yet. The ask waits with `no packed inputs for the release unit`.
+- Once `units/release/release.toml` has a `[[release.platform]]` row with units, neither
+  `units/release/` nor the kit has a gate: packed inputs are not planned yet (#4358).
 - v2 refuses the ordinary landing of a pull request that the owner's account wrote
   (`holds_status`). `evt.forge.pr.v1` and `doc.forge.risk.v1` name no author, so the
   lander lands it like any other. #2410 asks for v2's prerequisites.
@@ -702,10 +945,11 @@ both refs before the next holder reconciles the missed push.
   does that of a landed one if its delete fails or the lander stops before it.
 - Revocations come from `landing.revoked`. A revoked signoff's effect on a
   landing already judged is #2972.
-- Not done: `land check`, and `evt.lander.landed` for a merge made by hand on a served
-  repository.
-- A merge on a followed repository whose event is gone from EVT before the lander read it is
-  not recorded. The log names the places.
+- Not done: `land check`.
+- The coordinator does not read the record of `set-aside` yet, so roll #4324 before this
+  version. Before that, [ask again by hand](#an-attempt-that-holds-up-the-others).
+- A merge by another lander or by hand whose event is gone from EVT before the lander read it
+  is not recorded. The log names the places.
 - Paths outside configured prefixes currently contribute tier 2 (#2924).
   Recorded origins, new sensitive files and `tier3_new_exceptions` still need
   the rest of v2's path checks (#2929). A tier 2 waiver can be wrong for those files.
@@ -727,7 +971,9 @@ both refs before the next holder reconciles the missed push.
      set a place by hand.
 
   A range lost later stops only the changes that it can be about ([above](#a-loss)).
-  A lost evidence head stops every landing, as the saved time of the bridge's stream is
-  lost with it.
-- Nothing writes the risk document yet (#3275). Until then every ask waits at
-  line 1.
+  An evidence head that is unreadable or gone is [made anew](#a-saved-document-that-cannot-be-read).
+  Where the saved time of the bridge's stream is lost with it, or facts are lost or given up and
+  EVT no longer has the places from before that time was saved, nothing lands past the loss but by
+  `merge`.
+- The forge adaptor writes the risk document (`units/forge`). Where it does not run, or has
+  not read a pull request yet, that ask waits at line 1.

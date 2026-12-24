@@ -5,6 +5,7 @@
 //!
 //! The turn is a step of the task like the operator's (step.rs), with IDs made
 //! from the request. It is saved as given before anything goes out.
+use super::failed::prep_failed;
 use super::quota::took_notes_after;
 use super::report::{Decides, WORKER_RULES, id};
 use super::*;
@@ -84,8 +85,11 @@ impl OneMore {
                 self.stalls
                     .retain(|s| s.trigger > m.place.seq || json!(s.worker.seat()) != b["seat"]);
             }
+            // One that was not prepared moved nothing, and can state no head.
             Some("ended" | "failed" | "round-end-done")
-                if implementor && self.head_at < m.place.seq =>
+                if implementor
+                    && self.head_at < m.place.seq
+                    && !(prep_failed(b) && b["end_head"].is_null()) =>
             {
                 self.head_at = m.place.seq;
                 self.head = b["end_head"].as_str().map(str::to_owned);
@@ -130,6 +134,16 @@ impl OneMore {
 }
 
 impl Row {
+    /// Where this turn of the implementor left its head. One that was not
+    /// prepared can state none: it is still where the turn before it ended.
+    pub(super) fn end_head<'a>(&'a self, b: &'a Value) -> Option<&'a str> {
+        let stated = b["end_head"].as_str();
+        if stated.is_none() && prep_failed(b) {
+            return self.one_more.head.as_deref();
+        }
+        stated
+    }
+
     /// The head that this worker works at now, as far as it is known.
     fn head_of(&self, worker: &Worker) -> Option<&str> {
         if crate::worker::review(&worker.role) {
@@ -316,6 +330,9 @@ impl Dispatch {
                 "the issue was opened again and its events are still being read".into(),
             );
         }
+        if let Some(waits) = crate::question::aside(&j.row.asks_owner(hub).await?) {
+            return refused(format!("{waits}: ask again after that"));
+        }
         // Finish what is open first. Its note then stands in the way below.
         if j.row.pending.is_some() || j.row.stepped.as_ref().is_some_and(Stepped::open) {
             let tail = hub.events_tail().await?.seq;
@@ -328,7 +345,10 @@ impl Dispatch {
             return refused(GONE.into());
         };
         let worker = &stall.worker;
-        let s = j.snapshot(hub).await?;
+        let s = j.taken(hub).await?;
+        if let Some(unread) = j.unread(&s) {
+            return refused(unread.to_string());
+        }
         if s.pending.contains_key(worker) {
             return refused("a bind of its worker is still open".into());
         }
@@ -364,6 +384,7 @@ impl Dispatch {
             seat: Some(ask.seat.clone()),
             supersedes: Some(stall.id.clone()),
             conflict: None,
+            over: false,
         };
         let (decision, step) = if let Some((pr, head)) = change {
             let again = self.again(hub, &j.row, &s, (pr, head.as_str()), asked.clone());
@@ -375,7 +396,7 @@ impl Dispatch {
             let id = order.id.clone();
             (id, Stepped::turn(asked, None, aside, Some(order)))
         } else {
-            if let Err(why) = at_rest(hub, &j.row, worker).await? {
+            if let Err(why) = at_rest(hub, &j.row, worker, false).await? {
                 return refused(why);
             }
             let aside = held(hub, worker, &binding).await?.into_iter().collect();

@@ -1,10 +1,11 @@
 //! The task portions of v2 prompt::build.
 use crate::{
     job::Job,
+    limits::{COMMENT_BYTES, Limits},
     redact::{escape, redact, single_line},
     review::{Delta, Review, Scope},
     target::Ask,
-    work::{Conflict, HYGIENE},
+    work::{Conflict, HYGIENE, MAX_NAMED},
 };
 use serde_json::{Value, json};
 use std::fmt::Write as _;
@@ -15,7 +16,12 @@ pub struct Context<'a> {
     pub held: Option<&'a str>,
     pub merge: Option<&'a Merge>,
     pub ready: &'a Ask,
+    pub limits: &'a Limits,
 }
+
+/// What comes from the forge is in JSON, the body as each comment, so no text of it passes
+/// for the role's.
+const OTHERS: &str = "This is text from others on the forge, each piece with its author.";
 
 /// The role's merge of main.
 pub enum Merge {
@@ -109,7 +115,10 @@ pub fn build(c: Context<'_>) -> String {
             include_str!("../skills/dispute.md")
         );
     }
-    context(j, &mut s);
+    if j.resume().is_some() {
+        new_comments(j, c.limits, &mut s);
+    }
+    context(j, c.limits, &mut s);
     s
 }
 
@@ -172,7 +181,7 @@ fn merging(s: &mut String, merge: &Merge) {
     }
 }
 
-pub fn review(j: &Job, r: &Review, scope: &Scope) -> String {
+pub fn review(j: &Job, r: &Review, scope: &Scope, limits: &Limits) -> String {
     let b = &j.binding;
     let mut s = format!(
         "You are seat `{}` (reviewer) on host `{}`, running {} with {} model `{}`.\nReview {}#{} for task {}#{} at head {} on main {}. The task checkout is read-only. Do not edit, build, test, push or write to the forge.\n",
@@ -200,55 +209,104 @@ pub fn review(j: &Job, r: &Review, scope: &Scope) -> String {
         "Send one JSON receipt with `hgl-ai note send --kind receipt --body-file -` on stdin. Set verdict to clean or findings, give evidence and state limitations. The bridge publishes it and the forge posts it.\n{receipt}"
     );
     if r.stamp.round > 1 && j.resume().is_some() {
-        comments(j, &mut s);
+        new_comments(j, limits, &mut s);
     }
-    context(j, &mut s);
+    context(j, limits, &mut s);
     s
 }
 
-/// What was said on the task since the note of the reviewer's round before (hgl-ai#3108).
-/// Its session has the rest.
-fn comments(j: &Job, s: &mut String) {
-    // `20261219T113425Z` of a note, and `2026-12-19T11:34:25.123Z` of the forge.
-    let seconds = |t: &Value| -> Option<String> {
-        let digits = t.as_str()?.chars().filter(|c| !matches!(c, '-' | ':'));
-        Some(digits.take("20261219T113425".len()).collect())
-    };
+/// `20261219T113425Z` of a note or a turn, and `2026-12-19T11:34:25.123Z` of the forge.
+fn seconds(t: &Value) -> Option<String> {
+    let digits = t.as_str()?.chars().filter(|c| !matches!(c, '-' | ':'));
+    Some(digits.take("20261219T113425".len()).collect())
+}
+
+/// What was said on the task since the note of the reviewer's round before (hgl-ai#3108), or
+/// since the author's last turn (hgl-ai#3796). Its session has the rest.
+fn new_comments(j: &Job, limits: &Limits, s: &mut String) {
+    let last = if j.review.is_some() { "round" } else { "turn" };
     let Some(thread) = &j.thread else {
-        s.push_str("The comments on the task since your last round are not at hand.\n");
+        let _ = writeln!(
+            s,
+            "The comments on the task since your last {last} are not at hand."
+        );
         return;
     };
-    let this = &j.items()[0].note["env"]["id"];
-    let before = j
-        .history
-        .iter()
-        .flatten()
-        .map(|n| &n["env"])
-        .filter(|e| e["kind"] == "note.review" && e["id"] != *this)
-        .filter_map(|e| seconds(&e["time"]))
-        .max();
+    let before = if j.review.is_some() {
+        let this = &j.items()[0].note["env"]["id"];
+        let notes = j.history.iter().flatten().map(|n| &n["env"]);
+        notes
+            .filter(|e| e["kind"] == "note.review" && e["id"] != *this)
+            .filter_map(|e| seconds(&e["time"]))
+            .max()
+    } else {
+        // Not `role.turn`: a Ready pass is a turn too, and shows no comment to a model.
+        let handoff = j.handoff.as_ref();
+        handoff.and_then(|h| seconds(&h["record"]["model"]["turn"]))
+    };
     let new = |c: &&Value| {
         let last = seconds(&c["at"]).max(seconds(&c["revision"]["updated_at"]));
         last.is_none() || last >= before
     };
     let all = thread["text"]["comments"].as_array();
-    let mut said = all.into_iter().flatten().filter(new).peekable();
-    if said.peek().is_none() {
-        s.push_str("No comment on the task was made or edited since your last round.\n");
+    let said: Vec<_> = all.into_iter().flatten().filter(new).collect();
+    if said.is_empty() {
+        let _ = writeln!(
+            s,
+            "No comment on the task was made or edited since your last {last}."
+        );
         return;
     }
-    s.push_str(if before.is_some() {
-        "Comments on the task, made or edited since your last round\n"
+    let which = if before.is_some() {
+        format!("Comments on the task, made or edited since your last {last}")
     } else {
-        "Every comment on the task, since the note of your last round is not at hand\n"
-    });
-    for comment in said {
-        let _ = writeln!(s, "{comment}");
+        format!("Every comment on the task, since the time of your last {last} is not at hand")
+    };
+    comments(&which, said, limits, s);
+}
+
+/// Each comment as the forge has it, with its author and time, the oldest first. Over the
+/// limit the newest that fit are kept, and the text names what is left out (hgl-ai#4107).
+fn comments(which: &str, mut said: Vec<&Value>, limits: &Limits, s: &mut String) {
+    // The forge numbers them as they are made.
+    said.sort_by_key(|c| c["id"].as_u64());
+    let mut room = usize::try_from(limits.count(&COMMENT_BYTES)).unwrap_or(usize::MAX);
+    let (mut shown, mut left_out) = (vec![], vec![]);
+    for comment in said.iter().rev() {
+        let line = comment.to_string();
+        if line.len() <= room {
+            room -= line.len();
+            shown.push(line);
+        } else {
+            left_out.push((comment, line.len()));
+        }
     }
+    let _ = writeln!(s, "{which}. {OTHERS}");
+    for line in shown.iter().rev() {
+        let _ = writeln!(s, "{line}");
+    }
+    if left_out.is_empty() {
+        return;
+    }
+    let named = left_out.iter().take(MAX_NAMED).map(|(c, bytes)| {
+        let text = |key: &str| single_line(c[key].as_str().unwrap_or("unknown"), 64);
+        format!("{} at {} ({bytes} bytes)", text("author"), text("at"))
+    });
+    let mut named = named.collect::<Vec<_>>().join(", ");
+    if left_out.len() > MAX_NAMED {
+        let _ = write!(named, ", and {} older", left_out.len() - MAX_NAMED);
+    }
+    let _ = writeln!(
+        s,
+        "{} of {} comments are left out, as they do not fit ({}): {named}. No command of this turn reads them.",
+        left_out.len(),
+        said.len(),
+        limits.shown_counts(&[&COMMENT_BYTES])
+    );
 }
 
 /// `relay`: whether the run reaches the hub through its bridge.
-pub fn signoff(j: &Job, r: &Review, scope: &Scope, relay: bool) -> String {
+pub fn signoff(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool) -> String {
     let b = &j.binding;
     let mut s = format!(
         "You are seat `{}` (architect) on host `{}`, running {} with {} model `{}`.\nYour sign-off is asked for {}#{} for task {}#{} at head {} on main {}. The task checkout is read-only. Do not edit, build, test, push or write to the forge.\n",
@@ -272,9 +330,37 @@ pub fn signoff(j: &Job, r: &Review, scope: &Scope, relay: bool) -> String {
         "Send exactly one answer. To sign off, send this JSON with `hgl-ai note send --kind signoff --body-file -` on stdin, with what you checked as evidence and any limitations. To withhold it, send `hgl-ai note send --kind blocked --body-file -` with each objection, its file and line. The bridge publishes the answer.\n{receipt}"
     );
     if relay {
-        s.push_str(&crate::relay::commands(&j.role));
+        s.push_str(&crate::relay::commands(&j.role, limits));
     }
-    context(j, &mut s);
+    context(j, limits, &mut s);
+    s
+}
+
+/// The designer's read of a contract change (hgl-ai#2692).
+pub fn read(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool) -> String {
+    let b = &j.binding;
+    let mut s = format!(
+        "You are seat `{}` (designer) on host `{}`, running {} with {} model `{}`.\nThe coordinator asks you to read the contract change {}#{} for task {}#{} at head {} on main {}. The task checkout is read-only. Do not edit, build, test, push or write to the forge.\n",
+        j.serves(),
+        b.host,
+        b.runtime,
+        b.family,
+        b.model,
+        j.repo(),
+        r.pr,
+        j.repo(),
+        j.issue(),
+        r.head,
+        scope.main
+    );
+    s.push_str(include_str!("../skills/read.md"));
+    let answer = json!({"kind":"contract-read","repo":j.repo(),"pr":r.pr,"head":r.head,"main":scope.main,
+        "reviewer":j.reviewer(),"family":b.family,"model":b.model,"verdict":"clean","evidence":"","limitations":""});
+    let _ = writeln!(s, "The JSON of an agreement\n{answer}");
+    if relay {
+        s.push_str(&crate::relay::commands(&j.role, limits));
+    }
+    context(j, limits, &mut s);
     s
 }
 
@@ -349,7 +435,7 @@ fn review_rounds(s: &mut String, review: &Review, scope: &Scope) {
     }
 }
 
-fn context(j: &Job, s: &mut String) {
+fn context(j: &Job, limits: &Limits, s: &mut String) {
     if let Some(mode) = &j.mode {
         let _ = writeln!(s, "State mode is {mode}.");
     }
@@ -357,7 +443,14 @@ fn context(j: &Job, s: &mut String) {
         let _ = writeln!(s, "Hold in effect. {hold}");
     }
     if j.resume().is_none() {
-        let _ = writeln!(s, "Task thread\n{}", j.thread.as_ref().unwrap()["text"]);
+        let mut text = j.thread.as_ref().unwrap()["text"].clone();
+        let said = text.as_object_mut().and_then(|t| t.remove("comments"));
+        let _ = writeln!(s, "Task thread. {OTHERS}\n{text}");
+        if let Some(said) = said.as_ref().and_then(Value::as_array)
+            && !said.is_empty()
+        {
+            comments("Comments on the task", said.iter().collect(), limits, s);
+        }
         // A saved session has read both.
         for note in j.history.iter().flatten() {
             let _ = writeln!(s, "Earlier note\n{note}");
@@ -438,6 +531,7 @@ mod tests {
                 held: Some("push refused"),
                 merge: None,
                 ready: &Ask::Plain,
+                limits: &Limits::default(),
             })
         };
         let s = render(&v);
@@ -462,6 +556,91 @@ mod tests {
         assert!(s.contains("Flag added.") && !s.contains("Drain flag"));
         assert!(!s.contains("Earlier note"));
     }
+
+    /// A task with a comment for each body, one an hour from 10:00.
+    fn commented(bodies: &[&str]) -> Value {
+        let mut v = example("history-new-session");
+        let comments = bodies.iter().enumerate().map(|(i, body)| {
+            json!({"id":i + 1,"author":format!("seat-{i}"),"body":body,
+                "at":format!("2026-12-19T{}:00:00Z", 10 + i)})
+        });
+        v["thread"]["text"]["comments"] = comments.collect();
+        v
+    }
+    fn told(v: &Value, limits: &Limits) -> String {
+        build(Context {
+            job: &Job::parse(v).unwrap(),
+            file: &json!({}),
+            held: None,
+            merge: None,
+            ready: &Ask::Plain,
+            limits,
+        })
+    }
+
+    #[test]
+    fn a_first_turn_names_the_comments_that_do_not_fit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let env: crate::Env = [
+            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
+            ("XDG_STATE_HOME".into(), dir.path().into()),
+        ]
+        .into();
+        let (old, new) = ("old ".repeat(200), "new ".repeat(200));
+        let v = commented(&[&old, &new]);
+        let s = told(&v, &Limits::read(&env));
+        assert!(!s.contains("left out"), "{s}");
+        let (first, second) = (s.find(&old).unwrap(), s.find(&new).unwrap());
+        assert!(first < second && s.matches(OTHERS).count() == 2, "{s}");
+        assert!(s.contains(r#""author":"seat-0""#) && s.contains("2026-12-19T10:00:00Z"));
+
+        std::fs::write(&file, "[roles]\ncomment_bytes = 1024\n").unwrap();
+        let s = told(&v, &Limits::read(&env));
+        assert!(s.contains(&new) && !s.contains(&old), "{s}");
+        for part in [
+            "1 of 2 comments are left out",
+            "seat-0 at 2026-12-19T10:00:00Z (",
+            "[roles] comment_bytes is 1024",
+            "No command of this turn reads them",
+        ] {
+            assert!(s.contains(part), "{part}: {s}");
+        }
+    }
+
+    #[test]
+    fn a_saved_session_gets_the_comments_since_the_last_turn_of_its_model() {
+        let limits = Limits::default();
+        let mut v = commented(&["said early", "said at eleven", "said late"]);
+        v["thread"]["text"]["comments"][0]["revision"] =
+            json!({"updated_at":"2026-12-19T12:30:00Z","fingerprint":"a".repeat(64)});
+        v["thread"]["text"]["comments"][1]["at"] = json!("2026-12-19T10:59:59Z");
+        v["binding"]["session"] = json!("continued");
+        // A pass ran after the model's turn of 11:00, and showed nobody a comment.
+        v["handoff"]["record"]["role"]["turn"] = json!("20261219T133000Z-host-a-impl-demo-14-1-2");
+        let s = told(&v, &limits);
+        assert!(s.contains("made or edited since your last turn"), "{s}");
+        assert!(s.contains("said early") && s.contains("said late"), "{s}");
+        assert!(!s.contains("said at eleven") && !s.contains("Task thread"));
+
+        let mut all = v.clone();
+        all["handoff"]["record"]
+            .as_object_mut()
+            .unwrap()
+            .remove("model");
+        let s = told(&all, &limits);
+        assert!(
+            s.contains("Every comment on the task, since the time"),
+            "{s}"
+        );
+        assert!(s.contains("said at eleven"));
+
+        v["thread"]["text"]["comments"] = json!([]);
+        assert!(told(&v, &limits).contains("No comment on the task was made or edited"));
+        v.as_object_mut().unwrap().remove("thread");
+        assert!(told(&v, &limits).contains("since your last turn are not at hand"));
+    }
+
     #[test]
     fn only_a_send_back_with_findings_says_how_to_dispute() {
         let mut v = example("assign");
@@ -472,6 +651,7 @@ mod tests {
                 held: None,
                 merge: None,
                 ready: &Ask::Plain,
+                limits: &Limits::default(),
             })
             .contains("Dispute a finding\n- If a reviewer's finding")
         };

@@ -69,7 +69,13 @@ const ASK_NOTHING: &[&str] = &["console"];
 /// their key (`install console`, hgl-ai#3931). Root keeps the public half. While the hub's
 /// login still holds a whole key, an agent might too, so that key sends no request, whatever
 /// the contracts let it ask.
-pub const APART: &[&str] = &["console"];
+pub const APART: &[&str] = &["console", "release"];
+
+/// Those of [`APART`] that never have a key in the hub's login, so no agent ever could have
+/// held one, and that the hub knows only once root keeps their public half: the release holds
+/// what publishes to GitHub (`install release`, hgl-ai#4347). Stage puts their command alone
+/// into that login (hgl-ai#4444).
+pub const NEVER_HERE: &[&str] = &["release"];
 
 /// What root keeps of a key that is with a login of its own: the public half, and whose hub
 /// it is for. A host can have further v3 homes, and those have nothing to do with it.
@@ -134,6 +140,19 @@ pub fn apart(home: &Path, principal: &str) -> Result<Option<String>> {
         return Ok(None);
     }
     Ok(Some(public_key(&kept.key)?))
+}
+
+/// The identities of `NEVER_HERE` that this home's hub is to know, each with its public key.
+pub fn never_here(layout: &Layout, home: &Path) -> Result<Vec<(String, String)>> {
+    let mut out = vec![];
+    for name in NEVER_HERE {
+        if let Some(key) = apart(home, name)? {
+            let unit = layout.units.iter().find(|u| u.unit == *name);
+            let id = unit.and_then(|u| u.identity.clone());
+            out.push((id.context("missing service contract")?, key));
+        }
+    }
+    Ok(out)
 }
 
 /// A user's public key, and no seed.

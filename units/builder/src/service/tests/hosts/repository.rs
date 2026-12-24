@@ -52,7 +52,8 @@ async fn each_repository_has_its_own_installed_recipe() {
         (outside, "invalid repository"),
     ] {
         let found = site.worker.placement_data(site.h.as_ref(), &b).await;
-        assert_eq!(found.err().unwrap().to_string(), why);
+        let found = found.err().unwrap().to_string();
+        assert!(found.starts_with(why), "{found}");
     }
 }
 
@@ -61,6 +62,7 @@ mod execution {
     use super::*;
     use crate::integration::git;
     mod planned;
+    mod rules;
     mod sdk;
     mod target;
 

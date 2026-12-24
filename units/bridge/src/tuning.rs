@@ -3,6 +3,7 @@
 //! that is not valid leaves the last good ones in force, and the health check
 //! `settings` shows those.
 use super::*;
+use kit::hub::nats::ACK_WAIT;
 use tokio::sync::watch;
 
 const BEAT_S: u32 = 30;
@@ -42,7 +43,8 @@ pub struct Tuning {
     /// replies apart. A later one is read again when a turn takes it.
     pub held_notes: u32,
     /// A note returned at a stop comes again after this, by when the stopping
-    /// process no longer pulls it.
+    /// process no longer pulls it. At most the hub's wait for an acknowledgement:
+    /// the next start keeps the notes' order for that long.
     pub return_after_s: u32,
     /// The load of this machine is read and written this often.
     pub load_every_s: u32,
@@ -64,6 +66,8 @@ pub struct Tuning {
     /// How long a seat waits for the report of a debugger or a test writer that
     /// it asked for. Then it is told that none came, and goes on.
     pub helper_report_s: u32,
+    /// How long `hgl-ai tree` may take for an override of the operator's.
+    pub tree_limit_s: u32,
 }
 
 const HOUR_S: u32 = 3600;
@@ -90,12 +94,13 @@ impl Default for Tuning {
             hub_store_answer_bytes: 1 << 20,
             volume_wait_s: 5,
             helper_report_s: HOUR_S,
+            tree_limit_s: 600,
         }
     }
 }
 
 impl Tuning {
-    fn rows(&self) -> [(&'static str, u32); 19] {
+    fn rows(&self) -> [(&'static str, u32); 20] {
         [
             ("close_again_s", self.close_again_s),
             ("debt_retry_s", self.debt_retry_s),
@@ -116,6 +121,7 @@ impl Tuning {
             ("hub_store_answer_bytes", self.hub_store_answer_bytes),
             ("volume_wait_s", self.volume_wait_s),
             ("helper_report_s", self.helper_report_s),
+            ("tree_limit_s", self.tree_limit_s),
         ]
     }
 
@@ -125,6 +131,12 @@ impl Tuning {
             format!("{key} is 0")
         } else if self.hub_retry_s > BEAT_S {
             format!("hub_retry_s is over {BEAT_S}, the beat")
+        } else if self.return_after() > ACK_WAIT {
+            // The next start keeps the order of what came before it for no longer.
+            format!(
+                "return_after_s is over {}, the hub's wait for an acknowledgement",
+                ACK_WAIT.as_secs()
+            )
         } else if self.load_every_s > self.load_history_every_s {
             "load_every_s is over load_history_every_s, so a row would have no sample".into()
         } else if self.load_history_s.div_ceil(self.load_history_every_s) > load::MOST_ROWS {
@@ -274,12 +286,16 @@ mod tests {
         let most = "load_every_s=1\nload_history_every_s=60\nload_history_s=17280";
         let set = read(&format!("[bridge.tuning]\n{most}\n")).unwrap();
         assert_eq!(set.load_history_s, 288 * 60);
+        let set = read("[bridge.tuning]\nreturn_after_s=300\n").unwrap();
+        assert_eq!(set.return_after_s, 300);
         for bad in [
             "quiet_beats=0",
             "quiet_beats=-1",
             "quiet_beats='x'",
             "hub_retry_s=0",
             "hub_retry_s=31",
+            "return_after_s=0",
+            "return_after_s=301",
             "quite_beats=3",
             "load_every_s=0",
             "load_every_s=601",
@@ -290,6 +306,7 @@ mod tests {
             "hub_store_answer_bytes=0",
             "volume_wait_s=0",
             "helper_report_s=0",
+            "tree_limit_s=0",
         ] {
             assert!(read(&format!("[bridge.tuning]\n{bad}\n")).is_err(), "{bad}");
         }

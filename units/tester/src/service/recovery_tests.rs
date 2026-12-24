@@ -1,4 +1,5 @@
 //! Crash boundaries after workspace reservation and before the outcome commits.
+use super::closing::closed;
 use super::*;
 use crate::examples::Examples;
 use futures::StreamExt;
@@ -216,7 +217,7 @@ fi
         }
     }));
     let job = lane::Prepared {
-        exec: Local { launcher, input_root: dir.clone(), inputs: Default::default(), sdk: Default::default(), states: Default::default() },
+        exec: Local { launcher, input_root: dir.clone(), inputs: Default::default(), sdk: Default::default(), rustup_home: None, states: Default::default() },
         ws,
         recipe: crate::Recipe::parse("repo='demo'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='junit'\nartifacts=['*.xml']").unwrap(),
         opts: driver::Options { release: true, log_dir: dir.clone(), times: 1, ..Default::default() },
@@ -513,7 +514,7 @@ async fn task_cleanup_removes_read_only_output_before_replaying_gone() {
     }
     w.finish(h.as_ref(), id, &Ok(summary)).await.unwrap();
     let close = closure(&p);
-    p.hub.cut(&key(id), 0);
+    p.hub.cut(&key(id), 1);
     assert!(w.handle(h.as_ref(), &close).await.is_err());
     assert!(!dir.exists());
     assert_ne!(get(h.as_ref(), id).await.unwrap().value["gone"], true);
@@ -648,7 +649,7 @@ async fn closure_converges_with_publication_and_answers_logs_from_its_tombstone(
 
     // The output is gone, and the write that says so is lost.
     let close = closure(&p);
-    p.hub.cut(&key(id), 0);
+    p.hub.cut(&key(id), 1);
     assert!(w.handle(h.as_ref(), &close).await.is_err());
     assert!(!dir.exists());
     assert_ne!(get(h.as_ref(), id).await.unwrap().value["gone"], true);

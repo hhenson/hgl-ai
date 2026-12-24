@@ -58,7 +58,12 @@ fn states(state: &Value, cause: &str, until: Option<&str>) {
 #[test]
 fn each_cause_is_the_pickers_own() {
     let cases: [(Edit, &str, Option<&str>, &str); 12] = [
-        (|f| f.full("a"), "full", None, "account limit"),
+        (
+            |f| f.full("a"),
+            "full",
+            None,
+            "account limit: 1 of 1 workers",
+        ),
         (
             |f| {
                 f.full("a");
@@ -67,7 +72,7 @@ fn each_cause_is_the_pickers_own() {
             },
             "full",
             None,
-            "model limit for balanced",
+            "model limit for balanced: 1 of 1 workers",
         ),
         (
             |f| {
@@ -113,9 +118,19 @@ fn each_cause_is_the_pickers_own() {
             Some(SOON),
             "disk check",
         ),
-        (|f| f.limit("a", 0), "off", None, "account limit"),
+        (
+            |f| f.limit("a", 0),
+            "off",
+            None,
+            "account limit: 0 of 0 workers",
+        ),
         // A control seat has the one place, which no end of a task frees.
-        (|f| f.seated("a"), "off", None, "account limit"),
+        (
+            |f| f.seated("a"),
+            "off",
+            None,
+            "account limit: 1 of 1 workers",
+        ),
     ];
     for (edit, cause, until, detail) in cases {
         let mut f = alone(&["a"]);

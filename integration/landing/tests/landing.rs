@@ -322,6 +322,7 @@ async fn the_lander_and_the_receiver_land_two_tasks_of_two_units() {
         "issue_label",
         "issue_comment",
         "pull_request",
+        "pull_request_comment",
         "pull_request_label",
         "pull_request_sync",
         "pull_request_review",

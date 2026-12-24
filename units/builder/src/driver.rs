@@ -17,9 +17,12 @@ pub mod admission;
 pub use admission::{BuildAdmission, SliceRegistration};
 mod capacity;
 pub(crate) mod figures;
+pub mod known;
 #[cfg(target_os = "macos")]
 mod mac_cpu;
-mod peaks;
+pub(crate) mod peaks;
+#[cfg(test)]
+mod reserve;
 mod schedule;
 mod step;
 use step::StepContext;
@@ -78,10 +81,14 @@ pub struct Options {
     pub sdk_authority: SdkAuthority,
     /// Resource policy supplied by a native builder lane.
     pub admission: Option<BuildAdmission>,
+    /// The builds whose measured peaks count for the steps of this one ([`peaks::scope`]).
+    pub measured_as: String,
     /// Only these steps.
     pub only: Option<Vec<String>>,
     /// The plan that the lane made, by step name. A step without a row runs.
     pub plan: Option<BTreeMap<String, selection::StepPlan>>,
+    /// The main whose own faults the built-in checks do not hold against the change.
+    pub main: Option<std::sync::Arc<known::Main>>,
     /// Keep an explicit omission visible in the plan and in the receipt.
     pub without: Option<String>,
     pub left_out: BTreeSet<String>,

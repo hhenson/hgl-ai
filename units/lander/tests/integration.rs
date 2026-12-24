@@ -166,12 +166,12 @@ async fn push(
         head: staged.head.clone(),
         visit: visit_of(visit, 34),
         by: By::Rules,
-        evidence: Evidence {
+        evidence: Some(Evidence {
             issues: vec![],
             facts: "f".repeat(64),
             hub: vec![bound],
             settings: "0".repeat(64),
-        },
+        }),
     };
     remote.ready(staged, mark).await?;
     let attempt = Attempt::new(receiver, &hgl_ai_kit::hub::new_id(), Some(land));
@@ -196,13 +196,14 @@ async fn lost_reply_after_atomic_move_finishes_the_identical_merge() -> Result<(
     r.primary
         .run_checked(&["update-ref", MAIN, &later], None, None)
         .await?;
-    let (mark, landed) = r
-        .restart()
-        .await?
-        .resume(&r.staged, &r.mark, &r.receiver)
-        .await?;
+    let restarted = r.restart().await?;
+    let (mark, landed) = restarted.resume(&r.staged, &r.mark, &r.receiver).await?;
     assert!(landed);
     assert_ne!(mark, next);
+    // It is known to have landed before the second host has it.
+    let shown = restarted.ws.remote_ref(&restarted.mirror, MAIN).await?;
+    assert_eq!(shown, None);
+    restarted.mirror_main(m, &r.receiver).await?;
     assert_eq!(r._mirror.resolve_commit(MAIN).await?, *m);
     assert!(
         r.restart()
@@ -300,8 +301,9 @@ async fn a_new_base_or_head_blocks_both_updates() -> Result<()> {
 use hgl_ai_kit::hub::memory::MemoryHub;
 use hgl_ai_lander::{
     attempt::{Attempt, Bound, By, Evidence, Land},
+    count::Fate,
     evidence::{Checked, Target},
-    journal::{Asked, Gate, Journal, Work, Works},
+    journal::{Asked, Gate, Journal, Saved, Work, Works},
     queue::Withdrawal,
     review_facts::MainFact,
     review_judge::{Limits, judge},
@@ -526,7 +528,12 @@ impl Attempts for Journal {
         current: impl AsyncFn() -> Result<u64>,
     ) -> Result<()> {
         let read = gate.events.iter().map(|m| m.place.seq).max().unwrap();
-        self.dispatch(remote, staged, mark, gate, current, || read)
+        let proof = self
+            .proving(remote, gate, &staged)
+            .await?
+            .wait(gate)
+            .await?;
+        self.dispatch(remote, staged, mark, gate, &proof, current, || read)
             .await
     }
 }
@@ -670,8 +677,10 @@ async fn lost_reply_and_changed_rules_keep_the_successful_decision_once() -> Res
     let restarted = r.restart().await?;
     let mut second = Journal::acquire(h.clone(), "demo", "second", TTL).await?;
     assert!(journal.finish(&r.remote).await.is_err());
-    assert_eq!(second.recover(&restarted).await?.unwrap().review, check);
-    assert_eq!(second.recover(&restarted).await?.unwrap().review, check);
+    let settled = second.recover(&restarted).await?.unwrap();
+    assert_eq!(settled.review, check);
+    let settled = second.recover(&restarted).await?.unwrap();
+    assert_eq!(settled.review, check);
     assert!(h.fetch(&id).await?.is_none());
     // Cut the settlement after both refreshes and publication.
     hub.cut(KEY, 2);
@@ -769,6 +778,40 @@ async fn missed_attempt_settles_only_after_fencing_and_never_publishes() -> Resu
     assert!(journal.recover(&r.remote).await.is_err());
     assert!(h.fetch(&id).await?.is_none());
     assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+    Ok(())
+}
+
+/// Nobody can tell the next holder that nothing was pushed (#3359).
+#[tokio::test]
+async fn a_lease_lost_between_the_save_and_the_push_is_not_counted_against_the_hub() -> Result<()> {
+    let (hub, clock) = MemoryHub::scripted();
+    let r = Rig::new().await?;
+    let (mut journal, peers) = fences::ready(&hub, &r).await?;
+    let reads = std::cell::Cell::new(0);
+    let position = async || {
+        reads.set(reads.get() + 1);
+        // At the second check, after the save.
+        if reads.get() == 2 {
+            clock.advance(TTL);
+        }
+        Ok(9)
+    };
+    let (staged, mark, gate) = (r.staged.clone(), r.mark.clone(), peers.gate());
+    let sent = journal.attempt(&r.remote, staged, mark, &gate, position);
+    assert!(sent.await.is_err());
+    assert!(journal.record().is_some());
+    assert!(attempts(&r.primary).is_empty());
+    let h = Arc::new(hub.connect("lander"));
+    let mut next = Journal::acquire(h, "demo", "second", TTL).await?;
+    assert!(next.recover(&r.restart().await?).await?.is_none());
+    let counted = next.counted();
+    assert!(counted.outcomes().eq([&Fate::Lost]));
+    assert!(!counted.over(1, 0));
+    let line = counted.line(20);
+    assert!(
+        line.contains("0 unknown, 1 not known whether pushed"),
+        "{line}"
+    );
     Ok(())
 }
 

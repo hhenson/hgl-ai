@@ -69,6 +69,13 @@ enum Halt {
         /// How often its request went out again before this turn.
         tries: usize,
     },
+    /// Its turn ended `prep-failed`, and does not go out again.
+    Unprepared {
+        /// How many in a row.
+        times: usize,
+        /// What the task waits for now, if this turn left anything open.
+        next: Option<String>,
+    },
     /// A person or the controller ended its turn.
     Settled {
         /// What the task waits for now, if this turn left anything open.
@@ -89,6 +96,8 @@ fn halt(m: &Message) -> Option<(Worker, Halt)> {
         return None;
     }
     let halt = match b["phase"].as_str()? {
+        // It has no `idle`, which only a clean turn gets (#4419).
+        "ended" if failed::prep_failed(b) => Halt::Failed { tries: 0 },
         "ended" => {
             let refused = b.get("idle")?["refused"].as_array();
             let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
@@ -150,7 +159,10 @@ impl Row {
             return false;
         };
         let back = self.routing.sendback.as_ref().is_some_and(|o| {
-            o.intent.action == "sendback" && o.intent.head == head && self.visits(o)
+            o.intent.action == "sendback"
+                && o.intent.head == head
+                && self.visits(o)
+                && !self.withdrawn(&o.intent)
         });
         // One that went to the controller is still reviewed if its PR is open.
         let refused = self.refused_ready.as_ref().is_some_and(|r| {
@@ -190,7 +202,7 @@ impl Row {
         }
     }
 
-    /// What starts the work again that this worker's settled turn left. None if
+    /// What starts the work again that this worker's last turn left. None if
     /// it left nothing: the Ready is in hand, or no review is owed.
     async fn next_step(&self, hub: &dyn Hub, worker: &Worker, b: &Value) -> Result<Option<String>> {
         if crate::worker::review(&worker.role) {
@@ -205,8 +217,14 @@ impl Row {
                 )
             }));
         }
-        let waits = worker.role == "impl" && !self.in_hand(b["end_head"].as_str());
-        Ok(waits.then(|| "the task waits for an assign or a note".into()))
+        let waits = worker.role == "impl" && !self.in_hand(self.end_head(b));
+        let Task { repo, issue } = &self.task;
+        Ok(waits.then(|| {
+            format!(
+                "the task waits for an assign or a note: \
+                 `hgl-ai coordinator override step {repo}#{issue} assign --reason TEXT`"
+            )
+        }))
     }
 
     /// The review requests to this reviewer that stand, the newest first.
@@ -276,6 +294,17 @@ impl Halted {
                 );
                 if let Some(next) = next {
                     what += &format!(", and {next}");
+                }
+                ("turn-failed", what, failure(b))
+            }
+            Halt::Unprepared { times, next } => {
+                let mut what = format!("turn {turn} of {name} ended prep-failed");
+                if times > 1 {
+                    what += &format!(", {times} in a row");
+                }
+                what += ": it is not run again";
+                if let Some(next) = next {
+                    what += &format!(". Repair the cause first, then {next}");
                 }
                 ("turn-failed", what, failure(b))
             }
@@ -489,8 +518,13 @@ impl Dispatch {
             if Box::pin(self.turn_again(hub, row, m, &worker)).await? {
                 return Ok(());
             }
-            *tries = row.failures.get(&worker.role).map_or(0, |f| f.tries);
-            if failed::ended_on_purpose(&m.body) {
+            let last = row.failures.get(&worker.role);
+            *tries = last.map_or(0, |f| f.tries);
+            if failed::prep_failed(&m.body) {
+                let times = last.map_or(0, |f| f.unprepared);
+                let next = row.next_step(hub, &worker, &m.body).await?;
+                halt = Halt::Unprepared { times, next };
+            } else if failed::ended_on_purpose(&m.body) {
                 let next = row.next_step(hub, &worker, &m.body).await?;
                 halt = Halt::Settled { next };
             }
@@ -505,6 +539,10 @@ impl Dispatch {
             }
         } else if let Halt::Idle { .. } = halt {
             if row.in_hand(m.body["end_head"].as_str()) {
+                return Ok(());
+            }
+            // The builder's refusal of its Ready starts the next one.
+            if worker.role == "impl" && row.unbuilt.is_some() {
                 return Ok(());
             }
             // A note that this turn did not take in starts the next one. It

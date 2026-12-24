@@ -17,6 +17,8 @@ mod settling;
 #[cfg(feature = "integration")]
 #[path = "unreported.rs"]
 mod unreported;
+#[path = "ways.rs"]
+mod ways;
 
 const DOC: &str = "doc.bridge.seat.worker.impl.demo.12";
 const HANDOFF: &str = "doc.bridge.handoff.worker.impl.demo.12";
@@ -4796,6 +4798,42 @@ async fn notes_given_before_a_restart_keep_their_order_and_a_reply_passes_them()
         ["built", "old", "new"].map(|id| json!(id))
     );
     w.acked_by(&old, 1).await;
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The hub gives a note that waits again, as after a beat that came late. The new
+/// handle takes the old one's place, which gives nothing back, and the reply behind
+/// the note goes on.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_waiting_note_that_is_given_again_is_given_no_third_time() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    running.stop().await.unwrap();
+    w.amend(PLAYED_HOST, DOC, |d| d["asks"] = json!([build(ASK)]))
+        .await;
+    let running = w.start().await;
+    let held = w.assign("held").await;
+    let taken = |hub: &MemoryHub| {
+        let notes = messages(hub, "evt.bridge.note");
+        notes.iter().any(|m| m.body["note"] == "held")
+    };
+    w.h.p.hub.until(taken).await;
+    // The worker's own inbox, not the host's for late notes of every worker.
+    let mut readers = w.h.p.hub.note_readers("bridge").into_iter();
+    let inbox = readers.find(|r| r.filters.iter().any(|f| f.contains(".impl.")));
+    let inbox = inbox.unwrap();
+    let given = |hub: &MemoryHub| hub.given(&inbox, &held);
+    assert_eq!(given(&w.h.p.hub), 1);
+    w.h.p.hub.redeliver(&held);
+    w.h.p.hub.until(|hub| given(hub) == 2).await;
+    let built = w.built(&worker("impl"), "built", ASK).await;
+    w.h.ack(&built).await;
+    w.h.ack(&held).await;
+    assert_eq!(given(&w.h.p.hub), 2);
+    assert_eq!(notes_of(&w.roles.runs()), ["built", "held"]);
     running.stop().await.unwrap();
     w.check();
 }

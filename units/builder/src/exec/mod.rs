@@ -269,6 +269,9 @@ impl Workspace {
     }
 }
 
+/// In a build's scratch: its own checks program, which its steps only read.
+pub(crate) const JUDGE_DIR: &str = "checks";
+
 /// Short, unique within this plan, including on case-insensitive hosts.
 pub(crate) fn step_tmp(root: &str, index: usize) -> String {
     format!("{root}/s{index}")

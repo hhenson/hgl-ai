@@ -14,6 +14,8 @@ use toml::{Table, Value};
 
 use crate::{find::Bounds, model::Limits, store::ENVELOPE_ROOM};
 
+/// The console's address, for the link to a thread in a task that the deputy files.
+const CONSOLE: &str = "console_url";
 const FIX: &str = "correct [owner.tuning] in the host file, no restart is needed";
 
 /// `[owner.tuning]`, each figure with a default and a range.
@@ -24,6 +26,8 @@ pub struct Tuning {
     /// The decisions, and the changes, that a thread's record keeps: those written last.
     pub decisions_kept: u32,
     pub changes_kept: u32,
+    /// The proposals that a thread's record keeps, and the most that can be open in it.
+    pub proposals_kept: u32,
     /// KiB of one text in a record: a message, the context, the question.
     pub text_kib: u32,
     /// KiB of a whole record.
@@ -45,8 +49,15 @@ pub struct Tuning {
     pub find_messages: u32,
     /// Milliseconds of a search from which the health check warns.
     pub find_slow_ms: u32,
+    /// The lines of `hgl-ai thread since` at most.
+    pub since_lines: u32,
     /// Seconds until the lines of the day are followed again, where the hub ended that.
     pub days_again_seconds: u32,
+    /// Seconds for which the unit waits for the reply to an act's request, and until it asks
+    /// again.
+    pub act_wait_seconds: u32,
+    /// Seconds for which a touch of the passkey counts, for a change of `powers`.
+    pub touch_seconds: u32,
 }
 
 impl Default for Tuning {
@@ -55,6 +66,7 @@ impl Default for Tuning {
             messages_kept: 50,
             decisions_kept: 50,
             changes_kept: 50,
+            proposals_kept: 50,
             text_kib: 16,
             record_kib: 256,
             quote_kib: 256,
@@ -65,7 +77,10 @@ impl Default for Tuning {
             find_side_chars: 200,
             find_messages: 20,
             find_slow_ms: 500,
+            since_lines: 20,
             days_again_seconds: 30,
+            act_wait_seconds: 60,
+            touch_seconds: 60,
         }
     }
 }
@@ -76,7 +91,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut u32,
 }
 
-const KEYS: [Key; 14] = [
+const KEYS: [Key; 18] = [
     Key {
         name: "messages_kept",
         range: 1..=500,
@@ -91,6 +106,11 @@ const KEYS: [Key; 14] = [
         name: "changes_kept",
         range: 1..=500,
         slot: |t| &mut t.changes_kept,
+    },
+    Key {
+        name: "proposals_kept",
+        range: 1..=500,
+        slot: |t| &mut t.proposals_kept,
     },
     Key {
         name: "text_kib",
@@ -146,9 +166,24 @@ const KEYS: [Key; 14] = [
         slot: |t| &mut t.find_slow_ms,
     },
     Key {
+        name: "since_lines",
+        range: 1..=500,
+        slot: |t| &mut t.since_lines,
+    },
+    Key {
         name: "days_again_seconds",
         range: 1..=3600,
         slot: |t| &mut t.days_again_seconds,
+    },
+    Key {
+        name: "act_wait_seconds",
+        range: 5..=3600,
+        slot: |t| &mut t.act_wait_seconds,
+    },
+    Key {
+        name: "touch_seconds",
+        range: 5..=600,
+        slot: |t| &mut t.touch_seconds,
     },
 ];
 
@@ -158,7 +193,7 @@ impl Tuning {
         let mut bad = Vec::new();
         for name in table
             .keys()
-            .filter(|k| !["hub", "tuning"].contains(&k.as_str()))
+            .filter(|k| !["hub", "tuning", CONSOLE].contains(&k.as_str()))
         {
             bad.push(format!("unknown key {name:?}"));
         }
@@ -204,9 +239,11 @@ impl Tuning {
             messages: self.messages_kept as usize,
             decisions: self.decisions_kept as usize,
             changes: self.changes_kept as usize,
+            proposals: self.proposals_kept as usize,
             text: kib(self.text_kib),
             record: kib(self.record_kib),
             quote: kib(self.quote_kib),
+            touch: self.touch_seconds.into(),
         }
     }
 
@@ -238,6 +275,10 @@ impl Tuning {
         chrono::Duration::seconds(self.days_again_seconds.into())
     }
 
+    pub fn act_wait(&self) -> chrono::Duration {
+        chrono::Duration::seconds(self.act_wait_seconds.into())
+    }
+
     fn shown(mut self) -> String {
         let mut default = Self::default();
         KEYS.iter()
@@ -250,11 +291,25 @@ impl Tuning {
     }
 }
 
+/// [`CONSOLE`] of `[owner]`, without a trailing slash. As the notifier reads its own.
+fn console(table: &Table) -> Result<Option<String>, String> {
+    let Some(value) = table.get(CONSOLE) else {
+        return Ok(None);
+    };
+    let url = value.as_str().filter(|s| {
+        (s.starts_with("https://") || s.starts_with("http://"))
+            && !s.contains(|c: char| c.is_whitespace() || "<>".contains(c))
+    });
+    url.map(|s| Some(s.trim_end_matches('/').to_owned()))
+        .ok_or_else(|| format!("{CONSOLE} is not an http(s) address"))
+}
+
 /// The settings in force, kept with the file that they come from.
 #[derive(Default)]
 pub struct Live {
     path: Option<PathBuf>,
     state: Mutex<(Tuning, Vec<String>)>,
+    console: Mutex<Option<String>>,
 }
 
 impl Live {
@@ -268,13 +323,22 @@ impl Live {
     /// Without a file: for a test.
     pub fn fixed(tuning: Tuning) -> Self {
         Self {
-            path: None,
             state: Mutex::new((tuning, Vec::new())),
+            ..Self::default()
         }
     }
 
     fn state(&self) -> MutexGuard<'_, (Tuning, Vec<String>)> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn url(&self) -> MutexGuard<'_, Option<String>> {
+        self.console.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The console's address, as the last [`Live::refresh`] read it.
+    pub fn console(&self) -> Option<String> {
+        self.url().clone()
     }
 
     /// Read the file again. One that cannot be read whole, such as one half written,
@@ -287,7 +351,13 @@ impl Live {
         let mut state = self.state();
         match read {
             None => {}
-            Some(Ok(table)) => state.1 = state.0.apply(&table),
+            Some(Ok(table)) => {
+                state.1 = state.0.apply(&table);
+                match console(&table) {
+                    Ok(url) => *self.url() = url,
+                    Err(why) => state.1.push(why),
+                }
+            }
             // The parser's error can quote the file, so it is not shown.
             Some(Err(_)) => {
                 state.1 = vec!["the host file does not hold a readable [owner]".into()];
@@ -354,6 +424,13 @@ mod tests {
         assert_eq!(live.refresh().messages_kept, 40);
         write("[owner.tuning]\nmessages_kept = 41");
         assert_eq!(live.refresh().messages_kept, 41);
+        write("[owner]\nconsole_url = \"https://console.example/\"");
+        live.refresh();
+        let url = Some("https://console.example".to_owned());
+        assert_eq!(live.console(), url);
+        write("[owner]\nconsole_url = \"console\"\n[owner.tuning]\nmessages_kept = 41");
+        assert!(live.check().detail.contains("console_url is not"));
+        assert_eq!(live.console(), url);
         write("[owner\ntoken = \"SECRET\"");
         let check = live.check();
         assert_eq!(check.level, hgl_ai_kit::Level::Warn);

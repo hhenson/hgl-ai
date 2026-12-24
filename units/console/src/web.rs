@@ -1,6 +1,7 @@
 //! The page and its data, over plain HTTP on loopback. A TLS proxy gives it to the private
-//! network, as it does v2's console. No route here writes: the one that does is in `answer`,
-//! and those of the sign-in are in `signin`.
+//! network, as it does v2's console. No route here writes: those that do are in `answer`,
+//! `tap` and `ways`, and those of the sign-in are in `signin`. That in `find` asks unit owner
+//! and changes nothing.
 
 use std::{convert::Infallible, net::SocketAddr, sync::Arc};
 
@@ -19,9 +20,12 @@ use serde_json::json;
 use crate::{
     answer,
     feed::{self, Feed},
+    find,
     redact::single_line,
     settings::Live,
     signin::{self, Auth},
+    tap,
+    ways::{self, Past},
 };
 
 pub struct App {
@@ -31,6 +35,8 @@ pub struct App {
     pub hub: Arc<dyn Hub>,
     pub live: Arc<Live>,
     pub auth: Arc<Auth>,
+    /// The earlier versions of the ways of working.
+    pub past: Past,
 }
 
 /// v2's headers, for a page that loads its own files and nothing else.
@@ -141,10 +147,19 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/app.css", file(css, include_str!("../web/app.css")))
         .route("/app.js", file(js, include_str!("../web/app.js")))
         .route("/model.js", file(js, include_str!("../web/model.js")))
+        .route("/find.js", file(js, include_str!("../web/find.js")))
         .route("/smooth.js", file(js, include_str!("../web/smooth.js")))
+        .route("/tap.js", file(js, include_str!("../web/tap.js")))
         .route("/api/live", get(live))
         .route("/api/timeline/{key}", get(timeline))
+        .route("/api/find", post(find::find))
         .route("/api/threads/{id}/answer", post(answer::answer))
+        .route("/api/ways", get(ways::past))
+        .route("/api/ways/{id}", post(ways::change))
+        .route(
+            "/api/threads/{id}/proposals/{proposal}/{what}",
+            post(tap::tap),
+        )
         .route("/healthz", get(|| async { "ok\n" }))
         .merge(signin::routes())
         .fallback(|| async { (StatusCode::NOT_FOUND, "not found\n") })

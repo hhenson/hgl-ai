@@ -186,8 +186,8 @@ Agreed by the owner:
     the owner is needed for each use. The console and
     Slack do not send one. The root-owned landing settings stay out of reach, and so does
     all that needs the owner's sudo.
-12. **A way out can also set aside the proof before a roll,** and at the owner's tag the
-    proof before a release. So reading 3 holds for what the rules move, and
+12. **A way out can also set aside the proof before a roll,** and, with the owner's yes,
+    the proof before a release. So reading 3 holds for what the rules move, and
     `hgl-ai deploy override roll` is its stated exception, a second step with its own
     record. The owner agreed the exception with this reading.
 
@@ -232,10 +232,13 @@ the owner any that should be the owner's.
    it until it lands or closes, and its implementor, its reviewers, its debugger and its
    test writer take no further place. N = 10 is ten tasks in flight, and a task in review
    holds one place. That is the work slot of the owner's rule of 2026-12-15 (hgl-ai#2268).
-   The rest is read from that answer, by the architect (hgl-ai#2452, comment 86988). A
-   limit of an account, which can be set for one model on an account, counts the workers
-   that are bound to it, each from its binding until its task is over: "one Claude on the
-   Agy account at a time" is one task on that account until it lands. The limits carry
+   One exception: a task that waits for the owner's answer, with nothing else of it going
+   on, gives up its place until a turn takes the answer (the owner, 2026-12-24,
+   hgl-ai#4401).
+   The rest is read from the answer of 2026-12-19, by the architect (hgl-ai#2452, comment
+   86988). A limit of an account, which can be set for one model on an account, counts the
+   workers that are bound to it, each from its binding until its task is over: "one Claude
+   on the Agy account at a time" is one task on that account until it lands. The limits carry
    what the owner expects of the workers, so no second count, of workers for the fleet, is
    added. Should one be wanted, it is one more row of the rules. A control seat counts
    against the limit of its account and not against N. The cap of open pull requests for a
@@ -248,7 +251,7 @@ the owner any that should be the owner's.
    needs an account, and there room goes first to the work nearest a landing: a final
    review, a review, an ask of a debugger or a test writer, and then a new task. That
    order is among the limits. A new task starts only while N has room for it, and while
-   every review of the tasks already started, and its own, can still be bound: an account
+   every review of the tasks with a place of N, and its own, can still be bound: an account
    of a family that wrote none of that task, inside its limit, for each stage that the
    rules ask. Room in N does not show that. Two implementors can hold the only accounts
    of two families, each of which the other's review needs, and then neither change
@@ -355,9 +358,8 @@ the owner any that should be the owner's.
     issue, a document, bindings, a session and a bundle of its own, state of the two
     levels, and a handover. A topic takes no place of N. Where its task is a worker's,
     that task has its one place, and a question or a sign-off lands no change. A task
-    that a control seat works itself, a change to a layer, is an active issue as any
-    other: it takes one place of N from the decision that gives it to the seat until it
-    lands or closes. In both cases the seat counts against the limit of its account,
+    that a control seat works itself, a change to a layer, takes one place of N only
+    while a worker is bound for it, as its reviewer is (hgl-ai#4401). In both cases the seat counts against the limit of its account,
     once. A topic is handed over when its next note comes, and not when the seat's row
     changes. Which control roles distil when a topic closes is a row of the rules
     document: the architect and the designer first (hgl-ai#2451, question 7). For the

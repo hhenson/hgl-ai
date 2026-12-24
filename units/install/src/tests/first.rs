@@ -8,7 +8,7 @@ use crate::{
 use futures::StreamExt;
 use hgl_ai_kit::{About, Deliveries, Level, Reply, Seat};
 use serde_json::json;
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 const LANDING: &str = "[landing]\noverriders=['operator']\n[github.gate.demo]\ntier3_paths=[]\n\
     [github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n";
@@ -17,6 +17,8 @@ pub(super) struct Beside {
     pub(super) dir: OwnedDir,
     pub(super) p: Profile,
     pub(super) base: PathBuf,
+    // Those of the hub, for as long as it can start again.
+    _ports: [Port; 2],
     // The hub ends with it.
     pub(super) manager: FixtureManager,
 }
@@ -26,10 +28,37 @@ fn said(program: &str, arg: &str) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?.trim().to_owned())
 }
 
-fn port() -> Result<u16> {
-    Ok(std::net::TcpListener::bind("127.0.0.1:0")?
-        .local_addr()?
-        .port())
+/// A port that is held for a server until it listens there, and after. The socket never
+/// listens, so Linux lets one that also has SO_REUSEADDR, as every server's here, bind
+/// beside it, and gives the port to nobody who asks for any.
+struct Port(u16, #[allow(dead_code)] tokio::net::TcpSocket);
+
+fn port() -> Result<Port> {
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.set_reuseaddr(true)?;
+    socket.bind("127.0.0.1:0".parse()?)?;
+    Ok(Port(socket.local_addr()?.port(), socket))
+}
+
+/// It fails if Linux did not hold the port, or refused it to its server.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "each test with such a port is Linux only"
+)]
+fn a_held_port_is_its_servers_alone() -> Result<()> {
+    let Port(held, _socket) = port()?;
+    // Without SO_REUSEADDR as with it: both ask for any port, which is never this one.
+    let any = tokio::net::TcpSocket::new_v4()?;
+    any.bind("127.0.0.1:0".parse()?)?;
+    assert_ne!(any.local_addr()?.port(), held);
+    let other = tokio::net::TcpSocket::new_v4()?;
+    assert!(other.bind(([127, 0, 0, 1], held).into()).is_err());
+    // Twice, as a server that starts again. The standard library sets it too.
+    for _ in 0..2 {
+        std::net::TcpListener::bind(("127.0.0.1", held))?;
+    }
+    Ok(())
 }
 
 impl Beside {
@@ -40,8 +69,8 @@ impl Beside {
     pub(super) async fn with(layout: Layout, others: &[&str]) -> Result<Self> {
         let (dir, mut p, _, server) = setup()?;
         p.other_hosts = others.iter().map(|h| h.to_string()).collect();
-        p.client = port()?;
-        p.monitor = port()?;
+        let ports = [port()?, port()?];
+        [p.client, p.monitor] = [ports[0].0, ports[1].0];
         p.account = said("id", "-un")?;
         p.machine = said("uname", "-n")?;
         let manager = FixtureManager::new(&dir, server, &p);
@@ -51,6 +80,7 @@ impl Beside {
             dir,
             p,
             base,
+            _ports: ports,
             manager,
         })
     }
@@ -86,6 +116,7 @@ impl Beside {
         // The packed tests have no other unit's directory.
         let text = match unit {
             "rules" => include_str!("../../../rules/unit.toml").to_owned(),
+            "release" => include_str!("../../../release/unit.toml").to_owned(),
             _ => fs::read_to_string(Path::new("..").join(unit).join("unit.toml"))?,
         };
         let manifest = self.dir.path().join(format!("{unit}.toml"));
@@ -105,6 +136,39 @@ impl Beside {
 
     pub(super) fn staged(&self, file: &str) -> Result<String> {
         Ok(fs::read_to_string(self.base.join("services").join(file))?)
+    }
+
+    /// Each file of the home, but for the hub's own store.
+    fn files(&self) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+        let (mut out, mut dirs) = (BTreeMap::new(), vec![self.p.home.clone()]);
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir)? {
+                let path = entry?.path();
+                let kind = path.symlink_metadata()?;
+                if kind.is_dir() && !path.ends_with("jetstream") {
+                    dirs.push(path);
+                } else if kind.is_file() {
+                    out.insert(path.strip_prefix(&self.p.home)?.into(), fs::read(&path)?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// What `install release FILE` leaves for this home: root keeps the public half of the
+    /// unit's key, and the hub knows it.
+    async fn release_installed(&self) -> Result<Credential> {
+        let key = Credential::generate("release")?;
+        let by_root = self.p.home.join("by-root");
+        DirBuilder::new().mode(0o755).create(&by_root)?;
+        let kept = toml::to_string(&hub::Kept {
+            account: self.p.account.clone(),
+            home: self.p.home.clone(),
+            key: key.public_key(),
+        })?;
+        write(&by_root.join("release-key.toml"), &kept)?;
+        run(&self.p, &self.manager, Mode::Apply).await?;
+        Ok(key)
     }
 }
 
@@ -165,6 +229,74 @@ async fn a_staged_service_is_replaced_only_where_its_table_says_so() -> Result<(
     write(&f.base.join("services/rules.toml"), "changed")?;
     let e = f.stage(&next, true).unwrap_err();
     assert!(e.to_string().contains("artifact drift"), "{e}");
+    Ok(())
+}
+
+// hgl-ai#4444. The real program is in `the_operator_reads_a_run_with_the_real_release`.
+#[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "the hub's host is Linux only")]
+async fn the_releases_command_is_staged_without_its_service_or_a_key() -> Result<()> {
+    let f = Beside::new().await?;
+    let table = |code: &str, more: &str| f.program("release", code.as_bytes(), more);
+    let (old, new) = ("#!/bin/sh\necho old\n", "#!/bin/sh\necho new\n");
+    let before = f.files()?;
+    let settings = "[program.release.settings]\nlist='/l'\n";
+    let e = f.stage(&table(old, settings)?, false).unwrap_err();
+    assert!(e.to_string().contains("install release FILE"), "{e}");
+    assert!(f.files()? == before, "a refused stage wrote something");
+
+    // Stopped between the program and its unit.toml, and staged again.
+    INTERRUPT.set(Some("release/unit.toml"));
+    let cut = f.stage(&table(old, "")?, false);
+    INTERRUPT.set(None);
+    assert!(cut.is_err());
+    f.stage(&table(old, "")?, false)?;
+    let unit = Path::new(".local/bin/v3/units/release");
+    let (program, manifest) = (unit.join("bin/hgl-ai-release"), unit.join("unit.toml"));
+    let of_the_unit = || -> Result<Vec<PathBuf>> {
+        let all = f.files()?.into_keys();
+        Ok(all
+            .filter(|p| p.to_string_lossy().contains("release") && !p.starts_with("by-root"))
+            .collect())
+    };
+    assert_eq!(of_the_unit()?, [program.clone(), manifest]);
+    let staged = || fs::read_to_string(f.p.home.join(&program));
+    assert_eq!(staged()?, old);
+    let host = Host::open_at(f.p.home.clone(), false)?;
+    let s = host.settings()?;
+    assert!(!s.program.contains_key("release"));
+    let groups = s.command_groups(&host)?;
+    assert_eq!(groups, [("release".into(), "release".into())].into());
+    // Doctor asks no service of it here, and only compares the command.
+    let (rows, _) = crate::doctor::run(&host).await?;
+    let names = rows.iter().map(|c| c.name.as_str());
+    let names: Vec<_> = names.filter(|n| n.contains("release")).collect();
+    assert_eq!(names, ["release command"]);
+    drop(host);
+
+    // No service has to stop for a newer program, but its table has to say so.
+    let e = f.stage(&table(new, "")?, false).unwrap_err();
+    assert!(e.to_string().contains("say replace = true"), "{e}");
+    assert_eq!(staged()?, old);
+    f.stage(&table(new, "replace=true\n")?, false)?;
+    assert_eq!(staged()?, new);
+
+    // The same after `install release FILE`, whose key and hub stay as they are.
+    f.release_installed().await?;
+    let hubs = || -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+        let mut all = f.files()?;
+        all.retain(|p, _| p.starts_with("by-root") || p.starts_with(".local/share/hgl-v3/nats"));
+        Ok(all)
+    };
+    let kept = hubs()?;
+    f.stage(&table(new, "")?, false)?;
+    f.stage(&table(old, "replace=true\n")?, false)?;
+    assert_eq!(staged()?, old);
+    assert!(
+        hubs()? == kept,
+        "a stage changed what root or the hub keeps"
+    );
+    assert_eq!(of_the_unit()?.len(), 2);
     Ok(())
 }
 
@@ -356,13 +488,55 @@ async fn asked(operator: &NatsHub, pr: u64) -> Result<serde_json::Value> {
     }
 }
 
-/// Play the forge and the bridge from a ready issue through its clean review to
-/// the lander's ask, close it, and give the logins of the author and the reviewer.
+/// The event that the coordinator's first decision to land this pull request answers.
+async fn land_trigger(js: &async_nats::jetstream::Context, pr: u64) -> Result<u64> {
+    let config = async_nats::jetstream::consumer::pull::Config {
+        filter_subject: "evt.coordinator.decision".into(),
+        ..Default::default()
+    };
+    let events = js.get_stream("EVT").await?.create_consumer(config).await?;
+    let mut decisions = events.messages().await?;
+    loop {
+        let message = decisions.next().await.context("no decision")??;
+        let event: serde_json::Value = serde_json::from_slice(&message.payload)?;
+        if event["env"]["about"]["pr"] == pr && event["body"]["action"] == "land" {
+            return event["body"]["trigger"].as_u64().context("no trigger");
+        }
+    }
+}
+
+/// A pull request that is still open after its clean review.
+struct Reviewed {
+    /// Those of the author and the reviewer.
+    logins: [String; 2],
+    reviewer: Seat,
+    change: About,
+    repo: About,
+    issue: u64,
+}
+
+impl Reviewed {
+    /// Close it with its issue: other rules would review one that is open again.
+    async fn close(self, forge: &NatsHub, bridge: &NatsHub) -> Result<()> {
+        let at = "2026-12-20T09:00:00Z";
+        let shut = json!({"kind": "pull-request-closed", "closed_at": at});
+        let shut = Draft::new("evt.forge.pr", shut).about(self.change);
+        forge.publish(shut).await?;
+        let closed = json!({"kind": "issue-closed", "number": self.issue, "closed_at": at});
+        let closed = Draft::new("evt.forge.issue", closed).about(self.repo);
+        forge.publish(closed).await?;
+        noted(bridge, &self.reviewer, "note.closed").await?;
+        Ok(())
+    }
+}
+
+/// Play the forge and the bridge from a ready issue through its clean review to the
+/// lander's ask. It gives the place of the clean receipt too.
 async fn first_review(
     [forge, bridge, operator]: [&NatsHub; 3],
     binds: &mut Deliveries,
     issue: u64,
-) -> Result<[String; 2]> {
+) -> Result<(Reviewed, u64)> {
     let of = |kind: &str| -> Result<serde_json::Value> {
         let path = format!("../../contracts/{kind}.json");
         Ok(serde_json::from_str::<serde_json::Value>(&fs::read_to_string(path)?)?["body"].clone())
@@ -432,19 +606,17 @@ async fn first_review(
         .v(2)
         .from_parts(reviewer.clone(), "reviewer")
         .binding(&second, &model);
-    bridge.publish(receipt.about(change.clone())).await?;
+    let clean = bridge.publish(receipt.about(change.clone())).await?;
     let ask = asked(operator, issue + 100).await?;
     assert_eq!((&ask["issue"], &ask["head"]), (&json!(issue), &json!(head)));
-    // Other rules would review a change that is still open again.
-    let shut = json!({"kind": "pull-request-closed", "closed_at": "2026-12-20T09:00:00Z"});
-    let shut = Draft::new("evt.forge.pr", shut).about(change);
-    forge.publish(shut).await?;
-    let closed =
-        json!({"kind": "issue-closed", "number": issue, "closed_at": "2026-12-20T09:00:00Z"});
-    let closed = Draft::new("evt.forge.issue", closed).about(repo);
-    forge.publish(closed).await?;
-    noted(bridge, &reviewer, "note.closed").await?;
-    Ok([login, second])
+    let reviewed = Reviewed {
+        logins: [login, second],
+        reviewer,
+        change,
+        repo,
+        issue,
+    };
+    Ok((reviewed, clean.place.seq))
 }
 
 struct Running(Vec<(&'static str, std::process::Child)>);
@@ -489,11 +661,74 @@ fn example(below: &'static str, language: &str) -> Result<&'static str> {
         .context(below)
 }
 
+/// hgl-ai#4444: the operator's `hgl-ai release` from a stage, with the real front and the
+/// real program. No unit's suite runs it.
+#[tokio::test]
+#[ignore = "needs the units' programs: sh real.sh"]
+async fn the_operator_reads_a_run_with_the_real_release() -> Result<()> {
+    let bin = PathBuf::from(std::env::var_os("HGL_V3_PROGRAMS").context("use real.sh")?);
+    let f = Beside::new().await?;
+    let mut tables = String::new();
+    for unit in ["cli", "release"] {
+        tables += &f.program(unit, &fs::read(bin.join(unit))?, "")?;
+    }
+    f.stage(&tables, false)?;
+    // The service's part, played: its login writes a run.
+    let key = f.release_installed().await?;
+    let service = NatsHub::connect_with(&f.url(), &key, Arc::new(hgl_ai_kit::UtcClock)).await?;
+    let stopped =
+        include_str!("../../../../contracts/release/doc.release.run.v1.examples/ok/stopped.json");
+    let stopped = serde_json::from_str(stopped)?;
+    service
+        .doc_create("doc.release.run.hgraph", stopped)
+        .await?;
+
+    let front = |words: &[&str]| -> Result<std::process::Output> {
+        Ok(Command::new(f.base.join("bin/hgl-ai"))
+            .args(words)
+            .env_clear()
+            .env("HOME", &f.p.home)
+            .env("HGL_AI_HOST_FILE", f.base.join("operator.toml"))
+            .output()?)
+    };
+    let help = front(&["--json", "help"])?;
+    assert!(help.status.success(), "{help:?}");
+    let help: serde_json::Value = serde_json::from_slice(&help.stdout)?;
+    let mut groups = help["groups"].as_array().context("groups")?.iter();
+    let listed = groups.any(|g| g["group"] == "release" && g["unit"] == "release");
+    assert!(listed, "{help}");
+    let status = front(&["release", "status"])?;
+    assert!(status.status.success(), "{status:?}");
+    let status = String::from_utf8(status.stdout)?;
+    assert!(status.contains("hgraph: publishing 0.9.42"), "{status}");
+    assert!(status.contains("hgl-ai release again hgraph"), "{status}");
+
+    // The service does not start here: there is no `[release]`, and no key of its own.
+    let serve = front(&["release", "serve"])?;
+    let why = String::from_utf8_lossy(&serve.stderr);
+    assert!(
+        !serve.status.success() && why.contains("[release]"),
+        "{why}"
+    );
+    let credentials = f.base.join("nats/credentials");
+    assert!(credentials.join("operator.cred").exists());
+    assert!(!credentials.join("release.cred").exists());
+    Ok(())
+}
+
 /// The programs of the other units on this installer's files. `real.sh` builds
 /// them and runs this. No unit's suite does.
 #[tokio::test]
 #[ignore = "needs the units' programs: sh real.sh"]
 async fn the_real_services_start_from_a_stage() -> Result<()> {
+    // Against a hang alone: each wait in it is for an event.
+    let whole = Duration::from_secs(900);
+    tokio::time::timeout(whole, real_services())
+        .await
+        .context("the real services gave no sign for too long")?
+}
+
+async fn real_services() -> Result<()> {
     let bin = PathBuf::from(std::env::var_os("HGL_V3_PROGRAMS").context("use real.sh")?);
     let f = Beside::new().await?;
     ANY_OWNER.set(true);
@@ -507,11 +742,12 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
         Ok(path.display().to_string())
     };
     let word = "0123456789abcdef0123456789abcdef";
+    let hook = port()?;
     let forge = format!(
         "url='http://127.0.0.1:{}/hook'\nevents=['pull_request','push','issues']\n\
          secret_file='{}'\ntoken_file='{}'\napi_base='http://127.0.0.1:1/api/v1'\nowner='owner'\n\
          repositories=['demo']\nmain_branch='main'\nreview_bot='bot'\n{}",
-        port()?,
+        hook.0,
         private("hook.secret", word)?,
         private("forge.token", word)?,
         example("**The first task.**", "toml")?
@@ -531,7 +767,7 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
     let (console, _) = console
         .split_once("[settings.sign_in]")
         .context("sign-in")?;
-    let console = console.replace("PORT", &page.to_string());
+    let console = console.replace("PORT", &page.0.to_string());
     let settings = |unit: &str| -> Result<String> {
         Ok(match unit {
             "notifier" => notices.clone(),
@@ -696,7 +932,7 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
         let check = check.context(name)?;
         assert_eq!(check.level, Level::Ok, "{}", check.line());
     }
-    let url = format!("http://127.0.0.1:{page}/healthz");
+    let url = format!("http://127.0.0.1:{}/healthz", page.0);
     let out = Command::new("curl").args(["-fsS", &url]).output()?;
     assert!(out.status.success(), "{out:?}");
     // Not through the front, which passes its group word on.
@@ -716,6 +952,7 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
     let key = Credential::load("forge", &key)?;
     let adaptor = NatsHub::connect_with(&f.url(), &key, Arc::new(hgl_ai_kit::UtcClock)).await?;
     let mut binds = bridge.requests("bridge").await?;
+    let js = admin(&f.p).await?;
     for (heading, issue, author, reviewer) in [
         ("## First rules", 12, "claude-a", "claude-b"),
         ("### Later: Codex and AGY", 13, "codex-a", "agy-a"),
@@ -770,8 +1007,7 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
                 format!("doc.usage.account.{runtime}.{account}"),
             ] {
                 let mut seen = operator.doc_watch(&doc).await?;
-                let taken = tokio::time::timeout(guard, seen.next()).await?;
-                taken.context(doc)??;
+                seen.next().await.context(doc)??;
             }
             assert!(front(&["usage", "show"])?.contains(account));
         }
@@ -793,12 +1029,15 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
         assert_eq!(on, issue == 12);
         // Each finds its author, and then its reviewer, on the login meant.
         let hubs = [&adaptor, &bridge, &operator];
-        let first = first_review(hubs, &mut binds, issue);
-        let got = tokio::time::timeout(guard, first).await??;
-        assert_eq!(got, [author, reviewer]);
+        let (first, clean) = first_review(hubs, &mut binds, issue).await?;
+        assert_eq!(first.logins, [author, reviewer]);
+        // The first decision to land it is the one on the clean receipt.
+        assert_eq!(land_trigger(&js, issue + 100).await?, clean);
+        // While it is open: the lander drops the ask of a closed one.
         let pending = command(lander.clone(), &["pending", "demo"])?;
         let line = format!("demo#{} at {issue:040x} ", issue + 100);
         assert!(pending.contains(&line), "{pending}");
+        first.close(&adaptor, &bridge).await?;
     }
     Ok(())
 }

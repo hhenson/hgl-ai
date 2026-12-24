@@ -1,7 +1,10 @@
-//! All that stands against a model on an account: a hold, a limit, the usage.
+//! All that stands against a model on an account: a sign-out, a hold, a limit,
+//! the usage.
 //! The picker refuses where there is any, and `doc.coordinator.accounts`
 //! states the same (#3904), so no reader works the rules out a second time.
-use crate::{Account, Cause, Pool, Refusal, cap::Counts, redact, rotation::reading};
+use crate::{
+    Account, Cause, Pool, Refusal, allowance::SIGNED_OUT, cap::Counts, redact, rotation::reading,
+};
 use hgl_ai_kit::{
     Time,
     clock::{parse_stamp, utc_stamp},
@@ -109,6 +112,7 @@ fn ends(hold: &Value) -> Option<Time> {
 
 /// What stands against one model on one account.
 pub(crate) struct Standing {
+    signed_out: Option<Against>,
     holds: Vec<Against>,
     limits: Vec<Against>,
     usage: Vec<Against>,
@@ -117,12 +121,17 @@ pub(crate) struct Standing {
 }
 
 impl Standing {
+    pub(crate) fn is_signed_out(&self) -> bool {
+        self.signed_out.is_some()
+    }
+
     /// As the picker words them: one hold and one word of the usage are enough.
     pub(crate) fn refusals(&self) -> Vec<Refusal> {
         let first = |all: &[Against]| all.first().map(|a| a.refusal.clone());
         let limits = self.limits.iter().map(|a| a.refusal.clone());
-        first(&self.holds)
-            .into_iter()
+        let signed_out = self.signed_out.iter().map(|a| a.refusal.clone());
+        signed_out
+            .chain(first(&self.holds))
             .chain(limits)
             .chain(first(&self.usage))
             .collect()
@@ -201,20 +210,28 @@ impl Pool<'_> {
             && counts.account(login) >= limit
         {
             let places = limit.saturating_sub(own.account(login));
-            limits.push(Refusal::limit(places, "account limit").into());
+            let why = format!(
+                "account limit: {} of {limit} workers",
+                counts.account(login)
+            );
+            limits.push(Refusal::limit(places, why).into());
         }
         if let Some(limit) = account.models.get(model).map(|l| l.workers)
             && counts.model(login, model) >= limit
         {
             let places = limit.saturating_sub(own.model(login, model));
-            limits.push(Refusal::limit(places, format!("model limit for {model}")).into());
+            let taken = counts.model(login, model);
+            let why = format!("model limit for {model}: {taken} of {limit} workers");
+            limits.push(Refusal::limit(places, why).into());
         }
         let policy = &self.rules.usage_dispatch;
         let (used, usage) = match policy.against(login, account, model, self.usage, self.now) {
             Ok(used) => (used, Vec::new()),
             Err(against) => (f64::INFINITY, against),
         };
+        let signed_out = account.signed_out(login, self.signed_out);
         Standing {
+            signed_out: signed_out.then(|| Against::new(Cause::SignedOut, SIGNED_OUT)),
             holds: holds.iter().map(|hold| Against::hold(hold)).collect(),
             limits,
             usage,
@@ -308,6 +325,7 @@ impl Pool<'_> {
         let silent = self.snapshot.silent.contains(&account.host);
         let silent = silent.then(|| Against::from(no_answer(&account.host)));
         let Standing {
+            signed_out,
             holds,
             limits,
             usage,
@@ -315,6 +333,7 @@ impl Pool<'_> {
         } = standing;
         let all = silent
             .into_iter()
+            .chain(signed_out)
             .chain(holds)
             .chain(limits)
             .chain(usage)

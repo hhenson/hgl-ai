@@ -4,8 +4,9 @@
 //!
 //! One note goes to the designer's topic of the task for each visit of a head,
 //! then the decision that names it. The read holds by two statements of one
-//! bridge: the designer's `evt.roles.done`, which names the step, the PR and
-//! the head, and the clean end of the turn that took the note in.
+//! bridge: the designer's `evt.roles.done`, which names the step, the note as
+//! its `ask`, the PR and the head, and the clean end of the turn that took the
+//! note in.
 use super::*;
 use crate::{events::Said, review_judge::Held};
 
@@ -118,14 +119,17 @@ impl Read {
         }
     }
 
-    /// Whether these words name this request, and nothing else.
+    /// Whether these words name this request, and nothing else. A done has to
+    /// name the note as its `ask`, as the lander requires; an objection need not.
     fn asked(&self, s: &Said) -> bool {
         let i = &self.order.intent;
+        let note = self.order.note_id();
         s.step == self.order.id
             && s.pr == i.pr
             && s.head == i.head
             && Some(&s.seat) == i.recipient.as_ref()
-            && s.note.as_ref().is_none_or(|id| *id == self.order.note_id())
+            && s.note.as_ref().is_none_or(|id| *id == note)
+            && (s.objects || s.ask.as_ref() == Some(&note))
     }
 
     /// True once the read holds, false while the designer has yet to finish.
@@ -157,7 +161,7 @@ impl Read {
         match done {
             None => Err(
                 "the designer's turn ended with no done that names this step, \
-                 pull request and head"
+                 pull request and head, and the note as its ask"
                     .into(),
             ),
             Some(d) if d.seq < end.seq && d.sender == format!("bridge.{}", end.host) => Ok(true),
@@ -351,15 +355,16 @@ fn request(
         bind: false,
         sent: false,
         again: None,
+        by: None,
     };
     let (repo, issue) = (&task.repo, task.issue);
     order.intent.text = Some(format!(
         "[coord] Contract read {repo}#{} at {}, for {repo}#{issue}. Read only: change and push nothing.\n\n\
-         - repo: {repo}\n- issue: {issue}\n- pr: {}\n- head: {}\n- step: {}\n- note: {}\n\n\
+         - repo: {repo}\n- issue: {issue}\n- pr: {}\n- head: {}\n- step: {}\n- ask: {}\n\n\
          If the contract is right, send one `evt.roles.done` in this turn. Its `about` has the repo, \
-         issue, pr, head and step above. If it is not, or you cannot read it, send \
-         `evt.roles.blocked` with the same `about` and the reason. The last review waits for this. \
-         No other text or done counts.",
+         issue, pr, head, step and ask above; `ask` is the ID of this note. If it is not, or you \
+         cannot read it, send `evt.roles.blocked` with the same `about` and the reason. The last \
+         review waits for this. No other text or done counts.",
         c.pr,
         c.head,
         c.pr,

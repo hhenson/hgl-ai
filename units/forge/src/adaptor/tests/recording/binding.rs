@@ -93,6 +93,8 @@ struct Forge {
     activity_unavailable: bool,
     /// The adaptor may not see the activity of who pushed the branch.
     unseen: bool,
+    /// The feed has no push to this head.
+    lost_push: Option<&'static str>,
     /// The branch has no activity from before the PR.
     late_branch: bool,
     /// Rows of another branch between the opening and the first update.
@@ -161,6 +163,7 @@ impl Default for Forge {
             activity_actor: 8,
             activity_unavailable: false,
             unseen: false,
+            lost_push: None,
             late_branch: false,
             unrelated: 0,
             feed_pages: usize::MAX,
@@ -312,6 +315,10 @@ fn activities(f: &Forge) -> Vec<Value> {
     }
     feed.reverse();
     feed.retain(|row| !f.unseen || row["op_type"] != "commit_repo");
+    if let Some(head) = f.lost_push {
+        let to = format!("...{head}\"");
+        feed.retain(|row| !row["content"].as_str().unwrap().contains(&to));
+    }
     feed
 }
 

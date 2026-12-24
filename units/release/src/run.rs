@@ -1,0 +1,214 @@
+//! `doc.release.run.<repo>` as the unit reads it. `prepare` writes it up to the needs; the
+//! pieces that prove and publish write the rest (hgl-ai#4352 and after).
+
+use anyhow::{Context as _, Result, ensure};
+use hgl_ai_kit::{Hub, hub::Revision, key_token, read_key_token};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{list::Names, schema};
+
+pub const PREFIX: &str = "doc.release.run.";
+const CONTRACT: &str = "doc.release.run.v1";
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Preparing,
+    Asked,
+    Publishing,
+    Published,
+    Declined,
+    Withdrawn,
+    Abandoned,
+}
+
+impl State {
+    /// One of the four ends.
+    pub fn over(self) -> bool {
+        !matches!(self, Self::Preparing | Self::Asked | Self::Publishing)
+    }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Preparing => "preparing",
+            Self::Asked => "asked",
+            Self::Publishing => "publishing",
+            Self::Published => "published",
+            Self::Declined => "declined",
+            Self::Withdrawn => "withdrawn",
+            Self::Abandoned => "abandoned",
+        }
+    }
+}
+
+/// The last tag on GitHub when the run started.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Since {
+    pub tag: String,
+    pub commit: String,
+}
+
+/// A landing, by its headline.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Change {
+    pub commit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<u64>,
+    pub title: String,
+}
+
+/// A number that is never used again.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Abandoned {
+    pub version: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Need {
+    pub repo: String,
+    pub names: Names,
+    pub value: String,
+    pub met: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProofState {
+    Open,
+    Passed,
+    Failed,
+    NotRun,
+    Replaced,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Proof {
+    pub platform: String,
+    pub state: ProofState,
+    pub build: Option<String>,
+    pub run: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StepState {
+    Open,
+    Done,
+    Stopped,
+    SetAside,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Step {
+    pub name: String,
+    pub state: StepState,
+    pub tries: Option<u64>,
+    pub until: Option<String>,
+    pub url: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Withdrawn {
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Question {
+    pub id: String,
+    pub withdrawn: Option<Withdrawn>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Stop {
+    pub step: String,
+    pub reason: String,
+    pub command: Option<String>,
+    pub at: String,
+}
+
+/// The parts of a run that this version of the unit reads.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Run {
+    pub repo: String,
+    pub id: String,
+    pub state: State,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    pub reason: Option<String>,
+    pub version: Option<String>,
+    pub commit: Option<String>,
+    pub since: Option<Since>,
+    #[serde(default)]
+    pub changes: Vec<Change>,
+    pub issue: Option<u64>,
+    /// `None`: not read from the cut yet.
+    pub needs: Option<Vec<Need>>,
+    #[serde(default)]
+    pub proofs: Vec<Proof>,
+    #[serde(default)]
+    pub steps: Vec<Step>,
+    #[serde(default)]
+    pub missing: Vec<String>,
+    pub question: Option<Question>,
+    pub stop: Option<Stop>,
+    #[serde(default)]
+    pub abandoned: Vec<Abandoned>,
+}
+
+impl Run {
+    /// Read a document's value by its contract. An error quotes none of it.
+    pub fn read(value: Value) -> Result<Self> {
+        ensure!(
+            schema::accepts(CONTRACT, &value),
+            "it does not match {CONTRACT}"
+        );
+        serde_json::from_value(value).with_context(|| format!("it is not a {CONTRACT}"))
+    }
+
+    pub fn step(&self, name: &str) -> Option<&Step> {
+        self.steps.iter().find(|s| s.name == name)
+    }
+
+    /// Whether the step holds nothing up any more.
+    pub fn done(&self, name: &str) -> bool {
+        self.step(name)
+            .is_some_and(|s| matches!(s.state, StepState::Done | StepState::SetAside))
+    }
+}
+
+/// The name of the run's document.
+pub fn key(repo: &str) -> Result<String> {
+    let key = key_token(repo).map_err(anyhow::Error::msg)?;
+    Ok(format!("{PREFIX}{key}"))
+}
+
+/// A run's document: as it is, at its revision, and as it reads.
+pub struct Doc {
+    pub value: Value,
+    pub revision: Revision,
+    pub run: Result<Run>,
+}
+
+/// The run of `repo`: `None`, there was none yet.
+pub async fn of(hub: &dyn Hub, repo: &str) -> Result<Option<Doc>> {
+    let Some(doc) = hub.doc_get(&key(repo)?).await? else {
+        return Ok(None);
+    };
+    let run = Run::read(doc.value.clone()).and_then(|run| {
+        ensure!(run.repo == repo, "it names another repository");
+        Ok(run)
+    });
+    Ok(Some(Doc {
+        value: doc.value,
+        revision: doc.revision,
+        run,
+    }))
+}
+
+/// The repositories that have a run. A key that names none is given as it is.
+pub async fn repos(hub: &dyn Hub) -> Result<Vec<Result<String, String>>> {
+    let keys = hub.doc_keys(PREFIX).await?;
+    let repo = |key: String| read_key_token(&key[PREFIX.len()..]).map_err(|_| key);
+    Ok(keys.into_iter().map(repo).collect())
+}

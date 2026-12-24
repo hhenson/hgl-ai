@@ -1,0 +1,487 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.release.run.<repo>: the release run of one repository, its name as key-token.v1 (hgl-ai#4343, the design on hgl-ai#4341, section 3). New: v2's `ReleaseBackRecord` (crates/release/src/release_back.rs) belongs to another way of releasing, and none of its fields are taken. A repository has at most one run and one open question. The document holds the run under way, or the last one until the next starts. The unit writes it before each act on the forge or on GitHub and after it, so after a restart it goes on from here: each step first reads what is there, and does only what is missing. A sync is no run and is not here. Checks that the schema cannot state: `question.version` and `question.commit` are the run's, or the question is withdrawn. An answer counts for that version and that commit only. A run is `publishing` only with a `yes` in `answer`, or with `approval` `none` and nothing in `missing`, or where its step `tag` is `found`; the unit makes a tag only in the first two cases. A run with neither a `yes` nor `approval` `none` changes nothing on GitHub: it reads, checks and records each step, brings the tap and the tag to the forge, and stops at a step that is missing on GitHub. A question that was still open is withdrawn. Added (hgl-ai#4501): `approval`.",
+  "type": "object",
+  "required": [
+    "repo",
+    "id",
+    "state",
+    "started_at"
+  ],
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+    },
+    "id": {
+      "description": "The run: the envelope id of what started it, a `req.release.run`, a tick, or the `evt.release.published` of the release that the list has it follow. One of these can start a run in several repositories, so a run is named by `repo` and `id`.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$"
+    },
+    "state": {
+      "description": "`preparing`: up to the question, or up to `publishing` where the owner is not asked. `asked`: the question is open. `publishing`: from the yes, from the last check of a run that needs none (`approval` `none`), or from a tag that was found, to the end. The other four are ends: `published`; `declined`, the owner said not now; `withdrawn` (`req.release.run`), before the tag; `abandoned` (`req.release.run`), and the number is never used again. A run that waits or has stopped keeps its state: see `needs` and `stop`.",
+      "type": "string",
+      "enum": [
+        "preparing",
+        "asked",
+        "publishing",
+        "published",
+        "declined",
+        "withdrawn",
+        "abandoned"
+      ]
+    },
+    "started_at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+    },
+    "ended_at": {
+      "description": "When it came to one of the four ends.",
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+    },
+    "reason": {
+      "description": "withdrawn, abandoned: the reason that the request gave.",
+      "type": "string",
+      "minLength": 1
+    },
+    "version": {
+      "description": "The version to release. Absent until it is known. The version, as the tag has it without the list's prefix.",
+      "type": "string",
+      "pattern": "^[0-9][0-9A-Za-z.+-]{0,63}$"
+    },
+    "commit": {
+      "description": "The cut: the commit of the forge's `main` that is released, and that gets the tag. Absent until it is known.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "since": {
+      "description": "The last tag on GitHub when the run started. Absent for a first release.",
+      "type": "object",
+      "required": [
+        "tag",
+        "commit"
+      ],
+      "properties": {
+        "tag": {
+          "type": "string",
+          "minLength": 1
+        },
+        "commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        }
+      }
+    },
+    "changes": {
+      "description": "What is new: the landings after `since` up to the cut, oldest first, by their headlines.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "commit",
+          "title"
+        ],
+        "properties": {
+          "commit": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
+          },
+          "pr": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "issue": {
+      "description": "The issue in this repository that asks an author to land the version, and the note where the list names one. Absent where the version is the tag.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "note": {
+      "description": "The release note, as the owner is shown it.",
+      "type": "string"
+    },
+    "needs": {
+      "description": "What the cut needs first. The run waits for each one that is not met.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "repo",
+          "names",
+          "value",
+          "met"
+        ],
+        "properties": {
+          "repo": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+          },
+          "names": {
+            "description": "`release`: a version that must be published. `commit`: a commit that must be on GitHub's `main`, also a submodule pin.",
+            "type": "string",
+            "enum": [
+              "release",
+              "commit"
+            ]
+          },
+          "value": {
+            "description": "The version or the commit, as the cut has it.",
+            "type": "string",
+            "minLength": 1
+          },
+          "met": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "proofs": {
+      "description": "The proof on each platform of the gate, and on each that the list adds.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "platform",
+          "state"
+        ],
+        "properties": {
+          "platform": {
+            "type": "string",
+            "pattern": "^(linux|macos|windows)-(x86_64|arm64)$"
+          },
+          "state": {
+            "description": "Only `passed` is a proof. `replaced`: a fresh attempt took the place of the work under it.",
+            "type": "string",
+            "enum": [
+              "open",
+              "passed",
+              "failed",
+              "not_run",
+              "replaced"
+            ]
+          },
+          "build": {
+            "description": "The release build at the cut.",
+            "type": "string",
+            "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+          },
+          "run": {
+            "description": "The run of its whole release tests.",
+            "type": "string",
+            "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+          },
+          "status": {
+            "description": "In the place of both: the commit status that the list names, by its context.",
+            "type": "string",
+            "minLength": 1
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "steps": {
+      "description": "The steps begun so far, in their order.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "state"
+        ],
+        "properties": {
+          "name": {
+            "description": "Open list: `version`, `needs`, `proof`, `reviews`, `blockers`, `sync`, `rehearsal`, `question`, `recheck`, `tag`, `github-release`, `workflow`, `tap`, `forge-tag`, `event`; a reader takes any other as \"other\". A check after publication is `check-` and the name of the list's target, or `check-pypi`.",
+            "type": "string",
+            "pattern": "^[a-z][A-Za-z0-9._-]{0,99}$"
+          },
+          "state": {
+            "description": "`done`: read back and right. `stopped`: see `stop`. `set_aside`: by `settle` or `publish`, see `override`; it is no pass.",
+            "type": "string",
+            "enum": [
+              "open",
+              "done",
+              "stopped",
+              "set_aside"
+            ]
+          },
+          "at": {
+            "description": "When it came to this state.",
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+          },
+          "found": {
+            "description": "done: it was there already and right, so the unit did nothing, such as for a step done by hand.",
+            "type": "boolean"
+          },
+          "tries": {
+            "description": "How often the unit has tried it.",
+            "type": "integer",
+            "minimum": 1
+          },
+          "until": {
+            "description": "open: its limit. It is tried again until then. `again` gives a new one.",
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+          },
+          "url": {
+            "description": "Its page, such as the workflow run or the tap's pull request.",
+            "type": "string"
+          },
+          "override": {
+            "description": "set_aside: the envelope id of the override.",
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,160}$"
+          }
+        }
+      }
+    },
+    "missing": {
+      "description": "What the question named as missing, under an override `publish`.",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "override": {
+      "description": "The envelope id of that override.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$"
+    },
+    "question": {
+      "description": "The question to the owner, kept with its version and its commit.",
+      "type": "object",
+      "required": [
+        "id",
+        "version",
+        "commit",
+        "stored_at"
+      ],
+      "properties": {
+        "id": {
+          "description": "The question's thread, which the unit names. Asking again after a restart is under the same id.",
+          "type": "string",
+          "pattern": "^q-[0-9a-f]{8}$"
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^[0-9][0-9A-Za-z.+-]{0,63}$"
+        },
+        "commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "stored_at": {
+          "description": "When it was written here, which is before it is asked.",
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+        },
+        "withdrawn": {
+          "description": "It was withdrawn: a new cut, a proof that was replaced, a blocker, or the run withdrawn. An answer to it counts for nothing.",
+          "type": "object",
+          "required": [
+            "at",
+            "reason"
+          ],
+          "properties": {
+            "at": {
+              "type": "string",
+              "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    "answer": {
+      "description": "The owner's answer to `question`, once the unit took it as one that counts.",
+      "type": "object",
+      "required": [
+        "id",
+        "choice",
+        "at"
+      ],
+      "properties": {
+        "id": {
+          "description": "The envelope id of `evt.owner.answer`.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$"
+        },
+        "choice": {
+          "type": "string",
+          "enum": [
+            "yes",
+            "not_now"
+          ]
+        },
+        "at": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+        }
+      }
+    },
+    "approval": {
+      "description": "Added (hgl-ai#4501): the repository's setting that was in force when the unit checked once more (the step `recheck`): `none`, a release with nothing missing goes out without a question; `owner`, each release needs the owner's yes. Written together with the state `publishing`, before the tag is made, so that a run that the unit let out goes on after a restart. With something in `missing` the yes is needed under either. Absent until then, and where the unit found a tag that it did not make.",
+      "type": "string",
+      "enum": [
+        "none",
+        "owner"
+      ]
+    },
+    "stop": {
+      "description": "The run has stopped, and goes on only when someone acts. Absent: it has not.",
+      "type": "object",
+      "required": [
+        "step",
+        "reason",
+        "at"
+      ],
+      "properties": {
+        "step": {
+          "description": "The `name` of the step.",
+          "type": "string",
+          "pattern": "^[a-z][A-Za-z0-9._-]{0,99}$"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "command": {
+          "description": "The way on, as `hgl-ai release status` shows it. Absent where a person has to put something right first and `reason` says what.",
+          "type": "string",
+          "minLength": 1
+        },
+        "at": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+        }
+      }
+    },
+    "abandoned": {
+      "description": "Every version of this repository that was abandoned. Each new run takes the list over, so that no such number is used again.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "version",
+          "at"
+        ],
+        "properties": {
+          "version": {
+            "type": "string",
+            "pattern": "^[0-9][0-9A-Za-z.+-]{0,63}$"
+          },
+          "commit": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
+          },
+          "at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "state": {
+          "const": "preparing"
+        }
+      }
+    },
+    {
+      "properties": {
+        "state": {
+          "const": "asked"
+        }
+      },
+      "required": [
+        "version",
+        "commit",
+        "question"
+      ]
+    },
+    {
+      "properties": {
+        "state": {
+          "const": "publishing"
+        }
+      },
+      "required": [
+        "version",
+        "commit"
+      ]
+    },
+    {
+      "properties": {
+        "state": {
+          "const": "published"
+        }
+      },
+      "required": [
+        "version",
+        "commit",
+        "ended_at"
+      ]
+    },
+    {
+      "properties": {
+        "state": {
+          "const": "declined"
+        },
+        "answer": {
+          "type": "object",
+          "properties": {
+            "choice": {
+              "const": "not_now"
+            }
+          }
+        }
+      },
+      "required": [
+        "question",
+        "answer",
+        "ended_at"
+      ]
+    },
+    {
+      "properties": {
+        "state": {
+          "const": "withdrawn"
+        }
+      },
+      "required": [
+        "ended_at"
+      ]
+    },
+    {
+      "properties": {
+        "state": {
+          "const": "abandoned"
+        }
+      },
+      "required": [
+        "version",
+        "ended_at",
+        "abandoned"
+      ]
+    }
+  ]
+}

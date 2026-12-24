@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "evt.release.published: a release went out at the owner's tag. Extracted from v2's `ConfirmedRelease`, `History`, `Manifest` and `ManifestEntry` (crates/release/src/release_back.rs), wire names kept; v2 keeps it as the `confirmed` part of `ReleaseBackRecord` under the release-back key of the build bucket, and publishes no message. `fork_commit` is the commit of `main` released; `release_commit` the public commit. Added: `version` (v2's `VersionBinding`), `builds` (the release builds, platform to build: each builder result names one platform), `runs` (their test runs, platform to run), `packages` (each with its artifacts, unit and platform to build: the inputs, each another build than the release build of that platform, as `evt.builder.built`'s `packed`), and under the way `publish` the `override` and what was `missing`. `version` and `tag` are the public release's (`2026.12.12`), not a unit's version.",
+  "description": "evt.release.published: a release went out; `env.about.repo` is the repository. Extracted from v2's `ConfirmedRelease`, `History`, `Manifest` and `ManifestEntry` (crates/release/src/release_back.rs), wire names kept; v2 keeps it as the `confirmed` part of `ReleaseBackRecord` under the release-back key of the build bucket, and publishes no message. `fork_commit` is the commit of `main` released; `release_commit` the public commit. Added: `version` (v2's `VersionBinding`), `builds` (the release builds, platform to build: each builder result names one platform), `runs` (their test runs, platform to run), `packages` (each with its artifacts, unit and platform to build: the inputs, each another build than the release build of that platform, as `evt.builder.built`'s `packed`), and under the way `publish` the `override` and what was `missing`. `version` and `tag` are the public release's (`2026.12.12`), not a unit's version. Added (hgl-ai#4344): `answer` and `set_aside`. Added (hgl-ai#4501): `approval` and `links`. Where the tag is on the cut itself (the design on hgl-ai#4341), `release_commit` and `fork_commit` are the same commit and `history` is `full`.",
   "type": "object",
   "required": ["release_commit", "fork_commit", "tree", "history"],
   "properties": {
@@ -54,6 +54,91 @@
       }
     },
     "override": { "description": "Added: the envelope id of the override (way publish).", "type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$" },
+    "answer": {
+      "description": "Added (hgl-ai#4344): the owner's yes to this version and this commit. Absent only where the release went out with `approval` `none` and nothing missing, so that the owner was not asked, or where the unit found the tag already there, made by the owner's own command.",
+      "type": "object",
+      "required": [
+        "id",
+        "thread",
+        "at"
+      ],
+      "properties": {
+        "id": {
+          "description": "The envelope id of `evt.owner.answer`.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$"
+        },
+        "thread": {
+          "description": "The question's thread.",
+          "type": "string",
+          "pattern": "^q-[0-9a-f]{8}$"
+        },
+        "at": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+        },
+        "user": {
+          "description": "The signed-in user who answered.",
+          "type": "string"
+        },
+        "handle": {
+          "type": "string"
+        }
+      }
+    },
+    "approval": {
+      "description": "Added (hgl-ai#4501): the setting under which the unit let the release out, as `doc.release.run` has it. `none`: with nothing missing it needs no yes. `owner`: it needs the owner's yes. Absent where the unit found a tag that it did not make.",
+      "type": "string",
+      "enum": [
+        "none",
+        "owner"
+      ]
+    },
+    "links": {
+      "description": "Added (hgl-ai#4501): where the release is to be seen, for the message to the owner: the release page, the packages.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "url"
+        ],
+        "properties": {
+          "name": {
+            "description": "What the link shows, in words for the owner.",
+            "type": "string",
+            "minLength": 1
+          },
+          "url": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "set_aside": {
+      "description": "Added (hgl-ai#4344): the checks after publication that the override `settle` set aside. Absent or empty: none.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "step",
+          "override"
+        ],
+        "properties": {
+          "step": {
+            "description": "The check, as `doc.release.run` names it.",
+            "type": "string",
+            "pattern": "^check-[A-Za-z0-9][A-Za-z0-9._-]{0,93}$"
+          },
+          "override": {
+            "description": "The envelope id of the override.",
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,160}$"
+          }
+        }
+      }
+    },
     "missing": { "description": "Added: under the override, each integration step that was missing or failed.", "type": "array", "items": { "type": "string" } }
   }
 }

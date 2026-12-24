@@ -10,7 +10,7 @@ use super::{
 };
 use crate::adaptor::read::{backoff, pause, transient_lookup};
 use futures::stream::{FuturesUnordered, StreamExt};
-use hgl_ai_kit::{Aside, Check, Place, Revision};
+use hgl_ai_kit::{Aside, Check, Place, Revision, Revisions, hub::is_id};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -321,16 +321,16 @@ pub(in crate::adaptor) struct Held<'a> {
 
 impl<'a> Held<'a> {
     // `None`: the kit has terminated it.
-    async fn take(hub: &'a dyn Hub, work: &Work) -> Result<Option<Self>> {
+    async fn take(hub: &'a dyn Hub, id: &str) -> Result<Option<Self>> {
         let original = hub
-            .doc_get(&source(&work.id))
+            .doc_get(&source(id))
             .await
             .map_err(|_| hub_away())?
             .ok_or_else(hub_away)?
             .value;
         let place = serde_json::from_value(original["place"].clone()).map_err(|_| hub_away())?;
         let message = original["message"].clone();
-        Self::of(hub, &work.id, place, message, "retrying deferred Ready").await
+        Self::of(hub, id, place, message, "retrying deferred Ready").await
     }
 
     /// As [`Self::take`], for a message that its own queue keeps whole.
@@ -432,28 +432,61 @@ fn delay(failures: u32) -> i64 {
 pub(super) const NO_ROW: &str = "the repository has no row in the settings";
 pub(super) const FOLLOWED: &str = "v3 only follows the repository, by the landing settings";
 
+/// The operator's command that sets this message aside.
+fn skip_of(id: &str) -> String {
+    format!("`hgl-ai forge override skip {id} --reason TEXT`")
+}
+
+/// Once the kit has terminated what `watch` follows, by a skip.
+async fn termed(watch: &mut Revisions) -> Result<Front> {
+    while let Some(Ok(doc)) = watch.next().await {
+        if doc.value["hold"] == "termed" {
+            return Ok(Front::Settled);
+        }
+    }
+    Err(hub_away())
+}
+
+/// A slot that this version cannot read. It writes nothing, and a skip ends it.
+async fn run_unread(ingress: &Ingress, key: &str, slot: &Value, failures: u32) -> Result<Front> {
+    let hub = ingress.hub.as_ref();
+    let id = slot["id"].as_str().filter(|id| is_id(id));
+    let id = id.ok_or_else(|| retry("its place in the queue is not readable"))?;
+    let Some(mut held) = Held::take(hub, id).await? else {
+        return Ok(Front::Settled);
+    };
+    let mut watch = hub.doc_watch(&held.key).await.map_err(|_| hub_away())?;
+    let why = "another version of the adaptor saved it, and this one cannot read it";
+    held.waits(why).await;
+    ingress.queues.waits(key, Some(why.into()));
+    tokio::select! {
+        done = termed(&mut watch) => done,
+        () = pause(hub, delay(failures)) => Ok(Front::Retry),
+    }
+}
+
 async fn run_front(ingress: &Ingress, key: &str, work: &Work, failures: u32) -> Result<Front> {
     let hub = ingress.hub.as_ref();
-    let Some(mut held) = Held::take(hub, work).await? else {
+    let Some(mut held) = Held::take(hub, &work.id).await? else {
         return Ok(Front::Settled);
     };
     let mut watch = hub.doc_watch(&held.key).await.map_err(|_| hub_away())?;
     // From here its own record says what it waits for.
     ingress.queues.waits(key, None);
-    let termed = async {
-        while let Some(Ok(doc)) = watch.next().await {
-            if doc.value["hold"] == "termed" {
-                return Ok(Front::Settled);
-            }
-        }
-        Err(hub_away())
-    };
+    let termed = termed(&mut watch);
     tokio::pin!(termed);
-    let outcome = tokio::select! {
+    let mut outcome = tokio::select! {
         // A skip releases the next item without waiting for the forge.
         done = &mut termed => return done,
         outcome = apply(ingress, hub, work, Attempt::Delivery, Some(&mut held)) => outcome,
     };
+    // A skip now waits until the hub has the refusal's event, or came first. Else an
+    // unskip could publish the Ready before its refusal.
+    if matches!(outcome, Err(Stop::Refused(_)))
+        && let Err(stop) = held.writing().await
+    {
+        outcome = Err(stop);
+    }
     if let Err(Stop::Stuck(why)) = outcome {
         if held.record["hold"] != "stuck" || held.record["why"] != json!(why) {
             if held.record["why"] != json!(why) {
@@ -468,14 +501,21 @@ async fn run_front(ingress: &Ingress, key: &str, work: &Work, failures: u32) -> 
             () = pause(hub, delay(failures)) => Ok(Front::Retry),
         };
     }
-    if let Err(Stop::Refused(refusal)) = outcome {
-        let refusal = refused::publish(hub, &work.id, work.about(), refusal).await?;
-        let reason = refusal.line;
-        tracing::warn!(repo=%work.repo,issue=work.issue,%reason,"deferred Ready refused");
-        ingress.refusals.add(hub, work.task(), &reason);
+    let ended = async {
+        if let Err(Stop::Refused(refusal)) = outcome {
+            let refusal = refused::publish(hub, &work.id, work.about(), refusal).await?;
+            let reason = refusal.line;
+            tracing::warn!(repo=%work.repo,issue=work.issue,%reason,"deferred Ready refused");
+            ingress.refusals.add(hub, work.task(), &reason);
+        }
+        held.past().await
     }
-    held.set("past").await?;
-    Ok(Front::Settled)
+    .await;
+    if ended.is_err() {
+        // It is tried again, and a skip can take it until then.
+        let _ = held.written().await;
+    }
+    ended.map(|()| Front::Settled)
 }
 
 pub(in crate::adaptor) async fn checks(ingress: &Ingress, hub: &dyn Hub) -> Vec<Check> {
@@ -501,14 +541,19 @@ pub(in crate::adaptor) async fn checks(ingress: &Ingress, hub: &dyn Hub) -> Vec<
                 checks.push(Check::fail(
                     name,
                     format!("Ready {} is pending{why}", work.id),
-                    format!("{repair} or use override forge skip for {}", work.id),
+                    format!("{repair}, or run {}", skip_of(&work.id)),
                 ));
             }
-            Err(_) => checks.push(Check::fail(
-                name,
-                format!("cannot read the pending Ready of {key}"),
-                "check hub access, or run the version that saved it",
-            )),
+            Err(_) => {
+                let slot = async { Cursor::load(hub, &key).await?.slot(hub).await }.await;
+                let slot = slot.ok().flatten().unwrap_or_default();
+                let fix = match slot["id"].as_str().filter(|id| is_id(id)) {
+                    Some(id) => format!("run the version that saved it, or {}", skip_of(id)),
+                    None => "check hub access, or run the version that saved it".into(),
+                };
+                let detail = format!("cannot read the pending Ready of {key}");
+                checks.push(Check::fail(name, detail, fix));
+            }
         }
     }
     checks.push(refusals::check(ingress));
@@ -540,10 +585,14 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
 async fn drain_one(ingress: &Ingress, key: &str, failures: &mut u32) -> Result<bool> {
     let hub = ingress.hub.as_ref();
     let cursor = Cursor::load(hub, key).await?;
-    let Some(work) = cursor.front(hub).await? else {
+    let Some(slot) = cursor.slot(hub).await? else {
         return Ok(false);
     };
-    match run_front(ingress, key, &work, *failures).await? {
+    let front = match serde_json::from_value::<Work>(slot.clone()) {
+        Ok(work) => run_front(ingress, key, &work, *failures).await?,
+        Err(_) => run_unread(ingress, key, &slot, *failures).await?,
+    };
+    match front {
         Front::Settled => {
             *failures = 0;
             cursor.advance(hub).await?;

@@ -1,0 +1,14 @@
+{
+  "repo": "hgraph",
+  "as_of": "20261224T060000Z",
+  "commit": "89abcdef0123456789abcdef0123456789abcdef",
+  "statuses": [
+    {
+      "context": "windows",
+      "state": "success",
+      "at": "20261224T055500Z",
+      "text": "3104 passed",
+      "url": "https://builds.example/1"
+    }
+  ]
+}

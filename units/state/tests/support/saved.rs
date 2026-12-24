@@ -1,0 +1,266 @@
+//! A start from the saved picture, counted in reads of the index.
+use super::*;
+use hgl_ai_kit::{Answer, Draft, Hub, Running};
+use hgl_ai_state::start_with;
+use std::collections::BTreeSet;
+
+const HEAD: &str = "picture.head";
+const UP: &str = "evt.state.up";
+
+/// The places of the index entries read since the last call.
+pub(super) fn entries(hub: &rejection::RejectOnce) -> Vec<u64> {
+    hub.take_reads()
+        .iter()
+        .filter_map(|name| name.strip_prefix("doc.state.event.")?.parse().ok())
+        .collect()
+}
+
+pub(super) async fn give(bus: &MemoryHub, service: &mut Running, mut v: Value, n: usize) -> u64 {
+    v["env"]["id"] = json!(format!("given-{n}"));
+    let kind = v["env"]["kind"].as_str().unwrap().to_owned();
+    let place = bus.inject(&kind, serde_json::to_vec(&v).unwrap());
+    let done = service
+        .wait(|s| s.handled.iter().any(|(p, _, _)| p == &place))
+        .await;
+    let handled = done.handled.iter().find(|(p, _, _)| p == &place);
+    assert_eq!(handled.unwrap().2, Handled::Done, "{kind}");
+    place.seq
+}
+
+fn some_events() -> Vec<Value> {
+    let mut bound = example("evt.bridge.seat.v1", "bound");
+    bound["body"]["host"] = json!("host-a");
+    bound["body"]["binding"]["host"] = json!("host-a");
+    bound["body"]["binding"]["number"] = json!(1);
+    vec![
+        example("evt.forge.issue.v1", "opened-with-text"),
+        example("evt.forge.pr.v1", "read"),
+        example("evt.bridge.host.v1", "host"),
+        bound,
+        example("evt.bridge.note.v1", "taken"),
+        example("evt.bridge.turn.v2", "started"),
+        example("evt.bridge.turn.v2", "ended"),
+        example("override-record.v1", "merge-done"),
+    ]
+}
+
+/// Without the two documents that the service's own `up` changes: its unit's and that
+/// of the host it runs on. A service can stop before or after it folds that event.
+async fn projections(c: &Ctx) -> BTreeMap<String, Value> {
+    let mut all = picture(c).await;
+    all.remove("doc.state.unit.state");
+    all.retain(|key, doc| {
+        let mut units = doc["units"].as_array().into_iter().flatten();
+        !(key.starts_with("doc.state.host.") && units.any(|u| u["unit"] == "state"))
+    });
+    assert!(all.contains_key("doc.state.host.host-a"));
+    all
+}
+
+#[tokio::test]
+async fn a_start_reads_only_the_events_after_the_saved_picture() {
+    let (bus, c) = context();
+    let saving = Projector::saving_every(5);
+    let mut service = start_with(c.hub.clone(), saving).await.unwrap();
+    let mut last = 0;
+    for (n, v) in some_events().into_iter().enumerate() {
+        last = give(&bus, &mut service, v, n).await;
+    }
+    service.stop().await.unwrap();
+    let through = get(&c, HEAD).await["through"].as_u64().unwrap();
+    assert!(through > 1 && through < last, "{through} of {last}");
+    let before = projections(&c).await;
+
+    let counted = rejection::RejectOnce::new(c.hub.clone());
+    let service = start_with(counted.clone(), Projector::default())
+        .await
+        .unwrap();
+    let mut read = entries(&counted);
+    // The start's own event can be handled by now.
+    read.retain(|&seq| seq <= last);
+    assert_eq!(read, (through + 1..=last).collect::<Vec<_>>());
+    service.stop().await.unwrap();
+    assert_eq!(before, projections(&c).await);
+
+    // A picture of a build that folds otherwise is not used.
+    let head = c.hub.doc_get("doc.state.picture.head").await.unwrap();
+    let head = head.unwrap();
+    let mut other = head.value;
+    other["fold"] = json!("another");
+    c.hub
+        .doc_update("doc.state.picture.head", other, head.revision)
+        .await
+        .unwrap();
+    let service = start_with(counted.clone(), Projector::default())
+        .await
+        .unwrap();
+    let read = entries(&counted);
+    assert!((1..=last).all(|seq| read.contains(&seq)), "{read:?}");
+    service.stop().await.unwrap();
+    assert_eq!(before, projections(&c).await);
+}
+
+#[tokio::test]
+async fn each_event_from_a_saved_picture_folds_as_in_one_run() {
+    let (_, warm) = context();
+    let (_, cold) = context();
+    let one = Projector::default();
+    let ok = |file: &&String| {
+        let name = file.rsplit('/').nth(2).unwrap_or_default();
+        file.contains(".examples/ok/")
+            && (name.starts_with("evt.")
+                || ["up.v1.examples", "override-record.v1.examples"].contains(&name))
+    };
+    let files: Vec<_> = inputs::CONTRACTS.keys().filter(ok).collect();
+    assert!(files.len() > 40, "{}", files.len());
+    for (i, file) in files.into_iter().enumerate() {
+        let mut wire: Value = serde_json::from_str(&inputs::CONTRACTS[file]).unwrap();
+        wire["env"]["id"] = json!(format!("event-{i}"));
+        let place = Place::new("EVT", i as u64 + 1);
+        // An example can be of an envelope that the kit refuses before state.
+        let Ok(m) = Message::decode(&serde_json::to_vec(&wire).unwrap(), place) else {
+            continue;
+        };
+        let expected = one.handle(&warm, &m).await;
+        // Each a restart: it has what was saved after the event before.
+        let restarted = Projector::saving_every(1);
+        assert_eq!(expected, restarted.handle(&cold, &m).await, "{file}");
+        let (a, b) = (picture(&warm).await, picture(&cold).await);
+        let keys: BTreeSet<_> = a.keys().chain(b.keys()).collect();
+        let differ: Vec<_> = keys.iter().filter(|k| a.get(**k) != b.get(**k)).collect();
+        assert!(differ.is_empty(), "{file}: {differ:?}");
+    }
+    assert!(get(&cold, HEAD).await["entries"].is_u64());
+}
+
+#[tokio::test]
+async fn a_late_event_and_an_unfinished_one_are_never_missed() {
+    let (bus, c) = context();
+    let after = || Projector::saving_every(1);
+    let assign = example("evt.coordinator.decision.v2", "assign");
+    let mut label = example("evt.forge.issue.v1", "labelled");
+    label["body"]["number"] = json!(2399);
+    apply(&after(), &c, label, 2).await;
+    assert_eq!(get(&c, HEAD).await["through"], 2);
+
+    // Its documents are not all written, so no picture may cover it.
+    let key = "doc.state.task.hgl-ai.2399";
+    bus.cut(key, 0);
+    let stuck = msg(assign.clone(), 3);
+    assert!(matches!(
+        after().handle(&c, &stuck).await,
+        Handled::Stuck(_)
+    ));
+    apply(&after(), &c, example("evt.forge.pr.v1", "read"), 4).await;
+    assert_eq!(get(&c, HEAD).await["through"], 2);
+    apply(&after(), &c, assign, 3).await;
+    assert_eq!(get(&c, "task.hgl-ai.2399").await["slot"]["seq"], 88010);
+    let head = get(&c, HEAD).await;
+    assert_eq!((&head["through"], &head["entries"]), (&json!(4), &json!(3)));
+
+    // Earlier than all that is saved: the picture is folded again with it.
+    let early = example("override-record.v1", "merge-done");
+    apply(&after(), &c, early, 1).await;
+    assert_eq!(get(&c, HEAD).await["entries"], 4);
+    let all = picture(&c).await;
+    assert!(all.contains_key("doc.state.unit.lander"));
+    bus.drop_docs();
+    let p = Projector::default();
+    let mut label = example("evt.forge.issue.v1", "labelled");
+    label["body"]["number"] = json!(2399);
+    for (seq, v) in [
+        (1, example("override-record.v1", "merge-done")),
+        (2, label),
+        (3, example("evt.coordinator.decision.v2", "assign")),
+        (4, example("evt.forge.pr.v1", "read")),
+    ] {
+        apply(&p, &c, v, seq).await;
+    }
+    assert_eq!(all, picture(&c).await);
+}
+
+pub(super) async fn health(hub: &dyn Hub) -> Value {
+    let until = hub.clock().now() + chrono::Duration::minutes(1);
+    let ask = Draft::new("req.state.health", json!({}));
+    let Answer::Reply(reply) = hub.request(ask, until).await.unwrap() else {
+        panic!("no health report")
+    };
+    let checks = reply.body["value"]["checks"].as_array().unwrap();
+    let check = checks.iter().find(|c| c["name"] == "picture");
+    check.expect("the check of the picture").clone()
+}
+
+#[tokio::test]
+async fn health_tells_how_far_the_reading_is() {
+    let (bus, c) = context();
+    let p = Projector::default();
+    for (n, v) in some_events().into_iter().enumerate() {
+        apply(&p, &c, v, n as u64 + 1).await;
+    }
+    bus.only("req.*.health", &["operator"]);
+    let operator = bus.connect("operator");
+    let ups = || bus.stored().iter().filter(|s| s.subject == UP).count();
+    let reading = bus.gate("get:doc.state.event.00000000000000000003");
+    let (service, ()) = tokio::join!(hgl_ai_state::start(c.hub.clone()), async {
+        reading.reached().await;
+        let check = health(&operator).await;
+        assert_eq!(check["level"], "fail");
+        assert_eq!(ups(), 0, "deploy would take it as ready");
+        let detail = check["detail"].as_str().unwrap();
+        assert!(detail.contains("2 of 8 events read"), "{detail}");
+        reading.open();
+    });
+    assert_eq!(ups(), 1);
+    assert_eq!(health(&operator).await["level"], "ok");
+    service.unwrap().stop().await.unwrap();
+
+    // A start that cannot restore its picture never says that it is up.
+    bus.cut("doc.state.event.writer", 0);
+    assert!(hgl_ai_state::start(c.hub.clone()).await.is_err());
+    assert_eq!(ups(), 1);
+}
+
+#[tokio::test]
+async fn an_older_build_in_between_makes_the_next_start_read_everything() {
+    let (_, c) = context();
+    let p = Projector::saving_every(1);
+    for (n, v) in some_events().into_iter().enumerate() {
+        apply(&p, &c, v, n as u64 + 1).await;
+    }
+    let good = picture(&c).await;
+    // It claims with an empty value, and folds a row in its own way.
+    for (key, value) in [
+        ("event.writer", json!({})),
+        ("task.demo.12", {
+            let mut row = good["doc.state.task.demo.12"].clone();
+            row["priority"] = json!("of another fold");
+            row
+        }),
+    ] {
+        let key = format!("doc.state.{key}");
+        let old = c.hub.doc_get(&key).await.unwrap().unwrap();
+        c.hub.doc_update(&key, value, old.revision).await.unwrap();
+    }
+    let next = example("override-record.v1", "merge-done");
+    apply(&Projector::default(), &c, next, 9).await;
+    let task = "doc.state.task.demo.12";
+    assert_eq!(picture(&c).await[task], good[task]);
+}
+
+#[tokio::test]
+async fn health_names_the_unfinished_event_that_keeps_the_picture_unsaved() {
+    let (bus, c) = context();
+    let p = Projector::saving_every(1);
+    bus.cut("doc.state.task.hgl-ai.2399", 0);
+    let assign = example("evt.coordinator.decision.v2", "assign");
+    let stuck = p.handle(&c, &msg(assign.clone(), 1)).await;
+    assert!(matches!(stuck, Handled::Stuck(_)));
+    apply(&p, &c, example("evt.forge.pr.v1", "read"), 2).await;
+    let told = p.checks(&c).await;
+    let warning = told.iter().find(|c| c.name == "saved picture").unwrap();
+    assert!(warning.line().contains("place 1 "), "{}", warning.line());
+    apply(&p, &c, assign, 1).await;
+    let told = p.checks(&c).await;
+    assert!(told.iter().all(|c| c.name != "saved picture"));
+    assert!(get(&c, HEAD).await["entries"].is_u64());
+}

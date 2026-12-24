@@ -22,6 +22,9 @@ list is a string with a `pattern` whose `description` holds ``Open list: `a`, `b
 takes any other as "other".`` `open-list` refuses one that is not written so, or that has no
 `ok` example with an unknown value (hgl-ai#4095; `contracts/README.md`, "Lists of values").
 
+`literals` takes the names of repositories in `units/release/release.toml`, the release list,
+and in no other file (hgl-ai#4348). Every other literal there is a finding.
+
 `one-area.tsv` lists paths that may change together across areas. A change under
 `recipes/` may include its pin tests and builder recipe examples. The `contracts`
 command still checks example compatibility. A change to `kit/Cargo.toml` or

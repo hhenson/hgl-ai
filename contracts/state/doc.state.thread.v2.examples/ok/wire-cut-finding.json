@@ -1,0 +1,33 @@
+{
+  "repo": "demo",
+  "issue": 47,
+  "reviews": [
+    {
+      "id": 75,
+      "pr": 48,
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "author": "sam",
+      "verdict": "commented",
+      "body": "[state: this text is not shown. It has 190000 bytes and is too large for one message. Read it on the forge.]",
+      "wire_cut": {
+        "original_bytes": 190000
+      },
+      "findings": [
+        {
+          "id": 802,
+          "thread": "802",
+          "path": "src/lines.rs",
+          "author": "sam",
+          "body": "[state: this text is not shown. It has 180000 bytes and is too large for one message. Read it on the forge.]",
+          "wire_cut": {
+            "original_bytes": 180000
+          }
+        }
+      ]
+    }
+  ],
+  "folded": {
+    "place": 142,
+    "id": "review-75"
+  }
+}

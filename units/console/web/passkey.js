@@ -1,21 +1,6 @@
 // Passkey ceremonies for the server-rendered sign-in pages.
 import { dropTicket, keepPageKey, keptTicket, mustKeep, withPageKey } from "./key.js";
-
-function b64urlToBuf(s) {
-  s = s.replace(/-/g, "+").replace(/_/g, "/");
-  while (s.length % 4) s += "=";
-  const bin = atob(s);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out.buffer;
-}
-
-function bufToB64url(buf) {
-  const bytes = new Uint8Array(buf);
-  let bin = "";
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
+import { b64urlToBuf, bufToB64url, prove } from "./proof.js";
 
 function say(text) {
   const el = document.getElementById("auth-status");
@@ -74,24 +59,8 @@ async function signin() {
   mustKeep();
   say("Waiting for your passkey…");
   const opts = await post("/auth/passkey/login/start");
-  const pk = opts.publicKey;
-  pk.challenge = b64urlToBuf(pk.challenge);
-  (pk.allowCredentials || []).forEach((c) => { c.id = b64urlToBuf(c.id); });
-  const cred = await navigator.credentials.get({ publicKey: pk });
-  const resp = cred.response;
-  const done = await post("/auth/passkey/login/finish", {
-    id: cred.id,
-    rawId: bufToB64url(cred.rawId),
-    type: cred.type,
-    response: {
-      authenticatorData: bufToB64url(resp.authenticatorData),
-      clientDataJSON: bufToB64url(resp.clientDataJSON),
-      signature: bufToB64url(resp.signature),
-      userHandle: resp.userHandle ? bufToB64url(resp.userHandle) : null,
-    },
-    extensions: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {},
-  });
-  enter(done);
+  const credential = await prove(opts.publicKey);
+  enter(await post("/auth/passkey/login/finish", { started: opts.started, credential }));
 }
 
 function wire(id, fn) {

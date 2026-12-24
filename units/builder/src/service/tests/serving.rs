@@ -156,6 +156,41 @@ async fn a_handover_ends_while_a_build_waits_for_a_queued_fresh_build() {
     assert_eq!(follower["reused"]["from"], THIRD);
 }
 
+/// hgl-ai#4399: a builder that starts with an empty disk knows from the hub's records what
+/// the steps of former builds used.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_step_reserves_what_the_records_show_after_a_start() {
+    const MIB: u64 = 1 << 20;
+    let mut site = Site::with("[[step]]\nname='lint'\nrun='true'\n", |r| {
+        r.step_reserve_gib = Some(0);
+        r.step_unmeasured_gib = Some(1);
+    })
+    .await;
+    let lint = |row: &Value| {
+        assert_eq!(row["status"], "pass", "{row}");
+        let steps = row["steps"].as_array().unwrap();
+        steps.iter().find(|s| s["name"] == "lint").unwrap().clone()
+    };
+    site.submit(FIRST).await;
+    let first = lint(&site.ended(FIRST).await);
+    assert_eq!(first["reserved_bytes"], 1024 * MIB, "{first}");
+    // As the cap double says of each step.
+    assert_eq!(first["peak_bytes"], 64 * MIB);
+    site.worker.drained().await;
+
+    fs::remove_file(site.fixture.lane.cfg.root.join("ledger/.peaks")).unwrap();
+    site.worker = Worker::new(Lane::new(site.fixture.lane.cfg.clone()).await.unwrap());
+    site.worker.shows.send_replace(Some(1));
+    site.worker.reconcile_runs(site.h.clone()).await.unwrap();
+    let mut fresh = site.ask(SECOND);
+    fresh["replaces"] = FIRST.into();
+    site.worker.submit(site.h.clone(), fresh).await.unwrap();
+    let second = lint(&site.ended(SECOND).await);
+    assert_eq!(second["reserved_bytes"], (64 + 256) * MIB, "{second}");
+    site.worker.drained().await;
+}
+
 /// hgl-ai#3847: the worker asked again while the host was not well, and got a copy of the
 /// failure. It waits for an answer to that ask.
 #[tokio::test(start_paused = true)]
@@ -385,6 +420,55 @@ async fn an_end_still_stops_a_step_that_runs() {
     site.worker.drained().await;
 }
 
+/// hgl-ai#4310: an adoption starts the build once `end` has found no job of it.
+#[tokio::test]
+async fn an_end_frees_the_checkout_only_after_the_step_of_a_job_that_has_just_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let started = dir.path().join("started");
+    let made = std::process::Command::new("mkfifo").arg(&started).status();
+    assert!(made.unwrap().success());
+    // The step states its exit in the file where tree states what it frees.
+    let recipe = format!(
+        "[[step]]\nname='lint'\nrun='''\ncd {}\nmkfifo never\nexec 3<>never\n\
+         trap 'echo exited >> tree/freed; exit 1' TERM\necho > started\nread x <&3\n'''\n",
+        dir.path().display()
+    );
+    let site = Site::new(&recipe).await;
+    let root = site.fixture.root.clone();
+    std::os::unix::fs::symlink(&root, dir.path().join("tree")).unwrap();
+    let made: Value =
+        serde_json::from_slice(&fs::read(root.join("make-response.json")).unwrap()).unwrap();
+    let row = json!([{"host":"host-a","key":PLACE,"path":made["dir"],
+        "user":{"kind":"build","build":FIRST}}]);
+    let name = key(FIRST);
+    site.h.doc_create(&name, site.ask(FIRST)).await.unwrap();
+
+    let read = site.memory.gate(&format!("get:{name}"));
+    let end = site.worker.stop(site.h.as_ref(), FIRST);
+    let adopt = async {
+        read.reached().await;
+        site.worker.adopt(&site.h).await.unwrap();
+        let runs = tokio::task::spawn_blocking(move || fs::read(started));
+        runs.await.unwrap().unwrap();
+        assert_eq!(site.saved(FIRST).await["taking_tree"], true);
+        fs::write(root.join("list.json"), row.to_string()).unwrap();
+        read.open();
+    };
+    let (ended, ()) = tokio::join!(end, adopt);
+    // A step that `end` has left would never end.
+    for left in site.worker.active.lock().unwrap().values() {
+        left.cancel();
+    }
+    site.worker.drained().await;
+    let ended = ended.unwrap().value;
+    assert_eq!(ended["not_run_cause"], "ended", "{ended}");
+    let freed = fs::read_to_string(root.join("freed")).unwrap();
+    let lines: Vec<_> = freed.lines().collect();
+    assert_eq!(lines[0], "exited", "{freed}");
+    assert!(lines[1..].iter().any(|l| l.contains(PLACE)), "{freed}");
+    assert!(site.saved(FIRST).await["taking_tree"].is_null());
+}
+
 /// hgl-ai#3026
 #[tokio::test(start_paused = true)]
 async fn a_cargo_log_with_other_bytes_still_packs_its_programs() {
@@ -423,7 +507,7 @@ async fn a_pack_that_the_host_fails_is_not_run() {
     let site = Site::new("[[step]]\nname='check'\nrun='true'\n").await;
     let lane = &site.fixture.lane;
     let job = lane
-        .prepare(&site.ask(FIRST), Value::Null, &Default::default())
+        .prepare(&site.ask(FIRST), &[], &Default::default())
         .unwrap();
     let packs = lane.cfg.root.join("artifacts");
     let _ = fs::remove_dir_all(&packs);
@@ -470,7 +554,7 @@ async fn a_retry_counts_only_the_reports_that_it_wrote() {
         let site = Site::new(&recipe).await;
         let lane = &site.fixture.lane;
         let job = lane
-            .prepare(&site.ask(FIRST), Value::Null, &Default::default())
+            .prepare(&site.ask(FIRST), &[], &Default::default())
             .unwrap();
         let s = lane
             .execute_job(&job, &Cancel::default(), &mut |_| {})
@@ -503,7 +587,7 @@ async fn a_retry_keeps_its_new_file_and_one_budget() {
     let site = Site::new(recipe).await;
     let lane = &site.fixture.lane;
     let job = lane
-        .prepare(&site.ask(FIRST), Value::Null, &Default::default())
+        .prepare(&site.ask(FIRST), &[], &Default::default())
         .unwrap();
     let s = lane
         .execute_job(&job, &Cancel::default(), &mut |_| {})
@@ -837,7 +921,7 @@ async fn a_cancel_ends_the_fetch_of_main_and_the_wait_for_it() {
     let second = {
         let lane = site.worker.lane.clone();
         let (record, cancel) = (site.ask(SECOND), waiting.clone());
-        tokio::task::spawn_blocking(move || lane.prepare(&record, Value::Null, &cancel))
+        tokio::task::spawn_blocking(move || lane.prepare(&record, &[], &cancel))
     };
     waiting.cancel();
     site.worker.active.lock().unwrap()[FIRST].cancel();
@@ -1062,7 +1146,7 @@ async fn the_rules_document_changes_what_a_step_may_keep() {
     let lane = &site.worker.lane;
     // Prepared once: a running build follows the figure too.
     let job = lane
-        .prepare(&site.ask(FIRST), Value::Null, &Default::default())
+        .prepare(&site.ask(FIRST), &[], &Default::default())
         .unwrap();
     let compile = || {
         let s = lane

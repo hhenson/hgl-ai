@@ -244,7 +244,14 @@ async fn health_says_what_a_pending_ready_waits_for() {
 
 #[tokio::test(start_paused = true)]
 async fn an_unskip_passes_a_refusal_that_the_hub_did_not_take() {
-    for taken in [false, true] {
+    let saved = "doc.forge.refused.blocked";
+    for (name, after, taken) in [
+        ("evt.forge.refused", 0, false),
+        // The event is taken, and the mark of that is lost.
+        (saved, 1, true),
+        // Only the last step of the refusal is missing.
+        ("doc.forge.stuck.blocked", 2, true),
+    ] {
         let (bus, _) = MemoryHub::scripted();
         let state = unavailable(&bus);
         let ingress = start(&bus, &state);
@@ -255,23 +262,65 @@ async fn an_unskip_passes_a_refusal_that_the_hub_did_not_take() {
             f.unavailable = false;
             f.issue["labels"] = json!([]);
         }
-        let saved = "doc.forge.refused.blocked";
-        // With its event taken, only the last step of the refusal is missing.
-        let (name, after) = if taken {
-            ("doc.forge.stuck.blocked", 1)
-        } else {
-            ("evt.forge.refused", 0)
-        };
         bus.cut(name, after);
-        let mut refusal = hub.doc_watch(saved).await.unwrap();
+        // The step that is cut puts the record back for a skip.
+        let mut held = hub.doc_watch("doc.forge.stuck.blocked").await.unwrap();
         let workers = ready::workers(&ingress);
-        while refusal.next().await.unwrap().unwrap().value["sent"] != taken {}
+        while held.next().await.unwrap().unwrap().value["hold"] != "trying" {}
+        while held.next().await.unwrap().unwrap().value["hold"] != "stuck" {}
+        let events = super::super::refused::events(&bus);
+        assert_eq!(events.len(), usize::from(taken), "{name}");
+        let refusal = hub.doc_get(saved).await.unwrap().unwrap().value;
+        assert_eq!(refusal["sent"], name == "doc.forge.stuck.blocked");
         assert_eq!(ask(&bus, "skip").await["state"], "done");
         state.lock().unwrap().issue["labels"] = json!([{"name":"unit:demo"}]);
         let state_of = ask(&bus, "unskip").await["state"].clone();
-        assert_eq!(state_of, if taken { "refused" } else { "done" });
-        assert_eq!(bound(&bus), usize::from(!taken));
+        assert_eq!(state_of, if taken { "refused" } else { "done" }, "{name}");
+        assert_eq!(bound(&bus), usize::from(!taken), "{name}");
         running.stop().await.unwrap();
+        drop(workers);
+    }
+}
+
+// The adaptor stops between the publication and the move of the queue's cursor, and
+// the settings change before the start.
+#[tokio::test(start_paused = true)]
+async fn a_published_ready_at_the_front_is_done_also_without_its_row() {
+    for change in ["no row", "followed", "no repository"] {
+        let (bus, _) = MemoryHub::scripted();
+        let state = unavailable(&bus);
+        let ingress = start(&bus, &state);
+        let hub = ingress.hub.clone();
+        let key = cursor("demo");
+        // So that the gate sees also the write that fails.
+        hub.doc_create(&key, json!(0)).await.unwrap();
+        let running = deferred(&bus, &ingress, &["blocked"]).await;
+        running.stop().await.unwrap();
+        state.lock().unwrap().unavailable = false;
+        bus.cut(&key, 0);
+        let failed = bus.gate(&format!("wrote:{key}"));
+        let workers = ready::workers(&ingress);
+        failed.reached().await;
+        drop(workers);
+        assert_eq!(hub.doc_get(&key).await.unwrap().unwrap().value, 0);
+        assert_eq!(bound(&bus), 1);
+
+        let mut restarted = start(&bus, &state);
+        let changed = Arc::get_mut(&mut restarted).unwrap();
+        match change {
+            "no row" => changed.rows = rows(&[]),
+            "followed" => changed.rows = following(&["demo"]),
+            _ => changed.repos.clear(),
+        }
+        let mut held = hub.doc_watch("doc.forge.stuck.blocked").await.unwrap();
+        assert_eq!(held.next().await.unwrap().unwrap().value["hold"], "past");
+        let workers = ready::workers(&restarted);
+        // It is taken up once, and does not go back to wait.
+        assert_eq!(held.next().await.unwrap().unwrap().value["hold"], "stuck");
+        let next = held.next().await.unwrap().unwrap().value;
+        assert_eq!(next["hold"], "past", "{change}: {next}");
+        assert_eq!(bound(&bus), 1, "{change}");
+        assert!(super::super::refused::events(&bus).is_empty());
         drop(workers);
     }
 }
@@ -312,6 +361,41 @@ async fn health_says_what_ends_a_wait_before_the_attempt() {
         }
     };
     assert_eq!(detail().await, format!("Ready blocked is pending: {why}"));
+    running.stop().await.unwrap();
+    drop(workers);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ready_that_this_version_cannot_read_can_be_skipped() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = unavailable(&bus);
+    let ingress = start(&bus, &state);
+    let hub = ingress.hub.clone();
+    let running = deferred(&bus, &ingress, &["blocked", "behind"]).await;
+    // As another version could have saved it.
+    let slot = format!("{}.0", cursor("demo"));
+    let doc = hub.doc_get(&slot).await.unwrap().unwrap();
+    assert_eq!(doc.value["id"], "blocked");
+    let other = json!({"id":"blocked","shape":"of another version"});
+    hub.doc_update(&slot, other, doc.revision).await.unwrap();
+    state.lock().unwrap().unavailable = false;
+    let mut held = hub.doc_watch("doc.forge.stuck.blocked").await.unwrap();
+    let workers = ready::workers(&ingress);
+    while !held.next().await.unwrap().unwrap().value["why"]
+        .as_str()
+        .is_some_and(|why| why.contains("another version"))
+    {}
+    let checks = ready_checks(&ask(&bus, "health").await);
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    let fix = checks[0]["fix"].as_str().unwrap();
+    assert!(
+        fix.contains("`hgl-ai forge override skip blocked --reason TEXT`"),
+        "{fix}"
+    );
+    assert_eq!(bound(&bus), 0);
+    assert_eq!(ask(&bus, "skip").await["state"], "done");
+    past(&hub, "behind").await;
+    assert_eq!(bound(&bus), 1);
     running.stop().await.unwrap();
     drop(workers);
 }

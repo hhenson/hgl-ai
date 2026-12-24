@@ -51,7 +51,11 @@ async fn picture(c: &Ctx) -> BTreeMap<String, Value> {
     let mut map = BTreeMap::new();
     for key in c.hub.doc_keys("doc.state.").await.unwrap() {
         // The second is the kit's, which every service writes: no fold makes it.
-        if key.starts_with("doc.state.event.") || key.starts_with("doc.state.alive.") {
+        // The last is the saved picture, which is no projection.
+        if ["event.", "alive.", "picture."]
+            .iter()
+            .any(|own| key.starts_with(&format!("doc.state.{own}")))
+        {
             continue;
         }
         let d = c.hub.doc_get(&key).await.unwrap().unwrap();
@@ -4697,8 +4701,16 @@ async fn rebuild_decision_survives_repeated_target_failures() {
     }
 }
 
+#[path = "support/late.rs"]
+mod late;
 #[path = "support/rejection.rs"]
 mod rejection;
+#[path = "support/saved.rs"]
+mod saved;
+#[path = "support/whole.rs"]
+mod whole;
+#[path = "support/wire_cut.rs"]
+mod wire_cut;
 
 #[tokio::test]
 async fn connected_rejection_cannot_refuse_an_installed_rebuild() {
@@ -7324,10 +7336,14 @@ async fn an_override_asks_the_service_and_reports_its_one_answer() {
         assert_eq!(done.value["repeated"] == true, repeated);
         assert_eq!(get(&c, "pr.hgl-ai.2410").await, row.value);
     }
-    let missing = ["override", "rebuild", "task.none.1", "--reason", "x"];
-    let refused = command::run(&operator, &args(&missing)).await.unwrap_err();
-    assert_eq!(exit_code_for(&refused), EXIT_FAIL);
-    assert!(refused.to_string().contains("no events for that key"));
+    // The last two are targets of the second version of the request alone.
+    for key in ["task.none.1", "thread.none.1", "timeline.none.1"] {
+        let missing = ["override", "rebuild", key, "--reason", "x"];
+        let refused = command::run(&operator, &args(&missing)).await.unwrap_err();
+        assert_eq!(exit_code_for(&refused), EXIT_FAIL);
+        let why = refused.to_string();
+        assert!(why.contains("no events for that key"), "{why}");
+    }
     service.stop().await.unwrap();
 
     // Nothing below is sent.
@@ -7343,7 +7359,7 @@ async fn an_override_asks_the_service_and_reports_its_one_answer() {
                 "state",
                 "override",
                 "rebuild",
-                "thread.a.1",
+                "thread.a.1.2",
                 "--reason",
                 "y",
             ],
@@ -7686,6 +7702,41 @@ async fn a_landing_says_that_its_gate_was_not_run() {
         apply(&p, &c, hold, 5).await;
         apply(&p, &c, not_run_decision(("demo", 17), 3, why), 6).await;
         assert_eq!(get(&c, key).await["state"]["detail"], HELD_DETAIL);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_landing_names_a_clash_with_main() {
+    let clash = "demo#18: the head conflicts with main CONFLICT";
+    let long = format!("{clash} {}", "x".repeat(300));
+    let other = "demo#18: not landed BLOCKED";
+    for (kind, failure, line, detail) in [
+        ("CONFLICT", "blocked", clash, clash),
+        ("CONFLICT", "blocked", long.as_str(), clash),
+        ("BLOCKED", "blocked", other, "blocked"),
+        ("BLOCKED", "unresolved", other, "unresolved"),
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let head = "a".repeat(40);
+        let mut link = forge_pr_at("opened", &head);
+        link["env"]["about"]["issue"] = json!(17);
+        apply(&p, &c, link, 1).await;
+        let mut refused = example("evt.lander.refused.v1", "unresolved");
+        refused["env"]["about"] = json!({"repo":"demo","pr":18,"head":head});
+        refused["body"]["kind"] = json!(kind);
+        refused["body"]["failure"] = json!(failure);
+        refused["body"]["line"] = json!(line);
+        apply(&p, &c, refused, 2).await;
+        let state = get(&c, "task.demo.17").await["state"].clone();
+        assert_eq!(state["for"], "change");
+        let shown = state["detail"].as_str().unwrap();
+        if line.len() > 200 {
+            assert!(shown.starts_with(detail), "{shown}");
+            assert!(shown.len() <= 200, "{shown}");
+        } else {
+            assert_eq!(shown, detail);
+        }
     }
 }
 

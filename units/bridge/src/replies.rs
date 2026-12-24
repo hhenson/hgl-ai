@@ -369,11 +369,13 @@ fn run_taken(bus: &Bus, run: &Value) -> bool {
     bus.check(contract, run).is_ok()
 }
 
-/// A target that a record names is the seat of `value`.
+/// A target that a record names is the seat of `value`. The builder copies a stamp's
+/// parts as they came, so they can have fields that are not of the seat's identity.
 fn targets(record: &Value, value: &Value) -> bool {
+    let seat = |parts: &Value| serde_json::from_value::<kit::hub::Seat>(parts.clone()).ok();
     record
         .get("notify_parts")
-        .is_none_or(|parts| *parts == value["seat"])
+        .is_none_or(|parts| seat(parts).is_some_and(|to| Some(to) == seat(&value["seat"])))
         && record
             .get("notify")
             .is_none_or(|name| value["seat"]["kind"] == "control" && *name == value["seat"]["name"])
@@ -798,6 +800,17 @@ pub(super) async fn admit(
         }
     }
     Ok((!held).then_some(None))
+}
+
+/// Whether `msg` is the release pass of the Ready build that `found` is the wait
+/// for. Roles makes Ready of it with no model (units/roles/src/replies.rs, `ready`).
+pub(super) fn makes_ready(msg: &Message, found: Option<&Match>) -> bool {
+    let body = &msg.body;
+    found.is_some_and(|found| found.ask["kind"] == "build" && found.ask["purpose"] == "ready")
+        && msg.env.kind == "note.test"
+        && body["kind"] == "release"
+        && body["purpose"] == "ready"
+        && body["status"] == "pass"
 }
 
 /// Whether `msg` still ends the wait that it was found to end. The records are

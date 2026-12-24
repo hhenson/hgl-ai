@@ -1,19 +1,20 @@
 # Notifier
 
-First slice of hgl-ai#2400: what is urgent goes to the owner **at once**, by push or email,
-and is tried again until a channel takes it. The digest, the report and stalls follow
+First slice of hgl-ai#2400: what is urgent, and each release that is out, goes to the owner
+**at once**, by push or email, and is tried again until a channel takes it. The digest, the report and stalls follow
 ("Left", below).
 
-- Provides `doc.notifier.item.v1` (`doc.notifier.item.<event id>`), the kit's `health`, and
+- Provides `doc.notifier.item.v1` (`doc.notifier.item.<event id>`), `note.wake.v1`, the kit's `health`, and
   `override` with `skip` and `unskip`.
 - Consumes `evt.coordinator.decision.v2`, `evt.roles.question.v1`,
-  `evt.deploy.rolled_back.v1`, `evt.receiver.report.v1`, every `evt.<unit>.override`
-  (`override-record.v1`) and `doc.rules.v2`.
-- Commands: `hgl-ai notifier serve`, `health`, `override skip|unskip MESSAGE --reason ...`.
+  `evt.deploy.rolled_back.v1`, `evt.receiver.report.v1`, `evt.builder.fault.v1`,
+  `evt.release.published.v1`, every `evt.<unit>.override` (`override-record.v1`) and `doc.rules.v2`.
+- Commands: `hgl-ai notifier serve`, `health`, `wakes`, `override skip|unskip MESSAGE --reason ...`.
 
 ## What is sent
 
-A row of `urgent` in the rules decides, and nothing in this unit. An event that matches no
+Each release is sent ("A release", below). For every other event a row of `urgent` in the
+rules decides, and nothing in this unit. An event that matches no
 row sends nothing. The rows are read again for each event. The first rules document has
 these rows for v3, among v2's ([rules](../rules/README.md), "Urgent events"):
 
@@ -22,6 +23,8 @@ these rows for v3, among v2's ([rules](../rules/README.md), "Urgent events"):
 { "event": "evt.deploy.rolled_back" }
 { "event": "evt.receiver.report" }
 ```
+
+The row `{ "event": "evt.builder.fault" }` sends a fault that the builder finds in main.
 
 A hub that already has a rules document keeps its own rows. `hgl-ai rules set urgent JSON
 --reason TEXT` replaces the whole list, so send every row.
@@ -32,6 +35,25 @@ read.
 A title is one line, bounded, with known secrets and home paths masked, since it leaves the
 fleet. No context is sent. The link is the question's thread on the console, or else the
 issue or pull request, or else the console.
+
+### A release
+
+`evt.release.published` needs no row: the owner is told of each release (hgl-ai#4341). Its
+message goes with normal priority and has a line for each of these that there is:
+
+- the repository and the version, which alone are the push's title and the email's subject;
+- what was missing, where an override let it out;
+- the checks that were set aside;
+- the headlines of what is new, up to `release_headlines`, and the count of the rest;
+- the links.
+
+Each line's parts are masked and cut as a title is. An address is masked and not cut; one
+of more than 1000 bytes is only counted. Of what was missing, the checks and the links, 10
+each are shown and the rest counted.
+
+The text and its link have at most 4000 bytes together, since an ntfy server takes 4096
+unless it is set otherwise. Where they would have more, the parts are cut shorter, down to
+100 characters; then fewer headlines are shown, and last fewer of the rest.
 
 ## Delivery
 
@@ -47,9 +69,40 @@ issue or pull request, or else the console.
 With no channel set, items stay `unsent`. The health check `delivery` says how many wait and
 why the oldest does. Both are warnings, so a dead channel does not roll the unit back.
 
-The **first** start on a hub sends urgent events of the last `first_start_minutes` only: the
+The **first** start on a hub sends events of the last `first_start_minutes` only: the
 hub gives a new reader 14 days of them. `doc.notifier.begun` holds that time. Later starts
 send all that came while the unit was down.
+
+## What wakes the deputy
+
+A row of `wakes` in the rules names an event as one of `urgent` does (page 9, "What wakes
+it, later"). The two lists are apart: an event can match both, either or none, and the owner
+gets it as if there were no `wakes`. A release can match a row too; its note has the first
+line of its message as the title.
+
+| Stage | What this version does |
+| --- | --- |
+| `count` | Counts the wakes and starts nothing |
+| `beside` | Counts them, and sends the deputy a `note.wake` for each, up to `per_day` |
+| `instead` | Counts them only. The owner gets the event at once, and the health check warns |
+
+- **One wake** is the events of one row and one subject within `gather_minutes` (5, at most
+  a day) of the first. The note goes when that time is over, with the number of the others in
+  `more`. The subject is the unit of a roll-back; else the thread, the task, the step of a
+  builder's fault, the message of an override or the repository; else the event itself.
+- **The day** is that of a wake's first event, in UTC, also for the limit. Past the limit the
+  count goes on.
+- Each row that an event matches counts it. One note at most tells of it: one that already
+  gathers its subject, or else that of the first `beside` row with room for one.
+- What the deputy itself sends wakes nothing. With no `deputy` in the rules no note is sent.
+- The item of each event of a wake gets the note's id as `wake`.
+- An event that is read after its wake's note went, as after a restart, is counted in that
+  wake and its item names the note. The note's `more` does not have it.
+- `doc.notifier.wakes`, this unit's own, holds the counts and what still gathers, so a
+  restart loses and repeats nothing. A process killed after a note and before its record
+  sends the note again under its id, which the hub stores once within its duplicate window.
+- `hgl-ai notifier wakes` shows each day by row, for `keep_days`. The health check `wakes`
+  shows today and seven days. A row at another stage is counted as another row.
 
 ## Settings
 
@@ -98,9 +151,10 @@ follow one ntfy topic or Slack channel, or name both in `to`.
 | `attempt_seconds` | 10 | 1 to 120 | One channel's attempt |
 | `retry_min_seconds` | 30 | 1 to 3600 | The first wait after a failure |
 | `retry_max_seconds` | 1800 | 1 to 86400 | Up to which the wait doubles |
-| `title_chars` | 200 | 20 to 1000 | Characters of a title |
-| `keep_days` | 30 | 15 to 3650 | Records of items that are over; deleted at a start |
+| `title_chars` | 200 | 20 to 1000 | Characters of a title, and of each headline of a release |
+| `keep_days` | 30 | 15 to 3650 | Records of items that are over, deleted at a start; and the days of `wakes` |
 | `first_start_minutes` | 60 | 0 to 20160 | See "Delivery" |
+| `release_headlines` | 5 | 1 to 20 | Headlines in the message of a release |
 
 ## Source in v2
 

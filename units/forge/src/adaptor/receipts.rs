@@ -383,7 +383,7 @@ async fn post(repo: &ForgejoForge, writer: u64, comment: &Comment) -> Result<(),
         return Err("the forge answered with another pull request".into());
     }
     let marker = comment.marker();
-    landings::comment_once(repo, &api, writer, comment.pr, &comment.text, &marker).await
+    landings::comment_once(repo, &api, writer, comment.pr, &comment.text, &marker, None).await
 }
 
 #[cfg(test)]

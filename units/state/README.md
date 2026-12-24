@@ -11,7 +11,8 @@ In a control seat's turn a command goes by the turn's relay and reads no host
 file (hgl-ai#3672). The bridge refuses `state override` there.
 
 `hgl-ai state override rebuild KEY --reason "..." [--thread ID] [--id ID]`
-folds one document again. `skip` and `unskip` take a message ID. Without
+folds one document again, or a whole thread or timeline ("Recovery and limits",
+below). `skip` and `unskip` take a message ID. Without
 arguments it lists the ways. The hub takes the request from the operator's
 identity alone. If no answer comes, ask again with the printed ID.
 
@@ -23,8 +24,8 @@ The reopen also removes `landed`, which tells of the task's present lifetime
 alone; the timeline keeps the landing (hgl-ai#3711). An opening after a landing
 is a reopen also with no closure between them, since the forge states none from
 while its adaptor was away. So the forge's override `read` of an issue that a
-landing left open queues it again, if its labels allow that. A restart of the
-service folds the stored rows again. That corrects issues reopened earlier, and
+landing left open queues it again, if its labels allow that. A full read
+("Start", below) folds the stored rows again. That corrects issues reopened earlier, and
 can queue one left open by a landing that the forge stated as opened before
 hgl-ai#3716: close it, or take off `ready`.
 The description of `landed` in `doc.state.task.v3` does not yet say that a
@@ -43,6 +44,10 @@ coordinator's `not-run` decision, whose `trigger` is the EVT place of the
 report. It stays as long as the wait that the report began. Until that
 decision comes, the report's own reason is shown. `status REPO#N` shows the
 decision's reason in its line.
+
+When a landing is refused for a clash with main (kind `CONFLICT`),
+`state.detail` is the refusal's `line`. Any other refusal but `build_not_run`
+gives its `failure` (hgl-ai#4447).
 
 A `park` that states its cause in `for` gives that word to `state.for` and to
 `change.for` in the timeline. Without it the task waits for the owner. The
@@ -69,8 +74,8 @@ its last 50 durations, over all tasks and for each `unit:<unit>` label that the
 issue has when the step ends. A new detail alone ends no step. A duration is
 between the times at which the hub took two events. The index keeps them, so a
 backlog or a replay gives the same figures. Read it with
-`hgl-ai state get usual.REPO`. `override.state.v1` does not take this key for
-`rebuild`: a restart of the service folds it again.
+`hgl-ai state get usual.REPO`. `override.state` does not take this key for
+`rebuild`: a full read folds it again.
 
 `doc.state.day.<YYYY-MM-DD>` has one line for each release, landing, deploy and
 changed rule of a day in UTC, by the time at which the hub took the event
@@ -82,11 +87,16 @@ The text says where it was rolled, and gives each roll-back with its reason. A c
 512 KiB the oldest landings are left out first, then the oldest other lines.
 Read it with `hgl-ai state get day.2026-12-22`.
 A day that began more than 14 days ago is left as it is: a rebuild refuses it
-and says why, and a restart does not write it again. Only a missing document, or
-a later event of that day, is still written. `override.state.v1` does not take a
+and says why, and a full read does not write it again. Only a missing document, or
+a later event of that day, is still written. `override.state` does not take a
 day's key for `rebuild` yet, so for now the command refuses every day. That is a
-follow-up in a contracts change of its own. Until then a restart of the service
-folds the newer days again.
+follow-up in a contracts change of its own. Until then a full read folds the
+newer days again.
+
+An issue text, comment, review or finding whose event has `wire_cut` was too
+large for one message (hgl-ai#3080). The thread then has a fixed sentence as its
+`body` and the mark `wire_cut`, and nothing of the text, also not from before the
+edit. The next whole body removes both.
 
 The task's `headline` is from its newest Ready that states one (hgl-ai#3881).
 
@@ -129,8 +139,12 @@ Recovery can publish an older start late. State compares distinct stored
 start stamps from one tester first, then matching run starts in EVT order.
 A newer active verdict settles an earlier stop even while publication of
 the verdict replaced by the stopped attempt is pending.
-Tester omits the retry link on `again`. If the starts cannot distinguish
-the runs, state favors the unlinked stop over a fresh stop, then uses EVT
+A result with `retry_of` is an attempt of its own (hgl-ai#2887). It takes the
+place of the run it names, whichever of the two arrives first, also in a pull
+request's gate wait. In a chain of retries the last one stands, in any order.
+`gate_replaced` does not list a retried run. A tester that
+omits the link on `again` is still read: if the starts cannot distinguish
+the runs, state favors the stop of `again` over a fresh stop, then uses EVT
 order for stops of the same kind.
 
 Named and custom tests need a matching admitted test note. After a fresh
@@ -150,6 +164,73 @@ closure, and admits nothing again. Any other start with no notes is refused.
 Follow-up to hgl-ai#3775, which changes `units/state/` only: the bridge's
 README and the comment on `state_reads` in its `tests/contracts/workers.rs`
 still say that State sets this start aside. Correct both, then remove this note.
+
+## Start
+
+State saves its picture after each 1,000 events, and after a full read
+(hgl-ai#4400). A start takes the saved picture and folds the index entries after
+it. It lists the names of all entries, without their values, to see that none
+before was added. `doc.state.picture.head` names the parts, which are under
+`doc.state.picture.<digest>`. They are private, and a copy: without them only
+time is lost. The saved picture is far smaller than the index, but it grows with
+the history too: it keeps the ID and place of every event, and what is known of
+each note. A start loads all of it, and the names of all entries.
+
+A new pull request can have events before the one that names its task: the forge
+states its reviews before its opening. That late link decides who owned those
+events (hgl-ai#4445). Before the first event of a pull request without a task,
+state keeps a copy of the picture in memory, for the last 8 of them. It shares
+the tasks and documents that do not change. The link then folds again from there:
+the events of that pull request, and whatever came between. The result is that of
+a full fold, and the saved picture stays. If the picture was saved in between, it
+is saved again. With no copy, such as after a restart, the saved picture serves in
+the same way if it is from before those events.
+
+A full read of the index takes minutes. State does one when
+
+- the build folds otherwise: the digest of its fold sources, of the schemas and
+  of the kit's `hub`, `hub/seat`, `clock` and `way` is not that of the saved picture. So a
+  roll that changes the fold still reads everything, and mends old rows by that;
+- a `skip`, an `unskip` or an event at an earlier place changes what earlier
+  events mean;
+- a late link names the task of a pull request whose first events are before
+  every copy: more than 8 others without a task came since, or state started or
+  read everything since, and the saved picture has them already;
+- a late link of one head moves an event from one task to another, and state
+  has not read everything since its start: the old task can have documents
+  that only a full read finds;
+- a turn, a decision or a notice after a late link contradicts the notes known;
+- no saved picture fits: there is none yet, a part of it is missing, or the index
+  has another event in what it covers;
+- a build from before the saved picture ran in between, such as after a roll
+  back. It claims the writer without naming its fold;
+- a `rebuild` was asked for: it reads everything, and so does the next event, or
+  start, which corrects every document. This is how to ask for a full read.
+
+Each writes one line to the log, `folds the whole history again`, with its reason
+and the event that caused it.
+
+The service answers `health` while it starts. It publishes `up` only once the
+start is done, so `deploy` waits for that and takes no version that cannot
+restore its picture. The check `picture` fails until then. Its detail counts,
+as `picture: reads its history: 12800 of 72007 events read`, and gives the reason
+of a full read. A start that works
+gives another detail from one ask to a later one, and one that hangs gives the
+same. Three steps have no count and keep the detail before them: the hub lists
+the index, it lists the stored documents of a kind, and state encodes the picture
+that it saves. Each can take seconds, so judge by more than that. No event is taken
+before the end, a valid `rebuild` waits for it, and an `unskip` is refused with that
+reason.
+
+A full read after the start is part of one event. State does it as the event
+comes, before the kit takes it, so `health` answers: `picture` is a warning with
+the same count, the reason and the event. A `rebuild` and an `unskip` wait or are
+refused as at the start. `health` still waits for the full read of a `rebuild`, of
+an `unskip`, of an event that is tried again after it was stuck, and of the first
+one after another instance took over the writer. Only the log tells of those.
+A stop does not wait for a full read: the event comes again.
+A picture that cannot be saved is the warning `saved picture`.
+Where an event that state did not finish is the reason, it names the place.
 
 ## Recovery and limits
 
@@ -190,12 +271,24 @@ successor completes that decision before publishing newer rows. A
 transport failure leaves the decision pending until it can be saved.
 Redelivery returns the saved outcome even when the target has moved on.
 
-Rebuild refuses before replacing the target
+`rebuild thread.REPO.N` and `rebuild timeline.REPO.N` restore every part from one
+fold (hgl-ai#2651). A key with a part number is refused, since where a part ends
+depends on all the text before it. Later parts are written first and the bare key
+last; a part that is no longer needed is withdrawn. A rebuild that was cut short
+folds again and writes what still differs. If another writer took over, it
+starts again. An expired timeline is refused with the words of `state get`.
+In the record, `before` and `after` list the stored parts and hold no text: `key`,
+`revision`, `bytes` and `sha256` of the value as compact JSON, `withdrawn`, and
+for a timeline the number of its `rows`. `before` is from before the first write,
+also after a retry. A missing part is not in the list. If `after` has fewer rows
+than `before`, a part of the index is lost.
+
+For the other targets rebuild refuses before replacing the target
 if the complete before/after record or its event envelope would exceed
 the kit limits. Recording larger repairs is tracked on #2391.
 
 Preserve the index and rebuild journals with the durable consumer.
-The kit has no bounded EVT scan, so the index grows with history. Each entry
+The index grows with history. Each entry
 keeps the time at which the hub took the event. An entry that an earlier
 version wrote keeps the time of its index write.
 The CLI applies timeline retention using the hub clock. Expired documents

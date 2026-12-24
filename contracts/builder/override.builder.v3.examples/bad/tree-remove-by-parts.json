@@ -1,0 +1,22 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000046",
+    "kind": "req.builder.override",
+    "v": 3,
+    "time": "20261218T164107Z",
+    "sender": "operator",
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.operator.46"
+  },
+  "body": {
+    "way": "tree-remove",
+    "item": {
+      "host": "lab1",
+      "repo": "hgl-ai",
+      "issue": 2387,
+      "kind": "task",
+      "head": "081758b904176822cd468d609fe391b124fd07d3"
+    },
+    "reason": "names the tree by its parts without a place key"
+  }
+}

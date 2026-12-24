@@ -681,6 +681,115 @@ async fn unavailable_stage_alerts_once_then_reopens_on_rules_change() {
     assert!(answering.findings().is_empty());
 }
 
+/// No new task waits, so only the sign-in itself can bring the review.
+#[tokio::test]
+async fn a_review_waits_for_a_login_that_is_signed_out_and_goes_out_at_the_sign_in() {
+    let (p, unit, ctx, m) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &read_login(6, "host-b", "codex-b", false)).await;
+    play(&ctx, &m).await;
+    assert!(asks(&p).is_empty());
+    assert!(all(&p, "req.bridge.bind").is_empty());
+    let back = read_login(8, "host-b", "codex-b", true);
+    play(&ctx, &back).await;
+    play(&ctx, &back).await;
+    assert_eq!(asks(&p).len(), 1);
+    assert!(answering.findings().is_empty());
+}
+
+/// The coordinator has the sign-in before usage does. Usage then holds figures
+/// that are too old for a guard, a limit that is over, or nothing yet.
+#[tokio::test]
+async fn a_review_goes_out_once_usage_has_the_reading_of_the_sign_in() {
+    const KEY: &str = "doc.usage.account.codex.00000000abcd";
+    for before in ["stale", "spent", "absent"] {
+        let (mut p, unit, ctx, m) = setup_route(19, true, false).await;
+        let answering = p.answer_requests(&unit).await;
+        let usage = p.connect("usage");
+        let now = ctx.hub.clock().now();
+        let mut doc = Value::Null;
+        for key in ctx.hub.doc_keys("doc.usage.account.").await.unwrap() {
+            let d = usage.doc_get(&key).await.unwrap().unwrap();
+            if d.value["login"] == "codex-b" {
+                doc = d.value;
+                usage.doc_delete(&key, d.revision).await.unwrap();
+            }
+        }
+        doc["account"] = json!("00000000abcd");
+        let record = |place: u64, read: hgl_ai_kit::Time| {
+            let mut doc = doc.clone();
+            doc["place"] = json!(place);
+            for field in ["observed_at", "collected_at"] {
+                doc[field] = json!(hgl_ai_kit::clock::utc_stamp(read));
+            }
+            doc
+        };
+        match before {
+            "stale" => {
+                let guard = |model: &str| {
+                    json!({"runtime":"codex","profile":"codex-b","model":model,
+                        "account":"00000000abcd","max_age_s":1800,
+                        "limits":[{"scope":"all","window":"week"}]})
+                };
+                revise(&p, "rules", "doc.rules.rules", |r| {
+                    r["usage_dispatch"] = json!({"guards":{"sol":guard(SOL),
+                        "neon":guard(NEON),"carbon":guard(CARBON),"astra":guard(ASTRA)},
+                        "reservations":[]});
+                })
+                .await;
+                let old = record(5, now - chrono::Duration::hours(1));
+                usage.doc_create(KEY, old).await.unwrap();
+            }
+            "spent" => {
+                let mut old = record(5, now);
+                old["limit_reached"] = json!("primary");
+                usage.doc_create(KEY, old).await.unwrap();
+            }
+            _ => (),
+        }
+        let mut back = read_login(8, "host-b", "codex-b", true);
+        back.body["runtime"] = json!("codex");
+        back.body["account"] = json!("00000000abcd");
+        play(&ctx, &read_login(6, "host-b", "codex-b", false)).await;
+        play(&ctx, &m).await;
+        // The login alone holds it back, and not the rules.
+        let held = decisions(&p, "escalate").remove(0);
+        let why = held.body["reason"].as_str().unwrap();
+        assert!(why.contains("codex-b: signed-out"), "{before}: {why}");
+        play(&ctx, &back).await;
+        assert!(asks(&p).is_empty(), "{before}");
+        let resets = |p: &Player| {
+            let mut sent = decisions(p, "again");
+            sent.retain(|m| m.body["rule"] == "allowance-reset");
+            sent
+        };
+        // Usage is still behind, so there is nothing to wake for.
+        hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
+        assert!(resets(&p).is_empty(), "{before}");
+
+        let watch = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+        let new = record(8, now);
+        match usage.doc_get(KEY).await.unwrap() {
+            Some(d) => usage.doc_update(KEY, new, d.revision).await.unwrap(),
+            None => usage.doc_create(KEY, new).await.unwrap(),
+        };
+        p.hub.until(|_| !resets(&p).is_empty()).await;
+        watch.abort();
+        let mut wake = resets(&p).remove(0);
+        wake.place.seq = 9;
+        play(&ctx, &wake).await;
+        play(&ctx, &wake).await;
+        assert_eq!(asks(&p).len(), 1, "{before}");
+        // It wakes once.
+        for _ in 0..2 {
+            hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
+        }
+        assert_eq!(resets(&p).len(), 1, "{before}");
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
 #[tokio::test]
 async fn a_revision_retires_a_pending_final_and_uses_the_new_policy() {
     let (p, unit, ctx, m) = setup_route(19, false, false).await;
@@ -1129,6 +1238,9 @@ mod landing;
 
 #[path = "routing/unserved.rs"]
 mod unserved;
+
+#[path = "routing/question.rs"]
+mod question;
 
 #[path = "routing/report.rs"]
 mod report;

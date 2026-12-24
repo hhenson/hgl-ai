@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "fw-20261225-002",
+    "kind": "req.forge.write",
+    "v": 3,
+    "time": "20261225T061000Z",
+    "sender": "operator",
+    "until": "20261225T061500Z",
+    "reply": "_INBOX.operator.fw-20261225-002"
+  },
+  "body": {
+    "op": "close_issue",
+    "key": "op:close:demo-32",
+    "repo": "demo",
+    "number": 32,
+    "comment": "A duplicate of demo#12."
+  }
+}

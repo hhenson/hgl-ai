@@ -1,5 +1,5 @@
 //! Operator client. Only the service can authorize or apply the request.
-use crate::{git::full_head, redact::redact, schema};
+use crate::{git::full_head, redact::redact, schema, standing::LINE};
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{
     Answer, Draft, Hub, Reply, State,
@@ -9,7 +9,13 @@ use hgl_ai_kit::{
 };
 use serde_json::{Value, json};
 
-pub const WAYS: [&str; 4] = ["merge", "drop", SKIP, UNSKIP];
+/// Sets the last attempt aside, where it holds up every other (#4297). It has a way of
+/// its own since v2 of the contract (#4321).
+pub const SET_ASIDE: &str = "set-aside";
+/// Sets aside one merge event that cannot be recorded (hgl-ai#4375). It came with v2 of
+/// the contract.
+pub const SKIP_MERGE: &str = "skip-merge";
+pub const WAYS: [&str; 6] = ["merge", "drop", SET_ASIDE, SKIP_MERGE, SKIP, UNSKIP];
 
 /// What the operator says became of an attempt that is not over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,9 +33,8 @@ impl Outcome {
     }
 }
 
-/// What `drop` also names to set the last attempt aside, where it holds up every
-/// other (#4297): the attempt, the identity that it was made for and the one
-/// that the forge has now.
+/// What `set-aside` names beside the attempt's ask: the attempt, the identity that it
+/// was made for and the one that the forge has now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Aside {
     pub attempt: String,
@@ -38,12 +43,20 @@ pub struct Aside {
     pub outcome: Option<Outcome>,
 }
 
+const NOT_A_DROP: &str =
+    "a drop names no attempt, was, receiver or outcome: the way set-aside does";
 const ASIDE: [&str; 4] = ["attempt", "was", "receiver", "outcome"];
 
 impl Aside {
-    pub(crate) fn of(item: &Item) -> Result<Option<Self>> {
+    /// `None` for another way. A `drop` that has any of these is refused: v1's lander set
+    /// an attempt aside by them, and v2 of the contract refuses only `attempt`.
+    pub(crate) fn of(way: &str, item: &Item) -> Result<Option<Self>> {
         let named = ASIDE.map(|k| item.extra.get(k));
-        if named.iter().all(Option::is_none) {
+        if way != SET_ASIDE {
+            ensure!(
+                way != "drop" || named.iter().all(Option::is_none),
+                NOT_A_DROP
+            );
             return Ok(None);
         }
         let outcome = match named[3].map(Value::as_str) {
@@ -84,20 +97,34 @@ pub fn draft(args: &[String], request: Option<&Value>) -> Result<Draft> {
         (body.clone(), args)
     } else {
         match args {
-            [way, target, head, flags @ ..] if way == "merge" || way == "drop" => {
+            [way, target, head, flags @ ..]
+                if matches!(way.as_str(), "merge" | "drop" | SET_ASIDE) =>
+            {
                 let (repo, pr) = target.rsplit_once('#').context("expected REPO#PR HEAD")?;
                 (
                     json!({"way":way,"item":{"repo":repo,"pr":number(pr)?,"head":head}}),
                     flags,
                 )
             }
+            [way, target, event, flags @ ..] if way == SKIP_MERGE => {
+                let (repo, pr) = target.rsplit_once('#').context("expected REPO#PR EVENT")?;
+                (
+                    json!({"way":way,"item":{"repo":repo,"pr":number(pr)?,"id":event}}),
+                    flags,
+                )
+            }
             [way, id, flags @ ..] if way == SKIP || way == UNSKIP => {
                 (json!({"way":way,"item":{"id":id}}), flags)
             }
-            _ => bail!("expected override merge|drop REPO#PR HEAD or skip|unskip ID"),
+            _ => bail!(
+                "expected override merge|drop|set-aside REPO#PR HEAD, skip-merge REPO#PR EVENT \
+                 or skip|unskip ID"
+            ),
         }
     };
     let mut id = None;
+    let aside = body["way"] == SET_ASIDE;
+    let entry = aside || body["way"] == "drop";
     let (pairs, rest) = flags.as_chunks::<2>();
     ensure!(rest.is_empty(), "missing override option value");
     for [flag, value] in pairs {
@@ -105,16 +132,20 @@ pub fn draft(args: &[String], request: Option<&Value>) -> Result<Draft> {
             "--id" if id.is_none() && hub::is_id(value) => id = Some(value.clone()),
             "--reason" if body.get("reason").is_none() => body["reason"] = json!(value),
             "--thread" if body.get("thread").is_none() => body["thread"] = json!(value),
-            "--at" if body["way"] == "drop" && body["item"].get("at").is_none() => {
+            "--at" if entry && body["item"].get("at").is_none() => {
                 body["item"]["at"] = json!(number(value)?)
             }
-            "--ask-id" if body["way"] == "drop" && body["item"].get("id").is_none() => {
+            "--ask-id" if entry && body["item"].get("id").is_none() => {
                 body["item"]["id"] = json!(value)
             }
             "--attempt" | "--was" | "--receiver" | "--outcome"
-                if body["way"] == "drop" && body["item"].get(&flag[2..]).is_none() =>
+                if aside && body["item"].get(&flag[2..]).is_none() =>
             {
                 body["item"][&flag[2..]] = json!(value)
+            }
+            // The command of the lander before #4321, as an older status shows it.
+            "--attempt" | "--was" | "--receiver" | "--outcome" if body["way"] == "drop" => {
+                bail!(NOT_A_DROP)
             }
             _ => bail!("invalid or repeated override option"),
         }
@@ -135,28 +166,43 @@ pub fn draft(args: &[String], request: Option<&Value>) -> Result<Draft> {
                     && ov.item.head.as_deref().is_some_and(full_head),
                 "expected REPO#PR HEAD and, for drop, --at REVISION --ask-id LAND_ID"
             );
-            if ov.way == "drop" {
-                Aside::of(&ov.item)?;
-            }
+            Aside::of(&ov.way, &ov.item)?;
         }
+        SET_ASIDE => {
+            Aside::of(&ov.way, &ov.item)?;
+            ensure!(
+                schema::accepts("override.lander.v2", &body),
+                "expected REPO#PR HEAD --at REVISION --ask-id LAND_ID --attempt NONCE \
+                 --was OLD_ID --receiver NEW_ID"
+            );
+        }
+        SKIP_MERGE => ensure!(
+            schema::accepts("override.lander.v2", &body),
+            "expected REPO#PR EVENT, the ID of the merge event"
+        ),
         SKIP | UNSKIP => ensure!(
             ov.item.id.as_deref().is_some_and(hub::is_id),
             "expected a message ID"
         ),
         _ => bail!("unknown lander override"),
     }
-    Ok(Draft::new("req.lander.override", body).id(id.unwrap_or_else(hub::new_id)))
+    let v = match ov.way.as_str() {
+        SET_ASIDE | SKIP_MERGE => 2,
+        _ => 1,
+    };
+    let draft = Draft::new("req.lander.override", body).v(v);
+    Ok(draft.id(id.unwrap_or_else(hub::new_id)))
+}
+
+/// What a refusal can hold to be shown.
+pub(crate) fn is_plain(c: char) -> bool {
+    c.is_ascii_alphanumeric() || " .,:;()#_-".contains(c)
 }
 
 /// A peer's reason is untrusted. Show it only as short plain words that
 /// redaction leaves unchanged. Never try to mask part of an escaped value.
-fn refusal_reason(reason: Option<&str>) -> String {
-    let plain = |s: &str| {
-        !s.trim().is_empty()
-            && s.len() <= 200
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || " .,:;()#_-".contains(c))
-    };
+pub(crate) fn refusal_reason(reason: Option<&str>) -> String {
+    let plain = |s: &str| !s.trim().is_empty() && s.len() <= LINE && s.chars().all(is_plain);
     match reason {
         None => "refused".into(),
         Some(s) if plain(s) && redact(s) == s => s.into(),
@@ -164,9 +210,10 @@ fn refusal_reason(reason: Option<&str>) -> String {
     }
 }
 
-pub async fn send(h: &dyn Hub, draft: Draft) -> Result<Done> {
+/// `wait`: how long the lander has to answer.
+pub async fn send(h: &dyn Hub, draft: Draft, wait: chrono::Duration) -> Result<Done> {
     let id = draft.id.clone().context("missing override ID")?;
-    let until = h.clock().now() + chrono::Duration::minutes(5);
+    let until = h.clock().now() + wait;
     let unknown =
         || format!("outcome unknown for override {id}, retry the same request with --id {id}");
     let unanswered = || WithValue::new(anyhow::anyhow!(unknown()), json!({"id":id}));
@@ -292,19 +339,53 @@ mod tests {
     }
 
     #[test]
-    fn a_drop_names_an_attempt_whole_or_not_at_all() -> Result<()> {
-        let base = format!(
-            "drop demo#34 {} --at 2 --ask-id old --reason renewed",
+    fn a_skipped_merge_is_named_by_its_event() -> Result<()> {
+        let m: Value = serde_json::from_str(include_str!(
+            "../../../contracts/lander/override.lander.v2.examples/ok/skip-merge.json"
+        ))?;
+        let (id, body) = (m["env"]["id"].as_str().unwrap(), &m["body"]);
+        let event = body["item"]["id"].as_str().unwrap();
+        let retry = args(&format!("--id {id}"));
+        let mut words = args(&format!("skip-merge hgl-ai#2412 {event} --id {id}"));
+        for name in ["reason", "thread"] {
+            words.extend([format!("--{name}"), body[name].as_str().unwrap().into()]);
+        }
+        for req in [draft(&words, None)?, draft(&retry, Some(body))?] {
+            assert_eq!(req.id.as_deref(), Some(id));
+            assert_eq!((req.kind.as_str(), req.v), ("req.lander.override", 2));
+            assert_eq!(&req.body, body);
+        }
+        for bad in [
+            "skip-merge demo#34 --reason why",
+            "skip-merge demo event-1 --reason why",
+            "skip-merge demo#0 event-1 --reason why",
+            "skip-merge demo#34 event/1 --reason why",
+            "skip-merge demo#34 event-1",
+            "skip-merge demo#34 event-1 --reason why --at 1",
+        ] {
+            assert!(draft(&args(bad), None).is_err(), "{bad}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_set_aside_names_an_attempt_whole_and_a_drop_none() -> Result<()> {
+        let named = format!(
+            "demo#34 {} --at 2 --ask-id old --reason renewed",
             "a".repeat(40)
         );
-        let of = |tail: &str| draft(&args(&format!("{base} {tail}")), None);
+        let by = |way: &str, tail: &str| draft(&args(&format!("{way} {named} {tail}")), None);
+        let of = |tail: &str| by(SET_ASIDE, tail);
         let ids = "--attempt n-1 --was r-1 --receiver r-2";
         for (tail, outcome) in [
             ("", None),
             (" --outcome landed", Some(Outcome::Landed)),
             (" --outcome missed", Some(Outcome::Missed)),
         ] {
-            let body = of(&format!("{ids}{tail}"))?.body;
+            let request = of(&format!("{ids}{tail}"))?;
+            assert_eq!(request.v, 2);
+            let body = request.body;
+            assert_eq!(body["way"], SET_ASIDE);
             let ov: Override = serde_json::from_value(body.clone())?;
             let named = Aside {
                 attempt: "n-1".into(),
@@ -312,12 +393,30 @@ mod tests {
                 receiver: "r-2".into(),
                 outcome,
             };
-            assert_eq!(Aside::of(&ov.item)?, Some(named));
+            assert_eq!(Aside::of(&ov.way, &ov.item)?, Some(named));
             assert_eq!(draft(&[], Some(&body))?.body, body);
         }
-        let plain: Override = serde_json::from_value(of("")?.body)?;
-        assert_eq!(Aside::of(&plain.item)?, None);
+        let plain = by("drop", "")?;
+        assert_eq!(plain.v, 1);
+        let ov: Override = serde_json::from_value(plain.body.clone())?;
+        assert_eq!(Aside::of(&ov.way, &ov.item)?, None);
+        for (name, word) in [
+            ("attempt", "n-1"),
+            ("was", "r-1"),
+            ("receiver", "r-2"),
+            ("outcome", "missed"),
+        ] {
+            let mut body = plain.body.clone();
+            body["item"][name] = json!(word);
+            for refused in [
+                by("drop", &format!("--{name} {word}")),
+                draft(&[], Some(&body)),
+            ] {
+                assert_eq!(refused.err().unwrap().to_string(), NOT_A_DROP, "{name}");
+            }
+        }
         for tail in [
+            "",
             "--attempt n-1",
             "--outcome missed",
             "--attempt n-1 --receiver r-2",
@@ -326,6 +425,44 @@ mod tests {
             "--attempt n-1 --was r-1 --receiver r-2 --outcome lost",
         ] {
             assert!(of(tail).is_err(), "{tail}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_command_of_a_set_aside_reproduces_the_contract() -> Result<()> {
+        for raw in [
+            include_str!("../../../contracts/lander/override.lander.v2.examples/ok/set-aside.json"),
+            include_str!(
+                "../../../contracts/lander/override.lander.v2.examples/ok/set-aside-landed.json"
+            ),
+            include_str!(
+                "../../../contracts/lander/override.lander.v2.examples/ok/set-aside-missed-same-receiver.json"
+            ),
+        ] {
+            let m: Value = serde_json::from_str(raw)?;
+            let (id, body) = (m["env"]["id"].as_str().unwrap(), &m["body"]);
+            let item = &body["item"];
+            let text = |name: &str| item[name].as_str().unwrap();
+            let mut words = args(&format!(
+                "set-aside {}#{} {} --at {} --ask-id {} --id {id}",
+                text("repo"),
+                item["pr"],
+                text("head"),
+                item["at"],
+                text("id")
+            ));
+            let named = ASIDE.map(|name| (name, &item[name]));
+            let said = ["reason", "thread"].map(|name| (name, &body[name]));
+            for (name, word) in named.into_iter().chain(said) {
+                if let Some(word) = word.as_str() {
+                    words.extend([format!("--{name}"), word.into()]);
+                }
+            }
+            let req = draft(&words, None)?;
+            assert_eq!(req.id.as_deref(), Some(id));
+            assert_eq!((req.kind.as_str(), req.v), ("req.lander.override", 2));
+            assert_eq!(&req.body, body);
         }
         Ok(())
     }
@@ -342,7 +479,7 @@ mod tests {
             "see /home/someone/key",
             "line\nbreak",
             " ",
-            "a".repeat(201).as_str(),
+            "a".repeat(LINE + 1).as_str(),
         ] {
             assert_eq!(refusal_reason(Some(reason)), "reason withheld", "{reason}");
         }
@@ -359,14 +496,15 @@ mod tests {
         let mut deliveries = h.requests("lander").await?;
         let first = draft(&args("skip event-1 --reason why"), None)?;
         let id = first.id.clone().unwrap();
-        let pending = send(&op, first);
+        let wait = chrono::Duration::minutes(5);
+        let pending = send(&op, first, wait);
         tokio::pin!(pending);
         let d = tokio::select! {
             result = &mut pending => panic!("ended before delivery {:?}", result.err()),
             next = deliveries.next() => next.unwrap()?,
         };
         assert_eq!(d.message.as_ref().unwrap().env.id, id);
-        clock.advance(chrono::Duration::minutes(5));
+        clock.advance(wait);
         d.ack().await?;
         let err = pending.await.err().unwrap();
         assert_eq!(err.downcast_ref::<WithValue>().unwrap().value["id"], id);
@@ -376,7 +514,7 @@ mod tests {
             "{message}"
         );
         let retry = draft(&args(&format!("skip event-1 --reason why --id {id}")), None)?;
-        let reply = send(&op, retry);
+        let reply = send(&op, retry, wait);
         tokio::pin!(reply);
         let again = tokio::select! {
             result = &mut reply => panic!("ended before retry {:?}", result.err()),

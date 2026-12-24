@@ -1,5 +1,6 @@
 // Who is signed in, in the page's header. The page is read without a sign-in.
 import { dropPageKey, keepTicket, withPageKey } from "./key.js";
+import { prove } from "./proof.js";
 
 let info = null;
 
@@ -18,6 +19,12 @@ export function onSession(act) {
   if (info) act();
 }
 
+const leavers = [];
+
+/** Call `act` when the user has signed out by the button, before the page is drawn without
+ *  them. A sign-in that ended by itself calls nothing. */
+export const onSignOut = (act) => leavers.push(act);
+
 /** Act for the signed-in user: post `said` as JSON, and give the JSON of the answer. A
  *  refusal is an Error with the console's words. */
 export async function send(path, said) {
@@ -33,6 +40,12 @@ export async function send(path, said) {
     if (e.status === 401 || e.status === 403) await ask().catch(() => {});
     throw e;
   }
+}
+
+/** Have the signed-in user touch the passkey anew. What a tap brings along as its proof. */
+export async function touch() {
+  const { started, publicKey } = await send("auth/passkey/touch/start", {});
+  return { started, credential: await prove(publicKey) };
 }
 
 async function post(path, { headers, body } = {}) {
@@ -76,6 +89,7 @@ function show() {
     who.append(button("Sign out", async () => {
       await post("auth/signout");
       dropPageKey();
+      for (const act of leavers) act();
       await ask();
     }));
   } else if (info?.sign_in) {

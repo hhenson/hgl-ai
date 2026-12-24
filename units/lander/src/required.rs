@@ -6,7 +6,7 @@ use crate::{
     git::GitWorkspace,
     journal::{GateUnit, platforms},
     landing::Staged,
-    plan::{self, KIT, REPOSITORY},
+    plan::{self, KIT, RELEASE, REPOSITORY},
     standing::{blocked, fails, on},
 };
 use anyhow::{Context, Result, ensure};
@@ -141,8 +141,24 @@ fn defaults(file: &Value, repo: &str) -> BTreeSet<String> {
     names.map(|name| platform(name).to_owned()).collect()
 }
 
-/// The `unit.toml` of each of these units, as it is. `None`: there is no such
-/// file. An error is git's alone, never one of what another lander let in.
+/// The file at this path of a commit, as it is. `None`: there is no such file.
+/// An error is git's alone, never one of what is in the tree.
+async fn blob(ws: &GitWorkspace, commit: &str, path: &str) -> Result<Option<Vec<u8>>> {
+    let args = ["ls-tree", "-z", "--full-tree", commit, "--", path];
+    let entry = ws.run_checked(&args, None, None).await?;
+    let mut fields = entry.split(['\t', ' ']);
+    let (kind, object) = (fields.nth(1), fields.next());
+    let Some(object) = object.filter(|_| kind == Some("blob")) else {
+        return Ok(None);
+    };
+    let args = ["cat-file", "blob", object];
+    let out = ws.run_raw(&args, None, None).await?;
+    ensure!(out.status.success(), "git cat-file failed");
+    Ok(Some(out.stdout))
+}
+
+/// The `unit.toml` of each of these units, as it is. An error is git's alone,
+/// never one of what another lander let in.
 async fn manifests(
     ws: &GitWorkspace,
     commit: &str,
@@ -150,21 +166,47 @@ async fn manifests(
 ) -> Result<Vec<Option<Vec<u8>>>> {
     let mut found = Vec::new();
     for unit in units {
-        let path = format!("units/{unit}/unit.toml");
-        let args = ["ls-tree", "-z", "--full-tree", commit, "--", &path];
-        let entry = ws.run_checked(&args, None, None).await?;
-        let mut fields = entry.split(['\t', ' ']);
-        let (kind, object) = (fields.nth(1), fields.next());
-        let Some(object) = object.filter(|_| kind == Some("blob")) else {
-            found.push(None);
-            continue;
-        };
-        let args = ["cat-file", "blob", object];
-        let out = ws.run_raw(&args, None, None).await?;
-        ensure!(out.status.success(), "git cat-file failed");
-        found.push(Some(out.stdout));
+        found.push(blob(ws, commit, &format!("units/{unit}/unit.toml")).await?);
     }
     Ok(found)
+}
+
+/// The release list, whose `[[release.platform]]` rows name the units that the
+/// builder packs into the release unit (`release_units` in
+/// units/builder/src/service.rs).
+const RELEASE_LIST: &str = "units/release/release.toml";
+
+/// The release unit has an ordinary gate only while its list packs no unit: the
+/// inputs of one that does are not planned yet (#4358).
+fn packs_nothing(list: Option<&[u8]>) -> Result<()> {
+    let Some(list) = list else {
+        return Err(fails(1, format!("{RELEASE_LIST} is missing")));
+    };
+    let unreadable = || fails(1, format!("{RELEASE_LIST} is not a readable release list"));
+    let list = std::str::from_utf8(list).ok();
+    let list: Value = list
+        .and_then(|text| toml::from_str(text).ok())
+        .ok_or_else(unreadable)?;
+    // A list that is absent has no rows. Another type is no list.
+    let rows = |of: &Value| match of {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(rows) => Ok(rows.clone()),
+        _ => Err(unreadable()),
+    };
+    // The builder needs this one.
+    let releases = list["release"].as_array().ok_or_else(unreadable)?;
+    for release in releases {
+        for platform in rows(&release["platform"])? {
+            if !rows(&platform["units"])?.is_empty() {
+                let why = format!(
+                    "no packed inputs for the release unit: {RELEASE_LIST} has a \
+                     [[release.platform]] row with units"
+                );
+                return Err(on(1, why));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The units that a merge by another lander touched and left in the tree, each
@@ -262,6 +304,10 @@ impl Source<'_> {
                 covers(&row, needed(&platforms).iter().map(String::as_str))?;
                 targets.push(row);
             }
+        }
+        if targets.iter().any(|target| target.unit == RELEASE) {
+            let list = blob(self.ws, &self.staged.merge, RELEASE_LIST).await?;
+            packs_nothing(list.as_deref())?;
         }
         Ok(targets)
     }
@@ -385,9 +431,6 @@ impl Source<'_> {
             return Err(blocked(why));
         }
         whole(&there, rows)?;
-        if there.contains_key("release") {
-            return Err(on(1, "no packed inputs for the release unit"));
-        }
         let units: Vec<String> = there.into_keys().collect();
         let main = &self.staged.main;
         let files: Vec<_> = units
@@ -521,6 +564,38 @@ mod tests {
             Some("name='tree'\nplatforms=[]\n"),
         ] {
             assert!(manifest("tree", text).is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_list_without_packed_units_gives_the_release_unit_a_gate() {
+        let first = "[[release]]\nrepo='a'\n[[release]]\nrepo='b'\n[[release.platform]]\n";
+        let row = |units: &str| format!("{first}{units}\n");
+        for list in [
+            "release=[]\n".to_owned(),
+            "[[release]]\nrepo='a'\nproof=[{platform='macos-arm64'}]\n".into(),
+            row("name='linux-x86_64'"),
+            row("units=[]"),
+        ] {
+            packs_nothing(Some(list.as_bytes())).unwrap();
+        }
+        let packed = "no packed inputs for the release unit";
+        let unreadable = "release.toml is not a readable release list";
+        let text = |text: &str| Some(text.as_bytes().to_vec());
+        for (list, why) in [
+            (None, "release.toml is missing"),
+            (text(&row("units=['tree']")), packed),
+            (text(&row("units='tree'")), unreadable),
+            (text("[[release]]\nplatform='linux-x86_64'\n"), unreadable),
+            (text("release="), unreadable),
+            (text("release='a'\n"), unreadable),
+            (text("[[sync]]\nrepo='c'\n"), unreadable),
+            (Some(b"release=[] # \xff\n".to_vec()), unreadable),
+        ] {
+            let e = packs_nothing(list.as_deref()).unwrap_err();
+            assert!(e.to_string().contains(why), "{e}");
+            // As before, the ask waits.
+            assert!(!ends_ask(&e), "{why}");
         }
     }
 

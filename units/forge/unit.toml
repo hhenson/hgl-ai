@@ -7,6 +7,7 @@ provides = [
   "doc.forge.risk.v1", "req.forge.refresh-risk.v1",
   "doc.forge.owner-review.v1", "req.forge.refresh-owner-review.v1",
   "req.forge.find.v1", "forge-find-result.v1",
+  "req.forge.read.v1", "forge-read-result.v1",
   "req.forge.write.v1", "req.forge.write.v2", "forge-write-result.v1",
   "receiver-answer.v1", "receiver-refusal.v1"
 ]
@@ -16,4 +17,4 @@ consumes = [
   "receiver-question.v1",
   "evt.owner.decided.v1", "evt.owner.answer.v1", "doc.owner.thread.v1", "doc.rules.v2"
 ]
-commands = ["issues"]
+commands = ["forge", "issues"]

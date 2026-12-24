@@ -1,21 +1,38 @@
-//! The owner's answer to a question, the one thing that this page sends: `req.owner.answer`
-//! to unit owner, which checks and records it. After v2's `crates/console/src/threads.rs`.
+//! The owner's answer to a question: `req.owner.answer` to unit owner, which checks and records
+//! it. The tap on a proposal ([`crate::tap`]) and the change of a way of working
+//! ([`crate::ways`]) go the same way. After v2's `crates/console/src/threads.rs`.
 
 use std::sync::Arc;
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use hgl_ai_kit::{HubError, hub::Answer as Heard, hub::Draft};
+use hgl_ai_kit::{
+    HubError,
+    hub::{Answer as Heard, Draft, nats::MAX_MESSAGE_BYTES},
+    way::{Reply, State as Became},
+};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::{redact::single_line, schema, signin, web::App};
+use crate::{
+    redact::single_line,
+    schema,
+    signin::{self, Session},
+    web::App,
+};
 
-const REQUEST: &str = "req.owner.answer";
+pub(crate) const REQUEST: &str = "req.owner.answer";
+
+/// Room in the hub's largest message for the envelope around the answer, which has no text
+/// of the owner's.
+pub(crate) const ENVELOPE_BYTES: usize = 4 << 10;
+
+const TOO_LONG: &str = "It was not sent: your answer is longer than the hub takes. Shorten it.";
+const NO_ANSWER: &str = "It was not sent: this is not an answer";
 
 /// What the page sends.
 #[derive(Deserialize)]
@@ -36,22 +53,22 @@ pub async fn answer(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(said): Json<Answer>,
+    said: Result<Json<Answer>, JsonRejection>,
 ) -> Response {
-    let fail = |status: StatusCode, why: &str| {
-        (status, Json(json!({ "error": single_line(why, 500) }))).into_response()
+    let fail = |status, why: &str| Told::of(status, why).into_response();
+    let by = match By::of(&app, &headers) {
+        Ok(by) => by,
+        Err(told) => return told.into_response(),
     };
-    let session = match signin::poster(&app, &headers) {
-        Ok(session) => session,
-        Err(refused) => return refused.into_response(),
-    };
-    // The record is read without a sign-in, so it never gets the email.
-    let Some(handle) = app.auth.handle_of(&session.user) else {
-        let why = "you have no handle to answer under: set one in [console.sign_in] users";
-        return fail(StatusCode::FORBIDDEN, why);
+    let said = match said {
+        Ok(Json(said)) => said,
+        Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return fail(StatusCode::PAYLOAD_TOO_LARGE, TOO_LONG);
+        }
+        Err(e) => return fail(e.status(), NO_ANSWER),
     };
     let mut body = json!({
-        "type": "answer", "id": id, "choice": said.choice, "user": handle, "handle": handle,
+        "type": "answer", "id": id, "choice": said.choice, "user": by.user, "handle": by.handle,
     });
     for (field, text) in [
         ("option", said.option),
@@ -63,32 +80,144 @@ pub async fn answer(
         }
     }
     if !schema::accepts("req.owner.answer.v1", &body) {
-        return fail(StatusCode::BAD_REQUEST, "this is not an answer");
+        return fail(StatusCode::BAD_REQUEST, NO_ANSWER);
     }
-    let wait = app.live.now().tuning.answer();
-    let until = app.hub.clock().now() + wait;
-    match app.hub.request(Draft::new(REQUEST, body), until).await {
-        Ok(Heard::Reply(reply)) if reply.body["state"] == "refused" => {
-            let why = reply.body["reason"].as_str().unwrap_or("no reason given");
-            fail(StatusCode::CONFLICT, &format!("It was refused: {why}"))
-        }
-        Ok(Heard::Reply(_)) => {
-            tracing::info!(thread = id, by = handle, "an answer is recorded");
+    // Looked at here, since an error of the hub does not say whether the answer was sent.
+    if body.to_string().len() + ENVELOPE_BYTES > MAX_MESSAGE_BYTES {
+        return fail(StatusCode::PAYLOAD_TOO_LARGE, TOO_LONG);
+    }
+    let words = Words {
+        it: "your answer",
+        again: "If this card stays open, send it again.",
+        ..RECORDED
+    };
+    match ask(&app, Draft::new(REQUEST, body), &words).await {
+        Ok(()) => {
+            tracing::info!(thread = id, by = by.handle, "an answer is recorded");
             Json(json!({})).into_response()
         }
-        // It is refused as late if unit owner takes it only now.
-        Ok(Heard::NoAnswer { .. }) => fail(
-            StatusCode::GATEWAY_TIMEOUT,
-            "Unit owner did not reply, so it is not known whether your answer was recorded. \
-             If this card stays open, send it again.",
-        ),
-        Err(e @ HubError::Denied { .. }) => fail(
-            StatusCode::BAD_GATEWAY,
-            &format!("It was not sent: the console may not send answers yet. {e}"),
-        ),
-        Err(e) => fail(
-            StatusCode::SERVICE_UNAVAILABLE,
-            &format!("It is not known whether your answer was recorded: {e}"),
-        ),
+        Err(told) => told.into_response(),
     }
+}
+
+/// What the page is told where something was not done, or nobody knows it.
+pub(crate) struct Told(pub StatusCode, pub String);
+
+impl Told {
+    /// `why` can have what another program said.
+    pub fn of(status: StatusCode, why: &str) -> Self {
+        Self(status, single_line(why, 300))
+    }
+}
+
+impl IntoResponse for Told {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+/// Who is at the page, as unit owner's record names them.
+pub(crate) struct By {
+    pub session: Session,
+    pub user: String,
+    pub handle: String,
+}
+
+impl By {
+    /// The user behind a request that speaks for the owner.
+    pub fn of(app: &App, headers: &HeaderMap) -> Result<Self, Told> {
+        let session = signin::poster(app, headers)
+            .map_err(|signin::Refused(status, why)| Told(status, why.into()))?;
+        // The record is read without a sign-in, so it never gets the email.
+        let handle = app.auth.handle_of(&session.user).ok_or_else(|| {
+            let why = "you have no handle to answer under: set one in [console.sign_in] users";
+            Told(StatusCode::FORBIDDEN, why.into())
+        })?;
+        // The host file can give the handle to another user later, but not this id.
+        let user = app.auth.id_of(&session.user).ok_or_else(|| {
+            let why = "It was not sent: the console cannot read who you are. Try again.";
+            Told(StatusCode::SERVICE_UNAVAILABLE, why.into())
+        })?;
+        Ok(Self {
+            session,
+            user,
+            handle,
+        })
+    }
+}
+
+/// How the page is told of what it sent.
+pub(crate) struct Words {
+    /// `your answer`.
+    pub it: &'static str,
+    /// What to do where nobody knows whether it was recorded.
+    pub again: &'static str,
+    /// `answers`: what the console may not send.
+    pub them: &'static str,
+    /// What unit owner did with it, once it has said `done`.
+    pub done: &'static str,
+    /// How a refusal begins.
+    pub refused: &'static str,
+}
+
+/// The words for what unit owner only records.
+pub(crate) const RECORDED: Words = Words {
+    it: "",
+    again: "",
+    them: "answers",
+    done: "recorded",
+    refused: "It was refused",
+};
+
+/// Ask unit owner. `Ok`: it has said `done`.
+pub(crate) async fn ask(app: &App, draft: Draft, words: &Words) -> Result<(), Told> {
+    let Words {
+        it,
+        again,
+        them,
+        done,
+        refused,
+    } = words;
+    let until = app.hub.clock().now() + app.live.now().tuning.answer();
+    let (status, why) = match app.hub.request(draft, until).await {
+        Ok(Heard::Reply(reply)) => match Reply::of(&reply.body) {
+            None => (
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "The reply of unit owner cannot be read, so it is not known whether {it} \
+                     was {done}. {again}"
+                ),
+            ),
+            Some((_, reply)) => match reply.state {
+                Became::Done => return Ok(()),
+                Became::Accepted => (
+                    StatusCode::ACCEPTED,
+                    format!(
+                        "Unit owner has {it}, but has not {done} it yet and can still refuse \
+                         it. {again}"
+                    ),
+                ),
+                Became::Refused => {
+                    let why = reply.with_reason().reason.unwrap_or_default();
+                    (StatusCode::CONFLICT, format!("{refused}: {why}"))
+                }
+            },
+        },
+        // It is refused as late if unit owner takes it only now.
+        Ok(Heard::NoAnswer { .. }) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            format!(
+                "Unit owner did not reply, so it is not known whether {it} was {done}. {again}"
+            ),
+        ),
+        Err(e @ HubError::Denied { .. }) => (
+            StatusCode::BAD_GATEWAY,
+            format!("It was not sent: the console may not send {them} yet. {e}"),
+        ),
+        Err(e) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("It is not known whether {it} was {done}: {e}"),
+        ),
+    };
+    Err(Told::of(status, &why))
 }

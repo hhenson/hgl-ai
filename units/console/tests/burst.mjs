@@ -47,7 +47,7 @@ export const whole = (tuning = {}) => ({
     ...["host-a", "host-b"].map((host, i) => load(host, 30 + 30 * i)),
   ),
   all: true,
-  status: { lost: null, sources: SOURCES, refused: [], landed_hours: 168, beat_seconds: 300, draw_ms: 1000, glide_ms: 300, ...tuning },
+  status: { lost: null, sources: SOURCES, refused: [], landed_hours: 168, beat_seconds: 300, draw_ms: 1000, glide_ms: 300, weekday_days: 6, ...tuning },
 });
 
 /** An open question to the owner. One about a task that waits for a person comes first. */
@@ -55,6 +55,21 @@ export const question = (id, minutes, issue) => ({
   [`doc.owner.thread.${id}`]: {
     id, kind: "question", state: "open", title: id, question: `What about ${id}?`, seat: "operator", created_at: stamp(minutes), updated_at: stamp(minutes),
     options: [{ label: "a", line: "The one" }, { label: "b", line: "The other" }], suggested: "a", ...(issue && { issue: `demo#${issue}` }),
+  },
+});
+
+/** The rules with these ways of working, by their ids. */
+export const ways = (lines) => ({ "doc.rules.rules": { ways: lines } });
+
+/** A conversation with one proposal of the deputy, to change a rule. */
+export const proposal = (id, minutes, more = {}) => ({
+  [`doc.owner.thread.${id}`]: {
+    id, kind: "conversation", state: "open", title: id, seat: "deputy", created_at: stamp(minutes), updated_at: stamp(minutes),
+    proposals: [{
+      id: "p1", at: stamp(minutes), act: "rule", note: "n1", sentence: "Work on eight tasks at once.", state: "waiting",
+      request: { kind: "req.rules.set", body: { key: "tasks_in_hand", value: 8 } },
+      shows: { key: "tasks_in_hand", now: 6, then: 8 }, ...more,
+    }],
   },
 });
 

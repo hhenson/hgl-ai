@@ -52,7 +52,9 @@ pub fn keep_secret(home: &Path, path: &Path, secret: &str, replace: bool) -> Res
 pub fn secret(home: &Path, path: &Path) -> Result<String> {
     ensure!(path.starts_with(home), "a secret belongs under this home");
     let managed = Managed::new(home, unsafe { libc::geteuid() });
-    managed.read(path)?.context("the secret file is gone")
+    let text = managed.read(path);
+    let text = text.map_err(|e| anyhow::anyhow!("{}: {e:#}", path.display()))?;
+    text.with_context(|| format!("{} is gone", path.display()))
 }
 
 #[derive(Deserialize)]
@@ -327,6 +329,14 @@ impl Settings {
         Ok(owners)
     }
 
+    /// The program of the command `name`, if stage put it here.
+    pub fn staged_command(&self, host: &Host, name: &str) -> Option<PathBuf> {
+        let unit = host.commands().join("units").join(name);
+        let path = unit.join(format!("bin/hgl-ai-{name}"));
+        let key = path.strip_prefix(&host.home).ok()?.to_str()?;
+        self.files.contains_key(key).then_some(path)
+    }
+
     pub fn skill_paths(&self, home: &Path) -> Vec<String> {
         self.files
             .keys()
@@ -518,12 +528,12 @@ fn unit_manifest(text: &str) -> Result<UnitToml> {
         .map_err(|_| anyhow::anyhow!("invalid manifest"))
 }
 
-/// The manifest beside the program that `install console` is given.
-pub fn console_manifest(text: &str) -> Result<()> {
+/// The manifest beside the program that `install console` or `install release` is given.
+pub fn own_manifest(name: &str, text: &str) -> Result<()> {
     let unit = unit_manifest(text)?;
     ensure!(
-        unit.name == crate::console::NAME && unit.platforms.iter().any(|p| p == platform()),
-        "program.manifest is not the console's for this host"
+        unit.name == name && unit.platforms.iter().any(|p| p == platform()),
+        "program.manifest is not the one of {name} for this host"
     );
     Ok(())
 }
@@ -893,6 +903,7 @@ impl Host {
                 None => users.push(self.credential(&role, &id)?),
             }
         }
+        apart.extend(crate::hub::never_here(layout, &self.home)?);
         let keys = crate::hub::Keys {
             admin,
             users,
@@ -1093,6 +1104,7 @@ impl Host {
         if self.role == Role::Hub {
             bundle.operator(self, &s.endpoint)?;
         }
+        let mut alone = vec![];
         for (role, input) in &s.program {
             bundle.replacing(input.replace);
             let manifest = fs::read_to_string(&input.manifest)?;
@@ -1148,6 +1160,21 @@ impl Host {
                 )?;
             }
             crate::components::admit(&mut settings, name, &input.includes)?;
+            // Its service and keys stay in a login of its own. Here is the command alone,
+            // for the operator (hgl-ai#4444).
+            let command_alone = service && crate::hub::NEVER_HERE.contains(&name);
+            let service = service && !command_alone;
+            if command_alone {
+                ensure!(
+                    input.settings.is_empty(),
+                    "stage takes the command {name} alone, without settings. Those of its service go with install {name} FILE"
+                );
+                ensure!(
+                    unit.commands.iter().any(|c| c == name),
+                    "missing command group"
+                );
+                alone.push(name.to_owned());
+            }
             if service {
                 ensure!(
                     crate::hub::APPLICATIONS.contains(&name),
@@ -1245,7 +1272,7 @@ impl Host {
                 settings.program.insert(name.into(), sha);
                 continue;
             }
-            if service {
+            if service || command_alone {
                 continue;
             }
             if name == "cli" {
@@ -1338,6 +1365,9 @@ impl Host {
             report!(
                 "{app}: settings replaced. Those that it reads only at its start need a restart"
             );
+        }
+        for name in alone {
+            report!("{name}: the command alone is staged. Its service is install {name} FILE");
         }
         report!("staged reviewed inputs, activation remains separate");
         Ok(())
@@ -1474,7 +1504,7 @@ mod tests {
 
     #[test]
     fn a_secret_is_replaced_only_when_told_so() {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
         let dir = hgl_ai_kit::testing::hub_process::OwnedDir::new("secret").unwrap();
         let home = dir.path().canonicalize().unwrap().join("svc");
         std::fs::DirBuilder::new()
@@ -1490,6 +1520,16 @@ mod tests {
         keep_secret(&home, &path, "new\n", true).unwrap();
         assert_eq!(secret(&home, &path).unwrap(), "new\n");
         assert_eq!(path.metadata().unwrap().mode() & 0o7777, 0o600);
+        // One that was put there by hand is named, with what is wrong.
+        let mode = |mode| std::fs::set_permissions(&path, PermissionsExt::from_mode(mode)).unwrap();
+        mode(0o644);
+        let why = secret(&home, &path).unwrap_err().to_string();
+        let at = path.display();
+        assert_eq!(
+            why,
+            format!("{at}: unsafe managed file: its mode is 0644, not 0600")
+        );
+        mode(0o600);
         // A run that was stopped can have removed it.
         std::fs::remove_file(&path).unwrap();
         keep_secret(&home, &path, "again\n", true).unwrap();

@@ -6,6 +6,7 @@ mod activity;
 mod bindings;
 mod bound;
 mod chores;
+mod command;
 mod completion;
 mod dispatch;
 mod dispatch_hold;
@@ -16,6 +17,7 @@ mod load;
 mod lock;
 mod note_send;
 mod outage;
+mod passed;
 mod prepared;
 mod program;
 mod recovery;
@@ -29,6 +31,7 @@ mod service;
 mod topics;
 mod tuning;
 mod unreported;
+mod ways;
 mod work;
 
 pub use accounts::own_user;
@@ -55,6 +58,7 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 pub use tuning::Tuning;
+pub use ways::PlayedTree;
 
 const RULES: &str = "doc.rules.rules";
 
@@ -93,6 +97,9 @@ pub struct Options {
     /// program. No host file can set it.
     #[serde(skip)]
     pub played: Option<Played>,
+    /// For tests: answers in place of `hgl-ai tree`. No host file can set it.
+    #[serde(skip)]
+    pub played_tree: Option<PlayedTree>,
 }
 
 /// The exit code and the result of an adaptor's `describe` or `usage`, given
@@ -381,6 +388,7 @@ struct SeatRt {
     replays: requests::Replays,
     owed: held::Owed,
     pending: VecDeque<Delivery>,
+    known: passed::Known,
     running: Option<RunningTurn>,
     retiring: bool,
 }
@@ -419,6 +427,7 @@ pub struct Bridge {
     turns: Turns,
     drain: service::Drain,
     shown: tuning::Shown,
+    waiting: passed::Waiting,
     accounts: accounts::Accounts,
 }
 
@@ -487,7 +496,7 @@ impl Bridge {
         };
         let mut late = tokio::select! {
             biased;
-            Some(done) = stops.recv() => return stopped(done).await,
+            Some(done) = stops.recv() => return self.stopped(&mut requests, done).await,
             late = start => late?,
         };
         let mut beat = clock.now() + chrono::Duration::seconds(30);
@@ -506,7 +515,7 @@ impl Bridge {
                     // A stop: what this bridge holds goes back to the hub.
                     Some(done) = stops.recv() => {
                         self.give_back().await;
-                        stopped(done).await?;
+                        self.stopped(&mut requests, done).await?;
                     }
                     () = clock.until(beat) => {
                         beat = clock.now() + chrono::Duration::seconds(30);
@@ -530,10 +539,12 @@ impl Bridge {
                             self.take_seats(waiting).await?;
                         }
                         self.recover_retired().await?;
+                        self.list_waiting();
                     }
                     next = rules.next() => {
                         self.reload(next.context("rules watch ended")??).await?;
                         self.recover_retired().await?;
+                        self.list_waiting();
                     }
                     Some(completed) = self.turns.join_next(), if !self.turns.is_empty() => {
                         let (name, out) = completed?;
@@ -605,14 +616,23 @@ impl Bridge {
     }
 }
 
-/// Say that the loop has done what a stop asks of it, and wait for the service
-/// to end its task: an end of the loop itself is the service's failure.
-async fn stopped(done: oneshot::Sender<()>) -> Result<()> {
-    let _ = done.send(());
-    std::future::pending().await
-}
-
 impl Bridge {
+    /// Say that the loop has done what a stop asks of it, and wait for the service
+    /// to end its task: an end of the loop itself is the service's failure. The
+    /// service waits for each request that it is at, so none may wait for this loop
+    /// any more: without its reply it is answered by what the hub shows.
+    async fn stopped(
+        &mut self,
+        requests: &mut mpsc::Receiver<RunRequest>,
+        done: oneshot::Sender<()>,
+    ) -> Result<()> {
+        requests.close();
+        while requests.recv().await.is_some() {}
+        self.binds.clear();
+        let _ = done.send(());
+        std::future::pending().await
+    }
+
     /// Bound what the queued notes hold in memory.
     fn trim(&mut self) {
         let window = self.state.tuning.held_notes;

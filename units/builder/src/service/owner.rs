@@ -9,7 +9,7 @@ pub(crate) fn waits_doc(host: &str) -> String {
     format!("doc.builder.waits.{host}")
 }
 
-pub(super) async fn replace(h: &dyn Hub, name: &str, v: Value) -> Result<u64> {
+pub(crate) async fn replace(h: &dyn Hub, name: &str, v: Value) -> Result<u64> {
     loop {
         let wrote = match h.doc_get(name).await? {
             Some(d) => h.doc_update(name, v.clone(), d.revision).await,
@@ -421,7 +421,11 @@ impl Worker {
                 .map_err(|e| anyhow::anyhow!("cannot take over: {e:?}"))
         })
         .await??;
-        self.lane.reclaim_shells(None)?;
+        // Tried again with the kept checkouts. One that cannot be freed must not keep the
+        // builder from starting.
+        if let Err(error) = self.lane.reclaim_shells(None) {
+            tracing::warn!(%error, "cannot free the checkout of a shell yet");
+        }
         let mut ownership = h.doc_watch(&owner).await?;
         ensure!(
             h.doc_get(&owner)

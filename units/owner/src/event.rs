@@ -5,11 +5,13 @@
 //! reverse.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
+use crate::ask;
 use crate::model::{
-    Answer, Choice, Decision, DecisionRef, Fate, Message, OPERATOR, OWNER, Priority, QOption,
-    Speaker, Thread, ThreadKind, ThreadState, Via, check_id, clipped, day_title, decision_id,
-    decision_line, issue_ref, quote_date, valid_label,
+    Act, Answer, Choice, Decision, DecisionRef, Fate, Link, Message, OPERATOR, OWNER, Priority,
+    QOption, Speaker, Thread, ThreadKind, ThreadState, Via, check_id, clipped, day_title,
+    decision_id, decision_line, issue_ref, quote_date, valid_label,
 };
 
 /// Characters of a title at most, as `evt.roles.question.v1` has it.
@@ -66,7 +68,7 @@ fn check_title(title: &str) -> Result<(), String> {
 }
 
 /// The words of one message. An agent's: `ask`, `message`, `withdraw`. The owner's:
-/// `answer`, `owner_message`, `start`, `close`, `decide`, `correct`, `strike`. The operator's way
+/// `answer`, `owner_message`, `start`, `close`, `accept`, `decline`, `act`, `decide`, `correct`, `strike`. The operator's way
 /// out: `Closed`. `record` has the words of either.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -77,6 +79,19 @@ pub enum Body {
         /// It says what came of the owner's answer.
         #[serde(default)]
         outcome: bool,
+        /// The records that it rests on, or what stands in their place.
+        #[serde(default)]
+        links: Vec<Link>,
+        #[serde(default)]
+        unknown: bool,
+        #[serde(default)]
+        asks_back: bool,
+        /// The owner gets no word of it outside the thread.
+        #[serde(default)]
+        thread_only: bool,
+        /// Never read from a body: the envelope says which model said it.
+        #[serde(skip)]
+        model: Option<String>,
     },
     Withdraw {
         #[serde(default)]
@@ -93,6 +108,9 @@ pub enum Body {
     },
     OwnerMessage {
         body: String,
+        /// The model for this message alone.
+        #[serde(default)]
+        model: Option<String>,
     },
     Start {
         /// The seat to talk to, which the unit takes from the rules.
@@ -102,8 +120,29 @@ pub enum Body {
         #[serde(default)]
         issue: Option<String>,
         body: String,
+        /// The model for the thread.
+        #[serde(default)]
+        model: Option<String>,
     },
     Close,
+    /// The owner's tap on a proposal ([`crate::gate`]): no message of the thread.
+    Accept {
+        proposal: String,
+        /// A rule's: the value that the card had, null too.
+        #[serde(default, deserialize_with = "present")]
+        shown: Option<serde_json::Value>,
+        /// When the passkey was touched anew for this tap.
+        #[serde(default)]
+        touched_at: Option<String>,
+    },
+    Decline {
+        proposal: String,
+    },
+    /// A plain button of a page, which counts as the tap: no message of the thread either.
+    Act {
+        act: Act,
+        request: Value,
+    },
     /// A decision of the owner in one line.
     Decide {
         line: String,
@@ -143,6 +182,11 @@ pub enum Body {
     },
 }
 
+/// A field that is there, also where it is null.
+fn present<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(de).map(Some)
+}
+
 /// Whose words a message carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
@@ -157,6 +201,14 @@ impl Body {
         match self {
             Body::Answer { .. } | Body::Decide { .. } => Some(decision_id(id)),
             Body::Correct { decision, .. } | Body::Strike { decision } => Some(decision.clone()),
+            _ => None,
+        }
+    }
+
+    /// The model that the owner chose with these words.
+    pub fn model(&self) -> Option<&str> {
+        match self {
+            Body::OwnerMessage { model, .. } | Body::Start { model, .. } => model.as_deref(),
             _ => None,
         }
     }
@@ -196,6 +248,10 @@ pub struct Signed {
     /// Never read from a body: the hub's sender says it.
     #[serde(skip)]
     pub via: Option<Via>,
+    /// The page's session, which a passkey opened. Never read with the rest of a body: the
+    /// unit takes it from the page alone.
+    #[serde(skip)]
+    pub session: Option<String>,
 }
 
 impl Signed {
@@ -340,6 +396,7 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
             links: Vec::new(),
             unknown: false,
             asks_back: false,
+            thread_only: false,
             model: None,
             left_out: false,
         }
@@ -372,6 +429,7 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
         day: None,
         decisions: Vec::new(),
         changes: Vec::new(),
+        proposals: Vec::new(),
         seq: ev.seq.unwrap_or(0),
         older: 0,
         cut: false,
@@ -397,7 +455,11 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
             }
             (
                 Body::Start {
-                    title, issue, body, ..
+                    title,
+                    issue,
+                    body,
+                    model,
+                    ..
                 },
                 _,
             ) => {
@@ -410,8 +472,14 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
                 }
                 Ok(Thread {
                     messages: vec![message(body.clone())],
+                    model: model.clone(),
                     ..opened(ThreadKind::Conversation, seat, title, issue)
                 })
+            }
+            (Body::Act { act, request }, _) => {
+                let said = ask::sentence(*act, request);
+                let title: String = said.chars().take(TITLE_MAX).collect();
+                Ok(opened(ThreadKind::Conversation, seat, &title, &None))
             }
             (Body::Record { day, .. }, _) => {
                 let title = day_title(day).ok_or_else(|| refuse(format!("no day {day:?}")))?;
@@ -440,12 +508,25 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
         Body::Ask(_) | Body::Start { .. } => {
             return Err(refuse(format!("thread {} exists", ev.thread)));
         }
-        Body::Message { text, outcome } => {
+        Body::Message {
+            text,
+            outcome,
+            links,
+            unknown,
+            asks_back,
+            thread_only,
+            model,
+        } => {
             if text.trim().is_empty() {
                 return Err(refuse("an empty message"));
             }
             t.messages.push(Message {
                 outcome: *outcome && t.owner_spoke(),
+                links: links.clone(),
+                unknown: *unknown,
+                asks_back: *asks_back,
+                thread_only: *thread_only,
+                model: model.clone(),
                 ..message(text.clone())
             });
         }
@@ -531,7 +612,7 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
             t.answer = Some(a);
             t.messages.push(message(format!("Answer: {said}")));
         }
-        Body::OwnerMessage { body } => {
+        Body::OwnerMessage { body, .. } => {
             // Its seat is the operator's, which no bridge serves: a note would wait for ever.
             if let Some(day) = &t.day {
                 return Err(refuse(format!(
@@ -550,7 +631,11 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
                 return Err(refuse("only an open conversation is closed"));
             }
             t.state = ThreadState::Closed;
+            t.close_proposals(&ev.at);
             t.messages.push(message("closed".into()));
+        }
+        Body::Accept { .. } | Body::Decline { .. } | Body::Act { .. } => {
+            return Err(refuse("a tap is no message of the thread"));
         }
         Body::Decide {
             line,
@@ -625,6 +710,7 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
                 return Err(refuse(format!("{} is not open: it is {}", t.id, t.state)));
             }
             t.state = ThreadState::Closed;
+            t.close_proposals(&ev.at);
             t.messages
                 .push(message(format!("closed by the operator: {reason}")));
         }
@@ -662,8 +748,8 @@ pub fn note_text(
     );
     match body {
         Body::Answer { .. } => Some(format!(
-            "[owner] Answer from {from}: {} {} ({}): {}\n\nQuestion: {}\n\nPost the ruling once \
-             on the owning issue. {cite}\n\nWhen you have acted on it, say what changed with \
+            "[owner] Answer from {from}: {} {} ({}): {}\n\nQuestion: {}\n\nThe answer is recorded \
+             on its issue without you. When you have acted on it, say what changed with \
              `hgl-ai ask reply {} --outcome --body-file FILE`.",
             t.id,
             t.title,
@@ -672,7 +758,7 @@ pub fn note_text(
             clipped(t.question.trim(), quote),
             t.id,
         )),
-        Body::OwnerMessage { body } => Some(format!(
+        Body::OwnerMessage { body, .. } => Some(format!(
             "[owner] Message from {from} in {} {}:\n\n{}\n\nReply with `hgl-ai ask reply {}`. \
              {cite}",
             t.id,
@@ -690,6 +776,26 @@ pub fn note_text(
         )),
         _ => None,
     }
+}
+
+/// The text of the note that passes the owner's message `m` of `t` on to another seat. The
+/// deputy's `sentence` stands apart from it and says whose it is.
+pub fn passed_text(t: &Thread, m: &Message, sentence: &str) -> String {
+    let relayed = if m.relayed {
+        ", relayed by the operator"
+    } else {
+        ""
+    };
+    format!(
+        "[owner] Message from {}{relayed} in {} {}, passed on to you:\n\n{}\n\n---\nWhy it comes to \
+         you, in the words of the deputy, not the owner's: {sentence}\n\nAnswer in the thread with \
+         `hgl-ai ask reply {}`.",
+        m.author(),
+        t.id,
+        t.title,
+        m.body.trim_end(),
+        t.id,
+    )
 }
 
 #[cfg(test)]
@@ -741,6 +847,7 @@ mod tests {
             handle: Some("HPH".into()),
             relayed: false,
             via: None,
+            session: None,
         }
     }
 
@@ -770,6 +877,7 @@ mod tests {
             title: "Release timing".into(),
             issue: None,
             body: "Can we tag this week?".into(),
+            model: None,
         }
     }
 
@@ -803,7 +911,8 @@ mod tests {
             ),
             "{n}"
         );
-        assert!(n.contains("`HPH, 2026-11-27: \"...\"`"), "{n}");
+        // The forge adaptor records it on its issue, so the seat is not asked to.
+        assert!(!n.contains("owning issue"), "{n}");
         assert_eq!(t2.messages.last().unwrap().signature(), "HPH, 27 Nov 11:00");
 
         // A second answer is refused, and the record has the first.
@@ -823,6 +932,11 @@ mod tests {
         let text = || Body::Message {
             text: "hi".into(),
             outcome: false,
+            links: vec![],
+            unknown: false,
+            asks_back: false,
+            thread_only: false,
+            model: None,
         };
         assert!(fold(Some(&t), &owner(ID, "r-1", text()), "").is_err());
         let closed = || Body::Closed { reason: "r".into() };
@@ -869,6 +983,11 @@ mod tests {
             Body::Message {
                 text: "Thursday, after #980 lands.".into(),
                 outcome: false,
+                links: vec![],
+                unknown: false,
+                asks_back: false,
+                thread_only: false,
+                model: None,
             },
         );
         reply.thread = C.into();
@@ -876,6 +995,7 @@ mod tests {
         assert_eq!((t.messages.len(), t.seq), (2, 6));
         let good = Body::OwnerMessage {
             body: "Good.".into(),
+            model: None,
         };
         let more = owner(C, "r-2", good);
         let t = fold(Some(&t), &more, "").unwrap();
@@ -947,6 +1067,11 @@ mod tests {
             let body = Body::Message {
                 text,
                 outcome: false,
+                links: vec![],
+                unknown: false,
+                asks_back: false,
+                thread_only: false,
+                model: None,
             };
             let ev = agent(&format!("m-{i}"), 2 + i, body);
             fold(Some(t), &ev, "").unwrap()

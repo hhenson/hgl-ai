@@ -38,7 +38,13 @@ impl Job {
         if cfg.role == "controller" {
             request["rules"] = json!({"revision":revision,"text":cfg.text});
         }
-        Self { id, turn, request }
+        Self {
+            id,
+            turn,
+            request,
+            delivered: false,
+            ready: false,
+        }
     }
 
     pub async fn publish(&self, bus: &Bus) -> Result<()> {
@@ -88,6 +94,50 @@ pub(super) async fn dropped(bus: &Bus, name: &str, msg: &Message) -> Result<()> 
         Sha256::digest(format!("{name}\0{}", msg.env.id))
     );
     bus.publish_once("evt.bridge.note", 1, &id, &body).await
+}
+
+/// State the drop of the note `id` by the override `request`. `msg` is the note
+/// where the hub still holds it.
+pub(super) async fn given_up(
+    bus: &Bus,
+    (id, msg): (&str, Option<&Message>),
+    seat: &Value,
+    request: &str,
+    reason: &str,
+) -> Result<()> {
+    let mut body = match msg {
+        Some(msg) => notice(seat, msg),
+        None => {
+            let mut body = json!({"note":id,"seat":seat});
+            let task = seat::task(&serde_json::from_value(seat.clone())?);
+            if !task.is_null() {
+                body["task"] = task;
+            }
+            body
+        }
+    };
+    body["state"] = json!("ended");
+    body["end"] = json!("drop");
+    body["reason"] = json!(reason);
+    let event = format!("drop-{:x}", Sha256::digest(request));
+    bus.publish_once("evt.bridge.note", 1, &event, &body).await
+}
+
+/// State that the override `request` moved a note: its wait at the seat `from`
+/// is over.
+pub(super) async fn moved(
+    bus: &Bus,
+    request: &str,
+    msg: &Message,
+    from: &Value,
+    to: &Value,
+) -> Result<()> {
+    let mut body = notice(from, msg);
+    body["state"] = json!("ended");
+    body["end"] = json!("move");
+    body["moved_to"] = to.clone();
+    let event = format!("move-{:x}", Sha256::digest(request));
+    bus.publish_once("evt.bridge.note", 1, &event, &body).await
 }
 
 fn start_event(cfg: &SeatConfig, turn: &Value, msg: Option<&Message>) -> Value {

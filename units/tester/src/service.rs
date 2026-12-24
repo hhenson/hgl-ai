@@ -22,6 +22,8 @@ const RUN_LIMIT: usize = hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES - (64 << 10);
 /// What a row keeps in a result that is too large: the outcome, and the word
 /// of the build's plan, which readers compare with it.
 const KEPT: [&str; 5] = ["name", "status", "flaky", "selection", "trigger_skip"];
+/// What a row keeps beside it while there is room: a restart reserves by these.
+const MEASURED: [&str; 3] = ["jobs", "peak_bytes", "reserved_bytes"];
 
 /// Whether the run fits a message, if need be with only the kept part of its
 /// rows: every suite's identity and outcome, even for verbose recipes.
@@ -29,12 +31,17 @@ fn fit_rows(run: &mut Value) -> Result<bool> {
     if serde_json::to_vec(run)?.len() <= RUN_LIMIT {
         return Ok(true);
     }
-    for row in run["steps"].as_array_mut().into_iter().flatten() {
-        if let Some(row) = row.as_object_mut() {
-            row.retain(|k, _| KEPT.contains(&k.as_str()));
+    for more in [&MEASURED[..], &[]] {
+        for row in run["steps"].as_array_mut().into_iter().flatten() {
+            if let Some(row) = row.as_object_mut() {
+                row.retain(|k, _| KEPT.contains(&k.as_str()) || more.contains(&k.as_str()));
+            }
+        }
+        if serde_json::to_vec(run)?.len() <= RUN_LIMIT {
+            return Ok(true);
         }
     }
-    Ok(serde_json::to_vec(run)?.len() <= RUN_LIMIT)
+    Ok(false)
 }
 
 /// Halve what the failed tests show of their output, but for the first line of each. False
@@ -96,6 +103,37 @@ fn judged(r: &Value) -> bool {
 }
 fn pending(r: &Value) -> bool {
     matches!(r["status"].as_str(), Some("running" | "queued"))
+}
+/// The command that gets past the state of the run `r`, for one that waits, runs or has
+/// ended without a pass. A run that waits for another names that one's.
+pub(crate) fn way_out(r: &Value) -> Option<String> {
+    let id = r["id"].as_str()?;
+    let over = "hgl-ai test override";
+    Some(match r["status"].as_str()? {
+        "queued" => {
+            let why = r["reason"].as_str().unwrap_or_default();
+            let other = why.strip_prefix(line::WAITS_FOR_RUN);
+            let id = other.and_then(|o| o.split(' ').next()).unwrap_or(id);
+            format!("{over} end {id} --reason TEXT")
+        }
+        "running" => format!("{over} end {id} --reason TEXT"),
+        _ if r["kind"] == "rehearsal" => return None,
+        "not-run" => format!("hgl-ai test again {id}"),
+        _ if r["replaced"].is_object() => format!("hgl-ai test again {id}"),
+        "fail" if r["kind"] == "release" => format!("{over} fresh {id} --reason TEXT"),
+        _ => return None,
+    })
+}
+/// The same, as the end of a refusal.
+fn past(r: &Value) -> String {
+    let way = match judged(r) && r["kind"] == "release" && r["replaced"].is_null() {
+        true => r["id"]
+            .as_str()
+            .map(|id| format!("hgl-ai test override fresh {id} --reason TEXT")),
+        false => way_out(r),
+    };
+    way.map(|way| format!(": `{way}` gets past that"))
+        .unwrap_or_default()
 }
 fn work(r: &Value) -> &str {
     r["reused"]["from"]
@@ -263,9 +301,18 @@ impl Unit for Tester {
     async fn checks(&self, _: &Ctx) -> Vec<hgl_ai_kit::Check> {
         use hgl_ai_kit::Check;
         let lane = &self.jobs.lane;
-        let mut checks = vec![Check::ok("tester", &lane.cfg.host), lane.figures_check()];
+        let mut checks = vec![
+            Check::ok("tester", &lane.cfg.host),
+            lane.figures_check(),
+            lane.rustup_check(),
+        ];
         if self.jobs.serving.lock().unwrap().is_none() {
             checks.push(Check::ok("standby", "no work until the other tester ends"));
+        }
+        if lane.launcher.fenced() {
+            let why = "a cap ended without its result, and no test starts";
+            let fix = "restart this host with `hgl-ai restart HOST`";
+            checks.push(Check::warn("cap recovery", why, fix));
         }
         checks
     }
@@ -353,11 +400,13 @@ pub async fn records(h: &dyn Hub) -> Result<Vec<Value>> {
 use crate::client::summary::HUB_MESSAGE;
 use crate::{
     build::{BuildStatus, ReuseKind, StepStatus, Summary},
-    exec::Cancel,
+    exec::{Cancel, launch::RECOVERY},
     lane::{self, Lane, field, task},
     plan,
 };
 mod admission;
+mod closing;
+mod gone;
 mod hosts;
 #[cfg(test)]
 mod hosts_tests;
@@ -504,8 +553,27 @@ pub struct Worker {
     // fences the hub passed to an unskip handler as soon as it returns.
     serving: Arc<Mutex<Option<Bus>>>,
 }
-fn closed(t: &Value) -> String {
-    format!("doc.tester.closed.{}", hex::encode(t.to_string()))
+/// `r` ends with no result. Its rows are the last ones stated, and nothing runs now.
+fn not_run(r: &mut Value, reason: &str, cause: Option<&str>) {
+    r["status"] = "not-run".into();
+    r["reason"] = reason.into();
+    if let Some(cause) = cause {
+        r["not_run_cause"] = cause.into();
+    }
+    for row in r["steps"].as_array_mut().into_iter().flatten() {
+        if row["status"] == "running" {
+            row["status"] = "stopped".into();
+        }
+    }
+}
+/// Send what is still to be said of a run that has ended.
+async fn announce(h: &dyn Hub, mut r: Value) -> Result<()> {
+    if r["starting"] == true && r["sent_start"] != true {
+        publish::started(h, &r).await?;
+        publish::mark(h, field(&r, "id")?, "sent_start").await?;
+        r["sent_start"] = true.into();
+    }
+    publish::settle(h, &r).await
 }
 impl Worker {
     pub fn new(lane: Lane) -> Self {
@@ -532,7 +600,8 @@ impl Worker {
         let survey = tokio::task::spawn_blocking(move || launcher.take_over()).await??;
         ensure!(
             survey.live == 0 && survey.unproven.is_empty(),
-            "cap takeover incomplete, retaining run claims"
+            "cap takeover incomplete, retaining run claims (records {}): {RECOVERY}",
+            survey.kept.join(" ")
         );
         let rows = records(h.as_ref()).await?;
         for r in &rows {
@@ -553,7 +622,9 @@ impl Worker {
             }
         }
         *self.serving.lock().unwrap() = Some(h.clone());
-        for r in records(h.as_ref()).await? {
+        let runs = records(h.as_ref()).await?;
+        self.lane.learn(&runs);
+        for r in runs {
             if self.owns(&r) && r["status"] == "queued" {
                 self.dispatch(field(&r, "id")?.into())
             }
@@ -846,7 +917,7 @@ impl Worker {
         ensure!(r["kind"] != "rehearsal", "rehearsals retired");
         ensure!(self.lane.here.runs(r), "no tester for this platform");
         if let Some(t) = task(r) {
-            ensure!(h.doc_get(&closed(&t)).await?.is_none(), "ended")
+            ensure!(!closing::is_closed(h.as_ref(), &t).await?, "ended")
         }
         let b = self.lane.build(h.as_ref(), field(r, "build")?).await?;
         ensure!(
@@ -970,9 +1041,9 @@ impl Worker {
     }
     async fn check_open(&self, h: &dyn Hub, r: &Value, cancel: &Cancel) -> Result<()> {
         if let Some(t) = task(r) {
-            ensure!(h.doc_get(&closed(&t)).await?.is_none(), "ended");
+            ensure!(!closing::is_closed(h, &t).await?, "ended");
         }
-        ensure!(!self.lane.launcher.fenced(), "cap recovery required");
+        ensure!(!self.lane.launcher.fenced(), RECOVERY);
         ensure!(!cancel.is_cancelled(), "ended");
         Ok(())
     }
@@ -996,7 +1067,7 @@ impl Worker {
         // A restarted or retrying run may no longer have a cancellation hook.
         let (_guard, was_closed) = if let Some(t) = task(&r) {
             let guard = self.intake.lock().await;
-            (Some(guard), h.doc_get(&closed(&t)).await?.is_some())
+            (Some(guard), closing::is_closed(h, &t).await?)
         } else {
             (None, false)
         };
@@ -1066,20 +1137,12 @@ impl Worker {
                 // The error itself tells the cause, not what is left to share.
                 let whole = e.to_string();
                 let reason = self.shared(&whole, 240);
-                r["status"] = "not-run".into();
-                if matches!(whole.as_str(), "ended" | "tester restarted") {
-                    r["not_run_cause"] = "ended".into()
-                }
-                if whole == "no tester for this platform" {
-                    r["not_run_cause"] = "no-tester".into()
-                }
-                r["reason"] = reason.into();
-                // The rows are the last ones stated, and nothing runs now.
-                for row in r["steps"].as_array_mut().into_iter().flatten() {
-                    if row["status"] == "running" {
-                        row["status"] = "stopped".into();
-                    }
-                }
+                let cause = match whole.as_str() {
+                    "ended" | "tester restarted" => Some("ended"),
+                    "no tester for this platform" => Some("no-tester"),
+                    _ => None,
+                };
+                not_run(&mut r, &reason, cause);
             }
         }
         r["ended_at"] = utc_stamp(h.clock().now()).into();
@@ -1093,15 +1156,12 @@ impl Worker {
 
     async fn complete(&self, h: &dyn Hub, id: &str) -> Result<()> {
         // Closure and recovery can complete the same run at the same time.
-        let mut r = get(h, id).await?.value;
+        let r = get(h, id).await?.value;
         if r["published"] == true || !self.owns(&r) {
             return Ok(());
         }
         if r["taking"] == true {
-            ensure!(
-                !self.lane.launcher.fenced(),
-                "cap recovery required, retaining claim"
-            );
+            ensure!(!self.lane.launcher.fenced(), "retaining claim, {RECOVERY}");
             if r["freed"] != true
                 && let Some(t) = task(&r)
             {
@@ -1113,13 +1173,9 @@ impl Worker {
                 publish::mark(h, id, "freed").await?;
             }
         }
-        if r["starting"] == true && r["sent_start"] != true {
-            publish::started(h, &r).await?;
-            publish::mark(h, id, "sent_start").await?;
-            r["sent_start"] = true.into();
-        }
-        publish::settle(h, &r).await?;
-        if task(&r).is_none() && r["status"] == "pass" && r["taking"] == true {
+        let prune = task(&r).is_none() && r["status"] == "pass" && r["taking"] == true;
+        announce(h, r).await?;
+        if prune {
             let logs = self.lane.cfg.root.join("logs");
             if std::fs::write(logs.join(id).join("published"), b"").is_ok() {
                 lane::prune_logs(&self.lane.cfg.root, 100);
@@ -1141,10 +1197,15 @@ impl Worker {
         }
         Ok(d)
     }
-    async fn fresh(&self, h: Bus, m: &Message, old: &Value) -> Result<Value> {
+    /// `gone`: this tester acts for the one of `old`.
+    async fn fresh(&self, h: Bus, m: &Message, old: &Value, gone: bool) -> Result<Value> {
         ensure!(
             judged(old) && old["kind"] == "release",
-            "no verdict to replace"
+            "no verdict to replace{}",
+            match judged(old) {
+                true => ": ask for named tests again with `hgl-ai test run`".into(),
+                false => past(old),
+            }
         );
         let read_leader = || get(h.as_ref(), work(old));
         let id = next_id(m, "fresh");
@@ -1195,17 +1256,27 @@ impl Worker {
                         .await
                     }
                 };
+                // What won can be the tester of `old`, back again.
+                let still = match gone && leader.value["replaced"].is_null() {
+                    true => {
+                        let look = || self.acts_for(h.as_ref(), old, "fresh");
+                        retry_unreachable(h.as_ref(), &id, look).await
+                    }
+                    false => Ok(gone),
+                };
                 reserved = self.intake.lock().await;
                 reserved.remove(&id);
                 // A flag written in between is no reason to refuse.
                 if leader.value["replaced"].is_null() && !matches!(e, HubError::Conflict { .. }) {
                     return Err(e.into());
                 }
+                still?;
             }
         }
         ensure!(
             leader.value["replaced"]["override"] == m.env.id,
-            "already replaced"
+            "already replaced by {0}: name that run, and see `hgl-ai test status {0}`",
+            leader.value["replaced"]["by"].as_str().unwrap_or("another")
         );
         let run = leader.value["replacement"].take();
         let id = field(&run, "id")?.to_owned();
@@ -1218,8 +1289,17 @@ impl Worker {
 
     async fn way(&self, h: Bus, m: &Message, ov: &Override) -> Result<Changed> {
         let id = field(&m.body["item"], "id")?;
-        let d = retry_unreachable(h.as_ref(), id, || get(h.as_ref(), id)).await?;
-        self.check_owner(h.as_ref(), &d.value)?;
+        let way = ov.way.as_str();
+        let (d, done, gone) = retry_unreachable(h.as_ref(), id, || async {
+            let d = self.named(h.as_ref(), id, way).await?;
+            // Its own tester can be back since, and the kit may have no record of it.
+            if gone::committed(h.as_ref(), &d.value, &m.env.id, way).await? {
+                return Ok((d, true, false));
+            }
+            let gone = self.acts_for(h.as_ref(), &d.value, way).await?;
+            Ok((d, false, gone))
+        })
+        .await?;
         let before = retry_unreachable(h.as_ref(), id, || {
             override_before(h.as_ref(), &m.env.id, &d.value)
         })
@@ -1228,17 +1308,32 @@ impl Worker {
             before: Some(before),
             ..Changed::default()
         };
-        match ov.way.as_str() {
+        match way {
             "end" => {
-                let ended = retry_unreachable(h.as_ref(), id, || self.end(h.as_ref(), id)).await?;
+                let ended = retry_unreachable(h.as_ref(), id, || async {
+                    match gone || done {
+                        true => self.end_of_gone(h.as_ref(), id, &m.env.id).await,
+                        false => self.end(h.as_ref(), id).await,
+                    }
+                })
+                .await?;
                 // One that was applied left the run without a result, so
                 // its redelivery never comes here with one.
-                ensure!(!judged(&ended.value), "run already has a result");
+                ensure!(
+                    !judged(&ended.value),
+                    "run already has a result{}",
+                    past(&ended.value)
+                );
                 change.revision = Some(ended.revision.0);
                 change.after = Some(ended.value)
             }
             "fresh" => {
-                change.after = Some(self.fresh(h, m, &d.value).await?);
+                ensure!(
+                    !gone || self.lane.here.runs(&d.value),
+                    "tester {} does not run these artifacts: name one that does with --host",
+                    self.lane.cfg.host
+                );
+                change.after = Some(self.fresh(h, m, &d.value, gone).await?);
                 change.set_aside.push("reuse".into());
             }
             _ => bail!("unknown override"),
@@ -1280,13 +1375,20 @@ impl Worker {
             "evt.scheduler.tick" if b["schedule"] == "nightly" => {
                 self.plan_night(h, m).await?;
             }
+            "evt.coordinator.decision" if closing::gives_work(m) => {
+                if let Some(t) = closing::decided(m) {
+                    closing::open_again(h, &t, m.place.seq).await?;
+                }
+            }
             "evt.coordinator.decision"
                 if b["state"] == "applied"
                     && matches!(b["action"].as_str(), Some("landed" | "closed")) =>
             {
-                let a = m.env.about.as_ref().context("no task")?;
-                let t = json!({"repo":a.repo,"issue":a.issue});
+                let t = closing::decided(m).context("no task")?;
                 let lock = self.intake.lock().await;
+                if closing::opened_since(h, &t, m.place.seq).await? {
+                    return Ok(());
+                }
                 let mut ids = Vec::new();
                 for r in records(h).await? {
                     if task(&r).as_ref() == Some(&t) && self.owns(&r) && r["gone"] != true {
@@ -1301,15 +1403,12 @@ impl Worker {
                         .filter_map(|id| active.get(id).map(|(c, _)| c.begin_cancel()))
                         .collect()
                 };
-                let tombstone = h.doc_create(&closed(&t), t.clone()).await;
+                let tombstone = closing::close(h, &t, m.place.seq).await;
                 drop(lock);
                 for hook in hooks {
                     hook();
                 }
-                match tombstone {
-                    Ok(_) | Err(HubError::Conflict { .. }) => {}
-                    Err(e) => return Err(e.into()),
-                }
+                tombstone?;
                 let mut legacy = Vec::new();
                 for id in &ids {
                     let d = self.end(h, id).await?;
@@ -1323,8 +1422,13 @@ impl Worker {
                         self.complete(h, id).await?;
                     }
                 }
+                // Before the output goes: once the task is open again, this alone tells a
+                // run of its former life from one that has no output yet.
+                for id in &ids {
+                    publish::mark(h, id, "closed").await?;
+                }
                 if !ids.is_empty() {
-                    ensure!(!self.lane.launcher.fenced(), "cap recovery required");
+                    ensure!(!self.lane.launcher.fenced(), RECOVERY);
                     let lane = self.lane.clone();
                     let ids = tokio::task::spawn_blocking(move || {
                         lane.remove(&t, &ids, &legacy)?;
@@ -1514,6 +1618,32 @@ mod tests {
         );
     }
 
+    /// hgl-ai#4461: a restart reads them, and reserves by them.
+    #[test]
+    fn a_run_that_is_too_large_keeps_what_its_steps_were_measured_to_use() {
+        let of = |rows: usize| {
+            let row = |i| {
+                json!({"name":format!("suite-{i}"),"status":"pass","jobs":4,
+                    "peak_bytes":3u64 << 30,"reserved_bytes":4u64 << 30,"reason":"x".repeat(300)})
+            };
+            let mut run = json!({"id":"r01","repo":"demo","unit":"demo","purpose":"gate",
+                "platform":"linux","arch":"x86_64","status":"pass",
+                "steps":(0..rows).map(row).collect::<Vec<_>>()});
+            assert!(serde_json::to_vec(&run).unwrap().len() > RUN_LIMIT);
+            fit_result(&mut run).unwrap();
+            assert_eq!(run["steps"].as_array().unwrap().len(), rows);
+            run
+        };
+        let run = of(4000);
+        let row = json!({"name":"suite-7","status":"pass","jobs":4,
+            "peak_bytes":3u64 << 30,"reserved_bytes":4u64 << 30});
+        assert_eq!(run["steps"][7], row);
+        // The outcomes come first where not even these fit.
+        let many = of(RUN_LIMIT / 70);
+        assert_eq!(many["steps"][7], json!({"name":"suite-7","status":"pass"}));
+        assert_eq!(many["status"], "pass");
+    }
+
     #[test]
     fn a_result_that_is_too_large_loses_output_before_rows() {
         let shown = format!("why{}\nlast", "\nx".repeat(5000));
@@ -1558,6 +1688,7 @@ mod tests {
                     leader: u64::MAX,
                 },
                 roots: vec![],
+                boot: None,
             })
             .unwrap();
         drop(held);

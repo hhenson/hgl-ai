@@ -112,6 +112,12 @@ pub(super) async fn roomy(p: &Player, n: u64) {
 async fn an_end_admits_the_task_that_has_waited_longest() {
     for landed in [true, false] {
         let (mut p, unit, ctx, m) = full().await;
+        // `coordinator why` shows this reason, with the task that has the place.
+        let sent = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+        for park in sent.filter(|m| m.body["action"] == "park") {
+            let why = park.body["reason"].as_str().unwrap();
+            assert!(why.contains("tasks in hand: 1 of 1 (hgl-ai#2385)"), "{why}");
+        }
         let answering = p.answer_requests(&unit).await;
         let end = end(&m, 9, landed);
         assert_eq!(dispatch().handle(&ctx, &end).await, Handled::Done);
@@ -133,6 +139,49 @@ async fn an_end_admits_the_task_that_has_waited_longest() {
         assert!(answering.findings().is_empty());
         assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }
+}
+
+/// The owner's rule of 2026-12-24 (#4401). The bridge starts the turn of the
+/// answer by itself, so the task is in hand again at once.
+#[tokio::test]
+async fn a_task_that_waits_for_the_owner_lends_its_place_until_the_answer() {
+    let (p, unit, ctx, m) = full().await;
+    let answering = p.answer_requests(&unit).await;
+    let mut binding = bind_requests(&p)[0].body.clone();
+    let worker = binding.as_object_mut().unwrap().remove("worker").unwrap();
+    let doc = json!({"seat":worker,"repo":"hgl-ai","issue":FIRST,"bindings":[binding],
+        "asks":[{"id":"q-0123abcd","kind":"question"}]});
+    let bridge = p.connect("bridge.host-a");
+    bridge.doc_create(IMPL_DOC, doc).await.unwrap();
+    // The turn that asked is over.
+    let mut over = example("bridge/evt.bridge.turn.v2.examples/ok/ended.json");
+    over["body"]["seat"] = worker;
+    over["body"]["task"] = json!({"repo":"hgl-ai","issue":FIRST});
+    over["env"]["about"] = over["body"]["task"].clone();
+    let over = serde_json::to_vec(&over).unwrap();
+    let over = Message::decode(&over, Place::new("EVT", 9)).unwrap();
+    for _ in 0..2 {
+        assert_eq!(dispatch().handle(&ctx, &over).await, Handled::Done);
+        assert_eq!(assigned(&p), [FIRST, 77]);
+    }
+
+    // The answer is there. The first task works again beside the second.
+    let running = example("bridge/doc.bridge.seat.v2.examples/ok/worker-running.json");
+    revise(&p, "bridge.host-a", IMPL_DOC, |d| {
+        d["asks"] = json!([]);
+        d["turn"] = running["turn"].clone();
+    })
+    .await;
+    // So the end of the second makes no room for the third.
+    let mut second = end(&m, 12, false);
+    second.body["number"] = json!(77);
+    assert_eq!(dispatch().handle(&ctx, &second).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST, 77]);
+    // Neither is lost: the first still ends, and the third then starts.
+    let first = end(&m, 13, false);
+    assert_eq!(dispatch().handle(&ctx, &first).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST, 77, 66]);
+    assert!(answering.findings().is_empty());
 }
 
 /// The first refusal says `room`, which keeps the task from the owner. Once
@@ -261,6 +310,110 @@ async fn the_owners_priority_goes_before_the_longest_wait() {
     let end = end(&m, 9, true);
     assert_eq!(dispatch().handle(&ctx, &end).await, Handled::Done);
     assert_eq!(assigned(&p), [FIRST, 66]);
+    assert!(answering.findings().is_empty());
+}
+
+fn named(mut m: Message, names: &[&str]) -> Message {
+    let own = m.body["names"].as_array_mut().unwrap();
+    own.extend(names.iter().map(|n| json!(n)));
+    m
+}
+
+/// A waiting task of hgl-ai gets these labels beside those of its class.
+async fn relabel(p: &Player, m: &Message, seq: u64, issue: u64, names: &[&str]) -> Message {
+    let mut m = named(m.clone(), names);
+    m.place.seq = seq;
+    m.env.id = format!("labelled-{issue}-{seq}");
+    m.body["number"] = json!(issue);
+    let key = format!("doc.state.task.hgl-ai.{issue}");
+    revise(p, "state", &key, |r| {
+        r["folded"] = json!({"place":seq,"id":m.env.id});
+    })
+    .await;
+    m
+}
+
+/// Each pair of neighbours in the order of #4552. 77 is labelled before 66, and
+/// the owner puts `demo` before hgl-ai.
+#[tokio::test]
+async fn priority_then_repository_then_bundle_then_place_orders_the_room() {
+    type Waits = (&'static str, &'static [&'static str]);
+    let cases: [(Waits, Waits, [u64; 2]); 7] = [
+        // `priority` goes before the owner's order of repositories.
+        (("demo", &[]), ("hgl-ai", &["priority"]), [66, 77]),
+        (("demo", &["bundle"]), ("hgl-ai", &["priority"]), [66, 77]),
+        // That order goes before `bundle`.
+        (("hgl-ai", &["bundle"]), ("demo", &[]), [66, 77]),
+        // In one repository.
+        (("hgl-ai", &["bundle"]), ("hgl-ai", &["priority"]), [66, 77]),
+        (("hgl-ai", &[]), ("hgl-ai", &["bundle"]), [66, 77]),
+        // Alike in all else, so the first labelled.
+        (("hgl-ai", &["bundle"]), ("hgl-ai", &["bundle"]), [77, 66]),
+        (("demo", &["priority"]), ("demo", &["priority"]), [77, 66]),
+    ];
+    for (one, two, order) in cases {
+        let (p, unit, ctx, m) = setup().await;
+        roomy(&p, 1).await;
+        let answering = p.answer_requests(&unit).await;
+        assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+        for (seq, issue, (repo, names)) in [(2, 77, one), (3, 66, two)] {
+            let waits = named(label(&p, &m, seq, (repo, issue)).await, names);
+            assert_eq!(dispatch().handle(&ctx, &waits).await, Handled::Done);
+        }
+        assert_eq!(assigned(&p), [FIRST]);
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["queue_priority"] = json!(["demo"]);
+            r["tasks_in_hand"] = json!(2);
+        })
+        .await;
+        let end = end(&m, 9, true);
+        assert_eq!(dispatch().handle(&ctx, &end).await, Handled::Done);
+        let want = [FIRST, order[0], order[1]];
+        assert_eq!(assigned(&p), want, "{one:?} {two:?}");
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_label_that_changes_while_the_task_waits_moves_it() {
+    // 77 waits longer. Once `bundle` is off again, 66 is behind it as before.
+    let cases: [(&[&[&str]], u64); 3] = [
+        (&[&["bundle"]], 66),
+        (&[&["priority"]], 66),
+        (&[&["bundle"], &[]], 77),
+    ];
+    for (changes, next) in cases {
+        let (p, unit, ctx, m) = full().await;
+        let answering = p.answer_requests(&unit).await;
+        for (seq, names) in (4..).zip(changes) {
+            let changed = relabel(&p, &m, seq, 66, names).await;
+            assert_eq!(dispatch().handle(&ctx, &changed).await, Handled::Done);
+        }
+        assert_eq!(assigned(&p), [FIRST]);
+        let end = end(&m, 9, true);
+        assert_eq!(dispatch().handle(&ctx, &end).await, Handled::Done);
+        assert_eq!(assigned(&p), [FIRST, next], "{changes:?}");
+        assert!(answering.findings().is_empty());
+    }
+}
+
+/// The open bind holds the only place, so the search would end before it.
+#[tokio::test]
+async fn an_open_step_is_finished_before_a_task_with_priority() {
+    let (p, unit, ctx, m) = full().await;
+    let answering = p.answer_requests(&unit).await;
+    let end = end(&m, 9, true);
+    // The end's own decision goes out, and that of the bind of 77 does not.
+    p.hub.cut("evt.coordinator.decision", 1);
+    let cut = dispatch().handle(&ctx, &end).await;
+    assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
+    let open = bind_requests(&p).pop().unwrap();
+    assert_eq!(open.body["worker"]["issue"], 77);
+    let urgent = relabel(&p, &m, 10, 66, &["priority"]).await;
+    assert_eq!(dispatch().handle(&ctx, &urgent).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST]);
+    assert_eq!(dispatch().handle(&ctx, &end).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST, 77]);
     assert!(answering.findings().is_empty());
 }
 
@@ -527,4 +680,115 @@ async fn a_bind_that_the_bridge_states_late_is_finished_by_its_event() {
     }
     assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Ok);
     assert!(answering.findings().is_empty());
+}
+
+/// The worker's document as its bridge wrote it, with this put in.
+async fn seat_doc(p: &Player, issue: u64, bindings: Value, with: Value) -> String {
+    let key = format!("doc.bridge.seat.worker.impl.hgl-ai.{issue}");
+    let mut doc = json!({"seat":{"kind":"worker","role":"impl","repo":"hgl-ai","issue":issue},
+        "repo":"hgl-ai","issue":issue,"bindings":bindings});
+    for (name, value) in with.as_object().unwrap() {
+        doc[name] = value.clone();
+    }
+    let bridge = p.connect("bridge.host-a");
+    bridge.doc_create(&key, doc).await.unwrap();
+    key
+}
+
+/// The bad document's place still counts, and other tasks go on (#4394).
+#[tokio::test]
+async fn a_seat_document_that_cannot_be_read_stops_no_other_task() {
+    for bad in [
+        json!({"voided":[1]}),
+        json!({"turns":"none"}),
+        json!({"bindings":"none"}),
+        json!({"seat":"none"}),
+    ] {
+        let (mut p, unit, ctx, _) = full().await;
+        let mut binding = bind_requests(&p)[0].body.clone();
+        binding.as_object_mut().unwrap().remove("worker");
+        let key = seat_doc(&p, FIRST, json!([binding]), bad.clone()).await;
+        let before = ctx.hub.doc_get(&key).await.unwrap().unwrap();
+        let answering = p.answer_requests(&unit).await;
+        let e = example("rules/evt.rules.changed.v1.examples/ok/set.json");
+        let e = serde_json::to_vec(&e).unwrap();
+        for (seq, n, want) in [
+            (10, 1, vec![FIRST]),
+            (11, 2, vec![FIRST, 77]),
+            (12, 3, vec![FIRST, 77, 66]),
+        ] {
+            revise(&p, "rules", "doc.rules.rules", |r| {
+                r["tasks_in_hand"] = json!(n);
+            })
+            .await;
+            let mut changed = Message::decode(&e, Place::new("EVT", seq)).unwrap();
+            changed.env.id = format!("rules-{seq}");
+            assert_eq!(dispatch().handle(&ctx, &changed).await, Handled::Done);
+            assert_eq!(assigned(&p), want, "{bad}");
+        }
+        assert_eq!(ctx.hub.doc_get(&key).await.unwrap(), Some(before));
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+/// Its own event is done too, or it would hold back all that follow it.
+#[tokio::test]
+async fn a_task_with_a_bad_seat_document_starts_once_it_can_be_read() {
+    let (mut p, unit, ctx, m) = setup().await;
+    roomy(&p, 3).await;
+    let answering = p.answer_requests(&unit).await;
+    let key = seat_doc(&p, 77, json!([]), json!({"voided":"none"})).await;
+    let held = label(&p, &m, 2, ("hgl-ai", 77)).await;
+    let other = label(&p, &m, 3, ("hgl-ai", 66)).await;
+    for m in [&m, &held, &other] {
+        assert_eq!(dispatch().handle(&ctx, m).await, Handled::Done);
+    }
+    assert_eq!(assigned(&p), [FIRST, 66]);
+    let (level, detail) = open_binds(&ctx).await;
+    assert_eq!(level, hgl_ai_kit::Level::Warn);
+    let why = format!("hgl-ai#77: {key} cannot be read");
+    assert!(detail.contains(&why), "{detail}");
+    let since = detail.split(": ").next().unwrap().to_owned();
+
+    // A try that finds it as bad keeps the entry, with the time of the first.
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 1).await.remove(0);
+    assert_eq!(dispatch().handle(&ctx, &due).await, Handled::Done);
+    let (level, detail) = open_binds(&ctx).await;
+    assert_eq!(level, hgl_ai_kit::Level::Warn);
+    assert!(detail.starts_with(&since), "{detail}, not {since}");
+    assert_eq!(assigned(&p), [FIRST, 66]);
+
+    revise(&p, "bridge.host-a", &key, |doc| doc["voided"] = json!([])).await;
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 2).await.remove(1);
+    for _ in 0..2 {
+        assert_eq!(dispatch().handle(&ctx, &due).await, Handled::Done);
+        assert_eq!(assigned(&p), [FIRST, 66, 77]);
+    }
+    assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Ok);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// A control seat's document is of no task, so nothing waits that names it.
+#[tokio::test]
+async fn the_health_check_names_a_bad_document_of_no_task() {
+    use hgl_ai_kit::Level;
+    let (p, _, ctx, _) = setup().await;
+    let check = async || {
+        let checks = dispatch().checks(&ctx).await;
+        let check = checks.into_iter().find(|c| c.name == "seat-documents");
+        let check = check.unwrap();
+        (check.level, check.detail)
+    };
+    assert_eq!(check().await.0, Level::Ok);
+    let key = "doc.bridge.seat.control.architect";
+    let bridge = p.connect("bridge.host-a");
+    let doc = json!({"seat":{"kind":"control","name":"architect"},"turns":"none"});
+    bridge.doc_create(key, doc).await.unwrap();
+    let (level, detail) = check().await;
+    assert_eq!(level, Level::Warn);
+    assert!(detail.contains(key), "{detail}");
 }

@@ -69,9 +69,14 @@ impl States {
         self.started.lock().unwrap().remove(&step.name);
         cleanup::task(scratch)?;
         cleanup::task(&root)?;
+        let home = home(&root);
+        cleanup::task(&home)?;
         fs::create_dir(scratch)?;
         let tree = self
             .fill(ws, step, &root, cancel)
+            .inspect_err(|_| discard(&root))?;
+        fs::create_dir(&home)
+            .and_then(|()| chmod(&home, 0o700))
             .inspect_err(|_| discard(&root))?;
         let dir = |name| root.join(name).display().to_string();
         let own = Workspace {
@@ -110,6 +115,8 @@ impl States {
         let Some((root, before)) = self.started.lock().unwrap().remove(step) else {
             return;
         };
+        // A step that builds on this one gets a new home too.
+        discard(&home(&root));
         if !keep {
             return discard(&root);
         }
@@ -299,9 +306,14 @@ impl Plan {
     }
 }
 
+/// The `HOME` of the step whose workspace is `root`. See [`crate::exec::step_home`].
+fn home(root: &Path) -> PathBuf {
+    root.with_extension("home")
+}
+
 fn discard(root: &Path) {
     if let Err(e) = cleanup::task(root) {
-        tracing::warn!(%e, root = %root.display(), "could not remove a step's workspace");
+        tracing::warn!(%e, root = %root.display(), "could not remove a step's directory");
     }
 }
 
@@ -643,6 +655,40 @@ mod tests {
         run.try_attempt(1, "b", &["a"], &Cancel::default())
             .unwrap_err();
         assert!(run.left().is_empty());
+    }
+
+    #[test]
+    fn each_attempt_has_an_empty_home_of_its_own_that_goes_with_it() {
+        let run = Run::new();
+        let home = |index| {
+            let scratch = crate::exec::step_tmp(&run.ws.tmp, index);
+            PathBuf::from(crate::exec::step_home(&scratch))
+        };
+        let empty = |index| {
+            assert_eq!(home(index).metadata().unwrap().mode() & 0o777, 0o700);
+            assert_eq!(fs::read_dir(home(index)).unwrap().count(), 0);
+        };
+        run.attempt(0, "a", &[]);
+        run.attempt(1, "b", &[]);
+        assert_ne!(home(0), home(1));
+        empty(0);
+        // Closed to its owner, as a module cache can be.
+        fs::create_dir(home(0).join("cache")).unwrap();
+        fs::write(home(0).join("cache/file"), "a").unwrap();
+        chmod(&home(0).join("cache"), 0o500).unwrap();
+        empty(1);
+        // A retry, and then a step that builds on this one.
+        run.attempt(0, "a", &[]);
+        empty(0);
+        fs::write(home(0).join("file"), "a").unwrap();
+        run.states.settle("a", true);
+        assert!(!home(0).exists());
+        run.attempt(2, "c", &["a"]);
+        empty(2);
+        for name in ["b", "c"] {
+            run.states.settle(name, false);
+        }
+        assert!(!home(1).exists() && !home(2).exists());
     }
 
     #[test]

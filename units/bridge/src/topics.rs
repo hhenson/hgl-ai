@@ -14,10 +14,32 @@ pub(super) enum Taken {
     Over,
 }
 
+/// Why the notes of a topic wait, as one admission pass found it: the notes behind the
+/// first are judged by it, with no read of the topic, the rules or the seat of their
+/// own. A note that it does not hold is looked at in full, as the first was.
+pub(super) struct Stays {
+    value: Value,
+    /// Held, or its login barred: only a note that a `deliver` names passes.
+    kept: bool,
+}
+
+impl Stays {
+    /// Whether `msg` waits as well. A reply or a closure can end a wait, so neither
+    /// is judged here.
+    pub fn holds(&self, by: &Senders, own: &Value, msg: &Message, passes: bool) -> bool {
+        !held::reply(msg)
+            && ((self.kept && !passes)
+                || (dispatch::waits(by, &self.value, msg) && !dispatch::replies_to(by, own, msg)))
+    }
+}
+
 /// The topic that a note opens or continues. None: it names no task.
 pub(super) fn name(seat: &str, msg: &Message) -> Result<Option<String>> {
     let topic = match msg.env.recipient() {
-        Some(topic @ Seat::Topic { .. }) => topic,
+        // One of another seat's topics came here by a move, for its task.
+        Some(Seat::Topic { name, repo, issue }) if name == seat => {
+            Seat::Topic { name, repo, issue }
+        }
         _ => {
             let task = dispatch::task(msg);
             let (Some(repo), Some(issue)) = (task["repo"].as_str(), task["issue"].as_u64()) else {
@@ -290,7 +312,24 @@ impl SeatRt {
         settle_parent(bus, &mut doc, msg).await
     }
 
-    /// Take the pending note `i`, which names a task, to its topic.
+    /// End the seat's own wait that `msg`, which was moved to another seat, is
+    /// proven to answer. False: that is not known yet, and is asked again.
+    pub(super) async fn released(&mut self, bus: &Bus, msg: &Message) -> Result<bool> {
+        let mut doc = bus.record(&self.doc).await?;
+        Ok(
+            match ways::release(bus, &doc.name, &doc.value, msg).await? {
+                ways::Release::Nothing => true,
+                ways::Release::Later => false,
+                ways::Release::Ends(next, _) => {
+                    doc.save(bus, next).await?;
+                    true
+                }
+            },
+        )
+    }
+
+    /// Take the pending note `i`, which names a task, to its topic. Where the topic's
+    /// own state holds the note, `stays` keeps that for the rest of the pass.
     pub(super) async fn on_topic(
         &mut self,
         bus: &Bus,
@@ -298,12 +337,15 @@ impl SeatRt {
         opts: &Options,
         turns: &mut Turns,
         trees: &bound::Trees,
-        (i, name): (usize, &str),
+        (i, name, stays): (usize, &str, &mut BTreeMap<String, Stays>),
     ) -> Result<Taken> {
+        // What this look finds or writes can end what an earlier note waited for.
+        stays.remove(name);
         let topic = seat::parts(name)?;
         let delivery = &self.pending[i];
         let msg = delivery.message.as_ref().unwrap().clone();
         let delivered = delivery.delivered;
+        let passes = self.known.delivers(&msg);
         ensure!(
             matches!(&topic, Seat::Topic { name, .. } if *name == self.cfg.name),
             "another seat's topic"
@@ -327,7 +369,9 @@ impl SeatRt {
             if !self.answered(bus, &msg).await? {
                 return Ok(Taken::Waits);
             }
-            bound::drop_note(bus, name, at, &msg).await?;
+            if !bound::drop_note(bus, name, at, &msg).await? {
+                return Ok(Taken::Waits);
+            }
             self.pending[i].ack().await?;
             self.pending.remove(i);
             return Ok(Taken::Over);
@@ -391,6 +435,8 @@ impl SeatRt {
             Ok(cfg) => cfg,
             Err(error) => {
                 tracing::warn!("{name} starts no turn: {error:#}");
+                self.known
+                    .because(&msg.env.id, format!("{name} starts no turn: {error:#}"));
                 return Ok(Taken::Waits);
             }
         };
@@ -401,12 +447,13 @@ impl SeatRt {
         let barred = state.barred(&cfg, &task, bus.hub.clock().now()).is_some();
         // A reply to the seat's own older ask passes the topic's waits, which
         // stay.
-        if state.holding(&cfg, &task).is_some()
-            || barred
+        let kept = barred || state.holding(&cfg, &task).is_some();
+        if (kept && !passes)
             || (dispatch::waits(&bus.senders, &value, &msg)
                 && !dispatch::replies_to(&bus.senders, &own, &msg))
             || dispatch::publishing(&bus.senders, &value, &journal, &msg)
         {
+            stays.insert(name.into(), Stays { value, kept });
             return Ok(Taken::Waits);
         }
         // A sign-off waits, unspent, until nobody else has the task's tree. A
@@ -436,8 +483,10 @@ impl SeatRt {
         };
         let Some(mut job) = order.job(bus).await? else {
             tracing::warn!("{name} waits for the inputs of its turn");
+            self.known.because(&msg.env.id, work::no_inputs(name)?);
             return Ok(Taken::Waits);
         };
+        job.delivered = kept;
         // A closure ends the seat's own asks before the admission, and a
         // reply's wait goes once its note is claimed. Both under the seat's
         // record held through it: a replay marks under that record.

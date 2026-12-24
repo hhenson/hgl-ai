@@ -34,7 +34,7 @@ pub fn accept(p: &Value) -> Option<String> {
     Some(json!({ "accepted": yes }).to_string())
 }
 
-fn refuse(p: &Value) -> Option<String> {
+pub fn refuse(p: &Value) -> Option<String> {
     let no = json!({"turn_id":p["turn_id"],"binding":p["binding"],"code":"displaced",
         "reason":"binding 8 took over","recorded":false});
     Some(json!({ "refused": no }).to_string())
@@ -396,6 +396,35 @@ fn an_accepted_writer_that_died_gets_its_work_and_the_next_its_own() {
         );
         assert_eq!(r["owed_end"]["committed"], h2);
     }
+}
+
+/// A restart cut the first turn short, so nobody has the refusal, and this one may send no
+/// message: the bridge drops what a turn says that prepared nothing (hgl-ai#4260).
+#[test]
+fn a_hygiene_refusal_that_only_a_round_end_meets_is_the_reason_of_its_failure() {
+    let f = Fixture::new();
+    // Built when it runs, so that this source holds no such path.
+    let path = ["/", "home/someone/x"].concat();
+    f.adaptor(&format!(
+        "printf 'one\\n{path}\\n' >\"$9/report.rs\"\nexec run/program \"$@\""
+    ));
+    let (first, _) = f.accepted(&turn(FIRST, None));
+    let mut owed = json!({"turn":"evt-first"});
+    let (r, p) = f.bound(&alone(turn(SECOND, Some(owed.clone()))), |p| panic!("{p}"));
+    assert_eq!(p, None);
+    assert_eq!(r["outcome"], "failed", "{r}");
+    assert_eq!(r["messages"], json!([]));
+    let why = r["failure"]["why"].as_str().unwrap();
+    assert!(why.contains("home-path at report.rs:2"), "{why}");
+    assert!(!r.to_string().contains(&path), "{r}");
+    assert_eq!(r["owed_end"]["pushed"], false);
+    // The turn that owes it has said it.
+    owed["refusal"] = first["round_end"]["refusal"].clone();
+    let (r, _) = f.bound(&alone(turn(THIRD, Some(owed))), |p| panic!("{p}"));
+    assert_eq!(
+        (&r["outcome"], &r["messages"]),
+        (&json!("blocked"), &json!([]))
+    );
 }
 
 /// Killed after its push, before its result: only the journal has its turn id.

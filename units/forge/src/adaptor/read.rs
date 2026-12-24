@@ -1,6 +1,6 @@
 //! Current open records at startup and an explicit read of one issue or PR.
 use super::{
-    Delivery, ForgejoForge, Ingress, decisions, find, landings, receipts, record, risk, sync,
+    Delivery, ForgejoForge, Ingress, decisions, find, landings, live, receipts, record, risk, sync,
     sync::Origin, tiers, write,
 };
 use crate::{
@@ -57,6 +57,9 @@ impl Unit for Reader {
         if msg.env.kind == find::REQUEST {
             return self.0.find.answer(ctx.hub.clock().as_ref(), msg).await;
         }
+        if msg.env.kind == live::REQUEST {
+            return live::answer(&self.0, ctx.hub.as_ref(), msg).await;
+        }
         if msg.env.kind == write::KIND {
             return write::answer(&self.0, ctx.hub.as_ref(), msg).await;
         }
@@ -99,13 +102,31 @@ impl Unit for Reader {
                 }
                 done
             }
-            Err(_) => false,
+            Err(status) => {
+                return WayOutcome::Refused(format!(
+                    "could not read {}#{number} on the forge or state it: {}. Repair what the \
+                     health check names and ask again with a new request",
+                    repo.repo,
+                    cause(status)
+                ));
+            }
         };
         if done {
             WayOutcome::Done(Changed::default())
         } else {
             WayOutcome::Refused("could not read or publish the forge record".into())
         }
+    }
+}
+
+/// Why an explicit read did not end, for the operator.
+fn cause(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::LOCKED => "an unskip of it has yet to finish",
+        StatusCode::PAYLOAD_TOO_LARGE => "it is larger than a message of the hub: shorten it there",
+        sync::NO_PUSH => "the activity feed has no push of its branch",
+        StatusCode::BAD_GATEWAY => "the forge gave no usable answer",
+        _ => "its record on the hub is not usable",
     }
 }
 

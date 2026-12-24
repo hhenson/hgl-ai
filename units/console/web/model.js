@@ -11,9 +11,10 @@ const HOST = "doc.state.host.";
 const ACCOUNT = "doc.usage.account.";
 const ASKED = "doc.owner.thread.";
 const LOAD = "doc.bridge.load.";
+const OPEN = "doc.coordinator.accounts";
 
 /** The documents under a prefix, each with the rest of its name. */
-const under = (docs, prefix) =>
+export const under = (docs, prefix) =>
   Object.entries(docs).filter(([name]) => name.startsWith(prefix)).map(([name, doc]) => [name.slice(prefix.length), doc]);
 const text = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
@@ -38,6 +39,7 @@ const WAITS = {
   test: "Waits for a test run",
   queue: "Waits for its turn to land",
   owner: "Waits for a person",
+  blocked: "Reported as blocked",
   hold: "Held back by a hold",
   room: "Waits for a free place",
   allowance: "Waits until an account may work again",
@@ -97,17 +99,26 @@ export function step(name, reason) {
 }
 
 /**
- * The task's state. Unit state writes `for: owner` for each task that the coordinator
- * parked, and most of them only wait for a place (hgl-ai#3888, #3886). One without a worker
- * has nobody who could ask: it waits for a place, and `detail` has the coordinator's words.
+ * Whether all that state says is that a seat reported a block: not why, and not whether other
+ * work or a person ends it. The coordinator's words replace this one where it could escalate.
  */
-function stateOf(t) {
-  const parked = t.state?.name === "WAITING" && t.state.for === "owner" && !t.workers?.length;
-  return parked ? { ...t.state, for: "room" } : t.state;
-}
+const reported = ({ state }) => state?.name === "WAITING" && state.for === "owner" && state.detail === "blocked";
+
+/**
+ * The task's state, with a reported block by a word of its own. `asked`: a question about the
+ * task is open, so a block waits for the answer.
+ */
+const stateOf = (t, asked = false) => (reported(t) && !asked ? { ...t.state, for: "blocked" } : t.state);
 
 /** Whether a person has to do something before the task goes on. */
-const person = (t) => stateOf(t)?.for === "owner";
+const person = (t, asked) => stateOf(t, asked)?.for === "owner";
+
+/** The key of a task by its name, `demo.7` of `demo#7`; `null` for another text. */
+export const keyOf = (name) => (/^[\w.-]+#\d+$/.test(name ?? "") ? name.replace("#", ".") : null);
+
+/** The tasks that an open question is about, by their keys. */
+const asking = (docs) =>
+  new Set(under(docs, ASKED).filter(([, q]) => q.kind === "question" && q.state === "open").map(([, q]) => keyOf(q.issue)));
 
 function detail(state) {
   if (!state?.detail) return "";
@@ -146,8 +157,8 @@ export function inOrder(tasks, first) {
 const since = (t) => time(t.state?.since) ?? 0;
 
 /** Which group a task is in, by its own fields; `null`: it is not shown. */
-function group(t, now, landedHours) {
-  const { name: state, for: reason } = stateOf(t) ?? {};
+function group(t, now, landedHours, asked) {
+  const { name: state, for: reason } = stateOf(t, asked) ?? {};
   if (state === "DONE") {
     return t.landed && now - since(t) < landedHours * 3_600_000 ? "landed" : null;
   }
@@ -201,11 +212,18 @@ function rounds({ round, state }) {
   return round > 1 ? `, round\u00a0${round}` : "";
 }
 
-/** `title` is the issue's, from the task's thread. */
-export function row(key, t, status, title = "") {
+/** What a person does about a task that waits for one. */
+function act(state, asked) {
+  if (asked) return "Answer its question";
+  return state.detail ? "Read why it stopped and decide" : "Look why it stopped";
+}
+
+/** `title` is the issue's, from the task's thread. `asked`: a question about it is open. */
+export function row(key, t, status, title = "", asked = false) {
   const name = `${t.repo}#${t.issue}`;
   const { area, says } = sentence(title);
-  const state = stateOf(t);
+  const state = stateOf(t, asked);
+  const blocked = state?.for === "blocked";
   const landed = t.landed && state?.name === "DONE";
   // The title of a fault says what was wrong, so alone it reads as if that had landed.
   const fixed = landed && PRIORITY.test(title) ? "Fixed: " : "";
@@ -219,7 +237,10 @@ export function row(key, t, status, title = "") {
     step: landed ? "Landed" : step(state?.name ?? "QUEUED", state?.for),
     part: part(state),
     waits: state?.name === "WAITING",
-    detail: detail(state),
+    detail: blocked ? "" : detail(state),
+    blocked,
+    person: person(t, asked),
+    act: person(t, asked) ? act(state, asked) : "",
     since: t.state?.since ?? null,
     workers: workers(t),
     round: t.round || null,
@@ -237,11 +258,12 @@ export function tasks(docs, status, now) {
   const of = { active: [], queue: [], landed: [] };
   let unready = 0;
   const named = new Map();
+  const asked = asking(docs);
   for (const [key, t] of under(docs, TASK)) {
-    const id = group(t, now, status.landed_hours);
+    const id = group(t, now, status.landed_hours, asked.has(key));
     if (id === "unready") unready += 1;
     if (!of[id]) continue;
-    named.set(t, { ...row(key, t, status, titled(docs, key)), person: person(t) });
+    named.set(t, row(key, t, status, titled(docs, key), asked.has(key)));
     of[id].push(t);
   }
   const [first, place] = [(t) => named.get(t).person, (t) => named.get(t).part ?? -1];
@@ -263,7 +285,7 @@ function count(names) {
 export const about = (rows) => count(rows.map((r) => r.area.split(",")[0] || r.repo));
 
 /** What the rows wait for, in the words of their steps. */
-export const waits = (rows) => count(rows.map((r) => r.step.replace(/^Waits:? /, "").replace(/^Held/, "held")));
+export const waits = (rows) => count(rows.map((r) => r.step.replace(/^Waits:? /, "").replace(/^(?:Held|Reported)/, (word) => word.toLowerCase())));
 
 /** The rows by the day on which they landed, in the reader's zone, and by project. */
 export function days(rows, now, locale = []) {
@@ -292,7 +314,7 @@ export function days(rows, now, locale = []) {
 
 export const task = (docs, key, status) => {
   const t = docs[TASK + key];
-  return t ? row(key, t, status, titled(docs, key)) : null;
+  return t ? row(key, t, status, titled(docs, key), asking(docs).has(key)) : null;
 };
 
 /** The place in the hub of the last event folded into a task: its timeline has it too. */
@@ -378,8 +400,8 @@ function became({ answer, messages = [] }) {
  */
 export function questions(docs, status) {
   const rows = under(docs, ASKED).filter(([, q]) => q.kind === "question").map(([, q]) => {
-    const [, repo, n] = /^([\w.-]+)#(\d+)$/.exec(q.issue ?? "") ?? [];
-    const key = repo ? `${repo}.${n}` : null;
+    const key = keyOf(q.issue);
+    const [repo, n] = key ? q.issue.split("#") : [];
     const t = docs[TASK + key];
     return {
       id: q.id,
@@ -392,7 +414,7 @@ export function questions(docs, status) {
       options: (q.options ?? []).map((o) => ({ ...o, best: o.label === q.suggested })),
       about: repo ? { key: t ? key : null, url: link(status.issue_url, repo, n), says: sentence(titled(docs, key)).says || q.issue } : null,
       // The task itself says that it waits for an answer.
-      holds: Boolean(t && !t.closed_at && person(t)),
+      holds: Boolean(t && !t.closed_at && person(t, q.state === "open")),
       priority: q.priority ?? "",
       seat: q.seat,
       since: q.created_at,
@@ -433,6 +455,261 @@ export function found(rows, words) {
     const said = [q.id, q.title, q.asks, q.context, q.answer, q.about?.says, ...q.options.map((o) => o.line), ...q.messages.map((m) => m.says)].join(" ").toLowerCase();
     return all.every((w) => said.includes(w));
   });
+}
+
+// ---- How you work ---------------------------------------------------------------------
+
+/** Whom a line can be for, as `doc.rules.v2` lists them; tests/contracts.rs compares the two. */
+export const FOR = ["all", "deputy", "controller", "architect", "designer", "triage", "implementor", "reviewer", "debugger", "test-writer", "pin-updater", "screen"];
+/** The caps of the rules (units/rules/src/ways.rs), said here before a tap. */
+export const MOST_WAYS = 60;
+export const MOST_CHARS = 200;
+
+export const forWhom = (role) => (role === "all" ? "every role that writes to you" : role);
+const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+/** The roles in one order. `all` has the others in it. */
+const whom = (roles) => (roles.includes("all") ? ["all"] : FOR.filter((r) => roles.includes(r)));
+
+/**
+ * The owner's ways of working, each with its earlier versions, the newest first; and the lines
+ * that were taken out, the last one first. `past` has the versions of each line by its id, the
+ * oldest first, as `api/ways` gives them. It can be one change behind the lines themselves.
+ */
+export function ways(docs, past = {}) {
+  const now = docs[RULES]?.ways ?? {};
+  const said = (line) => ({ line, text: line.text, roles: line.roles.map(forWhom), thread: thread(line.thread), at: time(line.at) });
+  const thread = (id) => (id ? { id, title: docs[ASKED + id]?.title ?? "" } : null);
+  const before = (id, line) => {
+    const all = (past[id] ?? []).toReversed();
+    return (line && equal(all[0]?.line, line) ? all.slice(1) : all).filter((v) => v.line).map((v) => ({ ...said(v.line), from: time(v.at), same: equal(v.line, line) }));
+  };
+  const lines = Object.entries(now).map(([id, line]) => ({ id, ...said(line), earlier: before(id, line) }));
+  const gone = Object.entries(past).filter(([id, all]) => !now[id] && all.some((v) => v.line))
+    .map(([id, all]) => ({ id, out: all.at(-1).line ? null : time(all.at(-1).at), earlier: before(id, null) }))
+    .sort((a, b) => (b.out ?? Infinity) - (a.out ?? Infinity) || text(a.id, b.id));
+  return { lines, gone, full: lines.length >= MOST_WAYS };
+}
+
+const plain = (words) => words.replace(/\s+/g, " ").trim();
+
+/** The line that `draft` makes of the one that was `shown`, or why it is none yet. */
+export function way({ text: own = "", roles = [], shown = null, thread = shown?.thread } = {}) {
+  const says = plain(own);
+  const to = whom(roles);
+  if (!says) return { why: "Write the line first." };
+  if ([...says].length > MOST_CHARS) return { why: `A line has at most ${MOST_CHARS} characters. This one has ${[...says].length}.` };
+  if (!to.length) return { why: "Choose whom it is for." };
+  if (shown && says === shown.text && equal(to, whom(shown.roles))) return { why: "Nothing is changed yet." };
+  // It stays in the thread where it began. The console states when it is said.
+  return { line: { text: says, roles: to, ...(thread && { thread }) } };
+}
+
+/**
+ * What a tap on Send does with `draft`, where `stands` is the line as it is now, null for none:
+ * `line` is sent; or it is `taken` already, as when the reply to an earlier try was lost; or `why`
+ * nothing is sent, with `keep`, what the draft is a change of from then on.
+ */
+export function sending(draft, stands, full) {
+  const was = draft.shown ?? null;
+  if (!equal(stands, was)) {
+    if (stands && plain(draft.text) === stands.text && equal(whom(draft.roles), whom(stands.roles))) return { taken: true };
+    // Its thread stays with the draft, though no line has it any more.
+    if (!stands) return { keep: { shown: null, thread: was.thread }, why: "Nothing was sent: this line was taken out meanwhile. Send again to add it with your words." };
+    const keep = { shown: stands, thread: stands.thread };
+    if (draft.id && !was) return { keep, why: "An earlier try did add this line, as it is shown above. What you changed after that was not sent. Send again to correct the line." };
+    return { keep, why: "Nothing was sent: this line was changed meanwhile. It is shown above as it is now. Send again if your words are to replace it." };
+  }
+  if (!stands && full) return { why: `All ${MOST_WAYS} lines are in use. Take one out first.` };
+  return way(draft);
+}
+
+// ---- Proposals ------------------------------------------------------------------------
+
+const DAY = 86_400_000;
+
+const ACTS = {
+  task: "Task", pass: "Question passed on", decision: "Decision", priority: "Priority", rule: "Rule", way: "Way of working",
+  again: "Build or test again", end_run: "End of a run", land: "Landing", deploy: "Deploy",
+};
+
+/** A value of a rule as text: `block` where it has parts. */
+const value = (v) =>
+  v === null || v === undefined ? { says: "not set" } : typeof v === "object" ? { says: JSON.stringify(v, null, 2), block: true } : { says: String(v), code: true };
+
+/** What stands under the sentence of a proposal: what unit owner read itself, and what the
+ *  request names. Each has its name and what it `says`. */
+function facts(p, t, docs, status) {
+  const [shows, body] = [p.shows ?? {}, p.request?.body ?? {}];
+  const out = [];
+  const add = (name, says, more) => { if (says) out.push({ name, says: String(says), ...more }); };
+  const over = p.state === "done";
+  const change = (now, then) => out.push({ name: over ? "Before" : "Now", ...now }, { name: over ? "After" : "Then", ...then });
+  const issue = (name) => {
+    if (body.repo && body.number) add(name, `${body.repo}#${body.number}`, { url: link(status.issue_url, body.repo, body.number) });
+  };
+  if (p.act === "rule" || p.act === "way") {
+    add("Key", shows.key ?? body.key, { code: true });
+    if ("now" in shows || "then" in shows) change(value(shows.now), value(shows.then));
+    else change({ says: "not stated" }, value(body.value));
+  } else if (p.act === "deploy") {
+    add("Unit", shows.unit ?? body.unit);
+    if ("now" in shows || "then" in shows) change(value(shows.now), value(shows.then));
+    else change({ says: "not stated" }, value(body.version));
+  } else if (p.act === "land") {
+    const { repo, pr, head } = { ...p.request?.about, ...shows };
+    if (repo && pr) add("Pull request", `${repo}#${pr}`, { url: link(status.pr_url, repo, pr) });
+    add("Title", shows.title);
+    add("Commit", head?.slice(0, 10), { code: true });
+  } else if (p.act === "task") {
+    issue("Added to");
+    if (!body.number) add("In", body.repo);
+    add("Title", shows.title ?? body.title);
+    add("Text", shows.text ?? body.body, { long: true });
+  } else if (p.act === "priority") {
+    issue("Task");
+    add("Title", shows.title || sentence(titled(docs, `${body.repo}.${body.number}`)).says);
+    // The request alone says which way it goes, also where nothing is known of the issue.
+    const has = (first) => ({ says: first === undefined ? "not stated" : first ? "has priority" : "no priority" });
+    change(has(shows.now), has({ add_label: true, remove_label: false }[body.op]));
+  } else if (p.act === "pass") {
+    add("To", p.to);
+    add("Your words", t.messages?.find((m) => m.id === p.message)?.body, { long: true });
+  } else if (p.act === "decision") {
+    add("Recorded", p.line);
+    const [repo, n] = (p.issue ?? "").split("#");
+    add("About", p.issue, { url: link(status.issue_url, repo, n) });
+    if (p.instead_of) add("Replaces", "an earlier decision");
+  } else if (p.act === "end_run") {
+    const { action, after_secs: secs } = body.decision ?? {};
+    const goes = action === "go-on" ? `goes on, with the next limit in ${secs} s` : action === "end" ? (body.wait ? "the wait ends" : "the run ends") : "not stated";
+    add("Of", body.turn ?? body.wait?.ask, { code: true });
+    add("Then", goes);
+  } else {
+    add("What", { "req.builder.again": "a build", "req.tester.again": "a test run" }[p.request?.kind]);
+    add("Of", body.id, { code: true });
+  }
+  return out;
+}
+
+/** What became of a proposal, as its record says it, with a link to what was changed. */
+function outcome(p, t, status) {
+  const at = time(p.ended_at);
+  if (p.state === "done") {
+    const did = t.changes?.find((c) => c.id === p.change);
+    const url = did?.pr ? link(status.pr_url, did.repo, did.pr) : did?.issue ? link(status.issue_url, did.repo, did.issue) : null;
+    const taken = p.taken_by ? `, taken by ${p.taken_by}` : "";
+    return { says: `✓ Done${taken}`, at, did: did ? { says: did.what, url } : null };
+  }
+  if (p.state === "refused") return { says: `✕ Refused: ${p.reason ?? "no reason is stated"}`, at, bad: true };
+  if (p.state === "declined") return { says: "Left as it is", at };
+  if (p.state === "replaced") return { says: "Not done: a newer proposal took its place", at };
+  if (p.state === "closed") return { says: "Not done: its conversation was closed", at };
+  return null;
+}
+
+const ofPowers = (key) => key === "powers" || Boolean(key?.startsWith("powers."));
+
+/**
+ * The proposals of every thread: those that wait for the owner's tap, the oldest first; those
+ * on their way; and those that ended within a day, the newest first.
+ */
+export function proposals(docs, status, now) {
+  const rows = under(docs, ASKED).flatMap(([, t]) => (t.proposals ?? []).map((p) => {
+    const key = p.request?.body?.key ?? p.shows?.key;
+    return {
+      row: `${t.id}/${p.id}`,
+      thread: t.id,
+      id: p.id,
+      state: p.state,
+      act: ACTS[p.act] ?? p.act,
+      sentence: p.sentence,
+      // What a tap says that the card had.
+      saw: { sentence: p.sentence, shows: p.shows ?? null },
+      // Without a note it began with a button of the owner's own.
+      deputy: Boolean(p.note),
+      by: p.by ?? "",
+      since: p.at,
+      at: time(p.at),
+      ended: time(p.ended_at),
+      facts: facts(p, t, docs, status),
+      became: outcome(p, t, status),
+      // It changes what the deputy may do.
+      touch: ofPowers(key),
+      rule: p.act === "rule" || p.act === "way" ? key : null,
+      had: ["key", "now", "then"].every((part) => part in (p.shows ?? {})),
+      back: false,
+      // It is another one once something came of a tap.
+      mark: p.state,
+    };
+  }));
+  // Only the last change of a key is taken back: before an older one it had another value. A
+  // section and a key in it change each other. What was not changed by a proposal is not known
+  // here: src/tap.rs looks into the rules themselves.
+  const rules = rows.filter((r) => r.rule);
+  const place = (r) => (r.state === "doing" ? Infinity : r.state === "done" ? r.ended ?? r.at : -Infinity);
+  const touches = (a, b) => a.rule === b.rule || a.rule.startsWith(`${b.rule}.`) || b.rule.startsWith(`${a.rule}.`);
+  for (const [i, r] of rules.entries()) {
+    const others = rules.filter((o) => o !== r && touches(o, r));
+    r.back = r.state === "done" && r.had && !others.some((o) => place(o) > place(r) || (place(o) === place(r) && rules.indexOf(o) > i));
+    // What became of the change back is on a card of its own.
+    if (r.state === "done") r.mark = [r.state, ...others.map((o) => `${o.row} ${o.state}`)].join(", ");
+  }
+  const old = (a, b) => a.at - b.at || text(a.row, b.row);
+  return {
+    open: rows.filter((r) => r.state === "waiting").sort(old),
+    doing: rows.filter((r) => r.state === "doing").sort(old),
+    over: rows.filter((r) => r.became && now - (r.ended ?? r.at) < DAY).sort((a, b) => (b.ended ?? b.at) - (a.ended ?? a.at) || text(a.row, b.row)),
+  };
+}
+
+const PARTS = {
+  key: "the key", now: "its value now", then: "its value then", repo: "the repository", pr: "the pull request",
+  head: "the commit", unit: "the unit", title: "the title", text: "the text",
+};
+
+/** What a card says otherwise than when it had `saw`, each in a line. */
+export function differs(saw, { saw: has }) {
+  const out = [];
+  const short = (v) => { const { says } = value(v); return says.length > 80 ? `${says.slice(0, 80)}…` : says; };
+  const look = (name, was, is) => { if (JSON.stringify(was) !== JSON.stringify(is)) out.push(`${name} was ${short(was)}, and is ${short(is)}`); };
+  look("the sentence", saw.sentence, has.sentence);
+  const [was, is] = [saw.shows ?? {}, has.shows ?? {}];
+  for (const part of new Set([...Object.keys(was), ...Object.keys(is)])) look(PARTS[part] ?? part, was[part], is[part]);
+  return out;
+}
+
+// ---- For a person ---------------------------------------------------------------------
+
+/** The accounts whose sign-in ran out, as the coordinator states it, with what to do. */
+const signIns = (docs) =>
+  Object.entries(docs[OPEN]?.accounts ?? {})
+    .filter(([, a]) => a.cause === "signed-out")
+    .map(([name, a]) => ({ name, act: `Sign ${name} in again on ${a.host}` }))
+    .sort((a, b) => text(a.name, b.name));
+
+/**
+ * What a person can act on now: the open questions, the `cards` that wait for a tap, the
+ * sign-ins that ran out, and the tasks of `active` that stopped for a person. One that waits
+ * for an answer is told by its question.
+ * Beside them `blocked`, the tasks of which nobody knows here whether they need a person.
+ */
+export function forPerson(docs, active, open, cards = []) {
+  const asked = new Set(open.map((q) => q.about?.key));
+  return { open, cards, signIns: signIns(docs), tasks: active.filter((r) => r.person && !asked.has(r.key)), blocked: active.filter((r) => r.blocked) };
+}
+
+/** `one` or `many` with their number: `1 task`, `2 tasks`. */
+export const some = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+export const list = (parts) => (parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}` : parts.join(""));
+
+/** How many wait for a person, for the line at the top. A reported block is not counted as one,
+ *  but with it nobody can say that nothing waits. */
+export function calls({ open, cards, signIns: ended, tasks: stopped, blocked }) {
+  const all = [[open.length, "question"], [cards.length, "proposal"], [ended.length, "sign-in"], [stopped.length, "task"]].filter(([n]) => n);
+  if (!all.length && blocked.length) return `Nothing is known to wait for a person, but ${some(blocked.length, "task is", "tasks are")} reported as blocked.`;
+  if (!all.length) return "Nothing waits for a person.";
+  const one = all.length === 1 && all[0][0] === 1;
+  return `${list(all.map(([n, what]) => some(n, what)))} ${one ? "waits" : "wait"} for ${ended.length || stopped.length ? "a person" : "you"}.`;
 }
 
 // ---- A task's story -------------------------------------------------------------------
@@ -478,8 +755,9 @@ function whole(reviews) {
  * A task's timeline as its story: the rounds, each with its steps, how long each took, what
  * it waited for before it, and what the reviews found. A round ends where the change is
  * corrected after a review that asked for it. The lengths are between the hub's own times.
+ * `blocked`: the task is reported as blocked now, which its timeline does not tell.
  */
-export function story(rows, reviews, now) {
+export function story(rows, reviews, now, blocked = false) {
   const steps = [];
   let [open, waits] = [null, []];
   const close = (at) => {
@@ -490,12 +768,10 @@ export function story(rows, reviews, now) {
     }
     open = null;
   };
-  let [asked, bound] = [false, false];
+  let asked = false;
   for (const r of rows) {
     const at = time(r.at);
-    // As in `stateOf`: before it had a worker, it can only have waited for a place.
-    bound ||= r.kind.startsWith("evt.bridge.") || !["QUEUED", "WAITING", undefined].includes(r.change?.from);
-    const reason = r.change?.for === "owner" && !bound ? "room" : r.change?.for;
+    const reason = r.change?.for;
     const [name, words, fixed] = OUTCOME[r.kind] ?? [];
     if (name) {
       const says = fixed ?? words[r.summary?.split(" ")[0]] ?? "";
@@ -519,7 +795,10 @@ export function story(rows, reviews, now) {
     if (to !== "WAITING") [open.waits, waits] = [waits, []];
     steps.push(open);
   }
-  if (open?.name === "WAITING") open.waits = waits;
+  if (open?.name === "WAITING") {
+    open.waits = waits;
+    if (blocked) open.for = "blocked";
+  }
   const landed = rows.some((r) => r.kind === "evt.lander.landed");
 
   const rounds = [];
@@ -589,6 +868,10 @@ export function runs(docs, status) {
     const issue = p?.task.issue ?? r.issue;
     const running = steps.filter((s) => s.status === "running").map((s) => s.name);
     const ended = steps.filter((s) => s.status !== "running" && !leftOut(s)).length;
+    // A build's total is of those that it runs. A test run's has those left out too, and which
+    // they are is known from its first row on.
+    const tests = kind === "Tests";
+    const total = tests && !steps.length ? 0 : (r.total_steps ?? 0) - (tests ? steps.filter(leftOut).length : 0);
     const key = `${p?.task.repo ?? r.repo}.${issue}`;
     const { says, area } = sentence(titled(docs, key));
     return {
@@ -605,7 +888,7 @@ export function runs(docs, status) {
       live: r.status === "running",
       reason: r.reason ?? "",
       // Of those that it runs. The count in the task's progress has the others too.
-      done: r.status === "running" && r.total_steps ? `${Math.min(ended, r.total_steps)} of ${r.total_steps} steps done` : "",
+      done: r.status === "running" && total > 0 ? `${Math.min(ended, total)} of ${total} steps done` : "",
       place: r.status === "queued" ? r.queue_position ?? null : null,
       now: running.length ? running : p?.step ? [p.step] : [],
       usual: p?.usual ? length(p.usual * 1000) : "",
@@ -715,6 +998,7 @@ function span(window) {
 /**
  * Each account in short: its longest window with the use that would last until the reset
  * at an even pace, its other windows, the workers bound to it, and whether it is spent.
+ * The pace is in whole percents, so the page does not change with each second.
  */
 export function allowances(docs, now) {
   const bound = new Map();
@@ -728,7 +1012,7 @@ export function allowances(docs, now) {
     const all = windows.filter((w) => w.scope === "all");
     const [main = null] = [...(all.length ? all : windows)].sort((p, q) => (q.long ?? Infinity) - (p.long ?? Infinity));
     const left = main?.long && main.resets ? time(main.resets) - now : null;
-    const pace = left === null || left < 0 || left > main.long ? null : 100 * (1 - left / main.long);
+    const pace = left === null || left < 0 || left > main.long ? null : Math.round(100 * (1 - left / main.long));
     // Spent for all its models. Of several windows the last reset counts.
     const spent = [...all.filter((w) => w.used >= 100).map((w) => w.resets),
       ...(a.exhaustion ?? []).filter((e) => e.scope === "all").map((e) => e.resets_at)]
@@ -861,13 +1145,15 @@ export function when(stamp, now) {
   return at > now ? `in ${length(at - now)}` : `${length(now - at)} ago`;
 }
 
-/** A time in the browser's zone, 24 hours. The date comes before it only on another day. */
-export function clock(ms, now, locale = []) {
+/**
+ * A time in the browser's zone, 24 hours. On another day the weekday comes before it, and the
+ * date instead from `days` days away on.
+ */
+export function clock(ms, now, days, locale = []) {
   if (ms === null) return "";
   const [at, today] = [new Date(ms), new Date(now)];
   const time = at.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
   if (at.toDateString() === today.toDateString()) return time;
-  // Of the days around today the weekday says enough.
-  if (Math.abs(ms - now) < 6 * 86_400_000) return `${at.toLocaleDateString(locale, { weekday: "short" })} ${time}`;
+  if (Math.abs(ms - now) < days * 86_400_000) return `${at.toLocaleDateString(locale, { weekday: "short" })} ${time}`;
   return `${at.toLocaleDateString(locale, { dateStyle: "medium" })}, ${time}`;
 }

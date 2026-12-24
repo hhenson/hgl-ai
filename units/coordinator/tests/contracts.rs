@@ -35,6 +35,7 @@ fn contracts() -> Vec<PathBuf> {
         "roles",
         "builder",
         "tester",
+        "owner",
     ]
     .map(|name| root.join(name))
     .into()
@@ -308,6 +309,22 @@ async fn revise(p: &Player, unit: &str, key: &str, edit: impl FnOnce(&mut Value)
     let mut d = h.doc_get(key).await.unwrap().unwrap();
     edit(&mut d.value);
     h.doc_update(key, d.value, d.revision).await.unwrap();
+}
+
+/// A bridge's reading of the login `name` on its host.
+fn read_login(seq: u64, host: &str, name: &str, signed_in: bool) -> Message {
+    let file = if signed_in { "claude" } else { "not-signed-in" };
+    let mut e = example(&format!(
+        "bridge/evt.bridge.account.v1.examples/ok/{file}.json"
+    ));
+    e["env"]["sender"] = json!(format!("bridge.{host}"));
+    e["env"]["id"] = json!(format!("login-{seq}"));
+    e["body"]["login"] = json!(name);
+    if signed_in {
+        e["body"]["host"] = json!(host);
+    }
+    let bytes = serde_json::to_vec(&e).unwrap();
+    Message::decode(&bytes, Place::new("EVT", seq)).unwrap()
 }
 
 fn inject(p: &Player, m: &mut Message) {
@@ -1854,6 +1871,8 @@ mod followed;
 mod landing;
 #[path = "contracts/late_state.rs"]
 mod late_state;
+#[path = "contracts/question.rs"]
+mod question;
 #[path = "contracts/review.rs"]
 mod review;
 #[path = "contracts/room.rs"]
@@ -1907,7 +1926,7 @@ async fn retained_closed_and_landed_pulls_take_no_slot_and_an_open_pull_takes_on
     assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
     assert_eq!(
         p.hub.stored()[0].decode().unwrap().body["reason"],
-        "cap reached: hgl-ai 1 of 1"
+        "cap reached: hgl-ai 1 of 1 open pull requests, with the started tasks that have none yet"
     );
     revise(&p, "rules", "doc.rules.rules", |r| {
         r["fleet"]["open_prs"]["hgl-ai"] = json!(2)

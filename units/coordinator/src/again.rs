@@ -10,7 +10,8 @@
 //! listed in a document of its own.
 //!
 //! A bind that no bridge answered is the same for every other task (#4239).
-//! It is listed apart, with the reason.
+//! It is listed apart, with the reason. So is a task whose seat document
+//! cannot be read (#4394).
 //!
 //! So is a worker's build or test run that was not run (#3729). A gate that
 //! was not run waits with the land asks (#3908).
@@ -50,7 +51,8 @@ pub(crate) const STEP: List = List {
     why: "a step that was asked for is still open, so it is tried again",
     check: "open-steps",
     unanswered: "no answer to a step that was asked for",
-    fix: "check that the bridge of the task's worker runs, and its health",
+    fix: "check that the bridge of the task's worker runs, and its health. If the host is gone: \
+          hgl-ai coordinator override step REPO#N assign --account ACCOUNT --over --reason TEXT",
 };
 
 /// Binds of tasks and reviews that no bridge answered.
@@ -60,7 +62,9 @@ pub(crate) const BIND: List = List {
     why: "a bridge gave no answer to a bind, so it is tried again",
     check: "open-binds",
     unanswered: "no answer to a bind",
-    fix: "check that the named host's bridge runs, and its health",
+    fix: "check that the named host's bridge runs, and its health. If the host of an implementor \
+          is gone: hgl-ai coordinator override step REPO#N assign --account ACCOUNT --over \
+          --reason TEXT",
 };
 
 /// Workers' builds and test runs that were not run.
@@ -131,6 +135,13 @@ struct Ask {
     host: Option<String>,
 }
 
+impl Ask {
+    /// It waits for a seat document that can be read, and for no answer.
+    fn unread(&self) -> bool {
+        !self.unanswered && self.reason.is_some()
+    }
+}
+
 impl Asks {
     async fn read(list: &List, hub: &dyn Hub) -> Result<(Self, Option<hgl_ai_kit::Revision>)> {
         Ok(match hub.doc_get(list.doc).await? {
@@ -189,7 +200,12 @@ impl Asks {
                 a.at.timestamp_millis(),
                 crate::review::scope(&a.task)
             );
-            let why = list.why.into();
+            let why = if a.unread() {
+                "a seat document of the task could not be read, so the task is tried again"
+            } else {
+                list.why
+            };
+            let why = why.into();
             crate::wake::once(hub, &a.task, id, a.trigger, list.rule, "again", why).await?;
         }
         Ok(self.asks.iter().map(|a| a.at).filter(|at| *at > now).min())
@@ -240,6 +256,25 @@ pub(crate) async fn unanswered(
         if let Some(ask) = asks.asks.iter_mut().find(|a| a.task == *task) {
             ask.reason = Some(reason.to_owned());
             ask.host = Some(host.to_owned());
+        }
+    })
+    .await
+}
+
+/// A task with a seat document that cannot be read, with the text for the health
+/// check. No event of another task tries it before then.
+pub(crate) async fn unread(
+    hub: &dyn Hub,
+    task: &Task,
+    trigger: u64,
+    at: Time,
+    reason: &str,
+) -> Result<()> {
+    let now = hub.clock().now();
+    update(&BIND, hub, |asks| {
+        asks.set(task, trigger, Some(Later::Record(at)), now);
+        if let Some(ask) = asks.asks.iter_mut().find(|a| a.task == *task) {
+            ask.reason = Some(reason.to_owned());
         }
     })
     .await
@@ -394,10 +429,14 @@ pub(crate) async fn check(list: &List, hub: &dyn Hub) -> Check {
         let since = of().map(|a| a.since).min()?;
         Some((since, of().map(|a| a.at).min()?, of().count()))
     };
+    let mut fix = list.fix;
     let (what, (since, at, n)) = if let Some(found) = first(|a| a.unanswered) {
         (list.unanswered, found)
     } else if let Some(found) = first(|a| a.failing) {
         ("the lander could not take an ask", found)
+    } else if let Some(found) = first(|a| a.unread()) {
+        fix = "put the named seat document right";
+        ("a seat document cannot be read", found)
     } else {
         return Check::ok(list.check, format!("{} to try again", asks.len()));
     };
@@ -411,5 +450,5 @@ pub(crate) async fn check(list: &List, hub: &dyn Hub) -> Check {
             said += &format!("; {}#{}: {reason}", a.task.repo, a.task.issue);
         }
     }
-    Check::warn(list.check, said, list.fix)
+    Check::warn(list.check, said, fix)
 }

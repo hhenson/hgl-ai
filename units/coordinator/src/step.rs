@@ -1,6 +1,7 @@
-//! `hgl-ai coordinator override step TASK assign|land|review`: the request of an
-//! operator's step (override.coordinator.v2), as v2's and the other units'
+//! `hgl-ai coordinator override step TASK assign|land|review|closed`: the request
+//! of an operator's step (override.coordinator.v2), as v2's and the other units'
 //! override commands send theirs. The service decides it (dispatch/step.rs).
+//! `override skip|unskip MESSAGE` is every service's, and the kit decides it.
 use crate::{redact::single_line, why::named};
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
@@ -10,11 +11,16 @@ use hgl_ai_kit::{
 use serde_json::json;
 
 pub const USAGE: &str = "usage: hgl-ai coordinator override step REPO#N assign --reason TEXT \
-    [--account ACCOUNT [--model MODEL]] [--thread ID] [--id ID] [--wait SECONDS (default 300)] \
+    [--account ACCOUNT [--model MODEL] [--over]] [--thread ID] [--id ID] \
+    [--wait SECONDS (default 300)] \
     | hgl-ai coordinator override step REPO#N land --reason TEXT [--thread ID] [--id ID] \
     [--wait SECONDS (default 300)] \
+    | hgl-ai coordinator override step REPO#N closed --reason TEXT [--thread ID] [--id ID] \
+    [--wait SECONDS (default 300)] \
     | hgl-ai coordinator override step REPO#N review --pr N --head HEAD --reason TEXT \
-    [--thread ID] [--id ID] [--wait SECONDS (default 300)]";
+    [--thread ID] [--id ID] [--wait SECONDS (default 300)] \
+    | hgl-ai coordinator override skip|unskip MESSAGE --reason TEXT [--thread ID] [--id ID] \
+    [--wait SECONDS (default 300)]";
 const WAIT: u32 = 300;
 
 /// A step to ask for, and the seconds to wait for its answer.
@@ -36,12 +42,16 @@ pub fn asked(ctx: &command::Ctx) -> Result<Option<Asked>> {
     if ctx.request.is_some() {
         return Err(usage("no request file is taken".into()));
     }
+    if let [way @ ("skip" | "unskip"), message, options @ ..] = rest {
+        return on_message(way, message, options).map(Some).map_err(usage);
+    }
     let ["step", task, step, options @ ..] = rest else {
-        return Err(usage("the one way served is `step`".into()));
+        return Err(usage("the ways served are step, skip and unskip".into()));
     };
-    if !matches!(*step, "assign" | "land" | "review") {
+    if !matches!(*step, "assign" | "land" | "review" | "closed") {
         return Err(usage(format!("the step {step:?} is not served yet")));
     }
+    let assigns = *step == "assign";
     let lands = *step == "land";
     let review = *step == "review";
     let task = named(task).map_err(|e| usage(e.to_string()))?;
@@ -49,13 +59,23 @@ pub fn asked(ctx: &command::Ctx) -> Result<Option<Asked>> {
     let mut value = json!({"step":step});
     let mut body = json!({"way":"step","item":task});
     let (mut id, mut wait) = (None, None);
-    let (options, rest) = options.as_chunks::<2>();
-    if let [last] = rest {
-        return Err(usage(format!(
-            "{last:?} has no value, or is not served yet"
-        )));
-    }
-    for [option, text] in options {
+    let mut left = options;
+    while let [option, rest @ ..] = left {
+        // The one option with no value.
+        if *option == "--over" && assigns {
+            if value.get("over").is_some() {
+                return Err(usage("--over is given twice".into()));
+            }
+            value["over"] = json!(true);
+            left = rest;
+            continue;
+        }
+        let [text, rest @ ..] = rest else {
+            return Err(usage(format!(
+                "{option:?} has no value, or is not served yet"
+            )));
+        };
+        left = rest;
         let twice = match *option {
             "--reason" => body
                 .as_object_mut()
@@ -85,11 +105,11 @@ pub fn asked(ctx: &command::Ctx) -> Result<Option<Asked>> {
             "--account" | "--model" if review => {
                 return Err(usage(format!("a review with {option} is not served yet")));
             }
-            "--account" if !lands => value
+            "--account" if assigns => value
                 .as_object_mut()
                 .unwrap()
                 .insert("account".into(), json!(text)),
-            "--model" if !lands => value
+            "--model" if assigns => value
                 .as_object_mut()
                 .unwrap()
                 .insert("model".into(), json!(text)),
@@ -111,6 +131,11 @@ pub fn asked(ctx: &command::Ctx) -> Result<Option<Asked>> {
     if review && (body["item"].get("pr").is_none() || body["item"].get("head").is_none()) {
         return Err(usage("a review needs --pr N and --head HEAD".into()));
     }
+    if value.get("over").is_some() && value.get("account").is_none() {
+        return Err(usage(
+            "--over needs --account, on a host whose bridge answers".into(),
+        ));
+    }
     body["value"] = value;
     // A landing names its change once that is read.
     if !lands && !crate::schema::accepts("override.coordinator.v2", &body) {
@@ -127,6 +152,55 @@ pub fn asked(ctx: &command::Ctx) -> Result<Option<Asked>> {
         wait: wait.unwrap_or(WAIT),
         change,
     }))
+}
+
+/// Set aside one message that the unit cannot get past, or give it again.
+fn on_message(way: &str, message: &str, options: &[&str]) -> Result<Asked, String> {
+    use hgl_ai_kit::hub::is_id;
+    if !is_id(message) {
+        return Err(format!("{message:?} is no message id"));
+    }
+    let mut body = json!({"way":way,"item":{"id":message}});
+    let (mut id, mut wait) = (None, None);
+    let (options, rest) = options.as_chunks::<2>();
+    if let [last] = rest {
+        return Err(format!("{last:?} has no value"));
+    }
+    for [option, text] in options {
+        let twice = match *option {
+            "--reason" if body.get("reason").is_none() => {
+                body["reason"] = json!(text);
+                false
+            }
+            "--thread" if body.get("thread").is_none() => {
+                body["thread"] = json!(text);
+                false
+            }
+            "--reason" | "--thread" => true,
+            "--id" if is_id(text) => id.replace(*text).is_some(),
+            "--wait" => {
+                let seconds = text.parse::<u32>().ok().filter(|n| *n > 0);
+                let seconds = seconds.ok_or_else(|| format!("--wait {text:?}"))?;
+                wait.replace(seconds).is_some()
+            }
+            _ => return Err(format!("{option} {text:?} is not taken")),
+        };
+        if twice {
+            return Err(format!("{option} is given twice"));
+        }
+    }
+    if body["reason"].as_str().is_none_or(|s| s.trim().is_empty()) {
+        return Err(format!("{way} needs --reason TEXT"));
+    }
+    let request = Draft::new("req.coordinator.override", body);
+    Ok(Asked {
+        request: match id {
+            Some(id) => request.id(id),
+            None => request,
+        },
+        wait: wait.unwrap_or(WAIT),
+        change: None,
+    })
 }
 
 /// Send the step and wait for its answer. The hub takes it from the

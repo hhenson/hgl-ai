@@ -223,6 +223,7 @@ impl<'a> Schedule<'a> {
             st.admission_wait_ms = Some(permit.waited.as_millis() as u64);
             let cmake = super::capacity::bound_jobs(permit.jobs, &mut spec.env);
             st.jobs = Some(permit.jobs);
+            st.reserved_bytes = Some(permit.reserved);
             st.cmake_jobs = (cmake < permit.jobs).then_some(cmake);
             spec.mem_bytes = permit.session_limit(spec.mem_bytes);
             // Preparation can predate a lane's switch to serial steps.
@@ -333,14 +334,7 @@ impl<'a> Schedule<'a> {
             let Some((policy, client)) = admission else {
                 return Ok(self.dispatch(i, None));
             };
-            match client.admit_ready(
-                i,
-                &super::peaks::namespace(&ctx.recipe.repo, ctx.recipe.unit.as_deref()),
-                step,
-                starting,
-                &ready,
-                width,
-            ) {
+            match client.admit_ready(i, &ctx.opts.measured_as, step, starting, &ready, width) {
                 Ok(Some(permit)) => {
                     if !self.still_waits(i, running, width) {
                         self.summary.admission = None;
@@ -439,11 +433,9 @@ impl<'a> Schedule<'a> {
     fn finished(&mut self, index: usize, done: Completion, ctx: &StepContext<'_>, cancel: &Cancel) {
         let opts = ctx.opts;
         if let Some(policy) = &opts.admission {
-            policy.host.record(
-                &super::peaks::namespace(&ctx.recipe.repo, ctx.recipe.unit.as_deref()),
-                &self.summary.id,
-                &done.summary,
-            );
+            policy
+                .host
+                .record(&opts.measured_as, &self.summary.id, &done.summary);
         }
         let stop = done.stop_reason(opts);
         let mut st = done.summary;

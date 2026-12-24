@@ -5,9 +5,9 @@ use hgl_ai_kit::{clock::Time, hub};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    attempt::{Answer, Attempt, question},
+    attempt::{Answer, Attempt, Land, question},
     git::{CommitIdentity, GitEndpoint, GitWorkspace, Pushed, full_head},
-    standing::{Status, blocked, ends},
+    standing::gone,
 };
 
 pub const MARK: &str = "refs/lander/mark";
@@ -102,6 +102,35 @@ impl Remotes {
             .await
     }
 
+    /// The attempts of this lander that the merge can be of, the newest first; none if it
+    /// did not make it. v2's lander commits by the same address, so a mark on the forge has
+    /// to state the attempt as well. The pull request that Forge names the merge for can be
+    /// another one, whose head it brought.
+    pub(crate) async fn made(&self, merge: &str) -> Result<Vec<Land>> {
+        ensure!(full_head(merge), "invalid merge commit");
+        let args = ["show", "-s", "--format=%ce", merge];
+        let by = self.ws.run_checked(&args, None, None).await?;
+        if by.trim() != lander_identity().email {
+            return Ok(Vec::new());
+        }
+        let parents = self.ws.parents_of(merge).await?;
+        let [base, head] = parents.as_slice() else {
+            return Ok(Vec::new());
+        };
+        let Some(mark) = self.current_mark().await? else {
+            return Ok(Vec::new());
+        };
+        let of = format!("--grep={head}");
+        let args = ["log", "-z", "--format=%B", "--fixed-strings", &of, &mark];
+        let marks = self.ws.run_checked(&args, None, None).await?;
+        let lands = marks
+            .split('\0')
+            .filter_map(|text| Attempt::of_message(text).ok()?.land);
+        Ok(lands
+            .filter(|land| land.base == *base && land.head == *head)
+            .collect())
+    }
+
     /// The first Git action on startup or takeover: no older push can land
     /// after it. Losing the CAS means the caller must stop and reacquire
     /// before attempting any recovery.
@@ -151,7 +180,7 @@ impl Remotes {
             "invalid target"
         );
         if head == main {
-            return Err(blocked("already on main"));
+            return Err(gone("BLOCKED", "already on main"));
         }
         let at_main = self
             .ws
@@ -166,11 +195,10 @@ impl Remotes {
             "head or main moved"
         );
         if self.ws.is_ancestor(head, main).await? {
-            return Err(blocked("already on main"));
+            return Err(gone("BLOCKED", "already on main"));
         }
         let Some(tree) = self.ws.merge_tree(main, head).await? else {
-            let why = "the head conflicts with main";
-            return Err(ends(Status::Fails, "blocked", "CONFLICT", why));
+            return Err(gone("CONFLICT", "the head conflicts with main"));
         };
         let staged_ref = landing_ref(pr);
         let staged = self
@@ -269,11 +297,7 @@ impl Remotes {
         self.require(primary).await?;
         let current = self.bound(mark).await?;
         let new_mark = self.advance_from(primary, &current).await?;
-        let landed = self.on_primary(staged).await?;
-        if landed {
-            self.advance_mirror(&staged.merge).await?;
-        }
-        Ok((new_mark, landed))
+        Ok((new_mark, self.on_primary(staged).await?))
     }
 
     pub(crate) async fn matches_merge(
@@ -309,6 +333,25 @@ impl Remotes {
         }
         self.verify_merge(staged).await?;
         Ok(true)
+    }
+
+    /// Bring `main` of the second host up to a merge that landed on `primary`. Nothing
+    /// waits for it: that landing is stated by then. Where the forge has another identity
+    /// or another `main` since, there is nothing to bring, and the next landing does it.
+    pub async fn mirror_main(&self, merge: &str, primary: &str) -> Result<()> {
+        ensure!(full_head(merge), "invalid merge commit");
+        if self.identity().await? != primary {
+            return Ok(());
+        }
+        let main = self
+            .ws
+            .fetch_ref_history(&self.forge, MAIN, "refs/hgl/main")
+            .await?
+            .context("main is absent")?;
+        if !self.ws.is_ancestor(merge, &main).await? {
+            return Ok(());
+        }
+        self.advance_mirror(merge).await
     }
 
     async fn advance_mirror(&self, merge: &str) -> Result<()> {

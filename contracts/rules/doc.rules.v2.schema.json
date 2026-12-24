@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "doc.rules: key `rules` of the bucket doc_rules, one document; its revision is the bucket's. Each section is the v2 value it names, which v2 keeps in separate hub keys or in the fleet and host files. Every section is optional. Added (#2445, #2452, decision 15; hgl-ai#2448): tasks_in_hand (N), accounts with their limits, mix, context, timeline_kept, a hold's `covers`, a control seat's `account`, the designer role, and the stall rows handover, unbound_work, bound_after_task and round_end_owed. Added (hgl-ai#3953): deputy; (hgl-ai#3964): powers; (hgl-ai#3983): ways and wakes. v2 (hgl-ai#2448; the designer's ruling, PR #2478 comment 88713): a seat row gains a v3 arm and the role designer, so the document takes the next major number. doc.rules.v1 stays unchanged beside it, as kit code and a file.unit.v1 example name it; both describe the one document `rules`.",
+  "description": "doc.rules: key `rules` of the bucket doc_rules, one document; its revision is the bucket's. Each section is the v2 value it names, which v2 keeps in separate hub keys or in the fleet and host files. Every section is optional. Added (#2445, #2452, decision 15; hgl-ai#2448): tasks_in_hand (N), accounts with their limits, mix, context, timeline_kept, a hold's `covers`, a control seat's `account`, the designer role, and the stall rows handover, unbound_work, bound_after_task and round_end_owed. Added (hgl-ai#3953): deputy; (hgl-ai#3964): powers; (hgl-ai#3983): ways and wakes; (hgl-ai#4061): triage. v2 (hgl-ai#2448; the designer's ruling, PR #2478 comment 88713): a seat row gains a v3 arm and the role designer, so the document takes the next major number. doc.rules.v1 stays unchanged beside it, as kit code and a file.unit.v1 example name it; both describe the one document `rules`.",
   "properties": {
     "dispatch_hold": {
       "type": "object",
@@ -1130,16 +1130,34 @@
         },
         "step_peak_margin_percent": {
           "type": "object",
-          "description": "Added to the highest recent peak of a step to give what it asks for.",
+          "description": "Added to the highest recent peak of a step to give what it reserves, in percent of the peak.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 0,
             "maximum": 4294967295
           }
         },
+        "step_peak_margin_mib": {
+          "type": "object",
+          "description": "Added (hgl-ai#4474): the least that is added to that peak, in MiB.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1048576
+          }
+        },
+        "step_unmeasured_gib": {
+          "type": "object",
+          "description": "Added (hgl-ai#4474): what a step without a measured run reserves where its recipe sets no `memcap_gb`, in GiB. At most the limit of such a step. Never off.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32
+          }
+        },
         "step_peak_runs": {
           "type": "object",
-          "description": "The passing runs whose peaks count as recent. 0: a step asks for its cap.",
+          "description": "The measured runs, passed or failed, whose peaks count as recent. 0: a step reserves as before its first measured run.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 0,
@@ -1148,7 +1166,7 @@
         },
         "step_peaks_kept": {
           "type": "object",
-          "description": "The passing runs whose peaks are kept for each step, never fewer than `step_peak_runs`.",
+          "description": "The measured runs, passed or failed, whose peaks are kept for each step, never fewer than `step_peak_runs`.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 0,
@@ -2993,6 +3011,32 @@
       "required": [
         "rows"
       ]
+    },
+    "triage": {
+      "type": "object",
+      "description": "Added (hgl-ai#4061): the passes of the triage role over the open issues of a repository, each started by the coordinator with note.triage. A change holds from the next event. Absent: no pass is started.",
+      "properties": {
+        "repos": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9_-][a-z0-9._-]{0,99}$",
+            "description": "A repository name, as `repos` has it."
+          },
+          "description": "The repositories that get passes. Absent or empty: none does. Two rules need words that the schema does not have, so rules enforces them at a set and at a revert: no name comes twice, and each is in the top-level `repos` too."
+        },
+        "new_issues": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "description": "So many issues of a repository, opened since its last pass and still open, start a pass between two ticks. Absent: 10."
+        },
+        "schedule": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_=-]{0,63}$",
+          "description": "The row of `schedules` whose tick starts a pass for each repository of `repos`; how often is that row's own. Absent: `triage`. Where `schedules` has no such row, only the count starts a pass."
+        }
+      }
     }
   }
 }

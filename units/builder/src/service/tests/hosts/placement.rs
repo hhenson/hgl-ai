@@ -574,7 +574,10 @@ mod git_cases {
             ask.env.about.as_mut().unwrap().head = Some(head);
             assert_eq!(worker.route(h, &ask).await.unwrap().as_deref(), Some(LINUX));
             let row = worker.initial(h, FIRST, json!({"request":ask.to_json()}));
-            let job = worker.prepare(h, &row, &Default::default()).await.unwrap();
+            let job = worker
+                .prepare(h, &row, &[], &Default::default())
+                .await
+                .unwrap();
             assert_eq!(job.opts.left_out.contains("lint"), confirmed);
             worker.free(&job.tree_key, FIRST).await.unwrap();
         }
@@ -960,7 +963,10 @@ mod git_cases {
         );
         let id = field(&ask.body, "id").unwrap();
         let row = worker.initial(h, id, json!({"request":ask.to_json()}));
-        let job = worker.prepare(h, &row, &Default::default()).await.unwrap();
+        let job = worker
+            .prepare(h, &row, &[], &Default::default())
+            .await
+            .unwrap();
         assert_eq!(job.packed[0]["build"], FIRST);
         worker.free(&job.tree_key, id).await.unwrap();
     }

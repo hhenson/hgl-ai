@@ -5,7 +5,8 @@
 # Files beside it: `id`, its identity; `facts`, the digest of the forge's facts;
 # `refuse`, a hub refusal for the next landing (its NONCE is filled in); `hang-up`
 # ends the next landing with no reason; while `no-fence` is there, no mark is taken
-# without a landing; `attempts` keeps what each landing stated.
+# without a landing; `attempts` keeps what each landing stated, and `questions` the pull
+# request of each question about one; `moves` leaves the next of those without an answer.
 here=$(dirname "$0")
 zero=0000000000000000000000000000000000000000
 id=$(cat "$here/id")
@@ -43,8 +44,19 @@ if [ -n "$probe" ]; then
   done
   source=
   if [ -n "$pr" ]; then
+    echo "$pr" >>"$here/questions"
+    # As the receiver says it: only a refusal of a push has a line of its own.
+    if [ -e "$here/moves" ]; then
+      rm "$here/moves"
+      echo "Error: the source branch still moves: ask again" >&2
+      exit 1
+    fi
     head=$(source_of "$pr")
-    [ "$head" != none ] || refuse "the source branch is gone"
+    if [ "$head" = none ]; then
+      printf 'Error: the source branch refs/heads/pr-%s is gone\n\nCaused by:\n' "$pr" >&2
+      echo "    git failed: fatal: Needed a single revision" >&2
+      exit 1
+    fi
     source=",\"source\":{\"pr\":$pr,\"head\":\"$head\",\"visit\":\"$(visit "$pr")\",\"facts\":\"$(cat "$here/facts")\"}"
   fi
   printf 'hgl-receiver {"receiver":"%s"%s}\n' "$id" "$source" >&2
@@ -74,10 +86,12 @@ if [ -e "$here/refuse" ]; then
   rm "$here/refuse"
   exit 1
 fi
-[ "$(field by)" = rules ] || refuse "not by the rules"
+by=$(field by)
+case $by in rules | override) ;; *) refuse "neither by the rules nor an override" ;; esac
 [ "$(field base)" = "$main_old" ] || refuse "main is not at the attempt's base"
 [ "$(git rev-list --no-walk --parents "$main" --)" = "$main $main_old $(field head)" ] ||
   refuse "the merge does not join base and head"
 [ "$(field head)" = "$(source_of "$(field pr)")" ] || refuse "the source branch moved"
 [ "$(field visit)" = "$(visit "$(field pr)")" ] || refuse "the source branch is at another visit"
-[ "$(field facts)" = "$(cat "$here/facts")" ] || refuse "the forge's facts changed"
+# An override states no evidence.
+[ "$by" = override ] || [ "$(field facts)" = "$(cat "$here/facts")" ] || refuse "the forge's facts changed"

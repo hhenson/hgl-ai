@@ -36,7 +36,7 @@ const keyOf = (i = -1) => asked.at(i)[1].headers["X-HGL-Page-Key"];
 const { keepPageKey, keptTicket } = await import("./key.js");
 keepPageKey("one");
 answers.push(signed("Owner"));
-const { onSession, send, signedIn } = await import("./session.js");
+const { onSession, send, signedIn, touch } = await import("./session.js");
 const seen = [];
 const early = [];
 onSession(() => early.push(signedIn()?.user ?? null));
@@ -68,6 +68,21 @@ test("a refusal says why, and the sign-in stands", async () => {
   await assert.rejects(send("api/x", said), { message: "HTTP 502" });
   assert.equal(asked.length, before + 2);
   assert.equal(signedIn().user, "Owner");
+});
+
+test("a new touch is asked for in the session, and its proof goes back", async () => {
+  const bytes = new Uint8Array([1, 2]).buffer;
+  const wanted = [];
+  const get = async ({ publicKey }) => {
+    wanted.push(publicKey);
+    return { id: "AQI", rawId: bytes, type: "public-key", response: { authenticatorData: bytes, clientDataJSON: bytes, signature: bytes } };
+  };
+  Object.defineProperty(globalThis, "navigator", { value: { credentials: { get } }, configurable: true });
+  answers.push([200, { started: "s1", publicKey: { challenge: "AQI", allowCredentials: [{ id: "AQI" }] } }]);
+  const { started, credential } = await touch();
+  assert.deepEqual([asked.at(-1)[0], keyOf()], ["auth/passkey/touch/start", "one"]);
+  assert.deepEqual([started, credential.rawId, credential.response.signature], ["s1", "AQI", "AQI"]);
+  assert.deepEqual([...new Uint8Array(wanted[0].allowCredentials[0].id)], [1, 2]);
 });
 
 test("the key of a sign-in in another tab is taken at once", async () => {
@@ -121,14 +136,19 @@ test("the header's buttons send the page key, and a sign-out deletes it", async 
   assert.deepEqual([asked.at(-1)[0], keyOf()], ["auth/passkey/enrol", "three"]);
   assert.deepEqual([gone, keptTicket()], [["/auth/device"], "t1"]);
 
-  // One that fails leaves the sign-in as it is.
+  // One that fails leaves the sign-in as it is, and what was written.
+  const left = [];
+  page.onSignOut(() => left.push(asked.at(-1)[0]));
   answers.push([500, {}]);
   await press("Sign out");
   assert.equal(localStorage.getItem("hgl_v3_page_key"), "three");
+  assert.deepEqual(left, []);
   who.parts.find((p) => p.textContent?.startsWith("Sign out")).textContent = "Sign out";
   answers.push([200, {}], OUT);
   await press("Sign out");
   assert.deepEqual(asked.slice(-2).map(([path]) => path), ["auth/signout", "api/session"]);
+  // Before the page is drawn anew.
+  assert.deepEqual(left, ["auth/signout"]);
   assert.deepEqual([keyOf(-2), keyOf()], ["three", undefined]);
   assert.deepEqual([page.signedIn(), header()], [null, "Sign in"]);
 });

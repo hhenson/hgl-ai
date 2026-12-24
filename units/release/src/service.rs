@@ -1,0 +1,192 @@
+//! The `release` service: the kit's `health`, `up` and `override` with `skip` and
+//! `unskip`; `req.release.run` with `prepare` and `sync`; and the events that start a run or
+//! move one on, or start the sync. The runs themselves are [`Preparer`]'s and the sync is
+//! [`Syncer`]'s, and both go on beside the messages.
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use async_trait::async_trait;
+use hgl_ai_kit::{
+    Ctx, Handled, Hub, Message, Reply, Running, Service, Time, Unit, clock::parse_stamp, hub,
+    way::Check,
+};
+
+use crate::{
+    list::List,
+    prepare::{Preparer, Started},
+    redact::line,
+    schema,
+    sync::Syncer,
+};
+
+/// The tick that prepares what is due.
+const TICK: &str = "release-prepare";
+/// The tick that syncs GitHub with the forge.
+const SYNC_TICK: &str = "github-sync";
+
+struct Release {
+    preparer: Arc<Preparer>,
+    syncer: Arc<Syncer>,
+    drives: [tokio::task::JoinHandle<()>; 2],
+}
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.drives.iter().for_each(tokio::task::JoinHandle::abort);
+    }
+}
+
+/// The list that is in force.
+pub fn check(list: &Result<List>) -> Check {
+    match list {
+        Ok(list) => {
+            let (released, synced) = (list.releases.len(), list.sync.len());
+            Check::ok("list", format!("{released} released, {synced} only synced"))
+        }
+        Err(e) => Check::fail(
+            "list",
+            format!("{e:#}"),
+            "install a version of the unit whose list can be read",
+        ),
+    }
+}
+
+/// What could not be started is tried again while the message counts. After that it is in
+/// `health`, and the next tick tries it.
+fn tried(failed: Vec<String>, now: Time, until: Option<Time>) -> Handled {
+    match failed.is_empty() || until.is_none_or(|until| now >= until) {
+        true => Handled::Done,
+        false => Handled::Stuck(failed.join("; ")),
+    }
+}
+
+#[async_trait]
+impl Unit for Release {
+    async fn checks(&self, _ctx: &Ctx) -> Vec<Check> {
+        let list = &self.preparer.list;
+        let detail = format!(
+            "{} released, {} only synced",
+            list.releases.len(),
+            list.sync.len()
+        );
+        let mut checks = vec![Check::ok("list", detail)];
+        checks.extend(self.preparer.checks());
+        checks.extend(self.syncer.checks());
+        checks
+    }
+
+    async fn handle(&self, ctx: &Ctx, msg: &Message) -> Handled {
+        let env = &msg.env;
+        let refused = |why: &str| Handled::Refused(format!("{}: {why}", env.kind));
+        let contract = format!("{}.v{}", env.kind, env.v);
+        if !schema::accepts(&contract, &msg.body) {
+            return refused("the body does not match its contract");
+        }
+        // The hub proves the sender, and each of these is one unit's statement.
+        let unit = env.kind.split('.').nth(1).unwrap_or_default();
+        if env.sender != unit {
+            return refused("another unit sent it");
+        }
+        let now = ctx.hub.clock().now();
+        let repo = env.about.as_ref().and_then(|about| about.repo.as_deref());
+        match env.kind.as_str() {
+            "evt.scheduler.tick" => {
+                let until = msg.body["not_after"].as_str().and_then(parse_stamp);
+                if until.is_none_or(|until| now > until) {
+                    return Handled::Done;
+                }
+                match msg.body["schedule"].as_str() {
+                    Some(TICK) => {
+                        let failed = self.preparer.start_due(&env.id).await;
+                        self.preparer.wake();
+                        tried(failed, now, until)
+                    }
+                    // Done beside the messages. A stop of the service before its end loses
+                    // nothing: the next start syncs.
+                    Some(SYNC_TICK) => {
+                        self.syncer.ask_all();
+                        Handled::Done
+                    }
+                    _ => Handled::Done,
+                }
+            }
+            "evt.lander.landed" => {
+                let head = env.about.as_ref().and_then(|about| about.head.as_deref());
+                if head.is_some_and(|head| head.bytes().all(|b| b == b'0')) {
+                    return refused("the head is no commit");
+                }
+                if repo.is_none() {
+                    return refused("it names no repository");
+                }
+                self.preparer.wake();
+                Handled::Done
+            }
+            "evt.release.published" => {
+                // The contract takes one without its repository: nothing can follow it.
+                let Some(repo) = repo else {
+                    tracing::warn!(id = %env.id, "a release names no repository");
+                    return Handled::Done;
+                };
+                let until = env.time + self.preparer.figures().retry_for;
+                let failed = self.preparer.start_after(repo, &env.id, env.time).await;
+                self.preparer.wake();
+                tried(failed, now, Some(until))
+            }
+            _ => refused("it is not read here"),
+        }
+    }
+
+    async fn request(&self, _ctx: &Ctx, msg: &Message) -> Reply {
+        if msg.env.kind != "req.release.run"
+            || msg.env.v != 1
+            || !schema::accepts("req.release.run.v1", &msg.body)
+        {
+            return Reply::refused(format!("{} does not match a contract here", msg.env.kind));
+        }
+        let word = |key: &str| msg.body[key].as_str();
+        let repo = word("repo").unwrap_or_default();
+        match word("action") {
+            Some("prepare") => {
+                let started = self.preparer.start(repo, &msg.env.id, word("version"));
+                match started.await {
+                    Ok(Started::Yes) => Reply::accepted(),
+                    Ok(Started::No(why)) => Reply::refused(line(&why)),
+                    Err(e) => {
+                        let why = line(&format!("{e:#}"));
+                        Reply::refused(format!(
+                            "{why}. Ask again, unless `hgl-ai release status` shows the run."
+                        ))
+                    }
+                }
+            }
+            Some("sync") => match self.syncer.ask(repo) {
+                Ok(()) => Reply::accepted(),
+                Err(why) => Reply::refused(line(&why)),
+            },
+            _ => Reply::refused("this version has `prepare` and `sync` (the rest: hgl-ai#4357)"),
+        }
+    }
+}
+
+/// Start the service. Its open runs go on at once, and so does the sync.
+pub async fn start(hub: Arc<dyn Hub>, preparer: Preparer, syncer: Syncer) -> hub::Result<Running> {
+    let (preparer, syncer) = (Arc::new(preparer), Arc::new(syncer));
+    let drives = [
+        tokio::spawn(preparer.clone().drive()),
+        tokio::spawn(syncer.clone().drive()),
+    ];
+    let unit = Release {
+        preparer,
+        syncer,
+        drives,
+    };
+    Service::new("release", env!("CARGO_PKG_VERSION"), hub)
+        .consume(&[
+            "evt.scheduler.tick",
+            "evt.lander.landed",
+            "evt.release.published",
+        ])
+        .start(unit)
+        .await
+}

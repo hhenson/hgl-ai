@@ -1,0 +1,1097 @@
+//! Preparing a release on the kit's hub in memory, with a scripted forge and GitHub. Time
+//! is the scripted clock's, and nothing here starts a program.
+use chrono::Duration;
+use hgl_ai_kit::{
+    Answer, Draft, Handled, Hub, Reply, Time,
+    clock::utc_stamp,
+    command::Ctx,
+    hub::{HubError, is_head},
+    way::{Level, State as Said},
+};
+use hgl_ai_release::{
+    List,
+    command::{self, Cmd},
+    list::Scheme,
+    prepare::Started,
+    service, status,
+};
+use serde_json::{Value, json};
+
+#[path = "support/inputs.rs"]
+mod inputs;
+#[path = "support/world.rs"]
+mod world;
+use world::{Bench, step};
+
+const PIN: &str = "0123456789abcdef0123456789abcdef01234567";
+const RUN: &str = "doc.release.run.hgraph";
+
+fn days_ago(bench: &Bench, days: i64) -> Time {
+    bench.now() - Duration::days(days)
+}
+
+/// hgraph with 0.9.41 out for `days`, and one landing since.
+fn hgraph(bench: &Bench, days: i64) -> String {
+    let world = &bench.world;
+    world.land("hgraph", "Older (#1)", &[]);
+    let last = world.land("hgraph", "Old (#2)", &[]);
+    world.publish("hgraph", "0.9.40", &last, days_ago(bench, days + 1));
+    world.publish("hgraph", "0.9.41", &last, days_ago(bench, days));
+    world.land("hgraph", "Keep the order (#3)", &[])
+}
+
+fn cargo(version: &str) -> String {
+    format!("[workspace.package]\nversion = \"{version}\"\n")
+}
+
+/// hgl-compiler with 2026.12.3 out, which needs hgraph 0.9.41, and one landing since.
+fn compiler(bench: &Bench) {
+    let world = &bench.world;
+    let files = [
+        ("Cargo.toml", &*cargo("2026.12.3")),
+        ("HGRAPH_TAG", "0.9.41\n"),
+    ];
+    let last = world.land("hgl-compiler", "Release 2026.12.3 (#10)", &files);
+    world.publish("hgl-compiler", "2026.12.3", &last, days_ago(bench, 3));
+    world.land("hgl-compiler", "Fold a constant (#11)", &[]);
+    world.land("hgraph", "Old (#2)", &[]);
+    world.forge_tag("hgraph", "0.9.41");
+}
+
+/// The landing of a version of hgl-compiler with its note.
+fn land_compiler(bench: &Bench, version: &str) -> String {
+    let note = format!("docs/releases/{version}.md");
+    let files = [("Cargo.toml", &*cargo(version)), (&note, "What is new.\n")];
+    let subject = format!("Release {version} (#12)");
+    bench.world.land("hgl-compiler", &subject, &files)
+}
+
+// --- What is new, the version and the cut ----------------------------------------------
+
+#[tokio::test]
+async fn a_tag_release_is_cut_at_main_and_noted_by_its_headlines() {
+    let bench = Bench::new();
+    let first = hgraph(&bench, 1);
+    let second = bench.world.land("hgraph", "Merge pull request #4", &[]);
+    bench.world.title("hgraph", 4, "Read a \u{1b}[2Jlong\nkey");
+    let third = bench.world.land("hgraph", "By hand", &[]);
+    let run = bench.prepare("hgraph", "ask-1").await;
+    assert_eq!(run["version"], "0.9.42");
+    assert_eq!(run["commit"], json!(third));
+    assert_eq!(run["since"]["tag"], "0.9.41");
+    assert!(is_head(run["since"]["commit"].as_str().unwrap()));
+    let title = run["changes"][1]["title"].as_str().unwrap().to_owned();
+    assert!(!title.contains(['\u{1b}', '\n']), "{title:?}");
+    assert_eq!(
+        run["changes"],
+        json!([
+            { "commit": first, "pr": 3, "title": "Keep the order" },
+            { "commit": second, "pr": 4, "title": title },
+            { "commit": third, "title": "By hand" },
+        ])
+    );
+    let note = format!("## 0.9.42\n\n- Keep the order\n- {title}\n- By hand\n");
+    assert_eq!(run["note"], json!(note));
+    // It needs nothing, and stays there: the proofs are the next piece's.
+    assert_eq!(run["needs"], json!([]));
+    assert_eq!(step(&run, "version")["state"], "done");
+    assert_eq!(step(&run, "needs")["state"], "done");
+    assert_eq!(
+        (&run["state"], &run["stop"]),
+        (&json!("preparing"), &Value::Null)
+    );
+    assert!(bench.issues.all().is_empty());
+}
+
+/// v2 tagged a commit that only GitHub has. Its tree is a landing's.
+#[tokio::test]
+async fn a_tag_on_a_sync_commit_stands_for_the_landing_with_its_tree() {
+    let bench = Bench::new();
+    let new = hgraph(&bench, 1);
+    let old = bench.world.land("hgl_std", "Old (#1)", &[("hgl.toml", "")]);
+    let at = days_ago(&bench, 1);
+    bench.world.publish_sync("hgraph", "0.9.42", &new, at);
+    let why = bench.refused("hgraph", None).await;
+    assert_eq!(why, "nothing is new in hgraph since 0.9.42");
+    let next = bench.world.land("hgraph", "Newer (#5)", &[]);
+    let run = bench.prepare("hgraph", "ask-1").await;
+    assert_eq!(run["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(run["changes"][0]["commit"], json!(next));
+
+    // One whose commit and tree the forge never had is no place to count from.
+    bench.world.publish_sync("hgl_std", "2026.12.1", &old, at);
+    let elsewhere = Bench::new();
+    elsewhere.world.land("hgl_std", "Other", &[]);
+    let other = elsewhere.world.land("hgl_std", "Another", &[]);
+    elsewhere.world.publish("hgl_std", "2026.12.1", &other, at);
+    elsewhere.world.forget("hgl_std", &other);
+    let error = elsewhere.preparer().start("hgl_std", "ask", None).await;
+    let error = format!("{:#}", error.unwrap_err());
+    assert!(error.contains("never had"), "{error}");
+}
+
+#[tokio::test]
+async fn what_the_operator_cannot_start() {
+    let bench = Bench::new();
+    hgraph(&bench, 1);
+    for (repo, version, why) in [
+        ("elsewhere", None, "not in the release list"),
+        ("hgl_spec", None, "only synced"),
+        ("hgraph", Some("0.9.40"), "0.9.40 was used before"),
+        (
+            "hgraph",
+            Some("0.9.39"),
+            "no version of hgraph after 0.9.41",
+        ),
+        ("hgraph", Some("0.9.42-rc1"), "no version of hgraph after"),
+    ] {
+        let got = bench.refused(repo, version).await;
+        assert!(got.contains(why), "{got}");
+    }
+    let named = bench
+        .preparer()
+        .start("hgraph", "ask-1", Some("0.10.0"))
+        .await;
+    assert_eq!(named.unwrap(), Started::Yes);
+    assert_eq!(bench.run("hgraph").await["version"], "0.10.0");
+    let got = bench.refused("hgraph", None).await;
+    assert!(got.contains("a run that is not over: preparing"), "{got}");
+    // The same request, given again, is the run that it started.
+    let again = bench
+        .preparer()
+        .start("hgraph", "ask-1", Some("0.10.0"))
+        .await;
+    assert_eq!(again.unwrap(), Started::Yes);
+    assert_eq!(bench.bus.writes().len(), 1);
+}
+
+#[tokio::test]
+async fn a_first_release_has_no_since() {
+    let bench = Bench::new();
+    bench.world.land("hgraph", "First", &[]);
+    let error = bench.preparer().start("hgraph", "ask", None).await;
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("name the version"), "{error}");
+    let named = bench.preparer().start("hgraph", "ask", Some("0.1.0")).await;
+    assert_eq!(named.unwrap(), Started::Yes);
+    let run = bench.run("hgraph").await;
+    assert_eq!(
+        (&run["version"], &run["since"]),
+        (&json!("0.1.0"), &Value::Null)
+    );
+
+    // The calendar has a first number, and the cut names a compiler that is out.
+    let files = [("hgl.toml", "[library]\ncompiler = \"2026.12.3\"\n")];
+    bench.world.land("hgl_std", "First", &files);
+    bench.world.forge_tag("hgl-compiler", "2026.12.3");
+    bench.world.land("hgl-compiler", "First", &[]);
+    let run = bench.prepare("hgl_std", "ask-2").await;
+    assert_eq!(run["version"], "2026.12.1");
+    let need =
+        json!({ "repo": "hgl-compiler", "names": "release", "value": "2026.12.3", "met": true });
+    assert_eq!(run["needs"], json!([need]));
+}
+
+#[tokio::test]
+async fn an_abandoned_number_is_never_used_again_and_was_never_released() {
+    let bench = Bench::new();
+    hgraph(&bench, 1);
+    let cut = bench.prepare("hgraph", "ask-1").await["commit"].clone();
+    // Its tag went out before it was given up.
+    let at = bench.now();
+    bench
+        .world
+        .publish("hgraph", "0.9.42", cut.as_str().unwrap(), at);
+    let stamp = utc_stamp(at);
+    bench
+        .change("hgraph", |run| {
+            run["state"] = json!("abandoned");
+            run["ended_at"] = json!(stamp);
+            run["abandoned"] = json!([{ "version": "0.9.42", "at": stamp }]);
+        })
+        .await;
+    let used = bench.refused("hgraph", Some("0.9.42")).await;
+    assert_eq!(used, "0.9.42 was used before");
+    let run = bench.prepare("hgraph", "ask-2").await;
+    assert_eq!(
+        (&run["version"], &run["since"]["tag"]),
+        (&json!("0.9.43"), &json!("0.9.41"))
+    );
+    assert_eq!(run["commit"], cut);
+    assert_eq!(run["abandoned"][0]["version"], "0.9.42");
+}
+
+#[tokio::test]
+async fn a_version_that_has_not_landed_is_asked_for_once_and_waited_for() {
+    let bench = Bench::new();
+    compiler(&bench);
+    bench.world.title("hgl-compiler", 11, "unused");
+    let _forge = bench.adaptor(None).await;
+    let run = bench.prepare("hgl-compiler", "tick-1").await;
+    assert_eq!(
+        (&run["version"], &run["issue"]),
+        (&json!("2026.12.4"), &json!(800))
+    );
+    assert_eq!((&run["commit"], &run["note"]), (&Value::Null, &Value::Null));
+    assert_eq!(step(&run, "version")["state"], "open");
+    let issue = &bench.issues.all()[0];
+    assert_eq!(
+        issue["title"],
+        "Release 2026.12.4: land the version and its note"
+    );
+    assert_eq!(issue["repo"], "hgl-compiler");
+    let body = issue["body"].as_str().unwrap();
+    for part in [
+        "2026.12.4 in `Cargo.toml`, and the release note `docs/releases/2026.12.4.md`",
+        "New since 2026.12.3:\n\n- Fold a constant (#11)\n",
+        "hgl-ai release withdraw hgl-compiler",
+    ] {
+        assert!(body.contains(part), "{part}: {body}");
+    }
+
+    // The number without its note is not whole; nothing is asked again.
+    let number = [("Cargo.toml", &*cargo("2026.12.4"))];
+    bench.world.land("hgl-compiler", "Number (#13)", &number);
+    bench.preparer().advance_all().await;
+    assert_eq!(bench.run("hgl-compiler").await["commit"], Value::Null);
+    let landed = land_compiler(&bench, "2026.12.4");
+    bench.world.land("hgl-compiler", "After it (#14)", &[]);
+    bench.preparer().advance_all().await;
+    let run = bench.run("hgl-compiler").await;
+    // The cut is that landing, and what came after it waits for the next release.
+    assert_eq!(run["commit"], json!(landed));
+    assert_eq!(run["note"], "What is new.\n");
+    let prs: Vec<_> = run["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| &c["pr"])
+        .collect();
+    assert_eq!(prs, [11, 13, 12]);
+    let step = step(&run, "version");
+    assert_eq!(
+        (&step["state"], &step["found"]),
+        (&json!("done"), &Value::Null)
+    );
+    assert_eq!(run["needs"][0]["met"], true);
+    assert_eq!(bench.issues.all().len(), 1);
+}
+
+#[tokio::test]
+async fn a_version_that_is_on_main_is_found_and_not_asked_for() {
+    let bench = Bench::new();
+    compiler(&bench);
+    let landed = land_compiler(&bench, "2026.12.7");
+    let got = bench.refused("hgl-compiler", Some("2026.12.8")).await;
+    assert_eq!(got, "main of hgl-compiler already holds 2026.12.7");
+    let run = bench.prepare("hgl-compiler", "tick-1").await;
+    assert_eq!(
+        (&run["version"], &run["commit"]),
+        (&json!("2026.12.7"), &json!(landed))
+    );
+    assert_eq!(step(&run, "version")["found"], true);
+    assert_eq!(run["issue"], Value::Null);
+    assert!(bench.issues.all().is_empty());
+}
+
+#[tokio::test]
+async fn the_number_that_lands_is_the_one_released() {
+    let bench = Bench::new();
+    compiler(&bench);
+    let _forge = bench.adaptor(None).await;
+    bench.prepare("hgl-compiler", "tick-1").await;
+    // An older number is none, and another free one will do.
+    land_compiler(&bench, "2026.12.2");
+    bench.preparer().advance_all().await;
+    assert_eq!(bench.run("hgl-compiler").await["commit"], Value::Null);
+    let landed = land_compiler(&bench, "2026.12.9");
+    bench.preparer().advance_all().await;
+    let run = bench.run("hgl-compiler").await;
+    assert_eq!(
+        (&run["version"], &run["commit"]),
+        (&json!("2026.12.9"), &json!(landed))
+    );
+}
+
+/// Every file of the list has to hold the number, also where one cannot be read.
+#[tokio::test]
+async fn a_version_is_landed_once_each_of_its_files_has_it() {
+    let list = r#"
+[[release]]
+repo = "demo"
+[release.version]
+source = "cargo-workspace"
+scheme = "semver"
+tag = "v{version}"
+sources = [
+  { kind = "cargo-workspace", path = "Cargo.toml" },
+  { kind = "cargo-lock", path = "Cargo.lock", packages = ["demo", "demo-cli"] },
+  { kind = "toml-key", path = "versions.toml", key = "demo" },
+]
+[release.trigger]
+kind = "none"
+timeout = "10m"
+"#;
+    let bench = Bench::of(List::parse(list, "demo").unwrap());
+    let lock = |cli: &str| {
+        let of =
+            |name: &str, v: &str| format!("[[package]]\nname = \"{name}\"\nversion = \"{v}\"\n");
+        of("demo", "1.2.4") + &of("demo-cli", cli)
+    };
+    let old = bench
+        .world
+        .land("demo", "Release", &[("Cargo.toml", &cargo("1.2.3"))]);
+    bench.world.publish("demo", "v1.2.3", &old, bench.now());
+    bench
+        .world
+        .land("demo", "One file", &[("Cargo.toml", &cargo("1.2.4"))]);
+    let _forge = bench.adaptor(None).await;
+    for files in [
+        [
+            ("Cargo.lock", lock("1.2.3")),
+            ("versions.toml", "demo = \"1.2.4\"".into()),
+        ],
+        [
+            ("Cargo.lock", lock("1.2.4")),
+            ("versions.toml", "demo = 1".into()),
+        ],
+    ] {
+        let files = files.each_ref().map(|(path, text)| (*path, text.as_str()));
+        bench.world.land("demo", "Not whole", &files);
+    }
+    let run = bench.prepare("demo", "tick-1").await;
+    assert_eq!(
+        (&run["version"], &run["commit"]),
+        (&json!("1.2.4"), &Value::Null)
+    );
+    let body = bench.issues.all()[0]["body"].as_str().unwrap().to_owned();
+    let files = "1.2.4 in `Cargo.toml`; `Cargo.lock`, for the 2 workspace packages; \
+                 `versions.toml`, key `demo`. That";
+    assert!(body.contains(files), "{body}");
+    let whole = bench
+        .world
+        .land("demo", "Whole", &[("versions.toml", "demo = \"1.2.4\"")]);
+    bench.world.land("demo", "Later", &[]);
+    bench.preparer().advance_all().await;
+    assert_eq!(bench.run("demo").await["commit"], json!(whole));
+}
+
+/// The plugin: `main` holds the number that comes next, and the cut is the commit before
+/// the landing that raises it.
+#[tokio::test]
+async fn a_release_before_its_version_landing_is_cut_at_the_commit_before() {
+    let bench = Bench::new();
+    let world = &bench.world;
+    let repo = "hgl_jetbrains_plugin";
+    let number = |v: &str| format!("org.gradle.caching=true\npluginVersion = {v}\n");
+    let pin = format!("{PIN}\n");
+    let files = [
+        ("gradle.properties", &*number("2026.12.1")),
+        ("tools/test-compiler.pin", &pin),
+    ];
+    let last = world.land(repo, "Old (#1)", &files);
+    world.publish(repo, "2026.12.1", &last, days_ago(&bench, 1));
+    world.push("hgl-compiler", PIN);
+    world.land(
+        repo,
+        "Next (#2)",
+        &[("gradle.properties", &number("2026.12.2"))],
+    );
+    // The landing that raised the number is behind the last release, and is not new alone.
+    let why = bench.refused(repo, None).await;
+    assert!(why.contains("nothing is new"), "{why}");
+    let noted = [("docs/release-notes/2026.12.2.md", "Draft\n")];
+    let cut = world.land(repo, "Colour a keyword (#3)", &noted);
+
+    let _forge = bench.adaptor(None).await;
+    let run = bench.prepare(repo, "tick-1").await;
+    assert_eq!(
+        (&run["version"], &run["commit"]),
+        (&json!("2026.12.2"), &Value::Null)
+    );
+    let body = bench.issues.all()[0]["body"].as_str().unwrap().to_owned();
+    assert!(
+        body.contains("The commit just before it is released as 2026.12.2."),
+        "{body}"
+    );
+
+    world.land(
+        repo,
+        "Next (#4)",
+        &[("gradle.properties", &number("2026.12.3"))],
+    );
+    world.land(repo, "More (#5)", &[]);
+    bench.preparer().advance_all().await;
+    let run = bench.run(repo).await;
+    assert_eq!(
+        (&run["version"], &run["commit"]),
+        (&json!("2026.12.2"), &json!(cut))
+    );
+    assert_eq!(run["note"], "Draft\n");
+    let need = json!({ "repo": "hgl-compiler", "names": "commit", "value": PIN, "met": true });
+    assert_eq!(run["needs"], json!([need]));
+    assert_eq!(run["changes"].as_array().unwrap().len(), 2);
+}
+
+/// Where the number was only corrected, the note of the first one went with it.
+#[tokio::test]
+async fn a_number_that_was_corrected_is_no_release_before_its_landing() {
+    let bench = Bench::new();
+    let world = &bench.world;
+    let repo = "hgl_jetbrains_plugin";
+    let number = |v: &str| format!("pluginVersion={v}\n");
+    let last = world.land(repo, "Old", &[("gradle.properties", &number("2026.12.1"))]);
+    world.publish(repo, "2026.12.1", &last, bench.now());
+    world.land(repo, "Next", &[("gradle.properties", &number("2026.12.2"))]);
+    world.land(
+        repo,
+        "Corrected",
+        &[("gradle.properties", &number("2026.12.5"))],
+    );
+    let _forge = bench.adaptor(None).await;
+    let run = bench.prepare(repo, "tick-1").await;
+    assert_eq!(
+        (&run["version"], &run["commit"]),
+        (&json!("2026.12.5"), &Value::Null)
+    );
+}
+
+// --- When a run starts -------------------------------------------------------------------
+
+/// Start what is due, and whether hgraph then has the run of that tick.
+async fn tick(bench: &Bench, id: &str) -> bool {
+    assert_eq!(bench.preparer().start_due(id).await, [""; 0]);
+    let doc = bench.unit().doc_get(RUN).await.unwrap();
+    doc.is_some_and(|doc| doc.value["id"] == id)
+}
+
+fn only_hgraph(bench: &Bench, more: &str) {
+    let text = format!("[release.prepare]\nserves = [\"hgraph\"]\n{more}\n");
+    std::fs::write(bench.file(), text).unwrap();
+}
+
+#[tokio::test]
+async fn a_release_is_due_once_its_days_have_passed_and_something_is_new() {
+    let bench = Bench::new();
+    only_hgraph(&bench, "");
+    let new = hgraph(&bench, 5);
+    assert!(!tick(&bench, "tick-1").await);
+    bench.pass(1);
+    assert!(!tick(&bench, "tick-2").await);
+    bench.pass(1);
+    assert!(tick(&bench, "tick-3").await);
+    // One that is not over holds the next one back.
+    bench.pass(30);
+    assert!(!tick(&bench, "tick-4").await);
+
+    let quiet = Bench::new();
+    only_hgraph(&quiet, "");
+    hgraph(&quiet, 30);
+    let out = days_ago(&quiet, 20);
+    quiet.world.publish("hgraph", "0.9.42", &new, out);
+    assert!(!tick(&quiet, "tick-1").await);
+}
+
+/// The architect on hgl-ai#4351: nobody is asked again the day after a "not now".
+#[tokio::test]
+async fn after_not_now_or_a_withdrawal_the_days_count_from_there() {
+    for (state, counts) in [
+        ("declined", true),
+        ("withdrawn", true),
+        ("abandoned", false),
+    ] {
+        let bench = Bench::new();
+        only_hgraph(&bench, "");
+        hgraph(&bench, 30);
+        assert!(tick(&bench, "tick-1").await);
+        let stamp = utc_stamp(bench.now());
+        bench
+            .change("hgraph", |run| {
+                run["state"] = json!(state);
+                run["ended_at"] = json!(stamp);
+                match state {
+                    "abandoned" => {
+                        run["abandoned"] = json!([{ "version": "0.9.42", "at": stamp }]);
+                    }
+                    "declined" => {
+                        run["question"] = json!({
+                            "id": "q-0123abcd", "version": "0.9.42", "commit": run["commit"],
+                            "stored_at": stamp,
+                        });
+                        run["answer"] = json!({ "id": "a-1", "choice": "not_now", "at": stamp });
+                    }
+                    _ => {}
+                }
+            })
+            .await;
+        bench.pass(1);
+        assert_eq!(tick(&bench, "tick-2").await, !counts, "{state}");
+        if counts {
+            bench.pass(5);
+            assert!(!tick(&bench, "tick-3").await, "{state}");
+            // The operator does not wait for it.
+            let other = bench.preparer().start("hgraph", "ask", None).await;
+            assert_eq!(other.unwrap(), Started::Yes);
+            bench
+                .change("hgraph", |run| {
+                    run["state"] = json!("withdrawn");
+                    run["ended_at"] = json!(stamp);
+                })
+                .await;
+            bench.pass(1);
+            assert!(tick(&bench, "tick-4").await, "{state}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_release_follows_the_one_that_the_list_names_and_each_once() {
+    let bench = Bench::new();
+    compiler(&bench);
+    let _forge = bench.adaptor(None).await;
+    let follow = |id: &'static str| {
+        let bench = &bench;
+        async move {
+            let unit = bench.preparer();
+            let failed = unit.start_after("hgraph", id, bench.now()).await;
+            assert_eq!(failed, [""; 0]);
+            let doc = bench.unit().doc_get("doc.release.run.hgl-compiler").await;
+            doc.unwrap().is_some_and(|doc| doc.value["id"] == id)
+        }
+    };
+    // hgl_std follows hgl-compiler, which is not what came out.
+    assert!(follow("out-1").await);
+    let keys = bench.unit().doc_keys("doc.release.run.").await.unwrap();
+    assert_eq!(keys, ["doc.release.run.hgl-compiler"]);
+    bench.pass(1);
+    let end = |stamp: String| {
+        bench.change("hgl-compiler", move |run| {
+            run["state"] = json!("withdrawn");
+            run["ended_at"] = json!(stamp);
+        })
+    };
+    end(utc_stamp(bench.now())).await;
+    // The same event again, or a release from before that end, starts nothing.
+    assert!(!follow("out-2").await);
+    bench.pass(1);
+    assert!(follow("out-3").await);
+}
+
+/// The tick starts what an event did not, from the document of the release before.
+#[tokio::test]
+async fn a_tick_starts_the_follower_of_a_release_that_is_out() {
+    let bench = Bench::new();
+    compiler(&bench);
+    hgraph(&bench, 1);
+    let _forge = bench.adaptor(None).await;
+    let unit = bench.preparer();
+    let failed = unit.start_due("tick-1").await;
+    // The two repositories that the forge does not have here.
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    let run = bench.unit().doc_get("doc.release.run.hgl-compiler").await;
+    assert!(run.unwrap().is_none());
+
+    bench.prepare("hgraph", "ask-1").await;
+    bench.pass(1);
+    let stamp = utc_stamp(bench.now());
+    bench
+        .change("hgraph", |run| {
+            run["state"] = json!("published");
+            run["ended_at"] = json!(stamp);
+        })
+        .await;
+    unit.start_due("tick-2").await;
+    assert_eq!(bench.run("hgl-compiler").await["id"], "tick-2");
+}
+
+// --- What it needs first -----------------------------------------------------------------
+
+#[tokio::test]
+async fn a_cut_waits_for_each_thing_that_it_needs() {
+    let bench = Bench::new();
+    compiler(&bench);
+    let world = &bench.world;
+    world.land(
+        "hgl-compiler",
+        "Raise hgraph (#15)",
+        &[("HGRAPH_TAG", "0.9.42\n")],
+    );
+    land_compiler(&bench, "2026.12.4");
+    let url = Some("https://github.example/some/hgl_spec.git");
+    world.pin("hgl-compiler", "spec", url, PIN);
+    let other = Some("https://github.example/other/zlib");
+    world.pin("hgl-compiler", "zlib", other, PIN);
+    world.land("hgl_spec", "Older", &[]);
+    let run = bench.prepare("hgl-compiler", "tick-1").await;
+    let needs = |release: bool, spec: bool| {
+        json!([
+            { "repo": "hgraph", "names": "release", "value": "0.9.42", "met": release },
+            { "repo": "hgl_spec", "names": "commit", "value": PIN, "met": spec },
+        ])
+    };
+    assert_eq!(run["needs"], needs(false, false));
+    assert_eq!(step(&run, "needs")["state"], "open");
+    // `status` has the way to each of them.
+    let shown = status::status(&bench.bus.connect("operator"), &bench.list, &Ok(Vec::new())).await;
+    let text = shown.unwrap().text;
+    assert!(text.contains("hgl-ai release prepare hgraph"), "{text}");
+    assert!(text.contains("hgl-ai release sync hgl_spec"), "{text}");
+    // Nothing moved: nothing is written.
+    let writes = bench.bus.writes().len();
+    bench.preparer().advance_all().await;
+    assert_eq!(bench.bus.writes().len(), writes);
+
+    world.push("hgl_spec", PIN);
+    bench.preparer().advance_all().await;
+    assert_eq!(bench.run("hgl-compiler").await["needs"], needs(false, true));
+    world.forge_tag("hgraph", "0.9.42");
+    bench.preparer().advance_all().await;
+    let run = bench.run("hgl-compiler").await;
+    assert_eq!(run["needs"], needs(true, true));
+    assert_eq!(step(&run, "needs")["state"], "done");
+}
+
+#[tokio::test]
+async fn a_cut_that_names_nothing_stops_at_once() {
+    for (named, url, why) in [
+        (
+            "main\n",
+            Some("x/hgl_spec"),
+            "HGRAPH_TAG at the cut names no release of hgraph",
+        ),
+        ("0.9.41\n", None, "has no URL in .gitmodules"),
+    ] {
+        let bench = Bench::new();
+        compiler(&bench);
+        bench
+            .world
+            .land("hgl-compiler", "Name", &[("HGRAPH_TAG", named)]);
+        land_compiler(&bench, "2026.12.4");
+        bench.world.pin("hgl-compiler", "spec", url, PIN);
+        let run = bench.prepare("hgl-compiler", "tick-1").await;
+        let stop = &run["stop"];
+        assert_eq!(stop["step"], "needs");
+        assert!(stop["reason"].as_str().unwrap().contains(why), "{stop}");
+        assert_eq!(stop["command"], "hgl-ai release withdraw hgl-compiler");
+        // A run that stopped goes on by a command only.
+        let writes = bench.bus.writes().len();
+        bench.preparer().advance_all().await;
+        assert_eq!(bench.bus.writes().len(), writes);
+    }
+}
+
+// --- Going on ----------------------------------------------------------------------------
+
+/// The run of hgl-compiler from its start to what it needs, with the hub going away at each
+/// of its writes in turn, and a new start of the unit after that.
+#[tokio::test]
+async fn a_run_that_is_stopped_after_any_step_goes_on_and_does_nothing_twice() {
+    const KEY: &str = "doc.release.run.hgl-compiler";
+    let whole = |cut: Option<usize>| async move {
+        let bench = Bench::new();
+        compiler(&bench);
+        let _forge = bench.adaptor(None).await;
+        if let Some(cut) = cut {
+            bench.bus.cut(KEY, cut);
+        }
+        for round in 0..3 {
+            match round {
+                1 => drop(land_compiler(&bench, "2026.12.4")),
+                2 => bench.world.forge_tag("hgraph", "0.9.42"),
+                _ => {
+                    let raise = [("HGRAPH_TAG", "0.9.42")];
+                    bench.world.land("hgl-compiler", "Raise (#9)", &raise);
+                }
+            }
+            // The second time is after the restart; without one it finds nothing to do.
+            for _ in 0..2 {
+                let unit = bench.preparer();
+                if let Err(e) = unit.start("hgl-compiler", "tick-1", None).await {
+                    assert!(e.is::<HubError>(), "{e:#}");
+                }
+                unit.advance_all().await;
+            }
+        }
+        // Those of the run: the adaptor's kit keeps documents of its own.
+        let writes = bench.bus.writes().into_iter().filter(|w| w.name == KEY);
+        assert_eq!(bench.issues.all().len(), 1, "{cut:?}");
+        (bench.run("hgl-compiler").await, writes.count())
+    };
+    let (expected, writes) = whole(None).await;
+    assert_eq!(step(&expected, "needs")["state"], "done");
+    assert!(writes >= 5, "{writes}");
+    for cut in 0..writes {
+        assert_eq!(whole(Some(cut)).await, (expected.clone(), writes), "{cut}");
+    }
+}
+
+#[tokio::test]
+async fn a_read_that_fails_is_tried_until_its_limit_and_then_the_run_stops() {
+    let bench = Bench::new();
+    compiler(&bench);
+    bench.settings("retry_every = \"10m\"\nretry_for = \"25m\"");
+    let unit = bench.preparer();
+    unit.start("hgl-compiler", "tick-1", None).await.unwrap();
+    bench
+        .world
+        .down(Some("no route\ntoken=ghp_abcdefghijklmnopqrstuvwxyz"));
+    let start = bench.now();
+    for (tries, wait) in [(1, 10), (2, 10), (3, 5)] {
+        let next = unit.advance_all().await;
+        assert_eq!(next, bench.now() + Duration::minutes(wait));
+        let run = bench.run("hgl-compiler").await;
+        let step = step(&run, "version");
+        assert_eq!(
+            (&step["state"], &step["tries"]),
+            (&json!("open"), &json!(tries))
+        );
+        assert_eq!(step["until"], utc_stamp(start + Duration::minutes(25)));
+        bench.clock.set(next);
+    }
+    unit.advance_all().await;
+    let run = bench.run("hgl-compiler").await;
+    assert_eq!(step(&run, "version")["state"], "stopped");
+    let stop = &run["stop"];
+    assert_eq!(stop["command"], "hgl-ai release again hgl-compiler");
+    let reason = stop["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("no route") && reason.contains("until the limit"),
+        "{reason}"
+    );
+    assert!(
+        !reason.contains("ghp_") && !reason.contains('\n'),
+        "{reason}"
+    );
+}
+
+#[tokio::test]
+async fn a_step_that_goes_well_again_has_a_new_limit() {
+    let bench = Bench::new();
+    compiler(&bench);
+    let refuses = bench.adaptor(Some("no such label")).await;
+    let unit = bench.preparer();
+    unit.start("hgl-compiler", "tick-1", None).await.unwrap();
+    unit.advance_all().await;
+    assert_eq!(
+        step(&bench.run("hgl-compiler").await, "version")["tries"],
+        1
+    );
+    refuses.stop().await.unwrap();
+    bench.world.down(Some("no route"));
+    unit.advance_all().await;
+    assert_eq!(
+        step(&bench.run("hgl-compiler").await, "version")["tries"],
+        2
+    );
+    bench.world.down(None);
+    let _forge = bench.adaptor(None).await;
+    unit.advance_all().await;
+    let run = bench.run("hgl-compiler").await;
+    assert_eq!(run["issue"], 800);
+    assert_eq!(step(&run, "version")["tries"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_title_that_the_run_has_is_not_read_again() {
+    let bench = Bench::new();
+    compiler(&bench);
+    bench
+        .world
+        .land("hgl-compiler", "Merge pull request #16", &[]);
+    bench.world.title("hgl-compiler", 16, "Ping @someone");
+    let _forge = bench.adaptor(None).await;
+    bench.prepare("hgl-compiler", "tick-1").await;
+    let body = bench.issues.all()[0]["body"].to_string();
+    assert!(!body.contains("@someone"), "{body}");
+    land_compiler(&bench, "2026.12.4");
+    bench.preparer().advance_all().await;
+    assert_eq!(
+        bench.run("hgl-compiler").await["changes"][1]["title"],
+        "Ping @someone"
+    );
+    assert_eq!(bench.world.titles_read(), [16]);
+}
+
+// --- The settings ------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_settings_change_without_a_restart_and_a_bad_one_changes_nothing() {
+    let bench = Bench::new();
+    hgraph(&bench, 5);
+    let unit = bench.preparer();
+    let check = || unit.checks().remove(0);
+    let good = "[release.prepare]\nserves = [\"hgraph\"]\n[release.prepare.every_days]\nhgraph = 5\n\
+                [release.prepare.timeout]\nhgraph = \"200m\"\n";
+    // A table that names nothing serves nothing.
+    std::fs::write(bench.file(), "[release]\n").unwrap();
+    assert!(
+        check().detail.contains("prepares no repository"),
+        "{:?}",
+        check()
+    );
+    let why = unit.start("hgraph", "ask", None).await.unwrap();
+    assert!(matches!(why, Started::No(why) if why.contains("does not release hgraph yet")));
+    std::fs::write(bench.file(), good).unwrap();
+    let line = check().detail;
+    for part in [
+        "prepares hgraph;",
+        "hgraph 5, hgl-ai 7",
+        "hgraph 200m, hgl-compiler 180m",
+    ] {
+        assert!(line.contains(part), "{part}: {line}");
+    }
+    for (bad, why) in [
+        ("[release.prepare", "cannot be read as TOML"),
+        (
+            "[release.prepare]\nserves = [\"elsewhere\"]\n",
+            "elsewhere is not a released",
+        ),
+        ("[release.prepare]\nserve = []\n", "unknown field"),
+        (
+            "[release.prepare]\nretry_for = \"soon\"\n",
+            "retry_for is not a duration",
+        ),
+        (
+            "[release.prepare]\nlook_every = \"0s\"\n",
+            "look_every is not a duration",
+        ),
+        (
+            "[release.prepare]\nmax_title = 0\n",
+            "max_title is not from 1 to 200",
+        ),
+        (
+            "[release.prepare.every_days]\nhgraph = 0\n",
+            "every_days.hgraph is not from",
+        ),
+        (
+            "[release.prepare.every_days]\nhgl_std = 7\n",
+            "does not prepare it by days",
+        ),
+        (
+            "[release.prepare.timeout]\nhgraph = \"soon\"\n",
+            "timeout.hgraph is not a duration",
+        ),
+    ] {
+        std::fs::write(bench.file(), bad).unwrap();
+        let check = check();
+        assert_eq!(check.level, Level::Warn, "{bad}");
+        assert!(check.detail.contains(why), "{why}: {}", check.detail);
+        assert!(check.detail.ends_with(&line), "{}", check.detail);
+    }
+    // The last good one is in force: 5 days, not the list's 7.
+    assert!(unit.start_due("tick-1").await.is_empty());
+    assert_eq!(bench.run("hgraph").await["id"], "tick-1");
+    std::fs::write(bench.file(), good).unwrap();
+    assert_eq!(check().level, Level::Ok);
+}
+
+#[tokio::test]
+async fn a_release_that_is_too_large_is_refused_and_named() {
+    let bench = Bench::new();
+    hgraph(&bench, 1);
+    bench
+        .world
+        .land("hgraph", "A headline that is long (#4)", &[]);
+    let start = |settings: &'static str| {
+        bench.settings(settings);
+        let unit = bench.preparer();
+        async move { unit.start("hgraph", "ask", None).await }
+    };
+    for (settings, why) in [
+        ("max_changes = 1", "2 landings are more than max_changes"),
+        ("max_note_bytes = 20", "more than max_note_bytes"),
+    ] {
+        let error = format!("{:#}", start(settings).await.unwrap_err());
+        assert!(error.contains(why), "{error}");
+    }
+    start("max_title = 10").await.unwrap();
+    let run = bench.run("hgraph").await;
+    assert_eq!(run["changes"][1]["title"], "A headlin…");
+}
+
+// --- The service -------------------------------------------------------------------------
+
+fn tick_event(bench: &Bench, schedule: &str, id: &str) -> Draft {
+    let now = bench.now();
+    let body = json!({
+        "schedule": schedule, "seq": 3, "due": utc_stamp(now),
+        "not_after": utc_stamp(now + Duration::minutes(5)),
+    });
+    Draft::new("evt.scheduler.tick", body).id(id)
+}
+
+#[tokio::test]
+async fn the_service_starts_runs_and_takes_them_on() {
+    let bench = Bench::new();
+    compiler(&bench);
+    let _forge = bench.adaptor(None).await;
+    let hub = std::sync::Arc::new(bench.unit());
+    let mut running = service::start(hub, bench.preparer(), bench.syncer())
+        .await
+        .unwrap();
+    let operator = bench.bus.connect("operator");
+    let wait = Duration::minutes(5);
+    let done = command::prepare(&operator, "hgl-compiler", None, wait).await;
+    assert!(done.unwrap().text.contains("a run is prepared"));
+    let has = |key: &'static str| {
+        move |hub: &hgl_ai_kit::hub::memory::MemoryHub| {
+            let writes = hub.writes();
+            let last = writes.iter().rfind(|w| w.name.ends_with("hgl-compiler"));
+            last.is_some_and(|w| !w.value[key].is_null())
+        }
+    };
+    bench.bus.until(has("issue")).await;
+    let again = command::prepare(&operator, "hgl-compiler", None, wait).await;
+    let again = again.unwrap_err().to_string();
+    assert!(
+        again.starts_with("refused: hgl-compiler has a run"),
+        "{again}"
+    );
+
+    // A landing wakes it.
+    land_compiler(&bench, "2026.12.4");
+    let about = json!({ "repo": "hgl-compiler", "pr": 12, "head": PIN });
+    let mut landed = Draft::new(
+        "evt.lander.landed",
+        json!({
+            "merge": { "merge_commit": PIN, "resulting_main": PIN },
+            "units": [], "mark": "owner",
+        }),
+    );
+    landed.about = serde_json::from_value(about).unwrap();
+    bench.bus.connect("lander").publish(landed).await.unwrap();
+    bench.bus.until(has("commit")).await;
+
+    // The tick: one of another schedule, and the unit's own.
+    hgraph(&bench, 30);
+    only_hgraph(&bench, "");
+    let scheduler = bench.bus.connect("scheduler");
+    for (schedule, id) in [("watch", "tick-a"), ("release-prepare", "tick-b")] {
+        let event = tick_event(&bench, schedule, id);
+        scheduler.publish(event).await.unwrap();
+    }
+    let status = running.wait(|s| s.handled.iter().any(|h| h.1 == "tick-b"));
+    let status = status.await;
+    assert!(
+        status.handled.iter().all(|h| h.2 == Handled::Done),
+        "{status:?}"
+    );
+    assert_eq!(bench.run("hgraph").await["id"], "tick-b");
+
+    // What this version does not do is refused by its name.
+    for (action, why) in [("withdraw", "hgl-ai#4357"), ("again", "hgl-ai#4357")] {
+        let body = json!({ "action": action, "repo": "hgraph" });
+        let asked = Draft::new("req.release.run", body);
+        let answer = operator.request(asked, bench.now() + wait).await.unwrap();
+        let Answer::Reply(m) = answer else {
+            panic!("no answer")
+        };
+        let reply = Reply::of(&m.body).unwrap().1;
+        assert_eq!(reply.state, Said::Refused);
+        assert!(reply.reason.unwrap().contains(why));
+    }
+}
+
+/// A tick whose repositories cannot be read is tried again while it counts, and then left.
+#[tokio::test]
+async fn a_tick_that_cannot_be_acted_on_is_named_in_health() {
+    let bench = Bench::new();
+    hgraph(&bench, 30);
+    only_hgraph(&bench, "");
+    bench.world.down(Some("no route"));
+    let hub = std::sync::Arc::new(bench.unit());
+    let mut running = service::start(hub, bench.preparer(), bench.syncer())
+        .await
+        .unwrap();
+    let scheduler = bench.bus.connect("scheduler");
+    let event = tick_event(&bench, "release-prepare", "tick-a");
+    scheduler.publish(event).await.unwrap();
+    let stuck = running.wait(|s| s.stuck.is_some()).await;
+    let (id, why) = stuck.stuck.unwrap();
+    assert!(id == "tick-a" && why.contains("no route"), "{why}");
+    let asked = Draft::new("req.release.health", json!({}));
+    let until = bench.now() + Duration::minutes(1);
+    let operator = bench.bus.connect("operator");
+    let Answer::Reply(m) = operator.request(asked, until).await.unwrap() else {
+        panic!("no answer")
+    };
+    assert!(m.body.to_string().contains("start-hgraph"), "{}", m.body);
+    bench.clock.advance(Duration::minutes(10));
+    let done = running.wait(|s| s.handled.iter().any(|h| h.1 == "tick-a"));
+    assert_eq!(done.await.handled[0].2, Handled::Done);
+}
+
+#[test]
+fn the_words_of_prepare() {
+    let parse = |words: &str| {
+        command::parse(&Ctx {
+            args: words.split_whitespace().map(str::to_owned).collect(),
+            ..Ctx::default()
+        })
+    };
+    let prepare = |version: Option<&str>, minutes| Cmd::Prepare {
+        repo: "hgraph".into(),
+        version: version.map(str::to_owned),
+        wait: Duration::minutes(minutes),
+    };
+    assert_eq!(parse("release prepare hgraph").unwrap(), prepare(None, 15));
+    let named = parse("prepare hgraph 0.10.0 --wait 2m").unwrap();
+    assert_eq!(named, prepare(Some("0.10.0"), 2));
+    for bad in [
+        "prepare",
+        "prepare a/b",
+        "prepare a 1 2",
+        "prepare a --wait",
+        "prepare a --wait 0s",
+        "prepare a --wait 2d",
+        "prepare a --now",
+    ] {
+        assert!(parse(bad).is_err(), "{bad}");
+    }
+}
+
+/// v2: the version arithmetic of
+/// `schema_supports_named_releases_and_rejects_ambiguous_or_unsafe_config`, and the cases of
+/// `next_calendar` and `next_semver`.
+#[test]
+fn v2_the_next_number_is_after_every_one_that_was_used() {
+    let today = |s: &str| s.parse().unwrap();
+    let next = |scheme: Scheme, used: &[&str], day: &str| {
+        scheme.next(used.iter().copied(), today(day)).ok()
+    };
+    let (calendar, semver) = (Scheme::Calendar, Scheme::Semver);
+    let december = "2026-12-24";
+    for (scheme, used, expected) in [
+        (
+            calendar,
+            &["2026.12.9", "2026.12.10", "2026.11.30"][..],
+            Some("2026.12.11"),
+        ),
+        (calendar, &["2026.11.30"], Some("2026.12.1")),
+        (calendar, &[], Some("2026.12.1")),
+        // Not of the scheme: passed over.
+        (
+            calendar,
+            &["2026.12.09", "2026.13.1", "v2026.12.8", "1.2.3"],
+            Some("2026.12.1"),
+        ),
+        // Ahead of the month: a clock or a tag is wrong.
+        (calendar, &["2027.1.1"], None),
+        (calendar, &["2026.12.18446744073709551615"], None),
+        (
+            semver,
+            &["1.9.0", "1.10.0", "1.11.0-rc.1", "2.0.0+x"],
+            Some("1.10.1"),
+        ),
+        (semver, &["0.0.18446744073709551615"], None),
+        (semver, &[], None),
+    ] {
+        assert_eq!(
+            next(scheme, used, december).as_deref(),
+            expected,
+            "{used:?}"
+        );
+    }
+    assert!(semver.after(Some("1.9.0"), "1.10.0") && !semver.after(Some("1.9.0"), "1.9.0"));
+    assert!(calendar.after(None, "2026.1.1") && !calendar.after(None, "2026.01.1"));
+}

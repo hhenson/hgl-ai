@@ -6,7 +6,11 @@
 //! The final review has to be asked for after that. The rules are those of
 //! units/coordinator/src/dispatch/routing/contract_read.rs, which asks for it.
 use crate::{
-    evidence::Target, history::READ_RULE, journal::Asked, review_facts::Receipt, schema::accepts,
+    evidence::{Target, earlier},
+    history::READ_RULE,
+    journal::Asked,
+    review_facts::Receipt,
+    schema::accepts,
     tier::Seen,
 };
 use anyhow::{Context, Result, ensure};
@@ -187,6 +191,8 @@ pub(crate) fn check(
                 ": the one at EVT {} answers EVT {}, and this visit is proved only from EVT {began}",
                 old.m.place.seq, old.trigger
             );
+        } else if let Some(old) = originals.iter().rev().find_map(|m| request(m, t)) {
+            why += &format!(": the one at EVT {} is {}", old.m.place.seq, earlier(after));
         }
         why
     })?;
@@ -236,7 +242,7 @@ pub(crate) fn check(
         ended.place.seq
     );
     // A seat runs one turn at a time: what it says between the two is that turn's.
-    let began = counted.iter().any(|m| {
+    let read_only = counted.iter().any(|m| {
         m.place.seq < done
             && m.env.sender == word.m.env.sender
             && turn(m, "started", &word.seat).is_some()
@@ -245,7 +251,7 @@ pub(crate) fn check(
             && took(m, |note| asked.is_note(note))
     });
     ensure!(
-        began && ended.body["can_write"] == false,
+        read_only && ended.body["can_write"] == false,
         "missing: the designer's done in the read-only turn that took the read in"
     );
     Ok(Read {
@@ -608,6 +614,8 @@ mod tests {
         // From before the branch's present visit.
         let e = judged(&whole(), 10).unwrap_err().to_string();
         assert!(e.contains(missing), "{e}");
+        let older = "the one at EVT 7 is from before the branch's present visit";
+        assert!(e.contains(older), "{e}");
         // The designer's last word counts.
         let mut objects = whole();
         objects.push(said(15, "evt.roles.blocked", 1, &head));

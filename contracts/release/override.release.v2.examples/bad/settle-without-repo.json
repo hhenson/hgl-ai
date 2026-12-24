@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "01JFX434400000000000000024",
+    "kind": "req.release.override",
+    "v": 2,
+    "time": "20261224T070000Z",
+    "sender": "operator",
+    "until": "20261224T070500Z"
+  },
+  "body": {
+    "way": "settle",
+    "item": {
+      "step": "check-pypi"
+    },
+    "reason": "PyPI does not answer; the packages were seen by hand."
+  }
+}

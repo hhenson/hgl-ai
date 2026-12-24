@@ -1,0 +1,933 @@
+//! GitHub, where releases are published: the only module that speaks to it. Whatever is
+//! done there is a [`Step`] on one repository of the list, with a token of its own that has
+//! the rights of that step and no others ([`Client::step`]). It is in memory only: in a
+//! header of a request, or in the environment of the one Git command that needs it.
+//!
+//! A write reads first what is there. What is right stays and counts as done, what is
+//! missing is made once and read back, and what is wrong is refused: nothing is moved or
+//! forced. So a step that was stopped anywhere can be done again.
+
+pub mod app;
+pub mod figures;
+pub mod http;
+pub mod proof;
+pub mod sync;
+
+use std::sync::Arc;
+
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use async_trait::async_trait;
+use hgl_ai_kit::{
+    Clock, Time,
+    hub::{is_head, is_repo},
+    way::Check,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+
+use self::{
+    app::{Installed, Rights, Token},
+    figures::Public,
+    http::{Method, Reply, Request, Transport},
+};
+use crate::{
+    figures::{Kept as _, Live},
+    git::{Git, Remote},
+    list::{From, List},
+    redact::line,
+    sources::{Github, Tagged, wrong},
+};
+
+/// What a token is for. The rights are those that GitHub's documentation names for the
+/// calls of the step; [`proof`] tries each of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Read refs, commits and releases.
+    Read,
+    /// Bring `main` up to the forge's. A commit can change a workflow, which needs a right
+    /// of its own.
+    Sync,
+    /// Make the branch of a rehearsal.
+    Branch,
+    /// Put the tag of a release on its commit, which can hold a changed workflow too.
+    Tag,
+    /// Make the release page of a tag.
+    Page,
+    /// Start a workflow, or its failed jobs again.
+    Start,
+    /// Look at workflows and checks.
+    Watch,
+    /// Merge the pull request of the tap.
+    Tap,
+    /// Write to issues.
+    Issue,
+}
+
+impl Step {
+    pub const ALL: [Self; 9] = [
+        Self::Read,
+        Self::Sync,
+        Self::Branch,
+        Self::Tag,
+        Self::Page,
+        Self::Start,
+        Self::Watch,
+        Self::Tap,
+        Self::Issue,
+    ];
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Sync => "sync",
+            Self::Branch => "branch",
+            Self::Tag => "tag",
+            Self::Page => "page",
+            Self::Start => "start",
+            Self::Watch => "watch",
+            Self::Tap => "tap",
+            Self::Issue => "issue",
+        }
+    }
+
+    pub fn rights(self) -> Rights {
+        let rights: &[(&str, &str)] = match self {
+            Self::Read => &[("contents", "read")],
+            Self::Sync | Self::Branch | Self::Tag => {
+                &[("contents", "write"), ("workflows", "write")]
+            }
+            Self::Page => &[("contents", "write")],
+            Self::Start => &[("actions", "write")],
+            Self::Watch => &[("actions", "read"), ("checks", "read")],
+            Self::Tap => &[
+                ("checks", "read"),
+                ("contents", "write"),
+                // Merging it is a write to the contents.
+                ("pull_requests", "read"),
+            ],
+            Self::Issue => &[("issues", "write")],
+        };
+        owned(rights)
+    }
+}
+
+fn owned(rights: &[(&str, &str)]) -> Rights {
+    let owned = |(name, may): &(&str, &str)| ((*name).into(), (*may).into());
+    rights.iter().map(owned).collect()
+}
+
+/// What a session's token is asked for: that of a step, or one of [`proof`]'s own.
+struct Grant {
+    word: &'static str,
+    rights: Rights,
+}
+
+impl Grant {
+    fn of(step: Step) -> Self {
+        Self {
+            word: step.word(),
+            rights: step.rights(),
+        }
+    }
+}
+
+/// Where the client may go.
+enum Reach {
+    List,
+    /// One repository that the list does not have, for [`proof`].
+    Scratch(String),
+}
+
+/// Whether the list gives the repository this step.
+fn listed(list: &List, repo: &str, step: Step) -> bool {
+    let released = list.release(repo).is_some();
+    // What changes on GitHub first is the tap.
+    let tap = list.synced(repo).is_some_and(|s| s.from == From::Github);
+    match step {
+        Step::Read => released || list.synced(repo).is_some(),
+        Step::Sync | Step::Issue => list.to_github(repo),
+        Step::Branch | Step::Tag | Step::Page | Step::Start => released,
+        Step::Watch => released || tap,
+        Step::Tap => tap,
+    }
+}
+
+/// What a write found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Put {
+    /// It was there and right.
+    Was,
+    Made,
+}
+
+/// One run of a workflow.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct Run {
+    pub id: u64,
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The workflow's file, from the root of the repository. `@` and a ref can follow.
+    pub path: String,
+    pub event: String,
+    /// The branch, or the tag that was pushed.
+    pub head_branch: Option<String>,
+    pub head_sha: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub html_url: String,
+}
+
+impl Run {
+    /// Whether it is of the workflow in this file of `.github/workflows/`.
+    fn is_of(&self, file: &str) -> bool {
+        let path = self.path.split('@').next().unwrap_or_default();
+        path.strip_prefix(".github/workflows/") == Some(file)
+    }
+
+    /// Whether it is over, and with success. One that failed is an error with its address.
+    pub fn over(&self) -> Result<bool> {
+        if self.status != "completed" {
+            return Ok(false);
+        }
+        let ending = self.conclusion.as_deref().unwrap_or("no conclusion");
+        ensure!(
+            ending == "success",
+            "the workflow {} ended with {}: {}",
+            line(self.name.as_deref().unwrap_or(&self.path)),
+            line(ending),
+            line(&self.html_url)
+        );
+        Ok(true)
+    }
+}
+
+pub struct Client {
+    figures: Arc<Live<Public>>,
+    list: Arc<List>,
+    reach: Reach,
+    http: Arc<dyn Transport>,
+    git: Arc<dyn Git>,
+    clock: Arc<dyn Clock>,
+}
+
+/// One step on one repository.
+pub struct Session<'a> {
+    client: &'a Client,
+    /// Those of the step's start.
+    figures: Public,
+    api: String,
+    owner: String,
+    repo: String,
+    grant: Grant,
+    /// Replaced before it ends: a step can last longer than a token.
+    token: Mutex<Token>,
+}
+
+impl Client {
+    pub fn new(
+        figures: Arc<Live<Public>>,
+        list: Arc<List>,
+        http: Arc<dyn Transport>,
+        git: Arc<dyn Git>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            figures,
+            list,
+            reach: Reach::List,
+            http,
+            git,
+            clock,
+        }
+    }
+
+    /// For one scratch repository in place of the list's.
+    pub fn on_scratch(mut self, repo: &str) -> Result<Self> {
+        ensure!(is_repo(repo), "REPO is not a repository name");
+        let list = &self.list;
+        ensure!(
+            list.release(repo).is_none() && list.synced(repo).is_none(),
+            "{repo} is in the release list: the proof changes its repository and takes no real one"
+        );
+        ensure!(
+            repo.to_ascii_lowercase().contains("scratch"),
+            "the proof changes its repository: it takes one with `scratch` in its name"
+        );
+        self.reach = Reach::Scratch(repo.to_owned());
+        Ok(self)
+    }
+
+    fn now(&self) -> Time {
+        self.clock.now()
+    }
+
+    /// Begin a step: a token for it, for this repository alone.
+    pub async fn step(&self, repo: &str, step: Step) -> Result<Session<'_>> {
+        let may = match &self.reach {
+            Reach::List => listed(&self.list, repo, step),
+            Reach::Scratch(scratch) => scratch == repo,
+        };
+        ensure!(
+            may,
+            "the release list does not give {repo} the step {}",
+            step.word()
+        );
+        self.open(repo, Grant::of(step)).await
+    }
+
+    /// A token of the proof's own, which no step has: for the scratch repository alone.
+    async fn apart(
+        &self,
+        repo: &str,
+        word: &'static str,
+        rights: &[(&str, &str)],
+    ) -> Result<Session<'_>> {
+        ensure!(
+            matches!(&self.reach, Reach::Scratch(scratch) if scratch == repo),
+            "only the proof has a token for {word}, on its scratch repository"
+        );
+        let rights = owned(rights);
+        self.open(repo, Grant { word, rights }).await
+    }
+
+    async fn open(&self, repo: &str, grant: Grant) -> Result<Session<'_>> {
+        let figures = self.figures.now(&self.list);
+        let (api, owner) = place(&figures)?;
+        let token = self.mint(&figures, &api, &owner, repo, &grant).await?;
+        Ok(Session {
+            client: self,
+            figures,
+            api,
+            owner,
+            repo: repo.to_owned(),
+            grant,
+            token: Mutex::new(token),
+        })
+    }
+
+    /// The App as it is installed at the repository.
+    pub async fn installed(&self, repo: &str) -> Result<Installed> {
+        let figures = self.figures.now(&self.list);
+        let (api, owner) = place(&figures)?;
+        self.installed_at(&figures, &api, &owner, repo).await
+    }
+
+    async fn installed_at(
+        &self,
+        figures: &Public,
+        api: &str,
+        owner: &str,
+        repo: &str,
+    ) -> Result<Installed> {
+        let url = address(api, &["repos", owner, repo, "installation"], &[])?;
+        let reply = self.as_app(figures, Method::GET, &url, None).await?;
+        let installed: Installed = match reply.status {
+            200 => serde_json::from_str(&reply.body)
+                .map_err(|_| anyhow!("GitHub's answer is no installation"))?,
+            404 => bail!("the release App is not installed on {repo}"),
+            _ => bail!("{}", said(&reply, figures, "the App's installation")),
+        };
+        ensure!(
+            installed.suspended_at.is_none(),
+            "the release App is suspended at GitHub"
+        );
+        Ok(installed)
+    }
+
+    async fn mint(
+        &self,
+        figures: &Public,
+        api: &str,
+        owner: &str,
+        repo: &str,
+        grant: &Grant,
+    ) -> Result<Token> {
+        let installed = self.installed_at(figures, api, owner, repo).await?;
+        let Grant { word, rights } = grant;
+        let id = installed.id.to_string();
+        let url = address(api, &["app", "installations", &id, "access_tokens"], &[])?;
+        let wanted = app::wanted(repo, rights);
+        let reply = self
+            .as_app(figures, Method::POST, &url, Some(&wanted))
+            .await?;
+        let what = format!("a token for {word} on {repo}");
+        ensure!(reply.status == 201, "{}", said(&reply, figures, &what));
+        app::token(&reply.body, owner, repo, rights, self.now())
+    }
+
+    /// A request with the App's own statement. Its answers are read by their status, and
+    /// GitHub's words are shown without the statement.
+    async fn as_app(
+        &self,
+        figures: &Public,
+        method: Method,
+        url: &str,
+        body: Option<&Value>,
+    ) -> Result<Reply> {
+        let statement = app::statement(&figures.app, self.now())?;
+        let request = Request {
+            method,
+            url,
+            authorization: &statement.bearer(),
+            body,
+            max: figures.max_bytes,
+            wait: limit(figures.answer_wait),
+        };
+        let mut reply = self.http.send(request).await?;
+        if !(200..300).contains(&reply.status) {
+            reply.body = statement.out_of(&reply.body);
+        }
+        Ok(reply)
+    }
+
+    /// For `health`: what is in force, and whether the key can be used. It asks GitHub
+    /// nothing.
+    fn health(&self) -> Check {
+        let check = self.figures.check(&self.list);
+        let figures = self.figures.now(&self.list);
+        let ready = place(&figures).and_then(|_| app::check(&figures.app));
+        match ready {
+            Err(why) if check.level == hgl_ai_kit::way::Level::Ok => Check::warn(
+                Public::NAME,
+                format!(
+                    "GitHub cannot be asked: {why:#}. In force: {}",
+                    check.detail
+                ),
+                "mend [release.public] or [release.github] of the host file; it needs no restart",
+            ),
+            _ => check,
+        }
+    }
+}
+
+fn limit(wait: chrono::Duration) -> std::time::Duration {
+    wait.to_std().unwrap_or_default()
+}
+
+/// Where the API is, and whose repositories.
+fn place(figures: &Public) -> Result<(String, String)> {
+    let set = |value: &Option<String>, key: &str| {
+        let missing = || format!("[release.public] {key} is not set, so there is no GitHub");
+        value.clone().with_context(missing)
+    };
+    set(&figures.web_base, "web_base")?;
+    Ok((
+        set(&figures.api_base, "api_base")?,
+        set(&figures.owner, "owner")?,
+    ))
+}
+
+/// An address below `base`, each part of its path encoded.
+fn address(base: &str, path: &[&str], query: &[(&str, &str)]) -> Result<String> {
+    let mut url = url::Url::parse(base).map_err(|_| anyhow!("api_base is no address"))?;
+    // One of these would be left out of the path, which is then another.
+    let plain = |part: &&str| !matches!(*part, "" | "." | "..");
+    ensure!(path.iter().all(plain), "a name is no part of an address");
+    url.path_segments_mut()
+        .map_err(|()| anyhow!("api_base is no address"))?
+        .pop_if_empty()
+        .extend(path);
+    if !query.is_empty() {
+        url.query_pairs_mut().extend_pairs(query);
+    }
+    Ok(url.into())
+}
+
+/// GitHub's refusal in one line, with its own words where it gave some.
+fn said(reply: &Reply, figures: &Public, what: &str) -> String {
+    if reply.status == 429 || (reply.status == 403 && reply.spent) {
+        return format!("GitHub's limit of requests is reached ({what})");
+    }
+    let body: Option<Value> = serde_json::from_str(&reply.body).ok();
+    let words = body.as_ref().and_then(|b| b["message"].as_str());
+    let words = line(words.unwrap_or_default());
+    let words: String = words.chars().take(figures.max_message).collect();
+    let colon = if words.is_empty() { "" } else { ": " };
+    format!("GitHub answered {} to {what}{colon}{words}", reply.status)
+}
+
+/// A branch or a tag as `heads/NAME` or `tags/NAME`, of plain characters alone.
+fn ref_parts(name: &str) -> Result<Vec<&str>> {
+    let parts: Vec<&str> = name.split('/').collect();
+    let plain = |part: &&str| {
+        !part.is_empty()
+            && !part.starts_with(['.', '-'])
+            && !part.ends_with('.')
+            && !part.ends_with(".lock")
+            && !part.contains("..")
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))
+    };
+    ensure!(
+        parts.len() > 1 && matches!(parts[0], "heads" | "tags") && parts.iter().all(plain),
+        "not the name of a branch or a tag"
+    );
+    Ok(parts)
+}
+
+impl Session<'_> {
+    /// The value of a header, with a new token if this one is near its end.
+    async fn with_token<T>(&self, of: impl Fn(&app::Secret) -> T) -> Result<T> {
+        let mut token = self.token.lock().await;
+        if self.client.now() + self.figures.renew_before >= token.until {
+            let (figures, api, owner) = (&self.figures, &self.api, &self.owner);
+            let new = self
+                .client
+                .mint(figures, api, owner, &self.repo, &self.grant);
+            *token = new.await?;
+        }
+        Ok(of(&token.secret))
+    }
+
+    async fn send(&self, method: Method, url: &str, body: Option<&Value>) -> Result<Reply> {
+        let authorization = self.with_token(app::Secret::bearer).await?;
+        let request = Request {
+            method,
+            url,
+            authorization: &authorization,
+            body,
+            max: self.figures.max_bytes,
+            wait: limit(self.figures.answer_wait),
+        };
+        let mut reply = self.client.http.send(request).await?;
+        if !(200..300).contains(&reply.status) {
+            let token = authorization.trim_start_matches("Bearer ");
+            reply.body = reply.body.replace(token, "[redacted]");
+        }
+        Ok(reply)
+    }
+
+    fn url(&self, path: &[&str], query: &[(&str, &str)]) -> Result<String> {
+        let whole = [&["repos", &self.owner, &self.repo], path].concat();
+        address(&self.api, &whole, query)
+    }
+
+    fn refused(&self, reply: &Reply, what: &str) -> anyhow::Error {
+        let step = self.grant.word;
+        anyhow!("{} [step {step}]", said(reply, &self.figures, what))
+    }
+
+    /// `None`: there is no such thing.
+    async fn get(&self, path: &[&str], query: &[(&str, &str)]) -> Result<Option<Value>> {
+        let reply = self
+            .send(Method::GET, &self.url(path, query)?, None)
+            .await?;
+        match reply.status {
+            200 => Ok(Some(read(&reply)?)),
+            404 => Ok(None),
+            _ => Err(self.refused(&reply, &path.join("/"))),
+        }
+    }
+
+    /// A whole list, or an error: never a part of one. `field` holds the entries, where the
+    /// answer is not the list itself.
+    async fn all(
+        &self,
+        path: &[&str],
+        query: &[(&str, &str)],
+        field: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        let what = path.join("/");
+        let size = self.figures.page_size.to_string();
+        let query = [query, &[("per_page", &size)]].concat();
+        let mut next = Some(self.url(path, &query)?);
+        let (mut all, mut bytes, mut pages) = (Vec::new(), 0, 0);
+        while let Some(url) = next {
+            pages += 1;
+            ensure!(
+                pages <= self.figures.max_pages,
+                "GitHub's {what} has more than {} pages",
+                self.figures.max_pages
+            );
+            let reply = self.send(Method::GET, &url, None).await?;
+            if reply.status != 200 {
+                return Err(self.refused(&reply, &what));
+            }
+            bytes += reply.body.len();
+            ensure!(
+                bytes <= self.figures.max_bytes,
+                "GitHub's {what} has more than {} bytes",
+                self.figures.max_bytes
+            );
+            next = http::next_page(&reply, &self.api)?;
+            let mut page = read(&reply)?;
+            let entries = match field {
+                None => page.take(),
+                Some(field) => page[field].take(),
+            };
+            let Value::Array(entries) = entries else {
+                bail!("GitHub's {what} is no list")
+            };
+            all.extend(entries);
+        }
+        Ok(all)
+    }
+
+    /// A write that has to succeed. `Value::Null`: without a body.
+    async fn write(&self, method: Method, path: &[&str], body: &Value) -> Result<Value> {
+        let body = (!body.is_null()).then_some(body);
+        let reply = self.send(method, &self.url(path, &[])?, body).await?;
+        if !(200..300).contains(&reply.status) {
+            return Err(self.refused(&reply, &path.join("/")));
+        }
+        match reply.body.is_empty() {
+            true => Ok(Value::Null),
+            false => read(&reply),
+        }
+    }
+
+    /// The repository for Git.
+    async fn remote(&self) -> Result<Remote> {
+        let web = self.figures.web_base.as_deref().unwrap_or_default();
+        let repo = format!("{}.git", self.repo);
+        Ok(Remote {
+            url: address(web, &[&self.owner, &repo], &[])?,
+            authorization: Some(self.with_token(app::Secret::basic).await?),
+            main: "main".into(),
+        })
+    }
+
+    /// The commit under `heads/NAME` or `tags/NAME`, through an annotated tag too.
+    pub async fn at(&self, name: &str) -> Result<Option<String>> {
+        let path = [&["git", "ref"][..], &ref_parts(name)?].concat();
+        let Some(mut held) = self.get(&path, &[]).await? else {
+            return Ok(None);
+        };
+        let whole = format!("refs/{name}");
+        ensure!(
+            held["ref"] == whole.as_str(),
+            "GitHub answered with another ref"
+        );
+        // A tag of a tag is unheard of, but allowed.
+        for _ in 0..8 {
+            let object = &held["object"];
+            let sha = object["sha"].as_str().filter(|sha| is_head(sha));
+            let sha = sha
+                .context("GitHub gave a ref without its commit")?
+                .to_owned();
+            match object["type"].as_str() {
+                Some("commit") => return Ok(Some(sha)),
+                Some("tag") => {
+                    let tag = self.get(&["git", "tags", &sha], &[]).await?;
+                    held = tag.context("GitHub does not have the tag under a ref")?;
+                }
+                _ => break,
+            }
+        }
+        Err(wrong(format!("GitHub's {name} is at no commit")))
+    }
+
+    /// Put a branch or a tag at `commit`, which the unit's copy of the repository has.
+    /// `from`: where it is now; `None`: it is not there yet. A tag is never moved, and a
+    /// branch only forward.
+    pub async fn put(&self, name: &str, commit: &str, from: Option<&str>) -> Result<Put> {
+        ensure!(is_head(commit), "not a commit");
+        ensure!(
+            from.is_none() || name.starts_with("heads/"),
+            "a tag is never moved"
+        );
+        let held = self.at(name).await?;
+        if held.as_deref() == Some(commit) {
+            return Ok(Put::Was);
+        }
+        self.holds(name, held.as_deref(), from)?;
+        let git = &self.client.git;
+        let remote = self.remote().await?;
+        let whole = format!("refs/{name}");
+        let pushed = git.push(&self.repo, &remote, &whole, commit, from).await;
+        // The answer to a push can be lost: what counts is what is there.
+        let held = self.at(name).await?;
+        if held.as_deref() == Some(commit) {
+            return Ok(Put::Made);
+        }
+        pushed.with_context(|| format!("GitHub did not take {name} [step {}]", self.grant.word))?;
+        self.holds(name, held.as_deref(), Some(commit))?;
+        Ok(Put::Made)
+    }
+
+    fn holds(&self, name: &str, held: Option<&str>, expected: Option<&str>) -> Result<()> {
+        if held == expected {
+            return Ok(());
+        }
+        let word = |at: Option<&str>| at.unwrap_or("no commit").to_owned();
+        let why = format!(
+            "GitHub's {name} of {} is at {}, not at {}",
+            self.repo,
+            word(held),
+            word(expected)
+        );
+        // A branch can come right by itself or by a new read; a tag does not.
+        match name.starts_with("tags/") {
+            true => Err(wrong(why)),
+            false => Err(anyhow!(why)),
+        }
+    }
+
+    /// Whether `main` holds the commit, also when it went on since.
+    pub async fn on_main(&self, commit: &str) -> Result<bool> {
+        ensure!(is_head(commit), "not a commit");
+        let main = self.at("heads/main").await?;
+        let main = main.with_context(|| format!("GitHub's {} has no main", self.repo))?;
+        if main == commit {
+            return Ok(true);
+        }
+        // Seen from `main`, a commit that it holds is only behind. The second page leaves
+        // out the files, which can be many.
+        let range = format!("{main}...{commit}");
+        let query = [("page", "2"), ("per_page", "1")];
+        let Some(compared) = self.get(&["compare", &range], &query).await? else {
+            return Ok(false);
+        };
+        match compared["status"].as_str() {
+            Some("behind" | "identical") => Ok(true),
+            Some("ahead" | "diverged") => Ok(false),
+            _ => bail!("GitHub's comparison says nothing"),
+        }
+    }
+
+    pub async fn tags(&self) -> Result<Vec<String>> {
+        let tags = self.all(&["tags"], &[], None).await?;
+        let name = |tag: &Value| tag["name"].as_str().map(str::to_owned);
+        let names: Option<_> = tags.iter().map(name).collect();
+        names.context("GitHub gave a tag without a name")
+    }
+
+    pub async fn tagged(&self, tag: &str) -> Result<Tagged> {
+        let commit = self.at(&format!("tags/{tag}")).await?;
+        let commit = commit.with_context(|| format!("GitHub has no tag {tag}"))?;
+        let held = self.get(&["git", "commits", &commit], &[]).await?;
+        let held = held.context("GitHub does not have the commit under a tag")?;
+        let tree = held["tree"]["sha"].as_str().filter(|sha| is_head(sha));
+        let at = held["committer"]["date"].as_str().map(str::parse::<Time>);
+        match (tree, at) {
+            (Some(tree), Some(Ok(at))) => Ok(Tagged {
+                tree: tree.to_owned(),
+                commit,
+                at,
+            }),
+            _ => bail!("GitHub gave a commit without its tree or time"),
+        }
+    }
+
+    /// The runs of workflows at a commit.
+    pub async fn runs(&self, commit: &str) -> Result<Vec<Run>> {
+        ensure!(is_head(commit), "not a commit");
+        let query = [("head_sha", commit)];
+        let runs = self
+            .all(&["actions", "runs"], &query, Some("workflow_runs"))
+            .await?;
+        let read = |run| serde_json::from_value::<Run>(run).ok();
+        let runs: Option<Vec<Run>> = runs.into_iter().map(read).collect();
+        let runs = runs.context("GitHub gave a run that cannot be read")?;
+        Ok(runs.into_iter().filter(|r| r.head_sha == commit).collect())
+    }
+
+    /// The newest run at `commit` of the workflow in `file` that `event` started for this
+    /// branch or tag. One commit can have runs of other workflows too.
+    pub async fn run(
+        &self,
+        file: &str,
+        commit: &str,
+        event: &str,
+        name: &str,
+    ) -> Result<Option<Run>> {
+        let runs = self.runs(commit).await?.into_iter();
+        Ok(runs
+            .filter(|r| r.is_of(file) && r.event == event && r.head_branch.as_deref() == Some(name))
+            .max_by_key(|r| r.id))
+    }
+
+    /// Wait until that run is over with success, `run_wait` at most.
+    pub async fn finished(&self, file: &str, commit: &str, event: &str, name: &str) -> Result<Run> {
+        let until = self.client.now() + self.figures.run_wait;
+        loop {
+            let run = self.run(file, commit, event, name).await?;
+            if let Some(run) = &run
+                && run.over()?
+            {
+                return Ok(run.clone());
+            }
+            let now = self.client.now();
+            if now >= until {
+                let waited = self.figures.run_wait.num_seconds();
+                match run {
+                    None => bail!("{file} has not started for {name} in {waited}s"),
+                    Some(run) => bail!(
+                        "{file} for {name} is not over in {waited}s: {}",
+                        line(&run.html_url)
+                    ),
+                }
+            }
+            let next = now + self.figures.poll_every;
+            self.client.clock.until(next.min(until)).await;
+        }
+    }
+
+    /// Start the workflow of a file on a branch, unless one is there for it at `commit`.
+    pub async fn start(&self, file: &str, branch: &str, commit: &str) -> Result<Put> {
+        ref_parts(&format!("heads/{branch}"))?;
+        let there = self.run(file, commit, "workflow_dispatch", branch);
+        if there.await?.is_some() {
+            return Ok(Put::Was);
+        }
+        let path = ["actions", "workflows", file, "dispatches"];
+        let body = json!({ "ref": branch });
+        self.write(Method::POST, &path, &body).await?;
+        Ok(Put::Made)
+    }
+
+    /// The checks at a commit, by name, each with its conclusion once it is over.
+    pub async fn checks(&self, commit: &str) -> Result<Vec<(String, Option<String>)>> {
+        ensure!(is_head(commit), "not a commit");
+        let path = ["commits", commit, "check-runs"];
+        let runs = self.all(&path, &[], Some("check_runs")).await?;
+        let read = |run: &Value| {
+            let conclusion = run["conclusion"].as_str().map(str::to_owned);
+            Some((run["name"].as_str()?.to_owned(), conclusion))
+        };
+        let checks: Option<_> = runs.iter().map(read).collect();
+        checks.context("GitHub gave a check without a name")
+    }
+
+    /// Make the release page of a tag that is at `commit`. Without the tag GitHub would
+    /// make one, on whatever its `main` is.
+    pub async fn page(&self, tag: &str, commit: &str, title: &str, note: &str) -> Result<Put> {
+        let held = self.at(&format!("tags/{tag}")).await?;
+        self.holds(&format!("tags/{tag}"), held.as_deref(), Some(commit))?;
+        let there = self.get(&["releases", "tags", tag], &[]).await?;
+        if there.is_some() {
+            return Ok(Put::Was);
+        }
+        let body = json!({
+            "tag_name": tag, "target_commitish": commit, "name": title, "body": note,
+        });
+        self.write(Method::POST, &["releases"], &body).await?;
+        Ok(Put::Made)
+    }
+
+    /// Merge a pull request, only at `head`.
+    pub async fn merge(&self, number: u64, head: &str) -> Result<Put> {
+        ensure!(is_head(head), "not a commit");
+        let id = number.to_string();
+        let merged = async || -> Result<bool> {
+            let pull = self.get(&["pulls", &id], &[]).await?;
+            let pull = pull.with_context(|| format!("GitHub has no pull request {number}"))?;
+            if pull["head"]["sha"] != head {
+                return Err(wrong(format!(
+                    "GitHub's pull request {number} is not at {head}: it is not merged"
+                )));
+            }
+            match (pull["merged"].as_bool(), pull["state"].as_str()) {
+                (Some(true), _) => Ok(true),
+                (Some(false), Some("open")) => Ok(false),
+                _ => Err(wrong(format!(
+                    "GitHub's pull request {number} was closed and not merged"
+                ))),
+            }
+        };
+        if merged().await? {
+            return Ok(Put::Was);
+        }
+        let body = json!({ "sha": head, "merge_method": "merge" });
+        let done = self
+            .write(Method::PUT, &["pulls", &id, "merge"], &body)
+            .await;
+        // As with a push: what counts is what is there.
+        if merged().await? {
+            return Ok(Put::Made);
+        }
+        done?;
+        bail!("GitHub did not merge pull request {number}")
+    }
+}
+
+fn read(reply: &Reply) -> Result<Value> {
+    serde_json::from_str(&reply.body).map_err(|_| anyhow!("GitHub's answer is not JSON"))
+}
+
+#[async_trait]
+impl Github for Client {
+    async fn tags(&self, repo: &str) -> Result<Vec<String>> {
+        self.step(repo, Step::Read).await?.tags().await
+    }
+
+    async fn tagged(&self, repo: &str, tag: &str) -> Result<Tagged> {
+        self.step(repo, Step::Read).await?.tagged(tag).await
+    }
+
+    async fn on_main(&self, repo: &str, commit: &str) -> Result<bool> {
+        self.step(repo, Step::Read).await?.on_main(commit).await
+    }
+
+    async fn bring_up(&self, repo: &str, main: &str, by: &str) -> Result<String> {
+        self.sync(repo, main, by).await
+    }
+
+    async fn take_main(&self, repo: &str) -> Result<String> {
+        self.take(repo).await
+    }
+
+    fn check(&self) -> Option<Check> {
+        Some(self.health())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_list_says_which_steps_a_repository_has() {
+        let list = List::own().unwrap();
+        let steps = |repo: &str| {
+            let has = |step: &Step| listed(&list, repo, *step);
+            let steps = Step::ALL.into_iter().filter(has);
+            steps.map(Step::word).collect::<Vec<_>>().join(" ")
+        };
+        let released = "read sync branch tag page start watch issue";
+        for release in &list.releases {
+            assert_eq!(steps(&release.repo), released, "{}", release.repo);
+        }
+        for sync in &list.sync {
+            let its = match sync.from {
+                From::Forge => "read sync issue",
+                From::Github => "read watch tap",
+            };
+            assert_eq!(steps(&sync.repo), its, "{}", sync.repo);
+        }
+        assert_eq!(steps("another"), "");
+    }
+
+    #[test]
+    fn a_name_stays_one_part_of_an_address() {
+        let of = |path: &[&str]| address("https://api.example/v3/", path, &[("a", "b&c")]);
+        assert_eq!(
+            of(&["x y", "a/b?c"]).unwrap(),
+            "https://api.example/v3/x%20y/a%2Fb%3Fc?a=b%26c"
+        );
+        assert!(of(&["a", ".."]).is_err() && of(&[""]).is_err());
+        assert_eq!(
+            ref_parts("heads/release/1.2").unwrap(),
+            ["heads", "release", "1.2"]
+        );
+        for bad in [
+            "main",
+            "heads/",
+            "heads//a",
+            "tags/a..b",
+            "tags/.a",
+            "tags/-a",
+            "tags/a.lock",
+            "tags/a b",
+            "tags/a:b",
+            "tags/a^",
+            "notes/a",
+            "tags/a?b",
+            "tags/é",
+        ] {
+            assert!(ref_parts(bad).is_err(), "{bad}");
+        }
+    }
+}

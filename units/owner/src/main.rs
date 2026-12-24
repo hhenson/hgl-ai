@@ -7,6 +7,7 @@ use hgl_ai_owner::{
     command::{Cmd, parse, read},
     find, old, service,
     settings::Live,
+    since::since,
     terminal::{Outbox, check_caller},
     way,
 };
@@ -90,6 +91,10 @@ impl command::Command for Owner {
                     Cmd::Find(order) => {
                         let wait = live.refresh().answer_wait();
                         order.find(hub.as_ref(), wait, find::printed).await
+                    }
+                    Cmd::Since { start, limit } => {
+                        let most = live.refresh().since_lines as usize;
+                        Ok(since(hub.as_ref(), &start, limit.unwrap_or(most)).await?)
                     }
                     Cmd::Import { rows, dry } => {
                         let tuning = live.refresh();

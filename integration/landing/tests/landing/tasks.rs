@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 use std::{process::Command, time::Duration};
 
 pub const REPO: &str = "repos/owner/demo";
+/// How the adaptor's comment with a review's receipt begins.
+const RECEIPT: &str = "Review receipt:";
 
 pub struct Farm<'a> {
     pub forge: &'a Forge,
@@ -116,8 +118,10 @@ impl Farm<'_> {
         }
     }
 
-    /// The task's evidence, and the coordinator's ask to land it.
-    pub async fn ask(&self, task: &Task) {
+    /// The task's evidence, and the coordinator's ask to land it. The review's
+    /// receipt is on the pull request before the ask, so it is there also while
+    /// the adaptor is away.
+    pub async fn ask(&mut self, task: &Task) {
         // Evidence counts only once the receiver has named the visit.
         let pr = task.about.pr.unwrap().to_string();
         document(&self.state, "doc.lander.visits.demo", |v| {
@@ -130,6 +134,15 @@ impl Farm<'_> {
         ] {
             self.bridge.publish(said).await.unwrap();
         }
+        let number = task.about.pr;
+        let shown = |m: &Message| {
+            let text = m.body["body"].as_str();
+            m.env.kind == "evt.forge.comment"
+                && m.body["number"].as_u64() == number
+                && text.is_some_and(|text| text.starts_with(RECEIPT))
+        };
+        let what = "the receipt is on the pull request";
+        self.events.until(what, shown).await;
         let ask = Draft::new("req.lander.land", json!({})).about(task.about.clone());
         let until = self.coordinator.clock().now() + Duration::from_secs(300);
         let Answer::Reply(reply) = self.coordinator.request(ask, until).await.unwrap() else {
@@ -163,8 +176,9 @@ impl Farm<'_> {
         merge.to_owned()
     }
 
-    /// The adaptor closes the pull request, with one comment that has the landed
-    /// commit, and the issue. The hub is told of both, and never that the issue is open.
+    /// The adaptor closes the pull request and the issue. The pull request has two
+    /// comments: the review's receipt, and one with the landed commit. The hub is
+    /// told of both closings, and never that the issue is open.
     pub async fn closed(&mut self, task: &Task, merge: &str) {
         let (issue, pr) = (task.about.issue.unwrap(), task.about.pr.unwrap());
         let mut left = vec!["issue-closed", "pull-request-closed"];
@@ -188,8 +202,13 @@ impl Farm<'_> {
         let path = format!("{REPO}/issues/{pr}/comments");
         let rows = self.forge.api("owner", "GET", &path, Value::Null).await;
         let rows = rows.as_array().unwrap();
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        let text = rows[0]["body"].as_str().unwrap();
-        assert!(text.contains(merge) && text.contains(&task.head), "{text}");
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let [receipt, landed] = [0, 1].map(|n| rows[n]["body"].as_str().unwrap());
+        let of_head = format!("{RECEIPT} **clean** for head {}", task.head);
+        assert!(receipt.starts_with(&of_head), "{receipt}");
+        assert!(
+            landed.contains(merge) && landed.contains(&task.head),
+            "{landed}"
+        );
     }
 }

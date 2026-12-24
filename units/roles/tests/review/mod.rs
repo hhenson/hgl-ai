@@ -1,5 +1,6 @@
 use super::*;
 mod delta;
+mod read;
 pub mod signoff;
 
 impl Fixture {

@@ -169,3 +169,143 @@ fn a_head_came_back_only_by_a_newer_push_after_it_was_left() {
         assert!(!came_back(all.iter(), ("other", 34, &head), 5));
     }
 }
+
+/// hgl-ai#4478.
+#[tokio::test(start_paused = true)]
+async fn of_unreadable_visits_the_rows_that_read_stay_and_the_others_are_noted_anew() -> Result<()>
+{
+    let name = "doc.lander.visits.demo";
+    let (hub, _) = MemoryHub::scripted();
+    let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+    let mut visits = Visits::load(lander.clone(), "demo").await?;
+    for pr in [12, 13] {
+        let place = event(&hub, pr, "pull-request-opened").await?.place.seq;
+        visits.note(pr, "a", place).await?;
+    }
+    event(&hub, 13, "pull-request-edited").await?;
+    let mut doc = lander.doc_get(name).await?.unwrap();
+    doc.value["seen"]["13"]["after"] = json!("two");
+    let raw = doc.value.clone();
+    lander.doc_update(name, doc.value, doc.revision).await?;
+
+    let visits = Visits::load(lander.clone(), "demo").await?;
+    assert!(visits.mended().unwrap().1.contains("1 rows stay"));
+    let kept = lander.doc_keys("doc.lander.unread.visits.demo.").await?;
+    assert_eq!(kept.len(), 1);
+    assert_eq!(lander.doc_get(&kept[0]).await?.unwrap().value, raw);
+    let evt = visits.evt().await?;
+    assert!(visits.knows(12, 1, &evt) && !visits.knows(13, 0, &evt));
+    assert_eq!(visits.began(12), Some(0));
+    // It can have had an earlier visit, also where the lander starts again.
+    let mut visits = Visits::load(lander.clone(), "demo").await?;
+    assert!(visits.mended().is_none());
+    assert_eq!(visits.note(13, "a", 2).await?, 3);
+    assert_eq!(visits.began(13), Some(4));
+    // One from after all those were looked at is new.
+    visits.sure(2).await?;
+    assert_eq!(visits.unsure.unwrap().after, 3);
+    visits.sure(3).await?;
+    let mut visits = Visits::load(lander, "demo").await?;
+    let place = event(&hub, 14, "pull-request-opened").await?.place.seq;
+    visits.note(14, "a", place).await?;
+    assert_eq!((visits.began(13), visits.began(14)), (Some(4), Some(0)));
+    Ok(())
+}
+
+/// Its places are lower ones, so the old place says nothing.
+#[tokio::test(start_paused = true)]
+async fn lost_visits_hold_up_no_new_pull_request_in_an_evt_made_again() -> Result<()> {
+    let name = "doc.lander.visits.demo";
+    let (hub, _) = MemoryHub::scripted();
+    let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+    for _ in 0..5 {
+        event(&hub, 12, "pull-request-edited").await?;
+    }
+    lander.doc_create(name, json!({"seen":1})).await?;
+    let mut visits = Visits::load(lander.clone(), "demo").await?;
+    assert_eq!(visits.unsure.unwrap().after, 5);
+    hub.remake_stream("EVT");
+    event(&hub, 12, "pull-request-read").await?;
+    visits.sure(1).await?;
+    let mut visits = Visits::load(lander, "demo").await?;
+    assert_eq!(visits.unsure.unwrap().after, 1);
+    visits.note(12, "a", 1).await?;
+    visits.sure(1).await?;
+    event(&hub, 13, "pull-request-opened").await?;
+    visits.note(13, "a", 2).await?;
+    assert_eq!((visits.began(12), visits.began(13)), (Some(2), Some(0)));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_question_is_kept_until_forge_tells_of_the_head_again() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+    let mut visits = Visits::load(lander.clone(), "demo").await?;
+    event(&hub, 12, "pull-request-opened").await?;
+    let evt = visits.evt().await?;
+    assert!(!visits.refused(12, 1, &evt));
+    visits.refuse(12, 1, &evt).await?;
+    let mut visits = Visits::load(lander.clone(), "demo").await?;
+    assert!(visits.refused(12, 1, &evt) && !visits.refused(12, 2, &evt));
+    assert!(!visits.knows(12, 1, &evt));
+    assert_eq!((visits.pulls(), visits.began(12)), (vec![12], None));
+    // An ask got an answer. No other visit was known before.
+    visits.note(12, "a", 0).await?;
+    assert!(!visits.refused(12, 1, &evt));
+    assert_eq!(visits.began(12), Some(0));
+    visits.refuse(13, 1, &evt).await?;
+    visits.forget(|pr| pr == 13).await?;
+    let mut visits = Visits::load(lander, "demo").await?;
+    assert_eq!(visits.pulls(), [12]);
+    // In an EVT made again the place is another.
+    visits.refuse(12, 1, &evt).await?;
+    hub.remake_stream("EVT");
+    assert!(!visits.refused(12, 1, &visits.evt().await?));
+    Ok(())
+}
+
+/// Its row can have been one of those that were lost.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_does_not_hide_that_visits_were_lost() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+    event(&hub, 12, "pull-request-opened").await?;
+    lander
+        .doc_create("doc.lander.visits.demo", json!({"seen":1}))
+        .await?;
+    let mut visits = Visits::load(lander, "demo").await?;
+    let evt = visits.evt().await?;
+    visits.refuse(12, 1, &evt).await?;
+    visits.sure(1).await?;
+    assert!(visits.unsure.is_none());
+    visits.note(12, "a", 2).await?;
+    assert_eq!(visits.began(12), Some(2));
+    Ok(())
+}
+
+/// The receiver answers only about a pull request onto `main`.
+#[test]
+fn an_edit_that_can_have_moved_the_base_tells_of_it_anew() {
+    let event = |seq: u64, body: Value| {
+        let v = json!({"env":{"id":format!("e-{seq}"),"kind":PULLS,"v":1,
+            "time":"20261222T090000Z","sender":"forge",
+            "about":{"repo":"demo","pr":34}},"body":body});
+        let m = Message::decode(v.to_string().as_bytes(), Place::new("EVT", seq)).unwrap();
+        Pull::of(&m).unwrap().1
+    };
+    let told = |first: &str, edit: Value| {
+        let mut pull = event(1, json!({"kind":first}));
+        pull.add(&event(2, edit));
+        pull.told()
+    };
+    let edit = |moved: Value| json!({"kind":"pull-request-edited","base_changed":moved});
+    let unsaid = json!({"kind":"pull-request-edited"});
+    for first in ["pull-request-opened", "pull-request-read"] {
+        assert_eq!(told(first, edit(json!(true))), Some(Some(2)));
+        assert_eq!(told(first, unsaid.clone()), Some(Some(2)));
+        assert_eq!(told(first, edit(json!(false))), Some(Some(1)));
+    }
+    assert_eq!(told("pull-request-closed", unsaid.clone()), Some(None));
+    assert_eq!(told("pull-request-labelled", unsaid), None);
+}

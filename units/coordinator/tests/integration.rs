@@ -1000,7 +1000,10 @@ async fn the_built_program_starts_the_task_that_the_operator_names() {
     let aside: Vec<_> = said.lines().collect();
     assert_eq!(
         aside[..2],
-        ["done ov-1", "  set aside: tasks in hand: 1 of 1"]
+        [
+            "done ov-1",
+            "  set aside: tasks in hand: 1 of 1 (hgl-ai#2385)"
+        ]
     );
     assert_eq!(aside.len(), 3, "{said}");
     assert!(aside[2].starts_with("  set aside: hgl-ai#2386 review-final needs"));

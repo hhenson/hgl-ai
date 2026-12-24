@@ -17,13 +17,21 @@ use hgl_ai_owner::{
 };
 use serde_json::{Value, json};
 
+#[path = "support/gate.rs"]
+mod gate;
 #[path = "support/inputs.rs"]
 mod inputs;
 use inputs::CONTRACTS;
 #[path = "support/import.rs"]
 mod import;
+#[path = "support/release.rs"]
+mod release;
+#[path = "support/rules.rs"]
+mod rules;
 #[path = "support/search.rs"]
 mod search;
+#[path = "support/since.rs"]
+mod since;
 
 const Q: &str = "q-0123abcd";
 
@@ -95,7 +103,10 @@ impl Fleet {
     /// The owner may not write a note yet.
     async fn without_notes() -> Self {
         let (bus, clock) = MemoryHub::scripted();
-        for unit in ["common", "owner", "bridge", "rules", "state"] {
+        for unit in [
+            "common", "owner", "bridge", "release", "rules", "state", "forge", "lander", "deploy",
+            "builder", "tester",
+        ] {
             let text = &CONTRACTS[&format!("{unit}/hub.toml")];
             let mut rights: Value = toml::from_str(text).unwrap();
             if unit == "owner" {
@@ -107,9 +118,54 @@ impl Fleet {
             { "name": "seat-ctl", "role": "controller" },
             { "name": "seat-arc", "role": "architect" },
             { "name": "seat-tri", "role": "triage" },
+            { "name": "seat-des", "role": "designer" },
         ]});
         bus.connect("rules").doc_create(RULES, rules).await.unwrap();
         Self { bus, clock }
+    }
+
+    async fn set_rules(&self, rules: Value) {
+        let hub = self.bus.connect("rules");
+        let there = hub.doc_get(RULES).await.unwrap().unwrap().revision;
+        hub.doc_update(RULES, rules, there).await.unwrap();
+    }
+
+    /// The rules get the section `deputy`, with these rows in its menu.
+    async fn give_deputy(&self, name: Option<&str>, menu: &[&str]) {
+        let row = json!({ "model": "model-a", "accounts": ["claude-a"] });
+        let models: serde_json::Map<String, Value> =
+            menu.iter().map(|m| ((*m).into(), row.clone())).collect();
+        let mut deputy = json!({ "host": "host-a", "models": models, "default": menu[0] });
+        if let Some(name) = name {
+            deputy["name"] = json!(name);
+        }
+        let hub = self.bus.connect("rules");
+        let mut rules = hub.doc_get(RULES).await.unwrap().unwrap().value;
+        rules["deputy"] = deputy;
+        self.set_rules(rules).await;
+    }
+
+    /// The rules get this table of powers, and a day of 20 tasks.
+    async fn table(&self, powers: Value) {
+        let hub = self.bus.connect("rules");
+        let mut rules = hub.doc_get(RULES).await.unwrap().unwrap().value;
+        rules["powers"] = powers;
+        rules["deputy"]["limits"] = json!({ "task": 20 });
+        self.set_rules(rules).await;
+    }
+
+    /// The deputy's `evt.roles.question`, as its bridge publishes it.
+    async fn deputy_says(&self, name: &str, thread: &str, id: &str, body: Value) {
+        let about = About {
+            ask: Some(thread.into()),
+            ..About::default()
+        };
+        let draft = Draft::new("evt.roles.question", body).id(id).about(about);
+        let draft = draft
+            .from_seat(name, "deputy")
+            .binding("claude-a", "model-a");
+        let bridge = self.bus.connect("bridge.host-a");
+        bridge.publish(draft).await.unwrap();
     }
 
     fn owner(&self) -> Arc<dyn Hub> {
@@ -159,9 +215,13 @@ impl Fleet {
     }
 
     async fn request(&self, who: &str, kind: &str, id: &str, body: Value) -> Reply {
+        self.ask(who, Draft::new(kind, body).id(id)).await
+    }
+
+    async fn ask(&self, who: &str, draft: Draft) -> Reply {
         let hub = self.bus.connect(who);
         let until = hub.clock().now() + Duration::hours(1);
-        let answer = hub.request(Draft::new(kind, body).id(id), until).await;
+        let answer = hub.request(draft, until).await;
         let Answer::Reply(m) = answer.unwrap() else {
             panic!("no answer")
         };
@@ -449,10 +509,10 @@ async fn one_of_two_answers_is_taken() {
     }
     let (one, two) = (fleet.owner(), fleet.owner());
     let gate = fleet.bus.gate(&format!("put:doc.owner.thread.{Q}"));
-    let first = store::take(one.as_ref(), &asked[0], &limits);
+    let first = store::take(one.as_ref(), &asked[0], &limits, None);
     let second = async {
         gate.reached().await;
-        let taken = store::take(two.as_ref(), &asked[1], &limits).await;
+        let taken = store::take(two.as_ref(), &asked[1], &limits, None).await;
         gate.open();
         taken
     };
@@ -516,7 +576,7 @@ async fn a_conversation() {
     assert_eq!(note.1["about"], json!({ "repo": "demo", "issue": 7 }));
     other["seat"] = json!("seat-tri");
     let refused = fleet.owner_says("console", "r-7", other).await;
-    assert!(refusal(&refused).contains("controller or architect"));
+    assert!(refusal(&refused).contains("the architect or a designer"));
 }
 
 #[tokio::test]
@@ -548,6 +608,258 @@ async fn only_the_operator_relays() {
         text.starts_with("[owner] Answer from HPH, relayed by the operator:"),
         "{text}"
     );
+}
+
+fn chosen(mut body: Value, model: &str) -> Value {
+    body["model"] = json!(model);
+    body
+}
+
+/// With the section `deputy` a conversation that names no seat goes to it; a named one goes
+/// where it did, and to a designer.
+#[tokio::test]
+async fn a_conversation_goes_to_the_deputy() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    let mut named = start("To the deputy");
+    named["seat"] = json!("deputy");
+    let none = fleet.owner_says("console", "r-0", named.clone()).await;
+    assert!(refusal(&none).contains("conversations address"));
+    let before = fleet.said("r-1", start("Before")).await;
+    assert_eq!(fleet.thread(&before).await["seat"], "seat-ctl");
+
+    fleet.give_deputy(None, &["quick", "deep"]).await;
+    let (_, detail) = fleet.check("h-1", "controller").await;
+    assert_eq!(detail, "a conversation goes to deputy");
+    for (id, seat, to) in [
+        ("r-2", None, "deputy"),
+        ("r-3", Some("deputy"), "deputy"),
+        ("r-4", Some("seat-ctl"), "seat-ctl"),
+        ("r-5", Some("seat-arc"), "seat-arc"),
+        ("r-6", Some("seat-des"), "seat-des"),
+    ] {
+        let mut body = start("Who?");
+        if let Some(seat) = seat {
+            body["seat"] = json!(seat);
+        }
+        let c = fleet.said(id, body).await;
+        assert_eq!(fleet.thread(&c).await["seat"], to, "{id}");
+    }
+    named["seat"] = json!("seat-tri");
+    let refused = fleet.owner_says("console", "r-7", named).await;
+    assert!(refusal(&refused).contains("conversations address"));
+    // The one from before stays the controller's.
+    fleet.said("r-8", say(&before, "And now?")).await;
+    let notes = fleet.notes(7).await;
+    let to: Vec<_> = notes.iter().map(|n| n.1["to"].as_str().unwrap()).collect();
+    let of = |seat: &str| to.iter().filter(|to| **to == seat).count();
+    assert_eq!((of("deputy"), of("seat-ctl")), (2, 3), "{to:?}");
+
+    fleet.give_deputy(Some("peer"), &["quick"]).await;
+    let c = fleet.said("r-9", start("Renamed")).await;
+    assert_eq!(fleet.thread(&c).await["seat"], "peer");
+}
+
+/// The deputy's threads stay its own under a new name, whoever has the old one then.
+#[tokio::test]
+async fn a_renamed_deputy_keeps_its_threads() {
+    let fleet = Fleet::new().await;
+    fleet.give_deputy(None, &["quick"]).await;
+    let mut up = fleet.start().await;
+    let c = fleet.said("r-1", start("Before")).await;
+    fleet.notes(1).await;
+    fleet.give_deputy(Some("peer"), &["quick"]).await;
+    fleet.said("r-2", say(&c, "And now?")).await;
+    let notes = fleet.notes(2).await;
+    let to: Vec<_> = notes.iter().map(|n| n.1["to"].as_str().unwrap()).collect();
+    assert_eq!(to, ["deputy", "peer"]);
+
+    let message = json!({ "type": "message", "text": "Here." });
+    fleet.deputy_says("peer", &c, "m-1", message.clone()).await;
+    // Its turn from before the change ends after it.
+    fleet
+        .deputy_says("deputy", &c, "m-2", message.clone())
+        .await;
+    let other = Seat::Control {
+        name: "deputy".into(),
+    };
+    fleet.seat_says(other, &c, "m-3", message).await;
+    assert_eq!(handled(&mut up, "m-1").await, Handled::Done);
+    assert_eq!(handled(&mut up, "m-2").await, Handled::Done);
+    assert!(matches!(handled(&mut up, "m-3").await, Handled::Refused(_)));
+}
+
+/// Many links stay beside the record, which has the first of them.
+#[tokio::test]
+async fn every_link_is_kept() {
+    let fleet = Fleet::new().await;
+    fleet.give_deputy(None, &["quick"]).await;
+    let mut up = fleet.start().await;
+    let c = fleet.said("r-1", start("Which?")).await;
+    let links: Vec<_> = (1..=5000)
+        .map(|n| json!({ "to": format!("demo#{n}"), "text": "One of the many records" }))
+        .collect();
+    let body = json!({ "type": "message", "text": "These.", "links": links });
+    fleet.deputy_says("deputy", &c, "m-1", body).await;
+    assert_eq!(handled(&mut up, "m-1").await, Handled::Done);
+    let t = fleet.thread(&c).await;
+    let kept = t["messages"][1]["links"].as_array().unwrap();
+    assert!(!kept.is_empty() && kept[..] == links[..kept.len()]);
+    assert!(json!(kept).to_string().len() <= 16 << 10);
+    assert_eq!(
+        (&t["cut"], &t["messages"][1]["body"]),
+        (&json!(true), &json!("These."))
+    );
+    let full = async || fleet.show(&["show", &c]).await.unwrap().value;
+    assert_eq!(full().await["messages"][1]["links"], json!(links));
+    // Also once the record has dropped the message.
+    for i in 0..52 {
+        fleet.said(&format!("s-{i}"), say(&c, "More.")).await;
+    }
+    assert_eq!(fleet.thread(&c).await["older"], 4);
+    assert_eq!(full().await["messages"][1]["links"], json!(links));
+}
+
+/// A note names its thread and message, and to the deputy the model: the message's, or else
+/// the thread's.
+#[tokio::test]
+async fn a_note_has_its_place_and_the_model() {
+    let fleet = Fleet::new().await;
+    let mut up = fleet.start().await;
+    fleet.question(&mut up).await;
+    let early = chosen(start("Early"), "deep");
+    let early = fleet.owner_says("console", "r-0", early).await;
+    assert!(refusal(&early).contains("the rules have no menu"));
+
+    fleet.give_deputy(None, &["quick", "deep"]).await;
+    let c = fleet.said("r-1", chosen(start("A model"), "deep")).await;
+    fleet
+        .said("r-2", chosen(say(&c, "Shortly?"), "quick"))
+        .await;
+    assert_eq!(fleet.thread(&c).await["model"], "deep");
+    fleet.said("r-3", say(&c, "And at length?")).await;
+    let plain = fleet.said("r-4", start("No model")).await;
+    // Another seat answers with its own model.
+    fleet.said("r-5", chosen(say(Q, "Well?"), "deep")).await;
+    let before = fleet.thread(&c).await;
+    for (id, body) in [
+        ("r-6", chosen(say(&c, "Now?"), "best")),
+        ("r-7", chosen(start("Now?"), "best")),
+    ] {
+        let refused = fleet.owner_says("console", id, body).await;
+        let why = refusal(&refused);
+        assert!(
+            ["\"best\"", "quick", "deep"]
+                .iter()
+                .all(|w| why.contains(w)),
+            "{why}"
+        );
+    }
+    assert_eq!(fleet.thread(&c).await, before);
+    // The thread's row has gone from the menu, whose default then answers.
+    fleet.give_deputy(None, &["quick"]).await;
+    fleet.said("r-8", say(&c, "Still there?")).await;
+
+    let notes = fleet.notes(6).await;
+    for (thread, message, model) in [
+        (c.as_str(), "r-1", json!("deep")),
+        (c.as_str(), "r-2", json!("quick")),
+        (c.as_str(), "r-3", json!("deep")),
+        (plain.as_str(), "r-4", Value::Null),
+        (Q, "r-5", Value::Null),
+        (c.as_str(), "r-8", Value::Null),
+    ] {
+        let note = notes.iter().find(|n| n.2["message"] == message).unwrap();
+        assert_eq!(note.1["kind"], "note.said");
+        assert_eq!(
+            (&note.2["thread"], &note.2["model"]),
+            (&json!(thread), &model),
+            "{message}"
+        );
+    }
+}
+
+/// What the deputy says keeps what it rests on, and the model that said it.
+#[tokio::test]
+async fn the_deputys_messages_keep_their_links() {
+    let fleet = Fleet::new().await;
+    fleet.give_deputy(None, &["quick"]).await;
+    let mut up = fleet.start().await;
+    let c = fleet.said("r-1", start("Which?")).await;
+    let links = json!([{ "to": "example-repo#3", "text": "The plan" },
+        { "to": "doc.state.task.demo.12" }]);
+    for (id, mut body) in [
+        (
+            "m-1",
+            json!({ "links": links, "thread_only": true, "model": "forged" }),
+        ),
+        ("m-2", json!({ "unknown": true })),
+        ("m-3", json!({ "asks_back": true })),
+    ] {
+        body["type"] = json!("message");
+        body["text"] = json!("So.");
+        fleet.deputy_says("deputy", &c, id, body).await;
+        assert_eq!(handled(&mut up, id).await, Handled::Done);
+    }
+    let t = fleet.thread(&c).await;
+    assert_eq!(t["projects"], json!(["example-repo"]));
+    let fields = |n: usize| {
+        let m = &t["messages"][n];
+        ["links", "thread_only", "unknown", "asks_back", "model"].map(|field| m[field].clone())
+    };
+    let (yes, no, model) = (json!(true), Value::Null, json!("model-a"));
+    assert_eq!(
+        fields(1),
+        [links, yes.clone(), no.clone(), no.clone(), model.clone()]
+    );
+    assert_eq!(
+        fields(2),
+        [
+            no.clone(),
+            no.clone(),
+            yes.clone(),
+            no.clone(),
+            model.clone()
+        ]
+    );
+    assert_eq!(fields(3), [no.clone(), no.clone(), no, yes, model]);
+}
+
+/// In the deputy's thread no other seat is heard, also once the rules have no deputy.
+#[tokio::test]
+async fn the_deputy_alone_answers_in_its_thread() {
+    let fleet = Fleet::new().await;
+    fleet.give_deputy(None, &["quick"]).await;
+    let mut up = fleet.start().await;
+    let c = fleet.said("r-1", start("Who answers?")).await;
+    let mut named = start("The controller");
+    named["seat"] = json!("seat-ctl");
+    let other = fleet.said("r-2", named).await;
+    // Each has its event's place by now.
+    fleet.notes(2).await;
+    let before = fleet.thread(&c).await;
+    let ctl = || Seat::Control {
+        name: "seat-ctl".into(),
+    };
+    let message = json!({ "type": "message", "text": "I do." });
+    fleet.seat_says(ctl(), &c, "m-1", message.clone()).await;
+    fleet.seat_says(worker(), &c, "m-2", message.clone()).await;
+    fleet.set_rules(json!({ "seat": [] })).await;
+    fleet.seat_says(ctl(), &c, "m-3", message.clone()).await;
+    for id in ["m-1", "m-2", "m-3"] {
+        let Handled::Refused(why) = handled(&mut up, id).await else {
+            panic!("{id} is taken")
+        };
+        assert!(why.contains("deputy alone answers"), "{why}");
+    }
+    assert_eq!(fleet.thread(&c).await, before);
+    fleet
+        .deputy_says("deputy", &c, "m-4", message.clone())
+        .await;
+    assert_eq!(handled(&mut up, "m-4").await, Handled::Done);
+    // In another seat's thread every seat is heard, as before.
+    fleet.seat_says(worker(), &other, "m-5", message).await;
+    assert_eq!(handled(&mut up, "m-5").await, Handled::Done);
 }
 
 /// What a seat says of a thread that is not there, or twice, changes nothing.
@@ -663,7 +975,7 @@ async fn every_word_is_kept() {
         let m = m.decode().ok()?;
         (m.env.id == "r-3" && m.env.kind == "req.owner.answer").then_some(m)
     });
-    let taken = store::take(fleet.owner().as_ref(), &old.unwrap(), &limits).await;
+    let taken = store::take(fleet.owner().as_ref(), &old.unwrap(), &limits, None).await;
     let Ok(store::Outcome::Taken(taken)) = taken else {
         panic!("{taken:?}")
     };
@@ -1046,7 +1358,7 @@ async fn a_decision_is_made_corrected_and_struck() {
         .iter()
         .find_map(|m| m.decode().ok().filter(|m| m.env.id == "r-2"));
     let calls = fleet.bus.sent_calls().len();
-    let taken = store::take(fleet.owner().as_ref(), &first.unwrap(), &limits).await;
+    let taken = store::take(fleet.owner().as_ref(), &first.unwrap(), &limits, None).await;
     assert!(matches!(taken, Ok(store::Outcome::Taken(t)) if t.repeated));
     assert_eq!(fleet.bus.sent_calls().len(), calls);
 
@@ -1442,7 +1754,7 @@ async fn the_terminals_words_are_a_record_of_their_day() {
     let up = fleet.start().await;
     let limits = Live::default().refresh().limits();
     for stored in fleet.sent_requests() {
-        store::take(fleet.owner().as_ref(), &stored, &limits)
+        store::take(fleet.owner().as_ref(), &stored, &limits, None)
             .await
             .unwrap();
     }

@@ -1,7 +1,8 @@
 //! What has landed is closed on the forge (#3695).
-use super::skip::fault::FailReads;
+use super::skip::{fault::FailReads, stall::Stall};
 use super::*;
-use hgl_ai_kit::Clock;
+use hgl_ai_kit::{Answer, Clock, Running};
+use std::sync::atomic::Ordering;
 use tokio::task::JoinHandle;
 
 const MERGE: &str = "dddddddddddddddddddddddddddddddddddddddd";
@@ -828,4 +829,134 @@ async fn a_landing_whose_document_is_gone_holds_nothing_out_of_the_scan() {
     assert_eq!(rig.states(), ["open", "open"]);
     let read: Vec<_> = rig.ingress.deferred.items().keys().cloned().collect();
     assert_eq!(read, [("demo".into(), 12), ("demo".into(), 40)]);
+}
+
+async fn ask(bus: &MemoryHub, way: &str) -> Value {
+    let operator = bus.connect("operator");
+    let until = operator.clock().now() + chrono::Duration::minutes(5);
+    let body = json!({"way":way,"item":{"id":"merged-1"},"reason":"the forge refuses it"});
+    let request = Draft::new("req.forge.override", body);
+    let Answer::Reply(reply) = operator.request(request, until).await.unwrap() else {
+        panic!("missing {way} reply")
+    };
+    reply.body["state"].clone()
+}
+
+/// The kit has taken the landing, and no worker has tried it.
+async fn serve(rig: &Rig, landing: Draft) -> Running {
+    rig.bus.only("req.forge.*", &["operator"]);
+    let hub = rig.ingress.hub.clone();
+    let now = hub.clock().now();
+    let service = Service::new(ROLE, "test", hub)
+        .boot(now, None)
+        .started(now)
+        .consume(&[landings::SUBJECT]);
+    let running = service.start(read::Reader(rig.ingress.clone())).await;
+    let mut running = running.unwrap();
+    let lander = rig.bus.connect("lander");
+    lander.publish(landing).await.unwrap();
+    running.wait(|s| !s.handled.is_empty()).await;
+    running
+}
+
+/// The forge refuses the comment each time, so the issue is read by no scan.
+#[tokio::test(start_paused = true)]
+async fn a_skip_ends_a_landing_that_the_forge_refuses_and_an_unskip_closes_it() {
+    let mut rig = Rig::bound().await;
+    rig.stop();
+    let running = serve(&rig, event(Some(12))).await;
+    rig.forge(|f| f.write_answers = vec![Some(403), Some(403)]);
+    rig.go();
+    rig.idle().await;
+    let trouble = rig.trouble();
+    assert!(trouble.contains("(landing merged-1)"), "{trouble}");
+    let fix = rig.ingress.landings.check().fix.unwrap();
+    assert!(fix.contains("hgl-ai forge override skip"), "{fix}");
+    assert!(rig.ingress.landings.holds("demo", 12));
+
+    assert_eq!(ask(&rig.bus, "skip").await, "done");
+    rig.later().await;
+    assert!(!rig.ingress.landings.holds("demo", 12));
+    assert_eq!(rig.trouble(), LEFT);
+    assert_eq!(rig.states(), ["open", "open"]);
+    // It stays so after a start, and without the forge's leave.
+    rig.stop();
+    assert_eq!(ask(&rig.bus, "unskip").await, "refused");
+    assert_eq!(rig.states(), ["open", "open"]);
+    assert_eq!(ask(&rig.bus, "unskip").await, "done");
+    assert_eq!(rig.states(), ["closed", "closed"]);
+    assert_eq!(rig.comments().len(), 1);
+    running.stop().await.unwrap();
+}
+
+/// A retry of a landing hangs at the forge, first in a read and then in a write.
+#[tokio::test(start_paused = true)]
+async fn a_skip_during_a_slow_close_lets_no_write_begin_and_none_go_untold() {
+    for skipped in [true, false] {
+        let mut rig = Rig::bound().await;
+        rig.stop();
+        let mut ingress = start(&rig.bus, &rig.state);
+        let stall = Stall::over(&mut ingress, "/pulls/40", false);
+        rig.ingress = ingress;
+        let running = serve(&rig, event(Some(12))).await;
+        rig.forge(|f| f.write_answers = vec![Some(403)]);
+        rig.go();
+        rig.idle().await;
+        assert_eq!(rig.written(), [COMMENT]);
+        let hub = rig.ingress.hub.clone();
+        let hold = async || {
+            let doc = hub.doc_get("doc.forge.stuck.merged-1").await;
+            doc.unwrap().unwrap().value["hold"].clone()
+        };
+
+        stall.on.store(true, Ordering::SeqCst);
+        let wait = LandedFigures::default().retry_s.into();
+        rig.clock.advance(chrono::Duration::seconds(wait));
+        stall.reached.notified().await;
+        assert_eq!(hold().await, "stuck");
+        if skipped {
+            assert_eq!(ask(&rig.bus, "skip").await, "done");
+            stall.on.store(false, Ordering::SeqCst);
+            stall.release.notify_one();
+            rig.idle().await;
+            rig.later().await;
+            // The retry went on after its read, and wrote nothing.
+            assert_eq!(rig.written(), [COMMENT]);
+            assert_eq!(rig.states(), ["open", "open"]);
+            assert_eq!(rig.trouble(), LEFT);
+        } else {
+            stall.release.notify_one();
+            stall.reached.notified().await;
+            // It closes the pull request now. The kit takes no skip from here.
+            assert_eq!(hold().await, "trying");
+            stall.on.store(false, Ordering::SeqCst);
+            stall.release.notify_one();
+            rig.idle().await;
+            assert_eq!(hold().await, "past");
+            assert_eq!(rig.states(), ["closed", "closed"]);
+            assert_eq!(rig.trouble(), QUIET);
+            assert_eq!(ask(&rig.bus, "skip").await, "refused");
+        }
+        running.stop().await.unwrap();
+    }
+}
+
+/// A skip settles it without the comment, so what the comment says is kept until then.
+#[tokio::test(start_paused = true)]
+async fn an_unskip_of_a_landing_by_an_override_still_says_so() {
+    let mut rig = Rig::bound().await;
+    rig.stop();
+    let running = serve(&rig, by_override(|_| ())).await;
+    rig.forge(|f| f.write_answers = vec![Some(403)]);
+    rig.go();
+    rig.idle().await;
+    assert_eq!(ask(&rig.bus, "skip").await, "done");
+    rig.later().await;
+    assert_eq!(rig.comments(), Vec::<String>::new());
+    assert_eq!(ask(&rig.bus, "unskip").await, "done");
+    let text = rig.comments().pop().unwrap();
+    assert!(text.contains("**Landed by an override**"), "{text}");
+    assert!(text.contains("Asked by: operator"), "{text}");
+    assert_eq!(rig.states(), ["closed", "closed"]);
+    running.stop().await.unwrap();
 }
