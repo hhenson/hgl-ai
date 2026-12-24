@@ -76,8 +76,9 @@ its last 50 durations, over all tasks and for each `unit:<unit>` label that the
 issue has when the step ends. A new detail alone ends no step. A duration is
 between the times at which the hub took two events. The index keeps them, so a
 backlog or a replay gives the same figures. Past 512 KiB the rows of units whose
-last duration is the oldest are left out; each comes back with its next
-duration, and the rows over all tasks always stay. Read it with
+last duration is the oldest are left out first, and of those that one event gave,
+the first by step and unit name. A row left out is kept, and a new duration makes
+it one of the newest. The rows over all tasks always stay. Read it with
 `hgl-ai state get usual.REPO`. `override.state` does not take this key for
 `rebuild`: a full read folds it again.
 

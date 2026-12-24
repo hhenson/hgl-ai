@@ -84,6 +84,11 @@
       "type": "integer",
       "minimum": 1,
       "description": "Added (#2445, workflow 14): the number of the worker's or topic's binding that the run was under. A worker can return to an account and model that it had under an earlier binding: the account and the model do not tell the two apart, the binding does."
+    },
+    "turn": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
+      "description": "Added (hgl-ai#4479, hgl-ai#3991): the turn that the run was in, the `id` of evt.bridge.turn. The bridge stamps it, as it stamps `seat`, and never takes it from roles. Absent on an older run: usage does not guess the turn by time or order, so such a run counts in a seat's sums and in no day's `cost`."
     }
   },
   "required": [

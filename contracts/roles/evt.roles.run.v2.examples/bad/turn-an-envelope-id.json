@@ -1,0 +1,27 @@
+{
+  "env": {
+    "id": "evt-4480-7c1e",
+    "kind": "evt.roles.run",
+    "v": 2,
+    "time": "20261224T120400Z",
+    "sender": "bridge.host-a",
+    "role": "deputy"
+  },
+  "body": {
+    "kind": "provider_turn",
+    "runtime": "claude",
+    "account": "5e1f0c2a9b77",
+    "host": "host-a",
+    "seat": {
+      "kind": "control",
+      "name": "deputy"
+    },
+    "provider": "claude",
+    "family": "claude",
+    "model": "claude-opus-5-5",
+    "at": "20261224T120400Z",
+    "input_tokens": 120000,
+    "output_tokens": 6400,
+    "turn": "evt-4479-7c1e"
+  }
+}

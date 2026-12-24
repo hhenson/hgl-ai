@@ -32,8 +32,6 @@ async fn wait_for_evidence<T, F: Future<Output = Option<T>>>(
 pub(crate) const INSPECT_WAIT: Duration = Duration::from_secs(150);
 const ENDED: &str = "the order was ended";
 const CUT_OFF: &str = "interrupted install";
-/// The least time for an agent to see its new program and end: a few of its looks.
-const OWN_END: Duration = Duration::from_secs(4 * upgrade::EVERY.as_secs());
 pub(crate) const ADMIT_LIMIT: usize = 1024 * 1024 - 16384;
 
 pub struct Store<'a> {
@@ -389,6 +387,10 @@ impl Deployer<'_, '_> {
     }
     fn health_budget(&self) -> Duration {
         Duration::from_secs(self.store.host.limits.health_seconds)
+    }
+    /// The least time for an agent to see its new program and end.
+    fn own_end(&self) -> Duration {
+        Duration::from_secs(self.store.host.limits.own_end_seconds)
     }
     async fn save(&mut self) -> Result<()> {
         let unit = &self.flight.op().unit;
@@ -884,7 +886,7 @@ impl Deployer<'_, '_> {
                         // The proof of an agent is that it starts. This one ends once it
                         // sees the new file, and the new one goes on from here.
                         Some(true) if self.marker.is_some() && !self.local.runs_here() => {
-                            if self.in_stage() < self.health_budget().max(OWN_END) {
+                            if self.in_stage() < self.health_budget().max(self.own_end()) {
                                 return self.save().await;
                             }
                             self.record.reason = Some("the new agent did not start".into());

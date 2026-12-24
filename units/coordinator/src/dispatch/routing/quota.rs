@@ -123,7 +123,7 @@ impl Dispatch {
             return Ok(());
         }
         // Without its account nothing says which one to pass over.
-        if b["phase"] != "failed" || b["outcome"] != "quota" || !b["account"].is_string() {
+        if !allowance::spent_by(b) || !b["account"].is_string() {
             return Ok(());
         }
         if crate::worker::review(&worker.role) {

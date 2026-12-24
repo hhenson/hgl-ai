@@ -73,8 +73,9 @@ impl Usual {
 
 /// The rows that fit the document. A unit's row whose last duration is the
 /// oldest is left out first, and the rows over all tasks never are: there is
-/// one for each step alone. A row left out is kept, and is shown again once it
-/// has a new duration.
+/// one for each step alone. Of rows with a duration from the same event, the
+/// first by key goes first. A row left out is kept, and a new duration makes it
+/// one of the newest.
 fn shown(steps: &BTreeMap<RowKey, Recent>) -> Vec<Value> {
     let rows: Vec<_> = steps
         .iter()
@@ -182,7 +183,7 @@ mod tests {
         assert_eq!(units, newest);
         assert!(units.len() < UNITS as usize);
 
-        // One that was left out comes back with its next duration.
+        // One that was left out is shown once its duration is the newest.
         let last = ("CODING".to_owned(), String::new(), Some(unit(UNITS - 1)));
         let steps = usual.repos.get_mut("demo").unwrap();
         assert_eq!(steps.len() as u64, UNITS + 1, "none is forgotten");

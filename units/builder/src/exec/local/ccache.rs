@@ -96,13 +96,15 @@ fi
 // On Apple platforms the compiler on PATH may be a dispatch stub. Include
 // the actual tool as well. Resolve and hash it once inside the step profile.
 pub(crate) const APPLE_COMPILER: &str = r#"
-if [ -z "${CCACHE_DISABLE:-}" ] && CCACHE_NAMESPACE=$(
-    tool=$(/usr/bin/xcrun --find clang++) &&
-    digest=$("$HGL_AI_CCACHE" --hash-file "$tool") &&
+if [ -z "${CCACHE_DISABLE:-}" ] &&
+    HGL_AI_CXX_APPLE=$(/usr/bin/xcrun --find clang++) &&
+    HGL_AI_CXX_APPLE=${HGL_AI_CXX_APPLE%/*} &&
+    CCACHE_NAMESPACE=$(
+    digest=$("$HGL_AI_CCACHE" --hash-file "$HGL_AI_CXX_APPLE/clang++") &&
     [ -n "$digest" ] &&
     printf '%s:%s' "$CCACHE_NAMESPACE" "$digest"
 ); then
-    export CCACHE_NAMESPACE
+    export CCACHE_NAMESPACE HGL_AI_CXX_APPLE
 else
     export CCACHE_DISABLE=1
 fi
