@@ -1833,3 +1833,249 @@ async fn a_consumer_of_alive_reads_every_units_sign_and_nothing_else() {
     assert_eq!(stopped.value["at"], "20261218T000000Z");
     running.remove(0).stop().await.unwrap();
 }
+
+/// The health of `sample` as the operator is told it.
+async fn sample_health(operator: &dyn Hub, now: hgl_ai_kit::Time) -> serde_json::Value {
+    let until = now + chrono::Duration::seconds(30);
+    let ask = Draft::new("req.sample.health", json!({}));
+    let answer = operator.request(ask, until).await.unwrap();
+    let Answer::Reply(reply) = answer else {
+        panic!("no reply")
+    };
+    Reply::of(&reply.body).unwrap().1.value.unwrap()["checks"][0].clone()
+}
+
+/// What health says of the delivery that the consumer of `sample` has out: given again once
+/// the hub's wait for it is over.
+async fn waits_until(hub: &LaidOut) -> String {
+    let events = hub.admin().get_stream("EVT").await.unwrap();
+    let info = events.consumer_info("sample~sample").await.unwrap();
+    let given = info.delivered.last_active.expect("a delivery");
+    let until = given + info.config.ack_wait;
+    let nanos = i64::try_from(until.unix_timestamp_nanos()).unwrap();
+    let until = chrono::DateTime::from_timestamp_nanos(nanos);
+    let until = hgl_ai_kit::clock::whole_second_up(until);
+    let until = hgl_ai_kit::clock::utc_stamp(until);
+    format!("waits for a message that the former process holds, until {until}")
+}
+
+/// Its message is done at once.
+struct Quick;
+
+#[async_trait]
+impl hgl_ai_kit::Unit for Quick {
+    async fn handle(&self, _: &hgl_ai_kit::Ctx, _: &Message) -> hgl_ai_kit::Handled {
+        hgl_ai_kit::Handled::Done
+    }
+}
+
+/// While a former process has a message, health names the wait and its end; once the hub
+/// has it back, the service goes on and health no longer says so (hgl-ai#4869).
+#[tokio::test]
+async fn health_names_a_message_that_a_former_process_holds_until_it_is_back() {
+    let hub = LaidOut::start(&layout(&[unit("sample", "")]), &["sample", "operator"]).await;
+    let clock: Arc<dyn Clock> = Arc::new(hgl_ai_kit::UtcClock);
+    let sample: Arc<dyn Hub> = Arc::new(hub.connect("sample", clock.clone()).await.unwrap());
+    let operator = hub.connect("operator", clock.clone()).await.unwrap();
+    let filters = ["evt.sample.work".to_owned()];
+    let mut former = sample.consume("sample", &filters).await.unwrap();
+    let work = Draft::new(filters[0].clone(), json!({}));
+    let place = sample.publish(work).await.unwrap().place;
+    let held = former.next().await.unwrap().unwrap();
+    drop(former);
+    let mut service = hgl_ai_kit::Service::new("sample", "v1", sample.clone())
+        .boot(clock.now(), None)
+        .consume(&[&filters[0]])
+        .start(Quick)
+        .await
+        .unwrap();
+    let health = sample_health(&operator, clock.now()).await;
+    assert_eq!(health["level"], "warn", "{health}");
+    assert_eq!(health["detail"], waits_until(&hub).await);
+    drop(held);
+    service
+        .wait(|s| s.handled.iter().any(|h| h.0 == place))
+        .await;
+    let health = sample_health(&operator, clock.now()).await;
+    assert_eq!(health["detail"], "none stuck", "{health}");
+    service.stop().await.unwrap();
+}
+
+/// A service as a program of its own that gets a signal in the middle of a message
+/// (hgl-ai#4869).
+#[cfg(unix)]
+mod stopped {
+    use std::path::PathBuf;
+    use std::process::{ExitCode, Stdio};
+
+    use hgl_ai_kit::UtcClock;
+    use hgl_ai_kit::command::{self, Command, Done};
+
+    use super::*;
+
+    const WORK: &str = "evt.sample.work";
+    const GO: &str = "doc.sample.go";
+
+    /// Says that it has the message, and is done with it once [`GO`] is there.
+    struct Works;
+
+    #[async_trait]
+    impl hgl_ai_kit::Unit for Works {
+        async fn handle(&self, ctx: &hgl_ai_kit::Ctx, _: &Message) -> hgl_ai_kit::Handled {
+            let mut go = ctx.hub.doc_watch(GO).await.unwrap();
+            let began = Draft::new("evt.sample.began", json!({}));
+            ctx.hub.publish(began).await.unwrap();
+            go.next().await.unwrap().unwrap();
+            hgl_ai_kit::Handled::Done
+        }
+    }
+
+    struct Serve {
+        url: String,
+        seed: PathBuf,
+    }
+
+    impl Command for Serve {
+        fn unit(&self) -> &str {
+            "sample"
+        }
+        fn version(&self) -> &str {
+            "v1"
+        }
+        fn run(&self, _: &command::Ctx) -> anyhow::Result<Done> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(async {
+                let hub = NatsHub::connect(&self.url, &self.seed, Arc::new(UtcClock)).await?;
+                let service = hgl_ai_kit::Service::new("sample", "v1", Arc::new(hub));
+                let service = service.boot(UtcClock.now(), None).consume(&[WORK]);
+                service.start(Works).await?.join().await?;
+                Ok(Done::new(json!({}), ""))
+            })
+        }
+    }
+
+    /// The child: with `KIT_STOP` set, it is that service until it is stopped.
+    #[test]
+    fn kit_stop_service() {
+        if let Ok(url) = std::env::var("KIT_STOP") {
+            let seed = std::env::var_os("KIT_STOP_SEED").unwrap().into();
+            let code = command::main(&Serve { url, seed });
+            assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::SUCCESS));
+        }
+    }
+
+    enum How {
+        /// SIGTERM, and the message is done within the stop time.
+        InTime,
+        /// SIGTERM, and it is not.
+        Cut,
+        /// SIGKILL.
+        Killed,
+    }
+
+    async fn stop(how: How) {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let hub = LaidOut::start(&layout(&[unit("sample", "")]), &["sample", "operator"]).await;
+        let clock: Arc<dyn Clock> = Arc::new(UtcClock);
+        let sample: Arc<dyn Hub> = Arc::new(hub.connect("sample", clock.clone()).await.unwrap());
+        let operator = hub.connect("operator", clock.clone()).await.unwrap();
+        let dir = OwnedDir::new("kit-stop").unwrap();
+        let (seed, host) = (dir.path().join("seed"), dir.path().join("host.toml"));
+        let mut file = std::fs::OpenOptions::new();
+        let file = file.write(true).create_new(true).mode(0o600).open(&seed);
+        let text = hub.credential("sample").render();
+        std::io::Write::write_all(&mut file.unwrap(), text.as_bytes()).unwrap();
+        let stop_for = match how {
+            How::Cut => "1s",
+            _ => "1h",
+        };
+        std::fs::write(&host, format!("[kit]\nstop_for = \"{stop_for}\"\n")).unwrap();
+        let mut began = operator
+            .consume("began", &["evt.sample.began".into()])
+            .await
+            .unwrap();
+        let mut service = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["stopped::kit_stop_service", "--exact", "--nocapture"])
+            .env("KIT_STOP", hub.url())
+            .env("KIT_STOP_SEED", &seed)
+            .env("HGL_AI_HOST_FILE", &host)
+            .env("HGL_AI_LOG", "info")
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut log = BufReader::new(service.stderr.take().unwrap()).lines();
+        let place = sample.publish(Draft::new(WORK, json!({}))).await;
+        let place = place.unwrap().place;
+        tokio::select! {
+            began = began.next() => drop(began.unwrap().unwrap()),
+            ended = service.wait() => panic!("the service ended first: {ended:?}"),
+        }
+        let pid = i32::try_from(service.id().unwrap()).unwrap();
+        let signal = match how {
+            How::Killed => libc::SIGKILL,
+            _ => libc::SIGTERM,
+        };
+        // SAFETY: the child is not collected yet, so its number is still its own.
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+        if !matches!(how, How::Killed) {
+            loop {
+                let line = log
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("it says that it stops");
+                if line.contains("asked to stop") {
+                    break;
+                }
+            }
+        }
+        if matches!(how, How::InTime) {
+            sample.doc_create(GO, json!({})).await.unwrap();
+        }
+        // Its log is read to the end, so that it never waits to write it.
+        let rest = async { while let Ok(Some(_)) = log.next_line().await {} };
+        let (ended, ()) = tokio::join!(service.wait(), rest);
+        assert_eq!(ended.unwrap().success(), !matches!(how, How::Killed));
+        if matches!(how, How::Killed) {
+            let next = hgl_ai_kit::Service::new("sample", "v1", sample.clone())
+                .boot(clock.now(), None)
+                .consume(&[WORK])
+                .start(Quick)
+                .await
+                .unwrap();
+            let health = sample_health(&operator, clock.now()).await;
+            assert_eq!(health["detail"], waits_until(&hub).await);
+            return next.stop().await.unwrap();
+        }
+        let after = sample.publish(Draft::new(WORK, json!({}))).await;
+        let next = match how {
+            How::InTime => after.unwrap().place,
+            _ => place,
+        };
+        // A pull that does not wait has it.
+        let events = hub.admin().get_stream("EVT").await.unwrap();
+        let consumer: async_nats::jetstream::consumer::PullConsumer =
+            events.get_consumer("sample~sample").await.unwrap();
+        let mut now = consumer.fetch().max_messages(1).messages().await.unwrap();
+        let got = now.next().await.expect("held back").unwrap();
+        assert_eq!(got.info().unwrap().stream_sequence, next.seq);
+    }
+
+    #[tokio::test]
+    async fn at_sigterm_a_message_that_is_done_in_time_is_finished() {
+        stop(How::InTime).await;
+    }
+
+    #[tokio::test]
+    async fn at_sigterm_a_message_that_is_not_done_in_time_is_there_for_the_next() {
+        stop(How::Cut).await;
+    }
+
+    #[tokio::test]
+    async fn after_a_kill_health_names_the_wait_for_the_message() {
+        stop(How::Killed).await;
+    }
+}

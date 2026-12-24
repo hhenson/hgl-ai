@@ -62,8 +62,8 @@ use crate::hub::{
     HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions,
     Seat, SendReceipt, StreamState, binding, bucket_made_again, check_durable, check_event_filters,
     check_inbox_filters, check_kv_key, check_message_stream, check_name, control_inbox_filters,
-    covers, event_step, first_after, gap_before, is_host, is_sender, is_token, matches, reply_kind,
-    returns, stream_and_subject, unit_of,
+    covers, event_step, first_after, former, gap_before, is_host, is_sender, is_token, matches,
+    reply_kind, returns, stream_and_subject, unit_of,
 };
 use crate::settings::{self, Every};
 
@@ -1486,6 +1486,53 @@ impl Drop for NatsAck {
     }
 }
 
+/// The delivery that a serial durable had out as this process opened it.
+struct Held {
+    conn: Arc<Conn>,
+    clock: Arc<dyn Clock>,
+    stream: String,
+    consumer: String,
+    /// Its number among the consumer's deliveries. The next one has another, also where it
+    /// is of the same message.
+    number: u64,
+    opened: Time,
+}
+
+impl Held {
+    fn by_a_former(reader: &Reader, clock: Arc<dyn Clock>) -> Option<Self> {
+        let info = reader.consumer.cached_info();
+        (info.num_ack_pending > 0).then(|| Self {
+            conn: reader.conn.clone(),
+            stream: reader.stream.clone(),
+            consumer: info.name.clone(),
+            number: info.delivered.consumer_sequence,
+            opened: clock.now(),
+            clock,
+        })
+    }
+}
+
+#[async_trait]
+impl former::Hold for Held {
+    /// The hub does not say when a delivery was last extended. So past the wait that began
+    /// as it was given, it is the wait from the open, and past that one from now.
+    async fn until(&self) -> Result<Option<Time>> {
+        let info = self
+            .conn
+            .consumer_info(&self.stream, &self.consumer)
+            .await?;
+        let held =
+            info.filter(|i| i.num_ack_pending > 0 && i.delivered.consumer_sequence == self.number);
+        Ok(held.map(|i| {
+            let now = self.clock.now();
+            let given = i.delivered.last_active.and_then(hub_time);
+            let ends = [given, Some(self.opened)].into_iter().flatten();
+            let mut ends = ends.map(|t| t + i.config.ack_wait);
+            ends.find(|t| *t > now).unwrap_or(now + i.config.ack_wait)
+        }))
+    }
+}
+
 /// The current rights of this connection's key, including its identity mark.
 async fn user_info(client: &async_nats::Client, url: &str) -> Result<Value> {
     let away = |reason: String| HubError::Unreachable {
@@ -1861,7 +1908,11 @@ impl Hub for NatsHub {
                 continue;
             }
             let config = self.durable(durable, filter_subjects);
-            all.push(self.deliveries(self.reader(stream, config).await?));
+            let reader = self.reader(stream, config).await?;
+            if let Some(held) = Held::by_a_former(&reader, self.clock.clone()) {
+                former::found(held);
+            }
+            all.push(self.deliveries(reader));
         }
         // No filter: nothing comes, and the consumer stays open, as on the hub in memory.
         if all.is_empty() {
