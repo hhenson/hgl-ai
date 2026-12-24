@@ -101,3 +101,19 @@ fn the_command_that_drops_an_unstated_refusal_stays_whole() {
     let end = format!(" --ask-id {} --reason TEXT", ask.request);
     assert!(said.ends_with(&end), "{said}");
 }
+
+/// hgl-ai#4366: a trouble that stays hides none of another repository.
+#[test]
+fn the_trouble_of_each_repository_is_shown() {
+    let said = |rows: &[(&str, &str)]| {
+        let rows = rows.iter().map(|(r, why)| (r.to_string(), why.to_string()));
+        let check = deferred(&rows.collect());
+        serde_json::to_value(check).unwrap().to_string()
+    };
+    let ok = said(&[]);
+    assert!(ok.contains("\"ok\""), "{ok}");
+    let both = said(&[("demo", "a merge waits"), ("other", "no gate")]);
+    assert!(both.contains("\"warn\""), "{both}");
+    let all = "demo: a merge waits; other: no gate";
+    assert!(both.contains(all), "{both}");
+}
