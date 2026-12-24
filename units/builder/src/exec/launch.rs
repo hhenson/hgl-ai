@@ -1000,7 +1000,7 @@ impl Launch {
             cancel,
             StepRun::default(),
         );
-        (run, last_lines(&err, 4096).unwrap_or_default())
+        (run, last_lines(&err, 64 << 10).unwrap_or_default())
     }
 
     /// For small queries of job-controlled Git data. The child's cap does
@@ -1551,7 +1551,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "integration")]
     #[test]
     fn the_end_of_a_file_has_whole_lines_only() {
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -1564,6 +1563,7 @@ mod tests {
         assert_eq!(end("one long line"), "");
     }
 
+    #[cfg(feature = "integration")]
     #[test]
     fn child_diagnostics_are_separate_from_the_cap_protocol() {
         let dir = tempfile::tempdir().unwrap();

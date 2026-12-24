@@ -69,6 +69,15 @@ impl Main {
         )
     }
 
+    /// Whether `log` has both reports, and the tree's has the findings to compare. The
+    /// script ends well also where main could not be checked out or judged.
+    fn compared(&self, log: &str) -> bool {
+        let reports = reports(log);
+        let found = reports.get("tree");
+        reports.contains_key(self.commit.as_str())
+            && found.is_some_and(|all| all.iter().any(|f| f["advisory"] != true))
+    }
+
     /// Why none of the findings is of the change, and those findings. `None`: one is of the
     /// change, or it is not known.
     pub(crate) fn excuse(&self, log: &str) -> Option<(String, Vec<Value>)> {
@@ -158,8 +167,12 @@ impl StepContext<'_> {
         if !whole || run.stopped {
             return Compared::Unknown;
         }
-        let excused = main.excuse(&String::from_utf8_lossy(&read_log(&log)));
-        let Some((why, findings)) = excused else {
+        let log = read_log(&log);
+        let log = String::from_utf8_lossy(&log);
+        if !main.compared(&log) {
+            return Compared::Unknown;
+        }
+        let Some((why, findings)) = main.excuse(&log) else {
             return Compared::Fails;
         };
         tracing::warn!(step = %step.name, %why, "a check finds a fault of main");

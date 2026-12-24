@@ -1756,7 +1756,8 @@ fn real_cap_gives_a_fetch_the_accounts_git_configuration() {
 }
 
 /// hgl-ai#4539: a Mac build home has a plain Rust in `toolchain` and no rustup. Its Cargo
-/// runs in the dependency fetch, which reads that directory and nothing beside it.
+/// runs in the dependency fetch, which reads its `bin` and `lib` and nothing beside them, in
+/// that directory or in the home.
 #[cfg(target_os = "linux")]
 #[test]
 fn real_cap_lets_a_fetch_run_the_plain_rust_of_the_home() {
@@ -1774,11 +1775,14 @@ fn real_cap_lets_a_fetch_run_the_plain_rust_of_the_home() {
     }
     fs::write(home.join("src/real-cap"), real_cap()).unwrap();
     fs::write(toolchain.join("lib/library"), "library").unwrap();
-    fs::write(home.join("private"), "private").unwrap();
+    for dir in [&home, &toolchain] {
+        fs::write(dir.join("private"), "private").unwrap();
+    }
     let cargo = toolchain.join("bin/cargo");
     let script = format!(
         "#!/bin/sh\nset -eu\ncat '{0}/lib/library'\n\
          if cat '{1}/private'; then exit 11; fi\n\
+         if cat '{0}/private'; then exit 13; fi\n\
          if echo no > '{0}/lib/new'; then exit 12; fi\necho; echo done\n",
         toolchain.display(),
         home.display()

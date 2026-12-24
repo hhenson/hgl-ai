@@ -3277,7 +3277,8 @@ touch "$TMPDIR/proof""#
     fn a_fetch_reads_no_other_file_in_the_prefix_of_a_plain_rust() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().canonicalize().unwrap();
-        let home = root.join("home");
+        let (home, checkout) = (root.join("home"), root.join("tree/src"));
+        std::fs::create_dir_all(&checkout).unwrap();
         let layout = crate::cache::fetch_layout_at(&root.join("fetch")).unwrap();
         for (prefix, private) in [(".local", "share/keys"), (".cargo", "credentials.toml")] {
             let prefix = home.join(prefix);
@@ -3290,14 +3291,13 @@ touch "$TMPDIR/proof""#
             }
             let child = FetchChild {
                 home: &home,
-                checkout: &root,
+                checkout: &checkout,
                 layout: &layout,
                 run: &layout.runs.join("one"),
                 rustup_home: None,
                 cargo: Some(&cargo),
             };
-            // The first is the checkout, here the root of all.
-            let reads = child.readable("".as_ref()).split_off(1);
+            let reads = child.readable("".as_ref());
             let read = |path: &Path| reads.iter().any(|dir| path.starts_with(dir));
             assert!(
                 read(&cargo) && read(&prefix.join("lib/rustlib")),

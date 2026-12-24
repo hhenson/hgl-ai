@@ -945,12 +945,15 @@ fn the_findings_of_a_retry_are_compared_with_main_too() {
         )
     };
     // The exits of the check and of its comparison, in order, and the rule found in main.
+    // In the last case the first comparison ends well without its report of main.
     for (exits, main_has, status, ran) in [
         (&[1, 3, 0][..], "r", StepStatus::Pass, "tree tree main"),
         (&[3, 1, 3, 0], "r", StepStatus::Pass, "tree main tree main"),
         (&[1, 3, 0], "other", StepStatus::Fail, "tree tree main"),
         (&[3, 0, 3], "other", StepStatus::Fail, "tree main tree"),
+        (&[3, 0, 3, 0], "r", StepStatus::Pass, "tree main tree main"),
     ] {
+        let cut = ran == "tree main tree main" && exits[1] == 0;
         let mut build = Build::new(&[("checks-units", &[])]);
         let main = std::sync::Arc::new(super::known::Main {
             commit: "older".into(),
@@ -963,7 +966,11 @@ fn the_findings_of_a_retry_are_compared_with_main_too() {
             let exit = exits[done.len()];
             let compares = step.name.ends_with("@main");
             done.push(if compares { "main" } else { "tree" });
-            std::fs::write(log, report("tree", "r") + &report("older", main_has)).unwrap();
+            let of_main = match cut && done.len() == 2 {
+                true => "at older\n".to_owned(),
+                false => report("older", main_has),
+            };
+            std::fs::write(log, report("tree", "r") + &of_main).unwrap();
             StepRun {
                 exit: Some(exit),
                 ..Default::default()

@@ -1,0 +1,17 @@
+{
+  "args": [
+    "8G",
+    "--",
+    "make"
+  ],
+  "exit": 2,
+  "lines": [],
+  "result": {
+    "cap": "result",
+    "status": 2,
+    "command_status": 2,
+    "memory_limit": true,
+    "time_limit": false,
+    "stopped": false
+  }
+}

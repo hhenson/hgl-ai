@@ -22,8 +22,9 @@ const SCRIPT: &str = "scripts/provision-hgraph-sdk.sh";
 const LOG: &str = "provision-hgraph-sdk.log";
 const DEPS_LOG: &str = "provision-hgraph-deps.log";
 const COMPILER: &str = "hgl-compiler";
-/// The most bytes of Git's own words in a reason.
-const SAID: usize = 400;
+/// The most bytes of Git's own words in a reason. A published one keeps its first 300
+/// characters, and the cause is at the end.
+const SAID: usize = 180;
 const TAG_FILE_BYTES: u64 = 64 + 2; // Numeric release plus optional CRLF.
 
 // The installer makes the dependencies only where their prefix is absent, and cap grants
@@ -72,14 +73,16 @@ fn git_text<E>(args: &[&str], out: Result<Out, E>) -> Result<String, String> {
 /// Why the fetch of `what` from `url` gave no inputs, with the end of what Git `said`.
 /// `None`: it did.
 fn fetch_failure(what: &str, url: &str, run: &StepRun, said: &str) -> Option<String> {
+    let code = run.exit.map(|code| format!(" (exit {code})"));
+    let code = code.unwrap_or_default();
     let how = if run.stopped {
-        "was stopped".to_owned()
+        format!("was stopped{code}")
     } else if let Some(limit) = run.limit {
-        format!("reached its {limit} limit")
+        format!("reached its {limit} limit{code}")
     } else if let Some(e) = &run.error {
         match run.launched {
-            None => format!("could not start: {e}"),
-            Some(_) => format!("was lost: {e}"),
+            None => format!("could not start{code}: {e}"),
+            Some(_) => format!("was lost{code}: {e}"),
         }
     } else {
         match run.exit {
@@ -109,7 +112,15 @@ fn fetch_failure(what: &str, url: &str, run: &StepRun, said: &str) -> Option<Str
         last.push(line);
     }
     last.reverse();
-    let said = crate::redact::single_line(&last.join("; "), SAID);
+    // The cause is at the end, also of one long line. No secret is left to cut in two.
+    let mut said = crate::redact::escape(&last.join("; "));
+    if said.len() > SAID {
+        let mut from = said.len() - (SAID - "…".len());
+        while !said.is_char_boundary(from) {
+            from += 1;
+        }
+        said = format!("…{}", &said[from..]);
+    }
     let said = if said.is_empty() {
         said
     } else {
@@ -620,10 +631,17 @@ mod tests {
             ),
             (
                 StepRun {
+                    stopped: true,
+                    ..exit(143)
+                },
+                "was stopped (exit 143)",
+            ),
+            (
+                StepRun {
                     limit: Some("time"),
                     ..exit(143)
                 },
-                "reached its time limit",
+                "reached its time limit (exit 143)",
             ),
             (
                 StepRun {
@@ -656,6 +674,9 @@ mod tests {
         let told = why(exit(1), &long).unwrap();
         assert!(told.ends_with("; fatal: the reason"), "{told}");
         assert!(told.len() < SAID + 50);
-        assert!(why(exit(1), &"x".repeat(5000)).unwrap().len() < SAID + 50);
+        let long = format!("fatal: {} é: the cause", "é".repeat(2000));
+        let told = why(exit(1), &long).unwrap();
+        assert!(told.ends_with(": the cause"), "{told}");
+        assert!(told.starts_with("failed with exit 1: …") && told.len() < SAID + 50);
     }
 }

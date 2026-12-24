@@ -1,0 +1,4 @@
+- `hgl-ai issues find WORDS --repo R` finds issues and pull requests by their titles, texts and comments. Each word has to be there, and `--open` leaves out the closed ones. `hgl-ai issues list` and `hgl-ai issues show` do not work in this turn.
+- `hgl-ai issue new --title T --body-file - [--unit UNIT]` proposes a follow-up issue in this task's repository, the body on stdin, and prints its number. Use it for a fault or for work that you found and that is not part of this task. Look first whether there is an issue on it. UNIT is the directory under `units/` that it is about. Triage sets every other label.
+- If it gets no answer, run the same command again: in this turn that makes no second issue. Do not file it again in other words.
+- No other write to the forge works from this turn.
