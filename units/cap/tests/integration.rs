@@ -1852,6 +1852,109 @@ fn a_source_run_cannot_ask_for_sockets() {
     assert!(out.stdout.is_empty(), "{record}");
 }
 
+#[cfg(target_os = "linux")]
+fn open_terminal(path: &str) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::File::options()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(path)
+}
+
+/// Runs only as the command of the test below.
+#[test]
+#[cfg(target_os = "linux")]
+fn terminal_helper() {
+    use std::os::fd::AsRawFd;
+    let Some(want) = std::env::var_os("CAP_TERMINAL_HELPER") else {
+        return;
+    };
+    let code = |e: std::io::Error| e.raw_os_error().unwrap();
+    // Refused with the flag too.
+    let listed = std::fs::read_dir("/dev/pts").map(drop).map_err(code);
+    assert_eq!(listed, Err(libc::EACCES));
+    let own = open_terminal("/dev/tty").map(drop).map_err(code);
+    assert_eq!(own, Err(libc::EACCES));
+    let opened = open_terminal("/dev/ptmx");
+    if want == "closed" {
+        assert_eq!(opened.map(drop).map_err(code), Err(libc::EACCES));
+        return;
+    }
+    let mut near = opened.unwrap();
+    let mut name = [0; 64];
+    // SAFETY: a live descriptor, and a live buffer with its length.
+    unsafe {
+        assert_eq!(libc::unlockpt(near.as_raw_fd()), 0);
+        let named = libc::ptsname_r(near.as_raw_fd(), name.as_mut_ptr(), name.len());
+        assert_eq!(named, 0);
+    }
+    // SAFETY: ptsname_r ended the name with a zero.
+    let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+    let far = open_terminal(name.to_str().unwrap()).unwrap();
+    near.write_all(b"a line\n").unwrap();
+    let mut line = String::new();
+    BufReader::new(far).read_line(&mut line).unwrap();
+    assert_eq!(line, "a line\n");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn only_a_run_that_asks_opens_a_terminal() {
+    // An outer sandbox without the flag keeps terminals from every run inside it.
+    let asked = match open_terminal("/dev/ptmx") {
+        Ok(_) => "open",
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => "closed",
+        Err(e) => panic!("{e}"),
+    };
+    let exe = std::env::current_exe().unwrap();
+    for (flags, want) in [
+        (&["--profile", "seat", "--terminal"][..], asked),
+        (&["--profile", "reviewer", "--terminal"], asked),
+        (&["--profile", "debugger", "--terminal"], asked),
+        (&["--profile", "build", "--terminal"], asked),
+        (&["--profile", "test", "--terminal"], asked),
+        // Alone it applies a sandbox: the helper cannot list /dev/pts.
+        (&["--terminal"], asked),
+        (&["--profile", "seat"], "closed"),
+        (&["--profile", "test"], "closed"),
+    ] {
+        let mut args = vec!["1G"];
+        args.extend(flags);
+        args.extend(["--", exe.to_str().unwrap(), "--exact", "terminal_helper"]);
+        let out = cap(&args)
+            .env("CAP_TERMINAL_HELPER", want)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("1 passed"), "{flags:?}: {out:?}");
+        check(&args, &out);
+    }
+}
+
+#[test]
+fn a_source_or_fetch_run_cannot_ask_for_a_terminal() {
+    for profile in ["source", "fetch"] {
+        let args = [
+            "512M",
+            "--profile",
+            profile,
+            "--terminal",
+            "--",
+            "echo",
+            "ran",
+        ];
+        let out = cap(&args).output().unwrap();
+        let record = check(&args, &out);
+        assert_eq!(record["exit"], 1, "{record}");
+        assert_eq!(
+            record["error"],
+            format!("hgl-ai cap: the {profile} profile has no terminals")
+        );
+        assert!(out.stdout.is_empty(), "{record}");
+    }
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 fn the_sockets_directory_must_be_in_a_writable_one() {

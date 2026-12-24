@@ -104,6 +104,16 @@ impl Rules {
                 LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
             )?;
         }
+        // A pseudo-terminal's other end is made below /dev/pts, so the run's own cannot be
+        // told from the account's others. No listing (hgl-ai#3633).
+        if opts.terminal {
+            for path in ["/dev/ptmx", "/dev/pts"] {
+                rules.grant(
+                    Path::new(path),
+                    LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
+                )?;
+            }
+        }
         if opts.home_tools()
             && let Some(home) = std::env::var_os("HOME")
         {
