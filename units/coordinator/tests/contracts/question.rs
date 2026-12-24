@@ -1,5 +1,5 @@
 //! An open question to the owner holds its task (#4503).
-use super::room::{assigned, label, roomy, waits_for};
+use super::room::{assigned, full, label, roomy, seat_doc, waits_for};
 use super::step::{assign, request, set_aside, take};
 use super::*;
 use hgl_ai_coordinator::why;
@@ -28,9 +28,17 @@ pub(super) async fn answer(p: &Player, id: &str, state: &str) {
 }
 
 fn wakes(p: &Player) -> Vec<Message> {
+    by_rule(p, "owner-question-over")
+}
+
+/// The watcher's word that a question holds a task with a worker.
+pub(super) fn holds(p: &Player) -> Vec<Message> {
+    by_rule(p, "owner-question-asked")
+}
+
+fn by_rule(p: &Player, rule: &str) -> Vec<Message> {
     let sent = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
-    sent.filter(|m| m.body["rule"] == "owner-question-over")
-        .collect()
+    sent.filter(|m| m.body["rule"] == rule).collect()
 }
 
 /// The newest wake that follows from what the owner's questions say now, which
@@ -182,6 +190,40 @@ async fn an_edit_that_takes_the_question_out_of_the_text_starts_the_task() {
     handled(&ctx, &wakes(&p)[0]).await;
     assert_eq!(assigned(&p), [2385]);
     assert!(answering.findings().is_empty());
+}
+
+/// Nothing of the first task goes on, so no event of it offers its place
+/// (#4570). The watcher follows the texts of the tasks with a worker as well.
+#[tokio::test]
+async fn a_question_about_an_idle_task_offers_its_place() {
+    for named in [true, false] {
+        let (mut p, unit, ctx, _) = full().await;
+        let mut binding = bind_requests(&p)[0].body.clone();
+        binding.as_object_mut().unwrap().remove("worker");
+        seat_doc(&p, 2385, json!([binding]), json!({})).await;
+        let answering = p.answer_requests(&unit).await;
+        let watch = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+        if named {
+            ask(&p, Q, Some("hgl-ai#2385")).await;
+        } else {
+            ask(&p, Q, None).await;
+            text(&p, "Waits for q-0123abcd.").await;
+        }
+        p.hub.until(|_| !holds(&p).is_empty()).await;
+        watch.abort();
+        assert_eq!(assigned(&p), [2385]);
+        for _ in 0..2 {
+            handled(&ctx, &holds(&p)[0]).await;
+            assert_eq!(assigned(&p), [2385, 77], "{named}");
+        }
+        // A restart says nothing twice.
+        hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
+        let first = |m: &&Message| m.env.about.as_ref().unwrap().issue == Some(2385);
+        assert_eq!(holds(&p).iter().filter(first).count(), 1);
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+        assert_eq!(p.refused_reads(&unit), Vec::<String>::new());
+    }
 }
 
 #[tokio::test]

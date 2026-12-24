@@ -483,6 +483,22 @@ impl Writers {
         topics.pop_first().or(pin).ok_or("unknown author")
     }
 
+    /// The control seat whose topic wrote the change at this head, for a task
+    /// with no implementor bound. A topic that moved no head wrote nothing.
+    pub fn control(&self, head: &str) -> Option<String> {
+        let author = self.unassigned_author(head).ok()?;
+        let Seat::Topic { name, .. } = &author else {
+            return None;
+        };
+        let wrote = self.ends.iter().any(|(id, turn)| {
+            let done = self.done.get(id).and_then(|d| d.end_head.as_ref());
+            let end = done.or(turn.end_head.as_ref());
+            let seat = serde_json::from_value::<Seat>(turn.seat.clone());
+            seat.is_ok_and(|s| s == author) && end.is_some() && end != turn.start_head.as_ref()
+        });
+        wrote.then(|| name.clone())
+    }
+
     pub fn author(&self, name: &str, role: &str, rules: &Rules) -> bool {
         rules
             .seat

@@ -173,6 +173,32 @@ async fn setup_unopened(
     (p, unit, ctx)
 }
 
+/// Rules under which N alone limits the tasks in hand, and a mix that offers
+/// an implementor.
+async fn counts(p: &Player, n: u64) {
+    revise(p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(n);
+        r["dispatch_hold"]["holds"] = json!([]);
+        let account = r["accounts"]["claude-a"].as_object_mut().unwrap();
+        account.insert("workers".into(), json!(9));
+        account.remove("models");
+        let offer = json!({"model":"claude-opus-5-5","accounts":["claude-a"]});
+        let row = json!({"role":"impl","class":"complex","models":[offer]});
+        r["mix"].as_array_mut().unwrap().push(row);
+    })
+    .await;
+}
+
+/// Label another issue of demo ready, in the queue.
+async fn queued(p: &Player, seq: u64, issue: u64) -> Message {
+    let m = event("forge/evt.forge.issue.v1.examples/ok/labelled", seq);
+    let m = crate::room::label(p, &m, seq, ("demo", issue)).await;
+    let ready = example("state/doc.state.task.v1.examples/ok/ready.json");
+    let key = format!("doc.state.task.demo.{issue}");
+    revise(p, "state", &key, |r| r["queue"] = ready["queue"].clone()).await;
+    m
+}
+
 // The bridge's document for the worker that wrote the change.
 async fn implementor(p: &Player, issue: u64) {
     let worker = json!({"kind":"worker","role":"impl","repo":"demo","issue":issue});

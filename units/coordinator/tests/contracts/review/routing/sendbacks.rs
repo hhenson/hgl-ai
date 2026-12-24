@@ -314,6 +314,55 @@ async fn a_control_seat_gets_the_findings_on_its_own_topic() {
     }
 }
 
+/// The topic's turn shows whose task it is (#4571).
+#[tokio::test]
+async fn a_control_seats_own_task_counts_with_its_reviewer_and_gets_no_implementor() {
+    use crate::room::assigned;
+    let (p, unit, ctx, _) = setup_candidate(19, true, false, Some(MAIN), None).await;
+    let answering = p.answer_requests(&unit).await;
+    counts(&p, 1).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        let seats = r["seat"].as_array_mut().unwrap();
+        seats.push(json!({"name":"designer","role":"designer"}));
+    })
+    .await;
+    let mut w = writer(7);
+    w.body["family"] = json!("gpt");
+    w.body["seat"] = json!({"kind":"topic","name":"designer","repo":"demo","issue":12});
+    w.body["role"] = json!("designer");
+    play(&ctx, &w).await;
+    // It has no worker yet, so it takes no place.
+    play(&ctx, &queued(&p, 8, 66).await).await;
+    assert_eq!(assigned(&p), [66]);
+    // Its review does not wait for one.
+    play(&ctx, &ready(9, HEAD, Some(40))).await;
+    assert_eq!(asks(&p).len(), 1);
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(2);
+    })
+    .await;
+    play(&ctx, &queued(&p, 10, 77).await).await;
+    assert_eq!(assigned(&p), [66]);
+    let parks = decisions(&p, "park");
+    let why = parks.last().unwrap().body["reason"].as_str().unwrap();
+    assert!(
+        why.contains("tasks in hand: 2 of 2 (demo#12, demo#66)"),
+        "{why}"
+    );
+
+    let assign = super::ask_again::step("ov-1", |b| {
+        b["item"] = json!({"repo":"demo","issue":12});
+        b["value"] = json!({"step":"assign"});
+    });
+    let outcome = super::ask_again::take(&service(), &ctx, &assign).await;
+    let why = crate::step::refusal(outcome);
+    assert!(why.contains("control seat designer works"), "{why}");
+    let mut binds = all(&p, "req.bridge.bind");
+    binds.retain(|b| b.body["worker"]["issue"] == 12);
+    assert_eq!(binds.len(), 1);
+    assert!(answering.findings().is_empty());
+}
+
 /// Lose the write of a note of this kind, or only its acknowledgement.
 struct Lost {
     kind: &'static str,

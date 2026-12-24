@@ -368,8 +368,30 @@ impl Row {
         if self.work.ended {
             return Ok(Vec::new());
         }
+        let open = crate::question::all(hub).await?;
+        self.asks_of(hub, &open).await
+    }
+
+    /// Those of these open questions that hold this task.
+    async fn asks_of(
+        &self,
+        hub: &dyn Hub,
+        open: &[Value],
+    ) -> Result<Vec<crate::question::Question>> {
+        if self.work.ended {
+            return Ok(Vec::new());
+        }
         let pulls: Vec<_> = self.review.numbers().collect();
-        crate::question::open(hub, &self.task, &pulls).await
+        crate::question::of(hub, open, &self.task, &pulls).await
+    }
+
+    /// The control seat that works the task itself: its topic wrote the change,
+    /// and no implementor is bound or about to be.
+    fn control(&self, s: &Snapshot) -> Option<String> {
+        if s.bindings(&self.task.worker("impl")).next().is_some() {
+            return None;
+        }
+        self.review.writers.control(&self.review.visit()?.head)
     }
 
     /// Whether an earlier lifetime of the task ended before this one.
@@ -469,8 +491,32 @@ impl Journal {
         s.unread.get(&self.row.task).cloned().map(Unreadable)
     }
 
-    /// The places taken, also by the workers whose documents cannot be read.
+    /// The places taken, also by the workers whose documents cannot be read,
+    /// with the tasks that a question to the owner holds.
     async fn taken(&mut self, hub: &dyn Hub) -> Result<Snapshot> {
+        let mut s = self.bound(hub).await?;
+        let open = crate::question::all(hub).await?;
+        if open.is_empty() {
+            return Ok(s);
+        }
+        let bound = s.workers.iter().filter(|(_, h)| !h.cleared);
+        let tasks: BTreeSet<_> = bound.map(|(w, _)| w.task.clone()).collect();
+        for task in tasks {
+            let held = if task == self.row.task {
+                self.row.asks_of(hub, &open).await?
+            } else {
+                let row = Box::pin(Row::read(hub, &task)).await?;
+                row.asks_of(hub, &open).await?
+            };
+            if !held.is_empty() {
+                s.asked.insert(task);
+            }
+        }
+        Ok(s)
+    }
+
+    /// The places taken, whether the owner is asked or not. This only reads.
+    async fn bound(&mut self, hub: &dyn Hub) -> Result<Snapshot> {
         let mut s = seats(hub).await?;
         // Only a bind is settled by the bridge consuming its number. A worker
         // can still show as cleared while its next lifetime's bind is open.
@@ -487,6 +533,7 @@ impl Journal {
             self.row.work.writers.extend(history.writers);
         }
         s.set_aside(&self.row.task, &self.row.work.prior, self.row.reopened());
+        self.row.work.control = self.row.control(&s);
         s.silent = again::silent_hosts(hub, Some(&self.row.task)).await?;
         // A pick that is out already stands. Another needs its void first.
         for (bind, _) in self.row.routing.asked(&self.row.task) {
@@ -660,7 +707,7 @@ pub(crate) async fn places(hub: &dyn Hub) -> Result<Snapshot> {
         return seats(hub).await;
     };
     let mut journal: Journal = crate::evidence::decode(hub, doc.value).await?;
-    let mut s = journal.taken(hub).await?;
+    let mut s = journal.bound(hub).await?;
     let own = &journal.row.task;
     let bound = s.workers.iter().filter(|(_, h)| !h.cleared);
     let bound = bound.map(|(w, _)| w).chain(s.pending.keys());
@@ -674,10 +721,11 @@ pub(crate) async fn places(hub: &dyn Hub) -> Result<Snapshot> {
         let Some(doc) = hub.doc_get(&Row::key(&task)).await? else {
             continue;
         };
-        let row = crate::evidence::decode::<Archive>(hub, doc.value)
+        let mut row = crate::evidence::decode::<Archive>(hub, doc.value)
             .await?
             .row;
         s.set_aside(&task, &row.work.prior, row.reopened());
+        row.work.control = row.control(&s);
         s.tasks.insert(task, row.work);
     }
     Ok(s)
@@ -746,17 +794,27 @@ fn moved(m: &Message) -> bool {
         && b["binding"]["number"].as_u64().is_some_and(|n| n > 1)
 }
 
-/// Whether the end of this turn leaves its task waiting for the owner, which
-/// frees the task's place in `tasks_in_hand`.
+/// Whether the end of this turn, or this new question, leaves its task waiting
+/// for the owner, which frees the task's place in `tasks_in_hand`.
 async fn left_to_owner(hub: &dyn Hub, m: &Message) -> Result<bool> {
     let b = &m.body;
-    if m.env.kind != "evt.bridge.turn" || b["phase"] == "started" || b["seat"]["kind"] != "worker" {
-        return Ok(false);
-    }
-    let Ok(w) = Worker::deserialize(&b["seat"]) else {
+    let task = if let Some(task) = crate::question::asked(m) {
+        task
+    } else if m.env.kind == "evt.bridge.turn"
+        && b["phase"] != "started"
+        && b["seat"]["kind"] == "worker"
+        && let Ok(w) = Worker::deserialize(&b["seat"])
+    {
+        w.task
+    } else {
         return Ok(false);
     };
-    Ok(seats(hub).await?.waits_for_owner(&w.task))
+    let mut s = seats(hub).await?;
+    let row = Box::pin(Row::newest(hub, &task)).await?;
+    if !row.asks_owner(hub).await?.is_empty() {
+        s.asked.insert(task.clone());
+    }
+    Ok(s.waits_for_owner(&task))
 }
 
 /// A concurrent rotation invalidates a read of all rows.
@@ -1398,15 +1456,14 @@ impl Dispatch {
             .collect();
         for task in tasks {
             if task != *current {
-                let row = Row::read(hub, &task).await?;
-                let again = row.reopened();
-                ends.insert(task.clone(), row.closing);
-                let mut work = row.work;
+                let mut row = Row::read(hub, &task).await?;
                 if let Some(history) = s.tasks.remove(&task) {
-                    work.writers.extend(history.writers);
+                    row.work.writers.extend(history.writers);
                 }
-                s.set_aside(&task, &work.prior, again);
-                s.tasks.insert(task, work);
+                s.set_aside(&task, &row.work.prior, row.reopened());
+                row.work.control = row.control(s);
+                ends.insert(task.clone(), row.closing);
+                s.tasks.insert(task, row.work);
             }
         }
         for pr in documents(hub, "doc.state.pr.").await? {
@@ -1941,6 +1998,12 @@ impl Dispatch {
             Box::pin(self.fill_room(hub, m.place.seq, true)).await?;
             return Ok(Handled::Done);
         }
+        if let Fact::Asked(task) = &fact {
+            // The hold goes on record. If the task gives up its place, `handle`
+            // offers the room.
+            Box::pin(self.route(hub, task, m.place.seq)).await?;
+            return Ok(Handled::Done);
+        }
         // A review that waits for the login alone is not listed, so the sign-in
         // itself offers the room. What usage still holds back is listed then.
         let back = match &fact {
@@ -2445,7 +2508,8 @@ impl Dispatch {
             | Fact::Bound(..)
             | Fact::StepAgain(_)
             | Fact::BindAgain(_)
-            | Fact::Answered(_) => {
+            | Fact::Answered(_)
+            | Fact::Asked(_) => {
                 return Ok(Handled::Done);
             }
         };
