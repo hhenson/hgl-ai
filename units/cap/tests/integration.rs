@@ -1787,6 +1787,27 @@ fn change_the_address_during_the_call(good: &Path, bad: &Path) {
     });
 }
 
+/// Whether this kernel is too old for a run that asks. Then such a run was refused before
+/// its command started, and said why.
+#[cfg(target_os = "linux")]
+fn refused_by_an_old_kernel(args: &[&str], out: &Output) -> bool {
+    // PIDFD_THREAD, of Linux 6.9.
+    // SAFETY: the call takes two integers.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, std::process::id(), libc::O_EXCL) };
+    if fd >= 0 {
+        // SAFETY: the kernel returned a new descriptor, which nothing else holds.
+        unsafe { libc::close(fd as i32) };
+        return false;
+    }
+    assert_eq!(errno(fd), libc::EINVAL);
+    let record = check(args, out);
+    assert_eq!(record["exit"], 1, "{record}");
+    let want = "hgl-ai cap: --sockets needs Linux 6.9 or later";
+    assert_eq!(record["error"], want, "{record}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    true
+}
+
 /// A run that asks has named sockets below that one directory, and nowhere else.
 #[test]
 #[cfg(target_os = "linux")]
@@ -1839,6 +1860,9 @@ fn a_run_that_asks_has_named_sockets_below_one_directory_only() {
         }
         out
     });
+    if refused_by_an_old_kernel(&args, &out) {
+        return;
+    }
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("1 passed"), "{out:?}");
     check(&args, &out);
@@ -1904,6 +1928,10 @@ fn socket_calls_over_the_limit_are_refused_and_the_result_names_the_setting() {
     let exe = std::env::current_exe().unwrap();
     let args = [
         "1G",
+        // Ends a helper that hangs because no call was refused. The error is what is tested.
+        // test-sleeps: exception: a hang guard around the helper's event waits
+        "--time",
+        "5m",
         "--profile",
         "test",
         "--writable",
@@ -1920,6 +1948,9 @@ fn socket_calls_over_the_limit_are_refused_and_the_result_names_the_setting() {
         .env("HGL_AI_HOST_FILE", &host)
         .output()
         .unwrap();
+    if refused_by_an_old_kernel(&args, &out) {
+        return;
+    }
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("1 passed"), "{out:?}");
     let record = check(&args, &out);

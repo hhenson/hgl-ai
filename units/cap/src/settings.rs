@@ -3,35 +3,41 @@
 #[cfg(any(target_os = "macos", test))]
 use hgl_ai_kit::settings::parse_duration;
 use hgl_ai_kit::settings::{ConfigError, parse_at};
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use std::io::{self, Read};
+#[cfg(target_os = "linux")]
 use std::num::NonZeroU32;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "macos", test))]
 use std::time::Duration;
 
-// Each system reads its own settings only.
-#[allow(dead_code)]
+// Each reader takes its own keys alone, so a bad value of the other's changes nothing.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Default, Deserialize)]
-struct Settings {
+struct CensusSettings {
     /// How long a sandboxed macOS command may run without one complete process count
     /// before it is stopped; zero never stops it.
     census_limit: Option<String>,
     /// How many incomplete counts in a row are repeated at once.
     census_retries: Option<u32>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default, Deserialize)]
+struct SocketSettings {
     /// How many socket calls of a Linux run with `--sockets` cap holds at once.
     socket_calls: Option<NonZeroU32>,
 }
 
-/// `[cap]` as the file has it now. No file is an empty one.
-fn load(file: Option<&Path>) -> Result<Settings, String> {
+/// The keys of `T` in `[cap]` as the file has them now. No file is an empty one.
+fn load<T: Default + DeserializeOwned>(file: Option<&Path>) -> Result<T, String> {
     let Some(file) = file else {
-        return Ok(Settings::default());
+        return Ok(T::default());
     };
     match read_regular(file) {
         Ok(text) => parse_at(&text, file, "cap"),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(T::default()),
         Err(source) => Err(ConfigError::Read {
             path: file.into(),
             source,
@@ -72,7 +78,7 @@ impl SocketCalls {
     }
 
     fn read(&mut self) {
-        match load(self.file.as_deref()) {
+        match load::<SocketSettings>(self.file.as_deref()) {
             Ok(set) => {
                 self.limit = set.socket_calls.map_or(Self::DEFAULT, NonZeroU32::get);
                 self.refused = None;
@@ -149,7 +155,7 @@ impl Census {
 
     fn load(&self) -> Result<(Duration, u32), String> {
         let default = Self::new(None);
-        let set = load(self.file.as_deref())?;
+        let set: CensusSettings = load(self.file.as_deref())?;
         let limit = match set.census_limit {
             None => default.limit,
             Some(s) => {
@@ -190,6 +196,27 @@ mod tests {
         }
         std::fs::write(&file, "[cap]\nsocket_calls = 2\n").unwrap();
         assert!(!calls.allows(200) && !calls.allows(2) && calls.allows(1));
+    }
+
+    #[test]
+    fn a_bad_value_of_one_reader_leaves_the_others_settings_in_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let good = "census_limit = \"5m\"\ncensus_retries = 3";
+        std::fs::write(&file, format!("[cap]\n{good}\nsocket_calls = 0\n")).unwrap();
+        let mut census = Census::new(Some(file.clone()));
+        assert_eq!(census.read(), (Some(Duration::from_secs(300)), 3));
+        assert_eq!(
+            census.text(),
+            "[cap] census_limit is 300s, census_retries 3"
+        );
+        #[cfg(target_os = "linux")]
+        for bad in ["census_retries = -1", "census_limit = 5"] {
+            std::fs::write(&file, format!("[cap]\n{bad}\nsocket_calls = 2\n")).unwrap();
+            let mut calls = SocketCalls::new(Some(file.clone()));
+            assert!(calls.allows(1) && !calls.allows(2), "{bad}");
+            assert_eq!(calls.text(), "[cap] socket_calls is 2", "{bad}");
+        }
     }
 
     #[test]
