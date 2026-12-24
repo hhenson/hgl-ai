@@ -422,6 +422,15 @@ pub fn authorize_change(m: &Message, old: &Value, doc: &Value) -> Result<()> {
             return Err(refusal(m, row, may));
         }
     }
+    if asker == Some(Controller) && old.get(KEY) != doc.get(KEY) {
+        // Deploy reboots the host for a restart hold, whoever wrote it, and may clear only
+        // its own: one under another name would hold the host for good.
+        let current = holds(old)?.holds;
+        let added = |h: &Hold| h.restart == Some(true) && !current.contains(h);
+        if holds(doc)?.holds.iter().any(added) {
+            return Err(refusal(m, "a restart hold", &[Owner, Operator]));
+        }
+    }
     Ok(())
 }
 

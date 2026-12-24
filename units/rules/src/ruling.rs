@@ -1,7 +1,7 @@
 //! The owner's answer that puts a screen rule in act: v2's `check_act`, read from the
 //! thread's document.
 use crate::{schema, screen::ScreenRule};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 
 pub const THREAD: &str = "doc.owner.thread.";
@@ -30,24 +30,38 @@ pub fn check(rule: &ScreenRule, id: &str, thread: Option<&Value>, since: &str) -
         choice != "reject",
         "the owner rejected the question in thread {id}"
     );
-    let label = match choice {
+    let option = match choice {
         "accept" => answer["option"].as_str().or(thread["suggested"].as_str()),
         "option" => answer["option"].as_str(),
         _ => None,
     };
-    let chosen = label
+    let chosen = option
         .and_then(|label| {
             let mut options = thread["options"].as_array()?.iter();
             options.find(|o| o["label"] == label)?["line"].as_str()
         })
         .unwrap_or_default();
-    ensure!(
-        [text("text"), text("note"), chosen]
-            .iter()
-            .any(|words| names_rule(words, &rule.id)),
-        "the owner's answer in thread {id} does not name rule {}",
-        rule.id
-    );
+    let said = [text("text"), text("note")].map(Words::of);
+    let mut chosen = Words::of(chosen);
+    if chosen.cut
+        && let Some(label) = option
+        && let Some(more) = from_message(thread, &format!("Answer: {choice} {label}: "), &chosen)
+    {
+        chosen = more;
+    }
+    let words = [&said[0], &said[1], &chosen];
+    if !words.iter().any(|w| names_rule(w.whole(), &rule.id)) {
+        ensure!(
+            words.iter().all(|w| !w.cut),
+            "the owner's answer in thread {id} is shortened in its record, and what is left \
+             does not name rule {}: ask again, with the rule named early",
+            rule.id
+        );
+        bail!(
+            "the owner's answer in thread {id} does not name rule {}",
+            rule.id
+        );
+    }
     // Both are UTC stamps of one fixed form, so their text is in the order of time.
     ensure!(
         thread["created_at"].as_str().unwrap_or_default() >= since,
@@ -56,10 +70,63 @@ pub fn check(rule: &ScreenRule, id: &str, thread: Option<&Value>, since: &str) -
     Ok(())
 }
 
+/// How the marker starts that unit owner puts at the end of a text that a record shortens.
+const SHORTENED: &str = "\n[... shortened";
+
+/// A text of the record, without the marker: that is nobody's words.
+struct Words<'a> {
+    text: &'a str,
+    /// The record has only the start of it.
+    cut: bool,
+}
+
+impl<'a> Words<'a> {
+    fn of(text: &'a str) -> Self {
+        match text.rsplit_once(SHORTENED) {
+            Some((text, marker)) if marker.ends_with(']') => Self { text, cut: true },
+            _ => Self { text, cut: false },
+        }
+    }
+
+    /// Without the last word of a cut text, which can be the start of a longer one.
+    fn whole(&self) -> &'a str {
+        if self.cut {
+            self.text.trim_end_matches(in_word)
+        } else {
+            self.text
+        }
+    }
+}
+
+/// The chosen option's line, of which the record has `kept`, from the message that recorded
+/// the answer: `head`, the line, ` (note: NOTE)` and ` [WHO, WHEN]`. A message has more room
+/// than an option, and can be cut too. `None`: the record no longer has it.
+fn from_message<'a>(thread: &'a Value, head: &str, kept: &Words) -> Option<Words<'a>> {
+    let answer = &thread["answer"];
+    let line = thread["messages"]
+        .as_array()?
+        .iter()
+        .filter(|m| {
+            m["sender"] == "owner" && m["user"] == answer["user"] && m["at"] == answer["at"]
+        })
+        .filter_map(|m| m["body"].as_str()?.strip_prefix(head))
+        .find(|line| line.starts_with(kept.text))?;
+    let mut words = Words::of(line);
+    if !words.cut {
+        // The signature is not the answer.
+        words.text = words.text.rsplit_once(" [")?.0;
+    }
+    Some(words)
+}
+
+fn in_word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
 /// The rule's ID as a whole word of `text`: `tidy` in "tidy and more" but not in "tidys".
 fn names_rule(text: &str, id: &str) -> bool {
     text.to_ascii_lowercase()
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .split(|c: char| !in_word(c))
         .any(|word| word == id)
 }
 
@@ -120,6 +187,81 @@ mod tests {
         let mut asked = thread(json!({"choice":"option","option":"b"}));
         asked["question"] = json!("May tidy act?");
         assert!(refused(Some(&asked)).contains("does not name"));
+    }
+
+    /// The marker as unit owner writes it.
+    const MARKER: &str = "\n[... shortened in the record; `hgl-ai thread show` reads it whole]";
+
+    /// Option `a` was chosen. The record has `kept` of its line, and the owner's message
+    /// has `said`.
+    fn cut_option(kept: &str, said: &str) -> Value {
+        let mut t = thread(json!({"choice":"option","option":"a"}));
+        t["options"][0]["line"] = json!(format!("{kept}{MARKER}"));
+        t["messages"] = json!([
+            {"sender":"control","at":SINCE,"body":"Answer: option a: Let tidy act [x, y]"},
+            {"sender":"owner","user":"github:owner-login","at":SINCE,"body":said}
+        ]);
+        t["cut"] = json!(true);
+        t
+    }
+    /// Why the thread does not let the rule `id` act.
+    fn why(id: &str, thread: &Value) -> String {
+        let mut rule = rule();
+        rule.id = id.into();
+        check(&rule, ID, Some(thread), SINCE)
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn a_shortened_option_is_read_whole_from_the_answers_message() {
+        // The cut is before the ID, inside it and after it.
+        for kept in ["Let ", "Let ti", "Let tidy act"] {
+            let t = cut_option(
+                kept,
+                "Answer: option a: Let tidy act [thread, 18 Dec 10:00]",
+            );
+            check(&rule(), ID, Some(&t), SINCE).unwrap();
+            // Neither the marker nor the signature is the owner's answer.
+            for id in ["thread", "ti", "record", "dec"] {
+                assert!(why(id, &t).contains("does not name"), "{kept} {id}");
+                assert!(!why(id, &t).contains("shortened"), "{kept} {id}");
+            }
+        }
+        // The message is another one, gone, or cut too.
+        let cut = format!("Answer: option a: Let everything and tidy{MARKER}");
+        for said in [
+            "Answer: option b: Let tidy act [x, y]",
+            "tidy",
+            cut.as_str(),
+        ] {
+            let t = cut_option("Let ", said);
+            for id in ["tidy", "thread"] {
+                assert!(why(id, &t).contains("is shortened"), "{said} {id}");
+            }
+        }
+        // What is left of the line can name the rule by itself.
+        let t = cut_option("Let tidy act and", "gone");
+        check(&rule(), ID, Some(&t), SINCE).unwrap();
+    }
+
+    #[test]
+    fn a_shortened_answer_counts_for_its_whole_words_only() {
+        for (field, answer) in [
+            ("text", json!({"choice":"other"})),
+            ("note", json!({"choice":"option","option":"b"})),
+        ] {
+            let answer = |kept: &str| {
+                let mut a = answer.clone();
+                a[field] = json!(format!("{kept}{MARKER}"));
+                thread(a)
+            };
+            let named = answer("tidy may act");
+            check(&rule(), ID, Some(&named), SINCE).unwrap();
+            assert!(why("thread", &named).contains("is shortened"), "{field}");
+            let partial = answer("not yet tidy");
+            assert!(why("tidy", &partial).contains("is shortened"), "{field}");
+        }
     }
 
     #[test]

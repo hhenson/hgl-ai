@@ -59,6 +59,8 @@ maps are equal at any depth, screen rules compare with their defaults,
 bridge seats are sets, and an absent `owner_only` is the default list.
 A controller's change, and each hold it adds or restores, is recorded under
 its seat's name, whatever `by` the request gives. Holds in force keep theirs.
+A controller may not add or bring back a hold with `restart`, by an edit or a
+revert: deploy clears only its own.
 
 Unit owner asks for the owner. With `tapped: true` it has the owner's rights,
 without it the controller's. A change that then needs the tap, by its key or by
@@ -122,7 +124,9 @@ requested revert to these steps:
 - To act, the row in force must be in shadow, not retired or expired, and have
   the same definition: every field but `mode`, `act_thread`, `shadow_reason` and
   `retired_at`. The request's `--thread` and the row's `act_thread` name one
-  answered question. The answer must name the rule's id. The question must have
+  answered question. The answer must name the rule's id. An option that the
+  thread's record has shortened is read from the answer's message there. Where that
+  is gone or cut too, only the whole words left count. The question must have
   been asked no earlier than the row got its definition, and the row must have
   had it for 7 days, by the stamps in the archive. A revert needs `--thread` too.
 - An acting rule keeps its definition and thread. It can be retired, moved to
