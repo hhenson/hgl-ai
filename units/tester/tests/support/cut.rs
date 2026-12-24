@@ -7,7 +7,10 @@ use hgl_ai_kit::{
     Seat, SendReceipt, Time, hub::Result,
 };
 use serde_json::Value;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::sync::{Notify, oneshot};
 
 pub(crate) struct Cut {
@@ -31,6 +34,7 @@ pub(crate) struct Cut {
     stalled: Mutex<Option<String>>,
     pub publish_stalled: Notify,
     competing: Mutex<Option<(String, usize, Change)>>,
+    forgetful: AtomicBool,
 }
 
 type Change = Box<dyn Fn(&mut Value) + Send + Sync>;
@@ -58,7 +62,13 @@ impl Cut {
             stalled: Mutex::default(),
             publish_stalled: Notify::new(),
             competing: Mutex::default(),
+            forgetful: AtomicBool::new(false),
         })
+    }
+
+    /// From now on no former revision is kept, as after more writes than a bucket's history.
+    pub fn forget_revisions(&self) {
+        self.forgetful.store(true, Ordering::SeqCst);
     }
 
     pub fn fail_next_read(&self, name: &str) {
@@ -241,6 +251,9 @@ impl Hub for Cut {
         self.hub.settled(identity, durable, place).await
     }
     async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
+        if self.forgetful.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
         self.hub.doc_get_at(name, revision).await
     }
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
