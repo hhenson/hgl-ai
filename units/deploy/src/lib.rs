@@ -5,6 +5,7 @@ mod end;
 mod files;
 pub mod limits;
 pub mod local;
+pub mod mac;
 mod marker;
 mod proof;
 pub mod proto;

@@ -1,0 +1,752 @@
+//! The privileged helper of a Mac: the verbs, receipts and A/B journal of
+//! `helper/hgl-ai-deploy`, for ONE unit. It reads its paths, labels and accounts only from
+//! the files that install put beside it, and runs nothing of what it installs: launchd
+//! starts a service, as the role in its definition.
+//!
+//! In `private`, `live` names the slot of the last transaction. Renaming it commits the
+//! journal with both complete sets before the program changes. Until that transaction is
+//! complete, only `rollback` can repair it.
+mod files;
+mod launchd;
+pub mod supervise;
+#[cfg(test)]
+mod tests;
+
+use crate::local::Image;
+use crate::slots::{Selection, Slot};
+use crate::sys::{Cmd, Output};
+use anyhow::{Context, Result, bail, ensure};
+use files::{hash, mode, sync_dir, text};
+use launchd::Pair;
+use std::fs::{self, File};
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+/// Of a program, as the Linux helper has it.
+const PROGRAM_BYTES: u64 = 512 * 1024 * 1024;
+/// `COMMIT.BUILD` and its line end.
+const TICKET_BYTES: u64 = 64;
+/// Of what a tool of the system prints.
+const PRINTED_BYTES: u64 = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verb {
+    Status,
+    Check,
+    Install,
+    Rollback,
+    Verify,
+    Selection,
+    Start(Slot),
+    Drain,
+    Abandon,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Call {
+    Supervised(Verb),
+    Reserved,
+    Plain(Verb),
+}
+
+impl Call {
+    /// No verb takes an argument, so a caller names no path, label, command or account.
+    fn parse(args: &[&str]) -> Option<Self> {
+        Some(match args {
+            ["--supervised", "status"] => Self::Supervised(Verb::Status),
+            ["--supervised", "check"] => Self::Supervised(Verb::Check),
+            ["--reserved", "install"] => Self::Reserved,
+            ["status"] => Self::Plain(Verb::Status),
+            ["check"] => Self::Plain(Verb::Check),
+            ["rollback"] => Self::Plain(Verb::Rollback),
+            ["verify"] => Self::Plain(Verb::Verify),
+            ["selection"] => Self::Plain(Verb::Selection),
+            ["start-a"] => Self::Plain(Verb::Start(Slot::A)),
+            ["start-b"] => Self::Plain(Verb::Start(Slot::B)),
+            ["drain"] => Self::Plain(Verb::Drain),
+            ["abandon"] => Self::Plain(Verb::Abandon),
+            _ => return None,
+        })
+    }
+}
+
+/// What the helper needs of the system besides files.
+trait System {
+    /// Run a tool of the system by its absolute path, for at most `most`.
+    fn run(&self, program: &str, args: &[&str], most: Duration) -> Result<Output>;
+    /// SIGKILL to one process.
+    fn kill(&self, pid: i32);
+    /// Since any fixed moment.
+    fn now(&self) -> Duration;
+    /// Between two looks at launchd, which announces nothing.
+    fn pause(&self);
+    /// Right before each change that lasts. A test ends the helper here.
+    fn step(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct Mac(Instant);
+
+impl System for Mac {
+    fn run(&self, program: &str, args: &[&str], most: Duration) -> Result<Output> {
+        let cmd = Cmd::new(program)
+            .args(args.iter().copied())
+            .bounded_output(PRINTED_BYTES)
+            .finish_by(Instant::now() + most);
+        Ok(crate::sys::run_alone(&cmd)?)
+    }
+    fn kill(&self, pid: i32) {
+        // SAFETY: a signal to one process, whose ID launchd gave right before.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    fn now(&self) -> Duration {
+        self.0.elapsed()
+    }
+    fn pause(&self) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Where the helper is installed, and who has to own everything there.
+struct Place {
+    base: PathBuf,
+    /// Each directory below this one is checked.
+    root: PathBuf,
+    /// The directory from which launchd starts services at boot.
+    boot: PathBuf,
+    owner: u32,
+}
+
+pub fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let args: Option<Vec<_>> = args.iter().map(|a| a.to_str()).collect();
+    let Some(call) = args.and_then(|args| Call::parse(&args)) else {
+        return ExitCode::from(2);
+    };
+    match privileged(call) {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            eprintln!("deploy: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn privileged(call: Call) -> Result<u8> {
+    use std::os::fd::FromRawFd as _;
+    ensure!(cfg!(target_os = "macos"), "this helper is for macOS");
+    // SAFETY: neither call has a condition.
+    let ids = unsafe { (libc::getuid(), libc::geteuid()) };
+    ensure!(ids == (0, 0), "root required");
+    // SAFETY: no other thread runs yet.
+    unsafe {
+        libc::umask(0o077);
+        for (key, _) in std::env::vars_os() {
+            std::env::remove_var(key);
+        }
+        std::env::set_var("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+    }
+    std::env::set_current_dir("/")?;
+    let program = std::env::current_exe()?;
+    let place = Place {
+        base: program.parent().context("no directory")?.into(),
+        root: "/".into(),
+        boot: "/Library/LaunchDaemons".into(),
+        owner: 0,
+    };
+    place.trusted(&program, false)?;
+    let sys = Mac(Instant::now());
+    // SAFETY: nothing else in this program uses its standard input.
+    let input = || unsafe { File::from_raw_fd(0) };
+    let out = match call {
+        Call::Supervised(verb) => {
+            let peer = input();
+            let socket = peer.metadata()?.file_type().is_socket();
+            ensure!(socket, "cancellation socket required");
+            let mut command = std::process::Command::new(&program);
+            command.arg(if verb == Verb::Check {
+                "check"
+            } else {
+                "status"
+            });
+            let peer = std::os::fd::OwnedFd::from(peer).into();
+            let code = supervise::run(peer, &mut command)?;
+            return Ok(u8::try_from(code).unwrap_or(1));
+        }
+        Call::Reserved => run(&place, &sys, Verb::Install, Some(&input()))?,
+        Call::Plain(verb) => run(&place, &sys, verb, None)?,
+    };
+    print!("{out}");
+    Ok(0)
+}
+
+/// One verb. What it returns goes to standard output.
+fn run(place: &Place, sys: &dyn System, verb: Verb, reservation: Option<&File>) -> Result<String> {
+    let unit = Unit::open(place, sys)?;
+    if matches!(verb, Verb::Check | Verb::Rollback) {
+        unit.forget_check()?;
+    }
+    match verb {
+        Verb::Status => return unit.status(),
+        Verb::Check => return unit.check(),
+        Verb::Verify => return unit.verify(),
+        Verb::Selection => return Ok(format!("{}\n", unit.selection()?.0)),
+        Verb::Install => {
+            let held = reservation.context("executable reservation required")?;
+            unit.reserved(held)?;
+            unit.install()?;
+        }
+        Verb::Rollback => unit.rollback()?,
+        Verb::Start(slot) => unit.start(slot)?,
+        Verb::Drain => unit.drain()?,
+        Verb::Abandon => unit.abandon()?,
+    }
+    Ok(String::new())
+}
+
+/// `profile`: one key and value on each line.
+struct Profile {
+    user: String,
+    uid: u32,
+    stage: PathBuf,
+    binary: PathBuf,
+    /// The file name of `binary`, also in each set.
+    name: String,
+    paired: bool,
+    hands_over: bool,
+}
+
+impl Profile {
+    fn read(place: &Place, sys: &dyn System) -> Result<Self> {
+        let path = place.base.join("profile");
+        place.trusted(&path, false)?;
+        let (mut user, mut stage, mut binary) = (None, None, None);
+        let (mut paired, mut hands_over) = (false, false);
+        for line in text(&path)?.lines().filter(|line| !line.is_empty()) {
+            match line.split_once(' ').context("incomplete profile")? {
+                ("deploy_user", name) => user = Some(account(name)?),
+                ("stage", path) => stage = Some(files::absolute(path)?),
+                ("binary", path) => binary = Some(files::absolute(path)?),
+                ("manager", "launchd-pair") => paired = true,
+                ("manager", _) => bail!("the manager of a Mac is launchd-pair"),
+                ("hands_over", "yes") => hands_over = true,
+                ("hands_over", _) => bail!("hands_over takes yes"),
+                _ => bail!("unknown profile key"),
+            }
+        }
+        let user = user.context("incomplete profile")?;
+        let binary = binary.context("incomplete profile")?;
+        ensure!(paired || !hands_over, "hands_over is for a service pair");
+        let uid = user_id(sys, &user)?;
+        ensure!(uid != 0, "unsafe deploy user");
+        Ok(Self {
+            uid,
+            user,
+            stage: stage.context("incomplete profile")?,
+            name: files::name(&binary)?,
+            binary,
+            paired,
+            hands_over,
+        })
+    }
+}
+
+fn account(name: &str) -> Result<String> {
+    let known = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-".contains(c);
+    let first = name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_');
+    ensure!(first && name.chars().all(known), "invalid account");
+    Ok(name.into())
+}
+
+fn user_id(sys: &dyn System, name: &str) -> Result<u32> {
+    let out = sys.run("/usr/bin/id", &["-u", name], Duration::from_secs(30))?;
+    ensure!(out.ok(), "unknown account {name}");
+    out.stdout.trim().parse().context("invalid UID")
+}
+
+/// The unit under the helper's lock, with its journal as it was found.
+struct Unit<'a> {
+    place: &'a Place,
+    sys: &'a dyn System,
+    profile: Profile,
+    state: PathBuf,
+    /// The slots of the last transaction and of the next.
+    live: PathBuf,
+    next: PathBuf,
+    phase: String,
+    /// The last line of the journal, `ACTION INSTALLED over PREVIOUS`.
+    line: String,
+    action: String,
+    installed: String,
+    previous: String,
+    /// The set whose program is installed.
+    active: PathBuf,
+    _lock: File,
+}
+
+impl<'a> Unit<'a> {
+    fn open(place: &'a Place, sys: &'a dyn System) -> Result<Self> {
+        let state = place.base.join("private");
+        place.trusted(&state, true)?;
+        ensure!(mode(&state)? == 0o700, "unsafe state");
+        let lock = File::open(&state)?;
+        lock.try_lock().ok().context("busy")?;
+        let profile = Profile::read(place, sys)?;
+        let (live, next) = match fs::read_link(state.join("live"))?.to_str() {
+            Some("a") => (state.join("a"), state.join("b")),
+            Some("b") => (state.join("b"), state.join("a")),
+            _ => bail!("invalid slot"),
+        };
+        let journal = text(&live.join("journal"))?;
+        let line = journal.lines().last().context("bad journal")?.to_owned();
+        let words: Vec<_> = line.split(' ').map(String::from).collect();
+        let [action, installed, over, previous] =
+            <[String; 4]>::try_from(words).ok().context("bad journal")?;
+        ensure!(over == "over", "bad journal");
+        let active = match action.as_str() {
+            "bootstrap" | "install" => live.join("new"),
+            "rollback" => live.join("old"),
+            _ => bail!("bad journal"),
+        };
+        Ok(Self {
+            phase: text(&live.join("phase"))?.trim_end().into(),
+            place,
+            sys,
+            profile,
+            state,
+            live,
+            next,
+            line,
+            action,
+            installed,
+            previous,
+            active,
+            _lock: lock,
+        })
+    }
+
+    fn complete(&self) -> Result<()> {
+        ensure!(self.phase == "complete", "incomplete {}", self.phase);
+        Ok(())
+    }
+
+    fn forget_check(&self) -> Result<()> {
+        files::remove(&self.state.join("checked"))?;
+        sync_dir(&self.state)
+    }
+
+    /// The caller holds a lock on the installed program, and so does this process until its
+    /// end: the agent then sees an install that outlives its own wait.
+    fn reserved(&self, held: &File) -> Result<()> {
+        let (held_file, file) = (held.metadata()?, self.profile.binary.symlink_metadata()?);
+        let same = (held_file.dev(), held_file.ino()) == (file.dev(), file.ino());
+        ensure!(
+            same && held.try_lock().is_ok(),
+            "executable reservation required"
+        );
+        Ok(())
+    }
+
+    fn publish(&self, path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+        self.sys.step()?;
+        files::publish(path, bytes, mode)
+    }
+
+    fn publish_phase(&self, slot: &Path, phase: &str) -> Result<()> {
+        self.publish(&slot.join("phase"), format!("{phase}\n").as_bytes(), 0o600)
+    }
+
+    // The digests bind the program to the exact policy. `set` is a private one, or none for
+    // what is installed.
+    fn manifest(&self, set: Option<&Path>) -> Result<String> {
+        let profile = self.place.base.join("profile");
+        let binary = &self.profile.binary;
+        let file = set.map_or_else(|| binary.clone(), |set| set.join(&self.profile.name));
+        self.place.trusted(&file, false)?;
+        ensure!(mode(&file)? == 0o755, "wrong mode {}", file.display());
+        Ok(format!(
+            "{}  {}\n{}  {}\n",
+            hash(&profile)?,
+            profile.display(),
+            hash(&file)?,
+            binary.display()
+        ))
+    }
+
+    fn matches(&self, set: Option<&Path>, expected: &Path) -> Result<()> {
+        ensure!(
+            self.manifest(set)? == text(&expected.join("digests"))?,
+            "digest mismatch or incomplete deployment"
+        );
+        Ok(())
+    }
+
+    /// The SHA-256 of the program in a set.
+    fn program(&self, set: &Path) -> Result<String> {
+        hash(&set.join(&self.profile.name))
+    }
+
+    fn sync_set(&self, set: &Path) -> Result<()> {
+        for name in [self.profile.name.as_str(), "digests"] {
+            File::open(set.join(name))?.sync_all()?;
+        }
+        sync_dir(set)
+    }
+
+    fn status(&self) -> Result<String> {
+        match self.phase.as_str() {
+            "complete" => {
+                self.matches(None, &self.active)?;
+                let (installed, previous) = (&self.installed, &self.previous);
+                Ok(format!("installed {installed}\nprevious {previous}\n"))
+            }
+            "install" | "rollback" => Ok(format!("{}\n", self.line)),
+            _ => bail!("invalid phase"),
+        }
+    }
+
+    fn private_stage(&self) -> Result<()> {
+        let stage = &self.profile.stage;
+        self.place
+            .trusted(stage.parent().context("invalid stage")?, true)?;
+        let found = stage.symlink_metadata()?;
+        ensure!(
+            found.is_dir()
+                && found.uid() == self.profile.uid
+                && mode(stage)? == 0o700
+                && !files::has_acl(stage)?,
+            "unsafe {}",
+            stage.display()
+        );
+        Ok(())
+    }
+
+    /// Copy a file of the stage. Its owner can change it meanwhile, but not the copy, and
+    /// what is judged is the copy.
+    fn take(&self, name: &str, to: &Path, mode: u32, most: u64) -> Result<u64> {
+        let open = fs::OpenOptions::new()
+            .read(true)
+            // A link is refused, and a pipe does not block.
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.profile.stage.join(name));
+        let from = open.with_context(|| format!("cannot open {name}"))?;
+        let found = from.metadata()?;
+        ensure!(
+            found.is_file() && found.uid() == self.profile.uid,
+            "wrong owner or type for {name}"
+        );
+        let size = found.len();
+        ensure!((1..=most).contains(&size), "size limit for {name}");
+        ensure!(
+            files::copy(&from, to, mode, size + 1)? == size,
+            "size changed for {name}"
+        );
+        Ok(size)
+    }
+
+    fn check(&self) -> Result<String> {
+        self.complete()?;
+        self.matches(None, &self.active)?;
+        self.private_stage()?;
+        if self.next.symlink_metadata().is_ok() {
+            fs::remove_dir_all(&self.next)?;
+        }
+        let new = self.next.join("new");
+        files::private_dir(&self.next)?;
+        files::private_dir(&new)?;
+        let program = new.join(&self.profile.name);
+        self.take("program", &program, 0o755, PROGRAM_BYTES)?;
+        files::publish(
+            &new.join("digests"),
+            self.manifest(Some(&new))?.as_bytes(),
+            0o600,
+        )?;
+        let ticket = self.next.join("commit");
+        let size = self.take("commit", &ticket, 0o600, TICKET_BYTES)?;
+        let candidate = text(&ticket)?;
+        let candidate = candidate.strip_suffix('\n').context("invalid ticket")?;
+        ensure!(size == TICKET_BYTES, "invalid ticket");
+        Image::parse(candidate).context("invalid release")?;
+        self.sync_set(&new)?;
+        sync_dir(&self.next)?;
+        sync_dir(&self.state)?;
+        let slot = files::name(&self.next)?;
+        std::os::unix::fs::symlink(slot, self.state.join("checked"))?;
+        sync_dir(&self.state)?;
+        Ok(format!(
+            "{}\nchecked {candidate} over {}\n",
+            hash(&program)?,
+            self.installed
+        ))
+    }
+
+    fn install(&self) -> Result<()> {
+        let next = files::name(&self.next)?;
+        let checked = fs::read_link(self.state.join("checked")).ok();
+        ensure!(
+            checked.is_some_and(|slot| slot == Path::new(&next)),
+            "check required"
+        );
+        self.forget_check()?;
+        self.complete()?;
+        self.matches(None, &self.active)?;
+        let (new, old) = (self.next.join("new"), self.next.join("old"));
+        if self.profile.paired {
+            let slot = self.settled_slot()?;
+            let pair = self.pair()?;
+            pair.settled(slot)?;
+            if self.profile.hands_over {
+                files::native(&new.join(&self.profile.name))?;
+                self.begin_images(&new)?;
+                self.known(&pair, slot)?;
+            }
+        }
+        self.matches(Some(&new), &new)?;
+        files::private_dir(&old)?;
+        for (name, mode) in [(self.profile.name.as_str(), 0o755), ("digests", 0o600)] {
+            let from = File::open(self.active.join(name))?;
+            files::copy(&from, &old.join(name), mode, u64::MAX)?;
+        }
+        self.matches(Some(&old), &self.active)?;
+        let candidate = text(&self.next.join("commit"))?;
+        let journal = format!(
+            "{}install {} over {}\n",
+            text(&self.live.join("journal"))?,
+            candidate.trim_end(),
+            self.installed
+        );
+        self.sync_set(&old)?;
+        self.sync_set(&new)?;
+        self.publish(&self.next.join("journal"), journal.as_bytes(), 0o600)?;
+        self.publish_phase(&self.next, "install")?;
+        // This commits the journal and both sets.
+        let switch = self.state.join("switch");
+        files::remove(&switch)?;
+        std::os::unix::fs::symlink(&next, &switch)?;
+        self.sys.step()?;
+        fs::rename(&switch, self.state.join("live"))?;
+        sync_dir(&self.state)?;
+        self.replace(&new)?;
+        self.finish(&self.next, &new)
+    }
+
+    /// Put the program of a set in place, as a new file: a running one keeps its own.
+    fn replace(&self, set: &Path) -> Result<()> {
+        let binary = &self.profile.binary;
+        let new = files::with(binary, ".new");
+        files::remove(&new)?;
+        let from = File::open(set.join(&self.profile.name))?;
+        files::copy(&from, &new, 0o755, u64::MAX)?;
+        if self.profile.hands_over {
+            // Before a process can start from it.
+            self.note_image(&new)?;
+        }
+        self.sys.step()?;
+        fs::rename(&new, binary)?;
+        sync_dir(binary.parent().context("invalid binary")?)?;
+        self.matches(None, set)
+    }
+
+    fn finish(&self, slot: &Path, set: &Path) -> Result<()> {
+        self.matches(None, set)?;
+        self.publish_phase(slot, "complete")
+    }
+
+    fn rollback(&self) -> Result<()> {
+        let old = self.live.join("old");
+        // A stop after the journal was renamed owes only the last step.
+        if self.action == "rollback" && self.phase == "rollback" {
+            return self.finish(&self.live, &old);
+        }
+        ensure!(self.action == "install", "no install to roll back");
+        self.matches(Some(&old), &old)?;
+        self.publish_phase(&self.live, "rollback")?;
+        self.replace(&old)?;
+        let path = self.live.join("journal");
+        let journal = format!(
+            "{}rollback {} over {}\n",
+            text(&path)?,
+            self.previous,
+            self.installed
+        );
+        self.publish(&path, journal.as_bytes(), 0o600)?;
+        self.finish(&self.live, &old)
+    }
+
+    /// For the person who installs: what the first roll will need.
+    fn verify(&self) -> Result<String> {
+        self.complete()?;
+        self.matches(None, &self.active)?;
+        self.private_stage()?;
+        let mut out = format!(
+            "installed {}\nbinary {}\nstage {} of {}\n",
+            self.installed,
+            self.profile.binary.display(),
+            self.profile.stage.display(),
+            self.profile.user
+        );
+        if self.profile.paired {
+            let slot = self.settled_slot()?;
+            let pair = self.pair()?;
+            pair.settled(slot)?;
+            out.push_str(&pair.describe(slot));
+            if self.profile.hands_over {
+                files::native(&self.profile.binary)?;
+                out.push_str("hands_over yes\n");
+            }
+        }
+        out.push_str("ready to roll\n");
+        Ok(out)
+    }
+
+    // The service pair. Its journal has the grammar of `Selection`. A replay goes on at the
+    // recorded step.
+
+    fn pair(&self) -> Result<Pair<'_>> {
+        ensure!(self.profile.paired, "not a service");
+        Pair::read(self.place, self.sys, &self.profile, &self.state)
+    }
+
+    fn selection(&self) -> Result<(String, Selection)> {
+        ensure!(self.profile.paired, "not a service");
+        let text = text(&self.state.join("slot"))?.trim_end().to_owned();
+        let selection = Selection::parse(&text).context("bad selection")?;
+        Ok((text, selection))
+    }
+
+    fn settled_slot(&self) -> Result<Slot> {
+        match self.selection()?.1 {
+            Selection::Active(slot) => Ok(slot),
+            _ => bail!("standby busy"),
+        }
+    }
+
+    fn select(&self, step: &str, slot: Slot) -> Result<()> {
+        let text = format!("{step}{}\n", slot.letter());
+        self.publish(&self.state.join("slot"), text.as_bytes(), 0o600)
+    }
+
+    fn start(&self, slot: Slot) -> Result<()> {
+        let selected = self.selection()?.1;
+        ensure!(
+            selected == Selection::Active(slot.other()),
+            "stale selection"
+        );
+        let pair = self.pair()?;
+        pair.settled(slot.other())?;
+        self.select("start ", slot)?;
+        pair.start(slot)
+    }
+
+    fn drain(&self) -> Result<()> {
+        let incoming = match self.selection()?.1 {
+            Selection::Starting(slot) | Selection::Switching(slot) => slot,
+            _ => return Ok(()),
+        };
+        let pair = self.pair()?;
+        pair.ready(incoming)?;
+        self.select("switch ", incoming)?;
+        pair.retire(incoming.other())?;
+        self.select("", incoming)
+    }
+
+    fn abandon(&self) -> Result<()> {
+        let pair = self.pair()?;
+        let slot = match self.selection()?.1 {
+            Selection::Starting(incoming) => {
+                pair.end(incoming)?;
+                self.select("", incoming.other())?;
+                incoming.other()
+            }
+            // A drain that was cut off. The old process can have ended already, so finish
+            // the switch. The new slot starts again below, from the version put back.
+            Selection::Switching(incoming) => {
+                pair.retire(incoming.other())?;
+                self.select("", incoming)?;
+                incoming
+            }
+            Selection::Active(slot) => slot,
+            Selection::Legacy => bail!("bad selection"),
+        };
+        if !self.profile.hands_over {
+            return pair.restart(slot);
+        }
+        // A process of the version taken back has to go, whether the switch or a crash of
+        // the old one started it. One of the version put back has work under way.
+        if self.action == "rollback" {
+            let good = self.program(&self.live.join("old"))?;
+            let rejected = self.program(&self.live.join("new"))?;
+            pair.end_rejected(slot, |pid| match self.version_of(&pair, pid)? {
+                Some(program) if program == good => Ok(Some(false)),
+                Some(program) if program == rejected => Ok(Some(true)),
+                _ => Ok(None),
+            })?;
+        }
+        pair.up(slot)
+    }
+
+    // For a unit that hands over: which program a process runs. macOS gives only the file
+    // that it was started from, which can have been replaced since. So `images` keeps the
+    // SHA-256 of each file that was installed, by its device and number, which APFS never
+    // gives to another file.
+
+    fn images(&self) -> Result<Vec<(String, String)>> {
+        let path = self.state.join("images");
+        if path.symlink_metadata().is_err() {
+            return Ok(Vec::new());
+        }
+        let row = |line: &str| -> Result<(String, String)> {
+            let (file, program) = line.split_once(' ').context("bad images")?;
+            Ok((file.to_owned(), program.to_owned()))
+        };
+        text(&path)?.lines().map(row).collect()
+    }
+
+    fn write_images(&self, images: &[(String, String)]) -> Result<()> {
+        let rows = images.iter().map(|(file, sum)| format!("{file} {sum}\n"));
+        let rows: String = rows.collect();
+        self.publish(&self.state.join("images"), rows.as_bytes(), 0o600)
+    }
+
+    fn note_image(&self, file: &Path) -> Result<()> {
+        let row = (files::identity(file)?, hash(file)?);
+        let mut images = self.images()?;
+        if !images.contains(&row) {
+            images.push(row);
+            self.write_images(&images)?;
+        }
+        Ok(())
+    }
+
+    /// Keep the files of the two versions of this roll, and drop those of older ones.
+    fn begin_images(&self, new: &Path) -> Result<()> {
+        let binary = &self.profile.binary;
+        let programs = [hash(binary)?, self.program(new)?];
+        let mut images = self.images()?;
+        images.retain(|(_, program)| programs.contains(program));
+        self.write_images(&images)?;
+        self.note_image(binary)
+    }
+
+    fn version_of(&self, pair: &Pair, pid: i32) -> Result<Option<String>> {
+        let runs = pair.files_of(pid)?;
+        let mut images = self.images()?.into_iter();
+        Ok(images
+            .find(|(file, _)| runs.contains(file))
+            .map(|(_, program)| program))
+    }
+
+    /// The running process has the installed version. Else no roll-back could judge it.
+    fn known(&self, pair: &Pair, slot: Slot) -> Result<()> {
+        let pid = pair.pid(slot)?.context("the service stopped")?;
+        let runs = self.version_of(pair, pid)?;
+        ensure!(
+            runs == Some(self.program(&self.active)?),
+            "the running service does not run the installed program"
+        );
+        Ok(())
+    }
+}

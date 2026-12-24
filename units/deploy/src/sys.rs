@@ -98,7 +98,7 @@ pub(crate) fn run_command(cmd: &Cmd) -> io::Result<Output> {
     // For recovery the caller owns
     // the peer until return, even if the worker is stuck inside spawn or
     // reap. Its close cancels the privileged helper across the sudo boundary.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let (_cancel, input) = {
         let (cancel, socket) = std::os::unix::net::UnixStream::pair()?;
         (
@@ -106,10 +106,18 @@ pub(crate) fn run_command(cmd: &Cmd) -> io::Result<Output> {
             Some(Stdio::from(std::os::fd::OwnedFd::from(socket))),
         )
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     let input = None;
 
     run_until(cmd, input, deadline)
+}
+
+/// A tool of the system, which gets no input.
+pub(crate) fn run_alone(cmd: &Cmd) -> io::Result<Output> {
+    let deadline = cmd
+        .deadline
+        .ok_or_else(|| io::Error::other("missing command deadline"))?;
+    run_until(cmd, None, deadline)
 }
 
 pub(crate) fn run_reserved(cmd: &Cmd, reservation: std::fs::File) -> io::Result<Output> {

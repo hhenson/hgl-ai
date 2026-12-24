@@ -63,7 +63,7 @@ pub enum Inspection {
         prior: Image,
     },
 }
-fn receipt(line: &str, verb: &str) -> Result<(Image, Image)> {
+pub(crate) fn receipt(line: &str, verb: &str) -> Result<(Image, Image)> {
     let Some((a, b)) = line
         .strip_prefix(verb)
         .and_then(|s| s.strip_prefix(' '))
@@ -74,7 +74,7 @@ fn receipt(line: &str, verb: &str) -> Result<(Image, Image)> {
 
     Ok((Image::parse(a)?, Image::parse(b)?))
 }
-fn parse(out: &str) -> Result<Inspection> {
+pub(crate) fn parse(out: &str) -> Result<Inspection> {
     let mut lines = out.lines();
     let first = lines.next().context("empty helper receipt")?;
     if first.starts_with("install ") || first.starts_with("rollback ") {
@@ -394,12 +394,9 @@ impl Helper for Local {
             Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
         }
     }
-    // The link leads to the file that was started, also once another has its name.
-    #[cfg(target_os = "linux")]
     fn runs_here(&self) -> bool {
-        let of = |path: &Path| upgrade::BinaryId::of(path).ok();
-        let own = of(Path::new("/proc/self/exe"));
-        own.is_some() && own == of(&self.binary)
+        let own = upgrade::own_program();
+        own.is_some() && own == upgrade::BinaryId::of(&self.binary).ok()
     }
     async fn rollback(&self) -> Result<()> {
         self.helper("rollback").await?;
@@ -554,7 +551,6 @@ mod tests {
         assert_eq!(parts.0, 3);
         assert_eq!(hash, hex::encode(Sha256::digest(vec![7; size])));
     }
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_process_knows_that_its_program_was_replaced() {
         let dir = tempfile::tempdir().unwrap();

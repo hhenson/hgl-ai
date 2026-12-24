@@ -63,6 +63,9 @@ mod restarts;
 mod restores;
 #[path = "roll/retries.rs"]
 mod retries;
+#[path = "roll/supervised.rs"]
+#[cfg(feature = "integration")]
+mod supervised;
 #[path = "roll/units.rs"]
 mod units;
 #[path = "roll/versions.rs"]

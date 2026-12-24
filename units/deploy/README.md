@@ -388,15 +388,14 @@ To clear its pin is not enough, as its build stays in `failed_builds`. That
 version comes back only by `hgl-ai deploy override roll`, and a later landing
 rolls once the pin is gone.
 
-The exported root helper is Linux-specific. Each unit has its own protected
+A Mac has a root helper of its own, see The helper of a Mac. On Linux each unit has its own protected
 directory with `hgl-ai-deploy`, `common.sh`, `private` and a `profile` of
 `deploy_user`, `binary`, `stage` and optionally `manager` and `hands_over`, one key and value
 per line. A service names its pair program as `manager`, see Service pairs.
 The service manager must drain on stop. A drain can be
 cut off after it chose the new slot. A later roll-back then finishes that
 switch and starts the new slot on the version put back. If the helper cannot
-do so within `health_seconds`, the unit is broken, with the reason. A macOS
-installation needs a native helper implementing the same verbs and receipts.
+do so within `health_seconds`, the unit is broken, with the reason.
 The agent checks a fresh up event for the host and boot, then requests health
 from that host. Two records are of one boot if their `boot_id` is equal, also
 after the clock was set. Only where a side has none is the time in `boot`
@@ -497,10 +496,84 @@ must start as a standby beside the old one.
 A failed service is set back to idle after it is retired or abandoned, so that
 the next roll can use its slot. Its log stays.
 
+### The helper of a Mac
+
+`hgl-ai-deploy-mac`, a program of this unit's build, is the root helper on macOS. It has the
+same verbs, receipts, `private` journal and signed-order path as the Linux one: the agent
+calls it with `sudo -n`, by the same three forms (`--supervised status|check`, `--reserved
+install`, a lone verb). It has no `install-idle`: on a Mac root starts the first slot, so the
+login never has a pair that is not in use. No argument is a path, label, account or command,
+and it never runs what it installs: launchd starts that, as the role of the definition.
+
+Install (#2412) supplies for each unit, all of root, with no write permission or ACL for
+others, also on each parent directory:
+
+| Path | Mode | Holds |
+| --- | --- | --- |
+| `DIR/hgl-ai-deploy` | 0755 | a reviewed copy of `hgl-ai-deploy-mac`. The agent never replaces it. |
+| `DIR/profile` | 0644 | `deploy_user`, `stage`, `binary`. For a service also `manager launchd-pair`, and `hands_over yes` where the unit has it. |
+| `DIR/private`, `binary`, `stage` | as for Linux | the same. `private/slot` only for a service. |
+| `DIR/labels` | 0644 | `LABEL-A LABEL-B` |
+| `DIR/service-user` | 0644 | `ROLE UID`: not root, and not in `admin` or `wheel` |
+| `DIR/a.plist`, `DIR/b.plist` | 0644 | the definitions of the two slots |
+| `DIR/manager_seconds` | 0644 | optional, as for a user pair |
+| `/Library/LaunchDaemons/LABEL-A.pair.plist` | 0644 | at first a copy of `DIR/a.plist` |
+
+Each definition has its
+own `Label`, `UserName` the role, `ProgramArguments` that begin with `binary`, `RunAtLoad`
+true, `KeepAlive` true or `{SuccessfulExit = false}`, and an `ExitTimeOut` above 0, as long
+as the work of the unit can take: launchd's own is 20 seconds, and it then kills. `GroupName`
+and `Disabled` are refused, and so is a `Program` other than `binary`. Then root loads the
+pair file once with `launchctl bootstrap system`, and `sudo DIR/hgl-ai-deploy verify` has to
+end with `ready to roll`.
+
+The grant of the deploy login is for these exact command lines and no other, without
+`SETENV`: `DIR/hgl-ai-deploy` with `--supervised status`, `--supervised check`, `--reserved
+install` and `rollback`, and for a service also `selection`, `start-a`, `start-b`, `drain` and
+`abandon`. It has no shell, `launchctl` or file tool. The `reboot` helper of
+`[deploy.agent]` is another program with its own grant, and nothing here supplies it.
+
+After that the agent alone changes `binary`, `private` and the pair file, by a proved
+order. A new helper, definition, label, role, profile or grant is a step of the owner.
+
+**The pair.** An idle slot is not loaded in launchd. Only the pair file is in its boot
+directory, and a switch replaces that by one rename. So a restart of the host at any moment
+starts one slot, never both or none. A `drain` after such a restart starts the incoming slot
+if it is not there, and finishes the switch. A lost reply of launchd is settled by a look at
+the service. A failed look is an error, never an idle slot.
+
+**Readiness.** The kit sends no `READY=1` on macOS. `start` and `drain` thus ask that the
+slot's process runs and stays for two seconds. A process that ends sooner fails the start. That
+it serves is the agent's proof: `up` and health of that very process, before it calls
+`drain`. Until then the old one runs.
+
+**Hand-over.** With `hands_over yes` the rules of Service pairs hold. The helper knows the
+version of a process by the file that it was started from (`lsof`), as `private/images`
+notes each installed file with its SHA-256. The program must be Mach-O. Replacing `binary`
+by hand makes the next install refuse, until the service has started from the new file.
+
+**Deploy itself.** The new agent runs as on Linux: the old one ends once it sees the new
+file. launchd has no `ExecStopPost`, so nothing puts the version before back if the new agent
+does not start. An operator then runs `sudo DIR/hgl-ai-deploy rollback`.
+
+From v2, as #2681 names it at `9fb8f993`: the pair journal, the lost reply, the statuses of a
+service that is not loaded and the wait for a label's end of
+`crates/install/src/client/macos-install.sh`, the doubles of `macos-test.sh` and the
+selection of `service/daemon_pair.rs`. Not carried: accounts, homes, logs, login items, the
+ready file, the drain by SIGHUP (launchd's own stop is SIGTERM, which v3 takes) and
+the enabled state of a label, which a restart between two changes could leave on for both.
+
+Not yet seen on a real Mac, so for the operator to check before the first automatic roll:
+sudo's hand-over of the socket and of the locked file, the output of `launchctl print`, `bootout`
+of a service that drains for long, `lsof` for a replaced program, and a restart of the host
+in a switch.
+
 ## Verification
 
 Run `sh ci/v3-gate.sh deploy` at the repository root. Paused-time tests
-exercise interruption, replacement, pins and reboot decisions. Integration
+exercise interruption, replacement, pins and reboot decisions. The Mac's helper runs on real files with a scripted
+launchd, on both platforms: whole rolls, and one cut off before each lasting change, with
+and without a restart of the host. Integration
 starts the real service on JetStream with played peers and an in-process
 host helper. Linux also runs the privileged helper under mapped Podman
 users, with real user managers that see only the test's own units, and with
