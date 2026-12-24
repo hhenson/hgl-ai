@@ -21,11 +21,15 @@ async fn begun(files: &[&str], (gates, most): (u32, u32), late: &str) -> Result<
     ];
     let rig = rig_with(&checks, &[(files[0], "2\n")]).await?;
     let set = set_up(rig, Work::Slow("demo"), gates).await?;
-    let lease = 3 * RETRY;
-    set.0.figures(&format!(
-        "retry_seconds={RETRY}\nlease_seconds={lease}\ngates_ahead={gates}\nstack_ahead={most}"
-    ))?;
+    figures(&set.0, gates, most)?;
     asked_of(set, files, late).await
+}
+
+fn figures(fleet: &Fleet, gates: u32, most: u32) -> Result<()> {
+    let lease = 3 * RETRY;
+    fleet.figures(&format!(
+        "retry_seconds={RETRY}\nlease_seconds={lease}\ngates_ahead={gates}\nstack_ahead={most}"
+    ))
 }
 
 /// The builder and the tester end the newest gate of this pull request.
@@ -249,6 +253,93 @@ async fn an_ask_past_the_figure_leaves_its_place_to_the_next() -> Result<()> {
     assert_eq!(asked_for(&run.hub), [34, 35, 37, 36]);
     let main = run.fleet.on(MAIN).await?;
     is_on(&run, &gates(&run.hub)[3].1, &main, 35).await?;
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// The first in the queue comes late, and one of the two under the last has landed.
+#[tokio::test]
+async fn a_late_ask_goes_on_top_of_a_stack_that_has_landed_in_part() -> Result<()> {
+    let late = "evt.forge.review";
+    let files = [SAME[0], SAME[1], "units/demo/src/c", "units/demo/src/d"];
+    let run = begun(&files, (6, 3), late).await?;
+    run.until(|hub| gates(hub).len() == 3).await?;
+    assert_eq!(asked_for(&run.hub), [35, 36, 37]);
+    end(&run, 35, Work::Pass).await?;
+    run.until_or_refused(|hub| landings(hub).len() == 1).await?;
+    let mut facts = run.fleet.facts().await?;
+    facts.retain(|m| m.env.kind == late);
+    run.fleet.publish(&facts).await?;
+    run.until_or_refused(|hub| gates(hub).len() == 4).await?;
+    for pr in [36, 37, 34] {
+        end(&run, pr, Work::Pass).await?;
+    }
+    run.until_or_refused(|hub| landings(hub).len() == 4).await?;
+    assert_eq!(landings(&run.hub), [35, 36, 37, 34]);
+    assert_eq!(asked_for(&run.hub), [35, 36, 37, 34]);
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// Both gates are on `main`, from before the figure was raised.
+#[tokio::test]
+async fn a_pass_that_the_one_ahead_will_void_is_replaced_before_that_lands() -> Result<()> {
+    let run = begun(&SAME, (6, 0), "").await?;
+    run.until(|hub| gates(hub).len() == 3).await?;
+    end(&run, 35, Work::Pass).await?;
+    figures(&run.fleet, 6, 3)?;
+    run.until_or_refused(|hub| gates(hub).len() == 4).await?;
+    let (pr, base) = gates(&run.hub).remove(3);
+    assert_eq!(pr, 35);
+    is_on(&run, &base, &first(&run), 34).await?;
+    end(&run, 35, Work::Pass).await?;
+    end(&run, 34, Work::Pass).await?;
+    run.until_or_refused(|hub| landings(hub).len() == 3).await?;
+    assert_eq!(landings(&run.hub), [34, 35, 36]);
+    assert_eq!(asked_for(&run.hub), [34, 35, 36, 35]);
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// Its build was replaced, so its gate is to be asked for again.
+#[tokio::test]
+async fn nothing_new_is_asked_for_past_a_figure_that_fell() -> Result<()> {
+    let files = [SAME[0], SAME[1], "units/demo/src/c"];
+    let run = begun(&files, (6, 3), "").await?;
+    run.until(|hub| gates(hub).len() == 3).await?;
+    end(&run, 36, Work::Pass).await?;
+    run.until_or_refused(|hub| says(hub, 36, "passed on top of #34, #35"))
+        .await?;
+    figures(&run.fleet, 6, 1)?;
+    let builder = run.fleet.hub("builder");
+    let all = stated(&run.hub, GATE);
+    let m = all.iter().rfind(|m| m.body["issue"] == 36).unwrap();
+    let key = format!("doc.builder.build.{}", m.body["id"].as_str().unwrap());
+    let mut doc = builder.doc_get(&key).await?.unwrap();
+    doc.value["replaced"] = json!({"by":"20261220-070100-ab0009"});
+    builder.doc_update(&key, doc.value, doc.revision).await?;
+    let deep = "stand on 2 changes (#34, #35), and figures.stack_ahead is 1";
+    run.until_or_refused(|hub| says(hub, 36, deep)).await?;
+    assert_eq!(asked_for(&run.hub), [34, 35, 36]);
+    figures(&run.fleet, 6, 3)?;
+    run.until_or_refused(|hub| gates(hub).len() == 4).await?;
+    assert_eq!(asked_for(&run.hub), [34, 35, 36, 36]);
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_base_that_the_forge_lost_is_pushed_again() -> Result<()> {
+    let run = begun(&SAME, (6, 3), "").await?;
+    run.until(|hub| gates(hub).len() == 3).await?;
+    let primary = &run.fleet.rig.primary;
+    let name = format!("refs/landing/ahead/{}", gates(&run.hub)[1].1);
+    let args = ["update-ref", "-d", &name];
+    primary.run_checked(&args, None, None).await?;
+    let file = primary.path().join(&name);
+    assert!(!file.exists());
+    run.until_or_refused(|_| file.exists()).await?;
+    assert_eq!(asked_for(&run.hub), [34, 35, 36]);
     run.running.stop().await?;
     Ok(())
 }

@@ -265,15 +265,14 @@ impl Remotes {
         })
     }
 
-    /// `main` with these heads merged in this order, and the tree of `head` on that. The
-    /// commits are in the workspace alone. The same parents give the same commit, so a
-    /// restart makes it again. `Err`: the pull request that something conflicts with.
-    pub(crate) async fn stack(
+    /// `main`, and then the merge of each of these heads in this order. The commits are in
+    /// the workspace alone. The same parents give the same commit, so a restart makes it
+    /// again. `Err`: the pull request that conflicts with those before it.
+    pub(crate) async fn stacked(
         &self,
         main: &str,
         under: &[(u64, &str)],
-        head: &str,
-    ) -> Result<std::result::Result<(String, String), u64>> {
+    ) -> Result<std::result::Result<Vec<String>, u64>> {
         let mut bases = vec![main.to_owned()];
         for (pr, below) in under {
             let base = bases.last().expect("main");
@@ -293,6 +292,21 @@ impl Remotes {
                 .await?;
             bases.push(merge);
         }
+        Ok(Ok(bases))
+    }
+
+    /// The last of [Self::stacked], and the tree of `head` on that. `Err`: the pull request
+    /// that something conflicts with.
+    pub(crate) async fn stack(
+        &self,
+        main: &str,
+        under: &[(u64, &str)],
+        head: &str,
+    ) -> Result<std::result::Result<(String, String), u64>> {
+        let bases = match self.stacked(main, under).await? {
+            Ok(bases) => bases,
+            Err(pr) => return Ok(Err(pr)),
+        };
         let base = bases.last().expect("main");
         if let Some(tree) = self.ws.merge_tree(base, head).await? {
             return Ok(Ok((base.clone(), tree)));

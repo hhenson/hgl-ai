@@ -206,6 +206,9 @@ struct Planned {
     platforms: Vec<String>,
     /// The pull requests under it.
     names: String,
+    /// They are more than the figure allows now, in the words of line 5. What is under way
+    /// goes on, and nothing more is asked for.
+    over: Option<String>,
 }
 
 /// The gate requests of one ask.
@@ -1242,7 +1245,7 @@ impl Lander {
                 (false, Some(why))
             }
         };
-        self.bases(lane, s.figures.stack_ahead).await?;
+        self.bases(lane, &r, s.figures.stack_ahead).await?;
         let asks = self.in_order(lane, &s, asks).await?;
         lane.stack = Stack::new(s.figures.stack_ahead);
         let mut ahead = Ahead {
@@ -1287,7 +1290,11 @@ impl Lander {
     /// Bring the staged merges of the saved gates into the workspace, and delete each on the
     /// forge that no gate names. One that stays is tried again at the next look, and holds
     /// nothing up. With `most` 0 there is nothing more to read once none is left.
-    async fn bases(&self, lane: &mut Lane, most: u32) -> Result<()> {
+    ///
+    /// The receiver takes no other ref with the mark, so no mark can fence a deletion. The
+    /// lease is confirmed after the list was read and before each one: what a later holder
+    /// pushes is not in the list. Should one still go that a gate names, it is pushed again.
+    async fn bases(&self, lane: &mut Lane, r: &Repo, most: u32) -> Result<()> {
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
         let staged = lane.gates.iter().filter(|row| row.is_staged());
         let named: BTreeSet<_> = staged.map(|row| row.main.as_str()).collect();
@@ -1308,9 +1315,32 @@ impl Lander {
                 return Ok(());
             }
         };
-        let over = kept.iter().filter(|base| !named.contains(base.as_str()));
+        for base in named {
+            if !kept.contains(base) && remotes.ws.commit_exists(base).await? {
+                match remotes.keep_ahead(base).await {
+                    Ok(()) => {
+                        kept.insert(base.to_owned());
+                    }
+                    Err(e) => warn(e),
+                }
+            }
+        }
+        let is_named = |gates: &[AskedOn], base: &String| gates.iter().any(|row| row.main == *base);
+        let over = kept.iter().filter(|base| !is_named(&lane.gates, base));
         let over: Vec<_> = over.cloned().collect();
         for base in over {
+            let mut slot = r.slot.lock().await;
+            // Without a lease the next look deletes it.
+            let Some(journal) = slot.journal.as_mut() else {
+                break;
+            };
+            if let Err(e) = journal.refresh().await {
+                self.let_go(&lane.repo, &mut slot).await;
+                return Err(e);
+            }
+            if is_named(journal.gates(), &base) {
+                continue;
+            }
             match remotes.drop_ahead(&base).await {
                 Ok(()) => {
                     kept.remove(&base);
@@ -1351,10 +1381,20 @@ impl Lander {
             // One that no builder takes is not under way.
             let mut counts = !lane.untaken.contains(*request);
             for row in lane.gates.iter().filter(|row| row.request == *request) {
-                let open = |on: &String| requests.contains(&on.as_str());
+                // What it would be asked for on now: `main` with those under it that are
+                // still to land. One that landed is in `main`.
+                let open = |on: &String| asks.iter().find(|(ask, _)| ask.request == *on);
+                let under = row.on.iter().filter_map(open);
+                let under: Vec<_> = under.map(|(a, _)| (a.pr, a.head.as_str())).collect();
                 counts = counts
-                    && (row.is_staged() && row.on.iter().all(open)
-                        || same_inputs(ws, &row.unit, &row.main, &main).await);
+                    && match remotes.stacked(&main, &under).await {
+                        Ok(Ok(bases)) => {
+                            let now = bases.last().expect("main");
+                            same_inputs(ws, &row.unit, &row.main, now).await
+                        }
+                        // It conflicts, or its base is gone.
+                        _ => false,
+                    };
             }
             if counts {
                 live.insert((*request).to_owned());
@@ -1558,6 +1598,7 @@ impl Lander {
         ahead: &mut Ahead,
     ) -> Result<Next> {
         self.same_evt().await?;
+        lane.stack.busy = ahead.first.is_some();
         let (asked, mut view, mut judged) = self.look(lane, s, ask).await?;
         let asked = asked.as_ref().map_err(String::as_str);
         judged.standing.word = lane.words.get(&ask.request).cloned();
@@ -1897,12 +1938,13 @@ impl Lander {
         let most = lane.stack.most;
         let names = under.iter().map(|below| format!("#{}", below.pr));
         let names = names.collect::<Vec<_>>().join(", ");
+        let why = format!(
+            "no build yet: its gate would stand on {} changes ({names}), and \
+             figures.stack_ahead is {most}",
+            under.len()
+        );
         let deep = || Above::Waits {
-            why: format!(
-                "no build yet: its gate would stand on {} changes ({names}), and \
-                 figures.stack_ahead is {most}",
-                under.len()
-            ),
+            why: why.clone(),
             stands: true,
         };
         // A gate from before the figure fell stays.
@@ -1962,6 +2004,7 @@ impl Lander {
             staged,
             platforms,
             names,
+            over: over.then_some(why),
         })))
     }
 
@@ -2000,6 +2043,9 @@ impl Lander {
             waits.push(match gate.state(self.hub.as_ref(), platform).await {
                 Ok(State::Pass(_)) => {
                     format!("{platform}: passed on top of {names}, and waits for that to land")
+                }
+                Ok(State::Open(_) | State::Held(_)) if planned.over.is_some() => {
+                    planned.over.clone().unwrap_or_default()
                 }
                 Ok(state) => {
                     let said = j.note((gate.unit, platform), platform, state, &more);
@@ -2087,8 +2133,16 @@ impl Lander {
                         works.insert((unit.to_owned(), platform.clone()), work);
                     }
                 }
-                if works.len() == target.platforms.len() {
-                    (j.work, j.stands) = (works, true);
+                // Such a pass lets it land now. While one before it is under way it cannot,
+                // and that one can void the pass: it is gated on top meanwhile, if it can be.
+                let stands = match above {
+                    Above::On(_) => (!lane.stack.busy).then_some(true),
+                    Above::Waits { stands, .. } => Some(*stands),
+                };
+                if works.len() == target.platforms.len()
+                    && let Some(stands) = stands
+                {
+                    (j.work, j.stands) = (works, stands);
                     return Ok(());
                 }
                 return Box::pin(self.gate_above(&remotes.ws, gate, above, past.own(), j)).await;

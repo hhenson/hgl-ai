@@ -18,7 +18,10 @@ pub(crate) const CGROUPS: &str = "/sys/fs/cgroup";
 
 /// The cgroups below `root` whose name `pick` takes. A name of ours is there once at most.
 /// Not one directory is left out: an error says that the look was not complete.
-fn cgroups(root: &Path, pick: impl Fn(&str) -> bool) -> io::Result<Vec<std::path::PathBuf>> {
+pub(crate) fn cgroups(
+    root: &Path,
+    pick: impl Fn(&str) -> bool,
+) -> io::Result<Vec<std::path::PathBuf>> {
     // Another hierarchy shows no processes of ours, which would prove nothing.
     root.join("cgroup.controllers").metadata()?;
     let mut found = Vec::new();
@@ -86,6 +89,12 @@ pub fn nonce_carriers(nonce: &str) -> Vec<Process> {
         .filter_map(|p| Process::open(p.pid).ok())
         .filter(|h| h.carries(NONCE_ENV, nonce).unwrap_or(false))
         .collect()
+}
+
+/// Which of `nonces` this process carries. `None` too where that cannot be read.
+pub(crate) fn carried(pid: u32, nonces: &[&str]) -> Option<usize> {
+    let process = Process::open(pid).ok()?;
+    process.carried(NONCE_ENV, nonces).ok()?
 }
 
 /// KILL to every [`nonce_carriers`] until none is left (bounded). How many were

@@ -27,6 +27,8 @@ pub(crate) struct Below {
 pub(crate) struct Stack {
     /// `figures.stack_ahead`. With 0 no ask is ever added.
     pub most: usize,
+    /// The gate of one before the ask looked at is under way, so that ask cannot land now.
+    pub busy: bool,
     below: Vec<Below>,
 }
 
@@ -34,6 +36,7 @@ impl Stack {
     pub fn new(most: u32) -> Self {
         Self {
             most: most as usize,
+            busy: false,
             below: Vec::new(),
         }
     }
@@ -83,7 +86,7 @@ impl Stack {
 }
 
 /// The places of these requests, which are in queue order, in the order of landing. That is
-/// queue order, but for an ask that is late: one that depends on it has a gate already, so
+/// queue order, but for an ask that is late: one that depends on it has an older gate, so
 /// the late one goes after that and voids nothing. `gates` has the saved gates in the order
 /// asked for, and `live` the requests whose gates still count. A change that is not known
 /// is taken to depend on each other.
@@ -111,7 +114,7 @@ pub(crate) fn order(
             return on(b, a);
         }
         match (asked(a), asked(b)) {
-            (Some(first), Some(then)) => first < then && (needs(a, b) || needs(b, a)),
+            (Some(first), Some(then)) => first < then && needs(a, b),
             (Some(_), None) => a > b && needs(a, b),
             _ => false,
         }
@@ -200,7 +203,17 @@ mod tests {
         let other = [("a", "tree"), ("b", "cap"), ("c", "tree")];
         // `a` is read by `c`, and does not read it.
         let read = [("a", "rules"), ("b", "cap"), ("c", "install")];
-        let cases: [Case; 10] = [
+        // `a` reads `b`, which does not read it.
+        let reads = [("a", "install"), ("b", "rules"), ("c", "cap")];
+        let cases: [Case; 12] = [
+            (&reads, &[gate("b", &[])], &["b"], [0, 1, 2]),
+            // The same once `a` has its gate too.
+            (
+                &reads,
+                &[gate("b", &[]), gate("a", &[])],
+                &["a", "b"],
+                [0, 1, 2],
+            ),
             (&same, &[], &[], [0, 1, 2]),
             (&same, &[gate("b", &[])], &["b"], [1, 0, 2]),
             (&same, &[gate("c", &[])], &["c"], [2, 0, 1]),

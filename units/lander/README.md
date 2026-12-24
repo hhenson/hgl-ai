@@ -540,21 +540,24 @@ such a base, and the gate is not run.
 - **A gate is kept** while its base differs from the one of now in no input. So a pass counts once
   those under it have landed, also as other merges or with other units in between. If one
   leaves, only the gates on top of it are asked for again. A pass that counts on `main`
-  already is not asked for again on another base.
+  already lets the ask land. While the gate of an ask before it is under way it cannot land,
+  and is gated on top meanwhile.
 - **A result decides nothing before its base counts on `main`.** A failure can be the fault of one
   below: the ask waits, line 5 says so, and no later ask is stacked on it. It ends the ask once
   those below have landed. The same goes for "not run".
-- **A late ask goes on top.** If one that depends on it has a gate already, it lands after that
-  one, whatever its place in the queue. After a restart the lander reads from Git what each ask
+- **A late ask goes on top.** If one that depends on it has an older gate that still counts, it
+  lands after that one, whatever its place in the queue. After a restart the lander reads from Git what each ask
   changes before it orders them.
 - **A conflict with one below** ends nothing. Line 5 names that one, and the ask waits without a place.
-- **Past the figure** an ask waits without a place too, and line 5 says so.
+- **Past the figure** an ask waits without a place too, and line 5 says so. If the figure falls,
+  what is under way goes on, and nothing more is asked for past it.
 - **Not stacked** are `repository`, `kit`, `contracts` and `release`, and any ask above a change
   of `units/checks`, as the builder judges by the landed one. They
   are gated on `main` alone. Another ask can stand on a change of `repository`.
 - **The forge keeps the base** as `refs/landing/ahead/<commit>`, which is no branch and never moves.
   It is pushed first, then saved in `gates`, then the request leaves. It is deleted once no gate names
-  it. A deletion that fails is tried again at the next look.
+  it, under a lease that was confirmed after the refs were read. A deletion that fails is tried
+  again at the next look. One that a gate names and the forge lacks is pushed again.
 - **A limit:** `from_build` cannot replay a gate on such a base before the base is on `main`.
 
 **The designer's read** (`src/contract_read.rs`, by the coordinator's rules of #2693). The

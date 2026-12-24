@@ -145,10 +145,15 @@ the three times in milliseconds, which are never off.
 | `step_wait_report_cores` | 16 | The same for the idle cores. |
 
 With a step pool a step reserves what it was measured to use (hgl-ai#4399): the highest
-`peak_bytes` of its recent runs and the margin, but no more than its limit or the pool.
+peak of its recent runs and the margin, but no more than its limit or the pool.
 The runs that count are those of the same repository, unit, step and
 purpose on this host, passed or failed. A step that was stopped does not count.
 
+- On Linux that peak is the anonymous and shared memory (tmpfs files too) of the step's
+  cgroups, read every 0.5 s (hgl-ai#3068). The page cache is not in it, as the kernel
+  takes that back. `peak_bytes`, which has the cache in it, counts for a step with fewer
+  than four readings, one that its memory limit ended, one with a cgroup that may be its
+  own but shows no nonce of the builder's commands, and one known only from a build's record.
 - Before its first measured run a step reserves its recipe's `memcap_gb`, and without
   one `step_unmeasured_gib`. If the recipe has `memory_per_job_mib`, that times the
   jobs is reserved instead.
@@ -163,7 +168,8 @@ purpose on this host, passed or failed. A step that was stopped does not count.
   next run.
 
 The build's record has both for each step, `reserved_bytes` and `peak_bytes`, and `build
-status` shows them as `reserved` and `peak`, the latter with the limit.
+status` shows them as `reserved` and `peak`, the latter with the limit. `peak_bytes` is the
+kernel's peak with the page cache in it, so it can be far above what the next run reserves.
 
 `step_artifacts_mib` is no admission rule. It also holds on a lane without a
 step pool, and for each step that ends after a change. A step passes only with
@@ -350,7 +356,8 @@ each is retired or no longer in the host file. A read or retry of work on a
 builder whose sign is too old is refused with the reason. One without its
 executor still gives its logs and artifacts. The kit keeps the first
 destination of a request, so one passed on just before its builder goes down
-gets no answer: ask again under a new envelope id. Update all builders
+gets no answer: ask again under a new envelope id. Of a `log` or `artifact`
+request, which only reads, it keeps no document (#4858). Update all builders
 together, as one from before this rule gives no sign of life.
 
 The sign was at `doc.builder.alive.<host>` before, which is now the kit's
