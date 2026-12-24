@@ -206,7 +206,7 @@ const PINNED: [&str; 8] = [
 ];
 
 /// Git states that mean an operation is in progress in the checkout.
-const IN_PROGRESS: [&str; 7] = [
+pub(super) const IN_PROGRESS: [&str; 7] = [
     "MERGE_HEAD",
     "CHERRY_PICK_HEAD",
     "REVERT_HEAD",
@@ -285,10 +285,6 @@ impl Trees {
                 return kept("unpushed HEAD");
             }
         }
-        let modules = self.has_modules(&src)?;
-        if modules && let Some(path) = self.submodule_commits(&src)?.first() {
-            return kept(format!("unpushed commit in submodule {path}"));
-        }
         // 4. The checkout last.
         if let Err(why) = self.checkout_is_clean(&src, &head) {
             return kept(why);
@@ -304,15 +300,11 @@ impl Trees {
         write_fresh(&dir, CLEANING_FILE, &c)?;
         let task_file = dir.join(TASK_FILE);
         std::fs::remove_file(&task_file).map_err(|e| TreeError::io(&task_file, e))?;
-        // The last gate: git's own refusal of anything it would lose. It refuses every
-        // checkout with submodules, so there the checks above are the last.
-        let src_text = src.to_string_lossy();
-        let mut args = vec!["worktree", "remove"];
-        if modules {
-            args.push("--force");
-        }
-        args.push(&src_text);
-        let out = self.git.output(&clone, args);
+        // The last gate: git's own refusal of anything it would lose. It keeps every
+        // checkout with submodules, and nothing here forces it (PROTO-25).
+        let out = self
+            .git
+            .output(&clone, ["worktree", "remove", &src.to_string_lossy()]);
         let refused = match &out {
             Ok(o) if o.ok => None,
             Ok(o) => Some(first_line(&o.stderr)),
@@ -602,7 +594,7 @@ impl Trees {
         Ok(head)
     }
 
-    fn pinned(&self, src: &Path, args: &[&str]) -> std::result::Result<String, String> {
+    pub(super) fn pinned(&self, src: &Path, args: &[&str]) -> std::result::Result<String, String> {
         let mut all: Vec<&str> = PINNED.to_vec();
         all.extend_from_slice(args);
         self.git
@@ -626,6 +618,17 @@ impl Trees {
         self.check_changes(src, head, false).map(|_| ())
     }
 
+    /// `S`: skip-worktree; a lower-case tag: assume-unchanged.
+    pub(super) fn no_hidden_edits(&self, src: &Path) -> std::result::Result<(), String> {
+        for line in self.pinned(src, &["ls-files", "-v"])?.lines() {
+            let tag = line.chars().next().unwrap_or(' ');
+            if tag == 'S' || tag.is_ascii_lowercase() {
+                return Err("an index entry is marked skip-worktree or assume-unchanged".into());
+            }
+        }
+        Ok(())
+    }
+
     /// For override salvage, permit only changes the patch can capture. Keep
     /// checking later paths even after the first patchable edit.
     pub(super) fn check_changes(
@@ -635,13 +638,7 @@ impl Trees {
         salvage: bool,
     ) -> std::result::Result<bool, String> {
         let mut edits = false;
-        // `S`: skip-worktree; a lower-case tag: assume-unchanged.
-        for line in self.pinned(src, &["ls-files", "-v"])?.lines() {
-            let tag = line.chars().next().unwrap_or(' ');
-            if tag == 'S' || tag.is_ascii_lowercase() {
-                return Err("an index entry is marked skip-worktree or assume-unchanged".into());
-            }
-        }
+        self.no_hidden_edits(src)?;
         let status = self.pinned(
             src,
             &[

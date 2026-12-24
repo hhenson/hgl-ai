@@ -23,28 +23,22 @@ fn filled(e: &Env, issue: u64) -> (PathBuf, PathBuf) {
     (dir, sub)
 }
 
+/// PROTO-25: the clean removal never forces Git, and Git keeps every tree with submodules.
 #[test]
-fn a_clean_legacy_tree_with_submodules_is_removed() {
+fn a_clean_legacy_removal_leaves_a_tree_with_submodules() {
     let e = env();
     let (dir, sub) = filled(&e, 1);
     let listed = read_task(&dir).unwrap();
     let kept = |why: &str| {
         let r = e.trees.remove_if_clean(&dir, &listed).unwrap();
         assert!(matches!(&r, Clean::Kept(k) if k.contains(why)), "{r:?}");
+        assert_eq!(read_task(&dir).unwrap(), listed);
     };
     std::fs::write(sub.join("draft"), "draft").unwrap();
     kept("submodule sub: untracked draft");
     std::fs::remove_file(sub.join("draft")).unwrap();
-    e.git.run(&sub, ["checkout", "-b", "mine"]).unwrap();
-    commit(&e.git, &sub, "mine", "mine", "mine");
-    kept("unpushed commit in submodule sub");
-    e.git.run(&sub, ["push", "origin", "mine"]).unwrap();
-    e.git.run(&sub, ["checkout", "main"]).unwrap();
-    let Clean::Removed(_, record) = e.trees.remove_if_clean(&dir, &listed).unwrap() else {
-        panic!("a clean tree was kept");
-    };
-    assert_eq!(e.trees.finish_removal(&dir, &record).unwrap(), None);
-    assert!(!dir.exists());
+    kept("git worktree remove refused");
+    assert!(sub.join("README").is_file());
 }
 
 #[test]
@@ -54,7 +48,7 @@ fn a_forced_legacy_removal_keeps_work_in_a_submodule() {
     let remove = || e.trees.remove(&seat("w1"), &task(2), false);
     std::fs::write(sub.join("README"), "edit").unwrap();
     let why = remove().unwrap_err().to_string();
-    assert!(why.contains("work in submodule sub"), "{why}");
+    assert!(why.contains("edit in submodule sub"), "{why}");
     e.git.run(&sub, ["checkout", "README"]).unwrap();
     commit(&e.git, &sub, "mine", "mine", "mine");
     assert!(remove().is_err());
@@ -64,4 +58,33 @@ fn a_forced_legacy_removal_keeps_work_in_a_submodule() {
         .unwrap();
     remove().unwrap().unwrap();
     assert!(!dir.exists());
+}
+
+/// Review of #4685: the present commit has no such submodule, and ignores its directory.
+#[test]
+fn a_forced_legacy_removal_finds_an_ignored_checkout() {
+    let e = env();
+    let (dir, sub) = filled(&e, 3);
+    let src = dir.join("src");
+    e.git
+        .run(&src, ["rm", "--quiet", "--cached", "sub"])
+        .unwrap();
+    std::fs::write(src.join(".gitignore"), "/sub/\n").unwrap();
+    e.git.run(&src, ["add", ".gitignore"]).unwrap();
+    commit(&e.git, &src, "dropped", "dropped", "dropped");
+    std::fs::write(sub.join("README"), "edit").unwrap();
+    let remove = || e.trees.remove(&seat("w1"), &task(3), false);
+    let why = remove().unwrap_err().to_string();
+    assert!(why.contains("edit in submodule sub"), "{why}");
+    e.git
+        .run(&sub, ["update-index", "--assume-unchanged", "README"])
+        .unwrap();
+    assert!(remove().is_err());
+    e.git
+        .run(&sub, ["update-index", "--no-assume-unchanged", "README"])
+        .unwrap();
+    e.git.run(&sub, ["add", "README"]).unwrap();
+    std::fs::remove_dir_all(&sub).unwrap();
+    let why = remove().unwrap_err().to_string();
+    assert!(why.contains("edit in submodule sub"), "{why}");
 }

@@ -215,8 +215,8 @@ impl Trees {
         if exists && !reused {
             self.recover_partial(&p)?;
         }
-        if reused && p.suffix != Some("gate") {
-            self.note_place(&p);
+        if reused {
+            self.ready_submodules(&p)?;
         }
         let mut result = json!({"key":key,"dir":dir,"reused":reused});
         if let Some(task) = &p.task {
@@ -278,14 +278,21 @@ impl Trees {
         self.fill_submodules(&place.dir.join("src"), how)
     }
 
-    /// What cannot be read here is only not noted. The checks that follow judge it.
-    fn note_place(&self, place: &Place) {
-        if let Err(e) = self
-            .verify_checkout(&place.dir, &place.repo)
-            .and_then(|()| self.note_submodules(&place.dir.join("src")))
+    /// Before anything moves the checkout: its paths are still those of the stopped fill.
+    fn ready_submodules(&self, place: &Place) -> Result<()> {
+        let _guard = self.lock_clone(&place.repo)?;
+        if self.verify_checkout(&place.dir, &place.repo).is_err() {
+            // The checks that follow judge it.
+            return Ok(());
+        }
+        let src = place.dir.join("src");
+        self.drop_unfinished(&src)?;
+        if place.suffix != Some("gate")
+            && let Err(e) = self.note_submodules(&src)
         {
             tracing::warn!(key = %place.key, "reading the submodules: {e}");
         }
+        Ok(())
     }
 
     fn check_worker_input(&self, place: &Place, file: &TaskFile) -> Result<()> {
@@ -612,6 +619,9 @@ impl Trees {
                 self.git
                     .run(&dir.join("src"), ["reset", "--hard", "HEAD"])?;
                 self.git.run(&dir.join("src"), ["clean", "-ffdx"])?;
+                for next in [base, head] {
+                    self.vacate_submodules(&dir.join("src"), next, Fill::Gate)?;
+                }
             } else {
                 self.safe_to_move(dir, &f, &tips)?;
             }
@@ -695,6 +705,7 @@ impl Trees {
         let src = p.dir.join("src");
         if reused {
             self.clean_head(&p.dir, &p.repo)?;
+            self.vacate_submodules(&src, start, Fill::Copy)?;
             self.git.run(
                 &src,
                 ["checkout", "--no-overwrite-ignore", "--detach", start],

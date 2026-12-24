@@ -437,7 +437,280 @@ fn a_foreign_repository_in_a_submodule_s_place_is_left_and_reported() {
     assert!(core.join(".git").is_dir());
     f.free(KEY, turn("impl"));
     let why = w.error(&["remove", KEY], Value::Null, "not-on-forge");
-    assert!(why.contains("submodule spec/core: holds files"), "{why}");
+    assert!(
+        why.contains("files in the place of submodule spec/core"),
+        "{why}"
+    );
     fs::remove_dir_all(&core).unwrap();
+    f.ok(&["remove", KEY], Value::Null);
+}
+
+/// Pin `commit` of `core` in the worker's tree and push that alone.
+fn pin_alone(w: &World, src: &Path, commit: &str) {
+    let entry = format!("160000,{commit},{CORE}");
+    w.f.git
+        .run(src, ["update-index", "--cacheinfo", &entry])
+        .unwrap();
+    record(&w.f, src);
+    push(&w.f, src, "topic");
+}
+fn again() -> Value {
+    let mut again = make();
+    again["create"]["branch"] = "topic".into();
+    again
+}
+
+/// Review of #4685, P1: what is only in the tree is no proof that the forge has it.
+#[test]
+fn a_pinned_commit_that_only_the_tree_has_is_not_lost() {
+    for refill in [false, true] {
+        let w = world();
+        let f = &w.f;
+        let tree = f.topic();
+        let core = tree.join("src").join(CORE);
+        let start = rev(f, &core, "HEAD");
+        f.git.run(&core, ["checkout", "-b", "mine"]).unwrap();
+        let mine = commit(&f.git, &core, "mine", "mine", "mine");
+        f.git.run(&core, ["checkout", "--detach", &start]).unwrap();
+        pin_alone(&w, &tree.join("src"), &mine);
+        if refill {
+            fs::remove_dir_all(&core).unwrap();
+        }
+        f.ok(&["make"], again());
+        assert_eq!(w.at(&tree, CORE), mine);
+        f.free(KEY, turn("impl"));
+        let why = w.error(&["remove", KEY], Value::Null, "not-on-forge");
+        assert!(why.contains("commit in submodule spec/core"), "{why}");
+        w.error(&["remove", KEY, "--salvage"], Value::Null, "not-clean");
+        f.git.run(&core, ["push", "origin", "mine"]).unwrap();
+        f.ok(&["remove", KEY], Value::Null);
+    }
+}
+
+/// Review of #4685, P1: the index of a submodule outlives its directory.
+#[test]
+fn staged_work_without_a_directory_is_kept() {
+    let w = world();
+    let f = &w.f;
+    let tree = f.topic();
+    let core = tree.join("src").join(CORE);
+    fs::write(core.join("README"), "unique").unwrap();
+    f.git.run(&core, ["add", "README"]).unwrap();
+    f.git
+        .run(&core, ["restore", "--source=HEAD", "--worktree", "README"])
+        .unwrap();
+    let index = f.git.run(&core, ["rev-parse", "--absolute-git-dir"]);
+    let module = PathBuf::from(index.unwrap().trim());
+    let staged = || {
+        let mut plain = f.git.clone();
+        plain
+            .env
+            .push(("GIT_WORK_TREE".into(), module.as_os_str().into()));
+        plain.run(&module, ["show", ":README"]).unwrap()
+    };
+    fs::remove_dir_all(&core).unwrap();
+    f.ok(&["make"], again());
+    assert_eq!(staged(), "unique");
+    f.free(KEY, turn("impl"));
+    let mut next = again();
+    next["user"] = build();
+    let why = w.error(&["make"], next, "not-clean");
+    assert!(why.contains("submodule spec/core"), "{why}");
+    let why = w.error(&["remove", KEY], Value::Null, "not-on-forge");
+    assert!(why.contains("edit in submodule spec/core"), "{why}");
+    w.error(&["remove", KEY, "--salvage"], Value::Null, "not-clean");
+    assert_eq!(staged(), "unique");
+}
+
+/// Review of #4685, P1: a tag can be the only name of a commit.
+#[test]
+fn a_commit_that_only_a_tag_names_is_reported() {
+    let w = world();
+    let f = &w.f;
+    let tree = f.topic();
+    f.free(KEY, turn("impl"));
+    let core = tree.join("src").join(CORE);
+    let start = rev(f, &core, "HEAD");
+    let mine = commit(&f.git, &core, "mine", "mine", "mine");
+    let tag = |args: &[&str]| {
+        let mut all = testing::IDENTITY.to_vec();
+        all.extend(["-c", "advice.nestedTag=false", "tag"]);
+        all.extend(args);
+        f.git.run(&core, all).unwrap();
+    };
+    let kept = || {
+        let why = w.error(&["remove", KEY], Value::Null, "not-on-forge");
+        assert!(why.contains("commit in submodule spec/core"), "{why}");
+    };
+    tag(&["light"]);
+    f.git.run(&core, ["checkout", "--detach", &start]).unwrap();
+    kept();
+    tag(&["-a", "-m", "one", "noted", &mine]);
+    tag(&["-a", "-m", "two", "nested", "noted"]);
+    tag(&["-d", "light", "noted"]);
+    kept();
+    f.git
+        .run(&core, ["push", "origin", "refs/tags/nested"])
+        .unwrap();
+    f.ok(&["remove", KEY], Value::Null);
+}
+
+/// Review of #4685, P1: edits in the checkout of a submodule that the commit dropped, and
+/// that the repository ignores.
+#[test]
+fn an_ignored_leftover_of_a_submodule_is_reported() {
+    let w = world();
+    let f = &w.f;
+    let tree = f.topic();
+    let src = tree.join("src");
+    let core = src.join(CORE);
+    f.git
+        .run(&src, ["rm", "--quiet", "--cached", CORE])
+        .unwrap();
+    fs::write(src.join(".gitignore"), "/spec/\n").unwrap();
+    f.git.run(&src, ["add", ".gitignore"]).unwrap();
+    record(f, &src);
+    push(f, &src, "topic");
+    fs::write(core.join("README"), "edit").unwrap();
+    f.free(KEY, turn("impl"));
+    let why = w.error(&["remove", KEY], Value::Null, "not-on-forge");
+    assert!(why.contains("edit in submodule spec/core"), "{why}");
+    w.error(&["remove", KEY, "--salvage"], Value::Null, "not-clean");
+    assert_eq!(fs::read_to_string(core.join("README")).unwrap(), "edit");
+}
+
+/// The branch `topic` with ordinary files in the place of the submodule.
+fn files_instead(w: &World) -> String {
+    let (f, seed) = (&w.f, &w.f.seed);
+    f.git.run(seed, ["checkout", "topic"]).unwrap();
+    f.git.run(seed, ["rm", "--quiet", CORE]).unwrap();
+    fs::create_dir_all(seed.join(CORE)).unwrap();
+    for name in ["README", "own"] {
+        fs::write(seed.join(CORE).join(name), "ordinary").unwrap();
+    }
+    f.git.run(seed, ["add", CORE]).unwrap();
+    let head = record(f, seed);
+    push(f, seed, "topic");
+    head
+}
+
+/// Review of #4685, P1: the marker of a stopped fill outlives the commit it was made for.
+#[test]
+fn ordinary_files_can_take_the_place_of_a_submodule() {
+    let clean = ["status", "--porcelain", "--ignored"];
+    for stopped in [true, false] {
+        let w = world();
+        let f = &w.f;
+        let key = format!("{KEY}=debug");
+        let mut tree = f.root.join("work/.tasks/demo#12/demo#12-debug");
+        if stopped {
+            w.hide("core");
+            w.error(&["copy"], copy("debug", &f.head), "tree");
+            w.show("core");
+        } else {
+            tree = dir(&f.ok(&["copy"], copy("debug", &f.head)));
+            f.free(&key, turn("debug"));
+        }
+        f.ok(&["copy"], f.gate());
+        f.free(&format!("{KEY}=gate"), build());
+        let head = files_instead(&w);
+        let mut gate = f.gate();
+        gate["merge"]["head"] = head.as_str().into();
+        for made in [f.ok(&["copy"], copy("debug", &head)), f.ok(&["copy"], gate)] {
+            let src = dir(&made).join("src");
+            for name in ["README", "own"] {
+                let text = fs::read_to_string(src.join(CORE).join(name)).unwrap();
+                assert_eq!(text, "ordinary");
+            }
+            assert!(!src.join(CORE).join(".git").exists());
+            assert_eq!(f.git.run(&src, clean).unwrap(), "");
+        }
+        f.free(&key, turn("debug"));
+        f.ok(&["copy"], copy("debug", &f.head));
+        w.proved(&tree);
+    }
+}
+
+/// A marker that is already stale never takes the files of the present commit.
+#[test]
+fn a_stale_marker_takes_no_ordinary_file() {
+    let w = world();
+    let f = &w.f;
+    let head = files_instead(&w);
+    let tree = f.topic();
+    let src = tree.join("src");
+    let home = f.git.run(&src, ["rev-parse", "--absolute-git-dir"]);
+    let home = PathBuf::from(home.unwrap().trim());
+    let marker = home.join("hgl-ai-filling.json");
+    fs::write(&marker, json!({"path":CORE,"name":CORE}).to_string()).unwrap();
+    f.ok(&["make"], again());
+    assert!(!marker.exists());
+    assert_eq!(f.head(&tree), head);
+    assert_eq!(
+        fs::read_to_string(src.join(CORE).join("own")).unwrap(),
+        "ordinary"
+    );
+}
+
+#[test]
+fn a_changed_address_alone_is_followed() {
+    let w = world();
+    let f = &w.f;
+    let tree = f.topic();
+    let core = f.root.join("core.git");
+    let moved = f.root.join("moved.git");
+    f.git
+        .run(
+            &f.root,
+            [
+                "clone",
+                "--quiet",
+                "--bare",
+                core.to_str().unwrap(),
+                moved.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+    f.git.run(&f.seed, ["checkout", "topic"]).unwrap();
+    f.git
+        .run(
+            &f.seed,
+            ["submodule", "set-url", CORE, moved.to_str().unwrap()],
+        )
+        .unwrap();
+    f.git.run(&f.seed, ["add", ".gitmodules"]).unwrap();
+    record(f, &f.seed);
+    push(f, &f.seed, "topic");
+    f.ok(&["make"], again());
+    let at = tree.join("src").join(CORE);
+    let url = f.git.run(&at, ["config", "remote.origin.url"]).unwrap();
+    assert_eq!(url.trim(), moved.to_str().unwrap());
+}
+
+/// A pin of a rebased branch: the forge gave it once, and no branch has it now.
+#[test]
+fn a_pin_that_left_its_branch_is_no_work_of_a_user() {
+    let w = world();
+    let f = &w.f;
+    let key = format!("{KEY}=debug");
+    let mut heads = Vec::new();
+    for text in ["one", "two"] {
+        f.git
+            .run(&w.core, ["checkout", "--detach", "origin/main"])
+            .unwrap();
+        let pin = commit(&f.git, &w.core, "side", text, text);
+        push(f, &w.core, "side");
+        let head = w.pin("topic", &pin);
+        f.ok(&["copy"], copy("debug", &head));
+        f.free(&key, turn("debug"));
+        heads.push(head);
+    }
+    f.git
+        .run(&w.core, ["push", "origin", "--delete", "side"])
+        .unwrap();
+    for head in heads.iter().chain(&heads) {
+        w.proved(&dir(&f.ok(&["copy"], copy("debug", head))));
+        f.free(&key, turn("debug"));
+    }
     f.ok(&["remove", KEY], Value::Null);
 }

@@ -631,6 +631,9 @@ impl Trees {
             main.as_ref(),
         ];
         if src.join(".git").exists() {
+            for next in [main.as_str(), head] {
+                self.vacate_submodules(&src, next, submodule::Fill::Copy)?;
+            }
             self.git.run(
                 &src,
                 [
@@ -1681,6 +1684,7 @@ impl Trees {
                 omitted_files,
             });
         }
+        self.vacate_submodules(src, pushed, submodule::Fill::Worker)?;
         self.git.run(
             src,
             [

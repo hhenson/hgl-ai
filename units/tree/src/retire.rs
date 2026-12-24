@@ -103,16 +103,15 @@ impl Trees {
                 if commits {
                     what.push("commit".to_owned());
                 }
-                for path in self.submodule_commits(&src)? {
-                    what.push(format!("commit in submodule {path}"));
-                }
+                let inside = self.submodule_work(&src)?;
                 if let Err(why) = self.checkout_is_clean(&src, &head) {
-                    what.push(if why.starts_with("submodule ") {
-                        why
-                    } else {
-                        "edit".into()
-                    });
+                    if !why.starts_with("submodule ") {
+                        what.push("edit".into());
+                    } else if inside.is_empty() {
+                        what.push(why);
+                    }
                 }
+                what.extend(inside);
                 if !what.is_empty() {
                     unpublished.push(format!("{} ({})", tree.key, what.join(" and ")));
                 }
