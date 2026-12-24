@@ -88,7 +88,7 @@ async fn a_named_task_starts_ahead_of_the_others_over_a_full_count() {
     let answering = p.answer_requests(&unit).await;
     let ask = request("ov-1", 66, assign());
     let aside = set_aside(take(&ctx, &ask).await);
-    assert_eq!(aside, ["tasks in hand: 1 of 1"]);
+    assert_eq!(aside, ["tasks in hand: 1 of 1 (hgl-ai#2385)"]);
     assert_eq!(assigned(&p), [2385, 66]);
 
     let decision = sent(&p, "evt.coordinator.decision").pop().unwrap();
@@ -789,7 +789,7 @@ async fn the_command_asks_once_for_one_id_and_says_what_came_of_it() {
         tokio::task::spawn_blocking(run).await.unwrap()
     };
     let step = "coordinator override step hgl-ai#66 assign --reason now --id ov-1";
-    let aside = "  set aside: tasks in hand: 1 of 1\n";
+    let aside = "  set aside: tasks in hand: 1 of 1 (hgl-ai#2385)\n";
     assert_eq!(ask(step).await, (0, format!("done ov-1\n{aside}")));
     assert_eq!(ask(step).await, (0, format!("done before ov-1\n{aside}")));
     assert_eq!(assigned(&p), [2385, 66]);

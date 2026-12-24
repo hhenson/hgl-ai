@@ -1923,7 +1923,7 @@ async fn retained_closed_and_landed_pulls_take_no_slot_and_an_open_pull_takes_on
     assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
     assert_eq!(
         p.hub.stored()[0].decode().unwrap().body["reason"],
-        "cap reached: hgl-ai 1 of 1"
+        "cap reached: hgl-ai 1 of 1 open pull requests, with the started tasks that have none yet"
     );
     revise(&p, "rules", "doc.rules.rules", |r| {
         r["fleet"]["open_prs"]["hgl-ai"] = json!(2)

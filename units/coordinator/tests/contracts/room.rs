@@ -112,6 +112,12 @@ pub(super) async fn roomy(p: &Player, n: u64) {
 async fn an_end_admits_the_task_that_has_waited_longest() {
     for landed in [true, false] {
         let (mut p, unit, ctx, m) = full().await;
+        // `coordinator why` shows this reason, with the task that has the place.
+        let sent = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+        for park in sent.filter(|m| m.body["action"] == "park") {
+            let why = park.body["reason"].as_str().unwrap();
+            assert!(why.contains("tasks in hand: 1 of 1 (hgl-ai#2385)"), "{why}");
+        }
         let answering = p.answer_requests(&unit).await;
         let end = end(&m, 9, landed);
         assert_eq!(dispatch().handle(&ctx, &end).await, Handled::Done);
@@ -133,6 +139,49 @@ async fn an_end_admits_the_task_that_has_waited_longest() {
         assert!(answering.findings().is_empty());
         assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }
+}
+
+/// The owner's rule of 2026-12-24 (#4401). The bridge starts the turn of the
+/// answer by itself, so the task is in hand again at once.
+#[tokio::test]
+async fn a_task_that_waits_for_the_owner_lends_its_place_until_the_answer() {
+    let (p, unit, ctx, m) = full().await;
+    let answering = p.answer_requests(&unit).await;
+    let mut binding = bind_requests(&p)[0].body.clone();
+    let worker = binding.as_object_mut().unwrap().remove("worker").unwrap();
+    let doc = json!({"seat":worker,"repo":"hgl-ai","issue":FIRST,"bindings":[binding],
+        "asks":[{"id":"q-0123abcd","kind":"question"}]});
+    let bridge = p.connect("bridge.host-a");
+    bridge.doc_create(IMPL_DOC, doc).await.unwrap();
+    // The turn that asked is over.
+    let mut over = example("bridge/evt.bridge.turn.v2.examples/ok/ended.json");
+    over["body"]["seat"] = worker;
+    over["body"]["task"] = json!({"repo":"hgl-ai","issue":FIRST});
+    over["env"]["about"] = over["body"]["task"].clone();
+    let over = serde_json::to_vec(&over).unwrap();
+    let over = Message::decode(&over, Place::new("EVT", 9)).unwrap();
+    for _ in 0..2 {
+        assert_eq!(dispatch().handle(&ctx, &over).await, Handled::Done);
+        assert_eq!(assigned(&p), [FIRST, 77]);
+    }
+
+    // The answer is there. The first task works again beside the second.
+    let running = example("bridge/doc.bridge.seat.v2.examples/ok/worker-running.json");
+    revise(&p, "bridge.host-a", IMPL_DOC, |d| {
+        d["asks"] = json!([]);
+        d["turn"] = running["turn"].clone();
+    })
+    .await;
+    // So the end of the second makes no room for the third.
+    let mut second = end(&m, 12, false);
+    second.body["number"] = json!(77);
+    assert_eq!(dispatch().handle(&ctx, &second).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST, 77]);
+    // Neither is lost: the first still ends, and the third then starts.
+    let first = end(&m, 13, false);
+    assert_eq!(dispatch().handle(&ctx, &first).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST, 77, 66]);
+    assert!(answering.findings().is_empty());
 }
 
 /// The first refusal says `room`, which keeps the task from the owner. Once
