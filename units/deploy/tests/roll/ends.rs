@@ -371,6 +371,25 @@ async fn taken_back(late: bool) {
             assert_eq!(r["state"], "broken");
             assert_eq!(r["reason"], "the install does not end");
         }
+        // The helper ends in the middle of a pass, with the new version healthy.
+        local.busy = false;
+        *local.busy_looks.lock().unwrap() = 1;
+        f.apply(&p, &local).await.unwrap();
+        assert_eq!(unit(&f).await["state"], "broken");
+        // The journal drops the order to make room, and the withdrawal is interrupted.
+        edit(&f, HOST, |v| {
+            let mut host: Host = serde_json::from_value(v.clone()).unwrap();
+            host.units
+                .get_mut("builder")
+                .unwrap()
+                .journal
+                .retire(&flight);
+            *v = json!(host);
+        })
+        .await;
+        *local.unsettled.lock().unwrap() = 1;
+        f.apply(&p, &local).await.unwrap();
+        assert_eq!(unit(&f).await["state"], "rolling_back");
     }
     local.busy = false;
     f.apply(&p, &local).await.unwrap();

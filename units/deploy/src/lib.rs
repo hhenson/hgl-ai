@@ -261,6 +261,15 @@ impl Record {
     fn at_rest(&self) -> bool {
         self.state == State::Idle && self.pending.is_none()
     }
+    /// This unit is done with the order, also where later ones came after it: a restored set
+    /// can still name it. The agent refuses it for good.
+    fn past(&self, id: &str) -> bool {
+        let open = match &self.order {
+            Some(order) => order.id() == id,
+            None => !self.at_rest(),
+        };
+        self.completed.as_deref() == Some(id) || self.journal.taken(id) && !open
+    }
     /// The agent forgot what is installed, as its settings no longer hold the unit.
     fn left(&self) -> bool {
         self.at_rest() && self.installed.is_none() && self.build.is_empty()

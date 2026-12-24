@@ -219,9 +219,93 @@ async fn a_finished_order_in_a_restored_set_is_dropped() {
     h.doc_update(HOST, d.value, d.revision).await.unwrap();
     let refused = f.apply(&p, &Fake::new(false)).await.unwrap_err();
     assert!(refused.to_string().contains("repeated completed order"));
-    assert!(f.tick().await.flight.is_none());
-    assert_eq!(unit(&f.tick().await), Some("deploy"));
+    // Its build is there, so the order counts as rolled.
+    let p = f.tick().await;
+    assert_eq!(unit(&p), Some("deploy"));
+    assert_eq!(p.wanted["builder"], MAIN);
     running.stop().await.unwrap();
+}
+
+/// The same, and the host has gone back to the version before since then. The request of
+/// that order ends with it, or each round would give the order again.
+#[tokio::test(start_paused = true)]
+async fn the_request_of_a_finished_order_in_a_restored_set_ends_with_it() {
+    for forced in [false, true] {
+        let key = Credential::generate("signer").unwrap();
+        let (f, running) = signed_memory(&key).await;
+        f.seed().await;
+        f.pin(&["builder", "deploy"]).await;
+        f.tick().await;
+        if forced {
+            override_builder(&f, MAIN).await.unwrap();
+        } else {
+            request_signed_roll(&f, &key, "builder", BUILD).await;
+            f.pin(&["deploy"]).await;
+        }
+        let p = f.tick().await;
+        let request = p.flight.as_ref().unwrap().request.clone().unwrap();
+        f.apply(&p, &Fake::new(false)).await.unwrap();
+        let h = f.hub("deploy");
+        let mut d = h.doc_get(HOST).await.unwrap().unwrap();
+        let r = &mut d.value["units"]["builder"];
+        assert_eq!(r["build"], BUILD);
+        r["installed"] = json!(OLD);
+        r["build"] = json!(BASE);
+        r["completed"] = json!("a-later-one");
+        h.doc_update(HOST, d.value, d.revision).await.unwrap();
+        f.pin(&["builder", "deploy"]).await;
+        let p = f.tick().await;
+        assert!(p.flight.is_none() && p.asks.is_empty());
+        assert_eq!(p.closed[0].id, request);
+        let why = &p.closed[0].reason;
+        assert!(why.contains("before the set was restored"), "{why}");
+        assert!(f.tick().await.flight.is_none());
+        running.stop().await.unwrap();
+    }
+}
+
+/// The restored set names an older order of the unit that is in the middle of a later one,
+/// as its flight or as an ended one.
+#[tokio::test(start_paused = true)]
+async fn an_older_order_in_a_restored_set_does_not_hide_the_one_under_way() {
+    for ended in [false, true] {
+        let key = Credential::generate("signer").unwrap();
+        let (f, running) = signed_memory(&key).await;
+        let (first, local) = interrupted(&f).await;
+        ends::put(&local, true);
+        let live = first.flight.as_ref().unwrap();
+        let mut older = live.clone();
+        let mut order = live.signed.order.clone();
+        order.id = format!("{:064x}", 7);
+        older.signed = order.sign(&key.keypair()).unwrap();
+
+        let h = f.hub("deploy");
+        let mut d = h.doc_get(HOST).await.unwrap().unwrap();
+        let r = &mut d.value["units"]["builder"];
+        r["completed"] = json!("one-between");
+        r["journal"]["results"][older.id()] = json!({"state":"running",
+            "signer":"install/signer","operation":older.op(),"repeated":false});
+        h.doc_update(HOST, d.value, d.revision).await.unwrap();
+        let (mut set, rev) = Plan::load(h).await.unwrap();
+        set.flight = None;
+        if ended {
+            set.ended.insert("demo".into(), older);
+        } else {
+            set.flight = Some(older);
+        }
+        set.save(h, rev).await.unwrap();
+
+        let p = f.tick().await;
+        assert!(p.flight.is_none());
+        assert_eq!(p.ended["demo"].id(), live.id());
+        f.apply(&p, &local).await.unwrap();
+        let r = builder(&f).await;
+        assert_eq!((&r["state"], &r["build"]), (&json!("idle"), &json!(BASE)));
+        assert_eq!(r["completed"], live.id());
+        let p = f.tick().await;
+        assert!(p.ended.is_empty() && p.flight.is_some());
+        running.stop().await.unwrap();
+    }
 }
 
 /// The order that the restored set does not have is in the middle of its install: it is
@@ -351,7 +435,47 @@ async fn a_restart_whose_hold_is_cleared_first_does_not_wait() {
         }
     });
     let why = result.unwrap_err().to_string();
-    assert!(why.contains("`hgl-ai restart demo` asks again"), "{why}");
+    assert!(
+        why.contains("see `restarts` of demo in `hgl-ai deploy status`"),
+        "{why}"
+    );
     assert_eq!(f.report().await["restarts"], json!({}));
+    running.stop().await.unwrap();
+}
+
+/// The bridge has stopped for the hold, so the agent restarts the host also without it.
+#[tokio::test(start_paused = true)]
+async fn a_restart_that_the_bridge_answered_is_waited_for_without_its_hold() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let h = f.hub("deploy");
+    let (mut set, rev) = Plan::load(h).await.unwrap();
+    let answer = json!({"outcome":"stopped","boot":BOOT});
+    set.drains
+        .entry("demo".into())
+        .or_default()
+        .insert(1, answer);
+    set.save(h, rev).await.unwrap();
+    let args = ["restart", "demo"].map(String::from);
+    let rules = f.hub("rules");
+    let mut asked = rules.requests("rules").await.unwrap();
+    let (result, ()) = tokio::join!(hgl_ai_deploy::command(h, &args), async {
+        let request = asked.next().await.unwrap().unwrap();
+        let m = request.message.as_ref().unwrap();
+        assert_eq!(m.body["key"], "dispatch_hold.1");
+        // Set and cleared before the command has its answer.
+        for holds in [json!([m.body["value"]]), json!([])] {
+            let rev = rules.doc_get(RULES).await.unwrap().unwrap().revision;
+            let doc = json!({"dispatch_hold":{"next":2,"holds":holds}});
+            rules.doc_update(RULES, doc, rev).await.unwrap();
+        }
+        let reply = Reply::value(json!({"changed":2})).body(&m.env.id);
+        rules.answer(m, reply).await.unwrap();
+        request.ack().await.unwrap();
+        let mut d = h.doc_get(HOST).await.unwrap().unwrap();
+        d.value["restarts"]["1"] = json!({"Rebooting":BOOT});
+        h.doc_update(HOST, d.value, d.revision).await.unwrap();
+    });
+    assert_eq!(result.unwrap()["restart"]["Rebooting"], BOOT);
     running.stop().await.unwrap();
 }

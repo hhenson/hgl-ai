@@ -192,22 +192,30 @@ impl Plan {
                 return true;
             }
             let record = hosts.get(host).and_then(|h| h.units.get(&f.op().unit));
-            record.is_some_and(|r| r.completed.as_deref() != Some(f.id()))
+            record.is_some_and(|r| !r.past(f.id()))
         });
     }
 
     /// A set that was lost or restored no longer has the order that a unit is in the middle
-    /// of. Its agent gives that order up, as one that ended while the host was gone.
-    pub(crate) fn take_lost(&mut self, hosts: &Hosts) {
+    /// of, and can name another one for that host. The agent first gives up the one that it is
+    /// in the middle of, as one that ended while the host was gone.
+    pub(crate) fn take_lost(&mut self, hosts: &Hosts, at: &str) {
         for (name, host) in hosts {
-            if self.order_of(name).is_some() {
+            let open = host.units.values().filter(|r| !r.at_rest());
+            let open: Vec<_> = open
+                .filter_map(|r| r.order.as_ref())
+                .filter(|f| f.op().host == *name)
+                .collect();
+            let known = self.order_of(name).map(|(f, _)| f.id());
+            if open.iter().any(|f| Some(f.id()) == known) {
                 continue;
             }
-            let mut open = host.units.values().filter(|r| !r.at_rest());
-            let lost = open.find_map(|r| r.order.as_ref().filter(|f| f.op().host == *name));
-            if let Some(f) = lost {
-                self.ended.insert(name.clone(), f.clone());
+            let Some(f) = open.first() else { continue };
+            if let Some(id) = &f.request {
+                let why = format!("the set was restored without its order for {name}");
+                self.close(id, &why, at);
             }
+            self.ended.insert(name.clone(), (*f).clone());
         }
     }
 

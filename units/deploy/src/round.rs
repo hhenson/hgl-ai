@@ -598,10 +598,11 @@ impl Deployer<'_, '_> {
         if self.record.state == State::Broken {
             // Only the time limit made it broken, and nobody has judged the version. An
             // ended order is taken back, as it would have been before the limit.
-            if self.ended
-                && self.record.reason.as_deref() == Some(NO_END)
-                && matches!(self.local.install_in_flight(), Ok(false))
-            {
+            // Until the helper is gone, nothing that it leaves is accepted.
+            if self.ended && self.record.reason.as_deref() == Some(NO_END) {
+                if !matches!(self.local.install_in_flight(), Ok(false)) {
+                    return Ok(());
+                }
                 self.record.state = State::Installing;
                 return self.reconcile(false).await;
             }
@@ -611,13 +612,11 @@ impl Deployer<'_, '_> {
             return self.notify().await;
         }
         if self.record.state != State::Idle {
+            // The journal can have dropped its entry while the unit was broken.
+            let saved = self.record.order.as_ref().filter(|f| f.id() == id);
+            let taken = || self.record.journal.results.get(id)?.operation.as_ref();
             ensure!(
-                self.record
-                    .journal
-                    .results
-                    .get(id)
-                    .and_then(|o| o.operation.as_ref())
-                    == Some(op),
+                saved.map(|f| f.op()).or_else(taken) == Some(op),
                 "different active order"
             );
             return self.reconcile(false).await;

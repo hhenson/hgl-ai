@@ -372,7 +372,7 @@ impl Deploy {
         // First of all: what stops the round below can be the flight's own host.
         p.decide_end(&hosts, &unreadable, h.clock().now());
         p.settle_ended(&hosts, &unreadable);
-        p.take_lost(&hosts);
+        p.take_lost(&hosts, &stamp(h));
         p.drop_ends(h).await?;
         ensure!(
             unreadable.is_empty(),
@@ -398,7 +398,29 @@ impl Deploy {
                     op.unit
                 );
             };
-            if r.state == State::Broken {
+            // The set is older than the report, as after it was restored.
+            let past = r.past(f.id());
+            if past && r.completed.as_deref() != Some(f.id()) && r.build != op.build {
+                let why = format!(
+                    "{} had finished order {} before the set was restored",
+                    op.host,
+                    f.id()
+                );
+                let request = f.request.clone();
+                p.flight = None;
+                p.unprovided.clear();
+                p.blocked = None;
+                // Or the next round would give the same order again.
+                if let Some(id) = request {
+                    p.close(&id, &why, &stamp(h));
+                }
+                return Ok(());
+            }
+            if !past && p.ended.contains_key(&op.host) {
+                p.blocked = p.away(&op.host);
+                return Ok(());
+            }
+            if !past && r.state == State::Broken {
                 p.ways.insert(op.unit.clone(), end.clone());
                 bail!(
                     "{} broken on {}: {}. Repair it there, then `{end}`",
@@ -407,15 +429,8 @@ impl Deploy {
                     r.reason.as_deref().unwrap_or("no reason")
                 );
             }
-            if r.completed.as_deref() != Some(f.id()) {
+            if !past {
                 p.blocked = None;
-                // The set is older than the report, as after it was restored. The agent has
-                // finished this order and refuses it for good.
-                if r.at_rest() && r.journal.taken(f.id()) {
-                    p.flight = None;
-                    p.unprovided.clear();
-                    return Ok(());
-                }
                 if p.health.missing(&op.host) {
                     p.blocked = Some(format!(
                         "{} does not report, `{end}` ends its order for {}",
@@ -1010,8 +1025,10 @@ impl Proof<'_> {
     }
 
     /// The stalled units whose wanted version can be installed on each host that runs them.
-    async fn fitting(&self, plan: &Plan) -> Set<String> {
-        let mut fits = Set::new();
+    /// Each with its builds that were made without a step and that an override takes now: the
+    /// set does not see that such a build was replaced.
+    async fn fitting(&self, plan: &Plan) -> Map<String, Set<String>> {
+        let mut fits = Map::new();
         for unit in plan.stalled.keys() {
             let (Some(version), Some(platforms)) = (plan.wanted.get(unit), plan.targets.get(unit))
             else {
@@ -1022,9 +1039,31 @@ impl Proof<'_> {
                 let target = self.target_manifest(plan, unit, version, platform).await;
                 all &= target.is_ok();
             }
-            if all {
-                fits.insert(unit.clone());
+            if !all {
+                continue;
             }
+            let mut marked = Set::new();
+            for (id, a) in &plan.builds {
+                if !a.passed
+                    || a.without.is_empty()
+                    || (&a.unit, &a.version) != (unit, version)
+                    || !platforms.contains(&a.platform)
+                {
+                    continue;
+                }
+                let op = Operation {
+                    unit: unit.clone(),
+                    version: version.clone(),
+                    build: id.clone(),
+                    host: String::new(),
+                    prior: String::new(),
+                };
+                let work = self.build(plan, &op, &a.platform, &a.without).await;
+                if work.is_ok() {
+                    marked.insert(id.clone());
+                }
+            }
+            fits.insert(unit.clone(), marked);
         }
         fits
     }

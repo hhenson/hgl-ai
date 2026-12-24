@@ -551,6 +551,8 @@ struct Fake {
     authorised: Option<tokio::sync::Barrier>,
     stop: Option<tokio::sync::Notify>,
     busy: bool,
+    // It ends after this many more looks.
+    busy_looks: Mutex<usize>,
     unavailable: Mutex<(usize, bool)>,
     // The agent still runs the program that this helper replaced.
     replaced: bool,
@@ -585,6 +587,7 @@ impl Fake {
             authorised: None,
             stop: None,
             busy: false,
+            busy_looks: Mutex::new(0),
             unavailable: Mutex::new((0, false)),
             replaced: false,
             unsynced: Mutex::new(vec![]),
@@ -669,6 +672,11 @@ impl Helper for Fake {
         Ok(())
     }
     fn install_in_flight(&self) -> Result<bool> {
+        let mut looks = self.busy_looks.lock().unwrap();
+        if *looks > 0 {
+            *looks -= 1;
+            return Ok(true);
+        }
         Ok(self.busy)
     }
     fn runs_here(&self) -> bool {

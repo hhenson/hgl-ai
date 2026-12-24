@@ -191,6 +191,16 @@ async fn deploy_status_names_a_way_for_the_platforms_of_the_hosts_only() {
 /// The build failed, and builder made it again without the step that failed.
 #[tokio::test(start_paused = true)]
 async fn deploy_status_names_the_build_that_was_made_without_a_step() {
+    marked_build(false).await;
+}
+
+/// The set still has it as passed.
+#[tokio::test(start_paused = true)]
+async fn deploy_status_names_no_marked_build_that_was_replaced() {
+    marked_build(true).await;
+}
+
+async fn marked_build(replaced: bool) {
     const MARKED: &str = "20261218-182001-aabbcc";
     let (f, running) = both_gates().await;
     mac_host(&f).await;
@@ -200,10 +210,8 @@ async fn deploy_status_names_the_build_that_was_made_without_a_step() {
     failed["steps"][0]["status"] = json!("fail");
     failed.as_object_mut().unwrap().remove("test");
     f.result(failed).await;
-    assert_eq!(
-        way(&f.tick().await),
-        format!("hgl-ai build override without {FRESH_BUILD} STEP --reason TEXT")
-    );
+    let without = format!("hgl-ai build override without {FRESH_BUILD} STEP --reason TEXT");
+    assert_eq!(way(&f.tick().await), without);
 
     let (mut marked, _) = fresh_pair(&f).await;
     marked["id"] = json!(MARKED);
@@ -214,6 +222,12 @@ async fn deploy_status_names_the_build_that_was_made_without_a_step() {
         "reason":"left out by the override (without)"});
     marked["without"] = json!("clippy");
     f.result(marked).await;
+    if replaced {
+        replace(f.hub("builder"), &format!("doc.builder.build.{MARKED}")).await;
+        assert_eq!(way(&f.tick().await), without);
+        running.stop().await.unwrap();
+        return;
+    }
     assert_eq!(
         way(&f.tick().await),
         format!(

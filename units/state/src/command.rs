@@ -21,7 +21,7 @@ pub async fn rules(hub: &dyn Hub, name: &str) -> Result<Option<Value>> {
     };
     ensure!(
         schema::accepts("doc.rules.v2", &doc.value),
-        "invalid rules document"
+        "invalid rules document: `hgl-ai rules revert N --reason TEXT` takes a change back"
     );
     Ok(Some(doc.value))
 }
@@ -52,9 +52,40 @@ fn check_unit_part(first: &Value, part: &Value, n: u64) -> Result<()> {
             && part["folded"] == first["folded"]
             && first["set_id"].is_string()
             && part["set_id"] == first["set_id"],
-        "unit parts changed"
+        parts_differ(text(&first["unit"]))
     );
     Ok(())
+}
+
+// Also seen while state writes them. After a rebuild the next event folds all.
+fn parts_differ(unit: &str) -> String {
+    format!(
+        "the parts of a unit's document do not fit together: read again, and if that stays, \
+         `hgl-ai state override rebuild unit.{} --reason TEXT` has them folded again",
+        token(unit)
+    )
+}
+
+// `key` is what a rebuild can name: a part only of a unit's document.
+fn part_missing(root: &str, key: &str) -> String {
+    format!(
+        "a part of {} is missing: read again, and if that stays, \
+         `hgl-ai state override rebuild {} --reason TEXT` has it folded again",
+        single_line(root, 256),
+        single_line(key, 256)
+    )
+}
+
+/// The first later part of `name` that is not withdrawn.
+async fn later_part(hub: &dyn Hub, name: &str) -> Result<Option<String>> {
+    for key in hub.doc_keys(&format!("doc.state.{name}.")).await? {
+        if let Some(doc) = hub.doc_get(&key).await?
+            && doc.value["withdrawn"] != true
+        {
+            return Ok(key.strip_prefix("doc.state.").map(str::to_owned));
+        }
+    }
+    Ok(None)
 }
 
 /// Why an ended task's timeline is no longer shown, in words for a person.
@@ -77,7 +108,8 @@ pub(crate) async fn expired(hub: &dyn Hub, first: &Value) -> Result<Option<Strin
         None => "the rules set no time to keep it after a task ends (timeline_kept)".into(),
     };
     Ok(Some(format!(
-        "the timeline of {}#{} is no longer kept: the task ended at {} and {rule}",
+        "the timeline of {}#{} is no longer kept: the task ended at {} and {rule}; \
+         `hgl-ai rules set timeline_kept VALUE --reason TEXT` changes that",
         single_line(text(&first["repo"]), 128),
         first["issue"],
         text(&first["done_at"]),
@@ -109,25 +141,42 @@ async fn read(hub: &dyn Hub, key: &str) -> Result<(hgl_ai_kit::Doc, Option<hgl_a
         ),
         "unknown state key"
     );
-    let doc = hub
-        .doc_get(&format!("doc.state.{name}"))
-        .await?
-        .filter(|d| d.value["withdrawn"] != true)
-        .context("no such document")?;
     let names = name.split('.').count();
-    let unit_part = name.starts_with("unit.") && names == 3;
-    let task_part = (name.starts_with("timeline.") || name.starts_with("thread.")) && names == 4;
+    let of_unit = name.starts_with("unit.");
+    let of_task = name.starts_with("timeline.") || name.starts_with("thread.");
+    let unit_part = of_unit && names == 3;
+    let task_part = of_task && names == 4;
+    let count = |first: &Value| first["parts"].as_u64().unwrap_or(1);
+    let stored = hub.doc_get(&format!("doc.state.{name}")).await?;
+    let Some(doc) = stored.filter(|d| d.value["withdrawn"] != true) else {
+        // Its other parts can tell that it should be there.
+        if (unit_part || task_part)
+            && let Some((root, n)) = name.rsplit_once('.')
+            && let Ok(n) = n.parse::<u64>()
+            && let Some(first) = hub.doc_get(&format!("doc.state.{root}")).await?
+            && first.value["withdrawn"] != true
+        {
+            let key = if of_unit { name } else { root };
+            ensure!(
+                !(2..=count(&first.value)).contains(&n),
+                part_missing(root, key)
+            );
+        } else if ((of_unit && names == 2) || (of_task && names == 3))
+            && let Some(later) = later_part(hub, name).await?
+        {
+            bail!(part_missing(name, if of_unit { &later } else { name }));
+        }
+        bail!("no such document")
+    };
     let root = if unit_part || task_part {
         let (root, n) = name.rsplit_once('.').unwrap();
         let first = hub
             .doc_get(&format!("doc.state.{root}"))
             .await?
-            .context("no first part")?;
+            .filter(|first| first.value["withdrawn"] != true)
+            .with_context(|| part_missing(root, if of_unit { name } else { root }))?;
         let n = n.parse::<u64>()?;
-        ensure!(
-            (2..=first.value["parts"].as_u64().unwrap_or(1)).contains(&n),
-            "no such part"
-        );
+        ensure!((2..=count(&first.value)).contains(&n), "no such part");
         if unit_part {
             check_unit_part(&first.value, &doc.value, n)?;
         }
@@ -168,7 +217,7 @@ async fn all(hub: &dyn Hub, kind: &str) -> Result<Vec<Value>> {
                     let part = hub
                         .doc_get(&format!("{name}.{n}"))
                         .await?
-                        .context("missing unit part")?
+                        .with_context(|| parts_differ(text(&values[index]["unit"])))?
                         .value;
                     check_unit_part(&values[index], &part, n)?;
                     values.push(part);
@@ -233,9 +282,17 @@ fn override_request(args: &[&str]) -> Result<Draft> {
     let version = [1, 2]
         .into_iter()
         .find(|v| schema::accepts(&format!("override.state.v{v}"), &body));
+    // The request has no such key yet, but any rebuild makes the next read a full one.
+    let other = if id.starts_with("doc.state.usual.") || id.starts_with("doc.state.day.") {
+        " by its key: `hgl-ai state override rebuild` of another document, such as a task's, \
+         has the next event fold this one again too, if events give it, but no day that began \
+         more than 14 days ago. One that no event gives stays (hgl-ai#4777)"
+    } else {
+        ""
+    };
     ensure!(
         !WAYS.contains(way) || version.is_some(),
-        "{} is no document that state can rebuild",
+        "{} is no document that state can rebuild{other}",
         single_line(&id, 256)
     );
     let draft = Draft::new("req.state.override", body).v(version.unwrap_or(1));

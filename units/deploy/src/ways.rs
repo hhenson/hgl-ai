@@ -52,15 +52,15 @@ impl Plan {
 
     /// Name the way past what holds each unit. The round has named the one of its flight.
     /// `fits`: the units whose version can be installed on their hosts, see `Proof::fitting`.
-    pub(crate) fn name_ways(&mut self, fits: &Set<String>) {
+    pub(crate) fn name_ways(&mut self, fits: &Map<String, Set<String>>) {
         let mut ways = Map::new();
         for unit in self.stalled.keys() {
             // An override that waits already is no reason to ask for another one.
             let mut asks = self.asks.values();
-            if fits.contains(unit)
+            if let Some(marked) = fits.get(unit)
                 && !self.no_way.contains(unit)
                 && !asks.any(|r| r.unit == *unit && r.force.is_some())
-                && let Some(way) = self.way_past(unit)
+                && let Some(way) = self.way_past(unit, marked)
             {
                 ways.insert(unit.clone(), way);
             }
@@ -71,13 +71,13 @@ impl Plan {
 
     // An override needs a passed artifact that nothing replaced, for each platform on which
     // a host runs the unit. Without one the way is the builder's.
-    fn way_past(&self, unit: &str) -> Option<String> {
+    fn way_past(&self, unit: &str, marked: &Set<String>) -> Option<String> {
         let version = self.wanted.get(unit)?;
         let (mut builds, mut named) = (Vec::new(), false);
         for platform in self.targets.get(unit)? {
             let last = self.latest_attempt(unit, version, platform, None);
             let Some((id, a)) = last.filter(|(_, a)| a.passed) else {
-                if let Some(id) = self.marked(unit, version, platform) {
+                if let Some(id) = self.newest(marked, platform) {
                     named = true;
                     builds.push(id);
                     continue;
@@ -116,18 +116,13 @@ impl Plan {
         Some(way)
     }
 
-    /// The newest passed build that was made without a step. An override rolls it by name.
-    fn marked(&self, unit: &str, version: &str, platform: &str) -> Option<&String> {
-        self.builds
+    /// The newest of these builds for the platform.
+    fn newest<'a>(&self, builds: &'a Set<String>, platform: &str) -> Option<&'a String> {
+        builds
             .iter()
-            .filter(|(id, a)| {
-                a.passed
-                    && !a.without.is_empty()
-                    && (&*a.unit, &*a.version, &*a.platform) == (unit, version, platform)
-                    && !self.waiting.contains_key(*id)
-                    && !self.retried.contains_key(*id)
-            })
-            .max_by_key(|(id, a)| (a.seq, *id))
-            .map(|(id, _)| id)
+            .filter_map(|id| Some((self.builds.get(id)?, id)))
+            .filter(|(a, _)| a.platform == platform)
+            .max_by_key(|(a, id)| (a.seq, *id))
+            .map(|(_, id)| id)
     }
 }

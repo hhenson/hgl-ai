@@ -106,11 +106,13 @@ async fn isolated_jetstream() -> Result<()> {
     let age = hub::REPLY_AGE;
     hub::provision(&js, &layout, Missing::Create, ReplyAge::Set(age)).await?;
     // The streams of the common file, requests and replies, and a bucket for each
-    // unit with an identity. A new contract changes the count, not this test.
+    // unit with an identity. A new contract changes the count, not this test. A stream that
+    // the file states twice is one on the hub.
+    let streams: BTreeSet<_> = layout.streams.iter().map(|s| &s.name).collect();
     let buckets = layout.units.iter().filter(|u| u.identity.is_some()).count();
     assert_eq!(
         js.query_account().await?.streams,
-        layout.streams.len() + 2 + buckets
+        streams.len() + 2 + buckets
     );
     plan.keys.access(hub.url(), &layout).await?;
     let key = Credential::load(
@@ -1648,6 +1650,21 @@ async fn the_releases_key_is_never_in_the_hubs_login_and_joins_a_running_hub() -
     let rows = crate::components::rows(&settings, &Default::default(), &apart);
     let own = rows.iter().filter(|c| c.name == "release service");
     assert_eq!((own.count(), rows.len()), (1, hub::APPLICATIONS.len() + 1));
+    // `hub stop` asks the host's manager for it, and for no other.
+    struct Runs;
+    impl crate::sys::System for Runs {
+        fn run(&self, cmd: &crate::sys::Cmd) -> std::io::Result<crate::sys::Output> {
+            let own = "hgl-v3-release.service";
+            assert!(cmd.line().ends_with(&format!("UnitFileState {own}")));
+            let said = format!("Id={own}\nActiveState=active\nUnitFileState=enabled\n");
+            Ok(crate::sys::Output::success(said))
+        }
+    }
+    let busy = crate::components::busy_beside(&Runs, &p.home)?;
+    assert!(
+        busy.len() == 1 && busy[0].starts_with("release "),
+        "{busy:?}"
+    );
     drop(host);
 
     // To take it away: root's file goes, and the hub's key with it once the services stop.
