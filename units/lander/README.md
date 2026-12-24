@@ -156,8 +156,12 @@ of another way, line 8 names none. `drop` stands for
 - **Judged** for at most `figures.override_judge_seconds` in each try, so that evidence which
   does not come holds up no override. Line 1 then says `not judged in time`. With three tries
   a refusal can take over three times as long.
-- **The settings** are read again for each try and last before the push. An override that
-  they no longer allow is refused, unless its push was taken before that.
+- **The settings** are read again for each try, before the mark moves and last before the
+  push. An override that they no longer allow is refused, unless its push was taken before
+  that. So is one for a repository that is no longer in them. A saved answer is still given.
+  An attempt that stops before its push is saved as missed, and the mark does not move again
+  for it. If the lease or the hub is lost before that is saved, the attempt is settled like
+  one that may have been pushed, which moves the mark.
 - **The record.** An `evt.lander.status` has the lines as they stand. It is of the
   override's request and has no place in the queue. Another one follows if a later try finds
   other lines or another `main`, or if the kit asks again and nothing has landed. `evt.lander.landed` has the mark
@@ -224,6 +228,10 @@ hgl-ai land override set-aside REPO#PR HEAD --at REVISION --ask-id LAND_ID \
 - `evt.lander.override` has the way `set-aside` (`override.lander.v2`, #4321). It keeps
   who asked, when and why, the ask, the attempt with its merge, both identities, what `main`
   showed and the outcome. A refused one is recorded too.
+- The settings are read again last before the mark moves and last before the save, also where
+  the kit asks again after a lost lease. If they no longer allow it, as where the repository
+  is followed by then, it is refused, unless it was saved before that. So is a `drop`. A
+  change of the settings while the save is on its way to the hub comes too late to stop it.
 - A `drop` leaves the attempt as it is. One that has `attempt`, `was`, `receiver` or
   `outcome` is refused, by v1 of the contract too, and not taken for a plain one.
 
@@ -268,8 +276,12 @@ each ask and override, and at both checks of an attempt.
 - Each merge into `main` that `evt.forge.pr` tells of is recorded once as
   `evt.lander.landed` with the mark `followed`. `doc.lander.follow.<repo>` has the place up
   to which that is done. It is saved after the event, whose ID is of the merge.
-- `units` has each `units/<unit>/` that the merge touched and that has a `unit.toml` after
-  it. Its platforms are the `verdicts` of its row. Without a row they are those of its
+- `resulting_main` is `main` as it is when the merge is recorded, as Forge can tell of a
+  later merge first.
+- `units` has each `units/<unit>/` that the merge touched and that has a `unit.toml` at that
+  `main`. A unit that a later step of `main` changed is left out, as the landing of that step
+  names it. A refresh of the kit's dependencies is no such step. If the later step was a push
+  without a pull request, no landing names the unit until it changes again. Its platforms are the `verdicts` of its row. Without a row they are those of its
   `unit.toml`, and where the repository has `verdicts`, only the ones named there. Set
   one of the two if a `unit.toml` names a platform that has no builder. A refresh of the
   kit's dependencies names no unit, as after a landing by the rules. Of several pull
@@ -317,10 +329,7 @@ that is done. The first look begins at the start of EVT, so older merges are rec
   when a person marks one as merged by hand. Its mark is `owner`, with empty `units`.
 - `resulting_main` is `main` as it is when the merge is recorded, which can be later than
   `merge_commit`: the coordinator and deploy take the last landing stated for the present one.
-- `units` and `previous_main` are as [above](#a-followed-repository), at that `main`. A unit
-  that a later step of `main` changed is left out, as the landing of that step names it. A
-  refresh of the kit's dependencies is no such step. If the later step was a push without a
-  pull request, no landing names the unit until it changes again.
+- `units` and `previous_main` are as [above](#a-followed-repository), at that `main`.
 - **An issue opened again between the merge and its late record.** The record ends the task,
   and the forge adaptor can close the issue again. The opening is older than the end, so it
   starts no new lifetime. If work is to go on, open the issue again after the record; if it
