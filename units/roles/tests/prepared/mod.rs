@@ -221,8 +221,11 @@ fn a_writer_states_its_start_before_it_does_anything() {
     assert!(!f.root.join("leaked").exists());
     let env = fs::read_to_string(f.src.parent().unwrap().join("env")).unwrap();
     assert!(env.contains("HGL_AI_NOTE_TOKEN=") && !env.contains(TOKEN));
-    // A worker does not reach the hub.
-    assert!(!env.contains("HGL_AI_RELAY"));
+    // Its relay is the role's own endpoint, and the turn has a name that no adaptor changes.
+    let get = |key: &str| env.lines().find_map(|l| l.strip_prefix(key)).unwrap();
+    assert_eq!(get("HGL_AI_RELAY="), get("HGL_AI_NOTE_ENDPOINT="));
+    assert_eq!(get("HGL_AI_TURN_ID="), SECOND);
+    assert_eq!(get("HGL_AI_TURN_REPO="), "demo");
 }
 
 #[test]
