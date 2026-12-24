@@ -52,9 +52,9 @@ pub struct Asked {
     pub issues: Vec<u64>,
     /// Evidence for this visit is stored after this EVT place.
     pub after: u64,
-    /// The first EVT place proved to be of this visit, or 0 if the lander saw
-    /// no other visit before.
-    pub began: u64,
+    /// The EVT place through which the lander had found the branch at another
+    /// visit, or `None` if it saw no other.
+    pub moved: Option<u64>,
 }
 
 /// A bound place as the hub gave it, before what it holds was read.

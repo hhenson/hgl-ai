@@ -296,11 +296,12 @@ impl Pool<'_> {
         counts
     }
 
-    pub(crate) fn counts(&self, replacing: &Worker, landed: &BTreeSet<Task>) -> Counts {
+    /// The places taken, without those of a worker that is to be replaced.
+    pub(crate) fn counts(&self, replacing: Option<&Worker>, landed: &BTreeSet<Task>) -> Counts {
         let mut counts = self.seats();
         let s = self.snapshot;
         for (w, h) in &s.workers {
-            if w == replacing || h.cleared || s.ended(&w.task) || landed.contains(&w.task) {
+            if Some(w) == replacing || h.cleared || s.ended(&w.task) || landed.contains(&w.task) {
                 continue;
             }
             let Some(b) = &h.current else { continue };

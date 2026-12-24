@@ -27,8 +27,8 @@ mod routing;
 mod step;
 use closing::Lands;
 
-const KEY: &str = "doc.coordinator.pool";
-const RULES: &str = "doc.rules.rules";
+pub(crate) const KEY: &str = "doc.coordinator.pool";
+pub(crate) const RULES: &str = "doc.rules.rules";
 
 /// What others say of a task. The rules, the readings of accounts and the
 /// coordinator's own decisions are of none.
@@ -427,7 +427,7 @@ impl Journal {
             self.row.work.writers.extend(history.writers);
         }
         s.set_aside(&self.row.task, &self.row.work.prior, self.row.reopened());
-        s.silent = again::silent_hosts(hub, &self.row.task).await?;
+        s.silent = again::silent_hosts(hub, Some(&self.row.task)).await?;
         // A pick that is out already stands. Another needs its void first.
         for (bind, _) in self.row.routing.asked(&self.row.task) {
             s.silent.remove(&bind.binding.host);
@@ -475,7 +475,7 @@ async fn keyed(hub: &dyn Hub, prefix: &str) -> Result<Vec<(String, Value)>> {
     Ok(docs)
 }
 
-async fn rules(hub: &dyn Hub) -> Result<Rules> {
+pub(crate) async fn rules(hub: &dyn Hub) -> Result<Rules> {
     Ok(serde_json::from_value(
         hub.doc_get(RULES)
             .await?
@@ -555,6 +555,40 @@ async fn rows(hub: &dyn Hub) -> Result<Option<(Vec<Row>, Revision)>> {
         }
     }
     Ok(Some((rows, doc.revision)))
+}
+
+/// The places taken now, as a decision counts them. This only reads: the
+/// records are written and tidied by the steps that run beside it.
+pub(crate) async fn places(hub: &dyn Hub) -> Result<Snapshot> {
+    let Some(doc) = hub.doc_get(KEY).await? else {
+        let mut s = Snapshot::default();
+        for doc in documents(hub, "doc.bridge.seat.").await? {
+            s.seat(doc)?;
+        }
+        return Ok(s);
+    };
+    let mut journal: Journal = crate::evidence::decode(hub, doc.value).await?;
+    let mut s = journal.snapshot(hub).await?;
+    let own = &journal.row.task;
+    let bound = s.workers.iter().filter(|(_, h)| !h.cleared);
+    let bound = bound.map(|(w, _)| w).chain(s.pending.keys());
+    let tasks: BTreeSet<_> = bound
+        .map(|w| &w.task)
+        .filter(|t| *t != own)
+        .cloned()
+        .collect();
+    s.tasks.insert(own.clone(), journal.row.work.clone());
+    for task in tasks {
+        let Some(doc) = hub.doc_get(&Row::key(&task)).await? else {
+            continue;
+        };
+        let row = crate::evidence::decode::<Archive>(hub, doc.value)
+            .await?
+            .row;
+        s.set_aside(&task, &row.work.prior, row.reopened());
+        s.tasks.insert(task, row.work);
+    }
+    Ok(s)
 }
 
 /// A bridge gave no answer to a bind, or to its void. The outcome is not known,
@@ -1175,7 +1209,7 @@ impl Dispatch {
         Ok(tasks)
     }
 
-    async fn usage(hub: &dyn Hub) -> Result<Vec<crate::UsageRecord>> {
+    pub(crate) async fn usage(hub: &dyn Hub) -> Result<Vec<crate::UsageRecord>> {
         let read = documents(hub, "doc.usage.account.")
             .await?
             .into_iter()

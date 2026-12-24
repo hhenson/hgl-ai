@@ -39,12 +39,15 @@ pub(crate) struct Present {
 }
 
 impl Present {
-    /// By the newest push that the events show, also one to the same commit, and
-    /// by the receiver's word, for a move that no event told of.
+    /// By the newest push that the events show, also one to the same commit. If
+    /// the lander saw the visit change and no push told since explains it, only
+    /// what came after the lander saw it is proved to be of this visit.
     pub fn of(seen: &Seen, asked: Option<&Asked>) -> Self {
+        let after = seen.after.max(asked.map_or(0, |a| a.after));
+        let untold = asked.is_some_and(|a| a.moved.is_some_and(|at| seen.after <= at));
         Self {
-            after: seen.after.max(asked.map_or(0, |a| a.after)),
-            began: seen.after.max(asked.map_or(0, |a| a.began)),
+            after,
+            began: if untold { after + 1 } else { seen.after },
         }
     }
 }

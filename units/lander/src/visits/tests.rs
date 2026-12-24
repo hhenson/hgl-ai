@@ -36,38 +36,41 @@ async fn a_visit_keeps_its_first_place_and_a_return_gets_a_new_one() -> Result<(
 }
 
 #[tokio::test(start_paused = true)]
-async fn only_the_first_visit_seen_can_have_begun_before_it_was_seen() -> Result<()> {
+async fn a_visit_knows_through_where_the_branch_was_at_another() -> Result<()> {
     let (hub, _) = MemoryHub::scripted();
     let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
     let mut visits = Visits::load(lander.clone(), "demo").await?;
-    assert_eq!(visits.began(12), None);
     event(&hub, 12, "pull-request-opened").await?;
-    visits.note(12, "a", 1).await?;
-    assert_eq!(visits.began(12), Some(0));
-    event(&hub, 12, "pull-request-edited").await?;
+    visits.note(12, "a", 0).await?;
+    assert_eq!(visits.moved(12), None);
+    // The push of this very visit is told late, and the receiver asked again.
+    event(&hub, 12, "pull-request-synchronized").await?;
     visits.note(12, "a", 2).await?;
-    assert_eq!(visits.began(12), Some(0));
-    // The receiver names another visit, and no event told of it.
-    assert_eq!(visits.note(12, "b", 2).await?, 2);
-    assert_eq!(visits.began(12), Some(3));
+    assert_eq!(visits.moved(12), None);
+    event(&hub, 12, "pull-request-edited").await?;
+    // So that push does not explain another visit.
+    assert_eq!(visits.note(12, "b", 2).await?, 3);
+    assert_eq!(visits.moved(12), Some(2));
     event(&hub, 12, "pull-request-edited").await?;
     let mut visits = Visits::load(lander.clone(), "demo").await?;
-    assert_eq!(visits.note(12, "b", 3).await?, 2);
-    assert_eq!(visits.began(12), Some(3));
-    // A record of an earlier version does not say that it was the first.
+    assert_eq!(visits.note(12, "b", 4).await?, 3);
+    assert_eq!(visits.moved(12), Some(2));
+    assert_eq!(visits.note(12, "c", 0).await?, 4);
+    assert_eq!(visits.moved(12), Some(4));
+    // A record of an earlier version does not say.
     let name = "doc.lander.visits.demo";
     let mut doc = lander.doc_get(name).await?.unwrap();
     let old = doc.value["seen"]["12"].as_object_mut().unwrap();
-    old.remove("first").unwrap();
+    old.remove("moved").unwrap();
     lander.doc_update(name, doc.value, doc.revision).await?;
     let mut visits = Visits::load(lander, "demo").await?;
-    assert_eq!(visits.note(12, "b", 3).await?, 2);
-    assert_eq!(visits.began(12), Some(3));
+    assert_eq!(visits.note(12, "c", 5).await?, 4);
+    assert_eq!(visits.moved(12), Some(u64::MAX));
     // Nor do the places of an EVT that was made again.
     hub.remake_stream("EVT");
     event(&hub, 12, "pull-request-read").await?;
-    assert_eq!(visits.note(12, "b", 1).await?, 1);
-    assert_eq!(visits.began(12), Some(2));
+    assert_eq!(visits.note(12, "c", 1).await?, 1);
+    assert_eq!(visits.moved(12), Some(u64::MAX));
     Ok(())
 }
 
