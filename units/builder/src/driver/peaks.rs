@@ -15,6 +15,10 @@ struct Measured {
     own: bool,
     at: i64,
     peak: u64,
+    /// `peak` is what the step held that the kernel cannot take back. Without that sample,
+    /// as in a build's record, it is the cgroup's peak with the page cache in it.
+    #[serde(default)]
+    held: bool,
     /// The jobs it had. 0: not known, as an older builder leaves them out.
     #[serde(default)]
     jobs: usize,
@@ -59,11 +63,19 @@ pub(crate) fn scope(build: &Value) -> String {
 }
 
 /// A step that failed used its memory too. One that was stopped did not show its peak.
-/// The peak with the jobs that the step had.
-fn measured(step: &StepSummary) -> Option<(u64, usize)> {
+/// A running step is credited without its page cache, so its peak is taken without it too
+/// where that was sampled: the cache would count as growth that never comes (hgl-ai#3068).
+fn measured(step: &StepSummary, own: bool, at: i64) -> Option<Measured> {
     let ended = matches!(step.status, StepStatus::Pass | StepStatus::Fail);
     let peak = step.peak_bytes.filter(|n| *n > 0 && ended)?;
-    Some((peak, step.jobs.unwrap_or(0)))
+    let held = step.held_bytes.filter(|n| *n > 0);
+    Some(Measured {
+        own,
+        at,
+        peak: held.unwrap_or(peak),
+        held: held.is_some(),
+        jobs: step.jobs.unwrap_or(0),
+    })
 }
 
 impl Peaks {
@@ -84,15 +96,9 @@ impl Peaks {
                 let Ok(step) = serde_json::from_value::<StepSummary>(row.clone()) else {
                     continue;
                 };
-                if let Some((peak, jobs)) = measured(&step) {
-                    let own = step.peak_at_us.is_some();
-                    let at = step.peak_at_us.unwrap_or(ended);
-                    let run = Measured {
-                        own,
-                        at,
-                        peak,
-                        jobs,
-                    };
+                let own = step.peak_at_us.is_some();
+                let at = step.peak_at_us.unwrap_or(ended);
+                if let Some(run) = measured(&step, own, at) {
                     self.add(&scope, &step.name, id, run);
                 }
             }
@@ -114,8 +120,10 @@ impl Peaks {
         let recent = steps.entry(step.into()).or_default();
         let known = recent.entry(id.into()).or_insert(run);
         (known.own, known.at) = (known.own, known.at).max((run.own, run.at));
-        // The jobs are those of the higher peak.
-        (known.peak, known.jobs) = (known.peak, known.jobs).max((run.peak, run.jobs));
+        // A peak without the page cache replaces one with it, which the run's record has.
+        // The jobs are those of the peak that is kept.
+        let size = |r: Measured| (r.held, r.peak, r.jobs);
+        (known.held, known.peak, known.jobs) = size(*known).max(size(run));
     }
 
     /// Keep the newest `kept` runs of each step.
@@ -198,14 +206,9 @@ impl Peaks {
 
     /// Whether the step measured a new peak. It is unshared until it is published.
     pub fn record(&mut self, scope: &str, id: &str, step: &StepSummary) -> bool {
-        let Some(((peak, jobs), at)) = measured(step).zip(step.peak_at_us) else {
+        let run = step.peak_at_us.and_then(|at| measured(step, true, at));
+        let Some(run) = run else {
             return false;
-        };
-        let run = Measured {
-            own: true,
-            at,
-            peak,
-            jobs,
         };
         self.add(scope, &step.name, id, run);
         self.trim();
@@ -464,10 +467,38 @@ mod tests {
                 own: true,
                 at: 3,
                 peak: 22,
+                held: false,
                 jobs: 0,
             };
             assert_eq!(peaks.saved["demo"]["test"]["run-1"], run);
         }
+    }
+
+    /// hgl-ai#3068: the build's record has only the peak with the page cache in it.
+    #[test]
+    fn a_peak_without_the_page_cache_outlasts_the_record_and_the_shared_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "20261201-100000-aaaaaa";
+        let mut run = build(id, "20261201T100005Z", 90);
+        run["steps"][0]["peak_at_us"] = json!(1);
+        let scope = scope(&run);
+        let mut step = StepSummary::new("test", StepStatus::Pass);
+        (step.peak_bytes, step.held_bytes) = (Some(90), Some(7));
+        step.peak_at_us = Some(1);
+        let asks = |p: &Peaks| p.highest(&scope, "test", 10);
+        let mut peaks = open(&dir);
+        assert!(peaks.record(&scope, id, &step));
+        peaks.publish().unwrap();
+        assert_eq!(asks(&peaks), Some(7));
+        // The record is read before the shared file, or after it.
+        let mut next = open(&dir);
+        next.learn(std::slice::from_ref(&run), "h");
+        assert_eq!(asks(&next), Some(7));
+        let mut first = Peaks::default();
+        first.learn(std::slice::from_ref(&run), "h");
+        assert_eq!(asks(&first), Some(90), "the record alone");
+        first.share(dir.path().join(".peaks"));
+        assert_eq!(asks(&first), Some(7));
     }
 
     /// One failed read marked the peer's file as read, and the next pass wrote over

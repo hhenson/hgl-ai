@@ -143,10 +143,14 @@ the three times in milliseconds, which are never off.
 | `step_artifacts_mib` | 256 | What the artifacts of one step may take together, and each packed program or test file alone. 0: no limit. |
 
 With a step pool a step reserves what it was measured to use (hgl-ai#4399): the highest
-`peak_bytes` of its recent runs and the margin, but no more than its limit or the pool.
+peak of its recent runs and the margin, but no more than its limit or the pool.
 The runs that count are those of the same repository, unit, step and
 purpose on this host, passed or failed. A step that was stopped does not count.
 
+- On Linux that peak is the anonymous and shared memory (tmpfs files too) of the step's
+  cgroups, read every 0.5 s (hgl-ai#3068). The page cache is not in it, as the kernel
+  takes that back. A step with fewer than four readings, one that its memory limit ended,
+  and one known only from a build's record count with `peak_bytes`, which has the cache in it.
 - Before its first measured run a step reserves its recipe's `memcap_gb`, and without
   one `step_unmeasured_gib`. If the recipe has `memory_per_job_mib`, that times the
   jobs is reserved instead.
@@ -161,7 +165,8 @@ purpose on this host, passed or failed. A step that was stopped does not count.
   next run.
 
 The build's record has both for each step, `reserved_bytes` and `peak_bytes`, and `build
-status` shows them as `reserved` and `peak`, the latter with the limit.
+status` shows them as `reserved` and `peak`, the latter with the limit. `peak_bytes` is the
+kernel's peak with the page cache in it, so it can be far above what the next run reserves.
 
 `step_artifacts_mib` is no admission rule. It also holds on a lane without a
 step pool, and for each step that ends after a change. A step passes only with
