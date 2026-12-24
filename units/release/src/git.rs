@@ -9,7 +9,7 @@
 //! one writer at a time ([`Shelf`]).
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::{Output, Stdio},
     sync::{Arc, Mutex, PoisonError},
@@ -280,7 +280,8 @@ impl Copy {
             .collect()
     }
 
-    /// The text of each `(commit, path)`. `None`: there is no such file.
+    /// The text of each `(commit, path)`. `None`: the commit has no such file. A commit that
+    /// the copy lacks, as one made anew for GitHub does, is an error: the next look brings it.
     pub async fn texts(&self, files: &[(&str, &str)]) -> Result<Vec<Option<String>>> {
         let _shared = self.lock.read().await;
         let names: Vec<String> = files
@@ -294,6 +295,18 @@ impl Copy {
         if names.is_empty() {
             return Ok(Vec::new());
         }
+        // Of a commit that is not there, `cat-file` says the same as of a file that is not.
+        let commits: BTreeSet<_> = files.iter().map(|(at, _)| *at).collect();
+        let asked: String = commits
+            .iter()
+            .map(|at| format!("{at}^{{commit}}\n"))
+            .collect();
+        let args = ["cat-file", "--batch-check=%(objectname)"];
+        let held = self.checked(&args, None, Some(asked.as_bytes())).await?;
+        ensure!(
+            held.lines().eq(commits),
+            "the copy lacks a commit that is to be read"
+        );
         let asked: String = names.iter().map(|name| format!("{name}\n")).collect();
         let args = ["cat-file", "--batch=%(objecttype) %(objectsize)"];
         let out = self.raw(&args, None, Some(asked.as_bytes())).await?;

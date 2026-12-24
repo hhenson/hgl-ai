@@ -23,7 +23,7 @@ use hgl_ai_release::{
     forge::{Fleet, Settings},
     git::{Copies, Remote, Shelf},
     github::{Client, http::Http},
-    sources::{Forge, Pin},
+    sources::{Forge, Pin, Wrong},
     sync::Syncer,
 };
 use serde_json::{Value, json};
@@ -434,6 +434,15 @@ async fn real_git_brings_github_up_by_one_commit_and_pushes_nothing_over() {
     let said = sides.sync().await;
     assert!(said.starts_with("not synced"), "{said}");
     assert_eq!(sides.main(), second);
+    // Who read the forge before that is not told that the commit has no such file, which
+    // would stop a run for good: it is an error to try again, after the next look.
+    let file = [(&*main, "FILE")];
+    let gone = sides.fleet.texts("hgraph", &file).await.unwrap_err();
+    assert!(!gone.is::<Wrong>(), "{gone}");
+    assert!(gone.to_string().contains("lacks a commit"), "{gone}");
+    sides.fleet.look("hgraph").await.unwrap();
+    let text = sides.fleet.texts("hgraph", &file).await.unwrap();
+    assert_eq!(text, [Some("2\n".into())]);
     let said = sides.sync().await;
     assert!(said.starts_with("in sync with"), "{said}");
     assert_eq!(parents("main"), format!("{second} {main}"));
