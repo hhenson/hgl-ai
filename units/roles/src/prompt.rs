@@ -937,6 +937,10 @@ mod tests {
         assert!(at("hgl-ai test log") < at("The only helper commands are the ones above"));
         assert!(at("hgl-ai issue new") < at("The only helper commands are the ones above"));
         assert!(!with.contains("neither does any write to the forge"));
+        // The help needs no hub, so it works without a relay too.
+        for command in ["hgl-ai build --help", "hgl-ai test --help"] {
+            assert!(with.contains(command) && without.contains(command));
+        }
     }
 
     #[test]
