@@ -208,7 +208,8 @@ struct Held {
     trigger: u64,
     /// The event at which the coordinator found this hold, whatever questions
     /// have joined it. It names the hold. An edit of the text that names a
-    /// question begins a new one, since the edits before it can have ended it.
+    /// question begins a new one, since the edits before it can have ended it. So
+    /// do questions of which none was listed before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     since: Option<u64>,
     /// The edit of the issue's text, if it names one of the questions.
@@ -239,7 +240,10 @@ pub(crate) async fn set(
         let (before, revision) = List::read(hub).await?;
         let mut list = before.clone();
         let known = list.held.iter().find(|h| h.task == *task);
-        let known = known.filter(|h| h.edit == edit);
+        let known = known.filter(|h| {
+            let stays = |k: &Question| questions.iter().any(|q| q.id == k.id);
+            h.edit == edit && h.questions.iter().any(stays)
+        });
         let since = known.and_then(|h| h.since).or(Some(trigger));
         list.held.retain(|h| h.task != *task);
         if !questions.is_empty() {
