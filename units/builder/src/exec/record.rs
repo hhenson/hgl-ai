@@ -487,19 +487,27 @@ impl Dead {
     /// cap gives its result only after a complete look that found none of them. On Linux
     /// its last look can be cut short, so the kernel must show too that the slice, in
     /// which cap ran it, is empty: `cgroups` is where to look. That cap itself is gone, or
-    /// that no process carries the nonce, proves nothing. A gate that closed never became
-    /// cap, so nothing ran.
+    /// that no process carries the nonce, proves nothing. A gate that closed, or that was
+    /// ended while it waited, never became cap, so nothing ran.
     pub(crate) fn finished(&self, cgroups: Option<&Path>) -> io::Result<bool> {
-        use std::io::Seek as _;
-        let mut report = match std::fs::File::open(file(&self.dir, &self.nonce, "out")) {
+        use super::launch::{Gate, cap_result, past_gate};
+        // Looked at first: after that nothing can open the gate.
+        let gone = matches!(
+            &self.record,
+            Some(Record {
+                container: Container::Session { sid: Some(sid), leader: Some(leader) },
+                ..
+            }) if crate::container::leader_gone(*sid, *leader)
+        );
+        let report = match std::fs::File::open(file(&self.dir, &self.nonce, "out")) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
             report => report?,
         };
-        if super::launch::gate_closed(&report)? {
-            return Ok(true);
-        }
-        report.rewind()?;
-        let report = super::launch::cap_result(report);
+        let report = match past_gate(report)? {
+            (Gate::Closed, _) => return Ok(true),
+            (Gate::Waiting, _) => return Ok(gone),
+            (Gate::Open, report) => cap_result(report),
+        };
         let slice = self.record.as_ref().and_then(|r| r.slice.as_deref());
         match (report, cgroups, slice) {
             (None, ..) => Ok(false),

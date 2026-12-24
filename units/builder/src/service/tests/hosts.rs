@@ -703,10 +703,7 @@ async fn a_release_goes_behind_only_a_peer_with_all_its_inputs() {
     b["unit"] = "release".into();
     b["purpose"] = "release".into();
     let version = "b".repeat(40);
-    let exact = pair.lane.cfg.root.join("placement").join("a".repeat(40));
-    fs::create_dir(&exact).unwrap();
     let packages = json!({"linux-x86_64":{"demo":version}});
-    fs::write(exact.join("packages.json"), packages.to_string()).unwrap();
     let mut input = record(FIRST, "pass");
     input["purpose"] = "artifact".into();
     input["version"] = version.into();
@@ -715,6 +712,13 @@ async fn a_release_goes_behind_only_a_peer_with_all_its_inputs() {
     alive::give(linux.h.as_ref(), LINUX, 0, holds, true, true)
         .await
         .unwrap();
+    // While the inputs are not known, the claim stays: host-a may be the only one with them.
+    let claimed = pair.recheck_claim(h, &b, Some(LINUX)).await.unwrap();
+    assert!(matches!(&claimed, routing::Placement::Run(host)
+            | routing::Placement::AwaitingPackages(host) if host == LINUX));
+    let exact = pair.lane.cfg.root.join("placement").join("a".repeat(40));
+    fs::create_dir(&exact).unwrap();
+    fs::write(exact.join("packages.json"), packages.to_string()).unwrap();
     for (id, host, worker) in [(FIRST, LINUX, &linux.worker), (THIRD, MAC, &pair)] {
         input["id"] = id.into();
         input["host"] = host.into();

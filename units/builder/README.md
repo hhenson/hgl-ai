@@ -102,9 +102,11 @@ builder start (`app-hgl_ai_builder_<records>_<start>.slice`, or inside the slice
 builder itself is in, `HGL_AI_SLICE`) is empty: cap
 puts its scope there, and so does each cap that the command starts. A cap
 that was killed, or on Linux one that ran without a systemd scope, gives no
-proof. That holds too for a cap that ends without its result while its
-builder runs, except where its status says that nothing ran (2, 125, 126,
-127): the builder keeps the record and the checkout (#3219). A status 1 is
+proof. That holds too for a cap that ends without its result, or by any
+signal, while its builder runs (#3219), except where its status says that
+nothing ran (2, 125, 126, 127). Before cap starts, the gate in its place
+notes in the same file that it waits, and then that it opens: one that ended
+while it waited ran nothing. A status 1 is
 kept, as cap also gives it for processes that outlive their KILL. `build shell`
 takes no checkout where a command of the builder may still write.
 While such a command keeps a builder from making a new checkout, its sign of

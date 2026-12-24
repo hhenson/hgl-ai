@@ -198,6 +198,15 @@ pub(crate) fn await_leader(session: &Session, end: Instant) {
     }
 }
 
+/// Whether the process `sid` that had the start token `leader` has certainly exited. That
+/// it cannot be looked at does not show it.
+pub(crate) fn leader_gone(sid: u32, leader: u64) -> bool {
+    match Process::open(sid).and_then(|p| p.start_token()) {
+        Ok(token) => token != leader || procs::get(sid).is_some_and(|p| p.zombie),
+        Err(error) => procs::is_gone(&error),
+    }
+}
+
 /// A zombie has exited: nobody has reaped it yet.
 fn leads(session: &Session) -> bool {
     session.sid > 1 && session.leader_lives() && procs::get(session.sid).is_some_and(|p| !p.zombie)

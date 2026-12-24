@@ -329,19 +329,11 @@ impl Launcher {
         r.changes.send_replace(());
         // Nothing gets a signal for a record of an earlier start of the host.
         let running: Vec<_> = found.iter().filter(|dead| !dead.past()).collect();
-        let sessions: Vec<_> = running.iter().map(|dead| dead.session()).collect();
-        // A gate whose owner is gone closes by itself, and says so. A TERM that comes first
-        // would leave no word that nothing ran.
-        let closed = Instant::now() + grace;
-        for session in sessions.iter().flatten() {
-            while at_gate(session) && Instant::now() < closed {
-                std::thread::sleep(crate::POLL);
-            }
-        }
         // Each cap gets its TERM first, so that they end their commands side by side. Each
         // one's grace counts from its own TERM.
         let mut stopping = Vec::new();
-        for session in sessions {
+        for dead in &running {
+            let session = dead.session();
             let end = session
                 .as_ref()
                 .is_some_and(container::stop_leader)
@@ -529,7 +521,7 @@ impl Recorder {
         if gone {
             self.remove(dead)?;
         } else {
-            tracing::warn!(record = %dead.path().display(), "a former builder's command may still run");
+            tracing::warn!(record = %dead.path().display(), "a command whose cap is gone may still run");
         }
         Ok(gone)
     }
@@ -560,17 +552,20 @@ impl Recorder {
         }
     }
 
-    /// The cap of `held` is gone. Unless its command has `ended` too, the record is kept
-    /// with those of former holders: it fences its roots, now and after a restart.
+    /// The cap of `held` is gone. Unless its command has `ended` too, the record is one of
+    /// a former holder: without the proof that those need, it fences its roots, now and
+    /// after a restart.
     fn release(&self, held: Held, ended: bool) {
         if ended {
             let _ = held.remove();
             return;
         }
-        let dead = held.into_dead();
-        tracing::warn!(record = %dead.path().display(), "cap was cut off, and its command may still run");
-        self.kept().push(Arc::new(dead));
+        let dead = Arc::new(held.into_dead());
+        self.kept().push(dead.clone());
         self.changes.send_replace(());
+        if let Err(error) = self.settled(&dead) {
+            tracing::warn!(%error, "cannot remove the record of an ended command");
+        }
     }
 
     /// It stays kept if its files cannot be removed.
@@ -991,6 +986,7 @@ impl Launch {
                 Some((held, _)) => held.cap_report()?,
                 None => tempfile::tempfile()?,
             };
+            report.write_all(WAITING)?;
             gated.stderr(report.try_clone()?);
             let Some(((mut child, pid), _hook)) = cancel.launch(|| {
                 let child = gated.spawn()?;
@@ -1036,7 +1032,10 @@ impl Launch {
             *pid.lock().unwrap() = None;
             let swept = self.sweep(exited.is_ok().then_some(&child));
             let status = reap(&child);
-            let line = report.rewind().and_then(|()| cap_output(report, stderr));
+            let line = report
+                .rewind()
+                .and_then(|()| past_gate(report))
+                .and_then(|(_, report)| cap_output(report, stderr));
             if let Some((held, recorder)) = swept {
                 let ended = status
                     .as_ref()
@@ -1355,18 +1354,16 @@ fn apply_reply(r: &mut StepRun, status: i32, reply: CapReply) -> io::Result<()> 
 }
 
 /// Whether the end of cap and what it said show that its command has ended or never ran.
-/// The command is in a session of its own, where it can outlive cap.
+/// The command is in a session of its own, where it can outlive cap. After a signal, TERM
+/// too, only [`Dead::finished`] can tell.
 fn command_ended(status: std::process::ExitStatus, reply: &io::Result<CapReply>) -> bool {
-    use std::os::unix::process::ExitStatusExt as _;
-    match reply {
+    match (status.code(), reply) {
         // cap gives it last, once it has cleaned up.
-        Ok(CapReply::Result(_)) => true,
+        (Some(_), Ok(CapReply::Result(_))) => true,
         // Bad arguments, no room on the host, or a command that could not be started. A 1
         // is for all else, also for processes that are still there after their KILL.
-        Ok(CapReply::Error(_)) => matches!(status.code(), Some(2 | 125 | 126 | 127)),
-        // cap takes a TERM from before it starts the command until this has ended. Any
-        // other signal ends cap alone.
-        Err(_) => status.signal() == Some(libc::SIGTERM),
+        (Some(2 | 125 | 126 | 127), Ok(CapReply::Error(_))) => true,
+        _ => false,
     }
 }
 
@@ -1451,34 +1448,41 @@ fn leader_token(pid: u32) -> io::Result<u64> {
 }
 
 /// What a session's leader runs first: it waits for its owner's word on stdin, then
-/// becomes the command; on end of file (the owner gone) it runs nothing, and says so
-/// where cap would have reported ([`gate_closed`]).
-const GATE: &str = r#"IFS= read -r go && [ "$go" = go ] || { echo 'hgl-ai-gate: closed' >&2; exit 125; }; exec "$@" </dev/null"#;
+/// becomes the command; on end of file (the owner gone) it runs nothing. It says which
+/// where cap reports ([`past_gate`]), and runs nothing if it cannot.
+const GATE: &str = r#"IFS= read -r go && [ "$go" = go ] || { echo 'hgl-ai-gate: closed' >&2; exit 125; }; echo 'hgl-ai-gate: open' >&2 && exec "$@" </dev/null"#;
 
-/// The name of the gate's shell, by which it is told from the cap that it becomes.
-const GATE_NAME: &str = "hgl-ai-gate";
+/// What the owner writes at the start of the report before it starts the gate. A gate that
+/// is gone and has added nothing never became cap, however it ended.
+const WAITING: &[u8] = b"hgl-ai-gate: waiting\n";
+const CLOSED: &[u8] = b"hgl-ai-gate: closed\n";
+const OPEN: &[u8] = b"hgl-ai-gate: open\n";
 
-/// Whether the session's leader is still the gate.
-fn at_gate(session: &container::Session) -> bool {
-    crate::procs::Process::open(session.sid).is_ok_and(|leader| {
-        leader
-            .start_token()
-            .is_ok_and(|token| session.leader == Some(token))
-            && leader
-                .identity()
-                .is_ok_and(|id| id.args.get(3).is_some_and(|name| name == GATE_NAME))
-    })
+/// What a report says of the gate.
+pub(super) enum Gate {
+    /// It has not had its owner's word, or not acted on it yet.
+    Waiting,
+    /// It ended, and never became cap.
+    Closed,
+    /// It became cap, or the report does not say.
+    Open,
 }
 
-/// Whether the report is that of a gate that never became cap.
-pub(super) fn gate_closed(report: impl io::Read) -> io::Result<bool> {
-    const CLOSED: &[u8] = b"hgl-ai-gate: closed\n";
+/// What `report` says of the gate, and the rest, which is cap's.
+pub(super) fn past_gate(mut report: impl io::Read) -> io::Result<(Gate, impl io::Read)> {
     use io::Read as _;
-    let mut said = Vec::new();
-    report
-        .take(CLOSED.len() as u64 + 1)
-        .read_to_end(&mut said)?;
-    Ok(said == CLOSED)
+    let mut start = Vec::new();
+    let most = WAITING.len() + CLOSED.len() + 1;
+    (&mut report).take(most as u64).read_to_end(&mut start)?;
+    let noted = start.strip_prefix(WAITING);
+    let gate = match noted {
+        Some([]) => Gate::Waiting,
+        _ if noted.unwrap_or(&start) == CLOSED => Gate::Closed,
+        _ => Gate::Open,
+    };
+    let rest = noted.and_then(|said| said.strip_prefix(OPEN));
+    let rest = rest.unwrap_or(&start).to_vec();
+    Ok((gate, io::Cursor::new(rest).chain(report)))
 }
 
 /// `cmd` behind [`GATE`]: the same program, arguments, environment and directory.
@@ -1486,7 +1490,7 @@ fn gate(cmd: &Command) -> Command {
     let mut g = Command::new("/bin/sh");
     g.arg("-c")
         .arg(GATE)
-        .arg(GATE_NAME)
+        .arg("hgl-ai-gate")
         .arg(cmd.get_program())
         .args(cmd.get_args());
     for (k, v) in cmd.get_envs() {
@@ -2282,6 +2286,12 @@ mod tests {
             ("hgl-ai-gate: closed\n", true),
             ("hgl-ai-gate: closed", false),
             ("hgl-ai-gate: closed\nmore\n", false),
+            ("hgl-ai-gate: waiting\nhgl-ai-gate: closed\n", true),
+            // It was ended before it had a word to act on.
+            ("hgl-ai-gate: waiting\n", true),
+            ("hgl-ai-gate: waiting\nhgl-ai-gate: open\n", false),
+            // An older builder did not say that its gate waits.
+            ("", false),
         ] {
             for kind in 0..2 {
                 let dir = tempfile::tempdir().unwrap();
@@ -2303,41 +2313,79 @@ mod tests {
         echo.arg("ran");
         let out = gate(&echo).stdin(Stdio::null()).output().unwrap();
         assert_eq!((out.status.code(), &*out.stdout), (Some(125), &b""[..]));
-        assert!(gate_closed(&*out.stderr).unwrap(), "{out:?}");
+        let (gate, _) = past_gate(&*out.stderr).unwrap();
+        assert!(matches!(gate, Gate::Closed), "{out:?}");
     }
 
-    /// hgl-ai#3219: the gate has not run since its owner died, and a TERM that came before
-    /// its word would end it without one.
+    #[test]
+    fn what_cap_says_begins_after_the_words_of_its_gate() {
+        let open = "hgl-ai-gate: waiting\nhgl-ai-gate: open\n";
+        for before in [open, ""] {
+            let said = format!("{before}{RESULT}");
+            let (gate, mut report) = past_gate(said.as_bytes()).unwrap();
+            let mut rest = String::new();
+            io::Read::read_to_string(&mut report, &mut rest).unwrap();
+            assert!(matches!(gate, Gate::Open) && rest == RESULT, "{rest}");
+        }
+    }
+
+    /// hgl-ai#3219: the gate still waits when the takeover ends it, so it cannot say that it
+    /// closed.
     #[cfg(all(feature = "integration", target_os = "linux"))]
     #[test]
-    fn a_takeover_waits_for_the_word_of_a_gate() {
+    fn a_gate_that_a_takeover_ends_frees_the_checkout() {
+        use std::os::unix::process::ExitStatusExt as _;
         let dir = tempfile::tempdir().unwrap();
         let nonce = new_nonce().unwrap();
-        let records = dir.path().join("records");
-        std::fs::create_dir(&records).unwrap();
-        let report = std::fs::File::create(records.join(format!("{nonce}.out"))).unwrap();
+        let out = dir.path().join(format!("records/{nonce}.out"));
+        std::fs::create_dir(out.parent().unwrap()).unwrap();
+        std::fs::write(&out, WAITING).unwrap();
+        let report = std::fs::File::options().append(true).open(&out).unwrap();
         let mut gated = gate(&Command::new("/usr/bin/true"));
         gated.stdin(Stdio::piped()).stderr(report);
+        // It holds the gate's stdin open.
         let mut child = in_own_session(&mut gated).spawn().unwrap();
-        let sid = child.id();
-        let send = |signal| {
-            // SAFETY: the child is not reaped yet, so the id is its own.
-            assert_eq!(unsafe { libc::kill(sid as i32, signal) }, 0);
-        };
-        send(libc::SIGSTOP);
-        let token = leader_token(sid).unwrap();
-        let record = left(dir.path(), &nonce, sid, Some(token));
+        let token = leader_token(child.id()).unwrap();
+        let record = left(dir.path(), &nonce, child.id(), Some(token));
+        // While the gate lives it can still open.
+        let dead = Records::new(dir.path().join("records")).dead().unwrap();
+        assert!(!dead[0].finished(None).unwrap());
+        drop(dead);
         let [launcher, _] = launchers(dir.path());
-        let stdin = child.stdin.take();
-        std::thread::scope(|scope| {
-            let takeover = scope.spawn(|| launcher.take_over().unwrap());
-            drop(stdin);
-            send(libc::SIGCONT);
-            takeover.join().unwrap();
-        });
-        assert_eq!(child.wait().unwrap().code(), Some(125));
-        launcher.settle(None).unwrap();
-        assert!(!record.exists());
+        launcher.take_over().unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
+        assert!(!launcher.unsettled() && !record.exists());
+    }
+
+    /// hgl-ai#3219: cap was killed after its result, and the kernel still shows a process.
+    #[test]
+    fn a_signalled_cap_with_a_result_needs_an_empty_slice() {
+        for (processes, freed) in [("1", false), ("0", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let [launcher, _] = launchers(dir.path());
+            populated(dir.path(), processes);
+            let recorder = launcher.recorder.as_ref().unwrap();
+            let nonce = new_nonce().unwrap();
+            let record = Record {
+                nonce: nonce.clone(),
+                what: "step".into(),
+                owner: std::process::id(),
+                container: Container::Session {
+                    sid: Some(std::process::id()),
+                    leader: Some(1),
+                },
+                roots: vec![dir.path().join("place").display().to_string()],
+                boot: crate::procs::boot_id(),
+                slice: Some(SLICE.into()),
+            };
+            let held = recorder.records.create(record).unwrap();
+            let out = dir.path().join(format!("records/{nonce}.out"));
+            std::fs::write(out, RESULT).unwrap();
+            recorder.release(held, false);
+            assert_eq!(!launcher.unsettled(), freed);
+            populated(dir.path(), "0");
+            launcher.settle(None).unwrap();
+        }
     }
 
     /// hgl-ai#3219: also a cap that ends by itself can leave its command.
@@ -2355,8 +2403,11 @@ mod tests {
             (exit(125), "hgl-ai cap: the command did not run\n", true),
             (exit(126), "hgl-ai cap: permission denied\n", true),
             (exit(127), "hgl-ai cap: command not found\n", true),
-            (libc::SIGTERM, "", true),
+            // Its handlers can be gone before it says that a process is left.
+            (libc::SIGTERM, "", false),
             (libc::SIGTERM, still, false),
+            // The slice must be looked at too.
+            (libc::SIGKILL, RESULT, false),
             (libc::SIGKILL, "", false),
         ] {
             let reply = cap_output(said.as_bytes(), Box::new(io::sink()));

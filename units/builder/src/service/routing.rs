@@ -384,7 +384,12 @@ impl Worker {
             if b["unit"] == "release" || b["purpose"] == "artifact" && pin.is_none() {
                 missing = !self.prefer_packages(b, &mut rows, &saved, &packages)?;
             }
-            if b["unit"] == "release" && !missing {
+            // Without the index nobody knows which of them have the inputs.
+            let known = |r: &BuilderRecord| {
+                let arch = r.arch.as_deref().unwrap_or_default();
+                packages[format!("{}-{arch}", r.platform.as_str())].is_object()
+            };
+            if b["unit"] == "release" && !missing && rows.iter().all(known) {
                 prefer_able(&mut rows, &refusing);
             }
             // Keep a still-eligible owner with the best package affinity.
