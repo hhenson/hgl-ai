@@ -216,7 +216,7 @@ fi
         }
     }));
     let job = lane::Prepared {
-        exec: Local { launcher, input_root: dir.clone(), inputs: Default::default(), sdk: Default::default(), states: Default::default() },
+        exec: Local { launcher, input_root: dir.clone(), inputs: Default::default(), sdk: Default::default(), rustup_home: None, states: Default::default() },
         ws,
         recipe: crate::Recipe::parse("repo='demo'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='junit'\nartifacts=['*.xml']").unwrap(),
         opts: driver::Options { release: true, log_dir: dir.clone(), times: 1, ..Default::default() },

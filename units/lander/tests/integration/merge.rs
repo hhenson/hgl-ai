@@ -1,5 +1,5 @@
 //! The operator's `merge`: one head lands whatever it lacks (#4306).
-use super::renew::{aside, attempt_of, record, refusal, renew, second_change};
+use super::renew::{aside, ask_35, attempt_of, record, refusal, renew, second_change};
 use super::repository::{change, set_up};
 use super::*;
 
@@ -188,8 +188,12 @@ async fn an_override_cut_short_at_any_write_lands_once() -> Result<()> {
     Ok(())
 }
 
-/// Counts the workspaces that it gives.
-struct Counting(Box<dyn Site>, Arc<Mutex<u32>>);
+/// Counts the workspaces that it gives. `cut`: a Git command was killed in each.
+struct Counting {
+    site: Box<dyn Site>,
+    made: Arc<Mutex<u32>>,
+    cut: bool,
+}
 
 #[async_trait]
 impl Site for Counting {
@@ -199,18 +203,40 @@ impl Site for Counting {
         s: &Settings,
         held: Option<&Remotes>,
     ) -> Result<Option<Remotes>> {
-        let new = self.0.remotes(repo, s, held).await?;
-        *self.1.lock().unwrap() += u32::from(new.is_some());
+        let new = self.site.remotes(repo, s, held).await?;
+        *self.made.lock().unwrap() += u32::from(new.is_some());
+        if let Some(new) = new.as_ref().filter(|_| self.cut) {
+            let args = ["-c", "alias.die=!kill -KILL $PPID", "die"];
+            let out = new.ws.run_raw(&args, None, None).await?;
+            anyhow::ensure!(out.status.code().is_none(), "git was not killed");
+        }
         Ok(new)
     }
 }
 
-/// The landing is not stated, and then the forge has another identity for a while.
 #[tokio::test]
 async fn the_repeats_of_an_unsettled_override_share_one_workspace() -> Result<()> {
+    assert_eq!(workspaces_of_four_tries(false).await?, 1);
+    Ok(())
+}
+
+/// The killed command can have left a lock.
+#[tokio::test]
+async fn a_workspace_where_git_was_killed_serves_no_other_repeat() -> Result<()> {
+    assert_eq!(workspaces_of_four_tries(true).await?, 4);
+    Ok(())
+}
+
+/// The landing is not stated, and then the forge has another identity for a while. The
+/// fourth try settles it.
+async fn workspaces_of_four_tries(cut: bool) -> Result<u32> {
     let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
     let made = Arc::new(Mutex::new(0));
-    let site = Box::new(Counting(fleet.site(), made.clone()));
+    let site = Box::new(Counting {
+        site: fleet.site(),
+        made: made.clone(),
+        cut,
+    });
     let (lander, mut running) = fleet.start(site).await?;
     hub.cut(LANDED, 0);
     let act = async {
@@ -236,7 +262,36 @@ async fn the_repeats_of_an_unsettled_override_share_one_workspace() -> Result<()
     let reply = serving(&lander, act).await?;
     assert_eq!(reply.state, Said::Done, "{reply:?}");
     assert_eq!(stated(&hub, LANDED).len(), 1);
-    assert_eq!(*made.lock().unwrap(), 1);
+    running.stop().await?;
+    let made = *made.lock().unwrap();
+    Ok(made)
+}
+
+/// The landing loop has a mark for its next attempt, and an ask that waits.
+#[tokio::test]
+async fn an_override_that_pushes_nothing_leaves_the_mark_of_the_loop() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let (head, _) = second_change(&fleet).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let judged = |hub: &MemoryHub, pr: u64| stated(hub, STATUS).iter().any(|m| m.body["pr"] == pr);
+    let act = async {
+        hub.until(|hub| judged(hub, 34)).await;
+        let mark = fleet.on(MARK).await?;
+        let moved = over_of("moved", 34, &head);
+        let why = refusal(fleet.ask("operator", moved).await?);
+        assert!(why.contains("the pull request head moved to"), "{why}");
+        // A round after it, past the place where a mark is taken.
+        ask_35(&fleet, &head).await?;
+        hub.until(|hub| judged(hub, 35)).await;
+        assert_eq!(fleet.on(MARK).await?, mark);
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
     running.stop().await?;
     Ok(())
 }

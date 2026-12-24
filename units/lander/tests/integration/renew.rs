@@ -154,7 +154,7 @@ pub(super) async fn second_change(fleet: &Fleet) -> Result<(String, Vec<Message>
     Ok((head, facts))
 }
 
-async fn ask_35(fleet: &Fleet, head: &str) -> Result<()> {
+pub(super) async fn ask_35(fleet: &Fleet, head: &str) -> Result<()> {
     let mut ask = fleet.landing_of("land-35", 35, head);
     ask.about.as_mut().unwrap().issue = Some(13);
     let reply = fleet.ask("coordinator", ask).await?;

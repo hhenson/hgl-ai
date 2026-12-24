@@ -299,7 +299,10 @@ end of their output, `failed_lines` (1 to 1000, default 40) how many lines each,
 64 KiB. The builder has its own
 `step_artifacts_mib` for what a build step leaves, so a build can be larger
 than a tester takes. The refusal then names the file, its size and this limit.
-The running service reads these nine, and `peers`, again before each use, so a
+`step_env` (default `["RUSTUP_HOME"]`) names the variables that a step takes over from the
+tester's own environment, and `rustup_home` (an absolute path, default none) is the
+`RUSTUP_HOME` of a step where the tester has none set.
+The running service reads these eleven, and `peers`, again before each use, so a
 change needs no restart. A run keeps the `step_artifacts_mib` and the `failed_`
 figures that it started with. A value out of range, or a file that does not load, keeps the last
 good ones.
@@ -310,6 +313,19 @@ of range stops the start. The tester logs the value at its start if
 `resources.concurrency` is set, and a restart applies a change. On macOS a
 step gets its session's fixed share of the cores, or its recipe's `min_jobs`
 where that is more. `HGL_AI_CAP` selects the cap program.
+Each attempt of a step gets a new, empty `HOME` of its own, below the run's directory and
+removed when the step ends (hgl-ai#4342). It is never the home of the tester's account,
+and a recipe cannot set it. Of the tester's environment a step gets `PATH` and what
+`step_env` names, no more. `HOME`, `TMPDIR` and the four `XDG_*_HOME` variables are
+refused there. Leave `CARGO_HOME` out: it can hold a registry sign-in. If `RUSTUP_HOME`
+has a `toolchains` directory, a step may read it, and not write it. Without that variable
+rustup's `cargo` looks in the new `HOME` and finds no toolchain, so a host whose tester
+does not have it set needs `rustup_home`. The service that `hgl-ai install pair` writes
+does not set it. The check `steps' rustup home` of `health` warns if a step gets none, or
+one without toolchains, and the log says the same at the start.
+No step has the host's Cargo home either, so a packed test brings its own crates and
+index. The builder's `a_real_cargo_fetch_repairs_corrupt_locked_archive` still reads the
+host's. It is to change in hgl-ai#4317, as a change here may not touch that unit (`one-area`).
 A step has no named Unix socket on Linux. One with `sockets = true` in
 `tests.toml` gets them below its own `TMPDIR` and nowhere else: the tester
 passes that directory to cap as `--sockets` (hgl-ai#3463). It is for Linux;

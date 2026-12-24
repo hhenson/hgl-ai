@@ -66,10 +66,12 @@ fn answer(ended: &Ended) -> Result<Changed> {
     })
 }
 
-/// Keep the workspace for the next repeat, where the push is not settled.
+/// Keep the workspace for the next repeat, where the push is not settled. One with a
+/// command that was cut short can hold a lock, so the next repeat has a new one.
 fn keep(held: &mut Held, lane: Lane, settled: &Option<Changed>) {
     if settled.is_none()
         && let Some(remotes) = lane.remotes
+        && !remotes.ws.was_cut()
     {
         held.insert(lane.repo, remotes);
     }
