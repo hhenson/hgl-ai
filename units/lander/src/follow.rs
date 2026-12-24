@@ -5,7 +5,7 @@
 use crate::{
     git::{GitWorkspace, full_head},
     journal::{GateUnit, landed_id},
-    landing::{MAIN, Remotes, made_here},
+    landing::{MAIN, Remotes},
     plan, queue, required, schema,
 };
 use anyhow::{Context, Result, ensure};
@@ -50,15 +50,6 @@ impl By {
     }
 }
 
-/// What a look leaves to its caller.
-#[derive(Debug, Default)]
-pub(crate) struct Looked {
-    /// There are events that it has not read.
-    pub more: bool,
-    /// It recorded a merge that is no longer the newest `main`.
-    pub late: bool,
-}
-
 /// The answer to a land ask and to an override.
 pub(crate) const REFUSED: &str = "another lander lands this repository: the landing settings say \
                                   that it is followed";
@@ -95,14 +86,14 @@ pub(crate) async fn end(hub: &dyn Hub, repo: &str) -> Result<()> {
 /// Record each merge since the last look, in the order of the events. The
 /// place is saved after the event, whose id is of the merge: one that was
 /// recorded before an interruption is found under it. A look at a served
-/// repository ends after one new merge or [STEPS] events.
+/// repository ends after one new merge or [STEPS] events. `true`: there is more.
 pub(crate) async fn look(
     hub: &dyn Hub,
     remotes: &Remotes,
     file: &Value,
     repo: &str,
     by: By,
-) -> Result<Looked> {
+) -> Result<bool> {
     let evt = hub.stream_state("evt.>").await?;
     let key = by.key(repo)?;
     let (mut cursor, mut revision) = match hub.doc_get(&key).await? {
@@ -130,11 +121,11 @@ pub(crate) async fn look(
     let pulls = [PULLS.to_owned()];
     let tail = Place::new(hub::EVENTS, evt.last);
     let mut at = Place::new(hub::EVENTS, cursor.through);
-    let mut looked = Looked::default();
+    let mut more = false;
     let mut steps = 0;
     loop {
         if by == By::Owner && steps == STEPS {
-            looked.more = true;
+            more = true;
             break;
         }
         steps += 1;
@@ -144,18 +135,15 @@ pub(crate) async fn look(
         };
         match step {
             EventStep::Event(m) if is_merge(&m, repo) => {
-                let Recorded { main, new, late } =
-                    record(hub, remotes, file, &m, &cursor.mains, by).await?;
+                let (main, new) = record(hub, remotes, file, &m, &cursor.mains, by).await?;
                 cursor.mains.retain(|known| *known != main);
                 cursor.mains.push(main);
                 let old = cursor.mains.len().saturating_sub(MAINS);
                 cursor.mains.drain(..old);
                 cursor.through = place.seq;
                 revision = hub.doc_update(&key, json!(cursor), revision).await?;
-                looked.late |= late;
                 if by == By::Owner && new {
-                    looked.more = place.seq < tail.seq;
-                    return Ok(looked);
+                    return Ok(place.seq < tail.seq);
                 }
             }
             EventStep::Gap { first, last } => {
@@ -177,7 +165,7 @@ pub(crate) async fn look(
         cursor.through = at.seq;
         hub.doc_update(&key, json!(cursor), revision).await?;
     }
-    Ok(looked)
+    Ok(more)
 }
 
 /// Forge tells only of merges into `main` this way.
@@ -200,17 +188,8 @@ fn is_merge(m: &Message, repo: &str) -> bool {
     whole
 }
 
-/// One merge, after [record].
-struct Recorded {
-    /// The `main` that it left.
-    main: String,
-    /// It was not stated before.
-    new: bool,
-    /// It is stated now, and `main` has moved on since.
-    late: bool,
-}
-
 /// State one merge, unless it is stated or, on a served repository, this lander's.
+/// Returns the `main` that it left, and whether it was not stated before.
 /// `mains`: `main` after each of the merges recorded before it.
 async fn record(
     hub: &dyn Hub,
@@ -219,7 +198,7 @@ async fn record(
     m: &Message,
     mains: &[String],
     by: By,
-) -> Result<Recorded> {
+) -> Result<(String, bool)> {
     let about = m.env.about.as_ref().context("missing merge target")?;
     let repo = about.repo.as_deref().context("missing repository")?;
     let pr = about.pr.context("missing pull request")?;
@@ -228,11 +207,7 @@ async fn record(
     let (merge, main) = (sha("merge_commit")?, sha("resulting_main")?);
     let id = landed_id(repo, pr, merge);
     if stated(hub, &id, merge).await? {
-        return Ok(Recorded {
-            main: main.into(),
-            new: false,
-            late: false,
-        });
+        return Ok((main.into(), false));
     }
     let way = match by {
         By::Followed => ": serve the repository again until it is",
@@ -250,27 +225,29 @@ async fn record(
         "the merge of #{pr} is not on main: {main}"
     );
     // Its event is gone from EVT, or an operator set the attempt aside as missed.
-    if by == By::Owner && made_here(ws, merge).await? {
-        tracing::warn!(repo, pr, merge, "a merge by the lander has no landed event");
-        return Ok(Recorded {
-            main: main.into(),
-            new: true,
-            late: false,
-        });
+    if by == By::Owner && remotes.made(pr, merge).await? {
+        tracing::warn!(repo, pr, merge, "this lander's merge has no landed event");
+        return Ok((main.into(), true));
     }
-    let late = by == By::Owner && main != now;
+    // A reader takes the last landing stated for the present `main`. This one can
+    // be stated after others that came later, so it names `main` as it is now.
+    let shown: &str = match by {
+        By::Followed => main,
+        By::Owner => &now,
+    };
     let (base, previous) = before(ws, main, head, mains).await?;
     let paths = paths(ws, &base, main).await?;
-    let mut units = required::touched(ws, file, repo, main, &paths).await?;
-    if late {
-        // A reader takes the last landing stated for the newest. A unit that has
-        // changed since would go back to this version.
-        let since = plan::units(&self::paths(ws, main, &now).await?);
-        units.retain(|unit| !since.contains(&unit.unit));
+    let mut units = required::touched(ws, file, repo, shown, &paths).await?;
+    let mut later = BTreeSet::new();
+    for GateUnit { unit, .. } in &units {
+        if named_since(ws, unit, main, shown).await? {
+            later.insert(unit.clone());
+        }
     }
+    units.retain(|unit| !later.contains(&unit.unit));
     let body = |units: &[GateUnit]| {
         let mut body = json!({
-            "merge": {"merge_commit": merge, "resulting_main": main},
+            "merge": {"merge_commit": merge, "resulting_main": shown},
             "units": units,
             "mark": by.mark()
         });
@@ -305,11 +282,26 @@ async fn record(
     if hub.publish(event).await?.duplicate {
         ensure!(stated(hub, &id, merge).await?, "lost event {id}");
     }
-    Ok(Recorded {
-        main: main.into(),
-        new: true,
-        late,
-    })
+    Ok((main.into(), true))
+}
+
+/// Whether a later step of `main` names the unit in its own landing. Two landings
+/// of one version of a unit are more than deploy can tell apart. Each step is
+/// read by itself: a refresh of the kit names no unit, whatever came after it.
+async fn named_since(ws: &GitWorkspace, unit: &str, main: &str, now: &str) -> Result<bool> {
+    let (range, dir) = (format!("{main}..{now}"), format!("units/{unit}/"));
+    let args = ["rev-list", "--first-parent", &range, "--", &dir];
+    let steps = ws.run_checked(&args, None, None).await?;
+    for step in steps.lines() {
+        let parents = ws.parents_of(step).await?;
+        let Some(first) = parents.first() else {
+            continue;
+        };
+        if plan::units(&paths(ws, first, step).await?).contains(unit) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether the merge is recorded, with whatever mark: a landing of this lander

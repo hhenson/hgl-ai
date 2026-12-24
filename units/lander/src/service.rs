@@ -107,9 +107,6 @@ struct Lane {
     words: BTreeMap<String, String>,
     /// The last settings that could be read serve the repository.
     served: bool,
-    /// A merge by hand was stated after `main` had moved on. A reader can take its
-    /// `main` for the newest until a status names that one.
-    late: bool,
 }
 
 /// Line 1 until the forge has read the risk again for the attempt.
@@ -661,7 +658,6 @@ impl Lander {
             stuck: None,
             words: BTreeMap::new(),
             served: false,
-            late: false,
         };
         loop {
             news.borrow_and_update();
@@ -783,10 +779,7 @@ impl Lander {
                         tracing::warn!(repo = lane.repo, %why, "visits not known");
                     }
                     // A person can land by hand because of this very push.
-                    let late = &mut lane.late;
-                    if waits
-                        && let Err(unread) = self.by_hand(late, &lane.repo, remotes, &file).await
-                    {
+                    if waits && let Err(unread) = self.by_hand(&lane.repo, remotes, &file).await {
                         let why = redact(&format!("{unread:#}"));
                         tracing::warn!(repo = lane.repo, %why, "merges by hand not recorded");
                     }
@@ -817,19 +810,13 @@ impl Lander {
         // As soon as a head is known: evidence counts only from here on.
         let unseen = self.see(&mut lane.visits, &lane.repo, remotes).await;
         // Before any landing of this round, so that the events keep the order of `main`.
-        let late = &mut lane.late;
-        let more = match self.by_hand(late, &lane.repo, remotes, &file).await {
+        let more = match self.by_hand(&lane.repo, remotes, &file).await {
             Ok(more) => more,
             Err(e) => {
                 trouble.get_or_insert(format!("a merge by hand is not recorded: {e:#}"));
                 false
             }
         };
-        if lane.late && !more {
-            // Each open ask states its status again, which names `main`.
-            lane.told.clear();
-            lane.late = false;
-        }
         let mut gating = false;
         for (i, ask) in asks.iter().enumerate() {
             let place = (i + 1, asks.len());
@@ -850,21 +837,13 @@ impl Lander {
     /// Record what a person merged on a served repository (#4328). `true`: there is
     /// more to read. Without the settings its units are not known, so it waits. A
     /// repository that they no longer name is not served.
-    async fn by_hand(
-        &self,
-        late: &mut bool,
-        repo: &str,
-        remotes: &Remotes,
-        file: &Result<Value>,
-    ) -> Result<bool> {
+    async fn by_hand(&self, repo: &str, remotes: &Remotes, file: &Result<Value>) -> Result<bool> {
         let Ok(file) = file else { return Ok(false) };
         if !file["github"]["gate"][repo].is_object() {
             return Ok(false);
         }
         let look = follow::look(self.hub.as_ref(), remotes, file, repo, follow::By::Owner);
-        let looked = Box::pin(look).await?;
-        *late |= looked.late;
-        Ok(looked.more)
+        Box::pin(look).await
     }
 
     /// Asks that only wait can take longer than the lease, one after another.

@@ -75,35 +75,76 @@ async fn the_landers_own_landing_is_not_recorded_again() -> Result<()> {
     Ok(())
 }
 
-/// EVT no longer holds the event of the lander's own landing.
-#[tokio::test]
-async fn a_merge_that_the_lander_committed_is_not_the_owners() -> Result<()> {
-    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
-    let (ws, s) = (&fleet.rig.primary, fleet.rig.staged.clone());
+/// A merge of pull request 34 by the lander's address, on `main`.
+async fn by_a_lander(fleet: &Fleet) -> Result<String> {
+    let (ws, s) = (&fleet.rig.primary, &fleet.rig.staged);
     let who = CommitIdentity {
         name: "hgl-ai lander".into(),
         email: "lander@hgl-ai.invalid".into(),
     };
-    let own = ws
+    let merge = ws
         .commit_tree(&s.tree, &[&s.main, &s.head], "own", &who, Time::UNIX_EPOCH)
         .await?;
-    ws.run_checked(&["update-ref", MAIN, &own], None, None)
+    ws.run_checked(&["update-ref", MAIN, &merge], None, None)
         .await?;
-    told(&fleet, "pr-34", 34, &s.head, &own).await?;
-    let head = with_text(ws, &own, "docs/b", "3\n").await?;
-    let by_hand = merged(&fleet, &own, &head).await?;
-    told(&fleet, "pr-35", 35, &head, &by_hand).await?;
-    let (lander, running) = fleet.start(fleet.site()).await?;
-    until(&lander, &hub, |hub| passed(hub, &by_hand)).await;
-    assert!(passed(&hub, &own));
-    assert_eq!(recorded(&hub), [35]);
-    running.stop().await?;
+    told(fleet, "pr-34", 34, &s.head, &merge).await?;
+    Ok(merge)
+}
+
+/// EVT no longer holds the event of the lander's own landing. The mark that states
+/// its attempt tells it from a merge of v2's lander, which has the same address.
+#[tokio::test]
+async fn a_landers_merge_without_its_event_is_told_apart_by_the_mark() -> Result<()> {
+    for marked in [true, false] {
+        let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+        let (ws, r) = (&fleet.rig.primary, &fleet.rig);
+        if marked {
+            let land = Land {
+                pr: 34,
+                base: r.staged.main.clone(),
+                head: r.staged.head.clone(),
+                visit: visit_of(&r.visit, 34),
+                by: By::Rules,
+                evidence: Evidence {
+                    issues: vec![],
+                    facts: "f".repeat(64),
+                    hub: vec![Bound {
+                        stream: "EVT".into(),
+                        subject: "evt.forge.pr".into(),
+                        after: 1,
+                        created: Time::UNIX_EPOCH,
+                    }],
+                    settings: "0".repeat(64),
+                },
+            };
+            let attempt = Attempt::new(&r.receiver, &hgl_ai_kit::hub::new_id(), Some(land));
+            let mark = r.remote.mark(&r.mark, &attempt).await?;
+            let args = ["cat-file", "commit", &mark];
+            let text = r.remote.ws.run_checked(&args, None, None).await?;
+            let args = ["hash-object", "-t", "commit", "-w", "--stdin"];
+            ws.run_checked(&["mktree"], None, Some(b"")).await?;
+            ws.run_checked(&args, None, Some(text.as_bytes())).await?;
+            ws.run_checked(&["update-ref", MARK, &mark], None, None)
+                .await?;
+        }
+        let own = by_a_lander(&fleet).await?;
+        let head = with_text(ws, &own, "docs/b", "3\n").await?;
+        let by_hand = merged(&fleet, &own, &head).await?;
+        told(&fleet, "pr-35", 35, &head, &by_hand).await?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        until(&lander, &hub, |hub| passed(hub, &by_hand)).await;
+        assert!(passed(&hub, &own));
+        let expected: &[u64] = if marked { &[35] } else { &[34, 35] };
+        assert_eq!(recorded(&hub), expected);
+        running.stop().await?;
+    }
     Ok(())
 }
 
-/// Two merges of the same unit: the older one must not bring its version back.
+/// Two merges of the same unit, both recorded late: the later one names it, and no
+/// record names an older `main` than the present one.
 #[tokio::test]
-async fn a_merge_recorded_late_names_no_unit_that_has_changed_since() -> Result<()> {
+async fn a_merge_recorded_late_brings_back_no_older_main_or_unit() -> Result<()> {
     let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
     let (ws, base) = (&fleet.rig.primary, fleet.rig.staged.main.clone());
     let head = with_text(ws, &base, "units/demo/unit.toml", MANIFEST).await?;
@@ -116,8 +157,36 @@ async fn a_merge_recorded_late_names_no_unit_that_has_changed_since() -> Result<
     until(&lander, &hub, |hub| passed(hub, &second)).await;
     assert_eq!(recorded(&hub), [34, 35]);
     let landed = stated(&hub, LANDED);
+    let merges = [&first, &second];
+    for (event, merge) in landed.iter().zip(merges) {
+        assert_eq!(event.body["merge"]["merge_commit"], *merge);
+        assert_eq!(event.body["merge"]["resulting_main"], second);
+    }
     assert_eq!(landed[0].body["units"], json!([]));
     assert_eq!(landed[1].body["units"][0]["unit"], "demo");
+    running.stop().await?;
+    Ok(())
+}
+
+/// The refresh of the kit's dependencies changes the unit's lock, and its landing
+/// names no unit. Another change after it must not hide that.
+#[tokio::test]
+async fn a_unit_whose_lock_alone_was_refreshed_since_is_named() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    let (ws, base) = (&fleet.rig.primary, fleet.rig.staged.main.clone());
+    let head = with_text(ws, &base, "units/demo/unit.toml", MANIFEST).await?;
+    let first = merged(&fleet, &base, &head).await?;
+    let locks = with_text(ws, &first, "kit/Cargo.lock", "1\n").await?;
+    let locks = with_text(ws, &locks, "units/demo/Cargo.lock", "1\n").await?;
+    let refreshed = merged(&fleet, &first, &locks).await?;
+    let docs = with_text(ws, &refreshed, "docs/b", "3\n").await?;
+    let last = merged(&fleet, &refreshed, &docs).await?;
+    told(&fleet, "pr-34", 34, &head, &first).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    until(&lander, &hub, |hub| passed(hub, &first)).await;
+    let body = stated(&hub, LANDED).remove(0).body;
+    assert_eq!(body["units"][0]["unit"], "demo");
+    assert_eq!(body["merge"]["resulting_main"], last);
     running.stop().await?;
     Ok(())
 }

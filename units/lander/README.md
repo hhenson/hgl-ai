@@ -178,13 +178,19 @@ that is done. The first look begins at the start of EVT, so older merges are rec
 - It is done before the landings of each round. One look reads at most 1000 events and
   records one merge, and the next follows at once, so asks are judged in between.
 - The lander's own landing has its event under the same ID and gets no second one. If that
-  event is gone, the committer of the merge shows whose it is: the log names it, and nothing
-  is recorded.
-- `units` and `previous_main` are as [above](#a-followed-repository), with one difference: a
-  unit that has changed on `main` since the merge is left out. The deploy unit takes the last
-  landing that is stated for the newest, and would go back.
-- After a merge that is recorded late, each open ask states its status again, so that the
-  coordinator has the present `main`. Without an open ask it has it at the next landing.
+  event is gone, the merge is known by its committer and by the mark on the forge that states
+  its attempt: the log names it, and nothing is recorded. v2's lander has the same committer
+  and no such mark, so its merge is recorded.
+- `resulting_main` is `main` as it is when the merge is recorded, which can be later than
+  `merge_commit`: the coordinator and deploy take the last landing stated for the present one.
+- `units` and `previous_main` are as [above](#a-followed-repository), at that `main`. A unit
+  that a later step of `main` changed is left out, as the landing of that step names it. A
+  refresh of the kit's dependencies is no such step. If the later step was a push without a
+  pull request, no landing names the unit until it changes again.
+- **An issue opened again between the merge and its late record.** The record ends the task,
+  and the forge adaptor can close the issue again. The opening is older than the end, so it
+  starts no new lifetime. If work is to go on, open the issue again after the record; if it
+  is still open, close it first.
 - A merge that git does not show on `main` waits, with those after it, and the health check
   `landing` names it. It holds up no ask.
 - **The event of the merge is gone from EVT.** Have the forge adaptor read the pull request

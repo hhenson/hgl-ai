@@ -41,15 +41,6 @@ fn lander_identity() -> CommitIdentity {
         email: "lander@hgl-ai.invalid".into(),
     }
 }
-
-/// Whether the lander committed this merge. Nobody else has its address.
-pub(crate) async fn made_here(ws: &GitWorkspace, merge: &str) -> Result<bool> {
-    ensure!(full_head(merge), "invalid merge commit");
-    let args = ["show", "-s", "--format=%ce", merge];
-    let by = ws.run_checked(&args, None, None).await?;
-    Ok(by.trim() == lander_identity().email)
-}
-
 pub(crate) fn pull_ref(number: u64) -> String {
     format!("refs/pull/{number}/head")
 }
@@ -109,6 +100,31 @@ impl Remotes {
         self.ws
             .fetch_ref_history(&self.forge, MARK, "refs/hgl/mark")
             .await
+    }
+
+    /// Whether this lander made the merge. v2's lander commits by the same address,
+    /// so a mark on the forge has to state the attempt as well.
+    pub(crate) async fn made(&self, pr: u64, merge: &str) -> Result<bool> {
+        ensure!(full_head(merge), "invalid merge commit");
+        let args = ["show", "-s", "--format=%ce", merge];
+        let by = self.ws.run_checked(&args, None, None).await?;
+        if by.trim() != lander_identity().email {
+            return Ok(false);
+        }
+        let parents = self.ws.parents_of(merge).await?;
+        let [base, head] = parents.as_slice() else {
+            return Ok(false);
+        };
+        let Some(mark) = self.current_mark().await? else {
+            return Ok(false);
+        };
+        let of = format!("--grep={head}");
+        let args = ["log", "-z", "--format=%B", "--fixed-strings", &of, &mark];
+        let marks = self.ws.run_checked(&args, None, None).await?;
+        let mut lands = marks
+            .split('\0')
+            .filter_map(|text| Attempt::of_message(text).ok()?.land);
+        Ok(lands.any(|land| land.pr == pr && land.base == *base && land.head == *head))
     }
 
     /// The first Git action on startup or takeover: no older push can land
