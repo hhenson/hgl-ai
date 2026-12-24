@@ -17,6 +17,7 @@ pub mod layout;
 mod remove;
 mod restore;
 pub mod slug;
+mod submodule;
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
@@ -61,6 +62,8 @@ pub enum TreeError {
         path: PathBuf,
         source: serde_json::Error,
     },
+    #[error("submodule {path}: {why}")]
+    Submodule { path: String, why: String },
     #[error("a tree already exists at {0}")]
     Exists(PathBuf),
     #[error("commit {0} is not in the clone after fetching")]
@@ -628,6 +631,9 @@ impl Trees {
             main.as_ref(),
         ];
         if src.join(".git").exists() {
+            for next in [main.as_str(), head] {
+                self.vacate_submodules(&src, next, submodule::Fill::Copy)?;
+            }
             self.git.run(
                 &src,
                 [
@@ -673,9 +679,11 @@ impl Trees {
             if !merged.ok {
                 let unmerged = self
                     .git
-                    .run(&src, ["diff", "--name-only", "--diff-filter=U"])
+                    .run_bytes_env(&src, ["diff", "--name-only", "-z", "--diff-filter=U"], &[])
                     .unwrap_or_default();
-                conflicts = unmerged.lines().map(str::to_string).collect();
+                conflicts = nul_paths(&unmerged)
+                    .map(|path| String::from_utf8_lossy(path).into_owned())
+                    .collect();
                 if conflicts.is_empty() {
                     let why = merged
                         .stderr
@@ -1013,6 +1021,15 @@ impl Trees {
             let tips: Vec<String> = deleted.iter().map(|b| format!("refs/heads/{b}")).collect();
             if checkout && self.git.checkout_git_dir(&src)?.is_some() {
                 clear_stale_index_lock(&src);
+                self.keep_submodule_work(&src)?;
+                if self.has_modules(&src)? {
+                    // Salvage saves no ignored file, and nothing of a submodule.
+                    self.head_and_state(&src)
+                        .and_then(|head| self.check_changes(&src, &head, true))
+                        .map_err(|why| {
+                            TreeError::BranchBlocked(format!("{why}; the tree is kept"))
+                        })?;
+                }
                 let made = file.as_ref().map(|f| f.start.as_str());
                 salvage =
                     self.salvage_tree(&src, seat, task, &dir, &tips, SalvageOrigin::Legacy(made))?;
@@ -1110,16 +1127,18 @@ impl Trees {
         let checkout = self.checkout_head(src)?;
         // Read-only on the tree's own index: no optional locks, and the untracked files are
         // added to a copy of it, so a held or stale `index.lock` cannot stop the salvage.
-        let status = self.git.run(
+        let status = self.git.run_bytes_env(
             src,
             [
                 "--no-optional-locks",
                 "status",
                 "--porcelain",
+                "-z",
                 "--untracked-files=all",
             ],
+            &[],
         )?;
-        let diff = if status.trim().is_empty() {
+        let diff = if status.is_empty() {
             None
         } else {
             let base = checkout.as_deref().ok_or_else(|| {
@@ -1418,13 +1437,14 @@ impl Trees {
         name: &str,
         except: Option<&Path>,
     ) -> Result<Option<PathBuf>> {
-        let out = self.git.run(clone, ["worktree", "list", "--porcelain"])?;
+        let args = ["worktree", "list", "--porcelain", "-z"];
+        let out = self.git.run_bytes_env(clone, args, &[])?;
         let want = format!("branch refs/heads/{name}");
         let mut at: Option<PathBuf> = None;
-        for line in out.lines() {
-            if let Some(p) = line.strip_prefix("worktree ") {
-                at = Some(PathBuf::from(p));
-            } else if line == want
+        for line in nul_paths(&out) {
+            if let Some(p) = line.strip_prefix(b"worktree ") {
+                at = Some(PathBuf::from(OsStr::from_bytes(p)));
+            } else if line == want.as_bytes()
                 && let Some(p) = at.as_ref().filter(|p| p.exists())
                 && !except.is_some_and(|e| p.starts_with(e))
             {
@@ -1654,10 +1674,19 @@ impl Trees {
             ],
             &[],
         )?;
-        let dirty = nul_paths(&status)
+        let mut dirty: Vec<_> = nul_paths(&status)
             .filter_map(|e| e.get(3..))
-            .filter(|p| !p.is_empty());
-        let (files, omitted_files) = colliding(dirty, &theirs);
+            .filter(|p| !p.is_empty())
+            .collect();
+        if self.has_modules(src)? {
+            // A submodule that waits for its pin is no edit: it follows after the merge.
+            dirty.retain(|path| {
+                !theirs.iter().any(|p| collides(path, p))
+                    || !std::str::from_utf8(path)
+                        .is_ok_and(|p| self.untouched(src, p.trim_end_matches('/')))
+            });
+        }
+        let (files, omitted_files) = colliding(dirty.into_iter(), &theirs);
         if !files.is_empty() {
             return Ok(Refresh::Blocked {
                 why: format!(
@@ -1668,6 +1697,7 @@ impl Trees {
                 omitted_files,
             });
         }
+        self.vacate_submodules(src, pushed, submodule::Fill::Worker)?;
         self.git.run(
             src,
             [
@@ -1902,7 +1932,9 @@ fn colliding<'a>(ours: impl Iterator<Item = &'a [u8]>, theirs: &[Vec<u8>]) -> (V
 
 fn git_dir(src: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(src.join(".git")).ok()?;
-    let p = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+    // As Git reads it: a name can end with a space.
+    let text = text.trim_end_matches(['\n', '\r']);
+    let p = PathBuf::from(text.strip_prefix("gitdir: ")?);
     Some(if p.is_absolute() { p } else { src.join(p) })
 }
 

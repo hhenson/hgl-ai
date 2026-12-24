@@ -11,6 +11,9 @@ use std::{
     process::{Command, Stdio},
 };
 
+#[path = "integration/submodules.rs"]
+mod submodules;
+
 const KEY: &str = "host-a=demo=12";
 const ID: &str = "20261219-090500-ab12cd";
 fn task() -> Value {
