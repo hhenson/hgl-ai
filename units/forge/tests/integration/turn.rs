@@ -1,5 +1,6 @@
 //! What a worker's turn asks of the adaptor by its bridge (hgl-ai#4448): the search of the
-//! issues by the turn's relay, and a new issue.
+//! issues by the turn's relay, and a new issue. Then what a triage seat's asks
+//! (hgl-ai#4550).
 use super::*;
 use axum::http::{StatusCode, Uri};
 use hgl_ai_kit::{Answer, Draft, Seat, testing::relay::PlayedRelay};
@@ -28,6 +29,7 @@ fn forge(made: Arc<Mutex<Vec<Value>>>, copied: Arc<Notify>) -> Router {
         let labels = json!([{"id":5,"name":"unit:forge"}]);
         row(NEW, &asked["title"], &asked["body"], "open", labels)
     };
+    let closed = old.to_string();
     let (listed, one) = (made.clone(), made.clone());
     Router::new()
         .route(
@@ -74,6 +76,10 @@ fn forge(made: Arc<Mutex<Vec<Value>>>, copied: Arc<Notify>) -> Router {
             }),
         )
         .route(
+            "/api/v1/repos/owner/demo/issues/11",
+            get(move || async move { closed }),
+        )
+        .route(
             "/api/v1/repos/owner/demo/issues/13",
             get(move || async move {
                 match one.lock().unwrap().first() {
@@ -84,22 +90,40 @@ fn forge(made: Arc<Mutex<Vec<Value>>>, copied: Arc<Notify>) -> Router {
         )
 }
 
-/// `hgl-ai issues find --json` as a worker's run types it: the host file has no `[hub]`.
-async fn find(bridge: Arc<dyn Hub>, host_file: &Path) {
-    let sends = [("req.forge.find", 1)];
-    let relay = PlayedRelay::serve(bridge, "impl-99", "implementor", &sends)
+/// `hgl-ai issues ARGS --json` as a turn's run types it: the host file has no `[hub]`. The
+/// role may send this request, and the bridge gives it this version.
+async fn issues(
+    bridge: Arc<dyn Hub>,
+    host_file: &Path,
+    (seat, role): (&str, &str),
+    send: (&str, u32),
+    args: &[&str],
+) -> Value {
+    let relay = PlayedRelay::serve(bridge, seat, role, &[send])
         .await
         .unwrap();
-    let search = Command::new(program())
-        .args(["issues", "find", "passkey", "--json"])
+    let run = Command::new(program())
+        .arg("issues")
+        .args(args)
+        .arg("--json")
         .env("HGL_AI_HOST_FILE", host_file)
         .envs(relay.env())
         .kill_on_drop(true)
         .output()
         .await
         .unwrap();
-    assert!(search.status.success(), "{search:?}");
-    let found: Value = serde_json::from_slice(&search.stdout).unwrap();
+    assert!(run.status.success(), "{run:?}");
+    // It went by the relay, and once.
+    let sent = relay.exchanges();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["request"]["send"]["kind"], send.0);
+    serde_json::from_slice(&run.stdout).unwrap()
+}
+
+async fn find(bridge: Arc<dyn Hub>, host_file: &Path) {
+    let worker = ("impl-99", "implementor");
+    let send = ("req.forge.find", 1);
+    let found = issues(bridge, host_file, worker, send, &["find", "passkey"]).await;
     let issues = found["issues"].as_array().unwrap();
     assert_eq!(issues.len(), 1, "{found}");
     assert_eq!(issues[0]["repo"], "demo");
@@ -109,10 +133,28 @@ async fn find(bridge: Arc<dyn Hub>, host_file: &Path) {
     let hit = issues[0]["hits"][0]["hit"].as_str().unwrap();
     assert!(hit.contains("passkey"), "{found}");
     assert!(found.get("withheld").is_none(), "{found}");
-    // It went by the relay, and once.
-    let sent = relay.exchanges();
-    assert_eq!(sent.len(), 1, "{sent:?}");
-    assert_eq!(sent[0]["request"]["send"]["kind"], "req.forge.find");
+}
+
+/// A triage seat's turn lists the closed issues, reads one and closes it, which is done.
+async fn triage(bridge: Arc<dyn Hub>, host_file: &Path, reason: &str) {
+    let run = async |send, args: &[&str]| {
+        issues(bridge.clone(), host_file, ("triage", "triage"), send, args).await
+    };
+    let send = ("req.forge.find", 2);
+    let list = run(send, &["list", "--repo", "demo", "--closed"]).await;
+    assert_eq!(list["issues"].as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list["issues"][0]["issue"], 11);
+    assert_eq!(list["issues"][0]["labels"], json!([]));
+    let shown = run(send, &["show", "demo#11"]).await;
+    assert_eq!(
+        shown["issue"]["texts"],
+        json!([{"at":"20261218T170000Z","text":"The passkey page stays empty."}])
+    );
+    let send = ("req.forge.write", 3);
+    let args = ["close", "demo#11", "--reason-file", reason, "--key", "t:11"];
+    let closed = run(send, &args).await;
+    let expected = json!({"op":"close_issue","key":"t:11","closed":false});
+    assert_eq!(closed, expected);
 }
 
 /// The value of the answer to a new issue that the bridge asks for under the request `id`.
@@ -170,6 +212,7 @@ async fn a_turn_finds_an_issue_and_makes_a_new_one_once() {
     }});
     let config = private("host.toml", &toml::to_string(&settings).unwrap());
     let caller = private("caller.toml", "[forge.find]\nanswer_wait_s = 60\n");
+    let reason = private("reason.md", "It is done.");
     let mut child = Command::new(program())
         .env("HGL_AI_HOST_FILE", &config)
         .kill_on_drop(true)
@@ -179,6 +222,7 @@ async fn a_turn_finds_an_issue_and_makes_a_new_one_once() {
         next(&mut events, "up").await;
         copied.notified().await;
         find(bridge.clone(), &caller).await;
+        triage(bridge.clone(), &caller, reason.to_str().unwrap()).await;
 
         let result = |created: bool| {
             json!({"op":"create_issue","key":"impl-99:new-issue-1","number":NEW,

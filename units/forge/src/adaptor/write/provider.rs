@@ -1,5 +1,5 @@
 //! The writes on Forgejo: v2's `forgejo/write.rs`, each with the read that finds it again,
-//! and the two of a dependency, which v2 only reads.
+//! the two of a dependency, which v2 only reads, and the close with its reason.
 use super::asked::{Asked, Op};
 use super::{Record, Sent, Stop};
 use crate::adaptor::ForgejoForge;
@@ -19,6 +19,8 @@ pub(super) enum Look {
     /// The new issue is there and was never given these labels: the forge leaves them out
     /// with no error where the account may not set them.
     Unlabelled(u64, Vec<String>),
+    /// The reason of a close is on the issue. The close comes next.
+    Commented,
     Absent(Plan),
 }
 
@@ -150,9 +152,7 @@ impl Target<'_> {
                     }
                     return Ok(Look::There(own));
                 }
-                let path = format!("{}/issues/{number}/comments", self.api()?);
-                let body = json!({"body":self.with_marker(body)});
-                Ok(Look::Absent(Plan::new(Method::Post, path, Some(body))))
+                Ok(Look::Absent(self.new_comment(*number, body)?))
             }
             Op::Label { number, label, add } => self.label(*number, label, *add, sent).await,
             Op::Rename { from, to } => self.rename(from, to, sent).await,
@@ -180,6 +180,7 @@ impl Target<'_> {
                 plan.after = after;
                 Ok(Look::Absent(plan))
             }
+            Op::Close { number, comment } => self.close(*number, comment, record, wrote).await,
         }
     }
 
@@ -245,6 +246,56 @@ impl Target<'_> {
         let rows = self.repo.list_opt("issue comments", &path).await;
         let rows = rows.map_err(unread)?.unwrap_or_default();
         Ok(rows.into_iter().find(|row| self.marked(row)))
+    }
+
+    fn new_comment(&self, number: u64, body: &str) -> std::result::Result<Plan, Stop> {
+        let path = format!("{}/issues/{number}/comments", self.api()?);
+        let body = json!({"body":self.with_marker(body)});
+        Ok(Plan::new(Method::Post, path, Some(body)))
+    }
+
+    /// First the comment, then the close. `wrote` is of the one that is looked for.
+    async fn close(
+        &self,
+        number: u64,
+        comment: &str,
+        record: &Record,
+        wrote: bool,
+    ) -> std::result::Result<Look, Stop> {
+        let issue = format!("{}/issues/{number}", self.api()?);
+        let row = self.repo.get_opt("issue", &issue, MAX_JSON).await;
+        let row = row.map_err(unread)?.ok_or_else(|| self.no_issue(number))?;
+        let state = row["state"].as_str().filter(|_| row["number"] == number);
+        let closed = match state {
+            Some("open") => false,
+            Some("closed") => true,
+            _ => return Err(unread(resp("issue", "no state"))),
+        };
+        if !row["pull_request"].is_null() {
+            return Err(Stop::Refused(format!(
+                "{} is a pull request, and only an issue is closed here",
+                self.asked.lane()
+            )));
+        }
+        let sent = record.sent.as_ref();
+        let there = |now: bool| Ok(Look::There(json!({"closed":now})));
+        if !record.commented {
+            if closed && sent.is_none() {
+                return there(false);
+            }
+            if self.comment(number, record.at, sent).await?.is_some() {
+                return Ok(Look::Commented);
+            }
+            return Ok(Look::Absent(self.new_comment(number, comment)?));
+        }
+        let (after, made) = self.recorded(number, sent).await?;
+        // Somebody may have opened it again since: then it is not closed again.
+        if closed || made {
+            return there(wrote && made);
+        }
+        let mut plan = Plan::new(Method::Patch, issue, Some(json!({"state":"closed"})));
+        plan.after = after;
+        Ok(Look::Absent(plan))
     }
 
     async fn label(
@@ -504,6 +555,7 @@ impl Target<'_> {
                     && other["number"] == on.1
                     && name.eq_ignore_ascii_case(&self.repo.full(&on.0))
             }
+            Op::Close { .. } => row["type"] == "close",
             _ => false,
         }
     }
@@ -545,18 +597,31 @@ impl Target<'_> {
             | 431
             | 451
             | 501
-            | 505) => Err(Stop::Refused(format!(
-                "the forge refused the write (HTTP {status})"
-            ))),
+            | 505) => {
+                let mut why = format!("the forge refused the write (HTTP {status})");
+                if matches!(self.asked.op, Op::Close { .. }) && plan.method == Method::Patch {
+                    let waits = match status {
+                        412 => ", since it waits on an open one",
+                        _ => "",
+                    };
+                    why = format!(
+                        "the reason is on {}, and the forge refused to close it{waits} (HTTP {status}). \
+                         The same key goes on from there",
+                        self.asked.lane()
+                    );
+                }
+                Err(Stop::Refused(why))
+            }
             _ => Ok(Sending::Lost),
         }
     }
 
     /// The number of what the forge made, by its answer.
-    pub fn made(&self, answer: &Value) -> Option<u64> {
+    pub fn made(&self, plan: &Plan, answer: &Value) -> Option<u64> {
         match self.asked.op {
             Op::Issue { .. } => number_of(answer, "number"),
             Op::Comment { .. } => number_of(answer, "id"),
+            Op::Close { .. } if plan.method == Method::Post => number_of(answer, "id"),
             _ => None,
         }
     }
