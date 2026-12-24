@@ -25,21 +25,6 @@ impl Trees {
         }
         let removed = p.removed()?;
         if !real_dir(&p.root)? {
-            // The caller may have lost the answer of the removal, and with it where the
-            // work was saved. A place that never was gets no mark: nothing is changed.
-            if salvage && p.task.is_some() {
-                let mark = if removed {
-                    reopen::read(&p.mark())?
-                } else {
-                    None
-                };
-                return Err(TreeError::Gone {
-                    key: key.into(),
-                    removed: mark
-                        .and_then(|mark| mark.get("result").cloned())
-                        .unwrap_or_default(),
-                });
-            }
             if p.task.is_some() && !removed {
                 mkdir(p.root.parent().unwrap())?;
                 publish(&p.mark(), &json!({"key":key}))?;

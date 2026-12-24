@@ -38,13 +38,6 @@ pub use layout::Layout;
 pub enum TreeError {
     #[error("{1}")]
     Refused(&'static str, String),
-    /// No place for a removal that saves work. `removed`: what the task's last removal
-    /// here answered, null where its place was never removed here.
-    #[error("{key} is gone")]
-    Gone {
-        key: String,
-        removed: serde_json::Value,
-    },
     #[error("path {0} escapes work_root")]
     Escape(PathBuf),
     #[error("{0}")]

@@ -104,10 +104,7 @@ a patch path, or a JSON file mapping each affected key to its patch.
 A Git bundle beside a patch holds unpublished commits. A patch names a
 separate staged patch if the index has different edits. Gate copies are
 disposable. Renaming the whole place commits removal. A retry finishes
-Git cleanup and leaves a mark for the task. Where a task's place is gone,
-`remove KEY --salvage` answers `gone` with `removed`: the result of its last
-removal here, so a caller that lost that answer still learns where the work
-is. It is null if no place was removed here, and then no mark is left.
+Git cleanup and leaves a mark for the task.
 
 Files directly in the place, or directly in a task, test or debug tree beside
 `src`, are in no Git. A removal copies them to `salvage/files-<task>-*` unless

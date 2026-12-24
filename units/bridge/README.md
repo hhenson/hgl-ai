@@ -310,7 +310,8 @@ without its group is one of these.
   v2 (`<host>.<seat>.<repo>-<issue>[-review]`) runs `remove SEAT REPO ISSUE [--review]`, which
   always saves the work; the record's `after` names the place (`salvage`). A run that was
   stopped, at that limit or by a signal, may have done its work: the request stays open and
-  tree is run again, until the record has the removal's own result. `set-branch` takes a
+  tree is run again. Where tree then says `gone`, the record has the removal's own result if
+  tree gives it (`removed`), else tree's answer. `set-branch` takes a
   task's tree alone: a main tree stands at `main`, a test, debug or gate tree at a commit.
 - `turns` leaves out what is no end of the document's own seat and task: `left_out` in the record.
 
