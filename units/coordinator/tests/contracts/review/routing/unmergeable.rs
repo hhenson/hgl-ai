@@ -35,12 +35,7 @@ async fn put_off() -> (Player, UnitToml, Ctx) {
     let mut w = writer(3);
     w.body["family"] = json!("gpt");
     let (p, unit, ctx) = setup_unopened(19, true, Some(MAIN), Some(w)).await;
-    let mut push = pr(5, "synchronized", HEAD, Some(12));
-    push.body["push"] = json!(5);
-    // The forge has not checked the new head yet, so this counts for nothing.
-    push.body["mergeable"] = json!(false);
-    play(&ctx, &push).await;
-    play(&ctx, &pr(6, "read", HEAD, Some(12))).await;
+    pushed(&ctx).await;
     (p, unit, ctx)
 }
 

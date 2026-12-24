@@ -3,7 +3,11 @@
 //! that the list names. The records decide: an event only says that one has changed. Work
 //! that was replaced proves nothing, also where a record only states it.
 
-use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    hash::{DefaultHasher, Hash as _, Hasher as _},
+    sync::{Mutex, PoisonError},
+};
 
 use anyhow::{Result, ensure};
 use chrono::Duration;
@@ -101,9 +105,15 @@ pub enum Judged {
 }
 
 /// Read the records of the row's build and of its tests, and set its state by them. Where
-/// `build again`, `test again` or a fresh attempt made a later one, the row goes on with
-/// that: the records name it, so no event has to have been seen.
-pub async fn judge(hub: &dyn Hub, repo: &str, commit: &str, proof: &mut Proof) -> Result<Judged> {
+/// `build again`, `test again` or a fresh attempt made another one, the row goes on with
+/// that: the records say what they are of, so no event has to have been seen.
+pub async fn judge(
+    hub: &dyn Hub,
+    records: &Records,
+    repo: &str,
+    commit: &str,
+    proof: &mut Proof,
+) -> Result<Judged> {
     let platform = proof.platform.clone();
     let ours = |d: &Value| {
         d["repo"] == repo
@@ -129,42 +139,48 @@ pub async fn judge(hub: &dyn Hub, repo: &str, commit: &str, proof: &mut Proof) -
                 proof.state = ProofState::Replaced;
                 Judged::Is(format!("the build {id} was replaced by {by}"))
             }
-            None => of_build(hub, &id, &build, proof).await?,
+            None => of_build(hub, records, &id, &build, proof).await?,
         };
         if matches!(proof.state, ProofState::Open | ProofState::Passed) {
             return Ok(judged);
         }
-        // One that a later build answers for. Each is later than the one before, so this ends.
-        let later = after(hub, BUILD, &id, ours).await?;
-        match later.last().and_then(|d| d["id"].as_str()) {
-            Some(later) => (proof.build, proof.run) = (Some(later.to_owned()), None),
+        // Another build of the same request may answer for it.
+        let asked = first_ask(&build).unwrap_or_default();
+        let now = in_force(records.all(hub, BUILD, asked, ours).await?);
+        match now.as_ref().map(id_of).filter(|now| *now != id) {
+            Some(now) => (proof.build, proof.run) = (Some(now.to_owned()), None),
             None => return Ok(judged),
         }
     }
 }
 
 /// The state of a row by its build, which is in force, and by the tests of that.
-async fn of_build(hub: &dyn Hub, id: &str, build: &Value, proof: &mut Proof) -> Result<Judged> {
+async fn of_build(
+    hub: &dyn Hub,
+    records: &Records,
+    id: &str,
+    build: &Value,
+    proof: &mut Proof,
+) -> Result<Judged> {
     if let Some((state, judged)) = ended(hub, BUILD, id, build).await? {
         proof.state = state;
         return Ok(judged);
     }
-    let of_it = |d: &Value| d["build"] == id && d["kind"] == "release" && is_release(d);
-    let runs = after(hub, RUN, id, of_it).await?;
-    // The newest one that nothing has replaced.
-    let run = runs.iter().rfind(|run| replaced(run).is_none());
-    let Some((run, run_id)) = run.and_then(|run| Some((run, run["id"].as_str()?))) else {
+    let whole_tests = |d: &Value| d["kind"] == "release" && is_release(d);
+    let run = in_force(records.all(hub, RUN, id, whole_tests).await?);
+    let Some(run) = run.filter(|run| replaced(run).is_none()) else {
         proof.run = None;
         let why = format!("the tests of the build {id} have not ended");
         return Ok(Judged::Is(why));
     };
+    let run_id = id_of(&run);
     proof.run = Some(run_id.to_owned());
-    if run["head"] != build["head"] || platform_of(run) != platform_of(build) {
+    if run["head"] != build["head"] || platform_of(&run) != platform_of(build) {
         proof.state = ProofState::Failed;
         let why = format!("the run {run_id} did not test the build {id}");
         return Ok(Judged::Is(why));
     }
-    let (state, judged) = match ended(hub, RUN, run_id, run).await? {
+    let (state, judged) = match ended(hub, RUN, run_id, &run).await? {
         Some(end) => end,
         None => (
             ProofState::Passed,
@@ -179,39 +195,86 @@ fn replaced(d: &Value) -> Option<&str> {
     d["replaced"]["by"].as_str()
 }
 
-/// The records of the kind that were made after the build `id` and that `wanted` takes, the
-/// oldest first. An id begins with its time. The clock of another host may be behind, so a
-/// run is looked for from the day before.
-async fn after(
-    hub: &dyn Hub,
-    kind: &str,
-    id: &str,
-    wanted: impl Fn(&Value) -> bool,
-) -> Result<Vec<Value>> {
-    let from = match kind {
-        BUILD => id.to_owned(),
-        _ => {
-            let day = chrono::NaiveDate::parse_from_str(id.get(..8).unwrap_or_default(), "%Y%m%d");
-            let before = day?.pred_opt().unwrap_or_default();
-            before.format("%Y%m%d").to_string()
+/// What each record is of, by its key: a test run of its build, a build of the first request
+/// for it. Neither changes, so the records of other work are read once.
+#[derive(Default)]
+pub struct Records(Mutex<BTreeMap<String, String>>);
+
+impl Records {
+    /// The records of the kind that are of `of` and that `wanted` takes.
+    async fn all(
+        &self,
+        hub: &dyn Hub,
+        kind: &str,
+        of: &str,
+        wanted: impl Fn(&Value) -> bool,
+    ) -> Result<Vec<Value>> {
+        let prefix = format!("{kind}.");
+        let keys = hub.doc_keys(&prefix).await?;
+        let known = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let there: BTreeSet<_> = keys.iter().collect();
+        known().retain(|key, _| !key.starts_with(&prefix) || there.contains(key));
+        let mut found = Vec::new();
+        for key in &keys {
+            if known().get(key).is_some_and(|its| its != of) {
+                continue;
+            }
+            let Some(doc) = hub.doc_get(key).await? else {
+                continue;
+            };
+            let its = match kind {
+                BUILD => first_ask(&doc.value),
+                _ => doc.value["build"].as_str(),
+            };
+            let its = its.unwrap_or_default().to_owned();
+            let is_of = its == of;
+            known().insert(key.clone(), its);
+            // Only what is of this proof has to match its contract.
+            if is_of && wanted(&doc.value) {
+                found.push(checked(kind, &key[prefix.len()..], doc.value)?);
+            }
         }
-    };
-    let prefix = format!("{kind}.");
-    let mut found = Vec::new();
-    for key in hub.doc_keys(&prefix).await? {
-        let Some(other) = key.strip_prefix(&prefix).filter(|other| **other > *from) else {
-            continue;
-        };
-        let doc = hub.doc_get(&key).await?;
-        // Only what is of this proof has to match its contract.
-        if doc.is_some_and(|doc| wanted(&doc.value))
-            && let Some(value) = record(hub, kind, other).await?
-        {
-            found.push(value);
-        }
+        Ok(found)
     }
-    found.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-    Ok(found)
+}
+
+/// The id of the request that a build began with. `build again` and `fresh` keep it.
+fn first_ask(build: &Value) -> Option<&str> {
+    build["asked"]["request"]["body"]["id"].as_str()
+}
+
+/// The record that is in force: none that another took the place of, by `replaced.by`, by the
+/// work that the other `replaces`, which can be of a record outside of these, or as a retry of
+/// it. Of what is left, one that was not run stands back for any other, and one that was
+/// replaced for one that was not. Then one that replaces work goes first. Only what is still
+/// level goes by the ids, which are of the clocks of several hosts.
+fn in_force(records: Vec<Value>) -> Option<Value> {
+    let ids: BTreeSet<_> = records.iter().map(id_of).collect();
+    let named = |key: &str| -> BTreeSet<_> {
+        let all = records.iter().filter_map(|d| d[key].as_str());
+        all.collect()
+    };
+    let (replaces, retried) = (named("replaces"), named("retry_of"));
+    let over = |d: &Value| {
+        replaced(d).is_some_and(|by| ids.contains(by))
+            || replaces.contains(d["reused"]["from"].as_str().unwrap_or(id_of(d)))
+            || retried.contains(id_of(d))
+    };
+    let rank = |d: &Value| {
+        let state = match d["status"].as_str() {
+            Some("not-run" | "stopped") => 0,
+            _ if replaced(d).is_some() => 1,
+            _ => 2,
+        };
+        (state, d["replaces"].is_string())
+    };
+    let left = records.iter().filter(|d| !over(d));
+    let best = left.max_by(|a, b| (rank(a), id_of(a)).cmp(&(rank(b), id_of(b))));
+    best.cloned()
+}
+
+fn id_of(d: &Value) -> &str {
+    d["id"].as_str().unwrap_or_default()
 }
 
 /// Whether an event is of a release of a whole repository, as this unit asks for them.
@@ -230,17 +293,19 @@ pub fn platform_of(d: &Value) -> String {
 }
 
 async fn record(hub: &dyn Hub, kind: &str, id: &str) -> Result<Option<Value>> {
-    let Some(doc) = hub.doc_get(&format!("{kind}.{id}")).await? else {
-        return Ok(None);
-    };
-    let good = ["v2", "v1"]
-        .iter()
-        .any(|v| schema::accepts(&format!("{kind}.{v}"), &doc.value));
+    let doc = hub.doc_get(&format!("{kind}.{id}")).await?;
+    doc.map(|doc| checked(kind, id, doc.value)).transpose()
+}
+
+/// The record, if it matches its contract.
+fn checked(kind: &str, id: &str, value: Value) -> Result<Value> {
+    let mut versions = ["v2", "v1"].iter();
+    let good = versions.any(|v| schema::accepts(&format!("{kind}.{v}"), &value));
     ensure!(
-        good && doc.value["id"] == id,
+        good && value["id"] == id,
         "{kind}.{id} does not match its contract"
     );
-    Ok(Some(doc.value))
+    Ok(value)
 }
 
 /// The end of a build or a run that is no pass, or its way there. `None`: it passed whole,

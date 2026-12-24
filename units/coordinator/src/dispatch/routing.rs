@@ -900,7 +900,7 @@ impl Dispatch {
         {
             let by = (&rules, rules_doc.revision);
             let back = Box::pin(self.unstick(hub, &mut j, c, by, (known, newer))).await?;
-            (sendback, snapshot) = back;
+            (sendback, snapshot, spent) = back;
         }
         if let Some(c) = &mut candidate {
             c.writers.extend(j.row.routing.wrote(visit.as_ref()));

@@ -6,7 +6,8 @@
 # `refuse`, a hub refusal for the next landing (its NONCE is filled in); `hang-up`
 # ends the next landing with no reason; while `no-fence` is there, no mark is taken
 # without a landing; `attempts` keeps what each landing stated, and `questions` the pull
-# request of each question about one; `moves` leaves the next of those without an answer.
+# request of each question about one; `moves` leaves the next of those without an answer;
+# `on-identity` is run at each question that is about none, before its answer.
 here=$(dirname "$0")
 zero=0000000000000000000000000000000000000000
 id=$(cat "$here/id")
@@ -59,6 +60,7 @@ if [ -n "$probe" ]; then
     fi
     source=",\"source\":{\"pr\":$pr,\"head\":\"$head\",\"visit\":\"$(visit "$pr")\",\"facts\":\"$(cat "$here/facts")\"}"
   fi
+  if [ -z "$pr" ] && [ -e "$here/on-identity" ]; then . "$here/on-identity"; fi
   printf 'hgl-receiver {"receiver":"%s"%s}\n' "$id" "$source" >&2
   exit 1
 fi
