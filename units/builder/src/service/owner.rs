@@ -303,15 +303,17 @@ impl Worker {
             .map(|(repo, _)| repo.clone());
         let lane = self.lane.clone();
         let rest = tokio::task::spawn_blocking(move || -> Result<()> {
-            if all || main.is_some() {
-                lane.reclaim_shells(main.as_deref())?;
-            }
+            let shells = match all || main.is_some() {
+                true => lane.reclaim_shells(main.as_deref()),
+                false => Ok(()),
+            };
             // A command of no kept checkout must end too.
             if all {
                 let ended = lane.exec.settle(None);
+                lane.look_new();
                 ended.map_err(|e| anyhow::anyhow!("a command may still run: {e:?}"))?;
             }
-            Ok(())
+            shells
         });
         if let Err(error) = rest.await.unwrap_or_else(|e| Err(e.into())) {
             tracing::warn!(%error, "cannot free all that ended");

@@ -79,12 +79,17 @@ impl Worker {
         Ok(())
     }
 
-    /// The builders that `target` may mean, and why each unreachable one is so.
+    /// The builders that `target` may mean, why each unreachable one is so, and which can
+    /// make no new checkout now.
     async fn inventory(
         &self,
         h: &dyn Hub,
         target: &Target<'_>,
-    ) -> Result<(Vec<BuilderRecord>, HashMap<String, String>)> {
+    ) -> Result<(
+        Vec<BuilderRecord>,
+        HashMap<String, String>,
+        BTreeSet<String>,
+    )> {
         let resumed = matches!(target, Target::Resumed(_));
         let later = resumed || matches!(target, Target::Later);
         let lane = &self.lane;
@@ -100,14 +105,22 @@ impl Worker {
         };
         let mut builders = Vec::new();
         let mut why = HashMap::new();
+        let mut refusing = BTreeSet::new();
         for (host, peer) in lane.cfg.peers.iter().chain([(&lane.cfg.host, &local)]) {
             if matches!(target, Target::Resumed(only) if only != host) {
                 continue;
             }
             let here = *host == lane.cfg.host;
-            if here && !later && (!lane.available() || self.shutdown.is_cancelled()) {
-                continue;
-            }
+            // As its peers see it: away, and no builder that the platform lacks.
+            let down = if !here || later {
+                None
+            } else if !lane.available() {
+                Some(alive::cut_off(host))
+            } else if self.shutdown.is_cancelled() {
+                Some(format!("builder {host} is away: it is stopping"))
+            } else {
+                None
+            };
             let state = control(h, host).await?;
             // Its successor is about to start. Until then it takes no work, and it is no
             // builder that the platform lacks (hgl-ai#3219).
@@ -117,14 +130,21 @@ impl Worker {
             {
                 continue;
             }
-            let mut alive = !handover && (here || resumed);
+            let mut alive = !handover && down.is_none() && (here || resumed);
             if handover {
                 let reason = format!("builder {host} is away: it hands over to its successor");
+                why.insert(host.clone(), reason);
+            } else if let Some(reason) = down {
                 why.insert(host.clone(), reason);
             } else if !alive {
                 let seen = alive::seen(h, host, now).await?;
                 alive = seen.runs;
                 why.insert(host.clone(), seen.reason(host));
+                if seen.refuses {
+                    refusing.insert(host.clone());
+                }
+            } else if here && lane.refuses() {
+                refusing.insert(host.clone());
             }
             builders.push(serde_json::from_value(json!({
                 "label":host, "platform":peer.platform, "arch":peer.arch, "sdks":peer.sdks,
@@ -132,7 +152,7 @@ impl Worker {
                 "busy":0, "slots":peer.slots.max(1)
             }))?);
         }
-        Ok((builders, why))
+        Ok((builders, why, refusing))
     }
 
     /// Whether some builder may still run the ended build `r` when it is asked again: one
@@ -217,7 +237,7 @@ impl Worker {
         {
             pin = Some(own.into());
         }
-        let (mut rows, why) = self.inventory(h, &target).await?;
+        let (mut rows, why, refusing) = self.inventory(h, &target).await?;
         rows.retain(|r| {
             pin.as_ref().is_none_or(|p| *p == r.label)
                 && b["platform"]
@@ -322,6 +342,16 @@ impl Worker {
         rows.retain(|row| addressed(row) && (all_conflict || !conflicts(row)));
         if rows.is_empty() {
             return Ok(Placement::Unsupported);
+        }
+        // One that can make no new checkout goes behind its equals. A release goes where
+        // its inputs are all the same.
+        if b["unit"] != "release" {
+            let refuses = |row: &BuilderRecord| refusing.contains(&row.label);
+            let able: Vec<_> = rows.iter().filter(|r| !refuses(r)).cloned().collect();
+            rows.retain(|row| {
+                let equal = |r: &BuilderRecord| r.platform == row.platform && r.arch == row.arch;
+                !refuses(row) || !able.iter().any(equal)
+            });
         }
         // A peer may have seen SDK requirements we haven't fetched yet.
         // Sibling affinity alone cannot undo its election. Releases still

@@ -84,7 +84,22 @@ pub(super) async fn beat(
     holds: Duration,
     runs: bool,
 ) -> Result<()> {
-    let sign = json!({"host":host,"owner":owner,"holds_secs":holds.as_secs(),"runs":runs});
+    give(h, host, owner, holds, runs, false).await
+}
+
+/// [`beat`], with `refuses`: a former command keeps it from making a new checkout.
+pub(super) async fn give(
+    h: &dyn Hub,
+    host: &str,
+    owner: i64,
+    holds: Duration,
+    runs: bool,
+    refuses: bool,
+) -> Result<()> {
+    let mut sign = json!({"host":host,"owner":owner,"holds_secs":holds.as_secs(),"runs":runs});
+    if refuses {
+        sign["refuses"] = true.into();
+    }
     owner::post_own(h, &name(host), owner, sign).await
 }
 
@@ -93,6 +108,11 @@ pub(super) async fn hub_now(h: &dyn Hub, here: &str) -> Result<Time> {
     let mark = format!("doc.builder.mark.{here}");
     owner::replace(h, &mark, json!({"host":here})).await?;
     Ok(h.doc_get(&mark).await?.context("lost own mark")?.created)
+}
+
+/// Why a builder whose executor is lost takes no work, as its peers and itself say it.
+pub(super) fn cut_off(host: &str) -> String {
+    format!("builder {host} is away: its executor is not connected")
 }
 
 /// What a builder's last sign of life says.
@@ -105,6 +125,8 @@ pub(super) struct Seen {
     pub answers: bool,
     /// It can run a build too.
     pub runs: bool,
+    /// But not one that needs a new checkout.
+    pub refuses: bool,
 }
 
 impl Seen {
@@ -112,9 +134,7 @@ impl Seen {
     pub(super) fn reason(&self, host: &str) -> String {
         match self.last {
             None => format!("builder {host} is away: it never started"),
-            Some(_) if self.answers => {
-                format!("builder {host} is away: its executor is not connected")
-            }
+            Some(_) if self.answers => cut_off(host),
             Some(last) => format!("builder {host} is away: last seen {}", utc_stamp(last)),
         }
     }
@@ -129,6 +149,7 @@ pub(super) async fn seen(h: &dyn Hub, host: &str, now: Time) -> Result<Seen> {
             until: None,
             answers: false,
             runs: false,
+            refuses: false,
         });
     };
     let holds = Duration::from_secs(sign.value["holds_secs"].as_u64().unwrap_or(0));
@@ -139,6 +160,7 @@ pub(super) async fn seen(h: &dyn Hub, host: &str, now: Time) -> Result<Seen> {
         until: Some(until),
         answers,
         runs: answers && sign.value["runs"] == true,
+        refuses: sign.value["refuses"] == true,
     })
 }
 
@@ -163,7 +185,8 @@ impl Worker {
         let signs = self.signs.lock().await;
         if h.host().is_some() && *self.admits.borrow() {
             let holds = cfg.waits.get().alive_for;
-            beat(h, &cfg.host, signs.owner, holds, self.lane.available()).await?;
+            let (runs, refuses) = (self.lane.available(), self.lane.refuses());
+            give(h, &cfg.host, signs.owner, holds, runs, refuses).await?;
         }
         Ok(())
     }

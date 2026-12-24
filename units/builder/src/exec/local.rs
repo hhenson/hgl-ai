@@ -167,6 +167,13 @@ impl Local {
         Ok(self)
     }
 
+    /// `build shell`'s lane, beside the builder service of this root: it records nothing,
+    /// and heeds the service's records.
+    pub fn beside_service(mut self) -> Self {
+        self.launcher = Launcher::observing(self.root.join("records")).on_host(self.host.clone());
+        self
+    }
+
     /// `[builder] rust_default`: the toolchain provisioned as the default of each
     /// toolchain root the lane owns (BUILD-19).
     pub fn rust_default(mut self, channel: Option<String>) -> Self {

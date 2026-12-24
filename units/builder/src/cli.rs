@@ -25,6 +25,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+use tokio::signal::unix::{Signal, SignalKind, signal};
 pub struct Build;
 impl Command for Build {
     fn unit(&self) -> &str {
@@ -209,6 +210,8 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
             .boot(boot, Some(&host))
             .start(builder.clone())
     };
+    // Before the first sign of life, so that no stop leaves one behind.
+    let mut term = signal(SignalKind::terminate())?;
     let mut running = Some(start().await?);
     worker.admit();
     let served: Result<()> = async {
@@ -219,7 +222,7 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
         loop {
             tokio::select! {
                 result = &mut ownership => { result??; break }
-                signal = tokio::signal::ctrl_c() => { signal?; break }
+                asked = asked_to_stop(&mut term) => { asked?; break }
                 ended = &mut requests => return ended,
                 update = control.next() => {
                     let d = update.context("control stream ended")??;
@@ -253,6 +256,13 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
     stopped?;
     served?;
     display(json!({"stopped":true}))
+}
+/// A stop by the operator (INT) or by the service manager (TERM).
+async fn asked_to_stop(term: &mut Signal) -> std::io::Result<()> {
+    tokio::select! {
+        interrupted = tokio::signal::ctrl_c() => interrupted,
+        _ = term.recv() => Ok(()),
+    }
 }
 /// Serve requests until a failure that is not the hub's own. The hub, full or away, ends
 /// the kit's service at its first answer. Running builds can take hours, so the service
@@ -887,6 +897,16 @@ mod tests {
     use super::*;
     use hgl_ai_kit::testing::relay::PlayedRelay;
     use std::ffi::OsString;
+
+    /// hgl-ai#3219: `systemctl stop` sends it, and it must not end the builder at once.
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn a_term_is_an_orderly_stop() {
+        let mut term = signal(SignalKind::terminate()).unwrap();
+        // SAFETY: raise has no memory-safety preconditions, and the signal is caught.
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        asked_to_stop(&mut term).await.unwrap();
+    }
 
     /// The command with `env`, and with a host file that is not there.
     async fn command(env: BTreeMap<OsString, OsString>, args: &[&str]) -> Result<Done> {

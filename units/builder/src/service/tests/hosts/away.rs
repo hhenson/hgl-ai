@@ -290,6 +290,67 @@ async fn work_for_a_builder_in_handover_ends_as_away() {
     assert_eq!(host.as_deref(), Some(LINUX));
 }
 
+/// hgl-ai#3219: the proxy of the only Linux executor still takes requests while that is
+/// not connected. It says of itself what its peers say.
+#[tokio::test(start_paused = true)]
+async fn work_that_the_proxy_of_a_lost_executor_takes_ends_as_away() {
+    let (memory, _) = fleet();
+    let mut linux = Site::new(&memory, LINUX).await;
+    let mut lane = Lane::for_shell(linux.worker.lane.cfg.clone())
+        .await
+        .unwrap()
+        .cut_off();
+    lane.exec = linux.worker.lane.exec.clone();
+    lane.arch = "x86_64".into();
+    linux.worker = Worker::new(lane);
+    let h = linux.h.as_ref();
+    let why = "builder host-a is away: its executor is not connected";
+    let mut service = linux.serve().await;
+    let bridge = memory.connect("bridge.host-a");
+    let answer = answered(&bridge, &mut service, ready(FIRST)).await;
+    assert_eq!(answer.body["state"], "accepted", "{}", answer.body);
+    let row = get(h, FIRST).await.unwrap().value;
+    assert_eq!(
+        (&row["status"], &row["reason"], &row["away"]),
+        (&json!("not-run"), &json!(why), &json!(LINUX))
+    );
+    assert!(row["not_run_cause"].is_null(), "{row}");
+    service.stop().await.unwrap();
+
+    let (event, id, _) = landing();
+    linux.worker.handle(linux.h.clone(), &event).await.unwrap();
+    ended_away(&memory, h, &id, why).await;
+}
+
+/// hgl-ai#3219: a former command keeps host-a from making a new checkout. It would refuse
+/// the build, and its peer can run it.
+#[tokio::test(start_paused = true)]
+async fn a_builder_that_can_make_no_checkout_goes_behind_its_peer() {
+    for refuses in [false, true] {
+        let (memory, _) = fleet();
+        let a = Site::new(&memory, LINUX).await;
+        let b = Site::new(&memory, MAC).await;
+        let peer = live(&b).await;
+        a.control("draining").await;
+        b.control("draining").await;
+        let holds = Waits::default().alive_for;
+        alive::give(a.h.as_ref(), LINUX, 0, holds, true, refuses)
+            .await
+            .unwrap();
+        let h = b.h.as_ref();
+        let (event, _, claim) = landing();
+        peer.handle(b.h.clone(), &event).await.unwrap();
+        let host = if refuses { MAC } else { LINUX };
+        assert_eq!(doc(h, &claim).await["host"], host);
+        // It still runs what is addressed to it.
+        let mut pinned = ready(FIRST).body;
+        pinned["host"] = LINUX.into();
+        let host = peer.select(h, &pinned, None, None).await.unwrap();
+        assert_eq!(host.as_deref(), Some(LINUX));
+        stop(&peer).await;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_landed_artifact_that_ended_as_away_is_published_by_whoever_is_left() {
     // A crash after the claim was settled, and one after the build was written. The

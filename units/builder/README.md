@@ -102,7 +102,11 @@ builder start (`app-hgl_ai_builder_<records>_<start>.slice`, or inside the slice
 builder itself is in, `HGL_AI_SLICE`) is empty: cap
 puts its scope there, and so does each cap that the command starts. A cap
 that was killed, or on Linux one that ran without a systemd scope, gives no
-proof. Not seen: a process that the user's service manager started for the
+proof. That holds too for a cap that is killed while its builder runs: the
+builder keeps the record and the checkout (#3219). `build shell` takes no
+checkout where a command of the builder may still write.
+While such a command keeps a builder from making a new checkout, its sign of
+life says so (`refuses`), and work goes to an equal peer first. Not seen: a process that the user's service manager started for the
 command outside that slice. Without proof tree is not asked to make, copy
 or remove a checkout where the command may write, nor to make a new one if
 the command may write outside the listed checkouts. The error names the
@@ -333,7 +337,9 @@ work whose builder is away does (below): its successor is about to start (#3219)
 While it takes requests, a builder writes `doc.builder.sign.<host>` every
 `waits.alive_every`, and at once when its waits or its remote executor
 change. Before it stops taking requests it withdraws the sign, so its peers take it
-as away at once. The sign says how long it holds (`waits.alive_for`) and whether the
+as away at once. SIGTERM and SIGINT are such a stop: the builder ends after its
+running builds. The service manager must allow for that (`KillMode=mixed` and a long
+`TimeoutStopSec`, as the services of `install pair` have), or it ends their steps. The sign says how long it holds (`waits.alive_for`) and whether the
 builder can run a build now (`runs`). Its age is by the hub's times alone: a
 reader writes `doc.builder.mark.<its host>` to learn the hub's time. Once
 the sign is too old, or while it does not run builds, the peers take the

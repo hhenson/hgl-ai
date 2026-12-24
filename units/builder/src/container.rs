@@ -13,6 +13,17 @@ use std::{io, path::Path};
 /// Names the slice that a cap, and each cap that its command starts, puts its scope in.
 pub const SLICE_ENV: &str = "HGL_AI_SLICE";
 
+/// Whether cap takes this name for its slice. It ignores any other, and uses its default.
+pub(crate) fn valid_slice(name: &str) -> bool {
+    name.len() <= 255
+        && name.len() > ".slice".len()
+        && name.ends_with(".slice")
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+}
+
 /// Where the kernel shows its cgroups (version 2).
 pub(crate) const CGROUPS: &str = "/sys/fs/cgroup";
 
@@ -189,11 +200,7 @@ pub(crate) fn await_leader(session: &Session, end: Instant) {
 
 /// A zombie has exited: nobody has reaped it yet.
 fn leads(session: &Session) -> bool {
-    session.sid > 1
-        && session.leader_lives()
-        && procs::list()
-            .iter()
-            .any(|p| p.pid == session.sid && !p.zombie)
+    session.sid > 1 && session.leader_lives() && procs::get(session.sid).is_some_and(|p| !p.zombie)
 }
 
 /// TERM to [`session_members`], KILL to those still there after `grace`. How many

@@ -137,6 +137,8 @@ pub struct Lane {
     /// One for each checkout that was given back: see [`Lane::free_at`].
     releases: std::sync::Mutex<BTreeMap<String, Arc<std::sync::Mutex<()>>>>,
     admission: Option<Arc<driver::admission::Host>>,
+    /// At the last look a former command kept this host from making a new checkout.
+    refuses: std::sync::atomic::AtomicBool,
     pub(crate) artifact_limit: crate::exec::ArtifactLimit,
 }
 
@@ -371,7 +373,11 @@ impl Lane {
                 .rust_default(cfg.rust_default.clone())
                 .programs([cfg.checks.clone()])
                 .require_seatbelt(cfg!(target_os = "macos"));
-            let local = if shell { local } else { local.recorded()? };
+            let local = if shell {
+                local.beside_service()
+            } else {
+                local.recorded()?
+            };
             if cfg.resources.concurrency > 0 {
                 let pool = driver::admission::Host::native(
                     cfg!(target_os = "macos"),
@@ -395,6 +401,7 @@ impl Lane {
             exec,
             arch,
             admission,
+            refuses: Default::default(),
             artifact_limit: crate::exec::ArtifactLimit::of(artifacts),
         };
         lane.check_site().await?;
@@ -628,18 +635,58 @@ impl Lane {
                 }
             }
             if !listed {
-                // Only tree knows where a new checkout goes: to none of the other ones,
-                // and to no directory of this service (README). A command that may write
-                // anywhere else may write there.
-                let service = self.cfg.root.canonicalize()?;
-                if self.ssh.is_none() && !others.iter().any(|o| Path::new(o).starts_with(&service))
-                {
-                    others.push(service.to_str().context("invalid root")?.into());
-                }
-                self.exec.settle_outside(&others).map_err(not_free)?;
+                self.settle_new(others)?;
             }
         }
         self.tree(cmd, &[], Some(request))
+    }
+
+    /// Before tree makes a new checkout, beside the listed ones `others`. Only tree knows
+    /// where it goes: to none of these, and to no directory of this service (README). A
+    /// command that may write anywhere else may write there.
+    fn settle_new(&self, mut others: Vec<String>) -> Result<()> {
+        // The records name what is below the root as it is configured, which can be
+        // through a link.
+        let service = [self.cfg.root.canonicalize()?, self.cfg.root.clone()];
+        let inside = |dir: &String| service.iter().any(|s| Path::new(dir).starts_with(s));
+        if self.ssh.is_none() && !others.iter().any(inside) {
+            for root in &service {
+                others.push(root.to_str().context("invalid root")?.into());
+            }
+        }
+        self.exec.settle_outside(&others).map_err(not_free)
+    }
+
+    /// Look whether a former command keeps this host from making a new checkout. A remote
+    /// executor ends its commands itself.
+    pub(crate) fn look_new(&self) {
+        let free = || {
+            let listed = self.checkouts()?.into_iter();
+            self.settle_new(listed.filter_map(|(_, dir)| dir.ok()).collect())
+        };
+        let refuses = self.ssh.is_none() && self.exec.unsettled() && free().is_err();
+        self.refuses
+            .store(refuses, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether it did at the last look, and may still.
+    pub(crate) fn refuses(&self) -> bool {
+        self.refuses.load(std::sync::atomic::Ordering::SeqCst) && self.exec.unsettled()
+    }
+
+    /// This lane as the proxy of an executor that is not connected.
+    #[cfg(test)]
+    pub(crate) fn cut_off(mut self) -> Self {
+        let root = &self.cfg.root;
+        let conn = Conn::direct("cut-off", "cut-off", "ssh".into(), root, Dialect::Posix);
+        self.ssh = Some(Arc::new(Ssh::new(
+            Platform::Linux,
+            Dialect::Posix,
+            "/unused",
+            Default::default(),
+            conn.unwrap(),
+        )));
+        self
     }
 
     /// The key and directory of each checkout that tree lists for this host.
