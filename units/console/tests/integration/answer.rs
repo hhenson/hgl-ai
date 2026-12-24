@@ -26,27 +26,30 @@ async fn a_signed_in_owners_answer_reaches_unit_owner_and_its_reply_the_page() {
 
     let owner = live.connect("owner", Arc::new(UtcClock)).await.unwrap();
     let mut asked = owner.requests("owner").await.unwrap();
-    let path = "/api/threads/q-0123abcd/answer";
-    let said = json!({ "choice": "other", "text": "Ask me later" });
-    let mut post = std::pin::pin!(b.post_json(path, &said));
-    let given = tokio::select! {
-        r = &mut post => panic!("nothing was asked: {:?}", r.text().await),
-        given = asked.next() => given.unwrap().unwrap(),
-    };
-    let ask = given.message.as_ref().unwrap();
-    assert_eq!(ask.env.sender, "console");
-    let known = fs::read_to_string(h.dir.path().join("own/passkeys.json")).unwrap();
-    let known: serde_json::Value = serde_json::from_str(&known).unwrap();
-    let user = format!("console:{}", known["users"][0]["uuid"].as_str().unwrap());
-    assert_eq!(
-        ask.body,
-        json!({ "type": "answer", "id": "q-0123abcd", "choice": "other", "text": "Ask me later",
+    // Each post borrows the browser for its block.
+    {
+        let path = "/api/threads/q-0123abcd/answer";
+        let said = json!({ "choice": "other", "text": "Ask me later" });
+        let mut post = std::pin::pin!(b.post_json(path, &said));
+        let given = tokio::select! {
+            r = &mut post => panic!("nothing was asked: {:?}", r.text().await),
+            given = asked.next() => given.unwrap().unwrap(),
+        };
+        let ask = given.message.as_ref().unwrap();
+        assert_eq!(ask.env.sender, "console");
+        let known = fs::read_to_string(h.dir.path().join("own/passkeys.json")).unwrap();
+        let known: serde_json::Value = serde_json::from_str(&known).unwrap();
+        let user = format!("console:{}", known["users"][0]["uuid"].as_str().unwrap());
+        assert_eq!(
+            ask.body,
+            json!({ "type": "answer", "id": "q-0123abcd", "choice": "other", "text": "Ask me later",
             "user": user, "handle": "This Dude" })
-    );
-    let reply = json!({ "id": ask.env.id, "state": "done", "value": { "id": "q-0123abcd" } });
-    owner.answer(ask, reply).await.unwrap();
-    given.ack().await.unwrap();
-    assert_eq!(post.await.status(), 200);
+        );
+        let reply = json!({ "id": ask.env.id, "state": "done", "value": { "id": "q-0123abcd" } });
+        owner.answer(ask, reply).await.unwrap();
+        given.ack().await.unwrap();
+        assert_eq!(post.await.status(), 200);
+    }
 
     // A tap goes the same way, in the version that has the session.
     let (_, thread) = super::examples("doc.owner.thread.v1")
