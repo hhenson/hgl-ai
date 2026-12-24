@@ -9,7 +9,7 @@
       "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
     },
     "step": {
-      "description": "v2: one step's log, `STEP@first` for the first attempt of a retried step. Where null or absent, as v2's `read_in`: the first step that neither passed nor was skipped, else the last step.",
+      "description": "v2: one step's log, `STEP@first` for the first attempt of a retried step. Added (hgl-ai#4453): `STEP@main` for the comparison of a built-in check with main, where there was one. Where null or absent, as v2's `read_in`: the first step that neither passed nor was skipped, else the last step.",
       "type": ["string", "null"]
     },
     "bytes": {

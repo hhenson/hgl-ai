@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "evt.builder.fault: a built-in check of the builder finds something in main that no change is to blame for (hgl-ai#4453). It is a fault of main or of the rules, the build goes on without it, and the operator has to look. New: v2 has no such event. The builder sends one for a fault and not one for each build that meets it. The envelope's about names the repository alone, since the fault is of no task. An event sent again keeps its id.",
+  "description": "evt.builder.fault: a built-in check of the builder finds something in main that no change is to blame for (hgl-ai#4453). It is a fault of main or of the rules, the build goes on without it, and the operator has to look. New: v2 has no such event. The builder sends one for a fault and not one for each build that meets it. A fault is known by the repository, the step and the finding's `rule`, `file` and `message`: the same one at another line or commit, or met by another build, builder or program, is not sent again. One that no build met for a time (the builder's `waits.fault_known`) is new when it comes back. The envelope's about names the repository alone, since the fault is of no task. An event sent again keeps its id.",
   "properties": {
     "step": {
       "type": "string",
@@ -11,12 +11,12 @@
     "main": {
       "type": "string",
       "pattern": "^[0-9a-f]{40}$",
-      "description": "The commit of main on which the same check finds the same."
+      "description": "The commit of main on which the same check finds the same: the newest that the build knows. What main has repaired by then is not sent."
     },
     "build": {
       "type": "string",
       "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
-      "description": "The build that met it first. Its log of the step `<step>@main` has the whole."
+      "description": "The build that met it first. Its log `<step>@main` (`req.builder.log`) has the whole."
     },
     "program": {
       "type": "object",
@@ -40,7 +40,7 @@
     },
     "findings": {
       "type": "array",
-      "description": "What it found, never empty, as `cmd.checks.*.v1` gives it. The builder can leave out the rest of a long list: `total` counts all.",
+      "description": "What it found that no event told before, never empty, as `cmd.checks.*.v1` gives it. The builder can leave out the rest of a long list: `total` counts all.",
       "items": {
         "type": "object",
         "properties": {
@@ -72,7 +72,7 @@
     "total": {
       "type": "integer",
       "minimum": 1,
-      "description": "How many findings there are."
+      "description": "How many such findings there are."
     },
     "text": {
       "type": "string",
