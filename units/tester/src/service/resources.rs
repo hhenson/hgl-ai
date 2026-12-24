@@ -63,6 +63,49 @@ impl Worker {
     }
 }
 
+/// How a watch goes on from a document that was read after it began.
+enum Begins {
+    /// With what was written or deleted after that document.
+    After(Revisions),
+    /// The document was deleted since.
+    Deleted(Revisions),
+    /// The hub cannot tell which: read both anew.
+    Unclear,
+}
+
+/// Pass by what the watch still holds from before the document `at`. That one, or what came
+/// after it, is sure to follow.
+async fn align(h: &dyn Hub, mut changes: Revisions, at: &Doc) -> Result<Begins> {
+    loop {
+        let Some(doc) = changes.next().await else {
+            bail!("the watch of {RULES} ended");
+        };
+        let doc = doc?;
+        if !doc.is_deleted() {
+            match doc.revision.cmp(&at.revision) {
+                Order::Less => continue,
+                Order::Equal => return Ok(Begins::After(changes)),
+                // The hub keeps few revisions, and `at` is no longer one of them.
+                Order::Greater => {
+                    let next = futures::stream::once(futures::future::ready(Ok(doc)));
+                    return Ok(Begins::After(next.chain(changes).boxed()));
+                }
+            }
+        }
+        // A deletion has no revision, but the time of the hub, as the document has.
+        match doc.created.cmp(&at.created) {
+            Order::Less => {}
+            Order::Greater => return Ok(Begins::Deleted(changes)),
+            // Had it come later, it would have taken `at` away.
+            Order::Equal => {
+                if h.doc_get_at(RULES, at.revision).await?.is_none() {
+                    return Ok(Begins::Unclear);
+                }
+            }
+        }
+    }
+}
+
 impl Following {
     fn new(lane: Arc<Lane>) -> Self {
         Self {
@@ -91,28 +134,29 @@ impl Following {
     }
 
     /// Watch the document and take it as it is now. The watch is there first: one that
-    /// begins without a document may begin after a first one that is written meanwhile. It
-    /// must begin with the document read, so that all it gives later is newer than that.
+    /// begins without a document may begin after a first one that is written meanwhile.
     async fn open(&mut self, h: &dyn Hub) -> Result<Revisions> {
-        let bucket = h.stream_state(RULES).await.ok().map(|s| s.created);
+        let mut bucket = h.stream_state(RULES).await.ok();
         let (changes, now): (Result<Revisions>, _) = loop {
             let changes = h.doc_watch(RULES).await;
             let now = h.doc_get(RULES).await?;
-            let mut changes = match changes {
+            let changes = match changes {
                 Ok(changes) => changes,
                 Err(error) => break (Err(error.into()), now),
             };
-            let Some(at) = now.as_ref().map(|d| d.revision) else {
+            let Some(at) = &now else {
                 break (Ok(changes), now);
             };
-            match changes.next().await {
-                Some(Ok(first)) if first.revision == at => break (Ok(changes), now),
-                // Written or deleted between the two.
-                Some(Ok(_)) => {}
-                Some(Err(error)) => break (Err(error.into()), now),
-                None => break (Err(anyhow::anyhow!("the watch of {RULES} ended")), now),
+            match align(h, changes, at).await {
+                Ok(Begins::After(changes)) => break (Ok(changes), now),
+                Ok(Begins::Deleted(changes)) => break (Ok(changes), None),
+                Ok(Begins::Unclear) => {}
+                Err(error) => break (Err(error), now),
             }
         };
+        if bucket.is_none() {
+            bucket = h.stream_state(RULES).await.ok();
+        }
         // Whether the value held is of this bucket: revisions do not tell. Read after the
         // document, which then is of it too.
         let same = match &self.held {
@@ -121,7 +165,7 @@ impl Following {
                 let made = h.stream_state(RULES).await?.created;
                 match made.cmp(&held.created) {
                     Order::Less => true,
-                    Order::Equal => self.bucket.is_none_or(|former| former == made),
+                    Order::Equal => self.bucket == Some(made),
                     Order::Greater => false,
                 }
             }
@@ -137,7 +181,7 @@ impl Following {
             self.take(h, Some(&held)).await?;
             self.take(h, Some(now)).await?;
         }
-        (self.taken, self.bucket, self.unsure) = (now, bucket, false);
+        (self.taken, self.bucket, self.unsure) = (now, bucket.map(|b| b.created), false);
         changes
     }
 
@@ -602,10 +646,15 @@ mod tests {
             let mut rows = site.h.doc_watch(ROW).await.unwrap();
             let h: &dyn Hub = cut.as_ref();
             let mut following = Following::new(w.lane.clone());
-            let watch = following.open(h).await.unwrap();
-            for _ in 0..5 {
-                site.set(json!({"step_min_jobs":{"test-a":6}})).await;
-            }
+            let read = site.memory.gate("get:doc.rules.rules");
+            let (watch, ()) = tokio::join!(following.open(h), async {
+                read.reached().await;
+                for _ in 0..5 {
+                    site.set(json!({"step_min_jobs":{"test-a":6}})).await;
+                }
+                read.open();
+            });
+            let watch = watch.unwrap();
             let two = async {
                 let first = rows.next().await.unwrap().unwrap().value;
                 (first, rows.next().await.unwrap().unwrap().value)
@@ -621,6 +670,43 @@ mod tests {
             );
             w.shutdown().await;
         }
+    }
+
+    /// The watch began before the good set, and the bad one came while that was read.
+    #[tokio::test(start_paused = true)]
+    async fn a_good_set_that_was_read_counts_also_when_the_watch_began_before_it() {
+        let site = Site::new();
+        site.set(json!({"step_min_jobs":{"test-a":3}})).await;
+        let w = site.start();
+        let cut = crate::cut::Cut::new(site.h.clone());
+        cut.give_watch(site.h.doc_watch(RULES).await.unwrap());
+        let good = site.set(json!({"step_min_jobs":{"test-a":4}})).await;
+        let h: &dyn Hub = cut.as_ref();
+        let mut rows = site.h.doc_watch(ROW).await.unwrap();
+        let mut following = Following::new(w.lane.clone());
+        let read = site.memory.gate("get:doc.rules.rules");
+        let (watch, bad) = tokio::join!(following.open(h), async {
+            read.reached().await;
+            let bad = json!({"step_peak_margin_percent":{"test-a":1001}});
+            let bad = site.set(bad).await;
+            read.open();
+            bad
+        });
+        let last = async {
+            loop {
+                let row = rows.next().await.unwrap().unwrap().value;
+                if row["refused"]["rules_revision"] == bad {
+                    break row;
+                }
+            }
+        };
+        let row = tokio::select! {
+            error = following.follow(h, watch.unwrap()) => panic!("{error}"),
+            row = last => row,
+        };
+        assert_eq!(*min_jobs(&row), 4, "{row}");
+        assert_eq!(row["in_force"]["rules_revision"], good);
+        w.shutdown().await;
     }
 
     /// All at one time of the hub, and before the first change is taken.
@@ -800,42 +886,49 @@ mod tests {
     /// The revisions of a bucket that was made again say nothing of a set of the former one.
     #[tokio::test(start_paused = true)]
     async fn a_set_that_is_held_does_not_outlast_its_bucket() {
-        let mut site = Site::new();
-        let w = site.start();
-        let cut = crate::cut::Cut::new(site.h.clone());
-        let mut following = Following::new(w.lane.clone());
-        let watch = following.open(cut.as_ref()).await.unwrap();
-        let mut rows = site.h.doc_watch(ROW).await.unwrap();
-        cut.fail_next_read(RULES);
-        site.set(json!({"step_min_jobs":{"test-a":4}})).await;
-        let run = following.run(cut.clone(), Ok(watch));
-        tokio::pin!(run);
-        tokio::select! {
-            () = &mut run => unreachable!("it runs on"),
-            _ = site.waits.recv() => {}
-        }
-        site.memory.remake_stream("KV_doc_rules");
-        let bad = json!({"step_peak_margin_percent":{"test-a":1001}});
-        site.set(bad.clone()).await;
-        let newest = site.set(bad).await;
-        loop {
-            let row = tokio::select! {
+        for untold in [false, true] {
+            let mut site = Site::new();
+            let w = site.start();
+            if untold {
+                site.memory.cut("stream:KV_doc_rules", 0);
+            }
+            let cut = crate::cut::Cut::new(site.h.clone());
+            let mut following = Following::new(w.lane.clone());
+            let watch = following.open(cut.as_ref()).await.unwrap();
+            let mut rows = site.h.doc_watch(ROW).await.unwrap();
+            cut.fail_next_read(RULES);
+            // The set and the new bucket are of one time.
+            site.clock.advance(chrono::Duration::seconds(1));
+            site.set(json!({"step_min_jobs":{"test-a":4}})).await;
+            let run = following.run(cut.clone(), Ok(watch));
+            tokio::pin!(run);
+            tokio::select! {
                 () = &mut run => unreachable!("it runs on"),
-                wait = site.waits.recv() => {
-                    site.clock.advance(wait.unwrap());
-                    continue;
+                _ = site.waits.recv() => {}
+            }
+            site.memory.remake_stream("KV_doc_rules");
+            let bad = json!({"step_peak_margin_percent":{"test-a":1001}});
+            site.set(bad.clone()).await;
+            let newest = site.set(bad).await;
+            loop {
+                let row = tokio::select! {
+                    () = &mut run => unreachable!("it runs on"),
+                    wait = site.waits.recv() => {
+                        site.clock.advance(wait.unwrap());
+                        continue;
+                    }
+                    row = rows.next() => row.unwrap().unwrap().value,
+                };
+                assert_ne!(*min_jobs(&row), 4, "{row}");
+                if *min_jobs(&row) == 6 {
+                    break;
                 }
-                row = rows.next() => row.unwrap().unwrap().value,
-            };
-            assert_ne!(*min_jobs(&row), 4, "{row}");
-            if *min_jobs(&row) == 6 {
-                break;
+                if row["refused"]["rules_revision"] == newest {
+                    site.set(json!({"step_min_jobs":{"test-a":6}})).await;
+                }
             }
-            if row["refused"]["rules_revision"] == newest {
-                site.set(json!({"step_min_jobs":{"test-a":6}})).await;
-            }
+            w.shutdown().await;
         }
-        w.shutdown().await;
     }
 
     /// Otherwise a run that looks again each minute goes on so to the end of that minute.
