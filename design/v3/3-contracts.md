@@ -277,7 +277,7 @@ the result, as `design/` has it (owner channel 13).
 | --- | --- | --- |
 | The root-owned landing settings: what each risk tier needs, the platforms of a unit's gate, the owner's bar, who may override. | No agent can grant itself a merge (hgl-ai#2356, conflict 14). Changing one is the owner's step, with sudo. | `hgl-ai land override merge` gets one head past them and changes none of them. |
 | A host's accounts, service definitions and credentials, and each unit's own table of the host file. The hub's identities, and each right on the hub that `install rights` may not give ([install](#install)). The forge's protection of `main` and of the lander's mark. | They are **install**'s, applied with the owner's rights. Every other rule rests on them. | None. A vendor login that has run out, a service that will not start and a new identity are the owner's steps. |
-| The owner's tag on a release. | Only the owner publishes. | None stands in for the tag. `hgl-ai release override publish` works only at it. |
+| The owner's yes to a release. | Only the owner decides what goes out. | None stands in for the yes. `hgl-ai release override publish` only asks for it with something missing. |
 | The owner's words: an answer, an approval. | Only the **owner** unit states them. | The operator relays what the owner said, marked as relayed. `hgl-ai thread override close` closes a thread and states nothing. |
 
 ### Which units have a way out
@@ -605,9 +605,24 @@ One unit for each vendor, one card.
 | **Owns** | The public face. The release list, `units/release/release.toml`: the platforms it publishes for, with the target and the build options of each, the units it carries on each, and its own packages, each with the platform it is made on. `evt.release.published`. |
 | **Offers** | Command: `hgl-ai release`. |
 | **Reads** | `evt.lander.landed`, the builder's artifacts, `evt.builder.built` and `evt.tester.verdict` (its own release build and the tests of it), `evt.builder.not_run` and `evt.tester.not_run` (the same), `doc.builder.build.*` and `doc.tester.run.*` (whether the work under its build, its tests and the artifacts that it packed was replaced). Asks: `req.builder.run` (release: every unit at the commit to release, with every unit's release tests to follow, whole), `req.forge.write` (an issue for what the public opened on GitHub). |
-| **Guarantees** | Publishes only a commit that `main` holds and at which every integration step of every unit passed. It publishes what its list names and nothing else. A package holds complete artifacts only, each named by its build. A release build, or a test run of one, that was not run stops that release, and `hgl-ai release` says why. Work that was replaced stops it in the same way. Before the release unit publishes, it reads the record of the work under its release build, under each test run of it and under each artifact in its packages. Where one says replaced it publishes nothing and says which. The next `hgl-ai release` asks for the release build again, and that packs the artifacts that are in force. What it published is checked against what was built. What the public opens on GitHub reaches triage as an issue. |
-| **Way out** | What can stall: a release that waits for an integration step that cannot pass or cannot run. `publish COMMIT` (override a constraint): it publishes that commit of `main` though a step is missing or fails, and the record names each one. Only at the owner's tag, which no way out stands in for. |
-| **Never** | Publishes without the owner's tag. |
+| **Guarantees** | Publishes only a commit that `main` holds, at which every integration step passed and every landing since the last release is reviewed, and only at the owner's yes for that version and that commit. After the yes it asks nothing more. Sync needs no yes. It publishes what its list names and nothing else. A package holds complete artifacts only, each named by its build. A release build, or a test run of one, that was not run stops that release, and `hgl-ai release` says why. Work that was replaced stops it in the same way. Before the release unit publishes, it reads the record of the work under its release build, under each test run of it and under each artifact in its packages. Where one says replaced it publishes nothing and says which. The next `hgl-ai release` asks for the release build again, and that packs the artifacts that are in force. What it published is checked against what was built. What the public opens on GitHub reaches triage as an issue. |
+| **Way out** | Every stop is in `hgl-ai release status` with its reason and its command, and the operator gets one alert. The table under this card has each stall and its way. |
+| **Never** | Publishes without the owner's yes. Takes a yes that is relayed or comes from Slack. Moves a tag. Forces a branch. |
+
+| What stalls a release or a sync | The way |
+| --- | --- |
+| The version change does not land. | Its issue; or `hgl-ai release withdraw REPO`. |
+| A build or a test was not run. | `hgl-ai build again`, `hgl-ai test again`, as everywhere. |
+| A proof, a review or a rehearsal fails or cannot be had, or a blocker stays. | `hgl-ai release override publish REPO COMMIT` (override a constraint): the question goes out and names each missing thing. The owner's yes is still needed. |
+| A needed release is not out, or a pin is not on GitHub. | `hgl-ai release prepare` for that repository; `hgl-ai release sync REPO`. |
+| GitHub's `main` holds a commit that the forge lacks. | The unit files an issue. The commit comes to the forge as an ordinary change, and the next sync passes. |
+| GitHub does not answer, or a step is over its limit. | It is tried again until the limit; then `hgl-ai release again REPO`. |
+| The workflow fails after the tag. | The failed jobs run again once by themselves; then `hgl-ai release again REPO`, or `hgl-ai release abandon REPO VERSION`: that number is never used again. |
+| The tag is at another commit. | It is never moved: `hgl-ai release abandon REPO VERSION`, and the next number. |
+| The tap's pull request is wrong. | It is never merged. Put it right on GitHub, then `hgl-ai release again REPO`. |
+| A check after publication cannot be done, such as PyPI that does not answer. | `hgl-ai release override settle REPO STEP` (bypass a control): sets that one check aside, and the record names it. Never the tag, never the yes. |
+| A message that the unit cannot read. | `skip`, `unskip`. |
+| The unit is down, or its access to GitHub is blocked. | The owner's own release command (hgl-ai#4340), with the owner's sign-in. The unit accepts what it finds afterwards. |
 
 ### cli
 
