@@ -628,16 +628,17 @@ fn a_lost_fetch_stays_noted_until_a_takeover_has_ended_it() {
     assert!(noted().following().is_err());
 
     // A directory that cannot be read, or not be searched, says nothing of its records.
-    let records = remote.root.join("records/1.1");
-    let allow = |mode: u32| {
-        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
-        fs::set_permissions(&records, mode).unwrap();
-    };
-    for mode in [0o000, 0o400, 0o100] {
-        allow(mode);
-        let refused = old.settle(None).is_err() && noted().following().is_err();
-        allow(0o700);
-        assert!(refused && old.unsettled(), "{mode:o}");
+    for dir in ["records", "records/1.1"] {
+        let allow = |mode: u32| {
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+            fs::set_permissions(remote.root.join(dir), mode).unwrap();
+        };
+        for mode in [0o000, 0o400, 0o100] {
+            allow(mode);
+            let refused = old.settle(None).is_err() && noted().following().is_err();
+            allow(0o700);
+            assert!(refused && old.unsettled(), "{dir} {mode:o}");
+        }
     }
 
     let _next = Remote::owned(noted(), 3);

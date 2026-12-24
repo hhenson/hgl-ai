@@ -228,6 +228,20 @@ const POSIX_HIGHEST_FN: &str = r#"hgl_hi() {
 }
 "#;
 
+/// POSIX shell functions that take the names in a directory from `find`, as they are: `ls`
+/// may quote them. `hgl_list DIR TEST...` prints the path of each entry that passes, and
+/// succeeds only if it could read all of `DIR`. `hgl_absent DIR NAME` succeeds only if such
+/// a listing does not have `NAME`, which holds no pattern character.
+const POSIX_LIST_FNS: &str = r#"hgl_list() {
+  hgl_dir=$1
+  shift
+  find "$hgl_dir/." ! -name . -prune "$@" -print 2>/dev/null
+}
+hgl_absent() {
+  hgl_found=$(hgl_list "$1" -name "$2") && [ -z "$hgl_found" ]
+}
+"#;
+
 /// PowerShell function `Get-HglHighestOwner`: returns the highest canonical
 /// `<locks>.<generation>` regular file in `odir`, compared numerically without overflow,
 /// or `''` if absent or empty.
@@ -681,11 +695,7 @@ pub(super) fn former_record(work_dir: &str, owner: OwnerMarker, nonce: &str) -> 
     let q = |s: &str| Dialect::Posix.quote(s);
     format!(
         "{POSIX_HIGHEST_FN}\
-hgl_absent() {{\n\
-  names=$(ls -A \"$1\" 2>/dev/null) || return 1\n\
-  case \"$nl$names$nl\" in *\"$nl$2$nl\"*) return 1 ;; esac\n\
-}}\n\
-nl='\n'\n\
+{POSIX_LIST_FNS}\
 work={work}\n\
 own={own}\n\
 hi=$(hgl_hi \"$work/owner\")\n\
@@ -925,7 +935,8 @@ exit 0",
 }
 
 /// Guarded listing of all `<marker>/<file>` entries under `work_dir/records/`. On POSIX it
-/// fails if it could not read all of them.
+/// fails if it could not read all of them. An entry that goes meanwhile can fail a listing,
+/// so each has a second try.
 pub fn list_records(
     dialect: Dialect,
     work_dir: &str,
@@ -934,26 +945,28 @@ pub fn list_records(
     let rdir = format!("{work_dir}/records");
     let body = match dialect {
         Dialect::Posix => format!(
-            "rdir={rdir_q}\n\
-hgl_read() {{\n\
-  [ -r \"$1\" ] && [ -x \"$1\" ] && ls -A \"$1\" >/dev/null 2>&1 && return\n\
-  echo \"cannot read $1\" >&2\n\
-  return 1\n\
+            "{POSIX_LIST_FNS}\
+rdir={rdir_q}\n\
+hgl_dirs() {{ hgl_list \"$rdir\" -type d ! -name '.*'; }}\n\
+hgl_files() {{ hgl_list \"$rdir/$m\" -type f ! -name '.*'; }}\n\
+hgl_unread() {{ echo \"cannot read $1\" >&2; exit 1; }}\n\
+IFS='\n'\n\
+set -f\n\
+dirs=$(hgl_dirs) || dirs=$(hgl_dirs) || {{\n\
+  hgl_absent {work_q} records && exit 0\n\
+  hgl_unread \"$rdir\"\n\
 }}\n\
-if [ ! -e \"$rdir\" ] && [ ! -L \"$rdir\" ]; then exit 0; fi\n\
-hgl_read \"$rdir\" || exit 1\n\
-for d in \"$rdir\"/*; do\n\
-  [ -d \"$d\" ] && [ ! -L \"$d\" ] || continue\n\
+for d in $dirs; do\n\
   m=${{d##*/}}\n\
+  files=$(hgl_files) || files=$(hgl_files) || {{\n\
+    hgl_absent \"$rdir\" \"$m\" && continue\n\
+    hgl_unread \"$rdir/$m\"\n\
+  }}\n\
   printf 'DIR %s\\n' \"$m\"\n\
-  for f in \"$d\"/*; do\n\
-    [ -f \"$f\" ] && [ ! -L \"$f\" ] || continue\n\
-    printf 'FILE %s %s\\n' \"$m\" \"${{f##*/}}\"\n\
-  done\n\
-  [ ! -d \"$d\" ] || hgl_read \"$d\" || exit 1\n\
+  for f in $files; do printf 'FILE %s %s\\n' \"$m\" \"${{f##*/}}\"; done\n\
 done\n\
-hgl_read \"$rdir\" || exit 1\n\
 exit 0",
+            work_q = dialect.quote(work_dir),
             rdir_q = dialect.quote(&rdir),
         ),
         Dialect::PowerShell => format!(
