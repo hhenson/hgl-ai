@@ -185,12 +185,35 @@ pub fn fold_reading(
     };
 
     next.inherit_exhaustion(prev);
+    if plan_changed(prev, reading) {
+        next.exhaustion.clear();
+    }
+    next.exhaustion
+        .retain(|e| !window_gone(reading, &e.scope, &e.window));
     merge_reading_exhaustion(&mut next, &reading.exhaustion);
     if let Some(op) = &next.operator {
         next.exhaustion.retain(|e| !op.holds(&e.scope, &e.window));
     }
     next.validate()?;
     Ok(FoldOutcome::Write(Box::new(next)))
+}
+
+/// The account has another plan than the document before it: what was spent under the
+/// old one says nothing of the new (hgl-ai#4622). An unknown plan is no other plan.
+fn plan_changed(prev: Option<&UsageRecord>, reading: &AccountReading) -> bool {
+    let old = prev.and_then(|p| p.plan.as_ref());
+    matches!((old, &reading.plan), (Some(old), Some(new)) if old != new)
+}
+
+/// The account no longer has this window: a complete reading does not name it. One with
+/// no window, or with a line that did not parse, may only have missed it.
+fn window_gone(reading: &AccountReading, scope: &str, window: &str) -> bool {
+    !reading.buckets.is_empty()
+        && reading.unparsed.is_empty()
+        && !reading
+            .buckets
+            .iter()
+            .any(|b| b.scope == scope && b.window == window)
 }
 
 fn active_hold(op: &OperatorHold, reading_obs: hgl_ai_kit::Time) -> Option<OperatorHold> {

@@ -2800,3 +2800,104 @@ async fn a_label_changed_during_the_first_write_is_in_the_document() {
         assert_eq!(stored(&hub, &r).await.label.as_deref(), after, "case {n}");
     }
 }
+
+/// hgl-ai#4622: a 5-hour window was spent, then the account's figures changed.
+#[test]
+fn exhaustion_ends_with_the_plan_or_the_window_it_was_of() {
+    let bucket = |window: &str, used_pct: f64, resets_at: &str| UsageBucket {
+        scope: "all".into(),
+        window: window.into(),
+        used_pct,
+        resets_at: Some(resets_at.into()),
+    };
+    let five = |used_pct| bucket("5h", used_pct, "20261218T200000Z");
+    let week = || bucket("week", 30.0, "20261221T000000Z");
+    let fold = |prev: &UsageRecord, r: &AccountReading, place| match fold_reading(
+        Some(prev),
+        r,
+        place,
+        None,
+    )
+    .unwrap()
+    {
+        FoldOutcome::Write(rec) => *rec,
+        other => panic!("{other:?}"),
+    };
+    let mut spent = reading("host-1", "plan", "20261218T160000Z");
+    spent.buckets = vec![five(100.0), week()];
+    let first = record_from(&spent, 1);
+    // Held once as an entry of its own, no longer only as the bucket at 100%.
+    let mut low = reading("host-1", "plan", "20261218T160500Z");
+    low.buckets = vec![five(10.0), week()];
+    let second = fold(&first, &low, 2);
+    assert_eq!(second.exhaustion.len(), 1);
+
+    let unread = "Current session: nearly there";
+    let cases = [
+        (
+            "same plan, window named",
+            Some("pro"),
+            vec![five(10.0), week()],
+            None,
+            true,
+        ),
+        ("unknown plan", None, vec![five(10.0), week()], None, true),
+        ("window gone", Some("pro"), vec![week()], None, false),
+        (
+            "plan changed",
+            Some("max"),
+            vec![five(10.0), week()],
+            None,
+            false,
+        ),
+        ("both", Some("max"), vec![week()], None, false),
+        ("no windows read", Some("pro"), vec![], None, true),
+        (
+            "a line unread",
+            Some("pro"),
+            vec![week()],
+            Some(unread),
+            true,
+        ),
+        (
+            "plan changed, a line unread",
+            Some("max"),
+            vec![week()],
+            Some(unread),
+            false,
+        ),
+    ];
+    for (name, plan, buckets, line, stands) in cases {
+        for prev in [&first, &second] {
+            let mut next = reading("host-1", "plan", "20261218T161000Z");
+            next.plan = plan.map(Into::into);
+            next.buckets = buckets.clone();
+            next.unparsed = line.map(Into::into).into_iter().collect();
+            let after = fold(prev, &next, 3);
+            assert_eq!(after.exhaustion.len(), usize::from(stands), "{name}");
+            // It does not come back with the reading after.
+            next.observed_at = "20261218T161500Z".into();
+            next.collected_at = next.observed_at.clone();
+            let later = fold(&after, &next, 4);
+            assert_eq!(later.exhaustion.len(), usize::from(stands), "{name}, later");
+        }
+    }
+
+    // Another window's exhaustion stands, and so does one that the new reading gives.
+    let mut both = spent.clone();
+    both.buckets[1].used_pct = 100.0;
+    let mut next = reading("host-1", "plan", "20261218T161000Z");
+    next.buckets = vec![week()];
+    let after = fold(&record_from(&both, 1), &next, 2);
+    assert_eq!(after.exhaustion.len(), 1);
+    assert_eq!(after.exhaustion[0].window, "week");
+    next.plan = Some("max".into());
+    next.exhaustion = vec![UsageExhaustion {
+        scope: "all".into(),
+        window: "week".into(),
+        observed_at: "20261218T161000Z".into(),
+        resets_at: "20261221T000000Z".into(),
+    }];
+    let after = fold(&record_from(&both, 1), &next, 2);
+    assert_eq!(after.exhaustion, next.exhaustion);
+}
