@@ -18,6 +18,7 @@ pub mod prepare;
 pub mod proof;
 pub mod redact;
 pub mod reviews;
+pub mod revoked;
 pub mod run;
 pub mod schema;
 pub mod service;

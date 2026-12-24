@@ -128,7 +128,7 @@ fn check_proposal(name: &str, role: &str, task: (&str, u64), body: &mut Value) -
     );
     ensure!(
         body["repo"] == repo,
-        "a worker may propose an issue in its task's repository only: {repo}"
+        "a worker may propose an issue only in the repository of its task: {repo}"
     );
     for label in body["labels"].as_array().into_iter().flatten() {
         let label = label.as_str().context("a label is no text")?;
@@ -901,7 +901,9 @@ mod relay_tests {
         (p, handler)
     }
 
-    /// A debug worker's handler, its seat document on the hub with turn `t1`.
+    const BOUND_TURN: &str = "20261219T120000Z-one-debug-demo-12-0";
+
+    /// A debug worker's handler, its seat document on the hub with [`BOUND_TURN`].
     async fn bound_relay() -> (Player, Handler) {
         let paths = [PathBuf::from("../../contracts")];
         let p = Player::new(&paths).unwrap();
@@ -924,7 +926,7 @@ mod relay_tests {
         let key = seat::document(name);
         let value = json!({"seat":cfg.seat(),"repo":"demo","issue":12,
             "bindings":[{"number":1,"host":host}],
-            "turn":{"id":"t1","end_id":"t1-end","notes":["one"],"started_at":"20261219T120000Z"}});
+            "turn":{"id":BOUND_TURN,"end_id":"t1-end","notes":["one"],"started_at":"20261219T120000Z"}});
         bus.hub.doc_create(&key, value).await.unwrap();
         let doc = Arc::new(tokio::sync::Mutex::new(Record {
             name: key,
@@ -936,7 +938,7 @@ mod relay_tests {
             bus,
             cfg,
             doc,
-            ("t1".into(), "t1".into()),
+            (BOUND_TURN.into(), BOUND_TURN.into()),
             Arc::new(Mutex::new(None)),
         );
         (p, handler)
@@ -1042,7 +1044,7 @@ mod relay_tests {
         elsewhere["repo"] = json!("other");
         refused.push((
             elsewhere,
-            "a worker may propose an issue in its task's repository only: demo".into(),
+            "a worker may propose an issue only in the repository of its task: demo".into(),
         ));
         for label in [
             "ready",
@@ -1325,7 +1327,7 @@ mod relay_tests {
         let key = seat::document(&handler.cfg.name);
         let value = json!({"seat":handler.cfg.seat(),"repo":"demo","issue":12,
             "bindings":[{"number":1,"host":kit::testing::player::PLAYED_HOST}],
-            "turn":{"id":"t1","end_id":"t1-end","notes":["one"],"prepared":{},
+            "turn":{"id":BOUND_TURN,"end_id":"t1-end","notes":["one"],"prepared":{},
                 "started_at":"20261219T120000Z"}});
         handler.bus.hub.doc_create(&key, value).await.unwrap();
         handler.doc.lock().await.name = key;
