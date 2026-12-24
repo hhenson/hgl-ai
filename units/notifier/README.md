@@ -21,8 +21,9 @@ these rows for v3, among v2's ([rules](../rules/README.md), "Urgent events"):
 { "event": "evt.coordinator.decision", "when": { "action": ["escalate"], "state": ["applied"] } }
 { "event": "evt.deploy.rolled_back" }
 { "event": "evt.receiver.report" }
-{ "event": "evt.builder.fault" }
 ```
+
+The row `{ "event": "evt.builder.fault" }` sends a fault that the builder finds in main.
 
 A hub that already has a rules document keeps its own rows. `hgl-ai rules set urgent JSON
 --reason TEXT` replaces the whole list, so send every row.

@@ -68,9 +68,6 @@
     },
     {
       "event": "evt.receiver.report"
-    },
-    {
-      "event": "evt.builder.fault"
     }
   ],
   "fleet": {
