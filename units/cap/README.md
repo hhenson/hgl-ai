@@ -62,12 +62,18 @@ itself. A path whose last part is a link is refused unless the call changes the 
 itself. So is a path through a process's entries in `/proc` other than the caller's own
 `self/fd` and `self/cwd`, as for `--sockets`. Everything else that changes metadata is refused, inside the directories too:
 owners, extended attributes, the older `utime` calls, all such 32-bit calls, and every
-`ioctl` but a few that ask about terminals and pipes. Before Linux 6.9 only the first
-thread of a process can change a mode or times. The other profiles on Linux do not
-restrict metadata.
+`ioctl` but a few that ask about terminals and pipes. The other profiles on Linux
+do not restrict metadata.
 
-Linux requires Landlock ABI 3 for filesystem grants. It grants read access
+Linux requires Landlock ABI 6 (Linux 6.12) for filesystem grants and the signal scope.
+On an older kernel a sandboxed command does not start. Cap grants read access
 to the resolver file even when the system keeps it outside `/etc`.
+
+On Linux a sandboxed run, in every profile, can signal only its own processes and those
+of a sandbox inside it (hgl-ai#3067). A signal to any other process of the account, cap
+and the shell of its scope included, fails with `EPERM`, so a `pkill` by pattern in one
+turn leaves the other turns alone. Cap itself still signals the whole tree. The macOS
+profiles allow a signal to the same sandbox only. A run with no sandbox has no such limit.
 
 On Linux a sandboxed run, in every profile, has no named Unix socket until
 hgl-ai#3096, neither the login's nor one of its own. Otherwise it could ask the
