@@ -1978,17 +1978,12 @@ fn a_commit_message_names_no_file_of_a_salvage() {
         let src = dir(&f.ok(&["make"], make())).join("src");
         let salvage = f.root.join("work/salvage");
         fs::create_dir_all(&salvage).unwrap();
-        let other = salvage.join("task-demo-99-20261224T000000Z.patch");
+        let other = salvage.join("task-demo-12-99-20261224T000000Z.patch");
         let head = f.head(src.parent().unwrap());
         let text = format!(
-            "# hgl-ai salvage of task demo#99 at 20261224T000000Z\n# staged changes against {head}\n"
+            "# hgl-ai salvage of task demo-12#99 at 20261224T000000Z\n# staged changes against {head}\n"
         );
-        if pipe {
-            let made = Command::new("mkfifo").arg(&other).status().unwrap();
-            assert!(made.success());
-        } else {
-            fs::write(&other, text).unwrap();
-        }
+        fs::write(&other, text).unwrap();
         let message = format!("mine\n\n# staged patch: {}\n", other.display());
         commit(&f.git, &src, "mine", "mine", &message);
         fs::write(src.join("draft"), "draft").unwrap();
@@ -2000,10 +1995,15 @@ fn a_commit_message_names_no_file_of_a_salvage() {
         if !named {
             unname_salvage(&f);
         }
+        if pipe {
+            fs::remove_file(&other).unwrap();
+            let made = Command::new("mkfifo").arg(&other).status().unwrap();
+            assert!(made.success());
+        }
         let (_, refused) = f.call(&REOPEN, Value::Null);
         let why = refused["error"].as_str().unwrap();
         assert!(why.contains(patch.file_name().unwrap().to_str().unwrap()));
-        assert!(!why.contains("task-demo-99"), "{why}");
+        assert!(!why.contains("task-demo-12-99"), "{why}");
     }
 }
 

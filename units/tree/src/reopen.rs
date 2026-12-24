@@ -300,16 +300,20 @@ fn salvage_of(line: Option<&[u8]>) -> Option<&[u8]> {
     Some(&line[..end])
 }
 
-/// Whether `path` has the name that a salvage patch of `tree`, `<seat> <repo>#<issue>`, gets.
+/// Whether `path` has the name that a salvage patch of `tree`, `<seat> <repo>#<issue>`, gets:
+/// `<seat>-<repo>-<issue>-<time>.patch`, with `-<n>` after the time where that was taken.
 fn named_for(path: &Path, tree: &[u8]) -> bool {
-    let stem = std::str::from_utf8(tree).ok().and_then(|tree| {
-        let (seat, task) = tree.split_once(' ')?;
+    let time = || {
+        let (seat, task) = std::str::from_utf8(tree).ok()?.split_once(' ')?;
         let (repo, issue) = task.rsplit_once('#')?;
-        Some(format!("{seat}-{repo}-{issue}-"))
-    });
-    let name = path.file_name().and_then(OsStr::to_str);
-    stem.zip(name)
-        .is_some_and(|(stem, name)| name.starts_with(&stem) && name.ends_with(".patch"))
+        let name = path.file_name()?.to_str()?;
+        name.strip_prefix(&format!("{seat}-{repo}-{issue}-"))?
+            .strip_suffix(".patch")
+    };
+    time().is_some_and(|time| {
+        let (time, n) = time.split_once('-').unwrap_or((time, "2"));
+        parse_stamp(time).is_some() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+    })
 }
 
 /// What a file of a salvage says. `None` where it is gone or no regular file: one that
@@ -337,4 +341,21 @@ fn saved_files(record: &Value) -> Vec<PathBuf> {
         .filter_map(Value::as_str)
         .map(PathBuf::from)
         .collect()
+}
+
+#[test]
+fn a_salvage_patch_is_named_for_one_tree() {
+    for (name, own) in [
+        ("task-demo-12-20261224T000000Z.patch", true),
+        ("task-demo-12-20261224T000000Z-3.patch", true),
+        // Of the repository `demo-12`.
+        ("task-demo-12-99-20261224T000000Z.patch", false),
+        ("task-demo-12-99-20261224T000000Z-3.patch", false),
+        ("task-demo-99-20261224T000000Z.patch", false),
+        ("task-demo-12-20261224T000000Z-.patch", false),
+        ("task-demo-12-20261224T000000Z.bundle", false),
+        ("task-demo-12-.patch", false),
+    ] {
+        assert_eq!(named_for(Path::new(name), b"task demo#12"), own, "{name}");
+    }
 }
