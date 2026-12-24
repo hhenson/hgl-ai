@@ -61,13 +61,14 @@ async fn a_staged_file_that_differs_from_the_build_holds_the_roll() {
     record(&f, BUILD, json!({"units/builder/unit.toml":manifest()})).await;
     let file = staged(&f, "builder/unit.toml");
     std::fs::write(&file, manifest() + "commands = ['more']\n").unwrap();
-    // The second tick has the copy.
-    for _ in 0..2 {
-        let p = f.tick().await;
+    let held = |p: &Plan| {
         assert!(p.flight.is_none());
         assert!(p.stalled["builder"].contains("differs"), "{:?}", p.stalled);
-        assert!(taken(&f, "builder/unit.toml").exists());
-    }
+    };
+    held(&f.tick().await);
+    assert!(taken(&f, "builder/unit.toml").exists());
+    // Now by the copy.
+    held(&f.tick().await);
     std::fs::write(&file, manifest()).unwrap();
     let p = f.tick().await;
     assert!(p.flight.is_some(), "{:?}", p.blocked);
