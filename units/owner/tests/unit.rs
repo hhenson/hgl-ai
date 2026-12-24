@@ -28,6 +28,8 @@ mod import;
 mod release;
 #[path = "support/search.rs"]
 mod search;
+#[path = "support/since.rs"]
+mod since;
 
 const Q: &str = "q-0123abcd";
 
