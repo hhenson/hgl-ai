@@ -86,10 +86,12 @@ fn main() {
         .map(|v| v.as_str().unwrap());
     // Served in part, so not yet in `provides` (README.md, "Requests").
     for id in named.chain(["req.release.run.v1"]) {
-        // `doc.<unit>.…` and `file.<unit>.…` are in the contracts of that unit.
-        let owner = id.split('.').nth(1).unwrap();
+        // Under the contracts of the unit that it names, `doc.<unit>.…`. A part names none.
+        let file = format!("{id}.schema.json");
+        let mut units = fs::read_dir(root).unwrap().map(|e| e.unwrap().path());
+        let of = units.find(|unit| unit.join(&file).is_file());
         include_schema(
-            &root.join(owner).join(format!("{id}.schema.json")),
+            &of.unwrap_or_else(|| panic!("{id}")).join(file),
             &mut schemas,
         );
     }

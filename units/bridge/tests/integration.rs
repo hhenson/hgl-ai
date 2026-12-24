@@ -21,12 +21,13 @@ use std::{
     sync::Arc,
 };
 
-mod scope;
-
 const HOST: &str = "host-a";
 /// Where a worker is bound over a turn that runs on [`HOST`].
 const OTHER: &str = "host-b";
 const DOC: &str = "doc.bridge.seat.worker.impl.demo.12";
+/// The builder and the tester of the host `build-a`, as the hub knows them.
+const BUILDER: &str = "builder.build-a";
+const TESTER: &str = "tester.build-a";
 /// The build that the note `asks` makes the worker ask for, and its head.
 const BUILD: &str = "20261217-000000-aaaaaa";
 /// The release tests of that build, where the note `ships` asked for it.
@@ -48,6 +49,11 @@ exec 3>&-
 [[ $reply == '{"accepted":'* ]] || exit 1
 echo "$session" >> "DIR/sessions"
 echo "$request" >> "DIR/requests"
+# The test hears that it was accepted and has written its request.
+if [[ $request =~ '"notes":[{'.*'"id":"gated"' ]] && [ -p "DIR/gated" ]; then
+  echo "$turn" > "DIR/gated"
+  rm "DIR/gated"
+fi
 # The test says when this one ends.
 if [[ $request =~ '"notes":[{'.*'"id":"gated"' ]]; then read -r _ < "DIR/go"; fi
 if [ "$session" = '"none"' ]; then
@@ -162,18 +168,17 @@ struct Rig {
 impl Rig {
     async fn new() -> Self {
         let dir = OwnedDir::new("bridge").unwrap();
-        let single = dir.path().join("hub-contracts");
-        let contracts = scope::scoped("../../contracts".as_ref(), single, false);
-        let layout = Layout::read(&contracts).unwrap();
+        // The program judges a sender by the contracts built into it (#4603).
+        let layout = Layout::built().unwrap();
         let bridge = format!("bridge.{HOST}");
         let other = format!("bridge.{OTHER}");
         let units = [
-            "builder",
+            BUILDER,
             "coordinator",
             "operator",
             "rules",
             "state",
-            "tester",
+            TESTER,
             &bridge,
             &other,
         ];
@@ -371,17 +376,24 @@ impl Rig {
         lines.iter().filter(taken).count()
     }
 
-    /// The ends published of the turns of the note `id`.
-    async fn ends(&self, id: &str) -> Vec<Message> {
-        let started = self.published("evt.bridge.turn").await;
-        let turn = started
-            .iter()
-            .find(|m| m.body["phase"] == "started" && m.body["notes"][0]["id"] == id)
-            .map(|m| m.body["id"].clone());
-        let ended = started
-            .into_iter()
-            .filter(|m| m.body["phase"] != "started" && Some(&m.body["id"]) == turn.as_ref());
-        ended.collect()
+    /// The turn of the note `gated`, once `roles` was accepted and is at its gate.
+    /// Only the first such turn says so.
+    fn at_gate(&self) -> tokio::task::JoinHandle<String> {
+        let pipe = self.pipe("gated");
+        tokio::task::spawn_blocking(move || fs::read_to_string(pipe).unwrap())
+    }
+
+    /// How many starts and how many ends are published of all turns of the note `id`.
+    async fn turns(&self, id: &str) -> (usize, usize) {
+        let all = self.published("evt.bridge.turn").await;
+        let names = |m: &&Message| {
+            let notes = m.body["notes"].as_array();
+            notes.is_some_and(|notes| notes.iter().any(|n| n["id"] == id))
+        };
+        let of: Vec<_> = all.iter().filter(names).map(|m| &m.body["id"]).collect();
+        let turns = all.iter().filter(|m| of.contains(&&m.body["id"]));
+        let (starts, ends): (Vec<_>, Vec<_>) = turns.partition(|m| m.body["phase"] == "started");
+        (starts.len(), ends.len())
     }
 
     fn lines(&self, name: &str) -> Vec<String> {
@@ -396,7 +408,8 @@ impl Drop for Rig {
         use std::{io::Write, os::unix::fs::OpenOptionsExt};
         let mut open = fs::OpenOptions::new();
         let open = open.write(true).custom_flags(libc::O_NONBLOCK);
-        for name in ["go", "trees"] {
+        // The test itself can be at the pipe `gated`, on a thread of its own.
+        for name in ["go", "trees", "gated"] {
             if let Ok(mut pipe) = open.open(self.dir.path().join(name)) {
                 let _ = pipe.write_all(b"go\n");
             }
@@ -593,7 +606,7 @@ async fn built(builder: &NatsHub, request: &Message) -> Value {
 #[tokio::test]
 async fn an_open_ask_survives_a_restart_and_its_reply_is_admitted_once() {
     let rig = Rig::new().await;
-    let builder = rig.connect("builder").await;
+    let builder = rig.connect(BUILDER).await;
     let bridge = rig.connect(&format!("bridge.{HOST}")).await;
     let mut requests = builder.requests("builder").await.unwrap();
     let mut ups = rig.events("ups", "evt.bridge.up").await;
@@ -737,7 +750,7 @@ async fn a_release_pass_passes_the_notes_that_wait_and_they_follow_in_order() {
     let file = rig.dir.path().join("host.toml");
     let text = fs::read_to_string(&file).unwrap();
     fs::write(&file, format!("{text}[bridge.tuning]\nheld_notes = 1\n")).unwrap();
-    let (builder, tester) = (rig.connect("builder").await, rig.connect("tester").await);
+    let (builder, tester) = (rig.connect(BUILDER).await, rig.connect(TESTER).await);
     let mut requests = builder.requests("builder").await.unwrap();
     let mut ups = rig.events("ups", "evt.bridge.up").await;
     let mut turns = rig.events("turns", "evt.bridge.turn").await;
@@ -849,7 +862,7 @@ async fn hold(rules: &NatsHub, holds: Value) {
 #[tokio::test]
 async fn a_hold_stops_the_reply_and_a_closure_passes_the_notes_that_wait() {
     let rig = Rig::new().await;
-    let (builder, rules) = (rig.connect("builder").await, rig.connect("rules").await);
+    let (builder, rules) = (rig.connect(BUILDER).await, rig.connect("rules").await);
     let mut requests = builder.requests("builder").await.unwrap();
     let mut ups = rig.events("ups", "evt.bridge.up").await;
     let mut turns = rig.events("turns", "evt.bridge.turn").await;
@@ -907,7 +920,7 @@ async fn a_hold_stops_the_reply_and_a_closure_passes_the_notes_that_wait() {
 #[tokio::test]
 async fn an_operator_takes_notes_past_a_hold_by_the_command() {
     let rig = Rig::new().await;
-    let (rules, builder) = (rig.connect("rules").await, rig.connect("builder").await);
+    let (rules, builder) = (rig.connect("rules").await, rig.connect(BUILDER).await);
     let doc = rules.doc_get("doc.rules.rules").await.unwrap().unwrap();
     let mut value = doc.value;
     value["seat"] = json!([{"name":"desk","role":"designer","model":"model-a","account":"login"}]);
@@ -1016,7 +1029,7 @@ async fn a_reply_reaches_a_control_seats_topic_past_the_notes_that_wait() {
         .doc_update("doc.rules.rules", value, doc.revision)
         .await
         .unwrap();
-    let builder = rig.connect("builder").await;
+    let builder = rig.connect(BUILDER).await;
     let mut requests = builder.requests("builder").await.unwrap();
     let mut ups = rig.events("ups", "evt.bridge.up").await;
     let mut turns = rig.events("turns", "evt.bridge.turn").await;
@@ -1108,6 +1121,7 @@ fn of(body: &Value, phase: &str, id: &str) -> bool {
 async fn a_displaced_workers_note_gets_no_second_turn() {
     let rig = Rig::new().await;
     rig.gate();
+    let at_gate = rig.at_gate();
     let mut ups = rig.events("ups", "evt.bridge.up").await;
     let mut turns = rig.events("turns", "evt.bridge.turn").await;
     let first = Program::start(&rig);
@@ -1117,6 +1131,9 @@ async fn a_displaced_workers_note_gets_no_second_turn() {
     rig.bind().await;
     rig.note("gated", "note.assign").await;
     let started = next(&mut turns, |b| of(b, "started", "gated")).await;
+    // The start is stated before `roles` is answered: a bind that comes in between
+    // leaves it nothing to run.
+    assert_eq!(started.body["id"], at_gate.await.unwrap().trim());
 
     let over = json!({"worker":worker(),"number":2,"account":"other","model":"model-a",
         "host":OTHER,"step":"dec-2","over":true});
@@ -1133,7 +1150,7 @@ async fn a_displaced_workers_note_gets_no_second_turn() {
     let turn = started.body["id"].clone();
     next(&mut turns, |b| b["phase"] == "ended" && b["id"] == turn).await;
     assert_eq!((rig.runs("gated"), rig.runs("next")), (1, 1));
-    assert_eq!(rig.ends("gated").await.len(), 1);
+    assert_eq!(rig.turns("gated").await, (1, 1));
     assert!(first.stop().success());
     assert!(second.stop().success());
 }
@@ -1173,7 +1190,7 @@ async fn an_end_decided_before_a_restart_is_published_once_and_runs_nothing() {
     };
     assert_ne!(decided["published"], true, "{decided}");
     running.stop();
-    assert!(rig.ends("gated").await.is_empty());
+    assert_eq!(rig.turns("gated").await, (1, 0));
     assert_eq!(unsettled(&rig).await, 1);
     admin.update_stream(&kept).await.unwrap();
 
@@ -1189,7 +1206,7 @@ async fn an_end_decided_before_a_restart_is_published_once_and_runs_nothing() {
     next(&mut turns, |b| b["phase"] == "ended" && b["id"] == turn).await;
     rig.bind().await;
     assert_eq!((rig.runs("gated"), rig.runs("next")), (1, 1));
-    assert_eq!(rig.ends("gated").await.len(), 1);
+    assert_eq!(rig.turns("gated").await, (1, 1));
     assert_eq!(unsettled(&rig).await, 0);
     assert!(running.stop().success());
 }

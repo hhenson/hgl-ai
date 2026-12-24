@@ -16,7 +16,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow, ensure};
-use chrono::{DateTime, Duration};
+use chrono::Duration;
 use hgl_ai_kit::{Hub, Time, clock::utc_stamp, way::Check};
 use serde::Deserialize;
 use tokio::sync::Notify;
@@ -361,7 +361,7 @@ impl Syncer {
         let (forge, github) = (self.forge.as_ref(), self.github.as_ref());
         let seen = forge.look(repo).await;
         let main = seen.context("the forge cannot be read")?.main;
-        if github.on_main(repo, &main).await? {
+        if github.is_synced(repo, &main).await? {
             return Ok(main);
         }
         for (of, commit) in cut::pins(forge, &self.list, repo, &main).await? {
@@ -433,12 +433,6 @@ impl Syncer {
             false => ("GitHub", "the forge"),
         };
         let what = format!("{has}'s main holds {commit}, which {lacks}'s lacks");
-        // Only what stays the same for this commit, since the key goes with the whole body.
-        // A time that is still to come would hide the issue from a later try.
-        let first = match *at <= self.now() {
-            true => *at,
-            false => DateTime::UNIX_EPOCH,
-        };
         let way = match from_github {
             true => format!(
                 "`{repo}` changes on GitHub first, and the forge's `main` only follows. Make \
@@ -459,7 +453,10 @@ impl Syncer {
                  {way}\n\nThe next sync then passes; `hgl-ai release sync {repo}` does it at \
                  once.\n"
             ),
-            first,
+            // Only what stays the same for this commit, since the key goes with the whole
+            // body. One that is still to come hides nothing: the adaptor looks from its own
+            // first try, if that was earlier.
+            first: *at,
         };
         match issue::file(self.hub.as_ref(), &issue, figures.ask_wait).await {
             Ok(n) => wrong(format!("{what}. Issue {repo}#{n} says how to put it right")),

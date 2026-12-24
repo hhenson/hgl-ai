@@ -87,9 +87,13 @@ async fn live_service_and_commands() {
         path
     };
     let url = live.url();
+    let list = host_file("list.toml", include_str!("../release.toml").into());
     let served = host_file(
         "served.toml",
-        format!("[release.hub]\nurl = {url:?}\ncredential = {service:?}\n"),
+        format!(
+            "[release]\nlist = {list:?}\n\
+             [release.hub]\nurl = {url:?}\ncredential = {service:?}\n"
+        ),
     );
     // The caller's file has no table of the unit.
     let called = host_file(
@@ -261,6 +265,29 @@ async fn the_forge_is_read_by_git_and_by_its_api() {
         "{error}"
     );
     assert_eq!(forge.line("hgraph", &third).await.unwrap().len(), 3);
+
+    // A merge names the head that landed, which is its second parent. Another landing has none.
+    let tree = repo.git(&["rev-parse", "main^{tree}"]);
+    let head = repo.git(&["commit-tree", &tree, "-p", &first, "-m", "Side"]);
+    let subject = "Merge pull request #9";
+    let merge = [
+        "commit-tree",
+        &tree,
+        "-p",
+        &third,
+        "-p",
+        &head,
+        "-m",
+        subject,
+    ];
+    let merge = repo.git(&merge);
+    repo.git(&["update-ref", "refs/heads/main", &merge]);
+    web.publish(&repo);
+    let seen = forge.look("hgraph").await.unwrap();
+    let line = forge.line("hgraph", &seen.main).await.unwrap();
+    let seconds: Vec<_> = line.iter().map(|l| l.second.as_deref()).collect();
+    assert_eq!(seconds, [None, None, None, Some(&*head)]);
+    assert_eq!((&line[3].commit, &*line[3].subject), (&merge, subject));
     let config = fs::read_to_string(copy.join("config")).unwrap();
     assert!(
         !config.contains(TOKEN) && !config.contains("127.0.0.1"),
@@ -531,7 +558,7 @@ fn the_proof_runs_over_http_and_git() {
         "{shown}{:?}",
         String::from_utf8(done.stderr)
     );
-    assert_eq!(shown.lines().count(), 14, "{shown}");
+    assert_eq!(shown.lines().count(), 16, "{shown}");
     assert!(
         shown.lines().all(|line| line.starts_with("proved")),
         "{shown}"

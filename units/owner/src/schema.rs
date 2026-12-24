@@ -65,6 +65,11 @@ fn resolve<'a>(root: &'a Value, r: &str) -> Option<(&'a Value, &'a Value)> {
     (target.is_object() || target.is_boolean()).then_some((root, target))
 }
 
+/// The section `name` of the rules, as `doc.rules.v2` has it.
+pub(crate) fn section(name: &str) -> Option<&'static Value> {
+    FILES["doc.rules.v2"]["properties"].get(name)
+}
+
 pub fn accepts(id: &str, v: &Value) -> bool {
     FILES.get(id).is_some_and(|s| check(s, s, v, 0))
 }
@@ -173,7 +178,7 @@ fn compare(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
 }
 
 /// JSON equality, with numbers equal by value: `1` is `1.0`.
-fn same(a: &Value, b: &Value) -> bool {
+pub(crate) fn same(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(_), Value::Number(_)) => compare(a, b) == Some(std::cmp::Ordering::Equal),
         (Value::Array(x), Value::Array(y)) => {

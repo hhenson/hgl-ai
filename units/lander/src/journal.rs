@@ -5,7 +5,7 @@ use crate::{
     count::{Counted, Fate},
     landing::{Remotes, Staged},
     overrides::{Aside, Outcome as Said, SET_ASIDE},
-    queue::{self, Accepted, LandAsk, Newest, NotNow, Past, Queue, Spent, Withdrawal},
+    queue::{self, Accepted, LandAsk, Newest, NotNow, Past, Queue, Spent, Withdrawal, in_part},
     review_judge::{Judgement, Outcome},
     review_policy::{MAX_STAGES, is_id},
     risk::Proof,
@@ -14,8 +14,8 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
-    Draft, Hub, HubError, Lease, LeaseError, Message, Time, fenced_write, hub, lock_acquire,
-    lock_get,
+    Draft, Hub, HubError, Lease, LeaseError, LockRecord, Message, Revision, Time, fenced_write,
+    hub, lock_acquire, lock_get,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -189,7 +189,8 @@ pub(crate) use landed::landed_id;
 const OTHER_PRIMARY: &str = "attempt is not bound to this primary";
 const UNSETTLED: &str = "an earlier attempt is not settled";
 
-/// The last entry an override dropped. The kit can run the way again.
+/// An entry that an override dropped. The kit can run the way again, also after
+/// a later drop.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 struct Dropped {
     by: String,
@@ -198,6 +199,47 @@ struct Dropped {
     /// recorded that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     aside: Option<Value>,
+}
+
+impl Dropped {
+    fn key(repo: &str, by: &str) -> Result<String> {
+        ensure!(hub::is_id(by), "invalid override id");
+        Ok(format!("doc.lander.dropped.{}.{by}", queue::token(repo)?))
+    }
+
+    /// One that has left the dispatch document.
+    async fn archived(hub: &dyn Hub, repo: &str, by: &str) -> Result<Option<Self>> {
+        let doc = hub.doc_get(&Self::key(repo, by)?).await?;
+        let known = doc.map(|d| serde_json::from_value(d.value));
+        known.transpose().context("invalid saved drop")
+    }
+
+    /// What was dropped, and whether its push is still to be settled.
+    fn answer(self, queue: &Queue) -> (LandAsk, Withdrawal) {
+        let action = match queue.asks().contains(&self.ask) {
+            true => Withdrawal::Reconcile,
+            false => Withdrawal::Removed,
+        };
+        (self.ask, action)
+    }
+
+    /// What was dropped, and what the kit records as its state after that.
+    fn after(self, queue: &Queue) -> (LandAsk, Value) {
+        if let Some(aside) = self.aside {
+            return (self.ask, aside);
+        }
+        let (ask, action) = self.answer(queue);
+        let after = left(&ask, action);
+        (ask, after)
+    }
+}
+
+/// What a drop leaves. An unsettled push is settled first: landed, or dropped.
+pub(crate) fn left(ask: &LandAsk, action: Withdrawal) -> Value {
+    match action {
+        Withdrawal::Removed => Value::Null,
+        Withdrawal::Reconcile => json!({"dropping":ask.request}),
+    }
 }
 
 /// How an override ended. The kit can run its way again before it has recorded that,
@@ -244,8 +286,8 @@ struct Fence {
     made: Option<Time>,
 }
 
-/// How many spent requests, and how many fences, one write moves out of the
-/// dispatch document. It ends well inside a lease, and each write that holds
+/// How many spent requests, drops and fences, of each, one write moves out of
+/// the dispatch document. It ends well inside a lease, and each write that holds
 /// makes the document of an earlier lander smaller.
 const MOVED: usize = 32;
 
@@ -287,12 +329,32 @@ struct Refusal {
 struct Kept {
     queue: Queue,
     attempt: Option<Record>,
-    dropped: Option<Dropped>,
+    drops: Vec<Dropped>,
     /// By the request of each override whose answer the kit has not recorded.
     ends: BTreeMap<String, Ended>,
     fences: Vec<Fence>,
     refusal: Option<Refusal>,
     counted: Counted,
+}
+
+impl Kept {
+    /// What this override dropped. An older drop has a document of its own,
+    /// written before it left this one.
+    async fn dropped(&self, hub: &dyn Hub, repo: &str, by: &str) -> Result<Option<Dropped>> {
+        match self.drops.iter().find(|d| d.by == by) {
+            Some(done) => Ok(Some(done.clone())),
+            None => Dropped::archived(hub, repo, by).await,
+        }
+    }
+}
+
+/// What the saved state says of an ask whose save may have been lost.
+pub enum Saved {
+    /// The save can still arrive.
+    Unknown,
+    No,
+    /// The queue, and the entry that took the ask, even if it has left since.
+    Taken(Box<Queue>, String),
 }
 
 impl Kept {
@@ -377,7 +439,15 @@ async fn state_once(hub: &dyn Hub, event: Draft) -> Result<()> {
     Ok(())
 }
 
+/// A field of a saved document, if it has it.
+fn part<T: serde::de::DeserializeOwned>(value: &Value, name: &str) -> Result<Option<T>> {
+    let read = value.get(name).map(T::deserialize).transpose();
+    in_part(name, read.map_err(Into::into))
+}
+
 impl Journal {
+    /// Take the lease. A document that cannot be read is left as it is, at its revision
+    /// (hgl-ai#4371): the error names both, and the part at fault.
     pub async fn acquire(
         hub: Arc<dyn Hub>,
         repo: &str,
@@ -385,11 +455,14 @@ impl Journal {
         ttl: chrono::Duration,
     ) -> Result<Self> {
         let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
+        Self::readable(hub.as_ref(), &name, repo).await?;
         let lease = lock_acquire(hub.clone(), &name, holder, ttl).await?;
         let kept = match Self::restore(repo, lease.value()) {
             Ok(kept) => kept,
+            // Written since it was read.
             Err(err) => {
                 lease.release().await?;
+                Self::readable(hub.as_ref(), &name, repo).await?;
                 return Err(err);
             }
         };
@@ -410,10 +483,70 @@ impl Journal {
         Ok(journal)
     }
 
+    /// Whether the saved document can be read, without its lease.
+    async fn readable(hub: &dyn Hub, name: &str, repo: &str) -> Result<()> {
+        let Some(mut doc) = hub.doc_get(name).await? else {
+            return Ok(());
+        };
+        // The kit keeps the lease in this field, and gives the others without it.
+        let lease = doc.value.as_object_mut().and_then(|v| v.remove("_lease"));
+        let lease = lease.map(serde_json::from_value::<LockRecord>).transpose();
+        let read = in_part("_lease", lease.map_err(Into::into))
+            .and_then(|_| Self::restore(repo, &doc.value));
+        match read {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let at = doc.revision.0;
+                anyhow::bail!("{name} at revision {at} cannot be read: {e:#}")
+            }
+        }
+    }
+
     /// When the lease that another holder has now ends.
     pub async fn held_until(hub: &dyn Hub, repo: &str) -> Result<Option<Time>> {
         let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
         Ok(lock_get(hub, &name).await?.map(|r| r.until))
+    }
+
+    /// The revision that the last write was sent at, also of one that failed.
+    pub fn revision(&self) -> Revision {
+        self.lease.revision()
+    }
+
+    /// Whether this very request is saved, read without the lease. `sent`: the
+    /// revision that its last write was sent at, 0 if there was none.
+    pub async fn saved(hub: &dyn Hub, repo: &str, sent: Revision, msg: &Message) -> Result<Saved> {
+        let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
+        let queue = match hub.doc_get(&name).await? {
+            Some(doc) if doc.revision <= sent => return Ok(Saved::Unknown),
+            Some(doc) if doc.value.get("asks").is_some() => Queue::restore(repo, &doc.value)?,
+            Some(_) => Queue::new(repo)?,
+            None => {
+                ensure!(sent == Revision(0), "lost dispatch state");
+                Queue::new(repo)?
+            }
+        };
+        // Read after the queue: a request is written there before it leaves.
+        let entry = Self::entry(hub, repo, &queue, msg).await?;
+        Ok(match entry {
+            Some(entry) => Saved::Taken(Box::new(queue), entry),
+            None => Saved::No,
+        })
+    }
+
+    /// What the override `by` dropped or set aside, and what that left, read
+    /// without the lease.
+    pub async fn dropped(hub: &dyn Hub, repo: &str, by: &str) -> Result<Option<(LandAsk, Value)>> {
+        let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
+        let doc = hub.doc_get(&name).await?;
+        match doc.filter(|d| d.value.get("asks").is_some()) {
+            Some(doc) => {
+                let kept = Self::restore(repo, &doc.value)?;
+                let done = kept.dropped(hub, repo, by).await?;
+                Ok(done.map(|d| d.after(&kept.queue)))
+            }
+            None => Ok(None),
+        }
     }
 
     fn restore(repo: &str, value: &Value) -> Result<Kept> {
@@ -421,7 +554,7 @@ impl Journal {
             return Ok(Kept {
                 queue: Queue::new(repo)?,
                 attempt: None,
-                dropped: None,
+                drops: Vec::new(),
                 ends: BTreeMap::new(),
                 fences: Vec::new(),
                 refusal: None,
@@ -429,6 +562,31 @@ impl Journal {
             });
         }
         let queue = Queue::restore(repo, value)?;
+        let attempt = in_part("attempt", Self::saved_attempt(repo, value, &queue))?;
+        let refusal = part::<Option<Refusal>>(value, "refusal")?.flatten();
+        if let Some(r) = &refusal {
+            in_part("refusal", queue.refusable(&r.ask))?;
+        }
+        let drops = match part(value, "drops")? {
+            Some(drops) => drops,
+            // Saved when only the last one was kept.
+            None => part::<Option<Dropped>>(value, "dropped")?
+                .flatten()
+                .into_iter()
+                .collect(),
+        };
+        Ok(Kept {
+            queue,
+            attempt,
+            drops,
+            ends: part(value, "ends")?.unwrap_or_default(),
+            fences: part(value, "fences")?.unwrap_or_default(),
+            refusal,
+            counted: part(value, "counted")?.unwrap_or_default(),
+        })
+    }
+
+    fn saved_attempt(repo: &str, value: &Value, queue: &Queue) -> Result<Option<Record>> {
         let raw = value.get("attempt").context("missing dispatch state")?;
         let attempt: Option<Record> = serde_json::from_value(raw.clone())?;
         ensure!(
@@ -438,30 +596,8 @@ impl Journal {
         if let Some(record) = &attempt {
             record.validate(repo)?;
         }
-        Self::check_front(&queue, attempt.as_ref())?;
-        let part = |name: &str| value.get(name).cloned().unwrap_or_default();
-        let refusal: Option<Refusal> = serde_json::from_value(part("refusal"))?;
-        if let Some(r) = &refusal {
-            queue.refusable(&r.ask).context("invalid saved refusal")?;
-        }
-        Ok(Kept {
-            queue,
-            attempt,
-            dropped: serde_json::from_value(part("dropped"))?,
-            ends: match value.get("ends") {
-                Some(ends) => serde_json::from_value(ends.clone())?,
-                None => BTreeMap::new(),
-            },
-            fences: match value.get("fences") {
-                Some(fences) => serde_json::from_value(fences.clone())?,
-                None => Vec::new(),
-            },
-            refusal,
-            counted: match value.get("counted") {
-                Some(counted) => serde_json::from_value(counted.clone())?,
-                None => Counted::default(),
-            },
-        })
+        Self::check_front(queue, attempt.as_ref())?;
+        Ok(attempt)
     }
 
     fn check_front(queue: &Queue, attempt: Option<&Record>) -> Result<()> {
@@ -598,19 +734,27 @@ impl Journal {
 
     /// The entry that took this very request, even if it has left since.
     pub async fn taken(&self, msg: &Message) -> Result<Option<String>> {
+        Self::entry(self.hub.as_ref(), &self.repo, self.queue(), msg).await
+    }
+
+    async fn entry(
+        hub: &dyn Hub,
+        repo: &str,
+        queue: &Queue,
+        msg: &Message,
+    ) -> Result<Option<String>> {
         let id = &msg.env.id;
-        let queue = self.queue();
         if queue.holds(id) {
             let entry = queue.entry_of(id).filter(|_| queue.accepted(msg));
             return Ok(entry.map(str::to_owned));
         }
-        let spent = self.spent(id).await?;
+        let spent = Self::spent(hub, repo, id).await?;
         Ok(spent.and_then(|s| s.entry_of(msg)))
     }
 
-    async fn spent(&self, id: &str) -> Result<Option<Spent>> {
-        let key = queue::spent_key(&self.repo, id)?;
-        let doc = self.hub.doc_get(&key).await?;
+    async fn spent(hub: &dyn Hub, repo: &str, id: &str) -> Result<Option<Spent>> {
+        let key = queue::spent_key(repo, id)?;
+        let doc = hub.doc_get(&key).await?;
         let spent = doc.map(|d| serde_json::from_value(d.value));
         spent.transpose().context("invalid spent Land request")
     }
@@ -623,7 +767,7 @@ impl Journal {
             return Ok(past);
         };
         if !self.queue().holds(&msg.env.id) {
-            past.spent = self.spent(&msg.env.id).await?;
+            past.spent = Self::spent(self.hub.as_ref(), &self.repo, &msg.env.id).await?;
         }
         let key = queue::newest_key(&self.repo, pr)?;
         let doc = self.hub.doc_get(&key).await?;
@@ -711,10 +855,23 @@ impl Journal {
             self.archive_fence(fence).await?;
         }
         kept.fences.retain(|f| !old.contains(f));
+        let saved = |d: &&Dropped| self.kept.drops.contains(d);
+        let old: Vec<_> = kept
+            .drops
+            .iter()
+            .filter(saved)
+            .take(MOVED)
+            .cloned()
+            .collect();
+        for drop in &old {
+            let key = Dropped::key(&self.repo, &drop.by)?;
+            write_once(self.hub.as_ref(), &key, json!(drop)).await?;
+        }
+        kept.drops.retain(|d| !old.contains(d));
         let mut value = serde_json::to_value(&kept.queue)?;
         value["attempt"] = json!(kept.attempt);
-        if let Some(dropped) = &kept.dropped {
-            value["dropped"] = json!(dropped);
+        if !kept.drops.is_empty() {
+            value["drops"] = json!(kept.drops);
         }
         if !kept.ends.is_empty() {
             value["ends"] = json!(kept.ends);
@@ -775,12 +932,9 @@ impl Journal {
         item: &Value,
         tail: &hub::StreamState,
     ) -> Result<Option<(LandAsk, Withdrawal)>> {
-        if let Some(done) = self.kept.dropped.clone().filter(|d| d.by == by) {
-            let action = match self.queue().asks().contains(&done.ask) {
-                true => Withdrawal::Reconcile,
-                false => Withdrawal::Removed,
-            };
-            return Ok(Some((done.ask, action)));
+        let done = self.kept.dropped(self.hub.as_ref(), &self.repo, by);
+        if let Some(done) = done.await? {
+            return Ok(Some(done.answer(self.queue())));
         }
         let ask = self.queue().asks().iter().find(|a| a.matches_item(item));
         let Some(ask) = ask.cloned() else {
@@ -790,7 +944,7 @@ impl Journal {
         // Its refusal could not be stated, and is not tried again (#4306).
         kept.refusal = kept.refusal.filter(|r| r.ask != ask);
         let action = kept.queue.withdraw(item)?;
-        kept.dropped = Some(Dropped {
+        kept.drops.push(Dropped {
             by: by.into(),
             ask: ask.clone(),
             aside: None,
@@ -828,7 +982,8 @@ impl Journal {
         remote: &Remotes,
         named: &Aside,
     ) -> Result<(LandAsk, Value)> {
-        if let Some(done) = self.kept.dropped.clone().filter(|d| d.by == by) {
+        let done = self.kept.dropped(self.hub.as_ref(), &self.repo, by);
+        if let Some(done) = done.await? {
             let set_aside = done.aside.context("that override set no attempt aside")?;
             return Ok((done.ask, set_aside));
         }
@@ -922,7 +1077,7 @@ impl Journal {
                 }
             }
         }
-        kept.dropped = Some(Dropped {
+        kept.drops.push(Dropped {
             by: by.into(),
             ask: ask.clone(),
             aside: Some(set_aside.clone()),

@@ -49,11 +49,15 @@ pub struct Tuning {
     pub find_messages: u32,
     /// Milliseconds of a search from which the health check warns.
     pub find_slow_ms: u32,
+    /// The lines of `hgl-ai thread since` at most.
+    pub since_lines: u32,
     /// Seconds until the lines of the day are followed again, where the hub ended that.
     pub days_again_seconds: u32,
     /// Seconds for which the unit waits for the reply to an act's request, and until it asks
     /// again.
     pub act_wait_seconds: u32,
+    /// Seconds for which a touch of the passkey counts, for a change of `powers`.
+    pub touch_seconds: u32,
 }
 
 impl Default for Tuning {
@@ -73,8 +77,10 @@ impl Default for Tuning {
             find_side_chars: 200,
             find_messages: 20,
             find_slow_ms: 500,
+            since_lines: 20,
             days_again_seconds: 30,
             act_wait_seconds: 60,
+            touch_seconds: 60,
         }
     }
 }
@@ -85,7 +91,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut u32,
 }
 
-const KEYS: [Key; 16] = [
+const KEYS: [Key; 18] = [
     Key {
         name: "messages_kept",
         range: 1..=500,
@@ -160,6 +166,11 @@ const KEYS: [Key; 16] = [
         slot: |t| &mut t.find_slow_ms,
     },
     Key {
+        name: "since_lines",
+        range: 1..=500,
+        slot: |t| &mut t.since_lines,
+    },
+    Key {
         name: "days_again_seconds",
         range: 1..=3600,
         slot: |t| &mut t.days_again_seconds,
@@ -168,6 +179,11 @@ const KEYS: [Key; 16] = [
         name: "act_wait_seconds",
         range: 5..=3600,
         slot: |t| &mut t.act_wait_seconds,
+    },
+    Key {
+        name: "touch_seconds",
+        range: 5..=600,
+        slot: |t| &mut t.touch_seconds,
     },
 ];
 
@@ -227,6 +243,7 @@ impl Tuning {
             text: kib(self.text_kib),
             record: kib(self.record_kib),
             quote: kib(self.quote_kib),
+            touch: self.touch_seconds.into(),
         }
     }
 

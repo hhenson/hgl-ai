@@ -417,6 +417,12 @@ impl Bound {
                     self.known.read(bus, &self.name, &msg.env.id, note.as_ref());
                     let note = note.filter(|n| passed::readable(bus, &msg.env.id, &n.value));
                     match note.as_ref().and_then(|n| n.value.get("end")) {
+                        // Of the seat that it was moved to, whose end is durable.
+                        Some(_) if self.known.away(msg) => {
+                            d.ack().await?;
+                            self.settling.remove(i);
+                            continue;
+                        }
                         Some(end) if end["kind"] == "turn" => end["turn"].clone(),
                         Some(end) => {
                             if end["kind"] == "drop" && end.get("cleared").is_some() {
@@ -957,8 +963,14 @@ impl Bound {
                 continue;
             }
             let last = work::ends_task(msg, &self.seat);
-            // Only a note that ends the task runs no model.
-            if (last && owes) || (!last && barred && !passes) {
+            // Only a note that ends the task, and the pass that makes Ready, run no
+            // model.
+            let ready = !last && barred && !passes && {
+                let of = (self.name.as_str(), &self.seen);
+                let found = replies::admit(bus, of, None, msg).await?;
+                replies::makes_ready(msg, found.flatten().as_ref())
+            };
+            if (last && owes) || (!last && barred && !passes && !ready) {
                 i += 1;
                 continue;
             }
@@ -984,7 +996,8 @@ impl Bound {
                 self.known.because(&id, why);
                 return Ok(());
             };
-            job.delivered = held || (barred && !last);
+            job.delivered = held || (barred && !last && !ready);
+            job.ready = ready;
             // Decided with the waits' records held: a topic's ask written
             // after the scan is seen here.
             let Some(held) = admission.hold(bus).await else {
@@ -1304,6 +1317,11 @@ pub(super) async fn late(bus: &Bus, d: Delivery, again: std::time::Duration) -> 
                 // the drain could have come.
                 return Ok(d.nak(again).await?);
             };
+            // The clearing is of the note itself, not of the word that it was moved.
+            let Some((d, _)) = passed::arrived(bus, &name, &Default::default(), d).await? else {
+                return Ok(());
+            };
+            let msg = d.message.as_ref().ok().context("no message")?;
             if !drop_note(bus, &name, at, msg).await? {
                 return Ok(d.nak(again).await?);
             }
@@ -1798,6 +1816,7 @@ mod tests {
         let contracts = std::path::PathBuf::from("../../contracts");
         let p = kit::testing::player::Player::new(std::slice::from_ref(&contracts)).unwrap();
         let coordinator = p.connect("coordinator");
+        let builder = p.connect(&p.identity("builder"));
         let bus = Bus {
             hub: p.connect(&p.identity("bridge")),
             contracts: Arc::new(Mutex::new(p.contracts)),
@@ -1860,5 +1879,25 @@ mod tests {
             .unwrap()
             .value["end"];
         assert_eq!(end["kind"], "drop");
+        // A note that was moved here ends itself, and not the word of its move.
+        let first = Draft::new("note.assign", json!({"text":"work"})).id("first");
+        let first = builder.send_note("desk", first).await.unwrap();
+        let moved = json!({"note":"first","seat":seat,"seq":first.place.seq});
+        let key = "doc.bridge.note.first";
+        bus.hub.doc_create(key, moved).await.unwrap();
+        let word = Draft::new(ways::MOVED, Value::Null)
+            .id("word")
+            .about(kit::About {
+                note: Some("first".into()),
+                ..Default::default()
+            });
+        let place = bus.hub.send_note_to(&seat, word).await.unwrap().place;
+        let d = late_inbox.next().await.unwrap().unwrap();
+        late(&bus, d, again).await.unwrap();
+        assert!(p.hub.events(&place).contains(&kit::hub::memory::Ev::Ack));
+        let end = &bus.hub.doc_get(key).await.unwrap().unwrap().value["end"];
+        assert_eq!(end["cleared"]["revision"], at.0);
+        let word = bus.hub.doc_get("doc.bridge.note.word").await.unwrap();
+        assert!(word.is_none());
     }
 }

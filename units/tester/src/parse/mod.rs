@@ -112,6 +112,8 @@ pub struct Parsed {
     pub cache: Option<&'static str>,
     /// Tests counted without names (passed, failed, skipped), from a tool's totals.
     pub unnamed: (u64, u64, u64),
+    /// The standalone XML suites of the log that gave cases: each is a report.
+    pub inline_suites: u64,
 }
 
 impl Parsed {

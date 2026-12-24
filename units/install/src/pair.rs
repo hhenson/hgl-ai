@@ -38,6 +38,8 @@ pub struct Limits {
     pub agent_back_seconds: u32,
     /// How long `install pair` waits for the service that it starts.
     pub wait_seconds: u32,
+    /// How long a slot that did not get ready may take to end, before it is killed.
+    pub unready_seconds: u32,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -51,6 +53,7 @@ impl Limits {
         agent_start_seconds: 300,
         agent_back_seconds: 300,
         wait_seconds: 120,
+        unready_seconds: 3600,
     };
     pub fn is_default(&self) -> bool {
         *self == Self::DEFAULT
@@ -60,6 +63,7 @@ impl Limits {
             ("agent_start_seconds", self.agent_start_seconds),
             ("agent_back_seconds", self.agent_back_seconds),
             ("wait_seconds", self.wait_seconds),
+            ("unready_seconds", self.unready_seconds),
         ] {
             ensure!(figure > 0, "limits.pair.{name} must be at least 1");
         }
@@ -73,12 +77,14 @@ impl Limits {
         format!(
             "start {} (start_seconds), stop {} (stop_seconds), deploy's own start {} s \
              (agent_start_seconds), its agent's way back {} s (agent_back_seconds), wait {} s \
-             (wait_seconds), of [limits.pair]",
+             (wait_seconds), the end of a slot that did not get ready {} s (unready_seconds), \
+             of [limits.pair]",
             or_none(self.start_seconds),
             or_none(self.stop_seconds),
             self.agent_start_seconds,
             self.agent_back_seconds,
-            self.wait_seconds
+            self.wait_seconds,
+            self.unready_seconds
         )
     }
 }
@@ -91,6 +97,7 @@ pub struct Figures {
     agent_start_seconds: Option<u32>,
     agent_back_seconds: Option<u32>,
     wait_seconds: Option<u32>,
+    unready_seconds: Option<u32>,
 }
 impl Figures {
     pub fn over(self, now: Limits) -> Limits {
@@ -100,6 +107,7 @@ impl Figures {
             agent_start_seconds: self.agent_start_seconds.unwrap_or(now.agent_start_seconds),
             agent_back_seconds: self.agent_back_seconds.unwrap_or(now.agent_back_seconds),
             wait_seconds: self.wait_seconds.unwrap_or(now.wait_seconds),
+            unready_seconds: self.unready_seconds.unwrap_or(now.unready_seconds),
         }
     }
 }
@@ -261,9 +269,19 @@ pub fn is_release(text: &str) -> bool {
             [day, time, id] if digits(day, 8) && digits(time, 6) && hex(id, 6))
 }
 
+/// The user manager has not ended what it was asked for within the limit.
+#[derive(Debug)]
+pub struct Expired(String);
+impl std::fmt::Display for Expired {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Expired {}
+
 /// What the service login does on its host.
 pub trait Io {
-    /// The login's user manager. No answer within `limit` is an error.
+    /// The login's user manager. No answer within `limit` is the error [`Expired`].
     fn control(&self, args: &[&str], limit: Option<Duration>) -> Result<String>;
     /// A verb of the unit's helper, as root.
     fn helper(&self, unit: &Unit, verb: &str) -> Result<String>;
@@ -274,12 +292,11 @@ impl Io for Real<'_> {
     fn control(&self, args: &[&str], limit: Option<Duration>) -> Result<String> {
         use crate::sys::{RealSystem, System};
         let out = RealSystem.run(&crate::linux::user_manager(self.0, args).time_limit(limit))?;
-        ensure!(
-            !out.timed_out,
-            "systemctl --user {}: no end within {} s",
-            args.join(" "),
-            limit.unwrap_or_default().as_secs()
-        );
+        if out.timed_out {
+            let (asked, limit) = (args.join(" "), limit.unwrap_or_default().as_secs());
+            let why = format!("systemctl --user {asked}: no end within {limit} s");
+            return Err(Expired(why).into());
+        }
         ensure!(out.ok(), "systemctl --user {} failed", args.join(" "));
         Ok(out.stdout.trim().to_owned())
     }
@@ -647,6 +664,20 @@ impl Unit {
         }))
     }
 
+    /// A move that was cut off ends with the release that it has, and with no other.
+    fn same_release(&self, io: &impl Io, release: Option<&str>) -> Result<()> {
+        let Some(release) = release else {
+            return Ok(());
+        };
+        let (name, now) = (&self.name, self.installed(io)?);
+        ensure!(
+            release == now,
+            "the move of {name} to its pair is not over, and it has {now}, not {release}. End it \
+             first: install pair {name} --release {now}"
+        );
+        Ok(())
+    }
+
     /// Bring the protected program to the staged one, while nothing runs from it.
     fn fill(&self, io: &impl Io, newer: &Newer) -> Result<()> {
         let Newer {
@@ -794,10 +825,39 @@ impl Unit {
         Ok(at(ready)? != 0 && at(ready)? >= at(began)?)
     }
 
-    /// Start the single services that `install pair` found, and end what it started. A slot
-    /// that got ready ends its work first, within the limit of its service. One that did not has
-    /// no work, and one that hands over would hold up the way back without a limit.
-    fn restore(&self, io: &impl Io, slots: &[String], ran: &[String]) -> Result<()> {
+    /// Wait until `service`, which was asked to stop, has ended, and kill it after `seconds`.
+    fn end(&self, io: &impl Io, service: &str, seconds: u32) -> Result<()> {
+        let kill = ["kill", "--signal=SIGKILL", "--kill-whom=all", service];
+        if !idle(&self.state(io, service)?) {
+            report!(
+                "{service} did not get ready. It may end its work within {seconds} s \
+                 (limits.pair.unready_seconds). To end it now: systemctl --user {}",
+                kill.join(" ")
+            );
+        }
+        let limit = Duration::from_secs(seconds.into());
+        match io.control(&["stop", service], Some(limit)) {
+            Err(e) if e.is::<Expired>() => {
+                report!("{service} did not end within {seconds} s, so it is killed");
+                // It fails if nothing is left to kill.
+                let _ = io.control(&kill, None);
+                Ok(())
+            }
+            other => other.map(drop),
+        }
+    }
+
+    /// Start the single services that `install pair` found, and end what it started. Each slot
+    /// may end its work first. One that got ready has the limit of its service. One that did not
+    /// can have work too, since a service takes requests while a check of its health still fails
+    /// (hgl-ai#4304). But it can also hang, so its end has a limit in any case.
+    fn restore(
+        &self,
+        io: &impl Io,
+        slots: &[String],
+        ran: &[String],
+        limits: &Limits,
+    ) -> Result<()> {
         self.again(io, ran);
         if !ran.is_empty() {
             self.change(io, &[], ran)?;
@@ -808,9 +868,8 @@ impl Unit {
             if self.got_ready(io, service)? {
                 report!("{service} got ready, so it ends its work before the way back");
             } else {
-                // It fails if nothing is left to kill.
-                let kill = ["kill", "--signal=SIGKILL", "--kill-whom=all", service];
-                let _ = io.control(&kill, None);
+                io.control(&["disable", service], None)?;
+                self.end(io, service, limits.unready_seconds)?;
             }
             self.stop(io, service)?;
         }
@@ -884,14 +943,11 @@ pub fn switch(
         // With a single service still enabled this is the end of a move that was cut off, and
         // the same command ends it.
         let open = unit.apps.iter().any(|app| enabled(home, &single(app)));
-        let same = match release {
-            Some(release) if open => unit.installed(io)? == release,
-            other => other.is_none(),
-        };
         ensure!(
-            same,
+            open || release.is_none(),
             "{name} runs as a pair already. Deploy rolls its program"
         );
+        unit.same_release(io, release)?;
         if unit.write(host, &limits)? {
             io.control(&["daemon-reload"], None)?;
             report!("{name}: its services have the new settings, without a restart");
@@ -937,6 +993,7 @@ pub fn switch(
     let newer = if whole {
         unit.wanted(io, release)?
     } else {
+        unit.same_release(io, release)?;
         None
     };
     ensure!(
@@ -985,7 +1042,7 @@ pub fn switch(
                 "{name} is a pair, with no single service to go back to. systemd goes on with it"
             )));
         }
-        return Err(match unit.restore(io, &slots, &ran) {
+        return Err(match unit.restore(io, &slots, &ran, &limits) {
             Ok(()) if ran.is_empty() => why.context("the pair is stopped again"),
             Ok(()) => why.context("the single service runs again"),
             Err(e) => why.context(failed_too(name, &e)),

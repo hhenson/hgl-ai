@@ -99,7 +99,16 @@ pub fn full(r: &Value, b: &Value) -> bool {
     r["kind"] == "release" && b["without"].is_null() && !test_plan(r, b).is_some_and(by_path)
 }
 
-fn initial(h: &dyn Hub, host: &str, id: &str, kind: &str, asked: Value, b: &Value) -> Value {
+/// The run of a build, which names its unit: the contract of a build does not require one.
+fn initial(
+    h: &dyn Hub,
+    host: &str,
+    id: &str,
+    kind: &str,
+    asked: Value,
+    b: &Value,
+) -> Result<Value> {
+    field(b, "unit")?;
     let mut r = json!({"v":1,"id":id,"kind":kind,"repo":b["repo"],"host":host,"arch":b["arch"],
         "platform":b["platform"],"executor":"local","started_at":utc_stamp(h.clock().now()),
         "log_dir":"","steps":[],"status":"queued","asked":asked,"build":b["id"],"builder":b["host"],
@@ -109,7 +118,7 @@ fn initial(h: &dyn Hub, host: &str, id: &str, kind: &str, asked: Value, b: &Valu
             r[k] = b[k].clone()
         }
     }
-    r
+    Ok(r)
 }
 
 pub fn event(h: &dyn Hub, host: &str, id: &str, m: &Message, b: &Value) -> Result<Value> {
@@ -159,7 +168,7 @@ pub fn event(h: &dyn Hub, host: &str, id: &str, m: &Message, b: &Value) -> Resul
         if custom { "custom" } else { "release" },
         json!({"event":event}),
         b,
-    );
+    )?;
     for k in [
         "purpose",
         "notify",
@@ -207,7 +216,7 @@ pub async fn request(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Value> {
         body.get("repo").is_none_or(|repo| repo == &b["repo"]),
         "wrong repository"
     );
-    let mut r = initial(h, host, id, kind, asked, &b);
+    let mut r = initial(h, host, id, kind, asked, &b)?;
     if let Some(a) = &m.env.about {
         ensure!(
             a.repo.as_deref().is_none_or(|repo| repo == b["repo"]),

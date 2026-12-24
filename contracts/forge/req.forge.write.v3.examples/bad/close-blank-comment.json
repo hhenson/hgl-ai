@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "fw-20261225-012",
+    "kind": "req.forge.write",
+    "v": 3,
+    "time": "20261225T061000Z",
+    "sender": "bridge.build-1",
+    "seat": "triage",
+    "role": "triage",
+    "until": "20261225T061500Z",
+    "reply": "_INBOX.bridge.build-1.fw-20261225-012"
+  },
+  "body": {
+    "op": "close_issue",
+    "key": "triage:close:demo-31",
+    "repo": "demo",
+    "number": 31,
+    "comment": " \n"
+  }
+}

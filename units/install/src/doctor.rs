@@ -1,7 +1,7 @@
 //! v2 Check, Level, line and any_fail moved to the kit. Unit-specific
 //! checks come from health.v1, never from another unit's private state.
 use crate::{
-    client::{Host, Limits, Policy, Role, Settings, digest, mac},
+    client::{Host, Limits, Policy, Role, Settings, build_home, digest, mac},
     components::{self, Local, Units},
     hub, plan, requests,
     sys::{Cmd, System},
@@ -158,16 +158,28 @@ pub fn readers_agree(host: &Host, s: &Settings, policy: &Policy) -> Result<()> {
     Ok(())
 }
 
+/// The settings of the forge adaptor that is staged here.
+pub fn adaptor(host: &Host) -> Result<toml::Table> {
+    let file = host.managed.read(&host.base.join("services/forge.toml"))?;
+    let mut file: toml::Table = toml::from_str(&file.context("missing service file")?)
+        .map_err(|_| anyhow::anyhow!("invalid service file"))?;
+    match file.remove("forge") {
+        Some(toml::Value::Table(cfg)) => Ok(cfg),
+        _ => anyhow::bail!("invalid service file"),
+    }
+}
+
+/// `main_branch` of the adaptor's settings, or its default.
+pub fn main_branch(cfg: &toml::Table) -> &str {
+    let name = cfg.get("main_branch").and_then(|v| v.as_str());
+    name.filter(|name| !name.is_empty()).unwrap_or("main")
+}
+
 /// Whether the forge adaptor's user may merge into main of a repository that it
 /// watches: the rule there has no merge whitelist, or names it (#3689).
 fn main_rules(sys: &dyn System, host: &Host, limits: &Limits) -> Vec<Check> {
     let read = || -> Result<(toml::Table, String)> {
-        let file = host.managed.read(&host.base.join("services/forge.toml"))?;
-        let mut file: toml::Table = toml::from_str(&file.context("missing service file")?)
-            .map_err(|_| anyhow::anyhow!("invalid service file"))?;
-        let Some(toml::Value::Table(cfg)) = file.remove("forge") else {
-            anyhow::bail!("invalid service file");
-        };
+        let cfg = adaptor(host)?;
         let path = cfg.get("token_file").and_then(|v| v.as_str());
         let path = path.context("no token_file")?;
         let path = match path.strip_prefix("~/") {
@@ -201,10 +213,7 @@ fn merge_rows(
     limits: crate::limits::Limits,
 ) -> Vec<Check> {
     let word = |key: &str| cfg.get(key).and_then(|v| v.as_str()).unwrap_or_default();
-    let main = match word("main_branch") {
-        "" => "main",
-        main => main,
-    };
+    let main = main_branch(cfg);
     let repositories = cfg.get("repositories").and_then(|v| v.as_array());
     let mut out = vec![];
     for repo in repositories
@@ -621,7 +630,7 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
                 .map(|app| crate::console::closed(&system, app, &s.user)),
         );
         if let Some(command) = s.staged_command(host, crate::release::NAME) {
-            checks.push(crate::release::command(&system, &command));
+            checks.push(crate::release::command(&system, &apart, &command));
         }
         match hub_checks(host, &s, &units).await {
             Ok(mut c) => checks.append(&mut c),
@@ -632,6 +641,7 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         }
     } else {
         if host.role == Role::Build {
+            checks.extend(build_home::rows(&system, host, &s));
             checks.extend(mac::rows(&system, host, &s));
         }
         checks.push(Check::warn(

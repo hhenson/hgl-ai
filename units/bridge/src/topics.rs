@@ -14,6 +14,25 @@ pub(super) enum Taken {
     Over,
 }
 
+/// Why the notes of a topic wait, as one admission pass found it: the notes behind the
+/// first are judged by it, with no read of the topic, the rules or the seat of their
+/// own. A note that it does not hold is looked at in full, as the first was.
+pub(super) struct Stays {
+    value: Value,
+    /// Held, or its login barred: only a note that a `deliver` names passes.
+    kept: bool,
+}
+
+impl Stays {
+    /// Whether `msg` waits as well. A reply or a closure can end a wait, so neither
+    /// is judged here.
+    pub fn holds(&self, by: &Senders, own: &Value, msg: &Message, passes: bool) -> bool {
+        !held::reply(msg)
+            && ((self.kept && !passes)
+                || (dispatch::waits(by, &self.value, msg) && !dispatch::replies_to(by, own, msg)))
+    }
+}
+
 /// The topic that a note opens or continues. None: it names no task.
 pub(super) fn name(seat: &str, msg: &Message) -> Result<Option<String>> {
     let topic = match msg.env.recipient() {
@@ -99,12 +118,43 @@ fn close(value: &Value, msg: &Message, now: Time) -> Option<Value> {
     Some(next)
 }
 
+/// What became of the seat's own asks by a note.
+#[derive(Debug, PartialEq)]
+pub(super) enum Settled {
+    /// Those that it ends are over.
+    Done,
+    /// Not known yet, or not the seat's to act on now.
+    Later,
+    /// The operator dropped the note, so it ends none.
+    Dropped,
+}
+
+/// Whether the operator dropped the note, or moved it from `seat`, as its document
+/// says now. A drop at a clearing is no such drop.
+async fn overridden(bus: &Bus, seat: &str, msg: &Message) -> Result<Option<Settled>> {
+    let id = &msg.env.id;
+    let Some(note) = bus.hub.doc_get(&dispatch::note_key(id)).await? else {
+        return Ok(None);
+    };
+    let (note, end) = (&note.value, &note.value["end"]);
+    Ok(if !passed::readable(bus, id, note) {
+        Some(Settled::Later)
+    } else if end["kind"] == "drop" && end.get("cleared").is_none() {
+        Some(Settled::Dropped)
+    } else {
+        (!ways::ours(seat, &note["seat"])).then_some(Settled::Later)
+    })
+}
+
 /// Retire the seat's own asks that the note closes or is proven to answer,
 /// unless a send of one is being published. The caller holds the seat's record.
-pub(super) async fn settle_parent(bus: &Bus, doc: &mut Record, msg: &Message) -> Result<bool> {
+pub(super) async fn settle_parent(bus: &Bus, doc: &mut Record, msg: &Message) -> Result<Settled> {
+    if let Some(over) = overridden(bus, seat::name_of(&doc.name), msg).await? {
+        return Ok(over);
+    }
     let journal = dispatch::journal(bus, &doc.name, &doc.value).await?;
     if dispatch::publishing(&bus.senders, &doc.value, &journal, msg) {
-        return Ok(false);
+        return Ok(Settled::Later);
     }
     let mut ids = dispatch::closed(&doc.value, msg);
     if let Some(Some(found)) = replies::admit(bus, (&doc.name, &doc.value), None, msg).await?
@@ -117,7 +167,7 @@ pub(super) async fn settle_parent(bus: &Bus, doc: &mut Record, msg: &Message) ->
     if next != doc.value {
         doc.save(bus, next).await?;
     }
-    Ok(true)
+    Ok(Settled::Done)
 }
 
 /// The rules document, read once where a topic needs it.
@@ -287,10 +337,18 @@ impl SeatRt {
 
     /// An ask from before the seat had topics is in its own document.
     /// False: a send of it that the note would retire is being published
-    /// (a replay marks it under this lock); the note waits for it.
+    /// (a replay marks it under this lock); the note waits for it. A note that
+    /// the operator dropped ends none.
     pub(super) async fn answered(&mut self, bus: &Bus, msg: &Message) -> Result<bool> {
         let mut doc = bus.record(&self.doc).await?;
-        settle_parent(bus, &mut doc, msg).await
+        Ok(settle_parent(bus, &mut doc, msg).await? != Settled::Later)
+    }
+
+    /// The pending note `i` is over: it is acknowledged and out of the queue.
+    async fn over(&mut self, i: usize) -> Result<Taken> {
+        self.pending[i].ack().await?;
+        self.pending.remove(i);
+        Ok(Taken::Over)
     }
 
     /// End the seat's own wait that `msg`, which was moved to another seat, is
@@ -309,7 +367,8 @@ impl SeatRt {
         )
     }
 
-    /// Take the pending note `i`, which names a task, to its topic.
+    /// Take the pending note `i`, which names a task, to its topic. Where the topic's
+    /// own state holds the note, `stays` keeps that for the rest of the pass.
     pub(super) async fn on_topic(
         &mut self,
         bus: &Bus,
@@ -317,8 +376,10 @@ impl SeatRt {
         opts: &Options,
         turns: &mut Turns,
         trees: &bound::Trees,
-        (i, name): (usize, &str),
+        (i, name, stays): (usize, &str, &mut BTreeMap<String, Stays>),
     ) -> Result<Taken> {
+        // What this look finds or writes can end what an earlier note waited for.
+        stays.remove(name);
         let topic = seat::parts(name)?;
         let delivery = &self.pending[i];
         let msg = delivery.message.as_ref().unwrap().clone();
@@ -350,9 +411,7 @@ impl SeatRt {
             if !bound::drop_note(bus, name, at, &msg).await? {
                 return Ok(Taken::Waits);
             }
-            self.pending[i].ack().await?;
-            self.pending.remove(i);
-            return Ok(Taken::Over);
+            return self.over(i).await;
         }
         if value.get("ended").is_some() {
             return Ok(Taken::Waits);
@@ -364,15 +423,21 @@ impl SeatRt {
                 if !self.answered(bus, &msg).await? {
                     return Ok(Taken::Waits);
                 }
-                self.pending[i].ack().await?;
-                self.pending.remove(i);
-                return Ok(Taken::Over);
+                return self.over(i).await;
             }
             return Ok(Taken::Waits);
         }
         let now = bus.hub.clock().now();
         let last = work::ends_task(&msg, &topic);
         let distils = list(&state.rules["context"], "distil").contains(&json!(self.cfg.role));
+        if last {
+            // Else a closure that was dropped would open a topic that none ends.
+            match overridden(bus, &self.cfg.name, &msg).await? {
+                Some(Settled::Dropped) => return self.over(i).await,
+                Some(_) => return Ok(Taken::Waits),
+                None => {}
+            }
+        }
         self.list_topic(bus, name, &topic).await?;
         let rules = bus.hub.doc_get(RULES).await?.context("no rules")?;
         self.follow(bus, &doc, &topic, &rules).await?;
@@ -392,8 +457,13 @@ impl SeatRt {
                 // The seat's asks go first: a restart between the two writes
                 // then has no draft left for its replay to send.
                 let mut parent = bus.record(&self.doc).await?;
-                if !settle_parent(bus, &mut parent, &msg).await? {
-                    return Ok(Taken::Waits);
+                match settle_parent(bus, &mut parent, &msg).await? {
+                    Settled::Done => {}
+                    Settled::Later => return Ok(Taken::Waits),
+                    Settled::Dropped => {
+                        drop(parent);
+                        return self.over(i).await;
+                    }
                 }
                 let Some(next) = close(&doc.value, &msg, now) else {
                     break;
@@ -425,12 +495,17 @@ impl SeatRt {
         let barred = state.barred(&cfg, &task, bus.hub.clock().now()).is_some();
         // A reply to the seat's own older ask passes the topic's waits, which
         // stay.
-        let kept = barred || state.holding(&cfg, &task).is_some();
+        // The control seat's hold is the topic's too, whose admission then asks for a
+        // `deliver` that is still there.
+        let kept = barred
+            || state.holding(&self.cfg, &task).is_some()
+            || state.holding(&cfg, &task).is_some();
         if (kept && !passes)
             || (dispatch::waits(&bus.senders, &value, &msg)
                 && !dispatch::replies_to(&bus.senders, &own, &msg))
             || dispatch::publishing(&bus.senders, &value, &journal, &msg)
         {
+            stays.insert(name.into(), Stays { value, kept });
             return Ok(Taken::Waits);
         }
         // A sign-off waits, unspent, until nobody else has the task's tree. A
@@ -469,8 +544,13 @@ impl SeatRt {
         // record held through it: a replay marks under that record.
         let mut parent = bus.record(&self.doc).await?;
         if work::closes(&msg) {
-            if !settle_parent(bus, &mut parent, &msg).await? {
-                return Ok(Taken::Waits);
+            match settle_parent(bus, &mut parent, &msg).await? {
+                Settled::Done => {}
+                Settled::Later => return Ok(Taken::Waits),
+                Settled::Dropped => {
+                    drop(parent);
+                    return self.over(i).await;
+                }
             }
         } else {
             let journal = dispatch::journal(bus, &parent.name, &parent.value).await?;
@@ -493,11 +573,7 @@ impl SeatRt {
         self.settle_claim(bus, &doc).await?;
         match begun {
             work::Begun::Not => Ok(Taken::Waits),
-            work::Begun::Over => {
-                self.pending[i].ack().await?;
-                self.pending.remove(i);
-                Ok(Taken::Over)
-            }
+            work::Begun::Over => self.over(i).await,
             work::Begun::Started => {
                 let control = self.cfg.name.clone();
                 let job = (job.id.clone(), job);

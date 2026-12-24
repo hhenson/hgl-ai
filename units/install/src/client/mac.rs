@@ -137,8 +137,8 @@ impl Role {
     pub(super) fn inputs(self, s: &Stage) -> Result<()> {
         if self != Role::Build {
             ensure!(
-                s.contracts.is_none(),
-                "[contracts] is for the home of the build role"
+                s.contracts.is_none() && s.build_home.is_none(),
+                "[contracts] and [build_home] are for the home of the build role"
             );
             return Ok(());
         }
@@ -147,9 +147,10 @@ impl Role {
                 && s.skills.is_empty()
                 && s.manifests.is_empty()
                 && s.limits.is_none()
+                && s.load.is_none()
                 && s.worker.is_none()
                 && s.tree.as_ref().is_none_or(|t| !t.shared_places),
-            "landing, the workers' login, skills, manifests, limits and shared places do not belong in the home of the build role"
+            "landing, the workers' login, skills, manifests, limits, load and shared places do not belong in the home of the build role"
         );
         let mut units = s.program.keys().filter_map(|role| role.split('.').next());
         ensure!(
@@ -439,17 +440,10 @@ pub(super) fn stopped(sys: &dyn System, host: &Host, app: &str) -> bool {
     identity("id", "-un").is_ok_and(|user| local(sys, host, &user, app).2 == Local::Stopped)
 }
 
-/// Doctor's rows of the build role. The hub's own checks need the operator's
+/// Doctor's rows of the build role's services. The hub's own checks need the operator's
 /// key, which stays on the hub.
 pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
-    let mut out = vec![match toolchain(host) {
-        Ok(()) => Check::ok("toolchain", "cargo and rustc of the build home"),
-        Err(e) => Check::fail(
-            "toolchain",
-            format!("{e:#}"),
-            "stage the offline toolchain again, see packaging/v3-macos",
-        ),
-    }];
+    let mut out = vec![];
     for app in WORKERS {
         let (job, asked, state) = local(sys, host, &s.user, app);
         let name = format!("{app} service");
@@ -688,19 +682,19 @@ mod tests {
         let levels = |rows: &[Check]| rows.iter().map(|r| r.level).collect::<Vec<_>>();
 
         let out = look(&s, dormant("builder"), Output::failure(113, ""));
-        assert_eq!(levels(&out), [Level::Ok, Level::Ok, Level::Fail]);
-        assert!(out[2].detail.contains("not registered"), "{out:?}");
+        assert_eq!(levels(&out), [Level::Ok, Level::Fail]);
+        assert!(out[1].detail.contains("not registered"), "{out:?}");
         for app in WORKERS {
             s.program.insert(app.into(), "0".into());
         }
         let out = look(&s, dormant("builder"), dormant("tester"));
-        assert_eq!(levels(&out), [Level::Ok, Level::Warn, Level::Warn]);
-        assert!(out[1].detail.starts_with("inactive"), "{out:?}");
+        assert_eq!(levels(&out), [Level::Warn, Level::Warn]);
+        assert!(out[0].detail.starts_with("inactive"), "{out:?}");
 
         // It runs with a request, and then answers for itself.
         put(&home.path.join("queue-tester/ready"), "", 0o600)?;
         let out = look(&s, dormant("builder"), running("tester"));
-        let lines: Vec<_> = out[2..].iter().map(|r| r.name.as_str()).collect();
+        let lines: Vec<_> = out[1..].iter().map(|r| r.name.as_str()).collect();
         assert_eq!(lines, ["tester service", "tester", "tester root"]);
         assert!(!hgl_ai_kit::way::any_fail(&out), "{out:?}");
 
@@ -715,20 +709,12 @@ mod tests {
             (Output::success(""), said("builder", "running")),
         ] {
             let out = look(&s, builder.clone(), tester.clone());
-            assert_eq!(
-                levels(&out),
-                [Level::Ok, Level::Fail, Level::Fail],
-                "{out:?}"
-            );
+            assert_eq!(levels(&out), [Level::Fail, Level::Fail], "{out:?}");
             let mac = Mac([("builder", builder), ("tester", tester)].into());
             for app in WORKERS {
                 assert_eq!(local(&mac, &host, "_v3b", app).2, Local::Unsure);
             }
         }
-        fs::remove_file(home.path.join("toolchain/bin/rustc"))?;
-        let out = look(&s, dormant("builder"), running("tester"));
-        assert_eq!(out[0].level, Level::Fail);
-        assert!(out[0].detail.contains("no rustc"), "{out:?}");
         Ok(())
     }
 }
@@ -738,6 +724,7 @@ mod fixtures {
     use super::home::*;
     use super::*;
     use crate::client::launch::{INTERRUPT, fixtures::Run};
+    use crate::sys::Output;
     use hgl_ai_kit::testing::layout::Layout;
     use std::process::Command;
 
@@ -845,12 +832,21 @@ echo confined
         }
 
         fn stage(&self, layout: &Layout, tables: &str, stopped: bool) -> Result<()> {
+            self.stage_by(layout, tables, |_, _| stopped)
+        }
+
+        fn stage_by(
+            &self,
+            layout: &Layout,
+            tables: &str,
+            stopped: impl Fn(&Host, &str) -> bool,
+        ) -> Result<()> {
             let s = toml::from_str(&format!(
                 "host='one'\nmachine='{}'\nuser='{}'\nendpoint='nats://127.0.0.1:0'\n{tables}",
                 identity("uname", "-n")?,
                 identity("id", "-un")?
             ))?;
-            self.home.open()?.stage_on(layout, s, |_, _| stopped)
+            self.home.open()?.stage_on(layout, s, stopped)
         }
 
         fn refused(&self, layout: &Layout, tables: &str, why: &str) -> Result<()> {
@@ -982,6 +978,34 @@ echo confined
     }
 
     #[test]
+    fn a_missing_tool_is_a_warning_of_the_stage_and_its_list_is_a_setting() -> Result<()> {
+        let f = Fixture::new(BUILD_DIRS)?;
+        let layout = crate::hub::workers(true)?;
+        let stage = |tables: &str| -> Result<String> {
+            crate::MESSAGES.set(Some(vec![]));
+            let done = f.stage(&layout, tables, true);
+            let said = crate::MESSAGES.take().unwrap_or_default().join("\n");
+            done.map(|()| said)
+        };
+        let own = "[build_home]\ntools=['cargo','hgl-absent']\n";
+        let said = stage(&(f.tools()? + own))?;
+        assert!(
+            said.contains("WARNING: build tools: no hgl-absent on the workers' PATH"),
+            "{said}"
+        );
+        // A bad value is refused and leaves the last one, which a later stage keeps.
+        let state = f.state()?;
+        f.refused(&layout, "[build_home]\ntools=[]\n", "build_home.tools")?;
+        f.refused(&layout, "[build_home]\n", "no reviewed programs")?;
+        assert_eq!(f.state()?, state);
+        assert!(stage(&f.tools()?)?.contains("hgl-absent"));
+        // It can be staged alone.
+        let said = stage("[build_home]\ntools=['cargo']\n")?;
+        assert!(!said.contains("WARNING"), "{said}");
+        Ok(())
+    }
+
+    #[test]
     fn neither_home_takes_what_belongs_to_the_other() -> Result<()> {
         let (build, seat) = (Fixture::new(BUILD_DIRS)?, Fixture::new(SEAT_DIRS)?);
         let layout = crate::hub::workers(true)?;
@@ -1028,7 +1052,9 @@ echo confined
         seat.refused(&layout, &table, "need host-specific issuance")?;
         assert!(!seat.home.path.join("host.toml").exists());
         let shared = seat.tools()? + &seat.shared()?;
-        seat.refused(&layout, &shared, "is for the home of the build role")?;
+        seat.refused(&layout, &shared, "are for the home of the build role")?;
+        let own = seat.tools()? + "[build_home]\ntools=['jq']\n";
+        seat.refused(&layout, &own, "are for the home of the build role")?;
 
         // A staged home does not change its role.
         build.stage(&layout, &(tools + &workers), true)?;
@@ -1088,6 +1114,74 @@ echo confined
             );
             f.launch(app, SYSTEM_PATH)?;
         }
+        Ok(())
+    }
+
+    /// launchd with one answer for the bridge's job.
+    struct Launchd(Output);
+    impl System for Launchd {
+        fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
+            assert_eq!(
+                cmd.line(),
+                "/bin/launchctl print system/org.hgl-ai.v3.bridge"
+            );
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn the_bridge_of_a_seat_home_is_replaced_only_where_its_job_is_stopped() -> Result<()> {
+        let f = Fixture::new(SEAT_DIRS)?;
+        let layout = crate::hub::workers(true)?;
+        let (old, new) = ("#!/bin/sh\necho old\n", "#!/bin/sh\necho new\n");
+        let stage = |code: &str, says: &Output| -> Result<()> {
+            let table = f.table("bridge.one", code, "replace=true\n")?;
+            let launchd = Launchd(says.clone());
+            f.stage_by(&layout, &table, |host, app| stopped(&launchd, host, app))
+        };
+        let parent = f.home.path.parent().context("parent")?.display();
+        let user = identity("id", "-un")?;
+        let job = |state: &str| {
+            Output::success(format!(
+                "system/org.hgl-ai.v3.bridge = {{\n\tstate = {state}\n\tprogram = \
+                 {parent}/launch-bridge\n\tusername = {user}\n}}\n"
+            ))
+        };
+        let (dormant, running) = (job("not running"), job("running\n\tpid = 41"));
+        let program = || fs::read_to_string(f.home.path.join("services/bin/bridge"));
+        // The first stage replaces nothing, so nothing has to be stopped.
+        stage(old, &Output::failure(1, ""))?;
+        assert_eq!(program()?, old);
+
+        let ready = f.home.path.join("queue-bridge/ready");
+        for (what, asked, says) in [
+            ("it runs", true, running.clone()),
+            ("it runs on after its request went", false, running),
+            ("launchd is about to start it", true, dormant.clone()),
+            ("launchd gives no answer", false, Output::failure(1, "")),
+            ("launchd says nothing of it", false, Output::success("")),
+        ] {
+            if asked {
+                put(&ready, "", 0o600)?;
+            }
+            let before = f.state()?;
+            let e = stage(new, &says).err().context(what)?.to_string();
+            assert!(e.contains("bridge is not seen stopped"), "{what}: {e}");
+            assert!(
+                e.contains("empty queue-bridge and stop the launchd job org.hgl-ai.v3.bridge")
+                    && !e.contains("systemctl"),
+                "{what}: {e}"
+            );
+            assert_eq!(f.state()?, before, "{what}");
+            if asked {
+                fs::remove_file(&ready)?;
+            }
+        }
+        stage(new, &dormant)?;
+        assert_eq!(program()?, new);
+        // Nor does a job run that launchd does not know.
+        stage(old, &Output::failure(113, ""))?;
+        assert_eq!(program()?, old);
         Ok(())
     }
 }

@@ -113,6 +113,7 @@ fn the_sign_in_as_the_page_has_it() {
         ("key.js", include_str!("../../web/key.js")),
         ("passkey.js", include_str!("../../web/passkey.js")),
         ("passkey.test.mjs", include_str!("../passkey.test.mjs")),
+        ("proof.js", include_str!("../../web/proof.js")),
         ("session.js", include_str!("../../web/session.js")),
         ("session.test.mjs", include_str!("../session.test.mjs")),
         ("package.json", r#"{ "type": "module" }"#),
