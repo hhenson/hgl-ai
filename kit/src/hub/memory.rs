@@ -178,6 +178,7 @@ struct State {
 /// read and before it returns; `create:<doc>` and `put:<doc>`, a first write and an
 /// update before it is written, and
 /// `wrote:<doc>`, after it is written and before it returns;
+/// `answer:<reply subject>`, a reply before it is stored;
 /// `term:<stream>/<seq>`, before the delivery is settled.
 #[derive(Clone, Default)]
 pub struct Gate(Arc<(watch::Sender<bool>, tokio::sync::Notify)>);
@@ -1137,6 +1138,65 @@ fn doc_of(w: &Write) -> Doc {
 }
 
 impl MemoryClient {
+    /// [`Hub::answer`]; `first` is [`Hub::answer_first`]: whether the reply was stored.
+    async fn answer_where(&self, request: &Message, body: Value, first: bool) -> Result<bool> {
+        let subject =
+            request.env.reply.clone().ok_or_else(|| {
+                HubError::NoRoute(format!("request {} has no reply", request.env.id))
+            })?;
+        // `reply.v1`: it names the request it answers.
+        if body.get("id").and_then(Value::as_str) != Some(request.env.id.as_str()) {
+            return Err(HubError::Invalid(format!(
+                "a reply to {} names another request",
+                request.env.id
+            )));
+        }
+        // To a request that the hub holds at its place, by the unit of its subject there.
+        let routed = self.hub.lock().messages.iter().find_map(|m| {
+            let same = m.place == request.place
+                && m.decode()
+                    .is_ok_and(|r| r.env == request.env && r.body == request.body);
+            same.then(|| m.subject.clone())
+        });
+        let Some(routed) = routed else {
+            return Err(HubError::Invalid(format!(
+                "{} is not a request that the hub holds",
+                request.env.id
+            )));
+        };
+        if unit_of(&routed) != self.hub.unit_of(&self.identity).as_deref() {
+            return Err(State::denied(&self.identity, &subject));
+        }
+        let kind = match routed.strip_prefix(&format!("{HOST_PREFIX}.")) {
+            Some(rest) => {
+                let mut parts = rest.splitn(4, '.');
+                let unit = parts.next().unwrap_or_default();
+                let name = parts.nth(2).unwrap_or_default();
+                format!("reply.{unit}.{name}")
+            }
+            None => reply_kind(&routed),
+        };
+        self.hub.take_cut(&kind)?;
+        let mut draft = Draft::new(kind, body);
+        draft.about = request.env.about.clone();
+        let mut reply = self.message(draft);
+        self.hub.pass(&format!("answer:{subject}")).await;
+        {
+            let mut state = self.hub.lock();
+            // Decided where it is stored, as the stream decides it.
+            if first && state.replies.contains_key(&subject) {
+                return Ok(false);
+            }
+            state.reply_seq += 1;
+            reply.place =
+                Place::new("REPLY", state.reply_seq).with_accepted_at(self.hub.clock.now());
+            state.answered.push((subject.clone(), reply.clone()));
+            state.replies.insert(subject, reply);
+        }
+        self.hub.bump();
+        Ok(true)
+    }
+
     /// The revisions of the documents of `unit` that `of` takes, watched as `what`.
     fn watch(
         &self,
@@ -1348,56 +1408,11 @@ impl Hub for MemoryClient {
     }
 
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
-        let subject =
-            request.env.reply.clone().ok_or_else(|| {
-                HubError::NoRoute(format!("request {} has no reply", request.env.id))
-            })?;
-        // `reply.v1`: it names the request it answers.
-        if body.get("id").and_then(Value::as_str) != Some(request.env.id.as_str()) {
-            return Err(HubError::Invalid(format!(
-                "a reply to {} names another request",
-                request.env.id
-            )));
-        }
-        // To a request that the hub holds at its place, by the unit of its subject there.
-        let routed = self.hub.lock().messages.iter().find_map(|m| {
-            let same = m.place == request.place
-                && m.decode()
-                    .is_ok_and(|r| r.env == request.env && r.body == request.body);
-            same.then(|| m.subject.clone())
-        });
-        let Some(routed) = routed else {
-            return Err(HubError::Invalid(format!(
-                "{} is not a request that the hub holds",
-                request.env.id
-            )));
-        };
-        if unit_of(&routed) != self.hub.unit_of(&self.identity).as_deref() {
-            return Err(State::denied(&self.identity, &subject));
-        }
-        let kind = match routed.strip_prefix(&format!("{HOST_PREFIX}.")) {
-            Some(rest) => {
-                let mut parts = rest.splitn(4, '.');
-                let unit = parts.next().unwrap_or_default();
-                let name = parts.nth(2).unwrap_or_default();
-                format!("reply.{unit}.{name}")
-            }
-            None => reply_kind(&routed),
-        };
-        self.hub.take_cut(&kind)?;
-        let mut draft = Draft::new(kind, body);
-        draft.about = request.env.about.clone();
-        let mut reply = self.message(draft);
-        {
-            let mut state = self.hub.lock();
-            state.reply_seq += 1;
-            reply.place =
-                Place::new("REPLY", state.reply_seq).with_accepted_at(self.hub.clock.now());
-            state.answered.push((subject.clone(), reply.clone()));
-            state.replies.insert(subject, reply);
-        }
-        self.hub.bump();
-        Ok(())
+        self.answer_where(request, body, false).await.map(drop)
+    }
+
+    async fn answer_first(&self, request: &Message, body: Value) -> Result<bool> {
+        self.answer_where(request, body, true).await
     }
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {

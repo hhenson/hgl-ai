@@ -734,10 +734,15 @@ impl Raced {
 
     /// Store the request again, under no id that the hub knows a repeat by.
     fn ask(&self, n: u64) -> hgl_ai_kit::Place {
+        self.ask_on(&format!("_INBOX.operator.{n}"))
+    }
+
+    /// The same, on the reply subject `reply`: one asker, asking again.
+    fn ask_on(&self, reply: &str) -> hgl_ai_kit::Place {
         let until = self.player.clock.now() + chrono::Duration::hours(1);
         let env = json!({ "id": "r1", "kind": "req.sample.work", "v": 1, "sender": "operator",
             "time": "20261218T000000Z", "until": hgl_ai_kit::clock::utc_stamp(until),
-            "reply": format!("_INBOX.operator.{n}") });
+            "reply": reply });
         let bytes = serde_json::to_vec(&json!({ "env": env, "body": {} })).unwrap();
         self.player.hub.inject("req.sample.work", bytes)
     }
@@ -775,7 +780,8 @@ async fn a_refusal_as_late_stops_the_delivery_that_was_in_time() {
     assert_eq!(r.ended(), (vec![late.clone()], 0));
     held.open();
     settled(&mut first, &place).await;
-    assert_eq!(r.ended(), (vec![late.clone(), late], 0));
+    // Its own refusal is the same, and the reply that is there is kept.
+    assert_eq!(r.ended(), (vec![late], 0));
 }
 
 /// PC-11: the other order: claimed in time first, the late delivery has the unit asked
@@ -833,6 +839,31 @@ async fn a_request_refused_as_late_is_taken_when_it_is_asked_again() {
         assert_eq!(r.ended().1, asked);
     }
     assert_eq!(r.ended().0.last(), Some(&Reply::value(json!("did"))));
+}
+
+/// PC-11/PC-22 (hgl-ai#3236): a request taken late, whose refusal is held before it is
+/// stored while the asker asks again under the same id and key, and the later record is
+/// taken in time and answered. The held refusal does not replace that answer. Without the
+/// check at the hub, the reply subject ends as `late`, and the next retry reads it.
+#[tokio::test]
+async fn a_late_refusal_held_back_does_not_replace_a_later_answer() {
+    const REPLY: &str = "_INBOX.operator.again";
+    let r = Raced::new();
+    let earlier = r.ask_on(REPLY);
+    r.late();
+    let held = r.player.hub.gate(&format!("answer:{REPLY}"));
+    let mut first = r.start().await;
+    held.reached().await;
+    // The ask again is a later record, with a deadline of its own.
+    let later = r.ask_on(REPLY);
+    assert!(later > earlier);
+    let mut second = r.start().await;
+    settled(&mut second, &later).await;
+    let did = Reply::value(json!("did"));
+    assert_eq!(r.ended(), (vec![did.clone()], 1));
+    held.open();
+    settled(&mut first, &earlier).await;
+    assert_eq!(r.ended(), (vec![did], 1));
 }
 
 /// Asked again under its id with other content, it is refused with why.
