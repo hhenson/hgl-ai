@@ -2,7 +2,7 @@
 //! Stage the entire build privately, publish by one rename.
 use crate::{
     build::{StepStatus, StepSummary, Summary},
-    exec::{ArtifactTarget, Cancel, Collected, Tries},
+    exec::{ArtifactTarget, Cancel, Collected, Spent, Tries},
     lane::{Lane, Prepared},
 };
 use anyhow::{Context, Result, ensure};
@@ -277,7 +277,7 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
                 ArtifactTarget {
                     dir: &dest,
                     kept: &[],
-                    spent: &mut Default::default(),
+                    spent: &mut Spent::each(),
                     seen: &mut BTreeSet::new(),
                     limit: job.opts.artifact_limit.get(),
                     again: &mut tries,

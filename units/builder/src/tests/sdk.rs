@@ -166,4 +166,19 @@ fn real_cap_lets_the_first_sdk_of_an_empty_folder_make_its_dependencies() {
         assert_eq!(read(format!("hgraph-sdk-{tag}/wrote-deps")), "no\n");
         assert_eq!(read("deps/wrote-beside".into()), "no\n");
     }
+    // A release that is not there: the reason has Git's own (hgl-ai#3680).
+    let recipe = format!(
+        "repo='demo'\n{}[[step]]\nname='sdk'\nrun='true'\n",
+        upstream.release("3.4.5", "third")
+    );
+    let recipe = crate::Recipe::parse(&recipe).unwrap();
+    git(Path::new(&upstream.urls["hgraph"]), &["tag", "-d", "3.4.5"]);
+    let compiler = Some(upstream.urls["hgl-compiler"].as_str());
+    let made = local.provision_hgraph_sdk(&ws, &recipe, &opts, compiler, &Default::default());
+    let why = made.unwrap_err();
+    let how = "git fetch of the SDK inputs from hgraph refs/tags/3.4.5 failed with exit 128: ";
+    assert!(
+        why.starts_with(how) && why[how.len()..].contains("3.4.5"),
+        "{why}"
+    );
 }

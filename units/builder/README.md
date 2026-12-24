@@ -153,6 +153,9 @@ purpose on this host, passed or failed. A step that was stopped does not count.
 - A peak counts with the jobs of its run: with that estimate, each job that a step gets
   beyond those of a measured run adds it to that run's figure (hgl-ai#4461). It gets no
   more jobs than fit in what is free.
+- A step whose peak is above the pool reserves the whole pool. On Linux with
+  `step_pool_gib` 0 that much is never free, so such a step starts with what is free
+  once no other step runs in either builder of a handover (#4491).
 - The limit that ends a step stays `memcap_gb` (32 GiB without it), on macOS at most the
   pool. A step that uses more than it reserved goes on, and its new peak counts from the
   next run.
@@ -255,7 +258,11 @@ of the dependency fetch.
   own checks program. Unlike v2, a step cannot write its checkout.
 - On Linux the Cargo home is `cargo-home` in the checkout's build directory. The
   builder makes it before the first step. The first build of a checkout downloads
-  its crates, and later ones reuse them. No two branches share it. A step cannot
+  its crates, and later ones reuse them. No two branches share it. Before the first
+  step of each build the builder removes `config.toml`, `config`, `bin` and
+  `registry/src` from it, so that nothing of these that a step left changes a later
+  build (#3563). It follows no link there: one in place of the home or of a directory
+  is removed. If an entry cannot be removed, the whole home goes. A step cannot
   read the account's Cargo home, except its `bin`, so the account's Cargo
   settings and registry credentials do not apply.
 - The fetch of main runs in the shared clone and writes only that. It gets no
@@ -264,8 +271,9 @@ of the dependency fetch.
 - On macOS the dependency fetch of a unit reads the whole checkout, but no `.git` in it,
   as the unit's manifest names packages beside the unit. It also reads the rustup home.
   Where the Cargo on `PATH` is no rustup proxy, it reads that Cargo's distribution
-  instead: the directory above its `bin`, if it holds `lib/rustlib`, and never the home
-  or a directory above it.
+  instead: its `bin`, and `lib` and `libexec` beside it, if there is a `lib/rustlib`. It
+  reads nothing else in the directory above them, which can be `$HOME/.local` or
+  `$HOME/.cargo`, and nothing where that is the home or a directory above it.
 - On macOS a step has the real compiler of Xcode or the Command Line Tools, whichever
   `xcode-select -p` names, right before `/usr/bin` on its PATH, and `SDKROOT`. Apple's
   `/usr/bin/cc` needs the account's own temporary directory, which no step has. So does a
@@ -315,7 +323,8 @@ builder. Set `platform` (`linux` or `macos`), `arch` (`x86_64` or
 `aarch64`), `slots` (default one) and `sdks` (an array of SDK keys,
 default empty). Match the peer's actual settings. The local row comes
 from the executor. Drain is a queue fallback. Retired and handing-over
-builders take no new work.
+builders take no new work. Work that only a builder in handover could run ends as
+work whose builder is away does (below): its successor is about to start (#3219).
 
 While it takes requests, a builder writes `doc.builder.sign.<host>` every
 `waits.alive_every`, and at once when its waits or its remote executor
@@ -425,6 +434,14 @@ installed `checks` knows the rules of its last update only.
 - With several builders on one platform, only the one that built the artifact has it. The
   others use an older one of theirs, or the installed one.
 
+**Past a landed program that cannot judge** (it fails on every tree, so its repair and its
+revert fail too): name its version in `checks_skip` of `[builder]`, a list of commits with
+12 to 40 digits each, and restart the builder. The program before it judges then, or the
+installed one. A refusal of `checks change` names the program and its version, and `build
+list` has the artifacts of `checks`. Do so on each host that has the artifact. Remove the
+entry after the repair has landed: it only names that version. The builder never goes past
+a program by itself, since it cannot tell a fault of the program from one of the change.
+
 A step runs the program as `$HGL_AI_CHECKS`, which no recipe can set, and cannot write it.
 
 **A fault of main:** when `checks-contracts`, `checks-units` or `checks-literals` finds
@@ -435,8 +452,11 @@ program, and its `exit` stays 3. The log of the comparison is `<step>@main`, whi
 `req.builder.log` serves by that name. The builder
 passes such a step and does not end the build as not run: main has the fault with or without
 the change, and the repair of a wrong rule must pass too. A build of main itself has no file
-of a change, so its findings never fail an artifact. Any other finding fails the step as
-before, and so does a program that could not judge.
+of a change, so its findings never fail an artifact or a release: a release packs what has
+landed, and a new rule that an older file breaks must not hold it up. The alert below tells
+it. Any other finding fails the step as before, and so does a program that could not judge.
+If the first run judged nothing or its comparison did not finish, the findings of the retry
+are compared in the same way. The retry and each comparison share the time of one attempt.
 
 **One alert:** the builder sends `evt.builder.fault` for such a fault, once.
 

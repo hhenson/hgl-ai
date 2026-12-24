@@ -109,13 +109,19 @@ impl Worker {
                 continue;
             }
             let state = control(h, host).await?;
+            // Its successor is about to start. Until then it takes no work, and it is no
+            // builder that the platform lacks (hgl-ai#3219).
+            let handover = state == "handover" && !later;
             if state == "retired" && !resumed
-                || !later && !matches!(state.as_str(), "active" | "draining")
+                || !later && !handover && !matches!(state.as_str(), "active" | "draining")
             {
                 continue;
             }
-            let mut alive = here || resumed;
-            if !alive {
+            let mut alive = !handover && (here || resumed);
+            if handover {
+                let reason = format!("builder {host} is away: it hands over to its successor");
+                why.insert(host.clone(), reason);
+            } else if !alive {
                 let seen = alive::seen(h, host, now).await?;
                 alive = seen.runs;
                 why.insert(host.clone(), seen.reason(host));

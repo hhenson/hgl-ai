@@ -426,15 +426,25 @@ pub(crate) fn ensure(e: &Ensure<'_>, cancel: &Cancel) -> Result<(), String> {
     Ok(())
 }
 
-/// The Rust distribution that `program` belongs to: the directory above its `bin`, links
-/// resolved. Only one that holds Rust's own `lib/rustlib`, and never `home` or a
-/// directory above it: a `cargo` in `$HOME/bin` or in `$HOME/.cargo/bin` has none.
-pub(crate) fn distribution(program: &Path, home: &Path) -> Option<PathBuf> {
-    let program = program.canonicalize().ok()?;
-    let bin = program.parent().filter(|dir| dir.ends_with("bin"))?;
-    let root = bin.parent()?;
-    let home = home.canonicalize().ok()?;
-    (!home.starts_with(root) && root.join("lib/rustlib").is_dir()).then(|| root.to_owned())
+/// The directories of the Rust distribution that `program` belongs to: its `bin`, links
+/// resolved, and `lib` and `libexec` beside it. Not the directory above them, which can hold
+/// other files: an installer can have had `$HOME/.local` or `$HOME/.cargo` as its prefix.
+/// Only of one that holds Rust's own `lib/rustlib`, and never of `home` or a directory
+/// above it: a `cargo` in `$HOME/bin` has none.
+pub(crate) fn distribution(program: &Path, home: &Path) -> Vec<PathBuf> {
+    let root = || {
+        let program = program.canonicalize().ok()?;
+        let root = program
+            .parent()
+            .filter(|dir| dir.ends_with("bin"))?
+            .parent()?;
+        let home = home.canonicalize().ok()?;
+        (!home.starts_with(root) && root.join("lib/rustlib").is_dir()).then(|| root.to_owned())
+    };
+    let dirs = root().map(|root| ["bin", "lib", "libexec"].map(|dir| root.join(dir)));
+    let mut dirs: Vec<_> = dirs.into_iter().flatten().collect();
+    dirs.retain(|dir| dir.is_dir());
+    dirs
 }
 
 /// Without rustup: the `rustc` on the builder's `PATH` must be the `channel` that the
@@ -1033,10 +1043,10 @@ mod tests {
         }
     }
 
-    /// hgl-ai#4539: what a fetch may read of a plain Rust is its own directory, and no
+    /// hgl-ai#4539: what a fetch may read of a plain Rust is its own directories, and no
     /// other: not the home, nothing above it, and no directory of other files.
     #[test]
-    fn a_distribution_is_the_directory_above_its_bin_and_never_the_home() {
+    fn a_distribution_is_what_rust_needs_beside_its_bin_and_never_the_home() {
         let d = tempfile::tempdir().unwrap();
         let top = d.path().canonicalize().unwrap();
         let home = top.join("home");
@@ -1051,12 +1061,15 @@ mod tests {
         }
         let toolchain = home.join("toolchain");
         let cargo = put(&toolchain, "bin");
-        assert_eq!(distribution(&cargo, &home), Some(toolchain.clone()));
+        let whole = ["bin", "lib"].map(|dir| toolchain.join(dir));
+        assert_eq!(distribution(&cargo, &home), whole);
         // By a link it is the same one, and not the directory of the link.
         std::fs::create_dir_all(home.join("links/bin")).unwrap();
         let link = home.join("links/bin/cargo");
         std::os::unix::fs::symlink(&cargo, &link).unwrap();
-        assert_eq!(distribution(&link, &home), Some(toolchain));
+        assert_eq!(distribution(&link, &home), whole);
+        std::fs::create_dir(toolchain.join("libexec")).unwrap();
+        assert_eq!(distribution(&cargo, &home)[2], toolchain.join("libexec"));
         for (cargo, why) in [
             (put(&home, "bin"), "the home"),
             (put(&top, "bin"), "above the home"),
@@ -1064,7 +1077,7 @@ mod tests {
             (put(&home.join(".cargo"), "bin"), "no Rust in it"),
             (home.join("missing/bin/cargo"), "no program"),
         ] {
-            assert_eq!(distribution(&cargo, &home), None, "{why}");
+            assert_eq!(distribution(&cargo, &home), Vec::<PathBuf>::new(), "{why}");
         }
     }
 

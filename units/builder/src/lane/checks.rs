@@ -45,7 +45,10 @@ impl Lane {
 
     /// `row` as a program that can judge, if it is one.
     pub(crate) fn landed_checks(&self, row: &Value, work: &str) -> Option<Landed> {
-        let ours = row["repo"] == HOME && row["unit"] == UNIT;
+        let version = row["version"].as_str().unwrap_or_default();
+        let skipped = |skip: &String| version.starts_with(skip.as_str());
+        let ours =
+            row["repo"] == HOME && row["unit"] == UNIT && !self.cfg.checks_skip.iter().any(skipped);
         (ours && crate::build::check_build_id(work).is_ok() && self.packed_checks(work).is_file())
             .then(|| {
             Some(Landed {
@@ -53,6 +56,11 @@ impl Lane {
                 build: work.to_owned(),
             })
         })?
+    }
+
+    /// Whether the files of `landed` are still here.
+    pub(crate) fn has_checks(&self, landed: &Landed) -> bool {
+        self.packed_checks(&landed.build).is_file()
     }
 
     /// The installed program, by its content: an update keeps its path.
@@ -118,6 +126,11 @@ impl Lane {
         } else {
             fs::create_dir_all(&dir)?;
             // A copy that a fork of another thread still has open cannot be started.
+            // One that is there can be a link to the packed program, which a copy would empty.
+            match fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
             if fs::hard_link(&file, &path).is_err() {
                 fs::copy(&file, &path)?;
             }

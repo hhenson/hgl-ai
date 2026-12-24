@@ -54,6 +54,10 @@ pub struct Settings {
     pub sdk: BTreeMap<String, String>,
     #[serde(default)]
     pub git_urls: BTreeMap<String, String>,
+    /// Landed versions of `units/checks` that judge no build here, each by its commit or the
+    /// first 12 digits of it: the way past one that cannot judge (hgl-ai#4453).
+    #[serde(default)]
+    pub checks_skip: Vec<String>,
     // Optional read-only Git object stores on the executor, by repository.
     #[serde(default)]
     pub placement_sources: BTreeMap<String, String>,
@@ -291,6 +295,11 @@ impl Lane {
                 "invalid builder peer"
             );
         }
+        ensure!(
+            cfg.checks_skip.iter().all(|v| (12..=40).contains(&v.len())
+                && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))),
+            "checks_skip takes commits, each with 12 to 40 lowercase hex digits"
+        );
         fs::create_dir_all(&cfg.root)?;
         let mut arch = std::env::consts::ARCH.to_owned();
         let mut admission = None;
@@ -870,7 +879,7 @@ impl Lane {
                 &format!("{rev}:{}", crate::unit::path(unit, "recipe.toml")),
             ],
         )?;
-        let recipe = Recipe::parse(&text)?;
+        let recipe = Recipe::parse(&text).map_err(crate::recipe::RecipeError::told)?;
         ensure!(
             recipe.unit.as_deref() == Some(unit),
             "recipe names another unit"
@@ -936,7 +945,7 @@ impl Lane {
             .then(|| self.judge(&ws, main, programs))
             .transpose()?;
         if let Some(judge) = judge.as_ref().filter(|_| proof) {
-            self.check_target(&ws, (unit, purpose), main, &tree, &judge.path)?;
+            self.check_target(&ws, (unit, purpose), main, &tree, judge)?;
         }
         let version = self.version(&ws.src, &crate::unit::dir(unit))?;
         let files = (purpose == "artifact")
@@ -1359,10 +1368,11 @@ impl Lane {
             self.install(&dir, &object, text.as_bytes())?;
             text
         };
-        let r = Recipe::parse(&text)?;
+        let r = Recipe::parse(&text).map_err(crate::recipe::RecipeError::told)?;
         ensure!(r.unit.as_deref() == Some(unit), "recipe names another unit");
+        // Its approvals to leave a step out count for the repository that it names.
+        ensure!(r.repo == repo, "recipe names another repository");
         if refresh {
-            ensure!(r.repo == repo, "recipe names another repository");
             let snapshot = self.cfg.root.join("placement").join(rev);
             crate::check_head(rev)?;
             if unit == "release" {

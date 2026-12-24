@@ -189,6 +189,29 @@ fn a_peak_above_the_pool_leaves_the_step_the_whole_pool() {
     }
 }
 
+/// hgl-ai#4491: with a pool of all memory less the reserve, what is free is always less.
+#[test]
+fn a_step_that_asks_for_the_whole_pool_starts_alone_with_what_is_free() {
+    let host = Host::with_sample(24 * GIB, || {
+        Ok(super::capacity::Capacity {
+            idle_measured: true,
+            since: None,
+            bytes: 23 * GIB,
+            cores: 32,
+        })
+    });
+    let unit = step("unit", "memcap_gb=44\nmemory_per_job_mib=1024");
+    ended(&host, 1, StepStatus::Pass, 30 * GIB);
+    let (client, other) = (host.build().client(|| {}), host.build().client(|| {}));
+    let held = other.take(GIB, false).unwrap();
+    assert!(ask(&client, "gate", &unit).is_none());
+    drop(held);
+    let grant = ask(&client, "gate", &unit).unwrap();
+    // Its jobs are those that the free memory holds.
+    assert_eq!((grant.reserved, grant.jobs), (24 * GIB, 23));
+    assert!(other.take(1, false).is_none());
+}
+
 #[test]
 fn a_start_reserves_what_the_records_show() {
     let host = pool();

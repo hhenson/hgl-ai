@@ -1060,15 +1060,16 @@ impl FetchChild<'_> {
         let rust = self
             .cargo
             .filter(|cargo| crate::cache::fetch_env::rustup_proxy(cargo, path).is_none())
-            .and_then(|cargo| super::toolchain::distribution(cargo, self.home));
+            .map(|cargo| super::toolchain::distribution(cargo, self.home))
+            .unwrap_or_default();
         let more = [
             self.layout.npm_globalconfig.parent().map(Path::to_owned),
             self.rustup_home.map(Path::to_owned),
             Some(self.home.join(".cargo/bin")),
-            rust,
         ];
+        let more = more.into_iter().flatten().chain(rust);
         std::iter::once(self.checkout.to_owned())
-            .chain(more.into_iter().flatten().filter(|p| p.is_dir()))
+            .chain(more.filter(|p| p.is_dir()))
             .collect()
     }
 }
@@ -2009,8 +2010,7 @@ cargo fetch --offline --locked --target "$host""#;
                     match copied {
                         Ok(Some(bytes)) => {
                             target.again.copied();
-                            target.spent.files += 1;
-                            target.spent.bytes += bytes;
+                            target.spent.add(bytes);
                             out.files.push(to);
                         }
                         Ok(None) => out.leave(&n, "grew over the limit while it was copied"),
@@ -3260,6 +3260,41 @@ touch "$TMPDIR/proof""#
         };
         let reads = child.readable("".as_ref());
         assert_eq!(reads, [checkout.clone(), root.join("fetch/control")]);
+    }
+
+    /// Rust's own installer can have the account's `.local` or `.cargo` as its prefix.
+    #[test]
+    fn a_fetch_reads_no_other_file_in_the_prefix_of_a_plain_rust() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let layout = crate::cache::fetch_layout_at(&root.join("fetch")).unwrap();
+        for (prefix, private) in [(".local", "share/keys"), (".cargo", "credentials.toml")] {
+            let prefix = home.join(prefix);
+            for dir in ["bin", "lib/rustlib", "share"] {
+                std::fs::create_dir_all(prefix.join(dir)).unwrap();
+            }
+            let cargo = prefix.join("bin/cargo");
+            for file in [&cargo, &prefix.join(private)] {
+                std::fs::write(file, "").unwrap();
+            }
+            let child = FetchChild {
+                home: &home,
+                checkout: &root,
+                layout: &layout,
+                run: &layout.runs.join("one"),
+                rustup_home: None,
+                cargo: Some(&cargo),
+            };
+            // The first is the checkout, here the root of all.
+            let reads = child.readable("".as_ref()).split_off(1);
+            let read = |path: &Path| reads.iter().any(|dir| path.starts_with(dir));
+            assert!(
+                read(&cargo) && read(&prefix.join("lib/rustlib")),
+                "{reads:?}"
+            );
+            assert!(!read(&prefix.join(private)), "{reads:?}");
+        }
     }
 
     #[test]

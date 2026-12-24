@@ -93,6 +93,18 @@ pub(super) struct PoolView {
 }
 
 impl PoolView {
+    /// No step runs in any builder process of the lane, as far as this check can tell.
+    fn idle(&self) -> bool {
+        !self.paused && self.charged == 0 && self.read == 0 && self.unread == 0
+    }
+
+    /// Whether a request may start with `free` bytes. One for the whole pool that runs alone
+    /// starts with what is free: MemAvailable less the reserve is always below a pool of all
+    /// memory less that reserve, so it would wait without end (hgl-ai#4491).
+    fn holds(&self, bytes: u64, free: u64) -> bool {
+        bytes <= free || (bytes == self.total && free > 0 && self.idle())
+    }
+
     /// Which limit refuses `bytes`: the smaller of the two. Without a
     /// MemAvailable reading both are the pool's own accounting.
     fn refuses(&self, bytes: u64) -> AdmissionBlock {
@@ -247,8 +259,10 @@ impl Reserves {
         highest.min(self.most)
     }
 
-    /// As many of `jobs` as `free` bytes hold, at least one, and what they reserve.
+    /// As many of `jobs` as `free` bytes hold, or as reserve no more than one does, and what
+    /// they reserve.
     fn within(&self, jobs: usize, free: u64) -> (usize, u64) {
+        let free = free.max(self.with(1));
         let mut each = (1..=jobs).rev().map(|n| (n, self.with(n)));
         each.find(|(_, bytes)| *bytes <= free)
             .unwrap_or((jobs.min(1), self.with(1)))
@@ -1680,7 +1694,7 @@ impl Client {
                     })
                 }
                 None if self.profiling() => {
-                    let mut bytes = free.bytes - minimum;
+                    let mut bytes = free.bytes.saturating_sub(minimum);
                     let group = |s: &Step| {
                         s.cargo_group
                             .clone()
@@ -1845,7 +1859,7 @@ impl Client {
         if self.host.census_holds.load(Ordering::SeqCst) != 0 {
             return refused(AdmissionBlock::Paused, minimum, None);
         }
-        if minimum > free.bytes {
+        if !view.holds(minimum, free.bytes) {
             return refused(view.refuses(minimum), minimum, None);
         }
         // A protected request that does not fit holds back all but small steps
@@ -1885,7 +1899,7 @@ impl Client {
                 continue;
             }
             let first = (path, minimum);
-            let fits = minimum <= free.bytes && (protected.is_none() || may_pass(sized));
+            let fits = view.holds(minimum, free.bytes) && (protected.is_none() || may_pass(sized));
             let due = now >= place.deadline;
             if !fits && due {
                 protected.get_or_insert(first);
@@ -1905,7 +1919,7 @@ impl Client {
             bytes: free.bytes.min(room),
             ..free
         });
-        if bytes > free.bytes {
+        if !view.holds(bytes, free.bytes) {
             return refused(view.refuses(bytes), bytes, None);
         }
         let passed = protected.is_some();
@@ -3757,6 +3771,32 @@ mod tests {
         assert!(!sizes.exists(), "nothing waits");
         drop(held);
         assert!(small.take(1, false).is_some());
+    }
+
+    /// hgl-ai#4491: the pool is never free as a whole on Linux.
+    #[test]
+    fn a_request_for_the_whole_pool_starts_when_neither_builder_runs_a_step() {
+        const G: u64 = 1 << 30;
+        let dir = tempfile::tempdir().unwrap();
+        let available = Arc::new(Mutex::new(99 * G));
+        let ([a, b], time) = sharing_pools(dir.path(), &available, (G, 4 * G));
+        let (whole, other) = (a.build().client(|| {}), b.build().client(|| {}));
+        let held = other.take(G, false).unwrap();
+        assert!(whole.take(100 * G, true).is_none());
+        time(120);
+        drop(other.take(G, false).expect("the request does not fit"));
+        drop(held);
+        let small = other.take(G, false);
+        assert!(small.is_none(), "now the request can start, so it is first");
+        // Without any free memory it waits as before.
+        *available.lock().unwrap() = 0;
+        assert!(whole.take(100 * G, true).is_none());
+        *available.lock().unwrap() = 99 * G;
+        let grant = whole.take(100 * G, true).unwrap();
+        assert_eq!(grant.reserved, 100 * G);
+        assert!(other.take(1, false).is_none());
+        drop(grant);
+        assert!(other.take(G, false).is_some());
     }
 
     /// As in v2's #3164: a peer's protected request counted against every step of this

@@ -1576,6 +1576,78 @@ parser='cargo'
     assert_ne!(homes[0], homes[1]);
 }
 
+/// hgl-ai#3563: what a step leaves in the Cargo home would change each later build of the
+/// checkout, and no diff shows it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_next_build_of_a_checkout_uses_no_settings_or_sources_that_a_step_left() {
+    let fixture = LinkedFixture::new().await;
+    let head = fixture.head.clone();
+    let src = fixture.linked("task", ".tasks/hgl-ai#12", &head);
+    fixture.play("make", "host-a=hgl-ai=12", &src);
+    let prepare = |id: &str| {
+        let record = json!({"id":id,"repo":"hgl-ai","issue":12,"head":head,"unit":"demo",
+            "purpose":"iterate","asked":{"request":{"body":{"issue":12,"repo":"hgl-ai",
+            "head":head,"unit":"demo","purpose":"iterate"}}}});
+        let lane = &fixture.lane;
+        lane.prepare(&record, &[], &Default::default()).unwrap()
+    };
+    let first = prepare("20261218-163500-4c2a30");
+    let home = Path::new(&first.ws.build).join("cargo-home");
+    let left = [
+        "config.toml",
+        "config",
+        "bin/cargo",
+        "registry/src/a/lib.rs",
+    ];
+    let kept = "registry/cache/a.crate";
+    for path in left.iter().chain([&kept]) {
+        let path = home.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "left").unwrap();
+    }
+    let second = prepare("20261218-163500-4c2a31");
+    assert_eq!(second.ws.build, first.ws.build);
+    for path in left {
+        assert!(!home.join(path).exists(), "{path}");
+    }
+    assert!(home.join(kept).is_file());
+}
+
+/// hgl-ai#3563: the approvals of a landed recipe count for the repository that it names.
+#[tokio::test]
+async fn a_landed_recipe_of_another_repository_approves_nothing() {
+    let text = |repo: &str| {
+        format!(
+            "repo='{repo}'\nunit='demo'\n[[step]]\nname='lint'\nrun='true'\npackage='a'\n\
+             [[left_out]]\nwhat='package'\npackage='a'\nby='a'\non='2026-12-23'\nwhy='a'\n"
+        )
+    };
+    let fixture = LinkedFixture::with_recipe(&text("other")).await;
+    let origin = fixture.root.join("origin");
+    git(&origin, &["switch", "-q", "-c", "topic"]);
+    fs::write(origin.join("units/demo/recipe.toml"), text("hgl-ai")).unwrap();
+    git(&origin, &["commit", "-qam", "change"]);
+    let head = git(&origin, &["rev-parse", "HEAD"]);
+    git(&origin, &["switch", "-q", "main"]);
+    git(&fixture.common, &["fetch", "-q", "origin"]);
+    let src = fixture.linked("task", ".tasks/hgl-ai#12", &head);
+    fixture.play("make", "host-a=hgl-ai=12", &src);
+    // The second load has the recipe that the first one kept.
+    for (n, purpose) in ["iterate", "custom"].into_iter().enumerate() {
+        let id = format!("20261218-163500-4c2a3{n}");
+        let record = json!({"id":id,"repo":"hgl-ai","issue":12,"head":head,"unit":"demo",
+            "purpose":purpose,"asked":{"request":{"body":{"issue":12,"repo":"hgl-ai",
+            "head":head,"unit":"demo","purpose":purpose}}}});
+        let job = fixture.lane.prepare(&record, &[], &Default::default());
+        let why = job
+            .err()
+            .expect("the landed recipe is another's")
+            .to_string();
+        assert_eq!(why, "recipe names another repository", "{purpose}");
+    }
+}
+
 /// Make `unit` a package with one dependency, from a registry in its own directory.
 #[cfg(target_os = "linux")]
 fn registry_crate(unit: &Path) {

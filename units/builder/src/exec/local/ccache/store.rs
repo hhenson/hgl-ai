@@ -103,7 +103,7 @@ impl Local {
                 "+refs/heads/main:refs/heads/input",
             ],
         );
-        let run = self.launcher.start("git", &[mirror], &[])?.fetch_git(
+        let (run, _) = self.launcher.start("git", &[mirror], &[])?.fetch_git(
             &fetch,
             Duration::from_secs(120),
             cancel,

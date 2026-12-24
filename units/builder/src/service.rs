@@ -537,6 +537,14 @@ impl Worker {
     }
     async fn ready_gate(&self, h: &dyn Hub, r: &Value) -> Result<Option<(Summary, Value)>> {
         let b = asked_body(&r["asked"]);
+        // A request without a key needs no program: reading the installed one can fail.
+        if self
+            .lane
+            .ready_input(b, field(r, "base")?, &Value::Null)
+            .is_none()
+        {
+            return Ok(None);
+        }
         let rows = records(h).await?;
         let landed = self.landed_checks(&rows);
         let (lane, repo) = (self.lane.clone(), field(r, "repo")?.to_owned());
@@ -651,7 +659,7 @@ impl Worker {
         self.save(h.as_ref(), &mut d).await?;
         let r = &mut d.value;
         // One choice of the checks program for the whole build.
-        let landed = self.landed_checks_for(h.as_ref(), r).await?;
+        let mut landed = self.landed_checks_for(h.as_ref(), r).await?;
         let mut job = self.prepare(h.as_ref(), r, &landed, cancel).await?;
         let mut tree_key = job.tree_key.clone();
         if r["unit"] == "release" {
@@ -742,6 +750,9 @@ impl Worker {
             };
             let _permit = acquire(&self.slots, cancel).await?;
             if released {
+                // The files of a program can have gone in the meantime. Then another one
+                // judges, and the inputs are no longer the same.
+                landed.retain(|program| self.lane.has_checks(program));
                 job = self.prepare(h.as_ref(), r, &landed, cancel).await?;
                 ensure!(
                     job.identity.key() == name,

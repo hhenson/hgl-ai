@@ -933,6 +933,52 @@ fn an_excused_step_runs_no_command_for_its_alert_alone() {
     assert_eq!(main.met.lock().unwrap()[0].findings, [found]);
 }
 
+/// A first run that judged nothing, or whose comparison did not finish, leaves the findings
+/// of the retry to be compared. One that found a fault of the change is compared once.
+#[test]
+fn the_findings_of_a_retry_are_compared_with_main_too() {
+    let found = |rule: &str| serde_json::json!({"rule":rule,"file":"f","message":"m"});
+    let report = |at: &str, rule: &str| {
+        format!(
+            "at {at}\n{}\n",
+            serde_json::json!({"findings":[found(rule)]})
+        )
+    };
+    // The exits of the check and of its comparison, in order, and the rule found in main.
+    for (exits, main_has, status, ran) in [
+        (&[1, 3, 0][..], "r", StepStatus::Pass, "tree tree main"),
+        (&[3, 1, 3, 0], "r", StepStatus::Pass, "tree main tree main"),
+        (&[1, 3, 0], "other", StepStatus::Fail, "tree tree main"),
+        (&[3, 0, 3], "other", StepStatus::Fail, "tree main tree"),
+    ] {
+        let mut build = Build::new(&[("checks-units", &[])]);
+        let main = std::sync::Arc::new(super::known::Main {
+            commit: "older".into(),
+            ..Default::default()
+        });
+        build.opts.main = Some(main.clone());
+        let done = std::sync::Mutex::new(Vec::new());
+        let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
+            let mut done = done.lock().unwrap();
+            let exit = exits[done.len()];
+            let compares = step.name.ends_with("@main");
+            done.push(if compares { "main" } else { "tree" });
+            std::fs::write(log, report("tree", "r") + &report("older", main_has)).unwrap();
+            StepRun {
+                exit: Some(exit),
+                ..Default::default()
+            }
+        });
+        let driven = build.run::<1>(&exec, &Cancel::default(), |_| {});
+        let step = &driven.summary.steps[0];
+        assert_eq!((step.status, step.flaky), (status, false), "{exits:?}");
+        assert_eq!(done.lock().unwrap().join(" "), ran);
+        let met = main.met.lock().unwrap().len();
+        assert_eq!(met, usize::from(status == StepStatus::Pass));
+        assert!(step.first_attempt.is_some());
+    }
+}
+
 #[test]
 fn replay_matching_tree_platform_and_step_outcomes() {
     use std::sync::atomic::{AtomicUsize, Ordering};

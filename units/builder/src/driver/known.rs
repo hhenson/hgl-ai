@@ -118,7 +118,9 @@ fn reports(log: &str) -> BTreeMap<&str, Vec<Value>> {
 
 /// What the comparison with main says of a check that found something.
 pub(super) enum Compared {
-    /// Nothing that is known, or that it is of the change.
+    /// Nothing: it was not compared, or not to the end.
+    Unknown,
+    /// Not all of it is known to be of main.
     Fails,
     /// Why the failure is not one of the change.
     Excused(String),
@@ -140,8 +142,9 @@ impl StepContext<'_> {
                 && crate::lane::reserved_check(step)
                 && step.name != "checks-change"
                 && !cancel.is_cancelled()
+                && !spec.time.is_zero()
         }) else {
-            return Compared::Fails;
+            return Compared::Unknown;
         };
         let mut both = spec.clone();
         both.name.push_str("@main");
@@ -153,7 +156,7 @@ impl StepContext<'_> {
         }
         let whole = run.exit == Some(0) && run.error.is_none() && run.limit.is_none();
         if !whole || run.stopped {
-            return Compared::Fails;
+            return Compared::Unknown;
         }
         let excused = main.excuse(&String::from_utf8_lossy(&read_log(&log)));
         let Some((why, findings)) = excused else {

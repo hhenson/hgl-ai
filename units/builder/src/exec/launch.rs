@@ -968,33 +968,39 @@ impl Launch {
         }
         r
     }
+    /// Fetch with the account's Git configuration. Also returns the end of what Git wrote
+    /// to stderr, as it is: it can name an address with a credential.
     pub(super) fn fetch_git(
         mut self,
         cmd: &Command,
         remaining: Duration,
         cancel: &Cancel,
-    ) -> StepRun {
+    ) -> (StepRun, String) {
         self.profile = Profile::Fetch;
-        let (_config, cmd) = match self.configure_git(cmd, true) {
+        let (config, cmd) = match self.configure_git(cmd, true) {
             Ok(configured) => configured,
             Err(e) => {
-                return StepRun {
+                let run = StepRun {
                     error: Some(e.to_string()),
                     ..StepRun::default()
                 };
+                return (run, String::new());
             }
         };
+        let err = config.path().join("stderr");
+        self.diagnostics = Some(err.clone());
         let spec = CapSpec::new(CAPTURE_MEM)
             .with_address_limit(false)
             .with_time(remaining.min(Duration::from_secs(30 * 60)));
-        self.capped(
+        let run = self.capped(
             &cmd,
             spec,
             Stdio::null(),
             Box::new(io::sink()),
             cancel,
             StepRun::default(),
-        )
+        );
+        (run, last_lines(&err, 4096).unwrap_or_default())
     }
 
     /// For small queries of job-controlled Git data. The child's cap does
@@ -1148,6 +1154,23 @@ impl Drop for Launch {
     fn drop(&mut self) {
         self.finish(None);
     }
+}
+
+/// The whole lines in the last `most` bytes of `file`. A part of a line is left out, since
+/// it could hold the end of a secret whose start is not there to tell it.
+fn last_lines(file: &Path, most: u64) -> io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(file)?;
+    let cut = file.metadata()?.len().saturating_sub(most);
+    file.seek(SeekFrom::Start(cut))?;
+    let mut bytes = Vec::new();
+    file.take(most).read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let whole = match cut {
+        0 => text.as_ref(),
+        _ => text.split_once('\n').map_or("", |(_, rest)| rest),
+    };
+    Ok(whole.to_owned())
 }
 
 fn wait_for_exit(child: &std::process::Child) -> io::Result<()> {
@@ -1529,6 +1552,18 @@ mod tests {
     }
 
     #[cfg(feature = "integration")]
+    #[test]
+    fn the_end_of_a_file_has_whole_lines_only() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let end = |text: &str| {
+            std::fs::write(file.path(), text).unwrap();
+            last_lines(file.path(), 8).unwrap()
+        };
+        assert_eq!(end("a\nb\n"), "a\nb\n");
+        assert_eq!(end("https://secret\nb\nc\n"), "b\nc\n");
+        assert_eq!(end("one long line"), "");
+    }
+
     #[test]
     fn child_diagnostics_are_separate_from_the_cap_protocol() {
         let dir = tempfile::tempdir().unwrap();
