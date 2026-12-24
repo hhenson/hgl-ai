@@ -190,6 +190,7 @@ async fn health_tells_how_far_the_reading_is() {
     for (n, v) in some_events().into_iter().enumerate() {
         apply(&p, &c, v, n as u64 + 1).await;
     }
+    bus.only("req.*.health", &["operator"]);
     let operator = bus.connect("operator");
     let reading = bus.gate("get:doc.state.event.00000000000000000003");
     let (service, ()) = tokio::join!(hgl_ai_state::start(c.hub.clone()), async {
