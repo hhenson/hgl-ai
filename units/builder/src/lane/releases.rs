@@ -67,12 +67,12 @@ mod tests {
     fn a_key_stays_while_a_caller_holds_or_waits_for_it() {
         let releases = Releases::default();
         let keys = || releases.entries().keys().cloned().collect::<Vec<_>>();
-        let first = releases.turn("host-a=demo=31");
-        let held = first.wait(|| panic!("nobody else has it"));
         let (tell, told) = std::sync::mpsc::channel();
         let (go, gone) = std::sync::mpsc::channel::<()>();
         std::thread::scope(|s| {
             let releases = &releases;
+            let first = releases.turn("host-a=demo=31");
+            let held = first.wait(|| panic!("nobody else has it"));
             s.spawn(move || {
                 let second = releases.turn("host-a=demo=31");
                 let _held = second.wait(|| tell.send("waits").unwrap());
