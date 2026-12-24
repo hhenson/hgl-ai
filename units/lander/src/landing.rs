@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{clock::Time, hub};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 use crate::{
     attempt::{Answer, Attempt, Land, question},
@@ -35,6 +36,15 @@ pub struct Staged {
 /// The staged merge of pull request `number` on the second host (FORGE-15).
 pub(crate) fn landing_ref(number: u64) -> String {
     format!("refs/landing/{number}")
+}
+
+const AHEAD: &str = "refs/landing/ahead/";
+
+/// The staged merge of the asks under a gate, on the forge (hgl-ai#4864). It is no branch,
+/// as the forge writes on each issue that a commit pushed to a branch names. Its name has
+/// the commit, so it never moves.
+pub(crate) fn ahead_ref(base: &str) -> String {
+    format!("{AHEAD}{base}")
 }
 
 /// The merge commit's author and committer.
@@ -253,6 +263,80 @@ impl Remotes {
             tree,
             merge,
         })
+    }
+
+    /// `main` with these heads merged in this order, and the tree of `head` on that. The
+    /// commits are in the workspace alone. The same parents give the same commit, so a
+    /// restart makes it again. `Err`: the pull request that something conflicts with.
+    pub(crate) async fn stack(
+        &self,
+        main: &str,
+        under: &[(u64, &str)],
+        head: &str,
+    ) -> Result<std::result::Result<(String, String), u64>> {
+        let mut bases = vec![main.to_owned()];
+        for (pr, below) in under {
+            let base = bases.last().expect("main");
+            let Some(tree) = self.ws.merge_tree(base, below).await? else {
+                return Ok(Err(*pr));
+            };
+            let message = format!("Staged merge of pull request {pr}\n");
+            let merge = self
+                .ws
+                .commit_tree(
+                    &tree,
+                    &[base, below],
+                    &message,
+                    &lander_identity(),
+                    Time::UNIX_EPOCH,
+                )
+                .await?;
+            bases.push(merge);
+        }
+        let base = bases.last().expect("main");
+        if let Some(tree) = self.ws.merge_tree(base, head).await? {
+            return Ok(Ok((base.clone(), tree)));
+        }
+        for ((pr, _), base) in under.iter().zip(&bases[1..]) {
+            if self.ws.merge_tree(base, head).await?.is_none() {
+                return Ok(Err(*pr));
+            }
+        }
+        anyhow::bail!("the head conflicts with main")
+    }
+
+    /// Each staged merge that the forge keeps for a gate.
+    pub(crate) async fn kept_ahead(&self) -> Result<BTreeSet<String>> {
+        let refs = self
+            .ws
+            .remote_refs(&self.forge, &format!("{AHEAD}*"))
+            .await?;
+        let own = refs.into_iter().filter(|(name, at)| *name == ahead_ref(at));
+        Ok(own.map(|(_, commit)| commit).collect())
+    }
+
+    /// Have the forge keep this staged merge, which it does not have yet.
+    pub(crate) async fn keep_ahead(&self, base: &str) -> Result<()> {
+        self.ws
+            .push_ref(&self.forge, base, &ahead_ref(base), Some(""))
+            .await
+    }
+
+    pub(crate) async fn drop_ahead(&self, base: &str) -> Result<()> {
+        self.ws
+            .delete_ref(&self.forge, &ahead_ref(base), base)
+            .await
+    }
+
+    /// Bring a kept staged merge into the workspace, which is empty after a restart. One
+    /// that is gone from the forge cannot be compared, so its gate does not count.
+    pub(crate) async fn fetch_ahead(&self, base: &str) -> Result<()> {
+        if !self.ws.commit_exists(base).await? {
+            self.ws
+                .fetch_ref_history(&self.forge, &ahead_ref(base), "refs/hgl/ahead")
+                .await?;
+        }
+        Ok(())
     }
 
     /// Delete the staged ref of a change that landed, unless it holds another

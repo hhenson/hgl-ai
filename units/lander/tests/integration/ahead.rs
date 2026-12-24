@@ -4,11 +4,15 @@ use super::matrix::{rig, rig_with};
 use super::repository::with_text;
 use super::*;
 
+mod stack;
+
 /// The review asks for the current main, which each landing moves. It is not the
 /// matter here, so the settings waive it.
 fn units() -> String {
     let row = |unit| format!("[github.gate.demo.units.{unit}]\nverdicts=['linux-x86_64']\n");
-    let rows = ["builder", "demo", "install", "next"].map(row).concat();
+    let rows = ["builder", "checks", "demo", "install", "next"]
+        .map(row)
+        .concat();
     format!("tiers.2.review_receipt=false\n{rows}")
 }
 
@@ -93,22 +97,36 @@ async fn set_up(
 /// Three pull requests from 34 on that write these files, each asked for, and the
 /// lander with this figure.
 async fn asked(work: Work, files: [&str; 3], gates: u32) -> Result<Run> {
-    let (fleet, hub, idle) = set_up(rig(&files[..1]).await?, work, gates).await?;
+    let set = set_up(rig(&files[..1]).await?, work, gates).await?;
+    asked_of(set, &files, "").await
+}
+
+/// The same with as many files, for the first of which the pull request is there. Its
+/// facts of the kind `late` are not told.
+async fn asked_of(
+    (fleet, hub, idle): (Fleet, MemoryHub, Arc<tokio::sync::Notify>),
+    files: &[&str],
+    late: &str,
+) -> Result<Run> {
     let s = &fleet.rig.staged;
     let ws = &fleet.rig.primary;
     // As the lander saves it when it first sees the head.
     let own = fleet.hub("lander");
     let mut seen = own.doc_get(VISITS).await?.unwrap();
-    let mut row = seen.value["seen"]["34"].clone();
-    row["visit"] = json!(visit_of(&fleet.rig.visit, 36));
-    seen.value["seen"]["36"] = row;
+    for pr in (36..).take(files.len() - 2) {
+        let mut row = seen.value["seen"]["34"].clone();
+        row["visit"] = json!(visit_of(&fleet.rig.visit, pr));
+        seen.value["seen"][pr.to_string()] = row;
+    }
     own.doc_update(VISITS, seen.value, seen.revision).await?;
     let facts = fleet.facts().await?;
-    fleet.publish(&facts).await?;
+    let told = facts.iter().filter(|m| m.env.kind != late).cloned();
+    fleet.publish(&told.collect::<Vec<_>>()).await?;
     let mut asks = vec![fleet.landing()];
     for (n, file) in (1..).zip(&files[1..]) {
         let pr = 34 + n;
-        let head = with_text(ws, &s.main, file, "2\n").await?;
+        // Another text than each other has at the same path.
+        let head = with_text(ws, &s.main, file, &format!("{pr}\n")).await?;
         let name = format!("refs/pull/{pr}/head");
         ws.run_checked(&["update-ref", &name, &head], None, None)
             .await?;
@@ -490,6 +508,8 @@ async fn two_asks_of_one_unit_land_with_one_gate_more() -> Result<()> {
     let mut on = [34, 35, 36].map(|pr| (pr, first.clone())).to_vec();
     on.push((35, next));
     assert_eq!(gates(&run.hub), on);
+    // Nothing is staged ahead without the figure `stack_ahead`.
+    assert_eq!(stack::kept(&run).await?, [""; 0]);
     run.running.stop().await?;
     Ok(())
 }

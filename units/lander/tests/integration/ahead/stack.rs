@@ -1,0 +1,254 @@
+//! A gate on the staged merge of the asks that are to land before it (hgl-ai#4864).
+use super::*;
+
+const SAME: [&str; 3] = ["units/demo/src/a", "units/demo/src/b", "units/next/src/a"];
+
+/// The staged merges that the forge keeps.
+pub(super) async fn kept(run: &Run) -> Result<Vec<String>> {
+    let args = ["for-each-ref", "--format=%(refname)", "refs/landing/ahead/"];
+    let refs = run.fleet.rig.primary.run_checked(&args, None, None).await?;
+    let id = |name: &str| name.rsplit('/').next().unwrap().to_owned();
+    Ok(refs.lines().map(id).collect())
+}
+
+/// An ask for each of these files, whose gates of `demo` end by [end] alone.
+async fn begun(files: &[&str], (gates, most): (u32, u32), late: &str) -> Result<Run> {
+    let manifest = "name='checks'\nplatforms=['linux-x86_64']\n";
+    let checks = [
+        ("units/checks/unit.toml", manifest),
+        ("units/checks/recipe.toml", TESTS),
+        ("units/checks/tests.toml", TESTS),
+    ];
+    let rig = rig_with(&checks, &[(files[0], "2\n")]).await?;
+    let set = set_up(rig, Work::Slow("demo"), gates).await?;
+    let lease = 3 * RETRY;
+    set.0.figures(&format!(
+        "retry_seconds={RETRY}\nlease_seconds={lease}\ngates_ahead={gates}\nstack_ahead={most}"
+    ))?;
+    asked_of(set, files, late).await
+}
+
+/// The builder and the tester end the newest gate of this pull request.
+async fn end(run: &Run, pr: u64, work: Work) -> Result<()> {
+    let all = stated(&run.hub, GATE);
+    let m = all.iter().rfind(|m| m.body["issue"] == pr).unwrap();
+    let [id, base, head] = ["id", "base", "head"].map(|k| m.body[k].as_str().unwrap());
+    let tree = run.fleet.rig.primary.merge_tree(base, head).await?.unwrap();
+    let (builder, tester) = (run.fleet.hub("builder"), run.fleet.hub("tester"));
+    answer_gate(builder.as_ref(), tester.as_ref(), work, m, id, &tree).await
+}
+
+async fn leaves(run: &Run, pr: u64) -> Result<()> {
+    let head = run.fleet.on(&format!("refs/pull/{pr}/head")).await?;
+    let item = json!({"repo":"demo","pr":pr,"head":head,"at":1,"id":format!("land-{pr}")});
+    let body = json!({"way":"drop","item":item,"reason":"gone"});
+    let drop = Draft::new("req.lander.override", body).id(format!("drop-{pr}"));
+    let reply = run.fleet.ask("operator", drop).await?;
+    assert_eq!(reply.state, Said::Done, "{reply:?}");
+    Ok(())
+}
+
+/// A status of this pull request says this on line 5.
+fn says(hub: &MemoryHub, pr: u64, what: &str) -> bool {
+    told(hub, pr).iter().any(|m| row(m, 5).1.contains(what))
+}
+
+/// The base is this commit with the head of that pull request merged into it.
+async fn is_on(run: &Run, base: &str, first: &str, pr: u64) -> Result<()> {
+    let head = run.fleet.on(&format!("refs/pull/{pr}/head")).await?;
+    let parents = run.fleet.rig.primary.parents_of(base).await?;
+    assert_eq!(parents, [first.to_owned(), head]);
+    Ok(())
+}
+
+fn first(run: &Run) -> String {
+    run.fleet.rig.staged.main.clone()
+}
+
+fn asked_for(hub: &MemoryHub) -> Vec<u64> {
+    gates(hub).into_iter().map(|(pr, _)| pr).collect()
+}
+
+/// The first two are of one unit. A restart leaves the lander an empty workspace.
+#[tokio::test]
+async fn a_pass_on_top_of_another_lands_without_a_new_gate() -> Result<()> {
+    for restart in [false, true] {
+        let mut run = begun(&SAME, (6, 3), "").await?;
+        run.until(|hub| gates(hub).len() == 3).await?;
+        let main = first(&run);
+        let on = gates(&run.hub);
+        let base = on[1].1.clone();
+        assert_eq!(
+            on,
+            [(34, main.clone()), (35, base.clone()), (36, main.clone())]
+        );
+        is_on(&run, &base, &main, 34).await?;
+        // Both are there when the request leaves.
+        assert_eq!(kept(&run).await?, [base.clone()]);
+        let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
+        let rows = saved["gates"].as_array().unwrap();
+        let row = rows.iter().find(|row| row["request"] == "land-35").unwrap();
+        assert_eq!(
+            (&row["main"], &row["on"]),
+            (&json!(base), &json!(["land-34"]))
+        );
+
+        end(&run, 35, Work::Pass).await?;
+        run.until(|hub| says(hub, 35, "passed on top of #34"))
+            .await?;
+        assert!(landings(&run.hub).is_empty());
+        if restart {
+            run = run.restarted().await?;
+        }
+        end(&run, 34, Work::Pass).await?;
+        run.until_or_refused(|hub| landings(hub).len() == 3).await?;
+        assert_eq!(landings(&run.hub), [34, 35, 36]);
+        assert_eq!(gates(&run.hub), on, "restart: {restart}");
+        // The first landed as another commit than the one that the gate was on.
+        let merge = &stated(&run.hub, LANDED)[0].body["merge"]["merge_commit"];
+        assert_ne!(*merge, json!(base));
+        assert!(says(
+            &run.hub,
+            35,
+            &format!("passed on staged merge {}", &base[..12])
+        ));
+        // No gate names it since the second landed.
+        assert_eq!(kept(&run).await?, [""; 0]);
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_the_gates_on_top_of_one_that_leaves_are_asked_for_again() -> Result<()> {
+    let run = begun(&SAME, (6, 3), "").await?;
+    run.until(|hub| gates(hub).len() == 3).await?;
+    leaves(&run, 34).await?;
+    run.until(|hub| gates(hub).len() == 4).await?;
+    let main = first(&run);
+    assert_eq!(gates(&run.hub)[3], (35, main.clone()));
+    end(&run, 35, Work::Pass).await?;
+    run.until_or_refused(|hub| landings(hub).len() == 2).await?;
+    assert_eq!(landings(&run.hub), [35, 36]);
+    assert_eq!(asked_for(&run.hub), [34, 35, 36, 35]);
+    assert_eq!(kept(&run).await?, [""; 0]);
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// It can be the fault of the one below.
+#[tokio::test]
+async fn a_failure_on_top_of_another_counts_once_that_has_landed() -> Result<()> {
+    for lands in [true, false] {
+        let run = begun(&SAME, (6, 3), "").await?;
+        run.until(|hub| gates(hub).len() == 3).await?;
+        end(&run, 35, Work::BuildFails).await?;
+        run.until_or_refused(|hub| says(hub, 35, "That was on top of #34"))
+            .await?;
+        assert!(stated(&run.hub, REFUSED).is_empty());
+        if lands {
+            end(&run, 34, Work::Pass).await?;
+            run.until(|hub| !stated(hub, REFUSED).is_empty()).await?;
+            assert_eq!(landings(&run.hub)[0], 34);
+            let refused = stated(&run.hub, REFUSED).remove(0);
+            assert_eq!(refused.env.about.unwrap().pr, Some(35));
+            assert_eq!(refused.body["failure"], "build_failed");
+            assert_eq!(asked_for(&run.hub), [34, 35, 36]);
+        } else {
+            leaves(&run, 34).await?;
+            run.until_or_refused(|hub| gates(hub).len() == 4).await?;
+            assert_eq!(gates(&run.hub)[3], (35, first(&run)));
+            assert!(stated(&run.hub, REFUSED).is_empty());
+        }
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_landing_of_another_unit_in_between_asks_for_no_new_gate() -> Result<()> {
+    let files = [SAME[0], SAME[2], SAME[1]];
+    let run = begun(&files, (6, 3), "").await?;
+    run.until(|hub| gates(hub).len() == 3).await?;
+    is_on(&run, &gates(&run.hub)[2].1, &first(&run), 34).await?;
+    end(&run, 34, Work::Pass).await?;
+    run.until_or_refused(|hub| landings(hub).len() == 2).await?;
+    end(&run, 36, Work::Pass).await?;
+    run.until_or_refused(|hub| landings(hub).len() == 3).await?;
+    assert_eq!(landings(&run.hub), [34, 35, 36]);
+    assert_eq!(asked_for(&run.hub), [34, 35, 36]);
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// The first in the queue lacks a fact until the second has its gate.
+#[tokio::test]
+async fn a_late_ask_goes_on_top_and_voids_nothing() -> Result<()> {
+    let late = "evt.forge.review";
+    let run = begun(&SAME, (6, 3), late).await?;
+    run.until(|hub| gates(hub).len() == 2).await?;
+    let main = first(&run);
+    assert_eq!(gates(&run.hub), [(35, main.clone()), (36, main.clone())]);
+    let mut facts = run.fleet.facts().await?;
+    facts.retain(|m| m.env.kind == late);
+    run.fleet.publish(&facts).await?;
+    run.until(|hub| gates(hub).len() == 3).await?;
+    let (pr, base) = gates(&run.hub).remove(2);
+    assert_eq!(pr, 34);
+    is_on(&run, &base, &main, 35).await?;
+    // Its own pass is in first, and it lands second all the same.
+    end(&run, 34, Work::Pass).await?;
+    run.until_or_refused(|hub| says(hub, 34, "passed on top of #35"))
+        .await?;
+    end(&run, 35, Work::Pass).await?;
+    run.until_or_refused(|hub| landings(hub).len() == 3).await?;
+    assert_eq!(landings(&run.hub), [35, 34, 36]);
+    assert_eq!(asked_for(&run.hub), [35, 36, 34]);
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// Both write one file. The second takes none of the two places.
+#[tokio::test]
+async fn a_conflict_with_the_one_below_waits_for_that() -> Result<()> {
+    let run = begun(&[SAME[0], SAME[0], SAME[2]], (2, 3), "").await?;
+    run.until_or_refused(|hub| gates(hub).len() == 2 && says(hub, 35, "conflicts with #34"))
+        .await?;
+    assert_eq!(asked_for(&run.hub), [34, 36]);
+    leaves(&run, 34).await?;
+    run.until_or_refused(|hub| gates(hub).len() == 3).await?;
+    assert_eq!(gates(&run.hub)[2], (35, first(&run)));
+    assert!(stated(&run.hub, REFUSED).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// The builder judges by the `checks` that have landed.
+#[tokio::test]
+async fn nothing_is_stacked_on_a_change_of_the_checks() -> Result<()> {
+    let run = begun(&["units/checks/src/a", SAME[0], SAME[1]], (6, 3), "").await?;
+    run.until(|hub| gates(hub).len() == 3).await?;
+    let main = first(&run);
+    assert_eq!(gates(&run.hub), [34, 35, 36].map(|pr| (pr, main.clone())));
+    assert_eq!(kept(&run).await?, [""; 0]);
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_ask_past_the_figure_leaves_its_place_to_the_next() -> Result<()> {
+    let files = [SAME[0], SAME[1], "units/demo/src/c", SAME[2]];
+    let run = begun(&files, (3, 1), "").await?;
+    let deep = "stand on 2 changes (#34, #35), and figures.stack_ahead is 1";
+    run.until(|hub| gates(hub).len() == 3 && says(hub, 36, deep))
+        .await?;
+    assert_eq!(asked_for(&run.hub), [34, 35, 37]);
+    // Once the first has landed it would stand on one.
+    end(&run, 34, Work::Pass).await?;
+    run.until_or_refused(|hub| gates(hub).len() == 4).await?;
+    assert_eq!(asked_for(&run.hub), [34, 35, 37, 36]);
+    let main = run.fleet.on(MAIN).await?;
+    is_on(&run, &gates(&run.hub)[3].1, &main, 35).await?;
+    run.running.stop().await?;
+    Ok(())
+}

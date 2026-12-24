@@ -15,13 +15,14 @@ use crate::{
     landing::{MAIN, Remotes, Staged, pull_ref},
     loss::{self, Lost},
     overrides::{Aside, SET_ASIDE, SKIP_MERGE},
-    past::{AskedOn, Past},
+    past::{AskedOn, Past, same_inputs},
     plan::{self, State, Told},
     queue::{LandAsk, NotNow, Queue, public_key},
     redact::redact,
     required::Source,
     risk, schema,
     settings::{Figures, Live, Settings, seconds},
+    stack::{self, Change as Changes, Stack},
     standing::{End, LINE, Standing, Unmet, blocked, gone, of_target, on, refused, way_past},
     unread::Mended,
     visits::{self, Pull, Visits},
@@ -112,6 +113,12 @@ struct Lane {
     gates: Vec<AskedOn>,
     /// The asks with a gate request that the builder refused or did not answer.
     untaken: BTreeSet<String>,
+    /// What each open ask changes, as the last look saw it.
+    changes: BTreeMap<String, Changes>,
+    /// The asks of this round that a later one can stand on.
+    stack: Stack,
+    /// The staged merges that the forge keeps for gates. `None`: not known.
+    kept: Option<BTreeSet<String>>,
     /// The landed merge that the second host is still to have on `main`, with the forge's
     /// identity, and the last one that it has.
     owed: Option<(String, String)>,
@@ -134,6 +141,9 @@ impl Lane {
             words: BTreeMap::new(),
             gates: Vec::new(),
             untaken: BTreeSet::new(),
+            changes: BTreeMap::new(),
+            stack: Stack::default(),
+            kept: None,
             owed: None,
             mirrored: None,
             served: false,
@@ -172,9 +182,81 @@ struct Judged {
     gating: bool,
     /// The builder or the tester has work of it now.
     running: bool,
+    change: Option<Changes>,
+    /// The staged merge that its gate is to stand on, with the requests under it.
+    base: Option<(String, Vec<String>)>,
+    /// A later ask can stand on this one, as far as its gate goes.
+    stands: bool,
+}
+
+/// What a gate stands on that depends on asks ahead of it.
+enum Above {
+    On(Planned),
+    /// It cannot be asked for yet, and why. `stands`: a later ask is to stand on it.
+    Waits {
+        why: String,
+        stands: bool,
+    },
+}
+
+/// The merge of a head with the staged merge of those ahead. There is no commit of it: its
+/// tree stands for the merge.
+struct Planned {
+    staged: Staged,
+    platforms: Vec<String>,
+    /// The pull requests under it.
+    names: String,
+}
+
+/// The gate requests of one ask.
+struct Asking {
+    ask: LandAsk,
+    requests: Vec<Draft>,
+    base: Option<(String, Vec<String>)>,
 }
 
 impl Judged {
+    /// Where the gate of `on` stands. What line 5 says of it, unless it passed.
+    fn note(&mut self, key: (&str, &str), on: &str, state: State, more: &str) -> Option<String> {
+        Some(match state {
+            State::Pass(work) => {
+                self.work.insert((key.0.to_owned(), key.1.to_owned()), work);
+                return None;
+            }
+            State::Testing(id) => {
+                (self.gating, self.running) = (true, true);
+                format!("{on}: tests of {id} not in")
+            }
+            State::Building(id) => {
+                (self.gating, self.running) = (true, true);
+                format!("{on}: build {id} asked{more}")
+            }
+            State::Held(why) => {
+                self.gating = true;
+                self.held = Some(why);
+                format!("{on}: no build yet{more}")
+            }
+            State::Unheard(request) => {
+                (self.gating, self.running) = (true, true);
+                self.open.push(*request);
+                format!("{on}: no reply of the builder yet{more}")
+            }
+            State::Open(request) => {
+                self.gating = true;
+                self.open.push(*request);
+                format!("{on}: no build yet{more}")
+            }
+        })
+    }
+
+    /// A gate that cannot be planned whole claims no turn.
+    fn unplanned(&mut self) {
+        self.gating = false;
+        self.running = false;
+        self.open.clear();
+        self.held = None;
+    }
+
     fn status(&self, ask: &LandAsk, place: (usize, usize)) -> Result<Value> {
         let main = self.main.as_deref();
         let body = self.standing.status(ask, main, &self.targets, place);
@@ -191,7 +273,7 @@ impl Judged {
     }
 }
 
-/// The gates of one round, in queue order.
+/// The gates of one round, in the order of landing.
 struct Ahead {
     /// How many more asks can have one.
     left: u32,
@@ -199,7 +281,7 @@ struct Ahead {
     /// ask after it.
     first: Option<u64>,
     /// The requests to send once every ask was looked at.
-    open: Vec<(LandAsk, Vec<Draft>)>,
+    open: Vec<Asking>,
 }
 
 enum Next {
@@ -977,7 +1059,8 @@ impl Lander {
 
     /// Look at every ask once. `true`: look again now. An ask that waits for
     /// evidence holds up no other. One whose gate is under way lands before those after
-    /// it. Those that lack their gate alone get one, in queue order ([Ahead]).
+    /// it. Those that lack their gate alone get one, in the order of landing
+    /// ([Ahead], [stack::order]).
     async fn round(&self, lane: &mut Lane) -> Result<(bool, Option<String>)> {
         let s = self.settings.current();
         let r = self.repo(&lane.repo);
@@ -1147,6 +1230,7 @@ impl Lander {
         lane.told.retain(|request, _| open(request));
         lane.unproven.retain(|request, _| open(request));
         lane.untaken.retain(open);
+        lane.changes.retain(|request, _| open(request));
         lane.asked.retain(|_, (request, _)| open(request));
         // As soon as a head is known: evidence counts only from here on.
         let unseen = self.see(&mut lane.visits, &lane.repo, remotes, &asks).await;
@@ -1158,6 +1242,9 @@ impl Lander {
                 (false, Some(why))
             }
         };
+        self.bases(lane, s.figures.stack_ahead).await?;
+        let asks = self.in_order(lane, s.figures.stack_ahead, asks).await?;
+        lane.stack = Stack::new(s.figures.stack_ahead);
         let mut ahead = Ahead {
             left: s.figures.gates_ahead,
             first: None,
@@ -1195,6 +1282,77 @@ impl Lander {
             self.note(&lane.repo, None);
         }
         Ok((more, trouble))
+    }
+
+    /// Bring the staged merges of the saved gates into the workspace, and delete each on the
+    /// forge that no gate names. One that stays is tried again at the next look, and holds
+    /// nothing up. With `most` 0 there is nothing more to read once none is left.
+    async fn bases(&self, lane: &mut Lane, most: u32) -> Result<()> {
+        let remotes = lane.remotes.as_ref().context("no Git remotes")?;
+        let staged = lane.gates.iter().filter(|row| row.is_staged());
+        let named: BTreeSet<_> = staged.map(|row| row.main.as_str()).collect();
+        for base in &named {
+            remotes.fetch_ahead(base).await?;
+        }
+        if most == 0 && named.is_empty() && lane.kept.as_ref().is_some_and(BTreeSet::is_empty) {
+            return Ok(());
+        }
+        let warn = |e: anyhow::Error| {
+            let why = redact(&format!("{e:#}"));
+            tracing::warn!(repo = lane.repo, %why, "a staged merge can be left on the forge");
+        };
+        let mut kept = match remotes.kept_ahead().await {
+            Ok(kept) => kept,
+            Err(e) => {
+                warn(e);
+                return Ok(());
+            }
+        };
+        let over = kept.iter().filter(|base| !named.contains(base.as_str()));
+        let over: Vec<_> = over.cloned().collect();
+        for base in over {
+            match remotes.drop_ahead(&base).await {
+                Ok(()) => {
+                    kept.remove(&base);
+                }
+                Err(e) => warn(e),
+            }
+        }
+        lane.kept = Some(kept);
+        Ok(())
+    }
+
+    /// The asks in the order in which they are to land ([stack::order]).
+    async fn in_order(
+        &self,
+        lane: &Lane,
+        most: u32,
+        asks: Vec<(LandAsk, (usize, usize))>,
+    ) -> Result<Vec<(LandAsk, (usize, usize))>> {
+        if most == 0 || asks.len() < 2 || lane.gates.is_empty() {
+            return Ok(asks);
+        }
+        let remotes = lane.remotes.as_ref().context("no Git remotes")?;
+        let (ws, forge) = (&remotes.ws, &remotes.forge);
+        let main = ws.fetch_ref_history(forge, MAIN, "refs/hgl/main").await?;
+        let main = main.context("main is absent")?;
+        let requests: Vec<_> = asks.iter().map(|(ask, _)| ask.request.as_str()).collect();
+        let mut live = BTreeSet::new();
+        for request in &requests {
+            // One that no builder takes is not under way.
+            let mut counts = !lane.untaken.contains(*request);
+            for row in lane.gates.iter().filter(|row| row.request == *request) {
+                let open = |on: &String| requests.contains(&on.as_str());
+                counts = counts
+                    && (row.is_staged() && row.on.iter().all(open)
+                        || same_inputs(ws, &row.unit, &row.main, &main).await);
+            }
+            if counts {
+                live.insert((*request).to_owned());
+            }
+        }
+        let order = stack::order(&requests, &lane.gates, &live, &lane.changes);
+        Ok(order.into_iter().map(|at| asks[at].clone()).collect())
     }
 
     /// Record what a person merged on a served repository (#4328). `true`: there is
@@ -1401,6 +1559,14 @@ impl Lander {
         let lacks_gate = waits && judged.gating && judged.standing.only_gate_open();
         let gates = lacks_gate && ahead.left > 0;
         ahead.left -= u32::from(gates);
+        if let Some(change) = judged.change.take() {
+            let refused = judged.gating && !judged.running && lane.untaken.contains(&ask.request);
+            let ready = judged.standing.holds() || judged.standing.only_gate_open();
+            if end.is_none() && ready && judged.stands && !refused {
+                lane.stack.add(&ask.request, ask.pr, &ask.head, &change);
+            }
+            lane.changes.insert(ask.request.clone(), change);
+        }
         // One that runs keeps its place, whatever the figure is now or the last reply was.
         // Without a builder that takes it, a gate can stay out for long.
         let next = gates && !lane.untaken.contains(&ask.request);
@@ -1417,7 +1583,11 @@ impl Lander {
                 lane.told.insert(ask.request.clone(), body);
             }
             if gates && !judged.open.is_empty() {
-                ahead.open.push((ask.clone(), judged.open));
+                ahead.open.push(Asking {
+                    ask: ask.clone(),
+                    requests: judged.open,
+                    base: judged.base,
+                });
                 return Ok(Next::Waits);
             }
             return not_taken(judged.held.filter(|_| gates));
@@ -1636,6 +1806,10 @@ impl Lander {
         };
         j.rows = plan::rows(&file, &ask.repo).clone();
         j.scope = plan::scope(&unit, &j.rows);
+        j.change = Some(Changes {
+            unit: unit.clone(),
+            paths,
+        });
         let source = Source {
             ws,
             file: &file,
@@ -1646,9 +1820,16 @@ impl Lander {
         let gate = match Box::pin(source.targets(&unit)).await {
             Ok(targets) => {
                 j.targets = targets;
-                let past = Past::new(ws, &staged, &unit, &lane.gates);
-                self.gate(lane, ask, asked, view, (&staged, &past), &mut j)
-                    .await
+                let own = lane.gates.iter().filter(|row| row.request == ask.request);
+                let own: Vec<_> = own.cloned().collect();
+                let past = Past::new(ws, &staged, &unit, &own);
+                match Box::pin(self.above(lane, &source, ask, &unit, &own, &mut j)).await {
+                    Ok(above) => {
+                        let on = (&staged, &past, above.as_ref());
+                        Box::pin(self.gate(lane, ask, asked, view, on, &mut j)).await
+                    }
+                    Err(e) => Err(e),
+                }
             }
             Err(e) => Err(e),
         };
@@ -1688,6 +1869,153 @@ impl Lander {
         Ok(j)
     }
 
+    /// What the gate of this change stands on, if it depends on asks ahead of it. Its base
+    /// is the `main` of now with those merged in the order of landing.
+    async fn above(
+        &self,
+        lane: &Lane,
+        source: &Source<'_>,
+        ask: &LandAsk,
+        unit: &str,
+        own: &[AskedOn],
+        j: &mut Judged,
+    ) -> Result<Option<Above>> {
+        let under = lane.stack.under(unit);
+        if under.is_empty() {
+            return Ok(None);
+        }
+        let remotes = lane.remotes.as_ref().context("no Git remotes")?;
+        let most = lane.stack.most;
+        let names = under.iter().map(|below| format!("#{}", below.pr));
+        let names = names.collect::<Vec<_>>().join(", ");
+        let deep = || Above::Waits {
+            why: format!(
+                "no build yet: its gate would stand on {} changes ({names}), and \
+                 figures.stack_ahead is {most}",
+                under.len()
+            ),
+            stands: true,
+        };
+        // A gate from before the figure fell stays.
+        let over = under.len() > most;
+        if over && !own.iter().any(AskedOn::is_staged) {
+            return Ok(Some(deep()));
+        }
+        let heads: Vec<_> = under.iter().map(|b| (b.pr, b.head.as_str())).collect();
+        let (base, tree) = match remotes
+            .stack(&source.staged.main, &heads, &ask.head)
+            .await?
+        {
+            Ok(made) => made,
+            Err(pr) => {
+                return Ok(Some(Above::Waits {
+                    why: format!("no build yet: it conflicts with #{pr}, which is to land first"),
+                    stands: false,
+                }));
+            }
+        };
+        let staged = Staged {
+            pr: ask.pr,
+            main: base.clone(),
+            head: ask.head.clone(),
+            merge: tree.clone(),
+            tree,
+        };
+        if over {
+            let past = Past::new(&remotes.ws, &staged, unit, own);
+            for row in own {
+                if row.main != base && !matches!(past.counts(&row.main).await, Ok(Some(_))) {
+                    return Ok(Some(deep()));
+                }
+            }
+        }
+        let planned = Source {
+            staged: &staged,
+            ..*source
+        };
+        let platforms = match Box::pin(planned.targets(unit)).await {
+            Ok(mut targets) => {
+                ensure!(targets.len() == 1, "a stacked change has one target");
+                targets.remove(0).platforms
+            }
+            // It can be the fault of one ahead.
+            Err(e) if e.is::<Unmet>() => {
+                return Ok(Some(Above::Waits {
+                    why: format!("no build yet on top of {names}: {e}"),
+                    stands: false,
+                }));
+            }
+            Err(e) => return Err(e),
+        };
+        let on = under.iter().map(|below| below.request.clone()).collect();
+        j.base = Some((base, on));
+        Ok(Some(Above::On(Planned {
+            staged,
+            platforms,
+            names,
+        })))
+    }
+
+    /// The gate of a change that depends on asks ahead, which `gate` is on the staged main.
+    /// Its result decides nothing before those have landed: a failure can be the fault of
+    /// one of them.
+    async fn gate_above(
+        &self,
+        ws: &GitWorkspace,
+        gate: plan::Gate<'_>,
+        above: &Above,
+        own: &[AskedOn],
+        j: &mut Judged,
+    ) -> Result<()> {
+        let planned = match above {
+            Above::On(planned) => planned,
+            Above::Waits { why, stands } => {
+                j.stands = *stands;
+                anyhow::bail!("{why}");
+            }
+        };
+        let (staged, names) = (&planned.staged, &planned.names);
+        let file = plan::tests_file(&gate.ask.repo, gate.unit, staged);
+        let recipe = ws.texts(&[file]).await?.pop().flatten();
+        let recipe = recipe.with_context(|| format!("missing tests.toml on top of {names}"))?;
+        let past = Past::new(ws, staged, gate.unit, own);
+        let gate = plan::Gate {
+            staged,
+            test_recipe: plan::recipe_rev(recipe.as_bytes()),
+            past: Some(&past),
+            ..gate
+        };
+        let (mut waits, mut failed) = (Vec::new(), false);
+        let more = format!(" on top of {names}");
+        for platform in &planned.platforms {
+            waits.push(match gate.state(self.hub.as_ref(), platform).await {
+                Ok(State::Pass(_)) => {
+                    format!("{platform}: passed on top of {names}, and waits for that to land")
+                }
+                Ok(state) => {
+                    let said = j.note((gate.unit, platform), platform, state, &more);
+                    said.unwrap_or_default()
+                }
+                Err(e) if plan::is_end(&e) => {
+                    failed = true;
+                    format!("{e}. That was on top of {names}, and counts once they have landed")
+                }
+                Err(e) => {
+                    j.unplanned();
+                    return Err(e);
+                }
+            });
+        }
+        if failed {
+            // What runs goes on. Nothing more is asked for on this base.
+            j.gating = j.running;
+            j.open.clear();
+            j.held = None;
+        }
+        j.stands = !failed;
+        anyhow::bail!(waits.join("; "))
+    }
+
     /// The pass of each target on each platform into `work`, and what is still
     /// to ask for.
     async fn gate(
@@ -1696,7 +2024,7 @@ impl Lander {
         ask: &LandAsk,
         asked: Result<&Asked, &str>,
         view: &View,
-        (staged, past): (&Staged, &Past<'_>),
+        (staged, past, above): (&Staged, &Past<'_>, Option<&Above>),
         j: &mut Judged,
     ) -> Result<()> {
         let targets = j.targets.clone();
@@ -1724,7 +2052,7 @@ impl Lander {
             _ => None,
         };
         let many = targets.len() > 1;
-        let mut waits = Vec::new();
+        let (mut waits, mut whole) = (Vec::new(), true);
         for (target, recipe) in targets.iter().zip(recipes) {
             let unit = target.unit.as_str();
             let recipe = recipe.with_context(|| match plan::is_area(unit) {
@@ -1742,6 +2070,20 @@ impl Lander {
                 asked: &lane.asked,
                 past: Some(past),
             };
+            // Such a change has one target.
+            if let Some(above) = above {
+                let mut works = Works::new();
+                for platform in &target.platforms {
+                    if let Some(work) = gate.decided(self.hub.as_ref(), platform).await? {
+                        works.insert((unit.to_owned(), platform.clone()), work);
+                    }
+                }
+                if works.len() == target.platforms.len() {
+                    (j.work, j.stands) = (works, true);
+                    return Ok(());
+                }
+                return Box::pin(self.gate_above(&remotes.ws, gate, above, past.own(), j)).await;
+            }
             for platform in &target.platforms {
                 let on = match many {
                     true => format!("{unit} {platform}"),
@@ -1754,11 +2096,7 @@ impl Lander {
                 let state = match gate.state(self.hub.as_ref(), platform).await {
                     Ok(state) => state,
                     Err(e) if !many => {
-                        // A gate that cannot be planned whole claims no turn.
-                        j.gating = false;
-                        j.running = false;
-                        j.open.clear();
-                        j.held = None;
+                        j.unplanned();
                         return Err(e);
                     }
                     Err(e) => {
@@ -1768,39 +2106,14 @@ impl Lander {
                         }
                         // The other proofs are asked for and shown all the same.
                         waits.push(e.to_string());
+                        whole = false;
                         continue;
                     }
                 };
-                match state {
-                    State::Pass(work) => {
-                        j.work.insert((unit.to_owned(), platform.clone()), work);
-                    }
-                    State::Testing(id) => {
-                        (j.gating, j.running) = (true, true);
-                        waits.push(format!("{on}: tests of {id} not in"));
-                    }
-                    State::Building(id) => {
-                        (j.gating, j.running) = (true, true);
-                        waits.push(format!("{on}: build {id} asked{}", past()));
-                    }
-                    State::Held(why) => {
-                        j.gating = true;
-                        j.held = Some(why);
-                        waits.push(format!("{on}: no build yet{}", past()));
-                    }
-                    State::Unheard(request) => {
-                        (j.gating, j.running) = (true, true);
-                        j.open.push(*request);
-                        waits.push(format!("{on}: no reply of the builder yet{}", past()));
-                    }
-                    State::Open(request) => {
-                        j.gating = true;
-                        j.open.push(*request);
-                        waits.push(format!("{on}: no build yet{}", past()));
-                    }
-                }
+                waits.extend(j.note((unit, platform), &on, state, &past()));
             }
         }
+        j.stands = whole;
         if many && !waits.is_empty() {
             // The status line can cut the list, never the count.
             let all: usize = targets.iter().map(|t| t.platforms.len()).sum();
@@ -1814,6 +2127,28 @@ impl Lander {
         Ok(())
     }
 
+    /// Have the forge keep the staged merge under each of these gates. One that it does not
+    /// take is asked for at a later look, and the others go on.
+    async fn keep_bases(&self, lane: &mut Lane, open: &mut Vec<Asking>) -> Option<anyhow::Error> {
+        let remotes = lane.remotes.as_ref()?;
+        let (kept, mut trouble) = (lane.kept.get_or_insert_default(), None);
+        for asking in std::mem::take(open) {
+            let on = |base: &String| asking.requests.iter().any(|m| m.body["base"] == **base);
+            let base = asking.base.as_ref().map(|(base, _)| base);
+            if let Some(base) = base.filter(|base| on(base) && !kept.contains(*base)) {
+                if let Err(e) = remotes.keep_ahead(base).await {
+                    let ask = &asking.ask;
+                    let what = format!("{}#{}: its staged base is not kept", ask.repo, ask.pr);
+                    trouble.get_or_insert(e.context(what));
+                    continue;
+                }
+                kept.insert(base.clone());
+            }
+            open.push(asking);
+        }
+        trouble
+    }
+
     /// Send the gate requests of a round together, once the main of each is saved.
     /// `true`: look again, as the builder took all of an ask, or no entry is left.
     /// An unanswered request is sent again under its own id. The builder answers what it
@@ -1824,22 +2159,24 @@ impl Lander {
         lane: &mut Lane,
         r: &Repo,
         s: &Settings,
-        mut open: Vec<(LandAsk, Vec<Draft>)>,
+        mut open: Vec<Asking>,
     ) -> Result<bool> {
+        let unkept = self.keep_bases(lane, &mut open).await;
         if open.is_empty() {
-            return Ok(false);
+            return unkept.map_or(Ok(false), Err);
         }
         if !self.save_gates(lane, r, s, &mut open).await? {
             return Ok(true);
         }
         let until = hgl_ai_kit::clock::whole_second_up(self.now() + seconds(s.figures.ask_seconds));
-        let answers = join_all(open.into_iter().map(|(ask, requests)| async move {
-            let each = requests
+        let answers = join_all(open.into_iter().map(|asking| async move {
+            let each = asking
+                .requests
                 .into_iter()
                 .map(|request| self.send(s, request, until));
-            (ask, join_all(each).await)
+            (asking.ask, join_all(each).await)
         }));
-        let (mut sent, mut trouble) = (false, None);
+        let (mut sent, mut trouble) = (false, unkept);
         for (ask, answers) in answers.await {
             let mut failed = None;
             for answer in answers {
@@ -1882,18 +2219,26 @@ impl Lander {
         lane: &mut Lane,
         r: &Repo,
         s: &Settings,
-        open: &mut Vec<(LandAsk, Vec<Draft>)>,
+        open: &mut Vec<Asking>,
     ) -> Result<bool> {
         let mut slot = r.slot.lock().await;
         let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
         let saved = async {
             journal.refresh().await?;
-            open.retain(|(ask, _)| journal.queue().asks().contains(ask));
-            let each = open
-                .iter()
-                .flat_map(|(ask, all)| all.iter().map(move |request| (ask, request)));
-            let gates = each.map(|(ask, request)| plan::asked_on(ask, request));
-            journal.ask_gates(gates.collect::<Result<_>>()?).await
+            open.retain(|asking| journal.queue().asks().contains(&asking.ask));
+            let mut gates = Vec::new();
+            for Asking {
+                ask,
+                requests,
+                base,
+            } in open.iter()
+            {
+                for request in requests {
+                    let saved = journal.gates();
+                    gates.push(plan::asked_on(ask, request, saved, base.as_ref())?);
+                }
+            }
+            journal.ask_gates(gates).await
         };
         if let Err(e) = saved.await {
             self.let_go(&lane.repo, &mut slot).await;

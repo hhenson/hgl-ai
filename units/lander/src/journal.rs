@@ -953,14 +953,15 @@ impl Journal {
         &self.kept.gates
     }
 
-    /// Save these before their requests leave. Each replaces the earlier one of its gate.
+    /// Save these before their requests leave. Each replaces the earlier one of its gate,
+    /// and a changed one goes last: they are in the order asked for.
     pub async fn ask_gates(&mut self, gates: Vec<AskedOn>) -> Result<()> {
         let mut kept = self.kept.clone();
         for new in gates {
-            let mut saved = kept.gates.iter();
-            match saved.position(|old| old.is_of(&new.request, &new.unit, &new.platform)) {
-                Some(at) => kept.gates[at] = new,
-                None => kept.gates.push(new),
+            if !kept.gates.contains(&new) {
+                kept.gates
+                    .retain(|old| !old.is_of(&new.request, &new.unit, &new.platform));
+                kept.gates.push(new);
             }
         }
         if kept.gates == self.kept.gates {
