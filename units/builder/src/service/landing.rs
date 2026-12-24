@@ -110,10 +110,21 @@ impl Worker {
     }
 
     /// A pending build of this host that replaces an input of the release `r`. The input
-    /// itself counts for nothing any more, so the release could not be packed yet.
+    /// itself counts for nothing any more, so the release cannot be packed yet, unless
+    /// another package of the same version is here.
     pub(super) async fn replaced_input(&self, h: &dyn Hub, r: &Value) -> Result<Option<String>> {
         let rows = records(h).await?;
-        let platform = format!("{}-{}", field(r, "platform")?, field(r, "arch")?);
+        let (os, arch) = (field(r, "platform")?, field(r, "arch")?);
+        let platform = format!("{os}-{arch}");
+        let packed = |unit: &Value, version: &Value| {
+            version.is_string()
+                && rows.iter().any(|v| {
+                    v["unit"] == *unit
+                        && v["version"] == *version
+                        && package_available(&rows, v, r, &self.lane.cfg.host, os, arch)
+                        && self.has_package(work(v))
+                })
+        };
         let mut packages = None;
         for old in rows.iter().filter(|v| v["host"] == r["host"]) {
             let mut seen = BTreeSet::new();
@@ -138,7 +149,12 @@ impl Worker {
                 );
             }
             let packages = packages.as_ref().unwrap();
-            if self.can_supply(h, r, packages, &platform, old).await? {
+            let needed = packages[&platform]
+                .get(field(old, "unit")?)
+                .unwrap_or(&old["version"]);
+            if self.can_supply(h, r, packages, &platform, old).await?
+                && !packed(&old["unit"], needed)
+            {
                 return Ok(Some(field(last, "id")?.to_owned()));
             }
         }

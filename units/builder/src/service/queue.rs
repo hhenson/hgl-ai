@@ -236,6 +236,14 @@ impl Worker {
             if self.shutdown.is_cancelled() {
                 return Ok(None);
             }
+            // An input can have been replaced while this waited, and its new build needs
+            // both of these.
+            if row.doc.value["unit"] == "release"
+                && self.replaced_input(h, &row.doc.value).await?.is_some()
+            {
+                drop((tree, slot));
+                continue;
+            }
             self.settle(h, &mut row).await?;
             waits_no_more(&mut row.doc.value);
             row.doc.value["status"] = "running".into();

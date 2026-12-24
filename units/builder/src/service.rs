@@ -1013,8 +1013,8 @@ impl Worker {
             let r = &d.value["replacement"];
             let saved = h.doc_get(&key(next)).await?;
             // Another build can have taken the ID since. A record need not have the
-            // replacement itself, and then nothing says whose build this is.
-            if saved.is_none_or(|s| r.is_object() && !same_build(&s.value, r, &self.lane.cfg.host))
+            // replacement itself, and then there is nothing to submit or to compare.
+            if r.is_object() && saved.is_none_or(|s| !same_build(&s.value, r, &self.lane.cfg.host))
             {
                 later.replacements.push((id.clone(), r.clone()));
             }
@@ -1690,15 +1690,19 @@ impl Worker {
         } else if !old["without"].is_null() {
             r["without"] = old["without"].clone();
         }
-        if h.doc_get(&key(&id)).await?.is_none() {
-            self.validate_local(h.as_ref(), &r["asked"], r["without"].as_str())
-                .await?;
-        }
         if way == "again" {
             if old["replaces"].is_string() {
                 r["replaces"] = old["replaces"].clone();
             }
             retry_of(&mut r, old);
+        } else if way == "fresh" {
+            r["replaces"] = leader.value["id"].clone();
+        }
+        // Only this build itself, saved by an earlier delivery, was looked at before.
+        let saved = h.doc_get(&key(&id)).await?;
+        if saved.is_none_or(|s| !same_build(&s.value, &r, &self.lane.cfg.host)) {
+            self.validate_local(h.as_ref(), &r["asked"], r["without"].as_str())
+                .await?;
         }
         match way {
             "fresh" => {
@@ -1707,7 +1711,6 @@ impl Worker {
                     "no result to replace; `hgl-ai build again {}` asks for one",
                     field(old, "id")?
                 );
-                r["replaces"] = leader.value["id"].clone();
                 if leader.value["replaced"].is_null() {
                     leader.value["replaced"] = json!({"by":id,"override":m.env.id});
                     leader.value["replacement"] = r.clone();

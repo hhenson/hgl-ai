@@ -72,6 +72,10 @@ Each piece of an artifact is a reply that the hub would keep for the age of
 its stream. A short answer takes its place once the asker names it as
 `taken` in its next request, else after `reply_kept` (hgl-ai#3940).
 
+`serve` holds `builder.lock` in its `root` until its last build has ended. Another
+`serve` with that `root` ends at once with `already serving` and changes nothing. The
+builds that a handover left queued start under the next `serve` after that (#3229).
+
 A start takes over each pending build record of its host by writing its
 owner revision (`owner`) in it. After that a former builder of the host
 cannot write the record. A build that the former builder still accepts goes
@@ -626,7 +630,7 @@ stopped start had saved too, and a queued release waits until each record has
 been looked at. If another build has taken the ID of a replacement, also of one
 by `fresh`, the builder gives it a new one in both places. A queued release
 waits, without a checkout or a slot, for each pending build that replaces one of
-its inputs on this host. Deploy refuses a replaced build, also in
+its inputs on this host, unless another package of that version is there. Deploy refuses a replaced build, also in
 a roll that has already chosen it, and rolls the new one after its tests.
 
 ## Files of the landed commit
