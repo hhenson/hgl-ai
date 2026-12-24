@@ -519,10 +519,7 @@ async fn record(
     }
     // A reader takes the last landing stated for the present `main`. This one can
     // be stated after others that came later, so it names `main` as it is now.
-    let shown: &str = match by {
-        By::Followed => main,
-        By::Owner => &now,
-    };
+    let shown = now.as_str();
     let (base, previous) = before(ws, main, head, &cursor.mains).await?;
     // Of a stack that came in one merge, the first one recorded names the units.
     let mut units = match cursor.named.iter().any(|known| known == main) {
