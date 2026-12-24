@@ -401,25 +401,26 @@ async fn is_replaced(h: &dyn Hub, row: &Value) -> Result<bool> {
     let work = h.doc_get(&format!("doc.builder.build.{work}")).await?;
     Ok(work.is_some_and(|d| d.value["replaced"].is_object()))
 }
-/// The command that gets past the state of the build `row`.
-async fn way_out(h: &dyn Hub, row: &Value) -> Result<Option<String>> {
+/// The command that gets past the state of the build `row`, and the one to use instead if
+/// its builder is gone, where that is not known.
+async fn way_out(h: &dyn Hub, row: &Value) -> Result<Option<(String, Option<String>)>> {
     let (Some(id), Some(status)) = (row["id"].as_str(), row["status"].as_str()) else {
         return Ok(None);
     };
     let over = "hgl-ai build override";
-    Ok(Some(match status {
+    let way = match status {
         "queued" | "running" => {
             let end = format!("{over} end {id} --reason TEXT");
             let host = row["host"].as_str().unwrap_or_default();
             // A builder that gives no sign of life would not get the request.
-            match stand_in(h, host).await? {
-                None => end,
-                Some(other) if other.gone => format!("{end} --host {}", other.host),
-                Some(other) => format!(
-                    "{end}; if the builder of {host} is gone, add --host {}",
-                    other.host
-                ),
-            }
+            let Some(other) = stand_in(h, host).await? else {
+                return Ok(Some((end, None)));
+            };
+            let on = format!("{end} --host {}", other.host);
+            return Ok(Some(match other.gone {
+                true => (on, None),
+                false => (end, Some(on)),
+            }));
         }
         // The same ask is at fault again.
         "not-run" if row["not_run_cause"] == "invalid-request" => return Ok(None),
@@ -429,7 +430,8 @@ async fn way_out(h: &dyn Hub, row: &Value) -> Result<Option<String>> {
             false => format!("{over} fresh {id} --reason TEXT"),
         },
         _ => return Ok(None),
-    }))
+    };
+    Ok(Some((way, None)))
 }
 /// The ID of a new override to `host`. It says where the request goes, as nothing else does
 /// before a builder takes it: one asked again must go there too.
@@ -603,8 +605,11 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                     untaken(id, &claim.value)
                 }
             };
-            if let Some(way) = way_out(h, &row).await? {
+            if let Some((way, if_gone)) = way_out(h, &row).await? {
                 row["way_out"] = way.into();
+                if let Some(way) = if_gone {
+                    row["way_out_if_builder_gone"] = way.into();
+                }
             }
             display(row)
         }
@@ -1133,30 +1138,36 @@ mod tests {
         let row = json!({"id":id,"host":"host-a","status":"running"});
         let name = format!("doc.builder.build.{id}");
         builder.doc_create(&name, row).await.unwrap();
-        let sign = async |host: &str| {
-            let sign = json!({"host":host,"owner":0,"holds_secs":60,"runs":true});
+        let sign = async |host: &str, holds: u64| {
+            let sign = json!({"host":host,"owner":0,"holds_secs":holds,"runs":true});
             let name = format!("doc.builder.sign.{host}");
             crate::service::replace(&builder, &name, sign)
                 .await
                 .unwrap();
         };
         let end = format!("hgl-ai build override end {id} --reason TEXT");
-        let unsure = format!("{end}; if the builder of host-a is gone, add --host host-b");
-        // The seconds since the last case, who signs then, and what the hub can tell. In the
-        // third the sign of host-a is too old, and no later write says so.
-        for (after, up, want) in [
-            (60, vec!["host-b", "host-a"], end.clone()),
-            (55, vec!["host-b"], unsure.clone()),
-            (6, vec![], unsure),
-            (14, vec!["host-b"], format!("{end} --host host-b")),
-            (14, vec!["host-a"], end),
+        let on = format!("{end} --host host-b");
+        // The seconds since the last case, who signs then and for how long, and the ways. In
+        // the third and the last the sign of host-a is too old, and no later write says so.
+        for (after, up, want, if_gone) in [
+            (60, vec![("host-b", 60), ("host-a", 60)], &end, None),
+            (55, vec![("host-b", 60)], &end, Some(&on)),
+            (6, vec![], &end, Some(&on)),
+            (14, vec![("host-b", 60)], &on, None),
+            (14, vec![("host-a", 60)], &end, None),
+            // The sign of host-a is the newest, and that of host-b outlasts it.
+            (60, vec![("host-b", 120)], &on, None),
+            (1, vec![("host-a", 10)], &end, Some(&on)),
+            (11, vec![], &end, Some(&on)),
         ] {
             clock.advance(chrono::Duration::seconds(after));
-            for host in up {
-                sign(host).await;
+            for (host, holds) in up {
+                sign(host, holds).await;
             }
             let shown = client(&op, "status", &[id.into()], None).await.unwrap();
             assert_eq!(shown.value["way_out"], want.as_str());
+            let other = shown.value.get("way_out_if_builder_gone");
+            assert_eq!(other, if_gone.map(|way| json!(way)).as_ref());
         }
     }
 

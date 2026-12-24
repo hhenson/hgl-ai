@@ -584,9 +584,9 @@ recipe activation and `override recipe` on a per-host installation.
   (`builder retire --host HOST`) or, with one hub identity for each builder, one that is
   no longer in the host file. Its sign of life must be too old. For a removed one name
   the builder that is to act: `override end ID --host HOST`, as `way_out` does once the
-  build's own gives no sign of life. While that is not sure, `way_out` gives both forms.
-  `again` then places the build anew, as it does one that such a builder had ended as
-  not run.
+  build's own gives no sign of life. While that is not sure, `way_out` is the plain `end`
+  and `way_out_if_builder_gone` the form with `--host`. `again` then places the build
+  anew, as it does one that such a builder had ended as not run.
 - A landed artifact that no builder has taken yet, such as a release that waits for its
   packages, has no build record. `build list` and `build status` show it all the same,
   and `override end` ends it. `again` places it anew. One whose builder was lost before

@@ -180,11 +180,22 @@ fn search(held: &Held, boot: &str, body: &Value, bounds: &Bounds) -> Result<Valu
     let (mut size, mut page) = (0, Vec::new());
     for row in rows.into_iter().take(limit) {
         let value = match row.what {
-            What::Thread(e) => shown(e, hits(e, &q, &words, bounds)),
-            What::Decision(e, d) => shown(e, vec![decision(d, &words, bounds).1]),
-            What::Line(line) => line.value.clone(),
+            What::Thread(e) => {
+                // What stands around the hits leaves them half of an answer.
+                let around = len(&shown(e, bounds.size / 2)) + HITS;
+                let room = bounds.size.saturating_sub(around);
+                with_hits(e, hits(e, &q, &words, bounds, room), bounds.size)
+            }
+            What::Decision(e, d) => {
+                // Whole, where it fits with the least that a row has.
+                let around = len(&shown(e, 0)) + HITS + 1;
+                let hit = decision(d, &words, bounds).1;
+                let hit = fitted(hit, bounds.size.saturating_sub(around));
+                with_hits(e, vec![hit], bounds.size)
+            }
+            What::Line(line) => fitted(line.value.clone(), bounds.size.saturating_sub(1)),
         };
-        size += value.to_string().len() + 1;
+        size += len(&value) + 1;
         // One row is always given, so that a search goes on.
         if size > bounds.size && !page.is_empty() {
             break;
@@ -286,18 +297,65 @@ fn rows<'a>(held: &'a Held, q: &Query, words: &[String], version: u64) -> Vec<Ro
     rows
 }
 
-/// A thread's row.
-fn shown(e: &Entry, hits: Vec<Value>) -> Value {
+/// The bytes of `,"hits":[]` and of the comma after a row.
+const HITS: usize = 11;
+/// Bytes of one text of a row that is too large.
+const CLIP: usize = 1024;
+
+/// `row` in `max` bytes, encoded: where it is larger its texts are shortened, and then its
+/// lists.
+fn fitted(mut row: Value, max: usize) -> Value {
+    if len(&row) <= max {
+        return row;
+    }
+    clip(&mut row);
+    for field in ["projects", "hosts"] {
+        let mut over = len(&row).saturating_sub(max);
+        if let Some(all) = row.get_mut(field).and_then(Value::as_array_mut) {
+            while over > 0
+                && let Some(last) = all.pop()
+            {
+                over = over.saturating_sub(len(&last) + 1);
+            }
+        }
+    }
+    row
+}
+
+fn len(v: &Value) -> usize {
+    v.to_string().len()
+}
+
+fn clip(v: &mut Value) {
+    match v {
+        Value::String(text) => {
+            model::shorten_with(text, CLIP, model::CLIPPED);
+        }
+        Value::Array(all) => all.iter_mut().for_each(clip),
+        Value::Object(fields) => fields.values_mut().for_each(clip),
+        _ => {}
+    }
+}
+
+/// A thread's row without its hits, in `max` bytes.
+fn shown(e: &Entry, max: usize) -> Value {
     let t = &e.thread;
     let mut v = json!({ "id": t.id, "title": t.title, "kind": t.kind, "state": t.state,
         "updated_at": t.updated_at });
     if !t.projects.is_empty() {
         v["projects"] = json!(t.projects);
     }
+    fitted(v, max)
+}
+
+/// A thread's row with `hits`, in `max` bytes with the comma after it.
+fn with_hits(e: &Entry, hits: Vec<Value>, max: usize) -> Value {
+    let size: usize = hits.iter().map(|hit| len(hit) + 1).sum();
+    let mut row = shown(e, max.saturating_sub(size + HITS));
     if !hits.is_empty() {
-        v["hits"] = json!(hits);
+        row["hits"] = json!(hits);
     }
-    v
+    row
 }
 
 fn with_text(mut v: Value, found: Found) -> Value {
@@ -322,7 +380,8 @@ fn decision(d: &Decision, words: &[String], bounds: &Bounds) -> (usize, Value) {
 
 /// The places of the words in a thread, in its order. Where there are too many, those in
 /// the time that is asked for come first, then those with the most words, then the newest.
-fn hits(e: &Entry, q: &Query, words: &[String], bounds: &Bounds) -> Vec<Value> {
+/// Encoded they take at most `room` bytes, so that the row fits in one answer.
+fn hits(e: &Entry, q: &Query, words: &[String], bounds: &Bounds, mut room: usize) -> Vec<Value> {
     let any = |text: &String| words.iter().any(|w| text.contains(w.as_str()));
     let t = &e.thread;
     let mut all: Vec<(&str, usize, Value)> = Vec::new();
@@ -348,6 +407,14 @@ fn hits(e: &Entry, q: &Query, words: &[String], bounds: &Bounds) -> Vec<Value> {
     let mut best = order.clone();
     best.sort_by_key(|n| Reverse((q.within(all[*n].0), all[*n].1, all[*n].0, *n)));
     best.truncate(bounds.hits);
+    best.retain(|n| {
+        let size = len(&all[*n].2) + 1;
+        let fits = size <= room;
+        if fits {
+            room -= size;
+        }
+        fits
+    });
     order.retain(|n| best.contains(n));
     order.into_iter().map(|n| all[n].2.take()).collect()
 }
