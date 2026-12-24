@@ -3,8 +3,8 @@
 //! gate on the present `main`. So it ends as not run, and one that has begun goes on.
 //!
 //! The newest build of each gate is kept in the hub before its run is queued. Each run
-//! reads that when it is taken up, so neither the order of the events nor a restart
-//! matters. A run that waits by then is ended by the event of the newer build.
+//! reads that when it is taken up and after each wait, so neither the order of the events
+//! nor a restart matters. The event of the newer build also ends the runs that wait.
 //!
 //! Only a gate: it names no worker, so the coordinator does not ask for its run again.
 use super::*;
@@ -34,39 +34,9 @@ fn asked<'a>(r: &Value, build: &'a Value) -> Option<(String, &'a str)> {
     Some((format!("doc.tester.gate.{slot}"), at))
 }
 
-/// The builder's record of the build of `r`, or null without one.
-async fn record(h: &dyn Hub, r: &Value) -> Result<Value> {
-    let name = format!("{}{}", lane::BUILDS, field(r, "build")?);
-    Ok(h.doc_get(&name).await?.map_or(Value::Null, |d| d.value))
-}
-
-/// The build of `r` has passed. Keep it if it is the newest of its gate.
-pub(super) async fn note(h: &dyn Hub, r: &Value) -> Result<()> {
-    if gate(r).is_none() {
-        return Ok(());
-    }
-    let build = record(h, r).await?;
-    let Some((name, at)) = asked(r, &build) else {
-        return Ok(());
-    };
-    let newest = json!({"build":r["build"],"at":at});
-    loop {
-        let written = match h.doc_get(&name).await? {
-            None => h.doc_create(&name, newest.clone()).await,
-            Some(d) if d.value["at"].as_str() >= Some(at) => return Ok(()),
-            Some(d) => h.doc_update(&name, newest.clone(), d.revision).await,
-        };
-        match written {
-            Ok(_) => return Ok(()),
-            Err(HubError::Conflict { .. }) => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-}
-
 /// Why the run `r` is not to begin, if a newer build of its gate has passed. `build` is the
 /// builder's record of its own. If both were asked for at the same time, both are tested.
-pub(super) async fn why(h: &dyn Hub, r: &Value, build: &Value) -> Result<Option<String>> {
+async fn why(h: &dyn Hub, r: &Value, build: &Value) -> Result<Option<String>> {
     let Some((name, at)) = asked(r, build) else {
         return Ok(None);
     };
@@ -74,6 +44,14 @@ pub(super) async fn why(h: &dyn Hub, r: &Value, build: &Value) -> Result<Option<
     let newer = newest.filter(|d| d.value["at"].as_str() > Some(at));
     let by = newer.as_ref().and_then(|d| d.value["build"].as_str());
     Ok(by.map(|by| format!("replaced: build {by} of the same pull request is newer")))
+}
+
+/// Refuse to begin the run `r`, as `why` says.
+pub(super) async fn check(h: &dyn Hub, r: &Value, build: &Value) -> Result<()> {
+    match why(h, r, build).await? {
+        Some(why) => Err(anyhow::anyhow!(why)),
+        None => Ok(()),
+    }
 }
 
 /// End the run `id` if it is still queued. This write and the one that starts the run
@@ -92,6 +70,45 @@ async fn end_queued(h: &dyn Hub, id: &str, why: &str) -> Result<Doc> {
 }
 
 impl Worker {
+    /// The builder's record of the build of `r`, if the run could start from it. One that
+    /// could not replaces nothing, and its own run ends with the reason.
+    async fn sound_build(&self, h: &dyn Hub, r: &Value) -> Result<Option<Value>> {
+        match self.build_of(h, r).await {
+            Ok(build) => Ok(Some(build)),
+            Err(e) if e.is::<HubError>() => Err(e),
+            Err(e) => {
+                tracing::warn!(build = %r["build"], %e, "not counted as a build of its gate");
+                Ok(None)
+            }
+        }
+    }
+
+    /// The build of `r` has passed. Keep it if it is the newest of its gate.
+    pub(super) async fn note_gate(&self, h: &dyn Hub, r: &Value) -> Result<()> {
+        if gate(r).is_none() {
+            return Ok(());
+        }
+        let Some(build) = self.sound_build(h, r).await? else {
+            return Ok(());
+        };
+        let Some((name, at)) = asked(r, &build) else {
+            return Ok(());
+        };
+        let newest = json!({"build":r["build"],"at":at});
+        loop {
+            let written = match h.doc_get(&name).await? {
+                None => h.doc_create(&name, newest.clone()).await,
+                Some(d) if d.value["at"].as_str() >= Some(at) => return Ok(()),
+                Some(d) => h.doc_update(&name, newest.clone(), d.revision).await,
+            };
+            match written {
+                Ok(_) => return Ok(()),
+                Err(HubError::Conflict { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
     /// `new` is the run of a build that has just passed. End the runs of this tester that
     /// wait with an older build of the same gate.
     pub(super) async fn drop_replaced(&self, h: &dyn Hub, new: &Value) -> Result<()> {
@@ -110,7 +127,8 @@ impl Worker {
             if old["status"] == "queued"
                 && self.owns(&old)
                 && gate(&old) == Some(slot)
-                && let Some(why) = why(h, &old, &record(h, &old).await?).await?
+                && let Some(build) = self.sound_build(h, &old).await?
+                && let Some(why) = why(h, &old, &build).await?
             {
                 self.drop_queued(h, &id, &why).await?;
             }
@@ -189,18 +207,18 @@ mod tests {
         let id = "20261219-101502-bbbbbb";
         let new = run(&p, id, "20261219-090500-bbbbbb", "20261219T091000Z").await;
         h.doc_create(&key(OLD), old.clone()).await.unwrap();
-        note(h.as_ref(), &new).await.unwrap();
+        let w = worker(dir.path());
+        w.note_gate(h.as_ref(), &new).await.unwrap();
         // The older event again does not take its place.
-        note(h.as_ref(), &old).await.unwrap();
-        let build = record(h.as_ref(), &new).await.unwrap();
+        w.note_gate(h.as_ref(), &old).await.unwrap();
+        let build = w.build_of(h.as_ref(), &new).await.unwrap();
         assert!(why(h.as_ref(), &new, &build).await.unwrap().is_none());
         let mut by_hand = old.clone();
         by_hand["retry_of"] = OLD.into();
-        let build = record(h.as_ref(), &old).await.unwrap();
+        let build = w.build_of(h.as_ref(), &old).await.unwrap();
         assert!(why(h.as_ref(), &old, &build).await.unwrap().is_some());
         assert!(why(h.as_ref(), &by_hand, &build).await.unwrap().is_none());
 
-        let w = worker(dir.path());
         w.start(h.clone()).await.unwrap();
         w.drained().await;
         let ended = get(h.as_ref(), OLD).await.unwrap().value;
@@ -211,6 +229,100 @@ mod tests {
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0].env.kind, "evt.tester.not_run");
         w.shutdown().await;
+    }
+
+    /// The newer build is known, and its event has not ended this run yet, as after a lost
+    /// answer. Meanwhile what the run waited for comes: its place, or another's result.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_looks_for_a_newer_build_again_after_each_wait() {
+        for result in [false, true] {
+            let e = Examples::new();
+            let p = Player::new(&e.roots()).unwrap();
+            let h = p.connect("tester");
+            let dir = tempfile::tempdir().unwrap();
+            let old = run(&p, OLD, "20261219-090500-aaaaaa", "20261219T090000Z").await;
+            let id = "20261219-101502-bbbbbb";
+            let new = run(&p, id, "20261219-090500-bbbbbb", "20261219T091000Z").await;
+            let w = worker(dir.path());
+            let place = w.slots.clone().acquire_owned().await.unwrap();
+            let leader = "20261219-101501-cccccc";
+            if result {
+                let build = w.build_of(h.as_ref(), &old).await.unwrap();
+                let name = crate::admit::identity(&old, &build).unwrap();
+                let mut first = old.clone();
+                first["id"] = leader.into();
+                first["host"] = "test-b".into();
+                first["status"] = "running".into();
+                first["fingerprint"] = name.clone().into();
+                h.doc_create(&key(leader), first).await.unwrap();
+                h.doc_create(&name, json!({"id":leader})).await.unwrap();
+            }
+            h.doc_create(&key(OLD), old).await.unwrap();
+            let mut rows = h.doc_watch(&key(OLD)).await.unwrap();
+            w.start(h.clone()).await.unwrap();
+            let waits = match result {
+                true => line::WAITS_FOR_RUN,
+                false => "waits for a free place",
+            };
+            loop {
+                let row = rows.next().await.unwrap().unwrap().value;
+                if row["reason"].as_str().is_some_and(|r| r.starts_with(waits)) {
+                    break;
+                }
+            }
+            w.note_gate(h.as_ref(), &new).await.unwrap();
+            if result {
+                let pass = |r: &mut Value| {
+                    r["status"] = "pass".into();
+                    Ok(true)
+                };
+                amend(h.as_ref(), leader, pass).await.unwrap();
+            }
+            drop(place);
+            w.drained().await;
+            let ended = get(h.as_ref(), OLD).await.unwrap().value;
+            assert_eq!(ended["status"], "not-run", "{ended}");
+            assert!(ended["reason"].as_str().unwrap().starts_with("replaced: "));
+            let sent: Vec<_> = p.hub.stored().iter().map(|m| m.decode().unwrap()).collect();
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert_eq!(sent[0].env.kind, "evt.tester.not_run");
+            w.shutdown().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_build_whose_record_does_not_fit_its_event_replaces_nothing() {
+        let edits = [
+            ("id", "20261219-090500-cccccc".to_owned()),
+            ("head", "a".repeat(40)),
+            ("base_sha", "b".repeat(40)),
+            ("status", "fail".to_owned()),
+        ];
+        for (field, other) in edits {
+            let e = Examples::new();
+            let p = Player::new(&e.roots()).unwrap();
+            let h = p.connect("tester");
+            let dir = tempfile::tempdir().unwrap();
+            let w = worker(dir.path());
+            let old = run(&p, OLD, "20261219-090500-aaaaaa", "20261219T090000Z").await;
+            let id = "20261219-101502-bbbbbb";
+            let new = run(&p, id, "20261219-090500-bbbbbb", "20261219T091000Z").await;
+            let name = format!("{}20261219-090500-bbbbbb", lane::BUILDS);
+            let mut record = h.doc_get(&name).await.unwrap().unwrap();
+            let sound = record.value.clone();
+            record.value[field] = other.into();
+            let builder = p.connect("builder");
+            let wrong = builder.doc_update(&name, record.value, record.revision);
+            let revision = wrong.await.unwrap();
+            let build = w.build_of(h.as_ref(), &old).await.unwrap();
+            w.note_gate(h.as_ref(), &new).await.unwrap();
+            let found = why(h.as_ref(), &old, &build).await.unwrap();
+            assert_eq!(found, None, "{field}");
+            // The same record without the fault counts.
+            builder.doc_update(&name, sound, revision).await.unwrap();
+            w.note_gate(h.as_ref(), &new).await.unwrap();
+            assert!(why(h.as_ref(), &old, &build).await.unwrap().is_some());
+        }
     }
 
     /// Its job has left already, as one does that finds the run ended.
