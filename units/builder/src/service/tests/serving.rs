@@ -3,8 +3,12 @@ use super::{
     faulty::{Fault, Faulty},
     *,
 };
+use crate::exec::{
+    ArtifactTarget, Checkout, Collected, Executor, HostError, Out, Prep, Probe, StepRun, StepSpec,
+    Workspace,
+};
 use crate::integration::LinkedFixture;
-use std::fs;
+use std::{fs, path::Path};
 
 const PLACE: &str = "host-a=hgl-ai=12";
 const RETRY: chrono::Duration = chrono::Duration::minutes(7);
@@ -627,6 +631,120 @@ async fn a_retry_counts_only_the_reports_that_it_wrote() {
         // The step still has its report, which the pack of a passing build needs.
         assert_eq!(step.artifacts, ["artifacts/check/report.xml"], "{retry}");
     }
+}
+
+/// The lane's own executor, whose host goes away when `lint` runs for the second time.
+struct Dropping(Arc<dyn Executor>, std::sync::atomic::AtomicUsize);
+
+impl Executor for Dropping {
+    fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
+        use std::sync::atomic::Ordering;
+        if step.name == "lint" && self.1.fetch_add(1, Ordering::SeqCst) == 1 {
+            return StepRun {
+                unreachable: true,
+                ..Default::default()
+            };
+        }
+        self.0.run_step(ws, step, log, cancel)
+    }
+    fn kind(&self) -> &'static str {
+        self.0.kind()
+    }
+    fn platform(&self) -> crate::build::Platform {
+        self.0.platform()
+    }
+    fn sdk(&self, name: &str) -> Option<String> {
+        self.0.sdk(name)
+    }
+    fn sdk_names(&self) -> Vec<String> {
+        self.0.sdk_names()
+    }
+    fn has_tool(&self, tool: &str) -> Result<bool, HostError> {
+        self.0.has_tool(tool)
+    }
+    fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError> {
+        self.0.git(cwd, args)
+    }
+    fn index_tree(&self, src: &str, repo: &str) -> Result<Out, HostError> {
+        self.0.index_tree(src, repo)
+    }
+    fn merge_tree(&self, src: &str, repo: &str, start: &str, head: &str) -> Result<Out, HostError> {
+        self.0.merge_tree(src, repo, start, head)
+    }
+    fn fetch_main(&self, src: &str, repo: &str, cancel: &Cancel) -> Result<(), HostError> {
+        self.0.fetch_main(src, repo, cancel)
+    }
+    fn prepare(&self, c: &Checkout) -> Result<Workspace, Prep> {
+        self.0.prepare(c)
+    }
+    fn prepare_step_dirs(&self, ws: &Workspace, indices: &[usize]) -> Result<String, HostError> {
+        self.0.prepare_step_dirs(ws, indices)
+    }
+    fn collect(
+        &self,
+        ws: &Workspace,
+        cwd: &str,
+        patterns: &[String],
+        env: &[(String, String)],
+        target: ArtifactTarget<'_>,
+        cancel: &Cancel,
+    ) -> Collected {
+        self.0.collect(ws, cwd, patterns, env, target, cancel)
+    }
+    fn cleanup(&self, ws: &Workspace) -> Result<(), HostError> {
+        self.0.cleanup(ws)
+    }
+    fn settle(&self, dir: Option<&str>) -> Result<(), HostError> {
+        self.0.settle(dir)
+    }
+    fn settle_outside(&self, others: &[String]) -> Result<(), HostError> {
+        self.0.settle_outside(others)
+    }
+    fn clean_all(&self, keep: &BTreeSet<String>) -> Result<(), HostError> {
+        self.0.clean_all(keep)
+    }
+    fn cargo_cache_slots(&self) -> Result<Vec<String>, HostError> {
+        self.0.cargo_cache_slots()
+    }
+    fn cargo_cache_path(&self, slot: &str) -> String {
+        self.0.cargo_cache_path(slot)
+    }
+    fn cargo_cache_size(&self, path: &str) -> Result<u64, HostError> {
+        self.0.cargo_cache_size(path)
+    }
+    fn remove_cargo_cache(&self, path: &str) -> Result<(), HostError> {
+        self.0.remove_cargo_cache(path)
+    }
+    fn probe(&self, tools: &[String]) -> Result<Probe, HostError> {
+        self.0.probe(tools)
+    }
+    fn shell(&self, ws: &Workspace, env: &[(String, String)]) -> std::io::Result<i32> {
+        self.0.shell(ws, env)
+    }
+}
+
+/// hgl-ai#3217: the build has no verdict, and its record still says what failed.
+#[tokio::test(start_paused = true)]
+async fn a_record_keeps_the_failure_whose_retry_lost_the_host() {
+    let mut site = Site::new("[[step]]\nname='lint'\nrun='exit 7'\n").await;
+    let mut lane = Lane::new(site.fixture.lane.cfg.clone()).await.unwrap();
+    lane.exec = Arc::new(Dropping(lane.exec.clone(), Default::default()));
+    site.worker = Worker::new(lane);
+    site.worker.shows.send_replace(Some(1));
+    site.submit(FIRST).await;
+    let row = site.ended(FIRST).await;
+    assert_eq!(row["status"], "not-run", "{row}");
+    assert_eq!(row["reason"], "executor lost supervision", "{row}");
+    let steps = row["steps"].as_array().unwrap();
+    let lint = steps.iter().find(|s| s["name"] == "lint").unwrap();
+    assert_eq!(
+        (&lint["status"], &lint["exit"]),
+        (&json!("fail"), &json!(7)),
+        "{lint}"
+    );
+    let why = "the retry could not start: the remote dropped";
+    assert_eq!(lint["reason"], why, "{lint}");
+    site.worker.drained().await;
 }
 
 /// hgl-ai#3009: an unchanged file does not replace a new one of its name, and both

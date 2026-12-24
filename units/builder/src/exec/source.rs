@@ -598,14 +598,16 @@ fn partial_archive(archives: &Fd, name: &str) -> Result<(String, std::fs::File),
 
 /// Whether [`partial_archive`] makes such a name: `.partial-<sha256>-<pid>-<n>`.
 fn is_partial(name: &str) -> bool {
-    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    // As they are printed: no sign and no leading zero.
+    let pid = |s: &str| s.parse::<u32>().is_ok_and(|n| n.to_string() == s);
+    let count = |s: &str| s.parse::<u64>().is_ok_and(|n| n.to_string() == s);
     let digest =
         |s: &str| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     let Some(rest) = name.strip_prefix(".partial-") else {
         return false;
     };
     let parts: Vec<_> = rest.split('-').collect();
-    matches!(parts[..], [sum, pid, n] if digest(sum) && number(pid) && number(n))
+    matches!(parts[..], [sum, p, n] if digest(sum) && pid(p) && count(n))
 }
 
 /// Remove what [`partial_archive`] made and a killed builder left in `archives`. Its

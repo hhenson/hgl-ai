@@ -421,6 +421,8 @@ impl StepContext<'_> {
         // A stopped retry has no result either, even where cap reports its exit.
         let stopped = run.stopped && !run.unreachable;
         if lost || stopped || run.exit.is_none() && (run.limit.is_some() || refused.is_some()) {
+            // Also where the log cannot be restored.
+            first.unreachable = lost;
             // The first attempt is the step's result, so STEP.log is its log again.
             if saved && let Err(e) = std::fs::rename(&earlier, self.log(step)) {
                 first.summary.reason = Some(format!("could not restore the first log: {e}"));
@@ -453,7 +455,7 @@ impl StepContext<'_> {
                         ..failed
                     },
                     parsed: first.parsed,
-                    unreachable: false,
+                    unreachable: run.unreachable,
                     left_out: false,
                 };
             }

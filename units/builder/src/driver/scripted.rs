@@ -920,14 +920,15 @@ fn a_retry_that_cannot_start_leaves_the_failure() {
     assert_eq!(log, b"error: first");
 }
 
-/// hgl-ai#3217: the remote is away at the check before the retry, or at the retry itself.
+/// hgl-ai#3217: the remote is away at the check before the retry, or at the retry itself, also
+/// where the first log cannot be put back.
 #[test]
 fn a_remote_lost_before_the_retry_leaves_the_failure_and_stops_the_lane() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    for at_check in [true, false] {
+    for (at_check, log_gone) in [(true, false), (false, false), (false, true)] {
         let mut build = Build::new(&[("unit", &[]), ("next", &[])]);
-        // Only a gate always has the check.
-        build.opts.gate = true;
+        // Only a gate always has the check. Without one, only the signal stops `next`.
+        build.opts.gate = at_check;
         build.opts.keep_going = true;
         let calls = AtomicUsize::new(0);
         let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
@@ -942,6 +943,9 @@ fn a_remote_lost_before_the_retry_leaves_the_failure_and_stops_the_lane() {
                     ..Default::default()
                 };
             }
+            if log_gone {
+                std::fs::remove_file(log.with_file_name("unit@first.log")).unwrap();
+            }
             StepRun {
                 unreachable: true,
                 ..Default::default()
@@ -954,12 +958,17 @@ fn a_remote_lost_before_the_retry_leaves_the_failure_and_stops_the_lane() {
         assert_eq!(statuses(&s), [StepStatus::Fail]);
         let unit = &s.steps[0];
         assert_eq!(unit.exit, Some(1));
-        assert_eq!(
-            unit.reason.as_deref(),
-            Some("the retry could not start: the remote dropped")
-        );
         assert!(unit.first_attempt.is_none() && !unit.flaky);
         assert_eq!(s.errors_total, 1);
+        let why = unit.reason.as_deref().unwrap();
+        if log_gone {
+            assert!(
+                why.starts_with("could not restore the first log: "),
+                "{why}"
+            );
+            continue;
+        }
+        assert_eq!(why, "the retry could not start: the remote dropped");
         let log = crate::log::read(&build.opts.log_dir, &s, Some("unit"), None).unwrap();
         assert_eq!(log, b"error: first");
     }

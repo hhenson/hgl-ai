@@ -1260,6 +1260,9 @@ impl Lane {
         let mut summary = driven.summary;
         let runs = counted(&summary).total_steps;
         if driven.unreachable {
+            // The record keeps what is known of the steps, such as a failure whose retry
+            // could not start.
+            progress(&counted(&summary));
             bail!("executor lost supervision")
         }
         summary.total_steps = Some(total);

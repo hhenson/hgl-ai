@@ -365,12 +365,20 @@ pub fn signoff(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool)
         s,
         "Send exactly one answer. To sign off, send this JSON with `hgl-ai note send --kind signoff --body-file -` on stdin, with what you checked as evidence and any limitations. To withhold it, send `hgl-ai note send --kind blocked --body-file -` with each objection, its file and line. The bridge publishes the answer.\n{receipt}"
     );
+    s.push_str(BESIDE_AN_ANSWER);
+    s.push_str(ASK);
     if relay {
         s.push_str(&crate::relay::commands(&j.role, limits));
     }
     context(j, limits, &mut s);
     s
 }
+
+/// How a control seat asks the owner (hgl-ai#3867).
+const ASK: &str = concat!("Ask the owner\n", include_str!("../skills/ask-control.md"));
+
+/// A question in a turn that owes the coordinator an answer.
+const BESIDE_AN_ANSWER: &str = "A question to the owner is not that answer. If yours rests on one, send the question and then the blocked note, which names its ID. The turn that brings the owner's answer takes no sign-off and no agreement.\n";
 
 /// The controller's turn for what the coordinator could not decide (hgl-ai#3642).
 pub fn escalate(j: &Job, limits: &Limits, relay: bool) -> String {
@@ -391,6 +399,14 @@ pub fn escalate(j: &Job, limits: &Limits, relay: bool) -> String {
     } else {
         s.push_str("No command reaches the hub from this turn.\n");
     }
+    s.push_str(ASK);
+    text_rules(j, &mut s);
+    context(j, limits, &mut s);
+    s
+}
+
+/// The controller's rules. No other role has any.
+fn text_rules(j: &Job, s: &mut String) {
     match &j.rules {
         Some(r) if !r.text.trim().is_empty() => {
             let _ = writeln!(
@@ -401,6 +417,50 @@ pub fn escalate(j: &Job, limits: &Limits, relay: bool) -> String {
             );
         }
         _ => s.push_str("There are no text rules for your role.\n"),
+    }
+}
+
+/// A control seat's turn for the owner's answer or message (hgl-ai#3867).
+pub fn said(j: &Job, limits: &Limits, relay: bool) -> String {
+    let b = &j.binding;
+    let mut s = format!(
+        "You are seat `{}` ({}) on host `{}`, running {} with {} model `{}`.\nThe note below has the owner's words to you.",
+        j.serves(),
+        j.role,
+        b.host,
+        b.runtime,
+        b.family,
+        b.model
+    );
+    if j.inbox() {
+        s.push_str(" It names no task, and this is a new session: of the thread you have what the note says and nothing earlier. If you need more, ask the owner back in your reply.");
+    } else {
+        let _ = write!(s, " It is about task {}#{}.", j.repo(), j.issue());
+    }
+    s.push_str(" This turn has no checkout: the current directory is empty and read-only. Do not build, test, push or write to the forge.\n");
+    let _ = match crate::said::thread(j) {
+        Some(id) if crate::said::answers(j) => writeln!(
+            s,
+            "It answers your question {id}. Act on it as far as this turn can. Then say what changed, or that nothing did, with `hgl-ai ask reply {id} --outcome --body-file -`, the body on stdin. Without that outcome the turn counts as failed."
+        ),
+        Some(id) => writeln!(
+            s,
+            "Reply in its thread with `hgl-ai ask reply {id} --body-file -`, the body on stdin. Without a reply there the turn counts as failed."
+        ),
+        None => writeln!(
+            s,
+            "It is in no thread, so there is none to reply in. If you need the owner's word, ask a question."
+        ),
+    };
+    s.push_str(include_str!("../skills/said.md"));
+    s.push_str(ASK);
+    if relay {
+        s.push_str(&crate::relay::commands(&j.role, limits));
+    } else {
+        s.push_str("No other command reaches the hub from this turn.\n");
+    }
+    if j.role == "controller" {
+        text_rules(j, &mut s);
     }
     context(j, limits, &mut s);
     s
@@ -532,6 +592,8 @@ pub fn read(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool) ->
     let answer = json!({"kind":"contract-read","repo":j.repo(),"pr":r.pr,"head":r.head,"main":scope.main,
         "reviewer":j.reviewer(),"family":b.family,"model":b.model,"verdict":"clean","evidence":"","limitations":""});
     let _ = writeln!(s, "The JSON of an agreement\n{answer}");
+    s.push_str(BESIDE_AN_ANSWER);
+    s.push_str(ASK);
     if relay {
         s.push_str(&crate::relay::commands(&j.role, limits));
     }
@@ -617,8 +679,11 @@ fn context(j: &Job, limits: &Limits, s: &mut String) {
     if let Some(hold) = &j.hold {
         let _ = writeln!(s, "Hold in effect. {hold}");
     }
-    if j.resume().is_none() {
-        let mut text = j.thread.as_ref().unwrap()["text"].clone();
+    // A turn from the inbox has no task, and so no thread of one.
+    if j.resume().is_none()
+        && let Some(thread) = &j.thread
+    {
+        let mut text = thread["text"].clone();
         let said = text.as_object_mut().and_then(|t| t.remove("comments"));
         let _ = writeln!(s, "Task thread. {OTHERS}\n{text}");
         if let Some(said) = said.as_ref().and_then(Value::as_array)

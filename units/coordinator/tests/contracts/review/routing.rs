@@ -894,7 +894,7 @@ fn arch(seq: u64, head: &str) -> Message {
         name: "arch".into()
     });
     m.body["head"] = json!(head);
-    m.body["family"] = json!("family-0");
+    m.body["family"] = json!("claude");
     m
 }
 #[tokio::test]
