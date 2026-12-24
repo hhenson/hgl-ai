@@ -423,9 +423,7 @@ async fn a_hit_is_held_against_its_whole_message() {
     let mut desk = Desk::new().await;
     desk.hub.only("req.owner.find", &["console"]);
     let at = "20261223T160000Z";
-    let hit = |message: &str, after: &str| {
-        json!({ "message": message, "at": at, "hit": "two", "after": after })
-    };
+    let hit = |message: &str, after: &str| json!({ "message": message, "at": at, "hit": "two", "after": after });
     let found = json!({ "threads": [{ "id": "c-0123abcd", "title": "T", "kind": "conversation",
         "state": "open", "updated_at": at,
         "hits": [hit("m-1", " weeks."), hit("m-2", "defghij"), hit("m-3", " days.")] }],
