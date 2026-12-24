@@ -38,7 +38,7 @@ use Asker::{Controller, Operator, Owner};
 /// is set by [`ANYONE`]. To let another asker set a key, add it to the key's row.
 /// In a row `*` is one name of a map. Its key holds more than that field, so such a row
 /// limits only the field.
-const SETTERS: [(&str, &[Asker]); 15] = [
+const SETTERS: [(&str, &[Asker]); 16] = [
     ("runbook", &[Owner, Operator]),
     ("seat", &[Owner, Operator]),
     ("context", &[Owner, Operator]),
@@ -53,6 +53,8 @@ const SETTERS: [(&str, &[Asker]); 15] = [
     ("wakes", &[Owner, Operator]),
     // The controller reads the builder's figures and asks for a change (hgl-ai#3211).
     ("builder", &[Owner, Operator]),
+    // The same figures for the tester (hgl-ai#3117).
+    ("tester", &[Owner, Operator]),
     ("accounts.*.host", &[Owner, Operator]),
     ("accounts.*.user", &[Owner, Operator]),
     ("accounts.*.runtime", &[Owner, Operator]),
