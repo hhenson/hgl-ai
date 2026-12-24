@@ -241,6 +241,7 @@ async fn a_note_takes_the_next_account_and_waits_where_none_is_free() {
     let row = w.waits(&["waits"]).await;
     assert_eq!(row["model"], "quick");
     assert_eq!(row["until"], soon.as_str());
+    assert_eq!(row["spent"], true);
     let why = row["for"].as_str().unwrap();
     assert!(why.contains("login login: ") && why.contains("login spare: "));
     w.seat_is("limited").await;

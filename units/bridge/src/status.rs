@@ -601,9 +601,10 @@ impl View {
                 return Ok(Why::new("held", text));
             }
             _ if recorded.is_some() => {
-                let why = recorded.unwrap_or_default();
+                let (why, spent) = recorded.unwrap_or_default();
+                let waits = if spent { "limited" } else { "held" };
                 let text = format!("{id} waits at {served}: {why}. End that, or {deliver}");
-                return Ok(Why::new("held", text));
+                return Ok(Why::new(waits, text));
             }
             // Its login: a hold has an id.
             Some("held") if said["held"]["id"].is_null() => {
@@ -1506,7 +1507,8 @@ mod tests {
         hub.doc_update(RULES, rules, live.revision).await.unwrap();
         let seat = json!({"kind":"control","name":"deputy"});
         let waits = json!([{"model":"quick","notes":["said"],"for":"login login: not signed in"},
-            {"model":"deep","notes":["next"],"for":"login x: spent","until":"20261225T000000Z"}]);
+            {"model":"deep","notes":["next"],"for":"login x: spent","until":"20261225T000000Z",
+                "spent":true}]);
         let doc = json!({"seat":seat,"serving":"one","asks":[],"waits":waits});
         rig.doc("doc.bridge.seat.control.deputy", doc).await;
         let said = Draft::new("note.said", json!({"text":"Go on?"}));
@@ -1523,15 +1525,50 @@ mod tests {
             .await;
 
         let done = rig.look().await;
-        for (id, why) in [
-            ("said", "waits at deputy: login login: not signed in."),
-            ("next", "login x: spent, until 20261225T000000Z."),
+        for (id, waits, why) in [
+            (
+                "said",
+                "held",
+                "waits at deputy: login login: not signed in.",
+            ),
+            ("next", "limited", "login x: spent, until 20261225T000000Z."),
         ] {
-            assert_eq!(note(&done, id)["waits"], "held");
+            assert_eq!(note(&done, id)["waits"], waits);
             let text = text_of(&done, id);
             assert!(text.contains(why), "{text}");
             assert!(!text.contains("hold clear"), "{text}");
         }
+    }
+
+    /// Every login of the one note is spent, so its seat states `limited`, and so is the note.
+    #[tokio::test(start_paused = true)]
+    async fn a_note_of_the_deputy_whose_logins_are_spent_is_limited() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let hub = rig.p.connect("rules");
+        let live = hub.doc_get(RULES).await.unwrap().unwrap();
+        let mut rules = live.value;
+        rules["deputy"] = json!({"host":"one","default":"quick",
+            "models":{"quick":{"model":"model-a","accounts":["login"]}}});
+        hub.doc_update(RULES, rules, live.revision).await.unwrap();
+        let seat = json!({"kind":"control","name":"deputy"});
+        let waits = json!([{"model":"quick","notes":["said"],"for":"login login: spent",
+            "until":"20261225T000000Z","spent":true}]);
+        let doc = json!({"seat":seat,"serving":"one","asks":[],"waits":waits});
+        rig.doc("doc.bridge.seat.control.deputy", doc).await;
+        let said = Draft::new("note.said", json!({"text":"Go on?"}));
+        rig.sent("owner", seat.clone(), "said", task(31), said)
+            .await;
+        let body = json!({"host":"one","seat":seat,"role":deputy::ROLE,"state":"limited"});
+        let event = Draft::new("evt.bridge.seat", body);
+        rig.bridge.publish(event).await.unwrap();
+
+        let done = rig.look().await;
+        assert_eq!(note(&done, "said")["waits"], "limited");
+        let text = text_of(&done, "said");
+        let why = "login login: spent, until 20261225T000000Z.";
+        assert!(text.contains(why), "{text}");
+        assert_eq!(done.value["hosts"][0]["seats"][0]["state"], "limited");
     }
 
     /// The fleet table places the desk, so its row names no account: a hold of its profile's

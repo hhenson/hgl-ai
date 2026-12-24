@@ -420,7 +420,8 @@ read, and every write is guarded by its revision.
   An end-wait for it goes to the host that serves its desk, whatever host the
   topic's binding still names. It asks for runs of its own task only.
   Its sign-off is of its own task and is stamped as the control seat's, which
-  the sign-off names as its reviewer (#3383).
+  the sign-off names as its reviewer (#3383). It keeps the account and model of
+  the topic's binding, so that a reader can refuse an account the seat has left.
   Without a last turn the clearing drops the ending note. A topic's close
   that ended busy or was cut short runs again under the seat's lease, unless
   the seat or the topic is held; the topic takes no other note until it
@@ -447,11 +448,13 @@ and writes no handoff.
   the age of a reading). Without the document the bridge's own readings decide.
 - **With no free account the note waits,** and the notes after it wait behind it, over all
   threads. The last later note of its own thread that names a model picks for it: where that
-  row is free, the note goes on with it. An operator's `deliver` alone passes it. A note whose
-  document cannot be read keeps its place too, until that is repaired or the note is dropped. The seat's document says so in `waits`, the first note's cause first: `model` (the
-  row), `notes`, `for`, and `until` where it is known. The seat is `limited` where the first
-  one waits for spent allowances alone, else `held`. `bridge status` gives that cause. It is looked at again at each step of
-  the loop, so at the latest at the next beat.
+  row is free, the note goes on with it. An operator's `deliver` alone passes it. A note
+  whose document cannot be read keeps its place too, until that is repaired or the note is
+  dropped. The seat's document says so in `waits`, the first note's cause first: `model`
+  (the row), `notes`, `for`, `until` where it is known, and `spent` for allowances alone.
+  The seat is `limited` where the first one waits for spent allowances alone, else `held`.
+  `bridge status` gives that cause. It is looked at again at each step of the loop, so at
+  the latest at the next beat.
 - **A hold** on the fleet, or one that names no seat, leaves it out. One on its host, its role,
   the seat or an account holds it, and a restart hold as every seat. One on a task does not: the
   note is no work on that task.

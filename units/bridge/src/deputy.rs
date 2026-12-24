@@ -20,15 +20,17 @@ pub(super) fn name_in(rules: &Value) -> Option<&str> {
     Some(section["name"].as_str().unwrap_or(ROLE))
 }
 
-/// What the seat's document says that the note waits for ([`SeatRt::choose`]).
-pub(super) fn recorded(value: &Value, note: &str) -> Option<String> {
+/// What the seat's document says that the note waits for ([`SeatRt::choose`]), and whether
+/// that is a spent allowance alone.
+pub(super) fn recorded(value: &Value, note: &str) -> Option<(String, bool)> {
     let names = |wait: &&Value| list(wait, "notes").iter().any(|id| id == note);
     let wait = list(value, "waits").iter().find(names)?;
     let why = wait["for"].as_str()?;
-    Some(match wait["until"].as_str() {
+    let why = match wait["until"].as_str() {
         Some(until) => format!("{why}, until {until}"),
         None => why.into(),
-    })
+    };
+    Some((why, wait["spent"] == true))
 }
 
 /// The seat of the rules' section, where it is of `host`. A fault in the section holds no
@@ -277,6 +279,9 @@ impl Wait {
         let mut value = json!({"model":self.row,"notes":self.notes,"for":self.why});
         if let Some(until) = &self.until {
             value["until"] = json!(until);
+        }
+        if self.spent {
+            value["spent"] = json!(true);
         }
         value
     }
