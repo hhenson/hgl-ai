@@ -36,14 +36,16 @@ async fn a_signed_in_owners_answer_reaches_unit_owner_and_its_reply_the_page() {
             given = asked.next() => given.unwrap().unwrap(),
         };
         let ask = given.message.as_ref().unwrap();
-        assert_eq!(ask.env.sender, "console");
+        assert_eq!((ask.env.sender.as_str(), ask.env.v), ("console", 2));
+        let session = ask.body["session"].as_str().unwrap();
+        assert_eq!(session.len(), 64);
         let known = fs::read_to_string(h.dir.path().join("own/passkeys.json")).unwrap();
         let known: serde_json::Value = serde_json::from_str(&known).unwrap();
         let user = format!("console:{}", known["users"][0]["uuid"].as_str().unwrap());
         assert_eq!(
             ask.body,
             json!({ "type": "answer", "id": "q-0123abcd", "choice": "other", "text": "Ask me later",
-            "user": user, "handle": "This Dude" })
+            "user": user, "handle": "This Dude", "session": session })
         );
         let reply = json!({ "id": ask.env.id, "state": "done", "value": { "id": "q-0123abcd" } });
         owner.answer(ask, reply).await.unwrap();
@@ -51,7 +53,7 @@ async fn a_signed_in_owners_answer_reaches_unit_owner_and_its_reply_the_page() {
         assert_eq!(post.await.status(), 200);
     }
 
-    // A tap goes the same way, in the version that has the session.
+    // A tap goes the same way.
     let (_, thread) = super::examples("doc.owner.thread.v1")
         .find(|(name, _)| name == "with-proposals")
         .unwrap();
