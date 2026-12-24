@@ -19,10 +19,12 @@ use crate::{
 };
 
 const FIX: &str = "correct [console] in the host file, no restart is needed";
-/// While others can write the host file. What they wrote is still in it once it is closed.
-pub(crate) const OPEN_FIX: &str = "let only root or the console's login write the host file \
-    and what leads to it. Before that and once more after it, read [console.sign_in] and take \
-    out what others wrote: once the file is closed, all that it says is taken";
+/// While others can write the host file. What they wrote is still in it once it is closed, and
+/// who had it open can go on writing: a mode ends no open file.
+pub(crate) const OPEN_FIX: &str = "stop the console; let only root or its login write the \
+    directories that lead to the host file; put a copy in the file's place as a new file, with \
+    [console.sign_in] read and corrected; look for a strange one in `hgl-ai console passkeys`; \
+    then start the console";
 
 /// `[console.tuning]`, each figure with a default and a range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -312,15 +314,15 @@ impl Live {
     pub fn refresh(&self) -> Settings {
         // Looked at first: a file that is closed between the two is not taken yet.
         let read = self.path.as_ref().map(|path| {
-            let open = guarded(path).err().map(|e| e.to_string());
-            settings::load_from::<Table>(path, "console").map(|table| (table, open))
+            let unguarded = guarded(path).err();
+            settings::load_from::<Table>(path, "console").map(|table| (table, unguarded))
         });
         let mut state = self.state();
         match read {
             None => {}
-            Some(Ok((table, open))) => {
-                state.open = open.is_some();
-                state.bad = state.settings.apply(&table, open);
+            Some(Ok((table, unguarded))) => {
+                state.open = unguarded.as_ref().is_some_and(|e| e.open);
+                state.bad = (state.settings).apply(&table, unguarded.map(|e| e.to_string()));
             }
             // The parser's error can quote the file, so it is not shown.
             Some(Err(_)) => {

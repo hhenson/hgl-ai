@@ -147,7 +147,7 @@ struct Flow {
 pub struct Login {
     /// In the login cookie.
     pub id: String,
-    /// In the page: the challenge and its time, for the console alone to read.
+    /// In the page: the challenge and its end, for the console alone to read.
     pub sealed: String,
 }
 
@@ -200,12 +200,12 @@ pub struct Auth {
     /// Of this run alone, so a started sign-in ends with it. Anyone who reaches the page can
     /// start one, so the browser keeps it: what is kept here for each could be crowded out.
     started: [u8; 32],
-    /// The `state` of each flow that came back, and when it was started. A provider takes
+    /// The `state` of each flow that came back, until it would have ended. A provider takes
     /// its code once too, so the oldest can make room.
     used_flows: Mutex<HashMap<String, Time>>,
     enrolments: Mutex<HashMap<String, Enrolment>>,
-    /// Each sign-in that a passkey has finished. Only a known passkey adds one, so none
-    /// makes room.
+    /// Each sign-in that a passkey has finished, until it would have ended. Only a known
+    /// passkey adds one, so none makes room.
     used_logins: Mutex<HashMap<String, Time>>,
     http: reqwest::Client,
     jwks: jwt::JwksCache,
@@ -295,7 +295,10 @@ impl Auth {
                 Check::ok(NAME, format!("{keys} passkeys, {sessions} sessions"))
             }
             Err(e) => {
-                let open = self.live.path().is_some_and(|file| guarded(file).is_err());
+                let open = self
+                    .live
+                    .path()
+                    .is_some_and(|file| guarded(file).is_err_and(|e| e.open));
                 let fix = if open {
                     OPEN_FIX
                 } else {
@@ -368,6 +371,17 @@ impl Auth {
         m.update(b"=");
         m.update(of.as_bytes());
         m.finalize().into_bytes().into()
+    }
+
+    /// When what starts now ends (UTC seconds). The browser keeps it with the rest, so a
+    /// later `pending_minutes` brings back nothing that was used and forgotten.
+    fn end(&self) -> i64 {
+        (self.clock.now() + self.set().figures.pending()).timestamp()
+    }
+
+    /// The end `at` (UTC seconds) of a started sign-in, while it is still to come.
+    fn ahead(&self, at: i64) -> Option<Time> {
+        Time::from_timestamp(at, 0).filter(|end| self.clock.now() < *end)
     }
 
     /// When a sign-in began that did so at `at` (UTC seconds), while it is pending.
@@ -574,7 +588,7 @@ impl Auth {
     fn sweep(&self) {
         for used in [&self.used_flows, &self.used_logins] {
             let mut used = used.lock().expect("used");
-            used.retain(|_, at| self.pending(*at));
+            used.retain(|_, end| self.clock.now() < *end);
         }
         self.enrolments
             .lock()
@@ -620,7 +634,7 @@ impl Auth {
         self.ready()?;
         self.sweep();
         let set = self.set();
-        let binding = format!("{}-{}", self.clock.now().timestamp(), random_hex());
+        let binding = format!("{}-{}", self.end(), random_hex());
         let Flow {
             state,
             nonce,
@@ -699,15 +713,15 @@ impl Auth {
             .ok_or_else(|| {
                 bad("this sign-in link is unknown, or of another browser; start again")
             })?;
-        let began = binding.split_once('-').and_then(|(at, _)| at.parse().ok());
-        let began = began
-            .and_then(|at| self.pending_since(at))
+        let end = binding.split_once('-').and_then(|(at, _)| at.parse().ok());
+        let end = end
+            .and_then(|at| self.ahead(at))
             .ok_or_else(|| bad("this sign-in expired; start again"))?;
         let mut used = self.used_flows.lock().expect("used");
         if used.contains_key(state) {
             return Err(bad("this sign-in link is used; start again"));
         }
-        self.add(&mut used, state.to_owned(), began, |at| *at);
+        self.add(&mut used, state.to_owned(), end, |end| *end);
         Ok(flow)
     }
 
@@ -1056,15 +1070,15 @@ impl Auth {
         LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &key).expect("32 bytes"))
     }
 
-    /// What [`Self::login_start`] sealed, while it is good.
+    /// What [`Self::login_start`] sealed, and its end, while that is to come.
     fn unseal(&self, login: &Login) -> Option<(PasskeyAuthentication, Time)> {
         let sealed = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&login.sealed);
         let mut text = sealed.ok()?;
         let nonce = Nonce::assume_unique_for_key([0; NONCE_LEN]);
         let key = self.seal(&login.id);
         let text = key.open_in_place(nonce, Aad::empty(), &mut text).ok()?;
-        let (began, st) = serde_json::from_slice(text).ok()?;
-        Some((st, self.pending_since(began)?))
+        let (end, st) = serde_json::from_slice(text).ok()?;
+        Some((st, self.ahead(end)?))
     }
 
     /// A passkey challenge over every allowed user's passkeys, and what the browser keeps
@@ -1090,7 +1104,7 @@ impl Auth {
             .start_passkey_authentication(&keys)
             .map_err(|e| bad(format!("starting the sign-in: {e}")))?;
         let id = random_hex();
-        let mut text = serde_json::to_vec(&(self.clock.now().timestamp(), st))
+        let mut text = serde_json::to_vec(&(self.end(), st))
             .map_err(|e| bad(format!("starting the sign-in: {e}")))?;
         let nonce = Nonce::assume_unique_for_key([0; NONCE_LEN]);
         self.seal(&id)
@@ -1106,13 +1120,13 @@ impl Auth {
         cred: &PublicKeyCredential,
     ) -> Result<Session, AuthError> {
         let expired = || bad("this sign-in expired; try again");
-        let (st, began) = self.unseal(login).ok_or_else(expired)?;
+        let (st, end) = self.unseal(login).ok_or_else(expired)?;
         let res = self
             .webauthn()?
             .finish_passkey_authentication(cred, &st)
             .map_err(|e| bad(format!("the passkey was not accepted: {e}")))?;
         let mut used = self.used_logins.lock().expect("used");
-        if used.insert(login.id.clone(), began).is_some() {
+        if used.insert(login.id.clone(), end).is_some() {
             return Err(expired());
         }
         drop(used);
@@ -1658,6 +1672,40 @@ mod tests {
     }
 
     #[test]
+    fn a_longer_time_brings_back_no_used_sign_in() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("host.toml");
+        let write = |minutes: u32| {
+            let text = format!(
+                "[console]\nport = 0\nurl = 'https://console.example.com'\n[console.sign_in]\n\
+                 dir = '{}'\nusers = [{{ email = '{OWNER}' }}]\npending_minutes = {minutes}\n",
+                d.path().join("own").display()
+            );
+            std::fs::write(&file, text).unwrap();
+        };
+        write(10);
+        #[cfg(unix)]
+        for (path, mode) in [(d.path(), 0o700), (file.as_path(), 0o600)] {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let clock = ScriptedClock::at_epoch();
+        let live = Arc::new(Live::at(file.clone()));
+        let a = Auth::new(live, Arc::new(clock.clone())).unwrap();
+        let (mut own, _) = device(&a);
+        let (ask, login) = a.login_start().unwrap();
+        let answer = own.do_authentication(origin(), ask).unwrap();
+        a.login_finish(&login, &answer).unwrap();
+        clock.advance(Duration::minutes(11));
+        a.sweep();
+        assert!(a.used_logins.lock().unwrap().is_empty());
+        write(60);
+        a.live.refresh();
+        assert_eq!(a.set().figures.pending_minutes, 60);
+        assert!(a.login_finish(&login, &answer).is_err());
+    }
+
+    #[test]
     fn the_oldest_enrolment_makes_room() {
         let d = tempfile::tempdir().unwrap();
         let mut few = settings(d.path());
@@ -1710,10 +1758,10 @@ mod tests {
         a.live.refresh();
         assert!(a.member("eve@example.com").is_none());
         assert!(a.live.check().detail.contains("sign_in is not read"));
-        // Once the file is closed it is taken, so each check says to read it before that.
+        // Once the file is closed it is taken, so each check says to put another in its place.
         for check in [a.live.check(), a.check()] {
             let check = format!("{check:?}");
-            assert!(check.contains("read [console.sign_in]"), "{check}");
+            assert!(check.contains("as a new file"), "{check}");
         }
         chmod(0o644);
         a.live.refresh();
@@ -1722,6 +1770,13 @@ mod tests {
         std::fs::write(&file, &text).unwrap();
         a.live.refresh();
         assert!(a.member("eve@example.com").is_none() && a.member(OWNER).is_some());
+        // One that is not there is not one that others can write.
+        std::fs::remove_file(&file).unwrap();
+        for check in [a.live.check(), a.check()] {
+            let check = format!("{check:?}");
+            assert!(!check.contains("as a new file"), "{check}");
+        }
+        assert!(a.check().detail.contains("host.toml"), "{:?}", a.check());
     }
 
     #[test]

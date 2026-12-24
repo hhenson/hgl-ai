@@ -179,8 +179,16 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
   `[console.sign_in]` from it. A directory above may be as `/tmp` is, with the sticky bit.
   This login is one condition of several for the right to send: see "The owner's answer".
 - **A host file that was open** still holds what others wrote, and the console takes it as soon
-  as the file is closed. So read `[console.sign_in]` first, all of it: `users`, `dir` and each
-  provider's addresses. Take out what is not yours, close the file, and read it once more.
+  as the file is closed. And who had it open for writing can go on writing after its mode is
+  right. So:
+  1. Stop the console.
+  2. Let only root or the console's login write each directory on the way to the file.
+  3. Copy the file. In the copy read all of `[console.sign_in]`: `users`, `dir` and each
+     provider's addresses. Take out what is not yours. Give the copy its owner and mode, and
+     move it into the place of the old file (`mv`). Do not write into the old one.
+  4. `hgl-ai console passkeys`: remove each that is not yours. Somebody may have registered one
+     while the file named him or a provider of his.
+  5. Start the console.
 - **A started sign-in** is kept by the browser that started it, signed or sealed by the console,
   so no number of others ends it (hgl-ai#4044). The console keeps only which ones were used. A
   restart ends those that are under way.

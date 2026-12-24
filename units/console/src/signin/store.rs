@@ -137,11 +137,32 @@ fn effective(status: &str) -> Option<u32> {
     ids.split_whitespace().nth(1)?.parse().ok()
 }
 
+/// Why the host file does not count for who may sign in.
+#[derive(Debug, thiserror::Error)]
+#[error("{why}")]
+pub(crate) struct Unguarded {
+    why: AuthError,
+    /// Others can change it. Else it could not be looked at.
+    pub open: bool,
+}
+
+impl From<AuthError> for Unguarded {
+    fn from(why: AuthError) -> Self {
+        Self { why, open: false }
+    }
+}
+
+impl From<Unguarded> for AuthError {
+    fn from(e: Unguarded) -> Self {
+        e.why
+    }
+}
+
 /// Who can change the host file can name himself in `users`, or give a provider's address
 /// of his own. So it, and each directory and link on the way to it, belong to root or to
 /// this login, and nobody else may write there. Root, who removes a passkey, may read any.
 #[cfg(unix)]
-pub(crate) fn guarded(host_file: &Path) -> Result<(), AuthError> {
+pub(crate) fn guarded(host_file: &Path) -> Result<(), Unguarded> {
     use std::{ffi::OsString, os::unix::fs::MetadataExt as _, path::Component};
     /// As many links as Linux follows.
     const LINKS: u32 = 40;
@@ -153,10 +174,14 @@ pub(crate) fn guarded(host_file: &Path) -> Result<(), AuthError> {
             .map(|c| c.as_os_str().to_owned())
             .collect()
     };
-    let open = |path: &Path, mode: u32| {
+    let open = |path: &Path, why: &str| Unguarded {
+        why: setup(path, why),
+        open: true,
+    };
+    let by_mode = |path: &Path, mode: u32| {
         let mode = mode & 0o7777;
         let why = format!("mode {mode:o} lets group or others change who may sign in");
-        setup(path, why)
+        open(path, &why)
     };
     let own = own_login()?;
     let named = std::path::absolute(host_file).map_err(|e| setup(host_file, e))?;
@@ -172,10 +197,10 @@ pub(crate) fn guarded(host_file: &Path) -> Result<(), AuthError> {
         // In a directory such as /tmp nobody can replace another's directory.
         let kept = dir.mode() & 0o1000 != 0 && m.is_dir();
         if dir.mode() & 0o022 != 0 && !kept {
-            return Err(open(&at, dir.mode()));
+            return Err(by_mode(&at, dir.mode()));
         }
         if ![0, own].contains(&m.uid()) && own != 0 {
-            return Err(setup(
+            return Err(open(
                 &next,
                 "its owner, neither root nor the console's login, can change who may sign in",
             ));
@@ -183,7 +208,7 @@ pub(crate) fn guarded(host_file: &Path) -> Result<(), AuthError> {
         if m.is_symlink() {
             links += 1;
             if links > LINKS {
-                return Err(setup(&named, "too many links"));
+                return Err(setup(&named, "too many links").into());
             }
             let target = std::fs::read_link(&next).map_err(|e| setup(&next, e))?;
             if target.is_absolute() {
@@ -196,13 +221,13 @@ pub(crate) fn guarded(host_file: &Path) -> Result<(), AuthError> {
     }
     let m = std::fs::metadata(&at).map_err(|e| setup(&at, e))?;
     if m.mode() & 0o022 != 0 {
-        return Err(open(&at, m.mode()));
+        return Err(by_mode(&at, m.mode()));
     }
     Ok(())
 }
 
 #[cfg(not(unix))]
-pub(crate) fn guarded(_: &Path) -> Result<(), AuthError> {
+pub(crate) fn guarded(_: &Path) -> Result<(), Unguarded> {
     Ok(())
 }
 
@@ -451,8 +476,8 @@ mod tests {
         chmod(&at("etc"), 0o755);
 
         symlink("round", at("etc/round")).unwrap();
-        let e = guarded(&at("etc/round")).unwrap_err().to_string();
-        assert!(e.contains("too many links"), "{e}");
+        let e = guarded(&at("etc/round")).unwrap_err();
+        assert!(!e.open && e.to_string().contains("too many links"), "{e}");
     }
 
     #[test]
