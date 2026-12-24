@@ -568,12 +568,12 @@ fn a_late_comment_reaches_the_saved_session_once_its_turn_ends_well() {
     let prompt = || fs::read_to_string(f.root.join("prompt")).unwrap();
     let say = |id: u64, text: &str| json!({"id":id,"author":"alex","body":text,"at":"2026-12-01T10:00:00Z"});
     let mut j = assign();
-    j["thread"]["text"]["comments"] = json!([say(8, "in time")]);
+    j["thread"]["text"]["comments"] = json!([say(8, "a punctual word")]);
     let r = f.turn(&j);
     assert_eq!(r["outcome"], "clean", "{r}");
-    assert!(prompt().contains("in time"));
+    assert!(prompt().contains("a punctual word"));
 
-    j["thread"]["text"]["comments"] = json!([say(7, "folded late"), say(8, "in time")]);
+    j["thread"]["text"]["comments"] = json!([say(7, "folded late"), say(8, "a punctual word")]);
     j["binding"]["session"] = json!("continued");
     let next = |j: &mut Value, n: u64| {
         j["turn_id"] = json!(format!("20261219T1{n}0000Z-host-a-impl-demo-12-1-{n}"));
@@ -587,7 +587,7 @@ fn a_late_comment_reaches_the_saved_session_once_its_turn_ends_well() {
     next(&mut j, 3);
     let r = f.turn(&j);
     assert_eq!(r["outcome"], "clean", "{r}");
-    assert!(prompt().contains("folded late") && !prompt().contains("in time"));
+    assert!(prompt().contains("folded late") && !prompt().contains("a punctual word"));
     next(&mut j, 4);
     let r = f.turn(&j);
     assert_eq!(r["outcome"], "clean", "{r}");

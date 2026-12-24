@@ -847,8 +847,9 @@ waits() {
   compiler
   conf=$root/install/release-run.local.conf
   echo 'poll_seconds = 45' >> "$conf"
+  # The whole value: the file names the test's folder too, and that may hold any digits.
   cat > "$STUB/on-sleep" <<SLEEP
-if grep -q 45 '$conf'; then sed -i 's/45/soon/' '$conf'; else sed -i 's/soon/90/' '$conf'; fi
+if grep -q '= 45\$' '$conf'; then sed -i 's/= 45\$/= soon/' '$conf'; else sed -i 's/= soon\$/= 90/' '$conf'; fi
 SLEEP
   go --go "${args[@]}"
   ok
