@@ -361,6 +361,30 @@ impl Checkout {
         }
         end
     }
+    /// Before a new session starts: what an earlier one of its name was given is void.
+    fn forget_given(&self, j: &Job) -> Result<()> {
+        if j.resume().is_none() {
+            self.journal(|rec| rec.given.remove(&j.session_name()))?;
+        }
+        Ok(())
+    }
+    /// Keep which comments the run's prompt showed its session, once the run ended well.
+    /// Without that a later turn shows them again. `limits` are the prompt's.
+    fn keep_given(&self, j: &Job, run: &Run, control: &Control<'_>, limits: &Limits) {
+        // A control seat has no rounds, and no prompt of it chooses by this.
+        let reads = j.review.as_ref().is_none_or(|r| r.kind == Kind::Review);
+        let well = run.launched && run.error.is_none() && !run.quota && control.ended().is_none();
+        let Some(thread) = j.thread.as_ref().filter(|_| reads && well) else {
+            return;
+        };
+        let kept = self.journal(|rec| {
+            let given = rec.given.entry(j.session_name()).or_default();
+            *given = prompt::given(thread, Some(&*given), limits);
+        });
+        if let Err(e) = kept {
+            tracing::warn!("the next turn shows the task's comments again: {e}");
+        }
+    }
     fn clear_active(&self) -> Result<()> {
         self.journal(|rec| {
             if let Some(writer) = rec.active.take() {
@@ -933,12 +957,14 @@ async fn run_held(
         out: Default::default(),
     };
     let mut run = Run::default();
+    let limits = Limits::read(env);
     // From here every way out is through the round end.
     if control.ended().is_none() {
         let launched = async {
             let merge = control.step(ck.merge(env, j)).await?;
             ensure!(control.ended().is_none(), "ended before the run");
             record::reset_audit(&ck.dir);
+            ck.forget_given(j)?;
             let main = work::read_work(&ck.dir)?.main;
             let ready = Ask::of(&ck.trees, main.as_deref())?;
             let prompt = prompt::build(prompt::Context {
@@ -947,7 +973,8 @@ async fn run_held(
                 held: held.as_deref(),
                 merge: merge.as_ref(),
                 ready: &ready,
-                limits: &Limits::read(env),
+                given: kept.given.get(&j.session_name()),
+                limits: &limits,
             });
             launch::launch(env, &handler, &ck.dir, prompt, idle, out, control, &mut run).await
         };
@@ -999,6 +1026,7 @@ async fn run_held(
         previous.insert("pushed".into(), true.into());
         previous.remove("refusal");
     }
+    ck.keep_given(j, &run, control, &limits);
     let mut events = handler.out.into_inner();
     if let Err(e) = ck.journal(|rec| ask::keep(j, &events, rec)) {
         tracing::warn!("a question for another issue will hold this task's Ready: {e}");
@@ -1224,17 +1252,22 @@ async fn review_turn(
     let limits = Limits::read(env);
     let relay = control.bridge.is_some();
     let mut prompt = match review.kind {
-        Kind::Review => prompt::review(j, review, &scope, &limits),
+        Kind::Review => {
+            let given = prior.given.get(&j.session_name());
+            prompt::review(j, review, &scope, given, &limits)
+        }
         Kind::Signoff => prompt::signoff(j, review, &scope, &limits, relay),
         Kind::Read => prompt::read(j, review, &scope, &limits, relay),
     };
     scope.append_diff(&ck.trees, review, &mut prompt)?;
+    ck.forget_given(j)?;
     let mut run = Run::default();
     if let Err(e) =
         launch::launch(env, &handler, &ck.dir, prompt, idle, out, control, &mut run).await
     {
         run.failed(e);
     }
+    ck.keep_given(j, &run, control, &limits);
     let mut result = json!({"outcome":"clean","messages":[]});
     let mut messages = handler.out.into_inner().messages;
     // An accepted draft is provisional until cap and the adaptor finish

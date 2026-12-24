@@ -3326,6 +3326,32 @@ async fn a_member_of_a_bundle_is_queued_only_without_its_label() {
     assert_eq!(get(&c, key).await["queue"], queue);
 }
 
+// hgl-ai#4582: a bundle stands for its members in the queue.
+#[tokio::test]
+async fn a_bundle_is_marked_in_the_queue() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let key = "task.demo.12";
+    apply(&p, &c, labelled(&["ready"]), 1).await;
+    let single = get(&c, key).await["queue"].clone();
+    assert!(single.is_object());
+    assert!(single.get("bundle").is_none());
+    let mut bundle = single.clone();
+    bundle["bundle"] = json!(true);
+    apply(&p, &c, labelled(&["ready", "bundle"]), 2).await;
+    assert_eq!(get(&c, key).await["queue"], bundle);
+    // With both labels it is a member.
+    apply(&p, &c, labelled(&["ready", "bundle", "bundled"]), 3).await;
+    assert!(get(&c, key).await.get("queue").is_none());
+    apply(&p, &c, labelled(&["ready", "bundle"]), 4).await;
+    assert_eq!(get(&c, key).await["queue"], bundle);
+    // The label alone queues nothing.
+    apply(&p, &c, labelled(&["bundle"]), 5).await;
+    assert!(get(&c, key).await.get("queue").is_none());
+    apply(&p, &c, labelled(&["ready"]), 6).await;
+    assert_eq!(get(&c, key).await["queue"], single);
+}
+
 #[tokio::test]
 async fn a_member_in_hand_keeps_its_workers() {
     let (_, c) = context();

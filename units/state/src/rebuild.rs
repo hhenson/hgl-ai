@@ -65,7 +65,7 @@ fn check_rebuild_record(
     Ok(record.changed)
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 struct Repair {
     key: String,
     expected: Option<Revision>,
@@ -91,13 +91,27 @@ fn journal(id: &str) -> String {
 }
 
 impl Repair {
-    // One whose journal was lost can be without its key. It is a refusal.
-    fn of(self, key: &str) -> Result<Self> {
-        ensure!(
-            self.key == key || (self.key.is_empty() && self.refusal.is_some()),
-            "rebuild key changed"
-        );
-        Ok(self)
+    // Whether it can be what a rebuild wrote, and not what a fault left of it.
+    fn sound(&self) -> bool {
+        match (&self.refusal, self.change.revision) {
+            (Some(_), revision) => revision.is_none(),
+            (None, None) if in_parts(&self.key) => self.change.before.is_some(),
+            (None, _) => self.change.after.is_some(),
+        }
+    }
+
+    // Whether it is of the change that the writer decided, finished or not.
+    fn is_of(&self, decided: &Self) -> bool {
+        self.key == decided.key
+            && self.expected == decided.expected
+            && self.change.before == decided.change.before
+            && self.change.after == decided.change.after
+    }
+
+    // Whether the journal can be this with that copy: the same, or a later
+    // step of a rebuild in parts whose start the copy has.
+    fn follows(&self, copy: &Self) -> bool {
+        self == copy || (copy.pending() && self.change.before == copy.change.before)
     }
 
     fn refused(key: &str, why: &anyhow::Error) -> Self {
@@ -184,20 +198,27 @@ impl Repair {
         {
             anyhow::bail!(why);
         }
-        // Only a long reason can make it too large. Tell so before any write.
+        // A long reason can make it too large, and so can very many parts. Tell so
+        // before any write.
         let after = parts.values().map(|(part, v)| (part.as_str(), u64::MAX, v));
-        let mut change = check_rebuild_record(
-            hub,
-            req,
-            ov,
-            Changed {
-                before: Some(listed_docs(key, stored)),
-                after: Some(listed(key, after)),
-                revision: Some(u64::MAX),
-                ..Default::default()
-            },
-            PARTS,
-        )?;
+        let change = Changed {
+            before: Some(listed_docs(key, stored)),
+            after: Some(listed(key, after)),
+            revision: Some(u64::MAX),
+            ..Default::default()
+        };
+        let short = Override {
+            reason: "x".into(),
+            ..ov.clone()
+        };
+        let too_large = if check_rebuild_record(hub, req, &short, change.clone(), "").is_ok() {
+            PARTS
+        } else if first.is_some() {
+            FOLDED
+        } else {
+            STRAY
+        };
+        let mut change = check_rebuild_record(hub, req, ov, change, too_large)?;
         change.after = None;
         change.revision = None;
         Ok(Self {
@@ -272,10 +293,11 @@ impl Repair {
             Ok(_) => Ok(self),
             Err(HubError::Conflict { .. }) => {
                 let winner = hub.doc_get(name).await?;
-                // None can be read: the caller starts again, and the next
-                // claim takes it from the writer's copy.
+                // None that can be read, or one that a claim wrote again and
+                // has not finished: the caller starts again.
                 winner
-                    .and_then(|doc| serde_json::from_value(doc.value).ok())
+                    .and_then(|doc| readable(doc.value, Some(&self.key)))
+                    .filter(|winner| !winner.pending())
                     .ok_or_else(|| {
                         let (key, expected) = (name.into(), at.0);
                         HubError::Conflict { key, expected }.into()
@@ -284,6 +306,68 @@ impl Repair {
             Err(err) => Err(err.into()),
         }
     }
+}
+
+// None: a fault left it, or it is of another key. One whose journal was lost
+// with no copy has no key, and is a refusal.
+fn readable(value: Value, key: Option<&str>) -> Option<Repair> {
+    let repair = serde_json::from_value::<Repair>(value).ok()?;
+    let keyed = key.is_none_or(|key| repair.key == key)
+        || (repair.key.is_empty() && repair.refusal.is_some());
+    (keyed && repair.sound()).then_some(repair)
+}
+
+// A second record, for a journal that is lost before the kit has written the
+// answer. It is of the result, and for a rebuild in parts also of its start.
+fn copy_name(journal: &str) -> String {
+    journal.replacen("doc.state.rebuild.", "doc.state.rebuild-copy.", 1)
+}
+
+async fn put(hub: &dyn Hub, name: &str, old: Option<Revision>, new: &Repair) -> Result<Revision> {
+    let value = serde_json::to_value(new)?;
+    Ok(match old {
+        Some(at) => hub.doc_update(name, value, at).await?,
+        None => hub.doc_create(name, value).await?,
+    })
+}
+
+async fn put_copy(hub: &dyn Hub, journal: &str, repair: &Repair) -> Result<()> {
+    let name = copy_name(journal);
+    let old = hub.doc_get(&name).await?;
+    let same = |doc: &Doc| readable(doc.value.clone(), None).is_some_and(|r| r == *repair);
+    if !old.as_ref().is_some_and(same) {
+        put(hub, &name, old.map(|doc| doc.revision), repair).await?;
+    }
+    Ok(())
+}
+
+enum Journal {
+    Known(Repair, Revision),
+    Missing,
+    Unreadable,
+}
+
+// The journal of `key`, written again from its copy where that is needed.
+async fn read_journal(hub: &dyn Hub, name: &str, key: &str) -> Result<Journal> {
+    let doc = hub.doc_get(name).await?;
+    let copy = hub.doc_get(&copy_name(name)).await?;
+    let copy = copy.and_then(|doc| readable(doc.value, Some(key)));
+    let old = doc.as_ref().map(|doc| doc.revision);
+    if let Some(doc) = doc
+        && let Some(repair) = readable(doc.value, Some(key))
+        && copy.as_ref().is_none_or(|copy| repair.follows(copy))
+    {
+        return Ok(Journal::Known(repair, doc.revision));
+    }
+    Ok(match (copy, old) {
+        (Some(copy), old) => {
+            tracing::warn!(%name, "a rebuild's journal is written again from its copy");
+            let at = put(hub, name, old, &copy).await?;
+            Journal::Known(copy, at)
+        }
+        (None, Some(_)) => Journal::Unreadable,
+        (None, None) => Journal::Missing,
+    })
 }
 
 const TIMELINE: &str = "doc.state.timeline.";
@@ -400,20 +484,19 @@ async fn attempt_parts(
     name: &str,
     failure: Option<&anyhow::Error>,
 ) -> Result<Repair> {
-    let mut journal = None;
-    if let Some(saved) = hub.doc_get(name).await? {
-        let repair = serde_json::from_value::<Repair>(saved.value).ok();
-        let repair = repair.context(LOST)?.of(key)?;
-        if !repair.pending() {
-            return Ok(repair);
+    let journal = match read_journal(hub, name, key).await? {
+        Journal::Known(repair, _) if !repair.pending() => return Ok(repair),
+        Journal::Known(repair, at) => Some((repair, at)),
+        Journal::Unreadable => anyhow::bail!(LOST),
+        Journal::Missing => {
+            if let Some(why) = failure {
+                let refusal = Repair::refused(key, why);
+                put(hub, name, None, &refusal).await?;
+                return Ok(refusal);
+            }
+            None
         }
-        journal = Some((repair, saved.revision));
-    } else if let Some(why) = failure {
-        let refusal = Repair::refused(key, why);
-        hub.doc_create(name, serde_json::to_value(&refusal)?)
-            .await?;
-        return Ok(refusal);
-    }
+    };
 
     let writer = claim_writer(hub, true).await?;
     let mut picture = Picture {
@@ -442,6 +525,8 @@ async fn attempt_parts(
     if !repair.pending() {
         return Ok(repair);
     }
+    // Before any part is written: `before` is known only now.
+    put_copy(hub, name, &repair).await?;
     // Later parts before the first, which has their count.
     let parts = folded_parts(key, &picture, &stored)?;
     for (part, new) in parts.values().rev() {
@@ -469,8 +554,8 @@ async fn attempt_parts(
     }
     repair.change.after = Some(listed_docs(key, &after));
     repair.change.revision = after.values().next().map(|doc| doc.revision.0);
-    hub.doc_update(name, serde_json::to_value(&repair)?, at)
-        .await?;
+    put(hub, name, Some(at), &repair).await?;
+    put_copy(hub, name, &repair).await?;
     Ok(repair)
 }
 
@@ -501,32 +586,31 @@ pub(super) async fn claim_writer(hub: &dyn Hub, preparing: bool) -> Result<Revis
     };
     let name = journal(id);
     let reject = writer.value["reject"] == true;
-    let decided = serde_json::from_value::<Repair>(writer.value["repair"].clone()).ok();
+    let decided = readable(writer.value["repair"].clone(), None);
     let claimed = hub
         .doc_update(WRITER, writer.value, writer.revision)
         .await?;
     let saved = hub.doc_get(&name).await?;
     let known = saved.as_ref().and_then(|doc| {
-        let repair = serde_json::from_value::<Repair>(doc.value.clone()).ok()?;
-        Some((repair, doc.revision))
+        let repair = readable(doc.value.clone(), None)?;
+        let sound = decided.as_ref().is_none_or(|decided| repair.is_of(decided));
+        sound.then_some((repair, doc.revision))
     });
     let (repair, at) = match known {
         Some(known) => known,
-        // It is lost, or cannot be read. The writer's copy has the change as it
+        // It is lost, or a fault changed it. The writer's copy has the change as it
         // was decided. An earlier build wrote none: then the request is spent,
         // so that it never acts twice.
         None => {
             tracing::warn!(%name, copy = decided.is_some(), "a rebuild has lost its journal");
             let repair = decided.unwrap_or_else(|| Repair::refused("", &anyhow::anyhow!(LOST)));
-            let value = serde_json::to_value(&repair)?;
-            let at = match saved {
-                Some(doc) => hub.doc_update(&name, value, doc.revision).await?,
-                None => hub.doc_create(&name, value).await?,
-            };
+            let at = put(hub, &name, saved.map(|doc| doc.revision), &repair).await?;
             (repair, at)
         }
     };
-    repair.finish(hub, &name, at, reject).await?;
+    let result = repair.finish(hub, &name, at, reject).await?;
+    // The writer's copy goes with the next line.
+    put_copy(hub, &name, &result).await?;
     Ok(hub.doc_update(WRITER, next, claimed).await?)
 }
 
@@ -568,24 +652,28 @@ async fn attempt(
 ) -> Result<Repair> {
     // The kit binds this id to the full request. Only a terminal answer
     // is safe to use without first taking over any in-flight target CAS.
-    if let Some(saved) = hub.doc_get(name).await? {
-        // The claim below mends one that cannot be read, if the writer names it.
-        if let Ok(repair) = serde_json::from_value::<Repair>(saved.value) {
-            let repair = repair.of(key)?;
-            if !repair.pending() {
-                return Ok(repair);
+    let journal = read_journal(hub, name, key).await?;
+    let writer = hub.doc_get(WRITER).await?;
+    let named = writer.filter(|w| w.value["rebuild"] == req.env.id);
+    let decided = named
+        .as_ref()
+        .and_then(|w| readable(w.value["repair"].clone(), Some(key)));
+    match journal {
+        Journal::Known(repair, _)
+            if !repair.pending()
+                && decided.as_ref().is_none_or(|decided| repair.is_of(decided)) =>
+        {
+            return Ok(repair);
+        }
+        Journal::Missing if named.is_none() => {
+            if let Some(why) = failure {
+                let refusal = Repair::refused(key, why);
+                put(hub, name, None, &refusal).await?;
+                return Ok(refusal);
             }
         }
-    } else if let Some(why) = failure
-        && !hub
-            .doc_get(WRITER)
-            .await?
-            .is_some_and(|w| w.value["rebuild"] == req.env.id)
-    {
-        let refusal = Repair::refused(key, why);
-        hub.doc_create(name, serde_json::to_value(&refusal)?)
-            .await?;
-        return Ok(refusal);
+        // The claim below finishes or mends one that the writer names.
+        _ => {}
     }
 
     let writer = claim_writer(hub, true).await?;
@@ -597,15 +685,10 @@ async fn attempt(
     replay(hub, &mut picture, None, None, &quiet).await?;
     // A competing delivery could have finished after our first read.
     // Even preflight refusals must win the same create as repairs.
-    let (repair, at) = match hub.doc_get(name).await? {
-        Some(saved) => (
-            serde_json::from_value::<Repair>(saved.value)
-                .ok()
-                .context(LOST)?
-                .of(key)?,
-            saved.revision,
-        ),
-        None => {
+    let (repair, at) = match read_journal(hub, name, key).await? {
+        Journal::Known(repair, at) => (repair, at),
+        Journal::Unreadable => anyhow::bail!(LOST),
+        Journal::Missing => {
             let candidate = Repair::prepare(hub, req, ov, key, &picture)
                 .await
                 .unwrap_or_else(|e| Repair::refused(key, &e));

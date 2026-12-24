@@ -66,12 +66,26 @@ fn parts_differ(unit: &str) -> String {
     )
 }
 
-fn part_missing(root: &str) -> String {
+// `key` is what a rebuild can name: a part only of a unit's document.
+fn part_missing(root: &str, key: &str) -> String {
     format!(
-        "a part of {0} is missing: read again, and if that stays, \
-         `hgl-ai state override rebuild {0} --reason TEXT` has it folded again",
-        single_line(root, 256)
+        "a part of {} is missing: read again, and if that stays, \
+         `hgl-ai state override rebuild {} --reason TEXT` has it folded again",
+        single_line(root, 256),
+        single_line(key, 256)
     )
+}
+
+/// The first later part of `name` that is not withdrawn.
+async fn later_part(hub: &dyn Hub, name: &str) -> Result<Option<String>> {
+    for key in hub.doc_keys(&format!("doc.state.{name}.")).await? {
+        if let Some(doc) = hub.doc_get(&key).await?
+            && doc.value["withdrawn"] != true
+        {
+            return Ok(key.strip_prefix("doc.state.").map(str::to_owned));
+        }
+    }
+    Ok(None)
 }
 
 /// Why an ended task's timeline is no longer shown, in words for a person.
@@ -134,18 +148,23 @@ async fn read(hub: &dyn Hub, key: &str) -> Result<(hgl_ai_kit::Doc, Option<hgl_a
     let task_part = of_task && names == 4;
     let count = |first: &Value| first["parts"].as_u64().unwrap_or(1);
     let stored = hub.doc_get(&format!("doc.state.{name}")).await?;
-    let absent = stored.is_none();
     let Some(doc) = stored.filter(|d| d.value["withdrawn"] != true) else {
         // Its other parts can tell that it should be there.
         if (unit_part || task_part)
             && let Some((root, n)) = name.rsplit_once('.')
             && let Ok(n) = n.parse::<u64>()
             && let Some(first) = hub.doc_get(&format!("doc.state.{root}")).await?
+            && first.value["withdrawn"] != true
         {
-            ensure!(!(2..=count(&first.value)).contains(&n), part_missing(root));
-        } else if absent && ((of_unit && names == 2) || (of_task && names == 3)) {
-            let later = hub.doc_keys(&format!("doc.state.{name}.")).await?;
-            ensure!(later.is_empty(), part_missing(name));
+            let key = if of_unit { name } else { root };
+            ensure!(
+                !(2..=count(&first.value)).contains(&n),
+                part_missing(root, key)
+            );
+        } else if ((of_unit && names == 2) || (of_task && names == 3))
+            && let Some(later) = later_part(hub, name).await?
+        {
+            bail!(part_missing(name, if of_unit { &later } else { name }));
         }
         bail!("no such document")
     };
@@ -154,7 +173,8 @@ async fn read(hub: &dyn Hub, key: &str) -> Result<(hgl_ai_kit::Doc, Option<hgl_a
         let first = hub
             .doc_get(&format!("doc.state.{root}"))
             .await?
-            .with_context(|| part_missing(root))?;
+            .filter(|first| first.value["withdrawn"] != true)
+            .with_context(|| part_missing(root, if of_unit { name } else { root }))?;
         let n = n.parse::<u64>()?;
         ensure!((2..=count(&first.value)).contains(&n), "no such part");
         if unit_part {

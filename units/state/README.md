@@ -19,7 +19,8 @@ identity alone. If no answer comes, ask again with the printed ID.
 A task is in the queue only with the label `ready`. `priority` only orders it
 (hgl-ai#3604); in v2 it was enough alone. `claimed`, `blocked`, `needs-owner`,
 `pr-ready` or `bundled` keeps it out: a bundle's member is worked in the bundle
-(hgl-ai#4551). A stored row changes at the task's
+(hgl-ai#4551). The label `bundle` sets `queue.bundle: true`; an issue with both
+labels is a member (hgl-ai#4582). A stored row changes at the task's
 next label event, or by `override rebuild`. A reopened issue is queued by the
 labels it kept, since the forge sends no label event for them (hgl-ai#3651).
 The reopen also removes `landed`, which tells of the task's present lifetime
@@ -292,6 +293,9 @@ For the other targets rebuild refuses before replacing the target
 if the complete before/after record or its event envelope would exceed
 the kit limits. Recording larger repairs is tracked on #2391.
 
+A thread or a timeline of some thousand parts can also be too large, since the record
+lists each part. The refusal says whether a shorter reason is enough.
+
 Such a refusal still has the next event, or start, fold every document again,
 and that corrects a target that events give. One that no event gives stays: it
 needs a larger record, or one that lists `before` by its digest, which is a change
@@ -307,12 +311,13 @@ change: for a wrong one ask for its `rebuild`. With an empty index a withdrawn
 document keeps the event that it named.
 
 The writer's document has a copy of the change while a rebuild is unfinished. If
-the journal is lost or cannot be read, the next claim writes it again from there and
-finishes it, so the request keeps its one answer. With no copy, as from an earlier
-build, the request is refused as of unknown outcome and never acts again. A copy
-goes at the next claim, and a rebuild of a thread or a timeline has none. If such a
-journal is lost before the kit's record is written, the same ID starts afresh, and
-its `before` is of then.
+the journal is lost, cannot be read or is not of that change, the next claim writes
+it again from there and finishes it, so the request keeps its one answer. Before the
+writer's copy goes, the result is also written to `doc.state.rebuild-copy.<request>`.
+A rebuild of a thread or a timeline writes that document before its first part and
+again at its end. A redelivery takes a lost journal from it. With no copy, as from an
+earlier build, a request that the writer names is refused as of unknown outcome and
+never acts again. Only the loss of both records lets the same ID start afresh.
 
 ### Ways past a stall
 
@@ -324,14 +329,15 @@ its `before` is of then.
 | A `usual` or `day` document that is wrong | `rebuild` of any other key: the next event folds all |
 | A rebuild whose record is too large, of a document that events give | none needed: the next event folds all |
 | The same, or a `usual` or `day`, that no event gives | no way yet: it stays, and holds nothing back (hgl-ai#4777) |
-| Parts of a unit's document that do not fit together, or a missing part | `rebuild` of the key without the part number |
+| Parts of a unit's document that do not fit together | `hgl-ai state override rebuild unit.UNIT` |
+| A missing part of a document | `rebuild` of the key that the error names |
 | An ended task's timeline that is not shown | `hgl-ai rules set timeline_kept VALUE` |
 | A rules document that state cannot read | `hgl-ai rules revert N` |
 | A build that cannot fold the history, so its start fails | `deploy` keeps or rolls back to the version before |
 | An event that state refused, so it is in no document | the unit that wrote the fact states it again |
 | An index entry that cannot be read | no way yet: every full read and start fails (hgl-ai#4777) |
 
-Preserve the index and rebuild journals with the durable consumer.
+Preserve the index, the rebuild journals and their copies with the durable consumer.
 The index grows with history. Each entry
 keeps the time at which the hub took the event. An entry that an earlier
 version wrote keeps the time of its index write.

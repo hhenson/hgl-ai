@@ -648,8 +648,10 @@ key is this App's: the unit's own proof is #4349.
   list), `github` (`app_id`, `key_file`), `forge` (`api_base`, `owner`, `user`, `main`,
   `token_file`), and the owner's `settings` beside them.
 - **The service** is the host's own, `hgl-v3-release.service`. The program must serve: the
-  command ends once it reports its health. Doctor has the rows `release service` and
-  `release login`.
+  command ends once it reports its health, and with an error if its check `list` fails: the
+  service could not verify that the installed list, which the rights on the forge came from, is
+  the one it has built in. The error says why. It only prints other failed checks. Doctor has
+  the rows `release service` and `release login`.
 - **Again** for a new program, list or setting, with the whole file, and after a failure. A new
   version of the unit is always this step of the owner's: a roll by deploy could reach the key.
 - **The operator's command** `hgl-ai release` is the step after, each time: `install stage` as

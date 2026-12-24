@@ -23,6 +23,8 @@ mod outage;
 #[path = "contracts/replies.rs"]
 mod replies;
 mod scope;
+#[path = "contracts/triage.rs"]
+mod triage;
 #[path = "contracts/workers.rs"]
 mod workers;
 
@@ -1733,6 +1735,12 @@ async fn a_moved_seat_resumes_the_test_task_while_the_builder_is_silent() {
 
 // Give the command player a real turn example with one checked message.
 fn event_turn(h: &mut H, message: Value) {
+    turn_result(h, "messages", json!([message]));
+}
+
+/// Play a real turn example whose result has `value` as its `field`. The player given
+/// has the runs; `h.roles` stays as it was.
+fn turn_result(h: &mut H, field: &str, value: Value) -> CommandPlayer {
     let id = "cmd.roles.turn.v2";
     let root = h._dir.path().join("event");
     let ok = root.join(format!("{id}.examples/ok"));
@@ -1748,11 +1756,12 @@ fn event_turn(h: &mut H, message: Value) {
             .find(|e| e.file.ends_with(CLEAN))
             .unwrap()
             .value;
-    turn["result"]["messages"] = json!([message]);
+    turn["result"][field] = value;
     std::fs::write(ok.join(CLEAN), turn.to_string()).unwrap();
     let player = CommandPlayer::new(&[root], id, &h._dir.path().join("event-player")).unwrap();
     player.answer(CLEAN).unwrap();
     h.opts.roles = player.program().into();
+    player
 }
 
 #[cfg(feature = "integration")]
