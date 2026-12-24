@@ -83,17 +83,43 @@ pub(super) async fn taken(bus: &Bus, name: &str, msg: &Message) -> Result<()> {
     bus.publish_once("evt.bridge.note", 1, &id, &body).await
 }
 
-/// State the drop of a note whose seat is cleared.
-pub(super) async fn dropped(bus: &Bus, name: &str, msg: &Message) -> Result<()> {
-    let mut body = notice(&json!(seat::parts(name)?), msg);
+fn cleared_id(name: &str, note: &str) -> String {
+    format!("drop-{:x}", Sha256::digest(format!("{name}\0{note}")))
+}
+
+fn cleared(mut body: Value) -> Value {
     body["state"] = json!("ended");
     body["end"] = json!("drop");
     body["reason"] = json!("cleared");
-    let id = format!(
-        "drop-{:x}",
-        Sha256::digest(format!("{name}\0{}", msg.env.id))
-    );
+    body
+}
+
+/// State the drop of a note whose seat is cleared.
+pub(super) async fn dropped(bus: &Bus, name: &str, msg: &Message) -> Result<()> {
+    let body = cleared(notice(&json!(seat::parts(name)?), msg));
+    let id = cleared_id(name, &msg.env.id);
     bus.publish_once("evt.bridge.note", 1, &id, &body).await
+}
+
+/// The same for the note `id`, which the hub holds no longer, so its kind and its
+/// sender are not known. Its task is that of `word`, which says that it was moved.
+pub(super) async fn dropped_gone(bus: &Bus, name: &str, id: &str, word: &Message) -> Result<()> {
+    let event = cleared_id(name, id);
+    // One that was stated while the hub had the note says more, and stands.
+    if let Some(stated) = bus.hub.fetch(&event).await? {
+        ensure!(
+            stated.env.kind == "evt.bridge.note" && stated.body["note"] == id,
+            "event id already used"
+        );
+        return Ok(());
+    }
+    let mut body = json!({"note":id,"seat":seat::parts(name)?});
+    let task = dispatch::task(word);
+    if !task.is_null() {
+        body["task"] = task;
+    }
+    bus.publish_once("evt.bridge.note", 1, &event, &cleared(body))
+        .await
 }
 
 /// State the drop of the note `id` by the override `request`. `msg` is the note

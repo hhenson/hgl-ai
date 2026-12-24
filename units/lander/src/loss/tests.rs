@@ -154,6 +154,40 @@ async fn nothing_is_proved_by_other_documents_or_unreadable_ones() {
     assert!(why.contains("were made again at"), "{why}");
 }
 
+/// #4396: a turn that a rewrite dropped would read as one that never was.
+#[tokio::test]
+async fn a_renewed_document_is_read_only_if_every_rewrite_kept_its_turns() {
+    let row = |whole: &bool| {
+        json!({"request":"ov-1","revision":7,"turns_whole":whole,
+            "lost":["handoff"]})
+    };
+    let renewed = |whole: &[bool]| {
+        let mut doc = doc("worker", vec![end(NEW, "worker", true)]);
+        doc["renewed"] = whole.iter().map(row).collect();
+        doc
+    };
+    for whole in [&[true][..], &[true, true]] {
+        let hub = hub();
+        save(&hub, "worker.impl.demo.12", renewed(whole)).await;
+        let lost = lost(&hub, &[(1, 1)]).await;
+        let turns = read(&hub, &lost).await;
+        // Its turn still has to be shown to have begun after the loss.
+        assert!(unproved(&lost, &turns, &[]).unwrap().contains(NEW));
+        started(&hub, OLD, "worker").await;
+        let own = [started(&hub, NEW, "worker").await];
+        assert_eq!(unproved(&lost, &turns, &own), None);
+    }
+    for whole in [&[false][..], &[false, true], &[true, false]] {
+        let hub = hub();
+        save(&hub, "worker.impl.demo.12", renewed(whole)).await;
+        let lost = lost(&hub, &[(1, 1)]).await;
+        let turns = read(&hub, &lost).await;
+        let why = unproved(&lost, &turns, &[]).unwrap();
+        assert!(why.contains("worker.impl.demo.12 cannot be read"), "{why}");
+        assert!(why.ends_with("nothing lands"), "{why}");
+    }
+}
+
 /// The end that the bridge keeps in the document is the event's own body.
 #[test]
 fn the_contracts_own_end_is_a_turn_that_could_write() {

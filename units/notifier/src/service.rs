@@ -28,14 +28,16 @@ const ROLLED_BACK: &str = "evt.deploy.rolled_back";
 const REPORT: &str = "evt.receiver.report";
 const FAULT: &str = "evt.builder.fault";
 const RELEASE: &str = release::KIND;
+const STOPPED: &str = "evt.release.stopped";
 const OVERRIDES: &str = "evt.*.override";
-const READ: [&str; 7] = [
+const READ: [&str; 8] = [
     DECISION,
     QUESTION,
     ROLLED_BACK,
     REPORT,
     FAULT,
     RELEASE,
+    STOPPED,
     OVERRIDES,
 ];
 
@@ -55,7 +57,9 @@ fn is_override(kind: &str) -> bool {
 fn contract(kind: &str) -> Option<(String, u32)> {
     match kind {
         DECISION => Some((format!("{kind}.v2"), 2)),
-        QUESTION | ROLLED_BACK | REPORT | FAULT | RELEASE => Some((format!("{kind}.v1"), 1)),
+        QUESTION | ROLLED_BACK | REPORT | FAULT | RELEASE | STOPPED => {
+            Some((format!("{kind}.v1"), 1))
+        }
         kind if is_override(kind) => Some(("override-record.v1".into(), 1)),
         _ => None,
     }

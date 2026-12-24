@@ -127,6 +127,23 @@ impl<'a> Schedule<'a> {
                 }))
     }
 
+    /// The steps of this run that step `index` builds on, directly or through another, in
+    /// recipe order. One that the plan does not name is no dependency, and neither is what
+    /// only it needs: whether that ran first is chance.
+    fn after(&self, index: usize) -> Vec<String> {
+        let mut after = std::collections::BTreeSet::new();
+        let mut next = self.slots[index].deps.clone();
+        while let Some(dep) = next.pop() {
+            if after.insert(dep) {
+                next.extend(&self.slots[dep].deps);
+            }
+        }
+        after
+            .into_iter()
+            .map(|dep| self.slots[dep].step.name.clone())
+            .collect()
+    }
+
     /// Record an immediate outcome or prepare a command. A missing static
     /// need keeps its original NotRun precedence over a non-passing prerequisite.
     fn prepare(
@@ -175,7 +192,7 @@ impl<'a> Schedule<'a> {
                 .rev()
                 .filter_map(|&dep| self.slots[dep].summary.as_ref())
                 .find(|s| s.status != StepStatus::Pass);
-            let spec = ctx.prepare(index, step);
+            let spec = ctx.prepare(index, step, self.after(index));
             if child.is_cancelled() && !external.is_cancelled() {
                 return false;
             }
