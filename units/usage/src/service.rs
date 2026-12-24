@@ -2,7 +2,7 @@
 //! `evt.usage.override`, serves `req.usage.override` (`rewrite`), and keeps
 //! `doc.usage.account.<runtime>.<account>`. Counts `evt.roles.run.v2` by the bindings of
 //! `evt.bridge.seat.v1` and states `evt.usage.cost.v1` ([`crate::task`]). Keeps
-//! `doc.usage.seat.<seat>` from those runs and `evt.bridge.turn.v2` ([`crate::seat`]).
+//! `doc.usage.seat.control.<name>` from those runs and `evt.bridge.turn.v2` ([`crate::seat`]).
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;

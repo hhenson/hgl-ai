@@ -54,6 +54,8 @@ impl command::Command for Usage {
         } else {
             settings::load_from(&path, "usage")?
         };
+        // More could outgrow a document of the hub.
+        anyhow::ensure!(seat_days.get() <= 366, "[usage] seat_days is over 366");
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?

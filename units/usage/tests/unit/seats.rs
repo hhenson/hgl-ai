@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::tasks::inputs;
 
-const DEPUTY: &str = "doc.usage.seat.deputy";
+const DEPUTY: &str = "doc.usage.seat.control.deputy";
 
 struct Bench {
     bus: MemoryHub,
@@ -290,9 +290,9 @@ async fn only_ends_of_control_seats_are_counted_each_by_itself() {
 
     let mut names = b.ctx.hub.doc_keys("doc.usage.seat.").await.unwrap();
     names.sort();
-    assert_eq!(names, [DEPUTY, "doc.usage.seat.designer"]);
+    assert_eq!(names, [DEPUTY, "doc.usage.seat.control.designer"]);
     assert_eq!(b.deputy().await["turns"], 1);
-    let designer = b.held("doc.usage.seat.designer").await.unwrap();
+    let designer = b.held("doc.usage.seat.control.designer").await.unwrap();
     assert_eq!(designer["turns"], 1);
     assert!(designer.get("input_tokens").is_none());
     // The contract's list of roles has no designer.
@@ -323,13 +323,14 @@ async fn the_rows_have_the_newest_days_of_the_setting() {
     );
 }
 
-/// A stop before each of the three writes: the event given again counts once.
+/// A stop before each of the four writes: the event given again counts once.
 #[tokio::test]
 async fn a_stop_between_the_writes_counts_once() {
     let id = turn_id(23, 1);
     for cut in [
         "doc.usage.turns.deputy.20261223",
-        "doc.usage.turn-days.deputy",
+        "doc.usage.turn-days.deputy.202612",
+        "doc.usage.turn-months.deputy",
         DEPUTY,
     ] {
         let b = bench();
@@ -364,4 +365,131 @@ async fn the_first_start_counts_the_earlier_turns() {
         assert_eq!(held["turns"], 1);
         assert_eq!(held["days"][0]["cost"], tokens(100, 10));
     }
+}
+
+/// The key is the seat's by its parts, as each reader makes it.
+#[tokio::test]
+async fn the_key_is_the_seats_own() {
+    let b = bench();
+    let mut body = end("20261223T120000Z-host-a-seat_a-1-1", &["ask"]);
+    body["seat"]["name"] = json!("seat_a");
+    b.give("e1", "20261223T120200Z", body).await;
+    let held = b.held("doc.usage.seat.control.seat_5fa").await.unwrap();
+    assert_eq!(held["seat"], "seat_a");
+}
+
+/// Years of turns: the totals of a month have no rows, an old month is still corrected by
+/// a late run, and a turn that began in an old month is of the day it ended.
+#[tokio::test]
+async fn old_months_keep_their_totals_and_take_late_events() {
+    let mut b = bench();
+    b.svc = UsageService::with_seat_days(NonZeroUsize::new(2).unwrap());
+    let id = |stamp: &str| format!("{stamp}-host-a-deputy-1-1");
+    for year in 2024..=2026 {
+        for month in 1..=12 {
+            let stamp = format!("{year}{month:02}10T120000Z");
+            let name = format!("e{year}{month:02}");
+            b.give(&name, &stamp, end(&id(&stamp), &["said"])).await;
+        }
+    }
+    let row = |day: &str, cause: &str, turns: u64| {
+        json!({"day": day, "for": cause, "model": "model-b", "turns": turns,
+            "unknown": turns})
+    };
+    let (dec, nov) = (row("2026-12-10", "said", 1), row("2026-11-10", "said", 1));
+    let held = b.deputy().await;
+    assert_eq!(held["turns"], 36);
+    assert_eq!(held["days"], json!([dec, nov]));
+
+    // A late run of the oldest turn, and a turn that ran on from an old month.
+    let old = id("20240110T120000Z");
+    let late = run(Some(&old), json!(100), json!(10));
+    b.give("r1", "20261210T130000Z", late).await;
+    let long = id("20250305T120000Z");
+    b.give("e1", "20261210T130000Z", end(&long, &["wake"]))
+        .await;
+    let held = b.deputy().await;
+    assert_eq!(
+        (&held["turns"], &held["input_tokens"]),
+        (&json!(37), &json!(100))
+    );
+    assert_eq!(held["last"]["id"], json!(long));
+    let wake = row("2026-12-10", "wake", 1);
+    assert_eq!(held["days"], json!([dec, wake, nov]));
+
+    let hub = &b.ctx.hub;
+    let months = hub.doc_get("doc.usage.turn-months.deputy").await.unwrap();
+    let months = months.unwrap().value;
+    let months = months.as_object().unwrap();
+    assert_eq!(months.len(), 36);
+    for (month, totals) in months {
+        assert!(totals.get("rows").is_none());
+        let bytes = totals.to_string().len();
+        assert!(bytes < 1024, "{month}: {bytes}");
+    }
+    let days = hub.doc_keys("doc.usage.turn-days.deputy.").await.unwrap();
+    assert_eq!(days.len(), 36);
+}
+
+/// The end may name no model. The one stamped on its run is then the row's.
+#[tokio::test]
+async fn a_runs_model_stands_in_for_the_ends() {
+    let id = turn_id(23, 1);
+    let at = "20261223T120200Z";
+    for (output, figure) in [
+        (json!(10), json!({"cost": tokens(100, 10)})),
+        (Value::Null, json!({"unknown": 1})),
+    ] {
+        for end_first in [true, false] {
+            let b = bench();
+            let mut silent = end(&id, &["said"]);
+            silent.as_object_mut().unwrap().remove("model");
+            let mut events = [
+                ("e1", silent),
+                ("r1", run(Some(&id), json!(100), output.clone())),
+            ];
+            if !end_first {
+                events.reverse();
+            }
+            for (name, body) in events {
+                b.give(name, at, body).await;
+            }
+            let mut row = json!({"day": "2026-12-23", "for": "said",
+                "model": "claude-opus-5-5", "turns": 1});
+            let fields = row.as_object_mut().unwrap();
+            fields.extend(figure.as_object().unwrap().clone());
+            let held = b.deputy().await;
+            assert_eq!(held["days"], json!([row]), "end first: {end_first}");
+            assert_eq!(held["last"]["model"], "claude-opus-5-5");
+        }
+    }
+}
+
+/// The contract's reader check: only a worker's clean end with a note states `idle`.
+#[tokio::test]
+async fn an_idle_that_cannot_be_is_refused() {
+    let b = bench();
+    let at = "20261223T120200Z";
+    let turns = "bridge/evt.bridge.turn.v2.examples/ok";
+    let good = example(&format!("{turns}/ended-idle-nothing-refused.json"));
+    b.give("good", at, good.clone()).await;
+    let mut control = end(&turn_id(23, 1), &["said"]);
+    control["idle"] = json!({});
+    let mut no_note = good.clone();
+    no_note["notes"] = json!([]);
+    let mut not_clean = good;
+    not_clean["outcome"] = json!("stopped");
+    for (name, body) in [
+        ("control", control),
+        ("no-note", no_note),
+        ("not-clean", not_clean),
+    ] {
+        let msg = b.publish(name, at, body).await;
+        let handled = b.svc.handle(&b.ctx, &msg).await;
+        assert!(
+            matches!(handled, Handled::Refused(_)),
+            "{name}: {handled:?}"
+        );
+    }
+    assert!(b.held(DEPUTY).await.is_none());
 }

@@ -1,15 +1,16 @@
 //! The turns of each control seat and what they cost (`doc.usage.seat.v1`), counted from
 //! `evt.bridge.turn.v2` and `evt.roles.run.v2` (hgl-ai#3991).
 //!
-//! Two kinds of document are private to usage. `doc.usage.turns.<seat>.<YYYYMMDD>` keeps
+//! Three kinds of document are private to usage. `doc.usage.turns.<seat>.<YYYYMMDD>` keeps
 //! the turns that began that day by their id, each with its runs by the id of their event,
 //! so the same events give the same figures in any order and however often they come. A
 //! turn's id begins with its start, so its end and its runs find one document.
-//! `doc.usage.turn-days.<seat>` has the sums of each of those, and the public document is
-//! made from it.
+//! `doc.usage.turn-days.<seat>.<YYYYMM>` has the sums of each of those, and
+//! `doc.usage.turn-months.<seat>` the totals of each month: under 1 KiB a month, so it
+//! stays far below the hub's limit. The public document is made from these two.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 
 use anyhow::{Context, Result};
@@ -66,13 +67,18 @@ struct Turn {
     end: Option<End>,
     #[serde(default, skip_serializing_if = "Runs::is_empty")]
     runs: Runs,
+    /// The model that the bridge stamped on the first run, and that run's place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stamped: Option<(u64, String)>,
 }
 
 impl Turn {
-    /// The model that ran. A run shows that one did, whatever the end says.
-    fn model<'a>(&self, end: &'a End) -> Option<&'a String> {
+    /// The model that ran: the end's or, where that names none, the run's. A run shows
+    /// that one did, whatever the end says.
+    fn model<'a>(&'a self, end: &'a End) -> Option<&'a String> {
         let ran = !end.not_started || !self.runs.is_empty();
-        end.model.as_ref().filter(|_| ran)
+        let stamped = self.stamped.as_ref().map(|(_, model)| model);
+        end.model.as_ref().or(stamped).filter(|_| ran)
     }
 
     /// Whether each side of every reading is known, of one run at least.
@@ -132,7 +138,7 @@ impl Row {
         (day, self.cause.clone(), no_model, self.model.clone())
     }
 
-    fn merge(rows: &mut BTreeMap<RowKey, Row>, more: Row) -> Result<(), String> {
+    fn merge(rows: &mut Rows, more: Row) -> Result<(), String> {
         match rows.entry(more.key()) {
             std::collections::btree_map::Entry::Vacant(free) => {
                 free.insert(more);
@@ -162,20 +168,58 @@ impl Row {
     }
 }
 
-/// The sums of one [`Turns`].
+type Rows = BTreeMap<RowKey, Row>;
+
+/// The sums at the top of the document, of some of a seat's turns.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-struct Sums {
+struct Totals {
     outcomes: BTreeMap<String, u64>,
     tokens: Tokens,
-    rows: Vec<Row>,
     /// The turn with the highest place, and that place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last: Option<(u64, Value)>,
     folded: Folded,
+    /// The newest day of their rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    newest: Option<String>,
 }
 
-/// `doc.usage.turn-days.<seat>`: the sums by the day on which the turns began.
-type Index = BTreeMap<String, Sums>;
+impl Totals {
+    fn of<'a>(parts: impl Iterator<Item = &'a Totals>) -> Result<Self, String> {
+        let mut all = Self::default();
+        for part in parts {
+            for (outcome, turns) in &part.outcomes {
+                *all.outcomes.entry(outcome.clone()).or_default() += turns;
+            }
+            all.tokens.add(part.tokens)?;
+            all.see_last(part.last.as_ref());
+            all.folded = all.folded.max(part.folded.clone());
+            all.newest = all.newest.max(part.newest.clone());
+        }
+        Ok(all)
+    }
+
+    fn see_last(&mut self, turn: Option<&(u64, Value)>) {
+        if let Some(turn) = turn
+            && self.last.as_ref().is_none_or(|held| held.0 < turn.0)
+        {
+            self.last = Some(turn.clone());
+        }
+    }
+}
+
+/// The sums of one [`Turns`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Sums {
+    totals: Totals,
+    rows: Vec<Row>,
+}
+
+/// `doc.usage.turn-days.<seat>.<YYYYMM>`: the sums by the day on which the turns began.
+type Month = BTreeMap<String, Sums>;
+
+/// `doc.usage.turn-months.<seat>`: the totals of each [`Month`], without its rows.
+type Months = BTreeMap<String, Totals>;
 
 /// What one event adds to its seat.
 #[derive(Debug, Clone, PartialEq)]
@@ -194,6 +238,7 @@ enum What {
     },
     Run {
         turn: Option<String>,
+        model: Option<String>,
         tokens: Tokens,
     },
 }
@@ -242,6 +287,8 @@ fn read_run(msg: &Message) -> Result<Option<(String, Change)>, String> {
         folded: folded(msg),
         what: What::Run {
             turn: run.turn,
+            // As long as the document takes it.
+            model: Some(run.model).filter(|model| model.chars().count() <= 128),
             tokens: Tokens(run.input_tokens, run.output_tokens),
         },
     };
@@ -253,6 +300,15 @@ fn read_end(msg: &Message) -> Result<Option<(String, Change)>, String> {
     // An end can be published by another host's bridge than the one that ran the turn.
     if !msg.env.sender.starts_with("bridge.") {
         return Err("missing bridge host".into());
+    }
+    // The contract's reader check of `idle`, of every seat's turn.
+    if body.get("idle").is_some()
+        && !(body["phase"] == "ended"
+            && body["outcome"] == "clean"
+            && body["seat"]["kind"] == "worker"
+            && body["notes"].as_array().is_some_and(|n| !n.is_empty()))
+    {
+        return Err("idle on a turn that cannot state it".into());
     }
     let seat: Seat = serde_json::from_value(body["seat"].clone())
         .map_err(|e| format!("invalid {TURN}.v2: {e}"))?;
@@ -323,9 +379,22 @@ impl Turns {
                 }
                 new
             }
-            What::Run { turn, tokens } => {
+            What::Run {
+                turn,
+                model,
+                tokens,
+            } => {
                 let runs = match turn {
-                    Some(turn) => &mut self.turns.entry(turn.clone()).or_default().runs,
+                    Some(turn) => {
+                        let turn = self.turns.entry(turn.clone()).or_default();
+                        let place = change.folded.place;
+                        if let Some(model) = model
+                            && turn.stamped.as_ref().is_none_or(|held| place < held.0)
+                        {
+                            turn.stamped = Some((place, model.clone()));
+                        }
+                        &mut turn.runs
+                    }
                     None => &mut self.unnamed,
                 };
                 let new = !runs.contains_key(event);
@@ -341,37 +410,37 @@ impl Turns {
     }
 
     fn sums(&self, seat: &str) -> Result<Sums, String> {
-        let mut sums = Sums {
+        let mut totals = Totals {
             folded: self.folded.clone(),
-            ..Sums::default()
+            ..Totals::default()
         };
         for tokens in self.unnamed.values() {
-            sums.tokens.add(*tokens)?;
+            totals.tokens.add(*tokens)?;
         }
-        let mut rows = BTreeMap::new();
+        let mut rows = Rows::new();
         for (id, turn) in &self.turns {
             let tokens = turn.tokens()?;
-            sums.tokens.add(tokens)?;
+            totals.tokens.add(tokens)?;
             let Some(end) = &turn.end else {
                 continue;
             };
-            *sums.outcomes.entry(end.outcome.clone()).or_default() += 1;
+            *totals.outcomes.entry(end.outcome.clone()).or_default() += 1;
             let model = turn.model(end);
+            let ran = model.is_some() || !turn.runs.is_empty();
             let row = Row {
                 day: end.day.clone(),
                 cause: end.cause.clone(),
                 model: model.cloned(),
                 turns: 1,
                 tokens,
-                unknown: u64::from(model.is_some() && !turn.is_read()),
+                unknown: u64::from(ran && !turn.is_read()),
             };
             Row::merge(&mut rows, row)?;
-            if sums.last.as_ref().is_none_or(|(at, _)| *at < end.place) {
-                sums.last = Some((end.place, last(seat, id, turn, end)));
-            }
+            totals.see_last(Some(&(end.place, last(seat, id, turn, end))));
         }
-        sums.rows = rows.into_values().collect();
-        Ok(sums)
+        let rows: Vec<Row> = rows.into_values().collect();
+        totals.newest = rows.iter().map(|row| row.day.clone()).max();
+        Ok(Sums { totals, rows })
     }
 }
 
@@ -401,44 +470,38 @@ fn last(seat: &str, id: &str, turn: &Turn, end: &End) -> Value {
     last
 }
 
-/// The public document of `seat`, with its newest `keep` days that have a turn.
-fn document(seat: &str, index: &Index, keep: NonZeroUsize) -> Result<Value, String> {
-    let mut outcomes = BTreeMap::<&str, u64>::new();
-    let mut tokens = Tokens::default();
-    let mut rows = BTreeMap::new();
-    for sums in index.values() {
-        for (outcome, turns) in &sums.outcomes {
-            *outcomes.entry(outcome).or_default() += turns;
-        }
-        tokens.add(sums.tokens)?;
-        for row in &sums.rows {
-            Row::merge(&mut rows, row.clone())?;
-        }
-    }
-    let mut shown = BTreeSet::new();
+/// The oldest day to show: the `keep`th newest in `rows`. `None`: there are fewer.
+fn oldest(rows: &Rows, keep: NonZeroUsize) -> Option<&String> {
+    let mut days: Vec<&String> = rows.values().map(|row| &row.day).collect();
+    // In the order of the rows, newest first.
+    days.dedup();
+    days.get(keep.get() - 1).copied()
+}
+
+/// The public document of `seat`, with the newest `keep` days of `rows`.
+fn document(seat: &str, all: &Totals, rows: &Rows, keep: NonZeroUsize) -> Result<Value, String> {
+    let oldest = oldest(rows, keep);
     let days: Vec<Value> = rows
         .values()
-        .take_while(|row| {
-            shown.insert(&row.day);
-            shown.len() <= keep.get()
-        })
+        .filter(|row| oldest.is_none_or(|oldest| row.day >= *oldest))
         .map(Row::value)
         .collect();
-    let folded = index.values().map(|sums| &sums.folded).max();
     let mut body = json!({
         "seat": seat,
-        "turns": outcomes.values().sum::<u64>(),
-        "outcomes": outcomes,
-        "folded": folded,
+        "turns": all.outcomes.values().sum::<u64>(),
+        "outcomes": all.outcomes,
+        "folded": all.folded,
         "days": days,
     });
-    for (field, sum) in [("input_tokens", tokens.0), ("output_tokens", tokens.1)] {
+    for (field, sum) in [
+        ("input_tokens", all.tokens.0),
+        ("output_tokens", all.tokens.1),
+    ] {
         if let Some(sum) = sum {
             body[field] = json!(sum);
         }
     }
-    let lasts = index.values().filter_map(|sums| sums.last.as_ref());
-    if let Some((_, last)) = lasts.max_by_key(|(place, _)| *place) {
+    if let Some((_, last)) = &all.last {
         body["last"] = last.clone();
     }
     if !schema::accepts("doc.usage.seat.v1", &body) {
@@ -477,6 +540,46 @@ async fn put(hub: &dyn Hub, name: &str, held: Option<&Doc>, value: Value) -> Res
     }
 }
 
+/// The rows of the newest `keep` days, and maybe older ones. It reads no more months than
+/// those take: a month whose newest row is older than all of them has none to add. `own`
+/// is the month at hand, which may not be written yet.
+async fn newest_rows(
+    hub: &dyn Hub,
+    token: &str,
+    months: &Months,
+    own: (&str, &Month),
+    keep: NonZeroUsize,
+) -> Result<Result<Rows, String>> {
+    let mut order: Vec<(&String, &String)> = months
+        .iter()
+        .filter_map(|(name, totals)| Some((totals.newest.as_ref()?, name)))
+        .collect();
+    order.sort_unstable_by(|a, b| b.cmp(a));
+    let mut rows = Rows::new();
+    for (newest, name) in order {
+        if oldest(&rows, keep).is_some_and(|oldest| newest < oldest) {
+            break;
+        }
+        let read;
+        let month = if name == own.0 {
+            own.1
+        } else {
+            read = load::<Month>(hub, &month_name(token, name)).await?.1;
+            &read
+        };
+        for row in month.values().flat_map(|sums| &sums.rows) {
+            if let Err(why) = Row::merge(&mut rows, row.clone()) {
+                return Ok(Err(why));
+            }
+        }
+    }
+    Ok(Ok(rows))
+}
+
+fn month_name(token: &str, month: &str) -> String {
+    format!("doc.usage.turn-days.{token}.{month}")
+}
+
 /// Keep `change` and state its seat's figures. Also for one that is kept already: a stop
 /// can have come between the writes, and each is made only where it is missing. The inner
 /// `Err` refuses it, with nothing written.
@@ -486,27 +589,45 @@ pub async fn count(
     seat: &str,
     change: &Change,
 ) -> Result<Result<(), String>> {
+    let parts = Seat::Control {
+        name: seat.to_owned(),
+    };
+    let name = format!(
+        "doc.usage.seat.{}",
+        parts.key().map_err(anyhow::Error::msg)?
+    );
     let token = key_token(seat).map_err(anyhow::Error::msg)?;
-    let turns_name = format!("doc.usage.turns.{token}.{}", change.began);
-    let index_name = format!("doc.usage.turn-days.{token}");
-    // The key of a public document is the seat's name as it is.
-    let name = format!("doc.usage.seat.{seat}");
+    let began = &change.began;
+    let own = began.get(..6).context("no month in the day")?;
+    let turns_name = format!("doc.usage.turns.{token}.{began}");
+    let month_name = month_name(&token, own);
+    let months_name = format!("doc.usage.turn-months.{token}");
     loop {
+        // The months first: a write of any other month's by another instance shows there.
+        let (months_doc, mut months) = load::<Months>(hub, &months_name).await?;
+        let (month_doc, mut month) = load::<Month>(hub, &month_name).await?;
         let (turns_doc, mut turns) = load::<Turns>(hub, &turns_name).await?;
-        let (index_doc, mut index) = load::<Index>(hub, &index_name).await?;
         let public = hub.doc_get(&name).await?;
         turns.apply(change);
-        let sums = match turns.sums(seat) {
-            Ok(sums) => sums,
+        // Each level is made anew from the one below, so a late event corrects them all.
+        let mut fold = || {
+            month.insert(began.clone(), turns.sums(seat)?);
+            let totals = Totals::of(month.values().map(|sums| &sums.totals))?;
+            months.insert(own.to_owned(), totals);
+            Totals::of(months.values())
+        };
+        let all = match fold() {
+            Ok(all) => all,
             Err(why) => return Ok(Err(why)),
         };
-        index.insert(change.began.clone(), sums);
-        let body = match document(seat, &index, keep) {
+        let rows = newest_rows(hub, &token, &months, (own, &month), keep).await?;
+        let body = match rows.and_then(|rows| document(seat, &all, &rows, keep)) {
             Ok(body) => body,
             Err(why) => return Ok(Err(why)),
         };
         if put(hub, &turns_name, turns_doc.as_ref(), json!(turns)).await?
-            && put(hub, &index_name, index_doc.as_ref(), json!(index)).await?
+            && put(hub, &month_name, month_doc.as_ref(), json!(month)).await?
+            && put(hub, &months_name, months_doc.as_ref(), json!(months)).await?
             && put(hub, &name, public.as_ref(), body).await?
         {
             return Ok(Ok(()));

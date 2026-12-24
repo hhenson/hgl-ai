@@ -322,7 +322,10 @@ async fn live_seat_days_over_a_restart() {
     let clock = || Arc::new(UtcClock);
     let bridge = live.connect("bridge.host-a", clock()).await.unwrap();
     let usage = live.connect("usage", clock()).await.unwrap();
-    let mut writes = usage.doc_watch("doc.usage.seat.deputy").await.unwrap();
+    let mut writes = usage
+        .doc_watch("doc.usage.seat.control.deputy")
+        .await
+        .unwrap();
 
     let id = |n: u32| format!("20261224T120000Z-host-a-deputy-1-{n}");
     let run = |n| {

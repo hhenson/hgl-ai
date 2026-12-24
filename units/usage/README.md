@@ -7,7 +7,7 @@ seat** by day, cause and model (`#3991`).
 
 - Provides: `doc.usage.account.v1` (`doc.usage.account.<runtime>.<account>`),
   `override.usage.v1` (way `rewrite`, plus the kit's `skip` and `unskip`),
-  `evt.usage.cost.v1`, `doc.usage.seat.v1` (`doc.usage.seat.<seat>`).
+  `evt.usage.cost.v1`, `doc.usage.seat.v1` (`doc.usage.seat.control.<name>`).
 - Consumes: `up.v1`, `override-record.v1`, `evt.bridge.account.v1`, `evt.roles.run.v2`,
   `evt.bridge.seat.v1`, `evt.bridge.turn.v2` (and its own `evt.usage.override` via `override-record.v1`).
 - Commands: `hgl-ai usage serve`, `show [--all]`, `label ACCOUNT LABEL`,
@@ -95,17 +95,19 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
 
 ## The turns of a control seat
 
-- `doc.usage.seat.<seat>` is of a control seat, the deputy or another. Topics and workers
-  are not in it. Its `days` has a row for each day, cause (`for`) and model, by the hub's
-  time of the turn's end.
+- `doc.usage.seat.control.<name>`, the seat's key by its parts, is of a control seat, the
+  deputy or another. Topics and workers are not in it. Its `days` has a row for each day,
+  cause (`for`) and model, by the hub's time of the turn's end.
 - It is made from private documents, so order, repeats and an `unskip` change no figure.
   `doc.usage.turns.<seat>.<YYYYMMDD>` keeps the turns that began that day by their id,
-  each with its runs; `doc.usage.turn-days.<seat>` has the sums of each such day.
-- `seat_days` in `[usage]` of the host file is how many days it shows, by default 92. Only
-  days with a turn count. A change shows at the seat's next event.
+  each with its runs; `doc.usage.turn-days.<seat>.<YYYYMM>` has the sums of each such day,
+  and `doc.usage.turn-months.<seat>` the totals of each month. A late event corrects each.
+- `seat_days` in `[usage]` of the host file is how many days it shows, by default 92, at
+  most 366. Only days with a turn count. A change shows at the seat's next event.
 - A run joins its turn by `turn` alone. One without it counts in the sums at the top, and
   the turn counts as `unknown`.
-- The bridge names the model before the turn starts one. A turn that could not start
+- The model is the end's or, where it names none, the one stamped on the turn's first run.
+  The bridge names the model before the turn starts one. A turn that could not start
   (`start-failed`, `cannot-start`, `prep-failed`, `busy`) is in the row without `model`,
   unless a run names it.
 - A row's `cost` is of the known readings, as for a task, and has no price.
