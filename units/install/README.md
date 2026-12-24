@@ -1201,6 +1201,22 @@ The console's key may also change, or go to a login of its own and back, this wa
 and the release under their own logins count as services that run: prepare and apply name them
 with the others.
 
+### Records of the builder's reads
+
+`install clear-reads` takes away the documents that the kit wrote for each
+`req.builder.artifact` and `req.builder.log` (#4857). Run it on the hub's host as the
+service login; the services go on. It
+
+- purges `request-claim` and `request-host` of these two requests alone, older than an
+  hour. Those of `req.builder.run`, `again` and every other request stay;
+- leaves no markers, and takes those that an earlier deletion left;
+- goes key by key as the hub's administrator, so the builder needs no further right, and
+  the hub is never held for the whole job;
+- says how many records went and how many keys the bucket then holds, markers included.
+
+Stopped or failed, run it again: it goes on with what is left. Run it again too for the
+records that came since.
+
 ### The hub's folder on a filesystem of its own
 
 `.local/share/hgl-v3/nats` may be a mount, such as a dataset of its own (#4200). Its `store`
