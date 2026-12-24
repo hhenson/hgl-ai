@@ -46,6 +46,7 @@ struct Ask {
     create: Option<Create>,
     purpose: Option<String>,
     from_build: Option<String>,
+    life: Option<u64>,
 }
 
 impl Ask {
@@ -60,7 +61,7 @@ impl Ask {
         if let Some(repo) = request.get("repo") {
             check_task_repo(repo.as_str().ok_or_else(|| invalid("invalid repo"))?)?;
         }
-        if ["at", "merge", "task", "create", "from_build"]
+        if ["at", "merge", "task", "create", "from_build", "life"]
             .iter()
             .any(|k| request.get(k).is_some_and(Value::is_null))
         {
@@ -79,6 +80,9 @@ impl Ask {
         if let Some(task) = &self.task {
             check_task_repo(&task.repo)?;
             place::number(&task.issue.to_string())?;
+        }
+        if self.life.is_some() && (self.life == Some(0) || self.task.is_none()) {
+            return Err(invalid("invalid life"));
         }
         if let Some(id) = &self.from_build
             && !build_id(id)
@@ -192,11 +196,11 @@ impl Trees {
             let _guard = self.lock_clone(&p.repo)?;
             self.finish_place(&p)?;
         }
-        if p.removed()? {
-            return Err(TreeError::Refused(
-                "removed",
-                format!("place for {key} removed"),
-            ));
+        if p.task.is_some() {
+            self.admit(&p, ask.life, &user)?;
+        } else {
+            // Clears a stale journal of the main tree.
+            p.removed()?;
         }
         p.check_user(Some(&user))?;
         let dir = &p.dir;
@@ -221,7 +225,7 @@ impl Trees {
                 && let Some(what) = ask.create.as_ref()
                 && (!reused || p.file(task)?.review)
             {
-                let branch = self.branch_for(task, what, &request["create"])?;
+                let branch = self.branch_for(&p, task, what, &request["create"])?;
                 let _guard = self.lock_clone(&task.repo)?;
                 let clone = self.ensure_clone(&task.repo)?;
                 let head = self.branch_start(&clone, what, &branch, &request["create"])?;
@@ -364,15 +368,24 @@ impl Trees {
         Ok(merged.ok && merged.stdout.trim() == *tree)
     }
 
-    fn branch_for(&self, task: &TaskKey, what: &Create, create: &Value) -> Result<String> {
+    fn branch_for(
+        &self,
+        p: &Place,
+        task: &TaskKey,
+        what: &Create,
+        create: &Value,
+    ) -> Result<String> {
         let branch = match what {
             Create::Implement { title, .. } => match create.get("branch") {
                 Some(b) => parse(b)?,
-                None => slug::branch_name(
-                    &self.remote.branch_prefix,
-                    task.issue,
-                    &slug::note_slug(title),
-                ),
+                // A place that was opened again goes on with the branch it had.
+                None => p.life()?.branch.unwrap_or_else(|| {
+                    slug::branch_name(
+                        &self.remote.branch_prefix,
+                        task.issue,
+                        &slug::note_slug(title),
+                    )
+                }),
             },
             Create::PullRequest { branch, .. } => branch.clone(),
             _ => return Err(invalid("invalid create")),
@@ -407,7 +420,7 @@ impl Trees {
     ) -> Result<Created> {
         let what = ask.create.as_ref().unwrap();
         let create = &request["create"];
-        let branch = self.branch_for(task, what, create)?;
+        let branch = self.branch_for(p, task, what, create)?;
         if p.dir.join(TASK_FILE).is_file() {
             let f = p.file(task)?;
             self.verify_checkout(&p.dir, &task.repo)?;
