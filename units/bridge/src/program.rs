@@ -62,9 +62,9 @@ impl command::Command for Program {
             ["override", rest @ ..] if ctx.request.is_none() => return way_out(ctx, rest),
             ["end", rest @ ..] if ctx.request.is_none() => return end(ctx, rest),
             ["status"] if ctx.request.is_none() => {
-                let mut contracts = Contracts::built().map_err(anyhow::Error::msg)?;
-                return on_hub(ctx, async |hub: &dyn Hub| {
-                    status::look(hub, &mut contracts).await
+                let contracts = Contracts::built().map_err(anyhow::Error::msg)?;
+                return on_hub(ctx, async |hub: &Arc<dyn Hub>| {
+                    status::look(hub, contracts).await
                 });
             }
             _ => {
@@ -106,21 +106,25 @@ fn end(ctx: &command::Ctx, words: &[&str]) -> Result<command::Done> {
     let mut contracts = Contracts::built().map_err(anyhow::Error::msg)?;
     let end = ending::parse(words, &mut contracts)?;
     let tuning = Tuning::for_command(ctx.host_file());
-    on_hub(ctx, async |hub: &dyn Hub| end.send(hub, &tuning).await)
+    on_hub(ctx, async |hub: &Arc<dyn Hub>| {
+        end.send(&**hub, &tuning).await
+    })
 }
 
 fn way_out(ctx: &command::Ctx, words: &[&str]) -> Result<command::Done> {
     let mut contracts = Contracts::built().map_err(anyhow::Error::msg)?;
     let order = super::command::parse(words, &mut contracts)?;
     let tuning = Tuning::for_command(ctx.host_file());
-    on_hub(ctx, async |hub: &dyn Hub| order.send(hub, &tuning).await)
+    on_hub(ctx, async |hub: &Arc<dyn Hub>| {
+        order.send(&**hub, &tuning).await
+    })
 }
 
 /// The hub takes an override and an end from the operator, so a command goes with the
 /// caller's own `[hub]`, never with the bridge's.
 fn on_hub(
     ctx: &command::Ctx,
-    ask: impl AsyncFnOnce(&dyn Hub) -> Result<command::Done>,
+    ask: impl AsyncFnOnce(&Arc<dyn Hub>) -> Result<command::Done>,
 ) -> Result<command::Done> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -128,7 +132,7 @@ fn on_hub(
         .block_on(async {
             let settings = || Ok(kit::settings::load_from(&ctx.host_file()?, "hub")?);
             let hub = command::hub(ctx, settings).await?;
-            ask(&*hub).await
+            ask(&hub).await
         })
 }
 

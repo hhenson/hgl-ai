@@ -282,8 +282,10 @@ the command that gets past it.
 - It reads every place of the event stream once, many at a time (`src/feed.rs`).
 - A host's `memcap_gb` is 0, as v3 has no such figure, and `work_root_free_gb` is from
   `doc.bridge.load.<host>`. A bridge is away after three missed signs (`alive.v1`).
-- An ask whose reply waits here is no cause: to end that wait would lose the reply. Whether
-  the reply is of the right work is not checked.
+- A wait names the note here that ends it, where one waits at a seat that takes it, and what
+  lets that note go: to end the wait would lose the reply. The reply is proven as at its
+  admission. Where the records do not prove it, the text says so and names `bridge end wait`.
+  A control seat's or a topic's wait keeps its task's tree until the reply is taken.
 - A note for which the hub shows no cause is `busy`, and its text says so.
 
 A note's way acts on its document at the revision `--at` (`none`: it has no document
