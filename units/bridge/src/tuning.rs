@@ -332,7 +332,9 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
-            drain: service::Drain::load(&bus, PLAYED_HOST).await.unwrap(),
+            drain: service::Drain::load(&bus, PLAYED_HOST, bus.hub.clock().now())
+                .await
+                .unwrap(),
             opts,
             boot: utc_stamp(bus.hub.clock().now()),
             seats: BTreeMap::new(),

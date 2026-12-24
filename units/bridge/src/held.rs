@@ -66,9 +66,9 @@ impl Owed {
         }
     }
 
-    /// `d` was here before the inbox was opened again, and does not come again.
-    pub fn here(&mut self, d: &Delivery) {
-        let seq = d.place().seq;
+    /// The note at `seq` was here before the inbox was opened again, which counts it
+    /// and does not give it again.
+    pub fn here(&mut self, seq: u64) {
         if seq <= self.through {
             self.given.insert(seq);
         }
@@ -147,8 +147,8 @@ mod tests {
 
         // One that was kept here since before the opening is not waited for.
         let mut owed = Owed::open(&inbox, now);
-        owed.here(&delivery("note.assign", 3, 1));
-        owed.here(&delivery("note.assign", 8, 1));
+        owed.here(3);
+        owed.here(8);
         assert!(owed.out(now));
         owed.given(&delivery("note.assign", 7, 2));
         assert!(!owed.out(now));
