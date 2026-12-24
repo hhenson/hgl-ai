@@ -17,6 +17,15 @@ impl Drop for Reserved<'_> {
     }
 }
 
+/// End the pending `r` for the builder of `host`, which is gone. It then names that builder
+/// in `away`, so that `again` places the build anew.
+fn end_as_gone(h: &dyn Hub, r: &mut Value, host: &str) {
+    cut_short(r);
+    r["away"] = host.into();
+    let why = format!("ended: the builder of {host} is retired or removed");
+    not_run(h, r, &why, Some("ended"));
+}
+
 impl Worker {
     /// Whether the builder of `host` will not come back: it is retired, or the host file
     /// has it no more. Its sign of life outweighs both. With one hub identity for all
@@ -43,35 +52,45 @@ impl Worker {
         )
     }
 
-    /// `end` of a build of another builder, which is gone and so cannot do it. The record
-    /// then names that builder in `away`, so that `again` places the build anew.
-    pub(super) async fn end_of_gone(&self, h: &dyn Hub, mut d: Doc) -> Result<Doc> {
-        let host = field(&d.value, "host")?.to_owned();
+    /// Refuse to act for the builder of `host` unless it is gone.
+    async fn check_gone(&self, h: &dyn Hub, host: &str) -> Result<()> {
         ensure!(
-            self.is_gone(h, &host).await?,
+            self.is_gone(h, host).await?,
             "the builder of {host} has this build: ask there, or, if it will not come back, \
              run `hgl-ai builder retire --host {host}` first"
         );
-        while pending(&d.value) {
-            let r = &mut d.value;
-            cut_short(r);
-            r["away"] = host.clone().into();
-            let why = format!("ended: the builder of {host} is retired or removed");
-            not_run(h, r, &why, Some("ended"));
-            match h.doc_update(&d.name, d.value.clone(), d.revision).await {
-                Ok(_) => {}
+        Ok(())
+    }
+
+    /// `end` of the build `id` of another builder, which is gone and so cannot do it. An
+    /// end that is written is never answered as refused, so this waits for the hub.
+    pub(super) async fn end_of_gone(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
+        self.insist(h, id, || self.try_end_of_gone(h, id)).await
+    }
+
+    async fn try_end_of_gone(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
+        loop {
+            let d = get(h, id).await?;
+            // Written by an earlier try, whose answer was lost. The builder may be back.
+            if !pending(&d.value) && d.value["away"] == d.value["host"] {
+                break;
+            }
+            // Again before each write: it follows the read of the revision that it is for,
+            // so a builder that comes back and goes on with its build makes it fail.
+            let host = field(&d.value, "host")?.to_owned();
+            self.check_gone(h, &host).await?;
+            if !pending(&d.value) {
+                break;
+            }
+            let mut r = d.value;
+            end_as_gone(h, &mut r, &host);
+            match h.doc_update(&d.name, r, d.revision).await {
+                Ok(_) => break,
                 Err(HubError::Conflict { .. }) => {}
                 Err(e) => return Err(e.into()),
             }
-            d = h.doc_get(&d.name).await?.context("lost build record")?;
         }
-        self.publish_ended(h, d).await
-    }
-
-    /// The end is written, so a hub that does not take the event must not refuse it.
-    async fn publish_ended(&self, h: &dyn Hub, d: Doc) -> Result<Doc> {
-        let id = field(&d.value, "id")?;
-        self.insist(h, id, || publish(h, &d.value)).await?;
+        publish(h, &get(h, id).await?.value).await?;
         get(h, id).await
     }
 
@@ -96,8 +115,10 @@ impl Worker {
         let Some(_reserved) = self.reserve(id) else {
             return Ok(None);
         };
-        ensure!(self.leads(h).await?, "successor took over");
         let end = self.insist(h, id, || async {
+            // Here too the hub can be away. A dispatch that came meanwhile did nothing, so
+            // a build left queued now would have no job.
+            ensure!(self.leads(h).await?, "successor took over");
             let mut d = get(h, id).await?;
             if !pending(&d.value) {
                 self.kept.add(&d.value);
@@ -115,18 +136,25 @@ impl Worker {
             }
             ended => ended?,
         }
-        let d = get(h, id).await?;
+        // It has ended, so a hub that is away now must not refuse it.
+        let d = self.insist(h, id, || get(h, id)).await?;
         if d.value["taking_tree"] == true {
             self.free_kept(h, Some(&owner::place(&d.value))).await;
         }
-        get(h, id).await.map(Some)
+        self.insist(h, id, || get(h, id)).await.map(Some)
     }
 
-    /// `end` of a landed artifact that is elected to a builder and not submitted, such as
-    /// a release that waits for its packages. `None`: there is no such claim. It ends as
-    /// one that no builder had, so `again` places it anew.
+    /// `end` of a landed artifact that has no build yet: it is elected to a builder and
+    /// not submitted, such as a release that waits for its packages, or its builder was
+    /// lost before it created the build. `None`: there is no such claim. It ends as one
+    /// that no builder had, so `again` places it anew.
     pub(super) async fn end_claim(&self, h: &Bus, id: &str) -> Result<Option<Doc>> {
         crate::build::check_build_id(id)?;
+        self.insist(h.as_ref(), id, || Box::pin(self.try_end_claim(h, id)))
+            .await
+    }
+
+    async fn try_end_claim(&self, h: &Bus, id: &str) -> Result<Option<Doc>> {
         let name = landing::claim_doc(id);
         loop {
             let Some(mut claim) = h.doc_get(&name).await? else {
@@ -134,7 +162,8 @@ impl Worker {
             };
             let asked = claim.value["asked"].clone();
             let issue = claim.value["landing"].as_u64().context("missing landing")?;
-            if claim.value["submission"].is_null() {
+            let submission = claim.value["submission"].clone();
+            if submission.is_null() {
                 let b = asked_body(&asked);
                 let mut r = self.initial(h.as_ref(), id, asked.clone());
                 r["landing"] = issue.into();
@@ -156,9 +185,29 @@ impl Worker {
                     Err(e) => return Err(e.into()),
                 }
             }
+            let host = field(&submission, "host")?.to_owned();
+            if host != self.lane.cfg.host
+                && !unplaced(&submission)
+                && h.doc_get(&key(id)).await?.is_none()
+            {
+                self.check_gone(h.as_ref(), &host).await?;
+                let mut r = submission;
+                end_as_gone(h.as_ref(), &mut r, &host);
+                // The first to create the build decides. The owner may be back: then it
+                // is a build, or the owner finds this end.
+                match h.doc_create(&key(id), r).await {
+                    Ok(_) | Err(HubError::Conflict { .. }) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
             // What is submitted meanwhile is a build, and ends as one.
             self.submit_owned(h.clone(), &name, &asked, issue).await?;
-            return Ok(h.doc_get(&key(id)).await?);
+            let ended = h.doc_get(&key(id)).await?;
+            if ended.as_ref().is_some_and(|d| unplaced(&d.value)) {
+                // An earlier try may have published it and stopped before this.
+                self.artifact_ended(h.as_ref(), id).await?;
+            }
+            return Ok(ended);
         }
     }
 }

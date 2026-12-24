@@ -5,8 +5,26 @@ use super::*;
 use hgl_ai_kit::clock::Time;
 use std::time::Duration;
 
+const SIGNS: &str = "doc.builder.sign.";
+
 fn name(host: &str) -> String {
-    format!("doc.builder.sign.{host}")
+    format!("{SIGNS}{host}")
+}
+
+/// Another builder, which gives a sign of life at `now`, where that of `host` gives none.
+pub(crate) async fn stand_in(h: &dyn Hub, host: &str, now: Time) -> Result<Option<String>> {
+    if seen(h, host, now).await?.answers {
+        return Ok(None);
+    }
+    for sign in h.doc_keys(SIGNS).await? {
+        if let Some(other) = sign.strip_prefix(SIGNS)
+            && other != host
+            && seen(h, other, now).await?.answers
+        {
+            return Ok(Some(other.to_owned()));
+        }
+    }
+    Ok(None)
 }
 
 /// Delete the sign that an older builder of `host` left at the name which is now the kit's,

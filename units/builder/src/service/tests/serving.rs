@@ -1,5 +1,8 @@
 //! The worker with real local builds, on a scripted hub.
-use super::*;
+use super::{
+    faulty::{Fault, Faulty},
+    *,
+};
 use crate::integration::LinkedFixture;
 use std::fs;
 
@@ -396,6 +399,50 @@ async fn a_build_outlives_the_progress_that_the_hub_does_not_take() {
         let sent = site.memory.stored();
         assert_eq!(sent.iter().any(|s| s.subject == progress), !all);
     }
+}
+
+/// hgl-ai#4518: the hub is away for the last progress of a pass and for the reads after it.
+#[tokio::test(start_paused = true)]
+async fn a_pass_outlives_a_hub_that_is_away_as_it_ends() {
+    let mut site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let missed = Arc::new(Mutex::new(0));
+    let (name, reads, count) = (key(FIRST), Mutex::new(0), missed.clone());
+    let away = Faulty::picked(&site.h, move |call, doc, value| {
+        let mut reads = reads.lock().unwrap();
+        let packed = value["steps"].as_array().is_some_and(|steps| {
+            let mut steps = steps.iter();
+            steps.any(|s| s["name"] == "pack" && s["status"] != "running")
+        });
+        if doc == name && call == "put" && value["status"] == "running" && packed {
+            *reads = 3;
+            return Fault::Away;
+        }
+        if doc == name && call == "get" && *reads > 0 {
+            *reads -= 1;
+            *count.lock().unwrap() += 1;
+            return Fault::Away;
+        }
+        Fault::No
+    });
+    let ask = site.ask(FIRST);
+    site.worker.submit(away, ask).await.unwrap();
+    let retry = crate::waits::Waits::default().result_retry;
+    let retry = chrono::Duration::from_std(retry).unwrap();
+    let mut armed = std::mem::replace(&mut site.armed, tokio::sync::mpsc::unbounded_channel().1);
+    let retries = async {
+        while let Some(wait) = armed.recv().await {
+            if wait == retry {
+                site.clock.advance(retry);
+            }
+        }
+    };
+    let row = tokio::select! {
+        row = site.ended(FIRST) => row,
+        () = retries => unreachable!("the site has the clock"),
+    };
+    assert_eq!(row["status"], "pass", "{row}");
+    assert!(*missed.lock().unwrap() >= 3);
+    site.worker.drained().await;
 }
 
 #[tokio::test]

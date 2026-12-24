@@ -24,6 +24,7 @@ use std::{
 mod admin;
 mod alive;
 pub use admin::Admin;
+pub(crate) use alive::stand_in;
 mod gone;
 mod inventory;
 mod landing;
@@ -103,6 +104,31 @@ fn next_id(m: &Message, part: &str) -> String {
         m.env.time.format("%Y%m%d-%H%M%S"),
         hash & 0xffffff
     )
+}
+
+/// `m` with the time of its first delivery, from which [`next_id`] makes the IDs of its
+/// builds. Sent again outside the hub's deduplication, it has a later time.
+async fn as_first_asked(h: &dyn Hub, m: &Message) -> Result<Message> {
+    let name = format!("doc.builder.first-asked.{}", m.env.id);
+    let mut m = m.clone();
+    let time = json!({"time":utc_stamp(m.env.time)});
+    match h.doc_create(&name, time).await {
+        Ok(_) => {}
+        Err(HubError::Conflict { .. }) => {
+            let first = h.doc_get(&name).await?.context("lost first request")?;
+            m.env.time = hgl_ai_kit::clock::parse_stamp(field(&first.value, "time")?)
+                .context("bad time of the first request")?;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(m)
+}
+fn check_unjudged(id: &str, r: &Value) -> Result<()> {
+    ensure!(
+        !judged(r),
+        "already built; `hgl-ai build override fresh {id} --reason TEXT` builds it again"
+    );
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -999,12 +1025,9 @@ impl Worker {
         let d = if d.value["host"] == self.lane.cfg.host {
             self.stop(h, id).await?
         } else {
-            self.end_of_gone(h, d).await?
+            self.end_of_gone(h, id).await?
         };
-        ensure!(
-            !judged(&d.value),
-            "already built; `hgl-ai build override fresh {id} --reason TEXT` builds it again"
-        );
+        check_unjudged(id, &d.value)?;
         Ok(d)
     }
     // Cleanup needs a terminal record even if the build won the race with cancellation.
@@ -1853,6 +1876,8 @@ impl Worker {
                     && let Some(ended) = self.end_claim(&h, id).await?
                     && !pending(&ended.value)
                 {
+                    // Its builder may have built it meanwhile.
+                    check_unjudged(id, &ended.value)?;
                     change.revision = Some(ended.revision.0);
                     change.after = Some(ended.value);
                     return Ok(change);
@@ -1864,6 +1889,7 @@ impl Worker {
                     change.revision = Some(ended.revision.0);
                     change.after = Some(ended.value);
                 } else {
+                    let m = &as_first_asked(h.as_ref(), m).await?;
                     change.after = self.again(h.clone(), m, &d.value, way).await?.value;
                     if way == "fresh"
                         && let Some(after) = &mut change.after

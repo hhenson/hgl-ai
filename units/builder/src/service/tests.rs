@@ -1,6 +1,7 @@
 //! v2 admission, recovery and publication cases on the scripted hub.
 use super::*;
 mod askers;
+mod faulty;
 mod full_hub;
 mod hosts;
 #[cfg(feature = "integration")]
@@ -201,28 +202,80 @@ async fn an_end_does_not_wait_for_a_build_whose_last_write_failed() {
     }
 }
 
-/// hgl-ai#4310: one build of a former start whose checkout cannot be given back, or whose
-/// result cannot be stated, keeps no other build waiting.
+/// hgl-ai#4310: a build of a former start that `worker` cannot settle, as its `field` is
+/// `bad`, keeps no other build waiting.
+async fn check_unsettled(worker: &Worker, field: &str, bad: Value) {
+    let (_hub, h) = hub();
+    let mut stuck = record(FIRST, "running");
+    stuck[field] = bad;
+    h.doc_create(&key(FIRST), stuck).await.unwrap();
+    let mut next = record(SECOND, "queued");
+    next["head"] = "1".repeat(40).into();
+    h.doc_create(&key(SECOND), next).await.unwrap();
+    worker.reconcile_runs(h.clone()).await.unwrap();
+    worker.drained().await;
+    let row = get(h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(row["not_run_cause"], "ended", "{field}: {row}");
+    let row = get(h.as_ref(), SECOND).await.unwrap().value;
+    assert_eq!(row["status"], "not-run", "{field}: {row}");
+}
+
 #[tokio::test(start_paused = true)]
-async fn a_start_goes_on_past_a_build_that_it_cannot_settle() {
-    for (field, bad) in [("taking_tree", json!(true)), ("notify_parts", json!(5))] {
-        let (_hub, h) = hub();
+async fn a_start_goes_on_past_a_build_whose_result_it_cannot_state() {
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    check_unsettled(&worker, "notify_parts", json!(5)).await;
+    assert!(!worker.kept.has(FIRST));
+}
+
+// It runs the tree command, which this host does not have.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_start_goes_on_past_a_build_whose_checkout_it_cannot_free() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = worker(root.path()).await.lane.cfg.clone();
+    cfg.tree = root.path().join("no-tree");
+    let worker = Worker::new(Lane::new(cfg).await.unwrap());
+    check_unsettled(&worker, "taking_tree", json!(true)).await;
+    // The checkout is tried again.
+    assert!(worker.kept.has(FIRST));
+}
+
+/// hgl-ai#4518: the kit has no outcome yet, and the same request comes with a new time.
+#[tokio::test(start_paused = true)]
+async fn an_override_that_is_sent_again_names_the_build_that_it_made() {
+    for way in ["fresh", "without"] {
+        let (_memory, h) = hub();
         let root = tempfile::tempdir().unwrap();
         let worker = worker(root.path()).await;
-        let mut stuck = record(FIRST, "running");
-        stuck[field] = bad;
-        h.doc_create(&key(FIRST), stuck).await.unwrap();
-        let mut next = record(SECOND, "queued");
-        next["head"] = "1".repeat(40).into();
-        h.doc_create(&key(SECOND), next).await.unwrap();
-        worker.reconcile_runs(h.clone()).await.unwrap();
+        h.doc_create("doc.builder.control.host-a", json!({"state":"draining"}))
+            .await
+            .unwrap();
+        let mut old = record(FIRST, "pass");
+        old["purpose"] = "artifact".into();
+        old["asked"] = json!({"event":{"kind":"evt.lander.landed","id":"landing","body":{
+            "id":FIRST,"repo":"demo","unit":"demo","purpose":"artifact","head":"1".repeat(40)}}});
+        h.doc_create(&key(FIRST), old).await.unwrap();
+        let mut body = json!({"way":way,"item":{"id":FIRST},"reason":"again"});
+        if way == "without" {
+            body["value"] = "pack".into();
+        }
+        let ov = serde_json::from_value(body.clone()).unwrap();
+        let mut ask = message(&body);
+        let mut told = Vec::new();
+        for _ in 0..2 {
+            let done = worker.way(h.clone(), &ask, &ov).await.unwrap();
+            told.push(done.after.unwrap()["id"].clone());
+            ask.env.time += chrono::Duration::hours(1);
+        }
+        assert_eq!(told[0], told[1], "{way}");
+        assert_eq!(records(h.as_ref()).await.unwrap().len(), 2, "{way}");
+        if way == "fresh" {
+            let old = get(h.as_ref(), FIRST).await.unwrap().value;
+            assert_eq!(old["replaced"]["by"], told[0]);
+        }
+        worker.quiesce();
         worker.drained().await;
-        let row = get(h.as_ref(), FIRST).await.unwrap().value;
-        assert_eq!(row["not_run_cause"], "ended", "{field}: {row}");
-        // The checkout is tried again.
-        assert_eq!(worker.kept.has(FIRST), field == "taking_tree");
-        let row = get(h.as_ref(), SECOND).await.unwrap().value;
-        assert_eq!(row["status"], "not-run", "{field}: {row}");
     }
 }
 

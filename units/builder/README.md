@@ -566,6 +566,9 @@ and in `after.again` the old ones that this builder could not answer: run `build
 again` for each.
 `override` alone lists the ways. Each takes `--thread ID`, the thread of the owner's
 direction, and `--id ID`, to ask again under the id of a request that got no answer.
+Once a builder has taken that request, the repeat goes to the host that it first named.
+A repeated `fresh` or `without` names the same new build: the time of the first request
+is kept in `doc.builder.first-asked.<id>`.
 Build and tree overrides follow the saved owner. Use `--host HOST` for
 recipe activation and `override recipe` on a per-host installation.
 
@@ -578,11 +581,14 @@ recipe activation and `override recipe` on a per-host installation.
 - Any other builder ends a build of one that will not come back: one that is retired
   (`builder retire --host HOST`) or, with one hub identity for each builder, one that is
   no longer in the host file. Its sign of life must be too old. For a removed one name
-  the builder that is to act: `override end ID --host HOST`. `again` then places the
-  build anew, as it does one that such a builder had ended as not run.
+  the builder that is to act: `override end ID --host HOST`, as `way_out` does once the
+  build's own gives no sign of life. `again` then places the build anew, as it does one
+  that such a builder had ended as not run.
 - A landed artifact that no builder has taken yet, such as a release that waits for its
   packages, has no build record. `build list` and `build status` show it all the same,
-  and `override end` ends it. `again` places it anew.
+  and `override end` ends it. `again` places it anew. One whose builder was lost before
+  it created the build is ended by another builder, as a build is.
+- An `end` that is written is not refused because the hub goes away: it waits for the hub.
 - A build of a former start that cannot be settled does not stop the start. A checkout
   that cannot be freed is tried again every `waits.kept_retry`.
 

@@ -1,6 +1,8 @@
 //! hgl-ai#4310: the ways past work whose builder does not come back, or that none has.
 use super::{
     away::{again, answered, doc, holds, landing, live, stop},
+    faulty::{Fault, Faulty},
+    full_hub::with_time,
     *,
 };
 
@@ -213,4 +215,180 @@ async fn a_release_that_waits_for_its_packages_is_ended_and_asked_again() {
         (&json!("queued"), &json!(id))
     );
     stop(&peer).await;
+}
+
+/// hgl-ai#4518: a landed artifact that host-a had taken when it was lost for good, before
+/// or after it `created` the build, and the worker of host-b.
+async fn left_behind(
+    memory: &MemoryHub,
+    clock: &ScriptedClock,
+    created: bool,
+) -> (Site, Site, Worker, String) {
+    let a = Site::new(memory, LINUX).await;
+    let b = Site::new(memory, MAC).await;
+    let owner = placement::pair(&a, "x86_64").await;
+    let peer = live(&b).await;
+    a.control("draining").await;
+    b.control("draining").await;
+    let h = b.h.as_ref();
+    let (event, id, claim) = landing();
+    peer.handle(b.h.clone(), &event).await.unwrap();
+    if !created {
+        memory.cut(&key(&id), 0);
+    }
+    let handled = owner.handle(a.h.clone(), &event).await;
+    assert_eq!(handled.is_ok(), created);
+    stop(&owner).await;
+    assert_eq!(doc(h, &claim).await["submission"]["status"], "queued");
+    assert_eq!(h.doc_get(&key(&id)).await.unwrap().is_some(), created);
+    clock.advance(holds());
+    retire(h, LINUX).await;
+    (a, b, peer, id)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_ends_a_submission_that_its_builder_never_made_a_build() {
+    // The builder creates the build as the peer ends it.
+    for raced in [false, true] {
+        let (memory, clock) = fleet();
+        let (a, b, peer, id) = left_behind(&memory, &clock, false).await;
+        let h = b.h.as_ref();
+        let claim = doc(h, &landing::claim_doc(&id)).await;
+        let body = asked_body(&claim["asked"]).clone();
+        let packages = json!({"linux-x86_64":{"demo":"a".repeat(40)}});
+        // Whether a release waits for this artifact.
+        let release_waits = async || {
+            let rows = records(h).await.unwrap();
+            let waits = peer.awaiting_packages(h, &body, &packages, &rows);
+            waits.await.unwrap()
+        };
+        assert!(release_waits().await);
+        sign(a.h.as_ref(), LINUX).await;
+        let why = over(&peer, &b.h, "end", &id).await.unwrap_err().to_string();
+        assert!(why.contains("hgl-ai builder retire --host host-a"), "{why}");
+        assert!(h.doc_get(&key(&id)).await.unwrap().is_none());
+        clock.advance(holds());
+
+        let creating = memory.gate(&format!("create:{}", key(&id)));
+        let owner = async {
+            creating.reached().await;
+            if raced {
+                let row = claim["submission"].clone();
+                a.h.doc_create(&key(&id), row).await.unwrap();
+            }
+            creating.open();
+        };
+        let (done, ()) = tokio::join!(over(&peer, &b.h, "end", &id), owner);
+        let row = done.unwrap().after.unwrap();
+        assert_eq!(
+            (&row["host"], &row["status"], &row["not_run_cause"]),
+            (&json!(LINUX), &json!("not-run"), &json!("ended"))
+        );
+        assert_eq!(row["published"], true);
+        assert_eq!(not_run_events(&memory, &id).len(), 1);
+        assert!(!release_waits().await);
+        // The builder finds the end if it is back.
+        let back = placement::pair(&a, "x86_64").await;
+        back.reconcile_runs(a.h.clone()).await.unwrap();
+        assert!(back.active.lock().unwrap().is_empty());
+
+        let ask = again(&id);
+        let host = peer.route(h, &ask).await.unwrap();
+        assert_eq!(host.as_deref(), Some(MAC));
+        peer.request(b.h.clone(), &ask).await.unwrap();
+        let row = get(h, &next_id(&ask, "again")).await.unwrap().value;
+        assert_eq!(
+            (&row["host"], &row["status"], &row["retry_of"]),
+            (&json!(MAC), &json!("queued"), &json!(id))
+        );
+        assert!(release_waits().await);
+        stop(&peer).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_builder_that_comes_back_during_the_end_keeps_its_build() {
+    let (memory, clock) = fleet();
+    let (a, b, peer, id) = left_behind(&memory, &clock, true).await;
+    let writing = memory.gate(&format!("put:{}", key(&id)));
+    let back = async {
+        writing.reached().await;
+        sign(a.h.as_ref(), LINUX).await;
+        let mut d = get(a.h.as_ref(), &id).await.unwrap();
+        d.value["status"] = "running".into();
+        a.h.doc_update(&d.name, d.value, d.revision).await.unwrap();
+        writing.open();
+    };
+    let (ended, ()) = tokio::join!(over(&peer, &b.h, "end", &id), back);
+    let why = ended.unwrap_err().to_string();
+    assert!(
+        why.contains("the builder of host-a has this build"),
+        "{why}"
+    );
+    let row = get(b.h.as_ref(), &id).await.unwrap().value;
+    assert_eq!(row["status"], "running", "{row}");
+    assert!(not_run_events(&memory, &id).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_end_of_a_claim_is_refused_if_it_has_a_result_by_then() {
+    let (memory, _) = fleet();
+    let a = Site::new(&memory, LINUX).await;
+    let b = Site::new(&memory, MAC).await;
+    let owner = placement::pair(&a, "x86_64").await;
+    let peer = live(&b).await;
+    a.control("draining").await;
+    b.control("draining").await;
+    let (event, id, _) = landing();
+    peer.handle(b.h.clone(), &event).await.unwrap();
+    let looked = memory.gate(&format!("get:{}", key(&id)));
+    let build = async {
+        looked.reached().await;
+        owner.handle(a.h.clone(), &event).await.unwrap();
+        stop(&owner).await;
+        let mut d = get(a.h.as_ref(), &id).await.unwrap();
+        d.value["status"] = "pass".into();
+        a.h.doc_update(&d.name, d.value, d.revision).await.unwrap();
+        looked.open();
+    };
+    let (ended, ()) = tokio::join!(over(&peer, &b.h, "end", &id), build);
+    let why = ended.unwrap_err().to_string();
+    assert!(why.starts_with("already built"), "{why}");
+    let row = get(b.h.as_ref(), &id).await.unwrap().value;
+    assert_eq!(row["status"], "pass", "{row}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_end_that_is_written_is_not_answered_as_refused() {
+    let event = "evt.builder.not_run";
+    for (created, call, fault) in [
+        (true, "put", Fault::Lost),
+        (true, "publish", Fault::Away),
+        (false, "create", Fault::Lost),
+        (false, "publish", Fault::Away),
+    ] {
+        let (memory, clock) = fleet();
+        let (_a, b, peer, id) = left_behind(&memory, &clock, created).await;
+        let name = match call {
+            "publish" => event.to_owned(),
+            _ => key(&id),
+        };
+        let h = Faulty::at(&b.h, call, &name, fault, 1);
+        let done = with_time(&clock, over(&peer, &h, "end", &id)).await;
+        let row = done.unwrap().after.unwrap();
+        assert_eq!(row["not_run_cause"], "ended", "{call}: {row}");
+        assert_eq!(row["published"], true, "{call}: {row}");
+        assert_eq!(not_run_events(&memory, &id).len(), 1, "{call}");
+    }
+    // One that no builder has taken: its claim is written first.
+    let (memory, clock) = fleet();
+    let a = Site::new(&memory, LINUX).await;
+    let b = Site::new(&memory, MAC).await;
+    let peer = live(&b).await;
+    let id = waiting_release(&a, &b, &peer).await;
+    let h = Faulty::at(&b.h, "put", &landing::claim_doc(&id), Fault::Lost, 1);
+    let done = with_time(&clock, over(&peer, &h, "end", &id)).await;
+    let row = done.unwrap().after.unwrap();
+    assert_eq!(row["not_run_cause"], "ended", "{row}");
+    assert_eq!(not_run_events(&memory, &id).len(), 1);
 }

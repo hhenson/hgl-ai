@@ -4,7 +4,8 @@ use crate::{
     build::{Summary, check_build_id, new_build_id},
     lane::{Lane, Settings},
     service::{
-        Builder, CLAIMS, Worker, claim_doc, records, resources::IN_FORCE, saved_host, waits_doc,
+        Builder, CLAIMS, Worker, claim_doc, records, resources::IN_FORCE, saved_host, stand_in,
+        waits_doc,
     },
     waits::Live,
 };
@@ -374,19 +375,50 @@ fn untaken(id: &str, claim: &Value) -> Value {
     }
     row
 }
+/// Whether the result in `row` counts no more: its work, maybe another build's, is replaced.
+async fn is_replaced(h: &dyn Hub, row: &Value) -> Result<bool> {
+    if row["replaced"].is_object() {
+        return Ok(true);
+    }
+    let Some(work) = row["reused"]["from"].as_str() else {
+        return Ok(false);
+    };
+    let work = h.doc_get(&format!("doc.builder.build.{work}")).await?;
+    Ok(work.is_some_and(|d| d.value["replaced"].is_object()))
+}
 /// The command that gets past the state of the build `row`.
-fn way_out(row: &Value) -> Option<String> {
-    let id = row["id"].as_str()?;
+async fn way_out(h: &dyn Hub, row: &Value) -> Result<Option<String>> {
+    let (Some(id), Some(status)) = (row["id"].as_str(), row["status"].as_str()) else {
+        return Ok(None);
+    };
     let over = "hgl-ai build override";
-    Some(match row["status"].as_str()? {
-        "queued" | "running" => format!("{over} end {id} --reason TEXT"),
+    Ok(Some(match status {
+        "queued" | "running" => {
+            // A builder that gives no sign of life would not get the request.
+            let other = match row["host"].as_str() {
+                Some(host) => stand_in(h, host, h.clock().now()).await?,
+                None => None,
+            };
+            let on = other.map(|host| format!(" --host {host}"));
+            format!("{over} end {id}{} --reason TEXT", on.unwrap_or_default())
+        }
         // The same ask is at fault again.
-        "not-run" if row["not_run_cause"] == "invalid-request" => return None,
+        "not-run" if row["not_run_cause"] == "invalid-request" => return Ok(None),
         "not-run" => format!("hgl-ai build again {id}"),
-        _ if row["replaced"].is_object() => format!("hgl-ai build again {id}"),
-        "pass" | "fail" => format!("{over} fresh {id} --reason TEXT"),
-        _ => return None,
-    })
+        "pass" | "fail" => match is_replaced(h, row).await? {
+            true => format!("hgl-ai build again {id}"),
+            false => format!("{over} fresh {id} --reason TEXT"),
+        },
+        _ => return Ok(None),
+    }))
+}
+/// The host that the override `id` named when it was first asked, once a builder has taken
+/// it: the kit's claim has its envelope. The outer `None`: none has.
+async fn first_host(h: &dyn Hub, id: &str) -> Result<Option<Option<String>>> {
+    let claim = h
+        .doc_get(&format!("doc.builder.override-claim.{id}"))
+        .await?;
+    Ok(claim.map(|d| d.value["env"]["host"].as_str().map(str::to_owned)))
 }
 async fn override_host(h: &dyn Hub, body: &Value) -> Result<Option<String>> {
     let item = &body["item"];
@@ -397,16 +429,21 @@ async fn override_host(h: &dyn Hub, body: &Value) -> Result<Option<String>> {
             .context("expected place key")?
             .0
             .to_owned(),
-        // Any builder can settle a claim that none has taken.
-        Some("end")
-            if h.doc_get(&claim_doc(id))
-                .await?
-                .is_some_and(|d| d.value["submission"].is_null()) =>
-        {
-            return Ok(None);
-        }
         Some(way @ ("end" | "fresh" | "without")) => {
-            let host = saved_host(h, id, way != "end").await?;
+            let build = format!("doc.builder.build.{id}");
+            let host = if way == "end"
+                && h.doc_get(&build).await?.is_none()
+                && let Some(claim) = h.doc_get(&claim_doc(id)).await?
+            {
+                // Any builder can settle a claim that none has taken.
+                if claim.value["submission"].is_null() {
+                    return Ok(None);
+                }
+                let host = claim.value["host"].as_str();
+                host.context("missing claim host")?.to_owned()
+            } else {
+                saved_host(h, id, way != "end").await?
+            };
             // Another builder answers for one that does not come back.
             if is_retired(h, &host).await? {
                 return Ok(None);
@@ -524,7 +561,7 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                     untaken(id, &claim.value)
                 }
             };
-            if let Some(way) = way_out(&row) {
+            if let Some(way) = way_out(h, &row).await? {
                 row["way_out"] = way.into();
             }
             display(row)
@@ -576,12 +613,24 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                 1
             };
             let mut draft = Draft::new(format!("req.builder.{cmd}"), b).v(version);
-            if cmd == "override"
-                && let Some(host) = override_host(h, &draft.body).await?
-            {
-                draft = draft.host(host);
+            let mut to = asked.host;
+            if cmd == "override" && to.is_none() {
+                let first = match &asked.id {
+                    Some(id) => first_host(h, id).await?,
+                    None => None,
+                };
+                // Asked again, it goes where it went first, or it is another request.
+                to = match first {
+                    Some(host) => host,
+                    None => override_host(h, &draft.body).await?,
+                };
             }
-            if let Some(host) = asked.host {
+            // What asks for the same again while no builder has taken it.
+            let mut same = String::new();
+            if let Some(host) = to {
+                if draft.body["way"] == "end" {
+                    same = format!(" --host {host}");
+                }
                 draft = draft.host(host);
             }
             if let Some(id) = asked.id {
@@ -593,7 +642,7 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
             {
                 Answer::Reply(m) => Reply::of(&m.body).context("invalid reply")?.1,
                 Answer::NoAnswer { id } if cmd == "override" => bail!(
-                    "outcome unknown for {id}: ask again with --id {id}. If that builder will \
+                    "outcome unknown for {id}: ask again with --id {id}{same}. If that builder will \
                      not come back, run `hgl-ai builder retire --host HOST` on another \
                      builder's host, and ask anew"
                 ),
@@ -1001,5 +1050,92 @@ mod tests {
             .unwrap();
         assert_eq!(list.value[0]["id"], json!(id(9)));
         assert!(client(&op, "status", &[id(8)], None).await.is_err());
+        // The result of another build, which `fresh` has replaced since.
+        let copy = json!({"id":id(7),"host":"host-a","status":"pass","reused":{"from":id(4)}});
+        let name = format!("doc.builder.build.{}", id(7));
+        builder.doc_create(&name, copy).await.unwrap();
+        let shown = client(&op, "status", &[id(7)], None).await.unwrap().value;
+        assert_eq!(
+            shown["way_out"],
+            format!("hgl-ai build again {}", id(7)).as_str()
+        );
+    }
+
+    /// hgl-ai#4518
+    #[tokio::test]
+    async fn status_names_a_builder_that_can_act_for_one_that_is_away() {
+        let (hub, clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        hub.rights(&crate::rights(true));
+        let builder = hub.connect("builder.host-b");
+        let op = hub.connect("operator");
+        let id = "20261218-160000-7a6b5c";
+        let row = json!({"id":id,"host":"host-a","status":"running"});
+        let name = format!("doc.builder.build.{id}");
+        builder.doc_create(&name, row).await.unwrap();
+        let sign = async |host: &str| {
+            let sign = json!({"host":host,"owner":0,"holds_secs":60,"runs":true});
+            let name = format!("doc.builder.sign.{host}");
+            crate::service::replace(&builder, &name, sign)
+                .await
+                .unwrap();
+        };
+        for (up, on) in [
+            (vec!["host-a", "host-b"], ""),
+            (vec!["host-b"], " --host host-b"),
+            (vec![], ""),
+        ] {
+            clock.advance(chrono::Duration::seconds(60));
+            for host in up {
+                sign(host).await;
+            }
+            let shown = client(&op, "status", &[id.into()], None).await.unwrap();
+            let want = format!("hgl-ai build override end {id}{on} --reason TEXT");
+            assert_eq!(shown.value["way_out"], want.as_str());
+        }
+    }
+
+    /// hgl-ai#4518: what the hub has of the item changes between the two requests.
+    #[tokio::test(start_paused = true)]
+    async fn an_override_that_is_asked_again_goes_where_it_went_first() {
+        use futures::FutureExt;
+        let id = "20261218-160000-7a6b5c";
+        for (taken, host, first) in [
+            (false, None, None),
+            (true, None, Some("host-a")),
+            (true, Some("host-b"), Some("host-b")),
+        ] {
+            let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+            hub.rights(&crate::rights(true));
+            hub.only("req.builder.override", &["operator"]);
+            let builder = hub.connect("builder.host-b");
+            let op = hub.connect("operator");
+            let mut claim = json!({"host":"host-a","landing":7});
+            if taken {
+                // Its builder was lost before it created the build.
+                claim["submission"] = json!({"status":"queued"});
+            }
+            let name = claim_doc(id);
+            builder.doc_create(&name, claim).await.unwrap();
+            let ask = async |host: Option<&str>| {
+                let mut args = vec!["end", id, "--reason", "stuck", "--id", "o-1"];
+                args.extend(host.into_iter().flat_map(|host| ["--host", host]));
+                let args: Vec<_> = args.into_iter().map(String::from).collect();
+                // It waits for the answer: the hub took it as the same request.
+                let asked = client(&op, "override", &args, None).now_or_never();
+                assert!(asked.is_none());
+                hub.stored().last().unwrap().decode().unwrap()
+            };
+            let request = ask(host).await;
+            assert_eq!(request.env.host.as_deref(), first);
+            // As the kit does when a builder takes the request.
+            let kept = json!({"env":request.env.fixed(),"body":request.body});
+            let name = "doc.builder.override-claim.o-1";
+            builder.doc_create(name, kept).await.unwrap();
+            let row = json!({"id":id,"host":"host-c","status":"queued"});
+            let name = format!("doc.builder.build.{id}");
+            builder.doc_create(&name, row).await.unwrap();
+            assert_eq!(ask(None).await.env.host.as_deref(), first);
+            assert_eq!(hub.stored().len(), 1);
+        }
     }
 }

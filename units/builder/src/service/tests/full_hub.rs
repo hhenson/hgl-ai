@@ -1,5 +1,8 @@
 //! A hub with no room (hgl-ai#3940): what frees it, and what goes on once it has some.
-use super::*;
+use super::{
+    faulty::{Fault, Faulty},
+    *,
+};
 use hgl_ai_kit::{Answer, State, clock::ScriptedClock};
 use std::collections::BTreeMap;
 
@@ -135,6 +138,67 @@ async fn a_result_that_waits_for_the_hub_is_left_to_a_successor() {
     assert_eq!(error.to_string(), "successor took over");
     let row = get(h.as_ref(), FIRST).await.unwrap().value;
     assert_eq!(row["status"], "running");
+}
+
+/// hgl-ai#4518: a dispatch that came while the end had the build's place did nothing.
+#[tokio::test(start_paused = true)]
+async fn a_queued_build_is_ended_once_the_hub_says_who_owns_the_lane() {
+    let (_memory, clock, h) = site();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    let owner = "doc.builder.owner.host-a";
+    let taken = h.doc_create(owner, json!({})).await.unwrap();
+    worker
+        .generation
+        .store(taken.0, std::sync::atomic::Ordering::SeqCst);
+    h.doc_create(&key(FIRST), record(FIRST, "queued"))
+        .await
+        .unwrap();
+    let away = Faulty::at(&h, "get", owner, Fault::Away, 1);
+    let ended = with_time(&clock, worker.end(away.as_ref(), FIRST)).await;
+    let ended = ended.unwrap().value;
+    assert_eq!(ended["not_run_cause"], "ended", "{ended}");
+    assert!(worker.active.lock().unwrap().is_empty());
+}
+
+/// hgl-ai#4518: neither the last progress nor the read after it reaches the hub.
+#[tokio::test(start_paused = true)]
+async fn a_finished_build_waits_for_its_record_and_leaves_a_successors() {
+    for successor in [false, true] {
+        let (memory, clock, h) = site();
+        let root = tempfile::tempdir().unwrap();
+        let worker = worker(root.path()).await;
+        h.doc_create(&key(FIRST), record(FIRST, "running"))
+            .await
+            .unwrap();
+        let mut d = get(h.as_ref(), FIRST).await.unwrap();
+        let mut row = Row::of(&mut d);
+        memory.cut(&key(FIRST), 0);
+        let last = |r: &mut Value| r["total_steps"] = 2.into();
+        assert!(!worker.state(h.as_ref(), &mut row, last).await);
+        if successor {
+            let mut now = get(h.as_ref(), FIRST).await.unwrap();
+            now.value["owner"] = 9.into();
+            h.doc_update(&now.name, now.value, now.revision)
+                .await
+                .unwrap();
+            worker
+                .generation
+                .store(8, std::sync::atomic::Ordering::SeqCst);
+        }
+        let away = Faulty::at(&h, "get", &key(FIRST), Fault::Away, 2);
+        let settled = worker.settle_done(away.as_ref(), FIRST, &mut row);
+        let settled = with_time(&clock, settled).await;
+        if successor {
+            assert_eq!(settled.unwrap_err().to_string(), "successor took over");
+            continue;
+        }
+        settled.unwrap();
+        d.value["status"] = "pass".into();
+        worker.conclude(h.as_ref(), d, None).await.unwrap();
+        let row = get(h.as_ref(), FIRST).await.unwrap().value;
+        assert_eq!(row["status"], "pass", "{row}");
+    }
 }
 
 /// On a real JetStream server: the stream holds one piece however many are read, and a
