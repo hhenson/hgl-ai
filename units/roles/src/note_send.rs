@@ -333,12 +333,20 @@ pub fn ready_build(job: &Job, head: &str, build: Value) -> Value {
     json!({"kind":"req.builder.run","about":about,"body":body})
 }
 
+/// Why a Ready goes out.
+pub enum Cause<'a> {
+    /// The note of the tester's matched release pass.
+    Pass(&'a Value),
+    /// The request of an override, which set the pass aside, and the task's pull request.
+    Override(&'a str, Option<u64>),
+}
+
 /// `branch` is the remote branch that has `head`. A first Ready has no pull request. The
 /// author's words, from the ask at this head, go to the reviewer with it (hgl-ai#3108).
 /// The headline comes first in them, and in a field of its own for the owner's page.
 pub fn stamp_ready(
     job: &Job,
-    note: &Value,
+    cause: &Cause<'_>,
     branch: &str,
     head: &str,
     said: Option<&str>,
@@ -346,7 +354,18 @@ pub fn stamp_ready(
 ) -> Value {
     let mut about = job.task();
     about["head"] = json!(head);
-    if let Some(pr) = note["env"]["about"]["pr"].as_u64().filter(|n| *n > 0) {
+    let (pr, tests) = match cause {
+        Cause::Pass(note) => {
+            let build = note["body"]["build"].as_str().unwrap();
+            let pr = note["env"]["about"]["pr"].as_u64().filter(|n| *n > 0);
+            (pr, format!("Release tests passed on build {build}."))
+        }
+        Cause::Override(request, pr) => {
+            let text = "The operator set the release tests aside with override";
+            (*pr, format!("{text} {request}: no pass is stated."))
+        }
+    };
+    if let Some(pr) = pr {
         about["pr"] = json!(pr);
     }
     let b = &job.binding;
@@ -356,18 +375,20 @@ pub fn stamp_ready(
     };
     let first = headline.map(|h| format!("{h}\n\n")).unwrap_or_default();
     let text = format!(
-        "[{}] {ready} {}#{} at {head}\n\n{first}Family {}, model {}. Release tests passed on build {}.\n\n{}",
+        "[{}] {ready} {}#{} at {head}\n\n{first}Family {}, model {}. {tests}\n\n{}",
         b.runtime,
         job.repo(),
         number,
         b.family,
         b.model,
-        note["body"]["build"].as_str().unwrap(),
         said.unwrap_or("The author's text for this head is not at hand.")
     );
     let mut body = json!({"text":text,"branch":branch});
     if let Some(headline) = headline {
         body["headline"] = json!(headline);
+    }
+    if let Cause::Override(request, _) = cause {
+        body["override"] = json!(request);
     }
     json!({"kind":"evt.roles.ready","about":about,"body":body})
 }

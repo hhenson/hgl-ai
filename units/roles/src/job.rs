@@ -39,6 +39,16 @@ pub struct Owed {
     pub committed: Option<String>,
 }
 
+/// The operator's way past a release test or a check that is itself at fault.
+#[derive(Deserialize)]
+pub struct Override {
+    pub request: String,
+    way: String,
+    repo: String,
+    issue: u64,
+    pub head: String,
+}
+
 #[derive(Deserialize)]
 pub struct Job {
     pub turn_id: String,
@@ -54,6 +64,9 @@ pub struct Job {
     pub create: Option<Value>,
     pub notes: Option<Vec<Item>>,
     pub owed: Option<Owed>,
+    /// The turn makes the Ready at its head, and nothing else (hgl-ai#4378).
+    #[serde(rename = "override")]
+    pub ready: Option<Override>,
     pub thread: Option<Value>,
     pub history: Option<Vec<Value>>,
     pub handoff: Option<Value>,
@@ -162,12 +175,23 @@ impl Job {
             "invalid turn id or binding"
         );
         ensure!(
-            v["probe"].is_null()
-                && v["override"].is_null()
-                && (signoff || v["topic"].is_null())
-                && v["set_trees"].is_null(),
+            v["probe"].is_null() && (signoff || v["topic"].is_null()) && v["set_trees"].is_null(),
             "expected a task turn"
         );
+        if let Some(o) = &j.ready {
+            ensure!(
+                j.role == "implementor" && j.notes.is_none() && j.owed.is_none(),
+                "an override is an implementor's turn of its own"
+            );
+            ensure!(
+                id(&o.request)
+                    && o.way == "ready"
+                    && o.repo == j.repo()
+                    && o.issue == j.issue()
+                    && crate::check_head(&o.head).is_ok(),
+                "expected a `ready` override of this task"
+            );
+        }
         if let Some(owed) = &j.owed {
             ensure!(
                 id(&owed.turn)
@@ -274,7 +298,10 @@ impl Job {
                 "new session needs the task thread"
             );
         } else {
-            ensure!(j.owed.is_some(), "no note or owed round end");
+            ensure!(
+                j.owed.is_some() || j.ready.is_some(),
+                "no note, owed round end or override"
+            );
         }
         Ok(j)
     }
@@ -504,6 +531,39 @@ mod tests {
         resume["binding"]["session"] = "continued".into();
         assert!(Job::parse(&resume).is_ok());
         assert!(Job::parse(&example("round-end-alone")).is_ok());
+    }
+
+    #[test]
+    fn an_override_is_of_the_implementors_own_task_and_comes_alone() {
+        let v = example("ready-override");
+        assert!(Job::parse(&v).unwrap().ready.is_some());
+        for (key, value) in [
+            ("request", json!("two words")),
+            ("way", json!("drop")),
+            ("repo", json!("other")),
+            ("issue", json!(25)),
+            ("head", json!("fa52335")),
+            ("head", Value::Null),
+        ] {
+            let mut bad = v.clone();
+            bad["override"][key] = value.clone();
+            assert!(Job::parse(&bad).is_err(), "{key} {value}");
+        }
+        for (key, value) in [
+            ("owed", json!({"turn":"evt-1"})),
+            ("notes", example("assign")["notes"].clone()),
+            ("probe", json!({})),
+        ] {
+            let mut bad = v.clone();
+            bad[key] = value;
+            assert!(Job::parse(&bad).is_err(), "{key}");
+        }
+        let mut pins = example("pin-worker");
+        pins.as_object_mut().unwrap().remove("notes");
+        pins["override"] = v["override"].clone();
+        pins["override"]["repo"] = pins["seat"]["repo"].clone();
+        pins["override"]["issue"] = pins["seat"]["issue"].clone();
+        assert!(Job::parse(&pins).is_err());
     }
 
     #[test]

@@ -247,7 +247,14 @@ mod tests {
             "Start with 3 to 6 issues",
             "bundle_least is 3, bundle_most is 6",
         ];
-        told(set, figures);
+        let text = told(set, figures);
+        // Items 7 and 9 of the rule (hgl-ai#4523).
+        for part in [
+            "neither bundled nor given out alone: it waits",
+            "A work place for the compiler takes one bundle",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
         let kept = told("bundle_most = 0", figures);
         assert!(kept.contains("the last good value; the host file is refused: bundle_most"));
     }

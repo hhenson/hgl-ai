@@ -653,7 +653,7 @@ enum DisputeOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{job::example, prompt};
+    use crate::{job::example, limits::Limits, prompt};
 
     fn request() -> Value {
         let mut j = example("assign");
@@ -823,7 +823,13 @@ mod tests {
         v.as_object_mut().unwrap().remove("thread");
         let j = Job::parse(&v).unwrap();
         assert_eq!(j.resume(), v["topic"]["session"].as_str());
-        let prompt = prompt::signoff(&j, j.review.as_ref().unwrap(), &scope(), None);
+        let prompt = prompt::signoff(
+            &j,
+            j.review.as_ref().unwrap(),
+            &scope(),
+            &Limits::default(),
+            false,
+        );
         assert!(!prompt.contains("Task thread") && prompt.contains("covers its own head only"));
         assert!(!prompt.contains("hgl-ai status"));
         v["binding"]["session"] = json!("another-session");
@@ -911,7 +917,12 @@ mod tests {
         j["notes"][0]["note"]["body"]["review"] = json!({"round":2, "earlier":"d".repeat(40),
             "findings":[{"seq":41,"reviewer":j["seat"],"link":link,"text":text}]});
         let job = Job::parse(&j).unwrap();
-        let prompt = prompt::review(&job, job.review.as_ref().unwrap(), &scope());
+        let prompt = prompt::review(
+            &job,
+            job.review.as_ref().unwrap(),
+            &scope(),
+            &Limits::default(),
+        );
         assert!(prompt.contains(&link) && prompt.contains(&text));
         for (field, value) in [("link", link), ("text", text)] {
             let mut bad = j.clone();
@@ -925,7 +936,12 @@ mod tests {
         let mut j = request();
         let render = |j: &Value, scope: &Scope| {
             let job = Job::parse(j).unwrap();
-            prompt::review(&job, job.review.as_ref().unwrap(), scope)
+            prompt::review(
+                &job,
+                job.review.as_ref().unwrap(),
+                scope,
+                &Limits::default(),
+            )
         };
         let mut scope = scope();
         let first = render(&j, &scope);
@@ -1002,7 +1018,12 @@ mod tests {
         j["notes"][0]["note"]["body"]["review"] = json!({"round":3,"earlier":"d".repeat(40)});
         let said = |j: &Value| {
             let job = Job::parse(j).unwrap();
-            let prompt = prompt::review(&job, job.review.as_ref().unwrap(), &scope());
+            let prompt = prompt::review(
+                &job,
+                job.review.as_ref().unwrap(),
+                &scope(),
+                &Limits::default(),
+            );
             let ids = (1..=5).filter(|n| prompt.contains(&format!("say {n}\"")));
             (ids.collect::<Vec<_>>(), prompt)
         };
