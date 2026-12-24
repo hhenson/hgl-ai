@@ -4,16 +4,21 @@
 #   bash release-run.sh REPO=VERSION@SHA [REPO=VERSION@SHA ...]        say what it would do
 #   bash release-run.sh --go REPO=VERSION@SHA [REPO=VERSION@SHA ...]   do it, in this order
 #
-# The owner runs it with their own GitHub sign-in (gh). SHA is the cut on the forge's main.
-# It asks nothing: a check decides. Where it stops, it says in one line what is wrong and the
-# command to go on with. That command is the same one again: what is done and right is left
-# alone. Put the plugin last: github-sync.sh brings each repository's main to GitHub, and
-# release-forge.sh then refuses a cut that is behind it.
+# The owner runs it with their own GitHub sign-in (gh). SHA is the cut, a commit of the forge's
+# main, in full: the command is the owner's yes to that version at that commit and to no other.
+# Nothing after it asks a question: a check decides. Where it stops, it says in one line what is
+# wrong and the command to go on with. That command is the same one again: what is done and right
+# is left alone.
+#
+# The tag goes on the cut itself, on GitHub and on the forge. A later sync moves GitHub's main
+# past the cut and keeps it in the history, so it does not stand in the way of a release. A tag
+# at any other commit stops the run, also one whose files are the same.
 #
 # The steps of each repository, the waits and the limits are in release-run.conf beside this
-# file. The work is done by release-forge.sh, forge-tag-sync.sh, github-sync.sh and
-# release-plugin.sh, which it calls. forge-tag-sync.sh and github-sync.sh exit 0 even when they
-# failed, so it reads GitHub and the forge after each and trusts no exit status alone.
+# file. It calls the operator's scripts for their parts: the checks of a cut (the dry run of
+# release-forge.sh, whose --go would tag the sync commit), github-sync.sh, release-plugin.sh and
+# forge-tag-sync.sh. The two syncs exit 0 even when they failed, so it reads GitHub and the forge
+# after each and trusts no exit status alone.
 #
 # Without --go nothing changes on GitHub or the forge, and nothing is logged. The scripts'
 # own dry runs then refresh their local copies of the repositories.
@@ -48,7 +53,7 @@ stop() {
 
 declare -A S=() WARNED=()
 
-known_steps=' forge-release plugin-release tag-back workflow files tap '
+known_steps=' forge-release plugin-release workflow files tap tap-back tag-back '
 good() { # good KEY VALUE: the value is one that KEY may have
   local step
   case ${1##*.} in
@@ -111,27 +116,19 @@ github() {
   return 2
 }
 
-# read_tag: TAG is what the tag points to and COMMIT its commit, checked against the cut.
-TAG='' COMMIT=''
+# read_tag: the tag is at the cut.
 read_tag() {
-  local tree cut cut_tree
-  TAG='' COMMIT=''
+  local tag
   github "repos/$OWNER/$R/git/matching-refs/tags/$V" || return 2
-  TAG=$(jq -r --arg r "refs/tags/$V" '.[] | select(.ref == $r) | .object.sha' <<< "$JSON") || return 2
-  [[ -n $TAG ]] || { WHY="GitHub has no tag $V"; return 1; }
-  github "repos/$OWNER/$R/commits/refs/tags/$V" || return 2
-  read -r COMMIT tree < <(jq -r '.sha + " " + .commit.tree.sha' <<< "$JSON")
-  github "repos/$OWNER/$R/commits/$SHA"
-  case $? in
-    1) WHY="the tag $V is at ${COMMIT:0:12} on GitHub, which does not hold the cut $SHA"; return 3 ;;
-    2) return 2 ;;
-  esac
-  read -r cut cut_tree < <(jq -r '.sha + " " + .commit.tree.sha' <<< "$JSON")
-  if [[ $cut != "$SHA"* || ! $tree =~ ^[0-9a-f]{40}$ || $tree != "$cut_tree" ]]; then
-    WHY="the tag $V is at ${COMMIT:0:12} on GitHub, whose tree is not that of the cut $SHA"
-    return 3
-  fi
-  WHY="the tag $V is at ${COMMIT:0:12} with the tree of the cut ${cut:0:12}"
+  tag=$(jq -r --arg r "refs/tags/$V" '.[] | select(.ref == $r) | .object.sha' <<< "$JSON")
+  [[ -n $tag ]] || { WHY="GitHub has no tag $V"; return 1; }
+  [[ $tag == "$SHA" ]] || { WHY="the tag $V is at ${tag:0:12} on GitHub, not at the cut ${SHA:0:12}"; return 3; }
+  WHY="the tag $V is at the cut ${SHA:0:12}"
+}
+# on_github: the cut is in the history of GitHub's main.
+on_github() {
+  github "repos/$OWNER/$R/compare/$SHA...main?per_page=1" || return
+  [[ $(jq -r .status <<< "$JSON") =~ ^(ahead|identical)$ ]] || { WHY="GitHub's main does not hold the cut ${SHA:0:12}"; return 1; }
 }
 
 # read_release: the published release into RELEASE.
@@ -171,28 +168,57 @@ said() {
 
 # --- The steps -----------------------------------------------------------------------------
 
+# bring_mains: GitHub's mains up to the forge's. The caller checks what it needs of it.
+SYNCED=''
+bring_mains() {
+  helper github-sync.sh --go
+  SYNCED=$(grep "^$R: " "$work/helper" | tail -1)
+  SYNCED=${SYNCED:-it said nothing of $R}
+}
+
 check_forge_release() {
   read_tag
   local rc=$?
-  [[ $rc != 1 ]] || WHY="bring GitHub's main up to $SHA and tag it $V (release-forge.sh)"
+  [[ $rc != 1 ]] || WHY="tag the cut $SHA as $V on GitHub"
   return $rc
 }
-dry_forge_release() { helper release-forge.sh "$R" "$V" --dry-run "$SHA" || stop "$(said release-forge.sh)"; }
-act_forge_release() { helper release-forge.sh "$R" "$V" --go "$SHA" || stop "$(said release-forge.sh)"; }
+# 0: the cut may be tagged and is on GitHub. 1: it may be, once GitHub has it.
+cut_checks() {
+  local rc said_last checked=0
+  helper release-forge.sh "$R" "$V" --dry-run "$SHA" && checked=1
+  said_last=$(grep '^STOP: ' "$work/helper" | tail -1)
+  on_github
+  rc=$?
+  [[ $rc != 2 ]] || stop "$WHY"
+  if [[ $checked == 0 ]]; then
+    # Its last check, after those of the cut and the version, refuses a GitHub main that holds
+    # more than the cut. With the cut in that main, this is no reason against a tag on it.
+    [[ $rc == 0 && $said_last =~ ^STOP:\ (GitHub\'s\ main\ holds|[0-9a-f]+\'s\ forge\ parent|[0-9a-f]+\ changes\ files)\  ]] ||
+      stop "$(said release-forge.sh)"
+    say "  GitHub's main is past the cut and holds it: the tag goes on the cut"
+  fi
+  return $rc
+}
+dry_forge_release() { cut_checks || say "  before it: bring GitHub's mains up to the forge's (github-sync.sh --go)"; }
+act_forge_release() {
+  if ! cut_checks; then
+    bring_mains
+    on_github || stop "github-sync.sh ran, and $WHY: $SYNCED"
+    finish github-sync "GitHub's main of $R holds the cut"
+  fi
+  gh api -X POST "repos/$OWNER/$R/git/refs" -f ref="refs/tags/$V" -f sha="$SHA" > /dev/null 2> "$work/err" ||
+    stop "the tag $V was not made: $(one_line < "$work/err")"
+}
 
 check_plugin_release() {
   read_tag
   local rc=$?
-  if [[ $rc == 0 && $COMMIT != "$SHA"* ]]; then
-    WHY="the tag $V is at ${COMMIT:0:12} on GitHub, not at the release commit $SHA"
-    return 3
-  fi
   if [[ $rc == 0 ]]; then
     read_release
     rc=$?
-    [[ $rc != 0 ]] || WHY="the release $V is published from ${COMMIT:0:12}"
+    [[ $rc != 0 ]] || WHY="the release $V is published from the cut ${SHA:0:12}"
   fi
-  [[ $rc != 1 ]] || WHY="tag $SHA as $V, run the Marketplace dry run and publish the release (release-plugin.sh)"
+  [[ $rc != 1 ]] || WHY="tag the cut $SHA as $V, run the Marketplace dry run and publish the release (release-plugin.sh)"
   return $rc
 }
 # The plugin's own dry run holds every check. 1: it asks for github-sync.sh and nothing else.
@@ -204,10 +230,8 @@ plugin_checks() {
 dry_plugin_release() { plugin_checks || say "  before it: bring GitHub's mains up to the forge's (github-sync.sh --go)"; }
 act_plugin_release() {
   if ! plugin_checks; then
-    helper github-sync.sh --go
-    local line
-    line=$(grep "^$R: " "$work/helper" | tail -1)
-    plugin_checks || stop "github-sync.sh ran, and release-plugin.sh still asks for it: ${line:-it said nothing of $R}"
+    bring_mains
+    plugin_checks || stop "github-sync.sh ran, and release-plugin.sh still asks for it: $SYNCED"
     finish github-sync "GitHub's main of $R holds the forge's main"
   fi
   helper release-plugin.sh "$V" --go "$SHA" || stop "$(said release-plugin.sh)"
@@ -230,8 +254,8 @@ check_tag_back() {
     { WHY="the forge could not be read: $(one_line < "$work/err")"; return 2; }
   there=$(awk -v r="refs/tags/$V" '$2 == r { print $1 }' <<< "$refs")
   [[ -n $there ]] || { WHY="copy the tag $V to the forge (forge-tag-sync.sh)"; return 1; }
-  [[ $there == "$TAG" ]] || { WHY="the forge has the tag $V at ${there:0:12}, GitHub at ${TAG:0:12}"; return 3; }
-  WHY="the forge has the tag $V at ${TAG:0:12}"
+  [[ $there == "$SHA" ]] || { WHY="the forge has the tag $V at ${there:0:12}, not at the cut ${SHA:0:12}"; return 3; }
+  WHY="the forge has the tag $V at the cut ${SHA:0:12}"
 }
 act_tag_back() {
   local line
@@ -250,7 +274,7 @@ check_workflow() {
   runs=$(gh run list -R "$OWNER/$R" --workflow "$file" --event "$event" --branch "$V" --limit 50 \
     --json databaseId,headBranch,headSha,status,conclusion 2> "$work/err") ||
     { WHY="the runs of $file could not be read: $(one_line < "$work/err")"; return 2; }
-  read -r id status conclusion < <(jq -r --arg v "$V" --arg c "$COMMIT" \
+  read -r id status conclusion < <(jq -r --arg v "$V" --arg c "$SHA" \
     '[.[] | select(.headBranch == $v and .headSha == $c)] | max_by(.databaseId) // empty
       | "\(.databaseId) \(.status) \(.conclusion)"' <<< "$runs")
   if [[ -z ${id:-} ]]; then
@@ -379,6 +403,33 @@ act_tap() {
     stop "pull request #$PR of $TAP was not merged: $(one_line < "$work/err")"
 }
 
+# The tap changes on GitHub first, so it goes from there to the forge: a fast-forward or nothing.
+check_tap_back() {
+  local url tap=$work/tap.git ours theirs
+  TAP=$(setting tap_repo)
+  github "repos/$OWNER/$TAP" || return 2
+  url=$(jq -r .clone_url <<< "$JSON")
+  [[ -d $tap ]] || git init -q --bare "$tap"
+  GIT_CONFIG_GLOBAL=/dev/null git -C "$tap" -c credential.helper= -c credential.helper='!gh auth git-credential' \
+    fetch -q "$url" +refs/heads/main:refs/github/main 2> "$work/err" ||
+    { WHY="$TAP could not be read from GitHub: $(one_line < "$work/err")"; return 2; }
+  forge_git -C "$tap" fetch -q "$(setting forge_url)/$TAP.git" +refs/heads/main:refs/forge/main 2> "$work/err" ||
+    { WHY="$TAP could not be read from the forge: $(one_line < "$work/err")"; return 2; }
+  ours=$(git -C "$tap" rev-parse --short=12 refs/forge/main) theirs=$(git -C "$tap" rev-parse --short=12 refs/github/main)
+  if git -C "$tap" merge-base --is-ancestor refs/github/main refs/forge/main; then
+    WHY="the forge's $TAP holds GitHub's main $theirs"
+    return 0
+  fi
+  WHY="bring the forge's $TAP from $ours to GitHub's main $theirs, a fast-forward"
+  git -C "$tap" merge-base --is-ancestor refs/forge/main refs/github/main && return 1
+  WHY="the forge's $TAP at $ours holds commits that GitHub's main $theirs lacks, so no fast-forward is possible"
+  return 3
+}
+act_tap_back() {
+  forge_git -C "$work/tap.git" push -q "$(setting forge_url)/$TAP.git" refs/github/main:refs/heads/main 2> "$work/err" ||
+    stop "the forge did not take $TAP: $(one_line < "$work/err")"
+}
+
 # --- The run ---------------------------------------------------------------------------------
 
 now() { date +%s; }
@@ -454,7 +505,7 @@ AGAIN="bash $(printf '%q' "$self")$([[ $GO == 0 ]] || printf ' --go')$(printf ' 
 # Everything that can be refused is refused before the first change.
 load_settings
 for entry in "${entries[@]}"; do
-  [[ $entry =~ ^[A-Za-z0-9._-]+=[0-9]+\.[0-9]+\.[0-9]+@[0-9a-f]{7,40}$ ]] || usage "'$entry' is not REPO=VERSION@SHA"
+  [[ $entry =~ ^[A-Za-z0-9._-]+=[0-9]+\.[0-9]+\.[0-9]+@[0-9a-f]{40}$ ]] || usage "'$entry' is not REPO=VERSION@SHA with the whole commit ID"
   [[ -n ${S[${entry%%=*}.steps]:-} ]] || usage "release-run.conf has no steps for ${entry%%=*}"
 done
 for tool in gh git jq curl flock; do
@@ -467,13 +518,13 @@ for entry in "${entries[@]}"; do
   R=${entry%%=*} needs=()
   for step in $(setting steps); do
     case $step in
-      forge-release) needs+=(release-forge.sh) ;;
+      forge-release) needs+=(release-forge.sh github-sync.sh) ;;
       plugin-release) needs+=(github-sync.sh release-plugin.sh) ;;
-      tag-back)
-        needs+=(forge-tag-sync.sh)
-        [[ -n $(setting forge_url) ]] || stop 'forge_url is not set: put it in release-run.local.conf' ;;
+      tag-back | tap-back)
+        [[ $step == tap-back ]] || needs+=(forge-tag-sync.sh)
+        [[ -n $(setting forge_url) ]] || stop 'forge_url is not set: put it in release-run.local.conf' ;;&
       files) [[ -n $(setting files)$(setting index_projects) ]] || stop 'neither files nor index_projects is set' ;;
-      tap) [[ -n $(setting tap_repo) && -n $(setting tap_branch) && -n $(setting tap_formulas) ]] ||
+      tap | tap-back) [[ -n $(setting tap_repo) && -n $(setting tap_branch) && -n $(setting tap_formulas) ]] ||
         stop 'tap_repo, tap_branch and tap_formulas are not all set' ;;
     esac
   done
