@@ -488,9 +488,25 @@ impl Handler {
                 body["binding"] = self.cfg.binding["number"].clone();
             }
         }
+        // The Ready of an override is the one that was asked for, and goes out once,
+        // whichever of its turns sends it.
+        let mut made = None;
+        if kind == ways::MADE {
+            let seat = self.bus.record(&self.doc).await?.value.clone();
+            made = ways::Made::fit(&seat, &mut about, &body)?;
+        }
+        if let Some(made) = &made {
+            if made.sent(&self.bus).await? {
+                return Ok(json!({"id":made.id}));
+            }
+            made.stands(&self.bus).await?;
+        }
         let stable = stable.filter(|_| kind.starts_with("note."));
         let once = stable.is_some();
-        let id = stable.unwrap_or_else(new_id);
+        let id = match &made {
+            Some(made) => made.id.clone(),
+            None => stable.unwrap_or_else(new_id),
+        };
         let ask = match kind {
             "req.builder.run" | "req.tester.run" => {
                 ensure!(
@@ -611,8 +627,13 @@ impl Handler {
         }
         let draft = match &seat {
             // The reviewer that a sign-off names has to be its envelope's seat.
+            // The login stays the turn's own: by it a reader refuses the answer
+            // of an account that the seat has left.
             kit::hub::Seat::Topic { name, .. } if kind == "evt.roles.signoff" => {
-                draft.from_seat(name, &self.cfg.role)
+                let login = self.login().context("a sign-off without a login")?;
+                draft
+                    .from_seat(name, &self.cfg.role)
+                    .binding(login.account, login.model)
             }
             _ => self.stamp(draft)?,
         };
@@ -628,6 +649,10 @@ impl Handler {
                 return Ok(json!({"id":id}));
             }
             self.publish(draft, to).await?;
+            if let Some(made) = &made {
+                // The hub stores nothing under an id that another message took meanwhile.
+                ensure!(made.sent(&self.bus).await?, "the Ready is not on the hub");
+            }
             Ok(json!({"id":id}))
         }
     }
@@ -1366,6 +1391,8 @@ mod relay_tests {
         let (mut p, mut handler) = bound_relay().await;
         handler.cfg.name = "topic.architect.demo.12".into();
         handler.cfg.role = "architect".into();
+        // The turn's own login, which the seat's row may have left since.
+        handler.cfg.binding["account"] = json!("login-a");
         let key = seat::document(&handler.cfg.name);
         let value = json!({"seat":handler.cfg.seat(),"repo":"demo","issue":12,
             "bindings":[{"number":1,"host":kit::testing::player::PLAYED_HOST}],
@@ -1392,6 +1419,10 @@ mod relay_tests {
             let refused = handler.send(&other).await.unwrap_err();
             assert_eq!(refused.to_string(), "another task", "{path}");
         }
+        let login = handler.cfg.binding["account"].take();
+        let refused = handler.send(&message).await.unwrap_err();
+        assert_eq!(refused.to_string(), "a sign-off without a login");
+        handler.cfg.binding["account"] = login;
         assert!(p.hub.stored().is_empty());
         let sent = handler.send(&message).await.unwrap();
         let id = sent["id"].as_str().unwrap();
@@ -1402,6 +1433,8 @@ mod relay_tests {
         assert_eq!(event.env.from_seat(), Some(control.clone()));
         assert_eq!(event.body["reviewer"], json!(control));
         assert_eq!(event.env.role.as_deref(), Some("architect"));
+        assert_eq!(event.env.account.as_deref(), Some("login-a"));
+        assert_eq!(event.env.model.as_deref(), Some("model-a"));
         assert_eq!(event.body["model"], handler.cfg.binding["model"]);
         let errors = p.contracts.check("evt.roles.signoff.v2", &event.to_json());
         assert!(errors.is_empty(), "{errors:?}");

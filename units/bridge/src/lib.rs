@@ -11,7 +11,9 @@ mod command;
 mod completion;
 mod dispatch;
 mod dispatch_hold;
+mod ending;
 mod events;
+mod feed;
 mod held;
 mod host;
 mod load;
@@ -29,6 +31,7 @@ mod role_service;
 mod routing;
 mod seat;
 mod service;
+mod status;
 mod topics;
 mod tuning;
 mod unreported;
@@ -634,7 +637,6 @@ impl Bridge {
                     }
                 }
                 self.reconcile().await?;
-                self.trim();
                 Ok::<_, anyhow::Error>(true)
             };
             tokio::select! {
@@ -661,17 +663,6 @@ impl Bridge {
         self.binds.clear();
         let _ = done.send(());
         std::future::pending().await
-    }
-
-    /// Bound what the queued notes hold in memory.
-    fn trim(&mut self) {
-        let window = self.state.tuning.held_notes;
-        for seat in self.seats.values_mut() {
-            held::trim(&mut seat.pending, window);
-        }
-        for bound in self.bound.values_mut() {
-            bound.trim(window);
-        }
     }
 
     /// Return every note that is held, so that the next start is given each

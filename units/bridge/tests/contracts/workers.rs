@@ -86,7 +86,8 @@ fi
 writes=false; session=new; head="\"$start\""
 if [[ $request =~ '"binding":{'[^}]*'"session":' ]]; then session=resume; fi
 case "$request" in
-  # A passing release test makes Ready with no model.
+  # An override, or a passing release test, makes Ready with no model.
+  *'"override":{'*) session=none ;;
   *'"kind":"release"'*'"purpose":"ready"'*'"status":"pass"'*) session=none ;;
   *'"role":"implementor"'*) writes=true ;;
   *'"role":"pin-updater"'*) writes=true; session=none ;;
@@ -100,7 +101,7 @@ esac
 says="{\"turn_id\":\"$turn\",\"binding\":$number,\"writes\":$writes,\"start_head\":$head,\"session\":\"$session\"$checkpoint}"
 # A run alone has nothing to prepare; one that is busy, or that the forge
 # stops at the owed end, does not come to it.
-case "$request" in *'"notes":['*) ;; *) says=none ;; esac
+case "$request" in *'"notes":['* | *'"override":{'*) ;; *) says=none ;; esac
 case "$answer" in *'"outcome":"busy"'* | *'"outcome":"blocked"'*) says=none ;; esac
 if [ -n "$owed_end" ] && [[ $answer != *'"run":'* && $answer != *'"round_end":'* ]]; then says=none; fi
 if [[ $request != *'"number":'* ]]; then says=none; fi
@@ -1532,6 +1533,92 @@ async fn a_cleared_worker_is_bound_again_when_its_issue_is_opened_again() {
 #[tokio::test(start_paused = true)]
 async fn a_restart_before_the_first_turn_of_the_next_life_changes_nothing() {
     opened_again(true).await;
+}
+
+/// The issue is closed and opened again: a control seat's topic has a part in the
+/// new life once the implementor is bound in it (hgl-ai#4612). `had`: it had a topic
+/// in the first life, which was cleared.
+async fn topic_opened_again(had: bool) {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.live_and_clear(here("impl", 1), "closed").await;
+    let coordinator = w.h.p.connect("coordinator");
+    let close = async |id: &str| {
+        let note = Draft::new("note.closed", json!({"text":"Closed"}));
+        let note = note.id(id).about(demo());
+        let place = coordinator.send_note("desk", note).await.unwrap().place;
+        w.h.ack(&place).await;
+        w.until(TOPIC, |d| d.get("cleared_by").is_some()).await
+    };
+    let end = async |id: &str| {
+        let note = w.h.doc(&format!("doc.bridge.note.{id}")).await;
+        note["end"]["kind"].clone()
+    };
+    if had {
+        w.h.ack(&w.h.send_task("open").await).await;
+        assert!(w.roles.runs().last().unwrap().get("life").is_none());
+        close("desk-closed").await;
+        // Until the implementor is bound again, nothing says that the task goes on.
+        w.h.ack(&w.h.send_task("early").await).await;
+        assert_eq!(end("early").await, "drop");
+    }
+    let ran = w.roles.runs().len();
+    let reply = w.ask(again(here("impl", 2))).await;
+    assert_eq!(reply["state"], "done", "{reply}");
+
+    let sign = Draft::new("note.signoff", json!({"text":"Sign-off asked."}));
+    let of = kit::About {
+        pr: Some(40),
+        head: Some(H1.into()),
+        ..demo()
+    };
+    let sign = coordinator
+        .send_note("desk", sign.id("sign").about(of))
+        .await;
+    w.h.ack(&sign.unwrap().place).await;
+    assert_eq!(end("sign").await, "turn");
+    let number = if had { 2 } else { 1 };
+    let runs = w.roles.runs();
+    assert_eq!(runs.len(), ran + 1);
+    let request = &runs[ran];
+    assert_eq!(request["life"], LIFE);
+    assert_eq!(request["binding"]["number"], number);
+    assert_eq!(request["topic"]["seat"]["issue"], 12);
+    assert!(request["thread"].is_object());
+    for key in ["history", "owed"] {
+        assert!(request.get(key).is_none(), "{key}");
+    }
+    let doc = w.h.doc(TOPIC).await;
+    assert_eq!(doc["life"], LIFE);
+    assert!(doc.get("cleared").is_none() && doc.get("ended").is_none());
+    // The next note goes on in the same life.
+    w.h.ack(&w.h.send_task("more").await).await;
+    let runs = w.roles.runs();
+    assert_eq!(runs[ran + 1]["life"], LIFE);
+    assert_eq!(runs[ran + 1]["binding"]["number"], number);
+
+    // Its closure ends that life too, and no later note of it opens another.
+    close("desk-closed-again").await;
+    w.h.ack(&w.h.send_task("late").await).await;
+    assert_eq!(end("late").await, "drop");
+    assert_eq!(w.roles.runs().len(), ran + 2);
+    let cleared = w.seats("cleared");
+    let topics = cleared.iter().filter(|s| s["seat"]["kind"] == "topic");
+    assert_eq!(topics.count(), number);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_cleared_topic_is_opened_again_with_its_task() {
+    topic_opened_again(true).await;
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_first_topic_in_a_later_life_names_that_life() {
+    topic_opened_again(false).await;
 }
 
 /// The next life can be on another host, while this one's inbox of the worker
