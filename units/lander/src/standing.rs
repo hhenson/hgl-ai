@@ -180,6 +180,8 @@ pub struct Standing {
     /// In the order judged, for a caller that needs every item to hold.
     pub(crate) first: Option<anyhow::Error>,
     review: Option<Value>,
+    /// Who brought the owner's word for the ask, and its thread.
+    pub(crate) word: Option<String>,
 }
 
 impl Standing {
@@ -280,11 +282,15 @@ impl Standing {
         units: &[GateUnit],
         place: (usize, usize),
     ) -> Value {
+        let mut asked = format!("asked {} by {}", utc_stamp(ask.asked_at), ask.request);
+        if let Some(word) = &self.word {
+            asked += &line(&format!(", at the owner's word from {word}"));
+        }
         let rows: Vec<_> = (1..=9)
             .map(|n| match n {
                 8 => Row {
                     status: Status::Holds,
-                    record: format!("asked {} by {}", utc_stamp(ask.asked_at), ask.request),
+                    record: asked.clone(),
                     end: None,
                     lacked: None,
                 },

@@ -1,4 +1,4 @@
-//! One writer for doc.rules, shared by the owner channels, controller and deploy.
+//! One writer for doc.rules, shared by unit owner, the operator, controller and deploy.
 pub mod command;
 pub mod dispatch_hold;
 mod edit;
@@ -76,7 +76,13 @@ impl Unit for Rules {
         }
         match store::request(ctx.hub.as_ref(), m).await {
             Ok(reply) => reply,
-            Err(err) => Reply::refused(redact::single_line(&err.to_string(), 256)),
+            Err(err) => {
+                let mut reply = Reply::refused(redact::single_line(&err.to_string(), 256));
+                if err.is::<edit::NeedsTap>() {
+                    reply.value = Some(serde_json::json!({"needs":"tap"}));
+                }
+                reply
+            }
         }
     }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {

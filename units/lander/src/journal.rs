@@ -156,7 +156,23 @@ const OTHER_PRIMARY: &str = "attempt is not bound to this primary";
 struct Dropped {
     by: String,
     ask: LandAsk,
+    /// What [Journal::set_aside] answered. The kit can ask again before it has
+    /// recorded that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    aside: Option<Value>,
 }
+
+/// Why the last attempt holds up the others, with the operator's way past it.
+#[derive(Debug)]
+pub struct Stuck(String);
+
+impl std::fmt::Display for Stuck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Stuck {}
 
 /// A head whose entry an operator dropped (#3384). A request that was sent
 /// before the drop can still come: the coordinator's count no more, until the
@@ -638,6 +654,7 @@ impl Journal {
         kept.dropped = Some(Dropped {
             by: by.into(),
             ask: ask.clone(),
+            aside: None,
         });
         kept.fence(&ask, tail);
         self.save(kept).await?;
@@ -646,25 +663,19 @@ impl Journal {
 
     /// `why` the last attempt holds up the others, with the operator's way past
     /// it (#4297). `now`: the forge's identity.
-    pub fn stuck(&self, why: &anyhow::Error, now: &str) -> anyhow::Error {
+    pub fn stuck(&self, why: &anyhow::Error, now: &str) -> Stuck {
         let why = format!("{why:#}");
         let Some(r) = self.record() else {
-            return anyhow::anyhow!("{why}");
+            return Stuck(why);
         };
         // A status line is cut at its end, and the command has to fit.
         let why: String = why.chars().take(100).collect();
         let a = &r.ask;
-        anyhow::anyhow!(
+        Stuck(format!(
             "{why}. If the forge is no copy, set it aside: hgl-ai land override drop {}#{} {} \
              --at {} --ask-id {} --attempt {} --was {} --receiver {now} --reason TEXT",
-            a.repo,
-            a.pr,
-            a.head,
-            a.revision,
-            a.request,
-            r.nonce,
-            r.primary
-        )
+            a.repo, a.pr, a.head, a.revision, a.request, r.nonce, r.primary
+        ))
     }
 
     /// Set the last attempt aside for the override `by`, so that it holds up no
@@ -680,7 +691,8 @@ impl Journal {
         named: &Aside,
     ) -> Result<(LandAsk, Value)> {
         if let Some(done) = self.kept.dropped.clone().filter(|d| d.by == by) {
-            return Ok((done.ask, json!({"attempt":named.attempt})));
+            let set_aside = done.aside.context("that override set no attempt aside")?;
+            return Ok((done.ask, set_aside));
         }
         let mut record = self
             .record()
@@ -760,6 +772,7 @@ impl Journal {
         kept.dropped = Some(Dropped {
             by: by.into(),
             ask: ask.clone(),
+            aside: Some(set_aside.clone()),
         });
         self.save(kept).await?;
         Ok((ask, set_aside))
@@ -886,7 +899,7 @@ impl Journal {
                 _ => None,
             };
             if let Some(why) = why {
-                return Err(self.stuck(&anyhow::anyhow!(why), &primary));
+                return Err(self.stuck(&anyhow::anyhow!(why), &primary).into());
             }
         }
         let record = Record {

@@ -486,6 +486,22 @@ pub(super) fn check_binding(
     .validate(hub)
 }
 
+// The bytes of the longest prefix that serde_json writes in `room` bytes.
+fn wire_prefix(text: &str, mut room: usize) -> usize {
+    for (at, ch) in text.char_indices() {
+        let bytes = match ch {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
+            '\0'..='\x1f' => 6,
+            _ => ch.len_utf8(),
+        };
+        let Some(left) = room.checked_sub(bytes) else {
+            return at;
+        };
+        room = left;
+    }
+    text.len()
+}
+
 impl Record {
     fn cursor(&self, state: &State) -> Value {
         let mut cursor = json!({"value":state.value,"id":self.id});
@@ -543,34 +559,32 @@ impl Record {
         Ok(())
     }
 
+    // Keep the original byte length and the longest UTF-8 prefix that fits.
+    // `cut` is only for a body over 262144 bytes. A shorter one, too large
+    // only by its JSON escapes, goes in `wire_cut`, with no `body`.
     fn fit(&mut self, hub: &dyn Hub) -> Outcome<()> {
-        let size = self.encoded_len(hub)?;
-        if size <= MAX_MESSAGE_BYTES {
+        if self.encoded_len(hub)? <= MAX_MESSAGE_BYTES {
             return Ok(());
         }
         let fields = self.body.as_object_mut().ok_or(BAD)?;
         let Some(Value::String(mut text)) = fields.remove("body") else {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         };
-        if fields.contains_key("cut") {
-            // Keep the original byte length and the longest UTF-8 prefix
-            // that fits. Trim whole scalars by their serde_json wire cost.
-            let mut excess = size - MAX_MESSAGE_BYTES;
-            while excess > 0 {
-                let ch = text.pop().ok_or(StatusCode::PAYLOAD_TOO_LARGE)?;
-                let bytes = match ch {
-                    '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
-                    '\0'..='\x1f' => 6,
-                    _ => ch.len_utf8(),
-                };
-                excess = excess.saturating_sub(bytes);
-            }
-            fields.insert("body".into(), Value::String(text));
+        let place = if fields.contains_key("cut") {
+            fields.insert("body".into(), json!(""));
+            "/body"
         } else {
-            // v1 forbids cut <= 262144. Never emit a silent partial body
-            // or invent an original length for these shorter overflows.
-            tracing::warn!(kind=%self.kind,"omitted escaped forge text below the v1 cut minimum");
-        }
+            let object = json!({"prefix":"","original_bytes":text.len()});
+            fields.insert("wire_cut".into(), object);
+            "/wire_cut/prefix"
+        };
+        // The object is longer than the field that it replaces, so its
+        // prefix is always shorter than the text.
+        let room = MAX_MESSAGE_BYTES
+            .checked_sub(self.encoded_len(hub)?)
+            .ok_or(StatusCode::PAYLOAD_TOO_LARGE)?;
+        text.truncate(wire_prefix(&text, room));
+        *self.body.pointer_mut(place).ok_or(BAD)? = Value::String(text);
         self.validate(hub)
     }
 

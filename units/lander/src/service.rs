@@ -10,7 +10,7 @@ use crate::{
     git::{GitWorkspace, full_head},
     history::{History, Remade, View, is_fact},
     hygiene,
-    journal::{Asked, Gate, GateUnit, Journal, Works},
+    journal::{Asked, Gate, GateUnit, Journal, Stuck, Works},
     landing::{MAIN, Remotes, Staged, pull_ref},
     loss::{self, Lost},
     overrides::Aside,
@@ -101,6 +101,10 @@ struct Lane {
     visits: Option<Visits>,
     /// Why the last attempt of an ask had no proof of the risk.
     unproven: BTreeMap<String, String>,
+    /// Why the last attempt let none of this round start.
+    stuck: Option<String>,
+    /// Who brought the owner's word for an ask, and its thread.
+    words: BTreeMap<String, String>,
     /// The last settings that could be read serve the repository.
     served: bool,
 }
@@ -651,6 +655,8 @@ impl Lander {
             told: BTreeMap::new(),
             visits: None,
             unproven: BTreeMap::new(),
+            stuck: None,
+            words: BTreeMap::new(),
             served: false,
         };
         loop {
@@ -719,6 +725,7 @@ impl Lander {
             lane.served = true;
         }
         let mut trouble = None;
+        lane.stuck = None;
         let asks = {
             let mut slot = r.slot.lock().await;
             // A changed lease length needs another lease.
@@ -733,6 +740,9 @@ impl Lander {
             };
             self.show_count(&lane.repo, journal);
             let mut asks = journal.queue().asks().to_vec();
+            let queue = journal.queue();
+            let word = |a: &LandAsk| Some((a.request.clone(), queue.word(&a.request)?));
+            lane.words = asks.iter().filter_map(word).collect();
             let refusing = journal.refusing().cloned();
             match settled {
                 Ok(()) => {}
@@ -744,16 +754,28 @@ impl Lander {
                 }
                 Err(mut e) => {
                     // A push that is not settled holds up every ask.
-                    if journal.outstanding() && !lease_lost(&e) {
+                    let waits = journal.outstanding() && !lease_lost(&e);
+                    if waits {
                         if let Ok(now) = remotes.identity().await {
-                            e = journal.stuck(&e, &now);
+                            e = journal.stuck(&e, &now).into();
                         }
-                        if let Err(untold) = self.tell_all(&mut lane.told, &asks, &e).await {
+                        if let Err(untold) =
+                            self.tell_all(&mut lane.told, &lane.words, &asks, &e).await
+                        {
                             let why = redact(&untold.to_string());
                             tracing::warn!(repo = lane.repo, %why, "status not sent");
                         }
                     }
                     self.let_go(&lane.repo, &mut slot).await;
+                    drop(slot);
+                    // It can take long. A head pushed meanwhile is noted all the
+                    // same, or its evidence would not count afterwards.
+                    if waits
+                        && let Err(unseen) = self.see(&mut lane.visits, &lane.repo, remotes).await
+                    {
+                        let why = redact(&format!("{unseen:#}"));
+                        tracing::warn!(repo = lane.repo, %why, "visits not known");
+                    }
                     return Err(e);
                 }
             }
@@ -924,6 +946,7 @@ impl Lander {
             (view, history.task_of(&ask.repo, ask.pr).await?)
         };
         let mut judged = self.judge(lane, s, ask, asked, &view, task).await?;
+        judged.standing.word = lane.words.get(&ask.request).cloned();
         let body = judged.status(ask, place)?;
         let end = judged.standing.end();
         let waits = end.is_none() && !judged.standing.holds();
@@ -950,7 +973,9 @@ impl Lander {
         }
         // The round has the trouble, and looks again after its wait.
         if end.is_none() && lane.mark.is_none() {
-            let body = judged.unproven(ask, place, UNFENCED)?;
+            // An earlier ask of this round can have used the mark up in vain.
+            let why = lane.stuck.as_deref().unwrap_or(UNFENCED);
+            let body = judged.unproven(ask, place, why)?;
             if lane.told.get(&ask.request) != Some(&body) {
                 self.tell(ask, &body).await?;
                 lane.told.insert(ask.request.clone(), body);
@@ -1015,12 +1040,15 @@ impl Lander {
     async fn tell_all(
         &self,
         told: &mut BTreeMap<String, Value>,
+        words: &BTreeMap<String, String>,
         asks: &[LandAsk],
         why: &anyhow::Error,
     ) -> Result<()> {
         for (i, ask) in asks.iter().enumerate() {
             let place = (i + 1, asks.len());
-            let body = Judged::default().unproven(ask, place, &format!("{why:#}"))?;
+            let mut judged = Judged::default();
+            judged.standing.word = words.get(&ask.request).cloned();
+            let body = judged.unproven(ask, place, &format!("{why:#}"))?;
             if told.get(&ask.request) != Some(&body) {
                 self.tell(ask, &body).await?;
                 told.insert(ask.request.clone(), body);
@@ -1461,6 +1489,7 @@ impl Lander {
             // The next attempt needs a proof of its own.
             let e = sent.err();
             let e = e.unwrap_or_else(|| anyhow::anyhow!("the push did not land"));
+            lane.stuck = e.downcast_ref::<Stuck>().map(Stuck::to_string);
             let why = match e.downcast_ref::<Unmet>() {
                 Some(unmet) if !proven && unmet.is_on(1) => {
                     lane.unproven.insert(ask.request.clone(), unmet.to_string());

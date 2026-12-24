@@ -423,6 +423,44 @@ fn every_sender_of_the_hubs_rights_is_taken() {
     }
 }
 
+/// hgl-ai#3972: the owner unit asks in their place. One taken before is kept, and
+/// so is the answer to it.
+#[test]
+fn console_and_slack_are_refused_but_their_saved_asks_stay() {
+    for sender in ["console", "slack"] {
+        let mut old = request();
+        old.env.sender = sender.into();
+        old.body = json!({"thread":"q-9c8d7e6f"});
+        let mut q = Queue::new("hgl-ai").unwrap();
+        let e = q.apply(&old, intake()).unwrap_err();
+        assert_eq!(e.to_string(), "unauthorized Land sender");
+        assert_eq!(q, Queue::new("hgl-ai").unwrap());
+
+        let mut taken = old.clone();
+        taken.env.sender = "owner".into();
+        q.apply(&taken, intake()).unwrap();
+        let mut state = json!(q);
+        state["accepted"][&old.env.id]["fixed"]["sender"] = json!(sender);
+        let mut q = Queue::restore("hgl-ai", &state).unwrap();
+        let before = q.clone();
+        // The hub gives it again.
+        q.apply(&old, intake()).unwrap();
+        assert_eq!(q, before);
+        assert!(q.accepted(&old));
+        let word = format!("{sender}, thread q-9c8d7e6f");
+        assert_eq!(q.word(&old.env.id), Some(word));
+        // A new one does not renew the entry.
+        old.env.id = "another".into();
+        old.place.seq += 1;
+        assert!(q.apply(&old, intake()).is_err());
+        assert_eq!(q, before);
+        let front = q.asks()[0].clone();
+        let active = q.begin(&front).unwrap();
+        assert_eq!(q.settle(&active, true).unwrap(), Settlement::Landed);
+        assert!(q.asks().is_empty());
+    }
+}
+
 #[test]
 fn zero_head_cannot_replace_a_live_ask_or_survive_a_restart() {
     let mut q = Queue::new("hgl-ai").unwrap();
@@ -1099,6 +1137,36 @@ async fn an_older_ask_finds_a_newer_one_that_is_spent() -> anyhow::Result<()> {
     assert_eq!(journal.taken(&older).await?.as_deref(), Some("newer"));
     let e = journal.enqueue(&stale, intake()).await.unwrap_err();
     assert!(e.to_string().ends_with("was taken: newer"), "{e}");
+    Ok(())
+}
+
+/// hgl-ai#3972: the owner's ask joined the coordinator's entry. Its thread stays
+/// as long as the entry does.
+#[tokio::test]
+async fn the_owners_word_stays_with_the_entry_that_it_joined() -> anyhow::Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let h = std::sync::Arc::new(hub.connect("lander"));
+    let ttl = chrono::Duration::seconds(60);
+    let mut first = Journal::acquire(h.clone(), "hgl-ai", "first", ttl).await?;
+    first.enqueue(&ask(1, "own", 1, "a"), intake()).await?;
+    assert_eq!(first.queue().word("own"), None);
+    let mut word = ask(2, "word", 1, "a");
+    word.env.sender = "owner".into();
+    word.body = json!({"thread":"q-9c8d7e6f"});
+    first.enqueue(&word, intake()).await?;
+    for n in 3..=6 {
+        let more = ask(n, &format!("more-{n}"), 1, "a");
+        first.enqueue(&more, intake()).await?;
+    }
+    assert!(first.release().await?);
+    let mut next = Journal::acquire(h, "hgl-ai", "next", ttl).await?;
+    let said = next.queue().word("own");
+    assert_eq!(said.as_deref(), Some("owner, thread q-9c8d7e6f"));
+    // It goes with the entry.
+    next.withdraw(&front(&next)).await?;
+    next.enqueue(&ask(7, "last", 2, "a"), intake()).await?;
+    assert_eq!(next.queue().word("own"), None);
+    assert_eq!(next.taken(&word).await?, Some("own".into()));
     Ok(())
 }
 

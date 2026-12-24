@@ -171,6 +171,13 @@ pub(crate) async fn unasked(hub: &dyn Hub, task: &Task, at: u64, why: &str) -> R
     once(hub, task, id, at, "override", "park", reason).await
 }
 
+/// Report that the controller's one more turn did not go out.
+pub(crate) async fn not_given(hub: &dyn Hub, task: &Task, at: u64, why: &str) -> Result<()> {
+    let id = format!("not-given-{at}-{}", crate::review::scope(task));
+    let reason = format!("the worker gets no more turn: {why}");
+    once(hub, task, id, at, "asked", "park", reason).await
+}
+
 /// Report a proof that earns no credit because its history is incomplete.
 pub(crate) async fn unproved(
     hub: &dyn Hub,

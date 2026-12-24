@@ -42,13 +42,14 @@ pub(crate) const LAND: List = List {
     fix: "check that the lander runs, and its health",
 };
 
-/// Operators' steps that are not finished.
+/// Steps that the operator or the controller asked for and that are not
+/// finished.
 pub(crate) const STEP: List = List {
     doc: "doc.coordinator.steps",
     rule: "step-again",
-    why: "an operator's step is still open, so it is tried again",
+    why: "a step that was asked for is still open, so it is tried again",
     check: "open-steps",
-    unanswered: "no answer to an operator's step",
+    unanswered: "no answer to a step that was asked for",
     fix: "check that the bridge of the task's worker runs, and its health",
 };
 

@@ -16,6 +16,10 @@ One loop for each repository of the landing settings, beside the kit's service:
    lease, a hub fault, unusable landing settings, or an earlier push or refusal
    that is not settled. It says nothing of the change. Ask again later under a new
    ID, as the hub keeps the answer to the old one (#3407).
+   Only `coordinator`, `owner` and `operator` may ask. An ask from `owner` or
+   `operator` is at the owner's word: line 8 of the status names the sender and the
+   thread. It goes through the same gate. An ask that `console` or `slack` made
+   before #3972 and that is already in the queue is finished as it was taken.
 2. **Stage.** Read `main` and the PR head from the forge and commit the merge
    on the second host. A moved head, a conflict, a closed PR or a head already
    on `main` ends the ask.
@@ -120,6 +124,11 @@ hgl-ai land override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID \
 - The attempt's own ask leaves the queue, as after any `drop`: the owner or the operator can
   ask for that head again. The other asks stay.
 - It passes no test, review or hold. Each ask is judged as always.
+- A head that is pushed while an attempt holds up the others is noted as always, so its
+  evidence counts afterwards. That needs the receiver's answer. While the receiver refuses
+  every question, as before `renew`, the lander cannot know the [visit](#attempt). A review,
+  sign-off or build from that time does not count for such a head, and line 2, 3 or 5
+  says that it is from before the branch's present visit: ask for it again.
 - `evt.lander.override` keeps who asked, when and why, the ask, the attempt with its merge,
   both identities, what `main` showed and the outcome. A refused one is recorded too.
 - A `drop` without these options leaves the attempt as it is.

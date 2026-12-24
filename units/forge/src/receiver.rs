@@ -706,7 +706,7 @@ fn renew(place: &Place, repo: u64) -> Result<()> {
     loop {
         let record = record::Record::open(place, repo)?;
         ensure!(file.is_file(), "repository {repo} has no identity to renew");
-        let Some((push, process)) = record.running()? else {
+        let Some((push, process)) = record.running(None)? else {
             replace(&file, &format!("{}\n", hgl_ai_kit::hub::new_id()))?;
             return record.forget();
         };

@@ -759,11 +759,16 @@ impl<'a> Repo<'a> {
     }
 
     fn open(&self, barrier: &str) {
+        self.gate(barrier).write_all(b"\n").unwrap();
+    }
+
+    /// Only the script that stands at the barrier waits, for a line in this file.
+    /// Those that come later pass.
+    fn gate(&self, barrier: &str) -> std::fs::File {
         let path = self.state().join(barrier);
-        let mut gate = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        std::fs::remove_file(path.with_extension("at")).unwrap();
-        gate.write_all(b"\n").unwrap();
+        let gate = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        self.disarm(barrier);
+        gate
     }
 
     /// Without a script at the barrier.
@@ -2043,6 +2048,46 @@ async fn a_backup_put_back_in_place_is_refused_until_renewed() {
     let mark = r.mark_after(&r.mark, Some(r.land().await));
     ok(&mut r.landing(&mark));
     r.assert_landed(&mark);
+}
+
+/// The owner's push has passed the early check when a landing overtakes it. It
+/// goes on while the landing holds main, or has moved it and not recorded that.
+/// It is not atomic, as the forge's own merge is not: Git may then run its hooks
+/// even though it has refused it main.
+#[tokio::test]
+async fn a_push_that_a_landing_overtakes_leaves_the_record_right() {
+    let forge = Forge::start().await;
+    for barrier in ["held", "after"] {
+        let r = Repo::new(&forge, &format!("two-{barrier}"), false).await;
+        let path = format!("repos/owner/{}/branch_protections/main", r.name);
+        let rule = json!({"enable_push": true, "enable_push_whitelist": true,
+            "push_whitelist_usernames": ["lander", "owner"]});
+        forge.api("owner", "PATCH", &path, rule).await;
+        let mark = r.mark_after(&r.mark, Some(r.land().await));
+
+        r.arm("late");
+        let own = r.commit("owner", &[&r.base]);
+        let mut second = r.push_many("owner", "owner", &[&format!("{own}:{MAIN}")]);
+        let mut second = Repo::spawn(second.arg("--no-atomic"));
+        r.reached("late", &mut second);
+        let mut late = r.gate("late");
+
+        r.arm(barrier);
+        let mut landing = Repo::spawn(&mut r.landing(&mark));
+        r.reached(barrier, &mut landing);
+        let mut landed = r.gate(barrier);
+        late.write_all(b"\n").unwrap();
+        let out = second.wait_with_output().unwrap();
+        assert!(!out.status.success(), "{barrier}: {}", text(&out));
+
+        landed.write_all(b"\n").unwrap();
+        let out = landing.wait_with_output().unwrap();
+        assert!(out.status.success(), "{barrier}: {}", text(&out));
+        r.assert_landed(&mark);
+        // Nothing is locked: a question is answered and a fence goes through.
+        assert_eq!(r.probe(None).receiver, r.receiver, "{barrier}");
+        ok(&mut r.fence(&r.mark_after(&mark, None)));
+    }
 }
 
 /// The hook's answer cannot be taken back, so `renew` lets that push end first.

@@ -807,6 +807,11 @@ comes first and refuses both refs, or follows both.
   another identity, so older attempts stay refused. While a push has not
   recorded how it ended, a ref that has not moved is refused too: the push may
   have landed and a backup come back.
+- **Two pushes at once:** Git may run the hooks of a push even for a ref that it
+  refused to that push, because another push moved or locked it. So `prepared`
+  takes a move only if the ref is at the push's old value and Git's lock file has
+  its new one. Otherwise, and while another push that passed its check still runs,
+  the push is refused with "Try again" and the record stays as it was (#4292).
 - **A push with no recorded end:** Git's `committed` or `aborted` hook records the
   end. If the push was killed first, the process that keeps a landing's locks
   looks at both refs. It records a landing if both are where the push would put
@@ -1052,9 +1057,9 @@ before answering the kit, including after a transient publish failure.
 
 Truncated bodies keep the longest UTF-8 prefix within the decoded and
 encoded limits and `cut` records the original byte length. For bodies of
-262144 bytes or less that overflow only after escaping, v1 disallows
-`cut`. The adaptor warns and omits that optional text. Oversized required
-data gets HTTP 413.
+262144 bytes or less that overflow only after escaping, the event has
+`wire_cut` in place of `body` and `cut`: the longest `prefix` that fits, and
+the body's length as `original_bytes`. Oversized required data gets HTTP 413.
 Invalid old pending records are kept in `doc.forge.rejected.*` for inspection.
 
 ## Blocking review threads

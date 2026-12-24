@@ -122,6 +122,39 @@ fn first_line(hub: &MemoryHub) -> String {
     last.map_or(String::new(), |m| row(&m, 1).1.to_owned())
 }
 
+/// Whether the newest status of each of these pull requests says so in line 1.
+fn all_say(hub: &MemoryHub, prs: &[u64], what: &str) -> bool {
+    let said = stated(hub, STATUS);
+    let last = |pr: &u64| said.iter().rfind(|m| m.body["pr"] == *pr);
+    prs.iter()
+        .all(|pr| last(pr).is_some_and(|m| row(m, 1).1.contains(what)))
+}
+
+/// Pull request 35 of task 13: its head, with the files of 34, and its facts.
+async fn second_change(fleet: &Fleet) -> Result<(String, Vec<Message>)> {
+    let (ws, s) = (&fleet.rig.primary, &fleet.rig.staged);
+    let who = CommitIdentity {
+        name: "test".into(),
+        email: "test@example.invalid".into(),
+    };
+    let tree = ws.tree_of(&s.head).await?;
+    let head = ws
+        .commit_tree(&tree, &[&s.main], "second", &who, Time::UNIX_EPOCH)
+        .await?;
+    ws.run_checked(&["update-ref", "refs/pull/35/head", &head], None, None)
+        .await?;
+    let facts = for_35(&fleet.facts().await?, &s.head, &head);
+    Ok((head, facts))
+}
+
+async fn ask_35(fleet: &Fleet, head: &str) -> Result<()> {
+    let mut ask = fleet.landing_of("land-35", 35, head);
+    ask.about.as_mut().unwrap().issue = Some(13);
+    let reply = fleet.ask("coordinator", ask).await?;
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    Ok(())
+}
+
 /// The record of this override.
 fn record(hub: &MemoryHub, id: &str) -> Value {
     let records = stated(hub, "evt.lander.override");
@@ -258,12 +291,16 @@ async fn an_attempt_that_is_over_and_blocks_is_set_aside() -> Result<()> {
     fleet.rig.primary.run_checked(&gone, None, None).await?;
     fleet.clock.advance(seconds(600));
     let (lander, running) = fleet.start(fleet.site()).await?;
+    let (head, facts) = second_change(&fleet).await?;
+    fleet.publish(&facts).await?;
     fleet
         .ask("coordinator", fleet.landing().id("land-again"))
         .await?;
+    ask_35(&fleet, &head).await?;
     let command = format!("--attempt {}", over["nonce"].as_str().unwrap());
     let act = async {
-        hub.until(|hub| first_line(hub).contains(&command)).await;
+        // Also the ask that found the mark of the round used up.
+        hub.until(|hub| all_say(hub, &[34, 35], &command)).await;
         assert_eq!(stated(&hub, LANDED).len(), 1);
         let missed = [("outcome", "missed")];
         let reason = refusal(aside(&fleet, "no-1", &over, &missed).await?);
@@ -271,8 +308,7 @@ async fn an_attempt_that_is_over_and_blocks_is_set_aside() -> Result<()> {
         let reply = aside(&fleet, "aside", &over, &[]).await?;
         assert_eq!(reply.state, Said::Done, "{reply:?}");
         // The ask that waited lands by itself.
-        hub.until(|hub| stated(hub, LANDED).len() == 2 && finished(hub))
-            .await;
+        hub.until(|hub| stated(hub, LANDED).len() == 2).await;
         Ok::<_, anyhow::Error>(())
     };
     tokio::select! {
@@ -280,8 +316,81 @@ async fn an_attempt_that_is_over_and_blocks_is_set_aside() -> Result<()> {
         done = act => done?,
         ended = lander.work() => panic!("{ended:?}"),
     }
-    assert_eq!(attempt_of(&hub)["ask"]["request"], "land-again");
+    let landed = stated(&hub, LANDED).pop().unwrap();
+    assert_eq!(landed.env.about.unwrap().pr, Some(34));
     assert_eq!(record(&hub, "aside")["after"]["state"], "Finished");
+    running.stop().await?;
+    Ok(())
+}
+
+/// The lander stops between its own write and the kit's record of the override.
+#[tokio::test]
+async fn a_repeated_override_records_all_that_was_set_aside() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    left_open(&fleet, &hub, false).await?;
+    let open = attempt_of(&hub);
+    let renewed = renew(&fleet)?;
+    // No loop runs, so the only writes are those of the override.
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    let _ = futures::FutureExt::now_or_never(idle.notified());
+    // The public queue is written with the lease, and again after the save.
+    hub.cut(QUEUE, 1);
+    let words = [("outcome", "missed")];
+    let (reply, ()) = tokio::join!(aside(&fleet, "aside", &open, &words), async {
+        idle.notified().await;
+        assert_eq!(attempt_of(&hub), Value::Null);
+        fleet.clock.advance(seconds(RETRY));
+    });
+    assert_eq!(reply?.state, Said::Done);
+    let said = record(&hub, "aside");
+    let expected = json!({"attempt":open["nonce"],"was":open["primary"],"receiver":renewed,
+        "merge":open["staged"]["merge"],"state":"Dispatched","main":"main does not hold",
+        "outcome":"missed"});
+    assert_eq!(said["after"], expected);
+    running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_head_pushed_while_an_attempt_waits_keeps_its_review() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    left_open(&fleet, &hub, false).await?;
+    // The fleet begins with a visit of 35, which is not pushed yet here.
+    let visits = fleet.hub("lander");
+    let mut doc = visits.doc_get(VISITS).await?.unwrap();
+    doc.value["seen"].as_object_mut().unwrap().remove("35");
+    visits.doc_update(VISITS, doc.value, doc.revision).await?;
+    let open = attempt_of(&hub);
+    renew(&fleet)?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let act = async {
+        hub.until(|hub| all_say(hub, &[34], "not bound to this primary"))
+            .await;
+        let (head, facts) = second_change(&fleet).await?;
+        let turn = |m: &Message| m.env.kind == "evt.bridge.turn";
+        let work = facts.iter().position(turn).unwrap();
+        fleet.publish(&facts[..work]).await?;
+        let seen = |hub: &MemoryHub| {
+            let last = hub.writes().into_iter().rfind(|w| w.name == VISITS);
+            last.is_some_and(|w| w.value["seen"]["35"].is_object())
+        };
+        hub.until(seen).await;
+        // The turn and the review come during the wait too.
+        fleet.publish(&facts[work..]).await?;
+        assert_eq!(attempt_of(&hub), open);
+        let reply = aside(&fleet, "aside", &open, &[("outcome", "missed")]).await?;
+        assert_eq!(reply.state, Said::Done, "{reply:?}");
+        ask_35(&fleet, &head).await?;
+        hub.until(landed).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    let landed = stated(&hub, LANDED).pop().unwrap();
+    assert_eq!(landed.env.about.unwrap().pr, Some(35));
     running.stop().await?;
     Ok(())
 }
