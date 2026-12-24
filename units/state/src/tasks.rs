@@ -13,6 +13,10 @@ use serde::{Deserialize, Serialize};
 // The coordinator's rule for work that was not run (hgl-ai#3908).
 const NOT_RUN: &str = "not-run";
 
+/// How the detail of a wait begins while an `assign` waits behind it. The
+/// fleet's `status` line reads it back (hgl-ai#4213).
+pub(super) const HELD_ASSIGN: &str = "an assign waits behind an unanswered ask";
+
 #[derive(Clone, Serialize, Deserialize)]
 struct LastNote {
     seq: u64,
@@ -1168,6 +1172,17 @@ impl Work {
             _ => {}
         }
     }
+    /// Whether an `assign` waits for a seat whose own build or test run has
+    /// no answer: the bridge starts no turn of that seat for it until then.
+    fn holds_assign(&self) -> bool {
+        self.waiting.iter().any(|(key, (on, kind))| {
+            on == "turn"
+                && kind == "assign"
+                && matches!(key, Wait::Note(_, seat) if self.waiting.keys().any(
+                    |ask| matches!(ask, Wait::Request { key, .. } if key.is_from(seat))
+                ))
+        })
+    }
     fn state(&self) -> (&str, &str, &str) {
         if self.done {
             return ("DONE", "", "");
@@ -1404,6 +1419,11 @@ impl Work {
             |k, _| !matches!(k, Wait::Request { key, .. } if fleet.requests.get(key).is_none()),
         );
         let (name, on, detail) = self.state();
+        let detail = if matches!(on, "build" | "test") && self.holds_assign() {
+            behind_ask(detail)
+        } else {
+            detail.to_owned()
+        };
         let prev = &self.row["state"];
         let mut ended = None;
         let mut row = json!({"id":e.msg.env.id,"place":e.msg.place.seq,"kind":e.kind,"sender":e.msg.env.sender,"at":e.at,"state":name});
@@ -1532,6 +1552,19 @@ fn first_note(b: &Value, fixing: bool) -> (&'static str, &'static str) {
         _ if fixing => ("turn", "sendback"),
         _ => ("turn", "assign"),
     }
+}
+
+/// The detail of an ask's wait with an `assign` behind it. `detail` is one
+/// escaped line already, so it is only cut to the contract's 200.
+fn behind_ask(detail: &str) -> String {
+    if detail.is_empty() {
+        return HELD_ASSIGN.into();
+    }
+    let whole = format!("{HELD_ASSIGN}; {detail}");
+    if whole.chars().count() <= 200 {
+        return whole;
+    }
+    whole.chars().take(199).chain(['…']).collect()
 }
 
 fn summary(e: &Event) -> Option<String> {

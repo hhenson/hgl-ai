@@ -48,6 +48,12 @@ report. It stays as long as the wait that the report began. Until that
 decision comes, the report's own reason is shown. `status REPO#N` shows the
 decision's reason in its line.
 
+While a seat's build or test run has no answer, the bridge can hold an `assign` for
+that seat. `state.detail` then begins with "an assign waits behind an unanswered
+ask", before the reason, and the line of `status` says `(assign waits)`
+(hgl-ai#4213). An `assign` that binds the worker again gives no note ID in its
+decision, so it is not shown there.
+
 When a landing is refused for a clash with main (kind `CONFLICT`),
 `state.detail` is the refusal's `line`. Any other refusal but `build_not_run`
 gives its `failure` (hgl-ai#4447).

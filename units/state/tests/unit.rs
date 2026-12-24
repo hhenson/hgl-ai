@@ -7721,6 +7721,86 @@ async fn a_workers_wait_says_that_its_build_was_not_run() {
     assert_eq!(get(&c, key).await["state"]["detail"], "the disk is full");
 }
 
+// hgl-ai#4213: only `WAITING test` was shown, and the operator's step was not.
+#[tokio::test]
+async fn an_assign_behind_an_unanswered_ask_is_shown() {
+    let worker = json!({"kind":"worker","role":"impl","repo":"demo","issue":7});
+    let reviewer = json!({"kind":"worker","role":"review","repo":"demo","issue":7});
+    let key = "task.demo.7";
+    let mut test = example("evt.tester.not_run.v1", "custom-topic");
+    test["body"]["notify_parts"] = worker.clone();
+    let build = example("evt.builder.not_run.v1", "ready-worker");
+    for (on, report, reason) in [
+        ("test", &test, "ended by operator".to_owned()),
+        ("build", &build, "ended by operator".to_owned()),
+        ("build", &build, "no room; ".repeat(40)),
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let mut report = report.clone();
+        report["body"]["reason"] = json!(reason);
+        let line = async || {
+            let shown = command::run(c.hub.as_ref(), &args(&["status"]))
+                .await
+                .unwrap();
+            let mut lines = shown.text.lines().map(str::to_owned);
+            lines.find(|l| l.starts_with("demo#7 ")).unwrap()
+        };
+        apply(&p, &c, report, 1).await;
+        let alone = get(&c, key).await["state"].clone();
+        let alone_line = line().await;
+        assert_eq!(alone["for"], on);
+        assert!(reason.starts_with(alone["detail"].as_str().unwrap().trim_end_matches('…')));
+        assert!(!alone_line.contains("assign"), "{alone_line}");
+
+        let assign = |to: &Value, id: &str, seq: u64| {
+            let mut v = example(
+                "evt.coordinator.decision.v2",
+                "v3-sendback-to-a-bound-worker",
+            );
+            v["env"]["id"] = json!(format!("route-{id}"));
+            v["env"]["about"] = json!({"repo":"demo","issue":7});
+            v["body"]["action"] = json!("assign");
+            v["body"]["worker"] = to.clone();
+            v["body"]["note"]["id"] = json!(id);
+            v["body"]["note"]["seq"] = json!(seq);
+            v
+        };
+        // The ask of one seat holds no note of another.
+        apply(&p, &c, assign(&reviewer, "assign-other", 121), 2).await;
+        assert_eq!(get(&c, key).await["state"], alone);
+
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, assign(&worker, "assign-more", 122), 3).await;
+            let task = get(&c, key).await;
+            let detail = task["state"]["detail"].as_str().unwrap();
+            assert!(
+                detail.starts_with("an assign waits behind an unanswered ask; "),
+                "{detail}"
+            );
+            assert!(detail.chars().count() <= 200, "{detail}");
+            assert_eq!(task["waits"]["detail"], detail);
+            // The same wait goes on.
+            for field in ["name", "for", "since", "place"] {
+                assert_eq!(task["state"][field], alone[field]);
+            }
+            let line = line().await;
+            assert!(line.contains(&format!(" {on} (assign waits)")), "{line}");
+        }
+
+        // With the note gone, the ask is shown as it was.
+        let mut dropped = example("evt.bridge.note.v1", "ended-drop-cleared");
+        dropped["env"]["about"]["issue"] = json!(7);
+        dropped["body"]["task"]["issue"] = json!(7);
+        dropped["body"]["seat"] = worker.clone();
+        dropped["body"]["note"] = json!("assign-more");
+        dropped["body"]["kind"] = json!("note.assign");
+        apply(&p, &c, dropped, 4).await;
+        assert_eq!(get(&c, key).await["state"], alone);
+        assert_eq!(line().await, alone_line);
+    }
+}
+
 #[tokio::test]
 async fn a_landing_says_that_its_gate_was_not_run() {
     for platform in [false, true] {
