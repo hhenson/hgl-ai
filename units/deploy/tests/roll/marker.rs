@@ -181,6 +181,28 @@ async fn an_agent_that_never_ends_for_the_new_one_rolls_back() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_wait_for_an_agent_to_end_is_a_setting_of_a_running_agent() {
+    let (f, running, p, local) = own().await;
+    f.apply(&p, &local).await.unwrap();
+    limits::write_limits(&f, "own_end_seconds = 500");
+    let clock = &f.memory.as_ref().unwrap().1;
+    // Past `health_seconds`, and within the setting: the roll waits.
+    clock.advance(chrono::Duration::seconds(400));
+    f.apply(&p, &local).await.unwrap();
+    assert_ne!(unit(&f).await["installed"], OLD);
+    assert!(!local.calls.lock().unwrap().contains(&"rollback"));
+    assert_eq!(f.report().await["limits"]["own_end_seconds"], 500);
+    clock.advance(chrono::Duration::seconds(100));
+    let ((), pin) = tokio::join!(
+        async { f.apply(&p, &local).await.unwrap() },
+        f.answer("rules", "req.rules.set", json!({"changed":1}))
+    );
+    assert_eq!(pin.body["value"]["reason"], "the new agent did not start");
+    assert!(local.calls.lock().unwrap().contains(&"rollback"));
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_broken_roll_keeps_its_way_back_until_the_order_is_ended() {
     let (f, mut running, p, mut local) = own().await;
     let flight = p.flight.as_ref().unwrap().id().to_owned();

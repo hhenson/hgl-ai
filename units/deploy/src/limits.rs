@@ -78,6 +78,9 @@ pub struct Limits {
     /// The least time to ask a version already put back, for an agent that
     /// was away. A roll never gets more than its deadline.
     pub health_restored_seconds: u64,
+    /// The least time for an agent to see its new program and end: a few of its
+    /// looks. A roll waits this long, or `health_seconds` if that is more.
+    pub own_end_seconds: u64,
     /// A host whose report did not change for so long after a round is gone:
     /// health has `missing-round`, it gets no order and its flight can be ended.
     pub missing_round_seconds: u64,
@@ -104,6 +107,7 @@ impl Default for Limits {
             health_every_seconds: 2,
             health_seconds: 300,
             health_restored_seconds: 30,
+            own_end_seconds: 120,
             missing_round_seconds: 900,
             fetch_save_seconds: 60,
         }
@@ -154,6 +158,12 @@ impl Limits {
         ensure!(
             0 < every && every <= restored && restored <= most,
             "expected 0 < health_every_seconds {every} <= health_restored_seconds {restored} <= health_seconds {most}"
+        );
+        let own = self.own_end_seconds;
+        let wait = local::HELPER_WAIT.as_secs();
+        ensure!(
+            0 < own && own <= wait,
+            "expected 0 < own_end_seconds {own} <= {wait}"
         );
         // An agent at work must report well within the limit, or its healthy
         // flight could be ended.
@@ -314,6 +324,8 @@ mod tests {
                 "missing_round_seconds = 90000",
                 "missing_round_seconds 90000 <= 86400",
             ),
+            ("own_end_seconds = 0", "0 < own_end_seconds 0 <= 600"),
+            ("own_end_seconds = 601", "0 < own_end_seconds 601 <= 600"),
             ("fetch_save_seconds = 0", "fetch_save_seconds 0 > 0"),
             ("fetch_save_seconds = 181", "720 + 181 <= "),
         ] {
@@ -332,7 +344,8 @@ mod tests {
         let missing = Duration::from_secs(limits.missing_round_seconds);
         let fetch = Duration::from_secs(limits.fetch_save_seconds);
         let health = Duration::from_secs(limits.health_seconds);
-        for wait in [round::INSPECT_WAIT, health, fetch + ASK_WAIT] {
+        let own = Duration::from_secs(limits.own_end_seconds);
+        for wait in [round::INSPECT_WAIT, health, own, fetch + ASK_WAIT] {
             assert!(wait <= local::HELPER_WAIT, "{wait:?}");
         }
         assert!(local::HELPER_WAIT + fetch + MISSING_MARGIN <= missing);
