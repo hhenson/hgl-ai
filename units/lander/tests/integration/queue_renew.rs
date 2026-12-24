@@ -561,7 +561,8 @@ async fn a_forge_that_changes_during_the_renewal_gets_no_mark() -> Result<()> {
     let ask = renewal(&fleet, at);
     let hook = fleet.rig.primary.path().join("hooks/on-identity");
     // The question itself is still answered with the old one.
-    std::fs::write(hook, "printf another >\"$here/id\"\n")?;
+    let other = hgl_ai_kit::hub::new_id();
+    std::fs::write(hook, format!("printf {other} >\"$here/id\"\n"))?;
     tokio::pin!(ask);
     let (reply, waited) = reply_of(&fleet, &mut running, ask).await?;
     let why = refusal(reply);

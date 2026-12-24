@@ -16,9 +16,11 @@
 //!
 //! Nothing here signals a process for a file it holds open or its working directory.
 
+use std::io;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use crate::draining::{self, Polling};
 use crate::procs::{self, Process};
 
 /// The variable naming a recorded command's nonce in its environment and its
@@ -227,39 +229,35 @@ pub fn stop_slice(name: &str) {
 
 /// The processes that carry the recorded command's nonce in their environment: its,
 /// wherever they are (the nonce is random and only its descendants have it). None on
-/// macOS, which shows no other process's environment.
-pub fn nonce_carriers(nonce: &str) -> Vec<Process> {
+/// macOS, which shows no other process's environment. An error proves nothing.
+pub fn nonce_carriers(nonce: &str) -> io::Result<Vec<Process>> {
     if !valid_nonce(nonce) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let me = std::process::id();
-    procs::list()
+    Ok(procs::list()?
         .into_iter()
         .filter(|p| p.pid != me && !p.zombie)
         .filter_map(|p| Process::open(p.pid).ok())
         .filter(|h| h.carries(NONCE_ENV, nonce).unwrap_or(false))
-        .collect()
+        .collect())
 }
 
 /// KILL to every [`nonce_carriers`] until none is left (bounded). How many were
-/// signalled. At a takeover this reaches a command still starting: a `systemd-run`
-/// whose scope does not exist yet carries the nonce and has run nothing (hgl-ai#778 r3
-/// F3).
-pub fn kill_carriers(nonce: &str) -> usize {
+/// signalled; an error when the process list still failed at the end, or a process
+/// outlasted KILL. At a takeover this reaches a command still starting: a `systemd-run` whose scope does not exist yet
+/// carries the nonce and has run nothing (hgl-ai#778 r3 F3).
+pub fn kill_carriers(nonce: &str) -> io::Result<usize> {
     let mut signalled = std::collections::BTreeSet::new();
-    let end = Instant::now() + crate::SHELL_GRACE;
-    loop {
-        let left = nonce_carriers(nonce);
-        if left.is_empty() || Instant::now() >= end {
-            break;
-        }
-        for p in &left {
+    draining::kill(
+        || nonce_carriers(nonce),
+        |p: &Process, sig| {
             signalled.insert(p.pid());
-            let _ = p.signal(libc::SIGKILL);
-        }
-        std::thread::sleep(crate::POLL);
-    }
-    signalled.len()
+            let _ = p.signal(sig);
+        },
+        &Polling::start(),
+    )?;
+    Ok(signalled.len())
 }
 
 /// The session a recorded command leads: its id (the leader's pid), the leader's
@@ -283,16 +281,28 @@ impl Session<'_> {
         })
     }
 
+    /// Whether the session is still the command's: the recorded leader lives, or one of
+    /// `members` (pid and start token) is still in it.
+    fn held(&self, members: &[(u32, u64)]) -> bool {
+        self.leader_lives()
+            || members.iter().any(|(pid, token)| {
+                Process::open(*pid).is_ok_and(|p| {
+                    p.start_token().is_ok_and(|t| t == *token)
+                        && p.session().is_ok_and(|s| s == self.sid)
+                })
+            })
+    }
+
     /// The processes positively the command's: in its session, and either the recorded
     /// leader lived when the session was first looked at (`ours`) or the process carries
     /// the nonce (where the environment can be read: not on macOS). Each handle reaches
     /// that process only.
-    fn members(&self, ours: bool) -> Vec<Process> {
+    fn members(&self, ours: bool) -> io::Result<Vec<Process>> {
         if self.sid <= 1 || !valid_nonce(self.nonce) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let me = std::process::id();
-        procs::list()
+        Ok(procs::list()?
             .into_iter()
             .filter(|p| p.pid != me && !p.zombie)
             .filter_map(|p| Process::open(p.pid).ok())
@@ -300,45 +310,39 @@ impl Session<'_> {
                 h.session().is_ok_and(|s| s == self.sid)
                     && (ours || h.carries(NONCE_ENV, self.nonce).unwrap_or(false))
             })
-            .collect()
+            .collect())
     }
 }
 
-/// The processes positively of the recorded command (see [`Session`]) now.
-pub fn session_members(session: &Session) -> Vec<Process> {
+/// The processes positively of the recorded command (see [`Session`]) now. An error
+/// proves nothing.
+pub fn session_members(session: &Session) -> io::Result<Vec<Process>> {
     session.members(session.leader_lives())
 }
 
 /// TERM to [`session_members`], KILL to those still there after `grace`. How many
-/// processes were signalled. It proves nothing about a process that left the session.
-pub fn empty_session(session: &Session, grace: Duration) -> usize {
-    // Decided once: the leader's TERM does not make its session another's.
-    let ours = session.leader_lives();
-    let first = session.members(ours);
-    if first.is_empty() {
-        return 0;
-    }
-    let mut signalled: std::collections::BTreeSet<u32> = first.iter().map(Process::pid).collect();
-    for p in &first {
-        let _ = p.signal(libc::SIGTERM);
-    }
-    let end = Instant::now() + grace;
-    while Instant::now() < end && !session.members(ours).is_empty() {
-        std::thread::sleep(crate::POLL);
-    }
-    let end = Instant::now() + crate::SHELL_GRACE;
-    loop {
-        let left = session.members(ours);
-        if left.is_empty() || Instant::now() >= end {
-            break;
-        }
-        for p in &left {
+/// processes were signalled; an error when the process list still failed at the end, or a
+/// process outlasted KILL. It proves nothing about a process that left the session.
+pub fn empty_session(session: &Session, grace: Duration) -> io::Result<usize> {
+    // The leader's TERM does not make its session another's. After a failed list, which
+    // can hide that everything in it went, that is checked again.
+    let members = draining::while_held(
+        session.leader_lives(),
+        |ours| session.members(ours),
+        |p: &Process| Some((p.pid(), p.start_token().ok()?)),
+        |last| session.held(last),
+    );
+    let mut signalled = std::collections::BTreeSet::new();
+    draining::term_then_kill(
+        members,
+        |p: &Process, sig| {
             signalled.insert(p.pid());
-            let _ = p.signal(libc::SIGKILL);
-        }
-        std::thread::sleep(crate::POLL);
-    }
-    signalled.len()
+            let _ = p.signal(sig);
+        },
+        grace,
+        &Polling::start(),
+    )?;
+    Ok(signalled.len())
 }
 
 #[cfg(test)]
@@ -406,13 +410,14 @@ mod tests {
             // SAFETY: getsid(0) has no preconditions.
             let own = u32::try_from(unsafe { libc::getsid(0) }).unwrap();
             let session = |sid, nonce, leader| Session { sid, leader, nonce };
-            assert!(session_members(&session(0, nonce, None)).is_empty());
-            assert!(session_members(&session(1, nonce, None)).is_empty());
-            assert!(session_members(&session(own, "not a nonce", None)).is_empty());
+            let none = |s: &Session| session_members(s).unwrap().is_empty();
+            assert!(none(&session(0, nonce, None)));
+            assert!(none(&session(1, nonce, None)));
+            assert!(none(&session(own, "not a nonce", None)));
             // This process's session holds no process with a fresh nonce, and a leader whose
             // start token is not the recorded one is not the command's.
-            assert!(session_members(&session(own, nonce, None)).is_empty());
-            assert!(session_members(&session(own, nonce, Some(u64::MAX))).is_empty());
+            assert!(none(&session(own, nonce, None)));
+            assert!(none(&session(own, nonce, Some(u64::MAX))));
         }
     }
 }
