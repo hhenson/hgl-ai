@@ -7,8 +7,8 @@ use std::os::unix::fs::PermissionsExt as _;
 const LIST: &str = "units/next/list.toml";
 const PROGRAM: &str = "units/checks/src/rules.txt";
 
-/// A program that finds the word `name` in each unit's `list.toml` but the `allowed` one. It
-/// plays the areas of a change as the others do.
+/// A program that finds each line with `name` in each unit's `list.toml` but the `allowed`
+/// one, and says it. It plays the areas of a change as the others do.
 fn program(allowed: &str) -> String {
     let played = Path::new("tests/support/checks").canonicalize().unwrap();
     format!(
@@ -24,7 +24,8 @@ while [ "$#" -gt 0 ]; do
 done
 cd "$root" || exit 1
 found=$(grep -l name units/*/list.toml 2>/dev/null | grep -v '^{allowed}$')
-list=$(printf '%s' "$found" | sed 's|.*|{{"rule":"literal","file":"&","message":"a name"}}|' | paste -sd, -)
+form='{{"rule":"literal","file":"\1","line":\2,"message":"a \3"}}'
+list=$([ -z "$found" ] || grep -Hn name $found | sed "s|^\([^:]*\):\([0-9]*\):\(.*\)|$form|" | paste -sd, -)
 if [ -n "$json" ]; then echo "{{\"findings\":[$list]}}"; else echo "$found"; fi
 [ -z "$found" ] || exit 3
 "#,
@@ -229,14 +230,14 @@ async fn a_result_is_reused_only_under_the_program_that_gave_it() {
 }
 
 /// What the literals step of a build met, for its record.
-fn met(home: &Home, findings: &[Value]) -> fault::Met {
-    fault::Met {
+fn met(home: &Home, findings: &[Value]) -> crate::lane::Met {
+    crate::lane::Met {
+        repo: HOME.into(),
         step: "checks-literals".into(),
         main: home.main(),
         judge: "x".into(),
         program: None,
         findings: findings.to_vec(),
-        total: findings.len(),
     }
 }
 
@@ -252,7 +253,7 @@ async fn a_fault_of_main_is_told_once() {
         assert_eq!(built["status"], "pass", "{built}");
         assert_eq!(built["reused"], Value::Null);
     }
-    let finding = |file: &str| json!({"rule":"literal","file":file,"message":"a name"});
+    let finding = |file: &str| json!({"rule":"literal","file":file,"line":1,"message":"a name"});
     let [told] = &home.told().await[..] else {
         panic!("{:?}", home.told().await);
     };
@@ -289,10 +290,7 @@ async fn a_fault_of_main_is_told_once() {
     let peer = Site::new(&home.memory, MAC).await;
     let fault = met(&home, &[finding(LIST), finding(other)]);
     let build = id(3);
-    let tell = || {
-        peer.worker
-            .keep_fault(peer.h.as_ref(), HOME, &build, &fault)
-    };
+    let tell = || peer.worker.tell(peer.h.as_ref(), &build, &fault);
     tell().await.unwrap();
     assert_eq!(home.told().await.len(), 2);
     // One that no build met for `waits.fault_known` is new again.
@@ -366,35 +364,30 @@ async fn an_alert_that_the_hub_does_not_take_holds_up_nothing() {
     let started = worker.start(h.clone()).await.unwrap();
     ended().await;
     assert!(home.sent().is_empty());
-    // A fault that a build meets meanwhile waits with it.
-    let fault = met(
-        &home,
-        &[json!({"rule":"literal","file":"b","line":3,"message":"a name"})],
-    );
-    let build = id(2);
-    let keep = worker.keep_fault(h.as_ref(), HOME, &build, &fault);
-    keep.await.unwrap();
+    // Another fault that a build meets meanwhile waits too.
+    home.land(&[("units/other/list.toml", "name\n")]);
+    let head = home.change(&[("units/demo/src/lib.rs", Some("b"))]);
+    let (built, _) = home.rows("ready", &id(2), &head).await;
+    assert_eq!(built["status"], "pass", "{built}");
     assert!(home.sent().is_empty());
     let sent = home.memory.until(|_| home.sent().len() == 2);
     full_hub::with_time(&home.clock, sent).await;
     let ids: Vec<_> = home.sent().iter().map(|m| m.env.id.clone()).collect();
     let of = |n| ["fault", &id(n), "checks-literals"].join("-");
-    assert_eq!(ids[1], of(2));
-    assert!([of(0), of(1)].contains(&ids[0]), "{ids:?}");
+    assert_eq!(ids, [of(0), of(2)]);
     // Nothing is left to send.
     assert_eq!(home.told().await.len(), 2);
     started.abort();
 }
 
 /// The second review of #4676: a write that the hub does not take, a restart, and no other
-/// build that meets the fault. The result has it.
+/// build that meets the fault.
 #[tokio::test]
-async fn an_alert_is_saved_with_the_result() {
+async fn an_alert_outlives_a_fault_of_the_hub_and_a_restart() {
     let home = Home::with_old_rules().await;
     let (h, worker) = (&home.site.h, &home.site.worker);
     home.land(&[(LIST, "name\n")]);
     let head = home.change(&[("units/demo/src/lib.rs", Some("a"))]);
-    let saved = async || get(h.as_ref(), &id(0)).await.unwrap().value;
     home.memory
         .cut(&format!("doc.builder.fault.{HOME}.checks-literals"), 0);
     let started = worker.start(h.clone()).await.unwrap();
@@ -404,24 +397,66 @@ async fn an_alert_is_saved_with_the_result() {
     started.abort();
     assert!(started.await.unwrap_err().is_cancelled());
     assert!(home.sent().is_empty());
-    assert_eq!(saved().await["faults"][0]["total"], 1);
-    // It is the builder's own: nobody reads it in the result.
-    let stored = home.memory.stored();
-    let mut results = stored.iter().filter(|s| s.subject == "evt.builder.built");
-    let result = results.next().unwrap().decode().unwrap();
-    assert_eq!(result.body["id"], id(0));
-    assert!(result.body["faults"].is_null());
 
-    // A new process knows only what the hub has.
-    worker.met.lock().unwrap().clear();
     let started = worker.start(h.clone()).await.unwrap();
     let sent = home.memory.until(|_| !home.sent().is_empty());
     full_hub::with_time(&home.clock, sent).await;
     started.abort();
-    assert_eq!(
-        home.sent()[0].env.id,
-        format!("fault-{}-checks-literals", id(0))
-    );
-    assert!(saved().await["faults"].is_null());
+    let only = format!("fault-{}-checks-literals", id(0));
+    assert_eq!(home.sent()[0].env.id, only);
     assert_eq!(home.told().await.len(), 1);
+    assert!(!worker.lane.has_met(&id(0)));
+}
+
+/// The third review of #4676: a build meets more than an event shows, and the next one the
+/// same and one more behind it.
+#[tokio::test]
+async fn a_new_fault_behind_a_long_list_is_told() {
+    let home = Home::with_old_rules().await;
+    let (h, worker) = (&home.site.h, &home.site.worker);
+    let line = |n: usize| format!("name {n} {}\n", "x".repeat(1000));
+    let long: String = (0..600).map(line).collect();
+    home.land(&[(LIST, &long)]);
+    let head = home.change(&[("units/demo/src/lib.rs", Some("a"))]);
+    home.rows("ready", &id(0), &head).await;
+    let told = home.told().await;
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].body["total"], 600);
+    let shown = told[0].body["findings"].as_array().unwrap().len();
+    assert!((1..600).contains(&shown), "{shown}");
+
+    home.land(&[(LIST, &(long + "name of the last\n"))]);
+    let head = home.change(&[("units/demo/src/lib.rs", Some("b"))]);
+    home.rows("ready", &id(1), &head).await;
+    assert_eq!(home.sent().len(), 1);
+    let started = worker.start(h.clone()).await.unwrap();
+    let told = home.told().await;
+    started.abort();
+    assert_eq!(told.len(), 2, "the new fault is lost");
+    let last = json!({"rule":"literal","file":LIST,"line":601,"message":"a name of the last"});
+    assert_eq!(told[1].body["findings"], json!([last]));
+    assert_eq!(told[1].body["total"], 1);
+}
+
+/// What the document has no room for is not known, so the next build that meets it tells it.
+#[tokio::test]
+async fn a_flood_of_findings_fits_the_hub_and_loses_none() {
+    use hgl_ai_kit::hub::nats::MAX_DOC_BYTES;
+    let home = Home::with_old_rules().await;
+    let (h, worker) = (home.site.h.as_ref(), &home.site.worker);
+    let finding = |n: usize| json!({"rule":"r","file":format!("f{n}"),"message":"m"});
+    let flood = met(&home, &(0..50_000).map(finding).collect::<Vec<_>>());
+    let mut counted = Vec::new();
+    for n in 0..2 {
+        worker.tell(h, &id(n), &flood).await.unwrap();
+        counted.push(home.sent()[n].body["total"].as_u64().unwrap());
+    }
+    let name = format!("doc.builder.fault.{HOME}.checks-literals");
+    let held = h.doc_get(&name).await.unwrap().unwrap().value;
+    let known = held["known"].as_object().unwrap().len() as u64;
+    assert_eq!(counted, [50_000, 50_000 - known]);
+    let writes = home.memory.writes();
+    let sizes = writes.iter().filter(|w| w.name == name);
+    let most = sizes.map(|w| json!(w.value).to_string().len()).max();
+    assert!(most.unwrap() <= MAX_DOC_BYTES, "{most:?}");
 }

@@ -237,8 +237,7 @@ pub struct Worker {
     task_trees: TreeLocks,
     unsubmitted: Arc<Mutex<BTreeSet<String>>>,
     retry_landing: Arc<tokio::sync::Notify>,
-    /// The ended builds whose records have faults of main to tell, and that there is one.
-    met: Arc<Mutex<BTreeSet<String>>>,
+    /// A build has met a fault of main to tell.
     faults: Arc<tokio::sync::Notify>,
     cleanup: Arc<tokio::sync::Mutex<()>>,
     kept: Arc<owner::Kept>,
@@ -275,7 +274,6 @@ impl Worker {
             replies: Default::default(),
             unsubmitted: Default::default(),
             retry_landing: Default::default(),
-            met: Default::default(),
             faults: Default::default(),
             cleanup: Default::default(),
             kept: Default::default(),
@@ -668,7 +666,6 @@ impl Worker {
         drop(permit);
         let mut released = false;
         let mut freed = true;
-        let mut main = None;
         let answer = if let Some(leader) = self.landed_work(h.as_ref(), r).await? {
             Some((leader, ReuseKind::Pass))
         } else {
@@ -724,8 +721,12 @@ impl Worker {
                 );
                 tree_key = job.tree_key.clone();
             }
-            main = job.opts.main.clone();
-            let result = self.execute(h.clone(), &mut d, job, cancel.clone()).await?;
+            let result = self.execute(h.clone(), &mut d, job, cancel.clone()).await;
+            // It is on the disk, whatever becomes of the result.
+            if self.lane.has_met(id) {
+                self.faults.notify_one();
+            }
+            let result = result?;
             freed = self.free(&tree_key, id).await?;
             released = true;
             result
@@ -736,17 +737,7 @@ impl Worker {
         if freed {
             d.value.as_object_mut().unwrap().remove("taking_tree");
         }
-        // Saved with the result, so that neither a stop nor a fault of the hub parts them.
-        let met = main.map(|main| fault::met(&main)).unwrap_or_default();
-        if !met.is_empty() {
-            d.value["faults"] = json!(met);
-        }
-        let ended = self.complete(h.as_ref(), d, summary, cancel).await;
-        if !met.is_empty() {
-            self.met.lock().unwrap().insert(id.to_owned());
-            self.faults.notify_one();
-        }
-        ended
+        self.complete(h.as_ref(), d, summary, cancel).await
     }
     async fn complete(
         &self,
@@ -862,10 +853,6 @@ impl Worker {
             };
             if d.value["host"] != self.lane.cfg.host {
                 continue;
-            }
-            if !d.value["faults"].is_null() {
-                let id = field(&d.value, "id")?.to_owned();
-                self.met.lock().unwrap().insert(id);
             }
             if let Err(error) = self.reconcile_run(&h, d, &mut stamping).await {
                 if is_away(&error) {
@@ -1279,7 +1266,6 @@ async fn publish(h: &dyn Hub, r: &Value) -> Result<()> {
         "asked",
         "published",
         "artifact_source",
-        "faults",
         "away",
         "package_present",
         "landing",

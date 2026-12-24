@@ -1435,7 +1435,9 @@ if (echo no > "$(dirname "$HGL_AI_CHECKS")/new") 2>/dev/null; then exit 11; fi
             "{literals:?}"
         );
         // The findings as `evt.builder.fault` tells them.
-        let met = job.opts.main.as_ref().unwrap().met.lock().unwrap();
+        let id = record["id"].as_str().unwrap();
+        // Another check finds a fault of main in both.
+        let met = lane.met(id).unwrap();
         let met: Vec<_> = met.iter().filter(|f| f.step == literals.name).collect();
         assert_eq!(met.len(), usize::from(passes));
         for finding in met.iter().flat_map(|fault| &fault.findings) {

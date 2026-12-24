@@ -2,6 +2,7 @@
 //! publication. A tree is taken through its command, never a second clone.
 mod checks;
 pub(crate) mod compare;
+mod faults;
 mod files;
 mod placement;
 mod reviewed;
@@ -21,6 +22,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 pub use checks::Landed;
+pub(crate) use faults::Met;
 pub use reviewed::Reviewed;
 pub(crate) use reviewed::WrongTarget;
 use serde::Deserialize;
@@ -1275,6 +1277,7 @@ impl Lane {
                 progress(&running(&summary));
             }
         }
+        self.save_met(job)?;
         crate::store::write_builder_final(&job.opts.log_dir, &summary, 0)?;
         Ok(summary)
     }
