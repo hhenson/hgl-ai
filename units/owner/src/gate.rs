@@ -477,7 +477,8 @@ pub async fn proposed(
             let Some((t, _)) = thread_doc(hub, &thread).await? else {
                 return Err(refuse(format!("no thread {thread}")).into());
             };
-            if t.is_v2s() {
+            let how = store::opened(hub, &thread).await?;
+            if store::is_v2s(hub, &t, how.as_ref()).await? {
                 return Err(refuse(format!("{thread} is v2's until v2 is retired")).into());
             }
             let came = Came {
@@ -1401,6 +1402,11 @@ pub(crate) async fn may_tap(
     let state = t.proposal(id).or(s.last.as_ref()).map(|p| p.state);
     match state {
         Some(ProposalState::Waiting) if s.tap.is_none() => {
+            // It can have been recorded before its thread was known to be v2's.
+            let how = store::opened(hub, thread).await?;
+            if tap.accept && store::is_v2s(hub, &t, how.as_ref()).await? {
+                return Err(refuse(format!("{thread} is v2's until v2 is retired")).into());
+            }
             says_shown(&s, tap)?;
             touched(hub, &s, tap, limits)
         }
