@@ -75,6 +75,11 @@ async fn a_half_done_switch_stays_broken_when_its_confirmation_is_refused() {
     assert!(r["installed"].is_null());
     let why = r["reason"].as_str().unwrap();
     assert!(why.contains("incomplete install, not confirmed"), "{why}");
+    // From here on the service has the same order as the agent.
+    let h = f.hub("deploy");
+    let (mut set, rev) = Plan::load(h).await.unwrap();
+    set.flight = agent.flight.clone();
+    set.save(h, rev).await.unwrap();
     let shown = f.tick().await;
     assert_eq!(shown.flight.as_ref().unwrap().id(), flight);
     assert!(shown.ways["builder"].contains(flight));
@@ -264,6 +269,35 @@ async fn the_request_of_a_finished_order_in_a_restored_set_ends_with_it() {
     }
 }
 
+/// An override that both hosts had carried out. The first one still has its build, by a later
+/// order, and the other one went back.
+#[tokio::test(start_paused = true)]
+async fn a_finished_override_in_a_restored_set_does_not_reach_the_other_host() {
+    let (f, running) = memory().await;
+    f.seed_builder().await;
+    let host = f.report().await;
+    f.hub("deploy").doc_create(OTHER, host).await.unwrap();
+    f.pin(&["builder"]).await;
+    f.tick().await;
+    override_builder(&f, MAIN).await.unwrap();
+    let p = f.tick().await;
+    let flight = p.flight.as_ref().unwrap();
+    assert_eq!(flight.op().host, "demo");
+    let request = flight.request.clone().unwrap();
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    let h = f.hub("deploy");
+    let mut d = h.doc_get(HOST).await.unwrap().unwrap();
+    assert_eq!(d.value["units"]["builder"]["build"], BUILD);
+    d.value["units"]["builder"]["completed"] = json!("a-later-one");
+    h.doc_update(HOST, d.value, d.revision).await.unwrap();
+    let p = f.tick().await;
+    assert!(p.flight.is_none() && p.asks.is_empty());
+    assert_eq!(p.closed[0].id, request);
+    assert_eq!(p.wanted["builder"], MAIN);
+    assert!(f.tick().await.flight.is_none());
+    running.stop().await.unwrap();
+}
+
 /// The restored set names an older order of the unit that is in the middle of a later one,
 /// as its flight or as an ended one.
 #[tokio::test(start_paused = true)]
@@ -294,6 +328,15 @@ async fn an_older_order_in_a_restored_set_does_not_hide_the_one_under_way() {
             set.flight = Some(older);
         }
         set.save(h, rev).await.unwrap();
+
+        // The agent sees the restored set before the service has its round.
+        let (restored, _) = Plan::load(h).await.unwrap();
+        let calls = local.calls.lock().unwrap().clone();
+        f.apply(&restored, &local).await.unwrap();
+        assert_eq!(*local.calls.lock().unwrap(), calls);
+        let r = builder(&f).await;
+        assert_eq!(r["state"], "installing");
+        assert_eq!(r["order"]["signed"], json!(live.signed));
 
         let p = f.tick().await;
         assert!(p.flight.is_none());
@@ -443,39 +486,52 @@ async fn a_restart_whose_hold_is_cleared_first_does_not_wait() {
     running.stop().await.unwrap();
 }
 
-/// The bridge has stopped for the hold, so the agent restarts the host also without it.
+/// The bridge has stopped for the hold, so the agent restarts the host also without it. Not
+/// on a host that has no bridge any more.
 #[tokio::test(start_paused = true)]
 async fn a_restart_that_the_bridge_answered_is_waited_for_without_its_hold() {
-    let (f, running) = memory().await;
-    f.seed().await;
-    let h = f.hub("deploy");
-    let (mut set, rev) = Plan::load(h).await.unwrap();
-    let answer = json!({"outcome":"stopped","boot":BOOT});
-    set.drains
-        .entry("demo".into())
-        .or_default()
-        .insert(1, answer);
-    set.save(h, rev).await.unwrap();
-    let args = ["restart", "demo"].map(String::from);
-    let rules = f.hub("rules");
-    let mut asked = rules.requests("rules").await.unwrap();
-    let (result, ()) = tokio::join!(hgl_ai_deploy::command(h, &args), async {
-        let request = asked.next().await.unwrap().unwrap();
-        let m = request.message.as_ref().unwrap();
-        assert_eq!(m.body["key"], "dispatch_hold.1");
-        // Set and cleared before the command has its answer.
-        for holds in [json!([m.body["value"]]), json!([])] {
-            let rev = rules.doc_get(RULES).await.unwrap().unwrap().revision;
-            let doc = json!({"dispatch_hold":{"next":2,"holds":holds}});
-            rules.doc_update(RULES, doc, rev).await.unwrap();
-        }
-        let reply = Reply::value(json!({"changed":2})).body(&m.env.id);
-        rules.answer(m, reply).await.unwrap();
-        request.ack().await.unwrap();
+    for kept in [true, false] {
+        let (f, running) = memory().await;
+        f.seed().await;
+        let h = f.hub("deploy");
         let mut d = h.doc_get(HOST).await.unwrap().unwrap();
-        d.value["restarts"]["1"] = json!({"Rebooting":BOOT});
+        d.value["services"] = json!(["bridge"]);
         h.doc_update(HOST, d.value, d.revision).await.unwrap();
-    });
-    assert_eq!(result.unwrap()["restart"]["Rebooting"], BOOT);
-    running.stop().await.unwrap();
+        let (mut set, rev) = Plan::load(h).await.unwrap();
+        let answer = json!({"outcome":"stopped","boot":BOOT});
+        let answers = set.drains.entry("demo".into()).or_default();
+        answers.insert(1, answer);
+        set.save(h, rev).await.unwrap();
+        let args = ["restart", "demo"].map(String::from);
+        let rules = f.hub("rules");
+        let mut asked = rules.requests("rules").await.unwrap();
+        let (result, ()) = tokio::join!(hgl_ai_deploy::command(h, &args), async {
+            let request = asked.next().await.unwrap().unwrap();
+            let m = request.message.as_ref().unwrap();
+            assert_eq!(m.body["key"], "dispatch_hold.1");
+            // Set and cleared before the command has its answer.
+            for holds in [json!([m.body["value"]]), json!([])] {
+                let rev = rules.doc_get(RULES).await.unwrap().unwrap().revision;
+                let doc = json!({"dispatch_hold":{"next":2,"holds":holds}});
+                rules.doc_update(RULES, doc, rev).await.unwrap();
+            }
+            let reply = Reply::value(json!({"changed":2})).body(&m.env.id);
+            rules.answer(m, reply).await.unwrap();
+            request.ack().await.unwrap();
+            let mut d = h.doc_get(HOST).await.unwrap().unwrap();
+            if kept {
+                d.value["restarts"]["1"] = json!({"Rebooting":BOOT});
+            } else {
+                d.value["services"] = json!([]);
+            }
+            h.doc_update(HOST, d.value, d.revision).await.unwrap();
+        });
+        if kept {
+            assert_eq!(result.unwrap()["restart"]["Rebooting"], BOOT);
+        } else {
+            let why = result.unwrap_err().to_string();
+            assert!(why.contains("has not reported a restart"), "{why}");
+        }
+        running.stop().await.unwrap();
+    }
 }

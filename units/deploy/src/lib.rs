@@ -255,6 +255,10 @@ pub struct Record {
     /// was cut off. Its build did not fail.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub withdrawn: bool,
+    /// The unit broke before anybody could judge what its install left. An order that has
+    /// ended meanwhile is taken back, however many looks at it fail.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unjudged: bool,
 }
 impl Record {
     /// No order of the unit is under way, and nothing of one is still to be sent.

@@ -131,7 +131,7 @@ the bridge publishes it. To move a contract to another unit, use
 Use `hgl-ai deploy status`, `hgl-ai deploy rollback UNIT` and
 `hgl-ai restart HOST`. `restarts` in deploy status has the `hgl-ai hold clear` for each
 restart that is not done, also of a host without a report. The `hgl-ai restart` that waits
-for a hold which is cleared goes on waiting where the bridge has answered, as the restart then
+for a hold which is cleared goes on waiting where the bridge of the host has answered, as the restart then
 still comes. Else it ends with an error, and `restarts` of the host shows whether one came. Restart waits for the agent's decision, which
 waits for a roll under way on that host but not for a broken unit. The operator
 way is `hgl-ai deploy override roll UNIT@VERSION --reason TEXT`. To select a
@@ -187,7 +187,8 @@ After the set was restored, a host can have a unit in the middle of an order tha
 no longer has. The report has that order (`order`), and the service puts it in `ended`: the
 agent takes it back, or waits for the repair of a broken unit, and the host then gets orders
 again. The other hosts do meanwhile. A flight in that set which its host has finished before
-is dropped with its request. A report from an older agent does not have the order.
+is dropped, and its request ends for the other hosts, too. An agent that sees the set
+before the service does so changes nothing until its own order is there. A report from an older agent does not have the order.
 That host gets none, and `stalled` names the host and unit.
 
 Any other flight is refused. The request is in `ends` of deploy status until a

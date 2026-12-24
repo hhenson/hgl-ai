@@ -93,10 +93,11 @@ pub async fn request(h: &dyn Hub, host: &str) -> Result<Value> {
     let key = host_key(host);
     let mut reports = h.doc_watch(&key).await?;
     let mut rules = h.doc_watch(RULES).await?;
+    let mut cleared = false;
     loop {
-        let (report, cleared) = tokio::select! {
+        let report = tokio::select! {
             biased;
-            next = reports.next() => (next.context("host report watch ended")??, false),
+            next = reports.next() => next.context("host report watch ended")??,
             next = rules.next() => {
                 let now = next.context("rules watch ended")??;
                 // The first one can be from before the hold.
@@ -106,7 +107,8 @@ pub async fn request(h: &dyn Hub, host: &str) -> Result<Value> {
                 {
                     continue;
                 }
-                (h.doc_get(&key).await?.context("unknown host")?, true)
+                cleared = true;
+                h.doc_get(&key).await?.context("unknown host")?
             }
         };
         if report.name != key {
@@ -114,9 +116,10 @@ pub async fn request(h: &dyn Hub, host: &str) -> Result<Value> {
         }
         let state = &report.value["restarts"][id.to_string()];
         if state.is_null() {
-            // The agent goes by the bridge's answer also without the hold.
+            // The agent goes by the bridge's answer also without the hold, for as long as
+            // the host has a bridge.
             ensure!(
-                !cleared || answered(h, host, id).await?,
+                !cleared || answered(h, host, id, &report.value).await?,
                 "hold {id} is gone, and {host} has not reported a restart for it. One can still \
                  come, or be over: see `restarts` of {host} in `hgl-ai deploy status` before \
                  you ask for another"
@@ -132,8 +135,13 @@ pub async fn request(h: &dyn Hub, host: &str) -> Result<Value> {
     }
 }
 
-/// The bridge has answered this hold, so the agent still reports what became of it.
-async fn answered(h: &dyn Hub, host: &str, id: u64) -> Result<bool> {
+/// The bridge has answered this hold, so the agent still reports what became of it. As in
+/// `step`: the answers count only on a host with a bridge.
+async fn answered(h: &dyn Hub, host: &str, id: u64, report: &Value) -> Result<bool> {
+    let services = report["services"].as_array();
+    if !services.is_some_and(|services| services.contains(&json!("bridge"))) {
+        return Ok(false);
+    }
     let (p, _) = Plan::load(h).await?;
     let answers = p.drains.get(host);
     Ok(answers.is_some_and(|answers| answers.contains_key(&id)))
@@ -340,14 +348,17 @@ mod tests {
     async fn only_an_answer_of_the_bridge_keeps_a_cleared_restart_due() {
         let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
         let deploy = hub.connect("deploy");
-        assert!(!answered(&deploy, "demo", 7).await.unwrap());
+        let bridge = json!({"services":["bridge"]});
+        assert!(!answered(&deploy, "demo", 7, &bridge).await.unwrap());
         let mut p = Plan::default();
         let answers = p.drains.entry("demo".into()).or_default();
         answers.insert(7, json!({"outcome":"stopped"}));
         p.save(&deploy, Revision(0)).await.unwrap();
-        assert!(answered(&deploy, "demo", 7).await.unwrap());
-        assert!(!answered(&deploy, "demo", 8).await.unwrap());
-        assert!(!answered(&deploy, "other", 7).await.unwrap());
+        assert!(answered(&deploy, "demo", 7, &bridge).await.unwrap());
+        assert!(!answered(&deploy, "demo", 8, &bridge).await.unwrap());
+        assert!(!answered(&deploy, "other", 7, &bridge).await.unwrap());
+        let none = json!({"services":["builder"]});
+        assert!(!answered(&deploy, "demo", 7, &none).await.unwrap());
     }
 
     #[tokio::test(start_paused = true)]

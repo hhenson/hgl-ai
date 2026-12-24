@@ -567,3 +567,53 @@ async fn a_package_for_no_host_does_not_stop_an_override() {
         running.stop().await.unwrap();
     }
 }
+
+/// The Mac package failed, and builder made one without a step. It is named only where it
+/// holds the versions of the Linux package.
+#[tokio::test(start_paused = true)]
+async fn deploy_status_names_only_packages_from_one_tree() {
+    const FAILED: &str = "20261218-180008-123456";
+    const MARKED: &str = "20261218-180009-123456";
+    for version in [OLD, NEXT] {
+        let (f, running) = two_platforms(version).await;
+        let text =
+            format!("name = 'release'\njob = 'demo'\nplatforms = ['linux-x86_64', '{MAC}']\n");
+        std::fs::write(f.dir.path().join(MAIN).join("release/unit.toml"), text).unwrap();
+        let mut mac = f.report().await;
+        mac["platform"] = json!(MAC);
+        let units = mac["units"].as_object_mut().unwrap();
+        units.retain(|unit, _| unit == "release");
+        let h = f.hub("deploy");
+        h.doc_create("doc.deploy.host.mac", mac).await.unwrap();
+        f.pin(&["builder", "deploy"]).await;
+
+        let package = f.work("builder", "build", MAC_PACKAGE).await;
+        let mut failed = package.clone();
+        to_mac(&mut failed, FAILED);
+        failed["status"] = json!("fail");
+        failed["steps"][0]["status"] = json!("fail");
+        remove(&mut failed, "test");
+        f.result(failed).await;
+        let mut marked = package;
+        to_mac(&mut marked, MARKED);
+        marked["steps"][1] = json!({"name":"clippy","status":"skipped",
+            "reason":"left out by the override (without)"});
+        marked["without"] = json!("clippy");
+        f.result(marked).await;
+
+        let p = f.tick().await;
+        let way = &p.ways["release"];
+        let done = override_release(&f, &[PACKAGE, MARKED]).await;
+        if version == OLD {
+            let named = format!("--build {PACKAGE} --build {MARKED}");
+            assert!(way.contains(&named), "{way}");
+            done.unwrap();
+        } else {
+            let without = format!("hgl-ai build override without {FAILED} STEP --reason TEXT");
+            assert_eq!(*way, without);
+            let why = done.unwrap_err().to_string();
+            assert!(why.contains("cannot pack both builder"), "{why}");
+        }
+        running.stop().await.unwrap();
+    }
+}

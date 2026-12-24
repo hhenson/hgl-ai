@@ -32,7 +32,6 @@ async fn wait_for_evidence<T, F: Future<Output = Option<T>>>(
 pub(crate) const INSPECT_WAIT: Duration = Duration::from_secs(150);
 const ENDED: &str = "the order was ended";
 const CUT_OFF: &str = "interrupted install";
-const NO_END: &str = "the install does not end";
 /// Twice what one call of a helper can take. Nothing waits any longer for an install that
 /// is still under way then.
 const INSTALL_LIMIT: Duration = Duration::from_secs(1200);
@@ -458,6 +457,7 @@ impl Deployer<'_, '_> {
         }
         self.record.since_us = now;
         self.record.state = state;
+        self.record.unjudged &= state == State::Broken;
         self.record.order = (!self.record.at_rest()).then(|| self.flight.clone());
         self.save().await
     }
@@ -585,6 +585,15 @@ impl Deployer<'_, '_> {
         if self.record.completed.as_deref() == Some(id) {
             return Ok(());
         }
+        // A restored set can name another order than the one that this unit is in the middle
+        // of. The next round of the service puts that one first, see `Plan::take_lost`.
+        if let Some(open) = &self.record.order {
+            if open.id() != id {
+                tracing::warn!(open = open.id(), named = id, "waits for its own order");
+                return Ok(());
+            }
+            ensure!(open.op() == op, "different active order");
+        }
         if self.record.state != State::Broken && self.record.cancelling.as_deref() == Some(id) {
             return self.cancelled().await;
         }
@@ -596,10 +605,9 @@ impl Deployer<'_, '_> {
         }
         ensure!(self.store.name == host_key(&op.host), "wrong host");
         if self.record.state == State::Broken {
-            // Only the time limit made it broken, and nobody has judged the version. An
-            // ended order is taken back, as it would have been before the limit.
+            // An ended order is taken back, as it would have been before the unit broke.
             // Until the helper is gone, nothing that it leaves is accepted.
-            if self.ended && self.record.reason.as_deref() == Some(NO_END) {
+            if self.ended && self.record.unjudged {
                 if !matches!(self.local.install_in_flight(), Ok(false)) {
                     return Ok(());
                 }
@@ -612,11 +620,12 @@ impl Deployer<'_, '_> {
             return self.notify().await;
         }
         if self.record.state != State::Idle {
-            // The journal can have dropped its entry while the unit was broken.
-            let saved = self.record.order.as_ref().filter(|f| f.id() == id);
-            let taken = || self.record.journal.results.get(id)?.operation.as_ref();
+            // The report of an older agent has it only in the journal. That can have
+            // dropped its entry while the unit was broken.
+            let journal = &self.record.journal.results;
+            let taken = journal.get(id).and_then(|o| o.operation.as_ref());
             ensure!(
-                saved.map(|f| f.op()).or_else(taken) == Some(op),
+                self.record.order.is_some() || taken == Some(op),
                 "different active order"
             );
             return self.reconcile(false).await;
@@ -927,11 +936,15 @@ impl Deployer<'_, '_> {
                 return Ok(());
             }
             // Broken, the operator can end the order once the helper is done or gone.
-            return self.halt(NO_END).await;
+            self.record.unjudged = true;
+            return self.halt("the install does not end").await;
         }
         let reverting = matches!(self.record.state, State::RollingBack | State::Restoring);
         let Some(status) = self.inspect().await? else {
             self.record.installed = None;
+            if matches!(self.record.state, State::Checking | State::Installing) {
+                self.record.unjudged = true;
+            }
             return self.halt("install status unavailable").await;
         };
         match status {
@@ -1053,6 +1066,8 @@ impl Deployer<'_, '_> {
             }
             _ => {
                 self.record.installed = None;
+                // Nothing to take back: an operator repairs it.
+                self.record.unjudged = false;
                 return self.halt("cannot identify installed transaction").await;
             }
         }

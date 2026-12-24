@@ -4,6 +4,7 @@ use hgl_ai_kit::{Changed, Ctx, Handled, Override, Running, Service, Unit, WayOut
 use limits::Limits;
 use nkeys::KeyPair;
 use proof::{Cancelled, Flight, Proof, Replaced, Roll, Unprovided};
+use ways::Fit;
 
 pub(crate) type Hosts = Map<String, Host>;
 
@@ -303,7 +304,7 @@ impl Deploy {
             p.put_back_override();
         }
         if round {
-            let fits = self.proof(h).fitting(&p).await;
+            let fits = self.proof(h).fitting(&mut p).await;
             p.name_ways(&fits);
         }
         self.proof(h).relieve(&mut p).await?;
@@ -400,19 +401,23 @@ impl Deploy {
             };
             // The set is older than the report, as after it was restored.
             let past = r.past(f.id());
-            if past && r.completed.as_deref() != Some(f.id()) && r.build != op.build {
-                let why = format!(
+            let spent = (past && r.completed.as_deref() != Some(f.id())).then(|| {
+                format!(
                     "{} had finished order {} before the set was restored",
                     op.host,
                     f.id()
-                );
+                )
+            });
+            if let Some(why) = &spent
+                && r.build != op.build
+            {
                 let request = f.request.clone();
                 p.flight = None;
                 p.unprovided.clear();
                 p.blocked = None;
                 // Or the next round would give the same order again.
                 if let Some(id) = request {
-                    p.close(&id, &why, &stamp(h));
+                    p.close(&id, why, &stamp(h));
                 }
                 return Ok(());
             }
@@ -475,6 +480,11 @@ impl Deploy {
             }
             p.cancelled.remove(&op.unit);
             p.rolled(&op, request.as_deref(), &hosts, &stamp(h));
+            // It was carried out before, also on the other hosts. What they have now came
+            // after it.
+            if let (Some(why), Some(id)) = (spent, request) {
+                p.close(&id, &why, &stamp(h));
+            }
         }
         p.close_requests(&hosts, h.clock().now());
         let mut selected = proof.refresh_waits(p).await;
@@ -1027,13 +1037,15 @@ impl Proof<'_> {
     /// The stalled units whose wanted version can be installed on each host that runs them.
     /// Each with its builds that were made without a step and that an override takes now: the
     /// set does not see that such a build was replaced.
-    async fn fitting(&self, plan: &Plan) -> Map<String, Set<String>> {
+    async fn fitting(&self, plan: &mut Plan) -> Map<String, Fit> {
         let mut fits = Map::new();
-        for unit in plan.stalled.keys() {
+        let stalled: Vec<_> = plan.stalled.keys().cloned().collect();
+        for unit in &stalled {
             let (Some(version), Some(platforms)) = (plan.wanted.get(unit), plan.targets.get(unit))
             else {
                 continue;
             };
+            let (version, platforms) = (&version.clone(), &platforms.clone());
             let mut all = true;
             for platform in platforms {
                 let target = self.target_manifest(plan, unit, version, platform).await;
@@ -1042,15 +1054,20 @@ impl Proof<'_> {
             if !all {
                 continue;
             }
+            let passed = plan.builds.iter().filter(|(_, a)| {
+                a.passed
+                    && !a.without.is_empty()
+                    && (&a.unit, &a.version) == (unit, version)
+                    && platforms.contains(&a.platform)
+            });
+            let passed: Set<_> = passed.map(|(id, _)| id.clone()).collect();
+            if unit == "release" {
+                self.find_origins(plan, &passed).await;
+            }
+            let plan = &*plan;
             let mut marked = Set::new();
-            for (id, a) in &plan.builds {
-                if !a.passed
-                    || a.without.is_empty()
-                    || (&a.unit, &a.version) != (unit, version)
-                    || !platforms.contains(&a.platform)
-                {
-                    continue;
-                }
+            for id in &passed {
+                let a = &plan.builds[id];
                 let op = Operation {
                     unit: unit.clone(),
                     version: version.clone(),
@@ -1063,9 +1080,71 @@ impl Proof<'_> {
                     marked.insert(id.clone());
                 }
             }
-            fits.insert(unit.clone(), marked);
+            let fit = match unit == "release" {
+                true => self.together(plan, version, platforms, marked).await,
+                false => Fit {
+                    marked,
+                    together: true,
+                },
+            };
+            fits.insert(unit.clone(), fit);
         }
         fits
+    }
+
+    /// The packages that an override selects must come from one tree. Of the `marked` ones
+    /// leave those that go together, the newest first.
+    async fn together(
+        &self,
+        plan: &Plan,
+        version: &str,
+        platforms: &Set<String>,
+        marked: Set<String>,
+    ) -> Fit {
+        let mut selections = vec![Map::new()];
+        for platform in platforms {
+            let last = plan.latest_attempt("release", version, platform, None);
+            let mut ids: Vec<_> = match last.filter(|(_, a)| a.passed) {
+                Some((id, a)) => vec![(a.seq, id)],
+                None => marked
+                    .iter()
+                    .map(|id| (&plan.builds[id], id))
+                    .filter(|(a, _)| a.platform == *platform)
+                    .map(|(a, id)| (a.seq, id))
+                    .collect(),
+            };
+            if ids.is_empty() {
+                // The way of this platform is the builder's.
+                return Fit {
+                    marked,
+                    together: false,
+                };
+            }
+            ids.sort_unstable();
+            let mut longer = Vec::new();
+            for selection in &selections {
+                // A few are enough, and keep the number of selections small.
+                for (_, id) in ids.iter().rev().take(4) {
+                    let mut selection = selection.clone();
+                    selection.insert(platform.clone(), (*id).clone());
+                    longer.push(selection);
+                }
+            }
+            selections = longer;
+        }
+        for selection in selections {
+            if self.check_together(&selection).await.is_ok() {
+                let chosen = selection.into_values().filter(|id| marked.contains(id));
+                return Fit {
+                    marked: chosen.collect(),
+                    together: true,
+                };
+            }
+        }
+        Fit {
+            marked: Set::new(),
+            together: false,
+        }
     }
 
     /// The contracts that the target consumes and no other unit is known to

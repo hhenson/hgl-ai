@@ -387,6 +387,12 @@ async fn taken_back(late: bool) {
             *v = json!(host);
         })
         .await;
+        // The helper gives no status for the whole time of one look, and somewhat longer.
+        *local.unavailable.lock().unwrap() = (40, false);
+        f.apply(&p, &local).await.unwrap();
+        let r = unit(&f).await;
+        assert_eq!(r["state"], "broken");
+        assert_eq!(r["reason"], "install status unavailable");
         *local.unsettled.lock().unwrap() = 1;
         f.apply(&p, &local).await.unwrap();
         assert_eq!(unit(&f).await["state"], "rolling_back");

@@ -41,6 +41,14 @@ pub(crate) fn restarts(rules: &Value, hosts: &Map<String, Value>) -> Map<String,
     found
 }
 
+/// What an override of a stalled unit can take, see `Proof::fitting`.
+pub(crate) struct Fit {
+    /// Its builds that were made without a step.
+    pub marked: Set<String>,
+    /// The builds of all platforms can be selected together.
+    pub together: bool,
+}
+
 impl Plan {
     /// The override that had its turn goes behind the others.
     pub(crate) fn put_back_override(&mut self) {
@@ -52,15 +60,15 @@ impl Plan {
 
     /// Name the way past what holds each unit. The round has named the one of its flight.
     /// `fits`: the units whose version can be installed on their hosts, see `Proof::fitting`.
-    pub(crate) fn name_ways(&mut self, fits: &Map<String, Set<String>>) {
+    pub(crate) fn name_ways(&mut self, fits: &Map<String, Fit>) {
         let mut ways = Map::new();
         for unit in self.stalled.keys() {
             // An override that waits already is no reason to ask for another one.
             let mut asks = self.asks.values();
-            if let Some(marked) = fits.get(unit)
+            if let Some(fit) = fits.get(unit)
                 && !self.no_way.contains(unit)
                 && !asks.any(|r| r.unit == *unit && r.force.is_some())
-                && let Some(way) = self.way_past(unit, marked)
+                && let Some(way) = self.way_past(unit, fit)
             {
                 ways.insert(unit.clone(), way);
             }
@@ -71,13 +79,13 @@ impl Plan {
 
     // An override needs a passed artifact that nothing replaced, for each platform on which
     // a host runs the unit. Without one the way is the builder's.
-    fn way_past(&self, unit: &str, marked: &Set<String>) -> Option<String> {
+    fn way_past(&self, unit: &str, fit: &Fit) -> Option<String> {
         let version = self.wanted.get(unit)?;
         let (mut builds, mut named) = (Vec::new(), false);
         for platform in self.targets.get(unit)? {
             let last = self.latest_attempt(unit, version, platform, None);
             let Some((id, a)) = last.filter(|(_, a)| a.passed) else {
-                if let Some(id) = self.newest(marked, platform) {
+                if let Some(id) = self.newest(&fit.marked, platform) {
                     named = true;
                     builds.push(id);
                     continue;
@@ -105,6 +113,9 @@ impl Plan {
             // Only by its name, where a later one is no longer kept.
             named |= self.build_gap(a);
             builds.push(id);
+        }
+        if !fit.together {
+            return None;
         }
         let mut way = roll(unit, version);
         if named {
