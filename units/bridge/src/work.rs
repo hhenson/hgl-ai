@@ -635,16 +635,23 @@ async fn without(bus: &Bus, doc: &Record, value: &Value, over: &[Value]) -> Resu
 }
 
 /// Take the wait `ask`, which a move ended, out of the handoff that `next`, the next
-/// value of `doc`, names. False: the seat moved, and nothing is written.
+/// value of `doc`, names. Any bridge may do so, and the hub keeps few revisions. So the
+/// write takes the place of the named one alone, and never comes on top of another's.
+/// False: the named one is not the newest, and nothing is written.
 pub(super) async fn unlist(bus: &Bus, doc: &Record, next: &mut Value, ask: &Value) -> Result<bool> {
     let Some(record) = without(bus, doc, next, std::slice::from_ref(ask)).await? else {
         return Ok(true);
     };
-    let Some(revision) = put_handoff(bus, doc, &record).await? else {
-        return Ok(false);
-    };
-    next["handoff"]["revision"] = json!(revision.0);
-    Ok(true)
+    bus.check("doc.bridge.handoff.v1", &record)?;
+    let key = handoff_doc(seat::name_of(&doc.name));
+    let named = next["handoff"]["revision"].as_u64().map(Revision);
+    match bus.put(&key, record, named).await {
+        Err(kit::HubError::Conflict { .. }) => Ok(false),
+        other => {
+            next["handoff"]["revision"] = json!(other?.0);
+            Ok(true)
+        }
+    }
 }
 
 /// Write `record` as the handoff that the turn of `job` is given.
