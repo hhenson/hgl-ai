@@ -5,7 +5,7 @@ provides = [
   "doc.owner.thread.v1", "evt.owner.answer.v1", "evt.owner.said.v1", "evt.owner.decided.v1",
   "req.owner.answer.v1", "req.owner.answer.v2", "req.owner.find.v1", "find-result.v1",
   "req.owner.import.v1",
-  "override.owner.v1", "note.answer.v1", "note.said.v1",
+  "override.owner.v1", "note.answer.v1", "note.said.v1", "doc.owner.acts.v1",
 ]
 # Its own events too: its durable read of each sends the note, and the bridge's says what
 # became of it. The rules' changes that name a thread stand on it. The lines of the day are

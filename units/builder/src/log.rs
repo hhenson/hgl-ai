@@ -280,7 +280,7 @@ fn is_dependency_log(name: &str) -> bool {
         |name| crate::exec::fetch::is_fetch_log(name) || crate::exec::toolchain::is_log(name);
     matches!(
         name,
-        "provision-hgraph-sdk.log" | "provision-hgraph-deps.log"
+        "provision-hgraph-sdk.log" | "provision-hgraph-deps.log" | crate::lane::pins::LOG
     ) || log_name(name)
         || name
             .strip_prefix("fetch-git-")
@@ -574,6 +574,7 @@ mod tests {
             "fetch-prepare.log",
             "fetch-npm-0.log.bak",
             "fetch-other.log",
+            "@pins.txt",
             "secret",
             "rustup-list.log",
             "rustup-components.log",
@@ -593,6 +594,7 @@ mod tests {
             "fetch-npm-0-offline.log",
             "fetch-cargo.log",
             "fetch-prepare.log",
+            "@pins.txt",
             "rustup-list.log",
             "rustup-components.log",
             "rustup-targets.log",
