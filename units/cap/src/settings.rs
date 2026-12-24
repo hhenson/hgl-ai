@@ -31,7 +31,7 @@ struct SocketSettings {
 }
 
 /// The keys of `T` in `[cap]` as the file has them now. No file is an empty one.
-fn load<T: Default + DeserializeOwned>(file: Option<&Path>) -> Result<T, String> {
+pub(crate) fn load<T: Default + DeserializeOwned>(file: Option<&Path>) -> Result<T, String> {
     let Some(file) = file else {
         return Ok(T::default());
     };

@@ -137,8 +137,12 @@ fn helper() {
             // Only the outer cap's own slice: without one the variable can name a turn's.
             let var = |name| std::env::var(name).unwrap_or_default();
             let sliced = var(hgl_ai_cap::SHARE_ENV).ends_with("/slice");
-            let slice = Some(var(hgl_ai_cap::SLICE_ENV)).filter(|_| sliced);
-            eprintln!("left {}", slice.unwrap_or_default());
+            let slice = if sliced {
+                var(hgl_ai_cap::SLICE_ENV)
+            } else {
+                String::new()
+            };
+            eprintln!("left {slice}");
             std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
             std::process::exit(0);
         }

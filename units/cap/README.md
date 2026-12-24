@@ -17,6 +17,10 @@ A run ends with one JSON result including the command status, limit flags
 and measured peak when available. A launch or usage error ends with an error
 line instead. The child inherits stdin, stdout and stderr.
 
+On Linux a cap may wait until the host has room for it. Where the host refuses it, it ends
+with status 125 and an error line, and nothing ran: [When a cap starts](ADMISSION.md).
+`cmd.cap.run.v2` is v1 with that status.
+
 With no profile, no directory and no `--terminal` the run is unsandboxed.
 Profiles are `seat`, `implementor`, `reviewer`, `test-writer`, `debugger`,
 `build`, `test`, `fetch` and `source`. Directories or `--terminal` alone select `seat`.

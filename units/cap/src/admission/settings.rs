@@ -1,14 +1,13 @@
 //! `[cap]` of the host file for [`admission`](crate::admission): when a cap starts its
 //! command (hgl-ai#3177). The same table has keys of others, which are left alone.
 
-use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use hgl_ai_kit::settings::{ConfigError, parse_at, parse_duration};
+use hgl_ai_kit::settings::parse_duration;
 use serde::Deserialize;
 
 use super::Settings;
+use crate::settings::load;
 
 /// When a cap starts its command, from v2's `crates/config/src/cap.rs`.
 #[derive(Deserialize)]
@@ -88,8 +87,7 @@ pub fn host_settings(file: Option<PathBuf>) -> (Settings, impl Fn() -> Option<Se
         let Some(file) = &file else {
             return Some(default);
         };
-        let read = table(file).map(Option::unwrap_or_default);
-        match read.and_then(|set: Admission| set.in_force()) {
+        match load(Some(file)).and_then(|set: Admission| set.in_force()) {
             Ok(settings) => {
                 told.set(false);
                 Some(settings)
@@ -108,34 +106,6 @@ pub fn host_settings(file: Option<PathBuf>) -> (Settings, impl Fn() -> Option<Se
         }
     };
     (default, read)
-}
-
-/// A waiting cap reads the file between its checks, so nothing at that path may hold it
-/// up: opening a FIFO without a writer would block, and a device may never end.
-fn read_regular(path: &Path) -> io::Result<String> {
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("not a regular file"));
-    }
-    let mut text = String::new();
-    file.read_to_string(&mut text)?;
-    Ok(text)
-}
-
-/// `[cap]` of `file`; `None` where there is no file.
-fn table(file: &Path) -> Result<Option<Admission>, String> {
-    match read_regular(file) {
-        Ok(text) => parse_at(&text, file, "cap").map(Some),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(ConfigError::Read {
-            path: file.to_owned(),
-            source,
-        }),
-    }
-    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -189,8 +159,8 @@ mod tests {
         ] {
             set(bad);
             assert_eq!(read(), None, "{bad}");
-            let why = table(&file)
-                .and_then(|set| set.unwrap().in_force())
+            let why = load(Some(&file))
+                .and_then(|set: Admission| set.in_force())
                 .unwrap_err();
             assert!(why.contains(key), "{why}");
         }
