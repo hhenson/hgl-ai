@@ -240,6 +240,8 @@ pub struct TurnHandler<'a> {
     pub job: &'a Job,
     pub trees: &'a Trees,
     pub scope: Option<&'a crate::review::Scope>,
+    /// The journal as the turn began.
+    pub kept: &'a crate::work::WorkRecord,
     pub out: RefCell<Outbox>,
 }
 
@@ -277,6 +279,8 @@ impl TurnHandler<'_> {
             "signoff" => "evt.roles.signoff",
             "debug" | "write-tests" => bail!(no_helper(&d.kind)),
             "ready" => {
+                let waiting = crate::ask::waiting(j, &out, self.kept);
+                ensure!(waiting.is_empty(), crate::ask::refusal(&waiting));
                 ensure!(out.ready.is_none(), "already requested a Ready build");
                 let headline = headline(d.headline.as_deref())?;
                 let choice = Choice::new(d.unit, d.platform)?;
