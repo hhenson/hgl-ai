@@ -4,8 +4,6 @@ use hgl_ai_kit::hub::{is_head, is_id as valid_id};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-const READY_SECONDS: i64 = 120;
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Daemon {
     pub running_version: String,
@@ -225,7 +223,8 @@ impl Journal {
         }
     }
 
-    pub fn observe(&mut self, status: &Status, now: i64) -> Option<Action> {
+    /// `most` is `ready_seconds`: how long a started daemon can be not ready.
+    pub fn observe(&mut self, status: &Status, now: i64, most: u64) -> Option<Action> {
         let mut change = self.change.take()?;
         let id = &change.id;
         if change.reverting && status.installed == change.prior {
@@ -266,7 +265,7 @@ impl Journal {
         if change.reverting
             || change
                 .unready
-                .is_some_and(|start| now.saturating_sub(start) >= READY_SECONDS)
+                .is_some_and(|start| now.saturating_sub(start).max(0) as u64 >= most)
         {
             change.reverting = true;
             self.set(id, "rolling back");

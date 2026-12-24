@@ -241,6 +241,30 @@ async fn the_time_for_a_healthy_answer_is_a_setting_of_a_running_agent() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_time_for_a_daemon_to_start_is_a_setting_of_a_running_agent() {
+    let (f, running) = memory().await;
+    as_service(&f).await;
+    let local = Fake::new(false);
+    let p = f.tick().await;
+    limits::write_limits(&f, "ready_seconds = 50");
+    f.apply(&p, &local).await.unwrap();
+    let clock = &f.memory.as_ref().unwrap().1;
+    clock.advance(chrono::Duration::seconds(49));
+    // This file is refused, so it is still 50 seconds.
+    limits::write_limits(&f, "ready_seconds = 0");
+    f.apply(&p, &local).await.unwrap();
+    assert_eq!(state(&f).await, "verifying");
+    let limits = &f.report().await["limits"];
+    assert_eq!(limits["ready_seconds"], 50);
+    let refused = limits["refused"].as_str().unwrap();
+    assert!(refused.contains("0 < ready_seconds 0"), "{refused}");
+    clock.advance(chrono::Duration::seconds(1));
+    f.apply(&p, &local).await.unwrap();
+    assert_eq!(state(&f).await, "restoring");
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_pace_and_the_restored_minimum_are_settings_of_a_running_agent() {
     let seconds = std::time::Duration::from_secs;
     let (f, running) = memory().await;

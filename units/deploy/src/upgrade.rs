@@ -12,14 +12,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::limits::Live;
 use tokio::sync::watch;
 
 /// The exit status of a daemon that stopped for its replaced binary (`EX_TEMPFAIL`):
 /// non-zero, so the service manager starts the new binary.
 pub const EXIT_RESTART: i32 = 75;
-
-/// How often the binary is looked at.
-pub const EVERY: Duration = Duration::from_secs(30);
 
 pub use hgl_ai_kit::service::{Quiesce, until_stopped};
 /// What tells one file from another at a path: a new version is a new inode (an atomic
@@ -73,17 +71,17 @@ pub fn service_binary() -> Option<PathBuf> {
 }
 
 /// Resolves once `path` names a file other than `start`, the same one at two looks in a
-/// row, `every` apart: a file still being written, or a path missing for a moment during
+/// row, `every` apart, which is asked before each look: a file still being written, or a path missing for a moment during
 /// an upgrade, is not taken for the new binary. Never resolves otherwise.
 pub async fn replaced(
     path: &Path,
     start: BinaryId,
-    every: Duration,
+    every: impl Fn() -> Duration,
     mut look: impl FnMut(&Path) -> io::Result<BinaryId>,
 ) {
     let mut seen: Option<BinaryId> = None;
     loop {
-        tokio::time::sleep(every).await;
+        tokio::time::sleep(every()).await;
         let now = look(path).ok().filter(|id| *id != start);
         if now.is_some() && now == seen {
             return;
@@ -93,8 +91,9 @@ pub async fn replaced(
 }
 
 /// Turns true once this process's binary has been replaced; stays false when its path
-/// cannot be read at start. Call inside a Tokio runtime.
-pub fn watch_binary() -> watch::Receiver<bool> {
+/// cannot be read at start. It looks each `binary_every_seconds` of `live`. Call inside a
+/// Tokio runtime.
+pub fn watch_binary(live: Live) -> watch::Receiver<bool> {
     let (tx, rx) = watch::channel(false);
     let Some(path) = service_binary() else {
         tracing::warn!("no binary path to watch; this daemon will not restart on an upgrade");
@@ -108,7 +107,7 @@ pub fn watch_binary() -> watch::Receiver<bool> {
         }
     };
     tokio::spawn(async move {
-        replaced(&path, start, EVERY, BinaryId::of).await;
+        replaced(&path, start, || live.get().binary_every(), BinaryId::of).await;
         tracing::info!(path = %path.display(), "the binary was replaced; finishing running work, then restarting");
         tx.send_replace(true);
         // Keep the sender: a dropped one would read as "never" to `fired`.
@@ -129,6 +128,8 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::VecDeque;
+
+    const EVERY: Duration = Duration::from_secs(30);
 
     fn id(ino: u64) -> BinaryId {
         BinaryId {
@@ -159,7 +160,7 @@ mod tests {
         };
         let path = Path::new("service");
         tokio::select! {
-            () = replaced(path, id(1), EVERY, look) => Some(*taken.borrow()),
+            () = replaced(path, id(1), || EVERY, look) => Some(*taken.borrow()),
             () = ran_out.notified() => None,
         }
     }
@@ -197,8 +198,24 @@ mod tests {
     async fn a_replacement_is_taken_two_looks_after_it_lands() {
         let start = tokio::time::Instant::now();
         let path = Path::new("x");
-        replaced(path, id(1), EVERY, |_| Ok(id(2))).await;
+        replaced(path, id(1), || EVERY, |_| Ok(id(2))).await;
         assert_eq!(start.elapsed(), EVERY * 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_changed_period_holds_from_the_next_look() {
+        let live = Live::default();
+        let start = tokio::time::Instant::now();
+        let every = || live.get().binary_every();
+        let look = |_: &Path| {
+            live.set(crate::limits::Limits {
+                binary_every_seconds: 7,
+                ..Default::default()
+            });
+            Ok(id(2))
+        };
+        replaced(Path::new("x"), id(1), every, look).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(30 + 7));
     }
 
     #[test]

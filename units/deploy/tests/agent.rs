@@ -75,13 +75,13 @@ fn reboot_resumes_drain_and_restart_can_end_it_without_repeating_install() {
     s.installed = NEW.into();
     s.previous = Some(OLD.into());
     let mut j: Journal = serde_json::from_slice(&serde_json::to_vec(&j).unwrap()).unwrap();
-    assert_eq!(j.observe(&s, 5000), None);
+    assert_eq!(j.observe(&s, 5000, 120), None);
     assert!(!j.idle());
     assert!(j.results["i"].state.contains("draining"));
     assert_eq!(take(&mut j, order, &keys, &s, 5000), None);
     assert!(j.results["i"].repeated);
     s.daemon = Some(daemon(NEW, 33));
-    assert_eq!(j.observe(&s, 5001), None);
+    assert_eq!(j.observe(&s, 5001, 120), None);
     assert!(j.idle());
     assert_eq!(j.results["i"].state, "running");
     assert_eq!(
@@ -101,14 +101,14 @@ fn unready_start_survives_reboot_and_rolls_back_once_while_other_daemon_drains()
         ready: false,
         ..daemon(NEW, 33)
     });
-    assert_eq!(j.observe(&s, 10), None);
+    assert_eq!(j.observe(&s, 10, 120), None);
     let mut j: Journal = serde_json::from_slice(&serde_json::to_vec(&j).unwrap()).unwrap();
     s.daemon = None;
-    let rollback = j.observe(&s, 150).unwrap();
+    let rollback = j.observe(&s, 150, 120).unwrap();
     assert_eq!(rollback, Action::Rollback(NEW.into()));
 
     s.installed = OLD.into();
-    assert_eq!(j.observe(&s, 151), None);
+    assert_eq!(j.observe(&s, 151, 120), None);
     assert_eq!(j.results["i"].state, "rolled back after readiness failure");
     assert!(j.idle());
 }
@@ -128,21 +128,21 @@ fn absence_counts_even_without_a_start_report_but_drain_resets_the_wait() {
                 started_at: "19700101T000005Z".into(),
                 ..daemon(NEW, 35)
             });
-            assert_eq!(j.observe(&s, 5), None);
+            assert_eq!(j.observe(&s, 5, 120), None);
         }
         s.daemon = None;
-        assert_eq!(j.observe(&s, 10), None);
+        assert_eq!(j.observe(&s, 10, 120), None);
         assert!(j.results["i"].state.contains("bridge absent"));
         if !initially_ready {
             s.daemon = initial().daemon;
-            assert_eq!(j.observe(&s, 20), None);
-            assert_eq!(j.observe(&s, 1000), None);
+            assert_eq!(j.observe(&s, 20, 120), None);
+            assert_eq!(j.observe(&s, 1000, 120), None);
             assert!(j.results["i"].state.contains("bridge draining"));
             s.daemon = None;
-            assert_eq!(j.observe(&s, 1010), None);
+            assert_eq!(j.observe(&s, 1010, 120), None);
         }
         let mut j: Journal = serde_json::from_slice(&serde_json::to_vec(&j).unwrap()).unwrap();
-        assert_eq!(j.observe(&s, 1300), Some(Action::Rollback(NEW.into())));
+        assert_eq!(j.observe(&s, 1300, 120), Some(Action::Rollback(NEW.into())));
     }
 }
 

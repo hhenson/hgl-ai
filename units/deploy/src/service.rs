@@ -1,7 +1,7 @@
 use super::*;
 use end::EndState;
 use hgl_ai_kit::{Changed, Ctx, Handled, Override, Running, Service, Unit, WayOutcome};
-use limits::Limits;
+use limits::{Limits, Live};
 use nkeys::KeyPair;
 use proof::{Cancelled, Flight, Proof, Replaced, Roll, Unprovided};
 
@@ -55,7 +55,7 @@ impl Options {
             manifests: &self.manifests,
         };
         let draft = proof.fresh_request(&p, id, reason).await?;
-        ask(h, draft).await
+        ask(h, p.limits.ask_wait(), draft).await
     }
 }
 
@@ -74,6 +74,7 @@ pub struct Deploy {
     pub schemas: Arc<Schemas>,
     pub options: Options,
     signer: KeyPair,
+    live: Live,
 }
 
 impl Deploy {
@@ -87,7 +88,19 @@ impl Deploy {
             schemas: Arc::new(Schemas::open(options.contracts.clone())?),
             options,
             signer,
+            live: Live::default(),
         })
+    }
+
+    /// The figures in force in this process, for what runs beside its events.
+    pub fn live(&self) -> Live {
+        self.live.clone()
+    }
+
+    fn refresh(&self, p: &mut Plan) -> bool {
+        let changed = p.limits.refresh(self.options.file.as_deref());
+        self.live.set(p.limits.values);
+        changed
     }
 
     pub async fn start(
@@ -142,7 +155,7 @@ impl Deploy {
     // the next file can be a bad one.
     async fn load(&self, h: &dyn Hub) -> Result<(Plan, Revision)> {
         let (mut p, mut rev) = Plan::load(h).await?;
-        if p.limits.refresh(self.options.file.as_deref()) {
+        if self.refresh(&mut p) {
             rev = p.save(h, rev).await?;
         }
         Ok((p, rev))
@@ -151,7 +164,7 @@ impl Deploy {
     async fn reduce(&self, h: &dyn Hub) -> Result<()> {
         // A full set has no room for new limits until it is pruned.
         let (mut p, rev) = Plan::load(h).await?;
-        let limits = p.limits.refresh(self.options.file.as_deref());
+        let limits = self.refresh(&mut p);
         let before = json!(p);
         let pruned = async {
             // An older service named a pending attempt only in its retries.
@@ -160,7 +173,10 @@ impl Deploy {
             self.proof(h).reduce(&mut p).await
         };
         if let Err(e) = pruned.await {
-            self.load(h).await?;
+            // Not read again: the file can be a bad one by now.
+            if limits {
+                put(h, SET, before, rev).await?;
+            }
             return Err(e);
         }
         if limits || json!(p) != before {
@@ -260,7 +276,7 @@ impl Deploy {
     async fn event(&self, h: &dyn Hub, m: &Message) -> Result<()> {
         // The save below stores the limits, once there is room for them.
         let (mut p, rev) = Plan::load(h).await?;
-        let limits = p.limits.refresh(self.options.file.as_deref());
+        let limits = self.refresh(&mut p);
         // The kit gives an event again after a lost acknowledgement, and at
         // its old place after `unskip`. Only `ingest` can tell them apart.
         let before = (!limits && m.place.seq <= p.seq).then(|| json!(p));
@@ -402,7 +418,7 @@ impl Deploy {
         // was accepted for a replaced build, only a new order can name
         // the successor. Keep the original pin out of scheduling.
         let pinned = |id: &str, tests| !p.retried.contains_key(id) && !p.waiting_for(id, tests);
-        let request = p
+        let mut waiting: Vec<_> = p
             .asks
             .iter()
             .filter(|(_, r)| {
@@ -411,8 +427,26 @@ impl Deploy {
                         .as_ref()
                         .is_none_or(|s| pinned(&s.order.operation.build, true))
             })
-            .min_by_key(|(_, r)| r.force.is_none())
-            .map(|(id, r)| (id.clone(), r.clone()));
+            .collect();
+        waiting.sort_by_key(|(_, r)| r.force.is_none());
+        // An ordinary request has done its part once it has set the target. While
+        // that has no proof it gives no order, so the next request goes first.
+        let mut first = 0;
+        if waiting.len() > 1 {
+            for (n, (_, r)) in waiting.iter().enumerate() {
+                let ordinary = r.signed.is_none() && r.force.is_none();
+                if !ordinary
+                    || r.set_at.is_none()
+                    || proof.admit(p, &r.unit, None, &hosts).await.is_ok()
+                {
+                    first = n;
+                    break;
+                }
+            }
+        }
+        let request = waiting
+            .get(first)
+            .map(|(id, r)| ((*id).clone(), (*r).clone()));
         let override_roll = request
             .as_ref()
             .map(|(_, r)| r)
@@ -845,7 +879,7 @@ impl Proof<'_> {
             let draft = Draft::new(format!("req.{unit}.again"), json!({"id":id}))
                 .v(if unit == "builder" { 2 } else { 1 })
                 .id(digest(("again", &unit, &id, refused)));
-            let reply = request_reply(self.hub, draft).await?;
+            let reply = request_reply(self.hub, p.limits.ask_wait(), draft).await?;
             if reply.state == hgl_ai_kit::State::Refused {
                 p.refused_retries.insert(id.clone(), refused + 1);
                 if matches!(
@@ -1299,7 +1333,7 @@ pub async fn command(h: &dyn Hub, args: &[String]) -> Result<Value> {
                     pair=Some(body);
                 }
             }
-            ask(h,Draft::new("req.deploy.roll",pair.context("unknown unit")?)).await
+            ask(h,ask_wait(h).await,Draft::new("req.deploy.roll",pair.context("unknown unit")?)).await
         }
         ["deploy","override","roll",target,flags @ ..]=>{
             ensure!(flags.len()%2==0,"missing option value");
@@ -1321,7 +1355,7 @@ pub async fn command(h: &dyn Hub, args: &[String]) -> Result<Value> {
             }
             ensure!(!string(&draft.body["reason"]).trim().is_empty(),"--reason required");
             if !builds.is_empty(){draft.body["builds"]=json!(builds);}
-            ask(h,draft).await
+            ask(h,ask_wait(h).await,draft).await
         }
         ["deploy","override","end",flight,flags @ ..]=>{
             ensure!(flags.len()%2==0,"missing option value");
@@ -1336,7 +1370,7 @@ pub async fn command(h: &dyn Hub, args: &[String]) -> Result<Value> {
                 }
             }
             ensure!(!string(&body["reason"]).trim().is_empty(),"--reason required");
-            match ask(h,Draft::new("req.deploy.override",body).id(&id)).await{
+            match ask(h,ask_wait(h).await,Draft::new("req.deploy.override",body).id(&id)).await{
                 // It is taken, or will be. Asked again under this ID, it is not another.
                 Err(e) if e.is::<NoAnswer>()=>Ok(json!({"id":id,"state":"pending"})),
                 Ok(done)=>Ok(json!({"id":id,"state":"done","result":done})),

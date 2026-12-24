@@ -676,3 +676,107 @@ async fn a_request_that_a_later_landing_replaces_ends_with_the_reason() {
     assert_eq!(p.wanted["builder"], NEXT);
     running.stop().await.unwrap();
 }
+
+async fn ask_as(f: &Fleet, id: &str, unit: &str) {
+    let h = f.hub("deploy");
+    let until = h.clock().now() + chrono::Duration::seconds(30);
+    let request = Draft::new("req.deploy.roll", json!({"unit":unit,"version":MAIN})).id(id);
+    let answer = h.request(request, until).await.unwrap();
+    let hgl_ai_kit::Answer::Reply(reply) = answer else {
+        panic!()
+    };
+    let reply = Reply::of(&reply.body).unwrap().1;
+    assert_eq!(reply.state, State::Accepted, "{:?}", reply.reason);
+}
+
+fn held(p: &Plan) {
+    assert!(p.asks["ask"].set_at.is_some());
+    assert_eq!(p.waiting[RUN], RUN);
+    let why = &p.stalled["builder"];
+    assert!(why.contains("waiting for fresh proof"), "{why}");
+}
+
+// "ask" wants builder@MAIN, whose tests were replaced and are not run again. The fleet
+// wants deploy@OLD, so only a request rolls deploy.
+async fn hold_builder(f: &Fleet) {
+    f.seed().await;
+    f.pin(&["builder", "deploy"]).await;
+    f.tick().await;
+    change(f, SET, |set| {
+        let at = set["seq"].clone();
+        set["wanted"]["deploy"] = json!(OLD);
+        set["places"]["wanted"]["deploy"] = at.clone();
+        set["places"]["rolls"]["deploy"] = json!([OLD, at]);
+    })
+    .await;
+    replace(f.hub("tester"), &format!("doc.tester.run.{RUN}")).await;
+    assert_eq!(f.tick().await.retries[RUN], "tester");
+    ask_as(f, "ask", "builder").await;
+    let refused = Reply::refused("run is still in force");
+    let (p, _) = tokio::join!(f.tick(), f.reply("tester", "req.tester.again", refused));
+    assert!(p.flight.is_none(), "{:?}", p.flight);
+    f.pin(&[]).await;
+    let p = f.tick().await;
+    assert!(p.flight.is_none(), "{:?}", p.flight);
+    held(&p);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_request_lets_a_later_one_for_another_unit_go() {
+    for signed in [false, true] {
+        let key = Credential::generate("signer").unwrap();
+        let (f, running) = signed_memory(&key).await;
+        hold_builder(&f).await;
+        let later = if signed {
+            let order = request_signed_roll(&f, &key, "deploy", DEPLOY_BUILD).await;
+            order.order.id
+        } else {
+            ask_as(&f, "later", "deploy").await;
+            "later".into()
+        };
+        // It sorts after the one that is held.
+        assert!(later.as_str() > "ask");
+        let p = f.tick().await;
+        let flight = p.flight.as_ref().expect("an order");
+        assert_eq!(flight.request.as_ref(), Some(&later));
+        assert_eq!(flight.op().build, DEPLOY_BUILD);
+        held(&p);
+        f.apply(&p, &Fake::new(false)).await.unwrap();
+        let p = f.tick().await;
+        assert_eq!(p.asks.keys().collect::<Vec<_>>(), ["ask"]);
+        assert!(p.flight.is_none() && p.closed.is_empty(), "{:?}", p.closed);
+        held(&p);
+        let args = ["deploy", "status"].map(String::from);
+        let status = hgl_ai_deploy::command(f.hub("deploy"), &args).await;
+        let set = &status.unwrap()["set"];
+        assert_eq!(set["asks"]["ask"]["unit"], "builder");
+        assert_eq!(set["waiting"][RUN], RUN);
+        assert_eq!(set["stalled"]["builder"], p.stalled["builder"]);
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_newer_landing_of_a_held_unit_rolls_and_ends_the_request() {
+    let (f, running) = memory().await;
+    hold_builder(&f).await;
+    // The new tests are copied from these.
+    let h = f.hub("tester");
+    let key = format!("doc.tester.run.{RUN}");
+    let mut run = h.doc_get(&key).await.unwrap().unwrap();
+    run.value.as_object_mut().unwrap().remove("replaced");
+    h.doc_update(&key, run.value, run.revision).await.unwrap();
+    let (build, run) = ("20261219-100000-aaaaaa", "20261219-100001-aaaaaa");
+    limits::land_next(&f, "builder", build, run).await;
+    let p = f.tick().await;
+    assert_eq!(p.flight.as_ref().expect("an order").op().build, build);
+    assert!(p.asks.is_empty() && p.closed.len() == 1);
+    assert_eq!(p.closed[0].id, "ask");
+    let reason = &p.closed[0].reason;
+    assert!(reason.contains("landed or was asked for later"), "{reason}");
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    let p = f.tick().await;
+    assert_eq!(p.wanted["builder"], p.main_versions["builder"]);
+    assert_eq!(f.report().await["units"]["builder"]["build"], build);
+    running.stop().await.unwrap();
+}

@@ -29,6 +29,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 const SET: &str = "doc.deploy.set";
 const RULES: &str = "doc.rules.rules";
@@ -86,21 +87,27 @@ fn passing(e: &anyhow::Error) -> bool {
     })
 }
 
-/// How long an ask waits for its answer.
-const ASK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// `ask_seconds` for a command, which has no document of its own: that of the set.
+async fn ask_wait(h: &dyn Hub) -> Duration {
+    let set = h.doc_get(SET).await.ok().flatten();
+    let limits: Option<limits::InForce> =
+        set.and_then(|d| serde_json::from_value(d.value["limits"].clone()).ok());
+    limits.unwrap_or_default().ask_wait()
+}
 
-async fn request_reply(h: &dyn Hub, draft: Draft) -> Result<Reply> {
+/// `wait` is `ask_seconds` of the limits in force.
+async fn request_reply(h: &dyn Hub, wait: Duration, draft: Draft) -> Result<Reply> {
     let kind = draft.kind.clone();
-    let Answer::Reply(msg) = h.request(draft, h.clock().now() + ASK_WAIT).await? else {
+    let Answer::Reply(msg) = h.request(draft, h.clock().now() + wait).await? else {
         return Err(NoAnswer(kind).into());
     };
     let (_, reply) = Reply::of(&msg.body).context("invalid reply")?;
     Ok(reply)
 }
 
-async fn ask(h: &dyn Hub, draft: Draft) -> Result<Value> {
+async fn ask(h: &dyn Hub, wait: Duration, draft: Draft) -> Result<Value> {
     let kind = draft.kind.clone();
-    let reply = request_reply(h, draft).await?;
+    let reply = request_reply(h, wait, draft).await?;
     if reply.state == hgl_ai_kit::State::Refused {
         let why = reply.reason.unwrap_or_else(|| "no reason".into());
         return Err(Refusal(kind, why).into());
