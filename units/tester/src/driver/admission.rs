@@ -2391,8 +2391,10 @@ mod tests {
         assert_eq!(ask().unwrap().reserved, 12 << 30);
     }
 
+    type Change<'a> = &'a dyn Fn(&mut Rules);
+
     /// A pool of `gib` whose figures the test changes, as the rules document does.
-    fn adjustable(gib: u64) -> (Arc<Host>, impl Fn(&dyn Fn(&mut Rules))) {
+    fn adjustable(gib: u64) -> (Arc<Host>, impl Fn(Change)) {
         let sample = |rules: &Rules| {
             Ok(Capacity {
                 since: None,
@@ -2406,7 +2408,7 @@ mod tests {
         let read = set.clone();
         host.follow(move || *read.lock().unwrap());
         let pool = host.clone();
-        (host, move |change: &dyn Fn(&mut Rules)| {
+        (host, move |change: Change| {
             change(&mut set.lock().unwrap());
             pool.reread();
         })
