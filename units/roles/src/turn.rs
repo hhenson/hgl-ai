@@ -368,17 +368,20 @@ impl Checkout {
         }
         Ok(())
     }
-    /// Keep which comments the run's session was given, once the run ended well. Without
-    /// that a later turn shows them again.
-    fn keep_given(&self, j: &Job, run: &Run, control: &Control<'_>) {
+    /// Keep which comments the run's prompt showed its session, once the run ended well.
+    /// Without that a later turn shows them again. `limits` are the prompt's.
+    fn keep_given(&self, j: &Job, run: &Run, control: &Control<'_>, limits: &Limits) {
         // A control seat has no rounds, and no prompt of it chooses by this.
         let reads = j.review.as_ref().is_none_or(|r| r.kind == Kind::Review);
         let well = run.launched && run.error.is_none() && !run.quota && control.ended().is_none();
         let Some(thread) = j.thread.as_ref().filter(|_| reads && well) else {
             return;
         };
-        let given = prompt::given(thread);
-        if let Err(e) = self.journal(|rec| rec.given.insert(j.session_name(), given)) {
+        let kept = self.journal(|rec| {
+            let given = rec.given.entry(j.session_name()).or_default();
+            *given = prompt::given(thread, Some(&*given), limits);
+        });
+        if let Err(e) = kept {
             tracing::warn!("the next turn shows the task's comments again: {e}");
         }
     }
@@ -946,6 +949,7 @@ async fn run_held(
         out: Default::default(),
     };
     let mut run = Run::default();
+    let limits = Limits::read(env);
     // From here every way out is through the round end.
     if control.ended().is_none() {
         let launched = async {
@@ -962,7 +966,7 @@ async fn run_held(
                 merge: merge.as_ref(),
                 ready: &ready,
                 given: kept.given.get(&j.session_name()),
-                limits: &Limits::read(env),
+                limits: &limits,
             });
             launch::launch(env, &handler, &ck.dir, prompt, idle, out, control, &mut run).await
         };
@@ -1014,7 +1018,7 @@ async fn run_held(
         previous.insert("pushed".into(), true.into());
         previous.remove("refusal");
     }
-    ck.keep_given(j, &run, control);
+    ck.keep_given(j, &run, control, &limits);
     let mut events = handler.out.into_inner();
     if let Err(e) = ck.journal(|rec| ask::keep(j, &events, rec)) {
         tracing::warn!("a question for another issue will hold this task's Ready: {e}");
@@ -1246,7 +1250,7 @@ async fn review_turn(
     {
         run.failed(e);
     }
-    ck.keep_given(j, &run, control);
+    ck.keep_given(j, &run, control, &limits);
     let mut result = json!({"outcome":"clean","messages":[]});
     let mut messages = handler.out.into_inner().messages;
     // An accepted draft is provisional until cap and the adaptor finish

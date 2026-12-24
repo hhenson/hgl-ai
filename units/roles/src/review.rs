@@ -1211,7 +1211,7 @@ mod tests {
         let mut j = request();
         let say = |id: u64, text: &str| json!({"id":id,"author":"alex","body":text,"at":"2026-12-19T09:00:00Z"});
         j["thread"]["text"]["comments"] = json!([say(1, "one"), say(3, "three")]);
-        let given = prompt::given(&j["thread"]);
+        let given = prompt::given(&j["thread"], None, &Limits::default());
         // The second was made before the third, and state folded it later.
         j["thread"]["text"]["comments"] =
             json!([say(1, "one"), say(2, "two"), say(3, "three, edited")]);
@@ -1235,7 +1235,7 @@ mod tests {
         assert_eq!(ids, [2, 3]);
         assert!(prompt.contains("three, edited") && prompt.contains("since your last round"));
         assert!(!prompt.contains("Task thread"));
-        let all = prompt::given(&j["thread"]);
+        let all = prompt::given(&j["thread"], Some(&given), &Limits::default());
         let quiet = said(&j, Some(&all)).1;
         assert!(quiet.contains("No comment on the task is new"), "{quiet}");
         // Where nothing is known every comment may be new, and a new session reads the thread.

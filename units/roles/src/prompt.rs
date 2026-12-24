@@ -238,11 +238,24 @@ fn mark(comment: &Value) -> Option<(String, String)> {
     Some((id.to_string(), format!("{:x}", Sha256::digest(text))))
 }
 
-/// The comments of `thread`, for the journal once a session was given them. One that did
-/// not fit counts too: the prompt named it.
-pub fn given(thread: &Value) -> Given {
+/// The comments of `thread` that a session with `given` has not had, or not with this text.
+fn unseen<'a>(thread: &'a Value, given: Option<&Given>) -> Vec<&'a Value> {
+    let had = |c: &Value| {
+        let (given, (id, text)) = (given?, mark(c)?);
+        Some(given.get(&id) == Some(&text))
+    };
     let all = thread["text"]["comments"].as_array();
-    all.into_iter().flatten().filter_map(mark).collect()
+    let all = all.into_iter().flatten();
+    all.filter(|c| had(c) != Some(true)).collect()
+}
+
+/// What a session has had once a prompt showed it `thread`: what it had `before`, and each
+/// comment that fitted. One that was left out is still to be shown.
+pub fn given(thread: &Value, before: Option<&Given>, limits: &Limits) -> Given {
+    let (shown, _) = fit(unseen(thread, before), limits);
+    let mut given = before.cloned().unwrap_or_default();
+    given.extend(shown.into_iter().filter_map(mark));
+    given
 }
 
 /// Each comment on the task that the session was not given yet, or not with this text
@@ -257,13 +270,7 @@ fn new_comments(j: &Job, given: Option<&Given>, limits: &Limits, s: &mut String)
         );
         return;
     };
-    let had = |c: &Value| {
-        let (given, (id, text)) = (given?, mark(c)?);
-        Some(given.get(&id) == Some(&text))
-    };
-    let all = thread["text"]["comments"].as_array();
-    let new = all.into_iter().flatten().filter(|c| had(c) != Some(true));
-    let said: Vec<_> = new.collect();
+    let said = unseen(thread, given);
     if said.is_empty() {
         let _ = writeln!(s, "No comment on the task is new since your last {last}.");
         return;
@@ -276,22 +283,30 @@ fn new_comments(j: &Job, given: Option<&Given>, limits: &Limits, s: &mut String)
     comments(&which, said, limits, s);
 }
 
-/// Each comment as the forge has it, with its author and time, the oldest first. Over the
-/// limit the newest that fit are kept, and the text names what is left out (hgl-ai#4107).
-fn comments(which: &str, mut said: Vec<&Value>, limits: &Limits, s: &mut String) {
+/// The newest comments that fit in the limit, and those that do not with their size, both
+/// the newest first.
+fn fit<'a>(mut said: Vec<&'a Value>, limits: &Limits) -> (Vec<&'a Value>, Vec<(&'a Value, usize)>) {
     // The forge numbers them as they are made.
     said.sort_by_key(|c| c["id"].as_u64());
     let mut room = usize::try_from(limits.count(&COMMENT_BYTES)).unwrap_or(usize::MAX);
     let (mut shown, mut left_out) = (vec![], vec![]);
-    for comment in said.iter().rev() {
-        let line = comment.to_string();
-        if line.len() <= room {
-            room -= line.len();
-            shown.push(line);
+    for comment in said.into_iter().rev() {
+        let bytes = comment.to_string().len();
+        if bytes <= room {
+            room -= bytes;
+            shown.push(comment);
         } else {
-            left_out.push((comment, line.len()));
+            left_out.push((comment, bytes));
         }
     }
+    (shown, left_out)
+}
+
+/// Each comment as the forge has it, with its author and time, the oldest first. Over the
+/// limit the newest that fit are kept, and the text names what is left out (hgl-ai#4107).
+fn comments(which: &str, said: Vec<&Value>, limits: &Limits, s: &mut String) {
+    let all = said.len();
+    let (shown, left_out) = fit(said, limits);
     let _ = writeln!(s, "{which}. {OTHERS}");
     for line in shown.iter().rev() {
         let _ = writeln!(s, "{line}");
@@ -311,7 +326,7 @@ fn comments(which: &str, mut said: Vec<&Value>, limits: &Limits, s: &mut String)
         s,
         "{} of {} comments are left out, as they do not fit ({}): {named}. No command of this turn reads them.",
         left_out.len(),
-        said.len(),
+        all,
         limits.shown_counts(&[&COMMENT_BYTES])
     );
 }
@@ -622,6 +637,19 @@ mod tests {
         ] {
             assert!(s.contains(part), "{part}: {s}");
         }
+
+        // The next turn of the session shows the one that did not fit, and the one after
+        // that neither. What was given before is kept.
+        let limits = Limits::read(&env);
+        let mut v = v;
+        v["binding"]["session"] = json!("continued");
+        let had = given(&v["thread"], None, &limits);
+        let s = told_after(&v, Some(&had), &limits);
+        assert!(s.contains(&old) && !s.contains(&new), "{s}");
+        assert!(!s.contains("left out"), "{s}");
+        let had = given(&v["thread"], Some(&had), &limits);
+        let s = told_after(&v, Some(&had), &limits);
+        assert!(s.contains("No comment on the task is new"), "{s}");
     }
 
     #[test]
@@ -632,7 +660,8 @@ mod tests {
         // State folded the first comment only after the turn that was given the others.
         let mut had = v["thread"].clone();
         had["text"]["comments"].as_array_mut().unwrap().remove(0);
-        let had = given(&had);
+        let had = given(&had, None, &limits);
+        let all = given(&v["thread"], None, &limits);
         let s = told_after(&v, Some(&had), &limits);
         assert!(s.contains("new to you since your last turn"), "{s}");
         assert!(s.contains("said early") && !s.contains("Task thread"));
@@ -640,12 +669,12 @@ mod tests {
 
         // The text decides, or the fingerprint of one that is cut, and no time.
         let mut edited = v.clone();
-        let all = &mut edited["thread"]["text"]["comments"];
-        all[1]["body"] = json!("said anew");
-        all[2]["revision"] =
+        let changed = &mut edited["thread"]["text"]["comments"];
+        changed[1]["body"] = json!("said anew");
+        changed[2]["revision"] =
             json!({"updated_at":"2026-12-19T12:00:00Z","fingerprint":"a".repeat(64)});
-        all[0]["at"] = json!("2027-01-01T00:00:00Z");
-        let s = told_after(&edited, Some(&given(&v["thread"])), &limits);
+        changed[0]["at"] = json!("2027-01-01T00:00:00Z");
+        let s = told_after(&edited, Some(&all), &limits);
         assert!(s.contains("said anew") && s.contains("said late"), "{s}");
         assert!(!s.contains("said early"), "{s}");
 
@@ -653,7 +682,7 @@ mod tests {
         assert!(s.contains("Every comment on the task, since"), "{s}");
         assert!(s.contains("said at eleven"));
 
-        let s = told_after(&v, Some(&given(&v["thread"])), &limits);
+        let s = told_after(&v, Some(&all), &limits);
         assert!(s.contains("No comment on the task is new"), "{s}");
         // A session that was given none is not one of which nothing is known.
         let s = told_after(&v, Some(&Given::new()), &limits);
