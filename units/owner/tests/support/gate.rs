@@ -747,7 +747,8 @@ async fn a_stop_leaves_no_act_half_done() {
 }
 
 /// A refusal that says only that the outcome is not known is no end: the same write goes out
-/// again, so the forge makes it once.
+/// again under its key, so the forge makes it once. Each time it is a new request, since the
+/// real hub drops an id that it has seen and gives the old reply again.
 #[tokio::test]
 async fn a_write_whose_outcome_is_not_known_goes_out_again() {
     let unknown = [
@@ -783,9 +784,10 @@ async fn a_write_whose_outcome_is_not_known_goes_out_again() {
     gate.becomes("p-1", "done").await;
     let writes = gate.fleet.sent(WRITE);
     assert_eq!(writes.len(), 4);
-    for (_, env, body) in &writes {
-        assert_eq!((&env["id"], body), (&writes[0].1["id"], &writes[0].2));
-    }
+    let ids: std::collections::BTreeSet<_> =
+        writes.iter().map(|w| w.1["id"].as_str().unwrap()).collect();
+    assert_eq!(ids.len(), 4, "{ids:?}");
+    assert!(writes.iter().all(|w| w.2 == writes[0].2), "{writes:?}");
     let t = gate.fleet.thread(&gate.thread).await;
     assert_eq!(t["changes"].as_array().unwrap().len(), 1);
 }

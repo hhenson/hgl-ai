@@ -373,7 +373,8 @@ async fn a_question_is_answered_once_and_its_seat_is_told() {
 }
 
 /// With the reads and the rights of the real layout: the deputy's proposal becomes a write of
-/// the forge once the owner has tapped it, and its reply a change of the thread.
+/// the forge once the owner has tapped it, and its reply a change of the thread. A reply that
+/// leaves the outcome open brings the same write again, which this hub lets through.
 #[tokio::test]
 async fn a_proposal_is_tapped_and_done() {
     let bridge_id = "bridge.host-a";
@@ -381,6 +382,9 @@ async fn a_proposal_is_tapped_and_done() {
     let live = LaidOut::start(&layout(), &who).await;
     let dir = OwnedDir::new("owner-gate").unwrap();
     let settings = host_file(&live, &dir);
+    let host = fs::read_to_string(&settings).unwrap();
+    let host = host + "[owner.tuning]\nact_wait_seconds = 5\n";
+    fs::write(&settings, host).unwrap();
     let connect = async |who: &str| live.connect(who, Arc::new(UtcClock)).await.unwrap();
     let (bridge, console) = (connect(bridge_id).await, connect("console").await);
     let (forge, operator) = (connect("forge").await, connect("operator").await);
@@ -413,6 +417,16 @@ async fn a_proposal_is_tapped_and_done() {
     let write = asked.next().await.unwrap().unwrap();
     let m = write.message.clone().unwrap();
     assert_eq!((m.env.sender.as_str(), m.env.v), ("owner", 2));
+    let open = "not confirmed in time: the forge could not be reached. Ask again under the \
+                same key: it is not made twice";
+    let open = Reply::refused(open).body(&m.env.id);
+    forge.answer(&m, open).await.unwrap();
+    write.ack().await.unwrap();
+    let first = m;
+    let write = asked.next().await.unwrap().unwrap();
+    let m = write.message.clone().unwrap();
+    assert_ne!(m.env.id, first.env.id);
+    assert_eq!(m.body, first.body);
     let filed = json!({ "op": "create_issue", "key": m.body["key"], "number": 40,
         "created": true });
     let filed = Reply::value(filed).body(&m.env.id);

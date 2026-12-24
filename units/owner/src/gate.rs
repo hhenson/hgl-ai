@@ -86,9 +86,29 @@ struct Doing {
     by: Leave,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     user: Option<String>,
-    /// Of the request or the note; the event's is made from it.
+    /// Of the note and of the first request; the event's, the key of a write and the ids of
+    /// later requests are made from it.
     id: String,
+    /// The requests that were answered and left the outcome open.
+    #[serde(default, skip_serializing_if = "is_none_yet")]
+    tries: u32,
     out: Out,
+}
+
+fn is_none_yet(tries: &u32) -> bool {
+    *tries == 0
+}
+
+impl Doing {
+    /// The id of the request that goes out now. The hub drops an id that it has seen for hours,
+    /// and gives its old reply again, so each try after an answer has one of its own. The key in
+    /// the body stays, and by it the write is made once.
+    fn request(&self) -> String {
+        match self.tries {
+            0 => self.id.clone(),
+            n => derived(&format!("try-{n}"), &self.id),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -690,7 +710,13 @@ async fn begin(
             };
             match ready {
                 Ok((id, out)) => {
-                    let doing = Doing { by, user, id, out };
+                    let doing = Doing {
+                        by,
+                        user,
+                        id,
+                        tries: 0,
+                        out,
+                    };
                     create(hub, &name, &doing).await?;
                     doing
                 }
@@ -1002,7 +1028,7 @@ impl Work {
                     late.len(),
                     name.strip_prefix(DOING).unwrap_or(name)
                 ),
-                "see the health of the unit that is asked; the same request goes out again",
+                "see the health of the unit that is asked; the same write goes out again",
             ),
         }
     }
@@ -1085,9 +1111,9 @@ async fn one(hub: &dyn Hub, name: String, live: &Live) -> (String, Result<Option
 }
 
 /// Whether a refusal says only that the outcome is not known, or that nothing was tried. The
-/// same request goes out again then: under its key the forge adaptor makes the write once. Its
-/// reply has no field for this, so these are its words (`units/forge/src/adaptor/write.rs`) and
-/// the kit's for a request that it did not hand on.
+/// same write goes out again then, by a new request ([`Doing::request`]): under its key the
+/// forge adaptor makes it once. Its reply has no field for this, so these are its words
+/// (`units/forge/src/adaptor/write.rs`) and the kit's for a request that it did not hand on.
 fn undecided(why: &str) -> bool {
     [
         "late: ",
@@ -1130,13 +1156,17 @@ async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Opti
         tell(hub, thread, id, &doing, limits).await?;
         return Ok(None);
     };
-    let draft = Draft::new(WRITE, body.clone()).v(WRITE_V).id(&doing.id);
+    let draft = Draft::new(WRITE, body.clone())
+        .v(WRITE_V)
+        .id(doing.request());
     let until = hub.clock().now() + tuning.act_wait();
     let reply = match hub.request(draft, until).await? {
+        // Asked again under its id: its reply can still come.
         Answer::NoAnswer { .. } => return Ok(Some("no reply in time".into())),
         Answer::Reply(m) => Reply::of(&m.body).map(|(_, reply)| reply),
     };
     let Some(reply) = reply.map(Reply::with_reason) else {
+        next_try(hub, thread, id, &doing).await?;
         return Ok(Some("its reply cannot be read".into()));
     };
     let how = match reply.state {
@@ -1144,6 +1174,7 @@ async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Opti
         State::Refused => {
             let why = reply.reason.unwrap_or_default();
             if undecided(&why) {
+                next_try(hub, thread, id, &doing).await?;
                 return Ok(Some(why));
             }
             Err(why)
@@ -1156,6 +1187,24 @@ async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Opti
     };
     end(hub, thread, id, &doing, how, limits).await?;
     Ok(None)
+}
+
+/// Write down that the request of `doing` was answered and left the outcome open, before the
+/// next one goes. Where this fails the same answer is read again, and it is done then.
+async fn next_try(hub: &dyn Hub, thread: &str, id: &str, doing: &Doing) -> Result<()> {
+    let name = doing_name(thread, id);
+    while let Some(doc) = hub.doc_get(&name).await? {
+        let revision = doc.revision;
+        let mut now: Doing = decode(doc)?;
+        if now.tries != doing.tries {
+            break;
+        }
+        now.tries += 1;
+        if written(hub.doc_update(&name, encode(&now), revision).await)? {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// What a write of the forge did, from its reply.

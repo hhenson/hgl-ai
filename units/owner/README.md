@@ -89,8 +89,9 @@ does it as the act's row in `powers` of the rules says. Design: page 9, "What it
   compared. One that has its end goes out no more.
 - **The requests** are sent by a task of its own, side by side, so neither the owner's next words nor
   another act waits for one. A refusal that says only that the outcome is not known (`undecided`) is
-  no end: the act stays `doing`, and the same request goes out again after `act_wait_seconds`, under
-  the same key, so the write is made once. The health check `proposals` warns of it.
+  no end: the act stays `doing`, and the same write goes out again after `act_wait_seconds`, under
+  the same key, so it is made once. That is a new request with an id of its own, since the hub drops
+  an id that it has seen and gives its old reply again. With no reply at all the id stays. The health check `proposals` warns of it.
 - **The key and `first_attempt`** of a write are the unit's, not the model's. A task's text begins
   with who wrote it and its thread, as a link where `[owner] console_url` is set.
 - **The card of a priority** has `now`, whether the issue has it. It has no title: `doc.state.task`
