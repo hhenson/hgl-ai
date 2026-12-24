@@ -1,6 +1,7 @@
 use crate::build::Summary;
 use crate::parse::xml;
 use crate::redact::{redact_range, sensitive_ranges};
+use anyhow::Context;
 use std::borrow::Cow;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
@@ -58,22 +59,57 @@ pub fn read_retained(
     read_saved(&dir, id, host, step, bytes)
 }
 
+/// The error is a [`NoStep`] where the run has no log of `step`.
 pub fn saved_redacted(
     dir: &Path,
     id: &str,
     host: &str,
     step: Option<&str>,
     bytes: Option<&str>,
-) -> Result<Vec<u8>, String> {
-    let parent = dir.parent().ok_or("no log parent")?;
-    let root = open_dir(parent).map_err(|e| e.to_string())?;
-    let dir = open_file(&root, Path::new(id)).map_err(|e| e.to_string())?;
+) -> anyhow::Result<Vec<u8>> {
+    let error = anyhow::Error::msg::<String>;
+    let parent = dir.parent().context("no log parent")?;
+    let root = open_dir(parent).map_err(|e| error(e.to_string()))?;
+    let dir = open_file(&root, Path::new(id)).map_err(|e| error(e.to_string()))?;
     let summary = read_status(&dir, step)
-        .map_err(|e| e.to_string())?
+        .map_err(|e| error(e.to_string()))?
         .filter(|s| s.id == id && s.host == host)
-        .ok_or("log unavailable")?;
-    read_in(&dir, &summary, step, bytes, true)
+        .context("log unavailable")?;
+    read_in(&dir, &summary, step, bytes, true).map_err(|e| {
+        let missing = step.and_then(|step| NoStep::of(&summary, step));
+        missing.map_or_else(|| error(e), anyhow::Error::new)
+    })
 }
+
+/// A step was asked for that has no log. It holds the names that have one.
+#[derive(Debug, thiserror::Error)]
+#[error("no step of that name has a log, {}", with_log(.0))]
+pub(crate) struct NoStep(Vec<String>);
+
+fn with_log(names: &[String]) -> String {
+    match names {
+        [] => "and no other step has one yet".into(),
+        names => format!("these have one: {}", names.join(", ")),
+    }
+}
+
+impl NoStep {
+    /// None where `step` has a log, and for a report: that is named by its path.
+    fn of(summary: &Summary, step: &str) -> Option<Self> {
+        if step.starts_with("artifacts/") {
+            return None;
+        }
+        let mut names = Vec::new();
+        for s in summary.steps.iter().filter(|s| s.log.is_some()) {
+            names.push(s.name.clone());
+            if s.first_attempt.is_some() {
+                names.push(format!("{}@first", s.name));
+            }
+        }
+        (!names.iter().any(|name| name == step)).then_some(Self(names))
+    }
+}
+
 fn read_saved(
     dir: &std::fs::File,
     id: &str,
@@ -460,6 +496,44 @@ mod tests {
         assert_eq!(excerpt(&report_reference(&report)).unwrap(), b"report");
         assert!(excerpt(&report_reference("artifacts/suite/other")).is_err());
         assert!(excerpt("artifacts/suite/other").is_err());
+    }
+
+    #[test]
+    fn a_missing_step_names_the_logs_of_the_run_and_of_no_other_directory() {
+        let base = tempfile::tempdir().unwrap();
+        let task = base.path().join("task");
+        let dir = task.join("id");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = summary();
+        let mut row = StepSummary::new("suite", StepStatus::Pass);
+        row.log = Some("suite.log".into());
+        row.first_attempt = Some(Box::new(crate::build::FailedAttempt {
+            exit: Some(1),
+            reason: None,
+            wall_ms: 1,
+            log_bytes: 0,
+            errors: 0,
+            warnings: 0,
+            artifacts: Vec::new(),
+        }));
+        s.steps.push(row);
+        crate::store::write_final(&dir, &s).unwrap();
+        let ask = |task: &Path, step: &str| {
+            saved_redacted(&task.join("id"), "id", "host", Some(step), None).unwrap_err()
+        };
+        let missing = ask(&task, "other");
+        assert!(missing.is::<NoStep>());
+        assert_eq!(
+            missing.to_string(),
+            "no step of that name has a log, these have one: suite, suite@first"
+        );
+        assert!(!ask(&task, "artifacts/other/report").is::<NoStep>());
+        // The same run, id and host, behind a link in place of the task's directory.
+        let link = base.path().join("link");
+        std::os::unix::fs::symlink(&task, &link).unwrap();
+        let refused = ask(&link, "other");
+        assert!(!refused.is::<NoStep>(), "{refused}");
+        assert!(!refused.to_string().contains("suite"), "{refused}");
     }
 
     #[test]

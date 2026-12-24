@@ -96,6 +96,9 @@ fn daemon(live: &LaidOut, identity: &str, host: &str, dir: &Path, more: &str) ->
         .env("HGL_AI_HOST_FILE", place("settings.toml"))
         .env("HGL_AI_CAP", place("cap"))
         .env_remove("HGL_AI_LOG")
+        // A worker's run can have its turn's relay (hgl-ai#4334).
+        .env_remove("HGL_AI_RELAY")
+        .env_remove("HGL_AI_NOTE_TOKEN")
         .envs(NOT_PASSED_ON.map(|name| (name, place("account"))))
         .env("RUSTUP_HOME", place("rustup"))
         .stderr(log)
