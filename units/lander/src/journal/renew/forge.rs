@@ -103,41 +103,81 @@ impl Remotes {
     }
 }
 
-/// A head that one event of Forge names, and the push that brought it, where it says so.
+/// What one event of Forge says of a pull request's head.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Told {
-    pub head: String,
-    pub push: Option<u64>,
+    /// The event's ID. One that comes again tells nothing new.
+    id: String,
+    what: What,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum What {
+    /// It is open at this head: opened, opened again, or a supplement to that.
+    Opened(String),
+    /// This push of the branch brought the head.
+    Pushed(String, u64),
+    /// A read, a label or an edit names the head.
+    Shown(String),
+    Closed,
+    Merged,
 }
 
 impl Told {
-    /// With its pull request. The end of one names its last head, and moves none.
+    /// With its pull request.
     pub fn of(m: &Message, repo: &str) -> Option<(u64, Self)> {
         let about = m.env.about.as_ref()?;
-        let ends = ["pull-request-closed", "pull-request-merged"];
         if m.env.sender != "forge"
             || m.env.kind != "evt.forge.pr"
             || about.repo.as_deref() != Some(repo)
-            || ends.iter().any(|end| m.body["kind"] == *end)
         {
             return None;
         }
-        let head = about.head.clone().filter(|head| full_head(head))?;
-        let push = m.body["push"].as_u64();
-        Some((about.pr?, Self { head, push }))
+        let head = about.head.clone().filter(|head| full_head(head));
+        let what = match m.body["kind"].as_str()? {
+            // The end of one can name no head.
+            "pull-request-closed" => What::Closed,
+            "pull-request-merged" => What::Merged,
+            "pull-request-opened" => What::Opened(head?),
+            "pull-request-synchronized" => What::Pushed(head?, m.body["push"].as_u64()?),
+            _ => What::Shown(head?),
+        };
+        let id = m.env.id.clone();
+        Some((about.pr?, Self { id, what }))
     }
 
     /// The newest head, of what was told in this order. It is the coordinator's
-    /// (`units/coordinator/src/pull.rs`): an older push that is told late moves nothing, and
-    /// only a push brings back a head that was left.
+    /// (`Pull::current` in `units/coordinator/src/pull.rs`): an older push that is told late
+    /// moves nothing, and only a push brings back a head that was left. After a close only an
+    /// opening counts, at whatever head, and a merge is the end.
     pub fn newest<'a>(all: impl IntoIterator<Item = &'a Self>) -> Option<&'a str> {
-        let (mut head, mut last) = (None, 0_u64);
-        let mut left = BTreeSet::<&str>::new();
+        let (mut head, mut last) = (None::<&str>, 0_u64);
+        let (mut left, mut seen) = (BTreeSet::<&str>::new(), BTreeSet::<&str>::new());
+        let mut shut = false;
         for told in all {
-            let to = told.head.as_str();
+            if !seen.insert(told.id.as_str()) {
+                continue;
+            }
+            let (to, push) = match &told.what {
+                What::Merged => break,
+                What::Closed => {
+                    shut = true;
+                    continue;
+                }
+                What::Opened(to) if shut => {
+                    shut = false;
+                    left.extend(head);
+                    left.remove(to.as_str());
+                    head = Some(to);
+                    continue;
+                }
+                _ if shut => continue,
+                What::Opened(to) | What::Shown(to) => (to.as_str(), None),
+                What::Pushed(to, push) => (to.as_str(), Some(*push)),
+            };
             let moves = head != Some(to);
             let late = |push: u64| push < last || (moves && push == last);
-            if told.push.is_some_and(late) || (told.push.is_none() && moves && left.contains(to)) {
+            if push.is_some_and(late) || (push.is_none() && moves && left.contains(to)) {
                 continue;
             }
             if moves {
@@ -145,7 +185,7 @@ impl Told {
                 left.remove(to);
                 head = Some(to);
             }
-            last = told.push.unwrap_or(last);
+            last = push.unwrap_or(last);
         }
         head
     }
@@ -155,41 +195,76 @@ impl Told {
 mod tests {
     use super::*;
 
+    fn opened(head: &str) -> What {
+        What::Opened(head.into())
+    }
+    fn pushed(head: &str, push: u64) -> What {
+        What::Pushed(head.into(), push)
+    }
+    fn shown(head: &str) -> What {
+        What::Shown(head.into())
+    }
+
+    fn newest(all: Vec<What>) -> Option<String> {
+        let all = all.into_iter().enumerate().map(|(n, what)| Told {
+            id: format!("pr-{n}"),
+            what,
+        });
+        let all: Vec<_> = all.collect();
+        Told::newest(&all).map(str::to_owned)
+    }
+
     #[test]
     fn a_push_that_is_told_late_moves_no_head() {
-        for (all, newest) in [
-            (&[("a", None), ("b", Some(11)), ("a", Some(10))][..], "b"),
-            // A read, a label or an edit of the head before.
-            (&[("a", Some(10)), ("b", Some(11)), ("a", None)][..], "b"),
-            (&[("b", Some(11)), ("a", Some(10)), ("b", None)][..], "b"),
+        for (all, head) in [
+            (vec![opened("a"), pushed("b", 11), pushed("a", 10)], "b"),
+            (vec![pushed("a", 10), pushed("b", 11), shown("a")], "b"),
+            (vec![pushed("a", 10), pushed("b", 11), opened("a")], "b"),
+            (vec![pushed("b", 11), pushed("a", 10), shown("b")], "b"),
             // The same push does not have two heads.
-            (&[("b", Some(11)), ("a", Some(11))][..], "b"),
+            (vec![pushed("b", 11), pushed("a", 11)], "b"),
             // Forge did not tell of the push yet.
-            (&[("a", Some(10)), ("b", None)][..], "b"),
+            (vec![pushed("a", 10), shown("b")], "b"),
             // The branch came back.
-            (
-                &[("a", Some(10)), ("b", Some(11)), ("a", Some(12))][..],
-                "a",
-            ),
-            (
-                &[
-                    ("a", Some(10)),
-                    ("b", Some(11)),
-                    ("a", Some(12)),
-                    ("b", None),
-                ][..],
-                "a",
-            ),
+            (vec![pushed("a", 10), pushed("b", 11), pushed("a", 12)], "a"),
         ] {
-            let all: Vec<_> = all
-                .iter()
-                .map(|(head, push)| Told {
-                    head: head.to_string(),
-                    push: *push,
-                })
-                .collect();
-            assert_eq!(Told::newest(&all), Some(newest), "{all:?}");
+            let said = format!("{all:?}");
+            assert_eq!(newest(all).as_deref(), Some(head), "{said}");
         }
-        assert_eq!(Told::newest(&[]), None);
+        assert_eq!(newest(Vec::new()), None);
+    }
+
+    #[test]
+    fn an_opening_after_a_close_counts_at_whatever_head() {
+        use What::{Closed, Merged};
+        for (after, head) in [
+            (vec![Closed, opened("a")], "a"),
+            (vec![Closed, opened("b")], "b"),
+            (vec![Closed, opened("c")], "c"),
+            // Between the two nothing counts, and the pushes keep their order after them.
+            (vec![Closed, shown("a"), pushed("c", 12)], "b"),
+            (vec![Closed, opened("a"), pushed("b", 11)], "a"),
+            (vec![Closed, opened("a"), shown("b")], "a"),
+            (vec![Closed, opened("a"), pushed("b", 12)], "b"),
+            (vec![Merged, opened("a")], "b"),
+        ] {
+            let said = format!("{after:?}");
+            let mut all = vec![opened("a"), pushed("b", 11)];
+            all.extend(after);
+            assert_eq!(newest(all).as_deref(), Some(head), "{said}");
+        }
+        // The first opening again, under its own ID, is no new one.
+        let told = |id: &str, what| Told {
+            id: id.into(),
+            what,
+        };
+        let first = told("pr-1", opened("a"));
+        let all = [
+            first.clone(),
+            told("pr-2", pushed("b", 11)),
+            told("pr-3", Closed),
+            first,
+        ];
+        assert_eq!(Told::newest(&all), Some("b"));
     }
 }

@@ -86,7 +86,10 @@ async fn assigned(w: &W, place: &Place, id: &str) {
     w.h.ack(place).await;
     let doc = w.until(DOC, |d| d["turns"][0]["published"] == true).await;
     assert_eq!(doc["asks"], json!([]));
-    let runs = w.roles.runs();
+    // The turn wrote nothing and its start head is not proved on the forge, so it owes a
+    // round end. The run alone for that, which has no note, can have begun by now.
+    let mut runs = w.roles.runs();
+    runs.retain(|r| r.get("notes").is_some());
     assert_eq!(notes_of(&runs), [json!(id)]);
     let run = &runs[0];
     assert!(run["notes"][0].get("matched").is_none(), "{run}");
