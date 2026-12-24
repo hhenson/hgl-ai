@@ -25,7 +25,10 @@ const DRAIN: Duration = Duration::from_secs(2);
 pub(super) async fn rate_limits(cfg: &Config, home: &Path) -> Result<Value, String> {
     let mut cmd = unattended::command(&cfg.program, &cfg.env, super::UNATTENDED)
         .map_err(|e| format!("cannot prepare the CLI: {e}"))?;
-    cmd.args(["app-server", "-c", super::FILE_STORE])
+    // It refuses a run's third flag, `--ignore-user-config` (codex-cli 0.177.4).
+    cmd.arg("app-server")
+        .args(super::command::NO_APPS)
+        .args(["-c", super::FILE_STORE])
         .env(VARIABLE, home)
         .current_dir(home)
         .stdin(Stdio::piped())

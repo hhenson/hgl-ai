@@ -51,6 +51,9 @@ case "$1" in
     echo '{"tokens":{"account_id":"acct-fixture-0001","access_token":"fixture"}}' > "$CODEX_HOME/auth.json"
     exit 0 ;;
   app-server)
+    # hgl-ai#3687: nor may the limits call. The CLI refuses --ignore-user-config here.
+    [ "$2 $3 $4 $5" = "--disable apps --disable plugins" ] || exit 2
+    shift 4
     [ "$2" = -c ] && [ "$3" = 'cli_auth_credentials_store="file"' ] && [ "$#" = 3 ] || exit 2
     ask() { read -r line; case "$line" in *"\"$1\""*) ;; *) exit 2 ;; esac; }
     ask initialize
