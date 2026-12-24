@@ -171,8 +171,10 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
     let layout = layout();
     let own = |unit: &str| identity(&layout, unit, "host-a");
     let (builder, tester, bridge) = (own("builder"), own("tester"), own("bridge"));
+    let coord_id = own("coordinator");
     let units = [
         "console", "state", "rules", &builder, &tester, "deploy", "usage", "owner", &bridge,
+        &coord_id,
     ];
     let live = LaidOut::start(&layout, &units).await;
     let connect = |who: &'static str| live.connect(who, Arc::new(UtcClock));
@@ -236,6 +238,17 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
         }
         assert!(others.len() > before, "{of}");
     }
+    // One document, which is its own name.
+    let (_, accounts) = examples("doc.coordinator.accounts.v1")
+        .find(|(n, _)| n == "every-other-cause")
+        .unwrap();
+    let coordinator = connect("coordinator").await.unwrap();
+    let name = "doc.coordinator.accounts";
+    coordinator
+        .doc_create(name, accounts.clone())
+        .await
+        .unwrap();
+    others.insert(name.into(), accounts);
 
     let dir = OwnedDir::new("console").unwrap();
     let key = dir.path().join("console.nk");

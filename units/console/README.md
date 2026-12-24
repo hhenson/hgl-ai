@@ -14,8 +14,11 @@ who signed in with a passkey.
 
 - **Now**, the first screen:
   - The status, from the documents alone: what moves and what landed on the last day with a
-    landing, by part; what waits and for what; what is next; what waits for a person;
-    which services are silent.
+    landing, by part; what waits and for what; what is next; what a person can act on
+    now, each with what to do: an open question, a sign-in that ran out
+    (`doc.coordinator.accounts`, which does not tell it of an account of control seats
+    alone), a task that stopped for a person. Where there is none, the first line says so.
+    Then which services are silent.
   - The active tasks, each with its title, its place on the way (write, build, test, review,
     land), the step in words, the round from the second on, and since when. First those that
     wait for a person, then the nearest to landing. A hold or a question does not state the
@@ -66,7 +69,9 @@ of `hgl-ai status`. A title is shown as a sentence: without its priority, its un
 issues that it names. The unit stands behind it. A landed one whose title has a priority
 (`[P2]`, `P2 —`) is a fault, and "Fixed" stands before it. `for: room` is in the queue and is
 never shown as a question to a person. Nor is `for: owner` of a task without a worker: the
-coordinator parked it, and its words stand beside it. Open issues that are not labelled ready are counted, not
+coordinator parked it, and its words stand beside it. Nor is `for: owner` with the detail
+`blocked`, alone or with issues (`blocked by #12`): that is "Blocked by other work", with those
+issues, unless a question about the task is open. Open issues that are not labelled ready are counted, not
 listed. A state, a reason or an event that this version does not know is shown as it is
 stated. A document that is not as its contract has it is named on the page and not shown.
 Known secrets and home paths are masked.
@@ -76,6 +81,9 @@ Missing in the documents, asked for on hgl-ai#3825:
 - `doc.state.task`: `for: room` where the coordinator parked a task for want of a free
   place (hgl-ai#3888, #3886). Until then a task that a person blocked before it had a worker
   stands in the queue too.
+- `doc.state.task`: a `for` of its own for a task blocked by other work, and the issues that it
+  waits for (hgl-ai#4414). Until then its `detail` tells it, and mostly names no issue. A
+  timeline has no detail: in a story such a wait that is over is still one for a person.
 - How long a step usually takes, so no task is marked as late (hgl-ai#3880).
 - What a landing changed, in a sentence. Until then its issue's title (hgl-ai#3881).
   A fault without a priority in its title is not marked as fixed: no document of a landed
