@@ -6,6 +6,7 @@ use crate::place::{Place, User, invalid, publish, real_dir};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 
 const LIFE: &str = "life.json";
 /// The longest reason, as the override contract has it (override.v2).
@@ -24,10 +25,18 @@ pub(crate) struct Life {
     /// Each opening of a removed place, with what its mark said.
     #[serde(default)]
     pub opened: Vec<Value>,
+    /// No record says which life ended here. Then no request opens the place, because a
+    /// late one could be of that life; only the operator does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unknown: bool,
+}
+
+fn there(path: &Path) -> bool {
+    !matches!(path.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound)
 }
 
 fn read(path: &Path) -> Result<Option<Value>> {
-    match read_regular(path) {
+    match read_record(path) {
         Ok(text) => serde_json::from_str(&text)
             .map(Some)
             .map_err(|_| invalid("invalid record of a place")),
@@ -50,28 +59,158 @@ impl Place {
     /// The life that the place is of, or for a removed place the one that it ended with.
     pub fn life(&self) -> Result<Life> {
         if let Some(life) = read(&self.root.join(LIFE))? {
+            if !life["life"].is_u64() {
+                return Err(invalid("the record of the place names no life"));
+            }
             return place::parse(&life);
         }
-        let Some(mark) = read(&self.mark())? else {
+        let mark = read(&self.mark())?;
+        let numbered = there(&self.numbered());
+        // An opened place has its own record. The mark is only of the life before.
+        let stands = real_dir(&self.root)? && !read_dir(&self.root)?.is_empty();
+        if stands && (mark.is_some() || numbered) {
+            return Err(invalid("the place has lost the record of its life"));
+        }
+        let Some(mark) = mark else {
+            if numbered {
+                return Err(invalid("the place has lost the mark of its removal"));
+            }
             return Ok(Life::default());
         };
+        let number = mark["life"].is_u64();
+        let whole = match mark.get("result") {
+            Some(result) => result["key"] == self.place_key() && result.get("salvage").is_some(),
+            // Of a place that was never made here. Earlier versions wrote the key alone.
+            None => {
+                let alone = mark.as_object().is_some_and(|mark| mark.len() == 1);
+                mark["key"] == self.place_key() && (number || alone && !numbered)
+            }
+        };
+        if !whole {
+            return Err(invalid("the mark of the removed place is not whole"));
+        }
         let mut life: Life = place::parse(&mark)?;
+        life.unknown |= !number && mark.get("result").is_some();
+        // A later life was opened since, whose place and mark are lost.
+        let last = read(&self.numbered()).ok().flatten();
+        let last = last.and_then(|last| last["life"].as_u64());
+        life.unknown |= last.is_some_and(|last| last > life.life);
         life.branch = mark["result"]["branch"].as_str().map(str::to_owned);
         Ok(life)
     }
 
+    /// Beside the place, and written once a request numbers its life and at each removal, also
+    /// of the first life. Without it a place with no record was never numbered or removed.
+    pub fn numbered(&self) -> PathBuf {
+        self.root.with_file_name(format!(
+            ".life-{}",
+            self.root.file_name().unwrap().to_string_lossy()
+        ))
+    }
+
+    /// Where a renewal that is not over saved the place's mark, more than once if it stopped.
+    pub fn moving(&self) -> Vec<PathBuf> {
+        let number = read(&self.numbered()).ok().flatten().unwrap_or_default();
+        let saved = number["moving"].as_array().into_iter().flatten();
+        let saved = saved.filter_map(|to| to.as_str().map(PathBuf::from));
+        saved.filter(|to| there(to)).collect()
+    }
+
+    /// The receipt in the new mark of a renewal that is not over.
+    pub fn renewed(&self) -> Option<Value> {
+        self.life().ok()?;
+        let mut mark = read(&self.mark()).ok().flatten()?;
+        let receipt = mark["result"].take();
+        (!self.moving().is_empty() && receipt["salvage"].is_string()).then_some(receipt)
+    }
+
+    pub fn end_renewal(&self) -> Result<()> {
+        let mut number = read(&self.numbered())?.unwrap_or_default();
+        number["moving"] = Value::Null;
+        publish(&self.numbered(), &number)
+    }
+
+    /// Whether the retired place does not contradict the life in its removal's journal.
+    pub fn life_agrees(&self, journal: &Value) -> bool {
+        let Some(life) = journal["life"].as_u64() else {
+            return false;
+        };
+        match read(&self.retired().join(LIFE)) {
+            Ok(Some(own)) => own["life"].as_u64().is_none_or(|own| own == life),
+            _ => true,
+        }
+    }
+
+    /// [`Place::life`] of a place whose records may be damaged. Only the record that has the
+    /// last word counts: an older one would let a late request of an ended life in.
+    pub fn life_left(&self) -> Life {
+        let retired = self.retired();
+        let path = if there(&retired) {
+            let life = retired.join(LIFE);
+            if there(&life) {
+                life
+            } else {
+                self.journal_path(&retired)
+            }
+        } else {
+            let life = self.root.join(LIFE);
+            let first = !there(&self.mark()) && !there(&self.numbered());
+            if !there(&life) && there(&self.root) && first {
+                // Its first life, which no record names.
+                return Life::default();
+            }
+            // Of a place that stands, a mark is only that of the life before.
+            if there(&life) || there(&self.root) {
+                life
+            } else {
+                self.mark()
+            }
+        };
+        let mut text = read(&path).ok().flatten().unwrap_or_default();
+        if text["result"]["key"]
+            .as_str()
+            .is_some_and(|key| key != self.place_key())
+        {
+            text = Value::Null;
+        }
+        let mut life = place::parse::<Life>(&text).unwrap_or_default();
+        let number = text["life"].as_u64();
+        life.life = number.unwrap_or_default();
+        life.unknown |= number.is_none();
+        if let Some(branch) = text["result"]["branch"]
+            .as_str()
+            .or(text["branch"].as_str())
+        {
+            life.branch = Some(branch.to_owned());
+        }
+        life
+    }
+
     fn keep_life(&self, life: &Life) -> Result<()> {
         mkdir(&self.root)?;
-        publish(&self.root.join(LIFE), life)
+        publish(&self.root.join(LIFE), life)?;
+        self.keep_number(life.life)
+    }
+
+    pub(crate) fn keep_number(&self, life: u64) -> Result<()> {
+        publish(&self.numbered(), &json!({"life":life}))
     }
 
     /// Open the removed place. Its cleanup is finished and its mark is on the disk.
     fn open(&self, life: Option<u64>, mut why: Value) -> Result<Life> {
         let mut now = self.life()?;
         let mark = read(&self.mark())?.unwrap_or_default();
-        why["after"] = json!({"life":now.life,"result":mark["result"],"old":mark["old"],
-            "saved":mark["saved"]});
+        // As the mark has them: each alone can name what is left, and a reopening completes
+        // a record without `saved`, as from an earlier version.
+        let mut result = mark["result"].clone();
+        if let Some(copies) = result.get_mut("kept").and_then(Value::as_object_mut) {
+            // The directory shows its files. The list can be long, and each life adds one.
+            copies.retain(|name, _| name == "dir");
+        }
+        why["after"] = json!({"life":now.life,"result":result,"old":mark["old"],
+            "saved":mark["saved"],"files":mark["files"],"kept":mark["kept"]});
         now.life = life.unwrap_or(now.life);
+        now.unknown = false;
         now.opened.push(why);
         self.keep_life(&now)?;
         Ok(now)
@@ -92,9 +231,11 @@ impl Trees {
             };
             if real_dir(&p.retired())? {
                 let _guard = self.lock_clone(&p.repo)?;
-                self.finish_place(p)?;
+                // `p` can be a copy. What was removed is the whole place.
+                self.finish_place(&Place::parse(self, &p.place_key())?)?;
             }
-            if life <= p.life()?.life {
+            let ended = p.life()?;
+            if ended.unknown || life <= ended.life {
                 return Err(removed(&p.key));
             }
             p.open(Some(life), json!({"at":utc_now_stamp(),"life":life}))?;
@@ -110,6 +251,8 @@ impl Trees {
             Some(life) if life < now.life => Err(removed(&p.key)),
             // Builds and test runs name no life yet. A turn without one is of the first.
             None if now.life > 0 && matches!(user, User::Turn { .. }) => Err(removed(&p.key)),
+            // An earlier version numbered it, or a stop came between the two records.
+            _ if p.opened()? && !there(&p.numbered()) => p.keep_number(now.life),
             _ => Ok(()),
         }
     }
@@ -120,6 +263,11 @@ impl Trees {
         if p.task.is_none() || p.suffix.is_some() {
             return Err(invalid("reopen takes a task's whole place"));
         }
+        self.past(&p, self.reopen_place(&p, reason))
+    }
+
+    fn reopen_place(&self, p: &Place, reason: &str) -> Result<Value> {
+        let key = &p.key;
         if reason.trim().is_empty() || reason.chars().count() > REASON_CHARS {
             return Err(invalid("a reason has 1 to 4096 characters"));
         }
@@ -132,26 +280,83 @@ impl Trees {
         }
         let _guard = self.lock_clone(&p.repo)?;
         if real_dir(&p.retired())? {
-            self.finish_place(&p)?;
+            self.finish_place(p)?;
         }
-        self.check_saved(&p)?;
+        self.check_saved(p)?;
         let at = utc_now_stamp();
         let reason = single_line(reason, 4 * REASON_CHARS);
         let life = p.open(None, json!({"at":at,"reason":reason}))?;
         Ok(json!({"key":key,"opened_at":at,"reason":reason,"branch":life.branch,"life":life.life}))
     }
 
+    /// The mark of a place that is gone cannot be read, so no life gets past it. For the
+    /// operator: save it, and mark the place anew. A reopening by hand waits until someone
+    /// dealt with what is saved, since it may name unsaved work. The renewal is over with
+    /// [`Place::end_renewal`].
+    pub(crate) fn renew_mark(&self, p: &Place) -> Result<Value> {
+        let mark = p.mark();
+        let life = p.life_left();
+        let number = read(&p.numbered()).ok().flatten();
+        let mut number = number
+            .filter(|number| number["life"].is_u64())
+            .unwrap_or_else(|| json!({"life":life.life}));
+        // Each has a directory of its own: none takes the name of another.
+        let mut saved = p.moving();
+        // A file that an earlier try linked is saved.
+        let id = |path: &Path| path.symlink_metadata().ok().map(|m| (m.dev(), m.ino()));
+        if there(&mark) && !saved.iter().any(|to| id(to) == id(&mark)) {
+            saved.push(self.mark_dir(p)?);
+            // Named before it is there. This also keeps the task's place shut until the
+            // next mark.
+            number["moving"] = json!(saved);
+            publish(&p.numbered(), &number)?;
+            let to = &saved[saved.len() - 1];
+            // No file replaces a directory.
+            let moved = if mark.is_dir() {
+                std::fs::rename(&mark, to)
+            } else {
+                std::fs::hard_link(&mark, to)
+            };
+            moved.map_err(|e| TreeError::io(&mark, e))?;
+        }
+        let salvage = match saved.as_slice() {
+            [only] => only.clone(),
+            all => {
+                let named = all.iter().enumerate();
+                self.write_index(
+                    &named
+                        .map(|(n, path)| (n.to_string(), path.clone()))
+                        .collect(),
+                )?
+            }
+        };
+        let receipt = json!({"key":p.key,"dir":p.root,"branch":life.branch,"local_branch":null,
+            "freed_bytes":0,"trees":[],"salvage":salvage,"deregistered":false,"marked":true});
+        publish(
+            &mark,
+            &json!({"result":receipt,"old":null,"life":life.life,"unknown":life.unknown,
+                "opened":life.opened,"saved":[salvage]}),
+        )?;
+        Ok(receipt)
+    }
+
     /// Refuse while the mark names work that a new tree would start without, of this removal
     /// or of an earlier one: a salvage that is still where the removal put it, or a branch
     /// tip that the forge lacks now. Requires the clone lock.
     fn check_saved(&self, p: &Place) -> Result<()> {
+        let unknown = p.life()?.unknown;
         let mut mark = read(&p.mark())?.unwrap_or_default();
         if self.name_salvaged(&mut mark)? {
             // Before a refusal: the operator can move the index away first.
             publish(&p.mark(), &mark)?;
         }
         let opened = mark["opened"].as_array().map_or(&[][..], Vec::as_slice);
-        let unsaved = |what: String| Err(TreeError::Refused("not-on-forge", what));
+        let unsaved = |what: String| {
+            // A later life gets past the mark, unless nobody knows which one is later.
+            let later = "; or close the issue and open it again: its next life has a new place";
+            let later = if unknown { "" } else { later };
+            Err(TreeError::Refused("not-on-forge", format!("{what}{later}")))
+        };
         let mut left = Vec::new();
         for record in std::iter::once(&mark).chain(opened.iter().map(|o| &o["after"])) {
             for path in saved_files(record) {
@@ -333,14 +538,20 @@ fn saved_text(path: &Path) -> Result<Option<Vec<u8>>> {
     Ok(Some(text))
 }
 
-/// The salvage that the record of a removal names, with the files that belong to it.
+/// Each place where the record of a removal says that work is saved, with each file of it.
 fn saved_files(record: &Value) -> Vec<PathBuf> {
-    let saved = record["saved"].as_array().into_iter().flatten();
-    std::iter::once(&record["result"]["salvage"])
-        .chain(saved)
-        .filter_map(Value::as_str)
+    let mut paths: Vec<_> = keep::saved_paths(record)
+        .into_iter()
         .map(PathBuf::from)
-        .collect()
+        .collect();
+    for file in record["files"].as_array().into_iter().flatten() {
+        if let Some(path) = file["path"].as_str().map(PathBuf::from)
+            && !paths.contains(&path)
+        {
+            paths.push(path);
+        }
+    }
+    paths
 }
 
 #[test]

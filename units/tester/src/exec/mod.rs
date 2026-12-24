@@ -184,6 +184,8 @@ pub struct StepSpec {
     pub address_limit: bool,
     /// Named Unix sockets below `scratch`.
     pub sockets: bool,
+    /// Pseudo-terminals, on Linux every one of the account.
+    pub terminal: bool,
     /// The SDKs that the step needs, by name: it may read them.
     pub sdks: Vec<String>,
     /// Allow debugging within the same sandbox for a profiled macOS step.

@@ -2248,6 +2248,7 @@ async fn a_workers_usage_and_ready_build_go_out_as_roles_sends_them() {
     let usage = w.h.events("evt.roles.run").pop().unwrap();
     assert_eq!(usage.body["binding"], 1);
     assert_eq!(usage.body["seat"], json!(worker("impl")));
+    assert_eq!(usage.body["turn"], end["id"]);
     assert_eq!(usage.env.from_seat(), Some(worker("impl")));
     assert_eq!(m.body["purpose"], "ready");
     running.stop().await.unwrap();

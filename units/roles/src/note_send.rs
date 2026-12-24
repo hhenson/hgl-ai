@@ -287,8 +287,9 @@ impl TurnHandler<'_> {
 
     fn publish_for_task(&self, d: Draft) -> Result<Value> {
         let j = self.job;
-        ensure!(!j.closes(), crate::distil::NOTHING_SENT);
-        ensure!(!j.escalated(), crate::escalate::NOTHING_SENT);
+        if let Some(why) = j.silent() {
+            anyhow::bail!(why);
+        }
         if j.triage.is_some() {
             return self.count(d);
         }
@@ -427,6 +428,23 @@ pub fn stamp_ready(
         body["override"] = json!(request);
     }
     json!({"kind":"evt.roles.ready","about":about,"body":body})
+}
+
+/// The Ready of a pin updater's turn at `head`, which `branch` has on the forge. No model
+/// ran, so it names no account, model or family (hgl-ai#3081).
+pub fn pin_ready(job: &Job, branch: &str, head: &str) -> Value {
+    let mut about = job.task();
+    about["head"] = json!(head);
+    let (ready, number) = match job.pr() {
+        Some(pr) => {
+            about["pr"] = json!(pr);
+            ("Ready:", pr)
+        }
+        None => ("Ready for", job.issue()),
+    };
+    let (role, repo) = (&job.role, job.repo());
+    let text = format!("[{role}] {ready} {repo}#{number} at {head}.");
+    json!({"kind":"evt.roles.ready","about":about,"body":{"text":text,"branch":branch}})
 }
 
 #[cfg(test)]

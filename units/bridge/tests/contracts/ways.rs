@@ -218,9 +218,13 @@ async fn old_note_held_into_the_next_life(delivered: bool) {
     let closed = send("note.closed", "desk-closed").await;
     w.h.state("held", Some(2)).await;
     if delivered {
+        // The closure passes the hold and ends the topic, whose clearing drops it with
+        // no turn: a `deliver` with no turn is answered as refused.
         let body = override_of("deliver", at("desk-closed", "none"));
-        done(&w.h, "r1", body).await;
+        let why = refused(&w.h, "r1", body).await;
+        assert!(why.contains("dropped before its turn"), "{why}");
         w.h.ack(&closed).await;
+        assert_eq!(w.h.doc(TOPIC).await["cleared"], true);
     }
     let reply = w.ask(again(here("impl", 2))).await;
     assert_eq!(reply["state"], "done", "{reply}");
