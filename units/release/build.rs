@@ -80,11 +80,12 @@ fn main() {
     .unwrap();
     let mut schemas = BTreeMap::new();
     let unit: toml::Table = toml::from_str(include_str!("unit.toml")).unwrap();
-    for id in ["provides", "consumes"]
+    let named = ["provides", "consumes"]
         .iter()
         .flat_map(|k| unit[*k].as_array().unwrap())
-        .map(|v| v.as_str().unwrap())
-    {
+        .map(|v| v.as_str().unwrap());
+    // Served in part, so not yet in `provides` (README.md, "Requests").
+    for id in named.chain(["req.release.run.v1"]) {
         // `doc.<unit>.…` and `file.<unit>.…` are in the contracts of that unit.
         let owner = id.split('.').nth(1).unwrap();
         include_schema(

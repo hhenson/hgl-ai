@@ -368,7 +368,7 @@ fn the_words_of_the_command() {
         "plan",
         "plan a/b",
         "plan a b",
-        "release prepare hgraph",
+        "release prepare",
         "status hgraph",
     ] {
         assert!(parse(bad).unwrap_err().is::<Usage>(), "{bad}");

@@ -1,7 +1,7 @@
 //! `hgl-ai release plan REPO`: what a release of the repository is, by the list alone, in
 //! the steps of `doc.release.run.v1`. v2's `release plan` (`Entry::summary`) showed the
 //! declaration in the same way. What the commits say (the next version, the cut, what the
-//! needs name, the pins) is read when a run is prepared (hgl-ai#4351).
+//! needs name, the pins) is read when a run is prepared: see `prepare`.
 
 use std::fmt::Write as _;
 
