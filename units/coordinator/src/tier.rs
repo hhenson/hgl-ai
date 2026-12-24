@@ -152,8 +152,6 @@ struct Unit {
 const REPOSITORY: &str = "repository";
 const KIT: &str = "kit";
 const CONTRACTS: &str = "contracts";
-/// The lander refuses this unit whatever the rows say.
-const RELEASE: &str = "release";
 
 impl Gate {
     /// The settings say that the repository has no `units/`.
@@ -205,9 +203,6 @@ impl Gate {
         let target = targets.next().ok_or("the change touches no path")?;
         if let Some(other) = targets.next() {
             return Err(format!("the change needs two gates, {target} and {other}"));
-        }
-        if target == RELEASE {
-            return Err("the lander has no gate for the unit release".into());
         }
         let row = self.units.get(target);
         if row.is_none_or(|row| row.verdicts.is_empty()) {
@@ -734,8 +729,7 @@ mod tests {
             (&["units/other/a"], false, Some("no gate for other")),
             (&["units/none/a"], false, Some("no gate for none")),
             (&["units/contracts/a"], false, Some("reserved name")),
-            // Its row does not help.
-            (&["units/release/a"], false, Some("unit release")),
+            (&["units/release/a"], false, None),
             (&["src/a"], false, Some("no gate covers src/a")),
         ];
         for &(files, contracts, why) in cases {
@@ -746,6 +740,14 @@ mod tests {
                 None => assert_eq!(text, "", "{files:?}"),
                 Some(why) => assert!(text.contains(why), "{files:?}: {text}"),
             }
+        }
+        // The unit release is judged by its row, as each other unit.
+        for units in [
+            json!({"tree":row}),
+            json!({"tree":row,"release":{"verdicts":[]}}),
+        ] {
+            let why = area(&units, &["units/release/a"]).unserved.unwrap();
+            assert!(why.contains("no gate for release"), "{why}");
         }
         // Without a row for it, a contract change still needs its read.
         for units in [json!({"tree":row}), json!({})] {

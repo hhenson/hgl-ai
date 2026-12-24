@@ -60,6 +60,8 @@ pub(crate) struct Said {
     pub step: String,
     /// The note, if it names that too.
     pub note: Option<String>,
+    /// The note that it answers, which a done has to name.
+    pub ask: Option<String>,
     pub pr: u64,
     pub head: String,
     pub text: String,
@@ -97,6 +99,7 @@ impl Said {
             seat,
             step: step.clone(),
             note: about.note.clone(),
+            ask: about.ask.clone(),
             pr,
             head: head.clone(),
             text: m.body["text"].as_str().unwrap_or_default().to_owned(),
