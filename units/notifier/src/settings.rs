@@ -34,7 +34,7 @@ pub struct Tuning {
     pub title_chars: u32,
     /// Days for which the record of an item that is over is kept.
     pub keep_days: u32,
-    /// The first start on a hub: minutes back from it whose urgent events are still sent.
+    /// The first start on a hub: minutes back from it whose events are still sent.
     pub first_start_minutes: u32,
     /// Headlines of a release that its message shows; the rest are counted.
     pub release_headlines: u32,

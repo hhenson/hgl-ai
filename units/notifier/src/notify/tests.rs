@@ -398,7 +398,10 @@ async fn email_request_shape() {
     let notifier = notifier_of(vec![email(fake.smtp(), SmtpTls::None, Some(pw))]).unwrap();
     assert_eq!(
         notifier
-            .send(&note("Question: pick a name", Priority::Urgent))
+            .send(&note(
+                "Question: pick a name\nThe second line",
+                Priority::Urgent
+            ))
             .await
             .unwrap(),
         "email"
@@ -424,7 +427,11 @@ async fn email_request_shape() {
     );
     assert!(head.contains("Message-ID: <"), "{head}");
     assert!(head.contains("@example.com>"), "{head}");
-    assert_eq!(body, format!("Question: pick a name\r\n\r\n{LINK}\r\n"));
+    // The subject has the first line alone, and the body has them all.
+    assert_eq!(
+        body,
+        format!("Question: pick a name\r\nThe second line\r\n\r\n{LINK}\r\n")
+    );
 }
 
 #[tokio::test]

@@ -47,7 +47,13 @@ message goes with normal priority and has a line for each of these that there is
 - the headlines of what is new, up to `release_headlines`, and the count of the rest;
 - the links.
 
-Each line's parts are masked and cut as a title is. An address is masked and not cut.
+Each line's parts are masked and cut as a title is. An address is masked and not cut; one
+of more than 1000 bytes is only counted. Of what was missing, the checks and the links, 10
+each are shown and the rest counted.
+
+The text and its link have at most 4000 bytes together, since an ntfy server takes 4096
+unless it is set otherwise. Where they would have more, the parts are cut shorter, down to
+100 characters; then fewer headlines are shown, and last fewer of the rest.
 
 ## Delivery
 

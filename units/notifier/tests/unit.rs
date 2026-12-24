@@ -500,6 +500,70 @@ async fn a_release_shows_headlines_up_to_the_limit_and_counts_the_rest() {
     );
 }
 
+/// An ntfy server refuses more than 4096 bytes, and the item would be tried for ever.
+#[tokio::test]
+async fn a_release_with_very_much_to_tell_fits_a_channel() {
+    let mut fleet = Fleet::new(&[]).await;
+    let mut settings = settings();
+    settings.tuning.release_headlines = 20;
+    settings.tuning.title_chars = 1000;
+    fleet.live = Arc::new(Live::fixed(settings));
+    let _up = fleet.start().await;
+    let mut event = release("without-a-question");
+    let page = event["body"]["links"][0]["url"].clone();
+    let commit = event["body"]["fork_commit"].clone();
+    // Four bytes for each character: the most that a cut part can have.
+    let long = "\u{1f600}".repeat(1000);
+    let url = format!("https://pypi.example/{}", "a".repeat(900));
+    let entry = json!({ "merge_commit": commit, "title": long });
+    let mut links = vec![json!({ "name": "Release page", "url": page })];
+    links.extend(vec![json!({ "name": long, "url": url }); 29]);
+    let body = &mut event["body"];
+    body["missing"] = json!(vec![long.clone(); 30]);
+    body["set_aside"] = json!(vec![json!({ "step": "check-pypi", "override": "o1" }); 30]);
+    body["manifest"] = json!({ "from_fork_commit": commit, "to_fork_commit": commit,
+        "entries": vec![entry; 30] });
+    body["links"] = json!(links);
+    fleet.published(&event);
+    let sent = fleet.attempts.recv().await.unwrap();
+    let bytes = format!("{}\n{}\n", sent.title, sent.link).len();
+    assert!(bytes <= 4096, "{bytes}");
+    assert_eq!(sent.headline(), "hgraph 0.9.42 is out");
+    assert_eq!(json!(sent.link), page);
+    assert!(sent.title.ends_with("\nRelease page:"), "{}", sent.title);
+    for part in [
+        "Missing: ",
+        "aside, not checked: check-pypi; ",
+        "\n- ",
+        "\nand 29 more\n",
+    ] {
+        assert!(sent.title.contains(part), "{part}: {}", sent.title);
+    }
+}
+
+/// What is listed is counted beyond ten, and an address is whole or not there.
+#[tokio::test]
+async fn a_release_counts_what_it_does_not_list() {
+    let mut fleet = Fleet::new(&[]).await;
+    let _up = fleet.start().await;
+    let mut event = release("without-a-question");
+    let steps: Vec<_> = (1..=12).map(|n| format!("step {n}")).collect();
+    event["body"]["missing"] = json!(steps);
+    let url = format!("https://github.example/{}", "a".repeat(1000));
+    event["body"]["links"][0]["url"] = json!(url);
+    fleet.published(&event);
+    let sent = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        sent.title,
+        "hgraph 0.9.42 is out\n\
+         Let out by an override. Missing: step 1; step 2; step 3; step 4; step 5; step 6; \
+         step 7; step 8; step 9; step 10; and 2 more\n\
+         Links not shown: 1\n\
+         PyPI: hgraph:"
+    );
+    assert_eq!(sent.link, "https://pypi.example/project/hgraph/0.9.42");
+}
+
 /// The first attempt fails, so it is tried again; then neither the event given again nor
 /// a restart sends it once more.
 #[tokio::test]

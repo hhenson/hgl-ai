@@ -93,7 +93,7 @@ pub async fn start(
     Ok((running, sender))
 }
 
-/// The time from which urgent events are sent. The hub gives a new reader all that it
+/// The time from which events are sent, releases too. The hub gives a new reader all that it
 /// holds, 14 days, and the first start is not to send the owner all of that.
 async fn begun(hub: &dyn Hub, tuning: &Tuning) -> hub::Result<Time> {
     let from = hub.clock().now() - Duration::minutes(tuning.first_start_minutes.into());
