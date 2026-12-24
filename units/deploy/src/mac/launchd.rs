@@ -19,10 +19,11 @@ const MANAGER_SECONDS: u64 = 540;
 const STEADY: Duration = Duration::from_secs(2);
 /// launchd starts a process within this time.
 const SPAWN: Duration = Duration::from_secs(30);
-/// For launchd to take a request whose end nobody waits for.
-const REQUEST: Duration = Duration::from_secs(5);
+/// For launchd to answer a question, or to take a request whose end nobody waits for.
+const REQUEST: Duration = Duration::from_secs(30);
 
 pub(super) struct Pair<'a> {
+    place: &'a Place,
     sys: &'a dyn System,
     labels: [String; 2],
     /// The definitions of the two slots.
@@ -94,6 +95,7 @@ impl<'a> Pair<'a> {
         place.trusted(&place.boot, true)?;
         let (seconds, limit) = limit(place, state)?;
         let pair = Self {
+            place,
             sys,
             plists: ["a.plist", "b.plist"].map(|name| place.base.join(name)),
             boot: place.boot.join(format!("{}.pair.plist", labels[0])),
@@ -223,6 +225,8 @@ impl<'a> Pair<'a> {
             });
             ensure!(!disabled, "{label} is disabled in launchd");
         }
+        // The right bytes in a file that others can change are no proof for the next boot.
+        self.place.trusted(&self.boot, false)?;
         let boot = std::fs::read(&self.boot).ok();
         ensure!(
             boot == Some(std::fs::read(&self.plists[at(slot)])?),
@@ -306,16 +310,6 @@ impl<'a> Pair<'a> {
         started
     }
 
-    /// The incoming slot runs, so the other one can go. After a restart of the host it is
-    /// not loaded, as launchd started the other one alone, from the program that is
-    /// installed now. Start it, to finish the switch.
-    pub(super) fn ready(&self, slot: Slot) -> Result<()> {
-        if let Some(job) = self.look(slot)? {
-            ensure!(job.pid.is_some(), "{} does not run", self.label(slot));
-        }
-        self.up(slot)
-    }
-
     /// The other slot is the one for the next boot from here on. Then this one ends: a unit
     /// that hands over in its own time, any other before this returns.
     pub(super) fn retire(&self, slot: Slot) -> Result<()> {
@@ -335,8 +329,20 @@ impl<'a> Pair<'a> {
         if !self.hands_over {
             return self.stop(slot);
         }
+        if self.pid(slot)?.is_some() {
+            self.kill(slot)?;
+        }
         self.ask_to_stop(slot)?;
         self.gone(slot, true)
+    }
+
+    /// SIGKILL to the process that launchd has under the label at this moment. By the label
+    /// and not by a PID, which can be another program's by now. The status says little: the
+    /// process can have ended.
+    fn kill(&self, slot: Slot) -> Result<()> {
+        let target = self.target(slot);
+        self.change(&["kill", "SIGKILL", &target], REQUEST)?;
+        Ok(())
     }
 
     /// Run the slot from the program that is installed now.
@@ -357,14 +363,23 @@ impl<'a> Pair<'a> {
 
     /// The same without a wait for the end.
     fn ask_to_stop(&self, slot: Slot) -> Result<()> {
-        if self.look(slot)?.is_none() {
-            return Ok(());
+        // No answer in time is no yes. The second request then tells: launchd says of a
+        // service that is ending already that it is.
+        for _ in 0..2 {
+            if self.look(slot)?.is_none() {
+                return Ok(());
+            }
+            let out = self.change(&["bootout", &self.target(slot)], REQUEST)?;
+            // EINPROGRESS and EALREADY: it is ending.
+            if matches!(out.code, Some(0 | 36 | 37)) {
+                return Ok(());
+            }
+            if !out.timed_out {
+                break;
+            }
         }
-        let out = self.change(&["bootout", &self.target(slot)], REQUEST)?;
-        // EINPROGRESS and EALREADY: it is ending.
-        let taken = out.timed_out || matches!(out.code, Some(0 | 36 | 37));
         ensure!(
-            taken || self.look(slot)?.is_none(),
+            self.look(slot)?.is_none(),
             "{} was not told to stop",
             self.label(slot)
         );
@@ -373,8 +388,8 @@ impl<'a> Pair<'a> {
 
     fn gone(&self, slot: Slot, kill: bool) -> Result<()> {
         while let Some(job) = self.look(slot)? {
-            if let Some(pid) = job.pid.filter(|_| kill) {
-                self.sys.kill(pid);
+            if kill && job.pid.is_some() {
+                self.kill(slot)?;
             }
             self.sys.pause();
         }
@@ -384,7 +399,9 @@ impl<'a> Pair<'a> {
     /// End the slot's process if it runs the version taken back. `rejected` tells by its
     /// PID, or gives none for a program of neither version. The process can end meanwhile,
     /// and launchd then starts another one, from the program put back: that one is looked
-    /// at in its turn, and only the process that was looked at is ended.
+    /// at in its turn. So the PID is compared once more right before the signal. launchd
+    /// takes that for a label only, not for one process of it: a process that starts between
+    /// the two would get it, and launchd then starts the next one.
     pub(super) fn end_rejected(
         &self,
         slot: Slot,
@@ -398,7 +415,10 @@ impl<'a> Pair<'a> {
             match rejected(pid)? {
                 Some(false) => return Ok(()),
                 Some(true) => {
-                    self.sys.kill(pid);
+                    if self.pid(slot)? != Some(pid) {
+                        continue;
+                    }
+                    self.kill(slot)?;
                     while self.pid(slot)? == Some(pid) {
                         self.sys.pause();
                     }

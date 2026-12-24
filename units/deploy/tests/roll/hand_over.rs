@@ -54,6 +54,11 @@ async fn apply(f: &Fleet, p: &Plan, local: &Fake, answers: &[Answer]) -> usize {
             if let Some(id) = a.id {
                 health["id"] = json!(id);
             }
+            match a.id {
+                Some("new") => health["running_commit"] = json!(MAIN),
+                Some("kept") => health["running_commit"] = json!(OLD),
+                _ => {}
+            }
             asked += 1;
             builder
                 .answer(m, Reply::value(health).body(&m.env.id))
@@ -135,6 +140,44 @@ async fn a_healthy_new_process_is_kept_though_a_stuck_old_one_answers_first() {
         ("idle", json!(MAIN))
     );
     assert_eq!(*local.calls.lock().unwrap(), ["check", "install"]);
+    running.stop().await.unwrap();
+}
+
+/// The old process hands over later, so it works on through the roll and its roll-back, and
+/// its own `up` is from before both.
+#[tokio::test(start_paused = true)]
+async fn an_old_process_that_was_kept_proves_the_roll_back_without_a_new_start() {
+    for ok in [true, false] {
+        let (f, running) = memory().await;
+        up(&f, "kept", OLD).await;
+        let (p, mut local) = verifying(&f).await;
+        local.undrained = true;
+        // The second one was on its way when that process was ended.
+        let answers = [says("new", false), says("new", true), says("kept", ok)];
+        let play = apply(&f, &p, &local, &answers);
+        if !ok {
+            assert_eq!(play.await, 3);
+            assert_eq!(state(&f).await, "broken");
+            running.stop().await.unwrap();
+            continue;
+        }
+        let pin = f.answer("rules", PIN, json!({"changed":1}));
+        let (asked, pin) = tokio::join!(play, pin);
+        assert_eq!((asked, &pin.body["value"]["version"]), (3, &json!(OLD)));
+        assert_eq!(state(&f).await, "idle");
+        assert_eq!(installed(&f).await, OLD);
+        assert_eq!(*local.proved.lock().unwrap(), None);
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_drain_is_told_which_process_was_proved() {
+    let (f, running) = memory().await;
+    let (p, local) = verifying(&f).await;
+    apply(&f, &p, &local, &[says("new", true)]).await;
+    let pid = p.up["demo"]["builder"]["pid"].as_u64().unwrap() as u32;
+    assert_eq!(*local.proved.lock().unwrap(), Some(pid));
     running.stop().await.unwrap();
 }
 

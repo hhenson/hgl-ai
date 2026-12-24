@@ -32,6 +32,9 @@ mod ends;
 mod evidence;
 #[path = "roll/files.rs"]
 mod files;
+#[path = "roll/guard.rs"]
+#[cfg(feature = "integration")]
+mod guard;
 #[path = "roll/hand_over.rs"]
 mod hand_over;
 #[path = "roll/inputs.rs"]
@@ -563,6 +566,10 @@ struct Fake {
     halfway: bool,
     // How often the service cannot be put back.
     unsettled: Mutex<usize>,
+    // The roll is taken back before the old process was told to stop.
+    undrained: bool,
+    // The process that the drain has to keep.
+    proved: Mutex<Option<u32>>,
     // The health command of MAIN: it was asked, and it answers.
     answer: Option<[tokio::sync::Notify; 2]>,
 }
@@ -594,6 +601,8 @@ impl Fake {
             killed: false,
             halfway: false,
             unsettled: Mutex::new(0),
+            undrained: false,
+            proved: Mutex::new(None),
             answer: None,
         }
     }
@@ -720,6 +729,13 @@ impl Helper for Fake {
             stage.wait().await;
         }
         authority.permit()?;
+        Ok(())
+    }
+    async fn undrained(&self) -> Result<bool> {
+        Ok(self.undrained)
+    }
+    async fn prove(&self, pid: u32) -> Result<()> {
+        *self.proved.lock().unwrap() = Some(pid);
         Ok(())
     }
     async fn settle(&self, success: bool) -> Result<()> {

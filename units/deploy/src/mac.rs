@@ -7,12 +7,13 @@
 //! journal with both complete sets before the program changes. Until that transaction is
 //! complete, only `rollback` can repair it.
 mod files;
+pub mod guard;
 mod launchd;
 pub mod supervise;
 #[cfg(test)]
 mod tests;
 
-use crate::local::Image;
+use crate::local::{Image, PROVED};
 use crate::slots::{Selection, Slot};
 use crate::sys::{Cmd, Output};
 use anyhow::{Context, Result, bail, ensure};
@@ -28,6 +29,8 @@ use std::time::{Duration, Instant};
 const PROGRAM_BYTES: u64 = 512 * 1024 * 1024;
 /// `COMMIT.BUILD` and its line end.
 const TICKET_BYTES: u64 = 64;
+/// A PID and its line end.
+const PROVED_BYTES: u64 = 16;
 /// Of what a tool of the system prints.
 const PRINTED_BYTES: u64 = 1024 * 1024;
 
@@ -52,7 +55,8 @@ enum Call {
 }
 
 impl Call {
-    /// No verb takes an argument, so a caller names no path, label, command or account.
+    /// No verb of root takes an argument, so a caller names no path, label, command or
+    /// account. `guard` is none of these: it refuses root.
     fn parse(args: &[&str]) -> Option<Self> {
         Some(match args {
             ["--supervised", "status"] => Self::Supervised(Verb::Status),
@@ -76,8 +80,6 @@ impl Call {
 trait System {
     /// Run a tool of the system by its absolute path, for at most `most`.
     fn run(&self, program: &str, args: &[&str], most: Duration) -> Result<Output>;
-    /// SIGKILL to one process.
-    fn kill(&self, pid: i32);
     /// Since any fixed moment.
     fn now(&self) -> Duration;
     /// Between two looks at launchd, which announces nothing.
@@ -97,10 +99,6 @@ impl System for Mac {
             .bounded_output(PRINTED_BYTES)
             .finish_by(Instant::now() + most);
         Ok(crate::sys::run_alone(&cmd)?)
-    }
-    fn kill(&self, pid: i32) {
-        // SAFETY: a signal to one process, whose ID launchd gave right before.
-        unsafe { libc::kill(pid, libc::SIGKILL) };
     }
     fn now(&self) -> Duration {
         self.0.elapsed()
@@ -123,6 +121,9 @@ struct Place {
 pub fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let args: Option<Vec<_>> = args.iter().map(|a| a.to_str()).collect();
+    if let Some(["guard", marker]) = args.as_deref() {
+        return guard::main(Path::new(marker));
+    }
     let Some(call) = args.and_then(|args| Call::parse(&args)) else {
         return ExitCode::from(2);
     };
@@ -641,16 +642,46 @@ impl<'a> Unit<'a> {
         pair.start(slot)
     }
 
+    /// The agent has proved one process healthy, and names it by its PID. That one stays,
+    /// and the other slot goes. After a restart of the host it can be the old slot's:
+    /// launchd then started that one alone, from the program that is installed now. Nothing
+    /// starts here, as that would be another process than the proved one.
     fn drain(&self) -> Result<()> {
         let incoming = match self.selection()?.1 {
             Selection::Starting(slot) | Selection::Switching(slot) => slot,
             _ => return Ok(()),
         };
+        let proved = self.proved()?;
         let pair = self.pair()?;
-        pair.ready(incoming)?;
-        self.select("switch ", incoming)?;
-        pair.retire(incoming.other())?;
-        self.select("", incoming)
+        let stays = if pair.pid(incoming)? == Some(proved) {
+            incoming
+        } else {
+            let old = incoming.other();
+            ensure!(
+                pair.pid(old)? == Some(proved),
+                "the process that was proved does not run"
+            );
+            let installed = files::identity(&self.profile.binary)?;
+            ensure!(
+                pair.files_of(proved)?.contains(&installed),
+                "the process that was proved does not run the installed program"
+            );
+            old
+        };
+        self.select("switch ", stays)?;
+        pair.retire(stays.other())?;
+        self.select("", stays)
+    }
+
+    /// The PID that the agent left in its stage. It serves one drain, and only to compare.
+    fn proved(&self) -> Result<i32> {
+        self.private_stage()?;
+        let copy = self.state.join("proved");
+        files::remove(&copy)?;
+        self.take(PROVED, &copy, 0o600, PROVED_BYTES)?;
+        files::remove(&self.profile.stage.join(PROVED))?;
+        let pid: Option<i32> = text(&copy)?.trim_end().parse().ok();
+        pid.filter(|pid| *pid > 1).context("invalid proof")
     }
 
     fn abandon(&self) -> Result<()> {
@@ -662,8 +693,10 @@ impl<'a> Unit<'a> {
                 incoming.other()
             }
             // A drain that was cut off. The old process can have ended already, so finish
-            // the switch. The new slot starts again below, from the version put back.
+            // the switch. The new slot starts again below, from the version put back. The
+            // old one works on until its end, unless it has the version taken back.
             Selection::Switching(incoming) => {
+                self.end_rejected(&pair, incoming.other())?;
                 pair.retire(incoming.other())?;
                 self.select("", incoming)?;
                 incoming
@@ -674,18 +707,24 @@ impl<'a> Unit<'a> {
         if !self.profile.hands_over {
             return pair.restart(slot);
         }
-        // A process of the version taken back has to go, whether the switch or a crash of
-        // the old one started it. One of the version put back has work under way.
-        if self.action == "rollback" {
-            let good = self.program(&self.live.join("old"))?;
-            let rejected = self.program(&self.live.join("new"))?;
-            pair.end_rejected(slot, |pid| match self.version_of(&pair, pid)? {
-                Some(program) if program == good => Ok(Some(false)),
-                Some(program) if program == rejected => Ok(Some(true)),
-                _ => Ok(None),
-            })?;
-        }
+        self.end_rejected(&pair, slot)?;
         pair.up(slot)
+    }
+
+    /// Of a unit that hands over: a process of the version taken back has to go, whether the
+    /// switch or a crash of the old one started it. One of the version put back has work
+    /// under way.
+    fn end_rejected(&self, pair: &Pair, slot: Slot) -> Result<()> {
+        if !self.profile.hands_over || self.action != "rollback" {
+            return Ok(());
+        }
+        let good = self.program(&self.live.join("old"))?;
+        let rejected = self.program(&self.live.join("new"))?;
+        pair.end_rejected(slot, |pid| match self.version_of(pair, pid)? {
+            Some(program) if program == good => Ok(Some(false)),
+            Some(program) if program == rejected => Ok(Some(true)),
+            _ => Ok(None),
+        })
     }
 
     // For a unit that hands over: which program a process runs. macOS gives only the file

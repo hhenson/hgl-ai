@@ -488,6 +488,10 @@ two versions. A repeated `abandon` therefore does nothing. The program must be a
 file, not a script, as a script runs as its interpreter: `verify` and the install
 refuse another, also as the version to go back to.
 
+An old process that worked on through a roll-back publishes no second `up`. If the drain had
+not begun, the old slot runs alone then, so the agent takes the health answer of a process
+with the commit put back as the proof. After a drain began it wants a new `up`.
+
 Both services need a `TimeoutStopSec` as long as their work can take, as
 systemd's own default kills them after 90 seconds, and `KillMode=mixed`, else
 the stop signal also goes to what they started. The helper checks neither. The program must take SIGTERM as "finish, then end", and
@@ -538,23 +542,42 @@ order. A new helper, definition, label, role, profile or grant is a step of the 
 
 **The pair.** An idle slot is not loaded in launchd. Only the pair file is in its boot
 directory, and a switch replaces that by one rename. So a restart of the host at any moment
-starts one slot, never both or none. A `drain` after such a restart starts the incoming slot
-if it is not there, and finishes the switch. A lost reply of launchd is settled by a look at
-the service. A failed look is an error, never an idle slot.
+starts one slot, never both or none. A lost reply of launchd is settled by a look at the
+service. A failed look is an error, never an idle slot, and a stop that launchd did not answer
+in time is no stop: it is asked again, else the switch stays open for the next `drain`.
 
-**Readiness.** The kit sends no `READY=1` on macOS. `start` and `drain` thus ask that the
+**Readiness.** The kit sends no `READY=1` on macOS. `start` thus asks that the
 slot's process runs and stays for two seconds. A process that ends sooner fails the start. That
-it serves is the agent's proof: `up` and health of that very process, before it calls
-`drain`. Until then the old one runs.
+it serves is the agent's proof: `up` and health of that very process. The agent leaves its PID
+as `proved` in the stage, and `drain` keeps the slot that has this process and retires the
+other. That is the old slot if the host started again before the drain, as launchd then
+started that one from the new program. `drain` starts nothing, and with no such process it
+refuses. Each proof serves one drain.
 
 **Hand-over.** With `hands_over yes` the rules of Service pairs hold. The helper knows the
 version of a process by the file that it was started from (`lsof`), as `private/images`
 notes each installed file with its SHA-256. The program must be Mach-O. Replacing `binary`
 by hand makes the next install refuse, until the service has started from the new file.
+SIGKILL goes to a label (`launchctl kill`), never to a PID, so no other program can get it.
+launchd has no signal for one process of a label: one that starts between the last look and
+the signal gets it too, and launchd starts the next.
 
 **Deploy itself.** The new agent runs as on Linux: the old one ends once it sees the new
-file. launchd has no `ExecStopPost`, so nothing puts the version before back if the new agent
-does not start. An operator then runs `sudo DIR/hgl-ai-deploy rollback`.
+file. launchd has no `ExecStopPost`, so the agent's service starts a guard, which starts the
+agent: `DIR/hgl-ai-deploy guard LOCK.rolling`, with `DIR` that of deploy and `LOCK` the `lock`
+of `[deploy.agent]`. It runs `binary agent`, passes SIGTERM on and ends with its status. It
+puts the version before back, by `rollback` of the same grant, if all of this holds:
+
+- the agent failed (not status 0 or 75, and not told to stop), or was not ready in 300 seconds;
+- `LOCK.rolling` names the version that the helper has now;
+- that run began with the program that is installed now.
+
+Then it ends with an error, and launchd starts it again. If the helper refuses, the next
+failure repeats this. Install supplies the definition, of root in `LaunchDaemons` of
+`/Library`: `UserName` the deploy login, never root (the guard refuses it),
+`ProgramArguments` as above, `HGL_AI_HOST_FILE` and the agent's other variables, `RunAtLoad`
+true, `KeepAlive` `{SuccessfulExit = false}` and an `ExitTimeOut` above 0. sudo needs no line
+for `guard`.
 
 From v2, as #2681 names it at `9fb8f993`: the pair journal, the lost reply, the statuses of a
 service that is not loaded and the wait for a label's end of
@@ -565,8 +588,8 @@ the enabled state of a label, which a restart between two changes could leave on
 
 Not yet seen on a real Mac, so for the operator to check before the first automatic roll:
 sudo's hand-over of the socket and of the locked file, the output of `launchctl print`, `bootout`
-of a service that drains for long, `lsof` for a replaced program, and a restart of the host
-in a switch.
+and `kill` of a service that drains for long, `lsof` for a replaced program, a restart of the
+host in a switch, and the guard under launchd.
 
 ## Verification
 

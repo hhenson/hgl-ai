@@ -41,6 +41,8 @@ struct Fake {
     steps: Cell<Option<usize>>,
     /// The reply of the next `bootstrap` is an error, although it worked.
     lost_reply: Cell<bool>,
+    /// So many requests to stop get no answer in time, and were not taken.
+    deaf: Cell<usize>,
     /// A told process works on until `finish`.
     working: Cell<bool>,
     groups: RefCell<String>,
@@ -149,6 +151,16 @@ impl Fake {
                 let again = std::mem::replace(&mut job.ending, true);
                 (if again { 37 } else { 0 }, String::new())
             }
+            ["kill", "SIGKILL", target] => {
+                let label = label(target);
+                let ending = self.jobs.borrow().get(&label).map(|job| job.ending);
+                match ending {
+                    None => return (113, String::new()),
+                    Some(true) => drop(self.jobs.borrow_mut().remove(&label)),
+                    Some(false) => self.crash(&label),
+                }
+                (0, String::new())
+            }
             _ => panic!("launchctl {args:?}"),
         }
     }
@@ -157,6 +169,13 @@ impl Fake {
 impl System for Fake {
     fn run(&self, program: &str, args: &[&str], most: Duration) -> Result<Output> {
         assert!(!most.is_zero());
+        if args[0] == "bootout" && self.deaf.get() > 0 {
+            self.deaf.set(self.deaf.get() - 1);
+            return Ok(Output {
+                timed_out: true,
+                ..Default::default()
+            });
+        }
         let (code, stdout) = match (program, args) {
             ("/usr/bin/id", ["-u", "_seat"]) => (0, "471\n".into()),
             ("/usr/bin/id", ["-u", "_deploy"]) => (0, format!("{}\n", self.deploy_uid)),
@@ -191,14 +210,6 @@ impl System for Fake {
             stdout,
             ..Default::default()
         })
-    }
-    fn kill(&self, pid: i32) {
-        let mut jobs = self.jobs.borrow_mut();
-        let runs = |job: &Job| job.process.as_ref().is_some_and(|p| p.pid == pid);
-        jobs.retain(|_, job| !(job.ending && runs(job)));
-        for job in jobs.values_mut().filter(|job| runs(job)) {
-            self.spawn(job);
-        }
     }
     fn now(&self) -> Duration {
         self.now.get()
@@ -291,6 +302,7 @@ impl Fixture {
             deploy_uid,
             steps: Cell::default(),
             lost_reply: Cell::default(),
+            deaf: Cell::default(),
             working: Cell::default(),
             groups: RefCell::new("staff everyone\n".into()),
             disabled: RefCell::new("disabled services = {\n\t\"other\" => disabled\n}\n".into()),
@@ -346,8 +358,27 @@ impl Fixture {
         self.give(&stage.join("commit"));
     }
 
+    /// The newest process of the installed program: the one whose `up` the agent goes by.
+    fn newest(&self) -> Option<i32> {
+        let program = fs::read(self.sys.dir.join("bin/program")).unwrap();
+        let active = self.sys.active().into_iter();
+        let pids = active.filter(|(_, _, runs)| *runs == program);
+        pids.map(|(_, pid, _)| pid).max()
+    }
+    fn drain(&self, proved: &str) -> Result<String> {
+        let path = self.sys.dir.join("stage/proved");
+        fs::write(&path, proved).unwrap();
+        self.give(&path);
+        run(&self.place, &self.sys, Verb::Drain, None)
+    }
+
     /// One call, by its arguments, as the agent makes it. Each one is another process.
     fn call(&self, args: &[&str]) -> Result<String> {
+        if args == ["drain"]
+            && let Some(pid) = self.newest()
+        {
+            return self.drain(&format!("{pid}\n"));
+        }
         match Call::parse(args).unwrap() {
             Call::Supervised(verb) | Call::Plain(verb) => run(&self.place, &self.sys, verb, None),
             Call::Reserved => {
@@ -524,6 +555,71 @@ fn a_version_that_starts_and_then_fails_is_taken_back() {
     }
 }
 
+/// The host started again before the drain. launchd starts the old slot alone, from the new
+/// program, and that is the process that the agent proves.
+#[test]
+fn a_drain_keeps_the_proved_process_whichever_slot_it_has() {
+    for f in [Fixture::service(), Fixture::bridge()] {
+        f.install("two", TWO, ONE);
+        f.ok("start-b");
+        f.sys.reboot();
+        let pid = f.runs(A, "two");
+        f.ok("drain");
+        f.selected("a");
+        assert_eq!(f.runs(A, "two"), pid);
+        f.ok("verify");
+        f.sys.reboot();
+        f.runs(A, "two");
+        f.install("three", THREE, TWO);
+        f.ok("start-b");
+        f.ok("drain");
+        f.runs(B, "three");
+    }
+}
+
+#[test]
+fn a_drain_without_the_proof_of_a_running_process_changes_nothing() {
+    let f = Fixture::bridge();
+    let old = f.runs(A, "one");
+    f.install("two", TWO, ONE);
+    f.ok("start-b");
+    let run_drain = || run(&f.place, &f.sys, Verb::Drain, None);
+    for (proof, why) in [
+        ("99999\n".to_owned(), "does not run"),
+        (format!("{old}\n"), "does not run the installed program"),
+        ("0\n".into(), "invalid proof"),
+        ("two\n".into(), "invalid proof"),
+        ("1".repeat(17), "size limit"),
+    ] {
+        let error = format!("{:#}", f.drain(&proof).unwrap_err());
+        assert!(error.contains(why), "{proof}: {error}");
+        f.selected("start b");
+        assert_eq!(f.sys.active().len(), 2);
+    }
+    // Each proof serves once.
+    f.drain("99999\n").unwrap_err();
+    let error = format!("{:#}", run_drain().unwrap_err());
+    assert!(error.contains("cannot open proved"), "{error}");
+    f.ok("drain");
+    f.runs(B, "two");
+}
+
+/// No answer in time does not say that launchd took the request.
+#[test]
+fn a_stop_that_launchd_did_not_take_is_no_drain() {
+    let f = Fixture::bridge();
+    f.install("two", TWO, ONE);
+    f.ok("start-b");
+    f.sys.deaf.set(2);
+    f.refused(&["drain"], "was not told to stop");
+    f.selected("switch b");
+    assert_eq!(f.sys.active().len(), 2);
+    f.sys.deaf.set(1);
+    f.ok("drain");
+    f.selected("b");
+    f.runs(B, "two");
+}
+
 #[test]
 fn a_start_goes_on_after_a_lost_reply() {
     let f = Fixture::service();
@@ -552,7 +648,14 @@ fn recover(f: &Fixture, base: &str, main: &str) {
             if f.ok("selection") == "a\n" {
                 f.ok("start-b");
             }
-            f.ok("drain");
+            if f.newest().is_some() {
+                f.ok("drain");
+                return;
+            }
+            // Cut off before the new slot started, so no process ever proves the version.
+            f.ok("rollback");
+            f.installed(base, Some(main));
+            f.ok("abandon");
         }
         Inspection::Complete { .. } => {}
     }
@@ -712,6 +815,7 @@ fn nothing_that_others_can_write_is_trusted() {
         "unit/a.plist",
         "bin",
         "boot",
+        "boot/org.example.unit.pair.plist",
     ] {
         let path = f.sys.dir.join(path);
         let before = mode(&path).unwrap();
@@ -720,6 +824,10 @@ fn nothing_that_others_can_write_is_trusted() {
         chmod(&path, before);
     }
     f.ok("verify");
+    // The same bytes, but by a link.
+    fs::remove_file(f.boot()).unwrap();
+    std::os::unix::fs::symlink(f.place.base.join("a.plist"), f.boot()).unwrap();
+    f.refused(&["verify"], "unprotected");
     f.place.owner += 1;
     f.refused(&["--supervised", "status"], "unprotected");
 }
@@ -898,6 +1006,34 @@ fn a_process_of_the_version_taken_back_does_not_stay() {
         let pid = f.runs(A, "one");
         f.ok("abandon");
         assert_eq!(f.runs(A, "one"), pid);
+    }
+}
+
+/// The same in the middle of the switch: the old slot has the version taken back, and would
+/// work on with it for as long as its work takes.
+#[test]
+fn an_interrupted_switch_leaves_no_process_of_the_version_taken_back() {
+    for crash in [false, true] {
+        let f = Fixture::bridge();
+        f.install("two", TWO, ONE);
+        f.ok("start-b");
+        f.sys.steps.set(Some(2));
+        f.refused(&["drain"], "killed");
+        f.sys.steps.set(None);
+        f.selected("switch b");
+        if crash {
+            f.sys.crash(A);
+        }
+        f.ok("rollback");
+        f.sys.working.set(true);
+        f.ok("abandon");
+        for job in f.sys.jobs.borrow().values() {
+            assert_eq!(job.process.as_ref().unwrap().program, program("one"));
+        }
+        assert!(f.sys.jobs.borrow()[A].ending);
+        f.selected("b");
+        f.sys.finish();
+        f.runs(B, "one");
     }
 }
 

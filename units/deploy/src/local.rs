@@ -10,6 +10,9 @@ use tokio::{process::Command, time::Instant};
 /// Of a command's output. No setting: a receipt is two lines and a health answer one
 /// document, so more than this is no answer.
 const LIMIT: u64 = 128 * 1024;
+/// In the stage of a service on a Mac: the PID of the process that the agent proved healthy.
+/// The drain keeps that process and no other.
+pub(crate) const PROVED: &str = "proved";
 
 #[derive(Deserialize)]
 pub struct Config {
@@ -184,6 +187,15 @@ pub trait Helper: Send + Sync {
     async fn install(&self) -> Result<()>;
     async fn rollback(&self) -> Result<()>;
     async fn hand_over(&self, report: &mut dyn Report) -> Result<()>;
+    /// Name the process that was found healthy, right before `settle(true)`.
+    async fn prove(&self, _pid: u32) -> Result<()> {
+        Ok(())
+    }
+    /// The drain of the old process has not begun. So once this roll is taken back, only
+    /// the old slot runs, and its process can be the one from before the roll.
+    async fn undrained(&self) -> Result<bool> {
+        Ok(false)
+    }
     async fn settle(&self, success: bool) -> Result<()>;
     async fn command_health(&self) -> Result<Value>;
     fn install_in_flight(&self) -> Result<bool> {
@@ -199,7 +211,7 @@ pub trait Helper: Send + Sync {
     }
 }
 
-async fn invoke(
+pub(crate) async fn invoke(
     path: &Path,
     verb: &str,
     reservation: Option<File>,
@@ -263,6 +275,12 @@ impl Local {
             matches!(self.inspect().await?, Inspection::Complete { .. }),
             "incomplete helper"
         );
+        Ok(())
+    }
+    fn note_proved(&self, pid: u32) -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(&self.stage)?;
+        writeln!(file, "{pid}")?;
+        file.persist(self.stage.join(PROVED))?;
         Ok(())
     }
     async fn selection(&self) -> Result<Selection> {
@@ -428,6 +446,20 @@ impl Helper for Local {
         }
         Ok(())
     }
+    async fn prove(&self, pid: u32) -> Result<()> {
+        // Linux's helper binds its drain to readiness, by the service manager.
+        if self.service && cfg!(target_os = "macos") {
+            self.note_proved(pid)?;
+        }
+        Ok(())
+    }
+    async fn undrained(&self) -> Result<bool> {
+        Ok(self.service
+            && matches!(
+                self.selection().await?,
+                Selection::Active(_) | Selection::Starting(_)
+            ))
+    }
     async fn settle(&self, success: bool) -> Result<()> {
         if self.service {
             self.helper(if success { "drain" } else { "abandon" })
@@ -550,6 +582,24 @@ mod tests {
         };
         assert_eq!(parts.0, 3);
         assert_eq!(hash, hex::encode(Sha256::digest(vec![7; size])));
+    }
+    #[test]
+    fn the_proof_for_the_drain_is_the_newest_process() {
+        let stage = tempfile::tempdir().unwrap();
+        let local = Local {
+            helper: "/helper".into(),
+            stage: stage.path().into(),
+            binary: "/binary".into(),
+            artifact: "program".into(),
+            service: true,
+            host_file: PathBuf::new(),
+            live: Live::default(),
+        };
+        for pid in [471, 99_998] {
+            local.note_proved(pid).unwrap();
+            let noted = std::fs::read_to_string(stage.path().join(PROVED)).unwrap();
+            assert_eq!(noted, format!("{pid}\n"));
+        }
     }
     #[test]
     fn a_process_knows_that_its_program_was_replaced() {
