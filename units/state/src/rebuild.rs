@@ -1,8 +1,10 @@
 //! One answer per rebuild request. Keep the checked change before touching
 //! the target, then remember the revision that the target write returned.
+//! A thread or a timeline is restored with all its parts: `attempt_parts`.
 use super::*;
-use hgl_ai_kit::Revision;
+use hgl_ai_kit::{Doc, Revision};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 // Service::record writes the full before/after pair to KV and publishes
 // that same record inside an EVT envelope. Both must fit before the CAS.
@@ -120,6 +122,43 @@ impl Repair {
         })
     }
 
+    async fn prepare_parts(
+        hub: &dyn Hub,
+        req: &Message,
+        ov: &Override,
+        key: &str,
+        picture: &Picture,
+        stored: &BTreeMap<u64, Doc>,
+    ) -> Result<Self> {
+        let parts = folded_parts(key, picture, stored)?;
+        if key.starts_with(TIMELINE)
+            && let Some(why) = command::expired(hub, &picture.docs[key]).await?
+        {
+            anyhow::bail!(why);
+        }
+        // Only a long reason can make it too large. Tell so before any write.
+        let after = parts.values().map(|(part, v)| (part.as_str(), u64::MAX, v));
+        let mut change = check_rebuild_record(
+            hub,
+            req,
+            ov,
+            Changed {
+                before: Some(listed_docs(key, stored)),
+                after: Some(listed(key, after)),
+                revision: Some(u64::MAX),
+                ..Default::default()
+            },
+        )?;
+        change.after = None;
+        change.revision = None;
+        Ok(Self {
+            key: key.into(),
+            expected: None,
+            change,
+            refusal: None,
+        })
+    }
+
     fn pending(&self) -> bool {
         self.refusal.is_none() && self.change.revision.is_none()
     }
@@ -194,6 +233,190 @@ impl Repair {
     }
 }
 
+const TIMELINE: &str = "doc.state.timeline.";
+
+// Where one part ends depends on all the text before it, so these two are
+// restored whole.
+fn in_parts(key: &str) -> bool {
+    key.starts_with("doc.state.thread.") || key.starts_with(TIMELINE)
+}
+
+// The number of the part that `name` is of `key`, whose own document is the first.
+fn part_of(key: &str, name: &str) -> Option<u64> {
+    match name.strip_prefix(key)? {
+        "" => Some(1),
+        rest => rest
+            .strip_prefix('.')?
+            .parse::<u64>()
+            .ok()
+            .filter(|&n| n > 1),
+    }
+}
+
+// The stored parts by number, those withdrawn included.
+async fn stored_parts(hub: &dyn Hub, key: &str) -> Result<BTreeMap<u64, Doc>> {
+    let mut parts = BTreeMap::new();
+    let mut names = hub.doc_keys(&format!("{key}.")).await?;
+    names.push(key.into());
+    for name in names {
+        if let Some(n) = part_of(key, &name)
+            && let Some(doc) = hub.doc_get(&name).await?
+        {
+            parts.insert(n, doc);
+        }
+    }
+    Ok(parts)
+}
+
+// The parts as the fold gives them. A stored one that it does not know is
+// withdrawn, as `repair_partial` does.
+fn folded_parts(
+    key: &str,
+    picture: &Picture,
+    stored: &BTreeMap<u64, Doc>,
+) -> Result<BTreeMap<u64, (String, Value)>> {
+    let first = picture
+        .docs
+        .get(key)
+        .filter(|v| v["withdrawn"] != true)
+        .context("no events for that key")?;
+    let mut parts: BTreeMap<_, _> = picture
+        .docs
+        .iter()
+        .filter_map(|(name, v)| Some((part_of(key, name)?, (name.clone(), Value::clone(v)))))
+        .collect();
+    for (&n, doc) in stored {
+        if parts.contains_key(&n) {
+            continue;
+        }
+        let mut v = doc.value.clone();
+        if v["withdrawn"] != true {
+            v = pick(first, &["repo", "issue", "folded"]);
+            v["part"] = json!(n);
+            v["withdrawn"] = json!(true);
+            if key.starts_with(TIMELINE) {
+                v["rows"] = json!([]);
+            }
+        }
+        parts.insert(n, (doc.name.clone(), v));
+    }
+    Ok(parts)
+}
+
+// What the record says of each part. It holds no forge text.
+fn listed<'a>(key: &str, parts: impl Iterator<Item = (&'a str, u64, &'a Value)>) -> Value {
+    parts
+        .map(|(name, revision, v)| {
+            let text = serde_json::to_vec(v).unwrap();
+            let mut part = json!({"key":name,"revision":revision,"bytes":text.len(),
+                "sha256":format!("{:x}", Sha256::digest(&text)),
+                "withdrawn":v["withdrawn"] == true});
+            if key.starts_with(TIMELINE) {
+                part["rows"] = json!(rows(&v["rows"]).len());
+            }
+            part
+        })
+        .collect()
+}
+
+fn listed_docs(key: &str, docs: &BTreeMap<u64, Doc>) -> Value {
+    let parts = docs.values();
+    listed(
+        key,
+        parts.map(|d| (d.name.as_str(), d.revision.0, &d.value)),
+    )
+}
+
+// The caller starts again on it: another writer was here, which is no refusal.
+fn moved_on(writer: Revision) -> anyhow::Error {
+    let (key, expected) = (WRITER.into(), writer.0);
+    HubError::Conflict { key, expected }.into()
+}
+
+// The journal keeps `before` from the first attempt. All else comes from the
+// fold, so an attempt that was cut short is only made again.
+async fn attempt_parts(
+    hub: &dyn Hub,
+    req: &Message,
+    ov: &Override,
+    key: &str,
+    name: &str,
+    failure: Option<&anyhow::Error>,
+) -> Result<Repair> {
+    let mut journal = None;
+    if let Some(saved) = hub.doc_get(name).await? {
+        let repair: Repair = serde_json::from_value(saved.value)?;
+        ensure!(repair.key == key, "rebuild key changed");
+        if !repair.pending() {
+            return Ok(repair);
+        }
+        journal = Some((repair, saved.revision));
+    } else if let Some(why) = failure {
+        let refusal = Repair::refused(key, why);
+        hub.doc_create(name, serde_json::to_value(&refusal)?)
+            .await?;
+        return Ok(refusal);
+    }
+
+    let writer = claim_writer(hub, true).await?;
+    let mut picture = Picture {
+        writer: writer.0,
+        ..Default::default()
+    };
+    let quiet = Reading::default();
+    quiet.whole(&format!("a rebuild of {key} was asked for"), Some(req));
+    replay(hub, &mut picture, None, None, &quiet).await?;
+    let stored = stored_parts(hub, key).await?;
+    let (mut repair, at) = match journal {
+        Some(known) => known,
+        None => {
+            let candidate = Repair::prepare_parts(hub, req, ov, key, &picture, &stored)
+                .await
+                .unwrap_or_else(|e| Repair::refused(key, &e));
+            if !owns(hub, writer.0).await? {
+                return Err(moved_on(writer));
+            }
+            let at = hub
+                .doc_create(name, serde_json::to_value(&candidate)?)
+                .await?;
+            (candidate, at)
+        }
+    };
+    if !repair.pending() {
+        return Ok(repair);
+    }
+    // Later parts before the first, which has their count.
+    let parts = folded_parts(key, &picture, &stored)?;
+    for (part, new) in parts.values().rev() {
+        let old = hub.doc_get(part).await?;
+        if !owns(hub, writer.0).await? {
+            return Err(moved_on(writer));
+        }
+        match old {
+            Some(old) if old.value == *new => {}
+            Some(old) => {
+                hub.doc_update(part, new.clone(), old.revision).await?;
+            }
+            None => {
+                hub.doc_create(part, new.clone()).await?;
+            }
+        }
+    }
+    let after = stored_parts(hub, key).await?;
+    let whole = after.len() == parts.len()
+        && after
+            .iter()
+            .all(|(n, doc)| parts.get(n).is_some_and(|(_, v)| *v == doc.value));
+    if !whole {
+        return Err(moved_on(writer));
+    }
+    repair.change.after = Some(listed_docs(key, &after));
+    repair.change.revision = after.get(&1).map(|doc| doc.revision.0);
+    hub.doc_update(name, serde_json::to_value(&repair)?, at)
+        .await?;
+    Ok(repair)
+}
+
 // Preserve the pending request across the generation change. Merely reading
 // the old target cannot fence a write already in flight on the old owner.
 pub(super) async fn claim_writer(hub: &dyn Hub, preparing: bool) -> Result<Revision> {
@@ -242,7 +465,13 @@ pub(super) async fn run(hub: &dyn Hub, req: &Message, ov: &Override) -> Result<C
     // conditional target write or its refusal has been recorded.
     let mut failure = None;
     loop {
-        match attempt(hub, req, ov, key, &name, failure.as_ref()).await {
+        let why = failure.as_ref();
+        let attempted = if in_parts(key) {
+            attempt_parts(hub, req, ov, key, &name, why).await
+        } else {
+            attempt(hub, req, ov, key, &name, why).await
+        };
+        match attempted {
             Ok(repair) => return repair.answer(),
             Err(err) => match err.downcast_ref::<HubError>() {
                 Some(HubError::Conflict { .. }) => continue,
@@ -327,7 +556,7 @@ mod tests {
     use super::*;
     use hgl_ai_kit::{Unit, hub::memory::MemoryHub};
 
-    // `override.state.v1` does not take a day's key yet, so this goes past
+    // `override.state` does not take a day's key yet, so this goes past
     // the check of the request.
     #[tokio::test]
     async fn a_day_is_folded_again_while_its_events_are_kept_and_then_left_alone() {
