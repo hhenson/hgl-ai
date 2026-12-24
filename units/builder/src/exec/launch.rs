@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use crate::cap::{CapSpec, Method};
 use crate::container::{self, NONCE_ENV, SLICE_ENV};
 
+use super::memory::{Groups, Sampler};
 use super::record::{Container, Dead, Held, Record, Records};
 use super::{Cancel, StepRun};
 
@@ -163,6 +164,8 @@ pub struct Launch {
     config_dir: Option<PathBuf>,
     diagnostics: Option<PathBuf>,
     pub(super) registration: Option<crate::driver::SliceRegistration>,
+    /// Where the launcher has its cgroups and its records.
+    places: Option<(PathBuf, PathBuf)>,
 }
 /// What a takeover found in the records of former holders.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -261,6 +264,10 @@ impl Launcher {
             config_dir: None,
             diagnostics: None,
             registration: None,
+            places: self.recorder.as_ref().and_then(|r| {
+                let cgroups = r.cgroups.clone()?;
+                Some((cgroups, r.records.dir().to_owned()))
+            }),
             profile: match what {
                 "fetch" | "toolchain" => Profile::Fetch,
                 "source" => Profile::Source,
@@ -671,6 +678,14 @@ impl Launch {
         self.recorded.as_ref()?.0.record().slice.as_deref()
     }
 
+    /// Samples a step of the pool, where it has cgroups.
+    fn sampler(&self) -> Option<Sampler> {
+        self.registration.as_ref()?;
+        let (root, records) = self.places.clone()?;
+        let groups = Groups::new(root, self.slice()?, self.nonce()?, records);
+        Sampler::start(groups)
+    }
+
     /// `cmd` carrying the nonce, and the slice for a cap: in its environment, and as the first assignment of an
     /// `env -i` command, whose own environment does not reach what it starts. A wrapper
     /// that does not carry the environment (a Seatbelt launch) wraps the tagged command.
@@ -942,10 +957,12 @@ impl Launch {
                 return Err(e);
             }
             r.launched = Some(started);
+            let memory = self.sampler();
             // Sweep the session before reaping its leader.
             let exited = wait_for_exit(&child);
             r.ended = exited.is_ok().then(chrono::Utc::now);
             *pid.lock().unwrap() = None;
+            r.held = memory.and_then(Sampler::finish);
             self.finish(exited.is_ok().then_some(&child));
             let status = reap(&child);
             report.rewind()?;

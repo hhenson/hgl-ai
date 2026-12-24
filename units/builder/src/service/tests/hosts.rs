@@ -175,6 +175,75 @@ async fn mac_seat_asks_linux_once_even_if_passer_stops_before_ack() {
     linux.worker.drained().await;
 }
 
+/// hgl-ai#4858: also where another host passes the read on.
+#[tokio::test(start_paused = true)]
+async fn a_piece_and_a_log_range_leave_no_document_and_a_run_keeps_its_claim() {
+    const PIECE: &str = "artifacts/check/report";
+    let (memory, _) = fleet();
+    let linux = Site::new(&memory, LINUX).await;
+    let mac = Site::new(&memory, MAC).await;
+    linux.control("draining").await;
+    log_fixture(&linux.worker.lane.cfg.root, linux.h.as_ref(), b"abcdef").await;
+    // The kit's `request-claim` and `request-host`.
+    let kept = || -> Vec<String> {
+        let names = memory.writes().into_iter().map(|w| w.name);
+        names
+            .filter(|n| n.starts_with("doc.builder.request-"))
+            .collect()
+    };
+    let op = memory.connect("operator");
+    let until = op.clock().now() + chrono::Duration::seconds(30);
+    let read = |kind: &str, step: &str, host: Option<&str>| {
+        let body = json!({"id":FIRST,"step":step,"bytes":"0-3"});
+        let draft = Draft::new(kind, body);
+        let draft = match host {
+            Some(host) => draft.host(host),
+            None => draft,
+        };
+        op.request(draft, until)
+    };
+    let data = |answer| {
+        let answer = reply(answer);
+        assert_eq!(answer.env.sender, "builder.host-a");
+        assert_eq!(answer.body["state"], "done", "{}", answer.body);
+        let data = answer.body["value"]["data"].as_str().unwrap();
+        STANDARD.decode(data).unwrap()
+    };
+
+    // Only the other host serves at first, and passes both on.
+    let mut passer = mac.serve().await;
+    let serve = async {
+        passer.wait(|s| s.passed.len() == 2).await;
+        passer.stop().await.unwrap();
+        linux.serve().await
+    };
+    let (log, piece, service) = tokio::join!(
+        read("req.builder.log", "check", None),
+        read("req.builder.artifact", PIECE, None),
+        serve
+    );
+    assert_eq!(data(log), b"abc");
+    assert_eq!(data(piece), b"rep");
+    for host in [None, Some(LINUX)] {
+        assert_eq!(data(read("req.builder.log", "check", host).await), b"abc");
+        assert_eq!(
+            data(read("req.builder.artifact", PIECE, host).await),
+            b"rep"
+        );
+    }
+    assert!(kept().is_empty(), "{:?}", kept());
+
+    let bridge = memory.connect("bridge.host-b");
+    reply(bridge.request(ready(SECOND).host(LINUX), until).await);
+    assert_eq!(
+        kept(),
+        ["doc.builder.request-claim.req.builder.run.original"]
+    );
+    service.stop().await.unwrap();
+    linux.worker.quiesce();
+    linux.worker.drained().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn stale_or_misaddressed_work_is_refused_without_admission() {
     let (memory, _) = fleet();
