@@ -8,7 +8,10 @@
 //! binding) is refused as `cannot-start`, exit 1, before any process starts.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use rustix::io::Errno;
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, getpgid, kill_process_group, waitid};
 use serde_json::{Map, Value, json};
 
 use super::command::{TurnInput, command};
@@ -18,11 +21,15 @@ use super::{Config, SECRET_KEYS, UNATTENDED, auth, renewal};
 use hgl_ai_kit::adaptor::binding::{Binding, account_ok, model_ok};
 use hgl_ai_kit::adaptor::capture::{Capture, Captured};
 use hgl_ai_kit::adaptor::login::{LoginError, binding_dir, private_dir};
-use hgl_ai_kit::adaptor::proc::{self, Ended, TreeId};
+use hgl_ai_kit::adaptor::proc::{self, Ended, Run, TreeId};
 use hgl_ai_kit::adaptor::turn::{Parsed, ended};
 
 /// The longest prompt read from stdin.
 pub const MAX_PROMPT: usize = 16 << 20;
+
+/// How long a stopped run may take to end and be cleaned up: longer than the kit's own
+/// waits for that together.
+const STOPPED: Duration = Duration::from_secs(30);
 
 /// The arguments, as given; what is missing is the refusal's, not a usage error.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -254,17 +261,21 @@ async fn turn(
     let mut parser = Parser::new();
     let mut capture = Capture::new(r.capture);
     let mut started = false;
+    let mut lines = 0_usize;
     let mut usage = false;
     let mut limit: Option<Map<String, Value>> = None;
     let stop = tokio::sync::Notify::new();
-    let running = proc::run(&spec, UNATTENDED, &masker, cfg.limits, &marker, |line| {
+    let on_line = |line: &str| {
+        lines += 1;
         parser.line(line);
+        super::capture::line(&mut capture, line);
+        // What the CLI wrote before it was stopped still counts.
         if parser.denied_tool.is_some() {
             stop.notify_one();
-            return;
-        }
-        super::capture::line(&mut capture, line);
-        if !started && let Some(id) = parser.session_id() {
+        } else if !started
+            && parser.init
+            && let Some(id) = parser.session_id()
+        {
             started = true;
             let tag = tag_of(id, parser.version.as_ref());
             write(&tag);
@@ -288,26 +299,36 @@ async fn turn(
             }
             out(&Value::Object(m));
         }
-    });
-    // Dropping the run kills its processes.
+    };
+    let mut running = Box::pin(proc::run(
+        &spec, UNATTENDED, &masker, cfg.limits, &marker, on_line,
+    ));
     let ran = tokio::select! {
         biased;
-        ran = running => Some(ran),
+        ran = &mut running => Some(ran),
         () = stop.notified() => None,
     };
-    if let Some(tool) = parser.denied_tool {
-        let mut why = format!("the CLI started with the tool {tool}, which no run may have");
-        let tree = TreeId {
-            marker: Some(marker),
-            pgid: None,
-        };
-        let grace = cfg.limits.kill_grace;
-        if !proc::reap(&tree, grace, grace).await {
-            why.push_str(". A process of the run may still be running");
+    let ran = match ran {
+        Some(ran) => {
+            drop(running);
+            ran
         }
-        return (false, cannot_start(&why));
+        None => stopped(running, &marker, cfg.limits.kill_grace).await,
+    };
+    let denied = parser
+        .denied_tool
+        .map(|tool| format!("the CLI started with the tool {tool}, which no run may have"));
+    // Roles takes `cannot-start` as proof that nothing was written (hgl-ai#3730): only
+    // where the CLI said nothing else, before or after, also of a hook or in a line that
+    // was too long, and none of it is left. Off Linux that is not checked in full.
+    if let Some(why) = &denied
+        && cfg!(target_os = "linux")
+        && lines == 1
+        && ran.long_lines == 0
+        && ran.reaped
+    {
+        return (false, cannot_start(why));
     }
-    let ran = ran.expect("only a denied tool stops a run");
 
     let version = parser.version.clone();
     let mut parsed = parser.finish(ran.ended.success(), &ran.stderr_tail);
@@ -316,6 +337,9 @@ async fn turn(
         if written.as_ref() != Some(&tag) {
             write(&tag);
         }
+    }
+    if let Some(why) = &denied {
+        fail(&mut parsed, why);
     }
     settle(&mut parsed, ran.reaped);
     let success = parsed.success(ran.ended.success());
@@ -336,13 +360,110 @@ async fn turn(
     (success, Value::Object(result))
 }
 
+/// End the run now: the CLI's process group is killed, and on Linux whatever has the run's
+/// marker. The kit then reads what the CLI had written, and its own cleanup of a run that
+/// ended checks the rest. Where the group is not found, dropping the run kills it: nobody
+/// checks that, and lines not yet read are lost.
+async fn stopped(running: impl Future<Output = Run>, marker: &str, grace: Duration) -> Run {
+    // The marker alone does not do: the CLI's environment may not be readable.
+    let killed = kill_child();
+    if let Err(e) = &killed {
+        tracing::warn!("the stopped run's process group: {e}");
+    }
+    if killed.is_ok() {
+        let tree = TreeId {
+            marker: Some(marker.into()),
+            pgid: None,
+        };
+        let both = async { tokio::join!(running, proc::reap(&tree, Duration::ZERO, grace)).0 };
+        if let Ok(ran) = tokio::time::timeout(STOPPED, both).await {
+            return ran;
+        }
+    }
+    Run {
+        ended: Ended::Exited(128 + libc::SIGKILL),
+        stderr_tail: String::new(),
+        long_lines: 0,
+        reaped: false,
+    }
+}
+
+/// Kill the process group of this process's live child, the run's CLI: no other child is
+/// alive during a run. The kernel answers for a child by its id, whatever else of it can be
+/// read. `Ok`: it is killed, or known to have ended. Any doubt is an error.
+///
+/// The signal follows the look at once, since the kit collects the CLI when it ends. Its own
+/// cleanup signals the group by the same id, after that.
+fn kill_child() -> std::io::Result<()> {
+    let mut ended = false;
+    for pid in candidates()?.into_iter().filter_map(Pid::from_raw) {
+        match child_ended(WaitId::Pid(pid)) {
+            Ok(false) => {}
+            Ok(true) => {
+                ended = true;
+                continue;
+            }
+            Err(Errno::CHILD) => continue,
+            Err(e) => return Err(e.into()),
+        }
+        let killed = match getpgid(Some(pid)) {
+            Ok(group) if group == pid => kill_process_group(group, Signal::KILL),
+            Ok(_) => return Err(std::io::Error::other("the CLI leads no process group")),
+            Err(e) => Err(e),
+        };
+        return match killed {
+            // It can have ended in between.
+            Err(e) if !matches!(child_ended(WaitId::Pid(pid)), Ok(true) | Err(Errno::CHILD)) => {
+                Err(e.into())
+            }
+            _ => Ok(()),
+        };
+    }
+    match child_ended(WaitId::All) {
+        // Collected already.
+        Err(Errno::CHILD) => Ok(()),
+        Ok(_) if ended => Ok(()),
+        Ok(_) => Err(std::io::Error::other("the CLI was not found")),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Whether the child has ended. It is left to be collected by the kit. `Errno::CHILD`: there
+/// is no such child.
+fn child_ended(id: WaitId<'_>) -> rustix::io::Result<bool> {
+    let look = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+    waitid(id, look).map(|ended| ended.is_some())
+}
+
+/// The ids that a child can have: on Linux those in `/proc`, elsewhere every one, since a
+/// sandbox can refuse the list (macOS: up to 99999).
+fn candidates() -> std::io::Result<Vec<i32>> {
+    if !cfg!(target_os = "linux") {
+        return Ok((2..100_000).collect());
+    }
+    let mut pids = Vec::new();
+    for entry in std::fs::read_dir("/proc")? {
+        pids.extend(
+            entry?
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<i32>().ok()),
+        );
+    }
+    Ok(pids)
+}
+
 /// A run whose processes could not be verified to have ended is no success, whatever
 /// the CLI said: the tree may still change (#3020).
 fn settle(parsed: &mut Parsed, reaped: bool) {
-    if reaped {
-        return;
+    if !reaped {
+        fail(parsed, "a process of the run may still be running");
     }
-    let mut why = String::from("a process of the run may still be running");
+}
+
+/// The run is no success, for `why`, which goes before the error it has.
+fn fail(parsed: &mut Parsed, why: &str) {
+    let mut why = String::from(why);
     if let Some(error) = parsed.error.take() {
         why.push_str(". ");
         why.push_str(&error);

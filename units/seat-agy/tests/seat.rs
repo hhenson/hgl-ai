@@ -754,7 +754,7 @@ fn a_binding_without_a_directory_is_held_during_the_version_check() {
     h.signed_in("agy-a");
     let mut open = fifo(&h.root.join("helper"));
     let hang = h.root.join("hang");
-    drop(fifo(&hang));
+    make_fifo(&hang);
     let dir = h.root.join("logins/agy-a/sessions/worker.impl.demo.12.1");
     std::thread::scope(|s| {
         let first = s.spawn(|| h.where_("agy-a", 1));
@@ -821,11 +821,18 @@ fn a_recovered_turn_reports_no_limit() {
     }
 }
 
-/// A FIFO that the stand-in's processes read until the returned file closes.
-fn fifo(path: &Path) -> fs::File {
+/// A FIFO that nobody has open yet. Where the stand-in is to be the only writer,
+/// the test must not open it for writing, not even briefly: a child that another
+/// test forks then holds a copy, and a read ends empty when that closes (#3742).
+fn make_fifo(path: &Path) {
     let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
     // SAFETY: the name is a valid C string.
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+}
+
+/// A FIFO that the stand-in's processes read until the returned file closes.
+fn fifo(path: &Path) -> fs::File {
+    make_fifo(path);
     fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -909,7 +916,7 @@ async fn a_timed_out_check_takes_the_whole_group_with_it() {
     h.signed_in("agy-a");
     let _open = fifo(&h.root.join("helper"));
     let hang = h.root.join("hang");
-    drop(fifo(&hang));
+    make_fifo(&hang);
     let cfg = config(&h);
     tokio::time::pause();
     let started = tokio::task::spawn_blocking(move || fs::read_to_string(hang).unwrap());
