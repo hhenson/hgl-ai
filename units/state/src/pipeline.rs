@@ -4,6 +4,19 @@ use super::*;
 use crate::redact::single_line;
 use serde::{Deserialize, Serialize};
 
+// Each test run that a retry took the place of, with that retry.
+pub(super) type Retries = BTreeMap<String, String>;
+// The last retry in the chain from `id`, which stands in its place.
+pub(super) fn heir<'a>(retries: &'a Retries, id: &'a str) -> &'a str {
+    let mut last = id;
+    // Bounded, as links that contradict each other could form a ring.
+    for _ in 0..retries.len() {
+        let Some(next) = retries.get(last) else { break };
+        last = next;
+    }
+    last
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct Table {
     #[serde(with = "saved::pairs")]
@@ -30,9 +43,8 @@ pub struct Table {
     #[serde(with = "saved::pairs")]
     lifecycle: BTreeMap<(String, u64), Lifecycle>,
     orphans: BTreeSet<(String, u64)>,
-    // The test runs that a retry took the place of. They are no replaced
-    // work, so `gate_replaced` does not list them.
-    retried: BTreeSet<String>,
+    // They are no replaced work, so `gate_replaced` does not list them.
+    retried: Retries,
     unresolved_heads: BTreeSet<((String, u64), String)>,
 }
 // One PR head can have a pending Ready from each task that owned the PR
@@ -76,6 +88,10 @@ struct Row {
     doc: Value,
     authoritative: bool,
     items: Vec<Value>,
+    // Each item of a test that a later result settled or took the slot of,
+    // with that result's run. If a retry then takes that run's place, the item
+    // of the last retry comes back.
+    displaced: Vec<(String, Value)>,
     #[serde(with = "saved::one")]
     active: Option<Value>,
     #[serde(with = "saved::one")]
@@ -259,7 +275,7 @@ impl Table {
             .unwrap_or_default()
     }
     pub(super) fn retried(&self, result: &ResultWork) -> bool {
-        self.retried.contains(&result.id)
+        self.retried.contains_key(&result.id)
     }
     pub fn needs_discovery(&self, e: &Event) -> bool {
         let Some(key) = e.pr() else { return false };
@@ -471,18 +487,31 @@ impl Table {
         if let Some(replaced) = self.heads.record_replacement(e) {
             for ((r, _), row) in self.rows.iter_mut().chain(&mut self.replacement_only) {
                 if r == repo {
-                    row.items.retain(|i| {
-                        !replaced.contains(&i["id"]) && !replaced.contains(&i["build"])
-                    });
+                    let live =
+                        |i: &Value| !replaced.contains(&i["id"]) && !replaced.contains(&i["build"]);
+                    row.items.retain(live);
+                    row.displaced.retain(|(_, i)| live(i));
                     row.publish(e, replaced, out);
                 }
             }
         }
         if e.unit == "tester"
             && is_result(e.kind)
-            && let Some(id) = e.b["retry_of"].as_str()
+            && let Some(old) = e.b["retry_of"].as_str()
         {
-            self.retried.insert(id.into());
+            let work = ResultWork::read(e);
+            self.retried.insert(old.into(), work.id.clone());
+            // This one can be out of force itself, and is then not folded
+            // below. The attempt that it names is out of force all the same.
+            if self.retried.contains_key(&work.id) || self.heads.obsolete(e, repo) {
+                let replaced = self.heads.replaced.get(repo);
+                let replaced = replaced.map(Vec::as_slice).unwrap_or_default();
+                for ((r, _), row) in &mut self.rows {
+                    if r == repo && row.retire(old, &self.retried) {
+                        row.publish(e, replaced, out);
+                    }
+                }
+            }
         }
         if self.heads.obsolete(e, repo) {
             // Keep the replacement list visible even on first sight of
@@ -650,6 +679,7 @@ impl Table {
         if closes {
             row.doc["closed"] = json!(true);
             row.items.clear();
+            row.displaced.clear();
             row.wait = None;
         }
         match e.kind {
@@ -669,6 +699,7 @@ impl Table {
             }
             "evt.lander.landed" => {
                 row.items.clear();
+                row.displaced.clear();
                 row.wait = None;
                 row.doc["landed"] = json!({"merge":b["merge"]["merge_commit"],"main":b["merge"]["resulting_main"],"at":e.at});
             }
@@ -677,9 +708,14 @@ impl Table {
             | "evt.tester.not_run"
             | "evt.builder.built"
             | "evt.tester.verdict"
-                if head.is_some() && !self.retried.contains(&ResultWork::read(e).id) =>
+                if head.is_some() && !self.retried.contains_key(&ResultWork::read(e).id) =>
             {
-                row.result(e)
+                row.result(e);
+                if e.unit == "tester"
+                    && let Some(old) = b["retry_of"].as_str()
+                {
+                    row.items.retain(|i| i["id"] != old);
+                }
             }
             _ => {}
         }
@@ -737,12 +773,14 @@ impl Row {
         if b["main"].is_string() {
             self.doc["gate_main"] = b["main"].clone();
             self.items.retain(|v| v["main"] == b["main"]);
+            self.displaced.retain(|(_, v)| v["main"] == b["main"]);
             self.active = Some(b["main"].clone());
         }
         if matches!(text(&b["outcome"]), "ready" | "fails")
             || (e.kind == "evt.lander.refused" && b["failure"] != "build_not_run")
         {
             self.items.clear();
+            self.displaced.clear();
         }
         self.wait = None;
         let hold = landing_hold(b);
@@ -771,6 +809,23 @@ impl Row {
         }
         self.wait = Some(wait);
     }
+    // A retry took the place of the run `old`. False: nothing changed.
+    fn retire(&mut self, old: &str, retries: &Retries) -> bool {
+        let slot = self.items.iter().position(|i| i["id"] == old);
+        if let Some(n) = slot {
+            self.items.remove(n);
+        }
+        let last = heir(retries, old);
+        let back = self
+            .displaced
+            .iter()
+            .position(|(by, i)| i["id"] == last && retries.contains_key(by));
+        if let Some(n) = back {
+            let (_, item) = self.displaced.remove(n);
+            self.items.insert(slot.unwrap_or(self.items.len()), item);
+        }
+        slot.is_some() || back.is_some()
+    }
     fn result(&mut self, e: &Event) {
         let b = e.b;
         let test = e.unit == "tester";
@@ -789,9 +844,20 @@ impl Row {
         );
         let work = if test { "test" } else { "build" };
         let same = |i: &Value| i["work"] == work && i["main"] == *main && i["platform"] == platform;
+        let settled = |i: &Value| same(i) && (!test || i["build"] == b["build"]);
+        if test {
+            for (by, item) in &mut self.displaced {
+                if settled(item) {
+                    *by = id.clone();
+                }
+            }
+        }
         if !e.kind.ends_with("not_run") {
-            self.items
-                .retain(|i| !same(i) || (test && i["build"] != b["build"]));
+            if test {
+                let old = self.items.iter().filter(|i| settled(i));
+                self.displaced.extend(old.map(|i| (id.clone(), i.clone())));
+            }
+            self.items.retain(|i| !settled(i));
             return;
         }
         let since = self
@@ -800,7 +866,7 @@ impl Row {
             .find(|v| v["main"] == *main)
             .map(|v| text(&v["since"]))
             .unwrap_or(&e.stamp);
-        let mut item = json!({"id":id,"work":work,"main":main,"platform":platform,"reason":b["reason"],"since":since});
+        let mut item = json!({"id":&id,"work":work,"main":main,"platform":platform,"reason":b["reason"],"since":since});
         if test {
             item["build"] = b["build"].clone();
         }
@@ -808,7 +874,10 @@ impl Row {
             item["cause"] = cause.clone();
         }
         if let Some(old) = self.items.iter_mut().find(|i| same(i)) {
-            *old = item;
+            let old = std::mem::replace(old, item);
+            if test {
+                self.displaced.push((id, old));
+            }
         } else {
             self.items.push(item);
         }

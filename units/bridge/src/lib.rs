@@ -6,6 +6,7 @@ mod activity;
 mod bindings;
 mod bound;
 mod chores;
+mod command;
 mod completion;
 mod dispatch;
 mod dispatch_hold;
@@ -16,6 +17,7 @@ mod load;
 mod lock;
 mod note_send;
 mod outage;
+mod passed;
 mod prepared;
 mod program;
 mod recovery;
@@ -29,6 +31,7 @@ mod service;
 mod topics;
 mod tuning;
 mod unreported;
+mod ways;
 mod work;
 
 pub use accounts::own_user;
@@ -55,6 +58,7 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 pub use tuning::Tuning;
+pub use ways::PlayedTree;
 
 const RULES: &str = "doc.rules.rules";
 
@@ -93,6 +97,9 @@ pub struct Options {
     /// program. No host file can set it.
     #[serde(skip)]
     pub played: Option<Played>,
+    /// For tests: answers in place of `hgl-ai tree`. No host file can set it.
+    #[serde(skip)]
+    pub played_tree: Option<PlayedTree>,
 }
 
 /// The exit code and the result of an adaptor's `describe` or `usage`, given
@@ -381,6 +388,7 @@ struct SeatRt {
     replays: requests::Replays,
     owed: held::Owed,
     pending: VecDeque<Delivery>,
+    known: passed::Known,
     running: Option<RunningTurn>,
     retiring: bool,
 }
@@ -419,6 +427,7 @@ pub struct Bridge {
     turns: Turns,
     drain: service::Drain,
     shown: tuning::Shown,
+    waiting: passed::Waiting,
     accounts: accounts::Accounts,
 }
 
@@ -530,10 +539,12 @@ impl Bridge {
                             self.take_seats(waiting).await?;
                         }
                         self.recover_retired().await?;
+                        self.list_waiting();
                     }
                     next = rules.next() => {
                         self.reload(next.context("rules watch ended")??).await?;
                         self.recover_retired().await?;
+                        self.list_waiting();
                     }
                     Some(completed) = self.turns.join_next(), if !self.turns.is_empty() => {
                         let (name, out) = completed?;

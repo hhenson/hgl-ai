@@ -141,7 +141,8 @@ A newer active verdict settles an earlier stop even while publication of
 the verdict replaced by the stopped attempt is pending.
 A result with `retry_of` is an attempt of its own (hgl-ai#2887). It takes the
 place of the run it names, whichever of the two arrives first, also in a pull
-request's gate wait. `gate_replaced` does not list that run. A tester that
+request's gate wait. In a chain of retries the last one stands, in any order.
+`gate_replaced` does not list a retried run. A tester that
 omits the link on `again` is still read: if the starts cannot distinguish
 the runs, state favors the stop of `again` over a fresh stop, then uses EVT
 order for stops of the same kind.

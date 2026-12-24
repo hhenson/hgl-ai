@@ -112,8 +112,8 @@ pub(super) async fn aside(
     for (name, word) in words {
         item[*name] = json!(word);
     }
-    let body = json!({"way":"drop","item":item,"reason":"renewed"});
-    let request = Draft::new("req.lander.override", body).id(id);
+    let body = json!({"way":"set-aside","item":item,"reason":"renewed"});
+    let request = Draft::new("req.lander.override", body).id(id).v(2);
     fleet.ask("operator", request).await
 }
 
@@ -184,7 +184,13 @@ async fn an_attempt_from_before_a_renewal_waits_for_the_operator() -> Result<()>
         let mark = fleet.on(MARK).await?;
 
         let (lander, running) = fleet.start(fleet.site()).await?;
-        let command = format!("--attempt {nonce} --was {old} --receiver {renewed} --reason TEXT");
+        let ask = &open["ask"];
+        let command = format!(
+            "hgl-ai land override set-aside demo#34 {} --at {} --ask-id land-34 \
+             --attempt {nonce} --was {old} --receiver {renewed} --reason TEXT",
+            ask["head"].as_str().unwrap(),
+            ask["revision"]
+        );
         let act = async {
             hub.until(|hub| first_line(hub).contains(&command)).await;
             let last = stated(&hub, STATUS).pop().unwrap();
@@ -219,9 +225,32 @@ async fn an_attempt_from_before_a_renewal_waits_for_the_operator() -> Result<()>
                 assert_eq!(record(&hub, id)["outcome"], "refused");
             }
             // A drop alone does not say that this is no copy.
-            let ask = &open["ask"];
             let item = json!({"repo":"demo","pr":34,"head":ask["head"],
                 "at":ask["revision"],"id":ask["request"]});
+            // One that has a word of `set-aside` is not taken for a plain one.
+            for (v, name, word) in [
+                (1, "attempt", nonce),
+                (1, "outcome", "missed"),
+                (2, "attempt", nonce),
+                (2, "was", old),
+                (2, "receiver", renewed.as_str()),
+                (2, "outcome", "missed"),
+            ] {
+                let mut item = item.clone();
+                item[name] = json!(word);
+                let body = json!({"way":"drop","item":item,"reason":"stuck"});
+                let id = format!("mixed-{v}-{name}");
+                let mixed = Draft::new("req.lander.override", body).id(&id).v(v);
+                let reason = refusal(fleet.ask("operator", mixed).await?);
+                // The contract's v2 itself refuses the attempt.
+                let why = match (v, name) {
+                    (2, "attempt") => "invalid override request",
+                    _ => "the way set-aside does",
+                };
+                assert!(reason.contains(why), "{id}: {reason}");
+                assert_eq!(attempt_of(&hub), open);
+                assert_eq!(fleet.asks().await?[0]["under_way"], true);
+            }
             let plain = json!({"way":"drop","item":item,"reason":"stuck"});
             let plain = Draft::new("req.lander.override", plain).id("plain");
             assert_eq!(fleet.ask("operator", plain).await?.state, Said::Done);
@@ -263,6 +292,14 @@ async fn an_attempt_from_before_a_renewal_waits_for_the_operator() -> Result<()>
         assert_eq!(stated(&hub, LANDED).len(), 1);
         assert_eq!(fleet.on(MAIN).await?, last["staged"]["merge"]);
         let said = record(&hub, "aside");
+        assert_eq!(said["way"], "set-aside");
+        for (name, word) in [
+            ("attempt", nonce),
+            ("was", old),
+            ("receiver", renewed.as_str()),
+        ] {
+            assert_eq!(said["item"][name], word);
+        }
         assert_eq!(
             (&said["by"], &said["reason"]),
             (&json!("operator"), &json!("renewed"))
@@ -405,8 +442,8 @@ async fn a_refusal_that_cannot_be_stated_hides_no_other_stall() -> Result<()> {
             "at":open["ask"]["revision"],"id":"land-35","attempt":nonce,"outcome":"missed"});
         let now = std::fs::read_to_string(fleet.rig.primary.path().join("hooks/id"))?;
         item["receiver"] = json!(now);
-        let body = json!({"way":"drop","item":item,"reason":"renewed"});
-        let request = Draft::new("req.lander.override", body).id("aside");
+        let body = json!({"way":"set-aside","item":item,"reason":"renewed"});
+        let request = Draft::new("req.lander.override", body).id("aside").v(2);
         let reply = fleet.ask("operator", request).await?;
         assert_eq!(reply.state, Said::Done, "{reply:?}");
         // The command that line 1 of 34 had.

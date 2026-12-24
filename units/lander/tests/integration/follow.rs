@@ -227,9 +227,18 @@ async fn an_ask_and_an_override_for_a_followed_repository_move_nothing() -> Resu
     let item = json!({"repo":"demo","pr":34,"head":head});
     let mut drop = item.clone();
     (drop["at"], drop["id"]) = (json!(1), json!("land-owner"));
-    for (way, item) in [("merge", item), ("drop", drop)] {
+    let mut aside = drop.clone();
+    for name in ["attempt", "was", "receiver"] {
+        aside[name] = json!("n-1");
+    }
+    for (way, item, v) in [
+        ("merge", item, 1),
+        ("drop", drop, 1),
+        ("set-aside", aside, 2),
+    ] {
         let body = json!({"way":way,"item":item,"reason":"stuck"});
-        let request = Draft::new("req.lander.override", body).id(format!("{way}-1"));
+        let request = Draft::new("req.lander.override", body);
+        let request = request.id(format!("{way}-1")).v(v);
         let reply = fleet.ask("operator", request).await?;
         assert_eq!(reply.state, Said::Refused, "{way}");
     }

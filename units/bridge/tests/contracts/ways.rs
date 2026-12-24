@@ -1,0 +1,770 @@
+//! The ways out (design/v3/3-contracts.md, "The way out"), each from the state
+//! in which its work stands still to that work going on. An override is asked
+//! as the operator asks it, by a request to the hub.
+use super::*;
+use tokio::task::JoinHandle;
+
+/// Notes for `to` from a unit whose notes an operator may move.
+async fn note(h: &H, to: &Seat, id: &str) -> Place {
+    note_about(h, to, id, demo()).await
+}
+
+async fn note_about(h: &H, to: &Seat, id: &str, about: kit::About) -> Place {
+    let hub = h.p.connect(&h.p.identity("builder"));
+    let note = Draft::new("note.assign", json!({"text":id}))
+        .id(id)
+        .about(about);
+    hub.send_note_to(to, note).await.unwrap().place
+}
+
+fn seat(name: &str) -> Seat {
+    Seat::Control { name: name.into() }
+}
+
+fn override_of(way: &str, item: Value) -> Value {
+    json!({"way":way,"item":item,"reason":"it stands still"})
+}
+
+fn at(id: &str, at: impl Into<Value>) -> Value {
+    json!({"id":id,"at":at.into()})
+}
+
+/// Ask for a way as the request `id`. Its reply, once there is one.
+fn ask(h: &H, id: &str, body: Value) -> JoinHandle<Value> {
+    let hub = h.p.connect("operator");
+    let until = h.p.clock.now() + chrono::Duration::hours(1);
+    let draft = Draft::new("req.bridge.override", body).id(id);
+    tokio::spawn(async move {
+        match hub.request(draft, until).await.unwrap() {
+            Answer::Reply(m) => m.body,
+            Answer::NoAnswer { .. } => panic!("no answer"),
+        }
+    })
+}
+
+/// One beat of the bridge: it writes the lease of its control seat.
+async fn beat(h: &H) {
+    let leases = |hub: &MemoryHub| hub.writes().iter().filter(|w| w.name == SEAT).count();
+    let seen = leases(&h.p.hub);
+    h.p.clock.advance(chrono::Duration::seconds(31));
+    h.p.hub.until(|hub| leases(hub) > seen).await;
+}
+
+/// The reply of a way that waits for a beat, or is asked again at one.
+async fn answer(h: &H, mut asked: JoinHandle<Value>) -> Value {
+    loop {
+        tokio::select! {
+            biased;
+            reply = &mut asked => return reply.unwrap(),
+            () = beat(h) => {}
+        }
+    }
+}
+
+/// Ask for a way that is done. Its record.
+async fn done(h: &H, id: &str, body: Value) -> Value {
+    let reply = answer(h, ask(h, id, body)).await;
+    assert_eq!(reply["state"], "done", "{reply}");
+    record(h, id).await
+}
+
+async fn refused(h: &H, id: &str, body: Value) -> String {
+    let reply = answer(h, ask(h, id, body)).await;
+    assert_eq!(reply["state"], "refused", "{reply}");
+    reply["reason"].as_str().unwrap().to_owned()
+}
+
+/// Wait for a write of a document that `ready` takes.
+async fn wrote_doc(h: &H, name: &str, ready: impl Fn(&Value) -> bool) {
+    let found = |hub: &MemoryHub| {
+        let writes = hub.writes();
+        writes.iter().any(|w| w.name == name && ready(&w.value))
+    };
+    h.p.hub.until(found).await;
+}
+
+fn note_doc(id: &str) -> String {
+    format!("doc.bridge.note.{id}")
+}
+
+/// The override's record and event, by its request.
+async fn record(h: &H, request: &str) -> Value {
+    let events = h.events("evt.bridge.override");
+    let mine: Vec<_> = events
+        .iter()
+        .filter(|e| e.body["request"] == request)
+        .collect();
+    assert_eq!(mine.len(), 1, "{request}");
+    mine[0].body.clone()
+}
+
+/// The row that health has for the notes that wait.
+async fn listed(h: &H) -> String {
+    let hub = h.p.connect("operator");
+    let until = h.p.clock.now() + chrono::Duration::hours(1);
+    let draft = Draft::new("req.bridge.health", json!({}));
+    let Answer::Reply(m) = hub.request(draft, until).await.unwrap() else {
+        panic!("no answer")
+    };
+    let checks = m.body["value"]["checks"].as_array().unwrap().clone();
+    let row = checks.iter().find(|c| c["name"] == "notes").unwrap();
+    row.to_string()
+}
+
+fn with_deputy(holds: Value) -> Value {
+    let mut rules = rules(holds);
+    let deputy = json!({"name":"deputy","role":"designer","model":"model-a","account":"login"});
+    rules["seat"].as_array_mut().unwrap().push(deputy);
+    rules
+}
+
+fn hold_all() -> Value {
+    let mut hold = hold();
+    hold.as_object_mut().unwrap().remove("seats");
+    hold
+}
+
+fn held_workers() -> Value {
+    let mut rules = worker_rules();
+    rules["dispatch_hold"] = json!({"holds":[hold_all()]});
+    rules
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn deliver_takes_one_note_past_the_hold_of_a_control_seat() {
+    let mut h = H::new(json!([hold()])).await;
+    let running = h.start().await;
+    let first = h.send("first").await;
+    let second = h.send("second").await;
+    h.state("held", Some(2)).await;
+    beat(&h).await;
+    let row = listed(&h).await;
+    for part in [
+        "desk: held by hold 7 (maintenance)",
+        "first --at none",
+        "second --at none",
+        "hgl-ai bridge override deliver|move|drop NOTE --at REVISION --reason REASON",
+    ] {
+        assert!(row.contains(part), "{row}");
+    }
+    let body = override_of("deliver", at("second", "none"));
+    let asked = ask(&h, "r1", body.clone());
+    wrote_doc(&h, &note_doc("second"), |d| {
+        d["overrides"][0]["way"] == "deliver"
+    })
+    .await;
+    beat(&h).await;
+    h.ack(&second).await;
+    let reply = answer(&h, asked).await;
+    assert_eq!(reply["state"], "done", "{reply}");
+    let doc = h.doc(&note_doc("second")).await;
+    assert_eq!(doc["end"]["kind"], "turn");
+    assert_eq!(
+        doc["overrides"],
+        json!([{"request":"r1","way":"deliver","outcome":"done"}])
+    );
+    let record = record(&h, "r1").await;
+    assert_eq!(record["before"], Value::Null);
+    assert_eq!(record["set_aside"][0], "the dispatch hold of desk");
+    // Once: the other note waits on, and the request asked again acts no more.
+    let again = answer(&h, ask(&h, "r1", body)).await;
+    assert_eq!(again["state"], "done", "{again}");
+    beat(&h).await;
+    assert_eq!(h.roles.runs().len(), 1);
+    assert!(!h.p.hub.events(&first).contains(&Ev::Ack));
+    running.stop().await.unwrap();
+    h.check();
+}
+
+/// A note about a task, which goes to the seat's topic.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn deliver_takes_one_note_of_a_topic_past_its_hold() {
+    let mut h = H::new(json!([hold()])).await;
+    let running = h.start().await;
+    let first = h.send_task("first").await;
+    let second = h.send_task("second").await;
+    h.state("held", Some(2)).await;
+    done(&h, "r1", override_of("deliver", at("second", "none"))).await;
+    h.ack(&second).await;
+    let doc = h.doc(TOPIC).await;
+    assert_eq!(doc["turns"][0]["body"]["notes"][0]["id"], "second");
+    assert_eq!(h.roles.runs().len(), 1);
+    assert!(!h.p.hub.events(&first).contains(&Ev::Ack));
+    running.stop().await.unwrap();
+    h.check();
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn deliver_takes_one_note_of_a_worker_past_its_hold() {
+    let mut w = W::new().await;
+    w.roles.answers(quiet());
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    w.h.change(held_workers()).await;
+    w.h.state("held", None).await;
+    let first = w.assign("first").await;
+    let second = w.assign("second").await;
+    w.beats(2).await;
+    assert!(w.roles.runs().is_empty());
+    let row = listed(&w.h).await;
+    assert!(row.contains("worker.impl.demo.12: held by hold 7"), "{row}");
+    let body = override_of("deliver", at("second", "none"));
+    done(&w.h, "r1", body).await;
+    w.h.ack(&second).await;
+    assert_eq!(notes_of(&w.roles.runs()), ["second"]);
+    assert!(!w.h.p.hub.events(&first).contains(&Ev::Ack));
+    running.stop().await.unwrap();
+    w.check();
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn deliver_takes_one_note_past_a_login_that_is_signed_out() {
+    let mut w = W::new().await;
+    let out = json!({"code":"not_signed_in","error":"not signed in"});
+    std::fs::write(w.h.opts.data_dir.join("usage.login"), out.to_string()).unwrap();
+    w.roles.answers(quiet());
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    let place = w.assign("first").await;
+    w.beats(2).await;
+    assert!(w.roles.runs().is_empty());
+    let row = listed(&w.h).await;
+    assert!(row.contains("login login"), "{row}");
+    done(&w.h, "r1", override_of("deliver", at("first", "none"))).await;
+    w.h.ack(&place).await;
+    assert_eq!(notes_of(&w.roles.runs()), ["first"]);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// After its answer to a restart hold the bridge starts nothing in this boot,
+/// by a way neither. The two ways that start nothing still go.
+#[tokio::test(start_paused = true)]
+async fn a_stopped_bridge_refuses_to_deliver_and_still_drops() {
+    let mut h = H::new(json!([restart()])).await;
+    let running = h.start().await;
+    h.state("stopped", None).await;
+    let place = h.send("first").await;
+    h.p.hub
+        .until(|hub| !messages(hub, "evt.bridge.note").is_empty())
+        .await;
+    let why = refused(&h, "r1", override_of("deliver", at("first", "none"))).await;
+    assert!(why.contains("restart it, then deliver first anew"), "{why}");
+    let now = h.p.hub.writes();
+    let now = now.iter().rev().find(|w| w.name == note_doc("first"));
+    let now = now.unwrap().revision.0;
+    let why = refused(&h, "r2", override_of("drop", at("first", 1))).await;
+    assert!(why.contains(&format!("--at {now}")), "{why}");
+    done(&h, "r3", override_of("drop", at("first", now))).await;
+    beat(&h).await;
+    h.ack(&place).await;
+    assert!(h.roles.runs().is_empty());
+    running.stop().await.unwrap();
+    h.check();
+}
+
+/// The note that nothing can start is given up, whole and with its reason, and
+/// the one behind it goes on.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn drop_gives_a_note_up_and_the_next_one_goes_on() {
+    let mut h = H::new(json!([hold()])).await;
+    let running = h.start().await;
+    let stuck = h.send("stuck").await;
+    let next = h.send("next").await;
+    h.state("held", Some(2)).await;
+    let changed = done(&h, "r1", override_of("drop", at("stuck", "none"))).await;
+    assert_eq!(changed["aside"], "stuck");
+    beat(&h).await;
+    h.ack(&stuck).await;
+    let doc = h.doc(&note_doc("stuck")).await;
+    assert_eq!(doc["end"]["kind"], "drop");
+    assert_eq!(doc["end"]["request"], "r1");
+    let kept = h.doc("doc.bridge.aside.stuck").await;
+    assert_eq!(kept["message"]["body"]["text"], "private");
+    assert!(kept.get("skip").is_none());
+    let ended = h.events("evt.bridge.note");
+    let ended = ended
+        .iter()
+        .find(|e| e.body["note"] == "stuck" && e.body["state"] == "ended")
+        .unwrap();
+    assert_eq!(ended.body["reason"], "it stands still");
+    h.change(rules(json!([]))).await;
+    h.ack(&next).await;
+    assert_eq!(h.roles.runs().len(), 1);
+    // It is over for good.
+    let why = refused(&h, "r2", override_of("deliver", at("stuck", "none"))).await;
+    assert_eq!(why, "stuck waits no longer: it was dropped");
+    running.stop().await.unwrap();
+    h.check();
+}
+
+/// A note's document that cannot be read holds that note alone.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn drop_gets_past_a_document_that_cannot_be_read() {
+    let h = H::new(json!([])).await;
+    let bad = json!({"note":"bad","seat":"desk"});
+    let hub = h.p.connect(&h.p.identity("bridge"));
+    let revision = hub.doc_create(&note_doc("bad"), bad.clone()).await.unwrap();
+    let running = h.start().await;
+    let place = h.send("bad").await;
+    let next = h.send("next").await;
+    h.ack(&next).await;
+    beat(&h).await;
+    let row = listed(&h).await;
+    let of = format!("bad --at {}", revision.0);
+    assert!(
+        row.contains("its document cannot be read") && row.contains(&of),
+        "{row}"
+    );
+    let why = refused(&h, "r1", override_of("deliver", at("bad", revision.0))).await;
+    assert!(why.contains("hgl-ai bridge override drop bad"), "{why}");
+    done(&h, "r2", override_of("drop", at("bad", revision.0))).await;
+    beat(&h).await;
+    h.ack(&place).await;
+    assert_eq!(h.roles.runs().len(), 1);
+    assert_eq!(h.doc(&note_doc("bad")).await["end"]["kind"], "drop");
+    assert_eq!(record(&h, "r2").await["before"], bad);
+    running.stop().await.unwrap();
+}
+
+/// The seat that has the note is held. Another one takes it, once, and the
+/// first one's wait for the answer that it brings is over.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn move_gives_a_note_and_the_wait_it_answers_to_another_control_seat() {
+    let mut h = H::new(json!([])).await;
+    h.change(with_deputy(json!([hold()]))).await;
+    let bridge = h.p.connect(&h.p.identity("bridge"));
+    let ask = json!({"kind":"question","id":"q-0123abcd"});
+    let desk = json!({"seat":{"kind":"control","name":"desk"},"asks":[ask]});
+    bridge.doc_create(SEAT, desk).await.unwrap();
+    let running = h.start().await;
+    h.state("held", None).await;
+    let owner = h.p.connect(&h.p.identity("owner"));
+    let about = kit::About {
+        ask: Some("q-0123abcd".into()),
+        ..Default::default()
+    };
+    let said = Draft::new("note.answer", json!({"text":"yes"}))
+        .id("one")
+        .about(about);
+    let place = owner.send_note_to(&seat("desk"), said).await.unwrap().place;
+    h.state("held", Some(1)).await;
+    let mut body = override_of("move", at("one", "none"));
+    body["value"] = json!(seat("deputy"));
+    done(&h, "r1", body.clone()).await;
+    // The first copy is settled once the turn that took the note has begun.
+    while !h.p.hub.events(&place).contains(&Ev::Ack) {
+        beat(&h).await;
+    }
+    let runs = h.roles.runs();
+    assert_eq!(runs.len(), 1);
+    let request = &runs[0]["request"];
+    assert_eq!(request["seat"], json!(seat("deputy")));
+    assert_eq!(request["notes"][0]["note"]["env"]["id"], "one");
+    let doc = h.doc(&note_doc("one")).await;
+    assert_eq!(doc["seat"], json!(seat("deputy")));
+    assert_eq!(doc["moves"][0]["request"], "r1");
+    assert_eq!(h.record().await["asks"], json!([]));
+    assert_eq!(messages(&h.p.hub, "note.control.deputy").len(), 1);
+    body["value"] = json!(seat("nobody"));
+    let why = refused(&h, "r2", body).await;
+    assert!(why.contains("waits no longer"), "{why}");
+    running.stop().await.unwrap();
+    h.check();
+}
+
+/// The host of the worker is away. A worker of the same task on this one takes
+/// its note, and no worker of another task does.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn move_gives_a_note_of_an_away_host_to_a_worker_of_its_task() {
+    let mut w = W::new().await;
+    w.roles.answers(quiet());
+    let bindings = json!([{"number":1,"host":"second","account":"other","model":"model-b",
+        "level":"task-only","proven":true,"step":"seeded"}]);
+    let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
+    let away = json!({"seat":worker("impl"),"repo":"demo","issue":12,"bindings":bindings});
+    bridge.doc_create(DOC, away).await.unwrap();
+    let running = w.start().await;
+    w.bind("debug", 1).await;
+    note(&w.h, &worker("impl"), "one").await;
+    w.beats(2).await;
+    assert!(w.roles.runs().is_empty());
+    let mut body = override_of("move", at("one", "none"));
+    body["value"] = json!({"kind":"worker","role":"debug","repo":"demo","issue":13});
+    let why = refused(&w.h, "r1", body.clone()).await;
+    assert!(why.contains("a worker of another task"), "{why}");
+    body["value"] = json!(worker("debug"));
+    done(&w.h, "r2", body).await;
+    let end = |d: &Value| d["end"]["kind"] == "turn";
+    w.until(&note_doc("one"), end).await;
+    w.until("doc.bridge.seat.worker.debug.demo.12", |d| {
+        d["turns"][0]["published"] == true
+    })
+    .await;
+    let runs = w.roles.runs();
+    assert_eq!(notes_of(&runs), ["one"]);
+    assert_eq!(runs[0]["seat"], json!(worker("debug")));
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// Moved away and back before a turn: one turn, at the first seat.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_note_moved_away_and_back_has_one_turn() {
+    let mut h = H::new(json!([])).await;
+    h.change(with_deputy(json!([hold_all()]))).await;
+    let running = h.start().await;
+    let place = note_about(&h, &seat("desk"), "one", Default::default()).await;
+    h.state("held", Some(1)).await;
+    let mut body = override_of("move", at("one", "none"));
+    body["value"] = json!(seat("deputy"));
+    let changed = done(&h, "r1", body.clone()).await;
+    body["item"]["at"] = changed["revision"].clone();
+    body["value"] = json!(seat("desk"));
+    done(&h, "r2", body).await;
+    beat(&h).await;
+    h.change(with_deputy(json!([]))).await;
+    h.ack(&place).await;
+    beat(&h).await;
+    let runs = h.roles.runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["request"]["seat"], json!(seat("desk")));
+    running.stop().await.unwrap();
+    h.check();
+}
+
+/// The reply to a build of the worker, whose host is away, is moved before its
+/// turn here. Its wait ends by the proof that its admission would need, also
+/// where the turn that asked still runs, and only then does the record say so.
+#[tokio::test(start_paused = true)]
+async fn move_ends_the_wait_that_its_note_is_proven_to_answer_and_no_other() {
+    const BUILD: &str = "20261217-000000-aaaaaa";
+    for (replaced, runs) in [(false, false), (false, true), (true, false)] {
+        let mut h = H::new(json!([hold_all()])).await;
+        // A worker of another host, whose turn runs.
+        let (name, mut away) = seeded().remove(1);
+        let (to, turn) = (away["seat"].clone(), away["turn"]["id"].clone());
+        let task = away["turn"]["start"]["task"].clone();
+        let mut row = json!({"kind":"build","id":ASK,"task":task,"ref":BUILD,
+            "purpose":"iterate","expected":"build","turn":"20261217T000000Z-gone"});
+        if runs {
+            row["turn"] = turn;
+        }
+        away["asks"] = json!([row]);
+        let bridge = h.p.connect(&h.p.identity("bridge"));
+        bridge.doc_create(name, away).await.unwrap();
+        let built = builder_wrote(&h.p, &to, ASK, &row, "pass").await;
+        if replaced {
+            let record = format!("doc.builder.build.{BUILD}");
+            replies::amend(&h, "builder", &record, |b| {
+                b["replaced"] = json!({"by":"20261217-030000-bbbbbb","override":"override-1"})
+            })
+            .await;
+        }
+        let running = h.start().await;
+        h.state("held", None).await;
+        let about = json!({"repo":"demo","issue":18,"ask":ASK});
+        let reply = Draft::new("note.build", built)
+            .id("built")
+            .about(serde_json::from_value(about).unwrap());
+        let builder = h.p.connect(&h.p.identity("builder"));
+        let to: Seat = serde_json::from_value(to).unwrap();
+        builder.send_note_to(&to, reply).await.unwrap();
+        let mut body = override_of("move", at("built", "none"));
+        body["value"] = json!(seat("desk"));
+        let record = done(&h, "r1", body).await;
+        let asks = h.doc(name).await["asks"].clone();
+        if replaced {
+            assert_eq!(asks, json!([row]));
+            assert!(record.get("set_aside").is_none(), "{record}");
+        } else {
+            assert_eq!(asks, json!([]), "runs: {runs}");
+            let wait = format!("the wait of worker.impl.demo.18 for {ASK}");
+            assert_eq!(record["set_aside"], json!([wait]));
+        }
+        running.stop().await.unwrap();
+        h.check();
+    }
+}
+
+/// The move refused the `deliver`. The seat was busy and had read it, and the
+/// note came back before its next beat: it waits for the hold as any other.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_deliver_that_a_move_refused_passes_no_hold_when_the_note_is_back() {
+    let topic = || Seat::Topic {
+        name: "desk".into(),
+        repo: "demo".into(),
+        issue: 12,
+    };
+    for (to, about) in [
+        (worker("impl"), demo()),
+        (topic(), demo()),
+        (seat("desk"), Default::default()),
+    ] {
+        let mut w = W::new().await;
+        let mut rules = worker_rules();
+        rules["seat"] = with_deputy(json!([]))["seat"].clone();
+        w.h.change(rules.clone()).await;
+        w.roles.answers(quiet());
+        w.roles.hold(1);
+        let running = w.start().await;
+        w.bind("impl", 1).await;
+        note_about(&w.h, &to, "first", about.clone()).await;
+        w.h.p
+            .hub
+            .until(|hub| !messages(hub, "evt.bridge.turn").is_empty())
+            .await;
+        rules["dispatch_hold"] = json!({"holds":[hold_all()]});
+        w.h.change(rules.clone()).await;
+        let place = note_about(&w.h, &to, "one", about).await;
+        let taken = |hub: &MemoryHub| {
+            let notes = messages(hub, "evt.bridge.note");
+            notes.iter().any(|m| m.body["note"] == "one")
+        };
+        w.h.p.hub.until(taken).await;
+        let deliver = ask(&w.h, "r1", override_of("deliver", at("one", "none")));
+        let doc = note_doc("one");
+        wrote_doc(&w.h, &doc, |d| d["overrides"][0]["way"] == "deliver").await;
+        w.beats(2).await;
+        // Both moves come between two beats.
+        for (id, seat) in [("r2", seat("deputy")), ("r3", to.clone())] {
+            let hub = w.h.p.connect(&w.h.p.identity("bridge"));
+            let now = hub.doc_get(&doc).await.unwrap().unwrap().revision.0;
+            let mut body = override_of("move", at("one", now));
+            body["value"] = json!(seat);
+            if matches!(seat, Seat::Topic { .. }) {
+                body["value"] = json!(self::seat("desk"));
+            }
+            let reply = ask(&w.h, id, body).await.unwrap();
+            assert_eq!(reply["state"], "done", "{reply}");
+        }
+        let turn = w.turns("started")[0].body["id"].clone();
+        w.end_turn(&turn).await;
+        w.h.p
+            .hub
+            .until(|hub| {
+                let turns = messages(hub, "evt.bridge.turn");
+                turns.iter().any(|t| t.body["phase"] != "started")
+            })
+            .await;
+        w.beats(2).await;
+        assert_eq!(notes_of(&w.roles.runs()), ["first"], "{to:?}");
+        assert!(w.h.doc(&doc).await.get("end").is_none());
+        let reply = answer(&w.h, deliver).await;
+        assert_eq!(reply["state"], "refused", "{reply}");
+        // It goes on with the others, once.
+        rules["dispatch_hold"] = json!({"holds":[]});
+        w.h.change(rules).await;
+        w.h.ack(&place).await;
+        // The end of a cut turn has a run alone, which has no note.
+        let mut ran = notes_of(&w.roles.runs());
+        ran.retain(|id| !id.is_null());
+        assert_eq!(ran, ["first", "one"], "{to:?}");
+        running.stop().await.unwrap();
+        w.check();
+    }
+}
+
+/// Another note's drop under this note's key says nothing of this note.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn another_notes_drop_ends_no_note() {
+    let h = H::new(json!([])).await;
+    let other = json!({"note":"other","seat":seat("desk"),
+        "end":{"kind":"drop","request":"r9","at":"20261219T120000Z"},
+        "overrides":[{"request":"r9","way":"drop","outcome":"done"}]});
+    let hub = h.p.connect(&h.p.identity("bridge"));
+    let revision = hub.doc_create(&note_doc("one"), other).await.unwrap();
+    let running = h.start().await;
+    let place = h.send("one").await;
+    let next = h.send("next").await;
+    h.ack(&next).await;
+    beat(&h).await;
+    beat(&h).await;
+    assert!(!h.p.hub.events(&place).contains(&Ev::Ack));
+    let row = listed(&h).await;
+    assert!(
+        row.contains(&format!("one --at {}", revision.0)) && row.contains("cannot be read"),
+        "{row}"
+    );
+    done(&h, "r1", override_of("drop", at("one", revision.0))).await;
+    beat(&h).await;
+    h.ack(&place).await;
+    assert_eq!(h.roles.runs().len(), 1);
+    running.stop().await.unwrap();
+}
+
+/// What the operator read is not what is there, or the note is not one to move.
+#[tokio::test(start_paused = true)]
+async fn a_way_acts_on_the_note_as_it_was_read_and_on_no_other() {
+    let mut h = H::new(json!([hold()])).await;
+    let running = h.start().await;
+    h.send("step").await;
+    h.state("held", Some(1)).await;
+    let to = json!(seat("deputy"));
+    let mut step = override_of("move", at("step", "none"));
+    step["value"] = to.clone();
+    let mut unknown = override_of("move", at("gone", "none"));
+    unknown["value"] = to;
+    for (i, (body, why)) in [
+        (
+            override_of("drop", at("gone", "none")),
+            "no note gone is on the hub",
+        ),
+        (unknown, "no note gone is on the hub"),
+        (step, "`hgl-ai coordinator override step`"),
+        (override_of("deliver", at("step", 9)), "it is now --at none"),
+        (
+            override_of("ready", json!({"repo":"demo","issue":12,"head":H1})),
+            "hgl-ai#4378",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let said = refused(&h, &format!("r{i}"), body).await;
+        assert!(said.contains(why), "{said}");
+    }
+    let writes = h.p.hub.writes();
+    assert!(writes.iter().all(|w| w.name != note_doc("step")));
+    running.stop().await.unwrap();
+    h.check();
+}
+
+/// `hgl-ai tree`, played: the trees that there are, and what it was asked.
+#[derive(Clone, Default)]
+struct Trees(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl Trees {
+    fn played(&self, gone: bool) -> hgl_ai_bridge::PlayedTree {
+        let asked = self.0.clone();
+        std::sync::Arc::new(move |words| {
+            asked.lock().unwrap().push(words.join(" "));
+            if gone {
+                return (1, json!({"error":"no such tree","code":"gone"}));
+            }
+            (0, json!({"tree":words[1]}))
+        })
+    }
+
+    fn asked(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// A task's place outlived its task, or stands at the wrong branch. Its host's
+/// bridge has it put right, once.
+#[tokio::test(start_paused = true)]
+async fn the_tree_ways_run_tree_on_its_host_once() {
+    let mut h = H::new(json!([])).await;
+    let trees = Trees::default();
+    h.opts.played_tree = Some(trees.played(false));
+    let running = h.start().await;
+    let place = format!("{PLAYED_HOST}=demo=12");
+    let item = json!({"id":place,"host":PLAYED_HOST});
+    let changed = done(&h, "r1", override_of("tree-remove", item.clone())).await;
+    assert_eq!(changed["after"]["tree"], place);
+    let mut branch = override_of("tree-set-branch", item.clone());
+    branch["value"] = json!("q12-fix");
+    done(&h, "r2", branch.clone()).await;
+    let words = [
+        format!("remove {place} --salvage --json"),
+        format!("set-branch {place} q12-fix --json"),
+    ];
+    assert_eq!(trees.asked(), words);
+    // Asked again it is answered from its record.
+    done(&h, "r2", branch.clone()).await;
+    branch["value"] = json!("--force");
+    let why = refused(&h, "r3", branch).await;
+    assert!(why.contains("is no branch"), "{why}");
+    let elsewhere = json!({"id":"second=demo=12","host":"second"});
+    let why = refused(&h, "r4", override_of("tree-remove", elsewhere)).await;
+    assert!(why.contains("the tree is on second"), "{why}");
+    running.stop().await.unwrap();
+    assert_eq!(trees.asked(), words);
+    h.check();
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_tree_is_removed_only_after_the_turn_in_it() {
+    let mut w = W::new().await;
+    let trees = Trees::default();
+    w.h.opts.played_tree = Some(trees.played(false));
+    w.roles.answers(quiet());
+    w.roles.hold(1);
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    let place = w.assign("first").await;
+    let turn = w.until(DOC, |d| d["turn"]["id"].is_string()).await["turn"]["id"].clone();
+    let tree = format!("{PLAYED_HOST}=demo=12");
+    let body = override_of("tree-remove", json!({"id":tree,"host":PLAYED_HOST}));
+    let why = refused(&w.h, "r1", body.clone()).await;
+    assert!(why.contains(turn.as_str().unwrap()), "{why}");
+    assert!(trees.asked().is_empty());
+    w.end_turn(&turn).await;
+    w.h.ack(&place).await;
+    w.until(DOC, |d| d.get("turn").is_none()).await;
+    done(&w.h, "r2", body).await;
+    assert_eq!(trees.asked(), [format!("remove {tree} --salvage --json")]);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The command found the tree gone: refused, unless an earlier try of this
+/// request can be what removed it.
+#[tokio::test(start_paused = true)]
+async fn a_tree_that_is_gone_is_done_only_for_a_request_that_was_cut_short() {
+    let mut h = H::new(json!([])).await;
+    h.opts.played_tree = Some(Trees::default().played(true));
+    let place = format!("{PLAYED_HOST}=demo=12");
+    let item = json!({"id":place,"host":PLAYED_HOST});
+    let mark = json!({"way":"tree-remove","tree":place});
+    let bridge = h.p.connect(&h.p.identity("bridge"));
+    let cut = "doc.bridge.tree-way.cut";
+    bridge.doc_create(cut, mark).await.unwrap();
+    let running = h.start().await;
+    let why = refused(&h, "new", override_of("tree-remove", item.clone())).await;
+    assert_eq!(why, "no such tree");
+    done(&h, "cut", override_of("tree-remove", item)).await;
+    running.stop().await.unwrap();
+}
+
+/// The hub lost the end of a turn that wrote, and the lander's chain of the
+/// task's writers breaks there. The seat's document still has it.
+#[tokio::test(start_paused = true)]
+async fn turns_publishes_the_ends_of_the_writing_turns_again() {
+    let h = H::new(json!([])).await;
+    let bridge = h.p.connect(&h.p.identity("bridge"));
+    let end = example("evt.bridge.turn.v2.examples/ok/ended.json");
+    let mut read = end.clone();
+    read["can_write"] = json!(false);
+    let row =
+        |id: &str, body: &Value| json!({"id":id,"body":body,"model_ran":true,"published":true});
+    let doc = json!({"seat":worker("impl"),"repo":"demo","issue":12,
+        "bindings":[{"number":1,"host":"host-a","account":"claude-a","model":"claude-opus-5-5",
+            "level":"task-only","proven":true,"step":"seeded"}],
+        "turns":[row("evt-read", &read), row("evt-lost", &end)]});
+    bridge.doc_create(DOC, doc).await.unwrap();
+    let running = h.start().await;
+    let task = |issue: u64| json!({"repo":"demo","issue":issue});
+    let changed = done(&h, "r1", override_of("turns", task(12))).await;
+    assert_eq!(changed["after"]["published"], json!(["evt-lost"]));
+    let found = h.events("evt.bridge.turn");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].env.id, "evt-lost");
+    assert_eq!(found[0].body, end);
+    let why = refused(&h, "r2", override_of("turns", task(13))).await;
+    assert!(why.contains("demo#13"), "{why}");
+    running.stop().await.unwrap();
+}

@@ -1132,13 +1132,20 @@ impl Work {
                     return;
                 }
                 let result = pipeline::ResultWork::read(e);
+                // Also where this result is out of force itself.
+                if e.unit == "tester"
+                    && let Some(old) = b["retry_of"].as_str()
+                {
+                    self.waiting.retain(|key, _| {
+                        !matches!(key, Wait::Work { unit, work, .. }
+                            if unit == e.unit && work.id == old)
+                    });
+                }
                 if result.replaced(table.replaced(&t.repo)) || table.retried(&result) {
                     return;
                 }
                 self.waiting.retain(|key, _| match key {
-                    Wait::Work { unit, work, .. } if unit == e.unit => {
-                        result.id != work.id && b["retry_of"] != work.id
-                    }
+                    Wait::Work { unit, work, .. } if unit == e.unit => result.id != work.id,
                     _ => true,
                 });
                 if current && e.kind.ends_with("not_run") && !pipeline::gate_result(e) {

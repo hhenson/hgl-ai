@@ -1,5 +1,5 @@
 use super::*;
-use kit::{Check, Ctx, Service, Unit};
+use kit::{Check, Ctx, Override, Service, Unit, WayOutcome};
 
 pub(super) struct RunRequest {
     pub msg: Message,
@@ -15,6 +15,8 @@ struct Inbox {
     accounts: accounts::Shown,
     load: load::Load,
     room: host::Room,
+    waiting: passed::Waiting,
+    ways: ways::Ways,
 }
 
 impl Drop for Inbox {
@@ -37,6 +39,7 @@ impl Unit for Inbox {
             self.programs.check(),
             self.load.check(),
             self.room.check(),
+            self.waiting.check(),
         ];
         checks.extend(self.accounts.checks());
         checks
@@ -50,6 +53,10 @@ impl Unit for Inbox {
             return Ok(None);
         }
         Ok(msg.body["host"].as_str().map(str::to_owned))
+    }
+
+    async fn way_or_later(&self, _: &Ctx, msg: &Message, ov: &Override) -> Option<WayOutcome> {
+        self.ways.go(msg, ov).await
     }
 
     async fn request(&self, _: &Ctx, msg: &Message) -> Reply {
@@ -191,6 +198,8 @@ pub(super) async fn start(
         ..Default::default()
     };
     let programs = program::Programs::of(&opts);
+    let ways = ways::Ways::new(&bus, &opts, &shown);
+    let waiting = passed::Waiting::default();
     let load = load::Load::start(&bus, &host, opts.file.clone(), &shown);
     let room = host::Room::start(&bus, &host, opts.file.clone(), &shown);
     // Before the rules are read: they may name only a login that is reported.
@@ -211,6 +220,7 @@ pub(super) async fn start(
         turns: Turns::new(),
         drain,
         shown: shown.clone(),
+        waiting: waiting.clone(),
         accounts: reports,
     };
     let replay_bus = bus.clone();
@@ -228,6 +238,7 @@ pub(super) async fn start(
     });
     // The service ends with the seat loop, in its error: joining it joins both.
     let running = Service::new("bridge", env!("CARGO_PKG_VERSION"), Arc::new(link.beside()))
+        .ways(&ways::WAYS)
         .boot(boot, Some(&host))
         .started(bus.hub.clock().now())
         .start(Inbox {
@@ -239,6 +250,8 @@ pub(super) async fn start(
             accounts,
             load,
             room,
+            waiting,
+            ways,
         })
         .await?;
     Ok((running, link, stops))
@@ -402,6 +415,14 @@ impl Bridge {
                     .await?;
             }
             seat.beat(&bus, &self.state).await?;
+        }
+        if self.state.stopped {
+            for seat in self.seats.values_mut() {
+                seat.known.refuse(&bus).await?;
+            }
+            for bound in self.bound.values_mut() {
+                bound.refuse_delivers(&bus).await;
+            }
         }
         self.reconcile_bound(current && !self.state.stopped).await;
         Ok(())
@@ -667,6 +688,7 @@ mod tests {
             logins: Default::default(),
             file: None,
             played: None,
+            played_tree: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let bus = Bus {
@@ -701,6 +723,7 @@ mod tests {
             .unwrap();
         let mut bridge = Bridge {
             shown: Default::default(),
+            waiting: Default::default(),
             accounts: Default::default(),
             drain: Drain::load(&bus, PLAYED_HOST).await.unwrap(),
             opts: opts.clone(),
@@ -880,6 +903,7 @@ mod tests {
             logins: Default::default(),
             file: None,
             played: None,
+            played_tree: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let bus = Bus {
@@ -892,6 +916,7 @@ mod tests {
         };
         let mut bridge = Bridge {
             shown: Default::default(),
+            waiting: Default::default(),
             accounts: Default::default(),
             drain: Drain::load(&bus, host).await.unwrap(),
             opts,
@@ -1129,6 +1154,7 @@ mod tests {
             logins: Default::default(),
             file: None,
             played: None,
+            played_tree: None,
         };
         let p = Player::new(&["../../contracts".into()]).unwrap();
         let hub = p.connect(&p.identity("bridge"));
@@ -1145,6 +1171,7 @@ mod tests {
         };
         let mut bridge = Bridge {
             shown: Default::default(),
+            waiting: Default::default(),
             accounts: Default::default(),
             drain: Drain::load(&bus, PLAYED_HOST).await.unwrap(),
             opts,
