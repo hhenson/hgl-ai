@@ -273,7 +273,8 @@ impl Executor for Local {
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
         let spec = CapSpec::new(step.mem_bytes)
             .with_time(step.time)
-            .with_address_limit(step.address_limit);
+            .with_address_limit(step.address_limit)
+            .with_pooled(step.pooled);
         self.run_step_cmd(
             ws,
             step,
