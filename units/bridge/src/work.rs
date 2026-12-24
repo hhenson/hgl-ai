@@ -1167,6 +1167,24 @@ pub(super) fn pinned(owing: &Value) -> Option<&Value> {
         .find(|h| h.is_string())
 }
 
+/// Whether `paid`, a round end's own word, can be of this debt: a writer's
+/// first fixed head is its only one, and a push proves that head alone, or,
+/// where nothing was committed, the head that the debt started at.
+pub(super) fn fits(owing: &Value, paid: &Value) -> bool {
+    if owing["body"]["can_write"] != true {
+        return true;
+    }
+    let pushed = paid["pushed"] == true;
+    let (pin, committed) = (pinned(owing), &paid["committed"]);
+    let other = |head: &Value| head.is_string() && pin.is_some_and(|pin| pin != head);
+    if other(committed) || (pushed && other(&paid["head"])) {
+        return false;
+    }
+    let named = pin.or(Some(committed).filter(|head| head.is_string()));
+    let at = named.unwrap_or(&owing["body"]["start_head"]);
+    !pushed || (at.is_string() && *at == paid["head"])
+}
+
 /// The done statement of a debt, with the head that was committed for it.
 fn done(owing: &Value, head: &Value) -> Result<Value> {
     let (from, was) = (owing["id"].clone(), &owing["body"]);
@@ -1221,11 +1239,7 @@ pub(super) fn pay(turns: &mut [Value], life: u64, host: &Value, paid: &Value) ->
         return Ok(());
     }
     if writer {
-        let at = match &named["owed"]["committed"] {
-            at if at.is_string() => at,
-            _ => &named["body"]["start_head"],
-        };
-        if !at.is_string() || *at != paid["head"] {
+        if !fits(named, paid) {
             return Ok(());
         }
         named["owed"]["committed"] = paid["head"].clone();

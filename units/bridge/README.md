@@ -459,9 +459,10 @@ of a turn that never prepared is decided with its start in one write: both
 write nothing, and it owes nothing. One that says it acted all the same, by
 its messages alone too, is a crash, and none of its messages goes. Its layers
 are not taken, and its handoff only beside the recovery of the debt that it
-took up, at that recovery's head. A command sends nothing before its
-preparation is saved and confirmed; one that is only saved is evidence for the
-recovery. A result of a model that the turn prepared not to run is a crash that
+took up, where that recovery can pay it. A command sends nothing before its
+preparation is saved and confirmed, and one that acts before is a crash too: it
+proves no binding, and the start and checkpoint that were saved are what the
+recovery goes by. A result of a model that the turn prepared not to run is a crash that
 proves no binding. A turn whose
 private fields are lost is recovered from its published start. A writer's end claims that the forge has an unmoved head only where a
 round end, a done or the carried head shows it; else it owes that head, also

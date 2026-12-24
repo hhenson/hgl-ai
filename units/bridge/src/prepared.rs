@@ -96,20 +96,21 @@ fn check(value: &Value, cfg: &SeatConfig, p: &Value) -> std::result::Result<(), 
         if role["owed"] == true || role["head"] != *committed {
             return Err("the handoff is not at the pushed head");
         }
-    } else if role["owed"] != true || (role["head"] == *committed && !prior(value, owing, cp)) {
+    } else if role["owed"] != true
+        || (role["head"] == *committed && !prior(value, owing, committed, list(cp, "commits")))
+    {
         return Err("the handoff names a head that the forge lacks");
     }
     Ok(())
 }
 
-/// Whether an unpushed checkpoint is at the debt's own start: the round end
+/// Whether an unpushed round end at `head` is at the debt's own start: the round end
 /// committed nothing, as where the forge refuses every path that is left, so
 /// the head is the one that the forge had before it. A head that another
 /// open debt committed is not: the forge refused that one. A debt that only
 /// stayed at it, as of a repair before this one, says nothing against it.
-fn prior(value: &Value, owing: &Value, cp: &Value) -> bool {
-    let head = &cp["committed"];
-    list(cp, "commits").is_empty()
+fn prior(value: &Value, owing: &Value, head: &Value, commits: &[Value]) -> bool {
+    commits.is_empty()
         && owing["body"]["start_head"] == *head
         && !list(value, "turns").iter().any(|t| {
             t["id"] != owing["id"]
@@ -221,19 +222,32 @@ fn saved(
     Ok(next)
 }
 
-/// The handoff that stands of a turn that prepared nothing. `turn` is the
+/// The handoff that stands of a turn whose preparation does not. `turn` is the
 /// command's own. It is taken only beside the recovery of the debt that the
-/// turn took up, and where it says what that recovery came to. No model ran,
-/// so the model's part stays as it was.
-pub(super) fn recovered(turn: &Value, result: &Value) -> Option<Value> {
+/// turn took up, as [`work::pay`] would take that, and only where it is this
+/// turn's word on it. No model ran, so the model's part stays as it was.
+fn recovered(value: &Value, turn: &Value, result: &Value) -> Option<Value> {
     let (end, role) = (result.get("owed_end")?, result["handoff"].get("role")?);
-    let agrees = if end["pushed"] == true {
-        role["owed"] != true && role["head"] == end["head"]
+    let id = turn.get("owed").filter(|id| **id == end["turn"])?;
+    // The run alone of a turn that a restart cut short pays that turn, whose
+    // own end is decided after it.
+    let cut = &value["turn"];
+    let own = (cut["end_id"] == *id).then(|| json!({"id":id,"body":cut["start"],"owed":{}}));
+    let mut rows = list(value, "turns").iter();
+    let debt = rows
+        .find(|t| t["id"] == *id && t["owed"].is_object())
+        .or(own.as_ref())?;
+    let (head, commits) = (&role["head"], list(end, "commits"));
+    let at = if end["pushed"] == true {
+        role["owed"] != true && *head == end["head"]
     } else {
+        // What the forge refused is no head that it has.
+        let refused = [work::pinned(debt), end.get("committed"), end.get("head")];
         role["owed"] == true
+            && (!refused.contains(&Some(head)) || prior(value, debt, head, commits))
     };
-    let ours = turn["owed"].is_string() && end["turn"] == turn["owed"];
-    (ours && agrees).then(|| json!({ "role": role }))
+    let ours = role["turn"] == turn["id"] && list(role, "commits") == commits;
+    (at && ours && work::fits(debt, end)).then(|| json!({ "role": role }))
 }
 
 fn refused(p: &Value, code: &str, reason: &str) -> Value {
@@ -371,15 +385,20 @@ impl Handler {
         })
     }
 
-    /// Whether the command says more than its turn prepared. The recovery of
-    /// a debt alone, its handoff too, prepares nothing.
+    /// [`recovered`], by the document as [`Self::beyond`] read it.
+    pub async fn recovered(&self, turn: &Value, result: &Value) -> Option<Value> {
+        recovered(&self.doc.lock().await.value, turn, result)
+    }
+
+    /// Whether the command says more than its turn was accepted to do. The
+    /// recovery of a debt alone, its handoff too, prepares nothing.
     pub async fn beyond(&self, result: &Value) -> Option<Beyond> {
         let ran = result.get("run").is_some();
         let acted = ran
             || result["round_end"].is_object()
             || result["place_removed"] == true
             || !list(result, "messages").is_empty();
-        let states = ["handoff", "layers"]
+        let states = ["handoff", "layers", "record"]
             .iter()
             .any(|key| result.get(*key).is_some());
         if !seat::is_bound(&self.cfg.name) || !(acted || states) {
@@ -401,6 +420,13 @@ impl Handler {
                 Beyond::Stated
             });
         }
+        if !self.confirmed.load(Ordering::Acquire) {
+            return Some(if acted {
+                Beyond::Unconfirmed
+            } else {
+                Beyond::Stated
+            });
+        }
         (ran && turn["prepared"]["session"] == "none").then_some(Beyond::Model)
     }
 
@@ -415,7 +441,10 @@ impl Handler {
 pub(super) enum Beyond {
     /// It acted, and prepared nothing.
     Unprepared,
-    /// It prepared nothing and did nothing, and states a handoff or layers.
+    /// It acted, and its preparation is saved and was not confirmed.
+    Unconfirmed,
+    /// Without an accepted preparation it did nothing, and states a handoff,
+    /// layers or a record.
     Stated,
     /// It ran a model, and prepared to run none.
     Model,
@@ -743,31 +772,123 @@ mod tests {
     }
 
     /// The handoff of a turn that prepared nothing stands only beside the
-    /// recovery of the debt that it took up, and only where both agree.
+    /// recovery of the debt that it took up, as that debt can be paid, and
+    /// only as this turn's own word on it.
     #[test]
     fn an_unprepared_handoff_needs_the_recovery_of_its_own_debt() {
         let turn = json!({"id":T2,"owed":"e1"});
-        let result = |pushed: bool| {
-            let mut handoff = checkpoint(H2, pushed)["handoff"].clone();
-            handoff["model"] = json!({"turn":T2,"done":"said"});
-            json!({"owed_end":{"turn":"e1","head":H2,"pushed":pushed},"handoff":handoff})
+        let value = |pin: Option<&str>| {
+            let mut value = json!({"turn":turn,"turns":[{"id":"e1","owed":{"host":"one"},
+                "body":{"id":T1,"can_write":true,"start_head":H1}}]});
+            if let Some(head) = pin {
+                value["turns"][0]["owed"]["committed"] = json!(head);
+            }
+            value
         };
+        let result = |pushed: bool| {
+            let mut role = json!({"turn":T2,"head":if pushed { H2 } else { H1 },"commits":[H2]});
+            if !pushed {
+                role["owed"] = json!(true);
+            }
+            json!({"owed_end":{"turn":"e1","head":H2,"committed":H2,"commits":[H2],
+                "pushed":pushed},"handoff":{"role":role,"model":{"turn":T2,"done":"said"}}})
+        };
+        for pin in [None, Some(H2)] {
+            for pushed in [false, true] {
+                let result = result(pushed);
+                let kept = recovered(&value(pin), &turn, &result).unwrap();
+                assert_eq!(kept, json!({"role":result["handoff"]["role"]}));
+            }
+        }
+        let refuses = |value: &Value, pushed: bool, path: &str, change: Value| {
+            let mut wrong = result(pushed);
+            *wrong.pointer_mut(path).unwrap() = change;
+            let kept = recovered(value, &turn, &wrong);
+            assert!(kept.is_none(), "{wrong}");
+        };
+        let owes = value(Some(H2));
         for pushed in [false, true] {
-            let kept = recovered(&turn, &result(pushed)).unwrap();
-            assert_eq!(kept, checkpoint(H2, pushed)["handoff"]);
+            refuses(&owes, pushed, "/owed_end", Value::Null);
+            refuses(&owes, pushed, "/owed_end/turn", json!("e0"));
+            refuses(&owes, pushed, "/handoff/role/turn", json!(T1));
+            refuses(&owes, pushed, "/handoff/role/commits", json!([H1]));
+            refuses(&owes, pushed, "/owed_end/committed", json!(H1));
         }
-        let mut alone = result(true);
-        alone.as_object_mut().unwrap().remove("owed_end");
-        let mut foreign = result(true);
-        foreign["owed_end"]["turn"] = json!("e0");
-        let mut other = result(true);
-        other["handoff"]["role"]["head"] = json!(H1);
-        let mut unpaid = result(false);
-        unpaid["handoff"]["role"]["owed"] = json!(false);
-        for wrong in [alone, foreign, other, unpaid] {
-            assert!(recovered(&turn, &wrong).is_none(), "{wrong}");
+        refuses(&owes, true, "/handoff/role/head", json!(H1));
+        // The forge refused this commit.
+        for owes in [&owes, &value(None)] {
+            refuses(owes, false, "/handoff/role/head", json!(H2));
         }
-        assert!(recovered(&json!({"id":T2}), &result(true)).is_none());
+        refuses(&owes, false, "/handoff/role/owed", json!(false));
+        // The debt is pinned at another head than the one pushed.
+        assert!(recovered(&value(Some(H1)), &turn, &result(true)).is_none());
+        // No debt was taken up, or the document has none of that id.
+        assert!(recovered(&owes, &json!({"id":T2}), &result(true)).is_none());
+        assert!(recovered(&json!({}), &turn, &result(true)).is_none());
+
+        // Nothing was committed: the forge has the head it had before.
+        let mut still = result(false);
+        still["owed_end"] = json!({"turn":"e1","head":H1,"commits":[],"pushed":false});
+        still["handoff"]["role"]["commits"] = json!([]);
+        assert!(recovered(&value(None), &turn, &still).is_some());
+
+        // The run alone of a cut turn pays that turn itself.
+        let cut =
+            json!({"turn":{"id":T1,"end_id":"e1","start":{"can_write":true,"start_head":H1}}});
+        assert!(recovered(&cut, &turn, &result(true)).is_some());
+        refuses(&cut, true, "/owed_end/head", json!(H1));
+    }
+
+    /// What a command says of its own work after a preparation that was only
+    /// saved proves no binding and keeps no session. The saved start stands,
+    /// and the turn owes its tree.
+    #[tokio::test(start_paused = true)]
+    async fn a_result_after_an_unconfirmed_preparation_proves_nothing() {
+        for confirmed in [false, true] {
+            let (p, handler) = begun("impl", None).await;
+            let turn = doc(&handler).await["turn"].clone();
+            if !confirmed {
+                p.hub.cut("evt.bridge.turn", 0);
+            }
+            let good = line(&says(true, Some(H1), "new"));
+            let reply = handler.prepared(&good).await;
+            assert_eq!(reply["accepted"].is_object(), confirmed, "{reply}");
+            let value = doc(&handler).await;
+            let job = Job {
+                id: T2.into(),
+                turn,
+                request: json!({}),
+                delivered: false,
+                ready: false,
+            };
+            let now = handler.bus.hub.clock().now();
+            let end = async |result: Value| {
+                let (out, _) = role_service::take(&job, &handler, &result).await.unwrap();
+                work::ended(&value, &out, None, false, now).unwrap()
+            };
+            let next = end(json!({"outcome":"clean","messages":[],
+                "layers":{"core":H1,"project":H1,"role":H1},
+                "round_end":{"head":H2,"commits":[H2],"pushed":true},
+                "run":{"session":"model-a-[impl-demo#12]","result_ok":true}}))
+            .await;
+            let bound = &next["bindings"][0];
+            assert_eq!(bound["proven"] == true, confirmed);
+            for key in ["session", "layers"] {
+                assert_eq!(bound.get(key).is_some(), confirmed, "{key}");
+            }
+            let row = &next["turns"][0];
+            assert_eq!(row["body"]["can_write"], true);
+            assert_eq!(row["body"]["start_head"], H1);
+            assert_eq!(row["body"]["forge_has"], confirmed);
+            assert_eq!(row["owed"].is_object(), !confirmed);
+            // Nor does its record alone say where the task's branch is.
+            let next = end(json!({"outcome":"clean","messages":[],
+                "record":{"end_head":H2,"forge_has":true}}))
+            .await;
+            let head = if confirmed { H2 } else { H1 };
+            assert_eq!(next["turns"][0]["body"]["end_head"], head);
+            assert_eq!(next["turns"][0]["body"]["forge_has"], confirmed);
+        }
     }
 
     #[tokio::test(start_paused = true)]
