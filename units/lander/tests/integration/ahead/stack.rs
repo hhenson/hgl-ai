@@ -414,3 +414,65 @@ async fn a_holder_whose_fence_has_moved_deletes_no_base() -> Result<()> {
     run.running.stop().await?;
     Ok(())
 }
+
+/// No gate names the base that the forge does not let go.
+#[tokio::test]
+async fn a_base_that_cannot_be_deleted_holds_up_no_gate() -> Result<()> {
+    let run = begun(&SAME, (6, 3), "").await?;
+    let (main, primary) = (first(&run), &run.fleet.rig.primary);
+    let name = format!("refs/landing/ahead/{main}");
+    let args = ["update-ref", &name, &main];
+    primary.run_checked(&args, None, None).await?;
+    let refusing = primary.path().join("hooks/no-drop");
+    std::fs::write(&refusing, "")?;
+    run.until(|hub| gates(hub).len() == 3).await?;
+    let (pr, base) = gates(&run.hub).remove(1);
+    assert_eq!(pr, 35);
+    is_on(&run, &base, &main, 34).await?;
+    let tried = |row: &Vec<[String; 3]>| row.iter().any(|[_, _, at]| *at == name);
+    assert!(moved(&run).iter().any(tried));
+    let file = primary.path().join(&name);
+    assert!(file.exists());
+    std::fs::remove_file(refusing)?;
+    run.until(|_| !file.exists()).await?;
+    assert_eq!(kept(&run).await?, [base.as_str()]);
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// The drop saves under one lease and takes another. A holder between the two could have
+/// deleted a base that no gate names yet.
+#[tokio::test]
+async fn a_drop_during_a_look_has_the_fence_moved_before_a_base_is_used() -> Result<()> {
+    const FENCE: &str = "refs/landing/ahead-fence";
+    let run = begun(&[SAME[2], SAME[0], SAME[1]], (6, 3), "").await?;
+    // The look has moved the fence and judged the first two.
+    let held = run.hub.gate("get:doc.forge.risk.demo.36");
+    let dropped = std::cell::Cell::new(false);
+    let drop = async {
+        held.reached().await;
+        leaves(&run, 34).await?;
+        dropped.set(true);
+        held.open();
+        std::future::pending::<Result<()>>().await
+    };
+    tokio::select! {
+        biased;
+        ended = drop => ended?,
+        ended = run.until(|hub| asked_for(hub).contains(&36)) => ended?,
+    }
+    assert!(dropped.get());
+    assert_eq!(asked_for(&run.hub), [35, 36]);
+    let base = gates(&run.hub).remove(1).1;
+    is_on(&run, &base, &first(&run), 35).await?;
+    let all = moved(&run);
+    let alone = |row: &&Vec<[String; 3]>| matches!(row.as_slice(), [[_, _, at]] if at == FENCE);
+    assert_eq!(all.iter().filter(alone).count(), 2, "{all:?}");
+    // The request left on a base that was pushed after that.
+    let last = all.last().unwrap();
+    assert_eq!(last.len(), 1, "{all:?}");
+    assert_eq!(last[0][1], base);
+    assert_eq!(kept(&run).await?, [base.as_str()]);
+    run.running.stop().await?;
+    Ok(())
+}

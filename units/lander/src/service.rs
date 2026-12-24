@@ -83,8 +83,21 @@ struct Slot {
     lease_seconds: u32,
     /// The mark moved since the lease was taken.
     fenced: bool,
-    /// Where the fence of the staged bases is, once it moved under this lease.
-    fence: Option<String>,
+    /// The lease under which the fence of the staged bases moved last, and where it is.
+    fence: Option<(String, String)>,
+}
+
+impl Slot {
+    /// The fence, if it moved under the lease of now.
+    fn held_fence(&self) -> Option<&str> {
+        let (lease, fence) = self.fence.as_ref()?;
+        (self.journal.as_ref()?.lease_token() == lease).then_some(fence.as_str())
+    }
+
+    fn hold_fence(&mut self, fence: &str) {
+        let lease = self.journal.as_ref().map(Journal::lease_token);
+        self.fence = lease.map(|lease| (lease.to_owned(), fence.to_owned()));
+    }
 }
 
 struct Repo {
@@ -1384,20 +1397,10 @@ impl Lander {
         }
         let mut slot = r.slot.lock().await;
         let slot = &mut *slot;
-        // Without a lease the next look does this.
-        let Some(journal) = slot.journal.as_mut() else {
-            return Ok(());
-        };
-        let fence = match slot.fence.take() {
-            Some(fence) => fence,
-            None => match remotes.fence_ahead().await {
-                Ok(fence) => {
-                    if let Err(e) = journal.refresh().await {
-                        self.let_go(&lane.repo, slot).await;
-                        return Err(e);
-                    }
-                    fence
-                }
+        let mut fence = match slot.held_fence() {
+            Some(fence) => fence.to_owned(),
+            None => match self.move_fence(&lane.repo, slot, remotes).await? {
+                Ok(fence) => fence,
                 Err(e) => {
                     warn(e);
                     return Ok(());
@@ -1407,28 +1410,77 @@ impl Lander {
         let mut kept = match remotes.kept_ahead().await {
             Ok(kept) => kept,
             Err(e) => {
-                slot.fence = Some(fence);
                 warn(e);
                 return Ok(());
             }
         };
-        let gates = journal.gates();
+        let gates = slot
+            .journal
+            .as_ref()
+            .map(Journal::gates)
+            .unwrap_or_default();
         let over = |base: &&String| !gates.iter().any(|row| row.main == **base);
         let over: Vec<_> = kept.iter().filter(over).cloned().collect();
-        if over.is_empty() {
-            slot.fence = Some(fence);
-        } else {
-            match remotes.drop_ahead(&over, &fence).await {
+        let mut failed = false;
+        for base in &over {
+            // Not known until the push has ended, also if this look is given up meanwhile.
+            slot.fence = None;
+            match remotes.drop_ahead(base, &fence).await {
                 Ok(next) => {
-                    slot.fence = Some(next);
-                    kept.retain(|base| !over.contains(base));
+                    slot.hold_fence(&next);
+                    fence = next;
+                    kept.remove(base);
                 }
-                // The next look moves the fence anew.
-                Err(e) => warn(e),
+                // The gates of this look need the fence, whatever became of the deletion.
+                Err(e) => {
+                    warn(e);
+                    failed = true;
+                    match self.move_fence(&lane.repo, slot, remotes).await? {
+                        Ok(next) => fence = next,
+                        Err(e) => {
+                            warn(e);
+                            return Ok(());
+                        }
+                    }
+                }
             }
+        }
+        if failed {
+            // One can be gone all the same. No earlier push deletes any more.
+            kept = match remotes.kept_ahead().await {
+                Ok(kept) => kept,
+                Err(e) => {
+                    warn(e);
+                    return Ok(());
+                }
+            };
         }
         lane.kept = Some(kept);
         Ok(())
+    }
+
+    /// Move the fence of the staged bases, and confirm the lease after that. The outer error
+    /// is a lost lease, the inner one says why the fence is not known to have moved.
+    async fn move_fence(
+        &self,
+        repo: &str,
+        slot: &mut Slot,
+        remotes: &Remotes,
+    ) -> Result<Result<String>> {
+        slot.fence = None;
+        let Some(journal) = slot.journal.as_mut() else {
+            return Ok(Err(anyhow::anyhow!("no lease")));
+        };
+        let fence = match remotes.fence_ahead().await {
+            Ok(fence) => fence,
+            Err(e) => return Ok(Err(e)),
+        };
+        if let Err(e) = journal.refresh().await {
+            self.let_go(repo, slot).await;
+            return Err(e);
+        }
+        slot.hold_fence(&fence);
+        Ok(Ok(fence))
     }
 
     /// The asks in the order in which they are to land ([stack::order]).
@@ -2445,7 +2497,7 @@ impl Lander {
     ) -> Result<bool> {
         let mut slot = r.slot.lock().await;
         self.journal(&mut slot, &lane.repo, &s.figures).await?;
-        let fenced = slot.fence.is_some();
+        let fenced = slot.held_fence().is_some();
         let journal = slot.journal.as_mut().context("no lease")?;
         if !fenced {
             for asking in open.iter_mut() {

@@ -697,6 +697,11 @@ impl Journal {
     pub fn until(&self) -> Time {
         self.lease.record().until
     }
+    /// Which lease this is. A save can give up the lease and take another one
+    /// ([Self::save_if]), and a holder can have come between.
+    pub(crate) fn lease_token(&self) -> &str {
+        &self.lease.record().token
+    }
     pub async fn refresh(&mut self) -> Result<()> {
         self.lease.refresh().await?;
         if !self.published {

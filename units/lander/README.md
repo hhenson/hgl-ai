@@ -570,7 +570,7 @@ such a base, and the gate is not run.
   has its base: one that the forge lost is pushed again first.
 - **A fence** keeps an earlier holder of the lease from deleting a base: `refs/landing/ahead-fence`
   on the forge moves under each new lease before a base is used, and with each deletion in one
-  atomic push. The mark cannot do this, as the receiver takes no other ref with it.
+  atomic push. A drop takes a new lease too: requests on a base then wait for the next look. The mark cannot do this, as the receiver takes no other ref with it.
 - **A limit:** `from_build` cannot replay a gate on such a base before the base is on `main`.
 
 **The designer's read** (`src/contract_read.rs`, by the coordinator's rules of #2693). The
@@ -995,7 +995,7 @@ one that then fails, a restart between the gates, the order of the landings, a g
 builder takes, two asks for one unit and the figure `gates_ahead`. `ahead/stack.rs` has the gates
 on top of others: over a restart, a failure, a conflict, one that leaves, one that is late, a
 landing in between, a change of the checks, the figure `stack_ahead`, a base that the forge
-lost, and a fence that another holder moved.
+lost or does not let go, a fence that another holder moved, and a drop in the middle of a look.
 
 The integration tier runs isolated NATS servers and bare Git repositories.
 Played peers publish the request, gate events, work documents and rules.

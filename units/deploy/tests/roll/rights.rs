@@ -45,6 +45,11 @@ fn left(version: &str, of: &str, by_apply: bool) -> Left {
     }
 }
 
+/// The command in deploy status for a unit that waits for its rights.
+fn past() -> String {
+    format!("hgl-ai deploy override roll builder@{MAIN} --reason TEXT")
+}
+
 async fn fleet() -> (Fleet, hgl_ai_kit::Running, Arc<Played>) {
     let key = Credential::generate("signer").unwrap();
     let (f, running) = signed_memory(&key).await;
@@ -110,6 +115,7 @@ async fn a_unit_waits_only_for_a_right_of_its_own_that_the_version_needs() {
         let p = f.tick().await;
         assert!(p.flight.is_none());
         assert!(p.stalled["builder"].contains(way), "{:?}", p.stalled);
+        assert_eq!(p.ways["builder"], past());
     }
     // The operator's, the hub's own, and one of the version that this one replaces.
     hub.says(Ok(vec![
@@ -230,6 +236,7 @@ async fn without_an_installer_only_an_override_rolls() {
     assert!(p.flight.is_none());
     let why = &p.stalled["builder"];
     assert!(why.contains("no `installer`"), "{why}");
+    assert_eq!(p.ways["builder"], past());
     override_builder(&f, MAIN).await.unwrap();
     assert!(f.tick().await.flight.unwrap().force.is_some());
     running.stop().await.unwrap();

@@ -389,18 +389,15 @@ impl Remotes {
         Ok(next)
     }
 
-    /// Delete these staged merges, all or none, and only while the fence is still this one.
-    /// Gives the next fence. After an error it is not known where the fence is.
-    pub(crate) async fn drop_ahead(&self, bases: &[String], fence: &str) -> Result<String> {
-        let next = self.next_fence().await?;
-        let names: Vec<_> = bases.iter().map(|base| ahead_ref(base)).collect();
-        let mut moves = vec![(next.as_str(), FENCE, fence)];
-        let over = names.iter().zip(bases);
-        moves.extend(over.map(|(name, base)| ("", name.as_str(), base.as_str())));
+    /// Delete this staged merge, only while the fence is still this one. Gives the next fence.
+    /// After an error it is not known where the fence is.
+    pub(crate) async fn drop_ahead(&self, base: &str, fence: &str) -> Result<String> {
+        let (next, name) = (self.next_fence().await?, ahead_ref(base));
+        let moves = [(next.as_str(), FENCE, fence), ("", name.as_str(), base)];
         let pushed = self.ws.push_together(&self.forge, &moves, &[]).await?;
         ensure!(
             pushed.taken,
-            "staged merges not deleted: {}",
+            "{name} is not deleted: {}",
             pushed.output.trim()
         );
         Ok(next)
