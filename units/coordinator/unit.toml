@@ -3,6 +3,7 @@ job = "Binds workers, requests reviews and architect signoff, sends failed work 
 platforms = ["linux-x86_64", "linux-arm64"]
 provides = ["evt.coordinator.decision.v2", "note.assign.v1", "note.review.v2", "note.signoff.v1", "note.sendback.v1",
   "note.landed.v1", "note.closed.v1", "cmd.coordinator.why.v1", "req.coordinator.again.v1",
+  "req.coordinator.review.v1", "review-answer.v1",
   "doc.coordinator.accounts.v1", "note.triage.v1", "doc.coordinator.triage.v1"]
 consumes = [
   "doc.rules.v2", "doc.usage.account.v1", "doc.bridge.seat.v2", "doc.bridge.note.v1",
