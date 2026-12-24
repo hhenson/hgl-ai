@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "doc.release.run.<repo>: the release run of one repository, its name as key-token.v1 (hgl-ai#4343, the design on hgl-ai#4341, section 3). New: v2's `ReleaseBackRecord` (crates/release/src/release_back.rs) belongs to another way of releasing, and none of its fields are taken. A repository has at most one run and one open question. The document holds the run under way, or the last one until the next starts. The unit writes it before each act on the forge or on GitHub and after it, so after a restart it goes on from here: each step first reads what is there, and does only what is missing. A sync is no run and is not here. Checks that the schema cannot state: `question.version` and `question.commit` are the run's, or the question is withdrawn. An answer counts for that version and that commit only. The unit makes no tag without a `yes` in `answer`; a run is `publishing` without one only where its step `tag` is `found`. A run without a `yes` changes nothing on GitHub: it reads, checks and records each step, brings the tap and the tag to the forge, and stops at a step that is missing on GitHub. A question that was still open is withdrawn.",
+  "description": "doc.release.run.<repo>: the release run of one repository, its name as key-token.v1 (hgl-ai#4343, the design on hgl-ai#4341, section 3). New: v2's `ReleaseBackRecord` (crates/release/src/release_back.rs) belongs to another way of releasing, and none of its fields are taken. A repository has at most one run and one open question. The document holds the run under way, or the last one until the next starts. The unit writes it before each act on the forge or on GitHub and after it, so after a restart it goes on from here: each step first reads what is there, and does only what is missing. A sync is no run and is not here. Checks that the schema cannot state: `question.version` and `question.commit` are the run's, or the question is withdrawn. An answer counts for that version and that commit only. A run is `publishing` only with a `yes` in `answer`, or with `approval` `none` and nothing in `missing`, or where its step `tag` is `found`; the unit makes a tag only in the first two cases. A run with neither a `yes` nor `approval` `none` changes nothing on GitHub: it reads, checks and records each step, brings the tap and the tag to the forge, and stops at a step that is missing on GitHub. A question that was still open is withdrawn. Added (hgl-ai#4501): `approval`.",
   "type": "object",
   "required": [
     "repo",
@@ -19,7 +19,7 @@
       "pattern": "^[A-Za-z0-9_-]{1,160}$"
     },
     "state": {
-      "description": "`preparing`: up to the question. `asked`: the question is open. `publishing`: from the yes, or from a tag that was found, to the end. The other four are ends: `published`; `declined`, the owner said not now; `withdrawn` (`req.release.run`), before the tag; `abandoned` (`req.release.run`), and the number is never used again. A run that waits or has stopped keeps its state: see `needs` and `stop`.",
+      "description": "`preparing`: up to the question, or up to `publishing` where the owner is not asked. `asked`: the question is open. `publishing`: from the yes, from the last check of a run that needs none (`approval` `none`), or from a tag that was found, to the end. The other four are ends: `published`; `declined`, the owner said not now; `withdrawn` (`req.release.run`), before the tag; `abandoned` (`req.release.run`), and the number is never used again. A run that waits or has stopped keeps its state: see `needs` and `stop`.",
       "type": "string",
       "enum": [
         "preparing",
@@ -330,6 +330,14 @@
           "pattern": "^[0-9]{8}T[0-9]{6}Z$"
         }
       }
+    },
+    "approval": {
+      "description": "Added (hgl-ai#4501): the repository's setting that was in force when the unit checked once more (the step `recheck`): `none`, a release with nothing missing goes out without a question; `owner`, each release needs the owner's yes. Written together with the state `publishing`, before the tag is made, so that a run that the unit let out goes on after a restart. With something in `missing` the yes is needed under either. Absent until then, and where the unit found a tag that it did not make.",
+      "type": "string",
+      "enum": [
+        "none",
+        "owner"
+      ]
     },
     "stop": {
       "description": "The run has stopped, and goes on only when someone acts. Absent: it has not.",
