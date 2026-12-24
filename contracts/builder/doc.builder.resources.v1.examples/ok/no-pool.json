@@ -1,0 +1,16 @@
+{
+  "host": "build-3",
+  "owner": 2,
+  "in_force": {
+    "figures": {
+      "step_artifacts_mib": 256
+    },
+    "pool_bytes": null,
+    "since": "20261224T093000Z",
+    "rules_revision": null,
+    "set": {}
+  },
+  "refused": null,
+  "unknown": [],
+  "retry": "30s"
+}

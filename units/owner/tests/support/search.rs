@@ -559,6 +559,48 @@ async fn an_answer_is_bounded() {
     assert!(why.0.contains("does not fit"));
 }
 
+/// A row whose own fields are larger than an answer is cut, and the search goes on after it.
+#[tokio::test]
+async fn a_row_larger_than_an_answer_is_cut() {
+    let fleet = Fleet::new().await;
+    let up = fleet.start().await;
+    let small = fleet.begins("r-0", "Small", "word").await;
+    let large = fleet.begins("r-1", "Large", "word").await;
+    up.stop().await.unwrap();
+    let hub = fleet.owner();
+    let name = format!("doc.owner.thread.{large}");
+    let doc = hub.doc_get(&name).await.unwrap().unwrap();
+    let mut t = doc.value;
+    let repos: Vec<_> = (0..10_500).map(|n| format!("{n:0>100}")).collect();
+    t["projects"] = json!(repos);
+    t["decisions"] = json!([{ "id": "dec-1", "at": t["created_at"], "line": "A word.",
+        "by": "s".repeat(MAX_MESSAGE_BYTES) }]);
+    hub.doc_update(&name, t, doc.revision).await.unwrap();
+    let index = Index::new(fleet.clock.now());
+    index.load(hub.as_ref()).await.unwrap();
+    let bounds = Tuning::default().found();
+    let ask = |body: &Value| {
+        let v = find(&index.held(), &index.boot, body, &bounds).unwrap();
+        assert!(v.to_string().len() < bounds.size + 300);
+        assert!(schema::accepts(RESULT, &v));
+        v
+    };
+    let mut body = json!({ "words": "word", "limit": 1 });
+    let v = ask(&body);
+    assert_eq!(
+        (ids(&v), hits(&v)),
+        (vec![large.as_str()], vec![("r-1", "word")])
+    );
+    assert!(!v["threads"][0]["projects"].as_array().unwrap().is_empty());
+    body["after"] = v["next"].clone();
+    assert_eq!(ids(&ask(&body)), [small.as_str()]);
+    let v = ask(&json!({ "decided": true }));
+    assert_eq!(
+        (ids(&v), hits(&v)),
+        (vec![large.as_str()], vec![("dec-1", "")])
+    );
+}
+
 /// A thread that was written and cannot be read again is not left out in silence.
 #[tokio::test]
 async fn a_written_thread_waits_until_it_is_read() {

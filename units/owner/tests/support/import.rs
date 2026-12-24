@@ -582,12 +582,61 @@ async fn a_long_open_thread_stays_v2s() {
     );
     let refused = fleet.owner_says("console", "r-1", accept(Q)).await;
     assert!(refusal(&refused).contains("v2's until v2 is retired"));
-    // Each message is there once, and v2's answer comes in as ever.
+    // The record has dropped the mark. The same file changes nothing.
+    let mark = hgl_ai_owner::import::mark_id(Q);
+    let marked = |t: &Value| {
+        let mut all = t["messages"].as_array().unwrap().iter();
+        all.position(|m| m["id"] == json!(mark))
+    };
+    assert_eq!(marked(&t), None);
+    let (v, _) = fleet.brings(&text(&[open(Q)]), false).await;
+    assert_eq!(counts(&v, "threads"), [0, 1, 0]);
+    let refused = fleet.owner_says("console", "r-2", say(Q, "Well.")).await;
+    assert!(refusal(&refused).contains("v2's until v2 is retired"));
+    // Each message is there once, in its order.
+    let lines = |t: &Value, from: usize| {
+        let all = t["messages"].as_array().unwrap()[from..].iter();
+        let all = all.map(|m| m["body"].as_str().unwrap().to_owned());
+        all.collect::<Vec<_>>()
+    };
+    let want: Vec<_> = (0..60)
+        .map(|n| format!("Decision dec-{n}: Line {n}."))
+        .collect();
     let full = fleet.show(&["show", Q]).await.unwrap().value;
-    assert_eq!(full["messages"].as_array().unwrap().len(), 62);
+    assert_eq!((marked(&full), lines(&full, 2)), (Some(1), want.clone()));
+    // v2's answer comes in as ever, and the mark is gone, also from what is read whole.
     fleet.brings(&text(&[answered(Q)]), false).await;
-    assert_eq!(fleet.thread(Q).await["state"], "answered");
-    fleet.said("r-2", say(Q, "Thanks.")).await;
+    let t = fleet.thread(Q).await;
+    assert_eq!((&t["state"], &t["older"]), (&json!("answered"), &json!(13)));
+    let full = fleet.show(&["show", Q]).await.unwrap().value;
+    assert_eq!((marked(&full), lines(&full, 3)), (None, want));
+    assert!(full["older"].is_null());
+    let find = json!({ "words": "\"line 0\"" });
+    let found = fleet
+        .request("console", "req.owner.find", "f-1", find)
+        .await;
+    assert_eq!(found.value.unwrap()["threads"][0]["id"], Q);
+    fleet.said("r-3", say(Q, "Thanks.")).await;
+}
+
+/// The operator closed it here after the record had dropped the mark: it is still v2's.
+#[tokio::test]
+async fn a_long_thread_closed_here_stays_v2s() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    let mut rows = vec![open(Q)];
+    rows.extend((0..60).map(|n| {
+        let at = format!("20261202T0800{n:02}Z");
+        row(&format!("dec-{n}"), Q, &format!("Line {n}."), &at)
+    }));
+    fleet.brings(&text(&rows), false).await;
+    let close = json!({ "way": "close", "item": { "id": Q }, "reason": "over" });
+    fleet
+        .request("operator", "req.owner.override", "o-1", close)
+        .await;
+    assert_eq!(fleet.thread(Q).await["state"], "closed");
+    let refused = fleet.owner_says("console", "r-1", say(Q, "Well.")).await;
+    assert!(refusal(&refused).contains("v2's until v2 is retired"));
 }
 
 /// A file from before the answer, after one that had it.

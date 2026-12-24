@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "ov-20261224-013",
+    "kind": "req.lander.override",
+    "v": 3,
+    "time": "20261224T080000Z",
+    "sender": "operator",
+    "until": "20261224T080500Z",
+    "reply": "_INBOX.operator.ov-20261224-013"
+  },
+  "body": {
+    "way": "drop",
+    "item": {
+      "repo": "hgl-ai",
+      "pr": 2376,
+      "head": "2e1f00112233445566778899aabbccddeeff0011",
+      "id": "land-2376-4"
+    },
+    "reason": "the head is gone"
+  }
+}

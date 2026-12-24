@@ -1,0 +1,25 @@
+{
+  "args": [
+    "change"
+  ],
+  "request": {
+    "tree": {
+      "units/tree/tests/all.rs": "#[tokio::test]\nasync fn it_ends() {\n    tokio::time::sleep(TICK).await;\n}\n"
+    },
+    "base": {
+      "units/tree/tests/all.rs": "#[tokio::test]\nasync fn it_ends() {\n    ended().await;\n}\n"
+    }
+  },
+  "exit": 3,
+  "result": {
+    "rules": [
+      "test-sleeps"
+    ],
+    "files": [
+      "units/tree/tests/all.rs"
+    ],
+    "areas": [
+      "units/tree"
+    ]
+  }
+}

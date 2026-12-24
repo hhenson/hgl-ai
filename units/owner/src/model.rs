@@ -738,12 +738,10 @@ impl Thread {
         while self.changes.len() > limits.changes.max(1) {
             left.changes.push(self.changes.remove(0));
         }
-        // The mark of a thread of v2 says who takes its answer, so it stays.
-        let mark = crate::import::mark_id(&self.id);
-        while (self.messages.len() > limits.messages || self.encoded_len() > limits.record)
-            && let Some(oldest) = self.oldest_but(&mark)
+        while self.messages.len() > 1
+            && (self.messages.len() > limits.messages || self.encoded_len() > limits.record)
         {
-            left.dropped.push((self.older, oldest));
+            left.dropped.push((self.older, self.messages.remove(0)));
             self.older += 1;
         }
         let mut texts = limits.text;
@@ -766,13 +764,6 @@ impl Thread {
         cut |= !left.decisions.is_empty() || !left.changes.is_empty() || !left.proposals.is_empty();
         self.cut |= cut;
         left
-    }
-
-    /// Take out the oldest message that is neither `mark` nor the last one.
-    fn oldest_but(&mut self, mark: &str) -> Option<Message> {
-        let (_, others) = self.messages.split_last()?;
-        let at = others.iter().position(|m| m.id.as_deref() != Some(mark))?;
-        Some(self.messages.remove(at))
     }
 
     /// Take out the oldest proposal that has ended.
@@ -813,9 +804,11 @@ impl Thread {
             || self.messages.iter().any(|m| m.sender == OWNER)
     }
 
-    /// Whether it is an open thread of v2, which takes the words for it ([`crate::import`]).
+    /// Whether its messages say that it is v2's ([`crate::import`]). A record can have
+    /// dropped the one that does: [`crate::store::is_v2s`] knows it then too.
     pub fn is_v2s(&self) -> bool {
-        self.has(&crate::import::mark_id(&self.id))
+        matches!(self.state, ThreadState::Open | ThreadState::Closed)
+            && self.has(&crate::import::mark_id(&self.id))
     }
 
     pub fn is_open(&self) -> bool {

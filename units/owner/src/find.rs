@@ -178,16 +178,23 @@ fn search(held: &Held, boot: &str, body: &Value, bounds: &Bounds) -> Result<Valu
     });
     let found = rows.len();
     let (mut size, mut page) = (0, Vec::new());
+    // Of a row, what stands around its hits takes half of an answer at most.
+    let half = bounds.size / 2;
     for row in rows.into_iter().take(limit) {
         let value = match row.what {
             What::Thread(e) => {
-                // What the row has without its hits, `,"hits":[]` and the comma after it.
-                let bare = shown(e, vec![]).to_string().len() + 11;
-                let room = bounds.size.saturating_sub(bare);
-                shown(e, hits(e, &q, &words, bounds, room))
+                let bare = shown(e, half);
+                let room = bounds.size.saturating_sub(bare.to_string().len() + HITS);
+                with_hits(bare, hits(e, &q, &words, bounds, room))
             }
-            What::Decision(e, d) => shown(e, vec![decision(d, &words, bounds).1]),
-            What::Line(line) => line.value.clone(),
+            What::Decision(e, d) => {
+                let hit = decision(d, &words, bounds).1;
+                with_hits(
+                    shown(e, half),
+                    vec![fitted(hit, half.saturating_sub(HITS + 1))],
+                )
+            }
+            What::Line(line) => fitted(line.value.clone(), bounds.size.saturating_sub(1)),
         };
         size += value.to_string().len() + 1;
         // One row is always given, so that a search goes on.
@@ -291,18 +298,58 @@ fn rows<'a>(held: &'a Held, q: &Query, words: &[String], version: u64) -> Vec<Ro
     rows
 }
 
-/// A thread's row.
-fn shown(e: &Entry, hits: Vec<Value>) -> Value {
+/// The bytes of `,"hits":[]` and of the comma after a row.
+const HITS: usize = 11;
+/// Bytes of one text of a row that is too large.
+const CLIP: usize = 1024;
+
+/// `row` in `max` bytes, encoded: where it is larger its texts are shortened, and then its
+/// lists.
+fn fitted(mut row: Value, max: usize) -> Value {
+    if row.to_string().len() <= max {
+        return row;
+    }
+    clip(&mut row);
+    for field in ["projects", "hosts"] {
+        let mut over = row.to_string().len().saturating_sub(max);
+        if let Some(all) = row.get_mut(field).and_then(Value::as_array_mut) {
+            while over > 0
+                && let Some(last) = all.pop()
+            {
+                over = over.saturating_sub(last.to_string().len() + 1);
+            }
+        }
+    }
+    row
+}
+
+fn clip(v: &mut Value) {
+    match v {
+        Value::String(text) => {
+            model::shorten_with(text, CLIP, model::CLIPPED);
+        }
+        Value::Array(all) => all.iter_mut().for_each(clip),
+        Value::Object(fields) => fields.values_mut().for_each(clip),
+        _ => {}
+    }
+}
+
+/// A thread's row without its hits, in `max` bytes.
+fn shown(e: &Entry, max: usize) -> Value {
     let t = &e.thread;
     let mut v = json!({ "id": t.id, "title": t.title, "kind": t.kind, "state": t.state,
         "updated_at": t.updated_at });
     if !t.projects.is_empty() {
         v["projects"] = json!(t.projects);
     }
+    fitted(v, max)
+}
+
+fn with_hits(mut row: Value, hits: Vec<Value>) -> Value {
     if !hits.is_empty() {
-        v["hits"] = json!(hits);
+        row["hits"] = json!(hits);
     }
-    v
+    row
 }
 
 fn with_text(mut v: Value, found: Found) -> Value {

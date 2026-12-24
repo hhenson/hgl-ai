@@ -1,7 +1,8 @@
 //! The `units` command: each `unit.toml` names contracts that exist; a version that is
 //! consumed and that no unit provides is reported; a lock file takes its third-party
 //! packages only at versions that the root `Cargo.lock` names; third-party versions that
-//! lag are reported; each unit has a `recipe.toml` and a `tests.toml` of the right form.
+//! lag are reported; each unit has a `recipe.toml` and a `tests.toml` of the right form,
+//! and its recipe lints its integration tests.
 //! The platform and release list checks of page 5 come with the release unit.
 //!
 //! Rules: `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `lock-source`
@@ -18,7 +19,7 @@ use crate::{
     finding::{Finding, Report},
     locks,
     options::Options,
-    recipe::Recipe,
+    recipe::{Recipe, Run, StepTrigger},
     source::{Input, Source},
 };
 
@@ -112,6 +113,43 @@ fn unit_toml(dir: &str, text: &str) -> Result<UnitToml, String> {
     })
 }
 
+/// Whether a manifest has the feature `integration`, which its integration tests are
+/// behind. A manifest that does not parse has none here: Cargo refuses it by itself.
+fn has_integration(manifest: &str) -> bool {
+    manifest.parse::<toml::Table>().is_ok_and(|doc| {
+        doc.get("features")
+            .and_then(|f| f.get("integration"))
+            .is_some()
+    })
+}
+
+/// Whether a build of a change lints every target with every feature.
+fn lints_every_feature(recipe: &Recipe) -> bool {
+    let lints = |run: &String| {
+        run.split(['\n', ';'])
+            .flat_map(|line| line.split("&&"))
+            .any(|command| {
+                let words: Vec<&str> = command.split_whitespace().collect();
+                words.starts_with(&["cargo", "clippy"])
+                    && words.contains(&"--all-targets")
+                    && words.contains(&"--all-features")
+                    && words.ends_with(&["--", "-D", "warnings"])
+            })
+    };
+    recipe
+        .steps
+        .iter()
+        .filter(|step| {
+            step.on
+                .as_ref()
+                .is_none_or(|on| on.contains(&StepTrigger::PullRequest))
+        })
+        .any(|step| match &step.run {
+            Run::One(run) => lints(run),
+            Run::PerPlatform(runs) => !runs.is_empty() && runs.values().all(lints),
+        })
+}
+
 /// A file of a unit that must be there and of the right form.
 fn form(
     out: &mut Report,
@@ -120,14 +158,17 @@ fn form(
     file: &str,
     rule: &'static str,
     read: impl Fn(&str) -> Result<Recipe, crate::recipe::RecipeError>,
-) -> Result<()> {
+) -> Result<Option<Recipe>> {
     let path = format!("units/{unit}/{file}");
     let Some(text) = head.read(&path)? else {
         out.push(Finding::new(rule, path, format!("{file} is missing")));
-        return Ok(());
+        return Ok(None);
     };
     match read(&text) {
-        Err(error) => out.push(Finding::new(rule, path, error.to_string())),
+        Err(error) => {
+            out.push(Finding::new(rule, path, error.to_string()));
+            Ok(None)
+        }
         Ok(recipe) => {
             if recipe.unit.as_deref().is_some_and(|u| u != unit) {
                 out.push(Finding::new(
@@ -136,9 +177,9 @@ fn form(
                     format!("`unit` is not its directory's, {unit:?}"),
                 ));
             }
+            Ok(Some(recipe))
         }
     }
-    Ok(())
 }
 
 pub fn check(input: &Input) -> Result<Report> {
@@ -209,9 +250,24 @@ pub fn check(input: &Input) -> Result<Report> {
         }
     }
     for &unit in &units {
-        form(&mut out, head, unit, "recipe.toml", "recipe", |t| {
+        let recipe = form(&mut out, head, unit, "recipe.toml", "recipe", |t| {
             Recipe::parse(t)
         })?;
+        // Without it, a lint error in these tests lands and v2's gate then fails on main
+        // (hgl-ai#4320).
+        if let Some(recipe) = recipe
+            && !lints_every_feature(&recipe)
+            && head
+                .read(&format!("units/{unit}/Cargo.toml"))?
+                .is_some_and(|manifest| has_integration(&manifest))
+        {
+            out.push(Finding::new(
+                "recipe",
+                format!("units/{unit}/recipe.toml"),
+                "no step lints the integration tests: run \
+                 `cargo clippy --all-targets --all-features --locked -- -D warnings`",
+            ));
+        }
         form(&mut out, head, unit, "tests.toml", "tests", |t| {
             Recipe::parse_tests(t)
         })?;
@@ -431,6 +487,42 @@ mod tests {
             judged(with("units/tree/tests.toml", Some(tests))),
             [("tests", "units/tree/tests.toml".to_owned())]
         );
+    }
+
+    /// A recipe that does not lint the tests behind the feature `integration` is refused.
+    #[test]
+    fn a_recipe_lints_the_integration_tests_of_its_unit() {
+        const PLAIN: &str = "cargo clippy --all-targets --locked -- -D warnings";
+        const FULL: &str = "cargo clippy --all-targets --all-features --locked -- -D warnings";
+        let judge = |manifest: &str, step: &str| {
+            let recipe = format!("repo = \"r\"\n[[step]]\nname = \"clippy\"\n{step}\n");
+            let mut tree = with("units/tree/recipe.toml", Some(&recipe));
+            tree.0
+                .insert("units/tree/Cargo.toml".into(), manifest.into());
+            judged(tree)
+        };
+        let tier = "[package]\n[features]\nintegration = []\n";
+        for step in [
+            format!("run = \"{FULL}\""),
+            format!("run = \"{PLAIN} && {FULL}\""),
+            format!("run = \"\"\"\nset -e\n{PLAIN}\n{FULL}\n\"\"\""),
+            format!("run = \"{FULL}\"\non = [\"pull-request\"]"),
+            format!("run = {{ linux = \"{FULL}\", default = \"{FULL}\" }}"),
+        ] {
+            assert_eq!(judge(tier, &step), [], "{step}");
+        }
+        let found = [("recipe", "units/tree/recipe.toml".to_owned())];
+        for step in [
+            format!("run = \"{PLAIN}\""),
+            format!("run = \"{FULL} || true\""),
+            format!("run = \"echo {FULL}\""),
+            format!("run = \"{FULL}\"\non = [\"nightly\"]"),
+            format!("run = {{ linux = \"{FULL}\", default = \"{PLAIN}\" }}"),
+        ] {
+            assert_eq!(judge(tier, &step), found, "{step}");
+        }
+        // A unit without that tier has nothing more to lint.
+        assert_eq!(judge("[package]\n", &format!("run = \"{PLAIN}\"")), []);
     }
 
     #[test]

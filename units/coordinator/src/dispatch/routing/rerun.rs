@@ -160,6 +160,7 @@ impl Dispatch {
         let tuning = self.tuning.get();
         let limits = Limits::new(&rules, &tuning);
         let due = limits.due(hub.clock().now(), done);
+        let refused_change = work.refused_change();
         let mut rerun = Rerun {
             worker: work.worker,
             test: work.test,
@@ -174,7 +175,7 @@ impl Dispatch {
         };
         let invalid = work.cause.as_deref() == Some("invalid-request");
         let mut in_a_row = None;
-        if invalid && work.ready {
+        if refused_change {
             let back = self.ready_back(hub, row, &rerun.refused()).await?;
             match back {
                 Back::Kept => {

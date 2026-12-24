@@ -195,7 +195,7 @@ since. It follows the days that unit state writes. A plain scan, no search engin
   quotes. Case, accents and line breaks do not count. Searched are the title, the question with its
   options, the issue, the id, every message (also those that the record left out), the decisions and
   the answer. Hits show messages and decisions; words found elsewhere give a row with no hit. A row
-  has no more hits than one answer holds.
+  has no more hits than one answer holds, and fewer of its projects where they alone would fill it.
 - **Time:** a thread is found by each time at which something was said, decided or changed in it, and
   stands at the newest of them inside `from` and `to`. With `around` the rows nearest to that time
   are chosen, and go by time too.
@@ -326,8 +326,9 @@ hgl-ai thread import FILE
   A record that v2 has shortened is refused: `thread show ID --json` has it whole.
 - **An open thread stays v2's.** A message in it says so, and v3 takes no words for it. Once v2 has the
   answer, a new file brings it in, as it does the later words of an answered thread. What was put into
-  a thread here stays, its proposals too, and an older file takes no answer back. The record never
-  drops the message that says it is v2's. After v2 is retired, `override close` ends one that is left.
+  a thread here stays, its proposals too, and an older file takes no answer back. An open thread is v2's
+  also once its record has dropped that message. After v2 is retired, `override close` ends one that is
+  left.
 - **A decision** goes into its thread, or into the conversation of its day, with a message that has the
   link. The threads of a file go first, then the decisions by their time.
 - **Once:** the same row again changes nothing, also where the owner has struck the decision since. An

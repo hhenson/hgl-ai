@@ -435,6 +435,35 @@ async fn a_refused_ready_goes_back_only_once_the_owner_has_answered() {
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
+/// The refusal cannot be judged yet. It is done with all the same, so it holds
+/// back no event after it, and is not lost.
+#[tokio::test]
+async fn a_refused_ready_outlives_a_bad_seat_document() {
+    let work = Work { test: false };
+    let (mut p, unit, ctx) = coding().await;
+    let mut good = Value::Null;
+    revise(&p, "bridge.host-a", IMPL, |d| {
+        good = std::mem::replace(&mut d["bindings"], json!("none"));
+    })
+    .await;
+    let refused = work.ends(&p, 0, unfit).await;
+    for _ in 0..2 {
+        play(&ctx, &refused).await;
+        back(&p, 0);
+    }
+    assert_eq!(open_binds(&ctx).await.0, Level::Warn);
+
+    revise(&p, "bridge.host-a", IMPL, |d| d["bindings"] = good).await;
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 1).await.remove(0);
+    for m in [&due, &due, &refused] {
+        play(&ctx, m).await;
+        back(&p, 1);
+    }
+    assert_eq!(open_binds(&ctx).await.0, Level::Ok);
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn a_refused_ready_waits_for_the_end_of_the_turn_that_asked() {
     let work = Work { test: false };

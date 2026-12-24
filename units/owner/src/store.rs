@@ -30,10 +30,11 @@ use serde_json::{Value, json, to_value};
 use crate::{
     event::{Ask, Body, Event, Refused, Sender, Signed, fold, note_text, refuse},
     gate,
+    import::mark_id,
     model::{
         self, Answer, Change, ChangeKind, Choice, Decision, DecisionRef, Fate, Leave, Left, Limits,
-        OPERATOR, OWNER, Priority, Speaker, Thread, Via, check_id, conversation_id, derived,
-        parse_issue,
+        OPERATOR, OWNER, Priority, Speaker, Thread, ThreadState, Via, check_id, conversation_id,
+        derived, parse_issue,
     },
     redact::redact,
     release::{Cut, RELEASE, Release, YES},
@@ -324,8 +325,35 @@ async fn with_decision(hub: &dyn Hub, mut t: Thread, id: &str) -> Result<Thread>
     Ok(t)
 }
 
-/// What `ev` is folded into: the question whole, and the decision that `ev` changes.
+/// Whether `t`, which `how` opened, is a thread of v2, which takes the words for it
+/// ([`crate::import`]), also where the record has dropped the message that says so.
+pub(crate) async fn is_v2s(hub: &dyn Hub, t: &Thread, how: Option<&Opened>) -> Result<bool> {
+    if t.is_v2s() {
+        return Ok(true);
+    }
+    if t.older == 0 || how.is_none_or(|how| how.import.is_none()) {
+        return Ok(false);
+    }
+    Ok(match t.state {
+        // One that has its end in v2 came in with it, and no thread opens again.
+        ThreadState::Open => true,
+        // Closed here, or in v2.
+        ThreadState::Closed => whole(hub, t.clone()).await?.is_v2s(),
+        _ => false,
+    })
+}
+
+/// What `ev` is folded into: the question whole, and the decision that `ev` changes. Refused
+/// where the thread is v2's, but for the operator's close.
 async fn base(hub: &dyn Hub, t: Thread, ev: &Event, opened: Option<&Opened>) -> Result<Thread> {
+    if !matches!(ev.body, Body::Closed { .. }) && is_v2s(hub, &t, opened).await? {
+        return Err(refuse(format!(
+            "{} is v2's until v2 is retired: answer it there, and what is said there comes in \
+             with the next import",
+            t.id
+        ))
+        .into());
+    }
     let t = with_question(t, opened);
     match &ev.body {
         Body::Correct { decision, .. } | Body::Strike { decision } => {
@@ -900,7 +928,7 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
             check_id(thread).map_err(refuse)?;
             match thread_doc(hub, thread).await? {
                 None => return Err(refuse(format!("no thread {thread}")).into()),
-                Some((t, _)) if t.is_v2s() => {
+                Some((t, _)) if is_v2s(hub, &t, opened(hub, thread).await?.as_ref()).await? => {
                     return Err(refuse(format!("{thread} is v2's until v2 is retired")).into());
                 }
                 Some(_) => (thread.to_owned(), None),
@@ -1664,6 +1692,12 @@ async fn whole(hub: &dyn Hub, t: Thread) -> Result<Thread> {
         t.changes.extend(there);
     }
     gate::whole(hub, &mut t).await?;
+    // The mark of a thread that is no longer v2's stays beside the record, under a number that
+    // another message has by now.
+    if dropped.len() as u64 > t.older {
+        let mark = mark_id(&t.id);
+        dropped.retain(|(_, m)| m.id.as_ref() != Some(&mark));
+    }
     dropped.sort_by_key(|(n, _)| *n);
     t.older -= dropped.len() as u64;
     let kept = std::mem::take(&mut t.messages);
@@ -1683,7 +1717,7 @@ pub fn line(t: &Thread) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{ThreadKind, ThreadState};
+    use crate::model::ThreadKind;
 
     #[test]
     fn urgency_order() {

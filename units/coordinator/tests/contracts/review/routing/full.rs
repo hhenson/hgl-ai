@@ -3,7 +3,7 @@
 use super::quota::{add_account, binds, reading, resets, waiting};
 use super::*;
 use crate::review::routing::landing::{give, keeps_contracts};
-use crate::review::routing::sendbacks::{pin_update, started};
+use crate::review::routing::sendbacks::{pin_update, started, unconfirmed_pin};
 
 const OTHER: &str = "doc.bridge.seat.worker.review.demo.77";
 
@@ -291,6 +291,53 @@ async fn a_takeover_that_waits_for_an_account_starts_once_when_it_has_room() {
         assert!(answering.findings().is_empty());
         keeps_contracts(&mut p, &unit);
     }
+}
+
+/// The forge says that the pin update conflicts and never confirms its head.
+#[tokio::test]
+async fn a_takeover_of_an_unconfirmed_head_starts_once_when_its_account_is_back() {
+    let file = HostFile::new("unconfirmed-takeover");
+    file.set("forge_conflicts = 1");
+    let play = async |ctx: &Ctx, m: &Message| {
+        let done = file.start(service()).handle(ctx, m).await;
+        assert_eq!(done, Handled::Done, "{} {}", m.env.kind, m.place.seq);
+    };
+    let (mut p, unit, ctx) = unconfirmed_pin(1).await;
+    let (key, _) = reading(&ctx, "claude-a").await;
+    revise(&p, "usage", &key, |r| r["limit_reached"] = json!("primary")).await;
+    upgrade(&p, 20);
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &placed(&p, "ready-1", ready(0, HEAD, Some(40)))).await;
+    let mut clash = pr(0, "opened", HEAD, None);
+    clash.body = json!({"kind":"pull-request-opened","mergeable":false});
+    let clash = placed(&p, "clash-1", clash);
+    for _ in 0..2 {
+        play(&ctx, &clash).await;
+        let said = parks(&p);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0].body["for"], "allowance");
+        assert_eq!(said[0].body["rule"], "merge-conflict");
+        assert_eq!((binds(&p).len(), waiting(&ctx).await), (0, 1));
+    }
+    assert!(resets(&p, &ctx).await.is_empty());
+    revise(&p, "usage", &key, |r| {
+        r.as_object_mut().unwrap().remove("limit_reached");
+    })
+    .await;
+    let reset = resets(&p, &ctx).await;
+    assert_eq!(reset.len(), 1);
+    for m in [&reset[0], &reset[0], &clash] {
+        play(&ctx, m).await;
+        let bound = binds(&p);
+        assert_eq!((bound.len(), all(&p, "note.sendback").len()), (1, 1));
+        assert_eq!(bound[0].body["account"], "claude-a");
+        assert_eq!(waiting(&ctx).await, 0);
+    }
+    let back = decisions(&p, "sendback");
+    assert_eq!(back.len(), 1);
+    assert_eq!(back[0].body["supersedes"], parks(&p)[0].env.id);
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
 }
 
 #[tokio::test]

@@ -477,7 +477,8 @@ pub async fn proposed(
             let Some((t, _)) = thread_doc(hub, &thread).await? else {
                 return Err(refuse(format!("no thread {thread}")).into());
             };
-            if t.is_v2s() {
+            let how = store::opened(hub, &thread).await?;
+            if store::is_v2s(hub, &t, how.as_ref()).await? {
                 return Err(refuse(format!("{thread} is v2's until v2 is retired")).into());
             }
             let came = Came {
