@@ -720,12 +720,15 @@ pub trait Executor: Send + Sync {
     /// never inside a step's profile, with network, and running no project code (no
     /// build scripts, no package scripts, no checkout configuration). Its logs go into
     /// `log_dir`. `Err` says why; the build is then not run, never failed (hgl-ai#555).
+    /// `dir` is the unit's directory in the checkout, `.` for the checkout itself. It has
+    /// the lockfiles; its manifests can name packages elsewhere in the checkout.
     /// It also stages `sources` (hgl-ai#636) and returns each one's variable and
     /// directory; an executor that does not stage them returns none, and a step that
     /// needs one is not run.
     fn fetch_dependencies(
         &self,
         _ws: &Workspace,
+        _dir: &str,
         _cargo: Option<&CargoPaths>,
         _sources: &[crate::recipe::Source],
         _log_dir: &Path,
@@ -754,7 +757,14 @@ pub trait Executor: Send + Sync {
         None
     }
     /// Check a gate checkout for executor-specific prerequisites before its recipe starts.
-    fn gate_preflight(&self, _ws: &Workspace, _log: &Path, _cancel: &Cancel) -> Option<String> {
+    /// `dir` is as for [`Executor::fetch_dependencies`].
+    fn gate_preflight(
+        &self,
+        _ws: &Workspace,
+        _dir: &str,
+        _log: &Path,
+        _cancel: &Cancel,
+    ) -> Option<String> {
         None
     }
     /// Prepare the selected step directories and return their parent on this

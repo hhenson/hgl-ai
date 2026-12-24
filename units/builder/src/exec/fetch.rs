@@ -417,7 +417,9 @@ pub(crate) fn npm_missing(
 
 /// Where a fetch reads and writes.
 pub(crate) struct Paths {
-    /// The checkout.
+    /// The checkout, which a fetch may read.
+    pub checkout: PathBuf,
+    /// What the fetch is for: the checkout, or its one unit's directory.
     pub src: PathBuf,
     /// The fetch cache: `cargo/` and `npm/` fetch-writable, the rest the supervisor's.
     pub layout: crate::cache::FetchLayout,
@@ -764,7 +766,7 @@ pub(crate) fn is_fetch_log(name: &str) -> bool {
 /// The fetches `p.src` needs: one for its `Cargo.lock`, one for each
 /// `package-lock.json`. Each checks offline before it fetches.
 pub(crate) fn plan(p: &Paths, tools: &Tools) -> Result<Vec<Fetch>, String> {
-    if p.layout.root.starts_with(&p.src) {
+    if p.layout.root.starts_with(&p.checkout) {
         return Err("the fetch cache is inside the checkout".into());
     }
     let survey = survey(&p.src)?;
@@ -1263,6 +1265,7 @@ mod tests {
         fs::create_dir_all(&logs).unwrap();
         let layout = crate::cache::fetch_layout(&home).unwrap();
         let paths = Paths {
+            checkout: src.clone(),
             src,
             layout,
             rust: Default::default(),
@@ -3410,33 +3413,41 @@ mod tests {
         let mut f = fixture();
         with_rustup(&mut f);
         let real_cargo = crate::exec::local::find_on_path("cargo").expect("cargo on PATH");
-        let host_cargo_home = std::env::var_os("CARGO_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cargo")
-            });
         let reg_name = "index.crates.io-1949cf8c6b5b557f";
-        let host_crate = host_cargo_home
-            .join("registry/cache")
-            .join(reg_name)
-            .join("itoa-1.0.19.crate");
-        let host_index = host_cargo_home
-            .join("registry/index")
-            .join(reg_name)
-            .join(".cache/it/oa/itoa");
-        assert!(
-            host_crate.is_file(),
-            "host cache lacks {}",
-            host_crate.display()
-        );
-        assert!(
-            host_index.is_file(),
-            "host index lacks {}",
-            host_index.display()
-        );
-        let good_bytes = fs::read(&host_crate).unwrap();
+        // The crate and its index entry are the test's own: a release test has no Cargo
+        // home of the host.
+        let made = f.dir.path().join("made");
+        fs::create_dir_all(made.join("itoa-1.0.19/src")).unwrap();
+        fs::write(
+            made.join("itoa-1.0.19/Cargo.toml"),
+            "[package]\nname = \"itoa\"\nversion = \"1.0.19\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(made.join("itoa-1.0.19/src/lib.rs"), "").unwrap();
         let good_copy = f.dir.path().join("good-itoa.crate");
-        fs::write(&good_copy, &good_bytes).unwrap();
+        let packed = Command::new("tar")
+            .arg("-czf")
+            .arg(&good_copy)
+            .arg("-C")
+            .arg(&made)
+            .arg("itoa-1.0.19")
+            .output()
+            .unwrap();
+        assert!(
+            packed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&packed.stderr)
+        );
+        let good_bytes = fs::read(&good_copy).unwrap();
+        // Cargo's index cache: its version 3, the index's version 2 in four bytes, what the
+        // server said of the file, then each version and its line, all ended by a zero.
+        let line = serde_json::json!({"name":"itoa","vers":"1.0.19","deps":[],
+            "cksum":sum(&good_bytes),"features":{},"yanked":false});
+        let mut index = vec![3u8, 2, 0, 0, 0];
+        for part in ["etag: \"made\"", "1.0.19", &line.to_string()] {
+            index.extend(part.bytes());
+            index.push(0);
+        }
 
         // Seed the fetch Cargo home with the index cache, unpacked src (so real `cargo
         // fetch` exits 0 even with a damaged `.crate`), and a damaged `.crate`.
@@ -3444,20 +3455,12 @@ mod tests {
         let dst_index_dir = fetch_cargo.join("registry/index").join(reg_name);
         let dst_index = dst_index_dir.join(".cache/it/oa/itoa");
         fs::create_dir_all(dst_index.parent().unwrap()).unwrap();
-        fs::copy(&host_index, &dst_index).unwrap();
-        let host_config = host_cargo_home
-            .join("registry/index")
-            .join(reg_name)
-            .join("config.json");
-        if host_config.is_file() {
-            fs::copy(&host_config, dst_index_dir.join("config.json")).unwrap();
-        } else {
-            fs::write(
-                dst_index_dir.join("config.json"),
-                r#"{"dl":"https://static.crates.io/crates","api":"https://crates.io"}"#,
-            )
-            .unwrap();
-        }
+        fs::write(&dst_index, index).unwrap();
+        fs::write(
+            dst_index_dir.join("config.json"),
+            r#"{"dl":"https://static.crates.io/crates","api":"https://crates.io"}"#,
+        )
+        .unwrap();
         let dst_src = fetch_cargo.join("registry/src").join(reg_name);
         fs::create_dir_all(&dst_src).unwrap();
         let unpacked = Command::new("tar")

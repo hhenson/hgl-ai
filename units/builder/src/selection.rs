@@ -399,6 +399,7 @@ pub(crate) mod tests {
         fn fetch_dependencies(
             &self,
             _: &Workspace,
+            _: &str,
             _: Option<&CargoPaths>,
             _: &[crate::recipe::Source],
             _: &Path,
