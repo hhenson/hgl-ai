@@ -225,7 +225,8 @@ and Catch2 when a matching XML report is missing during collection,
 unreadable or truncated. A flaky pass requires complete evidence from
 both attempts and a fresh pass for each failed XML case. A report that
 an attempt finds in its workspace, from the pack or a prerequisite, and
-does not write again judges no attempt. A step gets the changes of its
+does not write again judges no attempt. One that could not be read before
+the attempt makes its evidence incomplete, unless the attempt replaces it. A step gets the changes of its
 prerequisites in this run: one that `--steps` leaves out hands nothing on,
 not even from the steps that it needs. Matching uses
 suite, class and case names with XML attribute whitespace normalized

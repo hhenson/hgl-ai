@@ -315,17 +315,20 @@ impl Executor for Local {
                 // A glob in a directory that was never produced has no matches.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => {
+                    target.not_listed(dir);
                     out.reports_incomplete |= selects_xml;
                     continue;
                 }
             };
             let Ok(entries) = rustix::fs::Dir::read_from(&directory) else {
+                target.not_listed(dir);
                 out.reports_incomplete |= selects_xml;
                 continue;
             };
             let mut names = Vec::new();
             for entry in entries {
                 let Ok(entry) = entry else {
+                    target.not_listed(dir);
                     out.reports_incomplete |= selects_xml;
                     continue;
                 };
@@ -473,6 +476,48 @@ fn refusal(
     }
 }
 
+impl super::ArtifactTarget<'_> {
+    fn not_listed(&mut self, dir: &Path) {
+        if self.before {
+            self.seen.unlisted.insert(dir.to_owned());
+        }
+    }
+
+    /// A file that cannot be read before the attempt. The attempt can open it.
+    fn not_read(&mut self, dir: &Path, name: &str) {
+        let path = dir.join(name);
+        match path.symlink_metadata() {
+            Ok(meta) => {
+                let seen = self.seen.files.entry(file_version(&meta));
+                let seen = seen.or_insert_with(|| super::Seen::of(None));
+                seen.paths.insert(path);
+            }
+            Err(_) => self.not_listed(dir),
+        }
+    }
+}
+
+impl super::Seen {
+    fn of(path: Option<PathBuf>) -> Self {
+        Self {
+            paths: path.into_iter().collect(),
+            others: super::Others::Seen,
+            digest: None,
+        }
+    }
+}
+
+fn file_version(meta: &std::fs::Metadata) -> super::FileVersion {
+    use std::os::unix::fs::MetadataExt;
+    (
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+    )
+}
+
 /// Ok(None) is a previously seen version, not a missing report.
 fn copy_artifact(
     directory: &std::os::fd::OwnedFd,
@@ -483,32 +528,52 @@ fn copy_artifact(
     count: usize,
     (limit, used): (ArtifactLimit, u64),
 ) -> std::io::Result<Option<(PathBuf, u64)>> {
+    use super::Others;
     use rustix::fs::{Mode, OFlags, openat};
+    use std::collections::btree_map::Entry;
     use std::io::Read;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let mut file = std::fs::File::from(openat(
-        directory,
-        name,
-        OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?);
+    use std::os::unix::fs::PermissionsExt;
+    let report = name.ends_with(".xml");
+    if report && !target.before && target.seen.unlisted.contains(dir) {
+        let why = "is in a directory that could not be listed before the test";
+        return Err(std::io::Error::other(why));
+    }
+    let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let mut file = match openat(directory, name, flags, Mode::empty()) {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(e) => {
+            if target.before {
+                target.not_read(dir, name);
+            }
+            return Err(e.into());
+        }
+    };
     let meta = file.metadata()?;
     let refused = refusal(&meta, count, limit, used).map(std::io::Error::other);
-    let version = (
-        meta.dev(),
-        meta.ino(),
-        meta.len(),
-        meta.mtime(),
-        meta.mtime_nsec(),
-    );
+    let version = file_version(&meta);
     // Inventory every version even at the limit, so retries
     // continue to exclude unchanged first-attempt reports.
     let path = dir.join(name);
-    match target.seen.entry(version) {
-        std::collections::btree_map::Entry::Vacant(entry) => {
-            entry.insert(super::Seen { path, digest: None });
+    let aliased = || std::io::Error::other("moved, or has two names");
+    // The bytes of a file that is only handed on say nothing about its other names.
+    let mut handed_on = false;
+    match target.seen.files.entry(version) {
+        Entry::Vacant(entry) => {
+            entry.insert(super::Seen::of(Some(path)));
         }
-        std::collections::btree_map::Entry::Occupied(mut entry) if entry.get().path == path => {
+        Entry::Occupied(mut entry) if target.before => {
+            entry.get_mut().paths.insert(path);
+            return Ok(None);
+        }
+        Entry::Occupied(mut entry) if !report && !matches!(entry.get().others, Others::Seen) => {
+            match &entry.get().others {
+                Others::Kept(kept) if *kept == path => return Ok(None),
+                Others::Kept(_) => return Err(aliased()),
+                _ => entry.get_mut().others = Others::Kept(path),
+            }
+            handed_on = true;
+        }
+        Entry::Occupied(mut entry) if entry.get().paths.contains(&path) => {
             if !meta.is_file() {
                 return Ok(None);
             }
@@ -520,13 +585,13 @@ fn copy_artifact(
             if copy_hashed(&mut file.by_ref().take(limit), std::io::sink())?.1 == before {
                 return Ok(None);
             }
-            // Not read again until the copy below is whole.
+            // Not read again until the copy below is whole. Its other names are now
+            // names of this report.
             entry.get_mut().digest = None;
+            entry.get_mut().paths = [path].into();
             std::io::Seek::rewind(&mut file)?;
         }
-        std::collections::btree_map::Entry::Occupied(_) => {
-            return Err(std::io::Error::other("moved, or has two names"));
-        }
+        Entry::Occupied(_) => return Err(aliased()),
     }
     if let Some(e) = refused {
         return Err(e);
@@ -537,7 +602,7 @@ fn copy_artifact(
     if bytes != meta.len() {
         return Err(std::io::Error::other("changed while it was copied"));
     }
-    if let Some(seen) = target.seen.get_mut(&version) {
+    if !handed_on && let Some(seen) = target.seen.files.get_mut(&version) {
         seen.digest = Some(digest);
     }
     let to = dest.join(name);

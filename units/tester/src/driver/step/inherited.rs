@@ -51,38 +51,98 @@ fn drive(recipe: &str, script: &str) -> (tempfile::TempDir, crate::build::Summar
 /// hgl-ai#3206: the failure in a prerequisite's report started a retry of the dependent.
 #[test]
 fn a_report_of_a_prerequisite_does_not_judge_the_first_attempt() {
+    use StepStatus::{Fail, NotRun, Pass};
+    use std::os::unix::fs::MetadataExt;
     let fail = "<testsuite><testcase name=\"x\"><failure/></testcase></testsuite>";
+    let pass = "<testsuite><testcase name=\"x\"/></testsuite>";
+    // What each step does, the result, and the artifacts of the first attempt.
+    let cases: [(&str, &str, StepStatus, &[&str]); 12] = [
+        (":", ":", Pass, &["note.txt"]),
+        (
+            ":",
+            "echo \"$fail\" >own.xml",
+            Fail,
+            &["note.txt", "own.xml"],
+        ),
+        // The same path, written by the step itself.
+        (
+            ":",
+            "echo \"$fail\" >report.xml",
+            Fail,
+            &["note.txt", "report.xml"],
+        ),
+        ("mv report.xml .xml", ":", Pass, &["note.txt"]),
+        // Nobody could read it before, so nothing shows who wrote it.
+        (
+            "chmod 0 report.xml",
+            "chmod 600 report.xml",
+            NotRun,
+            &["note.txt"],
+        ),
+        (
+            "chmod 0 report.xml",
+            "rm -f report.xml; echo \"$pass\" >report.xml",
+            Pass,
+            &["note.txt", "report.xml"],
+        ),
+        (
+            "mkdir sub; mv report.xml sub; chmod 0 sub",
+            "chmod 700 sub",
+            NotRun,
+            &["note.txt"],
+        ),
+        // One file with two names, of which one is no report.
+        ("ln -f report.xml note.txt", ":", Pass, &["note.txt"]),
+        ("ln -f report.xml note.txt", "rm note.txt", Pass, &[]),
+        (
+            "ln -f report.xml note.txt",
+            "mv note.txt own.xml",
+            NotRun,
+            &[],
+        ),
+        ("ln report.xml same.xml", ":", Pass, &["note.txt"]),
+        (
+            "ln report.xml same.xml",
+            "rm report.xml",
+            Pass,
+            &["note.txt"],
+        ),
+    ];
     for parser in ["junit", "catch2"] {
-        for (own, status, artifacts) in [
-            (":", StepStatus::Pass, 1),
-            ("echo \"$fail\" >own.xml", StepStatus::Fail, 2),
-            // The same path, written by the step itself.
-            ("echo \"$fail\" >report.xml", StepStatus::Fail, 2),
-        ] {
+        for (seed, own, status, artifacts) in cases {
             let recipe = format!(
                 "repo='fixture'\n[[step]]\nname='seed'\nrun='tests/check seed'\n\
                  [[step]]\nname='judged'\nrun='tests/check judged'\nneeds=['step:seed']\n\
-                 parser='{parser}'\nartifacts=['*.xml', '*.txt']\n"
+                 parser='{parser}'\nartifacts=['*.txt', '*.xml', 'sub/*.xml']\n"
             );
             let script = format!(
-                "#!/bin/sh\nset -eu\nfail='{fail}'\nif test \"$1\" = seed; then\n  \
-                 echo \"<!--seed-->$fail\" >report.xml\n  echo note >note.txt\nelse\n  \
-                 test -f report.xml || exit 9\n  {own}\nfi\n"
+                "#!/bin/sh\nset -eu\nfail='{fail}'\npass='{pass}'\nif test \"$1\" = seed; then\n  \
+                 echo \"<!--seed-->$fail\" >report.xml\n  echo note >note.txt\n  {seed}\nelse\n  \
+                 test -f note.txt || exit 9\n  {own}\nfi\n"
             );
-            let (_dir, summary) = drive(&recipe, &script);
-            let [seed, judged] = &summary.steps[..] else {
-                panic!("{summary:?}")
+            let (dir, summary) = drive(&recipe, &script);
+            // Nothing is closed to root, so there it is known who wrote the report.
+            let root = dir.path().metadata().unwrap().uid() == 0;
+            let status = match seed.contains("chmod 0") && status == NotRun && root {
+                true => Pass,
+                false => status,
             };
-            assert_eq!(seed.status, StepStatus::Pass, "{seed:?}");
-            assert_eq!(judged.exit, Some(0), "{judged:?}");
-            assert_eq!(judged.status, status, "{parser} {own}: {judged:?}");
-            let failed = status == StepStatus::Fail;
-            assert_eq!(judged.first_attempt.is_some(), failed, "{judged:?}");
+            let case = format!("{parser}, {seed}, {own}");
+            let [first, judged] = &summary.steps[..] else {
+                panic!("{case}: {summary:?}")
+            };
+            assert_eq!(first.status, Pass, "{case}: {first:?}");
+            assert_eq!(judged.exit, Some(0), "{case}: {judged:?}");
+            assert_eq!(judged.status, status, "{case}: {judged:?}");
+            let retried = judged.first_attempt.as_ref();
+            assert_eq!(retried.is_some(), status == Fail, "{case}: {judged:?}");
             // A file that is no report is still handed on, by the first attempt.
-            let first = judged.first_attempt.as_ref();
-            let kept = first.map_or(&judged.artifacts, |first| &first.artifacts);
-            assert_eq!(kept.len(), artifacts, "{judged:?}");
-            assert!(kept.iter().any(|path| path.ends_with("/note.txt")));
+            let kept = retried.map_or(&judged.artifacts, |first| &first.artifacts);
+            let kept: Vec<_> = kept
+                .iter()
+                .map(|path| path.rsplit('/').next().unwrap())
+                .collect();
+            assert_eq!(kept, artifacts, "{case}: {judged:?}");
         }
     }
 }

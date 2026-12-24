@@ -249,10 +249,11 @@ impl StepContext<'_> {
         attempt: &Attempt,
         cancel: &Cancel,
     ) -> std::io::Result<ArtifactVersions> {
-        let mut seen = ArtifactVersions::new();
+        let mut seen = ArtifactVersions::default();
         if !step.artifacts.is_empty() {
             let copies = tempfile::tempdir_in(&self.opts.log_dir)?;
             let target = crate::exec::ArtifactTarget {
+                before: true,
                 dir: copies.path(),
                 seen: &mut seen,
                 limit: self.opts.artifact_limit,
@@ -407,7 +408,7 @@ impl StepContext<'_> {
         retrying: impl FnOnce(),
     ) -> Completion {
         let cancel = &cancel.for_worker(self.build_stop);
-        let mut versions = ArtifactVersions::new();
+        let mut versions = ArtifactVersions::default();
         let ready = self.attempt(spec, cancel).and_then(|at| {
             // A report that a prerequisite wrote judges no attempt, not even the first.
             if self.opts.times > 1 || uses_xml(step) {
@@ -417,7 +418,7 @@ impl StepContext<'_> {
                 })?;
                 // Other files that a single run was given are still its artifacts.
                 if self.opts.times == 1 {
-                    versions.retain(|_, seen| seen.path.extension().is_some_and(|e| e == "xml"));
+                    versions.hand_on_others();
                 }
             }
             Ok(at)
@@ -788,6 +789,7 @@ impl StepContext<'_> {
                 dest.push(attempt.to_string());
             }
             let target = crate::exec::ArtifactTarget {
+                before: false,
                 dir: &dest,
                 seen: versions,
                 limit: self.opts.artifact_limit,
