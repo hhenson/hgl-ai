@@ -6,4 +6,4 @@ identity = "release"
 [[request]]
 name = "req.release.run"
 senders = ["operator"]
-note = "Nothing is published by it. The owner's yes comes by evt.owner.answer."
+note = "The request itself publishes nothing and stands for no yes. A run that it starts goes out by itself where `approval` is `none` and nothing is missing, else after the owner's yes, which comes by evt.owner.answer."

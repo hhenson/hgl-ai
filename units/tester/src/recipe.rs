@@ -75,6 +75,15 @@ pub fn logged(e: &(dyn std::error::Error + 'static)) -> String {
     }
 }
 
+/// The text of `e` for another host or a log line that goes on: a recipe that
+/// does not parse is told by its place only ([`logged`]), anything else as is.
+pub fn told(e: &anyhow::Error) -> String {
+    match e.downcast_ref::<RecipeError>() {
+        Some(e) => logged(e),
+        None => e.to_string(),
+    }
+}
+
 /// The longest `tests.toml` read: the kit's limit for a file given to a command.
 pub const MAX_BYTES: u64 = hgl_ai_kit::command::MAX_REQUEST_BYTES as u64;
 
@@ -541,6 +550,16 @@ fn generated_path_ok(path: &str) -> bool {
 impl Step {
     pub fn job_bytes(&self) -> u64 {
         u64::from(self.memory_per_job_mib.unwrap_or(1024)) << 20
+    }
+
+    /// The most jobs that the step's own memory allows, where it has an estimate
+    /// per job: its job budget, else its cap, over one job (hgl-ai#3204).
+    pub fn memory_jobs(&self) -> Option<usize> {
+        self.memory_per_job_mib?;
+        let budget = self
+            .job_budget_mib
+            .map_or(self.memcap_bytes(), |mib| u64::from(mib) << 20);
+        Some(((budget / self.job_bytes()) as usize).max(1))
     }
 
     /// The command on `p`, if the step has one there.

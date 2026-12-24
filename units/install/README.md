@@ -248,7 +248,7 @@ directories of both is refused, and so is a host file of the other role.
 | --- | --- | --- |
 | Services | `bridge.<host>` | `builder.<host>`, `tester.<host>` |
 | Others | roles, seat adaptors, commands | `cap`, `tree`, `checks`, `cli`, `install` |
-| Refused | builder, tester, `[contracts]` | logins, `[landing]`, `[skills]`, `[manifests]`, `[limits]`, `tree.shared_places` |
+| Refused | builder, tester, `[contracts]`, `[build_home]` | logins, `[landing]`, `[skills]`, `[manifests]`, `[limits]`, `tree.shared_places` |
 
 Run `install stage` and `doctor` as the build user, with its `HOME`.
 
@@ -274,7 +274,30 @@ Run `install stage` and `doctor` as the build user, with its `HOME`.
 - The launchers take the Git directory from launchd's `PATH`. The toolchain
   (`toolchain/bin`) and `CARGO_HOME` (`cargo`) are always the home's own.
 
-Doctor has a `toolchain` row and a `<worker> service` row. `inactive` with a
+**What the operator puts there** before the first gate, as the build user. Neither
+the bootstrap nor stage does it, and what is missing ends each build as not run
+(#4556):
+
+| What | Where | Doctor's row |
+| --- | --- | --- |
+| The whole Rust distribution of the series in `rust-toolchain.toml`, with `cargo`, `rustc`, `cargo-clippy`, `clippy-driver`, `cargo-fmt` and `rustfmt` | `toolchain`. No rustup is there to raise it: after a change of the series put the new one in its place, then stage the builder with its fingerprint | `toolchain`: its version, and a failure if it is not of the series that this release of `install` was built with |
+| `cc`, `git`, `jq`, `tar`, `bash`, `sqlite3`, `nats-server` | macOS and its command line tools have most of them. Put the others in `.local/bin`: the launchers do not look in `/usr/local/bin` or `/opt/homebrew/bin` | `build tools`: each that the launchers' `PATH` does not have. Those of Rust count in `toolchain/bin` alone |
+| The login that reads the forge: `http.<url>.extraHeader` | A 0600 file that the global Git configuration includes (`include.path`). Not a credential helper, nor a key file in the home: the builder's Git cannot use them | `forge read`: a `git ls-remote` as the builder's Git asks, with a copy of the Git configuration and an empty home, without a prompt or a helper. So a login in `.netrc` does not count. It says `can read` or `cannot read`, and nothing of Git's answer |
+
+`build tools` looks whether a program is there, not whether it works: without the
+command line tools macOS has a `cc` and a `git` that only ask for them. Stage looks
+for the same tools, warns and goes on. The table `[build_home]` of a stage has the
+settings. It can be staged alone, acts from the next command, and keeps each key that
+it does not name. A refused value leaves the last one in force, which doctor shows:
+
+```toml
+[build_home]
+tools = ["cargo", "jq"]             # the whole list in place of the default, all of the above
+repository = "demo"                 # asked of the forge. Default: the one install was built from
+read_seconds = 30                   # the default limit of that question
+```
+
+Doctor also has a `<worker> service` row. `inactive` with a
 warning is right after staging: the job is dormant and its queue is empty. Leave
 it so until the operator's switch, after the proofs of #2677, #2678 and #2680. A
 worker that runs also reports on its own settings. Its health on the hub is

@@ -6,8 +6,10 @@ programs and release test files. The tester runs them.
 A unit is `units/<unit>` of its repository. The unit `repository` is the
 root: a repository without `units/` is that one unit, with `recipe.toml`,
 `tests.toml`, `tests/` and `scripts/` there. Its version is the last commit
-of main that changed a file. The checks of `units/checks` run for `hgl-ai`
-alone.
+of main that changed a file. For a unit under `units/` a commit that changed
+the kit too, and no more of the unit than its `Cargo.lock`, does not count: such
+a landing builds no artifact, and a release would wait for one for good. The
+checks of `units/checks` run for `hgl-ai` alone.
 
 Ported from v2 at `d7c9aae8c2aa433fae99d4eed35cde1fc1e745fd`.
 The matching source map and the reasons for adapting the service, CLI
@@ -455,9 +457,7 @@ The work key has the recipe, as ever, and the tree id of the plan's directory: a
 change to `tests.toml` or a script alone is other work. The key of a Ready pass
 has the main that it was built against.
 
-`kit` and `contracts` are off: a build of either ends as not run after its plan is
-resolved, until the builder can pack them (#2689). No plan for a first unit is
-registered.
+No plan for a first unit is registered.
 
 The rules come from v2 at `9fb8f993` (`crates/build-client/src/recipe.rs`, and the
 prepare steps in `crates/build/src/driver.rs`), where a recipe is read from main
@@ -600,6 +600,24 @@ A tracked `tests/<name>/` directory that would overwrite the program
 travels intact under `pack/test-sources/<name>/`. Additional outputs for
 the same target kind go under `pack/variants/<index>/`.
 
+### The packs of `kit` and `contracts`
+
+They are laid out as `kit/README.md` says ("Tests from a pack"): the programs in
+`tests/`, and `contracts/`, `kit/tests/fixtures/` and
+`kit/tests/sample_unit/unit.toml` of the built tree at those paths. `tests.toml` is
+that of the reviewed plan. The build fails if
+
+- the plan runs a program that the build did not make, or the build made one that
+  no step runs. A change that adds or removes a test program of the kit needs its
+  step in `plans/hgl-ai/kit/tests.toml` landed first, and until that change lands
+  too, each other build of the kit fails;
+- some of the data is not in the tree, or a link is in it.
+
+A landing of either builds no artifact: `evt.lander.landed` has no units then, and a
+row of an older one that names them is passed over. The programs of the units
+have the change from their next own landing on. A pack has thousands of files, so
+its record (about 300 KB) loses their names when the task ends and the files go.
+
 ## Proof
 
 Run `sh ci/v3-gate.sh builder`. The integration feature uses real Git
@@ -623,4 +641,6 @@ request for each. It starts the packed programs on a live hub, puts the
 first back after the second, and reads each `up` and health. It runs on
 Linux only, as `usage` has no macOS build. It needs
 `nats-server` and the checkout, so it is a target of its own (`stamp`)
-that `tests.toml` does not name.
+that `tests.toml` does not name. The same target builds the kit and the
+contracts of this tree by their plans and runs each suite from its pack, with
+the checkout gone.

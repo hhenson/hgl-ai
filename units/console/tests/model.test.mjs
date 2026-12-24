@@ -619,3 +619,154 @@ test("the hub's store has the level that its machine states, and stays, as old, 
   const [silent] = model.machines({ "doc.bridge.load.a": { host: "a", at: OLD, every_s: 30, now: { cpu_pct: 9 }, hub_store: of("fail") } }, NOW);
   assert.deepEqual([silent.silent, silent.cpu, silent.store.share, silent.store.mark, silent.store.old], [true, null, 21, "bad", OLD]);
 });
+
+test("each way of working has whom it is for, its thread and its earlier versions", () => {
+  const line = (text, more = {}) => ({ text, roles: ["all"], ...more });
+  const [first, second] = [line("Short."), line("Short: the decision first.", { roles: ["deputy", "architect"], thread: "c-39830001", at: "20261223T100000Z" })];
+  const all = {
+    "doc.rules.rules": { ways: { short: second, plain: line("Plain words.") } },
+    "doc.owner.thread.c-39830001": { id: "c-39830001", kind: "conversation", title: "How to write" },
+  };
+  const past = {
+    short: [{ at: "20261221T100000Z", line: first }, { at: "20261223T100100Z", line: second }],
+    old: [{ at: "20261220T100000Z", line: line("No tables.") }, { at: "20261222T100000Z", line: null }],
+  };
+  const { lines, gone, full } = model.ways(all, past);
+  assert.deepEqual(lines.map((l) => [l.id, l.roles, l.thread?.title, l.earlier.map((v) => [v.text, v.from])]), [
+    ["short", ["deputy", "architect"], "How to write", [["Short.", Date.UTC(2026, 11, 21, 10)]]],
+    ["plain", ["every role that writes to you"], undefined, []],
+  ]);
+  assert.deepEqual(gone.map((g) => [g.id, g.out, g.earlier.map((v) => v.text)]), [["old", Date.UTC(2026, 11, 22, 10), ["No tables."]]]);
+  assert.equal(full, false);
+  // The archive can be one change behind the rules.
+  const behind = model.ways({ "doc.rules.rules": { ways: {} } }, { short: past.short });
+  assert.deepEqual(behind.gone.map((g) => [g.out, g.earlier.map((v) => v.text)]), [[null, ["Short: the decision first.", "Short."]]]);
+  const most = Object.fromEntries(Array.from({ length: model.MOST_WAYS }, (_, i) => [`w${i}`, first]));
+  assert.equal(model.ways({ "doc.rules.rules": { ways: most } }).full, true);
+  assert.deepEqual(model.ways({}), { lines: [], gone: [], full: false });
+});
+
+test("a line is one line, for somebody, and keeps the thread where it began", () => {
+  const shown = { text: "Short.", roles: ["architect", "deputy"], thread: "c-39830001", at: "20261223T100000Z" };
+  assert.deepEqual(model.way({ text: " Short,\n and  plain. ", roles: ["deputy"], shown }).line, { text: "Short, and plain.", roles: ["deputy"], thread: "c-39830001" });
+  assert.deepEqual(model.way({ text: "New.", roles: ["deputy", "all"] }).line, { text: "New.", roles: ["all"] });
+  const none = [undefined, { text: " ", roles: ["all"] }, { text: "x", roles: [] }, { text: "x".repeat(201), roles: ["all"] }, { text: "Short.", roles: ["deputy", "architect"], shown }];
+  assert.deepEqual(none.map((d) => model.way(d).why), ["Write the line first.", "Write the line first.", "Choose whom it is for.", "A line has at most 200 characters. This one has 201.", "Nothing is changed yet."]);
+});
+
+test("a tap on Send compares what is written with the line that stands", () => {
+  const old = { text: "Short.", roles: ["deputy"], thread: "c-39830001", at: "20261223T100000Z" };
+  const other = { ...old, text: "Other." };
+  const draft = { text: " Mine. ", roles: ["deputy"], shown: old };
+  const line = { text: "Mine.", roles: ["deputy"], thread: "c-39830001" };
+  assert.deepEqual(model.sending(draft, old), { line });
+  // The reply was lost, and the change was made.
+  assert.deepEqual(model.sending(draft, { ...line, at: "20261224T100000Z" }), { taken: true });
+  const after = (d, stands) => {
+    const { keep, why, ...rest } = model.sending(d, stands);
+    assert.deepEqual(rest, {});
+    return [why, model.sending({ ...d, ...keep }, stands).line];
+  };
+  const [changed, again] = after(draft, other);
+  assert.match(changed, /changed meanwhile/);
+  assert.deepEqual(again, line);
+  // Taken out meanwhile: it is added again with its thread, if there is room.
+  const [out, added] = after(draft, null);
+  assert.match(out, /taken out meanwhile/);
+  assert.deepEqual(added, line);
+  assert.match(model.sending({ ...draft, shown: null }, null, true).why, /All 60 lines are in use/);
+
+  // A new line whose first try was made, with a lost reply, and which was then corrected.
+  const stands = { text: "Mine.", roles: ["deputy"], at: "20261224T100000Z" };
+  const fresh = { id: "w-1", text: "Mine.", roles: ["deputy"], shown: null };
+  assert.deepEqual(model.sending(fresh, stands), { taken: true });
+  const [did, correct] = after({ ...fresh, text: "Mine, corrected." }, stands);
+  assert.match(did, /did add this line/);
+  assert.deepEqual(correct, { text: "Mine, corrected.", roles: ["deputy"] });
+});
+
+const proposed = (id, act, more) => ({ id, act, at: "20261223T100000Z", sentence: `Do ${id}.`, note: "n-1", state: "waiting", ...more });
+const talk = (id, proposals, more) => ({ [`doc.owner.thread.${id}`]: {
+  id, kind: "conversation", title: id, state: "open", seat: "deputy", created_at: "20261223T100000Z", updated_at: "20261223T100000Z", proposals, ...more,
+} });
+const ruled = (id, now, then, more) => proposed(id, "rule", { shows: { key: "tasks_in_hand", now, then }, request: { kind: "req.rules.set", body: { key: "tasks_in_hand", value: then } }, ...more });
+const ended = (at, more) => ({ state: "done", by: "tap", ended_at: at, ...more });
+const said = (card) => card.facts.map((f) => [f.name, f.says]);
+
+test("a card has the sentence, and what unit owner read itself", () => {
+  const forge = (body) => ({ request: { kind: "req.forge.write", body: { repo: "demo", ...body } } });
+  const all = talk("c-1", [
+    ruled("rule", 6, 8),
+    proposed("map", "rule", { shows: { key: "powers.task", now: null, then: { asked: "tap", alone: "never" } } }),
+    proposed("task", "task", { ...forge({ op: "create_issue" }), shows: { title: "Keep the log", text: "It is gone." } }),
+    proposed("words", "task", { ...forge({ op: "post_comment", number: 12 }), shows: { text: "More." } }),
+    proposed("land", "land", { shows: { repo: "demo", pr: 16, head: "1f0d3c4b5a69788796a5b4c3d2e1f00112233445", title: "The new day" } }),
+    proposed("first", "priority", { ...forge({ op: "add_label", number: 12 }), shows: { now: false } }),
+    proposed("last", "priority", forge({ op: "remove_label", number: 12 })),
+    proposed("stop", "end_run", { request: { kind: "req.bridge.run", body: { turn: "t-1", decision: { action: "end" } } } }),
+    proposed("on", "end_run", { request: { kind: "req.bridge.run", body: { turn: "t-1", decision: { action: "go-on", after_secs: 600 } } } }),
+    proposed("unread", "rule", { request: { kind: "req.rules.set", body: { key: "k", value: 5 } } }),
+    proposed("pass", "pass", { to: "architect", message: "m-1" }),
+  ], { messages: [{ id: "m-1", sender: "owner", at: "20261223T100000Z", body: "Has it a zone?" }] });
+  const { open } = model.proposals(all, STATUS, NOW);
+  const by = Object.fromEntries(open.map((p) => [p.id, p]));
+  assert.deepEqual([by.rule.sentence, said(by.rule)], ["Do rule.", [["Key", "tasks_in_hand"], ["Now", "6"], ["Then", "8"]]]);
+  assert.deepEqual(said(by.map), [["Key", "powers.task"], ["Now", "not set"], ["Then", '{\n  "asked": "tap",\n  "alone": "never"\n}']]);
+  assert.deepEqual(said(by.task), [["In", "demo"], ["Title", "Keep the log"], ["Text", "It is gone."]]);
+  assert.deepEqual(said(by.words), [["Added to", "demo#12"], ["Text", "More."]]);
+  assert.deepEqual(said(by.land), [["Pull request", "demo#16"], ["Title", "The new day"], ["Commit", "1f0d3c4b5a"]]);
+  assert.equal(by.land.facts[0].url, "https://forge.example/o/demo/pulls/16");
+  assert.deepEqual(said(by.first), [["Task", "demo#12"], ["Now", "no priority"], ["Then", "has priority"]]);
+  // Which way it goes is there also where unit owner knows nothing of the issue.
+  assert.deepEqual(said(by.last), [["Task", "demo#12"], ["Now", "not stated"], ["Then", "no priority"]]);
+  assert.deepEqual(said(by.stop), [["Of", "t-1"], ["Then", "the run ends"]]);
+  assert.deepEqual(said(by.on), [["Of", "t-1"], ["Then", "goes on, with the next limit in 600 s"]]);
+  assert.deepEqual(said(by.unread), [["Key", "k"], ["Now", "not stated"], ["Then", "5"]]);
+  assert.deepEqual(said(by.pass), [["To", "architect"], ["Your words", "Has it a zone?"]]);
+  // Only the table of powers asks for a new touch.
+  assert.deepEqual(open.filter((p) => p.touch).map((p) => p.id), ["map"]);
+});
+
+test("a card says what became of it, and leaves the first screen after a day", () => {
+  const all = { ...talk("c-1", [
+    ruled("wait", 6, 8, { at: "20261223T110000Z" }), ruled("older", 6, 8),
+    proposed("goes", "again", { state: "doing" }),
+    proposed("filed", "task", ended("20261223T110000Z", { by: "table", change: "chg-1" })),
+    proposed("asked", "pass", ended("20261223T105000Z", { by: "table", to: "architect", message: "m", taken_by: "architect" })),
+    proposed("no", "land", { state: "refused", by: "tap", reason: "Its build failed.", ended_at: "20261223T104000Z" }),
+    proposed("left", "deploy", { state: "declined", ended_at: "20261223T103000Z" }),
+    proposed("newer", "priority", { state: "replaced", ended_at: "20261223T102000Z" }),
+    proposed("shut", "end_run", { state: "closed", ended_at: "20261223T101000Z" }),
+    proposed("long ago", "land", ended("20261222T115900Z")),
+  ], { changes: [{ id: "chg-1", at: "20261223T110000Z", kind: "task", what: "Filed demo#20", by: "table", repo: "demo", issue: 20 }] }), ...asks("q-1") };
+  const { open, doing, over } = model.proposals(all, STATUS, NOW);
+  assert.deepEqual([open, doing].map((rows) => rows.map((p) => p.id)), [["older", "wait"], ["goes"]]);
+  assert.deepEqual(over.map((p) => [p.id, p.became.says]), [
+    ["filed", "✓ Done"], ["asked", "✓ Done, taken by architect"], ["no", "✕ Refused: Its build failed."],
+    ["left", "Left as it is"], ["newer", "Not done: a newer proposal took its place"], ["shut", "Not done: its conversation was closed"],
+  ]);
+  assert.deepEqual(over[0].became.did, { says: "Filed demo#20", url: "https://forge.example/o/demo/issues/20" });
+  assert.equal(over[0].by, "table");
+  const waits = (docs) => model.calls(model.forPerson(docs, [], model.questions(docs, STATUS).open, open));
+  assert.equal(waits(all), "1 question and 2 proposals wait for you.");
+});
+
+test("only the last change of a rule is taken back", () => {
+  const back = (...proposals) => model.proposals(talk("c-1", proposals), STATUS, NOW).over.filter((p) => p.back).map((p) => p.id);
+  const [one, two] = [ruled("one", 6, 8, ended("20261223T100000Z")), ruled("two", 8, 6, ended("20261223T110000Z", { by: "table" }))];
+  assert.deepEqual(back(one), ["one"]);
+  assert.deepEqual(back(one, two), ["two"]);
+  assert.deepEqual(back(one, ruled("three", 8, 9, { state: "doing" })), []);
+  // A section and a key in it change each other.
+  const of = (id, key, at) => ruled(id, 1, 2, ended(at, { shows: { key, now: 1, then: 2 }, request: { kind: "req.rules.set", body: { key, value: 2 } } }));
+  assert.deepEqual(back(of("part", "powers.task", "20261223T100000Z"), of("whole", "powers", "20261223T110000Z")), ["whole"]);
+  assert.deepEqual(back(of("whole", "powers", "20261223T100000Z"), of("part", "powers.task", "20261223T110000Z")), ["part"]);
+  assert.deepEqual(back(of("one", "ways.a", "20261223T100000Z"), of("other", "ways.ab", "20261223T110000Z")), ["other", "one"]);
+  // One that was refused changed nothing, and one that did not say the value before has none.
+  assert.deepEqual(back(one, ruled("four", 8, 9, ended("20261223T113000Z", { state: "refused" }))), ["one"]);
+  assert.deepEqual(back(proposed("five", "rule", ended("20261223T100000Z", { shows: { key: "k", then: 1 } }))), []);
+  // What comes of the change back makes the card another one, so its button is on again.
+  const marks = (...more) => model.proposals(talk("c-1", [one, ...more]), STATUS, NOW).over.find((p) => p.id === "one").mark;
+  assert.notEqual(marks(), marks(ruled("back", 8, 6, ended("20261223T113000Z", { state: "refused" }))));
+  assert.deepEqual(back(proposed("six", "task", ended("20261223T100000Z", { shows: { title: "t" } }))), []);
+});
