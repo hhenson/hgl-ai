@@ -75,7 +75,7 @@ async fn timeline(p: &Player, events: &[&Message]) {
 fn turn_between(id: &str, start: &str, end: &str) -> Message {
     let mut m = writer(0);
     m.env.id = id.into();
-    m.body["id"] = json!(format!("{id}-turn"));
+    m.body["id"] = json!(format!("20261219T080000Z-{id}"));
     m.body["family"] = json!("gpt");
     m.body["start_head"] = json!(start);
     m.body["end_head"] = json!(end);
