@@ -5,8 +5,10 @@ use crate::{
     access, client,
     console::{self, HOST_FILE},
     files,
+    sys::{Cmd, System},
 };
 use anyhow::{Context, Result, ensure};
+use hgl_ai_kit::Check;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path, path::PathBuf};
 
@@ -170,9 +172,50 @@ pub async fn files(home: &Path, given: &Files) -> Result<()> {
     console::reaches(home, NAME, &given.url).await
 }
 
+/// Whether the command that stage put into the hub's login, `staged`, is the program that the
+/// service starts. Another build is no failure: contracts only grow, so an older one still reads.
+pub fn command(sys: &dyn System, staged: &Path) -> Check {
+    let name = "release command";
+    let service = console::service(NAME);
+    let unknown = |why: String| {
+        Check::warn(
+            name,
+            format!("not compared with the program of {service}: {why}"),
+            format!("systemctl status {service}"),
+        )
+    };
+    let show = Cmd::new("/usr/bin/systemctl")
+        .args(["show", "-p", "ExecStart"])
+        .arg(&service)
+        .bounded_output(1 << 16);
+    let shown = sys.run(&show).ok().filter(|o| o.ok() && !o.stdout_invalid);
+    let Some(shown) = shown else {
+        return unknown("the host's manager did not answer".into());
+    };
+    let program = shown.stdout.split_once("path=");
+    let Some(program) = program.and_then(|(_, rest)| rest.split(" ;").next()) else {
+        return Check::ok(name, format!("staged, and this host has no {service}"));
+    };
+    let (own, theirs) = match (client::installed_program(staged), std::fs::read(program)) {
+        (Ok(own), Ok(theirs)) => (own, theirs),
+        (Err(e), _) => return unknown(format!("{}: {e:#}", staged.display())),
+        (_, Err(e)) => return unknown(format!("{program}: {e}")),
+    };
+    if own == theirs {
+        return Check::ok(name, format!("the program that {service} starts"));
+    }
+    Check::warn(
+        name,
+        format!("another build than {program}, which {service} starts"),
+        "install stage again, with [program.release] of the build that install release FILE had \
+         and replace = true",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::Output;
     use hgl_ai_kit::testing::hub_process::OwnedDir;
     use std::os::unix::fs::PermissionsExt;
 
@@ -268,6 +311,58 @@ mod tests {
             bad.settings.insert(key.into(), "x".into());
             let said = settings(home, &bad).unwrap_err().to_string();
             assert!(said.contains(key), "{said}");
+        }
+    }
+
+    #[test]
+    fn doctor_compares_the_staged_command_with_the_services_program() {
+        use hgl_ai_kit::Level;
+        /// What the host's manager says, if it answers.
+        struct Manager(Option<String>);
+        impl System for Manager {
+            fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
+                assert_eq!(
+                    cmd.line(),
+                    "/usr/bin/systemctl show -p ExecStart hgl-v3-release.service"
+                );
+                Ok(match &self.0 {
+                    Some(said) => Output::success(said.clone()),
+                    None => Output::failure(1, ""),
+                })
+            }
+        }
+        let dir = OwnedDir::new("release-command").unwrap();
+        let put = |name: &str, text: &str, mode: u32| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        };
+        let staged = put("staged", "build 1", 0o700);
+        let starts = |program: &Path| {
+            let program = program.display();
+            Some(format!(
+                "ExecStart={{ path={program} ; argv[]={program} ; ignore_errors=no ; pid=7 }}\n"
+            ))
+        };
+        let row = |said: Option<String>| command(&Manager(said), &staged);
+
+        let same = row(starts(&put("release-1", "build 1", 0o755)));
+        assert_eq!(same.level, Level::Ok, "{}", same.line());
+        let other = row(starts(&put("release-2", "build 2", 0o755))).line();
+        assert!(other.starts_with("warn release command: "), "{other}");
+        assert!(other.contains("release-2"), "{other}");
+        assert!(other.contains("install stage again"), "{other}");
+        assert!(other.contains("replace = true"), "{other}");
+        // No such service: the manager answers with nothing.
+        let none = row(Some(String::new()));
+        assert_eq!(none.level, Level::Ok, "{}", none.line());
+        assert!(none.detail.contains("no hgl-v3-release.service"));
+        // What cannot be compared does not pass for the same.
+        for said in [None, starts(&dir.path().join("gone"))] {
+            let row = row(said);
+            assert_eq!(row.level, Level::Warn, "{}", row.line());
+            assert!(row.detail.contains("not compared"), "{}", row.line());
         }
     }
 
