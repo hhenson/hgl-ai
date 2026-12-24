@@ -946,6 +946,60 @@ async fn the_built_program_keeps_a_landing_that_comes_before_its_merge() {
     assert!(matches!(second, Seat::Worker { issue: SECOND, .. }));
 }
 
+/// The bridge is played: it clears the worker of the closed issue, and binds it
+/// anew once the issue is open and labelled again (#4450).
+#[tokio::test]
+async fn the_built_program_assigns_a_worker_to_an_issue_that_is_opened_again() {
+    let (_live, played, _dir, settings) = rig(|_| ()).await;
+    let mut binds = played.bridge.requests("bridge").await.unwrap();
+    played.label(FIRST).await;
+    let _program = Program::start(&settings);
+    let worker = played.bind(&mut binds).await;
+    played.notes(&worker, &["note.assign"]).await;
+    played.issue("closed-first", closed(FIRST)).await;
+    played.notes(&worker, &["note.closed"]).await;
+
+    let revise = async |hub: &NatsHub, key: &str, edit: &dyn Fn(&mut Value)| {
+        let mut doc = hub.doc_get(key).await.unwrap().unwrap();
+        edit(&mut doc.value);
+        hub.doc_update(key, doc.value, doc.revision).await.unwrap();
+    };
+    let seat = format!("doc.bridge.seat.{}", worker.key().unwrap());
+    revise(&played.bridge, &seat, &|d| d["cleared"] = json!(true)).await;
+    let mut cleared =
+        example("bridge/evt.bridge.seat.v1.examples/ok/cleared-pending")["body"].clone();
+    cleared["host"] = json!("host-a");
+    cleared["seat"] = json!(worker);
+    cleared["task"] = json!({"repo":"hgl-ai","issue":FIRST});
+    let cleared = Draft::new("evt.bridge.seat", cleared).id("cleared-first");
+    played.bridge.publish(cleared).await.unwrap();
+
+    let opened = json!({"kind":"issue-opened","number":FIRST});
+    played.issue("opened-again", opened).await;
+    let place = played.issue("labelled-again", labelled(FIRST)).await;
+    let task = format!("doc.state.task.hgl-ai.{FIRST}");
+    revise(&played.state, &task, &|d| {
+        d["folded"] = json!({"place":place,"id":"labelled-again"});
+    })
+    .await;
+
+    let (request, d) = next(&mut binds).await;
+    assert_eq!(request.body["worker"], json!(worker));
+    assert_eq!(request.body["number"], 2);
+    assert_eq!(request.body["again"], true);
+    let mut binding = request.body.clone();
+    binding.as_object_mut().unwrap().remove("worker");
+    revise(&played.bridge, &seat, &|d| {
+        d["cleared"] = json!(false);
+        d["bindings"].as_array_mut().unwrap().push(binding.clone());
+    })
+    .await;
+    let reply = Reply::done().body(&request.env.id);
+    played.bridge.answer(&request, reply).await.unwrap();
+    d.ack().await.unwrap();
+    played.notes(&worker, &["note.assign"]).await;
+}
+
 #[tokio::test]
 async fn the_built_program_starts_the_task_that_the_operator_names() {
     let (live, played, dir, settings) = rig(|_| ()).await;

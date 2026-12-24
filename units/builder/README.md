@@ -261,9 +261,11 @@ of the dependency fetch.
 - The fetch of main runs in the shared clone and writes only that. It gets no
   grant of the checkout, but the account's settings for the checkout and its
   branch apply. A standalone repository is fetched in its checkout.
-- On macOS the dependency fetch reads the rustup home. Where the Cargo on `PATH` is no
-  rustup proxy, it reads that Cargo's distribution instead: the directory above its
-  `bin`, if it holds `lib/rustlib`, and never the home or a directory above it.
+- On macOS the dependency fetch of a unit reads the whole checkout, but no `.git` in it,
+  as the unit's manifest names packages beside the unit. It also reads the rustup home.
+  Where the Cargo on `PATH` is no rustup proxy, it reads that Cargo's distribution
+  instead: the directory above its `bin`, if it holds `lib/rustlib`, and never the home
+  or a directory above it.
 - A Git query reads a tree checkout and its clone, and writes neither.
 - The first SDK of an empty folder is installed in two runs. The first, `provision-hgraph-deps.log`,
   has the network and writes the new dependency directory. It needs `micromamba` on the

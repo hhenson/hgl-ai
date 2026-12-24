@@ -47,14 +47,7 @@ fn author(row: &Row, c: &Candidate, pool: &Pool<'_>) -> Result<Author, String> {
     {
         return Ok(Author::Bound(worker.seat()));
     }
-    let seat = match &row.work.control {
-        Some(name) => Seat::Topic {
-            name: name.clone(),
-            repo: task.repo.clone(),
-            issue: task.issue,
-        },
-        None => row.review.writers.unassigned_author(&c.head)?,
-    };
+    let seat = row.review.writers.unassigned_author(&c.head)?;
     match &seat {
         Seat::Topic { name, .. } if pool.rules.seat.iter().any(|s| &s.name == name) => {
             Ok(Author::Bound(seat))

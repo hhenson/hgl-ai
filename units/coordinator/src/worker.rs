@@ -70,9 +70,31 @@ pub struct Rules {
     pub usage_dispatch: Policy,
     /// By repository, the labels that its tasks start by.
     pub start_labels: BTreeMap<String, Vec<String>>,
+    pub triage: Triage,
     /// Absent, or not readable: no reviewer of a writer's family counts.
     #[serde(deserialize_with = "review_rows")]
     pub review: Option<review_policy::Policy>,
+}
+
+/// When the triage seat goes through a repository's open issues.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct Triage {
+    /// None: no pass starts.
+    pub repos: BTreeSet<String>,
+    pub new_issues: usize,
+    pub schedule: String,
+}
+
+/// The contract's values for what the rules leave out.
+impl Default for Triage {
+    fn default() -> Self {
+        Self {
+            repos: BTreeSet::new(),
+            new_issues: 10,
+            schedule: "triage".into(),
+        }
+    }
 }
 
 /// The limits of the rules that the coordinator itself keeps.
@@ -387,24 +409,14 @@ impl Pool<'_> {
             .family(model.ok_or_else(|| Refusal::wrong("missing implementor model"))?)
     }
 
-    fn actual_writers(&self, task: &Task) -> Result<BTreeSet<String>, Refusal> {
+    /// The families that wrote, a control seat's too, as the turns show.
+    fn actual_writers(&self, task: &Task) -> BTreeSet<String> {
         let work = self.snapshot.tasks.get(task);
-        let mut writers = work.map(|w| w.writers.clone()).unwrap_or_default();
-        if let Some(name) = work.and_then(|w| w.control.as_ref()) {
-            let model = self
-                .rules
-                .seat
-                .iter()
-                .find(|s| s.name == *name)
-                .and_then(|s| s.model.as_ref())
-                .ok_or_else(|| Refusal::wrong("missing control model"))?;
-            writers.insert(self.rules.family(model)?.into());
-        }
-        Ok(writers)
+        work.map(|w| w.writers.clone()).unwrap_or_default()
     }
 
     fn writers(&self, task: &Task) -> Result<BTreeSet<String>, Refusal> {
-        let mut writers = self.actual_writers(task)?;
+        let mut writers = self.actual_writers(task);
         for binding in self.snapshot.bindings(&task.worker("impl")) {
             writers.insert(self.implementor_family(binding)?.into());
         }
@@ -1039,7 +1051,7 @@ impl Pool<'_> {
             .transpose()?;
         // Replace the prospective implementor. Actual writers survive a handover.
         let mut writers = if author.is_some() {
-            self.actual_writers(task)?
+            self.actual_writers(task)
         } else {
             self.writers(task)?
         };
