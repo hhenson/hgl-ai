@@ -258,3 +258,127 @@ async fn a_turn_ended_on_purpose_with_its_ready_in_hand_asks_for_no_assign() {
     assert!(!reason(&said).contains("waits for"), "{}", reason(&said));
     assert!(answering.findings().is_empty());
 }
+
+const NO_CHECKOUT: &str = "no checkout for demo#12";
+
+/// Roles could not prepare the turn, so it states no head and no `idle`.
+fn not_prepared(m: &mut Message) {
+    let b = m.body.as_object_mut().unwrap();
+    for field in ["start_head", "end_head", "forge_has"] {
+        b.remove(field);
+    }
+    b.insert("outcome".into(), json!("prep-failed"));
+    b.insert("error".into(), json!(NO_CHECKOUT));
+}
+
+/// The implementor's turn on its newest note was not prepared.
+fn unprepared(p: &Player, id: &str) -> Message {
+    let last = notes(p).pop();
+    turn(p, "ended", id, |m| {
+        if let Some(note) = last {
+            m.body["notes"] = json!([{"id":note.env.id,"kind":"assign"}]);
+        }
+        not_prepared(m);
+    })
+}
+
+/// #4419: nothing else runs it again or tells anyone.
+#[tokio::test]
+async fn a_second_unprepared_turn_in_a_row_is_told_and_an_assign_starts_the_worker() {
+    use crate::step::{assign, over, request, set_aside, take};
+    let (mut p, unit, ctx) = coding().await;
+    let first = unprepared(&p, "prep-1");
+    for _ in 0..2 {
+        play(&ctx, &first).await;
+        assert_eq!((notes(&p).len(), told(&p).len()), (1, 0));
+    }
+    assert_eq!(decisions(&p, "assign")[0].body["rule"], "failed-turn-again");
+    let second = unprepared(&p, "prep-2");
+    for m in [&second, &second, &first] {
+        play(&ctx, m).await;
+        assert_eq!((notes(&p).len(), told(&p).len()), (1, 1));
+    }
+    let said = told(&p).remove(0);
+    assert_eq!(said.body["rule"], "turn-failed");
+    assert_eq!(said.body["to"], "controller");
+    assert_eq!(said.body["trigger"], second.place.seq);
+    for part in [
+        "prep-2",
+        "ended prep-failed, 2 in a row",
+        "hgl-ai coordinator override step demo#12 assign --reason TEXT",
+        NO_CHECKOUT,
+    ] {
+        assert!(reason(&said).contains(part), "{part}: {}", reason(&said));
+    }
+
+    over(&p, &notes(&p)[0]).await;
+    let mut ask = request("ov-1", 12, assign());
+    ask.body["item"]["repo"] = json!("demo");
+    set_aside(take(&ctx, &ask).await);
+    let sent = notes(&p);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(json!(sent[1].env.recipient()), worker().unwrap());
+    play(&ctx, &second).await;
+    assert_eq!((notes(&p).len(), told(&p).len()), (2, 1));
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_turn_that_ran_sets_the_count_of_unprepared_ones_back() {
+    for (between, sent) in [("clean", 2), ("crash", 3)] {
+        let (p, _, ctx) = coding().await;
+        play(&ctx, &unprepared(&p, "prep-1")).await;
+        let ran = match between {
+            "clean" => turn(&p, "ended", "ran-1", |_| ()),
+            _ => crashed(&p, "ran-1"),
+        };
+        play(&ctx, &ran).await;
+        play(&ctx, &unprepared(&p, "prep-2")).await;
+        let out = (notes(&p).len(), told(&p).len());
+        assert_eq!(out, (sent, 0), "{between}");
+        play(&ctx, &unprepared(&p, "prep-3")).await;
+        let out = (notes(&p).len(), told(&p).len());
+        assert_eq!(out, (sent, 1), "{between}");
+    }
+}
+
+#[tokio::test]
+async fn a_reviewers_second_unprepared_turn_names_the_review_step() {
+    let (p, unit, ctx, first) = under_review().await;
+    let answering = p.answer_requests(&unit).await;
+    let end = reviewer_turn(&p, "ended", "prep-1", &first, not_prepared);
+    for _ in 0..2 {
+        play(&ctx, &end).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (2, 0));
+    }
+    let next = asks(&p).pop().unwrap();
+    let end = reviewer_turn(&p, "ended", "prep-2", &next, not_prepared);
+    for _ in 0..2 {
+        play(&ctx, &end).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (2, 1));
+    }
+    let said = told(&p).remove(0);
+    let step = format!("override step demo#12 review --pr 40 --head {HEAD}");
+    for part in [step.as_str(), NO_CHECKOUT] {
+        assert!(reason(&said).contains(part), "{part}: {}", reason(&said));
+    }
+    assert!(answering.findings().is_empty());
+}
+
+/// It states no head, so the head is where the turn before it ended.
+#[tokio::test]
+async fn an_unprepared_turn_with_its_ready_in_hand_asks_for_no_assign() {
+    let (p, unit, ctx) = coding().await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &turn(&p, "ended", "clean-1", |_| ())).await;
+    let mut m = ready(0, HEAD, None);
+    m.env.id = "ready-1".into();
+    inject(&p, &mut m);
+    play(&ctx, &m).await;
+    play(&ctx, &unprepared(&p, "prep-1")).await;
+    assert_eq!((notes(&p).len(), told(&p).len()), (0, 1));
+    let said = told(&p).remove(0);
+    assert!(reason(&said).contains("it is not run again"));
+    assert!(!reason(&said).contains("waits for"), "{}", reason(&said));
+    assert!(answering.findings().is_empty());
+}
