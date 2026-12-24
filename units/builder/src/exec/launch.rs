@@ -1764,6 +1764,7 @@ mod tests {
     #[cfg(feature = "integration")]
     #[test]
     fn a_piped_step_has_its_whole_log_and_waits_for_no_descendant() {
+        use std::io::{BufRead as _, Write as _};
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("step.log");
         let (never, hold) = fifo(dir.path(), "never");
@@ -1789,16 +1790,38 @@ mod tests {
         }
         drop(hold);
 
-        #[cfg(target_os = "linux")]
-        {
-            let ran = run("echo lost", Path::new("/dev/full"));
-            assert_eq!(ran.exit, Some(0));
-            let why = ran.error.unwrap();
-            assert!(
-                why.starts_with("the log is not whole: /dev/full: "),
-                "{why}"
-            );
-        }
+        // The log is a pipe that loses its reader once the step runs. The tester's sandbox
+        // has no /dev/full. The step writes more than a pipe holds, so the write fails even
+        // if a process that another test forks has the reader for a moment.
+        let ((lost, reader), (up, held), (go, mut release)) = (
+            fifo(dir.path(), "lost"),
+            fifo(dir.path(), "up"),
+            fifo(dir.path(), "go"),
+        );
+        let script = format!(
+            "echo up > '{up}'; read -r _ < '{go}'; head -c {} /dev/zero",
+            2 * PIPE_BYTES
+        );
+        // A reader alone, opened while the hold lets it: the step's thread takes the hold
+        // along, so a step that ends before it says `up` ends the read too.
+        let mut says = io::BufReader::new(std::fs::File::open(&up).unwrap());
+        let (said, ran) = std::thread::scope(|scope| {
+            let step = scope.spawn(|| {
+                let _held = held;
+                run(&script, Path::new(&lost))
+            });
+            let mut said = String::new();
+            says.read_line(&mut said).unwrap();
+            drop(reader);
+            release.write_all(b"go\n").unwrap();
+            (said, step.join().unwrap())
+        });
+        assert_eq!((&*said, ran.exit), ("up\n", Some(0)), "{:?}", ran.error);
+        let why = ran.error.unwrap();
+        assert!(
+            why.starts_with(&format!("the log is not whole: {lost}: ")),
+            "{why}"
+        );
     }
 
     /// hgl-ai#3165: a process that the first command left holds up the cleanup after it,
