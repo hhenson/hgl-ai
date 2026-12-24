@@ -77,6 +77,13 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
         if step.name.ends_with("@verify") {
             assert!(step.script.contains(&"c".repeat(40)));
             assert!(step.script.contains("read-tree"));
+            // A test leaves this file when the remote is to be away from then on.
+            if log.with_file_name("away").exists() {
+                return StepRun {
+                    unreachable: true,
+                    ..Default::default()
+                };
+            }
             return pass();
         }
         (self.0)(step, log, cancel)
@@ -904,6 +911,49 @@ fn a_retry_that_cannot_start_leaves_the_failure() {
     assert_eq!(s.errors_total, 1);
     let log = crate::log::read(&build.opts.log_dir, &s, Some("unit"), None).unwrap();
     assert_eq!(log, b"error: first");
+}
+
+/// hgl-ai#3217: the remote is away at the check before the retry, or at the retry itself.
+#[test]
+fn a_remote_lost_before_the_retry_leaves_the_failure_and_stops_the_lane() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for at_check in [true, false] {
+        let mut build = Build::new(&[("unit", &[]), ("next", &[])]);
+        build.opts.keep_going = true;
+        let calls = AtomicUsize::new(0);
+        let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
+            assert_eq!(step.name, "unit");
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                std::fs::write(log, "error: first").unwrap();
+                if at_check {
+                    std::fs::write(log.with_file_name("away"), "").unwrap();
+                }
+                return StepRun {
+                    exit: Some(1),
+                    ..Default::default()
+                };
+            }
+            StepRun {
+                unreachable: true,
+                ..Default::default()
+            }
+        });
+        let driven = build.run::<1>(&exec, &Cancel::default(), |_| {});
+        assert!(driven.unreachable);
+        assert_eq!(calls.into_inner(), if at_check { 1 } else { 2 });
+        let s = driven.summary;
+        assert_eq!(statuses(&s), [StepStatus::Fail]);
+        let unit = &s.steps[0];
+        assert_eq!(unit.exit, Some(1));
+        assert_eq!(
+            unit.reason.as_deref(),
+            Some("the retry could not start: the remote dropped")
+        );
+        assert!(unit.first_attempt.is_none() && !unit.flaky);
+        assert_eq!(s.errors_total, 1);
+        let log = crate::log::read(&build.opts.log_dir, &s, Some("unit"), None).unwrap();
+        assert_eq!(log, b"error: first");
+    }
 }
 
 /// The second ruling on #4676: the comparison that decides the step serves the alert too.

@@ -486,10 +486,7 @@ impl Worker {
                         look.checkouts =
                             worker.looked("checkouts", worker.free_left(h.as_ref()).await);
                     }
-                    if let Err(error) = worker.resume_landings(h.as_ref()).await {
-                        tracing::warn!(%error, "listing the landings needs retry");
-                        worker.retry_landing.notify_one();
-                    }
+                    worker.look_at_landings(h.as_ref()).await;
                 }
             };
             let kept = async {

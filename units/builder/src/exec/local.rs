@@ -1988,13 +1988,16 @@ cargo fetch --offline --locked --target "$host""#;
                         continue;
                     }
                 };
+                // A command can set the mtime back, but not the ctime.
                 let version = format!(
-                    "{}:{}:{}:{}:{}",
+                    "{}:{}:{}:{}:{}:{}:{}",
                     meta.dev(),
                     meta.ino(),
                     meta.len(),
                     meta.mtime(),
-                    meta.mtime_nsec()
+                    meta.mtime_nsec(),
+                    meta.ctime(),
+                    meta.ctime_nsec()
                 );
                 if !target.seen.insert((dir.join(&n), version)) {
                     continue;
@@ -2761,19 +2764,26 @@ mod tests {
         let archives = root.join("sources.1/archives");
         // The first start has no archive directory yet.
         assert!(!local.take_over(&Cancel::default()).unwrap().replaced);
-        std::fs::create_dir_all(archives.join(".partial-dir")).unwrap();
         let sum = "0".repeat(64);
         let partial = format!(".partial-{sum}-1-0");
+        // The publisher's name, but no regular file.
+        std::fs::create_dir_all(archives.join(format!(".partial-{sum}-1-1"))).unwrap();
         let outside = fixture.path().join("outside");
         for file in [
             &archives.join(&partial),
             &archives.join(&sum),
             &archives.join("notes"),
+            // Names that the publisher cannot make.
+            &archives.join(".partial-notes"),
+            &archives.join(format!(".partial-{sum}-1")),
+            &archives.join(format!(".partial-{sum}-1-x")),
+            &archives.join(format!(".partial-{sum}-1-0-0")),
+            &archives.join(".partial-0-1-0"),
             &outside,
         ] {
             std::fs::write(file, b"archive").unwrap();
         }
-        std::os::unix::fs::symlink(&outside, archives.join(".partial-link")).unwrap();
+        std::os::unix::fs::symlink(&outside, archives.join(format!(".partial-{sum}-1-2"))).unwrap();
         let names = || {
             let entries = std::fs::read_dir(&archives).unwrap();
             entries

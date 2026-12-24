@@ -22,8 +22,8 @@ pub(super) struct Faulty {
 }
 
 impl Faulty {
-    /// `pick` gets each call of `get`, `create`, `put` or `publish`, with the name of the
-    /// document or event and the value that a document is to have.
+    /// `pick` gets each call of `get`, `keys`, `create`, `put` or `publish`, with the name of
+    /// the document or event, or the prefix, and the value that a document is to have.
     pub(super) fn picked(
         hub: &Bus,
         pick: impl Fn(&str, &str, &Value) -> Fault + Send + Sync + 'static,
@@ -131,6 +131,7 @@ impl Hub for Faulty {
         self.hub.doc_watch(name).await
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
-        self.hub.doc_keys(prefix).await
+        self.call("keys", prefix, &Value::Null, self.hub.doc_keys(prefix))
+            .await
     }
 }

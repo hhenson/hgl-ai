@@ -550,54 +550,108 @@ impl hgl_ai_kit::Clock for Waits {
     }
 }
 
+/// A worker with a working tree, whose only wait of 30 seconds is the one before it looks
+/// at the landings again.
+#[cfg(feature = "integration")]
+struct Looks {
+    _root: tempfile::TempDir,
+    memory: MemoryHub,
+    h: Bus,
+    worker: Worker,
+    clock: hgl_ai_kit::clock::ScriptedClock,
+    waits: tokio::sync::mpsc::UnboundedReceiver<chrono::Duration>,
+}
+
+#[cfg(feature = "integration")]
+impl Looks {
+    const LANDING: &str = "doc.builder.landing.demo.12";
+
+    async fn new() -> Self {
+        let clock = hgl_ai_kit::clock::ScriptedClock::at_epoch();
+        let (armed, waits) = tokio::sync::mpsc::unbounded_channel();
+        let memory = MemoryHub::new(Arc::new(Waits {
+            clock: clock.clone(),
+            armed,
+        }));
+        // An identity whose reads of the builder's documents the test can refuse.
+        memory.grant("lane", "doc.builder.>");
+        let h: Bus = Arc::new(memory.connect("lane"));
+        let root = tempfile::tempdir().unwrap();
+        // Tree works, so only a listing that fails needs a retry.
+        let tree = root.path().join("tree");
+        let stand_in = std::fs::canonicalize("tests/support/tree").unwrap();
+        std::os::unix::fs::symlink(stand_in, &tree).unwrap();
+        std::fs::write(root.path().join("list.json"), "[]").unwrap();
+        let file = root.path().join("host.toml");
+        let others = "[builder.waits]\nreread = '1h'\nkept_retry = '1h'\nalive_every = '20m'\nalive_for = '1h'\n";
+        std::fs::write(&file, others).unwrap();
+        let mut cfg: crate::lane::Settings = serde_json::from_value(json!({"host":"host-a",
+            "root":root.path(),"tree":tree,"checks":"unused",
+            "toolchain":"example"}))
+        .unwrap();
+        cfg.waits = crate::waits::Live::of(file);
+        let worker = Worker::new(Lane::new(cfg).await.unwrap());
+        Self {
+            _root: root,
+            memory,
+            h,
+            worker,
+            clock,
+            waits,
+        }
+    }
+
+    /// A landing whose cleanup is still to be done.
+    async fn save_landing(&self) {
+        let row = json!({"repo":"demo","issue":12,"builds":[],"ended":true,"salvaged":true});
+        self.h.doc_create(Self::LANDING, row).await.unwrap();
+    }
+
+    /// Once the next look is armed: it is then due.
+    async fn next_look(&mut self) {
+        let retry = chrono::Duration::seconds(30);
+        while self.waits.recv().await.unwrap() != retry {}
+        self.clock.advance(retry);
+    }
+
+    async fn done(&self) {
+        let mut landing = self.h.doc_watch(Self::LANDING).await.unwrap();
+        while landing.next().await.unwrap().unwrap().value["done"] != true {}
+    }
+}
+
 /// hgl-ai#3028, item 3
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_failed_listing_of_the_landings_is_tried_again() {
-    let clock = hgl_ai_kit::clock::ScriptedClock::at_epoch();
-    let (armed, mut waits) = tokio::sync::mpsc::unbounded_channel();
-    let memory = MemoryHub::new(Arc::new(Waits {
-        clock: clock.clone(),
-        armed,
-    }));
-    // An identity whose reads of the builder's documents the test can refuse.
-    memory.grant("lane", "doc.builder.>");
-    let h: Bus = Arc::new(memory.connect("lane"));
-    let root = tempfile::tempdir().unwrap();
-    // Tree works, so only the refused listing needs a retry.
-    let tree = root.path().join("tree");
-    let stand_in = std::fs::canonicalize("tests/support/tree").unwrap();
-    std::os::unix::fs::symlink(stand_in, &tree).unwrap();
-    std::fs::write(root.path().join("list.json"), "[]").unwrap();
-    // The retry is the only wait of 30 seconds.
-    let file = root.path().join("host.toml");
-    let others = "[builder.waits]\nreread = '1h'\nkept_retry = '1h'\nalive_every = '20m'\nalive_for = '1h'\n";
-    std::fs::write(&file, others).unwrap();
-    let mut cfg: crate::lane::Settings = serde_json::from_value(json!({"host":"host-a",
-        "root":root.path(),"tree":tree,"checks":"unused",
-        "toolchain":"example"}))
-    .unwrap();
-    cfg.waits = crate::waits::Live::of(file);
-    let worker = Worker::new(Lane::new(cfg).await.unwrap());
-    let ownership = worker.start(h.clone()).await.unwrap();
-    let name = "doc.builder.landing.demo.12";
-    let row = json!({"repo":"demo","issue":12,"builds":[],"ended":true,"salvaged":true});
-    h.doc_create(name, row).await.unwrap();
-    memory.reads("lane", &["doc.builder.owner.>".into()]);
-    worker.retry_landing.notify_one();
-    let mut armed = async || {
-        let retry = async { while waits.recv().await.unwrap() != chrono::Duration::seconds(30) {} };
-        retry.await;
-        clock.advance(chrono::Duration::seconds(30));
-    };
-    armed().await;
+    let mut site = Looks::new().await;
+    let ownership = site.worker.start(site.h.clone()).await.unwrap();
+    site.save_landing().await;
+    site.memory.reads("lane", &["doc.builder.owner.>".into()]);
+    site.worker.retry_landing.notify_one();
+    site.next_look().await;
     // The refused listing arms the next one.
     let listing = ("lane".to_owned(), "doc.builder.landing.>".to_owned());
-    armed().await;
-    assert!(memory.refused_reads().contains(&listing));
-    memory.reads("lane", &["doc.builder.>".into()]);
-    let mut landing = h.doc_watch(name).await.unwrap();
-    while landing.next().await.unwrap().unwrap().value["done"] != true {}
+    site.next_look().await;
+    assert!(site.memory.refused_reads().contains(&listing));
+    site.memory.reads("lane", &["doc.builder.>".into()]);
+    site.done().await;
+    ownership.abort();
+}
+
+/// hgl-ai#3217: the listing that fails is the one of the start.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_start_outlives_a_failed_listing_of_the_landings() {
+    use faulty::{Fault, Faulty};
+    let mut site = Looks::new().await;
+    site.save_landing().await;
+    let away = Faulty::at(&site.h, "keys", "doc.builder.landing.", Fault::Away, 1);
+    let ownership = site.worker.start(away).await.unwrap();
+    let row = site.h.doc_get(Looks::LANDING).await.unwrap().unwrap().value;
+    assert!(row["done"].is_null(), "{row}");
+    site.next_look().await;
+    site.done().await;
     ownership.abort();
 }
 

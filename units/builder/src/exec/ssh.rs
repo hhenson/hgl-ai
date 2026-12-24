@@ -471,7 +471,7 @@ for f in ./* ./.[!.]* ./..?*; do
   continue
  fi
  x=-; [ ! -x "$f" ] || x=x
- v=$(stat -c '%s %i:%y' "$f") || continue
+ v=$(stat -c '%s %i:%y:%z' "$f") || continue
  printf '%s %s:%s %s/%s\n' "${{v%% *}}" "$x" "$(printf '%s' "${{v#* }}" | tr ' ' _)" "$dir" "$name"
 done"#,
                     self.quote(dir),

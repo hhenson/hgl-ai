@@ -577,7 +577,14 @@ async fn a_retry_counts_only_the_reports_that_it_wrote() {
         )
     };
     let old = report("old", "<failure message=\"first\"/>");
-    let new = report("new", "<failure message=\"second\"/>");
+    let new = report("new", "<failure message=\"again\"/>");
+    // One length, so that only its ctime tells an old file with new bytes.
+    assert_eq!(old.len(), new.len());
+    let in_place = format!(
+        "v=$(stat -c %i:%s:%y report.xml); touch -r report.xml stamp\n\
+         printf '%s' '{new}' > report.xml; touch -r stamp report.xml\n\
+         [ \"$v\" = \"$(stat -c %i:%s:%y report.xml)\" ] || rm report.xml\nexit 1"
+    );
     // What the retry does, and what the build then reports.
     for (retry, status, passed, failing) in [
         ("exit 1".to_owned(), BuildStatus::Fail, 0, None),
@@ -588,6 +595,8 @@ async fn a_retry_counts_only_the_reports_that_it_wrote() {
             1,
             Some("new"),
         ),
+        // hgl-ai#3217
+        (in_place, BuildStatus::Fail, 1, Some("new")),
     ] {
         let recipe = format!(
             "[[step]]\nname = \"check\"\nparser = \"junit\"\n\
@@ -1051,9 +1060,8 @@ async fn a_repeat_during_an_adoption_leaves_the_build_to_one_job() {
 #[tokio::test]
 async fn a_cancel_ends_the_fetch_of_main_and_the_wait_for_it() {
     use crate::lock::FileLock;
-    use std::io::Write;
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
-    let (reached, mut release) = site.fixture.hang_fetch();
+    let (reached, release) = site.fixture.hang_fetch();
     site.submit(FIRST).await;
     tokio::task::spawn_blocking(move || fs::read_to_string(reached).unwrap())
         .await
@@ -1065,20 +1073,23 @@ async fn a_cancel_ends_the_fetch_of_main_and_the_wait_for_it() {
 
     // Another build of the repository waits for the first one's fetch.
     let waiting = Cancel::default();
+    let refused = waiting.refusals();
     let second = {
         let lane = site.worker.lane.clone();
         let (record, cancel) = (site.ask(SECOND), waiting.clone());
         tokio::task::spawn_blocking(move || lane.prepare(&record, &[], &cancel))
     };
+    tokio::task::spawn_blocking(move || refused.recv().unwrap())
+        .await
+        .unwrap();
+    // The server still hangs, so only the cancels can end the wait and then the fetch.
     waiting.cancel();
-    site.worker.active.lock().unwrap()[FIRST].cancel();
-    // Only now can a fetch that nobody ended go on, and pass.
-    release.write_all(b"go\n").unwrap();
-
     assert_eq!(second.await.unwrap().err().unwrap().to_string(), "ended");
+    site.worker.active.lock().unwrap()[FIRST].cancel();
     let first = site.ended(FIRST).await;
     assert_eq!(first["status"], "not-run", "{first}");
     assert_eq!(first["reason"], "ended", "{first}");
+    drop(release);
     for lock in &locks {
         assert!(FileLock::try_lock(lock).unwrap().is_some(), "{lock:?}");
     }
@@ -1112,16 +1123,18 @@ async fn a_cancel_ends_the_wait_for_the_lock_of_the_shared_clone() {
     let src = fixture.linked("task", ".tasks/hgl-ai#12", &fixture.head);
     let held = crate::lock::FileLock::lock(&fixture.fetch_locks()[1]).unwrap();
     let cancel = Cancel::default();
+    let refused = cancel.refusals();
     std::thread::scope(|s| {
         let fetch = s.spawn(|| {
             let exec = &fixture.lane.exec;
             exec.fetch_main(src.to_str().unwrap(), "hgl-ai", &cancel)
         });
+        refused.recv().unwrap();
         cancel.cancel();
-        // Only now can a wait that nobody ended go on.
-        drop(held);
+        // The lock is still held, so only the cancel can end the wait.
         assert!(fetch.join().unwrap().is_err());
     });
+    drop(held);
     assert!(!fixture.common.join("fetches").exists());
 }
 

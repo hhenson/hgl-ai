@@ -958,7 +958,8 @@ impl Worker {
             // Recovery may have finished a build without waking its peers.
             owner::replace(h.as_ref(), landing::WAKE, json!({})).await?;
         }
-        self.resume_landings(h.as_ref()).await
+        self.look_at_landings(h.as_ref()).await;
+        Ok(())
     }
     /// Settle the build `d` of this host, which a former start left.
     async fn reconcile_run(&self, h: &Bus, d: Doc, stamping: &mut Vec<Value>) -> Result<()> {

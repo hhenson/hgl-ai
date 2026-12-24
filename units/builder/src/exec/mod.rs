@@ -38,6 +38,8 @@ struct CancelState {
     cancelled: bool,
     next: u64,
     hooks: Vec<(u64, Box<dyn Fn() + Send>)>,
+    #[cfg(test)]
+    refused: Option<std::sync::mpsc::Sender<()>>,
 }
 
 /// Removes its hook when dropped.
@@ -72,6 +74,14 @@ impl Cancel {
                 h();
             }
         }
+    }
+
+    /// Told each time that a [`ResourceWait`] with this request finds its resource taken.
+    #[cfg(test)]
+    pub(crate) fn refusals(&self) -> std::sync::mpsc::Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.0.lock().unwrap().refused = Some(tx);
+        rx
     }
 
     /// The same request (a clone of it).
@@ -218,6 +228,10 @@ impl ResourceWait {
             self.check()?;
             if let Some(guard) = take().map_err(|e| format!("{} lock: {e}", self.what))? {
                 return Ok(guard);
+            }
+            #[cfg(test)]
+            if let Some(refused) = &self.cancel.0.lock().unwrap().refused {
+                let _ = refused.send(());
             }
             self.again()?;
         }
