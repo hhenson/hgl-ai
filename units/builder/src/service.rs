@@ -980,34 +980,35 @@ impl Worker {
     // Cleanup needs a terminal record even if the build won the race with cancellation.
     async fn stop(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
         let mut updates = h.doc_watch(&key(id)).await?;
-        let cancel = self.active.lock().unwrap().get(id).cloned();
-        let d = get(h, id).await?;
-        ensure!(d.value["host"] == self.lane.cfg.host, "different builder");
-        if !pending(&d.value) {
-            return Ok(d);
-        }
-        let Some(cancel) = cancel else {
-            return self.end_lost(h, id).await;
-        };
-        cancel.cancel();
         let mut finished = self.finished.subscribe();
         loop {
-            // Nothing here writes its end any more: its last write has failed, or is there.
-            if !self.active.lock().unwrap().contains_key(id) {
-                let d = get(h, id).await?;
-                ensure!(!self.fenced.is_cancelled(), "successor took over");
-                if pending(&d.value) {
-                    return self.end_lost(h, id).await;
-                }
+            let cancel = self.active.lock().unwrap().get(id).cloned();
+            if let Some(cancel) = &cancel {
+                cancel.cancel();
+            }
+            let d = get(h, id).await?;
+            ensure!(d.value["host"] == self.lane.cfg.host, "different builder");
+            if !pending(&d.value) {
                 return Ok(d);
             }
-            let doc = tokio::select! {
-                doc = updates.next() => doc.context("builder unavailable")??,
-                _ = finished.changed() => continue,
+            ensure!(!self.fenced.is_cancelled(), "successor took over");
+            if cancel.is_none() {
+                // Nothing here writes its end: its last write has failed, or no job had it.
+                match self.end_lost(h, id).await? {
+                    Some(ended) => return Ok(ended),
+                    // A job may have started since.
+                    None => continue,
+                }
+            }
+            tokio::select! {
+                doc = updates.next() => {
+                    let doc = doc.context("builder unavailable")??;
+                    if !pending(&doc.value) {
+                        return Ok(doc);
+                    }
+                }
+                _ = finished.changed() => {}
                 _ = cancelled(&self.fenced) => bail!("successor took over"),
-            };
-            if !pending(&doc.value) {
-                return Ok(doc);
             }
         }
     }

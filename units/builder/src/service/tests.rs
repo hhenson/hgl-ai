@@ -260,6 +260,29 @@ async fn a_build_that_its_builder_lost_is_ended_and_asked_again() {
     }
 }
 
+/// hgl-ai#4310: an adoption while such a build is ended starts no job for it.
+#[tokio::test(start_paused = true)]
+async fn a_build_that_is_being_ended_is_not_dispatched() {
+    let (memory, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    h.doc_create(&key(FIRST), record(FIRST, "queued"))
+        .await
+        .unwrap();
+    let ending = memory.gate(&format!("put:{}", key(FIRST)));
+    let end = worker.end(h.as_ref(), FIRST);
+    let adopt = async {
+        ending.reached().await;
+        assert!(worker.active.lock().unwrap().contains_key(FIRST));
+        worker.adopt(&h).await.unwrap();
+        ending.open();
+    };
+    let (ended, ()) = tokio::join!(end, adopt);
+    let ended = ended.unwrap().value;
+    assert_eq!(ended["not_run_cause"], "ended", "{ended}");
+    assert!(worker.active.lock().unwrap().is_empty());
+}
+
 struct Activation;
 impl Admin for Activation {
     fn remove_place(&self, key: &str) -> Result<Value> {

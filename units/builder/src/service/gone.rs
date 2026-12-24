@@ -3,6 +3,20 @@
 //! builder has taken yet.
 use super::*;
 
+/// The entry of a build in `active` that is no job's. A dispatch of it does nothing, and an
+/// `end` waits for it as for a job.
+struct Reserved<'a> {
+    worker: &'a Worker,
+    id: String,
+}
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        self.worker.active.lock().unwrap().remove(&self.id);
+        self.worker.finished.send_replace(());
+    }
+}
+
 impl Worker {
     /// Whether the builder of `host` will not come back: it is retired, or the host file
     /// has it no more. Its sign of life outweighs both. With one hub identity for all
@@ -61,20 +75,51 @@ impl Worker {
         get(h, id).await
     }
 
-    /// End a pending build of this builder that no job here runs: its last write failed,
-    /// or a start could not end it.
-    pub(super) async fn end_lost(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
-        ensure!(self.leads(h).await?, "successor took over");
-        let ended = anyhow::anyhow!("ended");
-        let end = self.insist(h, id, || self.recover(h, id, Some(&ended)));
-        match end.await {
-            // Someone wrote it meanwhile, such as a job that has just started.
-            Err(e) if matches!(e.downcast_ref(), Some(HubError::Conflict { .. })) => {
-                Box::pin(self.stop(h, id)).await
-            }
-            Err(e) => Err(e),
-            Ok(()) => get(h, id).await,
+    /// Take the place of a job for the build `id`, so that none starts meanwhile. `None`:
+    /// a job has it.
+    fn reserve(&self, id: &str) -> Option<Reserved<'_>> {
+        let mut active = self.active.lock().unwrap();
+        if active.contains_key(id) {
+            return None;
         }
+        active.insert(id.to_owned(), Cancel::default());
+        Some(Reserved {
+            worker: self,
+            id: id.to_owned(),
+        })
+    }
+
+    /// End a pending build of this builder that no job here runs: its last write failed,
+    /// or a start could not end it. `None`: a job has it after all, or something else wrote
+    /// its record, so the caller looks again.
+    pub(super) async fn end_lost(&self, h: &dyn Hub, id: &str) -> Result<Option<Doc>> {
+        let Some(_reserved) = self.reserve(id) else {
+            return Ok(None);
+        };
+        ensure!(self.leads(h).await?, "successor took over");
+        let end = self.insist(h, id, || async {
+            let mut d = get(h, id).await?;
+            if !pending(&d.value) {
+                self.kept.add(&d.value);
+                return publish(h, &d.value).await;
+            }
+            self.check_owner(&d.value)?;
+            cut_short(&mut d.value);
+            // The record first. A successor that has taken it has the checkout too, and
+            // then this write fails. The row keeps `taking_tree` until the checkout is free.
+            self.finish(h, d, Some("ended")).await
+        });
+        match end.await {
+            Err(e) if matches!(e.downcast_ref(), Some(HubError::Conflict { .. })) => {
+                return Ok(None);
+            }
+            ended => ended?,
+        }
+        let d = get(h, id).await?;
+        if d.value["taking_tree"] == true {
+            self.free_kept(h, Some(&owner::place(&d.value))).await;
+        }
+        get(h, id).await.map(Some)
     }
 
     /// `end` of a landed artifact that is elected to a builder and not submitted, such as
