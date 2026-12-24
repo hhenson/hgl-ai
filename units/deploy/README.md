@@ -372,11 +372,15 @@ the run that failed began with the program that is there now. So a crash of the
 old agent after the install puts nothing back: the new one starts. The file is
 removed before the report says that the order is over, so a later crash puts
 nothing back. If it cannot be removed, the order stays open and the agent tries
-again in each round. A refused order is still refused then. A `broken` order is
-open too: what is installed can be a version that does not start, so its way back
-stays until the order is ended. An agent that finds no such order at its start
-removes it too. An older version does not: roll back to one only with an operator
-watching.
+again in each round. A refused order is still refused then, as the report has the
+refusal before the file is removed. A `broken` order is open too: what is installed
+can be a version that does not start, so its way back stays until the order is
+ended. An agent that finds no such order at its start removes it too. An older
+version does not: roll back to one only with an operator watching.
+
+For any unit, a crash before a refusal is saved can make it an interruption. The
+request of an override or a rollback then orders again, up to `interruptions`. An
+externally signed order ends at its first interruption.
 
 systemd does not say why the new agent failed. If the hub is away as it starts, a
 good version also counts as failed.
