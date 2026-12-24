@@ -505,6 +505,9 @@ async fn answer_gate(
     for k in ["id", "repo", "head", "unit", "platform", "arch"] {
         built[k] = m.body[k].clone();
     }
+    if work == Work::LinuxAsX86 {
+        built["arch"] = json!("x86_64");
+    }
     built["base_sha"] = m.body["base"].clone();
     built["tree"] = json!(tree);
     if work == Work::BuildFails {
