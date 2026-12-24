@@ -290,6 +290,25 @@ fn what_an_installer_does_not_know_is_named_and_nothing_else_waits() {
     assert_eq!(record.layout(), before);
 }
 
+/// The hub's file has a line for each key, so a line break in a subject could add one.
+#[test]
+fn an_ill_formed_subject_is_never_given_also_under_a_wider_right() {
+    let notes = |subject: &str| {
+        let target = format!("kind = \"subjects\", subject = \"{subject}\"");
+        files(&[("state", &row(&target, "w"))])
+    };
+    let (wide, odd) = (notes("note.>"), notes("note.a\\nb  # rules"));
+    let mut record = record(&wide);
+    let both = [("state", 1, &wide), ("state", 2, &odd)];
+    let left = record.give(request(&[("state", &[1, 2])], &both)).unwrap();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(!left[0].by_apply && may(&record, "state", "note.>"));
+    record.apply(&layout(&wide)).unwrap();
+    assert_eq!(record.rights.units["state"].access.len(), 1);
+    record.give(request(&[("state", &[2])], &[])).unwrap();
+    assert!(record.rights.units["state"].access.is_empty());
+}
+
 #[test]
 fn an_identity_is_a_persons_step() {
     let mut new = files(&[("fresh", "unit = \"fresh\"\nidentity = \"fresh\"\n")]);

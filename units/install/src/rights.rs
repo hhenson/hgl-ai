@@ -642,9 +642,11 @@ impl Record {
                     leave(unit, format!("the new identity {id}{hosts}"), false);
                 }
                 for row in stated.access {
-                    let has = had.is_some() && within(&row, &services);
+                    // First of all: a wider right covers an ill-formed subject too, and once
+                    // that right goes the subject would be in the hub's file by itself.
                     let possible = possible(&row);
-                    let gives = has || (possible && ordinary(unit, &row));
+                    let has = had.is_some() && within(&row, &services);
+                    let gives = possible && (has || ordinary(unit, &row));
                     if !gives {
                         leave(unit, phrase(&row), possible);
                     }
