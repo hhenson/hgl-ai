@@ -274,6 +274,8 @@ pub(super) fn bind(
     let mut binding = json!({"number":number,"host":host,"step":request["step"],"request":id});
     if again {
         binding["again"] = json!(true);
+        // An override of the life before is not of this one.
+        ways::refuse_ready(&mut next, ways::OVER);
         reopen(&mut next)?;
     }
     if let Some(turn) = old.get("turn") {

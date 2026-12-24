@@ -980,7 +980,7 @@ async fn a_way_acts_on_the_note_as_it_was_read_and_on_no_other() {
         (override_of("deliver", at("step", 9)), "it is now --at none"),
         (
             override_of("ready", json!({"repo":"demo","issue":12,"head":H1})),
-            "hgl-ai#4378",
+            "demo#12 has no implementor",
         ),
     ]
     .into_iter()
@@ -1079,7 +1079,8 @@ async fn a_tree_is_removed_only_after_the_turn_in_it() {
     let tree = format!("{PLAYED_HOST}=demo=12");
     let body = override_of("tree-remove", json!({"id":tree,"host":PLAYED_HOST}));
     let why = refused(&w.h, "r1", body.clone()).await;
-    assert!(why.contains(turn.as_str().unwrap()), "{why}");
+    let end = format!("`hgl-ai bridge end turn {} ", turn.as_str().unwrap());
+    assert!(why.contains(&end), "{why}");
     assert!(trees.asked().is_empty());
     w.end_turn(&turn).await;
     w.h.ack(&place).await;
@@ -1145,6 +1146,180 @@ async fn turns_publishes_the_ends_of_the_writing_turns_again() {
 }
 
 /// A hold of `scope` alone.
+/// State's row of pull request 44, which is of demo#12.
+async fn pull(h: &H, head: &str) {
+    let state = h.p.connect(&h.p.identity("state"));
+    let row = json!({"repo":"demo","number":44,"head":head,"task":{"repo":"demo","issue":12},
+        "folded":{"place":1,"id":"pr-44"}});
+    state.doc_create("doc.state.pr.demo.44", row).await.unwrap();
+}
+
+fn ready_at(head: &str, pr: Option<u64>) -> Value {
+    let mut item = json!({"repo":"demo","issue":12,"head":head});
+    if let Some(pr) = pr {
+        item["pr"] = json!(pr);
+    }
+    override_of("ready", item)
+}
+
+/// Ask for a `ready` at H1, and wait until the turn that it starts has ended. The turn is a
+/// real process: beats that go on meanwhile can use up the hour that the request waits.
+#[cfg(feature = "integration")]
+async fn ready_ran(w: &W, id: &str) -> Value {
+    let asked = ask(&w.h, id, ready_at(H1, Some(44)));
+    let decided = |doc: &Value| {
+        let mut rows = doc["overrides"].as_array().into_iter().flatten();
+        rows.any(|row| row["request"] == id && row["outcome"].is_string())
+    };
+    w.until(DOC, decided).await;
+    answer(&w.h, asked).await
+}
+
+/// The document of the task's implementor, bound to `host`.
+async fn implementor(h: &H, host: &str, asks: Value) {
+    let doc = json!({"seat":worker("impl"),"repo":"demo","issue":12,"asks":asks,
+        "bindings":[{"number":1,"host":host,"account":"login","model":"model-a",
+            "level":"task-only","proven":true,"step":"seeded"}]});
+    let bridge = h.p.connect(&h.p.identity("bridge"));
+    bridge.doc_create(DOC, doc).await.unwrap();
+}
+
+/// The work is pushed, and no release test passes, so no Ready goes out. The operator's
+/// `ready` starts a turn of the implementor that says so, though its seat is held.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn ready_publishes_the_ready_that_a_test_holds_back_under_a_hold() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    let place = w.assign("first").await;
+    w.h.ack(&place).await;
+    pull(&w.h, H1).await;
+    w.h.change(held_workers()).await;
+    w.h.state("held", None).await;
+    // The first try finds the tree elsewhere, and its reason is the refusal.
+    w.roles.answer(2, failed(quiet()));
+    let reply = ready_ran(&w, "r1").await;
+    assert_eq!(reply["state"], "refused", "{reply}");
+    let why = reply["reason"].as_str().unwrap();
+    assert!(why.contains("made no Ready: push refused"), "{why}");
+    assert!(w.h.events("evt.roles.ready").is_empty());
+
+    let about = json!({"repo":"demo","issue":12,"head":H1});
+    let body = json!({"text":"[codex] Ready: demo#44\n","branch":"q12","override":"r2"});
+    // Roles names no pull request that no note named to it: the bridge does.
+    let ready = json!({"kind":"evt.roles.ready","about":about,"body":body});
+    w.roles
+        .answer(3, json!({"outcome":"clean","messages":[ready]}));
+    let reply = ready_ran(&w, "r2").await;
+    assert_eq!(reply["state"], "done", "{reply}");
+    let changed = record(&w.h, "r2").await;
+    let sent = w.h.events("evt.roles.ready");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].body, body);
+    assert_eq!(sent[0].env.about.as_ref().unwrap().pr, Some(44));
+    assert_eq!(
+        sent[0].env.about.as_ref().unwrap().head.as_deref(),
+        Some(H1)
+    );
+    assert_eq!(sent[0].env.from_seat(), Some(worker("impl")));
+    assert_eq!(changed["after"]["ready"], sent[0].env.id);
+    let set_aside = format!("the release tests of demo#12 at {H1}");
+    assert_eq!(changed["set_aside"], json!([set_aside]));
+
+    let runs = w.roles.runs();
+    assert_eq!(runs.len(), 3);
+    assert!(runs[2].get("notes").is_none());
+    let asked = json!({"request":"r2","way":"ready","repo":"demo","issue":12,"head":H1});
+    assert_eq!(runs[2]["override"], asked);
+    let turns = w.h.events("evt.bridge.turn").into_iter();
+    let turns: Vec<_> = turns.filter(|t| t.body["override"] == "r2").collect();
+    let phases: Vec<_> = turns.iter().map(|t| &t.body["phase"]).collect();
+    assert_eq!(phases, ["started", "ended"]);
+    // Asked again it is answered from its record.
+    done(&w.h, "r2", ready_at(H1, Some(44))).await;
+    assert_eq!(w.h.events("evt.roles.ready").len(), 1);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The operator read another pull request or head than the task has now, or nothing can
+/// start the turn. Each refusal says what to do.
+#[tokio::test(start_paused = true)]
+async fn ready_is_refused_for_another_pull_request_or_head_and_where_no_turn_can_start() {
+    let mut h = H::new(json!([])).await;
+    let running = h.start().await;
+    let why = refused(&h, "r1", ready_at(H1, None)).await;
+    assert!(why.contains("no implementor with a binding"), "{why}");
+    pull(&h, H1).await;
+    implementor(&h, "host-a", json!([build(ASK)])).await;
+    let wait = format!("`hgl-ai bridge end wait worker.impl.demo.12 {ASK} --reason REASON`");
+    for (id, body, says) in [
+        ("r2", ready_at(H1, None), "name it with --pr 44"),
+        ("r3", ready_at(H1, Some(45)), "45 is no open pull request"),
+        ("r4", ready_at(H2, Some(44)), "is at 1111"),
+        ("r5", ready_at(H1, Some(44)), wait.as_str()),
+    ] {
+        let why = refused(&h, id, body).await;
+        assert!(why.contains(says), "{why}");
+    }
+    assert!(!ever(&h, DOC, |d| d.get("overrides").is_some()));
+    running.stop().await.unwrap();
+    h.check();
+}
+
+/// The implementor's document cannot be read, so nothing is written on it.
+#[tokio::test(start_paused = true)]
+async fn ready_is_refused_where_the_implementors_document_cannot_be_read() {
+    let h = H::new(json!([])).await;
+    implementor(&h, "host-a", json!([{"id":"q-0123abcd"}])).await;
+    let running = h.start().await;
+    let why = refused(&h, "r1", ready_at(H1, None)).await;
+    assert!(why.contains("cannot be read"), "{why}");
+    assert!(why.contains("`seat-documents`"), "{why}");
+    assert!(!ever(&h, DOC, |d| d.get("overrides").is_some()));
+    running.stop().await.unwrap();
+}
+
+/// The task's closure waits under the hold. A `ready` that comes after it is refused, and
+/// opens the hold for neither.
+#[tokio::test(start_paused = true)]
+async fn a_ready_after_the_closure_of_its_task_is_refused_under_a_hold() {
+    let mut h = H::new(json!([hold_all()])).await;
+    implementor(&h, PLAYED_HOST, json!([])).await;
+    let running = h.start().await;
+    let closed = Draft::new("note.closed", json!({}))
+        .id("closed")
+        .about(demo());
+    let hub = h.p.connect("coordinator");
+    hub.send_note_to(&worker("impl"), closed).await.unwrap();
+    let taken = |hub: &MemoryHub| !messages(hub, "evt.bridge.note").is_empty();
+    h.p.hub.until(taken).await;
+    let why = refused(&h, "r1", ready_at(H1, None)).await;
+    assert!(why.contains("the task is over"), "{why}");
+    assert_eq!(h.doc(DOC).await["overrides"][0]["outcome"], "refused");
+    assert!(h.roles.runs().is_empty());
+    assert!(h.events("evt.bridge.turn").is_empty());
+    running.stop().await.unwrap();
+    h.check();
+}
+
+/// After its answer to a restart hold the implementor's bridge starts no turn in this
+/// boot, for a `ready` neither.
+#[tokio::test(start_paused = true)]
+async fn a_stopped_bridge_refuses_a_ready() {
+    let mut h = H::new(json!([restart()])).await;
+    implementor(&h, PLAYED_HOST, json!([])).await;
+    let running = h.start().await;
+    h.state("stopped", None).await;
+    let why = refused(&h, "r1", ready_at(H1, None)).await;
+    assert!(why.contains("restart it, then ask anew"), "{why}");
+    assert!(h.roles.runs().is_empty());
+    assert!(h.events("evt.bridge.turn").is_empty());
+    running.stop().await.unwrap();
+    h.check();
+}
+
 fn hold_of(scope: Value) -> Value {
     json!({"id":7,"by":"operator","reason":"maintenance","at":"20261219T120000Z",
         "covers":{"kind":"seat","seat":scope}})
