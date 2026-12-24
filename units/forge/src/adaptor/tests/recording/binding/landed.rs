@@ -790,7 +790,7 @@ async fn serve(rig: &Rig) -> Running {
 async fn a_skip_ends_a_landing_that_the_forge_refuses_and_an_unskip_closes_it() {
     let mut rig = Rig::bound().await;
     rig.stop();
-    let mut running = serve(&rig).await;
+    let running = serve(&rig).await;
     rig.forge(|f| f.write_answers = vec![Some(403), Some(403)]);
     rig.go();
     rig.idle().await;
@@ -824,7 +824,7 @@ async fn a_skip_during_a_slow_close_lets_no_write_begin_and_none_go_untold() {
         let mut ingress = start(&rig.bus, &rig.state);
         let stall = Stall::over(&mut ingress, "/pulls/40", false);
         rig.ingress = ingress;
-        let mut running = serve(&rig).await;
+        let running = serve(&rig).await;
         rig.forge(|f| f.write_answers = vec![Some(403)]);
         rig.go();
         rig.idle().await;
