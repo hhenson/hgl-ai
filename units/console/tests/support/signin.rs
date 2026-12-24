@@ -543,13 +543,17 @@ pub async fn sign_in(b: &mut Browser, key: &mut SoftPasskey) -> reqwest::Respons
         .post_json("/auth/passkey/login/start", &serde_json::json!({}))
         .await;
     assert_eq!(r.status(), 200);
-    let rcr: RequestChallengeResponse = r.json().await.unwrap();
-    let cred = key.do_authentication(origin_url(), rcr).unwrap();
-    b.post_json(
-        "/auth/passkey/login/finish",
-        &serde_json::to_value(&cred).unwrap(),
-    )
-    .await
+    let (ask, started) = challenge(r).await;
+    let cred = key.do_authentication(origin_url(), ask).unwrap();
+    let answer = serde_json::json!({ "started": started, "credential": cred });
+    b.post_json("/auth/passkey/login/finish", &answer).await
+}
+
+/// The challenge of a started sign-in, and what goes back with its answer.
+pub async fn challenge(r: reqwest::Response) -> (RequestChallengeResponse, String) {
+    let said: serde_json::Value = r.json().await.unwrap();
+    let started = said["started"].as_str().unwrap().to_owned();
+    (serde_json::from_value(said).unwrap(), started)
 }
 
 /// GitHub's round trip: start, then the provider sends the browser back with `code`.

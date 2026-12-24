@@ -79,7 +79,7 @@ async function signin() {
   (pk.allowCredentials || []).forEach((c) => { c.id = b64urlToBuf(c.id); });
   const cred = await navigator.credentials.get({ publicKey: pk });
   const resp = cred.response;
-  const done = await post("/auth/passkey/login/finish", {
+  const credential = {
     id: cred.id,
     rawId: bufToB64url(cred.rawId),
     type: cred.type,
@@ -90,8 +90,8 @@ async function signin() {
       userHandle: resp.userHandle ? bufToB64url(resp.userHandle) : null,
     },
     extensions: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {},
-  });
-  enter(done);
+  };
+  enter(await post("/auth/passkey/login/finish", { started: opts.started, credential }));
 }
 
 function wire(id, fn) {
