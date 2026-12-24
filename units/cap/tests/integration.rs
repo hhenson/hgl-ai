@@ -1607,8 +1607,9 @@ fn every_profile_refuses_each_way_to_a_named_socket() {
 #[cfg(target_os = "linux")]
 const WAITS: &str = "echo $$; read line; echo lived";
 
-/// Runs only as the command of the test below: ends each process whose command line has
-/// the mark, as `pkill -f` does. One is its own, the others are outside its sandbox.
+/// Runs only as the command of the test below: signals the two processes that have the
+/// mark, as `pkill -f` would. One is its own, the other is outside its sandbox. It scans
+/// for no others: were the sandbox broken, a pattern could end a process of another run.
 #[test]
 #[cfg(target_os = "linux")]
 fn pattern_kill_helper() {
@@ -1629,30 +1630,21 @@ fn pattern_kill_helper() {
         .unwrap();
     let own_pid = own.id() as i32;
     assert_eq!(ready.trim(), own_pid.to_string());
-    let (mut reached, mut refused) = (Vec::new(), Vec::new());
-    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
-        let name = entry.file_name();
-        let Some(pid) = name.to_str().and_then(|n| n.parse::<i32>().ok()) else {
-            continue;
-        };
-        // A process that ended meanwhile has no command line.
-        let line = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
-        if !String::from_utf8_lossy(&line).contains(&mark) {
-            continue;
-        }
+    let signal = |pid: i32| {
+        // The whole argument, so that a pid taken by another process is left alone.
+        let line = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+        let last = line.split(|b| *b == 0).rfind(|arg| !arg.is_empty());
+        assert_eq!(last, Some(mark.as_bytes()), "{pid}");
         // SAFETY: kill has no memory-safety preconditions.
-        match errno(unsafe { libc::kill(pid, libc::SIGTERM) }.into()) {
-            0 => reached.push(pid),
-            error => refused.push((pid, error)),
-        }
-    }
-    assert_eq!(reached, [own_pid]);
-    assert!(refused.contains(&(other, libc::EPERM)), "{refused:?}");
+        errno(unsafe { libc::kill(pid, libc::SIGTERM) }.into())
+    };
+    assert_eq!(signal(other), libc::EPERM);
+    assert_eq!(signal(own_pid), 0);
     assert_eq!(own.wait().unwrap().signal(), Some(libc::SIGTERM));
 }
 
-/// Two runs each have a process with the same command line. A kill by pattern in one ends
-/// its own and leaves the other run alone (hgl-ai#3067).
+/// Two runs each have a process with the same command line. One run signals both: it ends
+/// its own and leaves the other run's alone (hgl-ai#3067).
 #[test]
 #[cfg(target_os = "linux")]
 fn a_pattern_kill_in_one_run_leaves_the_other_runs_process_alone() {
