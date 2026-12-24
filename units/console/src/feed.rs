@@ -275,6 +275,11 @@ impl Feed {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// A document as the pages have it, with secrets masked.
+    pub(crate) fn doc(&self, name: &str) -> Option<Value> {
+        self.state().docs.get(name)?.value.clone()
+    }
+
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
     }

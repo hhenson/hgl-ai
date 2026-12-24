@@ -107,20 +107,27 @@ Not shown yet: whether the coordinator gives an account work now, and why not (h
   between the threads. The landings of a day are one row, which opens. The result comes in parts, and
   the next one is read when the reader is at the end. The list stays as it was read: the page says when
   a thread has changed since.
-- **The box** is read with Enter or "Find". The first time in it becomes a filter of dates in the
+- **The box** is read with Enter or "Find". The first time in it (of two that begin together the longer) becomes a filter of dates in the
   reader's zone: today, yesterday, a weekday, "3 days ago", "last 7 days", this or last week (from
   Monday), month or year, "22 Dec", "22 Dec 2025", "2026-12-22", "Dec 2025" and "in December". Without a
   year it is the last one that has begun. All else are words, and so is a time in quotes.
 - **Filters** by project, by what was changed, and decisions only. They combine, and each in force
   can be removed. A tap on a line of the day takes all of them off and shows the list around its time.
 - **Only the last search counts:** a later answer to an older one is dropped. One that fails says why,
-  and the list before it stays.
+  and the list before it stays. Where unit owner has started again, the list begins anew.
 - **A thread stands** where the search found it. The result does not state that time, only when the
   thread last changed. So the page looks the time up in the thread's document, by unit owner's rule.
-  Where the document no longer has the message, the row stays between its neighbours.
-- **A thread** opens at the hit. Older messages are read as the reader goes back.
+  Where the document no longer has the message, the row stands with its neighbour in the list, and
+  never outside the days that were asked for.
+- **A thread** opens at the hit. Older messages are read as the reader goes back. One that
+  could not be read can be tried again.
 - `POST api/find` takes the body of the request and gives the result, without a sign-in, as all that is
-  read. Who a login is (`user`, `handle`) is left out and secrets are masked, also one that a hit cuts.
+  read. Who a login is (`user`, `handle`) is left out and secrets are masked.
+- **A hit is given only as its whole message, masked, has it,** since a part of a secret has no shape
+  to know it by. The message is taken from the thread's document, and an older one is asked of unit
+  owner, within `answer_seconds` for all. Where the sentence does not stand in it, or it did not come,
+  the page says that the text is not shown. Unit owner searches the text as it is: a search for a part
+  of a secret still finds its thread.
 - **The right to send it** is withheld with that for an answer (`ASK_NOTHING`, hgl-ai#3931). Until then
   the page says that the console may not search yet. Threads that are linked from elsewhere open, with
   the messages that their documents have.

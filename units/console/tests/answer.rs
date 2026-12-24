@@ -417,3 +417,52 @@ async fn a_search_that_is_not_answered_says_why() {
     let (status, why, _) = desk.asks(search(), None).await;
     assert_eq!((status, why.contains("did not reply")), (504, true));
 }
+
+#[tokio::test]
+async fn a_hit_is_held_against_its_whole_message() {
+    let mut desk = Desk::new().await;
+    desk.hub.only("req.owner.find", &["console"]);
+    let at = "20261223T160000Z";
+    let hit = |message: &str, after: &str| {
+        json!({ "message": message, "at": at, "hit": "two", "after": after })
+    };
+    let found = json!({ "threads": [{ "id": "c-0123abcd", "title": "T", "kind": "conversation",
+        "state": "open", "updated_at": at,
+        "hits": [hit("m-1", " weeks."), hit("m-2", "defghij"), hit("m-3", " days.")] }],
+        "days": [] });
+    let key = ["gh", "p_", "0123456789abctwodefghij"].concat();
+    let texts = [
+        ("m-1", "Every week.\nEvery two weeks.".to_owned()),
+        ("m-2", key),
+    ];
+
+    let request = Reader::default().post(FIND, &json!({ "words": "two" }));
+    let mut told = std::pin::pin!(desk.told_whole(request));
+    // The search, and then each message once. The third is not there.
+    for _ in 0..4 {
+        let ask = tokio::select! {
+            told = &mut told => panic!("too little was asked: {told:?}"),
+            given = desk.asked.next() => {
+                let given = given.unwrap().unwrap();
+                given.ack().await.unwrap();
+                given.message.as_ref().unwrap().clone()
+            }
+        };
+        let text = texts.iter().find(|(id, _)| ask.body["message"] == *id);
+        let mut reply = match text {
+            _ if ask.body["words"] == "two" => json!({ "state": "done", "value": found }),
+            Some((id, text)) => json!({ "state": "done", "value": {
+                "thread": "c-0123abcd", "older": 0, "newer": 0,
+                "messages": [{ "id": id, "sender": "owner", "at": at, "body": text }] } }),
+            None => json!({ "state": "refused", "reason": "no message" }),
+        };
+        reply["id"] = json!(ask.env.id);
+        desk.owner.answer(&ask, reply).await.unwrap();
+    }
+    let (status, body) = told.await;
+    assert_eq!(status, 200);
+    let hits = body["threads"][0]["hits"].as_array().unwrap();
+    let shown: Vec<_> = hits.iter().map(|h| (&h["hit"], &h["after"])).collect();
+    let (none, two, weeks) = (json!(""), json!("two"), json!(" weeks."));
+    assert_eq!(shown, [(&two, &weeks), (&none, &none), (&none, &none)]);
+}

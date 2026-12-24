@@ -58,25 +58,31 @@ const FORMS = [
     const back = (t.weekday - WEEKDAYS.indexOf(name.toLowerCase()) + 7) % 7;
     return span(t.y, t.m, t.d - (last && !back ? 7 : back));
   }],
-].map(([form, means]) => [new RegExp(`(?<![\\w-])(?:(?:on|in|from) )?${form}(?![\\w-])`.replaceAll(" ", "\\s+"), "i"), means]);
+].map(([form, means]) => [new RegExp(`(?<![\\w-])(?:(?:on|in|from) )?${form}(?![\\w-])`.replaceAll(" ", "\\s+"), "gi"), means]);
 
 /**
  * What the reader wrote: the first time in it as `from` and `to`, in milliseconds and `null`
- * without one, and all else as `words`. What stands in quotes is a phrase and never a time.
+ * without one, and all else as `words`. Of two forms that begin together the longer counts, and
+ * a date that no calendar has is no time. What stands in quotes is a phrase and never a time.
  */
 export function parse(text, now) {
   const at = new Date(now);
   const today = { now, y: at.getFullYear(), m: at.getMonth(), d: at.getDate(), weekday: at.getDay() };
   // As long as the text, so that a place in one is the same place in the other.
   const open = text.replace(/["“”„][^"“”„]*(?:["“”„]|$)/g, (quoted) => "\0".repeat(quoted.length));
+  let first = null;
   for (const [form, means] of FORMS) {
-    const found = form.exec(open);
-    const when = found && means(found, today);
-    if (!when) continue;
-    const rest = [text.slice(0, found.index), text.slice(found.index + found[0].length)];
-    return { words: rest.map((part) => part.trim()).filter(Boolean).join(" "), ...when };
+    for (const found of open.matchAll(form)) {
+      const when = means(found, today);
+      if (!when) continue;
+      const [at, long] = [found.index, found[0].length];
+      if (!first || at < first.at || (at === first.at && long > first.long)) first = { at, long, when };
+      break;
+    }
   }
-  return { words: text.trim(), from: null, to: null };
+  if (!first) return { words: text.trim(), from: null, to: null };
+  const rest = [text.slice(0, first.at), text.slice(first.at + first.long)];
+  return { words: rest.map((part) => part.trim()).filter(Boolean).join(" "), ...first.when };
 }
 
 // ---- What is searched for -------------------------------------------------------------
@@ -142,7 +148,7 @@ export const newest = (docs) => under(docs, THREADS).reduce((last, [, t]) => (t.
  * The search that is `wanted` and the one that is `shown`, with its `pages`. `ask` gives the
  * result of a request, `mark` what is kept with the first page. Only the last request counts:
  * the answer to an older one is dropped, whenever it comes. One that fails leaves the list as it
- * was, with `why`. `changed` is called when an answer has been taken, never at the start.
+ * was, with `why`. An Error with `refused` is unit owner's own no. `changed` is called when an answer has been taken, never at the start.
  */
 export function finder(ask, changed, mark = () => null) {
   const held = { wanted: ALL, shown: null, pages: [], mark: null, busy: false, why: null, begun: false };
@@ -161,6 +167,11 @@ export function finder(ask, changed, mark = () => null) {
     } catch (e) {
       if (mine !== last) return;
       held.why = String(e.message ?? e);
+      if (e.refused && body.after) {
+        // The list cannot go on, as after a restart of unit owner: only a new search helps.
+        held.pages = held.pages.map(({ next, ...page }) => page);
+        retry = () => act.search();
+      }
     }
     held.busy = false;
     changed();
@@ -190,18 +201,46 @@ export function finder(ask, changed, mark = () => null) {
 /**
  * When a thread stands in the list: by the rule of unit owner's search, the newest time in it that
  * the filter lets through, or the nearest to `around`. A result does not state it (`updated_at` can be
- * after the days that were asked for), so it is looked up in the thread's document. `null`: that
- * no longer has the message.
+ * after the days that were asked for), so it is looked up in the thread's document. That has only
+ * the newest messages: `null` where the time can be that of an older one.
  */
 function stands(t, of, doc, until) {
   if (of.decided) return time(t.hits?.[0]?.decision?.at);
   const said = [...(doc?.messages ?? []), ...(doc?.decisions ?? []), ...(doc?.changes ?? []), ...(t.hits ?? []).map((h) => h.decision ?? h)];
   const all = [doc?.created_at, ...said.map((x) => x.at)].filter(Boolean).map(time)
     .filter((at) => at <= until && (of.from === null || at >= of.from) && (of.to === null || at < of.to));
-  if (!all.length) return null;
-  if (!of.around) return Math.max(...all);
+  if (!of.around) {
+    if (all.length) return Math.max(...all);
+    const last = time(t.updated_at);
+    return (of.from === null || last >= of.from) && (of.to === null || last < of.to) ? last : null;
+  }
   const around = time(of.around);
+  const kept = doc?.older ? time(doc.messages?.[0]?.at) : null;
+  if (!all.length || (kept !== null && around < kept)) return null;
   return all.reduce((a, b) => (Math.abs(b - around) < Math.abs(a - around) ? b : a));
+}
+
+/**
+ * The times at which `threads`, a part of the list, stand. Their order is unit owner's, so one whose
+ * time is not known stands with its neighbour: the one before it, or the next where it is the
+ * first. `before` is the time of the last row of the part before. None is outside the filter.
+ */
+function places(threads, of, docs, until, before) {
+  const all = threads.map((t) => stands(t, of, docs[THREADS + t.id], until));
+  let next = null;
+  for (let i = all.length - 1; i >= 0; i -= 1) {
+    if (all[i] === null) continue;
+    // The document may lack a newer message of these days: it is not older than the next one.
+    all[i] = Math.max(all[i], next ?? all[i]);
+    next = all[i];
+  }
+  let last = before;
+  return threads.map((t, i) => {
+    // Without any neighbour: as near to its last change as the filter lets it be.
+    const alone = () => (of.around ? time(of.around) : Math.min(time(t.updated_at), (of.to ?? Infinity) - 1));
+    last = Math.min(last, all[i] ?? (Number.isFinite(last) ? last : next ?? alone()));
+    return last;
+  });
 }
 
 const two = (n) => String(n).padStart(2, "0");
@@ -213,14 +252,16 @@ const two = (n) => String(n).padStart(2, "0");
  */
 export function rows(pages, of, docs, until, now, locale = []) {
   const all = new Map();
+  let last = Infinity;
   for (const page of pages) {
-    let last = Infinity;
-    for (const t of page.threads ?? []) {
-      const at = Math.min(last, stands(t, of, docs[THREADS + t.id], until) ?? last);
-      last = Number.isFinite(at) ? at : time(t.updated_at);
+    const found = page.threads ?? [];
+    // Around a time each part has rows on both sides of those before it.
+    const times = places(found, of, docs, until, of.around ? Infinity : last);
+    last = times.at(-1) ?? last;
+    for (const [i, t] of found.entries()) {
       const decision = of.decided ? t.hits?.[0]?.decision : null;
       const key = decision ? `${t.id}/${decision.id}` : t.id;
-      if (!all.has(key)) all.set(key, { key, kind: decision ? "decision" : "thread", at: last, thread: t });
+      if (!all.has(key)) all.set(key, { key, kind: decision ? "decision" : "thread", at: times[i], thread: t });
     }
     for (const line of page.days ?? []) {
       const key = [line.at, line.kind, line.repo, line.pr ?? line.issue, line.text].join(" ");

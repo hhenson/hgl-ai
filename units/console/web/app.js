@@ -625,8 +625,9 @@ async function ask(body) {
     throw new Error("The console did not reply.");
   }
   const said = await answer.json().catch(() => null);
-  if (!answer.ok || !said) throw new Error(said?.error || `The console's answer cannot be read (HTTP ${answer.status}).`);
-  return said;
+  if (answer.ok && said) return said;
+  const why = said?.error || `The console's answer cannot be read (HTTP ${answer.status}).`;
+  throw Object.assign(new Error(why), { refused: answer.status === 409 });
 }
 
 /** How many times in a row the list goes on by itself to fill the window. The many landings of
@@ -678,8 +679,11 @@ function submit() {
 
 const hour = (ms) => h("time", { title: clock(ms) }, model.clock(ms, ms, 0));
 
-/** A hit in its sentence. One with a secret in it comes masked, with nothing to mark. */
-const sentence = (hit) => [hit.before, hit.hit ? h("mark", null, hit.hit) : null, hit.after];
+/** A hit in its sentence. One with a secret in it comes masked, with nothing to mark, or empty. */
+const sentence = (hit) => {
+  if (hit.before || hit.hit || hit.after) return [hit.before, hit.hit ? h("mark", null, hit.hit) : null, hit.after];
+  return hit.decision?.line ?? "Open the message. Its text is not shown here: it may have a secret in it.";
+};
 
 const threadLink = (thread, message, ...text) => h("a", { href: threads.address(thread, message) }, ...text);
 
@@ -695,7 +699,7 @@ function decisionNotes(d) {
 const hitView = (t, hit) => {
   const d = hit.decision;
   return h("li", null,
-    d ? [h("b", null, "Decided: "), threadLink(t.id, d.message, hit.hit === undefined ? d.line : sentence(hit))] : threadLink(t.id, hit.message, sentence(hit)),
+    d ? [h("b", null, "Decided: "), threadLink(t.id, d.message, sentence(hit))] : threadLink(t.id, hit.message, sentence(hit)),
     " ", h("small", null, clock(d?.at ?? hit.at)), d ? decisionNotes(d) : null);
 };
 
@@ -704,7 +708,7 @@ const about = (t) => [t.kind === "question" ? `Question, ${t.state}` : t.state =
 const threadRow = ({ key, kind, at, thread: t }) => {
   const [hit] = t.hits ?? [];
   return h("li", { "data-row": key }, hour(at), kind === "decision"
-    ? h("div", null, threadLink(t.id, hit.decision.message, hit.hit === undefined ? hit.decision.line : sentence(hit)), decisionNotes(hit.decision), h("small", null, "In ", prose(t.title)))
+    ? h("div", null, threadLink(t.id, hit.decision.message, sentence(hit)), decisionNotes(hit.decision), h("small", null, "In ", prose(t.title)))
     : h("div", null, threadLink(t.id, null, prose(t.title)), h("small", null, about(t)),
       t.hits?.length ? h("ul", { class: "hits" }, t.hits.map((x) => hitView(t, x))) : null));
 };
@@ -775,7 +779,11 @@ const ownDoc = (id) => state.docs[`doc.owner.thread.${id}`];
 function opened(id, goal) {
   if (state.thread?.id !== id || state.thread.goal !== goal) state.thread = { id, goal, read: null, busy: null, why: null, begun: false };
   const t = state.thread;
-  if (drawn !== location.hash) state.aim = goal;
+  if (drawn !== location.hash) {
+    state.aim = goal;
+    // Opened again, what could not be read is asked for again.
+    if (t.why && !t.read) Object.assign(t, { begun: false, why: null });
+  }
   const doc = ownDoc(id);
   const has = doc && !doc.cut && (!goal || doc.messages?.some((m) => m.id === goal));
   // Its document has only the newest messages, and a long text in it can be cut.
@@ -789,7 +797,7 @@ function opened(id, goal) {
 
 /** Read the messages around `message`, or those on one side of it. */
 async function readPlace(t, message, way = null) {
-  Object.assign(t, { busy: way ?? "all", why: null });
+  Object.assign(t, { busy: way ?? "all", why: null, failed: null });
   try {
     const got = await ask(threads.place(t.id, message, way));
     const before = threads.joined(t.read, ownDoc(t.id));
@@ -799,6 +807,7 @@ async function readPlace(t, message, way = null) {
     }
   } catch (e) {
     t.why = String(e.message ?? e);
+    t.failed = [message, way];
   }
   t.busy = null;
   if (state.thread !== t) return;
@@ -820,6 +829,14 @@ function drawAbove() {
   const at = depth(first) - scrollY;
   draw(true, 0);
   if (first?.isConnected) scrollBy({ top: depth(first) - scrollY - at, behavior: "instant" });
+}
+
+/** Why a thread has no message here. That it is not there is said only where that is known. */
+function noMessage(t, doc) {
+  if (t.busy) return "Reading the thread…";
+  if (doc) return "It has no message.";
+  const { lost, sources } = state.status;
+  return t.why || lost || sources["doc.owner.thread."] ? "The thread could not be read." : "The hub has no such thread.";
 }
 
 const VIA = { page: "on this page", slack: "in Slack", terminal: "in the terminal" };
@@ -848,10 +865,10 @@ function threadView({ thread: id, message: goal }) {
     decisions.length ? h("section", { class: "cards", "data-part": "decisions" }, h("h2", null, "Decided here"),
       h("ul", { class: "card list" }, decisions.map((d) => h("li", { "data-row": `decision ${d.id}` }, d.message ? threadLink(id, d.message, d.line) : d.line, " ", h("small", null, clock(d.at)), decisionNotes(d))))) : null,
     h("section", { class: "cards", "data-part": "messages" }, h("h2", null, "Messages"),
-      t.why ? h("p", { class: "failed", role: "alert", "data-part": "why" }, "▲ ", t.why) : null,
+      t.why ? h("p", { class: "failed", role: "alert", "data-part": "why" }, "▲ ", t.why, " ", t.failed ? h("button", { type: "button", "data-retry": "" }, "Try again") : null) : null,
       further(t, shown, "older"),
       shown.messages.length ? h("ol", { class: "thread", id: "messages" }, shown.messages.map((m) => messageView(m, goal)))
-        : h("p", { class: "empty card" }, t.busy ? "Reading the thread…" : doc ? "It has no message." : "The hub has no such thread."),
+        : h("p", { class: "empty card" }, noMessage(t, doc)),
       further(t, shown, "newer")),
   ];
 }
@@ -1000,7 +1017,7 @@ document.addEventListener("click", (e) => {
   if (id) reply(id);
   const button = e.target.closest?.("button");
   if (!button) return;
-  const { around, line, drop, again, more, read: way } = button.dataset;
+  const { around, line, drop, again, more, retry, read: way } = button.dataset;
   if (around) {
     // All that happened then, so no other filter stays.
     [state.box, state.aim] = ["", line];
@@ -1015,6 +1032,10 @@ document.addEventListener("click", (e) => {
   }
   if (more !== undefined) goOn();
   if (way) readOn(way);
+  if (retry !== undefined && state.thread.failed) {
+    readPlace(state.thread, ...state.thread.failed);
+    draw(true);
+  }
 });
 document.addEventListener("submit", (e) => {
   if (e.target.id !== "find") return;

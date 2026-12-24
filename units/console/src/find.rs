@@ -2,7 +2,10 @@
 //! to unit owner, whose result the page shows as it is, less secrets and who a login is.
 //! It changes nothing, so it needs no sign-in, as all that the page reads.
 
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use axum::{
     Json,
@@ -10,8 +13,9 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use futures::{StreamExt, stream};
 use hgl_ai_kit::{
-    HubError,
+    HubError, Time,
     hub::{Answer as Heard, Draft, nats::MAX_MESSAGE_BYTES},
     way::{Reply, State as Became},
 };
@@ -28,24 +32,107 @@ use crate::{
 const REQUEST: &str = "req.owner.find";
 const RESULT: &str = "find-result.v1";
 
+/// What unit owner puts where it cut a sentence.
+const CUT: char = '\u{2026}';
+
+/// How many messages are asked for at a time, to hold hits against them.
+const AT_ONCE: usize = 8;
+
 /// The rows under `name`, none where there are none.
 fn rows<'a>(value: &'a mut Value, name: &str) -> impl Iterator<Item = &'a mut Value> {
     let rows = value.get_mut(name).and_then(Value::as_array_mut);
     rows.into_iter().flatten()
 }
 
-/// A hit cuts its sentence in three, and with it a secret whose shape no part has. So the
-/// sentence is looked at whole, and one with a secret is given masked, with no hit in it.
-fn mask_hits(result: &mut Value) {
+/// The words of a hit with what stands around them, as they are in its text: without the
+/// marks of unit owner where it cut the sentence. `None`: a decision that has no hit.
+fn sentence(hit: &Value) -> Option<String> {
+    let part = |name: &str| hit[name].as_str().unwrap_or_default();
+    let (before, after) = (part("before"), part("after"));
+    let before = before.strip_prefix(CUT).unwrap_or(before);
+    let after = after.strip_suffix(CUT).unwrap_or(after);
+    let found = part("hit");
+    (!found.is_empty()).then(|| [before, found, after].concat())
+}
+
+/// Whether a hit's sentence, masked, stands in `text`, which was masked whole.
+fn stands_in(hit: &Value, text: &str) -> bool {
+    sentence(hit).is_none_or(|said| text.contains(&redact(&said)))
+}
+
+/// Unit owner cuts a sentence out of its text, and with it a secret whose shape no part has,
+/// such as a line of a key. So a sentence is given only as it stands in `text`, which was
+/// masked whole. One with a secret in it has no hit to mark. One that does not stand there,
+/// or whose text is not known, is left empty.
+fn show(hit: &mut Value, text: Option<&str>) {
+    let Some(said) = sentence(hit) else {
+        return;
+    };
+    let masked = redact(&said);
+    let known = text.is_some_and(|text| text.contains(&masked));
+    if known && masked == said {
+        return;
+    }
+    let shown = if known { masked } else { String::new() };
+    hit["before"] = shown.into();
+    hit["hit"] = "".into();
+    hit["after"] = "".into();
+}
+
+fn body_of<'a>(messages: &'a Value, id: &str) -> Option<&'a str> {
+    let mut messages = messages.as_array()?.iter();
+    messages.find(|m| m["id"] == id)?["body"].as_str()
+}
+
+/// The whole text of a message, masked, from unit owner.
+async fn whole(app: &App, thread: &str, message: &str, until: Time) -> Option<String> {
+    let place = json!({ "thread": thread, "message": message, "before": 0, "after": 0 });
+    let heard = app.hub.request(Draft::new(REQUEST, place), until).await;
+    let Ok(Heard::Reply(reply)) = heard else {
+        return None;
+    };
+    let (_, reply) = Reply::of(&reply.body)?;
+    let value = reply.value.filter(|v| schema::accepts(RESULT, v))?;
+    body_of(&value["messages"], message).map(redact)
+}
+
+/// Hold each hit against its whole text ([`show`]): a decision's own line, a message as the
+/// thread's document has it, and else as unit owner gives it by `until`.
+async fn check_hits(app: &App, result: &mut Value, until: Time) {
+    let mut unknown = BTreeSet::new();
     for thread in rows(result, "threads") {
+        let id = thread["id"].as_str().unwrap_or_default().to_owned();
+        let doc = app.feed.doc(&format!("doc.owner.thread.{id}"));
+        let doc = doc.unwrap_or_default();
         for hit in rows(thread, "hits") {
-            let part = |name: &str| hit[name].as_str().unwrap_or_default();
-            let whole = [part("before"), part("hit"), part("after")].concat();
-            let masked = redact(&whole);
-            if masked != whole {
-                hit["before"] = masked.into();
-                hit["hit"] = "".into();
-                hit["after"] = "".into();
+            let Some(message) = hit["message"].as_str().map(str::to_owned) else {
+                let line = hit["decision"]["line"].as_str().map(redact);
+                show(hit, line.as_deref());
+                continue;
+            };
+            match body_of(&doc["messages"], &message) {
+                Some(text) if stands_in(hit, text) => show(hit, Some(text)),
+                // An older message, or one that the document has shortened.
+                _ => {
+                    unknown.insert((id.clone(), message));
+                }
+            }
+        }
+    }
+    let texts: BTreeMap<(String, String), Option<String>> = stream::iter(unknown)
+        .map(|(thread, message)| async move {
+            let text = whole(app, &thread, &message, until).await;
+            ((thread, message), text)
+        })
+        .buffer_unordered(AT_ONCE)
+        .collect()
+        .await;
+    for thread in rows(result, "threads") {
+        let id = thread["id"].as_str().unwrap_or_default().to_owned();
+        for hit in rows(thread, "hits") {
+            let message = hit["message"].as_str().unwrap_or_default().to_owned();
+            if let Some(text) = texts.get(&(id.clone(), message)) {
+                show(hit, text.as_deref());
             }
         }
     }
@@ -97,7 +184,7 @@ pub async fn find(
             value: Some(mut value),
             ..
         }) if schema::accepts(RESULT, &value) => {
-            mask_hits(&mut value);
+            check_hits(&app, &mut value, until).await;
             leave_out(&mut value, LOGIN);
             mask(&mut value);
             Json(value).into_response()
@@ -113,23 +200,51 @@ pub async fn find(
 mod tests {
     use super::*;
 
+    fn hit(before: &str, hit: &str, after: &str) -> Value {
+        json!({ "message": "m-1", "before": before, "hit": hit, "after": after })
+    }
+
+    fn shown(mut given: Value, text: Option<&str>) -> [String; 3] {
+        show(&mut given, text.map(redact).as_deref());
+        ["before", "hit", "after"].map(|part| given[part].as_str().unwrap().to_owned())
+    }
+
     #[test]
-    fn a_secret_that_a_hit_cuts_is_masked_and_other_hits_stay() {
+    fn a_sentence_is_shown_only_as_its_masked_text_has_it() {
         let key = ["gh", "p_", "0123456789abcdefghij"].concat();
+        let text = format!("Every two weeks. Use {key} now.");
+        let whole = Some(text.as_str());
+        let plain = ["Every ", "two weeks", "."];
+        let [before, found, after] = plain;
+        assert_eq!(shown(hit(before, found, after), whole), plain);
+        let cut = ["\u{2026}ery ", "two", " wee\u{2026}"];
+        assert_eq!(shown(hit(cut[0], cut[1], cut[2]), whole), cut);
+
+        // The hit cuts the key: the sentence comes masked.
         let (start, end) = key.split_at(8);
-        let secret = json!({ "before": "Use ", "hit": start, "after": format!("{end} now.") });
-        let plain = json!({ "before": "Every ", "hit": "two weeks", "after": "." });
+        let given = hit("Use ", start, &format!("{end} now."));
+        assert_eq!(shown(given, whole), ["Use [redacted] now.", "", ""]);
+        // Its start is beyond what unit owner gives: no shape matches the rest.
+        let given = hit("\u{2026}", "defg", "hij now.");
+        assert_eq!(shown(given, whole), ["", "", ""]);
+        // The text is not known.
+        assert_eq!(shown(hit(before, found, after), None), ["", "", ""]);
+    }
+
+    #[test]
+    fn a_line_of_a_private_key_is_not_shown() {
+        let edge = |word: &str| ["-----", word, " PRIVATE KEY-----"].concat();
+        let line = "MC4CAQAwBQYDK2VwBCIEIA";
+        let text = format!("Here:\n{}\n{line}\n{}\n", edge("BEGIN"), edge("END"));
+        let given = hit("MC4", "C", &line[4..]);
+        assert_eq!(shown(given, Some(&text)), ["", "", ""]);
+    }
+
+    #[test]
+    fn a_decision_without_a_hit_stays_as_it_is() {
         let decision = json!({ "decision": { "line": "Weekly." } });
-        let mut result = json!({ "threads": [
-            { "id": "q-1" }, { "hits": [secret, plain, decision] },
-        ] });
-        mask_hits(&mut result);
-        let hits = &result["threads"][1]["hits"];
-        assert_eq!(
-            hits[0],
-            json!({ "before": "Use [redacted] now.", "hit": "", "after": "" })
-        );
-        assert_eq!((&hits[1], &hits[2]), (&plain, &decision));
-        assert_eq!(result["threads"][0], json!({ "id": "q-1" }));
+        let mut given = decision.clone();
+        show(&mut given, None);
+        assert_eq!(given, decision);
     }
 }

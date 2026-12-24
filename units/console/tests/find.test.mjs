@@ -45,6 +45,10 @@ test("a time in words becomes dates, and all else stays words", () => {
     ["last wednesday", "", "2026-12-16", "2026-12-16"],
     ["3 days ago", "", "2026-12-20", "2026-12-20"],
     ["last 7 days", "", "2026-12-17", "2026-12-23"],
+    // The first one in the text, and of two that begin together the longer.
+    ["yesterday 22 Dec", "22 Dec", "2026-12-22", "2026-12-22"],
+    ["today or 2026-12-01", "or 2026-12-01", "2026-12-23", "2026-12-23"],
+    ["31 Feb or 1 Dec", "31 Feb or", "2026-12-1", "2026-12-1"],
     // No time.
     ["31 Feb", "31 Feb"],
     ["it may land", "it may land"],
@@ -166,6 +170,22 @@ test("a search that fails says why and leaves the list, and can be tried again",
   assert.deepEqual(requests[4].body, { decided: true });
 });
 
+test("where unit owner refuses to go on, trying again begins the search anew", async () => {
+  const { finder, held, requests } = asked();
+  const first = finder.search();
+  requests[0].give({ ...result("a"), next: "n-1" });
+  await first;
+  const more = finder.more();
+  requests[1].fail(Object.assign(new Error("search anew"), { refused: true }));
+  await more;
+  assert.deepEqual([held.why, held.pages, finder.goesOn()], ["search anew", [result("a")], false]);
+  const again = finder.again();
+  assert.deepEqual(requests[2].body, {});
+  requests[2].give(result("b"));
+  await again;
+  assert.deepEqual([held.why, held.pages], [null, [result("b")]]);
+});
+
 const doc = (id, ...times) => ({ [`doc.owner.thread.${id}`]: { id, kind: "conversation", created_at: stamp(times[0]), updated_at: stamp(times.at(-1)), messages: times.map((t, i) => ({ id: `m-${i}`, at: stamp(t), sender: "owner", body: "" })) } });
 const thread = (id, updated, more = {}) => ({ id, title: id, kind: "conversation", state: "open", updated_at: stamp(updated), ...more });
 const line = (when, kind, text) => ({ day: "2026-12-22", at: stamp(when), kind, text, repo: "demo" });
@@ -203,6 +223,26 @@ test("a thread stands where the search found it, not where it last changed", () 
   // What came after the search does not move it.
   const later = doc("c-2", at(2026, 11, 14, 10), NOW + 60_000);
   assert.match(listed([{ threads: [page.threads[1]], days: [] }], {}, later)[0][0], /14 December/);
+});
+
+test("a thread whose message is no longer in its document never stands outside the filter", () => {
+  const { from, to } = find.parse("last week", NOW);
+  const of = { from, to };
+  const on = (d) => at(2026, 11, d, 10);
+  const long = (id) => ({ [`doc.owner.thread.${id}`]: { id, created_at: stamp(at(2026, 10, 1)), updated_at: stamp(NOW), older: 30, messages: [{ id: "m-80", at: stamp(on(22)) }] } });
+  const docs = { ...long("c-1"), ...long("c-2"), ...doc("c-3", on(18)), ...doc("c-4", on(16)) };
+  const page = (...ids) => ({ threads: ids.map((id) => thread(id, id < "c-3" ? NOW : on(18))), days: [] });
+  const days = (pages, more = of) => listed(pages, more, docs).map(([day, ...rows]) => [day.split(" ")[1], ...rows]);
+  // The first of all stands with the next one that is known.
+  assert.deepEqual(days([page("c-1", "c-3")]), [["18", "c-1", "c-3"]]);
+  // The first of a later part stands with the last one before it.
+  assert.deepEqual(days([page("c-3"), page("c-1", "c-4")]), [["18", "c-3", "c-1"], ["16", "c-4"]]);
+  // Alone it is at the end of the days that were asked for.
+  assert.deepEqual(days([page("c-1", "c-2")]), [["20", "c-1", "c-2"]]);
+  // Around a time before the messages that the document has.
+  const around = { around: stamp(on(17)) };
+  assert.deepEqual(days([page("c-1", "c-3")], around), [["18", "c-1", "c-3"]]);
+  assert.deepEqual(days([page("c-1")], around), [["17", "c-1"]]);
 });
 
 test("decisions only: each in a row of its own, and one that was replaced leads to the newer", () => {

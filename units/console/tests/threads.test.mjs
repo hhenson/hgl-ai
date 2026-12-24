@@ -147,6 +147,30 @@ test("a hit opens its thread there, and older messages come as the reader goes b
   assert.deepEqual(page.errors, []);
 });
 
+test("a thread that could not be read is asked for again, by the button and when it is opened again", options, async (t) => {
+  const { page, played } = await listed(t);
+  await find(page, "two weeks");
+  const failed = () => page.run(() => until(() => document.querySelector("[data-retry]")));
+  const count = () => played.asked.filter((body) => body.message === "m-12").length;
+  played.lost = true;
+  await page.run(() => press(".hits a"));
+  await failed();
+  assert.equal(count(), 1);
+  await page.run(async () => { location.hash = "#threads"; await until(() => document.querySelector(".hits")); });
+  await page.run(async () => { press(".hits a"); await until(() => document.querySelector("#messages")); });
+  await failed();
+  assert.equal(count(), 2);
+  played.lost = false;
+  await page.run(async () => { press("[data-retry]"); await until(() => document.querySelector(".goal")); });
+  assert.equal(count(), 3);
+
+  // One whose document is not there either: that it does not exist is not known.
+  played.lost = true;
+  await page.run(async () => { location.hash = "#thread/c-0000000f/m-1"; await until(() => document.querySelector(".empty")); });
+  await failed();
+  assert.equal(await page.run(() => document.querySelector(".empty").textContent), "The thread could not be read.");
+});
+
 test("a thread opens from its document alone, and says when another is changed", options, async (t) => {
   const { page, played } = await shown(t, `#thread/${ASKED}`);
   await page.run(() => until(() => document.getElementById("messages")));
