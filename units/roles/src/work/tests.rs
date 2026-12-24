@@ -2634,6 +2634,7 @@ fn a_merge_that_no_model_was_shown_is_undone() {
     e.turn_end().unwrap();
     let before = e.head();
     commit(&e.git, &e.seed, "both.txt", "theirs\n", "main moved");
+    std::fs::create_dir(e.seed.join("on-main")).unwrap();
     let base = commit(&e.git, &e.seed, "on-main/new.txt", "theirs\n", "again");
     e.git
         .run(&e.seed, ["push", "-q", "origin", "main"])
