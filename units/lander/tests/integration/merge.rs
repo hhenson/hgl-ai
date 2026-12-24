@@ -97,31 +97,44 @@ async fn an_ask_that_waits_for_good_lands_by_the_command_of_its_status() -> Resu
     Ok(())
 }
 
+/// Run `act` with the overrides served, and no landing loop.
+async fn serving<T>(lander: &Lander, act: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::select! {
+        biased;
+        done = act => done,
+        ended = lander.merges() => panic!("{ended:?}"),
+    }
+}
+
 /// What an override does not set aside.
 #[tokio::test]
 async fn a_moved_head_a_conflict_or_a_landed_head_is_refused() -> Result<()> {
     let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
-    let (_lander, running) = fleet.start(fleet.site()).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
     let (ws, s) = (&fleet.rig.primary, &fleet.rig.staged);
-    let ask = async |id: &str| fleet.ask("operator", over(&fleet, id)).await;
-    let point =
-        async |name: &str, to: &str| ws.run_checked(&["update-ref", name, to], None, None).await;
+    let point = async |name: &str, to: &str| {
+        let args = ["update-ref", name, to];
+        ws.run_checked(&args, None, None).await
+    };
     let other = [("a", "1\n"), ("b", "other\n"), ("tests.toml", TESTS)];
     let other = unit_commit(ws, &[&s.main], "demo", &other).await?;
+    let act = async {
+        point(SOURCE, &other).await?;
+        let why = refusal(fleet.ask("operator", over(&fleet, "moved")).await?);
+        assert!(why.contains("the pull request head moved to"), "{why}");
+        point(SOURCE, &s.head).await?;
 
-    point(SOURCE, &other).await?;
-    let why = refusal(ask("moved").await?);
-    assert!(why.contains("the pull request head moved to"), "{why}");
-    point(SOURCE, &s.head).await?;
+        point(MAIN, &other).await?;
+        let why = refusal(fleet.ask("operator", over(&fleet, "conflict")).await?);
+        assert!(why.contains("conflicts with main"), "{why}");
+        assert_eq!(fleet.on(MAIN).await?, other);
 
-    point(MAIN, &other).await?;
-    let why = refusal(ask("conflict").await?);
-    assert!(why.contains("conflicts with main"), "{why}");
-    assert_eq!(fleet.on(MAIN).await?, other);
-
-    point(MAIN, &s.head).await?;
-    let why = refusal(ask("landed").await?);
-    assert!(why.contains("already on main"), "{why}");
+        point(MAIN, &s.head).await?;
+        let why = refusal(fleet.ask("operator", over(&fleet, "landed")).await?);
+        assert!(why.contains("already on main"), "{why}");
+        Ok(())
+    };
+    serving(&lander, act).await?;
     assert!(stated(&hub, LANDED).is_empty());
     assert!(attempts(ws).is_empty());
     running.stop().await?;
@@ -149,9 +162,10 @@ async fn an_override_cut_short_at_any_write_lands_once() -> Result<()> {
     for point in [KEY, QUEUE, LANDED] {
         for after in 0.. {
             let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
-            let (_lander, mut running) = fleet.start(fleet.site()).await?;
+            let (lander, mut running) = fleet.start(fleet.site()).await?;
             hub.cut(point, after);
-            let reply = answered(&fleet, &mut running, over(&fleet, "merge-1")).await?;
+            let act = answered(&fleet, &mut running, over(&fleet, "merge-1"));
+            let reply = serving(&lander, act).await?;
             assert_eq!(reply.state, Said::Done, "{point} {after} {reply:?}");
             let events = stated(&hub, LANDED);
             assert_eq!(events.len(), 1, "{point} {after}");
@@ -169,29 +183,26 @@ async fn an_override_cut_short_at_any_write_lands_once() -> Result<()> {
     Ok(())
 }
 
-/// The forge got another identity between the save of the attempt and its push.
-#[tokio::test]
-async fn an_override_that_cannot_be_settled_is_set_aside() -> Result<()> {
-    for after in 0.. {
-        let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
-        let (_lander, mut running) = fleet.start(fleet.site()).await?;
-        hub.cut(KEY, after);
+/// The forge gets another identity after this write of the journal fails.
+/// `false`: that write left no attempt that waits for its push.
+async fn set_aside_after(after: usize) -> Result<bool> {
+    let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    let (lander, mut running) = fleet.start(fleet.site()).await?;
+    hub.cut(KEY, after);
+    let act = async {
         let ask = fleet.ask("operator", over(&fleet, "merge-1"));
         tokio::pin!(ask);
-        let early = tokio::select! {
+        tokio::select! {
             biased;
-            reply = &mut ask => Some(reply?),
-            _ = running.wait(|s| !s.deferred.is_empty()) => None,
-        };
-        assert!(early.is_none(), "no write left the attempt open: {early:?}");
-        let written = hub.writes().iter().any(|w| w.name == KEY);
-        let open = match written {
+            reply = &mut ask => panic!("no write left the attempt open: {reply:?}"),
+            _ = running.wait(|s| !s.deferred.is_empty()) => {}
+        }
+        let open = match hub.writes().iter().any(|w| w.name == KEY) {
             true => attempt_of(&hub),
             false => Value::Null,
         };
         if open["state"] != "Dispatched" || fleet.on(MAIN).await? != fleet.rig.staged.main {
-            running.stop().await?;
-            continue;
+            return Ok(false);
         }
         let renewed = renew(&fleet)?;
         let reply = aside(&fleet, "aside", &open, &[("outcome", "missed")]).await?;
@@ -199,15 +210,28 @@ async fn an_override_that_cannot_be_settled_is_set_aside() -> Result<()> {
         assert_eq!(attempt_of(&hub), Value::Null);
         fleet.clock.advance(seconds(RETRY));
         let why = refusal(ask.await?);
-        assert!(why.contains("set the attempt of this override aside"));
+        assert!(
+            why.contains("set the attempt of this override aside"),
+            "{why}"
+        );
         assert!(stated(&hub, LANDED).is_empty());
         // The next one names the new identity.
         let reply = fleet.ask("operator", over(&fleet, "merge-2")).await?;
         assert_eq!(reply.state, Said::Done, "{reply:?}");
         assert_eq!(attempt_of(&hub)["primary"], renewed);
         assert_eq!(stated(&hub, LANDED).len(), 1);
-        running.stop().await?;
-        return Ok(());
+        Ok(true)
+    };
+    let done = serving(&lander, act).await?;
+    running.stop().await?;
+    Ok(done)
+}
+
+#[tokio::test]
+async fn an_override_that_cannot_be_settled_is_set_aside() -> Result<()> {
+    let mut after = 0;
+    while !set_aside_after(after).await? {
+        after += 1;
     }
-    unreachable!()
+    Ok(())
 }

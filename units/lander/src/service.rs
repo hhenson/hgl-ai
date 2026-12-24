@@ -35,7 +35,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::{Mutex, Notify, watch};
+use tokio::sync::{Mutex, Notify, mpsc, watch};
 
 mod merge;
 
@@ -195,6 +195,9 @@ pub struct Lander {
     /// The first landing attempts of each repository.
     counted: std::sync::Mutex<BTreeMap<String, Counted>>,
     started: Time,
+    /// Each `merge` from the front to [Self::merges], which holds the other end.
+    jobs: mpsc::UnboundedSender<merge::Job>,
+    merging: Mutex<mpsc::UnboundedReceiver<merge::Job>>,
 }
 
 struct Front(Arc<Lander>);
@@ -295,7 +298,10 @@ impl Lander {
         if let Err(why) = crate::history::same_evt(hub.as_ref(), history.made()).await {
             tracing::error!(why = %redact(&why.to_string()), "evidence not confirmed");
         }
+        let (jobs, merging) = mpsc::unbounded_channel();
         Ok(Arc::new(Self {
+            jobs,
+            merging: Mutex::new(merging),
             history: Mutex::new(history),
             remade: Notify::new(),
             // Envelopes carry whole seconds.
@@ -622,6 +628,7 @@ impl Lander {
         tokio::select! {
             biased;
             ended = self.watch_evt() => ended,
+            ended = self.merges() => ended,
             ended = self.serve() => ended,
         }
     }
@@ -1801,7 +1808,7 @@ impl Unit for Front {
     async fn way_or_later(&self, _: &Ctx, req: &Message, ov: &Override) -> Option<WayOutcome> {
         let refused = |why: String| Some(WayOutcome::Refused(redact(&why)));
         if ov.way == "merge" {
-            return match self.0.merge(req, ov).await {
+            return match self.0.hand_over(req, ov).await {
                 Ok(changed) => changed.map(WayOutcome::Done),
                 Err(e) => refused(format!("{e:#}")),
             };

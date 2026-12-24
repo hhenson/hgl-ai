@@ -3,10 +3,18 @@
 use super::*;
 use crate::journal::Over;
 use hgl_ai_kit::clock::utc_stamp;
+use tokio::sync::oneshot;
 
 /// How often one override is judged and pushed. `main` can move between the two, as
 /// can the staged ref, and nothing else is worth another try: the operator reads why.
 const TRIES: usize = 3;
+
+/// One request on its way from the front to [Lander::merges].
+pub(super) struct Job {
+    request: Message,
+    over: Override,
+    answer: oneshot::Sender<Result<Option<Changed>>>,
+}
 
 /// The head to land, as the forge has it now.
 struct Plan {
@@ -27,9 +35,40 @@ struct Named<'a> {
 }
 
 impl Lander {
+    /// The front's part. The judge is not `Send`, so it runs beside the landing loops
+    /// and never in the kit's task. `None`: not yet, also where those do not run.
+    pub(super) async fn hand_over(&self, req: &Message, ov: &Override) -> Result<Option<Changed>> {
+        permitted(&self.settings.current(), req, ov)?;
+        if self.merging.try_lock().is_ok() {
+            return Ok(None);
+        }
+        let (answer, answered) = oneshot::channel();
+        let job = Job {
+            request: req.clone(),
+            over: ov.clone(),
+            answer,
+        };
+        if self.jobs.send(job).is_err() {
+            return Ok(None);
+        }
+        // Unanswered: the loops ended in the middle of it.
+        answered.await.unwrap_or(Ok(None))
+    }
+
+    /// Serve each `merge`, one at a time. [Self::work] runs it beside the loops.
+    pub async fn merges(&self) -> Result<()> {
+        let mut jobs = self.merging.lock().await;
+        while let Some(job) = jobs.recv().await {
+            let done = self.merge(&job.request, &job.over).await;
+            // The front can be gone. Its request comes again.
+            let _ = job.answer.send(done);
+        }
+        anyhow::bail!("no override can come any more")
+    }
+
     /// `None`: its push is not settled yet, or the lander has a fault of its own. The
     /// kit then asks again, and the front is free meanwhile. An error is the refusal.
-    pub(super) async fn merge(&self, req: &Message, ov: &Override) -> Result<Option<Changed>> {
+    async fn merge(&self, req: &Message, ov: &Override) -> Result<Option<Changed>> {
         let s = self.settings.current();
         let (file, repo) = permitted(&s, req, ov)?;
         ensure!(
