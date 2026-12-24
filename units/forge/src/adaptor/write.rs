@@ -86,8 +86,8 @@ struct Record {
     /// Of a close: the comment is on the forge, and `sent` is of the close itself.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     commented: bool,
-    /// Its marker is [`Asked::marker`]. False: a write from before #4633, which can be on
-    /// the forge with [`Asked::old_marker`].
+    /// Each write of it has [`Asked::marker`]. False: one from before #4633 went out, which
+    /// can be on the forge with [`Asked::old_marker`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     separate: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -387,13 +387,14 @@ async fn attempt(
     served(ingress, asked).map_err(Stop::Refused)?;
     let repo = ingress.repos.values().find(|r| r.repo == asked.repo);
     let repo = repo.ok_or_else(|| refused("not a repository of this adaptor"))?;
-    // Nothing went out by this document yet, so it takes the marker of now.
-    saved.record.separate |= saved.record.sent.is_none();
+    // Nothing went out by this document yet.
+    let record = &mut saved.record;
+    record.separate |= record.sent.is_none() && !record.commented && record.settled.is_none();
     let mut target = Target {
         repo,
         asked,
         writer: 0,
-        separate: saved.record.separate,
+        hub,
     };
     if let Some(settled) = &saved.record.settled {
         return repeat(&target, settled).await;

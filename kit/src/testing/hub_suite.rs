@@ -117,6 +117,7 @@ pub async fn run(f: &dyn Fixture) {
     checks_explicit_control_recipients(f).await;
     refuses_bad_seat_stamps(f).await;
     answers_a_request(f).await;
+    answers_first_only_where_none(f).await;
     Box::pin(keeps_request_intake(f)).await;
     Box::pin(requests_by_host(f)).await;
     Box::pin(answers_what_it_did_when_given_again_late(f)).await;
@@ -848,6 +849,42 @@ pub async fn answers_a_request(f: &dyn Fixture) {
     assert_eq!(reply.env.kind, "reply.answerer.add");
     assert_eq!(reply.body, json!({ "id": id, "state": "done", "value": 3 }));
     assert_eq!(reply.env.sender, "answerer");
+}
+
+/// A refusal that is to give way to an answer already there (hgl-ai#3236): `answer_first`
+/// stores the reply only where the subject holds none, and `answer` replaces.
+pub async fn answers_first_only_where_none(f: &dyn Fixture) {
+    let asker = f.connect("asker").await;
+    let unit = f.connect("answerer").await;
+    let until = f.clock().now() + chrono::Duration::seconds(30);
+    let mut taken = unit.requests("answerer").await.unwrap();
+    let draft = || Draft::new("req.answerer.add", json!({ "a": 7 })).id("first-only");
+    let done = |id: &str| json!({ "id": id, "state": "done", "value": 8 });
+    let refused = |id: &str| json!({ "id": id, "state": "refused", "reason": "late" });
+    let ask = asker.request(draft(), until);
+    let serve = async {
+        let got = next(&mut taken).await;
+        let m = got.message.as_ref().unwrap().clone();
+        // The subject holds none: stored.
+        assert!(unit.answer_first(&m, done(&m.env.id)).await.unwrap());
+        (m, got)
+    };
+    let (answer, (m, got)) = tokio::join!(ask, serve);
+    assert_eq!(reply(answer).body, done("first-only"));
+    // It holds one: a refusal that comes after it is not stored.
+    assert!(!unit.answer_first(&m, refused("first-only")).await.unwrap());
+    assert_eq!(
+        reply(asker.request(draft(), until).await).body,
+        done("first-only")
+    );
+    // The plain answer replaces, as it always did.
+    unit.answer(&m, refused("first-only")).await.unwrap();
+    assert_eq!(
+        reply(asker.request(draft(), until).await).body,
+        refused("first-only")
+    );
+    // Kept until now: a retry joins a request that is not yet acknowledged.
+    got.ack().await.unwrap();
 }
 
 struct Intake(tokio::sync::mpsc::UnboundedSender<Message>);

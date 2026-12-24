@@ -984,7 +984,23 @@ impl<U: Unit> Runner<U> {
         .with_reason();
         let mut answered = true;
         if m.env.reply.is_some() {
-            match self.ctx.hub.answer(&m, reply.body(&id)).await {
+            // A refusal as late is never the last word on a reply that is there: a delivery
+            // held while the request was asked again, and taken in time, must not undo that
+            // answer. Two records, not one given again.
+            // One given again, `repeated`, answers a record already answered: it replaces.
+            let late_refusal = !reply.repeated
+                && reply.state == way::State::Refused
+                && reply.reason.as_deref() == Some(LATE);
+            let sent = match late_refusal {
+                true => self
+                    .ctx
+                    .hub
+                    .answer_first(&m, reply.body(&id))
+                    .await
+                    .map(drop),
+                false => self.ctx.hub.answer(&m, reply.body(&id)).await,
+            };
+            match sent {
                 Ok(()) => {}
                 // One that the hub does not let this unit answer: settled, unanswered.
                 Err(
@@ -1758,6 +1774,11 @@ impl Hub for Fence {
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
         self.open(&request.env.kind)?;
         self.hub.answer(request, body).await
+    }
+
+    async fn answer_first(&self, request: &Message, body: Value) -> Result<bool> {
+        self.open(&request.env.kind)?;
+        self.hub.answer_first(request, body).await
     }
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {

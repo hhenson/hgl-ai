@@ -937,49 +937,91 @@ impl Rig {
         self.board(|b| b.comments.entry(12).or_default().push(row));
     }
 
-    /// The document of a write from before #4633 that went out and got no answer.
-    async fn old_document(&self, sender: &str, body: &Value) {
+    /// The document of a write from before #4633 that went out. `made`: what the forge
+    /// answered, if it did.
+    async fn old_document(&self, body: &Value, made: Option<u64>) {
         let now = self.clock.now();
         let key = &body["key"];
-        let bound = crate::fact::digest(&(sender, &body["op"], body));
-        let record = json!({"key":key,"bound":bound,"sender":sender,"op":body["op"],
-            "at":now,"sent":{"at":now,"after":0,"answered":false}});
+        let bound = crate::fact::digest(&("operator", &body["op"], body));
+        let mut record = json!({"key":crate::redact::redact(key.as_str().unwrap()),
+            "bound":bound,"sender":"operator","op":body["op"],
+            "at":now,"sent":{"at":now,"after":0,"answered":made.is_some()}});
+        if let Some(made) = made {
+            record["sent"]["made"] = json!(made);
+        }
         let name = format!("doc.forge.write.{}", crate::fact::digest(key));
         let hub = self.bus.connect(ROLE);
         hub.doc_create(&name, record).await.unwrap();
     }
 }
 
+/// A key that is masked, and the literal one that had the same marker.
+fn clashing() -> [String; 2] {
+    let secret = "ghp_abcdefghijklmnop0123".to_owned();
+    let named = format!("sha256:{}", crate::fact::digest(&secret));
+    [secret, named]
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_write_from_before_the_separate_markers_is_found_and_not_made_again() {
-    let secret = "ghp_abcdefghijklmnop0123";
-    let named = format!("sha256:{}", crate::fact::digest(&secret));
+    let [secret, named] = clashing();
     for (key, line) in [
         ("sha256:demo", "sha256:demo"),
-        (secret, named.as_str()),
+        (secret.as_str(), named.as_str()),
+        (named.as_str(), named.as_str()),
         ("k", "k"),
     ] {
+        // Somebody has changed the text since, and the marker stands.
         let rig = Rig::new();
-        rig.old_comment("findings", line);
+        rig.old_comment("findings, and more", line);
         let body = comment(key, 12);
-        rig.old_document("operator", &body).await;
+        rig.old_document(&body, None).await;
         assert_eq!(rig.done("a", "operator", &body)["outcome"], "posted");
         assert_eq!((rig.writes().len(), rig.waited()), (0, 0), "{key}");
     }
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_issue_with_an_old_marker_is_found_without_a_document() {
+    let [secret, named] = clashing();
+    for (key, line, sure) in [
+        ("sha256:demo", "sha256:demo", true),
+        (secret.as_str(), named.as_str(), false),
+        (named.as_str(), named.as_str(), false),
+    ] {
+        let rig = Rig::new();
+        rig.board(|b| {
+            let row = b.issues.get_mut(&13).unwrap();
+            row["user"] = json!({"id":WRITER});
+            row["body"] = json!(format!("details\n\n<!-- hgl-ai-key:{line} -->\n"));
+        });
+        let body = new_issue(key, &[]);
+        if sure {
+            let value = rig.done("a", "release", &body);
+            assert_eq!(
+                (&value["number"], &value["created"]),
+                (&json!(13), &json!(false))
+            );
+        } else {
+            let why = rig.refused("a", "release", &body);
+            assert!(why.contains("issue 13 on the forge"), "{why}");
+        }
+        assert!(rig.writes().is_empty(), "{key}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_old_marker_of_another_key_settles_no_write() {
-    let secret = "ghp_abcdefghijklmnop0123";
-    let named = format!("sha256:{}", crate::fact::digest(&secret));
-    for key in [secret, named.as_str()] {
+    let [secret, named] = clashing();
+    for (key, other) in [(&secret, &named), (&named, &secret)] {
         for old in [false, true] {
-            // The other key's comment has the line that this key had too.
+            // The other key's comment has the same text and the line that both had.
             let rig = Rig::new();
-            rig.old_comment("other findings", &named);
+            rig.old_comment("findings", &named);
+            rig.old_document(&comment(other, 12), Some(50)).await;
             let body = comment(key, 12);
             if old {
-                rig.old_document("operator", &body).await;
+                rig.old_document(&body, None).await;
             }
             assert_eq!(rig.done("a", "operator", &body)["outcome"], "posted");
             assert_eq!(rig.writes().len(), 1, "{key} {old}");
@@ -987,6 +1029,33 @@ async fn an_old_marker_of_another_key_settles_no_write() {
             assert_eq!(rig.waited() > 0, old, "{key}");
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_old_writes_with_one_marker_never_settle_from_one_comment() {
+    let keys = clashing();
+    // Neither arrived: each is made, though the texts are the same.
+    let rig = Rig::new();
+    for key in &keys {
+        rig.old_document(&comment(key, 12), None).await;
+    }
+    for (n, key) in keys.iter().enumerate() {
+        let value = rig.done(&format!("a{n}"), "operator", &comment(key, 12));
+        assert_eq!(value["outcome"], "posted");
+        assert_eq!(rig.writes().len(), n + 1, "{key}");
+    }
+    // One did, and nothing shows which.
+    let rig = Rig::new();
+    rig.old_comment("findings", &keys[1]);
+    for key in &keys {
+        rig.old_document(&comment(key, 12), None).await;
+    }
+    for (n, key) in keys.iter().enumerate() {
+        let why = rig.refused(&format!("a{n}"), "operator", &comment(key, 12));
+        assert!(why.contains("comment 50 on the forge"), "{why}");
+        assert!(!why.contains("ghp_"), "{why}");
+    }
+    assert!(rig.writes().is_empty());
 }
 
 #[tokio::test(start_paused = true)]

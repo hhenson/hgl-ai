@@ -127,6 +127,7 @@ where
     };
     player.limit_reads(&unit);
     prepare(&mut player);
+    player.serves_the_seat_named();
     // What it depends on: the documents it reads, and an answer to what it asks.
     r.findings.extend(player.check_fixtures(&unit));
     r.findings.extend(player.supply_docs(&unit).await);
@@ -217,7 +218,7 @@ where
             continue;
         }
         if note {
-            let Some(seat) = seat_read(running.filters(), &player.seat) else {
+            let Some(seat) = seat_read(running.filters(), &player.seat, player.served()) else {
                 r.findings
                     .push(format!("{name} reads {id} by no filter of a seat's notes"));
                 continue;
@@ -268,11 +269,15 @@ struct Sent {
     example: Option<Value>,
 }
 
-/// Whether a filter of `inbox` is `seat`'s own. A wildcard also reads the notes of seats
-/// that the unit does not serve, and the player makes one up for it: to end such a note,
-/// for that inbox alone, is no refusal.
-fn names(inbox: &NoteReader, seat: &str) -> bool {
-    inbox.filters.iter().any(|f| *f == format!("note.{seat}"))
+/// Whether `inbox` serves `seat`: a filter of it is the seat's own, or a fixture named the
+/// `served` seat and a filter reads it. A wildcard also reads the notes of seats that the
+/// unit does not serve, and the player makes one up for it: to end such a note, for that
+/// inbox alone, is no refusal. Another inbox, such as an observer's, may end its copy of a
+/// served seat's note: only the inbox that was given it is judged.
+fn names(inbox: &NoteReader, seat: &str, served: Option<&str>) -> bool {
+    let own = format!("note.{seat}");
+    inbox.filters.contains(&own)
+        || (served == Some(seat) && inbox.filters.iter().any(|f| matches(f, &own)))
 }
 
 /// The notes of a unit that takes them by their envelopes alone ([`ENVELOPE`]), given to the
@@ -298,6 +303,8 @@ async fn give_to_inboxes(
 ) -> Vec<Sent> {
     let mut given = Vec::new();
     let (hub, name, own) = (player.hub.clone(), &unit.name, player.seat.clone());
+    let served = player.served().map(str::to_owned);
+    let served = served.as_deref();
     let ended = |r: &mut Report| {
         r.findings
             .push(format!("{name} ended before it took a note"));
@@ -349,7 +356,7 @@ async fn give_to_inboxes(
         }
         let mut next = Vec::new();
         for inbox in open.iter().filter(|i| !met.contains(*i)) {
-            match seat_read(&inbox.filters, &own) {
+            match seat_read(&inbox.filters, &own, served) {
                 Some(seat) => {
                     let note = json!({
                         "env": { "id": "", "kind": "note.x-kit-unread", "v": 1,
@@ -374,8 +381,8 @@ async fn give_to_inboxes(
         // To one that names its seat, where one is open: what it does with them is judged.
         let seats = open
             .iter()
-            .filter_map(|i| Some((i, seat_read(&i.filters, &own)?)));
-        let (named, others): (Vec<_>, Vec<_>) = seats.partition(|(i, seat)| names(i, seat));
+            .filter_map(|i| Some((i, seat_read(&i.filters, &own, served)?)));
+        let (named, others): (Vec<_>, Vec<_>) = seats.partition(|(i, seat)| names(i, seat, served));
         let mut takers = if named.is_empty() { others } else { named }.into_iter();
         if !out.iter().any(|sent| sent.example.is_some())
             && let Some((inbox, seat)) = takers.find(|(i, _)| ready.contains(*i))
@@ -385,7 +392,7 @@ async fn give_to_inboxes(
         }
         for (inbox, seat, from, note, example) in next {
             answered = false;
-            let named = names(inbox, &seat);
+            let named = names(inbox, &seat, served);
             player.seat = seat;
             match player.give(&note, true) {
                 Ok((_, place)) => out.push(Sent {

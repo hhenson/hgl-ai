@@ -56,6 +56,13 @@ pub(super) struct Asked {
     body: Value,
 }
 
+/// Another key, as [`Asked::clash`] has it.
+pub(super) struct Clash {
+    pub document: String,
+    /// It is the masked one of the two.
+    pub masked: bool,
+}
+
 /// Added, or given to what is renamed, it lowers the risk.
 fn lowers_there(label: &str) -> bool {
     label.eq_ignore_ascii_case("risk:low")
@@ -272,7 +279,7 @@ impl Asked {
         }
     }
 
-    /// The line until #4633. One key's could be another's.
+    /// The line until #4633. One key's could be another's: see [`Self::clash`].
     pub fn old_marker(&self) -> String {
         let key = &self.key;
         if redact(key) == *key {
@@ -280,6 +287,25 @@ impl Asked {
         } else {
             format!("<!-- hgl-ai-key:sha256:{} -->", digest(key))
         }
+    }
+
+    /// The one other key that can have had the same old marker: of a masked key the literal
+    /// one that reads as its digest, and the other way round.
+    pub fn clash(&self) -> Option<Clash> {
+        let key = &self.key;
+        if redact(key) != *key {
+            let literal = format!("sha256:{}", digest(key));
+            return Some(Clash {
+                document: format!("{}{}", super::PREFIX, digest(&literal)),
+                masked: false,
+            });
+        }
+        let named = key.strip_prefix("sha256:")?;
+        let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+        (named.len() == 64 && named.bytes().all(hex)).then(|| Clash {
+            document: format!("{}{named}", super::PREFIX),
+            masked: true,
+        })
     }
 
     /// `forge-write-result.v1`, or v2, which differs only in the close, with what is of this op.
