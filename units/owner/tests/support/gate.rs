@@ -1008,22 +1008,8 @@ impl Gate {
 
     async fn tells(&mut self, who: &str, kind: &str, head: Option<&str>, body: Value) {
         let id = format!("e-{}", self.fleet.bus.stored().len());
-        self.publishes(who, kind, &id, head, body).await;
+        publishes(&self.fleet, who, (kind, &id), head, body).await;
         assert_eq!(handled(&mut self.up, &id).await, Handled::Done);
-    }
-
-    /// An event of the lander is about demo#16 with the head `head`.
-    async fn publishes(&self, who: &str, kind: &str, id: &str, head: Option<&str>, body: Value) {
-        let mut draft = Draft::new(kind, body).id(id);
-        if let Some(head) = head {
-            draft = draft.about(About {
-                repo: Some("demo".into()),
-                pr: Some(16),
-                head: Some(head.into()),
-                ..About::default()
-            });
-        }
-        self.fleet.bus.connect(who).publish(draft).await.unwrap();
     }
 
     /// Wait until the unit has written down that the request of `id` was accepted.
@@ -1043,6 +1029,26 @@ impl Gate {
         let draft = Draft::new("req.owner.answer", body).v(2).id(id);
         self.fleet.ask(who, draft).await
     }
+}
+
+/// The event `id` of `kind`; one of the lander is about demo#16 with the head `head`.
+async fn publishes(
+    fleet: &Fleet,
+    who: &str,
+    (kind, id): (&str, &str),
+    head: Option<&str>,
+    body: Value,
+) {
+    let mut draft = Draft::new(kind, body).id(id);
+    if let Some(head) = head {
+        draft = draft.about(About {
+            repo: Some("demo".into()),
+            pr: Some(16),
+            head: Some(head.into()),
+            ..About::default()
+        });
+    }
+    fleet.bus.connect(who).publish(draft).await.unwrap();
 }
 
 fn landed() -> Value {
@@ -1458,14 +1464,8 @@ async fn a_landing_is_heard_after_a_stop() {
     gate.accepts("t-1", "p-1").await;
     gate.taken("p-1").await;
     gate.up.stop().await.unwrap();
-    gate.publishes(
-        "lander",
-        "evt.lander.landed",
-        "e-landed",
-        Some(&head),
-        landed(),
-    )
-    .await;
+    let event = ("evt.lander.landed", "e-landed");
+    publishes(&gate.fleet, "lander", event, Some(&head), landed()).await;
     gate.up = gate.fleet.start().await;
     assert_eq!(handled(&mut gate.up, "e-landed").await, Handled::Done);
     assert_eq!(gate.proposal("p-1").await["state"], "done");
