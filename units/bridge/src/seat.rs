@@ -120,7 +120,9 @@ pub(super) fn check(bus: &Bus, name: &str, at: Option<Revision>, value: &Value) 
         "it is not by its contract"
     } else if !parts(name).is_ok_and(|seat| value["seat"] == json!(seat)) {
         "it is of another seat"
-    } else if events::pending(value).is_err() {
+    } else if !events::pending(value)
+        .is_ok_and(|events| events.iter().all(|e| requests::is_sender(&e.sender)))
+    {
         "one of its events is malformed"
     } else if !stateable() {
         "one of its turns cannot be stated"

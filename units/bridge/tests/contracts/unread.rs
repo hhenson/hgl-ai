@@ -54,6 +54,31 @@ fn check_but(h: &mut H, document: &str, at: kit::Revision) {
     );
 }
 
+/// A start that prepared nothing, of a turn of the seat `seat` on the note `gone`.
+fn began(id: &str, seat: &Value) -> Value {
+    let mut start = json!({"id":id,"started_at":"20261219T120000Z","seat":seat,"phase":"started",
+        "notes":[{"id":"gone"}],"can_write":false,"host":PLAYED_HOST,"family":null});
+    if seat["kind"] == "topic" {
+        start["binding"] = json!(1);
+    }
+    start
+}
+
+/// The end of the turn that `start` states, as a restart writes it.
+fn cut(start: &Value) -> Value {
+    let mut end = start.clone();
+    for (key, value) in [
+        ("phase", json!("failed")),
+        ("ended_at", json!("20261219T120100Z")),
+        ("duration_ms", json!(60000)),
+        ("outcome", json!("failed")),
+        ("ending", json!({"kind":"restart"})),
+    ] {
+        end[key] = value;
+    }
+    end
+}
+
 async fn send_other(h: &H, id: &str) -> Place {
     let note = Draft::new("note.assign", json!({"text":"private"})).id(id);
     let hub = h.p.connect("coordinator");
@@ -237,11 +262,29 @@ async fn a_served_control_seat_is_held_alone_and_served_on() {
     assert!(!h.p.hub.events(&waits).contains(&Ev::Ack));
     let live = hub.doc_get(SEAT).await.unwrap().unwrap();
     assert_eq!(live.revision, at);
+    // Whoever repairs it adds an end that nobody stated, and a topic with one of its own.
+    let to = json!({"kind":"topic","name":"desk","repo":"demo","issue":12});
+    let owed = |id: &str, seat: &Value| {
+        let body = cut(&began("20261219T120000Z-first-1", seat));
+        json!([{"id":id,"body":body,"model_ran":false,"published":false}])
+    };
+    let topic = json!({"seat":to,"repo":"demo","issue":12,"turns":owed("evt-topic", &to),
+        "bindings":[{"number":1,"host":PLAYED_HOST,"account":"login","model":"model-a",
+            "step":"s","request":"r"}]});
+    hub.doc_create(TOPIC, topic).await.unwrap();
     doc["asks"] = json!([]);
+    doc["topics"] = json!([to]);
+    doc["turns"] = owed("evt-owed", &desk());
     hub.doc_update(SEAT, doc, at).await.unwrap();
     h.p.clock.advance(chrono::Duration::seconds(31));
     h.ack(&waits).await;
     assert_none_held(&held(&h).await);
+    let turns = h.events("evt.bridge.turn");
+    let place = |id: &str| turns.iter().position(|e| e.env.id == id).unwrap();
+    let next = turns
+        .iter()
+        .position(|e| e.body["notes"][0]["id"] == "waits");
+    assert!(Some(place("evt-owed")) < next && Some(place("evt-topic")) < next);
     running.stop().await.unwrap();
     check_but(&mut h, SEAT, at);
 }
@@ -255,7 +298,21 @@ async fn a_control_seat_that_no_start_could_recover_is_not_claimed() {
         "seat":desk(),"phase":"started","notes":[{"id":"gone"}],"can_write":false,
         "host":"first","family":"claude"});
     let end = example("evt.bridge.turn.v2.examples/ok/ended.json");
+    let turn = json!({"id":id,"started_at":"20261219T120000Z","notes":["gone"],"end_id":"end"});
+    let mut undated = turn.clone();
+    undated["start"] = began(id, &desk());
+    undated["started_at"] = json!("20260230T120000Z");
+    let mut foreign = turn.clone();
+    foreign["notice"] = json!({"note":"else","seat":desk(),"state":"taken"});
+    let run = json!({"repo":"demo","id":"20261218-170500-9c2e41","kind":"custom",
+        "build":"20261127-083000-3fa9c1","steps":["unit"],"notify":"desk"});
+    let ask = json!({"id":"test-y","kind":"test","ref":run["id"],
+        "task":{"repo":"demo","issue":12},"request":{"sender":"other","role":"designer",
+            "about":{"repo":"demo","issue":12,"ask":"test-y"},"body":run}});
     for (field, bad) in [
+        ("turn", undated),
+        ("turn", foreign),
+        ("asks", json!([ask])),
         (
             "asks",
             json!([{"id":"req-0123abcd","kind":"build","request":{}}]),
@@ -291,6 +348,92 @@ async fn a_control_seat_that_no_start_could_recover_is_not_claimed() {
         running.stop().await.unwrap();
         h.check();
     }
+}
+
+/// The contract takes these too. The turn of the first two was admitted and prepared
+/// nothing, so its start is stated with its end. The last holds another seat's start.
+#[tokio::test(start_paused = true)]
+async fn a_topic_that_no_start_could_recover_is_held_alone() {
+    let id = "20261219T120000Z-first-1";
+    let to = json!({"kind":"topic","name":"desk","repo":"demo","issue":12});
+    let turn = json!({"id":id,"started_at":"20261219T120000Z","notes":["gone"],"end_id":"end",
+        "binding":1});
+    let mut unstarted = turn.clone();
+    unstarted["start"] = json!("bad");
+    let mut undated = turn.clone();
+    undated["started_at"] = json!("20260230T120000Z");
+    let mut else_began = turn.clone();
+    let other = json!({"kind":"topic","name":"other","repo":"demo","issue":12});
+    else_began["start"] = began(id, &other);
+    let row = json!([{"id":"end","body":cut(&began(id, &to)),"model_ran":false,
+        "published":false,"began":else_began}]);
+    for (field, bad) in [("turn", unstarted), ("turn", undated), ("turns", row)] {
+        let mut h = H::new(json!([])).await;
+        let hub = writer(&h);
+        let own = json!({"seat":desk(),"asks":[],"topics":[to]});
+        hub.doc_create(SEAT, own).await.unwrap();
+        let note = json!({"note":"gone","seat":to,"end":{"kind":"turn","turn":id}});
+        let key = "doc.bridge.note.gone";
+        hub.doc_create(key, note).await.unwrap();
+        let good = json!({"seat":to,"repo":"demo","issue":12,"turns":[],"bindings":[]});
+        let mut doc = good.clone();
+        doc[field] = bad;
+        let at = hub.doc_create(TOPIC, doc).await.unwrap();
+        let running = h.start().await;
+        let waits = h.send_task("waits").await;
+        let goes = h.send("goes").await;
+        h.ack(&goes).await;
+        assert_held(&held(&h).await, "topic.desk.demo.12", at);
+        let live = hub.doc_get(TOPIC).await.unwrap().unwrap();
+        assert_eq!(live.revision, at, "{field}");
+        hub.doc_update(TOPIC, good, at).await.unwrap();
+        h.p.clock.advance(chrono::Duration::seconds(31));
+        h.ack(&waits).await;
+        assert_none_held(&held(&h).await);
+        running.stop().await.unwrap();
+        h.check();
+    }
+}
+
+/// Whoever repairs a topic's document decides the end of its turn there. That end is out
+/// before the turn's note goes.
+#[tokio::test(start_paused = true)]
+async fn an_end_that_a_repair_wrote_is_stated_before_the_note_goes() {
+    let mut w = W::new().await;
+    w.roles.answers(quiet());
+    w.roles.hold(1);
+    w.roles.pipes_reply(1);
+    let running = w.start().await;
+    let long = w.h.send_task("long").await;
+    let reply = w.roles.replied(1).await;
+    assert!(reply["accepted"].is_object(), "{reply}");
+    let good = w.h.doc(TOPIC).await;
+    w.amend(PLAYED_HOST, TOPIC, |d| d["asks"] = malformed())
+        .await;
+    let bad = writer(&w.h).doc_get(TOPIC).await.unwrap().unwrap().revision;
+    w.end_turn(&good["turn"]["id"]).await;
+    let plain = w.h.send("plain").await;
+    w.h.ack(&plain).await;
+    assert!(!w.h.p.hub.events(&long).contains(&Ev::Ack));
+    let mut start = began(good["turn"]["id"].as_str().unwrap(), &good["seat"]);
+    start["notes"][0]["id"] = json!("long");
+    let end = json!({"id":good["turn"]["end_id"],"body":cut(&start),"model_ran":false,
+        "published":false});
+    w.amend(PLAYED_HOST, TOPIC, |d| {
+        *d = good.clone();
+        d.as_object_mut().unwrap().remove("turn");
+        d["turns"] = json!([end]);
+    })
+    .await;
+    w.beats(1).await;
+    w.h.ack(&long).await;
+    let turns = w.h.events("evt.bridge.turn");
+    let stated = turns.iter().filter(|e| good["turn"]["end_id"] == e.env.id);
+    let stated: Vec<_> = stated.map(|e| e.body.clone()).collect();
+    assert_eq!(stated, [cut(&start)]);
+    assert_none_held(&held(&w.h).await);
+    running.stop().await.unwrap();
+    check_but(&mut w.h, TOPIC, bad);
 }
 
 /// A topic's document goes bad, and loses the turn, while that turn runs. Its result is

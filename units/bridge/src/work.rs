@@ -1459,16 +1459,38 @@ fn own(value: &Value, body: &Value) -> bool {
     body["seat"] == value["seat"] && body["binding"].is_u64()
 }
 
+/// Whether the start that the row `end` still holds is of this seat and of that end's turn.
+fn begun(value: &Value, end: &Value, began: &Value) -> bool {
+    let (start, body) = (&began["start"], &end["body"]);
+    own(value, start)
+        && ["id", "binding", "started_at", "notes"]
+            .iter()
+            .all(|key| start[*key] == body[*key])
+}
+
 /// Whether what a worker's or a topic's document still has to state can be: what
-/// [`publish_ends`] and [`recover`] would refuse.
+/// [`publish_ends`] and [`recover`] would refuse. A turn that prepared nothing states
+/// its start with its end, so its start is read too.
 pub(super) fn readable(bus: &Bus, value: &Value) -> bool {
     let stated = |body: &Value| own(value, body) && bus.check("evt.bridge.turn.v2", body).is_ok();
-    let turn = &value["turn"];
-    let start = turn.get("start").filter(|_| accepted(turn));
-    start.is_none_or(|start| own(value, start) && completion::startable(bus, turn))
+    let ends = |turn: &Value| {
+        completion::dated(turn)
+            && match turn.get("start") {
+                Some(start) => own(value, start) && completion::startable(bus, turn),
+                None => {
+                    let mut bindings = list(value, "bindings").iter();
+                    completion::noticed(bus, turn)
+                        && turn["binding"].is_u64()
+                        && bindings.any(|b| b["number"] == turn["binding"])
+                }
+            }
+    };
+    // A run alone goes first under a turn of its own, whose end is written with this one's.
+    let first = value["turn"].get("first");
+    value.get("turn").into_iter().chain(first).all(ends)
         && list(value, "turns").iter().all(|end| {
             let began = end.get("began").filter(|_| end["published"] != true);
-            began.is_none_or(|began| completion::startable(bus, began))
+            began.is_none_or(|began| begun(value, end, began) && completion::startable(bus, began))
                 && unstated(end).all(|part| stated(&part["body"]))
         })
 }
@@ -1482,6 +1504,7 @@ pub(super) async fn publish_ends(bus: &Bus, doc: &mut Record) -> Result<()> {
         if turn["published"] != true
             && let Some(began) = turn.get("began")
         {
+            ensure!(begun(&doc.value, turn, began), "foreign start");
             completion::publish_start(bus, began).await?;
         }
         for part in unstated(turn) {
@@ -1967,7 +1990,8 @@ mod tests {
         let host = kit::testing::player::PLAYED_HOST;
         let value = json!({"seat":{"kind":"worker","role":"impl","repo":"demo","issue":12},
             "repo":"demo","issue":12,"bindings":[{"number":1,"host":host}],
-            "turn":{"id":T1,"started_at":"20261218T000000Z","notes":[],"end_id":"t1-end"}});
+            "turn":{"id":T1,"started_at":"20261218T000000Z","notes":[],"end_id":"t1-end",
+                "binding":1}});
         let made = bus.hub.doc_create(&key, value.clone()).await.unwrap();
         let mut doc = Record {
             name: key.clone(),

@@ -176,13 +176,25 @@ fn own_start(turn: &Value) -> Result<&str> {
     Ok(id)
 }
 
-/// Whether [`publish_start`] would take the turn, before anything is written.
-pub(super) fn startable(bus: &Bus, turn: &Value) -> bool {
+/// Whether [`publish_notice`] would take the turn, before anything is written.
+pub(super) fn noticed(bus: &Bus, turn: &Value) -> bool {
     let notice = ended_notice(turn).and_then(|end| match end {
         Some(end) => bus.check("evt.bridge.note.v1", &end),
         None => Ok(()),
     });
     notice.is_ok()
+}
+
+/// Whether the turn began at a time that there is: its end counts from it, and the
+/// contract's pattern takes a 30 February.
+pub(super) fn dated(turn: &Value) -> bool {
+    let at = turn["started_at"].as_str();
+    at.and_then(kit::clock::parse_stamp).is_some()
+}
+
+/// Whether [`publish_start`] would take the turn, before anything is written.
+pub(super) fn startable(bus: &Bus, turn: &Value) -> bool {
+    noticed(bus, turn)
         && own_start(turn).is_ok()
         && bus.check("evt.bridge.turn.v2", &turn["start"]).is_ok()
 }
@@ -455,13 +467,16 @@ pub(super) fn readable(bus: &Bus, value: &Value) -> bool {
     let stated = |body: &Value| own(value, body) && bus.check("evt.bridge.turn.v2", body).is_ok();
     owed.all(|end| stated(&end["body"]))
         && value.get("turn").is_none_or(|turn| {
-            let start = turn.get("start");
             list(turn, "notes").len() == 1
-                && start.is_none_or(|start| own(value, start) && startable(bus, turn))
+                && dated(turn)
+                && match turn.get("start") {
+                    Some(start) => own(value, start) && startable(bus, turn),
+                    None => missing::noticed(bus, value).is_ok(),
+                }
         })
 }
 
-async fn publish_owed(bus: &Bus, doc: &mut Record) -> Result<()> {
+pub(super) async fn publish_owed(bus: &Bus, doc: &mut Record) -> Result<()> {
     let Some(ends) = doc.value["turns"].as_array() else {
         return Ok(());
     };

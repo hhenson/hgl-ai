@@ -147,7 +147,15 @@ pub(super) fn readable(bus: &Bus, seat: &str, value: &Value) -> bool {
     bindings::list(value, "asks")
         .iter()
         .filter(|ask| ask.get("request").is_some() && dispatch::waiting(ask))
-        .all(|ask| ask["request"]["sender"].is_string() && draft_for(bus, seat, ask).is_ok())
+        .all(|ask| {
+            let sender = ask["request"]["sender"].as_str();
+            sender.is_some_and(is_sender) && draft_for(bus, seat, ask).is_ok()
+        })
+}
+
+/// Whether `sender` is a bridge, which is what a draft can be sent again through.
+pub(super) fn is_sender(sender: &str) -> bool {
+    mailbox(sender).is_ok()
 }
 
 fn mailbox(sender: &str) -> Result<String> {

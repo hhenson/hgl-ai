@@ -252,25 +252,60 @@ impl SeatRt {
         Ok(())
     }
 
-    /// Open again, as at the start, the topics whose documents could not be read. One
-    /// whose turn runs is left until that has its end.
+    /// Write the ends that are kept, and open again, as at the start, the topics whose
+    /// documents could not be read. An end is tried whatever became of its topic since.
     pub(super) async fn reopen_topics(&mut self, bus: &Bus) -> Result<()> {
         if self.retiring {
             return Ok(());
         }
+        for name in self.ends.keys().cloned().collect::<Vec<_>>() {
+            self.end_topic(bus, &name, true).await?;
+        }
         let mut rules = None;
         for name in self.unread.keys().cloned().collect::<Vec<_>>() {
-            let runs = self.running.as_ref().and_then(|r| r.topic.as_ref());
-            if runs.is_some_and(|doc| Arc::ptr_eq(doc, &bus.bound.open(&name))) {
-                continue;
+            self.open_again(bus, &name, &mut rules).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether the turn of the topic runs here, or its result is kept.
+    fn unended(&self, bus: &Bus, name: &str) -> bool {
+        let runs = self.running.as_ref().and_then(|r| r.topic.as_ref());
+        runs.is_some_and(|run| Arc::ptr_eq(run, &bus.bound.open(name)))
+            || self.ends.contains_key(name)
+    }
+
+    /// Open a topic as at the start. One whose turn runs, or whose result is kept, is left
+    /// until that has its end: the result is not a restart's to replace.
+    async fn open_again(&mut self, bus: &Bus, name: &str, rules: &mut Option<Doc>) -> Result<()> {
+        if self.unended(bus, name) {
+            self.topics.insert(name.into(), bus.bound.open(name));
+            return Ok(());
+        }
+        self.open_topic(bus, &seat::parts(name)?, rules).await
+    }
+
+    /// Follow the topics that the seat's document lists now: it was written by another
+    /// hand while the seat was held.
+    pub(super) async fn relist_topics(&mut self, bus: &Bus) -> Result<()> {
+        let listed = {
+            let doc = bus.record(&self.doc).await?;
+            let topics = list(&doc.value, "topics").iter();
+            topics
+                .map(|t| seat::key(&serde_json::from_value(t.clone())?))
+                .collect::<Result<std::collections::BTreeSet<_>>>()?
+        };
+        self.topics.retain(|name, _| listed.contains(name));
+        for name in self.unread.keys().cloned().collect::<Vec<_>>() {
+            if !listed.contains(&name) && !self.unended(bus, &name) {
+                self.unread.remove(&name);
             }
-            // The result of its last turn is not a restart's to replace.
-            self.end_topic(bus, &name).await?;
-            if self.ends.contains_key(&name) {
-                continue;
+        }
+        let mut rules = None;
+        for name in listed {
+            if !self.topics.contains_key(&name) {
+                self.open_again(bus, &name, &mut rules).await?;
             }
-            let topic = seat::parts(&name)?;
-            self.open_topic(bus, &topic, &mut rules).await?;
         }
         Ok(())
     }
@@ -373,7 +408,10 @@ impl SeatRt {
         }
         // Only now: a removal that failed is made again.
         self.topics.remove(name);
-        self.unread.remove(name);
+        // The end of its turn still has to know that the document was not read.
+        if !self.unended(bus, name) {
+            self.unread.remove(name);
+        }
         Ok(())
     }
 
@@ -746,20 +784,29 @@ impl SeatRt {
         let doc = run.topic.clone().context("no topic")?;
         let name = seat::name_of(&doc.lock().await.name).to_owned();
         self.ends.insert(name.clone(), (run, out));
-        self.end_topic(bus, &name).await
+        let held = self.unread.contains_key(&name);
+        self.end_topic(bus, &name, held).await
     }
 
     /// Write the end of the topic's last turn. While the topic's document cannot be
-    /// read its result is kept, and the control seat goes on.
-    async fn end_topic(&mut self, bus: &Bus, name: &str) -> Result<()> {
+    /// read its result is kept, and the control seat goes on. `held`: the document could
+    /// not be read since the turn began, so whoever wrote it may have decided the end.
+    async fn end_topic(&mut self, bus: &Bus, name: &str, held: bool) -> Result<()> {
         let Some((run, out)) = self.ends.get(name) else {
             return Ok(());
         };
         let doc = run.topic.clone().context("no topic")?;
-        match work::finish(bus, &doc, &run.id, out, true).await {
-            // Whoever made a held document readable again may have decided the end.
-            Ok(decided) => ensure!(decided || self.unread.contains_key(name), "lost turn"),
-            Err(error) => return self.hold_topic(error),
+        let ended = match work::finish(bus, &doc, &run.id, out, true).await {
+            // The end that the document has instead is out before the note goes.
+            Ok(false) if held => work::publish_ends(bus, &mut doc.lock().await).await,
+            Ok(decided) => {
+                ensure!(decided, "lost turn");
+                Ok(())
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = ended {
+            return self.hold_topic(error);
         }
         let Some((run, _)) = self.ends.remove(name) else {
             return Ok(());

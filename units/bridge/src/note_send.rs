@@ -932,7 +932,8 @@ mod relay_tests {
         let key = seat::document(name);
         let value = json!({"seat":cfg.seat(),"repo":"demo","issue":12,
             "bindings":[{"number":1,"host":host}],
-            "turn":{"id":BOUND_TURN,"end_id":"t1-end","notes":["one"],"started_at":"20261219T120000Z"}});
+            "turn":{"id":BOUND_TURN,"end_id":"t1-end","notes":["one"],"binding":1,
+                "started_at":"20261219T120000Z"}});
         bus.hub.doc_create(&key, value).await.unwrap();
         let doc = Arc::new(tokio::sync::Mutex::new(Record {
             name: key,
@@ -1367,7 +1368,7 @@ mod relay_tests {
         let value = json!({"seat":handler.cfg.seat(),"repo":"demo","issue":12,
             "bindings":[{"number":1,"host":kit::testing::player::PLAYED_HOST}],
             "turn":{"id":BOUND_TURN,"end_id":"t1-end","notes":["one"],"prepared":{},
-                "started_at":"20261219T120000Z"}});
+                "started_at":"20261219T120000Z","binding":1}});
         handler.bus.hub.doc_create(&key, value).await.unwrap();
         handler.doc.lock().await.name = key;
         let (examples, _) = p.contracts.examples("evt.roles.signoff.v2").unwrap();

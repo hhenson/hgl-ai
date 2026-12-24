@@ -72,6 +72,9 @@ pub(super) struct Owed {
     given: std::collections::BTreeSet<u64>,
     /// No acknowledgement wait that began before the opening goes on past this.
     until: Time,
+    /// The inbox was not read for a time before this: what came meanwhile is all here
+    /// from then on.
+    behind: Time,
 }
 
 impl Owed {
@@ -81,7 +84,18 @@ impl Owed {
             through: inbox.opened_through,
             given: Default::default(),
             until: now + ACK_WAIT,
+            behind: now,
         }
+    }
+
+    /// The inbox is read again after a hold. What it gave meanwhile can have to come again.
+    pub fn resumed(&mut self, now: Time) {
+        self.behind = now + ACK_WAIT;
+    }
+
+    /// Whether every note that the inbox had is here.
+    pub fn current(&self, now: Time) -> bool {
+        !self.out(now) && now >= self.behind
     }
 
     pub fn given(&mut self, d: &Delivery) {
@@ -225,5 +239,17 @@ mod tests {
         let owed = Owed::open(&inbox, now);
         assert!(owed.out(now + ACK_WAIT - chrono::Duration::seconds(1)));
         assert!(!owed.out(now + ACK_WAIT));
+
+        // An inbox that was not read for a time is behind, and holds no note for that.
+        let inbox = NoteInbox {
+            opened_pending: 0,
+            opened_through: 0,
+            deliveries: futures::stream::pending().boxed(),
+        };
+        let mut owed = Owed::open(&inbox, now);
+        assert!(owed.current(now));
+        owed.resumed(now);
+        assert!(!owed.current(now) && !owed.out(now));
+        assert!(owed.current(now + ACK_WAIT));
     }
 }

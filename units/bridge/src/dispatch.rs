@@ -333,7 +333,7 @@ fn ids(value: &Value, of: impl Fn(&Value) -> bool) -> Value {
 
 /// Whether `msg` replies to a wait of its task's own topic of the seat
 /// `control`. Such a wait and an older one of the seat's own, for one task,
-/// would each hold the other's reply.
+/// would each hold the other's reply. One that cannot be read is the topic's to hold.
 async fn for_topic(bus: &Bus, control: &str, msg: &Message) -> Result<bool> {
     if !held::reply(msg) {
         return Ok(false);
@@ -341,8 +341,12 @@ async fn for_topic(bus: &Bus, control: &str, msg: &Message) -> Result<bool> {
     let Some(name) = topics::name(control, msg)? else {
         return Ok(false);
     };
-    let topic = bus.hub.doc_get(&seat::document(&name)).await?;
-    Ok(topic.is_some_and(|t| replies_to(&bus.senders, &t.value, msg)))
+    let mut topic = Record::unknown(&name);
+    match seat::read(bus, &mut topic).await {
+        Ok(()) => Ok(replies_to(&bus.senders, &topic.value, msg)),
+        Err(error) if seat::Unread::of(&error).is_some() => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 /// The ids of the asks of `value` that the closure `msg` ends.

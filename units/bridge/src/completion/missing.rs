@@ -36,6 +36,26 @@ fn merge(target: &mut Value, source: &Value, field: &str) -> Result<()> {
     Ok(())
 }
 
+/// Check the notice that a turn without a start keeps, before anything is written:
+/// [`MissingStart::read`] would refuse a wrong one at each try.
+pub(super) fn noticed(bus: &Bus, value: &Value) -> Result<()> {
+    let turn = &value["turn"];
+    let Some(body) = turn.get("notice") else {
+        return Ok(());
+    };
+    let (seat, note) = (&value["seat"], &turn["notes"][0]);
+    ensure!(
+        body["state"] == "taken" && body["note"] == *note && body["seat"] == *seat,
+        "foreign notice"
+    );
+    let mut ended = json!({"seat":seat,"note":note,"state":"ended","end":"turn","turn":turn["id"]});
+    merge(&mut ended, turn, "task")?;
+    for field in ["kind", "sender", "task"] {
+        merge(&mut ended, body, field)?;
+    }
+    bus.check("evt.bridge.note.v1", &ended)
+}
+
 impl MissingStart {
     pub async fn read(bus: &Bus, value: &Value, admission: &Value) -> Result<Self> {
         let turn = &value["turn"];

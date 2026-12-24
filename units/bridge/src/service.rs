@@ -486,6 +486,14 @@ impl Bridge {
             self.state.retiring_docs.push(doc.name.clone());
             return self.hold_unread(error);
         }
+        // Whoever made a held document readable again left a turn or an end in it. That is
+        // settled as for a seat that a bridge before this one left.
+        let ends = bindings::list(&live.value, "turns");
+        let owed = ends.iter().any(|end| end["published"] == false);
+        if owed || live.value.get("turn").is_some() {
+            self.state.retiring_docs.push(doc.name.clone());
+            return Ok(());
+        }
         doc.value = live.value;
         doc.revision = Some(live.revision);
         doc.writing = None;
@@ -1398,6 +1406,22 @@ mod tests {
             .unwrap();
         assert_eq!(other.pending.len(), 1);
         bridge.reconcile().await.unwrap();
+
+        // Someone wrote a turn into the document of a seat that is over: it is recovered
+        // as one that a stopped bridge left, and only then released.
+        let other = bridge.seats.remove("other").unwrap();
+        let key = "doc.bridge.seat.control.other";
+        let live = hub.doc_get(key).await.unwrap().unwrap();
+        let mut value = live.value;
+        value["turn"] = json!({"id":"20261219T120000Z-other-1","started_at":"20261219T120000Z",
+            "notes":["gone"],"end_id":"end"});
+        hub.doc_update(key, value, live.revision).await.unwrap();
+        bridge.finish_retirement(other).await.unwrap();
+        assert_eq!(bridge.state.retiring_docs, [key]);
+        bridge.recover_retired().await.unwrap();
+        assert!(bridge.state.retiring_docs.is_empty());
+        let released = hub.doc_get(key).await.unwrap().unwrap().value;
+        assert!(released.get("serving").is_none() && released.get("turn").is_none());
     }
 
     #[tokio::test(start_paused = true)]

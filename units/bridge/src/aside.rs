@@ -76,9 +76,25 @@ impl SeatRt {
         Ok(true)
     }
 
-    async fn on_beat(&mut self, bus: &Bus) -> Result<()> {
+    /// The seat was held until this beat. Its document may have other ends to state and
+    /// other topics than the one before, and notes came that its inbox has not given yet.
+    async fn resumed(&mut self, bus: &Bus) -> Result<()> {
+        self.owed.resumed(bus.hub.clock().now());
+        let mut doc = bus.record(&self.doc).await?;
+        completion::publish_owed(bus, &mut doc).await?;
+        drop(doc);
+        if self.retiring {
+            return Ok(());
+        }
+        self.relist_topics(bus).await
+    }
+
+    async fn on_beat(&mut self, bus: &Bus, was_held: bool) -> Result<()> {
         if self.held.is_none() {
             self.activity.serving(bus.hub.clock().now());
+            if was_held {
+                self.resumed(bus).await?;
+            }
         }
         self.end(bus).await?;
         self.refresh(bus).await?;
@@ -99,9 +115,10 @@ impl Bridge {
     pub(super) async fn beat_seats(&mut self, bus: &Bus) -> Result<()> {
         for name in self.seats.keys().cloned().collect::<Vec<_>>() {
             let seat = self.seats.get_mut(&name).context("no seat")?;
+            let was_held = seat.held.is_some();
             if !seat.look_again(bus).await? {
                 self.let_go(&name).await;
-            } else if let Err(error) = seat.on_beat(bus).await {
+            } else if let Err(error) = seat.on_beat(bus, was_held).await {
                 seat.failed(bus, error).await?;
             }
         }

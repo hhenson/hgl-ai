@@ -460,10 +460,13 @@ whose document cannot be read holds its task's tree. A document that the contrac
 the bridge's own reader refuses holds its own seat alone, a control seat, a worker or a
 topic (hgl-ai#4393): it starts no turn, its notes wait, the document stays as it is, and
 each beat looks at it again. The reader also refuses what a start could not state or send
-again: a turn's start, notice or end, and a control seat's request. A seat served here
+again: a turn's start, date, notice or end, and a control seat's request. A seat served here
 whose document goes bad is held the same way, and the result of its turn is kept until the
 end can be written. A held control seat that another host has since taken, or whose
-document has another turn, is taken anew as at a start. A document that is no JSON does not
+document has another turn, is taken anew as at a start. One that is served on first states
+the ends and follows the topics that its document has now. The end that a repair wrote for a
+kept result is out before the note is acknowledged. No asker of a held seat is told that no
+report came, nor for one acknowledgement wait after. A document that is no JSON does not
 say whose it is, so each host that looks at it names it. A bind whose
 outcome a failure left unknown is answered at its deadline from
 the document. A cleared worker keeps its inbox for ten quiet beats, then

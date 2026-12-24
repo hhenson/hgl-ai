@@ -128,7 +128,8 @@ fn open(value: &Value) -> bool {
 impl Bridge {
     /// At each beat, by the figure in force now: every seat that this bridge
     /// serves, and its topics. A seat whose notes given before a restart are
-    /// still to come may have its report among them, and waits.
+    /// still to come may have its report among them, and waits. So does one that is
+    /// held, and a topic whose document cannot be read.
     pub(super) async fn tell_unreported(&mut self) {
         let (bus, limit) = (&self.bus, self.state.tuning.helper_report_s);
         let now = bus.hub.clock().now();
@@ -142,10 +143,16 @@ impl Bridge {
             }
         }
         for (name, seat) in &mut self.seats {
-            if seat.retiring || seat.owed.out(now) {
+            if seat.retiring || seat.held.is_some() || !seat.owed.current(now) {
                 continue;
             }
-            for doc in std::iter::once(&seat.doc).chain(seat.topics.values()) {
+            let mut docs = vec![seat.doc.clone()];
+            for (topic, doc) in &seat.topics {
+                if !seat.unread.contains_key(topic) {
+                    docs.push(doc.clone());
+                }
+            }
+            for doc in docs {
                 let value = doc.lock().await.value.clone();
                 if open(&value)
                     && let Err(error) = tell(bus, &value, seat.pending.iter(), limit, told).await
