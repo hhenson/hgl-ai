@@ -540,7 +540,7 @@ const changing = ({ acts, there, asks }) => {
 /** What one wake is, which the rows count and the notes are for. */
 const wakeSays = ({ gather, there }) => h("p", { class: "quiet" },
   gather ? `Events of one subject within ${gather} min are one wake of a row.` : "Each event is a wake of its own.",
-  " A row goes on counting when its notes of the day are used up; the events then go out as without it.",
+  " Each row that an event matches counts it, but one note at most tells of it: one that already gathers its subject, or else that of the first row here with a note left for the day. A row counts on without a note.",
   there ? "" : " The rules have no deputy, so no note is sent and no event waits.");
 
 /** It has no button. To let an act through at once is a change of `powers`, and the plain act of

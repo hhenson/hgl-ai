@@ -20,6 +20,7 @@ mod conflict;
 mod distil;
 mod ended;
 mod escalate;
+mod lines;
 mod main_moved;
 mod overridden;
 mod pin;

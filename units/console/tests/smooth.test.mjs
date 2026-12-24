@@ -535,7 +535,7 @@ test("without a table of powers the cards still show, and the page does not send
   const page = await theDeputy(t);
   const part = (name) => page.run((n) => document.querySelector(`[data-part="${n}"]`).textContent, name);
   assert.match(await part("powers"), /ask the deputy for it.*each of its last 20 cards unchanged/);
-  assert.match(await part("wakes"), /within 5 min are one wake/);
+  assert.match(await part("wakes"), /within 5 min are one wake.*one note at most tells of it/);
   const docs = deputy();
   delete docs["doc.rules.rules"].powers;
   page.say(update(docs));

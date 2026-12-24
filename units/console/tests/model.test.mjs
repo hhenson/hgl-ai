@@ -859,8 +859,12 @@ test("each row of what wakes the deputy is in words", () => {
   const { wakes, gather } = model.deputy(deputyWith({ wakes: { rows } }));
   assert.equal(gather, 5);
   assert.equal(model.deputy(deputyWith({ wakes: { rows, gather_minutes: 0 } })).gather, 0);
+  // Notifier takes a day at most.
+  const long = model.deputy(deputyWith({ wakes: { rows: [{ ...rows[2], minutes: 2880 }], gather_minutes: 2880 } }));
+  assert.equal(long.gather, 1440);
+  assert.match(long.wakes[0].does, /waits up to 1440 min/);
   assert.deepEqual(wakes.map((w) => w.when), ["", "kind is x or y, and host is h", ""]);
   assert.match(wakes[0].does, /starts nothing/);
-  assert.match(wakes[1].does, /a note for each wake, at most 10 notes a day/);
-  assert.match(wakes[2].does, /at most 1 note a day.*waits up to 9 min.*P1 never waits/);
+  assert.match(wakes[1].does, /Can send the deputy a note for a wake, at most 10 notes a day/);
+  assert.match(wakes[2].does, /at most 1 note a day\. Where it sends the note, .*waits up to 9 min.*P1 never waits/);
 });

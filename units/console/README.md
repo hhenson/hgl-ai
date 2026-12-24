@@ -354,7 +354,7 @@ takes one out, each with one tap.
   for events (`wake`) and for all else, with what is known of the cost. The name is written as the
   kit writes a seat in a key: `aide_1` is `aide_5f1`. "At least" stands where a turn has no full
   figure or no price.
-- **What wakes it:** each row of `wakes` in words. Not how often it counted: that is in
+- **What wakes it:** each row of `wakes` in words, with the times as notifier caps them (a day). Not how often it counted: that is in
   `doc.notifier.wakes`, which has no contract, so the hub gives the console no right to read it.
   `hgl-ai notifier wakes` shows it.
 

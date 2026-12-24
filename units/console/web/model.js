@@ -578,13 +578,18 @@ function cost(rows, locale) {
 /** A part of a document's name, as `key_token` of kit/src/hub/seat.rs writes a seat's. */
 const token = (name) => name.replace(/[^A-Za-z0-9-]/g, (c) => `_${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
 
-const notes = (r) => `Sends the deputy a note for each wake, at most ${some(r.per_day, "note")} a day.`;
+/** The longest that notifier gathers events or has one wait, whatever the rules say
+ *  (units/notifier/src/wake.rs). */
+const MOST_MINUTES = 24 * 60;
+
+/** Another row can have the note of a wake, so none is promised for each. */
+const notes = (r) => `Can send the deputy a note for a wake, at most ${some(r.per_day, "note")} a day.`;
 
 /** What a row of `wakes` does with its event. */
 const WAKES = {
   count: () => "Counts its wakes only: it starts nothing.",
   beside: (r) => `${notes(r)} You get the event as without this row.`,
-  instead: (r) => `${notes(r)} An event that goes to you then waits up to ${r.minutes} min for its message, but one of priority P1 never waits.`,
+  instead: (r) => `${notes(r)} Where it sends the note, an event that goes to you waits up to ${Math.min(r.minutes, MOST_MINUTES)} min for the deputy's message, but one of priority P1 never waits.`,
 };
 
 /**
@@ -619,7 +624,7 @@ export function deputy(docs, locale = []) {
     powers: Boolean(powers),
     there: Boolean(section),
     asks: Boolean(section) && ["at_once", "tap"].includes(powers?.rule?.asked),
-    gather: wakes?.gather_minutes ?? 5,
+    gather: Math.min(wakes?.gather_minutes ?? 5, MOST_MINUTES),
     days: [...new Set(rows.map((r) => r.day))].sort((a, b) => text(b, a)).map((day) => {
       const its = rows.filter((r) => r.day === day);
       const [said, woken, all] = [turns(its.filter((r) => r.for === "said")), turns(its.filter((r) => r.for === "wake")), turns(its)];
