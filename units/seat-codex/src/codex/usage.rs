@@ -1,7 +1,7 @@
 //! Codex usage: the current limits, asked of the CLI. Where it gives none, v2's
 //! reading of the rollouts (crates/usage/src/{lib,parse}.rs), at their own older time.
 //! The login's sessions tree now includes each binding's CODEX_HOME and its dated
-//! rollouts.
+//! rollouts, and those of ended tasks until their time is up (hgl-ai#4125).
 use chrono::{DateTime, Utc};
 use hgl_ai_kit::{adaptor::stamp::account_fingerprint, clock::utc_stamp};
 use serde::{Deserialize, Serialize};
@@ -523,6 +523,37 @@ mod tests {
         let l = codex_limits(s, "acct-1").unwrap();
         assert_eq!(utc_stamp(l.observed_at), "20261127T181400Z");
         assert_eq!(l.parsed.buckets[0].used_pct, 88.0);
+    }
+
+    /// hgl-ai#4125: the rollouts of ended tasks count as they did before, by their time.
+    #[test]
+    fn an_ended_tasks_rollout_gives_the_newest_limits_or_hides_none() {
+        use crate::codex::session;
+        let d = tempfile::tempdir().unwrap();
+        let login = d.path();
+        let end = at("2026-12-01T00:00:00Z");
+        let turn = |number: u64, used: f64, time: &str| {
+            let b = json!({"seat": {"kind": "worker", "role": "impl", "repo": "demo",
+                                    "issue": 12}, "number": number});
+            let b = hgl_ai_kit::adaptor::binding::Binding::from_value(&b).unwrap();
+            let day = session::prepare(login, &b)
+                .unwrap()
+                .join("sessions/2026/11/27");
+            std::fs::create_dir_all(&day).unwrap();
+            let lines = [meta_line("acct-1"), rate_line(time, used)];
+            rollout(&day, &format!("rollout-{number}.jsonl"), &lines, time);
+            b
+        };
+        let used = || {
+            let l = codex_limits(&login.join("sessions"), "acct-1").unwrap();
+            l.parsed.buckets[0].used_pct
+        };
+        turn(1, 30.0, "2026-11-27T10:00:00Z");
+        let newest = turn(2, 40.0, "2026-11-27T12:00:00Z");
+        assert!(session::forget(login, &newest, end).unwrap());
+        assert_eq!(used(), 40.0);
+        turn(3, 50.0, "2026-11-27T14:00:00Z");
+        assert_eq!(used(), 50.0);
     }
 
     #[test]

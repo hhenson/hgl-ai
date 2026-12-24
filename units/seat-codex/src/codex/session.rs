@@ -1,13 +1,18 @@
 //! A binding is one CODEX_HOME. Codex stores its rollout under sessions/YYYY/MM/DD.
 //! Its auth.json links only to this login's file. A tag maps the model-level
 //! session name to the current thread id, including after import.
+//!
+//! Of a forgotten binding the rollouts alone are kept for a time (hgl-ai#4125), apart from
+//! the bindings, so that a person can read them and no run continues them.
 
 use std::fs;
 use std::io;
 use std::io::Write as _;
-use std::os::unix::fs::{OpenOptionsExt, symlink};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt, PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -70,6 +75,7 @@ fn checked_dir(login: &Path, b: &Binding) -> io::Result<PathBuf> {
         login.join("sessions"),
         dir.clone(),
         login.join("sessions/.forgotten"),
+        ended_dir(login),
     ] {
         match path.symlink_metadata() {
             Ok(m) if m.is_dir() => {}
@@ -475,10 +481,97 @@ fn replay(lines: &[Value], id: &str, model: &str) -> Result<String, Refusal> {
     Ok(out)
 }
 
+/// Where the transcripts of ended tasks are, each in `<binding's key>.<when it ended>`.
+fn ended_dir(login: &Path) -> PathBuf {
+    login.join("sessions").join(".ended")
+}
+
+/// The end of a task in a directory's name, in UTC: `20261223T153856123Z`.
+const ENDED: &str = "%Y%m%dT%H%M%S%3fZ";
+
+/// Move the CLI's rollouts out of the binding's directory `dir`, before that goes. A turn
+/// can write there: nothing else is kept, and no link is followed or kept, which could
+/// lead a reader to the sign-in.
+fn keep(login: &Path, b: &Binding, dir: &Path, now: DateTime<Utc>) -> io::Result<()> {
+    // What is in sessions/YYYY/MM/DD, and no deeper.
+    let mut found = vec![dir.join("sessions")];
+    for _ in 0..4 {
+        let mut inner = Vec::new();
+        for path in found {
+            if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+            for entry in fs::read_dir(&path)? {
+                inner.push(entry?.path());
+            }
+        }
+        found = inner;
+    }
+    let to = ended_dir(login).join(format!("{}.{}", b.key(), now.format(ENDED)));
+    for path in found {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let meta = path.symlink_metadata()?;
+        if !name.starts_with("rollout-")
+            || !name.ends_with(".jsonl")
+            || !meta.is_file()
+            || meta.nlink() != 1
+        {
+            continue;
+        }
+        private_dir(&to)?;
+        let kept = to.join(name);
+        // A rename keeps the time of the last write, by which `usage` finds the newest.
+        fs::rename(&path, &kept)?;
+        fs::set_permissions(&kept, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// Delete the transcripts of the tasks that ended `keep` or longer before `now`. One that
+/// cannot be deleted holds up no other.
+pub fn expire(login: &Path, keep: Duration, now: DateTime<Utc>) -> io::Result<()> {
+    let entries = match fs::read_dir(ended_dir(login)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    let mut failed = Ok(());
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let ended = name
+            .to_str()
+            .and_then(|n| NaiveDateTime::parse_from_str(n.rsplit('.').next()?, ENDED).ok());
+        // An end in the future has no age.
+        let age = ended.and_then(|e| (now - e.and_utc()).to_std().ok());
+        if age.is_some_and(|age| age >= keep)
+            && let Err(e) = remove(&entry.path())
+        {
+            failed = Err(e);
+        }
+    }
+    failed
+}
+
+fn remove(path: &Path) -> io::Result<()> {
+    let gone = match path.symlink_metadata() {
+        Ok(m) if m.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(e) => Err(e),
+    };
+    match gone {
+        // Another command was first.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        gone => gone,
+    }
+}
+
 /// Remove the binding's copy: its directory, and nothing of another binding. The names
-/// it held are noted, so that a forgotten session is not continued. `false`: there was
-/// nothing to forget.
-pub fn forget(login: &Path, b: &Binding) -> std::io::Result<bool> {
+/// it held are noted, so that a forgotten session is not continued, and its transcripts
+/// are kept until [`expire`] deletes them. `false`: there was nothing to forget.
+pub fn forget(login: &Path, b: &Binding, now: DateTime<Utc>) -> std::io::Result<bool> {
     let dir = checked_dir(login, b)?;
     if std::fs::symlink_metadata(&dir).is_err() {
         return Ok(false);
@@ -496,6 +589,7 @@ pub fn forget(login: &Path, b: &Binding) -> std::io::Result<bool> {
             .open(&mark)?;
         writeln!(f, "{}\n{}", tag.name, tag.id)?;
     }
+    keep(login, b, &dir, now)?;
     std::fs::remove_dir_all(&dir)?;
     Ok(true)
 }
@@ -511,6 +605,12 @@ mod tests {
             &json!({"seat":{"kind":"worker","role":"impl","repo":"demo","issue":12},"number":1}),
         )
         .unwrap()
+    }
+
+    /// `s` seconds after the day that these tests play in began.
+    fn at(s: i64) -> DateTime<Utc> {
+        let day = DateTime::parse_from_rfc3339("2026-12-23T00:00:00Z").unwrap();
+        day.with_timezone(&Utc) + chrono::Duration::seconds(s)
     }
 
     #[test]
@@ -540,7 +640,7 @@ mod tests {
             .join(file.file_name().unwrap());
         assert!(export(&login, &b, &tag.id, &alias).is_err());
         assert_eq!(fs::read(file).unwrap(), BUNDLE);
-        assert!(forget(&login, &b).unwrap());
+        assert!(forget(&login, &b, at(0)).unwrap());
         prepare(&login, &b).unwrap();
         assert_eq!(
             export(&login, &b, &tag.id, &out).unwrap_err().code,
@@ -563,6 +663,81 @@ mod tests {
         std::str::from_utf8(BUNDLE)
             .unwrap()
             .replace("00000000-0000-4000-8000-000000000002", id)
+    }
+
+    /// hgl-ai#4125, on a played clock: read until its time is up, and gone after it.
+    #[test]
+    fn a_forgotten_transcript_is_kept_for_its_time_and_not_continued() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let days = |n: u64| Duration::from_secs(n * 86_400);
+        let kept = || {
+            let dirs = fs::read_dir(ended_dir(login)).unwrap();
+            let mut dirs: Vec<_> = dirs.map(|e| e.unwrap().path()).collect();
+            dirs.sort();
+            dirs
+        };
+        let names = |dir: &Path| {
+            let files = fs::read_dir(dir).unwrap();
+            let mut names: Vec<_> = files.map(|e| e.unwrap().file_name()).collect();
+            names.sort();
+            names
+        };
+        let load = |b: &Binding, id: &str| {
+            import(login, b, bundle(id).as_bytes(), Level::Full, "m", "1", "m").unwrap()
+        };
+        let b = binding();
+        let dir = binding_dir(login, &b);
+        let secret = login.join("auth.json");
+        fs::write(&secret, "a sign-in").unwrap();
+        load(&b, "one");
+        let rollout = find(&dir, "one").unwrap();
+        let day = rollout.parent().unwrap().to_path_buf();
+        // Nothing else that a turn left is kept, nor what a link leads to.
+        symlink(&secret, day.join("rollout-link.jsonl")).unwrap();
+        fs::hard_link(&secret, day.join("rollout-hard.jsonl")).unwrap();
+        fs::create_dir(day.join("rollout-dir.jsonl")).unwrap();
+        fs::write(day.join("auth.json"), "a copy").unwrap();
+        symlink(login, dir.join("sessions/2027")).unwrap();
+        fs::set_permissions(&rollout, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&day, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(forget(login, &b, at(0)).unwrap());
+        assert!(!dir.exists());
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "a sign-in");
+        let first = kept();
+        let name = first[0].file_name().unwrap().to_str().unwrap();
+        assert_eq!(name, "worker.impl.demo.12.1.20261223T000000000Z");
+        assert_eq!(names(&first[0]), [rollout.file_name().unwrap()]);
+        let text = fs::read_to_string(first[0].join(rollout.file_name().unwrap())).unwrap();
+        assert_eq!(text, bundle("one"));
+
+        // The binding again, ended a day later: a transcript of its own.
+        prepare(login, &b).unwrap();
+        let again = resume(login, &b, &dir, "one", "m").unwrap_err();
+        assert_eq!(again.code, Some("forgotten"));
+        load(&b, "two");
+        assert!(forget(login, &b, at(86_400)).unwrap());
+        // One that no session ran in leaves none.
+        prepare(login, &b).unwrap();
+        assert!(forget(login, &b, at(86_401)).unwrap());
+        assert_eq!(kept().len(), 2);
+
+        let end = 14 * 86_400;
+        expire(login, days(14), at(end - 1)).unwrap();
+        assert_eq!(kept().len(), 2);
+        expire(login, days(14), at(end)).unwrap();
+        assert_eq!(kept().len(), 1);
+        assert!(
+            names(&kept()[0])[0]
+                .to_str()
+                .unwrap()
+                .ends_with("-two.jsonl")
+        );
+        // A longer time holds for what is there already, and so does a shorter one.
+        expire(login, days(30), at(end + 86_400)).unwrap();
+        assert_eq!(kept().len(), 1);
+        expire(login, days(14), at(end + 86_400)).unwrap();
+        assert!(kept().is_empty());
     }
 
     #[test]
@@ -691,10 +866,10 @@ mod tests {
         symlink(&other, dir.join("sessions")).unwrap();
         assert!(prepare(login, &b).is_err());
         assert!(import(login, &b, BUNDLE, Level::Full, "m", "1", "m").is_err());
-        assert!(forget(login, &b).unwrap());
+        assert!(forget(login, &b, at(0)).unwrap());
         symlink(&other, &dir).unwrap();
         assert!(prepare(login, &b).is_err());
-        assert!(forget(login, &b).is_err());
+        assert!(forget(login, &b, at(0)).is_err());
         assert_eq!(other.read_dir().unwrap().count(), 0);
     }
 }
