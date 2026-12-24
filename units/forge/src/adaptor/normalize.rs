@@ -358,7 +358,8 @@ fn labels(issue: &Value) -> Result<Vec<u64>, StatusCode> {
 }
 
 /// What a read of the forge says of one comment: that it was made, and its last
-/// edit if it had one. The recorder drops what it has published before.
+/// edit. The forge's times are in whole seconds, so with two equal ones it can have
+/// been edited too. The recorder drops what it has published before.
 pub(super) fn existing_comment(
     repo: &ForgejoForge,
     number: u64,
@@ -366,10 +367,7 @@ pub(super) fn existing_comment(
     row: &Value,
 ) -> Result<Vec<Event>, StatusCode> {
     let at = |field: &str| row[field].as_str().and_then(timestamp);
-    let edited = matches!(
-        (at("created_at"), at("updated_at")),
-        (Some(made), Some(updated)) if made != updated
-    );
+    let edited = at("created_at").is_some() && at("updated_at").is_some();
     let mut events = Vec::new();
     for action in ["created", "edited"] {
         if action == "edited" && !edited {

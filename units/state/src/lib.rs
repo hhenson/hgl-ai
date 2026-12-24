@@ -1672,7 +1672,8 @@ pub async fn start(hub: Arc<dyn Hub>) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Run
 }
 /// The service answers its health from the start on. This returns once the picture is
 /// read and interrupted writes are repaired, also on a quiet stream. No event is taken
-/// before that, and `up` is published only then: a start that fails gives none.
+/// before that, and `up` is published only then: a start that fails gives none, also
+/// where the consumer of the events does not open.
 pub async fn start_with(
     hub: Arc<dyn Hub>,
     projector: Projector,

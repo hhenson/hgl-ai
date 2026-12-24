@@ -64,7 +64,9 @@ unless it is set otherwise. Where they would have more, the parts are cut shorte
    A new item goes before those that failed.
 4. Where only the record of a delivery fails, the record is written again and the message is
    not sent again. A process killed between the two sends it once more after its restart.
-5. A question that is withdrawn before a channel took it is `dropped`.
+5. A question that its own seat withdraws before a channel took it is `dropped`. Another
+   seat's withdrawal drops nothing, as the owner unit refuses it. The item keeps the thread
+   and the seat in `asked`, since the question's event can expire first.
 
 With no channel set, items stay `unsent`. The health check `delivery` says how many wait and
 why the oldest does. Both are warnings, so a dead channel does not roll the unit back.
@@ -101,8 +103,18 @@ line of its message as the title.
 - `doc.notifier.wakes`, this unit's own, holds the counts and what still gathers, so a
   restart loses and repeats nothing. A process killed after a note and before its record
   sends the note again under its id, which the hub stores once within its duplicate window.
+- The unit keeps that record to 1 MiB. The hub takes 64 KiB more and refuses a larger document
+  whole, and with it the count. A row of more than 1024 bytes is kept as its event and a digest.
+  Where the record would still have more, these give way in turn, and a log line says how many:
+  1. Gatherings end early, those whose note still waits last. A later event of such a subject
+     counts as a new wake.
+  2. The rows of a day with one event and stage are counted together, as `(rows)=others`, the
+     oldest day first. The limit of a day then counts the notes of all of them.
+  3. The oldest days are dropped.
 - `hgl-ai notifier wakes` shows each day by row, for `keep_days`. The health check `wakes`
-  shows today and seven days. A row at another stage is counted as another row.
+  shows today and seven days. A row at another stage is counted as another row. Where rows
+  were counted together, health warns and shows their sum on a line of its own, a row's own
+  counts as "at least", and its notes as the limit counts them.
 
 ## Settings
 

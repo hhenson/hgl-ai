@@ -1,7 +1,7 @@
 //! What wakes the deputy: each stage of the rules' `wakes`, on the played clock.
 
 use super::*;
-use hgl_ai_kit::Message;
+use hgl_ai_kit::{Message, hub::nats::MAX_MESSAGE_BYTES};
 use hgl_ai_notifier::{schema, wake};
 
 const BACK: &str = "evt.deploy.rolled_back";
@@ -105,6 +105,137 @@ async fn the_stage_count_starts_nothing() {
     assert_eq!(done.value["days"][0]["rows"][0]["wakes"], 3);
     assert!(notes_of(&fleet.bus).is_empty());
     assert_eq!(fleet.item("e1").await.unwrap().get("wake"), None);
+}
+
+/// More gathers than one document of the hub can hold: the next event is still counted.
+#[tokio::test]
+async fn an_oversized_record_counts_on() {
+    let rows = json!([{ "event": BACK, "stage": "count" }]);
+    let fleet = Fleet::waking(rows, 1440).await;
+    let gathering = |n: u64| {
+        json!({ "row": { "event": BACK }, "stage": "count", "subject": format!("unit u-{n}"),
+            "first": { "kind": BACK, "id": format!("e-{n}"), "title": "t".repeat(1000),
+                "link": "l" },
+            "more": 0, "at": "20261218T000000Z", "until": "20261219T000000Z",
+            "note": format!("n-{n}"), "post": "none" })
+    };
+    let open: Vec<_> = (0..1200).map(gathering).collect();
+    let counted = json!([{ "event": BACK, "stage": "count", "wakes": 1200, "events": 1200,
+        "notes": 0 }]);
+    let record = json!({ "days": { "20261218": counted }, "open": open, "seen": [] });
+    assert!(record.to_string().len() > MAX_MESSAGE_BYTES);
+    let hub = fleet.notifier();
+    hub.doc_create(wake::RECORD, record).await.unwrap();
+    let mut up = fleet.start().await;
+    // One joins a wake that is there, and one is a new wake.
+    fleet.rolled_back("e1", "u-7").await;
+    fleet.rolled_back("e2", "bridge").await;
+    assert_eq!(handled(&mut up, "e2").await, Handled::Done);
+    assert_eq!(fleet.counted("20261218", 0).await, [1201, 1202, 0]);
+    let record = hub.doc_get(wake::RECORD).await.unwrap().unwrap().value;
+    assert!(record.to_string().len() <= MAX_MESSAGE_BYTES);
+}
+
+/// Three rows of one day, each of which nearly fills a document of the rules.
+#[tokio::test]
+async fn long_rows_of_one_day_are_all_counted() {
+    let mut fleet = Fleet::waking(json!([]), 5).await;
+    let mut up = fleet.start().await;
+    for id in ["e1", "e2", "e3"] {
+        let mut units: Vec<_> = (0..40_000).map(|n| format!("{id}-{n:05}")).collect();
+        units.push("bridge".into());
+        let row = json!({ "event": BACK, "when": { "unit": units }, "stage": "count" });
+        assert!(row.to_string().len() > 400_000);
+        fleet.rule("wakes", json!({ "rows": [row] })).await;
+        fleet.rolled_back(id, "bridge").await;
+        fleet.attempts.recv().await.unwrap();
+        assert_eq!(handled(&mut up, id).await, Handled::Done);
+        // Health finds the count of the row in force, and does not list its units.
+        let (level, detail) = fleet.check("wakes").await;
+        assert_eq!(level, Level::Ok);
+        assert!(detail.ends_with(" (count): 1 today, 1 in 7 days"));
+        assert!(detail.len() < 1000);
+    }
+    let hub = fleet.notifier();
+    let record = hub.doc_get(wake::RECORD).await.unwrap().unwrap().value;
+    assert!(record.to_string().len() <= MAX_MESSAGE_BYTES);
+    let rows = record["days"]["20261218"].as_array().unwrap();
+    let counts: Vec<_> = rows.iter().map(|r| (&r["wakes"], &r["events"])).collect();
+    assert_eq!(counts, [(&json!(1), &json!(1)); 3]);
+}
+
+/// The counts of a day that was too full are shown, and the notes as the limit has them.
+#[tokio::test]
+async fn health_shows_rows_that_are_counted_together() {
+    let rows = json!([
+        { "event": BACK, "stage": "beside", "per_day": 5 },
+        { "event": BACK, "when": { "unit": ["lander"] }, "stage": "beside", "per_day": 9 },
+        { "event": BACK, "stage": "count" },
+    ]);
+    let fleet = Fleet::waking(rows, 0).await;
+    let all = |wakes: u64, notes: u64| {
+        json!({ "event": BACK, "when": { "(rows)": ["others"] }, "stage": "beside",
+            "wakes": wakes, "events": wakes, "notes": notes })
+    };
+    let record = json!({ "days": { "20261217": [all(10, 2)], "20261218": [all(100, 5)] } });
+    let hub = fleet.notifier();
+    hub.doc_create(wake::RECORD, record).await.unwrap();
+    let mut up = fleet.start().await;
+    fleet.rolled_back("e1", "bridge").await;
+    assert_eq!(handled(&mut up, "e1").await, Handled::Done);
+    let detail = "evt.deploy.rolled_back (rows)=others (beside) has the counts of several \
+                  rows, as the record was full; \
+                  evt.deploy.rolled_back (beside): at least 1 today, at least 1 in 7 days, \
+                  5 of at most 5 notes today; \
+                  evt.deploy.rolled_back (rows)=others (beside): 100 today, 110 in 7 days, \
+                  5 notes today; \
+                  evt.deploy.rolled_back unit=lander (beside): at least 0 today, \
+                  at least 0 in 7 days, 5 of at most 9 notes today; \
+                  evt.deploy.rolled_back (count): 1 today, 1 in 7 days";
+    assert_eq!(fleet.check("wakes").await, (Level::Warn, detail.into()));
+    assert!(notes_of(&fleet.bus).is_empty());
+    // The next day has its counts by row, and the week still has the others.
+    fleet.after(86_400);
+    let (_, detail) = fleet.check("wakes").await;
+    let line = "(beside): 0 today, at least 1 in 7 days, 0 of at most 5 notes today; ";
+    assert!(detail.contains(line), "{detail}");
+    let line = "(rows)=others (beside): 0 today, 110 in 7 days, 0 notes today; ";
+    assert!(detail.contains(line), "{detail}");
+}
+
+/// An earlier version kept a long subject whole: what comes after the upgrade joins it.
+#[tokio::test]
+async fn an_event_joins_the_gathering_of_a_long_subject_from_before() {
+    let rows = json!([{ "event": "evt.builder.fault", "stage": "beside", "per_day": 10 }]);
+    let fleet = Fleet::waking(rows, 5).await;
+    let step = format!("checks-{}", "a".repeat(1100));
+    let inject = |id: &str| {
+        let mut event: Value = serde_json::from_slice(&fault("installed")).unwrap();
+        event["env"]["id"] = json!(id);
+        event["body"]["step"] = json!(step);
+        let bytes = serde_json::to_vec(&event).unwrap();
+        fleet.bus.inject("evt.builder.fault", bytes);
+    };
+    let mut up = fleet.start().await;
+    inject("f1");
+    assert_eq!(handled(&mut up, "f1").await, Handled::Done);
+    up.stop().await;
+    let hub = fleet.notifier();
+    let mut doc = hub.doc_get(wake::RECORD).await.unwrap().unwrap();
+    let subject = &mut doc.value["open"][0]["subject"];
+    assert!(subject.as_str().unwrap().starts_with("sha256:"));
+    *subject = json!(format!("demo {step}"));
+    let written = hub.doc_update(wake::RECORD, doc.value, doc.revision).await;
+    written.unwrap();
+    let mut up = fleet.start().await;
+    inject("f2");
+    assert_eq!(handled(&mut up, "f2").await, Handled::Done);
+    assert_eq!(fleet.counted("20261218", 0).await, [1, 2, 0]);
+    fleet.after(300);
+    assert_eq!(fleet.counted("20261218", 1).await, [1, 2, 1]);
+    let notes = notes_of(&fleet.bus);
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].body["more"], 1);
 }
 
 #[tokio::test]

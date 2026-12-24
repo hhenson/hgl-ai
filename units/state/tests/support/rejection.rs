@@ -1,5 +1,6 @@
 //! A connected JetStream operation can be rejected as Invalid. MemoryHub's
 //! cut models a disconnect, so delegate everything except one chosen call.
+use futures::StreamExt;
 use hgl_ai_kit::{
     Answer, Clock, Deliveries, Doc, Draft, Hub, HubError, Message, Place, Revision, Revisions,
     Seat, SendReceipt, Time, hub::Result,
@@ -10,7 +11,7 @@ use std::sync::{Arc, Mutex};
 pub struct RejectOnce {
     hub: Arc<dyn Hub>,
     point: Mutex<Option<String>>,
-    reads: Mutex<Vec<String>>,
+    reads: Arc<Mutex<Vec<String>>>,
 }
 
 impl RejectOnce {
@@ -18,7 +19,7 @@ impl RejectOnce {
         Arc::new(Self {
             hub,
             point: Mutex::default(),
-            reads: Mutex::default(),
+            reads: Arc::default(),
         })
     }
 
@@ -30,7 +31,9 @@ impl RejectOnce {
         self.point.lock().unwrap().is_none()
     }
 
-    /// The names of the documents read since the last call.
+    /// The names of the documents read since the last call. Among them, in order:
+    /// `consume:<durable>` as it is opened, `given` for each delivery of it and
+    /// `publish:<kind>`.
     pub fn take_reads(&self) -> Vec<String> {
         std::mem::take(&mut self.reads.lock().unwrap())
     }
@@ -57,6 +60,8 @@ impl Hub for RejectOnce {
         self.hub.clock()
     }
     async fn publish(&self, event: Draft) -> Result<SendReceipt> {
+        let point = format!("publish:{}", event.kind);
+        self.reads.lock().unwrap().push(point);
         self.hub.publish(event).await
     }
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
@@ -78,7 +83,13 @@ impl Hub for RejectOnce {
         self.hub.answer(request, body).await
     }
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
-        self.hub.consume(durable, filters).await
+        let point = format!("consume:{durable}");
+        self.check(&point)?;
+        let deliveries = self.hub.consume(durable, filters).await?;
+        self.reads.lock().unwrap().push(point);
+        let reads = self.reads.clone();
+        let given = move |_: &_| reads.lock().unwrap().push("given".into());
+        Ok(deliveries.inspect(given).boxed())
     }
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
         self.hub.fetch(id).await
