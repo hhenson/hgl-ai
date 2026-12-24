@@ -472,14 +472,15 @@ place once and then says KEY and REPO#N. `anew` stands for this, with KEY as
 | A merge of `main` was spoiled | The worker's own `hgl-ai roles merge-again` |
 | Another Git process, a held lock, or a tree in use | None is needed: it is tried again |
 | A process of an earlier run survives KILL (`in-use`) | None here: restart the host |
-| A run does not end, or fails | Its limits end it; `hgl-ai coordinator override step REPO#N assign`, or `review` as below |
+| A run does not end, or fails | Its limits end it, and no command ends it sooner yet (#4388). Then `hgl-ai coordinator override step REPO#N assign`, or `review` as below |
 | A review gives no receipt | `hgl-ai coordinator override step REPO#N review --pr PR --head HEAD` |
 | A sign-off or a contract read gives no answer | `hgl-ai land override merge REPO#PR HEAD`: no step asks for one again |
 | The diff of a review, a sign-off or a read is over 16 MiB | A smaller change, or `hgl-ai land override merge REPO#PR HEAD`. Asked again, it fails again |
 | `hgl-ai issue new` is refused, or gets no answer | The worker puts right what the reason names, or sends the same command again |
 | A pin's turn fails, as where the pin moved since its note | None is needed: the coordinator gives the update to an implementor |
-| A triage pass fails | None is needed: the schedule or enough new issues start another. Where the reason is that the host has no clone of the repository, `hgl-ai tree make` for a task of it there makes one |
-| A triage pass does not end | Its limits end it, else `hgl-ai bridge override drop NOTE --at REVISION` |
+| A triage pass fails | None is needed: the schedule or enough new issues start another. Where the reason is that the host has no clone of the repository, the next worker's turn there for a task of it makes one and frees its tree: `hgl-ai coordinator override step REPO#N assign` for a task whose worker is on that host |
+| A triage pass waits and does not start | `hgl-ai bridge override drop NOTE --at REVISION`, or `--at none` where the note has no document. The next cause starts another |
+| A triage pass runs and does not end | Its limits end it. `drop` is refused once a turn has the note. **No command yet** ends the turn sooner: `req.bridge.run` with `end` does, and nothing lets an operator send it (#4388) |
 | A request that does not fit its contract | None here: `hgl-ai bridge override drop NOTE --at REVISION`, then `hgl-ai coordinator override step REPO#N assign` |
 
 The round end takes an owed commit as paid without a push only in a place with no
