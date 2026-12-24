@@ -1,0 +1,28 @@
+{
+  "env": {
+    "id": "req-4549-0002",
+    "kind": "req.forge.find",
+    "v": 2,
+    "time": "20261225T060100Z",
+    "sender": "operator",
+    "until": "20261225T060300Z"
+  },
+  "body": {
+    "words": "\"release cadence\" weeks",
+    "repos": [
+      "demo",
+      "example-repo"
+    ],
+    "state": "closed",
+    "labels": [
+      "unit:release"
+    ],
+    "without_labels": [
+      "bundled"
+    ],
+    "from": "20261201T000000Z",
+    "to": "20261223T000000Z",
+    "limit": 20,
+    "after": "n-0001"
+  }
+}

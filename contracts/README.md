@@ -193,9 +193,8 @@ in its hub identity `<identity>.<host>`. A unit with one identity takes every
 request for its unit, even when the request names a host.
 
 `per_host = true` in a unit's `hub.toml` gives it one identity for each host. The
-bridge has it. The builder and the tester get it in the same way: `builder.<host>` and
-`tester.<host>`, in the accounts `builder` and `tester`, with the rights and the
-request rows that they have now. Until then their `hub.toml` names one identity each.
+bridge, the builder and the tester have it: `builder.<host>` and `tester.<host>`, in
+the accounts `builder` and `tester`, with the same rights and request rows on each host.
 
 - `<host>` is the host's short name: at most 32 lower-case letters, digits and `-`, not
   first a `-`. The hub proves it by the instance's own credential. It is not a vendor's

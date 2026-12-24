@@ -37,6 +37,10 @@ impl Lossy {
     fn lost(&self) -> bool {
         self.read.lock().unwrap().is_none()
     }
+    /// How many reads the one to lose is away yet.
+    fn left(&self) -> usize {
+        self.read.lock().unwrap().as_ref().unwrap().1
+    }
     /// Once the read to lose is made.
     async fn made(&self) {
         self.made.subscribe().wait_for(|made| *made).await.unwrap();
@@ -705,4 +709,39 @@ async fn a_changed_figure_holds_from_the_next_beat_and_a_bad_one_does_not() {
     assert_eq!(w.roles.runs().len(), 2);
     running.stop().await.unwrap();
     w.check();
+}
+
+/// Notes that wait for one build of their topic wait for one reason, which a pass over
+/// them finds once: each note more costs no read of the topic of its own.
+#[tokio::test(start_paused = true)]
+async fn the_waiting_notes_of_one_topic_cost_one_look_at_it() {
+    const MANY: usize = 1000;
+    let mut reads = Vec::new();
+    for notes in [1, 6] {
+        let mut w = W::new().await;
+        let topic = json!({"kind":"topic","name":"desk","repo":"demo","issue":12});
+        let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
+        let own = json!({"seat":{"kind":"control","name":"desk"},"asks":[],"topics":[topic]});
+        bridge.doc_create(SEAT, own).await.unwrap();
+        let waits = json!({"seat":topic,"repo":"demo","issue":12,"bindings":[],"turns":[],
+            "asks":[build(ASK)]});
+        bridge.doc_create(TOPIC, waits).await.unwrap();
+        let hub = Lossy::new(&w, PLAYED_HOST, Vec::new());
+        let running = w.start_on(hub.clone(), w.h.opts.clone()).await;
+        for n in 0..notes {
+            let id = format!("held-{n}");
+            w.h.send_task(&id).await;
+            w.taken(&id).await;
+        }
+        w.beats(1).await;
+        hub.lose(TOPIC, MANY);
+        w.beats(3).await;
+        reads.push(MANY - hub.left());
+        assert!(w.roles.runs().is_empty());
+        running.stop().await.unwrap();
+        w.check();
+    }
+    let [one, six] = reads[..] else { panic!() };
+    // A beat may fall on either side of the count, but no note adds a look.
+    assert!(one > 0 && six < 2 * one, "{reads:?}");
 }
