@@ -3,14 +3,14 @@
 //! and does not serve (hgl-ai#3111) another lander moves `main`: the mark is
 //! `followed`. On a served one a person merged by hand (hgl-ai#4328): `owner`.
 use crate::{
+    attempt::{self, Land},
     git::{GitWorkspace, full_head},
     journal::{GateUnit, landed_id},
     landing::{MAIN, Remotes},
     plan, queue, required, schema,
-    standing::way_past,
 };
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{Draft, EventStep, Hub, HubError, Message, Place, Time, hub};
+use hgl_ai_kit::{Draft, EventStep, Hub, Message, Place, Time, hub};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -68,19 +68,6 @@ struct Cursor {
     through: u64,
     /// `main` after each of the last merges recorded, the newest event last.
     mains: Vec<String>,
-    /// The last merge that an operator set aside.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    aside: Option<Passed>,
-}
-
-/// A merge that is not recorded, by an operator's `drop --merge` (hgl-ai#4366).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Passed {
-    /// The override's request. The kit can ask again before it has recorded the answer.
-    by: String,
-    event: String,
-    at: u64,
-    merge: String,
 }
 
 fn dispatch_key(repo: &str) -> Result<String> {
@@ -124,7 +111,6 @@ pub(crate) async fn look(
                 made: evt.created,
                 through: if served { evt.last } else { 0 },
                 mains: Vec::new(),
-                aside: None,
             };
             let revision = hub.doc_create(&key, json!(cursor)).await?;
             (cursor, revision)
@@ -150,11 +136,7 @@ pub(crate) async fn look(
         };
         match step {
             EventStep::Event(m) if is_merge(&m, repo) => {
-                let recorded = record(hub, remotes, file, &m, &cursor.mains, by).await;
-                let (main, new) = recorded.map_err(|e| match by {
-                    By::Owner if !e.is::<HubError>() => waits(&m, repo, &e),
-                    _ => e,
-                })?;
+                let (main, new) = record(hub, remotes, file, &m, &cursor.mains, by).await?;
                 cursor.mains.retain(|known| *known != main);
                 cursor.mains.push(main);
                 let old = cursor.mains.len().saturating_sub(MAINS);
@@ -185,80 +167,6 @@ pub(crate) async fn look(
         hub.doc_update(&key, json!(cursor), revision).await?;
     }
     Ok(more)
-}
-
-/// Why this merge is not recorded, with the operator's way past it.
-fn waits(m: &Message, repo: &str, why: &anyhow::Error) -> anyhow::Error {
-    let about = m.env.about.as_ref();
-    let pr = about.and_then(|a| a.pr).unwrap_or_default();
-    let head = about.and_then(|a| a.head.as_deref()).unwrap_or_default();
-    let merge = m.body["merge"]["merge_commit"].as_str();
-    let command = format!(
-        "hgl-ai land override drop {repo}#{pr} {head} --at {} --event-id {} --merge {} \
-         --reason TEXT",
-        m.place.seq,
-        m.env.id,
-        merge.unwrap_or_default()
-    );
-    let then = ". If it stays, set this merge aside: ";
-    anyhow::Error::msg(way_past(&format!("{why:#}"), then, &command))
-}
-
-/// Pass the merge event that holds up those after it, without a record. `item` names
-/// it whole, and it has to be the next one: no other merge is passed with it. The
-/// caller keeps [look] away from the repository meanwhile.
-pub(crate) async fn set_aside(hub: &dyn Hub, repo: &str, by: &str, item: &Value) -> Result<Passed> {
-    let key = By::Owner.key(repo)?;
-    let doc = hub.doc_get(&key).await?;
-    let doc = doc.context("no merge of this repository was looked at yet")?;
-    let mut cursor: Cursor =
-        serde_json::from_value(doc.value).context("invalid place of the merges")?;
-    if let Some(done) = cursor.aside.as_ref().filter(|done| done.by == by) {
-        return Ok(done.clone());
-    }
-    let evt = hub.stream_state("evt.>").await?;
-    ensure!(
-        cursor.made == evt.created,
-        "EVT was made again, so the merges are looked at anew"
-    );
-    let pulls = [PULLS.to_owned()];
-    let tail = Place::new(hub::EVENTS, evt.last);
-    let mut at = Place::new(hub::EVENTS, cursor.through);
-    let mut next = None;
-    // [look] saves its place at least this often, so one that waits is within it.
-    for _ in 0..STEPS {
-        let step = hub.event_next(&pulls, &at, &tail).await?;
-        let Some(place) = step.place().cloned() else {
-            break;
-        };
-        if let EventStep::Event(m) = step
-            && is_merge(&m, repo)
-        {
-            next = Some(m);
-            break;
-        }
-        at = place;
-    }
-    let m = next.context("no merge waits to be recorded")?;
-    let about = m.env.about.as_ref().context("missing merge target")?;
-    ensure!(
-        item["pr"] == json!(about.pr)
-            && item["head"] == json!(about.head)
-            && item["id"] == m.env.id
-            && item["at"] == m.place.seq
-            && item["merge"] == m.body["merge"]["merge_commit"],
-        "the merge that was named is not the next one to be recorded"
-    );
-    let passed = Passed {
-        by: by.into(),
-        event: m.env.id.clone(),
-        at: m.place.seq,
-        merge: item["merge"].as_str().context("missing merge")?.into(),
-    };
-    cursor.through = passed.at;
-    cursor.aside = Some(passed.clone());
-    hub.doc_update(&key, json!(cursor), doc.revision).await?;
-    Ok(passed)
 }
 
 /// Forge tells only of merges into `main` this way.
@@ -317,15 +225,22 @@ async fn record(
         ws.is_ancestor(main, &now).await?,
         "the merge of #{pr} is not on main: {main}"
     );
-    // Its event is gone from EVT, an operator set the attempt aside as missed, or it
-    // landed another pull request, whose commits hold this one's head (hgl-ai#4366).
-    if by == By::Owner && remotes.made(merge).await? {
-        tracing::warn!(
-            repo,
-            pr,
-            merge,
-            "this lander's merge has no landed event for this pull request"
-        );
+    let lands = match by {
+        By::Owner => remotes.made(merge).await?,
+        By::Followed => Vec::new(),
+    };
+    if let Some(land) = lands.first() {
+        let Some(mut body) = brought(hub, repo, pr, merge, &lands).await? else {
+            // Its event is gone from EVT, or an operator set the attempt aside as missed.
+            tracing::warn!(repo, pr, merge, "this lander's merge has no landed event");
+            return Ok((main.into(), true));
+        };
+        body["merge"] = json!({
+            "merge_commit": merge,
+            "resulting_main": now,
+            "previous_main": land.base
+        });
+        state(hub, m, id, body).await?;
         return Ok((main.into(), true));
     }
     // A reader takes the last landing stated for the present `main`. This one can
@@ -351,6 +266,45 @@ async fn record(
     if previous {
         body["merge"]["previous_main"] = json!(base);
     }
+    state(hub, m, id, body).await?;
+    Ok((main.into(), true))
+}
+
+/// The mark of a pull request whose head came onto `main` inside this lander's landing
+/// of another one, as an earlier one of a stack (hgl-ai#4366): it landed as that one did.
+/// The units are named there alone. `None`: the merge is its own landing, or an
+/// override's whose record is gone.
+async fn brought(
+    hub: &dyn Hub,
+    repo: &str,
+    pr: u64,
+    merge: &str,
+    lands: &[Land],
+) -> Result<Option<Value>> {
+    for land in lands.iter().filter(|land| land.pr != pr) {
+        let id = landed_id(repo, land.pr, merge);
+        if !stated(hub, &id, merge).await? {
+            continue;
+        }
+        let landing = hub.fetch(&id).await?.context("lost landing")?;
+        let mark = landing.body.get("mark").cloned();
+        let mut body = json!({"units": [], "mark": mark.unwrap_or(json!("rules"))});
+        if let Some(record) = landing.body.get("override") {
+            body["override"] = record.clone();
+        }
+        return Ok(Some(body));
+    }
+    // Only the mark on the forge tells of the landing.
+    let own = lands.iter().any(|land| land.pr == pr);
+    let rules = lands.iter().all(|land| land.by == attempt::By::Rules);
+    Ok((!own && rules).then(|| json!({"units": [], "mark": "rules"})))
+}
+
+/// Publish the record of the merge that `m` tells of.
+async fn state(hub: &dyn Hub, m: &Message, id: String, body: Value) -> Result<()> {
+    let about = m.env.about.as_ref().context("missing merge target")?;
+    let merge = body["merge"]["merge_commit"].as_str();
+    let merge = merge.context("missing merge")?.to_owned();
     ensure!(
         schema::accepts("evt.lander.landed.v1", &body),
         "invalid landed event"
@@ -358,16 +312,16 @@ async fn record(
     let event = Draft::new(LANDED, body)
         .id(id.clone())
         .about(hgl_ai_kit::About {
-            repo: Some(repo.into()),
-            pr: Some(pr),
+            repo: about.repo.clone(),
+            pr: about.pr,
             issue: about.issue,
-            head: Some(head.into()),
+            head: about.head.clone(),
             ..Default::default()
         });
     if hub.publish(event).await?.duplicate {
-        ensure!(stated(hub, &id, merge).await?, "lost event {id}");
+        ensure!(stated(hub, &id, &merge).await?, "lost event {id}");
     }
-    Ok((main.into(), true))
+    Ok(())
 }
 
 /// Whether a later step of `main` names the unit in its own landing. Two landings

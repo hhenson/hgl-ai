@@ -115,7 +115,6 @@ while a line is unmet and `merge` could land that head. `drop` stands for
 | An operator dropped the head | the refusal of the ask | an ask from the owner or the operator, a new push, or `merge` |
 | A refusal cannot be stated | line 1 of its ask, with the command | `drop` of that ask |
 | The last attempt cannot be settled, or its mark is gone | line 1 of every ask, with the command; for an override its refusal or the health check `landing` | [`drop --attempt`](#an-attempt-that-holds-up-the-others) |
-| A merge by hand cannot be recorded, and holds up the record of those after it (#4366) | the health check `landing`, with the command | [`drop --merge`](#a-merge-that-cannot-be-recorded) |
 | A message cannot be taken | the kit's health check `messages` | `skip`, then `unskip` |
 | A lease of a lander that stopped | none | it ends by itself |
 | The builder did not take a gate request | the health check `landing` | it is sent again by itself, or `merge` |
@@ -243,10 +242,13 @@ that is done. The first look begins at the start of EVT, so older merges are rec
   records one merge, and the next follows at once, so asks are judged in between.
 - The lander's own landing has its event under the same ID and gets no second one. If that
   event is gone, the merge is known by its committer and by the mark on the forge that states
-  its attempt: the log names it, and nothing is recorded. The same holds for another pull
-  request whose head came onto `main` with that landing, as an earlier one of a stack: the
-  record of the landing names the units, and no record ends the other one's task. v2's lander has the same committer
+  its attempt: the log names it, and nothing is recorded. v2's lander has the same committer
   and no such mark, so its merge is recorded.
+- Another pull request whose head came onto `main` with the lander's landing, as an earlier
+  one of a stack, landed as that one did (#4366). Its record ends its task. It has the mark
+  of that landing, with the override's record if it was one, no review, and empty `units`:
+  the record of the landing names them. If that record is gone from EVT, the mark on the
+  forge tells of a landing by the rules; for an override's the log alone names the merge.
 - `resulting_main` is `main` as it is when the merge is recorded, which can be later than
   `merge_commit`: the coordinator and deploy take the last landing stated for the present one.
 - `units` and `previous_main` are as [above](#a-followed-repository), at that `main`. A unit
@@ -257,31 +259,10 @@ that is done. The first look begins at the start of EVT, so older merges are rec
   and the forge adaptor can close the issue again. The opening is older than the end, so it
   starts no new lifetime. If work is to go on, open the issue again after the record; if it
   is still open, close it first.
-- A merge that cannot be recorded waits, with those after it
-  ([below](#a-merge-that-cannot-be-recorded)). It holds up no ask.
+- A merge that git does not show on `main` waits, with those after it, and the health check
+  `landing` names it, after the trouble of an ask or of an unsettled push. It holds up no ask.
 - **The event of the merge is gone from EVT.** Have the forge adaptor read the pull request
   again: its override `read` with `{"repo": REPO, "number": PR}` states the merge anew.
-
-#### A merge that cannot be recorded
-
-Git does not show it on `main`, as after `main` was rewritten, or another event has the ID of
-its record. The merges by hand after it wait too (#4366). The health check `landing` has the
-reason, after the trouble of an ask if there is one, and the command that sets this one merge
-aside:
-
-```
-hgl-ai land override drop REPO#PR HEAD --at PLACE --event-id EVENT_ID --merge MERGE --reason TEXT
-```
-
-- An error of the network or of the settings shows the same command and passes by itself, so
-  wait for the next look first.
-- `PLACE` and `EVENT_ID` are those of the `evt.forge.pr` that tells of the merge. All that is
-  named has to fit the next merge to be recorded, so no other one is passed with it.
-- No `evt.lander.landed` tells of the merge then, so its task is not ended by it and its units
-  are not deployed for it. No ask and no attempt changes. `evt.lander.override` keeps who
-  asked, when and why, and the merge.
-- To have it looked at again, use the forge adaptor's `read` as above.
-- On a followed repository this way is refused, as each override is.
 
 ### A loss
 

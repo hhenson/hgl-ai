@@ -66,20 +66,6 @@ impl Aside {
     }
 }
 
-/// The merge commit that `drop` names to set a merge event aside, where that cannot be
-/// recorded (#4366). The item's `id` and `at` are the event's then, not an ask's.
-pub(crate) fn merge_of(item: &Item) -> Result<Option<&str>> {
-    let Some(merge) = item.extra.get("merge") else {
-        return Ok(None);
-    };
-    ensure!(
-        ASIDE.iter().all(|k| !item.extra.contains_key(*k)),
-        "name an attempt or a merge, not both"
-    );
-    let merge = merge.as_str().filter(|sha| full_head(sha));
-    merge.context("name the full merge commit").map(Some)
-}
-
 fn number(s: &str) -> Result<u64> {
     s.parse::<u64>()
         .ok()
@@ -122,12 +108,10 @@ pub fn draft(args: &[String], request: Option<&Value>) -> Result<Draft> {
             "--at" if body["way"] == "drop" && body["item"].get("at").is_none() => {
                 body["item"]["at"] = json!(number(value)?)
             }
-            "--ask-id" | "--event-id"
-                if body["way"] == "drop" && body["item"].get("id").is_none() =>
-            {
+            "--ask-id" if body["way"] == "drop" && body["item"].get("id").is_none() => {
                 body["item"]["id"] = json!(value)
             }
-            "--attempt" | "--was" | "--receiver" | "--outcome" | "--merge"
+            "--attempt" | "--was" | "--receiver" | "--outcome"
                 if body["way"] == "drop" && body["item"].get(&flag[2..]).is_none() =>
             {
                 body["item"][&flag[2..]] = json!(value)
@@ -153,7 +137,6 @@ pub fn draft(args: &[String], request: Option<&Value>) -> Result<Draft> {
             );
             if ov.way == "drop" {
                 Aside::of(&ov.item)?;
-                merge_of(&ov.item)?;
             }
         }
         SKIP | UNSKIP => ensure!(
@@ -343,29 +326,6 @@ mod tests {
             "--attempt n-1 --was r-1 --receiver r-2 --outcome lost",
         ] {
             assert!(of(tail).is_err(), "{tail}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn a_drop_of_a_merge_names_its_event_and_no_attempt() -> Result<()> {
-        let (head, merge) = ("a".repeat(40), "b".repeat(40));
-        let base = format!("drop demo#34 {head} --at 7 --reason gone");
-        let of = |tail: &str| draft(&args(&format!("{base} {tail}")), None);
-        let body = of(&format!("--event-id pr-34 --merge {merge}"))?.body;
-        let item = json!({"repo":"demo","pr":34,"head":head,"at":7,"id":"pr-34","merge":merge});
-        assert_eq!(body["item"], item);
-        let ov: Override = serde_json::from_value(body.clone())?;
-        assert_eq!(merge_of(&ov.item)?, Some(&*merge));
-        assert_eq!(draft(&[], Some(&body))?.body, body);
-        for tail in [
-            "--event-id pr-34 --merge short".into(),
-            format!("--merge {merge}"),
-            format!("--event-id pr-34 --ask-id pr-34 --merge {merge}"),
-            format!("--event-id pr-34 --merge {merge} --merge {merge}"),
-            format!("--event-id pr-34 --merge {merge} --attempt n-1 --was r-1 --receiver r-2"),
-        ] {
-            assert!(of(&tail).is_err(), "{tail}");
         }
         Ok(())
     }

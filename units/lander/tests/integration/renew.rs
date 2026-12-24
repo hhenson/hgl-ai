@@ -67,7 +67,7 @@ async fn a_landing_after_a_renewal_names_the_new_identity() -> Result<()> {
 }
 
 /// The lander stops with the attempt saved: before its push, or after it.
-async fn left_open(fleet: &Fleet, hub: &MemoryHub, pushed: bool) -> Result<()> {
+pub(super) async fn left_open(fleet: &Fleet, hub: &MemoryHub, pushed: bool) -> Result<()> {
     fleet.publish(&fleet.facts().await?).await?;
     let (lander, running) = fleet.start(fleet.site()).await?;
     fleet.ask("coordinator", fleet.landing()).await?;
