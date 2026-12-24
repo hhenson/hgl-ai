@@ -113,7 +113,7 @@ fn initial(
         "platform":b["platform"],"executor":"local","started_at":utc_stamp(h.clock().now()),
         "log_dir":"","steps":[],"status":"queued","asked":asked,"build":b["id"],"builder":b["host"],
         "unit":b["unit"],"purpose":b["purpose"]});
-    for k in ["head", "base_sha", "tree", "for"] {
+    for k in ["head", "base_sha", "tree", "for", "version"] {
         if !b[k].is_null() {
             r[k] = b[k].clone()
         }
@@ -263,6 +263,7 @@ pub fn repeat(h: &dyn Hub, host: &str, id: &str, old: &Value) -> Value {
         "head",
         "tree",
         "base_sha",
+        "version",
         "for",
         "times",
         "purpose",

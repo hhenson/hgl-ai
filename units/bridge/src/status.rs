@@ -289,7 +289,12 @@ impl View {
                 let account = dispatch_hold::login_of(row.unwrap_or(&Value::Null), name);
                 let host = bindings::holder(self.value(name))?;
                 let role = bound::control_role(&self.rules, name);
-                (name.as_str(), role, json!({"host":host,"account":account}))
+                let mut binding = json!({"host":host});
+                // The deputy has a login for each turn: its document says why none is free.
+                if role != deputy::ROLE {
+                    binding["account"] = json!(account);
+                }
+                (name.as_str(), role, binding)
             }
         };
         let config = |name: &str| SeatConfig {
@@ -578,6 +583,7 @@ impl View {
         };
         let holds = self.holds(&by, &task);
         let reason = said["held"]["reason"].as_str();
+        let recorded = deputy::recorded(self.value(&served), id);
         match said["state"].as_str() {
             // No turn starts without them, for a `deliver` neither.
             Some("held") if reason == Some(passed::UNREAD) => {
@@ -592,6 +598,11 @@ impl View {
                 let by_hold = by_hold.collect::<Vec<_>>().join(" and ");
                 let clear = clear(&holds);
                 let text = format!("{by} is held by {by_hold}: {clear}, or {deliver}");
+                return Ok(Why::new("held", text));
+            }
+            _ if recorded.is_some() => {
+                let why = recorded.unwrap_or_default();
+                let text = format!("{id} waits at {served}: {why}. End that, or {deliver}");
                 return Ok(Why::new("held", text));
             }
             // Its login: a hold has an id.
@@ -1481,7 +1492,8 @@ mod tests {
     }
 
     /// The deputy has a section in place of a row. Neither a hold of the fleet nor one of the
-    /// task that its note names keeps the note, which waits for a login.
+    /// task that its note names keeps the note, nor one of a login that has its name. Its
+    /// document says for what each note waits.
     #[tokio::test(start_paused = true)]
     async fn a_note_of_the_deputy_waits_for_what_its_seat_states() {
         let mut rig = Rig::new().await;
@@ -1493,23 +1505,33 @@ mod tests {
             "models":{"quick":{"model":"model-a","accounts":["login"]}}});
         hub.doc_update(RULES, rules, live.revision).await.unwrap();
         let seat = json!({"kind":"control","name":"deputy"});
-        let doc = json!({"seat":seat,"serving":"one","asks":[]});
+        let waits = json!([{"model":"quick","notes":["said"],"for":"login login: not signed in"},
+            {"model":"deep","notes":["next"],"for":"login x: spent","until":"20261225T000000Z"}]);
+        let doc = json!({"seat":seat,"serving":"one","asks":[],"waits":waits});
         rig.doc("doc.bridge.seat.control.deputy", doc).await;
         let said = Draft::new("note.said", json!({"text":"Go on?"}));
-        rig.sent("owner", seat.clone(), "said", task(31), said)
-            .await;
-        let stated = json!({"reason":"login login: not signed in","queued":1});
+        for id in ["said", "next"] {
+            rig.sent("owner", seat.clone(), id, task(31), said.clone())
+                .await;
+        }
+        let stated = json!({"reason":"login login: not signed in","queued":2});
         rig.held(seat, stated).await;
         rig.holds(json!([
             {"id":7,"reason":"fleet","covers":{"kind":"fleet"}},
-            {"id":8,"reason":"task","covers":{"kind":"task","task":task(31)}}]))
+            {"id":8,"reason":"task","covers":{"kind":"task","task":task(31)}},
+            {"id":9,"reason":"login","covers":{"kind":"account","account":"deputy"}}]))
             .await;
 
         let done = rig.look().await;
-        assert_eq!(note(&done, "said")["waits"], "held");
-        let text = text_of(&done, "said");
-        assert!(text.contains("deputy is held: login login: not"), "{text}");
-        assert!(!text.contains("hold clear"), "{text}");
+        for (id, why) in [
+            ("said", "waits at deputy: login login: not signed in."),
+            ("next", "login x: spent, until 20261225T000000Z."),
+        ] {
+            assert_eq!(note(&done, id)["waits"], "held");
+            let text = text_of(&done, id);
+            assert!(text.contains(why), "{text}");
+            assert!(!text.contains("hold clear"), "{text}");
+        }
     }
 
     /// The fleet table places the desk, so its row names no account: a hold of its profile's

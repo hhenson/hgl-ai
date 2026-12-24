@@ -344,7 +344,9 @@ without its group is one of these.
   is made from the request's, so it goes out once.
 - `tree remove` and `tree set-branch` run `hgl-ai tree` for at most `tree_limit_s`. A key of
   v2 (`<host>.<seat>.<repo>-<issue>[-review]`) runs `remove SEAT REPO ISSUE [--review]`, which
-  always saves the work; the record's `after` names the place (`salvage`).
+  always saves the work; the record's `after` names the place (`salvage`). `set-branch`
+  takes a task's tree alone: a main tree stands at `main`, a test, debug or gate tree at a
+  commit.
 - `turns` leaves out what is no end of the document's own seat and task: `left_out` in the record.
 
 ## Notes that wait
@@ -354,9 +356,9 @@ while earlier ones are unacknowledged (kit `note_inbox` and `control_inbox`),
 so a reply or a closure passes the notes that wait (#2538).
 
 - The first `held_notes` waiting notes of each inbox stay whole in memory,
-  replies and closures apart. The deputy's all do: each says its model. A later one keeps its envelope, and is read
-  again at its place when a turn takes it (`held.rs`). Where another record is at that
-  place, as in a stream made again, the note is read by its id; one that the hub no
+  replies and closures apart. The deputy's all do: each says its model. A later one keeps
+  its envelope, and is read again at its place when a turn takes it (`held.rs`). Where
+  another record is at that place, as in a stream made again, the note is read by its id; one that the hub no
   longer has is gone.
 - A note that is given again replaces the handle of the one that waits, and the old
   handle returns nothing to the hub.
@@ -448,7 +450,7 @@ and writes no handoff.
   row is free, the note goes on with it. An operator's `deliver` alone passes it. A note whose
   document cannot be read keeps its place too, until that is repaired or the note is dropped. The seat's document says so in `waits`, the first note's cause first: `model` (the
   row), `notes`, `for`, and `until` where it is known. The seat is `limited` where the first
-  one waits for spent allowances alone, else `held`. It is looked at again at each step of
+  one waits for spent allowances alone, else `held`. `bridge status` gives that cause. It is looked at again at each step of
   the loop, so at the latest at the next beat.
 - **A hold** on the fleet, or one that names no seat, leaves it out. One on its host, its role,
   the seat or an account holds it, and a restart hold as every seat. One on a task does not: the
@@ -781,6 +783,7 @@ its asker `note.report.v2`, once for each ask, which says that no report came an
 whether a helper is bound to the task. It ends the wait and starts the asker's turn.
 An ask that is still a draft, or whose report is already queued here, is left alone.
 A report that comes later starts a turn as any other note does.
+The coordinator's `note.report.v3`, its refusal of the ask, ends the wait at once.
 
 Where a turn's events need a sender's seat name, a note from no seat under an
 identity with a dot (per host) is named by its unit (`seat-ref.v1`).

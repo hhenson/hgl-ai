@@ -20,6 +20,17 @@ pub(super) fn name_in(rules: &Value) -> Option<&str> {
     Some(section["name"].as_str().unwrap_or(ROLE))
 }
 
+/// What the seat's document says that the note waits for ([`SeatRt::choose`]).
+pub(super) fn recorded(value: &Value, note: &str) -> Option<String> {
+    let names = |wait: &&Value| list(wait, "notes").iter().any(|id| id == note);
+    let wait = list(value, "waits").iter().find(names)?;
+    let why = wait["for"].as_str()?;
+    Some(match wait["until"].as_str() {
+        Some(until) => format!("{why}, until {until}"),
+        None => why.into(),
+    })
+}
+
 /// The seat of the rules' section, where it is of `host`. A fault in the section holds no
 /// other seat. While no turn runs the seat shows the binding of the menu's default.
 pub(super) fn config(rules: &Value, host: &str) -> Option<SeatConfig> {

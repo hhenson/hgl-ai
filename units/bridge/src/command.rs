@@ -18,7 +18,7 @@ const TEXT: &str = "usage: hgl-ai bridge override WAY ITEM --reason REASON [--th
   ready REPO#ISSUE HEAD [--pr N]      publish Ready for HEAD though no test said pass
                                       (--pr where the task has a pull request)
   tree remove TREE                    remove the task's place on its host, its work saved first
-  tree set-branch TREE BRANCH         register the tree's branch
+  tree set-branch TREE BRANCH         register the branch of a task's tree
   turns REPO#ISSUE                    publish the ends of the task's writing turns again
   skip|unskip MESSAGE                 set a stuck message aside, or give it again";
 

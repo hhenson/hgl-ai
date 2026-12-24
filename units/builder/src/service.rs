@@ -181,6 +181,7 @@ impl Builder {
     pub fn service(hub: Bus) -> Service {
         Service::new("builder", env!("CARGO_PKG_VERSION"), hub)
             .consume(&["evt.lander.landed", "evt.coordinator.decision"])
+            .read_only(&["artifact", "log"])
             // `units/deploy` still sends v2.
             .override_versions(&[2, 3])
             .ways(&[
