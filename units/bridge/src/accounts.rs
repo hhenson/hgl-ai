@@ -49,23 +49,13 @@ pub(super) struct Fault {
     /// The answer was malformed or not of this login: what was read before it
     /// does not stand either. A command that failed leaves that as it is.
     wrong: bool,
-    /// The command was stopped, so what it did is not known.
-    pub cut: bool,
 }
 
 impl Fault {
-    pub fn killed() -> Self {
-        Self {
-            cut: true,
-            ..Self::from("was killed")
-        }
-    }
-
     fn wrong(why: impl Into<String>) -> Self {
         Self {
             why: why.into(),
             wrong: true,
-            cut: false,
         }
     }
 
@@ -82,7 +72,6 @@ impl<T: Into<String>> From<T> for Fault {
         Self {
             why: why.into(),
             wrong: false,
-            cut: false,
         }
     }
 }
@@ -153,7 +142,7 @@ impl Adaptor for Program {
             .await
             .map_err(|e| format!("cannot run ({})", e.kind()))?
             .ok_or_else(|| Fault::wrong("said too much"))?;
-        let exit = status.code().ok_or_else(Fault::killed)?;
+        let exit = status.code().ok_or("was killed")?;
         // A usage error has no result.
         let result = if out.iter().all(u8::is_ascii_whitespace) {
             Value::Null

@@ -1186,6 +1186,67 @@ fn plain_retry_finishes_stopped_salvage_without_returning_its_path() {
     f.err(&["make"], make(), "removed");
 }
 
+/// `remove KEY --salvage` for the request `id`, first asked at `at`.
+fn remove_for<'a>(id: &'a str, at: &'a str) -> [&'a str; 7] {
+    ["remove", KEY, "--salvage", "--for", id, "--asked", at]
+}
+const LONG_AGO: &str = "20000101T000000Z";
+const LATER: &str = "29990101T000000Z";
+
+/// The answer of a removal was lost: the same request gets it again, and no other does.
+#[test]
+fn a_removal_asked_again_gives_its_own_result() {
+    let f = Fixture::new();
+    let worker = dir(&f.ok(&["make"], make()));
+    fs::write(worker.join("src/draft"), "save this edit").unwrap();
+    f.free(KEY, turn("impl"));
+    // It stops after the rename, before its cleanup is done.
+    let blocked = f.root.join("work/clones/demo/refs/heads/q12-fix.lock");
+    fs::write(&blocked, "held").unwrap();
+    f.err(&remove_for("r1", LONG_AGO), Value::Null, "tree");
+    assert!(!worker.exists());
+    fs::remove_file(blocked).unwrap();
+    let saved = f.ok(&remove_for("r1", LONG_AGO), Value::Null);
+    let patch = fs::read_to_string(saved["salvage"].as_str().unwrap()).unwrap();
+    assert!(patch.contains("save this edit"));
+    assert_eq!(f.ok(&remove_for("r1", LONG_AGO), Value::Null), saved);
+    f.err(&remove_for("r2", LONG_AGO), Value::Null, "gone");
+    f.err(&["remove", KEY, "--salvage"], Value::Null, "gone");
+}
+
+/// A later life has the place: what was asked before it takes nothing of it.
+#[test]
+fn a_removal_asked_again_leaves_the_place_of_a_later_life() {
+    let f = Fixture::new();
+    f.ok(&["make"], make());
+    f.free(KEY, turn("impl"));
+    let first = f.ok(&remove_for("r1", LONG_AGO), Value::Null);
+    let worker = dir(&f.ok(&["make"], of(7)));
+    f.free(KEY, turn("impl"));
+    assert_eq!(f.ok(&remove_for("r1", LONG_AGO), Value::Null), first);
+    f.err(&remove_for("r2", LONG_AGO), Value::Null, "reopened");
+    assert!(worker.join("src/README").is_file());
+    // One of this life goes, and both keep their results.
+    let second = f.ok(&remove_for("r3", LATER), Value::Null);
+    assert!(!worker.exists());
+    assert_eq!(f.ok(&remove_for("r3", LATER), Value::Null), second);
+    assert_eq!(f.ok(&remove_for("r1", LONG_AGO), Value::Null), first);
+}
+
+/// It leaves no mark, which would refuse the task's trees from then on.
+#[test]
+fn a_salvage_of_a_place_that_never_was_changes_nothing() {
+    let f = Fixture::new();
+    f.err(&["remove", KEY, "--salvage"], Value::Null, "gone");
+    for _ in 0..2 {
+        f.err(&remove_for("r1", LONG_AGO), Value::Null, "gone");
+    }
+    assert!(!f.root.join("work/.tasks/.removed-demo#12").exists());
+    f.err(&remove_for("no id", LONG_AGO), Value::Null, "bad-request");
+    f.err(&remove_for("r1", "today"), Value::Null, "bad-request");
+    f.ok(&["make"], make());
+}
+
 #[test]
 fn removal_after_rename_keeps_the_mark_and_retries_cleanup() {
     let f = Fixture::new();
@@ -1642,6 +1703,248 @@ fn unrecorded_merge_is_reproducible_but_a_private_commit_is_kept() {
         .run(&f.seed, ["bundle", "list-heads", bundle.to_str().unwrap()])
         .unwrap();
     assert!(heads.contains(&mine));
+}
+
+/// hgl-ai#4867: a commit on `main` that the forge keeps under a ref which is no branch, as
+/// the lander's staged merges. The task's clone has never seen it.
+fn staged(f: &Fixture) -> String {
+    f.git
+        .run(
+            &f.root.join("demo.git"),
+            ["config", "uploadpack.allowAnySHA1InWant", "true"],
+        )
+        .unwrap();
+    f.git
+        .run(&f.seed, ["checkout", "--detach", "main"])
+        .unwrap();
+    let base = commit(&f.git, &f.seed, "ahead", "ahead", "ahead");
+    f.git
+        .run(
+            &f.seed,
+            ["push", "origin", &format!("HEAD:{}", kept(&base))],
+        )
+        .unwrap();
+    base
+}
+fn kept(base: &str) -> String {
+    format!("refs/landing/ahead/{base}")
+}
+fn drop_staged(f: &Fixture, base: &str) {
+    f.git
+        .run(&f.seed, ["push", "origin", "--delete", &kept(base)])
+        .unwrap();
+}
+/// The gate's merge onto `base`: in the task's tree, or in the copy.
+fn onto(f: &Fixture, word: &str, base: &str) -> Value {
+    let mut ask = if word == "copy" { f.gate() } else { make() };
+    ask["user"] = build();
+    ask["merge"] = json!({"head":f.head,"base":base});
+    ask
+}
+
+#[test]
+fn a_gate_merges_onto_a_base_that_only_a_landing_ref_holds() {
+    for (word, key) in [("make", KEY.to_owned()), ("copy", format!("{KEY}=gate"))] {
+        let f = Fixture::new();
+        let base = staged(&f);
+        let tree = dir(&f.ok(&[word], onto(&f, word, &base)));
+        let src = tree.join("src");
+        assert!(src.join("ahead").exists() && src.join("topic").exists());
+        let parents = f
+            .git
+            .run(&src, ["show", "-s", "--format=%P", "HEAD"])
+            .unwrap();
+        assert_eq!(parents.trim(), format!("{base} {}", f.head), "{word}");
+        drop_staged(&f, &base);
+        assert_eq!(f.free(&key, build()), true);
+        // The next gate, on `main`.
+        let moved = f.ok(&[word], onto(&f, word, &f.base));
+        assert_eq!(moved["reused"], true, "{word}");
+        assert!(!src.join("ahead").exists(), "{word}");
+        f.free(&key, build());
+        assert_eq!(f.ok(&["remove", KEY], Value::Null)["salvage"], Value::Null);
+        assert!(!tree.exists(), "{word}");
+    }
+}
+
+/// Without the kept proof the merge itself is judged again.
+#[test]
+fn a_merge_onto_a_served_base_is_no_unpushed_work() {
+    let f = Fixture::new();
+    let base = staged(&f);
+    let tree = dir(&f.ok(&["make"], onto(&f, "make", &base)));
+    drop_staged(&f, &base);
+    let proof = tree.join("pushed-head.json");
+    fs::remove_file(&proof).unwrap();
+    f.free(KEY, build());
+    assert!(proof.exists());
+    fs::remove_file(&proof).unwrap();
+    f.ok(&["make"], onto(&f, "make", &f.base));
+    f.free(KEY, build());
+
+    // A commit on top of such a merge is still the user's.
+    f.ok(&["make"], onto(&f, "make", &base));
+    let mine = commit(&f.git, &tree.join("src"), "private", "keep", "private");
+    f.free(KEY, build());
+    f.err(&["make"], onto(&f, "make", &f.base), "not-clean");
+    f.err(&["remove", KEY], Value::Null, "not-on-forge");
+    assert_eq!(f.head(&tree), mine);
+}
+
+/// The change is in the staged base already, so the tree stands at the base itself.
+#[test]
+fn a_served_base_that_has_the_head_can_go() {
+    let mut f = Fixture::new();
+    f.head = f.git.run(&f.seed, ["rev-parse", "main~1"]).unwrap();
+    f.head.truncate(40);
+    let base = staged(&f);
+    let tree = dir(&f.ok(&["make"], onto(&f, "make", &base)));
+    assert_eq!(f.head(&tree), base);
+    drop_staged(&f, &base);
+    fs::remove_file(tree.join("pushed-head.json")).unwrap();
+    f.free(KEY, build());
+    f.ok(&["remove", KEY], Value::Null);
+    assert!(!tree.exists());
+}
+
+#[test]
+fn an_unrecorded_checkout_on_a_served_base_recovers() {
+    // Stopped after the merge, or before it.
+    for merged in [true, false] {
+        for ref_gone in [false, true] {
+            for next in ["make", "remove"] {
+                let case = format!("merged {merged}, ref gone {ref_gone}, {next}");
+                let f = Fixture::new();
+                let base = staged(&f);
+                let tree = dir(&f.ok(&["make"], onto(&f, "make", &base)));
+                f.free(KEY, build());
+                for name in ["task.json", "pushed-head.json"] {
+                    fs::remove_file(tree.join(name)).unwrap();
+                }
+                if !merged {
+                    f.git
+                        .run(&tree.join("src"), ["checkout", "--detach", &base])
+                        .unwrap();
+                }
+                if ref_gone {
+                    drop_staged(&f, &base);
+                }
+                if next == "make" {
+                    let made = f.ok(&["make"], onto(&f, "make", &f.base));
+                    assert_eq!(made["reused"], false, "{case}");
+                } else {
+                    f.ok(&["remove", KEY], Value::Null);
+                    assert!(!tree.exists(), "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// The forge lists its branches, and the question for one commit by its id gets no answer.
+#[test]
+fn a_failed_lookup_of_a_served_base_can_be_retried() {
+    for state in ["recorded", "merged", "at the base"] {
+        let f = Fixture::new();
+        let base = staged(&f);
+        let tree = dir(&f.ok(&["make"], onto(&f, "make", &base)));
+        f.free(KEY, build());
+        fs::remove_file(tree.join("pushed-head.json")).unwrap();
+        if state != "recorded" {
+            fs::remove_file(tree.join("task.json")).unwrap();
+        }
+        if state == "at the base" {
+            f.git
+                .run(&tree.join("src"), ["checkout", "--detach", &base])
+                .unwrap();
+        }
+        // Only the empty repository in the tree's scratch is sent to a forge that is gone.
+        let config = f.root.join("gitconfig");
+        let before = fs::read_to_string(&config).unwrap();
+        let lost = f.root.join("lost");
+        let root = f.root.display();
+        fs::write(
+            &lost,
+            format!("[url \"{root}/gone.git\"]\ninsteadOf = \"{root}/demo.git\"\n"),
+        )
+        .unwrap();
+        fs::write(
+            &config,
+            format!(
+                "{before}\n[includeIf \"gitdir:{}/tmp/\"]\npath = \"{}\"\n",
+                tree.display(),
+                lost.display()
+            ),
+        )
+        .unwrap();
+        f.err(&["remove", KEY], Value::Null, "not-clean");
+        f.err(&["make"], onto(&f, "make", &f.base), "not-clean");
+        assert!(tree.join("src/ahead").exists(), "{state}");
+        fs::write(&config, before).unwrap();
+        f.ok(&["remove", KEY], Value::Null);
+        assert!(!tree.exists(), "{state}");
+    }
+}
+
+/// Git words the refusal by its protocol and by what the server allows.
+#[test]
+fn a_refused_id_is_work_not_on_the_forge() {
+    for (protocol, any) in [("0", "true"), ("0", "false"), ("2", "true")] {
+        let f = Fixture::new();
+        let tree = dir(&f.ok(&["make"], onto(&f, "make", &f.base)));
+        commit(&f.git, &tree.join("src"), "private", "keep", "private");
+        f.free(KEY, build());
+        fs::remove_file(tree.join("task.json")).unwrap();
+        f.git
+            .run(
+                &f.root.join("demo.git"),
+                ["config", "uploadpack.allowAnySHA1InWant", any],
+            )
+            .unwrap();
+        fs::write(
+            f.root.join("gitconfig"),
+            format!("[protocol]\nversion = {protocol}\n"),
+        )
+        .unwrap();
+        f.err(&["remove", KEY], Value::Null, "not-on-forge");
+        assert!(tree.join("src/private").exists(), "{protocol} {any}");
+    }
+}
+
+#[test]
+fn a_base_that_only_the_clone_has_is_refused() {
+    let f = Fixture::new();
+    staged(&f);
+    let worker = f.topic();
+    let src = worker.join("src");
+    let private = commit(&f.git, &src, "private", "draft", "private");
+    // The worker's tree is clean at its pushed head; the clone keeps the commit.
+    f.git.run(&src, ["reset", "--hard", &f.head]).unwrap();
+    f.free(KEY, turn("impl"));
+    let clone = f.root.join("work/clones/demo");
+    f.git
+        .run(&clone, ["cat-file", "-e", &private])
+        .expect("the clone has it");
+    let unknown = "1".repeat(40);
+    for base in [&private, &unknown] {
+        f.err(&["copy"], onto(&f, "copy", base), "not-clean");
+        assert!(!worker.with_file_name("demo#12-gate").exists());
+        f.err(&["make"], onto(&f, "make", base), "not-clean");
+    }
+    assert_eq!(f.head(&worker), f.head);
+}
+
+/// Only the base of a gate: its head needs a branch, and a replay a base on `main`.
+#[test]
+fn a_served_commit_is_no_head_and_no_replay_base() {
+    let f = Fixture::new();
+    let base = staged(&f);
+    let mut gate = f.gate();
+    gate["merge"] = json!({"head":base,"base":f.base});
+    f.err(&["copy"], gate, "not-clean");
+    let replay = json!({"purpose":"test","task":task(),"user":turn("test"),
+        "merge":{"head":f.head,"base":base},"from_build":ID});
+    f.err(&["copy"], replay, "not-clean");
 }
 
 /// `make`, of the life that began at `life`.

@@ -736,13 +736,6 @@ impl Ways {
                  `hgl-ai bridge override` asks the bridge of the tree's host"
             ));
         }
-        // cmd.tree.set-branch.v1 takes a task's tree, or one of v2.
-        if ov.way == TREE_SET_BRANCH && key.contains('=') && key.split('=').count() != 3 {
-            return refused(format!(
-                "{key} has no branch to set: a main tree stands at `main`, and a test, debug \
-                 or gate tree at a commit. Name the task's tree, HOST=REPO=ISSUE"
-            ));
-        }
         if let Some(turn) = self.runs_in(key).await? {
             return refused(format!(
                 "turn {turn} runs in {key}: ask again after its end"
@@ -776,44 +769,23 @@ impl Ways {
         let said = tokio::select! {
             biased;
             said = self.tree.ask(&words) => said,
-            // Stopped, it may have done its work: tree is asked again, which goes on
-            // from there or says what was done.
-            () = clock.until(until) => {
-                tracing::warn!(
-                    "`hgl-ai tree {}` for {key} gave no result in {limit} s ([bridge.tuning] \
-                     tree_limit_s) and was stopped: it is run again",
-                    words[0]
-                );
-                return Ok(None);
-            }
+            () = clock.until(until) => return refused(format!(
+                "`hgl-ai tree {}` gave no result in {limit} s ([bridge.tuning] tree_limit_s), \
+                 and was stopped: look at `hgl-ai tree list`, then ask with a new id",
+                words[0]
+            )),
         };
         let said = match said {
             Ok(said) => said,
-            Err(fault) if fault.cut => {
-                tracing::warn!(
-                    "`hgl-ai tree {}` for {key} {}: it is run again",
-                    words[0],
-                    fault.why
-                );
-                return Ok(None);
-            }
             Err(fault) => {
                 return refused(format!("`hgl-ai tree {}` {}", words[0], fault.why));
             }
         };
-        // `removed` has the result of the removal, with the place of the saved work.
-        // Null: no place was ever removed. It is not there for a main tree, for one of v2
-        // and from an older tree: then a try before this is taken to have removed it.
-        let receipt = said.result.get("removed").cloned();
-        let removed = again
-            && ov.way == TREE_REMOVE
-            && said.result["code"] == "gone"
-            && receipt.as_ref().is_none_or(|r| !r.is_null());
+        let removed = again && ov.way == TREE_REMOVE && said.result["code"] == "gone";
         if said.exit == 0 || removed {
-            let after = receipt.filter(|_| removed).unwrap_or(said.result);
             return done(Changed {
                 before: Some(json!(ov.item)),
-                after: Some(after),
+                after: Some(said.result),
                 ..Default::default()
             });
         }
@@ -1043,7 +1015,6 @@ mod tests {
     struct Moves {
         name: &'static str,
         hub: kit::hub::memory::MemoryHub,
-        clock: kit::ScriptedClock,
         bridge: kit::hub::memory::MemoryClient,
         builder: kit::hub::memory::MemoryClient,
         replies: Vec<Message>,
@@ -1154,7 +1125,6 @@ mod tests {
             Self {
                 name,
                 hub: p.hub.clone(),
-                clock: p.clock.clone(),
                 bridge,
                 builder,
                 replies,
@@ -1502,100 +1472,6 @@ mod tests {
         assert!(matches!(begun, work::Begun::Started));
         assert_eq!(asked, json!(["ask-6"]));
         m.over(&handoff).await;
-    }
-
-    /// `hgl-ai tree`, played: what each run gives. None: it hangs, and says that it began.
-    struct Runs {
-        gives: Mutex<VecDeque<Option<std::result::Result<Said, Fault>>>>,
-        hangs: Arc<tokio::sync::Notify>,
-    }
-
-    #[async_trait::async_trait]
-    impl Adaptor for Runs {
-        async fn ask(&self, _: &[&str]) -> std::result::Result<Said, Fault> {
-            let next = self.gives.lock().unwrap().pop_front();
-            match next.expect("tree is run once more") {
-                Some(given) => given,
-                None => {
-                    self.hangs.notify_one();
-                    std::future::pending().await
-                }
-            }
-        }
-    }
-
-    /// Each run of tree for one request to remove a place, and what the last one came to.
-    async fn removal(gives: Vec<Option<std::result::Result<Said, Fault>>>) -> WayOutcome {
-        let m = Moves::new(1).await;
-        let hangs = Arc::new(tokio::sync::Notify::new());
-        let runs = gives.len();
-        let ways = Ways {
-            bus: m.ways[0].bus.clone(),
-            tree: Box::new(Runs {
-                gives: Mutex::new(gives.into()),
-                hangs: hangs.clone(),
-            }),
-            shown: Default::default(),
-        };
-        let ov: Override = serde_json::from_value(json!({"way":TREE_REMOVE,"reason":"stale",
-            "item":{"id":"host-0=demo=12","host":"host-0"}}))
-        .unwrap();
-        let limit = chrono::Duration::seconds(Tuning::default().tree_limit_s.into());
-        for run in 1..=runs {
-            let went = tokio::select! {
-                went = ways.tree(&m.replies[0], &ov) => went,
-                () = async {
-                    hangs.notified().await;
-                    m.clock.advance(limit);
-                    std::future::pending().await
-                } => unreachable!(),
-            };
-            match went.unwrap() {
-                Some(outcome) => {
-                    assert_eq!(run, runs, "it is over before its last run");
-                    return outcome;
-                }
-                None => assert!(run < runs, "it is not over"),
-            }
-        }
-        unreachable!()
-    }
-
-    fn gone(more: Value) -> Option<std::result::Result<Said, Fault>> {
-        let mut result = json!({"code":"gone","error":"host-0=demo=12 is gone"});
-        if let Value::Object(more) = more {
-            result.as_object_mut().unwrap().extend(more);
-        }
-        Some(Ok(Said { exit: 1, result }))
-    }
-
-    /// A run that was stopped may have removed the place. The request is not spent, and
-    /// its record says where the work is.
-    #[tokio::test(start_paused = true)]
-    async fn a_removal_that_was_stopped_is_asked_again_for_its_receipt() {
-        let receipt = json!({"key":"host-0=demo=12","salvage":"salvage/demo-12.patch"});
-        for stopped in [None, Some(Err(Fault::killed()))] {
-            let runs = vec![stopped, gone(json!({"removed":receipt}))];
-            let WayOutcome::Done(changed) = removal(runs).await else {
-                panic!("the removal is refused");
-            };
-            assert_eq!(changed.after.as_ref(), Some(&receipt));
-        }
-    }
-
-    /// Gone, and removed by no try of this request: it is refused.
-    #[tokio::test(start_paused = true)]
-    async fn a_removal_of_a_place_that_never_was_is_refused_at_each_try() {
-        for runs in [
-            vec![gone(json!({"removed":null}))],
-            vec![None, gone(json!({"removed":null}))],
-            vec![gone(json!({"removed":{"key":"host-0=demo=12"}}))],
-        ] {
-            let WayOutcome::Refused(why) = removal(runs).await else {
-                panic!("the removal is done");
-            };
-            assert_eq!(why, "host-0=demo=12 is gone");
-        }
     }
 
     #[test]

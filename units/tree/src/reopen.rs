@@ -60,6 +60,33 @@ impl Place {
         Ok(life)
     }
 
+    /// What the removal for the request `id` answered, also where the task's place was
+    /// opened again since. A main tree keeps no record of its removal.
+    pub fn removed_for(&self, id: &str) -> Result<Option<Value>> {
+        if self.task.is_none() {
+            return Ok(None);
+        }
+        let mark = read(&self.mark())?.unwrap_or_default();
+        let life = self.life()?;
+        let earlier = life.opened.iter().map(|o| &o["after"]);
+        Ok(std::iter::once(&mark)
+            .chain(earlier)
+            .find(|record| record["request"] == id)
+            .map(|record| record["result"].clone()))
+    }
+
+    /// When the place was last opened again, if that is not before `at`.
+    pub fn opened_since(&self, at: chrono::DateTime<chrono::Utc>) -> Result<Option<String>> {
+        if self.task.is_none() {
+            return Ok(None);
+        }
+        let life = self.life()?;
+        let last = life.opened.last().and_then(|o| o["at"].as_str());
+        Ok(last
+            .filter(|last| parse_stamp(last).is_none_or(|last| last >= at))
+            .map(str::to_owned))
+    }
+
     fn keep_life(&self, life: &Life) -> Result<()> {
         mkdir(&self.root)?;
         publish(&self.root.join(LIFE), life)
@@ -70,7 +97,7 @@ impl Place {
         let mut now = self.life()?;
         let mark = read(&self.mark())?.unwrap_or_default();
         why["after"] = json!({"life":now.life,"result":mark["result"],"old":mark["old"],
-            "saved":mark["saved"]});
+            "saved":mark["saved"],"request":mark["request"]});
         now.life = life.unwrap_or(now.life);
         now.opened.push(why);
         self.keep_life(&now)?;
