@@ -192,6 +192,11 @@ impl Event {
             .as_array_mut()
             .context("invalid pending events")?
             .push(staged);
+        // In the one write that lets a replay send it, so that a turn which dies is known
+        // to have spoken exactly where its words are out or still go.
+        if self.role == deputy::ROLE {
+            deputy::says(&mut next["turn"], &self.id);
+        }
         ensure!(
             recovery::seat_write_fits(&next, Revision(u64::MAX))?,
             "seat document too large to authorize an event"
@@ -283,6 +288,9 @@ impl Event {
         events.remove(index);
         if events.is_empty() {
             next.as_object_mut().unwrap().remove("events");
+        }
+        if refused {
+            deputy::unsaid(&mut next, &self.turn, &self.id);
         }
         let remove = match (self.kind.as_str(), self.body["type"].as_str(), refused) {
             ("evt.roles.question", Some("withdraw"), false)
