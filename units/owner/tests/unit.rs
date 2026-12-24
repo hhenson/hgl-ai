@@ -32,6 +32,8 @@ mod rules;
 mod search;
 #[path = "support/since.rs"]
 mod since;
+#[path = "support/ways.rs"]
+mod ways;
 
 const Q: &str = "q-0123abcd";
 

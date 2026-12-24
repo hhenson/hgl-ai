@@ -21,11 +21,13 @@ use hgl_ai_kit::{
 use serde_json::{Value, json};
 
 use crate::{
+    mend,
     model::{Thread, check_id, derived, message_id},
     schema,
     settings::Live,
     store::{self, Error},
     text::fold,
+    way::close,
 };
 
 const DAY: &str = "doc.state.day.";
@@ -188,6 +190,13 @@ impl Index {
             let version = held.version;
             match read {
                 Ok(Some(t)) => {
+                    if mend::readable(&store::encode(&t), &id).is_none() {
+                        let why = format!(
+                            "not a doc.owner.thread.v1, so nothing lands: {} mends it",
+                            close(&id)
+                        );
+                        held.unread.insert(id.clone(), why);
+                    }
                     let before = held.threads.remove(&id);
                     held.threads.insert(id, Entry::new(t, version, before));
                 }
@@ -198,6 +207,11 @@ impl Index {
                     tracing::warn!(thread = id, %why, "a thread is not searched");
                     held.threads.remove(&id);
                     held.unread.insert(id, why);
+                }
+                // Its id is of no thread, so no way names it.
+                Err(Error::Refused(why)) => {
+                    held.threads.remove(&id);
+                    held.unread.insert(id, why.0);
                 }
                 Err(e) => {
                     held.touched.insert(id);
@@ -314,8 +328,8 @@ impl Index {
             true => Check::ok("texts", said),
             false => {
                 said.push_str(&format!("; {}", wrong.join("; ")));
-                let fix = "the days come back by themselves; the unit that writes a document \
-                           corrects it";
+                let fix = "the days come back by themselves, and unit state corrects one; \
+                           `hgl-ai thread override close THREAD --reason TEXT` mends a thread";
                 Check::warn("texts", said, fix)
             }
         };

@@ -49,6 +49,7 @@ use crate::{
         self, Carried, DECIDED, DEPUTY, ENVELOPE_ROOM, Error, NOTE, RULES, Result, THREAD, create,
         decode, encode, read, thread_doc, written,
     },
+    way::close,
 };
 
 /// `<thread>.<proposal>` ([`Proposed`]).
@@ -580,7 +581,10 @@ async fn weigh(
         s.proposal.ended_at = Some(at);
         return Ok(s);
     } else if open >= limits.proposals {
-        Err(refuse(format!("{open} proposals of this thread are open")).into())
+        Err(refuse(format!(
+            "{open} proposals of this thread are open: decline one, or go on in a new conversation"
+        ))
+        .into())
     } else {
         match row(rules, &s) {
             Err(why) => Err(why.into()),
@@ -1135,6 +1139,19 @@ async fn forget(hub: &dyn Hub, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Delete the documents of the acts of `t` that have their end. None is read, so one that cannot
+/// be read goes too.
+pub(crate) async fn clear(hub: &dyn Hub, t: &Thread) -> Result<()> {
+    let prefix = format!("{DOING}{}.", t.id);
+    for name in hub.doc_keys(&prefix).await? {
+        let id = name.strip_prefix(&prefix).unwrap_or_default();
+        if t.proposal(id).is_some_and(|p| p.state.ended()) {
+            forget(hub, &name).await?;
+        }
+    }
+    Ok(())
+}
+
 /// [`forget`], where the act is of a round before the try `tries`: the owner can have tapped
 /// again meanwhile, and that one stays.
 async fn forget_before(hub: &dyn Hub, name: &str, tries: u32) -> Result<()> {
@@ -1411,6 +1428,12 @@ pub(crate) async fn may_tap(
             touched(hub, &s, tap, limits)
         }
         Some(ProposalState::Doing) if !tap.accept && waits(hub, thread, id).await? => Ok(()),
+        Some(ProposalState::Doing) => Err(refuse(format!(
+            "proposal {id} does not wait for a tap: it is doing. Where it comes to no end, {} ends \
+             it with its thread",
+            close(thread)
+        ))
+        .into()),
         Some(state) => Err(refuse(format!(
             "proposal {id} does not wait for a tap: it is {state}"
         ))
@@ -1706,7 +1729,8 @@ impl Work {
                     waited_for(&waiting)
                 ),
                 "see the health of the unit that is asked; the same request goes out again. \
-                 `hgl-ai thread decline ID PROPOSAL` ends the wait for a landing or a roll",
+                 `hgl-ai thread decline ID PROPOSAL` ends the wait for a landing or a roll, and \
+                 `hgl-ai thread override close ID --reason TEXT` any act, with its thread",
             ),
         }
     }
@@ -1869,6 +1893,11 @@ async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Sent
     let now = thread_doc(hub, thread).await?;
     let now = now.and_then(|(t, _)| t.proposal(id).map(|p| p.state));
     let name = doing_name(thread, id);
+    // An end is final. The document goes unread, since one that cannot be read is ended so.
+    if now.is_some_and(ProposalState::ended) {
+        forget(hub, &name).await?;
+        return Ok(Sent::Ended);
+    }
     let Some(doing) = read::<Doing>(hub, &name).await? else {
         return Ok(Sent::Ended);
     };

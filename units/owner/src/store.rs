@@ -31,6 +31,7 @@ use crate::{
     event::{Ask, Body, Event, Refused, Sender, Signed, fold, note_text, refuse},
     gate,
     import::mark_id,
+    mend,
     model::{
         self, Answer, Change, ChangeKind, Choice, Decision, DecisionRef, Fate, Leave, Left, Limits,
         OPERATOR, OWNER, Priority, Speaker, Thread, ThreadState, Via, check_id, conversation_id,
@@ -38,6 +39,7 @@ use crate::{
     },
     redact::redact,
     release::{Cut, RELEASE, Release, YES},
+    way::close,
 };
 
 pub const RULES: &str = "doc.rules.rules";
@@ -141,8 +143,13 @@ pub(crate) fn encode<T: Serialize>(v: &T) -> Value {
 
 pub(crate) fn decode<T: serde::de::DeserializeOwned>(doc: Doc) -> Result<T> {
     let name = doc.name;
-    serde_json::from_value(doc.value)
-        .map_err(|e| HubError::Invalid(format!("{name} cannot be read: {e}")).into())
+    serde_json::from_value(doc.value).map_err(|e| {
+        let mut why = format!("{name} cannot be read: {e}");
+        if let Some(id) = name.strip_prefix(THREAD) {
+            why.push_str(&format!(" ({} mends it)", close(id)));
+        }
+        HubError::Invalid(why).into()
+    })
 }
 
 pub(crate) async fn read<T: serde::de::DeserializeOwned>(
@@ -371,8 +378,9 @@ async fn base(hub: &dyn Hub, t: Thread, ev: &Event, opened: Option<&Opened>) -> 
     if !matches!(ev.body, Body::Closed { .. }) && is_v2s(hub, &t, opened).await? {
         return Err(refuse(format!(
             "{} is v2's until v2 is retired: answer it there, and what is said there comes in \
-             with the next import",
-            t.id
+             with the next import. Once v2 is gone, {} ends it",
+            t.id,
+            close(&t.id)
         ))
         .into());
     }
@@ -408,14 +416,54 @@ fn may_speak(how: Option<&Opened>, msg: &Message) -> std::result::Result<(), Ref
     )))
 }
 
+/// The record that `ev` is folded into. For the operator's close one that cannot be read is
+/// mended, and is then given as the hub has it too.
+async fn at_hand(
+    hub: &dyn Hub,
+    ev: &Event,
+    opened: Option<&Opened>,
+) -> Result<Option<(Thread, Revision, Option<Value>)>> {
+    if !matches!(ev.body, Body::Closed { .. }) {
+        let there = thread_doc(hub, &ev.thread).await?;
+        return Ok(there.map(|(t, revision)| (t, revision, None)));
+    }
+    let Some(doc) = hub.doc_get(&format!("{THREAD}{}", ev.thread)).await? else {
+        return Ok(None);
+    };
+    Ok(Some(match mend::readable(&doc.value, &ev.thread) {
+        Some(t) => (t, doc.revision, None),
+        None => {
+            let t = mend::mended(&ev.thread, &doc.value, opened, &ev.at)?;
+            (t, doc.revision, Some(doc.value))
+        }
+    }))
+}
+
 /// Fold `ev` into the record of its thread, once.
 pub async fn record(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Recorded> {
     let name = format!("{THREAD}{}", ev.thread);
-    let opened = opened(hub, &ev.thread).await?;
+    let opened = match opened(hub, &ev.thread).await {
+        // The way out does not need it.
+        Err(Error::Hub(HubError::Invalid(why))) if matches!(ev.body, Body::Closed { .. }) => {
+            tracing::warn!(thread = ev.thread, %why, "closed without how it was opened");
+            None
+        }
+        read => read?,
+    };
     let seat = opened.as_ref().map(|o| o.seat.written());
     let seat = seat.as_deref().unwrap_or_default();
     loop {
-        let old = thread_doc(hub, &ev.thread).await?;
+        let mut ev = ev.clone();
+        let mut unread = None;
+        let old = at_hand(hub, &ev, opened.as_ref()).await?;
+        let old = old.map(|(t, revision, raw)| {
+            unread = raw;
+            (t, revision)
+        });
+        if let Body::Closed { mended, .. } = &mut ev.body {
+            *mended = unread.is_some();
+        }
+        let ev = &ev;
         // A thread's own first event is not a message of a question's record.
         let first = matches!(
             ev.body,
@@ -432,7 +480,8 @@ pub async fn record(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Record
             Some((t, revision)) => (Some(t), Some(revision)),
             None => (None, None),
         };
-        let before = base.as_ref().map(encode).unwrap_or(Value::Null);
+        let before = unread.or_else(|| base.as_ref().map(encode));
+        let before = before.unwrap_or(Value::Null);
         let base = match base {
             Some(t) => Some(self::base(hub, t, ev, opened.as_ref()).await?),
             None => None,
@@ -1250,18 +1299,32 @@ pub async fn pending(hub: &dyn Hub) -> Result<Vec<String>> {
     Ok(hub.doc_keys(PENDING).await?)
 }
 
+/// The input that the pending document `name` holds.
+async fn waiting(hub: &dyn Hub, name: &str) -> Result<Option<Message>> {
+    let Some(doc) = hub.doc_get(name).await? else {
+        return Ok(None);
+    };
+    let invalid = |why: String| Error::Hub(HubError::Invalid(format!("{name}: {why}")));
+    let bytes = doc.value["message"].to_string();
+    let place: Place =
+        serde_json::from_value(doc.value["place"].clone()).map_err(|e| invalid(e.to_string()))?;
+    let msg = Message::decode(bytes.as_bytes(), place).map_err(|e| invalid(e.to_string()))?;
+    Ok(Some(msg))
+}
+
 /// Go on with the inputs that a stop or a lost hub left between their steps. One that
-/// cannot go on stays, for the health check to name, and holds up no other.
+/// cannot go on or be read stays, for the health check to name, and holds up no other.
 pub async fn resume(hub: &dyn Hub, limits: &Limits, console: Option<&str>) -> Result<()> {
     for name in pending(hub).await? {
-        let Some(doc) = hub.doc_get(&name).await? else {
-            continue;
+        let msg = match waiting(hub, &name).await {
+            Ok(Some(msg)) => msg,
+            Ok(None) => continue,
+            Err(Error::Hub(HubError::Invalid(why))) => {
+                tracing::error!(%why, "an input cannot be read");
+                continue;
+            }
+            Err(e) => return Err(e),
         };
-        let bytes = doc.value["message"].to_string();
-        let place: Place = serde_json::from_value(doc.value["place"].clone())
-            .map_err(|e| HubError::Invalid(format!("{name}: {e}")))?;
-        let msg = Message::decode(bytes.as_bytes(), place)
-            .map_err(|e| HubError::Invalid(format!("{name}: {e}")))?;
         match finish(hub, &msg, limits, console).await {
             Ok(taken) => tracing::info!(thread = taken.thread, "an unfinished input is recorded"),
             // The thread moved on before it was recorded.

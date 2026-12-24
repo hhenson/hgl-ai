@@ -247,7 +247,8 @@ impl Outbox {
                     "messages of the terminal that are not recorded yet: {}, in {dir}",
                     files.len()
                 ),
-                "the next hgl-ai thread record sends them and says why one is refused",
+                "the next hgl-ai thread record sends them and says why one is refused; nothing waits \
+                 for one, so move the file of one that is always refused out of there",
             ),
             Err(e) => Check::warn("terminal", format!("{e:#}"), "make it readable"),
         }

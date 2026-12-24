@@ -27,7 +27,7 @@ use crate::{
     schema,
     settings::Live,
     store::{self, ANSWER, Error, Outcome, RELEASE_QUESTION, SAID, Taken},
-    way::CLOSE,
+    way::{CLOSE, close},
 };
 
 const QUESTION: &str = "evt.roles.question";
@@ -76,6 +76,18 @@ fn done(taken: Taken) -> Reply {
         true => reply.repeated(),
         false => reply,
     }
+}
+
+/// The unit cannot get past the message `id`. The kit's check gives the text, and does not name
+/// the command.
+fn stuck(id: &str, e: &HubError) -> Handled {
+    Handled::Stuck(match e {
+        HubError::Unreachable { .. } => e.to_string(),
+        _ => format!(
+            "{e}. Where that cannot be mended, `hgl-ai thread override skip {id} --reason TEXT` \
+             sets the message aside"
+        ),
+    })
 }
 
 /// A task beside the service: the one that follows the lines of the day, and the one that
@@ -202,7 +214,11 @@ impl Unit for Owner {
             (Ok(()), Ok(names)) => Check::warn(
                 "inputs",
                 format!("{} not finished: {}", names.len(), names.join(", ")),
-                "restart the owner unit, which goes on with them",
+                format!(
+                    "restart the owner unit, which goes on with them. Where one stays, say it \
+                     again, or end its thread: {}",
+                    close("THREAD")
+                ),
             ),
             (Err(e), _) | (_, Err(e)) => Check::warn(
                 "inputs",
@@ -256,7 +272,7 @@ impl Unit for Owner {
         match done {
             Ok(()) => Handled::Done,
             Err(Error::Refused(why)) => Handled::Refused(why.0),
-            Err(Error::Hub(e)) => Handled::Stuck(e.to_string()),
+            Err(Error::Hub(e)) => stuck(&msg.env.id, &e),
         }
     }
 
@@ -303,7 +319,8 @@ impl Unit for Owner {
         }
     }
 
-    /// `close THREAD`: closed with no answer. It states no word of the owner.
+    /// `close THREAD`: closed with no answer, and each act of it that is on its way ended. It
+    /// states no word of the owner.
     async fn way(&self, ctx: &Ctx, req: &Message, ov: &Override) -> WayOutcome {
         if ov.way != CLOSE {
             return WayOutcome::Refused(format!("{} is not a way of this unit", ov.way));
@@ -316,16 +333,30 @@ impl Unit for Owner {
             seq: None,
             body: Body::Closed {
                 reason: ov.reason.clone(),
+                mended: false,
             },
         };
         let limits = self.live.refresh().limits();
-        match store::record(&self.noted(ctx), &ev, &limits).await {
-            Ok(r) => WayOutcome::Done(Changed {
-                before: r.before,
-                after: to_value(&r.after).ok(),
-                revision: Some(r.revision.0),
-                ..Changed::default()
-            }),
+        let hub = &self.noted(ctx);
+        match store::record(hub, &ev, &limits).await {
+            Ok(r) => {
+                // The task that sends the acts does it too, once it comes to them.
+                if let Err(e) = gate::clear(hub, &r.after).await {
+                    tracing::warn!(
+                        thread = ev.thread,
+                        "an ended act is not cleared up yet: {e}"
+                    );
+                }
+                self.work.wake();
+                // An input that could not go on in this thread has its end now.
+                self.unfinished.store(true, Ordering::Relaxed);
+                WayOutcome::Done(Changed {
+                    before: r.before,
+                    after: to_value(&r.after).ok(),
+                    revision: Some(r.revision.0),
+                    ..Changed::default()
+                })
+            }
             Err(e) => WayOutcome::Refused(e.to_string()),
         }
     }

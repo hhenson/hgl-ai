@@ -7,6 +7,7 @@ pub mod find;
 pub mod gate;
 pub mod import;
 pub mod index;
+mod mend;
 pub mod model;
 pub mod old;
 pub mod redact;

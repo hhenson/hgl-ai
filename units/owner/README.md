@@ -172,7 +172,7 @@ does it as the act's row in `powers` of the rules says. Design: page 9, "What it
   of one that an ask for a newer head replaces there, or of a roll that unit deploy gives up after it
   accepted it. Such a card stays `doing`, and counts as open. The health check `proposals` lists each
   act that was accepted and has no end.
-- **The way out:** `decline` of a landing or a roll that is `doing` ends the wait: the card is
+- **The owner's own end:** `decline` of a landing or a roll that is `doing` ends the wait: the card is
   `declined`. The request is not taken back, and what its event says later is not recorded on the
   card.
 
@@ -207,6 +207,39 @@ since. It follows the days that unit state writes. A plain scan, no search engin
   is passed over. After a restart of the unit a search begins anew, and the refusal says so.
 - **A place** gives the messages around it whole, the nearest first, as many as one answer holds. A
   message with no id in the record gets one made from its thread and its number.
+
+## Ways out
+
+Each state in which the unit refuses, waits or stops, against the card in
+`design/v3/3-contracts.md` (hgl-ai#4779). `close` stands for `hgl-ai thread override close THREAD
+--reason TEXT`, and `skip` for `hgl-ai thread override skip MESSAGE --reason TEXT`.
+
+| What stalls | Where it shows | The way past it |
+| --- | --- | --- |
+| A question that nothing will answer: asked twice, overtaken, its asker gone | `hgl-ai thread list --open` | `close` |
+| An open thread of v2, once v2 is gone | the refusal | `close` |
+| An act that is `doing` and has no end, also in a thread that has its own | the health check `proposals`, the refusal of a tap | `close`. For a landing or a roll the owner's `decline` too |
+| An act whose document cannot be read | the health check `proposals` | `close` |
+| A thread's record that cannot be read or that its contract refuses: nothing lands, and its messages are stuck | the health checks `texts` and `messages`, `hgl-ai thread list` | `close`, which mends it |
+| A thread with as many open proposals as it can have | the reason of the refused one | decline one, or a new conversation |
+| A proposal that waits for a tap, or whose head or value has moved | its card | the owner's tap, or `decline`; a new proposal |
+| An act that the table of powers does not let through | its reason | `hgl-ai rules set` |
+| An input between its steps | the health check `inputs` | it goes on by itself. Where it cannot, say it again; `close` where its record is why |
+| An input whose document cannot be read | the health check `inputs` | say it again. Nothing waits for the document, which stays |
+| An event that the unit cannot get past | the health check `messages` | `skip`, then `unskip` |
+| A note that no seat took | `hgl-ai thread show`: `not taken by any seat` | say it again. One that still waits is the bridge's: `hgl-ai bridge override` |
+| No seat for a conversation | the health check `controller` | `hgl-ai rules set` |
+| Words for the thread of a day, or for the question of a release | the refusal | a new conversation |
+| Words of the terminal that are always refused | the health check `terminal` | nothing waits for them: move their file away |
+| A yes to a release, a tap without its passkey, a change of `powers` | the refusal | none: they are the owner's alone |
+| A document of this unit that is not JSON at all | the log, or no start | **none yet**: the kit gives neither its bytes nor its revision |
+
+- **`close` ends the open proposals of its thread,** those on their way too. Whether such an act was
+  done is not known: its request is not taken back, and what its event says later is not recorded.
+- **How a thread ended stays.** On one that is answered, withdrawn or closed `close` ends only what is
+  still open in it, or mends its record. With neither it is refused.
+- **To mend** (`src/mend.rs`) is to write the record anew from each part that can be read. The record
+  of the override has the one before.
 
 ## The words of the terminal
 
@@ -398,7 +431,7 @@ and `show --at` need the bridge to let the role send `req.owner.find` (hgl-ai#39
 
 `since` is described in "What the chat did since".
 
-`override close` closes any open thread, a question too, and states no word of the owner.
+`override close` closes any open thread, a question too, and states no word of the owner ("Ways out").
 `thread health` shows the settings. The service's own checks are in `req.owner.health`.
 
 ## Settings

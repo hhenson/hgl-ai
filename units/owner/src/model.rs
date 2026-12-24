@@ -782,6 +782,19 @@ impl Thread {
         }
     }
 
+    /// Close every open proposal, for the operator: also those on their way, with `why`. Whether
+    /// there was one.
+    pub fn end_proposals(&mut self, at: &str, why: &str) -> bool {
+        let open = self.proposals.iter().any(|p| !p.state.ended());
+        self.close_proposals(at);
+        for p in self.proposals.iter_mut().filter(|p| !p.state.ended()) {
+            p.state = ProposalState::Closed;
+            p.ended_at = Some(at.to_owned());
+            p.reason = Some(why.to_owned());
+        }
+        open
+    }
+
     pub fn proposal(&self, id: &str) -> Option<&Proposal> {
         self.proposals.iter().find(|p| p.id == id)
     }

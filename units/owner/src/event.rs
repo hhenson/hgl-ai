@@ -179,6 +179,8 @@ pub enum Body {
     #[serde(skip)]
     Closed {
         reason: String,
+        /// The record could not be read, and was written anew ([`crate::mend`]).
+        mended: bool,
     },
 }
 
@@ -360,6 +362,10 @@ pub(crate) fn answer_line(t: &Thread, a: &Answer) -> String {
     let mark = if title.ends_with('?') { "" } else { ":" };
     decision_line(&format!("{title}{mark} {taken}"))
 }
+
+/// What the card of an act says that was on its way when the operator closed its thread.
+const ENDED: &str = "ended by the operator with its thread: whether it was done is not known, and \
+                     a request that went out is not taken back";
 
 /// Stands in the place of what is missing of a message of the terminal.
 const LEFT_OUT: &str = "pasted text, left out";
@@ -699,14 +705,24 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
                 ..message(recorded(body, *left_out)?)
             });
         }
-        Body::Closed { reason } => {
-            if !t.is_open() {
-                return Err(refuse(format!("{} is not open: it is {}", t.id, t.state)));
+        Body::Closed { reason, mended } => {
+            let ended = t.end_proposals(&ev.at, ENDED);
+            // A thread that has its end keeps it.
+            let what = match (t.is_open(), ended, *mended) {
+                (true, ..) => "closed by the operator",
+                (_, true, _) => "what was still open here is ended by the operator",
+                (_, _, true) => "the record is mended by the operator",
+                _ => {
+                    return Err(refuse(format!(
+                        "{} is not open: it is {}, and no act of it is on its way",
+                        t.id, t.state
+                    )));
+                }
+            };
+            if t.is_open() {
+                t.state = ThreadState::Closed;
             }
-            t.state = ThreadState::Closed;
-            t.close_proposals(&ev.at);
-            t.messages
-                .push(message(format!("closed by the operator: {reason}")));
+            t.messages.push(message(format!("{what}: {reason}")));
         }
     }
     Ok(t)
@@ -933,7 +949,10 @@ mod tests {
             model: None,
         };
         assert!(fold(Some(&t), &owner(ID, "r-1", text()), "").is_err());
-        let closed = || Body::Closed { reason: "r".into() };
+        let closed = || Body::Closed {
+            reason: "r".into(),
+            mended: false,
+        };
         assert!(fold(Some(&t), &owner(ID, "r-1", closed()), "").is_err());
         // The way out states nothing but the close.
         let mut way = owner(ID, "r-1", closed());
