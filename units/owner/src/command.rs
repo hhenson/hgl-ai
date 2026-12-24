@@ -26,6 +26,7 @@ const TEXT: &str = "usage: hgl-ai thread list [--open] [--kind question|conversa
        hgl-ai thread show ID [--at MESSAGE [--before N] [--after N]]
        hgl-ai thread find [WORDS...] [--from D] [--to D] [--around D] [--project REPO] [--changed KIND]
                           [--decided] [--via page|slack|terminal] [--limit N] [--after NEXT]
+       hgl-ai thread since [D]
        hgl-ai thread answer ID accept|reject|option LABEL|other [--body TEXT | --body-file FILE] [--note TEXT] [RELAY]
        hgl-ai thread say ID (--body TEXT | --body-file FILE) [RELAY]
        hgl-ai thread start --title TEXT (--body TEXT | --body-file FILE) [--seat SEAT] [--issue REPO#N] [RELAY]
@@ -45,6 +46,8 @@ with --json those of messages.
 `record` keeps words of the operator's terminal in the thread of their day, and tells no seat.
 `find` finds each word also inside a longer one; words in quotes are one phrase. D is a day
 of this machine, YYYY-MM-DD, or a time, YYYYMMDDTHHMMSSZ. --to a day has that day too.
+`since` lists what was decided, changed and said in the threads from D on, or in the last 24
+hours, and each open card on a rule. It prints nothing where there is nothing.
 RELAY: [--user NAME] [--handle HANDLE] [--id ID]";
 
 fn usage(why: impl std::fmt::Display) -> anyhow::Error {
@@ -61,6 +64,8 @@ pub enum Cmd {
     Order(Order),
     /// A search, or the messages around a place: asked of the unit, which has the texts.
     Find(Order),
+    /// What is new in the threads from this time on ([`crate::since`]).
+    Since(Option<String>),
     /// What is old, a request for each row; or, dry, only what would come in.
     Import {
         rows: Vec<old::Row>,
@@ -173,6 +178,8 @@ pub fn parse(args: &[&str]) -> Result<Cmd> {
         ["show", thread] => Ok(Cmd::Show(id(thread)?)),
         ["show", thread, rest @ ..] => place(id(thread)?, rest),
         ["find", rest @ ..] => find(rest, &Local),
+        ["since"] => Ok(Cmd::Since(None)),
+        ["since", at] => Ok(Cmd::Since(Some(stamp(&Local, "since", at, 0)?))),
         ["list", rest @ ..] => {
             let open = rest.contains(&"--open");
             let rest: Vec<_> = rest.iter().copied().filter(|a| *a != "--open").collect();

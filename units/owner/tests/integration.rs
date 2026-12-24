@@ -345,6 +345,11 @@ async fn a_question_is_answered_once_and_its_seat_is_told() {
     };
     let kept = say("Land it, token=abc123.", "owner", &away);
     assert_eq!(kept.status.code(), Some(10), "{kept:?}");
+    let mut lost = command(&["thread", "since"]);
+    let lost = lost.env("HGL_AI_HOST_FILE", &away).output().unwrap();
+    assert_eq!((lost.status.code(), lost.stdout.len()), (Some(10), 0));
+    let why = String::from_utf8_lossy(&lost.stderr);
+    assert!(why.lines().last().unwrap().starts_with("owner: "), "{why}");
     let health = text(&command(&["thread", "health"]).output().unwrap());
     assert!(health.contains("not recorded yet: 1,"), "{health}");
     let done = text(&say("Both builds passed.", "operator", &settings));
@@ -551,6 +556,11 @@ async fn a_search_of_300_threads() {
         at.starts_with("(9 older: ") && at.contains("[m-7-9] "),
         "{at}"
     );
+    // Those of the last of its five hours, and the one that was written to.
+    let since = command(&["thread", "since", "20261201T040000Z", "--json"]).output();
+    let since: Value = serde_json::from_str(&text(&since.unwrap())).unwrap();
+    assert_eq!(since["lines"].as_array().unwrap().len(), 20, "{since}");
+    assert!(since["more"].as_u64().unwrap() >= 40, "{since}");
     let released = command(&["thread", "find", "v1.4.0", "--json"]).output();
     let released: Value = serde_json::from_str(&text(&released.unwrap())).unwrap();
     assert_eq!(released["days"][0]["day"], "2026-12-22");

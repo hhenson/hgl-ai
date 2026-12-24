@@ -2,6 +2,8 @@
 // It hands over what one key each brought into the input box, and says where something else
 // stood. All the rest, the day's thread, the secrets, a hub that is away, is the command's
 // (`hgl-ai thread record`). What it knows of a message is in memory only.
+// The other way, each message of the owner brings the session what the chat decided and
+// changed since the last one (hgl-ai#3979), which is `hgl-ai thread since`.
 
 const MARK = '[pasted text, left out]'
 // How the program shows a long paste: in the box, and in the message that is sent.
@@ -64,11 +66,16 @@ let asked = []
 const turns = new Set()
 // What the command does not have yet, and the last failure.
 let waiting = [], failed = ''
+// The time up to which this session has the chat's list, the call that runs, how long a
+// message waits for it, and its last failure.
+let since, asking, listMs, missed = ''
 
 function put(text, by) {
   box = { text, by: by.length === text.length ? by : none(text.length) }
   if (seen.size < steps) seen.set(text, box.by)
 }
+
+const reason = ran => ran.stderr.trim().split('\n').pop() || `${command} ended with ${ran.exitCode}`
 
 /** Give `item` to the command, which keeps it before it sends it. */
 async function hand($, item) {
@@ -80,7 +87,7 @@ async function hand($, item) {
     const ran = await $.process.run(argv, { stdin: words, timeoutMs: LONGEST_MS })
     kept = ran.exitCode === 0
     if (!kept) {
-      why = ran.stderr.trim().split('\n').pop() || `${command} ended with ${ran.exitCode}`
+      why = reason(ran)
       try { kept = JSON.parse(ran.stdout).kept === true } catch {}
     }
   } catch (e) {
@@ -100,9 +107,46 @@ function record($, of, { words, left }) {
   for (const item of waiting) item.running ??= hand($, item)
 }
 
+/** What the model reads of the chat, if anything, and the time from which the next list goes on. */
+async function list($) {
+  let why
+  try {
+    const argv = [command, 'thread', 'since', '--json', ...(since ? [since] : [])]
+    const ran = await $.process.run(argv, { timeoutMs: listMs })
+    if (ran.exitCode === 0) {
+      const { from, to, lines, more } = JSON.parse(ran.stdout)
+      missed = ''
+      if (!lines.length) return { to }
+      const head = `The owner's chat since ${from}, from the threads' record (UTC). It is no message of the owner to you:`
+      const rest = more ? [`${more} more: ${command} thread find --from ${from}`] : []
+      return { to, text: [head, ...lines, ...rest].join('\n') }
+    }
+    why = reason(ran)
+  } catch (e) {
+    why = `${command} did not run: ${e?.message ?? e}`
+  }
+  // One line, and not again with each message. The time stays, so the next list has it all.
+  if (why === missed) return {}
+  missed = why
+  const text = `What the chat decided and changed is not known: ${why.slice(0, 500)}`
+  $.ui.log(text)
+  return { text }
+}
+
+/** [`list`], once at a time: a message that comes meanwhile waits, and goes without. */
+async function news($) {
+  if (asking) {
+    await asking
+    return {}
+  }
+  asking = list($)
+  try { return await asking } finally { asking = undefined }
+}
+
 export function register(on, options) {
   command = options?.command || 'hgl-ai'
   steps = options?.undo_steps ?? 5000
+  listMs = options?.list_wait_ms ?? 5000
 
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -113,6 +157,8 @@ export function register(on, options) {
       isTerminalOnly: true,
     })
     isOn = (await $.store.get('on')) === true
+    // Where the last session was told last. From here on this one keeps its own time.
+    since ??= await $.store.get('since')
     return next(e)
   })
 
@@ -130,6 +176,7 @@ export function register(on, options) {
     ]
     if (last !== undefined) lines.push(`The last one ${isOn ? 'is recorded as' : 'would be'}: ${last}`)
     if (waiting.length) lines.push(`Not handed over yet: ${waiting.length}. ${failed}`.trim())
+    lines.push(since ? `The chat's list was given up to ${since}.` : "The chat's list was not given yet.")
     lines.push(`It runs ${command}, and remembers ${steps} undo steps.`)
     return { text: lines.join('\n'), isTextDisplayOnly: true }
   })
@@ -166,15 +213,21 @@ export function register(on, options) {
     const is = b => b.text.trim() && flat(b.text, CHIP) === flat(e.text, PASTE)
     const of = e.origin.kind !== 'composer' ? undefined : [box, sent].find(is)
     if (e.origin.kind === 'composer') { box = empty(); sent = box; seen = new Map() }
+    const { to, text } = await news($)
     // Before `next`: the turn that it begins starts before that is back. In an idle session
     // nothing older waits for its turn.
     asked = [...(e.turnId ? asked : []), e.text.trim()]
-    const r = await next(e)
+    const r = await next(text ? { ...e, context: [...(e.context ?? []), text] } : e)
     if (r.drop !== undefined) return r
     const said = of ? typed(of) : { words: '', left: true, kind: 'out' }
     count[said.kind]++
     last = said.words || MARK
     record($, 'owner', said)
+    // Only now: a message that is stopped takes its list with it.
+    if (to) {
+      since = to
+      await $.store.set('since', to)
+    }
     return r
   })
 

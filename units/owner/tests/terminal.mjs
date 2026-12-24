@@ -6,18 +6,28 @@ const MARK = '[pasted text, left out]'
 const COMPOSER = { kind: 'composer' }
 let loads = 0
 
+/** What `thread since` prints with --json. */
+const listed = (to = '20261224T100000Z', lines = [], more = 0) => ({
+  exitCode: 0, stdout: JSON.stringify({ from: '20261224T090000Z', to, lines, more }), stderr: '',
+})
+
 class Session {
-  static async start({ on = true, options, run } = {}) {
+  static async start({ on = true, options, run, news, store = new Map() } = {}) {
     const s = new Session()
-    Object.assign(s, { hooks: [], ran: [], logged: [], store: new Map(), text: '', turns: 0 })
+    Object.assign(s, { hooks: [], ran: [], asked: [], context: [], logged: [], store, text: '', turns: 0 })
     if (on) s.store.set('on', true)
     s.run = run ?? (async () => ({ exitCode: 0, stdout: '{}', stderr: '' }))
+    s.news = news ?? (async () => listed())
     s.$ = {
       command: { register: async () => ({}) },
       store: { get: async k => s.store.get(k), set: async (k, v) => void s.store.set(k, v) },
       ui: { log: line => void s.logged.push(line) },
       process: {
         run: async (argv, init) => {
+          if (argv[2] === 'since') {
+            s.asked.push(argv)
+            return s.news(argv, init)
+          }
           s.ran.push({ argv, words: init.stdin })
           return s.run(argv, init)
         },
@@ -59,6 +69,7 @@ class Session {
   async submit(sent = this.text, more = {}) {
     const e = { text: sent, wait: false, origin: COMPOSER, ...more }
     const r = await this.fire('prompt.submit', e, async x => {
+      this.context.push(x.context)
       if (!x.turnId && !x.command) await this.begin(x.text)
       return { text: x.text }
     })
@@ -340,6 +351,79 @@ test('a message that another mod stops is not recorded', async () => {
   const e = { text: s.text, origin: COMPOSER }
   const r = await s.fire('prompt.submit', e, () => ({ drop: 'no' }))
   assert.ok(r.drop === 'no' && s.ran.length === 0)
+})
+
+// ---- What the chat decided and changed ----
+test('the list goes with the next message, once, and nothing where there is nothing', async () => {
+  let give = listed('20261224T100000Z', ['decision c-1/d-1: Weekly.'], 3)
+  const s = await Session.start({ on: false, news: async () => give })
+  await s.submit('one')
+  give = listed('20261224T110000Z')
+  await s.submit('two')
+  await s.submit('three')
+  const [first, ...rest] = s.context
+  assert.equal(first.length, 1)
+  const lines = first[0].split('\n')
+  assert.match(lines[0], /since 20261224T090000Z.*no message of the owner/)
+  assert.deepEqual(lines.slice(1), ['decision c-1/d-1: Weekly.', '3 more: hgl-ai thread find --from 20261224T090000Z'])
+  assert.deepEqual(rest, [undefined, undefined])
+  const argv = ['hgl-ai', 'thread', 'since', '--json']
+  assert.deepEqual(s.asked, [argv, [...argv, '20261224T100000Z'], [...argv, '20261224T110000Z']])
+  // Nothing is recorded while that is off.
+  assert.equal(s.ran.length, 0)
+})
+test('only a message of the owner asks for it', async () => {
+  const s = await Session.start()
+  await s.submit('a build is done', { origin: { kind: 'task-notification' } })
+  await s.submit('/compact', { command: { name: 'compact' } })
+  assert.equal(s.asked.length, 0)
+})
+test('two sessions side by side: each has its own time, and a new one the last', async () => {
+  const store = new Map()
+  const at = to => async () => listed(to)
+  const a = await Session.start({ store, news: at('20261224T100000Z') })
+  const b = await Session.start({ store, news: at('20261224T120000Z') })
+  await a.submit('one')
+  await b.submit('one')
+  await a.submit('two')
+  assert.equal(b.asked[0].length, 4)
+  assert.equal(a.asked[1][4], '20261224T100000Z')
+  await b.submit('two')
+  assert.equal(b.asked[1][4], '20261224T120000Z')
+  const c = await Session.start({ store })
+  await c.submit('one')
+  assert.equal(c.asked[0][4], '20261224T120000Z')
+})
+test('a lost hub: one line, the message goes, and the next list has it all', async () => {
+  let give = async () => ({ exitCode: 10, stdout: '{}', stderr: 'owner: the hub is not reached\n' })
+  const s = await Session.start({ on: false, news: (...a) => give(...a) })
+  assert.equal((await s.submit('one')).text, 'one')
+  await s.submit('two')
+  const line = 'What the chat decided and changed is not known: owner: the hub is not reached'
+  assert.deepEqual([s.logged, s.context], [[line], [[line], undefined]])
+  // One that takes too long is stopped by the program.
+  give = async (argv, { timeoutMs }) => { throw new Error(`timed out after ${timeoutMs} ms`) }
+  await s.submit('three')
+  assert.match(s.logged[1], /timed out after 5000 ms/)
+  give = async () => listed(undefined, ['change c-1/x: Six.'])
+  await s.submit('four')
+  assert.equal(s.asked[3].length, 4)
+  assert.match(s.context[3][0], /Six\./)
+})
+test('a message that is stopped does not use the list up', async () => {
+  const s = await Session.start({ news: async () => listed(undefined, ['change c-1/x: Six.']) })
+  await s.fire('prompt.submit', { text: 'one', origin: COMPOSER }, () => ({ drop: 'no' }))
+  await s.submit('two')
+  assert.equal(s.asked[1].length, 4)
+})
+test('a message that comes while the list is asked for waits, and goes without it', async () => {
+  let give
+  const s = await Session.start({ news: () => new Promise(done => { give = done }) })
+  const both = [s.submit('one'), s.submit('two', { turnId: 't-1' })]
+  give(listed(undefined, ['change c-1/x: Six.']))
+  await Promise.all(both)
+  assert.equal(s.asked.length, 1)
+  assert.deepEqual(s.context.map(c => c?.length), [1, undefined])
 })
 
 let bad = 0

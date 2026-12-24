@@ -169,9 +169,9 @@ when the hub got it, and after such a gap the order can differ. `thread health` 
 
 ### The mod of the operator's session
 
-`terminal/` is a mod for Claude Code, 2.1.333 or newer, that hands the words to `thread record`. It
-is loaded with the session and records nothing until it is switched on, which holds for the next
-sessions too:
+`terminal/` is a mod for Claude Code, 2.1.333 or newer, that hands the words to `thread record`, and
+gives the session what the chat did (below). It is loaded with the session and records nothing until
+it is switched on, which holds for the next sessions too:
 
 ```
 D=/path/to/hgl-ai/units/owner/terminal   # absolute, so that it holds in any directory
@@ -202,12 +202,31 @@ paste shows as typed there, it stays off, and the operator enters decisions by c
   a completion, keys that come in one bundle.
 - **It holds up nothing.** A failure is one line. What the command could not even keep stays in the
   session's memory and goes with the next words; it is lost where the session ends before.
+- **The chat's list** goes with each message of the owner, switched on or not, for the model to read
+  and not on the screen: `thread since` from the end of the last list on. Each session keeps its own
+  time, and a new one begins at the last that any had. With no list in time, or no hub, the message
+  goes without, one line says so, and the next list has it all.
 - **Options** in the settings of Claude Code, `pluginConfigs` under `owner-terminal`: `command`
-  (`hgl-ai`), and `undo_steps` (5000), the texts of one message for which an undo keeps the words.
+  (`hgl-ai`), and `undo_steps` (5000), the texts of one message for which an undo keeps the words,
+  and `list_wait_ms` (5000), the longest that a message waits for the chat's list.
 - **Tests:** `tests/terminal.mjs` plays a session, with 22 cases of the box, in the integration tier
   (node). The program itself is not run there. Tried by hand in 2.1.354 with a stand-in for the
   model and for `hgl-ai`: typed words, a short and a long paste, a line break, the history, a
   message that waits for a running turn, a form.
+
+## What the chat did since
+
+`hgl-ai thread since [D]` (`src/since.rs`) lists what is new in the threads from D on, or in the last 24
+hours: one line, with its ids, for each decision that was made, corrected or struck, each change, and each
+thread in which something was said. The newest come first. It prints nothing where there is nothing.
+
+- **An open card on a rule** stands before them in every list until it has its end, however old it
+  is, so that nobody changes the same key unseen.
+- **The terminal's own words** are left out. A decision in the thread of a day is not.
+- **`to`,** with `--json`, is the D of the next list. The second of the call is left to that one, so
+  nothing comes twice. The clocks of the hosts have to agree.
+- It reads the threads' records, as `thread list` does: `req.owner.find` gives neither changes nor
+  proposals.
 
 ## What is old comes in once
 
@@ -266,6 +285,7 @@ hgl-ai thread list [--open] [--kind question|conversation] [--search TEXT]
 hgl-ai thread show ID [--at MESSAGE [--before N] [--after N]]
 hgl-ai thread find [WORDS...] [--from D] [--to D] [--around D] [--project REPO] [--changed KIND]
                    [--decided] [--via page|slack|terminal] [--limit N] [--after NEXT]
+hgl-ai thread since [D]
 hgl-ai thread answer ID accept|reject|option LABEL|other [--body TEXT | --body-file FILE] [--note TEXT]
 hgl-ai thread say ID --body TEXT
 hgl-ai thread start --title TEXT --body TEXT [--seat SEAT] [--issue REPO#N]
@@ -294,6 +314,8 @@ In a control seat's turn a command goes by the turn's relay. The bridge may read
 `doc.owner.thread` alone, so there `show` has a long thread as its record does, and says so. `find`
 and `show --at` need the bridge to let the role send `req.owner.find` (hgl-ai#3960).
 
+`since` is described in "What the chat did since".
+
 `override close` closes any open thread, a question too, and states no word of the owner.
 `thread health` shows the settings. The service's own checks are in `req.owner.health`.
 
@@ -319,6 +341,7 @@ shows the values in force.
 | `find_side_chars` | 200 | 1 to 2000 | A hit's sentence on each side of it |
 | `find_messages` | 20 | 1 to 1000 | The messages on each side of a place, where it names no number, and at most |
 | `find_slow_ms` | 500 | 1 to 60000 | The health check `search` warns from here; it gives the slowest search since the last check |
+| `since_lines` | 20 | 1 to 500 | The lines of `thread since`; it says how many more there are |
 | `days_again_seconds` | 30 | 1 to 3600 | Until the lines of the day are followed again, where the hub ended that |
 | `act_wait_seconds` | 60 | 5 to 3600 | The wait for the reply to an act's request, and until it is asked again |
 
