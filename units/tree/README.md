@@ -37,11 +37,13 @@ list, from before the hook or of a Git without hooks, as **roles** runs it, are
 set aside under such refs too. While one cannot be, no tree is given out.
 Nothing deletes these refs. A submodule's stash is its tree's own.
 
-The clone's own `core.hooksPath` names its `hooks` directory, so one in a
-login's or the system's Git configuration does not hold in a task tree, and
-`make` puts back one that a task's tools changed. A worktree setting that
-switches the hook off, or another `reference-transaction` hook in the clone, is
-kept and refused with the error `tree`: remove it and ask again.
+The clone's own `core.hooksPath` names its `hooks` directory, so that no other
+setting switches the hook off. `make` and `copy` refuse with the error `tree`,
+and change nothing of it, where the guard would not hold or would cost another
+hook: a `core.hooksPath` that tree's Git reads and whose directory has a hook, a
+worktree setting that goes before the clone's, another `reference-transaction`
+hook in the clone, a file system without execution, or refs that are not stored
+as `files`. A setting whose directory has no hook is overridden.
 
 After each checkout `make` and `copy` put every submodule, nested ones too, at
 its commit (#4597). The address is the one in `.gitmodules`. A login's Git

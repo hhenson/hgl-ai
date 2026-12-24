@@ -170,6 +170,90 @@ fn another_hooks_path_does_not_switch_the_hook_off() {
 }
 
 #[test]
+fn a_configured_directory_with_a_hook_is_not_switched_off() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let first = dir(&f.ok(&["make"], make())).join("src");
+    let theirs = f.root.join("theirs");
+    fs::create_dir(&theirs).unwrap();
+    let hook = theirs.join("pre-commit");
+    fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let set = ["config", "core.hooksPath", theirs.to_str().unwrap()];
+    f.git.run(&first, set).unwrap();
+    let (code, refused) = f.call(&["make"], other());
+    assert_eq!((code, &refused["code"]), (1, &json!("tree")));
+    let why = refused["error"].as_str().unwrap();
+    assert!(why.contains("has the hook pre-commit"), "{why}");
+    let kept = f.git.run(&first, ["config", "core.hooksPath"]).unwrap();
+    assert_eq!(Path::new(kept.trim()), theirs);
+    // The same from a login's configuration, with the clone's own in place.
+    f.git
+        .run(&first, ["config", "--unset", "core.hooksPath"])
+        .unwrap();
+    let config = format!("[core]\nhooksPath = {}\n", theirs.display());
+    fs::write(f.root.join("gitconfig"), config).unwrap();
+    f.err(&["make"], other(), "tree");
+    fs::remove_file(&hook).unwrap();
+    f.ok(&["make"], other());
+}
+
+#[test]
+fn a_fifo_in_place_of_the_hook_is_refused_without_a_wait() {
+    let f = Fixture::new();
+    fs::create_dir_all(hook(&f).parent().unwrap()).unwrap();
+    let made = Command::new("mkfifo").arg(hook(&f)).status().unwrap();
+    assert!(made.success());
+    f.err(&["make"], make(), "tree");
+    fs::remove_file(hook(&f)).unwrap();
+    f.ok(&["make"], make());
+    // And in place of the log, when the list is removed.
+    let log = shared(&f).join("logs/refs/stash");
+    let src = f.root.join("work/.tasks/demo#12/demo#12/src");
+    stash_unhooked(&f, &src, "one\n");
+    fs::remove_file(&log).unwrap();
+    assert!(Command::new("mkfifo").arg(&log).status().unwrap().success());
+    f.err(&["make"], make(), "tree");
+    assert!(shared(&f).join("refs/stash").exists());
+}
+
+/// Another Git can store an entry and then the first one again: the tip is as before, and
+/// only the log has the other. The removal itself looks, under Git's lock.
+#[test]
+fn removing_the_list_keeps_an_entry_that_only_the_log_has() {
+    let f = Fixture::new();
+    let src = dir(&f.ok(&["make"], make())).join("src");
+    stash_unhooked(&f, &src, "one\n");
+    let tip = |src: &Path| {
+        let tip = f.git.run(src, ["rev-parse", "refs/stash"]).unwrap();
+        tip.trim().to_owned()
+    };
+    let one = tip(&src);
+    stash_unhooked(&f, &src, "two\n");
+    let again = ["-c", "core.hooksPath=/dev/null", "stash", "store", &one];
+    f.git.run(&src, with_identity(&again)).unwrap();
+    assert_eq!(tip(&src), one);
+    // Nothing was read or saved before this.
+    f.git
+        .run(&src, ["update-ref", "-d", "refs/stash", &one])
+        .unwrap();
+    assert_eq!(stashed(&f, &src), "");
+    assert_eq!(aside(&f, &src), ["one\n", "two\n"]);
+}
+
+#[test]
+fn a_clone_with_another_ref_storage_is_refused() {
+    let f = Fixture::new();
+    fs::create_dir_all(shared(&f)).unwrap();
+    let init = ["init", "--quiet", "--bare", "--ref-format=reftable"];
+    f.git.run(&shared(&f), init).unwrap();
+    let (code, refused) = f.call(&["make"], make());
+    assert_eq!((code, &refused["code"]), (1, &json!("tree")));
+    let why = refused["error"].as_str().unwrap();
+    assert!(why.contains("refs as reftable"), "{why}");
+}
+
+#[test]
 fn a_hook_of_someone_else_is_kept_and_reported() {
     let f = Fixture::new();
     let theirs = "#!/bin/sh\nexit 0\n";
