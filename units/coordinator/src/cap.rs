@@ -53,6 +53,10 @@ pub struct History {
     pub(crate) again: bool,
     // Of an earlier lifetime, and the bridge has yet to clear it.
     pub(crate) set_aside: bool,
+    // It asked the owner, and no turn has taken the answer yet.
+    asks_owner: bool,
+    // A turn runs, or it waits for a build, a test run or a helper.
+    busy: bool,
 }
 
 #[derive(Deserialize)]
@@ -167,8 +171,16 @@ impl Snapshot {
         let mut history = History {
             cleared: seat.cleared,
             last_number: seat.voided.iter().copied().max().unwrap_or_default(),
+            busy: doc["turn"].is_object(),
             ..History::default()
         };
+        for ask in doc["asks"].as_array().into_iter().flatten() {
+            if ask["kind"] == "question" {
+                history.asks_owner = true;
+            } else {
+                history.busy = true;
+            }
+        }
         let bindings = seat.bindings.unwrap_or_default();
         for turn in seat.turns {
             self.record_turn(&turn["body"])?;
@@ -280,27 +292,55 @@ impl Snapshot {
             .is_some_and(|asks| !asks.is_empty())
     }
 
+    /// The tasks that hold a place of `tasks_in_hand`: those with a worker,
+    /// but for one that only waits for the owner's answer.
     pub fn in_hand(&self) -> BTreeSet<Task> {
-        let controls = self
-            .tasks
-            .iter()
-            .filter(|(_, w)| w.control.is_some())
-            .map(|(t, _)| t);
+        let mut tasks = self.staffed();
+        tasks.retain(|t| !self.waits_for_owner(t));
+        tasks
+    }
+
+    /// Whether a worker of the task waits for the owner's answer while nothing
+    /// else of the task goes on. A worker whose document cannot be read is in
+    /// doubt, and so at work.
+    pub(crate) fn waits_for_owner(&self, task: &Task) -> bool {
+        let own = self.workers.iter();
+        let own = own.filter(|(w, h)| w.task == *task && !h.cleared);
+        let mut asks = false;
+        for (w, h) in own {
+            if h.busy || self.ask_open(w) {
+                return false;
+            }
+            asks |= h.asks_owner;
+        }
+        asks && !self.pending.keys().any(|w| w.task == *task)
+    }
+
+    /// The tasks with a worker bound or about to be. The implementor's binding
+    /// counts. A task that a control seat works has none, so there any worker
+    /// but the pin updater's does.
+    pub(crate) fn staffed(&self) -> BTreeSet<Task> {
+        let control = |t: &Task| self.tasks.get(t).is_some_and(|w| w.control.is_some());
         let bound = self
             .workers
             .iter()
             .filter(|(_, h)| !h.cleared && h.current.is_some())
             .map(|(w, _)| w);
-        controls
-            .chain(
-                bound
-                    .chain(self.pending.keys())
-                    .filter(|w| w.role == "impl")
-                    .map(|w| &w.task),
-            )
+        bound
+            .chain(self.pending.keys())
+            .filter(|w| w.role == "impl" || (w.role != "pin" && control(&w.task)))
+            .map(|w| &w.task)
             .filter(|t| !self.ended(t))
             .cloned()
             .collect()
+    }
+
+    /// Whether a pick for this task keeps room for its other reviews, though
+    /// the task may hold no place: it can wait for the owner, or a control seat
+    /// works it and no worker is bound yet. A pin update has none kept.
+    pub(crate) fn worked(&self, task: &Task) -> bool {
+        let control = self.tasks.get(task).is_some_and(|w| w.control.is_some());
+        control || self.staffed().contains(task)
     }
 
     /// Those of these tasks that can go on to land. A pick keeps no room for
@@ -352,6 +392,7 @@ fn shown(doc: &serde_json::Value) -> History {
         observed: bound.filter(|_| !released),
         hosts: current.iter().map(|b| b.host.clone()).collect(),
         cleared: doc["cleared"] == true,
+        busy: true,
         current,
         ..History::default()
     }
@@ -439,7 +480,8 @@ impl Pool<'_> {
         task: &Task,
         active: &BTreeSet<Task>,
     ) -> Result<(), Refusal> {
-        if active.contains(task) {
+        let staffed = self.snapshot.staffed();
+        if active.contains(task) || staffed.contains(task) {
             return Err(Refusal::plain("task already held"));
         }
         let limit = self
@@ -447,7 +489,11 @@ impl Pool<'_> {
             .tasks_in_hand
             .ok_or_else(|| Refusal::wrong("no tasks_in_hand configured"))?;
         if active.len() >= limit {
-            let why = format!("tasks in hand: {} of {limit}", active.len());
+            let mut why = format!("tasks in hand: {} of {limit}", active.len());
+            if !active.is_empty() {
+                let names = active.iter().map(|t| format!("{}#{}", t.repo, t.issue));
+                why += &format!(" ({})", names.collect::<Vec<_>>().join(", "));
+            }
             return Err(Refusal::limit(limit, why));
         }
         let repo = &task.repo;
@@ -459,7 +505,8 @@ impl Pool<'_> {
         // on only one side. Each pair consumes one task and one open PR.
         let mut pulls = s.pulls.get(repo).cloned().unwrap_or_default();
         let open = pulls.len();
-        let mut tasks: BTreeSet<_> = active
+        // One that waits for the owner keeps its pull request, or its claim to one.
+        let mut tasks: BTreeSet<_> = staffed
             .union(&s.slots)
             .filter(|t| t.repo == *repo && !s.ended(t) && !pulls.remove(&t.issue))
             .collect();
@@ -473,7 +520,10 @@ impl Pool<'_> {
         tasks.retain(|t| !s.task_prs.get(t).is_some_and(|p| pulls.remove(p)));
         let count = open + tasks.len();
         if count >= limit {
-            let why = format!("cap reached: {repo} {count} of {limit}");
+            let why = format!(
+                "cap reached: {repo} {count} of {limit} open pull requests, \
+                 with the started tasks that have none yet"
+            );
             return Err(Refusal::limit(limit, why));
         }
         Ok(())

@@ -13,6 +13,9 @@ pub(super) struct Job {
     pub id: String,
     pub turn: Value,
     pub request: Value,
+    /// The seat is held or its login barred: only a `deliver` of the note, in
+    /// the revision of its document that the turn claims, lets it start.
+    pub delivered: bool,
 }
 
 pub(super) struct TurnOut {

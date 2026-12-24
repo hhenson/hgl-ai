@@ -32,7 +32,7 @@ use webauthn_rs::prelude::{
 use super::{
     jwt,
     settings::{AppleOAuth, GithubOAuth, Identity, Person, SignIn, Unresolved},
-    store::{Files, Known, StoredPasskey, StoredUser, guarded, passkey_id, read_secret},
+    store::{Files, Known, StoredPasskey, StoredUser, passkey_id, read_secret},
 };
 use crate::settings::{Live, OPEN_FIX, Settings};
 
@@ -251,9 +251,7 @@ impl Auth {
             Some(open) if open.dir == dir => open.clone(),
             _ => files.insert(Arc::new(Files::open(&dir)?)).clone(),
         };
-        if let Some(host_file) = self.live.path() {
-            guarded(host_file)?;
-        }
+        self.live.guarded()?;
         Ok(open)
     }
 
@@ -295,10 +293,7 @@ impl Auth {
                 Check::ok(NAME, format!("{keys} passkeys, {sessions} sessions"))
             }
             Err(e) => {
-                let open = self
-                    .live
-                    .path()
-                    .is_some_and(|file| guarded(file).is_err_and(|e| e.open));
+                let open = self.live.guarded().is_err_and(|e| e.open);
                 let fix = if open {
                     OPEN_FIX
                 } else {
@@ -446,11 +441,6 @@ impl Auth {
             "/"
         };
         format!("{name}=; Path={path}; HttpOnly; Secure; SameSite=Strict; Max-Age=0")
-    }
-
-    /// The first verified value of cookie `name` in a `Cookie` header.
-    pub fn cookie(&self, header: Option<&str>, name: &str) -> Option<String> {
-        self.cookies(header, name).next()
     }
 
     /// Every verified value of cookie `name`. A browser sends several of one name if their
@@ -710,15 +700,20 @@ impl Auth {
         Ok((url, binding))
     }
 
+    /// The flow that `state` came back for, by whichever flow cookie of the browser started it.
     fn take_flow(
         &self,
         p: Provider,
         state: &str,
-        binding: Option<&str>,
+        cookie_header: Option<&str>,
     ) -> Result<Flow, AuthError> {
-        let (binding, flow) = binding
-            .map(|b| (b, self.flow(p, b)))
-            .filter(|(_, flow)| same(&flow.state, state))
+        let (binding, flow) = self
+            .cookies(cookie_header, FLOW_COOKIE)
+            .map(|b| {
+                let flow = self.flow(p, &b);
+                (b, flow)
+            })
+            .find(|(_, flow)| same(&flow.state, state))
             .ok_or_else(|| {
                 bad("this sign-in link is unknown, or of another browser; start again")
             })?;
@@ -739,9 +734,9 @@ impl Auth {
         &self,
         code: &str,
         state: &str,
-        binding: Option<&str>,
+        cookie_header: Option<&str>,
     ) -> Result<(String, Identity), AuthError> {
-        self.take_flow(Provider::Github, state, binding)?;
+        self.take_flow(Provider::Github, state, cookie_header)?;
         let set = self.set();
         let g = set
             .github
@@ -770,9 +765,9 @@ impl Auth {
         &self,
         code: &str,
         state: &str,
-        binding: Option<&str>,
+        cookie_header: Option<&str>,
     ) -> Result<(String, Identity), AuthError> {
-        let flow = self.take_flow(Provider::Apple, state, binding)?;
+        let flow = self.take_flow(Provider::Apple, state, cookie_header)?;
         let set = self.set();
         let a = set
             .apple
@@ -816,9 +811,9 @@ impl Auth {
         &self,
         code: &str,
         state: &str,
-        binding: Option<&str>,
+        cookie_header: Option<&str>,
     ) -> Result<(String, Identity), AuthError> {
-        let flow = self.take_flow(Provider::Google, state, binding)?;
+        let flow = self.take_flow(Provider::Google, state, cookie_header)?;
         let set = self.set();
         let g = set
             .google
@@ -1123,6 +1118,20 @@ impl Auth {
         Ok((rcr, Login { id, sealed }))
     }
 
+    /// The sign-in that began with `sealed`, by whichever login cookie of the browser opens
+    /// it, while it is pending.
+    pub fn started_login(&self, cookie_header: Option<&str>, sealed: String) -> Option<Login> {
+        let id = String::new();
+        let mut login = Login { id, sealed };
+        for id in self.cookies(cookie_header, LOGIN_COOKIE) {
+            login.id = id;
+            if self.unseal(&login).is_some() {
+                return Some(login);
+            }
+        }
+        None
+    }
+
     pub fn login_finish(
         &self,
         login: &Login,
@@ -1316,7 +1325,7 @@ pub fn apple_client_secret(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::signin::{passkeys, remove_passkey, settings::Person};
+    use crate::signin::{below_open, passkeys, remove_passkey, settings::Person};
     use hgl_ai_kit::ScriptedClock;
     use std::path::Path;
     use webauthn_authenticator_rs::{WebauthnAuthenticator as _, softpasskey::SoftPasskey};
@@ -1404,8 +1413,8 @@ mod tests {
         );
         let header = format!("x=1; {SESSION_COOKIE}={v}");
         assert_eq!(
-            a.cookie(Some(&header), SESSION_COOKIE).as_deref(),
-            Some("abc")
+            a.cookies(Some(&header), SESSION_COOKIE).collect::<Vec<_>>(),
+            ["abc"]
         );
         assert!(
             a.pending_cookie(FLOW_COOKIE, "f")
@@ -1646,8 +1655,12 @@ mod tests {
             let state = url.query_pairs().find(|(k, _)| k == "state").unwrap().1;
             (state.into_owned(), binding)
         };
+        let cookie = |binding: &str| {
+            let signed = a.sign(FLOW_COOKIE, binding).unwrap();
+            format!("{FLOW_COOKIE}={signed}")
+        };
         let take = |(state, binding): &(String, String)| {
-            let taken = a.take_flow(Provider::Github, state, Some(binding));
+            let taken = a.take_flow(Provider::Github, state, Some(&cookie(binding)));
             taken.map(drop).map_err(|e| e.to_string())
         };
         let (first, late) = (flow(), flow());
@@ -1667,7 +1680,7 @@ mod tests {
         assert!(take(&first).unwrap_err().contains("used"));
         assert!(a.login_finish(&login, &answer).is_err());
         assert!(take(&(late.0.clone(), first.1.clone())).is_err());
-        let other = a.take_flow(Provider::Google, &late.0, Some(&late.1));
+        let other = a.take_flow(Provider::Google, &late.0, Some(&cookie(&late.1)));
         assert!(other.is_err());
         assert!(a.unseal(&late_login).is_some());
         let mixed = Login {
@@ -1682,24 +1695,24 @@ mod tests {
 
     #[test]
     fn a_longer_time_brings_back_no_used_sign_in() {
-        let d = tempfile::tempdir().unwrap();
-        let file = d.path().join("host.toml");
+        let (_open, d) = below_open();
+        let file = d.join("host.toml");
         let write = |minutes: u32| {
             let text = format!(
                 "[console]\nport = 0\nurl = 'https://console.example.com'\n[console.sign_in]\n\
                  dir = '{}'\nusers = [{{ email = '{OWNER}' }}]\npending_minutes = {minutes}\n",
-                d.path().join("own").display()
+                d.join("own").display()
             );
             std::fs::write(&file, text).unwrap();
         };
         write(10);
         #[cfg(unix)]
-        for (path, mode) in [(d.path(), 0o700), (file.as_path(), 0o600)] {
+        for (path, mode) in [(d.as_path(), 0o700), (file.as_path(), 0o600)] {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
         }
         let clock = ScriptedClock::at_epoch();
-        let live = Arc::new(Live::at(file.clone()));
+        let live = Arc::new(Live::below(&d, file.clone()));
         let a = Auth::new(live, Arc::new(clock.clone())).unwrap();
         let (mut own, _) = device(&a);
         let (ask, login) = a.login_start().unwrap();
@@ -1733,21 +1746,21 @@ mod tests {
     #[test]
     fn a_host_file_that_others_can_write_turns_the_sign_in_off() {
         use std::os::unix::fs::PermissionsExt as _;
-        let d = tempfile::tempdir().unwrap();
-        let file = d.path().join("host.toml");
+        let (_open, d) = below_open();
+        let file = d.join("host.toml");
         let text = format!(
             "[console]\nport = 0\nurl = 'https://console.example.com'\n[console.sign_in]\n\
              dir = '{}'\nusers = [{{ email = '{OWNER}' }}]\n",
-            d.path().join("own").display()
+            d.join("own").display()
         );
         std::fs::write(&file, &text).unwrap();
         let set = |path: &Path, mode| {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
         };
         let chmod = |mode| set(&file, mode);
-        set(d.path(), 0o755);
+        set(&d, 0o755);
         chmod(0o644);
-        let live = Arc::new(Live::at(file.clone()));
+        let live = Arc::new(Live::below(&d, file.clone()));
         let a = Auth::new(live, Arc::new(ScriptedClock::at_epoch())).unwrap();
         let (_, s) = device(&a);
         // As the browser has them since the sign-in.

@@ -161,6 +161,8 @@ impl Dispatch {
         m: &Message,
         again: Option<usize>,
     ) -> Result<bool> {
+        // One that is out is the last note.
+        self.finish_unbuilt(hub, row).await?;
         let b = &m.body;
         let worker = row.task.worker("impl");
         let notes = b["notes"].as_array().into_iter().flatten();
@@ -395,7 +397,9 @@ impl Dispatch {
             _ if request.refused => {
                 "the commit of its turn was refused: back to the worker it has".into()
             }
-            Some(n) => format!("its turn failed: the same request to the worker it has, try {n}"),
+            Some(n) => {
+                format!("its turn failed: the same request to the worker it has, try {n}")
+            }
             None => "its allowance is back: the same request to the worker it has".into(),
         };
         let action = if request.refused {

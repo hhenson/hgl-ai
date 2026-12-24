@@ -64,6 +64,8 @@ pub struct Tuning {
     /// How long a seat waits for the report of a debugger or a test writer that
     /// it asked for. Then it is told that none came, and goes on.
     pub helper_report_s: u32,
+    /// How long `hgl-ai tree` may take for an override of the operator's.
+    pub tree_limit_s: u32,
 }
 
 const HOUR_S: u32 = 3600;
@@ -90,12 +92,13 @@ impl Default for Tuning {
             hub_store_answer_bytes: 1 << 20,
             volume_wait_s: 5,
             helper_report_s: HOUR_S,
+            tree_limit_s: 600,
         }
     }
 }
 
 impl Tuning {
-    fn rows(&self) -> [(&'static str, u32); 19] {
+    fn rows(&self) -> [(&'static str, u32); 20] {
         [
             ("close_again_s", self.close_again_s),
             ("debt_retry_s", self.debt_retry_s),
@@ -116,6 +119,7 @@ impl Tuning {
             ("hub_store_answer_bytes", self.hub_store_answer_bytes),
             ("volume_wait_s", self.volume_wait_s),
             ("helper_report_s", self.helper_report_s),
+            ("tree_limit_s", self.tree_limit_s),
         ]
     }
 
@@ -290,6 +294,7 @@ mod tests {
             "hub_store_answer_bytes=0",
             "volume_wait_s=0",
             "helper_report_s=0",
+            "tree_limit_s=0",
         ] {
             assert!(read(&format!("[bridge.tuning]\n{bad}\n")).is_err(), "{bad}");
         }

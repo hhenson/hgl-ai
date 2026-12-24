@@ -901,6 +901,101 @@ async fn a_hold_stops_the_reply_and_a_closure_passes_the_notes_that_wait() {
     assert!(running.stop().success());
 }
 
+/// The operator's command on the live hub (#4309): the hold of a worker stands,
+/// and of its notes one is given up, one goes to a control seat and one has its
+/// turn here. The last waits for a beat of the bridge, which is 30 s.
+#[tokio::test]
+async fn an_operator_takes_notes_past_a_hold_by_the_command() {
+    let rig = Rig::new().await;
+    let (rules, builder) = (rig.connect("rules").await, rig.connect("builder").await);
+    let doc = rules.doc_get("doc.rules.rules").await.unwrap().unwrap();
+    let mut value = doc.value;
+    value["seat"] = json!([{"name":"desk","role":"designer","model":"model-a","account":"login"}]);
+    rules
+        .doc_update("doc.rules.rules", value, doc.revision)
+        .await
+        .unwrap();
+    let mut ups = rig.events("ups", "evt.bridge.up").await;
+    let mut turns = rig.events("turns", "evt.bridge.turn").await;
+    let mut notes = rig.events("notes", "evt.bridge.note").await;
+    let mut seats = rig.events("seats", "evt.bridge.seat").await;
+    let running = Program::start(&rig);
+    next(&mut ups, |_| true).await;
+    rig.bind().await;
+    let held = json!([{"id":7,"by":"operator","reason":"maintenance","at":"20261219T120000Z",
+        "covers":{"kind":"seat","seat":worker()}}]);
+    hold(&rules, held).await;
+    next(&mut seats, |b| {
+        b["seat"] == json!(worker()) && b["state"] == "held"
+    })
+    .await;
+    for id in ["wrong", "goes"] {
+        rig.note(id, "note.assign").await;
+        next(&mut notes, |b| b["note"] == id).await;
+    }
+    let about = About {
+        repo: Some("demo".into()),
+        issue: Some(12),
+        ..Default::default()
+    };
+    let moves = Draft::new("note.assign", json!({"text":"work"})).id("moves");
+    builder
+        .send_note_to(&worker(), moves.about(about))
+        .await
+        .unwrap();
+    next(&mut notes, |b| b["note"] == "moves").await;
+    assert!(rig.published("evt.bridge.turn").await.is_empty());
+
+    let key = rig.live.credential("operator").render();
+    fs::write(rig.dir.path().join("operator"), key).unwrap();
+    let file = format!(
+        "[hub]\nurl = '{}'\ncredential = '{}'\n",
+        rig.live.url(),
+        rig.dir.path().join("operator").display()
+    );
+    fs::write(rig.dir.path().join("operator.toml"), file).unwrap();
+    let way = |words: &str| {
+        let mut command = rig.command_at("bin", "operator.toml");
+        command.arg("override").args(words.split(' '));
+        command.args(["--at", "none", "--reason", "it stands still"]);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let child = command.spawn().unwrap();
+        tokio::task::spawn_blocking(move || {
+            let out = child.wait_with_output().unwrap();
+            let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+            (out.status.success(), said)
+        })
+    };
+    let goes = way("deliver goes");
+    let (well, said) = way("drop wrong").await.unwrap();
+    assert!(well && said.starts_with("drop wrong done"), "{said}");
+    let end = next(&mut notes, |b| b["note"] == "wrong").await;
+    assert_eq!(end.body["end"], "drop");
+    let (well, said) = way("drop wrong").await.unwrap();
+    assert!(!well && said.contains("it was dropped"), "{said}");
+    let (well, said) = way("move moves desk").await.unwrap();
+    assert!(well, "{said}");
+    let mut ran = turns_of(&mut turns, 2).await;
+    ran.sort();
+    assert_eq!(ran, ["goes", "moves"]);
+    let (well, said) = goes.await.unwrap();
+    assert!(well && said.starts_with("deliver goes done"), "{said}");
+    let started = rig.published("evt.bridge.turn").await;
+    let started: Vec<_> = started
+        .iter()
+        .filter(|m| m.body["phase"] == "started")
+        .map(|m| (m.body["notes"][0]["id"].clone(), m.body["seat"].clone()))
+        .collect();
+    assert_eq!(started.len(), 2);
+    let desk = json!({"kind":"topic","name":"desk","repo":"demo","issue":12});
+    assert!(started.contains(&(json!("moves"), desk)), "{started:?}");
+    assert!(
+        started.contains(&(json!("goes"), json!(worker()))),
+        "{started:?}"
+    );
+    assert!(running.stop().success());
+}
+
 /// The built program on the live hub (#2538): a control seat's topic waits for
 /// its build while other notes of the task wait at the seat's inbox, more than
 /// the program keeps whole. The topic was not known when the inbox was opened.

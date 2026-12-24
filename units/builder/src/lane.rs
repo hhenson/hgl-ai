@@ -366,7 +366,6 @@ impl Lane {
                     crate::exec::record::Records::new(cfg.root.join("records")),
                     &cfg.resources,
                     &cfg.root.join("ledger"),
-                    &cfg.root.join("logs"),
                 )?;
                 tracing::info!(host = %cfg.host, "steps: {}", pool.mode());
                 admission = Some(pool);
@@ -1103,6 +1102,7 @@ impl Lane {
             git_urls: self.cfg.git_urls.clone(),
             keep_going: b["keep_going"] == true,
             admission: self.admission.as_ref().map(|a| a.build()),
+            measured_as: driver::peaks::scope(record),
             artifact_limit: self.artifact_limit.clone(),
             waits: self.cfg.waits.clone(),
             sdk_authority: self.sdk_authority(repo, unit, purpose),

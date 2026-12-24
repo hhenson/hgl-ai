@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "summary.v1: v2's `Summary` (crates/proto/src/build.rs), whole, with its wire names, its value types and its required fields (those without `serde(default)`). A part, not a message: an example is the value. The one definition of a run's summary: `evt.builder.built`, `evt.builder.not_run`, `doc.builder.build`, `evt.tester.verdict`, `evt.tester.not_run`, `doc.tester.run` and the notes `note.build` and `note.test` take it by `$ref` and add their own fields beside it. Who fills what: the builder the rows of build steps and no `tests`; the tester the rows of test steps, `tests` and the verdict. What names the run is the same in both. Added: `arch`, `usual_ms`.",
+  "description": "summary.v1: v2's `Summary` (crates/proto/src/build.rs), whole, with its wire names, its value types and its required fields (those without `serde(default)`). A part, not a message: an example is the value. The one definition of a run's summary: `evt.builder.built`, `evt.builder.not_run`, `doc.builder.build`, `evt.tester.verdict`, `evt.tester.not_run`, `doc.tester.run` and the notes `note.build` and `note.test` take it by `$ref` and add their own fields beside it. Who fills what: the builder the rows of build steps and no `tests`; the tester the rows of test steps, `tests` and the verdict. What names the run is the same in both. Added: `arch`, `usual_ms`, and `reserved_bytes` of a step.",
   "type": "object",
   "properties": {
     "v": {"description": "v2 `BUILD_VERSION`.", "const": 1},
@@ -120,6 +120,11 @@
           "cmake_jobs": {"type": "integer", "minimum": 0},
           "cpu_ms": {"type": "integer", "minimum": 0},
           "peak_bytes": {"type": "integer", "minimum": 0},
+          "reserved_bytes": {
+            "description": "Added (hgl-ai#4474): what the step held of its host's step pool, whatever it used and whatever its cap is. Absent where it reserved nothing.",
+            "type": "integer",
+            "minimum": 0
+          },
           "cap_bytes": {"type": "integer", "minimum": 0},
           "cache": {"enum": ["hit", "partial", "miss"]},
           "cxx_cache": {

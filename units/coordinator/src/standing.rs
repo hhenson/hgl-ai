@@ -210,13 +210,19 @@ impl Pool<'_> {
             && counts.account(login) >= limit
         {
             let places = limit.saturating_sub(own.account(login));
-            limits.push(Refusal::limit(places, "account limit").into());
+            let why = format!(
+                "account limit: {} of {limit} workers",
+                counts.account(login)
+            );
+            limits.push(Refusal::limit(places, why).into());
         }
         if let Some(limit) = account.models.get(model).map(|l| l.workers)
             && counts.model(login, model) >= limit
         {
             let places = limit.saturating_sub(own.model(login, model));
-            limits.push(Refusal::limit(places, format!("model limit for {model}")).into());
+            let taken = counts.model(login, model);
+            let why = format!("model limit for {model}: {taken} of {limit} workers");
+            limits.push(Refusal::limit(places, why).into());
         }
         let policy = &self.rules.usage_dispatch;
         let (used, usage) = match policy.against(login, account, model, self.usage, self.now) {

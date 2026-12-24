@@ -184,7 +184,13 @@ impl Worker {
             "iterate" | "custom" | "artifact" | "release" => {
                 self.exact_recipe(h, repo, unit, head).await?
             }
-            _ => Some(main()?.context("missing installed placement recipe")?),
+            _ => Some(main()?.with_context(|| {
+                format!(
+                    "missing installed placement recipe: `hgl-ai build recipe activate {unit} \
+                     --repo {repo} --host {}` installs it",
+                    self.lane.cfg.host
+                )
+            })?),
         };
         let source = self.lane.cfg.placement_sources.get(repo);
         let check_omissions = recipe.as_ref().is_some_and(|r| !r.left_out.is_empty());

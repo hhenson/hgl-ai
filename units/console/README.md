@@ -206,7 +206,8 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
   5. Start the console.
 - **A started sign-in** is kept by the browser that started it, signed or sealed by the console,
   so no number of others ends it (hgl-ai#4044). The console keeps only which ones were used. A
-  restart ends those that are under way.
+  restart ends those that are under way. Of several flow or login cookies the one that belongs
+  to the sign-in counts, since another port can set an old one again (hgl-ai#4100).
 - **Cookies of other services** (hgl-ai#3931). On v2's host name the browser sends v2's session
   here too: a cookie knows no port, and v2's has the path `/`. So the first thing done with a
   request is to take off every cookie but the console's three, by name

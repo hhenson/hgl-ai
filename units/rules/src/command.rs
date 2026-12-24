@@ -1,6 +1,6 @@
 //! Commands read the public document and its archive. All edits go through
 //! req.rules.set with the caller's hub identity.
-use crate::{hold, store};
+use crate::{hold, store, ways};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use hgl_ai_kit::{
@@ -20,6 +20,8 @@ enum Group {
 #[derive(Subcommand)]
 enum Cmd {
     Show {
+        /// Only this section, as lines. Without it, the whole document.
+        section: Option<Section>,
         #[arg(long)]
         revision: Option<u64>,
     },
@@ -35,6 +37,10 @@ enum Cmd {
         #[command(flatten)]
         meta: Meta,
     },
+}
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Section {
+    Ways,
 }
 #[derive(clap::Args)]
 struct Meta {
@@ -103,7 +109,7 @@ pub async fn run(h: &dyn Hub, args: &[String], request: Option<&Value>) -> Resul
             .map_err(|e| Usage(e.to_string()))?;
     let body = match group {
         Group::Hold(cmd) => return hold::run(h, cmd).await,
-        Group::Rules(Cmd::Show { revision }) => {
+        Group::Rules(Cmd::Show { section, revision }) => {
             let (revision, document) = if let Some(n) = revision {
                 (n, store::at(h, n).await?)
             } else {
@@ -112,6 +118,11 @@ pub async fn run(h: &dyn Hub, args: &[String], request: Option<&Value>) -> Resul
             };
             if document.get("review").is_some() {
                 crate::validate::typed(&document)?;
+            }
+            if let Some(Section::Ways) = section {
+                let kept = document.get("ways").cloned().unwrap_or_else(|| json!({}));
+                let text = ways::lines(&kept);
+                return Ok(Done::new(json!({"revision":revision,"ways":kept}), text));
             }
             return output(json!({"revision":revision,"document":document}));
         }

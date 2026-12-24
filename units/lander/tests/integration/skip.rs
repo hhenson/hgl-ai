@@ -6,10 +6,10 @@ use super::repository::with_text;
 use super::*;
 use sha2::{Digest, Sha256};
 
-const SKIPPED: &str = "doc.lander.skipped.demo";
-const COMMAND: &str = "hgl-ai land override skip-merge demo#36 pr-36 --reason TEXT";
+pub(super) const SKIPPED: &str = "doc.lander.skipped.demo";
+pub(super) const COMMAND: &str = "hgl-ai land override skip-merge demo#36 pr-36 --reason TEXT";
 
-async fn skip(fleet: &Fleet, id: &str, pr: u64, event: &str) -> Result<Reply> {
+pub(super) async fn skip(fleet: &Fleet, id: &str, pr: u64, event: &str) -> Result<Reply> {
     let item = json!({"repo":"demo","pr":pr,"id":event});
     let body = json!({"way":"skip-merge","item":item,"reason":"main was rewritten"});
     let request = Draft::new("req.lander.override", body).id(id).v(2);
@@ -17,12 +17,12 @@ async fn skip(fleet: &Fleet, id: &str, pr: u64, event: &str) -> Result<Reply> {
 }
 
 /// Forge tells of a merge of 36 that `main` does not hold.
-async fn astray(fleet: &Fleet) -> Result<()> {
+pub(super) async fn astray(fleet: &Fleet) -> Result<()> {
     told(fleet, "pr-36", 36, &"e".repeat(40), &"d".repeat(40)).await
 }
 
 /// The health, once it says so. Each look that fails wakes this.
-async fn shown(fleet: &Fleet, idle: &tokio::sync::Notify, what: &str) -> Result<String> {
+pub(super) async fn shown(fleet: &Fleet, idle: &tokio::sync::Notify, what: &str) -> Result<String> {
     loop {
         // The first can be from before the restart.
         idle.notified().await;

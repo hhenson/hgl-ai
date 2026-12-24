@@ -59,7 +59,7 @@ fn check_unit_part(first: &Value, part: &Value, n: u64) -> Result<()> {
 
 /// Why an ended task's timeline is no longer shown, in words for a person.
 /// `first` is the timeline's first part.
-async fn expired(hub: &dyn Hub, first: &Value) -> Result<Option<String>> {
+pub(crate) async fn expired(hub: &dyn Hub, first: &Value) -> Result<Option<String>> {
     let Some(done) = parse_stamp(text(&first["done_at"])) else {
         return Ok(None);
     };
@@ -228,12 +228,17 @@ fn override_request(args: &[&str]) -> Result<Draft> {
     }
     let ov: Override = serde_json::from_value(body.clone())?;
     ov.check().map_err(anyhow::Error::msg)?;
+    // The first version that has the target, so that an older service reads what
+    // it can. The kit's own ways are of every version.
+    let version = [1, 2]
+        .into_iter()
+        .find(|v| schema::accepts(&format!("override.state.v{v}"), &body));
     ensure!(
-        !WAYS.contains(way) || schema::accepts("override.state.v1", &body),
+        !WAYS.contains(way) || version.is_some(),
         "{} is no document that state can rebuild",
         single_line(&id, 256)
     );
-    let draft = Draft::new("req.state.override", body);
+    let draft = Draft::new("req.state.override", body).v(version.unwrap_or(1));
     Ok(match request {
         Some(id) => draft.id(id),
         None => draft,

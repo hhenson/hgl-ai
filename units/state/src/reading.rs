@@ -1,6 +1,7 @@
 //! How far the first read of the history is, for health, and the gate that
 //! keeps the events and the unit's `up` back until it ends. Requests are
 //! answered meanwhile.
+use crate::{Projector, late};
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
 use hgl_ai_kit::{
@@ -18,7 +19,11 @@ const TURN: usize = 64;
 
 #[derive(Default)]
 struct Now {
+    /// No event and no way is taken now.
     busy: bool,
+    starting: bool,
+    /// Why the whole history is folded again, and for which event.
+    whole: Option<String>,
     step: String,
     /// How the reading began: from a saved picture or not.
     from: String,
@@ -37,10 +42,32 @@ impl Reading {
     pub fn begin(&self) {
         let mut now = self.now();
         now.busy = true;
+        now.starting = true;
         now.step = "the index is listed".into();
     }
     pub fn end(&self) {
-        self.now().busy = false;
+        let mut now = self.now();
+        now.busy = false;
+        now.starting = false;
+        now.whole = None;
+    }
+    /// An event is handled while the service still answers. It holds the
+    /// picture, so a way that waited for it would never end. Until the drop.
+    pub fn hold(&self) -> Hold<'_> {
+        self.now().busy = true;
+        Hold(self)
+    }
+    /// The whole history is folded again, for `cause` if an event is why.
+    pub fn whole(&self, why: &str, cause: Option<&Message>) {
+        let cause = cause.map_or_else(|| "the start".into(), late::named);
+        tracing::warn!(%cause, %why, "folds the whole history again");
+        let mut now = self.now();
+        now.whole = Some(format!("for {cause}: {why}"));
+        now.from.clear();
+        now.step = "the index is listed".into();
+    }
+    pub fn folded(&self) {
+        self.now().whole = None;
     }
     pub fn busy(&self) -> bool {
         self.now().busy
@@ -64,13 +91,21 @@ impl Reading {
     }
     pub fn checks(&self) -> Vec<Check> {
         let now = self.now();
-        let mut checks = vec![if now.busy {
+        let wait = "wait while this changes; if it stays the same, read the log";
+        let whole = now.whole.as_ref();
+        let why = whole.map(|w| format!("; all of it, {w}"));
+        let far = format!(
+            "reads its history{}: {}{}",
+            now.from,
+            now.step,
+            why.unwrap_or_default()
+        );
+        let mut checks = vec![if now.starting {
             // Deploy asks once it has the `up`, which comes after this.
-            Check::fail(
-                CHECK,
-                format!("reads its history{}: {}", now.from, now.step),
-                "wait while this changes; if it stays the same, read the log",
-            )
+            Check::fail(CHECK, far, wait)
+        } else if whole.is_some() {
+            // The documents stay as they were before the event.
+            Check::warn(CHECK, far, wait)
         } else {
             Check::ok(CHECK, format!("history read{}", now.from))
         }];
@@ -92,6 +127,13 @@ impl Reading {
             ));
         }
         checks
+    }
+}
+
+pub(super) struct Hold<'a>(&'a Reading);
+impl Drop for Hold<'_> {
+    fn drop(&mut self) {
+        self.0.end();
     }
 }
 
@@ -120,20 +162,30 @@ impl Gate {
 
 /// `hub` for the service, whose events and `up` wait for the gate. Deploy takes
 /// an `up` as the proof that this version could restore its picture.
-pub(super) fn gate(hub: Arc<dyn Hub>) -> (Arc<dyn Hub>, Gate) {
+///
+/// An event that needs more than one fold is handled by `projector` as it comes, so
+/// that the service answers its health meanwhile.
+pub(super) fn gate(hub: Arc<dyn Hub>, projector: Projector) -> (Arc<dyn Hub>, Gate) {
     let (open, live) = watch::channel(false);
     let up = Arc::default();
     let gate = Gate {
         open,
         up: Arc::clone(&up),
     };
-    (Arc::new(Gated { hub, live, up }), gate)
+    let gated = Gated {
+        hub,
+        live,
+        up,
+        projector,
+    };
+    (Arc::new(gated), gate)
 }
 
 struct Gated {
     hub: Arc<dyn Hub>,
     live: watch::Receiver<bool>,
     up: Arc<Mutex<Option<Draft>>>,
+    projector: Projector,
 }
 
 #[async_trait]
@@ -142,6 +194,7 @@ impl Hub for Gated {
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
         let (hub, mut live) = (self.hub.clone(), self.live.clone());
         let (durable, filters) = (durable.to_owned(), filters.to_vec());
+        let (ahead, projector) = (hub.clone(), self.projector.clone());
         let opened = async move {
             if live.wait_for(|live| *live).await.is_err() {
                 // The start failed, and the service is being stopped.
@@ -152,7 +205,16 @@ impl Hub for Gated {
                 Err(e) => stream::iter([Err(e)]).boxed(),
             }
         };
-        Ok(stream::once(opened).flatten().boxed())
+        let events = stream::once(opened).flatten().then(move |event| {
+            let (hub, projector) = (ahead.clone(), projector.clone());
+            async move {
+                if let Ok(delivery) = &event {
+                    projector.ahead(hub.as_ref(), delivery).await;
+                }
+                event
+            }
+        });
+        Ok(events.boxed())
     }
 
     fn identity(&self) -> &str {

@@ -70,7 +70,7 @@ impl Request {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Pending {
     request: Request,
     wait: Value,
@@ -78,7 +78,7 @@ struct Pending {
     place: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Build {
     // Tester reports the handed-off ID. Fresh replaces the original work.
     id: String,
@@ -99,19 +99,22 @@ fn retry_wait(e: &Event) -> Value {
     wait
 }
 
-// Fresh names the verdict it replaces. Again omits that link, and any
-// result may be published before its predecessors. Preserve every verdict
-// until explicit replacement evidence accounts for it, even if another
-// unlinked verdict arrived later.
-#[derive(Default, Serialize, Deserialize)]
+// Fresh names the verdict it replaces. Again names the attempt that it
+// retries, and carries that attempt's `replaces` on. An older tester gives
+// neither on again. Any result may be published before its predecessors.
+// Preserve every verdict until explicit replacement evidence accounts for
+// it, even if another unlinked verdict arrived later.
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Release {
     verdicts: BTreeMap<String, RunStart>,
     replaced: BTreeSet<String>,
     starts: BTreeMap<String, u64>,
-    retry: Option<Stopped>,
+    // In the order of EVT. A linked retry can remove one, and then an earlier
+    // one can stand again.
+    stops: Vec<Stopped>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct RunStart {
     tester: String,
     stamp: String,
@@ -129,11 +132,13 @@ impl RunStart {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Stopped {
     wait: Value,
     start: RunStart,
     fresh: bool,
+    // It gave way to a stop whose place a retry has taken since.
+    lost: bool,
 }
 
 impl Stopped {
@@ -141,8 +146,8 @@ impl Stopped {
         if let Some(later) = self.start.later_than(&old.start) {
             return later;
         }
-        // Again omits retry_of. At equal precision keep its unlinked
-        // stop over a late fresh stop that only names the old verdict.
+        // At equal precision keep the stop of again, linked or not, over a
+        // late fresh stop that only names the old verdict.
         !self.fresh || old.fresh
     }
 }
@@ -154,55 +159,100 @@ enum Change {
 }
 
 impl Release {
-    fn record(&mut self, e: &Event) -> Change {
+    fn latest(&self) -> Option<&Stopped> {
+        let stops = self.stops.iter().filter(|stop| !stop.lost);
+        stops.reduce(|old, stop| if stop.supersedes(old) { stop } else { old })
+    }
+
+    // A retry took the place of the run `old`. What that run had displaced
+    // stays displaced, but for the last retry of the chain, and for a fresh
+    // stop that is not known to be older: it can replace the retry's verdict.
+    fn retire(&mut self, old: &str, last: &str) {
+        let latest = self.latest().is_some_and(|s| s.wait["run_id"] == old);
+        if let Some(n) = self.stops.iter().position(|s| s.wait["run_id"] == old) {
+            let gone = self.stops.remove(n);
+            // A second delivery of it goes too.
+            self.stops.retain(|s| s.wait["run_id"] != old);
+            for stop in &mut self.stops {
+                if latest && (!stop.fresh || gone.start.later_than(&stop.start) == Some(true)) {
+                    stop.lost = true;
+                }
+            }
+        }
+        for stop in &mut self.stops {
+            if stop.wait["run_id"] == last {
+                stop.lost = false;
+            }
+        }
+    }
+
+    // `retried` has each attempt that a retry names, this result's too.
+    // `shown` is the run whose stop the seat shows.
+    fn record(&mut self, e: &Event, retried: &pipeline::Retries, shown: &Value) -> Change {
         let parent = e.b["replaces"].as_str();
+        let retry_of = e.b["retry_of"].as_str();
+        // Without `retry_of` it is the fresh result again. A retry has the
+        // same `replaces` and is an attempt of its own.
         if let Some(id) = parent
             && !self.replaced.insert(id.into())
+            && retry_of.is_none()
         {
             return Change::Keep;
         }
+        if let Some(old) = retry_of {
+            self.retire(old, pipeline::heir(retried, old));
+        }
+        let work = pipeline::ResultWork::read(e).id;
         let start = RunStart {
             tester: text(&e.b["host"]).into(),
             stamp: text(&e.b["started_at"]).into(),
             place: self.starts.get(text(&e.b["id"])).copied(),
         };
-        if e.kind == "evt.tester.verdict" {
-            self.verdicts
-                .entry(pipeline::ResultWork::read(e).id)
-                .or_insert(start);
+        if retried.contains_key(&work) {
+            // Its retry came first and stands in its place. What this one
+            // replaced still counts.
+        } else if e.kind == "evt.tester.verdict" {
+            self.verdicts.entry(work).or_insert(start);
         } else {
-            let stop = Stopped {
+            self.stops.push(Stopped {
                 wait: retry_wait(e),
                 start,
-                fresh: parent.is_some(),
-            };
-            if self.retry.as_ref().is_none_or(|old| stop.supersedes(old)) {
-                self.retry = Some(stop);
-            }
+                fresh: parent.is_some() && retry_of.is_none(),
+                lost: false,
+            });
         }
 
         let mut active = self
             .verdicts
             .iter()
-            .filter(|(id, _)| !self.replaced.contains(*id))
+            .filter(|(id, _)| !self.replaced.contains(*id) && !retried.contains_key(*id))
             .map(|(_, start)| start)
             .peekable();
+        let latest = self.latest();
         if active.peek().is_none() {
-            return self
-                .retry
-                .as_ref()
-                .map_or(Change::Keep, |stop| Change::Wait(stop.wait.clone()));
+            return latest.map_or(Change::Keep, |stop| Change::Wait(stop.wait.clone()));
         }
         // An older verdict might still be linked to the stop by a
         // missing predecessor. A later live verdict settles it already.
-        if let Some(stop) = &self.retry
+        if let Some(stop) = latest
             && self
                 .replaced
                 .iter()
                 .any(|id| !self.verdicts.contains_key(id))
             && !active.any(|start| start.later_than(&stop.start) == Some(true))
         {
-            return Change::Keep;
+            let Some(old) = retry_of else {
+                return Change::Keep;
+            };
+            // The link tells what stands in the place of the named stop.
+            let last = pipeline::heir(retried, old);
+            if !self.verdicts.contains_key(last) || self.replaced.contains(last) {
+                return if shown == old {
+                    Change::Wait(stop.wait.clone())
+                } else {
+                    Change::Keep
+                };
+            }
         }
         // Hide the stop while a verdict stands. Its replacement and
         // the retry of that replacement may both precede it on EVT.
@@ -212,10 +262,14 @@ impl Release {
 
 // Either producer can publish a not-run after its retry has finished.
 // Keep judged work past settlement so only a fresh replacement can reopen it.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Attempts {
     build: Option<Build>,
     replaced: BTreeSet<String>,
+    retried: pipeline::Retries,
+    // The stops of custom tests of this build that no verdict has settled, the
+    // one that stands last.
+    stops: Vec<Value>,
     release: Release,
 }
 
@@ -250,6 +304,12 @@ impl Attempts {
 
     fn record(&mut self, e: &Event) {
         let b = e.b;
+        if e.unit == "tester"
+            && let Some(id) = b["retry_of"].as_str()
+        {
+            let work = pipeline::ResultWork::read(e).id;
+            self.retried.insert(id.into(), work);
+        }
         if e.unit == "builder" {
             if let Some(id) = b["replaces"].as_str() {
                 self.replaced.insert(id.into());
@@ -258,6 +318,7 @@ impl Attempts {
                 self.replaced.insert(old.id.clone());
             }
             self.release = Release::default();
+            self.stops.clear();
             // Again carries the same replaces as a fresh build that did
             // not run. Keep requiring that link until the retry runs.
             if e.kind == "evt.builder.built" {
@@ -277,7 +338,28 @@ impl Attempts {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+impl Attempts {
+    // A custom test has no verdict in force to weigh: the newest stop stands,
+    // unless a retry took its place.
+    fn custom(&mut self, e: &Event) -> Change {
+        let id = pipeline::ResultWork::read(e).id;
+        let named = &e.b["retry_of"];
+        self.stops
+            .retain(|wait| wait["run_id"] != id && wait["run_id"] != *named);
+        if self.retried.contains_key(&id) {
+            // Its retry came first. The others keep their order.
+        } else if e.kind == "evt.tester.verdict" {
+            self.stops.clear();
+            return Change::Settle;
+        } else {
+            self.stops.push(retry_wait(e));
+        }
+        let last = self.stops.last();
+        last.map_or(Change::Keep, |wait| Change::Wait(wait.clone()))
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct TestRun {
     seat: Option<String>,
     task: Option<Task>,
@@ -285,7 +367,7 @@ struct TestRun {
     build: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct TestAdmission {
     seat: String,
     place: u64,
@@ -304,7 +386,7 @@ impl TestRun {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Requests {
     by_seat: BTreeMap<String, Vec<Pending>>,
     #[serde(with = "saved::pairs")]
@@ -458,7 +540,10 @@ impl Requests {
         let test = e.unit == "tester";
         let handoff = !test && b["status"] == "pass" && b["test"].is_object();
         let change = if test && b["kind"] == "release" {
-            attempts.release.record(e)
+            let shown = previous.map_or(&Value::Null, |i| &waits[i].wait["run_id"]);
+            attempts.release.record(e, &attempts.retried, shown)
+        } else if test {
+            attempts.custom(e)
         } else if handoff {
             Change::Wait(
                 json!({"on":"test", "since":e.stamp, "ask":request.ask, "result":"running"}),

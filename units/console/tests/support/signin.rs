@@ -359,7 +359,8 @@ jwks_url = "{base}/keys/google"
 
     /// Serve the console on loopback; returns its base URL.
     pub async fn serve(&self) -> String {
-        let live = Arc::new(Live::at(self.file.clone()));
+        let top = self.dir.path().canonicalize().unwrap();
+        let live = Arc::new(Live::below(&top, self.file.clone()));
         assert!(
             !live.check().detail.contains("; in force"),
             "{:?}",
@@ -391,7 +392,7 @@ pub struct Browser {
     /// The ticket to register a passkey with.
     pub ticket: String,
     /// Cookies of other services of the host name, sent before the console's.
-    pub others: &'static [u8],
+    pub others: Vec<u8>,
 }
 
 impl Browser {
@@ -406,7 +407,7 @@ impl Browser {
             jar: BTreeMap::new(),
             key: None,
             ticket: String::new(),
-            others: b"",
+            others: Vec::new(),
         }
     }
 
@@ -421,7 +422,7 @@ impl Browser {
 
     /// `request` with the cookies and the page key, and the answer once it is kept.
     async fn ask(&mut self, request: reqwest::RequestBuilder) -> reqwest::Response {
-        let mut cookies = self.others.to_vec();
+        let mut cookies = self.others.clone();
         cookies.extend(self.cookie_header().bytes());
         let mut request = request.header("cookie", cookies);
         if let Some(key) = &self.key {
