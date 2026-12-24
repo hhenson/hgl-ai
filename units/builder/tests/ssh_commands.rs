@@ -627,6 +627,19 @@ fn a_lost_fetch_stays_noted_until_a_takeover_has_ended_it() {
     }
     assert!(noted().following().is_err());
 
+    // A directory that cannot be read, or not be searched, says nothing of its records.
+    let records = remote.root.join("records/1.1");
+    let allow = |mode: u32| {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        fs::set_permissions(&records, mode).unwrap();
+    };
+    for mode in [0o000, 0o400, 0o100] {
+        allow(mode);
+        let refused = old.settle(None).is_err() && noted().following().is_err();
+        allow(0o700);
+        assert!(refused && old.unsettled(), "{mode:o}");
+    }
+
     let _next = Remote::owned(noted(), 3);
     assert!(!runs(&nonce));
     let late = noted().following().unwrap();
@@ -849,16 +862,14 @@ async fn a_builder_keeps_the_marker_of_a_shell_until_its_lost_make_has_ended() {
     lane.exec.take_over(&Cancel::default()).unwrap();
     let shell = Lane::for_shell(remote.settings()).await.unwrap();
     remote.block_make();
-    let marker = shell.shell_marker(ID).unwrap();
-    fs::create_dir_all(marker.parent().unwrap()).unwrap();
-    fs::write(&marker, "").unwrap();
+    let (marker, held) = shell.hold_shell_marker(ID).unwrap();
     let record = build(&head);
     let take = || shell.take(&record, &Cancel::default()).map(|_| ());
     let (nonce, taken) = remote.during(take, |_, pid| kill_waiting_helper(pid));
     taken.unwrap_err();
     remote.set("kill-fails", "all\n");
     assert!(!shell.free_owned(ID).unwrap());
-    drop(shell);
+    drop((shell, held));
     lane.reclaim_shells(None).unwrap();
     assert!(marker.exists() && runs(&nonce));
     remote.unset("kill-fails");

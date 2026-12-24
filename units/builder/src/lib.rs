@@ -10,6 +10,7 @@ pub mod client {
 pub mod config;
 pub mod container;
 pub mod driver;
+mod durable;
 pub mod exec;
 pub mod git;
 pub mod lan;

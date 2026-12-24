@@ -421,6 +421,17 @@ impl Lane {
         crate::build::check_build_id(user)?;
         Ok(self.cfg.root.join("shell-users").join(user))
     }
+    /// Hold the marker of `user` while its process lives. It is on the disk before tree is
+    /// asked for a checkout: with neither a marker nor a build nobody would free that one.
+    pub fn hold_shell_marker(&self, user: &str) -> Result<(PathBuf, crate::lock::FileLock)> {
+        let marker = self.shell_marker(user)?;
+        let dir = marker.parent().context("invalid shell marker")?;
+        crate::durable::make_dir(dir)?;
+        let held = crate::lock::FileLock::lock_file(&marker)?;
+        fs::File::open(&marker)?.sync_all()?;
+        crate::durable::sync(dir)?;
+        Ok((marker, held))
+    }
     /// The step pool, on a native lane that has one.
     pub(crate) fn pool(&self) -> Option<&Arc<driver::admission::Host>> {
         self.admission.as_ref()
@@ -1386,8 +1397,7 @@ impl Lane {
         // No build has this id. The marker keeps it until the checkout is free, also over
         // a restart.
         let id = crate::build::new_build_id();
-        let marker = self.shell_marker(&id)?;
-        let _held = crate::lock::FileLock::lock_file(&marker)?;
+        let (marker, _held) = self.hold_shell_marker(&id)?;
         let build = (|| -> Result<()> {
             let result = self.change_tree(
                 "make",

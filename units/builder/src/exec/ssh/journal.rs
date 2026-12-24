@@ -4,12 +4,11 @@
 //! nobody holds names a command that was lost, also by a process that has ended. The file
 //! is on the disk before the command starts, so a power loss does not lose it either.
 use super::Orphan;
-use crate::{container::valid_nonce, exec::remote_owner::OwnerMarker, lock::FileLock};
+use crate::{container::valid_nonce, durable, exec::remote_owner::OwnerMarker, lock::FileLock};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::File,
     io::{Error, ErrorKind, Result, Write as _},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::OnceLock,
 };
 
@@ -26,7 +25,7 @@ struct Command {
 #[derive(Default)]
 pub(super) struct Journal {
     dir: Option<PathBuf>,
-    /// The directory itself is on the disk.
+    /// The directory itself is on the disk, with those above it.
     synced: OnceLock<()>,
 }
 
@@ -45,10 +44,6 @@ impl Entry {
             tracing::warn!(%error, "cannot remove the file of an ended remote command");
         }
     }
-}
-
-fn sync_dir(dir: &Path) -> Result<()> {
-    File::open(dir)?.sync_all()
 }
 
 /// The owner and the nonce are in the name, so that no damage to the text loses them.
@@ -86,9 +81,8 @@ impl Journal {
         else {
             return Ok(None);
         };
-        std::fs::create_dir_all(dir)?;
         if self.synced.get().is_none() {
-            sync_dir(dir.parent().unwrap_or(dir))?;
+            durable::make_dir(dir)?;
             let _ = self.synced.set(());
         }
         let command = Command {
@@ -103,7 +97,7 @@ impl Journal {
             .ok_or_else(|| Error::other("another process has the new file"))?;
         let path = dir.join(file_name(*owner, nonce));
         new.persist(&path).map_err(|e| e.error)?;
-        sync_dir(dir)?;
+        durable::sync(dir)?;
         Ok(Some(Entry { path, _held: held }))
     }
 

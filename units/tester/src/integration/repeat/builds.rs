@@ -206,9 +206,14 @@ async fn each_read_of_a_build_names_the_host_that_did_its_work() {
     let mut p = Player::new(&e.roots()).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let (built, server) = pack(&p).await;
+    let from = "20261219-100000-abcdef";
+    artifact(&p, &built, from, |d| {
+        d["purpose"] = "gate".into();
+        d["host"] = "host-b".into();
+    })
+    .await;
     let reusing = "20261219-110000-abcdef";
     artifact(&p, &built, reusing, |d| {
-        let from = "20261219-100000-abcdef";
         d["reused"] = json!({"from":from,"host":"host-b","how":"pass"});
     })
     .await;

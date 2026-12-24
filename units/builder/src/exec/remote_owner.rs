@@ -673,19 +673,30 @@ pub fn highest_owner(dialect: Dialect, work_dir: &str) -> Result<RemoteCmd, Stri
     }
 }
 
-/// Print `gone HIGHEST` if the record of the POSIX command `nonce` of `owner` is not there,
-/// else `kept HIGHEST`. The marker is read first: a command that records after a higher one
-/// is there runs nothing.
+/// Print `gone HIGHEST` if the record of the POSIX command `nonce` of `owner` is proven not
+/// to be there, else `kept HIGHEST`. The marker is read first: a command that records after
+/// a higher one is there runs nothing. Only a whole listing without the name is proof: of
+/// the record's directory, or of one above it where that is gone too.
 pub(super) fn former_record(work_dir: &str, owner: OwnerMarker, nonce: &str) -> String {
     let q = |s: &str| Dialect::Posix.quote(s);
-    let own = owner.file_name();
     format!(
         "{POSIX_HIGHEST_FN}\
-hi=$(hgl_hi {odir})\n\
-rec={rec}\n\
-if [ -e \"$rec\" ] || [ -L \"$rec\" ]; then echo \"kept $hi\"; else echo \"gone $hi\"; fi\n",
-        odir = q(&format!("{work_dir}/owner")),
-        rec = q(&format!("{work_dir}/records/{own}/{nonce}.json")),
+hgl_absent() {{\n\
+  names=$(ls -A \"$1\" 2>/dev/null) || return 1\n\
+  case \"$nl$names$nl\" in *\"$nl$2$nl\"*) return 1 ;; esac\n\
+}}\n\
+nl='\n'\n\
+work={work}\n\
+own={own}\n\
+hi=$(hgl_hi \"$work/owner\")\n\
+if hgl_absent \"$work/records/$own\" {nonce}.json ||\n\
+  hgl_absent \"$work/records\" \"$own\" || hgl_absent \"$work\" records; then\n\
+  echo \"gone $hi\"\n\
+else\n\
+  echo \"kept $hi\"\n\
+fi\n",
+        work = q(work_dir),
+        own = q(&owner.file_name()),
     )
 }
 
@@ -913,7 +924,8 @@ exit 0",
     guarded_script(Dialect::PowerShell, work_dir, owner, &body)
 }
 
-/// Guarded listing of all `<marker>/<file>` entries under `work_dir/records/`.
+/// Guarded listing of all `<marker>/<file>` entries under `work_dir/records/`. On POSIX it
+/// fails if it could not read all of them.
 pub fn list_records(
     dialect: Dialect,
     work_dir: &str,
@@ -923,7 +935,13 @@ pub fn list_records(
     let body = match dialect {
         Dialect::Posix => format!(
             "rdir={rdir_q}\n\
-if [ ! -d \"$rdir\" ]; then exit 0; fi\n\
+hgl_read() {{\n\
+  [ -r \"$1\" ] && [ -x \"$1\" ] && ls -A \"$1\" >/dev/null 2>&1 && return\n\
+  echo \"cannot read $1\" >&2\n\
+  return 1\n\
+}}\n\
+if [ ! -e \"$rdir\" ] && [ ! -L \"$rdir\" ]; then exit 0; fi\n\
+hgl_read \"$rdir\" || exit 1\n\
 for d in \"$rdir\"/*; do\n\
   [ -d \"$d\" ] && [ ! -L \"$d\" ] || continue\n\
   m=${{d##*/}}\n\
@@ -932,7 +950,9 @@ for d in \"$rdir\"/*; do\n\
     [ -f \"$f\" ] && [ ! -L \"$f\" ] || continue\n\
     printf 'FILE %s %s\\n' \"$m\" \"${{f##*/}}\"\n\
   done\n\
+  [ ! -d \"$d\" ] || hgl_read \"$d\" || exit 1\n\
 done\n\
+hgl_read \"$rdir\" || exit 1\n\
 exit 0",
             rdir_q = dialect.quote(&rdir),
         ),

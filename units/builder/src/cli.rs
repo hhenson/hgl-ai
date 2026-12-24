@@ -164,8 +164,7 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
         // The shell owns its own tree user. A restart can free a
         // crashed shell without releasing a still-live one.
         let user = new_build_id();
-        let marker = lane.shell_marker(&user)?;
-        let _held = crate::lock::FileLock::lock_file(&marker)?;
+        let (marker, _held) = lane.hold_shell_marker(&user)?;
         let mut record = d.value;
         record["id"] = user.clone().into();
         let result = (|| -> Result<_> {
