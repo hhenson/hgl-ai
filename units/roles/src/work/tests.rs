@@ -2568,3 +2568,125 @@ fn a_merge_begins_again_only_while_it_is_wanted_and_no_step_runs() {
     }
     assert!(e.record().merging.unwrap().shown);
 }
+
+#[cfg(feature = "integration")]
+impl Env {
+    /// The branch and main with a submodule at `dep`, checked out at the first of two commits.
+    fn with_dep(&self) -> (String, String) {
+        let dep = self.src().join("dep");
+        std::fs::create_dir(&dep).unwrap();
+        self.git
+            .run(&dep, ["init", "--quiet", "-b", "main"])
+            .unwrap();
+        let old = commit(&self.git, &dep, "s.txt", "1\n", "s1");
+        let new = commit(&self.git, &dep, "s.txt", "2\n", "s2");
+        self.git
+            .run(&dep, ["checkout", "--quiet", "--detach", &old])
+            .unwrap();
+        self.turn_end().unwrap();
+        for args in [
+            ["fetch", "--quiet", "origin", self.branch()],
+            ["merge", "--quiet", "--ff-only", "FETCH_HEAD"],
+        ] {
+            self.git.run(&self.seed, args).unwrap();
+        }
+        (old, new)
+    }
+    /// Commit what the seed's index has, or its last commit, as origin's main.
+    fn land(&self, staged: &[&str]) -> String {
+        if !staged.is_empty() {
+            self.git.run(&self.seed, staged).unwrap();
+            self.git
+                .run(&self.seed, ["commit", "--quiet", "-m", "main moved"])
+                .unwrap();
+        }
+        self.git
+            .run(&self.seed, ["push", "--quiet", "origin", "main"])
+            .unwrap();
+        let base = self.rev(&self.seed, "HEAD");
+        self.trees.on_main(&base).now().unwrap();
+        base
+    }
+    /// Main's merge as a model was shown it.
+    fn shown(&self, base: &str) {
+        let merged = self.trees.merge_main(&self.dir, base, false).unwrap();
+        assert_eq!(merged, Merged::Yes);
+        let mut rec = self.record();
+        rec.merging.as_mut().unwrap().shown = true;
+        write_work(&self.dir, &rec).unwrap();
+    }
+    fn ready(&self) -> std::result::Result<(), String> {
+        let head = self.head();
+        self.trees.check_ready(&self.dir, &self.file, &head).now()
+    }
+}
+
+/// hgl-ai#4661: a run that failed can have put something else in the submodule's place.
+#[cfg(feature = "integration")]
+#[test]
+fn a_merge_is_not_undone_over_what_replaced_a_submodule() {
+    let e = env();
+    let (old, new) = e.with_dep();
+    let pin = format!("160000,{new},dep");
+    let base = e.land(&["update-index", "--cacheinfo", &pin]);
+    e.shown(&base);
+    assert_eq!(e.record().behind, Behind::from([("dep".into(), old)]));
+    // Untouched, it goes.
+    e.trees.drop_merge(&e.dir, true).unwrap();
+    assert_eq!((e.record().merging, e.status()), (None, String::new()));
+
+    e.shown(&base);
+    let dep = e.src().join("dep");
+    std::fs::remove_dir_all(&dep).unwrap();
+    std::fs::write(&dep, "mine\n").unwrap();
+    e.trees.drop_merge(&e.dir, true).unwrap();
+    assert!(e.record().merging.is_some());
+    assert_eq!(std::fs::read_to_string(&dep).unwrap(), "mine\n");
+}
+
+/// hgl-ai#4661: undoing a later merge would delete the untracked repository.
+#[cfg(feature = "integration")]
+#[test]
+fn no_merge_begins_over_the_directory_of_a_submodule_that_main_removed() {
+    let e = env();
+    e.with_dep();
+    let base = e.land(&["update-index", "--force-remove", "dep"]);
+    e.shown(&base);
+    e.turn_end().unwrap();
+    let listed = e.git.run(&e.src(), ["ls-tree", "HEAD", "dep"]).unwrap();
+    assert_eq!(listed, "");
+    e.ready().unwrap();
+
+    commit(&e.git, &e.seed, "more.txt", "more\n", "main moved again");
+    let base = e.land(&[]);
+    let before = e.head();
+    let merged = e.trees.merge_main(&e.dir, &base, true).unwrap();
+    assert!(
+        matches!(&merged, Merged::No(why) if why.contains("without a commit")),
+        "{merged:?}"
+    );
+    e.trees.drop_merge(&e.dir, false).unwrap();
+    assert_eq!(e.head(), before);
+    assert!(e.src().join("dep/.git").is_dir() && e.src().join("dep/s.txt").is_file());
+}
+
+/// hgl-ai#4661: only the directory may differ from the head, and not the index.
+#[cfg(feature = "integration")]
+#[test]
+fn a_pin_staged_over_a_merged_one_is_a_change_to_the_ready_check() {
+    let e = env();
+    let (_, new) = e.with_dep();
+    let pin = format!("160000,{new},dep");
+    let base = e.land(&["update-index", "--cacheinfo", &pin]);
+    e.shown(&base);
+    e.turn_end().unwrap();
+    assert_eq!(e.rev(&e.src(), "HEAD:dep"), new);
+    e.ready().unwrap();
+
+    let other = format!("160000,{},dep", "c".repeat(40));
+    e.git
+        .run(&e.src(), ["update-index", "--cacheinfo", &other])
+        .unwrap();
+    let why = e.ready().unwrap_err();
+    assert!(why.contains("1 uncommitted change"), "{why}");
+}
