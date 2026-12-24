@@ -1686,6 +1686,32 @@ fn asked_sockets_helper() {
     let made = UnixStream::connect("absent").map(drop).map_err(code);
     assert_eq!(made, Err(libc::ENOENT));
 
+    // With such an option on, the kernel names an unnamed socket when it connects or sends.
+    let set = |socket: &UnixDatagram, name, on: libc::c_int| {
+        // SAFETY: the kernel reads one live integer of the size given.
+        let done = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                name,
+                (&raw const on).cast(),
+                size_of_val(&on) as libc::socklen_t,
+            )
+        };
+        errno(done.into())
+    };
+    let unnamed = UnixDatagram::unbound().unwrap();
+    // The second is SO_PASSPIDFD.
+    for name in [libc::SO_PASSCRED, 76] {
+        assert_eq!(set(&unnamed, name, 1), libc::EACCES, "{name}");
+        assert_eq!(set(&unnamed, name, 0), 0, "{name}");
+        assert_eq!(set(&ready, name, 1), 0, "{name}");
+    }
+    assert_eq!(set(&unnamed, libc::SO_RCVBUF, 4096), 0);
+    unnamed.connect("ready").unwrap();
+    unnamed.send(b"x").unwrap();
+    assert!(unnamed.local_addr().unwrap().is_unnamed());
+
     let none = std::ptr::null::<libc::c_void>();
     // SAFETY: the filter refuses each before the kernel looks at the null pointer.
     let [message, messages, listener] = unsafe {
@@ -1710,6 +1736,8 @@ fn asked_sockets_helper() {
         (369, [0; 3]),
         (370, [0; 3]),
         (345, [0; 3]),
+        (366, [0, libc::SOL_SOCKET, libc::SO_PASSCRED]),
+        (366, [0, libc::SOL_SOCKET, 76]),
         (102, [1, 0, 0]),
     ] {
         assert_eq!(call32(nr, args), -libc::EACCES, "{nr}");
@@ -1757,6 +1785,27 @@ fn change_the_address_during_the_call(good: &Path, bad: &Path) {
         }
         done.store(true, Relaxed);
     });
+}
+
+/// Whether this kernel is too old for a run that asks. Then such a run was refused before
+/// its command started, and said why.
+#[cfg(target_os = "linux")]
+fn refused_by_an_old_kernel(args: &[&str], out: &Output) -> bool {
+    // PIDFD_THREAD, of Linux 6.9.
+    // SAFETY: the call takes two integers.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, std::process::id(), libc::O_EXCL) };
+    if fd >= 0 {
+        // SAFETY: the kernel returned a new descriptor, which nothing else holds.
+        unsafe { libc::close(fd as i32) };
+        return false;
+    }
+    assert_eq!(errno(fd), libc::EINVAL);
+    let record = check(args, out);
+    assert_eq!(record["exit"], 1, "{record}");
+    let want = "hgl-ai cap: --sockets needs Linux 6.9 or later";
+    assert_eq!(record["error"], want, "{record}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    true
 }
 
 /// A run that asks has named sockets below that one directory, and nowhere else.
@@ -1811,6 +1860,9 @@ fn a_run_that_asks_has_named_sockets_below_one_directory_only() {
         }
         out
     });
+    if refused_by_an_old_kernel(&args, &out) {
+        return;
+    }
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("1 passed"), "{out:?}");
     check(&args, &out);
@@ -1823,6 +1875,88 @@ fn a_run_that_asks_has_named_sockets_below_one_directory_only() {
             "a socket outside the directory was reached"
         );
     }
+}
+
+/// Runs only as the command of the test below, in the directory it asked for, where cap
+/// holds two calls at once.
+#[test]
+#[cfg(target_os = "linux")]
+fn held_calls_helper() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let Some(work) = std::env::var_os("CAP_HELD_CALLS").map(PathBuf::from) else {
+        return;
+    };
+    let path = work.join("full");
+    let listener = UnixListener::bind(&path).unwrap();
+    // Room for one connection. The next ones wait until it is accepted.
+    // SAFETY: the call takes two integers.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    let _first = UnixStream::connect(&path).unwrap();
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            let (tell, path) = (tell.clone(), &path);
+            scope.spawn(move || tell.send(UnixStream::connect(path)).unwrap());
+        }
+        // Two wait, so the first to end is the one that was refused.
+        let refused = told.recv().unwrap().unwrap_err();
+        assert_eq!(refused.raw_os_error(), Some(libc::EAGAIN));
+        for _ in 0..3 {
+            listener.accept().unwrap();
+        }
+        for _ in 0..2 {
+            told.recv().unwrap().unwrap();
+        }
+    });
+    // Their places are free again.
+    UnixStream::connect(&path).unwrap();
+}
+
+/// A call that waits is held outside the run's memory limit, so there is a limit on them.
+#[test]
+#[cfg(target_os = "linux")]
+fn socket_calls_over_the_limit_are_refused_and_the_result_names_the_setting() {
+    if std::os::unix::net::UnixDatagram::unbound().is_err() {
+        return; // An outer sandbox without sockets: a run inside it gets none.
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (work, host) = (root.join("in"), root.join("host.toml"));
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(&host, "[cap]\nsocket_calls = 2\n").unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let args = [
+        "1G",
+        // Ends a helper that hangs because no call was refused. The error is what is tested.
+        // test-sleeps: exception: a hang guard around the helper's event waits
+        "--time",
+        "5m",
+        "--profile",
+        "test",
+        "--writable",
+        work.to_str().unwrap(),
+        "--sockets",
+        work.to_str().unwrap(),
+        "--",
+        exe.to_str().unwrap(),
+        "--exact",
+        "held_calls_helper",
+    ];
+    let out = cap(&args)
+        .env("CAP_HELD_CALLS", &work)
+        .env("HGL_AI_HOST_FILE", &host)
+        .output()
+        .unwrap();
+    if refused_by_an_old_kernel(&args, &out) {
+        return;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("1 passed"), "{out:?}");
+    let record = check(&args, &out);
+    let text = record["result"]["text"].as_str().unwrap();
+    let want = "1 socket call(s) refused, too many were waiting at once: [cap] socket_calls is 2";
+    assert!(text.ends_with(want), "{text}");
 }
 
 #[test]
@@ -1850,6 +1984,109 @@ fn a_source_run_cannot_ask_for_sockets() {
         "hgl-ai cap: the source profile has no sockets"
     );
     assert!(out.stdout.is_empty(), "{record}");
+}
+
+#[cfg(target_os = "linux")]
+fn open_terminal(path: &str) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::File::options()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(path)
+}
+
+/// Runs only as the command of the test below.
+#[test]
+#[cfg(target_os = "linux")]
+fn terminal_helper() {
+    use std::os::fd::AsRawFd;
+    let Some(want) = std::env::var_os("CAP_TERMINAL_HELPER") else {
+        return;
+    };
+    let code = |e: std::io::Error| e.raw_os_error().unwrap();
+    // Refused with the flag too.
+    let listed = std::fs::read_dir("/dev/pts").map(drop).map_err(code);
+    assert_eq!(listed, Err(libc::EACCES));
+    let own = open_terminal("/dev/tty").map(drop).map_err(code);
+    assert_eq!(own, Err(libc::EACCES));
+    let opened = open_terminal("/dev/ptmx");
+    if want == "closed" {
+        assert_eq!(opened.map(drop).map_err(code), Err(libc::EACCES));
+        return;
+    }
+    let mut near = opened.unwrap();
+    let mut name = [0; 64];
+    // SAFETY: a live descriptor, and a live buffer with its length.
+    unsafe {
+        assert_eq!(libc::unlockpt(near.as_raw_fd()), 0);
+        let named = libc::ptsname_r(near.as_raw_fd(), name.as_mut_ptr(), name.len());
+        assert_eq!(named, 0);
+    }
+    // SAFETY: ptsname_r ended the name with a zero.
+    let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+    let far = open_terminal(name.to_str().unwrap()).unwrap();
+    near.write_all(b"a line\n").unwrap();
+    let mut line = String::new();
+    BufReader::new(far).read_line(&mut line).unwrap();
+    assert_eq!(line, "a line\n");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn only_a_run_that_asks_opens_a_terminal() {
+    // An outer sandbox without the flag keeps terminals from every run inside it.
+    let asked = match open_terminal("/dev/ptmx") {
+        Ok(_) => "open",
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => "closed",
+        Err(e) => panic!("{e}"),
+    };
+    let exe = std::env::current_exe().unwrap();
+    for (flags, want) in [
+        (&["--profile", "seat", "--terminal"][..], asked),
+        (&["--profile", "reviewer", "--terminal"], asked),
+        (&["--profile", "debugger", "--terminal"], asked),
+        (&["--profile", "build", "--terminal"], asked),
+        (&["--profile", "test", "--terminal"], asked),
+        // Alone it applies a sandbox: the helper cannot list /dev/pts.
+        (&["--terminal"], asked),
+        (&["--profile", "seat"], "closed"),
+        (&["--profile", "test"], "closed"),
+    ] {
+        let mut args = vec!["1G"];
+        args.extend(flags);
+        args.extend(["--", exe.to_str().unwrap(), "--exact", "terminal_helper"]);
+        let out = cap(&args)
+            .env("CAP_TERMINAL_HELPER", want)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("1 passed"), "{flags:?}: {out:?}");
+        check(&args, &out);
+    }
+}
+
+#[test]
+fn a_source_or_fetch_run_cannot_ask_for_a_terminal() {
+    for profile in ["source", "fetch"] {
+        let args = [
+            "512M",
+            "--profile",
+            profile,
+            "--terminal",
+            "--",
+            "echo",
+            "ran",
+        ];
+        let out = cap(&args).output().unwrap();
+        let record = check(&args, &out);
+        assert_eq!(record["exit"], 1, "{record}");
+        assert_eq!(
+            record["error"],
+            format!("hgl-ai cap: the {profile} profile has no terminals")
+        );
+        assert!(out.stdout.is_empty(), "{record}");
+    }
 }
 
 #[test]

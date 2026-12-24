@@ -41,6 +41,8 @@ pub struct Diff {
     pub added: BTreeSet<String>,
     pub removed: BTreeSet<String>,
     pub modified: BTreeSet<String>,
+    /// The modified paths that are no regular file before or after: a link or a submodule.
+    pub irregular: BTreeSet<String>,
 }
 
 impl Diff {
@@ -60,37 +62,28 @@ impl Diff {
 pub fn renames(root: &Path, commit: &str) -> Result<Diff> {
     let output = git(
         root,
-        &[
-            "diff",
-            "--find-renames",
-            "--name-status",
-            "-z",
-            commit,
-            "--",
-        ],
+        &["diff", "--find-renames", "--raw", "-z", commit, "--"],
     )?;
-    parse_name_status(&output)
+    parse_raw(&output)
 }
 
 /// One commit or tree against another, with git's renames. A replay may have written either.
 pub fn commits(repo: &Replay, from: &str, to: &str) -> Result<Diff> {
-    let output = repo.git(&[
-        "diff",
-        "--find-renames",
-        "--name-status",
-        "-z",
-        from,
-        to,
-        "--",
-    ])?;
-    parse_name_status(&output)
+    let output = repo.git(&["diff", "--find-renames", "--raw", "-z", from, to, "--"])?;
+    parse_raw(&output)
 }
 
-/// Git's `--name-status -z` output: a status, then one path, or two for a rename or a copy.
-pub fn parse_name_status(output: &str) -> Result<Diff> {
+/// Git's `--raw -z` output: `:<mode> <mode> <object> <object> <status>`, the old side first,
+/// then one path, or two for a rename or a copy.
+pub fn parse_raw(output: &str) -> Result<Diff> {
     let mut fields = nul_fields(output);
     let mut diff = Diff::default();
-    while let Some(status) = fields.next() {
+    while let Some(entry) = fields.next() {
+        let meta: Vec<&str> = entry.split(' ').collect();
+        let [then, now, _, _, status] = meta.as_slice() else {
+            bail!("unreadable entry in git diff: {entry}");
+        };
+        let regular = then.starts_with(":100") && now.starts_with("100");
         let old = fields
             .next()
             .context("missing path in git diff")?
@@ -109,6 +102,9 @@ pub fn parse_name_status(output: &str) -> Result<Diff> {
             }
             // A typechange (a file that became a link, or the reverse) changes the path.
             Some(b'M' | b'T') => {
+                if !regular {
+                    diff.irregular.insert(old.clone());
+                }
                 diff.modified.insert(old);
             }
             // A copy names a second path, which is new; the first stays as it was.
@@ -187,8 +183,16 @@ mod tests {
     fn every_status_of_git_is_read_and_a_copy_consumes_both_paths() {
         // A rename over a kept path, a typechange, a copy (two paths), then an addition:
         // had the copy's second path stayed unread, `new.txt` would be a status.
-        let out = "R100\0old\0kept\0T\0link\0C75\0from\0to\0A\0new.txt\0M\0m\0D\0gone\0";
-        let diff = parse_name_status(out).unwrap();
+        let out = [
+            ":100644 100644 1 2 R100\0old\0kept\0",
+            ":100644 120000 1 2 T\0link\0",
+            ":100644 100644 1 2 C75\0from\0to\0",
+            ":000000 100644 0 2 A\0new.txt\0",
+            ":100644 100755 1 2 M\0m\0",
+            ":100644 000000 1 0 D\0gone\0",
+        ]
+        .concat();
+        let diff = parse_raw(&out).unwrap();
         assert_eq!(
             diff.moved,
             BTreeMap::from([("kept".to_owned(), "old".to_owned())])
@@ -196,6 +200,24 @@ mod tests {
         assert_eq!(diff.removed, set(&["old", "gone"]));
         assert_eq!(diff.modified, set(&["link", "m"]));
         assert_eq!(diff.added, set(&["to", "new.txt"]));
-        assert!(parse_name_status("C75\0from\0").is_err());
+        assert_eq!(diff.irregular, set(&["link"]));
+        assert!(parse_raw(":100644 100644 1 2 C75\0from\0").is_err());
+        assert!(parse_raw("M\0m\0").is_err());
+    }
+
+    #[test]
+    fn a_modified_path_is_regular_only_where_both_sides_are() {
+        for (modes, irregular) in [
+            (":100644 100644 1 2 M", false),
+            (":100755 100644 1 2 M", false),
+            (":100644 120000 1 2 T", true),
+            (":120000 100644 1 2 T", true),
+            (":120000 120000 1 2 M", true),
+            (":160000 160000 1 2 M", true),
+        ] {
+            let diff = parse_raw(&format!("{modes}\0a\0")).unwrap();
+            assert_eq!(diff.modified, set(&["a"]), "{modes}");
+            assert_eq!(diff.irregular.contains("a"), irregular, "{modes}");
+        }
     }
 }

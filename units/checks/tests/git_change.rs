@@ -80,6 +80,46 @@ fn only_the_kits_dependencies_may_refresh_each_units_lock() {
 }
 
 #[test]
+fn a_refresh_takes_only_regular_files() {
+    // The link is made in the index: its blob is its target's text.
+    let link = |repo: &Fixture, target: &str| {
+        repo.write("target", target);
+        repo.git(&["add", "target"]);
+        let object = repo.rev(":target");
+        repo.git(&["rm", "-q", "-f", "target"]);
+        let entry = format!("120000,{object},units/tree/Cargo.lock");
+        repo.git(&["update-index", "--add", "--cacheinfo", &entry]);
+        repo.git(&["commit", "-qm", "link"]);
+        repo.git(&["checkout", "-q", "-f", "HEAD"]);
+    };
+    let refused = |repo: &Fixture, base: &str| {
+        assert_output(
+            repo.check("change", &["--base", base]),
+            3,
+            &["one-area", "units/tree/Cargo.lock"],
+        );
+    };
+    let repo = repo();
+    repo.write("kit/Cargo.toml", "b\n");
+    repo.commit();
+    link(&repo, "../cap/Cargo.lock");
+    refused(&repo, "main");
+    // A link that changes its target.
+    let linked = repo.rev("HEAD");
+    repo.write("kit/Cargo.toml", "c\n");
+    repo.commit();
+    link(&repo, "../../kit/Cargo.lock");
+    refused(&repo, &linked);
+    // A link that becomes a file.
+    let linked = repo.rev("HEAD");
+    repo.write("kit/Cargo.toml", "d\n");
+    repo.git(&["rm", "-q", "units/tree/Cargo.lock"]);
+    repo.write("units/tree/Cargo.lock", "d\n");
+    repo.commit();
+    refused(&repo, &linked);
+}
+
+#[test]
 fn a_rename_counts_the_old_path_and_the_new() {
     let repo = repo();
     repo.write("units/tree/src/lib.rs", "a\n");
@@ -128,6 +168,70 @@ fn a_unit_with_the_name_of_another_target_is_refused() {
             &["unit-name", &file, "a reserved name"],
         );
     }
+}
+
+#[test]
+fn a_reserved_unit_may_be_removed_whole() {
+    let repo = repo();
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write("units/kit/a.rs", "a\n");
+    repo.write("units/kit/b.rs", "b\n");
+    repo.commit();
+    repo.git(&["checkout", "-q", "-B", "change", "main"]);
+    repo.git(&["rm", "-q", "units/kit/a.rs"]);
+    let run = || repo.check("change", &["--base", "main"]);
+    assert_output(run(), 3, &["unit-name", "units/kit/a.rs"]);
+    // Gone from the disk is gone, staged or not.
+    std::fs::remove_file(repo.root().join("units/kit/b.rs")).unwrap();
+    assert_output(run(), 0, &["change: pass"]);
+    // Also a file that only the index has: neither the base nor the disk does.
+    let new = repo.write("units/kit/c.rs", "c\n");
+    repo.git(&["add", "units/kit/c.rs"]);
+    assert_output(run(), 3, &["unit-name", "units/kit/a.rs"]);
+    std::fs::remove_file(new).unwrap();
+    assert_output(run(), 0, &["change: pass"]);
+    repo.commit();
+    assert_output(run(), 0, &["change: pass"]);
+}
+
+#[test]
+fn a_submodule_that_stays_keeps_a_reserved_unit() {
+    let repo = repo();
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write("units/kit/a.rs", "a\n");
+    repo.stage();
+    let vendor = repo.root().join("units/kit/vendor");
+    std::fs::create_dir(&vendor).unwrap();
+    let entry = format!("160000,{},units/kit/vendor", repo.rev("HEAD"));
+    repo.git(&["update-index", "--add", "--cacheinfo", &entry]);
+    repo.git(&["commit", "-qm", "submodule"]);
+    repo.git(&["checkout", "-q", "-B", "change", "main"]);
+    repo.git(&["rm", "-q", "units/kit/a.rs"]);
+    let run = || repo.check("change", &["--base", "main"]);
+    assert_output(run(), 3, &["unit-name", "units/kit/a.rs"]);
+    std::fs::remove_dir(&vendor).unwrap();
+    assert_output(run(), 0, &["change: pass"]);
+}
+
+/// Two names that are no UTF-8 and read the same as text. Linux alone takes such a name on
+/// each of its file systems.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_reserved_unit_is_found_by_a_file_whose_name_is_no_text() {
+    use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt};
+
+    let repo = repo();
+    let dir = repo.root().join("units/kit");
+    fs::create_dir(&dir).unwrap();
+    let [one, two] = [b"\xfe", b"\xff"].map(|name| dir.join(OsStr::from_bytes(name)));
+    fs::write(&one, "a\n").unwrap();
+    fs::write(&two, "b\n").unwrap();
+    repo.stage();
+    let run = || repo.check("change", &["--base", "main"]);
+    assert_output(run(), 3, &["unit-name", "a reserved name"]);
+    // One goes from the disk, and the other stays.
+    fs::remove_file(&one).unwrap();
+    assert_output(run(), 3, &["unit-name", "a reserved name"]);
 }
 
 /// How a native caller reads a run (README.md, "The native selection"): the one target
@@ -550,6 +654,27 @@ fn a_member_that_crosses_areas_is_refused_where_the_whole_passes() {
         3,
         &["member #12", "alone touches kit units/tree"],
     );
+}
+
+/// Each member keeps `unit-name` too, where a later one takes the directory away again. The
+/// one that removes it is not refused.
+#[test]
+fn a_member_that_adds_a_reserved_unit_is_refused_where_the_whole_passes() {
+    let repo = repo();
+    let head = repo.pull_request(11, "main", &[("units/kit/src/lib.rs", "b\n")]);
+    repo.git(&["checkout", "-q", "-b", "pr-12", "pr-11"]);
+    repo.git(&["rm", "-q", "units/kit/src/lib.rs"]);
+    repo.commit();
+    repo.git(&["checkout", "-q", "change"]);
+    repo.merge_member(11);
+    repo.merge_member(12);
+    let named = format!("batch member #11 at {head} alone");
+    let (stdout, stderr) = assert_output(
+        repo.check("change", &["--base", "main"]),
+        3,
+        &["unit-name", "units/kit/src/lib.rs", &named],
+    );
+    assert!(!format!("{stdout}{stderr}").contains("#12"), "{stdout}");
 }
 
 /// A claim to be a batch that its commits do not prove is refused where the whole keeps one

@@ -158,6 +158,31 @@ async fn a_repaired_unit_ends_its_flight_and_the_next_roll_starts() {
     running.stop().await.unwrap();
 }
 
+/// A large report drops the outcome of the broken order to make room. The repair still
+/// pins the version before and says that the order was rolled back.
+#[tokio::test(start_paused = true)]
+async fn a_broken_order_whose_outcome_made_room_still_ends_with_its_pin() {
+    let (f, mut running) = memory().await;
+    let (_, flight, local) = broken(&f).await;
+    edit(&f, HOST, |v| {
+        let mut host: Host = serde_json::from_value(v.clone()).unwrap();
+        let journal = &mut host.units.get_mut("builder").unwrap().journal;
+        journal.retire(&flight);
+        assert!(!journal.results.contains_key(&flight));
+        *v = json!(host);
+    })
+    .await;
+    put(&local, false);
+    asked(&f, &mut running, "e1", &flight).await;
+    apply_with_pin(&f, &f.tick().await, &local).await;
+    let r = unit(&f).await;
+    assert_eq!((&r["state"], &r["build"]), (&json!("idle"), &json!(BASE)));
+    // It completes once the event is out.
+    assert_eq!(r["completed"], json!(flight));
+    assert_eq!(r["rollback"]["build"], BUILD);
+    running.stop().await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_unit_repaired_on_the_new_version_ends_its_flight_as_rolled() {
     let (f, mut running) = memory().await;
@@ -218,7 +243,7 @@ async fn two_hosts(f: &Fleet) -> (Plan, String) {
 }
 
 /// `other` reports again, and `demo` has been silent for longer than the limit.
-async fn demo_goes(f: &Fleet) -> Plan {
+pub(super) async fn demo_goes(f: &Fleet) -> Plan {
     f.tick().await;
     advance(f, 901);
     edit(f, OTHER, |v| v["updated_at"] = json!(BOOT)).await;

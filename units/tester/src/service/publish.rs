@@ -5,12 +5,8 @@ use crate::asker::{self, Asker};
 use hgl_ai_kit::hub::Seat;
 
 fn change(r: &Value, asker: Option<&Asker>) -> About {
-    // A saved request is evidence of its task even without the copied about.
-    let about = match &r["about"] {
-        Value::Null => &r["asked"]["request"]["env"]["about"],
-        about => about,
-    };
-    let mut a: About = serde_json::from_value(about.clone()).unwrap_or_default();
+    let about = lane::about(r).clone();
+    let mut a: About = serde_json::from_value(about).unwrap_or_default();
     a.repo = Some(r["repo"].as_str().unwrap_or_default().into());
     // Shared work is on no task: the issue that its build or request names
     // would put the run on that issue (`repo`, `head` and `ask` still match
@@ -120,7 +116,6 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
         "closed",
         "ended_by",
         "kept",
-        "retry_of",
         "retry_request",
         "flakes",
         "sent_end",
@@ -129,10 +124,16 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
     ] {
         body.as_object_mut().unwrap().remove(k);
     }
-    if !plan::is_replacement(r) {
-        // Readers take a second result that replaces the same run for a
-        // repeat of the first, and would drop this one (hgl-ai#2887).
-        body.as_object_mut().unwrap().remove("replaces");
+    // `asked` goes, and a record can name the seat there alone. A reader matches
+    // a result to its ask by both.
+    if let Some(asker) = &asker {
+        let body = body.as_object_mut().unwrap();
+        body.remove("notify");
+        body.remove("notify_parts");
+        match &asker.seat {
+            Seat::Control { name } => body.insert("notify".into(), json!(name)),
+            parts => body.insert("notify_parts".into(), json!(parts)),
+        };
     }
     let about = change(r, asker.as_ref());
     // A run that did not run ends in evt.tester.not_run alone.
@@ -172,6 +173,12 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
             mark(h, id, "sent_verdict").await?;
         }
         if let Some(asker) = &asker {
+            // The events alone tell how a retry follows the earlier runs (hgl-ai#2887).
+            if !plan::is_replacement(r) {
+                let note = body.as_object_mut().unwrap();
+                note.remove("replaces");
+                note.remove("retry_of");
+            }
             let note = Draft::new("note.test", body)
                 .id(format!("test-{id}"))
                 .about(about);

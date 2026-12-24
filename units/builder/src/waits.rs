@@ -45,8 +45,8 @@ pub struct Waits {
     /// tries to show the step figures in force.
     #[serde(with = "text")]
     pub rules_retry: Duration,
-    /// Between two tries to save the result of an ended build, to free a taken reply and
-    /// to serve requests again, after the hub did not take a write.
+    /// Between two tries to save the result of an ended build, to free a taken reply, to
+    /// tell a fault of main and to serve requests again, after the hub did not take a write.
     #[serde(with = "text")]
     pub result_retry: Duration,
     /// How long the hub keeps a piece of an artifact that nobody said was taken, after
@@ -63,6 +63,10 @@ pub struct Waits {
     /// Between two of those tries.
     #[serde(with = "text")]
     pub artifact_retry: Duration,
+    /// How long a fault of main is known after the last build that met it. One that comes
+    /// back later is told again.
+    #[serde(with = "text")]
+    pub fault_known: Duration,
 }
 
 impl Default for Waits {
@@ -84,6 +88,7 @@ impl Default for Waits {
             look_retry: Duration::from_secs(30),
             artifact_copy: Duration::from_secs(60),
             artifact_retry: Duration::from_secs(5),
+            fault_known: Duration::from_secs(7 * 86400),
         }
     }
 }
@@ -110,6 +115,7 @@ impl Waits {
                 "look_retry" => &mut waits.look_retry,
                 "artifact_copy" => &mut waits.artifact_copy,
                 "artifact_retry" => &mut waits.artifact_retry,
+                "fault_known" => &mut waits.fault_known,
                 _ => return Err("waits has a key that is not known".into()),
             };
             *field = value
@@ -145,6 +151,7 @@ impl Waits {
         within("look_retry", self.look_retry, 1, 3600)?;
         within("artifact_copy", self.artifact_copy, 0, 600)?;
         within("artifact_retry", self.artifact_retry, 1, 60)?;
+        within("fault_known", self.fault_known, 3600, 90 * 86400)?;
         within("alive_every", self.alive_every, 1, 1800)?;
         // One sign may be late or lost.
         let two = 2 * self.alive_every.as_secs();
@@ -340,6 +347,10 @@ mod tests {
             (
                 "[builder.waits]\nartifact_retry = '0s'\n",
                 "waits.artifact_retry is not from 1s to 60s",
+            ),
+            (
+                "[builder.waits]\nfault_known = '59m'\n",
+                "waits.fault_known is not from 3600s to 7776000s",
             ),
             (
                 "[builder.waits]\nalive_every = '70s'\n",

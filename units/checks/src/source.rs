@@ -6,7 +6,7 @@
 //! with git), or the files that a request gives (`Mem`), so that a fixture is an example.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
@@ -18,7 +18,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 use crate::{
-    change::usable,
+    change::{owner, usable},
     diff::{self, Diff},
     options::Options,
 };
@@ -29,6 +29,14 @@ pub trait Source {
     fn paths(&self) -> Result<Vec<String>>;
     /// A file as text (invalid UTF-8 read lossily), or `None` where the tree has none.
     fn read(&self, path: &str) -> Result<Option<String>>;
+    /// The names of the directories under `units/` that hold a path of the tree.
+    fn units(&self) -> Result<BTreeSet<String>> {
+        Ok(self.paths()?.iter().filter_map(|p| unit_of(p)).collect())
+    }
+}
+
+fn unit_of(path: &str) -> Option<String> {
+    owner(path).strip_prefix("units/").map(str::to_owned)
 }
 
 fn command(root: &Path, args: &[&str]) -> Command {
@@ -52,6 +60,10 @@ pub fn git(root: &Path, args: &[&str]) -> Result<String> {
 }
 
 fn text(output: Output, args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8_lossy(&bytes(output, args)?).into_owned())
+}
+
+fn bytes(output: Output, args: &[&str]) -> Result<Vec<u8>> {
     if !output.status.success() {
         bail!(
             "git {}: {}",
@@ -59,7 +71,7 @@ fn text(output: Output, args: &[&str]) -> Result<String> {
             String::from_utf8_lossy(&output.stderr).trim_end()
         );
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(output.stdout)
 }
 
 /// Git on a checkout whose object store may be read-only, as in a builder's sandbox. What a
@@ -181,6 +193,28 @@ impl Source for Checkout {
         }
         let data = fs::read(&here).with_context(|| format!("read {path}"))?;
         Ok(Some(String::from_utf8_lossy(&data).into_owned()))
+    }
+
+    /// Without what is in the index and gone from the disk, by git's own word: a submodule
+    /// counts, and paths are compared as bytes, since two may be one as lossy text.
+    fn units(&self) -> Result<BTreeSet<String>> {
+        let list = |args: &[&str]| bytes(git_output(&self.0, args)?, args);
+        let tracked = list(&["ls-files", "-z", "--", "units/"])?;
+        let gone = list(&[
+            "diff",
+            "--no-renames",
+            "--diff-filter=D",
+            "--name-only",
+            "-z",
+            "--",
+            "units/",
+        ])?;
+        let gone: BTreeSet<&[u8]> = gone.split(|b| *b == 0).collect();
+        Ok(tracked
+            .split(|b| *b == 0)
+            .filter(|path| !gone.contains(path))
+            .filter_map(|path| unit_of(&String::from_utf8_lossy(path)))
+            .collect())
     }
 }
 

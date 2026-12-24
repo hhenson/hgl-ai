@@ -39,6 +39,7 @@ struct Calls {
     sendto: u32,
     sendmsg: u32,
     sendmmsg: u32,
+    setsockopt: u32,
     // The 32-bit call that takes its arguments from memory, where a filter cannot look.
     socketcall: Option<u32>,
 }
@@ -53,6 +54,7 @@ const NATIVE: Calls = Calls {
     sendto: libc::SYS_sendto as u32,
     sendmsg: libc::SYS_sendmsg as u32,
     sendmmsg: libc::SYS_sendmmsg as u32,
+    setsockopt: libc::SYS_setsockopt as u32,
     socketcall: None,
 };
 
@@ -77,6 +79,7 @@ const COMPAT: Option<(u32, Calls)> = Some((
         sendto: 369,
         sendmsg: 370,
         sendmmsg: 345,
+        setsockopt: 366,
         socketcall: Some(102),
     },
 ));
@@ -109,6 +112,25 @@ const fn equal(value: u32, other: u8) -> libc::sock_filter {
 // The low half of an argument; the kernel ignores the rest of an `int`. Little-endian.
 const fn arg(n: usize) -> libc::sock_filter {
     load(std::mem::offset_of!(libc::seccomp_data, args) + 8 * n)
+}
+
+/// The option that passes a pidfd of the sender. The number is that of both architectures.
+const SO_PASSPIDFD: libc::c_int = 76;
+
+/// Give `answer` to a call that sets an option for which the kernel names an unnamed
+/// Unix socket itself. Any other call goes on to the next instruction.
+fn passing(setsockopt: u32, answer: u32) -> [libc::sock_filter; 9] {
+    [
+        equal(setsockopt, 8),
+        arg(1),
+        equal(libc::SOL_SOCKET as u32, 5),
+        arg(2),
+        equal(libc::SO_PASSCRED as u32, 1),
+        ret(answer),
+        equal(SO_PASSPIDFD as u32, 1),
+        ret(answer),
+        ret(ALLOW),
+    ]
 }
 
 fn calls(form: &Calls, allow: Sockets) -> Vec<libc::sock_filter> {
@@ -158,6 +180,7 @@ fn calls(form: &Calls, allow: Sockets) -> Vec<libc::sock_filter> {
         for nr in [form.bind, form.connect, form.sendto] {
             f.extend([equal(nr, 1), ret(DENIED)]);
         }
+        f.extend(passing(form.setsockopt, DENIED));
     }
     f.extend([
         equal(form.socket, 4),
@@ -200,20 +223,22 @@ pub(super) fn sockets(allow: Sockets) -> io::Result<Vec<libc::sock_filter>> {
     Ok(f)
 }
 
-/// Hand each native call that takes an address to the supervisor. A send without one goes
-/// on: its socket is connected, and that was checked.
+/// Hand each native call that takes an address to the supervisor, and each that sets an
+/// option of [`passing`]. A send without an address goes on: its socket is connected, and
+/// that was checked.
 pub(super) fn addresses() -> io::Result<Vec<libc::sock_filter>> {
     let ask = ret(libc::SECCOMP_RET_USER_NOTIF);
     let address = std::mem::offset_of!(libc::seccomp_data, args) + 8 * 4;
     let none = op(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 0, 1, 0);
-    Ok(vec![
-        load(std::mem::offset_of!(libc::seccomp_data, arch)),
-        equal(arch()?, 11),
+    let mut f = vec![
         load(std::mem::offset_of!(libc::seccomp_data, nr)),
         equal(NATIVE.bind, 1),
         ask,
         equal(NATIVE.connect, 1),
         ask,
+    ];
+    f.extend(passing(NATIVE.setsockopt, libc::SECCOMP_RET_USER_NOTIF));
+    f.extend([
         equal(NATIVE.sendto, 5),
         // Both halves of the pointer.
         load(address),
@@ -221,8 +246,14 @@ pub(super) fn addresses() -> io::Result<Vec<libc::sock_filter>> {
         load(address + 4),
         none,
         ask,
-        ret(ALLOW),
-    ])
+    ]);
+    let mut whole = vec![
+        load(std::mem::offset_of!(libc::seccomp_data, arch)),
+        equal(arch()?, f.len() as u8),
+    ];
+    whole.extend(f);
+    whole.push(ret(ALLOW));
+    Ok(whole)
 }
 
 /// Install the filter on the calling thread, which must already have no_new_privs.

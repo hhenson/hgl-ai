@@ -70,7 +70,7 @@ pub const BRIDGE_ANSWER: Wait = Wait {
     least: 5,
     most: 600,
 };
-/// For the bridge's answer to what a control seat's run asks (hgl-ai#3671). The bridge itself
+/// For the bridge's answer to what a run asks (hgl-ai#3671). The bridge itself
 /// waits 60 s for a unit, and its answer has to come first.
 pub const RELAY_ANSWER: Wait = Wait {
     name: "relay_answer",

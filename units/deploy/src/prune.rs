@@ -410,6 +410,12 @@ impl Plan {
             })
     }
 
+    /// Whether this request was taken before, as far back as the history goes.
+    pub(crate) fn took_request(&self, id: &str) -> bool {
+        let fences = self.fences.as_ref();
+        self.seen.contains(id) || fences.is_some_and(|f| f.requests.contains_key(id))
+    }
+
     /// Queue a request once. False means that it was taken before. `time` is
     /// the sender's and orders the history. The wait starts `now`, by our clock.
     pub(crate) fn take_request(
@@ -420,8 +426,7 @@ impl Plan {
         mut roll: Roll,
     ) -> Result<bool> {
         let limits = self.limits.values;
-        let fences = self.fences.get_or_insert_default();
-        if self.seen.contains(id) || fences.requests.contains_key(id) {
+        if self.took_request(id) {
             return Ok(false);
         }
         if self.asks.len() >= limits.asks {

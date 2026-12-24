@@ -648,8 +648,10 @@ key is this App's: the unit's own proof is #4349.
   list), `github` (`app_id`, `key_file`), `forge` (`api_base`, `owner`, `user`, `main`,
   `token_file`), and the owner's `settings` beside them.
 - **The service** is the host's own, `hgl-v3-release.service`. The program must serve: the
-  command ends once it reports its health. Doctor has the rows `release service` and
-  `release login`.
+  command ends once it reports its health, and with an error if its check `list` fails: the
+  service could not verify that the installed list, which the rights on the forge came from, is
+  the one it has built in. The error says why. It only prints other failed checks. Doctor has
+  the rows `release service` and `release login`.
 - **Again** for a new program, list or setting, with the whole file, and after a failure. A new
   version of the unit is always this step of the owner's: a roll by deploy could reach the key.
 - **The operator's command** `hgl-ai release` is the step after, each time: `install stage` as
@@ -1354,7 +1356,9 @@ the agent's `reboot` helper, which nothing here supplies.
 
 ## Host changes
 
-List other host labels in `other_hosts`. To revoke one, remove it from
+List other host labels in `other_hosts`. A label has at most 24 characters,
+as each host gets a builder and a tester identity and the lander takes no
+result with a longer host. Install refuses a longer one. To revoke one, remove it from
 that list and include it in `remove_hosts`. Quiesce senders, drain the
 host's deliveries and stop its readers. Keep the hub running. Apply checks
 the host's readers before recording removal and again before restart.
@@ -1556,4 +1560,6 @@ programs, played peers and disposable local JetStream servers, including
 v3's hub beside a stand-in of v2's, both 10100 conflicts, interrupted retirement, a late pull across restart and
 connection loss during checks. When the recipe supplies `install-tests.tar`,
 the integration harness also runs the packed `tests.toml` steps in a fresh
-directory with four test threads. No live host setup.
+directory with four test threads. `tests.toml` names the tests that the tester's
+sandbox can never run. They run by `sh ci/v3-gate.sh --integration install` alone,
+on Linux. No live host setup.

@@ -169,6 +169,10 @@ pub fn public_key(text: &str) -> Result<String> {
 /// Git hook, under its own login, so its key goes there (`install landing`).
 pub const KEYS_ONLY: &[&str] = &["receiver"];
 
+/// The longest host name of a builder or a tester. `summary.v1` caps `host` there, so the
+/// lander takes no result of a longer one (contracts/README.md, "Identities").
+const WORKER_HOST_MAX: usize = 24;
+
 pub fn principals(layout: &Layout, hosts: &[String]) -> Result<Vec<(String, String)>> {
     let mut out = vec![("operator".into(), layout.operator.clone())];
     // Contracts from before such an identity give it no key.
@@ -194,6 +198,12 @@ pub fn principals(layout: &Layout, hosts: &[String]) -> Result<Vec<(String, Stri
             );
             for host in hosts {
                 ensure!(is_host(host), "invalid host");
+                ensure!(
+                    role == "bridge" || host.len() <= WORKER_HOST_MAX,
+                    "host name {host} has {} characters. The host of a {role} has at most \
+                     {WORKER_HOST_MAX}, since the lander takes no result with a longer one",
+                    host.len()
+                );
                 let identity = format!("{id}.{host}");
                 ensure!(
                     layout.account_of(&identity).as_deref() == Some(account),
@@ -759,6 +769,35 @@ mod tests {
         assert_eq!(local_url("0.0.0.0", 4222), "nats://127.0.0.1:4222");
         assert_eq!(local_url("2001:db8::1", 4222), "nats://[2001:db8::1]:4222");
         assert_eq!(connect_host("::"), "::1");
+    }
+
+    /// hgl-ai#4716: the lander takes no result of a worker whose host has a longer name.
+    #[test]
+    fn a_worker_gets_no_identity_on_a_host_with_a_name_over_24_characters() {
+        let (fits, long) = ("a".repeat(24), "a".repeat(25));
+        for worker in crate::requests::WORKERS {
+            let mut layout = contracts().unwrap();
+            for u in &mut layout.units {
+                if crate::requests::WORKERS.contains(&u.unit.as_str()) {
+                    u.per_host = u.unit == worker;
+                }
+            }
+            let made = principals(&layout, &["one".into(), fits.clone()]).unwrap();
+            assert!(made.iter().any(|(_, id)| *id == format!("{worker}.{fits}")));
+            let why = principals(&layout, &["one".into(), long.clone()])
+                .unwrap_err()
+                .to_string();
+            for part in [&long, "25 characters", worker, "at most 24", "lander"] {
+                assert!(why.contains(part), "{part}: {why}");
+            }
+        }
+        // A bridge states its host in no such result.
+        let mut layout = contracts().unwrap();
+        for u in &mut layout.units {
+            u.per_host = u.unit == "bridge";
+        }
+        let made = principals(&layout, std::slice::from_ref(&long)).unwrap();
+        assert!(made.iter().any(|(_, id)| *id == format!("bridge.{long}")));
     }
 
     /// hgl-ai#3931: which key of the console may ask, now and once `ASK_NOTHING` lets it.

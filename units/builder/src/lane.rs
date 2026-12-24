@@ -2,7 +2,9 @@
 //! publication. A tree is taken through its command, never a second clone.
 mod checks;
 pub(crate) mod compare;
+mod faults;
 mod files;
+pub(crate) mod pins;
 mod placement;
 mod reviewed;
 mod site;
@@ -21,6 +23,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 pub use checks::Landed;
+pub(crate) use faults::Met;
 pub use reviewed::Reviewed;
 pub(crate) use reviewed::WrongTarget;
 use serde::Deserialize;
@@ -35,7 +38,7 @@ use std::{
 };
 
 /// The Ready reuse policy a stored `ready_key` was written under.
-const READY_POLICY: &str = "ready.v3";
+const READY_POLICY: &str = "ready.v4";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Settings {
@@ -135,6 +138,9 @@ pub struct Lane {
 
 pub fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     v[key].as_str().with_context(|| format!("missing {key}"))
+}
+fn not_free(e: crate::exec::HostError) -> anyhow::Error {
+    anyhow::anyhow!("the checkout is not free: {}", e.into_reason())
 }
 fn clean(p: &Path) -> bool {
     !p.is_absolute()
@@ -352,6 +358,7 @@ impl Lane {
             let local = Local::new(cfg.root.clone(), cfg.sdk.clone(), Default::default())
                 .cxx_cache_gib(8)
                 .with_waits(cfg.waits.clone())
+                .on_host(&cfg.host)
                 .rust_default(cfg.rust_default.clone())
                 .programs([cfg.checks.clone()])
                 .require_seatbelt(cfg!(target_os = "macos"));
@@ -620,9 +627,7 @@ impl Lane {
                 {
                     others.push(service.to_str().context("invalid root")?.into());
                 }
-                self.exec
-                    .settle_outside(&others)
-                    .map_err(|e| anyhow::anyhow!("the checkout is not free: {e:?}"))?;
+                self.exec.settle_outside(&others).map_err(not_free)?;
             }
         }
         self.tree(cmd, &[], Some(request))
@@ -657,9 +662,7 @@ impl Lane {
     }
 
     fn settle(&self, dir: &str) -> Result<()> {
-        self.exec
-            .settle(Some(dir))
-            .map_err(|e| anyhow::anyhow!("the checkout is not free: {e:?}"))
+        self.exec.settle(Some(dir)).map_err(not_free)
     }
 
     pub fn take(&self, record: &Value, cancel: &Cancel) -> Result<(Workspace, String)> {
@@ -968,16 +971,23 @@ impl Lane {
         let whole = whole::planned(unit, purpose)
             .then(|| self.plan_whole(&ws, &landed, &candidate, main, b["full"] == true))
             .transpose()?;
+        let pins = pins::moved(&landed, &candidate);
         let mut recipe = if matches!(purpose, "iterate" | "custom") {
             candidate
         } else {
-            landed.clone()
+            // Before its revision is taken, which then names the recipe that runs.
+            let mut recipe = landed.clone();
+            pins::take(&mut recipe, &pins);
+            recipe
         };
         ensure!(recipe.repo == repo, "wrong recipe repository");
         let recipe_rev = digest(&serde_json::to_vec(&recipe)?);
         meta.recipe_rev = Some(recipe_rev);
         if let Some(rev) = b["recipe_rev"].as_u64() {
             ensure!(rev == recipe_rev, "stale recipe");
+        }
+        if proof {
+            self.pins_landed(&ws, &pins, cancel)?;
         }
         let platform = self.exec.platform();
         let decisions: Vec<_> = recipe
@@ -1063,6 +1073,9 @@ impl Lane {
         let log_dir = self.logs(&ws, id, meta.issue.is_some())?;
         fs::create_dir_all(&log_dir)?;
         self.install(&log_dir, "unit", unit.as_bytes())?;
+        if !pins.is_empty() {
+            self.install(&log_dir, pins::LOG, pins::log(&pins).as_bytes())?;
+        }
         let mut env = driver::build_env(id, &ws);
         if let Some(commit) = &stamp {
             env.push((driver::STAMP_ENV.into(), commit.clone()));
@@ -1082,9 +1095,9 @@ impl Lane {
         }
         let mut known = None;
         if let Some(judge) = judge {
-            env.push((driver::known::CHECKS_ENV.into(), judge.path));
+            env.push((driver::known::CHECKS_ENV.into(), judge.path.clone()));
             add_checks(&mut recipe, purpose, main)?;
-            known = self.known_main(&ws, main, &tree, judge.name)?.map(Arc::new);
+            known = self.known_main(&ws, main, &tree, judge)?.map(Arc::new);
         }
         let mut only = planning.only.clone();
         if let Some(only) = &mut only {
@@ -1275,6 +1288,7 @@ impl Lane {
                 progress(&running(&summary));
             }
         }
+        self.save_met(job)?;
         crate::store::write_builder_final(&job.opts.log_dir, &summary, 0)?;
         Ok(summary)
     }

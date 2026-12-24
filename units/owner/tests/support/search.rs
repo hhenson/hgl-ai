@@ -532,6 +532,19 @@ async fn an_answer_is_bounded() {
         }
     }
     assert!(pages > 1 && seen.len() == 6);
+    // One thread with more hits than an answer holds: its row has those that fit.
+    let many = Bounds {
+        hits: 100,
+        size: 600,
+        ..bounds
+    };
+    let one = json!({ "words": "word long" });
+    let v = find(&index.held(), &index.boot, &one, &many).unwrap();
+    assert!(v.to_string().len() < 900 && schema::accepts(RESULT, &v));
+    assert_eq!(ids(&v), [c.as_str()]);
+    let found = hits(&v);
+    assert!((1..9).contains(&found.len()), "{found:?}");
+    assert_eq!(found.last().unwrap().0, "r-8", "the newest are kept");
     let v = ask(&json!({ "thread": c, "message": "r-4" }));
     let given = v["messages"].as_array().unwrap();
     assert!(v.to_string().len() < 1500 && given.iter().any(|m| m["id"] == "r-4"));
@@ -544,6 +557,70 @@ async fn an_answer_is_bounded() {
     let huge = json!({ "thread": c, "message": "r-4" });
     let why = find(&index.held(), &index.boot, &huge, &small).unwrap_err();
     assert!(why.0.contains("does not fit"));
+}
+
+/// A row whose own fields are larger than an answer is cut, and the search goes on after it.
+#[tokio::test]
+async fn a_row_larger_than_an_answer_is_cut() {
+    let fleet = Fleet::new().await;
+    let up = fleet.start().await;
+    let small = fleet.begins("r-0", "Small", "word").await;
+    let large = fleet.begins("r-1", "Large", "word").await;
+    up.stop().await.unwrap();
+    let hub = fleet.owner();
+    let name = format!("doc.owner.thread.{large}");
+    let doc = hub.doc_get(&name).await.unwrap().unwrap();
+    let mut t = doc.value;
+    let repos: Vec<_> = (0..10_500).map(|n| format!("{n:0>100}")).collect();
+    t["projects"] = json!(repos);
+    t["decisions"] = json!([{ "id": "dec-1", "at": t["created_at"], "line": "A word.",
+        "by": "s".repeat(MAX_MESSAGE_BYTES) }]);
+    hub.doc_update(&name, t, doc.revision).await.unwrap();
+    let index = Index::new(fleet.clock.now());
+    index.load(hub.as_ref()).await.unwrap();
+    let bounds = Tuning::default().found();
+    let ask = |body: &Value| {
+        let v = find(&index.held(), &index.boot, body, &bounds).unwrap();
+        assert!(v.to_string().len() < bounds.size + 300);
+        assert!(schema::accepts(RESULT, &v));
+        v
+    };
+    let mut body = json!({ "words": "word", "limit": 1 });
+    let v = ask(&body);
+    assert_eq!(
+        (ids(&v), hits(&v)),
+        (vec![large.as_str()], vec![("r-1", "word")])
+    );
+    assert!(!v["threads"][0]["projects"].as_array().unwrap().is_empty());
+    body["after"] = v["next"].clone();
+    assert_eq!(ids(&ask(&body)), [small.as_str()]);
+    let v = ask(&json!({ "decided": true }));
+    assert_eq!(
+        (ids(&v), hits(&v)),
+        (vec![large.as_str()], vec![("dec-1", "")])
+    );
+}
+
+/// A decision is whole where its row fits in an answer, however much of it that takes.
+#[tokio::test]
+async fn a_large_decision_is_whole() {
+    let fleet = Fleet::new().await;
+    let up = fleet.start().await;
+    let c = fleet.begins("r-0", "One", "word").await;
+    up.stop().await.unwrap();
+    let hub = fleet.owner();
+    let name = format!("doc.owner.thread.{c}");
+    let doc = hub.doc_get(&name).await.unwrap().unwrap();
+    let mut t = doc.value;
+    let by = "s".repeat(600 << 10);
+    t["decisions"] = json!([{ "id": "dec-1", "at": t["created_at"], "line": "So.", "by": by }]);
+    hub.doc_update(&name, t, doc.revision).await.unwrap();
+    let index = Index::new(fleet.clock.now());
+    index.load(hub.as_ref()).await.unwrap();
+    let bounds = Tuning::default().found();
+    let body = json!({ "decided": true });
+    let v = find(&index.held(), &index.boot, &body, &bounds).unwrap();
+    assert!(v["threads"][0]["hits"][0]["decision"]["by"] == json!(by));
 }
 
 /// A thread that was written and cannot be read again is not left out in silence.

@@ -1,0 +1,6 @@
+{"type":"thread.started","thread_id":"00000000-0000-4000-8000-000000000032"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"command_execution","command":"cargo test","exit_code":0}}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"Read the change; checking the parser next."}}
+{"type":"error","message":"This content was flagged for possible cybersecurity risk."}
+{"type":"turn.failed","error":{"message":"This content was flagged for possible cybersecurity risk."}}

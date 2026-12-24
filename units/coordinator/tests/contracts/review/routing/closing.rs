@@ -571,6 +571,8 @@ async fn a_reopening_before_the_pr_ends_goes_on_in_the_same_lifetime() {
     play(&ctx, &issue(22, "issue-opened")).await;
     play(&ctx, &issue(20, "issue-closed")).await;
     assert_eq!(asks(&p).len(), 1);
+    let bind = all(&p, "req.bridge.bind").pop().unwrap();
+    assert!(bind.body.get("life").is_none(), "no life ended");
     assert!(!ended(&ctx).await);
     play(&ctx, &m).await;
     play(&ctx, &landed(25, Some(12), Some(40))).await;
@@ -591,6 +593,7 @@ async fn taken_back(
     let request = all(p, "req.bridge.bind").pop().unwrap();
     assert_eq!(request.body["number"], 1);
     assert!(request.body.get("again").is_none());
+    assert!(request.body.get("life").is_none());
     bridge_wrote(p, &request).await;
     let impl_ = request.body["worker"].clone();
     let first = labelled.clone();
@@ -651,6 +654,7 @@ async fn a_task_opened_again_gets_one_bind_with_again_and_the_next_number() {
         let bind = binds().pop().unwrap();
         assert_eq!(bind.body["worker"], impl_);
         assert_eq!(bind.body["again"], true);
+        assert_eq!(bind.body["life"], 22);
         assert_eq!(bind.body["number"], 2);
         assert_eq!(all(&p, "note.assign").len(), 2, "{cleared_first}");
         assert!(answering.findings().is_empty());
@@ -682,8 +686,54 @@ async fn an_unanswered_bind_of_a_task_opened_again_is_asked_again() {
     assert_eq!(binds.len(), 3);
     assert_eq!(binds[1].body, binds[2].body);
     assert_eq!(binds[2].body["again"], true);
+    assert_eq!(binds[2].body["life"], 22);
     assert_eq!(binds[2].body["number"], 2);
     assert_eq!(all(&p, "note.assign").len(), 2);
+    assert!(answering.findings().is_empty());
+}
+
+/// A coordinator that sent no `life` got the bind written and lost the reply.
+/// The bridge refuses the retry, which has one, but the binding is in force.
+#[tokio::test]
+async fn a_binding_written_without_life_is_taken_up_and_told_of_the_end() {
+    let (mut p, unit, ctx, labelled) = setup().await;
+    let answering = p.answer_requests(&unit).await;
+    let (impl_, at) = taken_back(&p, &ctx, &labelled).await;
+    clear(&p, 21, &impl_).await;
+    play(&ctx, &at(22, "issue-opened")).await;
+    let again = at(23, "labelled");
+    let closed = at(30, "issue-closed");
+    drop(at);
+    fold(&p, &again).await;
+    drop(answering);
+    let d = service();
+    let (outcome, ()) = tokio::join!(d.handle(&ctx, &again), async {
+        asked(&p, 2).await;
+        let request = all(&p, "req.bridge.bind").pop().unwrap();
+        p.clock.set(request.env.until.unwrap());
+    });
+    assert_eq!(outcome, Handled::Done);
+    let mut written = all(&p, "req.bridge.bind").pop().unwrap().body;
+    let fields = written.as_object_mut().unwrap();
+    fields.remove("worker");
+    fields.remove("life");
+    let doc = format!("doc.bridge.seat.{}", key(&impl_));
+    revise(&p, "bridge.host-b", &doc, |d| {
+        d.as_object_mut().unwrap().remove("cleared");
+        d["bindings"].as_array_mut().unwrap().push(written);
+    })
+    .await;
+    let refused = Reply::refused("this step wrote binding 2");
+    p.fixtures = p.fixtures.reply("req.bridge.bind.v1", refused);
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &again).await;
+    play(&ctx, &again).await;
+    let binds = all(&p, "req.bridge.bind");
+    assert_eq!(binds.len(), 3);
+    assert_eq!(binds[2].body["life"], 22);
+    assert_eq!(all(&p, "note.assign").len(), 2);
+    play(&ctx, &closed).await;
+    assert_eq!(told(&p, "note.closed"), [key(&impl_), key(&impl_)]);
     assert!(answering.findings().is_empty());
 }
 
@@ -745,6 +795,7 @@ async fn an_operators_step_binds_the_cleared_worker_of_a_task_opened_again() {
     assert_eq!(binds.len(), 2);
     assert_eq!(binds[1].body["worker"], impl_);
     assert_eq!(binds[1].body["again"], true);
+    assert_eq!(binds[1].body["life"], 22);
     assert_eq!(binds[1].body["number"], 2);
     assert_eq!(all(&p, "note.assign").len(), 2);
     assert!(answering.findings().is_empty());

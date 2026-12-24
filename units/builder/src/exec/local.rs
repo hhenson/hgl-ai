@@ -40,6 +40,8 @@ pub struct Local {
     /// Starts every child that can change the executor (BUILD-19).
     launcher: Launcher,
     waits: crate::waits::Live,
+    /// The builder's host, as an operator names it.
+    host: Option<String>,
     /// Apple's compiler, once it is found.
     apple: std::sync::Mutex<Option<crate::cache::apple::Tools>>,
     /// A recorded lane's generation of replaceable roots: `jobs.<n>` and `clone.<n>`.
@@ -89,6 +91,7 @@ impl Local {
             toolchain_host: None,
             probe_observer: None,
             waits: Default::default(),
+            host: None,
             apple: Default::default(),
         }
     }
@@ -109,6 +112,12 @@ impl Local {
     /// The waits that a recorded lane follows.
     pub(crate) fn with_waits(mut self, waits: crate::waits::Live) -> Self {
         self.waits = waits;
+        self
+    }
+
+    /// The host that the errors of a recorded lane name.
+    pub fn on_host(mut self, host: &str) -> Self {
+        self.host = Some(host.to_owned());
         self
     }
 
@@ -150,7 +159,9 @@ impl Local {
     pub fn recorded_with(mut self, method: Method) -> std::io::Result<Self> {
         let n = read_generation(&self.root)?;
         let waits = self.waits.clone();
-        self.launcher = Launcher::recorded(self.root.join("records"), method).with_waits(waits);
+        self.launcher = Launcher::recorded(self.root.join("records"), method)
+            .with_waits(waits)
+            .on_host(self.host.clone());
         self.generation = Some(AtomicU64::new(n));
         self.hold_generation(n)?;
         Ok(self)
@@ -1628,6 +1639,16 @@ impl Executor for Local {
         self.capture_git(&cmd).map(Out::from).map_err(fail)
     }
 
+    fn git_until(&self, cwd: &str, args: &[&str], cancel: &Cancel) -> Result<Out, HostError> {
+        let dir = Path::new(cwd);
+        let limit = self.waits.get().fetch_main;
+        self.launcher
+            .start("fetch", &[dir], &[])
+            .and_then(|l| l.capture_within(&self.git_command(dir, args), limit, cancel))
+            .map(Out::from)
+            .map_err(|e| HostError::Failed(e.to_string()))
+    }
+
     fn index_tree(&self, src: &str, repo: &str) -> Result<Out, HostError> {
         self.proof_tree(Path::new(src), repo, super::INDEX_TREE)
             .map(Out::from)
@@ -2028,6 +2049,18 @@ cargo fetch --offline --locked --target "$host""#;
 
     fn unsettled(&self) -> bool {
         self.launcher.unsettled()
+    }
+
+    fn keeps(&self, nonce: &str) -> Result<bool, HostError> {
+        self.launcher
+            .keeps(nonce)
+            .map_err(|e| HostError::Failed(e.to_string()))
+    }
+
+    fn set_aside(&self, nonce: &str) -> Result<(), HostError> {
+        self.launcher
+            .set_aside(nonce)
+            .map_err(|e| HostError::Failed(e.to_string()))
     }
 
     fn cleanup(&self, ws: &Workspace) -> Result<(), HostError> {

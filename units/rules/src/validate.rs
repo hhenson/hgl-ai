@@ -322,6 +322,41 @@ fn changed_rows(doc: &Value, old: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The words on `repos` and `triage.repos` that the schema cannot hold (hgl-ai#4579). As
+/// with [`changed_rows`], a stored document that breaks one blocks no other change: a
+/// list is checked when it changes, and a pair when either of its lists does.
+fn repositories(doc: &Value, old: &Value) -> Result<()> {
+    let repos = &doc["repos"];
+    let moved = *repos != old["repos"];
+    let triage = &doc["triage"]["repos"];
+    let triage_moved = *triage != old["triage"]["repos"];
+    for (list, names, changed) in [
+        ("repos", repos, moved),
+        ("triage.repos", triage, triage_moved),
+    ] {
+        let mut seen = BTreeSet::new();
+        for name in rows(names).map(text).filter(|_| changed) {
+            ensure!(seen.insert(name), "{list} names {name} twice");
+        }
+    }
+    let queue = &doc["queue_priority"];
+    // Without `repos` no order is configured, and any name may have priority.
+    let queue_checked = repos.is_array() && (moved || *queue != old["queue_priority"]);
+    for (list, names, checked) in [
+        ("queue_priority", queue, queue_checked),
+        ("triage.repos", triage, moved || triage_moved),
+    ] {
+        for name in rows(names).filter(|_| checked) {
+            ensure!(
+                rows(repos).any(|repo| repo == name),
+                "{list} names {}, which is not in repos",
+                text(name)
+            );
+        }
+    }
+    Ok(())
+}
+
 /// What every document must hold, a stored or restored one too.
 pub fn typed(doc: &Value) -> Result<()> {
     ensure!(
@@ -498,6 +533,7 @@ pub async fn document(h: &dyn Hub, doc: &Value, old: &Value, event: &Value) -> R
     typed(doc)?;
     builder_hosts(doc, old)?;
     changed_rows(doc, old)?;
+    repositories(doc, old)?;
     deputy(doc, old)?;
     for (id, v) in map(&doc["screen_rules"]) {
         let rule: ScreenRule = serde_json::from_value(v.clone())?;

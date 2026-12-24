@@ -20,12 +20,13 @@ pub(crate) struct Limits {
 
 impl Limits {
     pub fn new(rules: &Rules, tuning: &Tuning) -> Self {
-        let wait = rules.stall_limits.not_run_wait.as_deref();
+        let stall = &rules.stall_limits;
+        let wait = stall.not_run_wait.as_deref();
         Self {
             wait: wait
                 .and_then(parse_duration)
                 .map_or(WAIT, |wait| wait.as_secs()),
-            tries: tuning.not_run_tries,
+            tries: stall.not_run_tries.unwrap_or(tuning.not_run_tries),
         }
     }
 
@@ -101,5 +102,20 @@ mod tests {
         assert_eq!(waits(limits(Some("soon"), 1)), [60]);
         let long = waits(limits(Some("9999999999999d"), 100));
         assert_eq!((long.len(), long[99]), (100, LONGEST as i64));
+    }
+
+    #[test]
+    fn the_tries_of_the_rules_go_before_the_host_files() {
+        let tuning = Tuning {
+            not_run_tries: 4,
+            ..Tuning::default()
+        };
+        let tries = |stall| {
+            let rules = serde_json::from_value(json!({"stall_limits":stall})).unwrap();
+            Limits::new(&rules, &tuning).tries
+        };
+        assert_eq!(tries(json!({"not_run_tries":5})), 5);
+        assert_eq!(tries(json!({"not_run_tries":0})), 0);
+        assert_eq!(tries(json!({})), 4);
     }
 }

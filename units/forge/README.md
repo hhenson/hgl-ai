@@ -592,9 +592,11 @@ look at what the answer names, and take a new key if it is another write. Only a
 that the forge named in its answer to the other key is passed over. Both are
 found again by that last line and the account, a new issue among those updated since its
 `first_attempt`. A change of a label or a dependency is found by the state of the issue
-and, if somebody changed it back since, by the account's own row in the timeline, which is
-read whole (`page=0`). So a repeat does not undo what came later. A dependency's answer
-always has the state of now.
+and, if somebody changed it back since, by the account's own row in the timeline. So a
+repeat does not undo what came later. Only the rows from ten minutes before the write on are
+read, in one answer (`page=0&since=`), so an old and long timeline holds no write back.
+Where that answer is too large, as long after a lost write, the time is read in parts
+(`before=`). A dependency's answer always has the state of now.
 
 If the forge gave no answer, or one that can follow a write (a 5xx), the adaptor looks
 again every `retry_s`. Only after `settle_s` without a trace does it make the write

@@ -163,6 +163,22 @@ impl Completion {
             Some("retry refused: tracked inputs changed or could not be verified".into());
     }
 
+    /// The step's file is not the joined output that the ranges refer to. Name no log,
+    /// so that no reader takes other bytes for them.
+    fn log_lost(&mut self) {
+        self.summary.log = None;
+        self.summary.log_bytes = 0;
+        for t in self.parsed.tests.iter_mut().filter(|t| t.source.is_none()) {
+            (t.start, t.end) = (0, 0);
+        }
+        let found = self.parsed.errors.iter_mut();
+        for f in found.chain(&mut self.parsed.warnings) {
+            if f.source.is_none() {
+                (f.start, f.end) = (0, 0);
+            }
+        }
+    }
+
     /// Add `why` there is no result of a retry to this result of the first attempt.
     fn no_retry(&mut self, why: &str) {
         let reason = &mut self.summary.reason;
@@ -448,6 +464,8 @@ impl StepContext<'_> {
             // The row keeps the first failure. Whether to go on is a matter of
             // the latest repetition: one that is inconclusive ends the loop.
             let mut last = first.summary.status;
+            // Whether the step's file can hold a later repetition's output alone.
+            let mut rewritten = false;
             let mut repeat = || -> std::io::Result<()> {
                 let mut joined = tempfile::NamedTempFile::new_in(&self.opts.log_dir)?;
                 for n in 1..=self.opts.times {
@@ -463,11 +481,13 @@ impl StepContext<'_> {
                                 versions = self.inherited(step, &at, cancel)?;
                                 at.spec.log_budget =
                                     spec.log_budget.saturating_sub(first.summary.log_bytes);
+                                rewritten = true;
                                 let run = self.exec.run_step(&at.ws, &at.spec, &logs, cancel);
                                 (at, run)
                             }
                             // Nothing ran, so the log is not this repetition's.
                             Err(run) => {
+                                rewritten = true;
                                 std::fs::write(&logs, [])?;
                                 (Attempt::shared(self.ws, spec), *run)
                             }
@@ -552,11 +572,15 @@ impl StepContext<'_> {
                 Ok(())
             };
             // Only a pass needs the joined log. Any other outcome has its reason.
-            if let Err(e) = repeat()
-                && first.summary.status == StepStatus::Pass
-            {
-                first.summary.status = StepStatus::NotRun;
-                first.summary.reason = Some(format!("saving repeated test output: {e}"));
+            if let Err(e) = repeat() {
+                tracing::warn!(step = %step.name, %e, "repeated test output not saved");
+                if rewritten {
+                    first.log_lost();
+                }
+                if first.summary.status == StepStatus::Pass {
+                    first.summary.status = StepStatus::NotRun;
+                    first.summary.reason = Some(format!("saving repeated test output: {e}"));
+                }
             }
             return first;
         }

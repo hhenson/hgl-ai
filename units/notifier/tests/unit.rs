@@ -25,6 +25,8 @@ use tokio::{sync::mpsc, task::JoinHandle};
 mod inputs;
 use inputs::CONTRACTS;
 
+#[path = "support/instead.rs"]
+mod instead;
 #[path = "support/wakes.rs"]
 mod wakes;
 
@@ -456,6 +458,7 @@ async fn a_release_without_a_question_is_told_at_once() {
                 .into(),
             priority: Priority::Normal,
             link: "https://github.example/hgraph/releases/0.9.42".into(),
+            said: None,
         }
     );
     assert_eq!(sent.headline(), "hgraph 0.9.42 is out");

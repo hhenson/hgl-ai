@@ -179,6 +179,11 @@ impl Observation {
         Self::owner(hub, (repo, pr), keep).await
     }
 
+    /// The task proved to own this PR.
+    pub async fn task_of(hub: &dyn Hub, pull: (&str, u64)) -> Result<Option<Task>> {
+        Self::owner(hub, pull, |_| false).await
+    }
+
     async fn owner(
         hub: &dyn Hub,
         (repo, pr): (&str, u64),

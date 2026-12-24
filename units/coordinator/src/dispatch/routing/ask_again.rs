@@ -62,6 +62,12 @@ impl Order {
 impl Row {
     /// Whether this is a review request for the change as it is now.
     pub(super) fn reviews_now(&self, order: &Order) -> bool {
+        if let Some(landed) = &self.routing.landed {
+            let i = &order.intent;
+            return !self.work.ended
+                && i.action == "review"
+                && (i.pr, &i.head) == (landed.pr, &landed.head);
+        }
         let newest = self.review.newest_ready();
         order.intent.action == "review"
             && self.visits(order)
@@ -189,19 +195,26 @@ impl Dispatch {
         by: AskedBy,
     ) -> Result<Result<Order, String>> {
         let refused = |why: String| Ok(Err(why));
-        let Some(now) = row.review.visit() else {
-            return refused("the task has no open pull request with a known head".into());
-        };
-        if now.pr != pr || now.head != head {
-            return refused(format!(
-                "the change is pull request {} at {} now",
-                now.pr, now.head
-            ));
-        }
-        if let Some((_, ready)) = row.review.newest_ready()
-            && ready != head
-        {
-            return refused(format!("the newest Ready is at another head: {ready}"));
+        if let Some(landed) = &row.routing.landed {
+            // Its pull request is none of the task's, and has no Ready here.
+            if (landed.pr, landed.head.as_str()) != (pr, head) {
+                return refused(landed.what());
+            }
+        } else {
+            let Some(now) = row.review.visit() else {
+                return refused("the task has no open pull request with a known head".into());
+            };
+            if now.pr != pr || now.head != head {
+                return refused(format!(
+                    "the change is pull request {} at {} now",
+                    now.pr, now.head
+                ));
+            }
+            if let Some((_, ready)) = row.review.newest_ready()
+                && ready != head
+            {
+                return refused(format!("the newest Ready is at another head: {ready}"));
+            }
         }
         let order = row.routing.review.as_ref();
         let Some(order) = order.filter(|o| row.reviews_now(o)) else {

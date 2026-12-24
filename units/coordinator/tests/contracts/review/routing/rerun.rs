@@ -696,6 +696,58 @@ async fn a_silent_producer_is_asked_again_under_the_same_id() {
     assert!(told(&p).is_empty());
 }
 
+async fn allow(p: &Player, tries: usize) {
+    revise(p, "rules", "doc.rules.rules", |r| {
+        r["stall_limits"]["not_run_tries"] = json!(tries);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_try_that_the_rules_take_back_during_the_wait_is_not_sent() {
+    for work in WORKS {
+        let (mut p, unit, ctx, _a) = answered(&work, runs(&work, 1)).await;
+        allow(&p, 1).await;
+        let m = work.ends(&p, 0, |_| ()).await;
+        play(&ctx, &m).await;
+        allow(&p, 0).await;
+        after(&p, &ctx, 59, false).await;
+        assert!(told(&p).is_empty());
+        after(&p, &ctx, 1, true).await;
+        // The controller has it now, also if the rules allow more again.
+        allow(&p, 3).await;
+        play(&ctx, &m).await;
+        after(&p, &ctx, 86_400, false).await;
+        let said = told(&p);
+        assert_eq!((said.len(), work.asked(&p).len()), (1, 0));
+        assert_eq!(said[0].body["to"], "controller");
+        for part in ["no try is left", &work.id(0)] {
+            assert!(reason(&said[0]).contains(part), "{}", reason(&said[0]));
+        }
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_is_out_is_settled_after_the_rules_allow_no_try() {
+    for work in WORKS {
+        let (mut p, unit, ctx) = coding().await;
+        allow(&p, 1).await;
+        play(&ctx, &work.ends(&p, 0, |_| ()).await).await;
+        unanswered(&work, &p, &ctx, 60).await;
+        allow(&p, 0).await;
+        p.fixtures = p.fixtures.reply(work.contract(), runs(&work, 1));
+        let _a = p.answer_requests(&unit).await;
+        after(&p, &ctx, 300, true).await;
+        let ids: BTreeSet<_> = work.asked(&p).into_iter().map(|m| m.env.id).collect();
+        assert_eq!(ids, BTreeSet::from([format!("again-{}", work.id(0))]));
+        // It has the answer, so nothing is listed any more.
+        let doc = ctx.hub.doc_get("doc.coordinator.reruns").await.unwrap();
+        assert_eq!(doc.unwrap().value["asks"], json!([]));
+        assert!(told(&p).is_empty());
+    }
+}
+
 #[tokio::test]
 async fn a_cut_at_each_write_starts_one_new_run() {
     let work = Work { test: true };

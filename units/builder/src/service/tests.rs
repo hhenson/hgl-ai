@@ -1107,6 +1107,94 @@ async fn log_access_is_limited_to_summary_steps_and_artifacts() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_log_that_is_not_there_is_refused_with_the_names_of_those_that_are() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = log_fixture(root.path(), h.as_ref(), b"abcdef").await;
+    // `pack` is a step without a log.
+    for step in ["compile", "pack"] {
+        let why = log_read(&worker, h.as_ref(), step, None).await.unwrap_err();
+        assert_eq!(
+            why.to_string(),
+            format!("no log {step:?}: the steps with a log are check")
+        );
+    }
+}
+
+/// hgl-ai#4334
+#[tokio::test(start_paused = true)]
+async fn a_worker_reads_the_logs_of_its_own_task_alone() {
+    const RELEASE: &str = "20261218-163500-4c2a22";
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = log_fixture(root.path(), h.as_ref(), b"abcdef").await;
+    // FIRST is of task 40, and the others have its work as their answer.
+    let mut first = get(h.as_ref(), FIRST).await.unwrap();
+    first.value["issue"] = 40.into();
+    h.doc_update(&first.name, first.value, first.revision)
+        .await
+        .unwrap();
+    for (id, purpose) in [(SECOND, "ready"), (THIRD, "artifact"), (RELEASE, "release")] {
+        let mut r = record(id, "pass");
+        r["purpose"] = purpose.into();
+        r["issue"] = 12.into();
+        r["reused"] = json!({"from":FIRST});
+        h.doc_create(&key(id), r).await.unwrap();
+    }
+    let ask = async |sender: &str, draft: Draft| {
+        let (env, body) = draft.stamp(sender, &*h.clock());
+        let m = json!({"env":env,"body":body}).to_string();
+        let m = Message::decode(m.as_bytes(), hgl_ai_kit::Place::new("REQ", 1)).unwrap();
+        let reply = worker.request(h.clone(), &m).await?;
+        let data = reply.value.unwrap()["data"].as_str().unwrap().to_owned();
+        Ok::<_, anyhow::Error>(STANDARD.decode(data)?)
+    };
+    let log = |id: &str| Draft::new("req.builder.log", json!({"id":id,"step":"check"}));
+    let task = |repo: &str, issue| Seat::Worker {
+        role: "impl".into(),
+        repo: repo.into(),
+        issue,
+    };
+    for (repo, issue, id, served) in [
+        ("demo", 40, FIRST, true),
+        ("demo", 12, SECOND, true),
+        ("demo", 12, FIRST, false),
+        ("demo", 40, SECOND, false),
+        ("other", 12, SECOND, false),
+        ("demo", 12, THIRD, false),
+        ("demo", 12, RELEASE, false),
+    ] {
+        let draft = log(id).from_parts(task(repo, issue), "implementor");
+        match ask("bridge.host-a", draft).await {
+            Ok(data) => assert!(served && data == b"abcdef", "{repo}#{issue} {id}"),
+            Err(why) => {
+                let why = why.to_string();
+                assert!(!served, "{why}");
+                assert!(why.contains(&format!("your task {repo}#{issue},")), "{why}");
+                assert!(why.contains("the ID of the task's own build"), "{why}");
+            }
+        }
+    }
+    let topic = Seat::Topic {
+        name: "design".into(),
+        repo: "demo".into(),
+        issue: 12,
+    };
+    for (sender, draft) in [
+        ("bridge.host-a", log(FIRST).from_parts(topic, "designer")),
+        ("bridge.host-a", log(FIRST).from_seat("desk", "controller")),
+        ("operator", log(FIRST)),
+    ] {
+        assert_eq!(ask(sender, draft).await.unwrap(), b"abcdef");
+    }
+    // The check is of the logs alone.
+    let artifact = json!({"id":FIRST,"step":"artifacts/check/report"});
+    let draft = Draft::new("req.builder.artifact", artifact);
+    let draft = draft.from_parts(task("demo", 12), "implementor");
+    assert_eq!(ask("bridge.host-a", draft).await.unwrap(), b"report");
+}
+
+#[tokio::test(start_paused = true)]
 async fn macos_remote_is_refused_before_connect_or_advertisement() {
     let dir = tempfile::tempdir().unwrap();
     let cfg=serde_json::from_value(json!({"host":"host-a","root":dir.path(),"tree":"unused","checks":"unused","toolchain":"example",
@@ -1446,8 +1534,14 @@ async fn a_whole_repositorys_ready_answers_a_gate_with_its_plan() {
         .lane
         .ready_input(&ask("repository", Value::Null), &main, &Value::Null);
     use sha2::{Digest, Sha256};
-    let old = json!(["ready.v2", input.unwrap()]).to_string();
-    assert_ne!(k, hex::encode(Sha256::digest(old)));
+    let input = input.unwrap();
+    // The second is from before a build had the pins of its commit (hgl-ai#4140).
+    for old in [
+        json!(["ready.v2", input]),
+        json!(["ready.v3", input, {"plan":1,"full":false}]),
+    ] {
+        assert_ne!(k, hex::encode(Sha256::digest(old.to_string())));
+    }
 
     std::fs::create_dir_all(root.path().join("artifacts").join(FIRST)).unwrap();
     let (_, h) = hub();
@@ -1474,21 +1568,20 @@ async fn a_ready_pass_from_before_the_base_policy_answers_no_gate() {
     let (head, main) = ("a".repeat(40), "b".repeat(40));
     let ready = json!({"repo":"demo","unit":"demo","head":head,"purpose":"ready"});
     use sha2::{Digest, Sha256};
-    let old = hex::encode(Sha256::digest(
-        w.lane
-            .ready_input(&ready, &main, &Value::Null)
-            .unwrap()
-            .to_string(),
-    ));
+    let input = w.lane.ready_input(&ready, &main, &Value::Null).unwrap();
+    let key_of = |input: Value| hex::encode(Sha256::digest(input.to_string()));
+    let old = key_of(input.clone());
+    // From before a build had the pins of its commit (hgl-ai#4140).
+    let old_pins = key_of(json!(["ready.v3", input]));
     let current = w.lane.ready_key(&ready, &main, &Value::Null).unwrap();
-    assert_ne!(old, current);
+    assert!(old != current && old_pins != current);
     let mut gate = record(SECOND, "running");
     gate["purpose"] = "gate".into();
     gate["base"] = main.clone().into();
     gate["asked"] = json!({"request":{"body":
         {"repo":"demo","unit":"demo","head":head,"base":main,"purpose":"gate"}}});
     std::fs::create_dir_all(root.path().join("artifacts").join(FIRST)).unwrap();
-    for (stored, answers) in [(old, false), (current, true)] {
+    for (stored, answers) in [(old, false), (old_pins, false), (current, true)] {
         let (_, h) = hub();
         let mut proof = record(FIRST, "pass");
         proof["ready_key"] = stored.into();
@@ -1530,7 +1623,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     let first = json!({"reread":"30s","kept_retry":"3600s","owner_retry":"30s","fetch_main":"600s","remote_grace":"10s",
         "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","rules_retry":"30s",
         "result_retry":"15s","reply_kept":"30s","look_retry":"30s","artifact_copy":"60s",
-        "artifact_retry":"5s"});
+        "artifact_retry":"5s","fault_known":"604800s"});
     assert_eq!(shown, json!({ "in_force": first }));
 
     // A wait that runs takes up the change, without a restart.
@@ -1547,7 +1640,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     let good = json!({"reread":"30s","kept_retry":"30s","owner_retry":"30s","fetch_main":"600s","remote_grace":"10s",
         "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","rules_retry":"30s",
         "result_retry":"15s","reply_kept":"30s","look_retry":"30s","artifact_copy":"60s",
-        "artifact_retry":"5s"});
+        "artifact_retry":"5s","fault_known":"604800s"});
     assert_eq!(shown, json!({ "in_force": good }));
     kept.await.unwrap();
 

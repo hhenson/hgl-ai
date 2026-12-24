@@ -793,16 +793,15 @@ impl Deployer<'_, '_> {
     }
 
     /// This order was rolled back as its build failed. The stages are those of the last
-    /// order that the journal took.
+    /// order that the journal took, which can have dropped its outcome to make room.
     fn fell_back(&self) -> bool {
-        let taken = &self.record.journal.results;
         let stage = |s: State| {
             self.record
                 .seconds
                 .contains_key(s.stage().unwrap_or_default())
         };
         !self.record.withdrawn
-            && taken.contains_key(self.flight.id())
+            && self.record.journal.taken(self.flight.id())
             && (stage(State::RollingBack) || stage(State::Restoring))
     }
 

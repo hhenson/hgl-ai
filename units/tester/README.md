@@ -70,6 +70,11 @@ sends `note.test` once, as `test-RUN` with the original ask in
 `about.ask`, also after reuse,
 `again`, `fresh` or a restart. A run that did not run sends no note.
 
+The result event of an `again` names the run that it retries in `retry_of`. If
+that run came from `fresh`, or retries one that did, `replaces` names the
+verdict that `fresh` put out of force. `note.test` has no `retry_of`, and has
+`replaces` only for `fresh` itself.
+
 The `fresh` override commits when the leader records both the replacement
 ID and its frozen submission. If the write acknowledgement is lost, the
 tester reserves the ID and retries reading the leader on the hub clock
@@ -206,7 +211,8 @@ readiness closes the permit pipe. Later cancellation signals cap.
 The tester records program exits separately from launch errors.
 
 A suite shares 64 MiB of log space across attempts. Lost output makes
-an otherwise passing attempt inconclusive. The same applies to JUnit
+an otherwise passing attempt inconclusive. If the joined output of a repeated
+step cannot be saved, its row names no log and its ranges into it are 0-0. The same applies to JUnit
 and Catch2 when a matching XML report is missing during collection,
 unreadable or truncated. A flaky pass requires complete evidence from
 both attempts and a fresh pass for each failed XML case. Matching uses
@@ -356,6 +362,18 @@ Steps that wait for memory stand in one line. A smaller one that fits passes a l
 that does not, until the larger one has waited `step_backfill_seconds` (default 120, read
 at the start). From then on none passes it. This is on purpose: otherwise small steps
 could keep the pool too full for the large one for ever.
+
+On Linux less than the pool may be free also when no step runs. A step that is alone in
+the pool therefore waits for no more than comes free (hgl-ai#4604):
+
+- What comes free is the whole pool, until a waiting step has seen the pool without steps
+  for 30 minutes. Then it is the most that was free in that time, where that is at least
+  half of the pool. More that is free later counts at once.
+- The step waits for its measured peak if that comes free, and else for seven eighths of
+  what does, but at least half of the pool. If it asked for more than is free, it gets
+  what is free, with the jobs for that, and no other step starts beside it.
+- If less than half of the pool was free in those 30 minutes, and never enough for the
+  step, it does not run, and its reason says so. The steps behind it go on.
 
 ## Running
 

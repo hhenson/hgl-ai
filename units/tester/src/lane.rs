@@ -141,10 +141,21 @@ pub fn shared(r: &Value) -> bool {
         ),
     }
 }
+/// What a run is about. Without the copy, the request that the record keeps says it.
+pub fn about(r: &Value) -> &Value {
+    match &r["about"] {
+        Value::Null => &r["asked"]["request"]["env"]["about"],
+        about => about,
+    }
+}
 /// The task a run is for, by the issue it names. A pull request's number is no
 /// issue. Shared work is for no task ([`shared`]).
 pub fn task(r: &Value) -> Option<Value> {
-    let issue = r["about"]["issue"].as_u64().filter(|_| !shared(r))?;
+    // An older tester took a run without the copy as one of no task: it made no
+    // claim for it, and the output is not with the task's.
+    let taken_without = r["taking"] == true && r["tester_owned"] != true;
+    let about = if taken_without { &r["about"] } else { about(r) };
+    let issue = about["issue"].as_u64().filter(|_| !shared(r))?;
     Some(json!({"repo":r["repo"],"issue":issue}))
 }
 
@@ -933,7 +944,18 @@ fn only_an_issue_on_task_work_names_a_task() {
         assert!(!shared(&json!({"kind":"custom","purpose":purpose})));
     }
     assert!(!shared(&json!({"kind":"release","purpose":"gate"})));
-    assert_eq!(of("rehearsal", "custom", both), None);
+    assert_eq!(of("rehearsal", "custom", both.clone()), None);
+    // Without the copy the kept request names it, under the same exclusions.
+    let mut r = json!({"repo":"demo","kind":"custom","purpose":"ready",
+        "asked":{"request":{"env":{"about":both}}}});
+    assert_eq!(task(&r), bound);
+    r["taking"] = true.into();
+    assert_eq!(task(&r), None);
+    r["tester_owned"] = true.into();
+    assert_eq!(task(&r), bound);
+    r["kind"] = "release".into();
+    r["purpose"] = "artifact".into();
+    assert_eq!(task(&r), None);
 }
 
 /// hgl-ai#4086: an old and a new tester on one host each check with their own.

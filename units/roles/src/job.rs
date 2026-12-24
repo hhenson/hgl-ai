@@ -50,6 +50,12 @@ pub struct Override {
 }
 
 #[derive(Deserialize)]
+pub struct TextRules {
+    pub revision: u64,
+    pub text: String,
+}
+
+#[derive(Deserialize)]
 pub struct Job {
     pub turn_id: String,
     pub binding: Binding,
@@ -74,6 +80,8 @@ pub struct Job {
     pub handoff: Option<Value>,
     pub notes_stream: Option<i128>,
     pub hold: Option<String>,
+    /// The controller's text rules. No other role is given them.
+    pub rules: Option<TextRules>,
     pub mode: Option<String>,
 }
 
@@ -127,7 +135,7 @@ impl Job {
     pub fn parse(v: &Value) -> Result<Self> {
         let mut j: Self = serde_json::from_value(v.clone()).context("invalid worker request")?;
         let reviewer = j.role == "reviewer";
-        let control = matches!(j.role.as_str(), "architect" | "designer");
+        let control = matches!(j.role.as_str(), "architect" | "designer" | "controller");
         let pins = j.role == "pin-updater";
         if control {
             j.take_topic(&v["topic"])?;
@@ -227,7 +235,11 @@ impl Job {
             );
         }
         if reviewer || control {
-            j.review = Some(crate::review::Review::parse(&j)?);
+            if j.escalated() {
+                crate::escalate::check(&j)?;
+            } else {
+                j.review = Some(crate::review::Review::parse(&j)?);
+            }
             ensure!(
                 j.resume().is_some() || j.thread.is_some(),
                 "new session needs the task thread"
@@ -342,6 +354,14 @@ impl Job {
     /// Whether a control seat runs the turn, in a topic of its own.
     pub fn control(&self) -> bool {
         self.seat["kind"] == "topic"
+    }
+    /// Whether the controller runs the turn, for one `note.escalate`. It has no checkout.
+    pub fn escalated(&self) -> bool {
+        self.role == "controller"
+    }
+    /// Whether the run may write the task's tree.
+    pub fn writes(&self) -> bool {
+        self.review.is_none() && !self.escalated()
     }
     /// Who answers for a verdict: a worker, or the control seat of a topic.
     pub fn reviewer(&self) -> Value {

@@ -1,10 +1,15 @@
 //! A request ends: with its roll, or in `closed` with the reason.
 use super::*;
+use hgl_ai_kit::{Ctx, Place, State, Unit};
 
 const LONG_AGO: &str = "20200101T000000Z";
 
 pub(super) async fn ask(f: &Fleet, body: Value) -> Reply {
-    let h = f.hub("deploy");
+    ask_by(f, "deploy", body).await
+}
+
+async fn ask_by(f: &Fleet, sender: &str, body: Value) -> Reply {
+    let h = f.hub(sender);
     let until = h.clock().now() + chrono::Duration::seconds(30);
     let request = Draft::new("req.deploy.roll", body).id("ask");
     let answer = h.request(request, until).await.unwrap();
@@ -143,16 +148,105 @@ async fn requests_that_end_together_leave_what_was_wanted_before_them() {
 
 // The unit wants OLD, and a request for MAIN has an order.
 async fn order_main(f: &Fleet) -> Plan {
+    order_main_by(f, "deploy").await
+}
+
+async fn order_main_by(f: &Fleet, sender: &str) -> Plan {
     f.pin(&["builder", "deploy"]).await;
     f.tick().await;
     change(f, SET, want_old).await;
     f.pin(&["deploy"]).await;
-    let reply = ask(f, json!({"unit":"builder","version":MAIN})).await;
+    let reply = ask_by(f, sender, json!({"unit":"builder","version":MAIN})).await;
     assert_eq!(reply.state, hgl_ai_kit::State::Accepted);
     let p = f.tick().await;
     assert_eq!(p.asks["ask"].instead_of.as_deref(), Some(OLD));
     assert_eq!(p.flight.as_ref().unwrap().op().build, BUILD);
     p
+}
+
+// What the hub would refuse, or gives again, straight to a service on the same set.
+async fn given(f: &Fleet, key: &Credential, sender: &str, id: &str) -> Reply {
+    let m = Message {
+        env: serde_json::from_value(json!({"id":id, "kind":"req.deploy.roll", "v":1,
+            "time":"20261218T031000Z", "sender":sender, "until":"20261218T031500Z"}))
+        .unwrap(),
+        body: json!({"unit":"builder","version":MAIN}),
+        place: Place::new("REQ", 1),
+    };
+    let ctx = Ctx {
+        unit: "deploy".into(),
+        hub: f.clients["deploy"].clone(),
+    };
+    let deploy = Deploy::new(f.opts(), key.keypair()).unwrap();
+    deploy.request(&ctx, &m).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_owner_unit_rolls_a_unit() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let p = order_main_by(&f, "owner").await;
+    assert_eq!(p.flight.as_ref().unwrap().request.as_deref(), Some("ask"));
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    let p = f.tick().await;
+    assert!(p.asks.is_empty() && p.closed.is_empty(), "{:?}", p.closed);
+    assert_eq!(p.wanted["builder"], MAIN);
+    assert_eq!(f.report().await["units"]["builder"]["build"], BUILD);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn console_and_slack_are_refused() {
+    let key = Credential::generate("signer").unwrap();
+    let (f, running) = signed_memory(&key).await;
+    f.seed().await;
+    f.pin(&["builder", "deploy"]).await;
+    f.tick().await;
+    for sender in ["console", "slack"] {
+        let reply = given(&f, &key, sender, sender).await;
+        assert_eq!(reply.state, State::Refused);
+        assert_eq!(reply.reason.as_deref(), Some("unknown sender"));
+    }
+    assert!(f.tick().await.asks.is_empty());
+    // The same request is good from the owner's unit.
+    assert_eq!(given(&f, &key, "owner", "tap").await.state, State::Accepted);
+    let (p, _) = Plan::load(f.hub("deploy")).await.unwrap();
+    assert!(p.asks.contains_key("tap"));
+    running.stop().await.unwrap();
+}
+
+/// An earlier service took it from the console or Slack. The set does not say from whom.
+#[tokio::test(start_paused = true)]
+async fn a_roll_under_way_for_the_console_or_slack_is_finished() {
+    for sender in ["console", "slack"] {
+        let key = Credential::generate("signer").unwrap();
+        let (f, running) = signed_memory(&key).await;
+        f.seed().await;
+        let order = order_main(&f).await.flight.unwrap().id().to_owned();
+        running.stop().await.unwrap();
+        let running = Deploy::new(f.opts(), key.keypair())
+            .unwrap()
+            .start(
+                f.clients["deploy"].clone(),
+                parse_stamp(BOOT).unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        // The hub gives it again, as its answer was lost. A new one is refused.
+        assert_eq!(given(&f, &key, sender, "ask").await.state, State::Accepted);
+        assert_eq!(given(&f, &key, sender, "new").await.state, State::Refused);
+        let p = f.tick().await;
+        assert_eq!(p.flight.as_ref().unwrap().id(), order);
+        assert_eq!(p.asks.len(), 1);
+        f.apply(&p, &Fake::new(false)).await.unwrap();
+        let p = f.tick().await;
+        assert!(p.asks.is_empty() && p.closed.is_empty(), "{:?}", p.closed);
+        assert!(p.flight.is_none());
+        assert_eq!(p.wanted["builder"], MAIN);
+        assert_eq!(f.report().await["units"]["builder"]["build"], BUILD);
+        running.stop().await.unwrap();
+    }
 }
 
 pub(super) fn refusing() -> Fake {

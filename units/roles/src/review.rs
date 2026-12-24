@@ -657,6 +657,10 @@ impl Scope {
             "the role states the request of a receipt"
         );
         if review.kind == Kind::Read {
+            ensure!(
+                receipt.findings.is_empty() && receipt.disputes.is_empty(),
+                "an agreement has no findings and no disputes. Send them with --kind blocked instead"
+            );
             // evt.roles.done has text alone. Its `about` names the request.
             let mut text = format!(
                 "[{}] (designer) The contract is right: {}#{} at {}, read against main {}.\n\n{}",
@@ -1013,6 +1017,19 @@ mod tests {
             bad[key] = value;
             assert!(check(&bad).is_err(), "{key}");
         }
+        // An agreement has no place for these, so they are not dropped in silence.
+        for (key, value, none) in [
+            ("findings", json!([{"rule":"PC-4"}]), json!([])),
+            ("findings", json!([{}]), json!([])),
+            ("disputes", json!({"PC-4":"upheld"}), json!({})),
+        ] {
+            let mut other = valid.clone();
+            other[key] = value;
+            let why = check(&other).unwrap_err().to_string();
+            assert!(why.contains("--kind blocked"), "{key}: {why}");
+            other[key] = none;
+            assert_eq!(check(&other).unwrap(), body, "{key}");
+        }
         assert!(scope.receipt(&j, review, "Done, it is all right.").is_err());
     }
 
@@ -1121,6 +1138,7 @@ mod tests {
             &job,
             job.review.as_ref().unwrap(),
             &scope(),
+            None,
             &Limits::default(),
         );
         assert!(prompt.contains(&link) && prompt.contains(&text));
@@ -1140,6 +1158,7 @@ mod tests {
                 &job,
                 job.review.as_ref().unwrap(),
                 scope,
+                None,
                 &Limits::default(),
             )
         };
@@ -1188,61 +1207,42 @@ mod tests {
     }
 
     #[test]
-    fn a_later_round_has_the_comments_since_the_note_of_the_round_before() {
+    fn a_later_round_has_the_comments_that_the_session_was_not_given() {
         let mut j = request();
-        let at =
-            |id: u64, at: &str| json!({"id":id,"author":"alex","body":format!("say {id}"),"at":at});
-        let mut edited = at(3, "2026-12-19T09:00:00Z");
-        edited["revision"] =
-            json!({"updated_at":"2026-12-19T12:00:00.500Z","fingerprint":"a".repeat(64)});
-        let mut undated = at(4, "");
-        undated.as_object_mut().unwrap().remove("at");
-        j["thread"]["text"]["comments"] = json!([
-            at(1, "2026-12-19T09:00:00Z"),
-            at(2, "2026-12-19T11:00:00Z"),
-            edited,
-            undated,
-            at(5, "2026-12-19T12:00:00Z"),
-        ]);
+        let say = |id: u64, text: &str| json!({"id":id,"author":"alex","body":text,"at":"2026-12-19T09:00:00Z"});
+        j["thread"]["text"]["comments"] = json!([say(1, "one"), say(3, "three")]);
+        let given = prompt::given(&j["thread"], None, &Limits::default());
+        // The second was made before the third, and state folded it later.
+        j["thread"]["text"]["comments"] =
+            json!([say(1, "one"), say(2, "two"), say(3, "three, edited")]);
         let session = Job::parse(&j).unwrap().session_name();
         j["binding"]["session"] = json!(session);
-        let note = |id: &str, kind: &str, time: &str| json!({"env":{"id":id,"kind":kind,"time":time},"body":{}});
-        // A retry's own note is not the round before, and neither is another kind.
-        let own = j["notes"][0]["note"]["env"]["id"].clone();
-        j["history"] = json!([
-            note("round-one", "note.review", "20261219T100000Z"),
-            note("round-two", "note.review", "20261219T120000Z"),
-            note("other", "note.said", "20261219T130000Z"),
-            note(own.as_str().unwrap(), "note.review", "20261219T130000Z"),
-        ]);
         j["notes"][0]["note"]["body"]["review"] = json!({"round":3,"earlier":"d".repeat(40)});
-        let said = |j: &Value| {
+        let said = |j: &Value, given: Option<&crate::work::Given>| {
             let job = Job::parse(j).unwrap();
             let prompt = prompt::review(
                 &job,
                 job.review.as_ref().unwrap(),
                 &scope(),
+                given,
                 &Limits::default(),
             );
-            let ids = (1..=5).filter(|n| prompt.contains(&format!("say {n}\"")));
-            (ids.collect::<Vec<_>>(), prompt)
+            let said = ["\"one\"", "\"two\"", "\"three, edited\""];
+            let ids = (1..=3).filter(|n| prompt.contains(said[n - 1]));
+            (ids.collect::<Vec<usize>>(), prompt)
         };
-        let (ids, prompt) = said(&j);
-        assert_eq!(ids, [3, 4, 5]);
-        assert!(!prompt.contains("Task thread") && !prompt.contains("Earlier note"));
-        let mut quiet = j.clone();
-        quiet["thread"]["text"]
-            .as_object_mut()
-            .unwrap()
-            .remove("comments");
-        assert!(said(&quiet).1.contains("No comment on the task"));
-        // Without that note every comment may be new, and a new session reads the thread.
-        let mut lost = j.clone();
-        lost.as_object_mut().unwrap().remove("history");
-        assert_eq!(said(&lost).0, [1, 2, 3, 4, 5]);
+        let (ids, prompt) = said(&j, Some(&given));
+        assert_eq!(ids, [2, 3]);
+        assert!(prompt.contains("three, edited") && prompt.contains("since your last round"));
+        assert!(!prompt.contains("Task thread"));
+        let all = prompt::given(&j["thread"], Some(&given), &Limits::default());
+        let quiet = said(&j, Some(&all)).1;
+        assert!(quiet.contains("No comment on the task is new"), "{quiet}");
+        // Where nothing is known every comment may be new, and a new session reads the thread.
+        assert_eq!(said(&j, None).0, [1, 2, 3]);
         j["binding"].as_object_mut().unwrap().remove("session");
-        let (ids, prompt) = said(&j);
-        assert_eq!(ids, [1, 2, 3, 4, 5]);
+        let (ids, prompt) = said(&j, None);
+        assert_eq!(ids, [1, 2, 3]);
         assert!(prompt.contains("Task thread") && !prompt.contains("since your last round"));
     }
 

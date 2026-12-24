@@ -42,13 +42,13 @@ const DEFAULT: &str = "verdicts=['linux','mac']\n";
 
 /// A main with three units, the kit, the contracts and the plans of both, and a
 /// head that writes these files.
-async fn rig(files: &[&str]) -> Result<Rig> {
+pub(super) async fn rig(files: &[&str]) -> Result<Rig> {
     let files: Vec<_> = files.iter().map(|path| (*path, "2\n")).collect();
     rig_with(&[], &files).await
 }
 
 /// The same main with these files too, and a head that writes these.
-async fn rig_with(more: &[(&str, &str)], files: &[(&str, &str)]) -> Result<Rig> {
+pub(super) async fn rig_with(more: &[(&str, &str)], files: &[(&str, &str)]) -> Result<Rig> {
     let mut r = Rig::new().await?;
     let ws = r.primary.clone();
     let mut base = unit_commit(&ws, &[], "", &[("a", "1\n")]).await?;

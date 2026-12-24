@@ -218,7 +218,11 @@ struct Row {
     // The open questions to the owner that the last decision on them names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     questions: Vec<crate::question::Question>,
-    // Whether one is open now, so that nothing new goes out. Set for each route,
+    // The first answer to each request for the review of a landed change, by the
+    // request's ID (#4638). It outlives the lifetime that it was given in.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    landed_answers: BTreeMap<String, routing::Said>,
+    // Whether a question is open now, so that nothing new goes out. Set for each route,
     // and never saved.
     #[serde(skip)]
     held: bool,
@@ -306,6 +310,7 @@ impl Row {
             unbuilt: None,
             followed: false,
             questions: Vec::new(),
+            landed_answers: BTreeMap::new(),
             held: false,
             forge_conflicts: false,
         }
@@ -405,7 +410,12 @@ impl Row {
 
     /// Whether an earlier lifetime of the task ended before this one.
     fn reopened(&self) -> bool {
-        self.closing.started > 0
+        self.life().is_some()
+    }
+
+    /// The EVT place of the opening that began this lifetime. None in the first.
+    fn life(&self) -> Option<u64> {
+        Some(self.closing.started).filter(|at| *at > 0)
     }
 
     fn key(task: &Task) -> String {
@@ -665,7 +675,7 @@ async fn reconcile(
     if let Some(doc) = closing::worker_doc(hub, step.worker).await? {
         // Look for our write first, even if another step has since bound
         // the worker. Otherwise a consumed number can never arrive late.
-        let mut fenced = doc["cleared"] == true && !step.again;
+        let mut fenced = doc["cleared"] == true && step.life.is_none();
         for entry in doc["bindings"].as_array().into_iter().flatten() {
             if entry["step"] == step.id {
                 let written = Binding::deserialize(entry).map_err(|e| {
@@ -676,6 +686,9 @@ async fn reconcile(
                 if entry["void"] == true {
                     return Ok(Evidence::Voided);
                 }
+                // Also one with no `life`, from a coordinator that sent none
+                // (#4450). It is in force: as void, its worker would get no
+                // end note, and each new pick would ask for its number again.
                 return Ok(Evidence::Written);
             }
             fenced |= entry["number"]
@@ -1261,7 +1274,9 @@ impl Dispatch {
         all.retain(|r| !r.work.ended);
         let reviews = all.iter().any(|r| r.routing.waits_for_room());
         let room = |r: &Row| r.wants_room && (task || r.parked == Some(For::Room));
-        let starts = all.iter().any(room);
+        // The review of a landed change is not among the reviews above.
+        let landed = |r: &Row| r.routing.landed.is_some() && r.routing.quota.is_some();
+        let starts = all.iter().any(|r| room(r) || landed(r));
         if reviews {
             self.route_reviews(hub, trigger, None, None, None).await?;
         }
@@ -1319,7 +1334,7 @@ impl Dispatch {
                 "decision id already used"
             );
         } else if let Ok(pick) = &step.choice {
-            let bind = step.request().again(journal.row.reopened());
+            let bind = step.request().of_life(journal.row.life());
             if step.asked.is_none()
                 && again::waits_for_host(hub, &journal.row.task, &pick.binding.host).await?
             {
@@ -1673,6 +1688,11 @@ impl Dispatch {
             .await?
             .starts(&row.task.repo, row.review.labels())
         {
+            row.wants_room = true;
+            return Ok(None);
+        }
+        if row.routing.landed.is_some() {
+            // The receipt of the landed change's review offers the room.
             row.wants_room = true;
             return Ok(None);
         }
@@ -2156,6 +2176,7 @@ impl Dispatch {
         let bound = seat.is_some();
         let opened = matches!(fact, Fact::Reopened(_));
         let answered = matches!(fact, Fact::Done(..));
+        let receipt = matches!(fact, Fact::Receipt(..));
         let result = Box::pin(self.fold(hub, m, fact, task.clone(), staged)).await?;
         // Any event of the task can finish the reading of a new lifetime.
         let (ended, began) = self.ended_or_began(hub, &task, m.place.seq).await?;
@@ -2185,8 +2206,13 @@ impl Dispatch {
             self.route_reviews(hub, m.place.seq, None, None, None)
                 .await?;
         }
+        // The review of a landed change held back the task's own author.
+        let freed = receipt && {
+            let row = Box::pin(Row::newest(hub, &task)).await?;
+            row.wants_room && !row.work.ended && row.routing.landed.is_none()
+        };
         // A label of the new lifetime can have come before it began.
-        if ended || opened || began || answered {
+        if ended || opened || began || answered || freed {
             Box::pin(self.fill_room(hub, m.place.seq, false)).await?;
         }
         Ok(result)
@@ -2721,6 +2747,9 @@ impl Unit for Dispatch {
     }
     async fn request(&self, ctx: &Ctx, req: &Message) -> Reply {
         self.tuning.refresh();
+        if req.env.kind == "req.coordinator.review" {
+            return Box::pin(self.take_review(ctx.hub.as_ref(), req)).await;
+        }
         Box::pin(self.take_again(ctx.hub.as_ref(), req)).await
     }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {

@@ -181,7 +181,7 @@ impl Worker {
                         };
                         let why = format!(
                             "waits until {host} starts builds again: it is drained, and \
-                             `hgl-ai builder resume` there ends that"
+                             `hgl-ai build override resume {host} --reason TEXT` ends that"
                         );
                         self.wait_for(h, &mut row, &mut place, (For::Resume, why), resumed)
                             .await?;

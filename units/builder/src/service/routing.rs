@@ -14,6 +14,8 @@ enum Target<'a> {
     Claim(&'a str),
     // Any builder that is not retired, also one that takes no work now.
     Later,
+    // The builder of this host alone, as if the operator had resumed it and it were up.
+    Resumed(&'a str),
 }
 
 // A request may have a perfectly good destination even when the
@@ -83,7 +85,8 @@ impl Worker {
         h: &dyn Hub,
         target: &Target<'_>,
     ) -> Result<(Vec<BuilderRecord>, HashMap<String, String>)> {
-        let later = matches!(target, Target::Later);
+        let resumed = matches!(target, Target::Resumed(_));
+        let later = resumed || matches!(target, Target::Later);
         let lane = &self.lane;
         let local = Peer {
             platform: lane.exec.platform(),
@@ -98,16 +101,21 @@ impl Worker {
         let mut builders = Vec::new();
         let mut why = HashMap::new();
         for (host, peer) in lane.cfg.peers.iter().chain([(&lane.cfg.host, &local)]) {
+            if matches!(target, Target::Resumed(only) if only != host) {
+                continue;
+            }
             let here = *host == lane.cfg.host;
             if here && !later && (!lane.available() || self.shutdown.is_cancelled()) {
                 continue;
             }
             let state = control(h, host).await?;
-            if state == "retired" || !later && !matches!(state.as_str(), "active" | "draining") {
+            if state == "retired" && !resumed
+                || !later && !matches!(state.as_str(), "active" | "draining")
+            {
                 continue;
             }
-            let mut alive = here;
-            if !here {
+            let mut alive = here || resumed;
+            if !alive {
                 let seen = alive::seen(h, host, now).await?;
                 alive = seen.runs;
                 why.insert(host.clone(), seen.reason(host));
@@ -284,7 +292,7 @@ impl Worker {
             }
             rows.retain(|r| sdk::can_serve(recipe, &plan, r));
         }
-        if let (Target::Later, Some(row)) = (&target, rows.first()) {
+        if let (Target::Later | Target::Resumed(_), Some(row)) = (&target, rows.first()) {
             return Ok(Placement::Run(row.label.clone()));
         }
         let (mut rows, gone): (Vec<_>, Vec<_>) = rows.into_iter().partition(live);
@@ -562,12 +570,41 @@ impl Worker {
             (Placement::InvalidSteps(_, reason), Placement::InvalidSteps(..)) => {
                 not_run(h, r, &reason, Some("invalid-request"))
             }
-            (_, Placement::Unsupported) if m.env.host.is_none() => unsupported(h, r),
+            (_, Placement::Unsupported) if m.env.host.is_none() => {
+                self.end_unsupported(h, r).await?
+            }
             (_, Placement::Away(builder, reason)) if m.env.host.is_none() => {
                 away(h, r, &builder, &reason)
             }
             _ => bail!(NOT_ELIGIBLE),
         }
+        Ok(())
+    }
+
+    /// [`unsupported`]. The reason names each builder that would do but is retired, with
+    /// the way to have it back.
+    pub(super) async fn end_unsupported(&self, h: &dyn Hub, r: &mut Value) -> Result<()> {
+        let cfg = &self.lane.cfg;
+        let asked = &r["asked"];
+        let (body, sender) = (
+            asked_body(asked),
+            asked["request"]["env"]["sender"].as_str(),
+        );
+        let mut why = "no eligible builder".to_owned();
+        for host in cfg.peers.keys().chain([&cfg.host]) {
+            if control(h, host).await? != "retired" {
+                continue;
+            }
+            let (target, without) = (Target::Resumed(host), r["without"].as_str());
+            let plan = self.select_plan(h, body, sender, target, without, None);
+            if matches!(plan.await?, Placement::Run(_)) {
+                why.push_str(&format!(
+                    "; {host} is retired: `hgl-ai build override resume {host} --reason TEXT`"
+                ));
+            }
+        }
+        unsupported(h, r);
+        r["reason"] = crate::redact::single_line(&why, 240).into();
         Ok(())
     }
 

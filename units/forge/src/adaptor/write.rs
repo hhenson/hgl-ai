@@ -94,7 +94,7 @@ struct Record {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Sent {
     at: Time,
-    /// The last record of the issue's timeline before it.
+    /// The last record of the issue's timeline before it, or 0 where none was recent.
     after: u64,
     /// The label that it renames.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -386,6 +386,7 @@ async fn attempt(
         repo,
         asked,
         writer: 0,
+        begun: hub.clock().now(),
         hub,
     };
     if let Some(settled) = &saved.record.settled {

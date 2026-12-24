@@ -56,17 +56,15 @@ impl Draft {
         r["phase"] = json!("ended");
         r["outcome"] = result["outcome"].clone();
         if let Some(run) = run {
-            r["start_head"] = json!(start);
-            r["can_write"] = json!(j.review.is_none());
+            if !j.escalated() {
+                r["start_head"] = json!(start);
+            }
+            r["can_write"] = json!(j.writes());
             r["family"] = json!(b.family);
             r["account"] = json!(b.account);
             r["runtime"] = json!(b.runtime);
             r["model"] = json!(b.model);
-            let mut audit = if j.review.is_some() {
-                vec![]
-            } else {
-                read_audit(dir)
-            };
+            let mut audit = if j.writes() { read_audit(dir) } else { vec![] };
             if let Some(capture) = &run.capture {
                 r["files_changed"] = json!(capture.files_changed);
                 if let Some(summary) = &capture.summary {

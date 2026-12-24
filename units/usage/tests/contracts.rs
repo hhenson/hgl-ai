@@ -103,6 +103,19 @@ fn doc_usage_account_examples_round_trip_and_match_schema() {
     assert!(bad_count > 0);
 }
 
+/// The unit judges what it writes by the schema that is built in.
+#[test]
+fn doc_usage_seat_examples_are_judged_as_marked() {
+    for (dir, fits) in [("ok", true), ("bad", false)] {
+        let mut count = 0;
+        for (name, val) in examples(&format!("usage/doc.usage.seat.v1.examples/{dir}/")) {
+            assert_eq!(schema::accepts("doc.usage.seat.v1", &val), fits, "{name}");
+            count += 1;
+        }
+        assert!(count > 0);
+    }
+}
+
 /// hgl-ai#2986: what `hgl-ai usage override` sends for each way matches the contract that
 /// names it, with the reason, the thread and the id as typed.
 #[tokio::test]
