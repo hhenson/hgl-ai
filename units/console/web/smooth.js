@@ -28,13 +28,14 @@ const listOf = (at) => (at.matches(ROW) ? at.parentElement : at);
 
 /**
  * The rows and lists that must not move now: under `pointer`, where he writes, and what he has
- * selected. `null`: none. An answer that is on its way holds nothing, or its card would stay.
+ * selected. `null`: none. What is on its way, or was just taken (`data-free`), holds nothing, or
+ * its card would stay.
  */
 export function holding(main, pointer) {
   const under = pointer && document.elementFromPoint(pointer.x, pointer.y);
   const writes = document.activeElement?.matches("textarea") ? document.activeElement : null;
   const at = [under?.closest(ROW) ?? under?.closest(`:has(> ${ROW})`), writes?.closest(ROW)]
-    .filter((e) => e && main.contains(e) && !e.querySelector("[data-send]:disabled"));
+    .filter((e) => e && main.contains(e) && !e.querySelector("[data-send]:disabled, [data-way]:disabled, [data-free]"));
   const said = getSelection();
   const range = said.rangeCount && !said.isCollapsed ? said.getRangeAt(0) : null;
   const selects = range?.intersectsNode(main) ? range : null;
@@ -90,7 +91,7 @@ function attributes(old, next) {
   for (const { name } of [...old.attributes]) if (!next.hasAttribute(name)) old.removeAttribute(name);
   for (const { name, value } of next.attributes) if (old.getAttribute(name) !== value) old.setAttribute(name, value);
   // What the reader has set is a property, which the attribute no longer changes.
-  if (old.matches("input[type=radio]")) old.checked = next.checked;
+  if (old.matches("input[type=radio], input[type=checkbox]")) old.checked = next.checked;
   else if (old.matches("input, textarea") && old.value !== next.value) old.value = next.value;
 }
 

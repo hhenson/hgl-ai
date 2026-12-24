@@ -34,9 +34,10 @@ const KINDS = { html: "text/html; charset=utf-8", css: "text/css; charset=utf-8"
 // As src/web.rs has it: the page must do with it.
 const POLICY = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
-/** The page's files from `web`, and `api/live` as `say` writes it. */
-async function serve(web, session) {
+/** The page's files from `web`, and `api/live` as `say` writes it. `past`: what `api/ways` gives. */
+async function serve(web, session, past) {
   const streams = new Set();
+  const [posted, answers] = [[], []];
   const server = createServer((request, response) => {
     const path = new URL(request.url, "http://page").pathname;
     if (path === "/api/live") {
@@ -62,6 +63,23 @@ async function serve(web, session) {
       response.end(JSON.stringify({ error: "It is not recorded yet" }));
       return;
     }
+    if (path === "/api/ways") {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ lines: past }));
+      return;
+    }
+    // Unit owner has made the change, unless the test has another answer for it.
+    if (path.startsWith("/api/ways/")) {
+      const parts = [];
+      request.on("data", (part) => parts.push(part));
+      request.on("end", () => {
+        posted.push({ id: decodeURIComponent(path.slice(10)), ...JSON.parse(Buffer.concat(parts)) });
+        const [status, body] = answers.shift() ?? [200, {}];
+        response.writeHead(status, { "Content-Type": "application/json" });
+        response.end(JSON.stringify(body));
+      });
+      return;
+    }
     const name = path === "/" ? "index.html" : path.slice(1);
     if (!/^[a-z]+\.(html|css|js)$/.test(name)) return response.writeHead(404).end();
     response.writeHead(200, { "Content-Type": KINDS[name.split(".")[1]], "Content-Security-Policy": POLICY });
@@ -69,6 +87,7 @@ async function serve(web, session) {
   });
   await new Promise((listening) => { server.listen(0, "127.0.0.1", listening); });
   return {
+    posted, answers,
     url: `http://127.0.0.1:${server.address().port}/`,
     reader: () => new Promise((there) => { server.once("reader", there); }),
     /** The updates, in one piece: they reach the page together. */
@@ -155,9 +174,9 @@ export function start(program) {
 }
 
 /** The page, open in a window of `chrome` of its own and connected. `media`: the reader's settings;
- *  `session`: what `api/session` says of who is signed in. */
-export async function open(chrome, web, { session = { sign_in: false }, ...settings } = {}) {
-  const site = await serve(web, session);
+ *  `session`: what `api/session` says of who is signed in; `past`: the versions of each line. */
+export async function open(chrome, web, { session = { sign_in: false }, past = {}, ...settings } = {}) {
+  const site = await serve(web, session, past);
   try {
     return await show(chrome, site, settings);
   } catch (e) {
@@ -196,6 +215,8 @@ async function show(chrome, site, { width = 1280, height = 900, media = [] }) {
   };
   return {
     run, errors, call,
+    posted: site.posted,
+    answers: site.answers,
     say: site.say,
     type: (text) => call("Input.insertText", { text }),
     pointer: (x, y) => call("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }),

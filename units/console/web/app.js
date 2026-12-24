@@ -25,7 +25,7 @@ function bar(used, pace, full) {
   return e;
 }
 
-const state = { docs: {}, status: null, offset: 0, heard: 0, lost: null, timeline: null, words: "" };
+const state = { docs: {}, status: null, offset: 0, heard: 0, lost: null, timeline: null, past: null, words: "" };
 const now = () => Date.now() + state.offset;
 const { list, some } = model;
 const timed = (ms, from) => model.clock(ms, from, state.status?.weekday_days ?? 6);
@@ -215,11 +215,13 @@ const pick = (q, value, ...says) => {
 };
 
 /** Its text is a property and not in the markup, so writing does not draw the page again. */
-function field(q, name, label) {
-  const box = h("textarea", { id: `${name}-${q.id}`, rows: "2", "data-draft": q.id, "data-field": name });
+function field(q, name, label, most = null) {
+  const box = h("textarea", { id: `${name}-${q.id}`, rows: "2", maxlength: most, "data-draft": q.id, "data-field": name });
   box.value = drafts[q.id]?.[name] ?? "";
   return h("label", { class: "field" }, label, box);
 }
+
+const LEFT = "You are no longer signed in. What you wrote is kept in this tab.";
 
 /** The end of an open question's card: the button, or how it is answered without one. */
 function answering(q) {
@@ -243,7 +245,7 @@ async function reply(id) {
   const { send: said, why } = model.reply(q, drafts[id]);
   const ended = (what) => { tries.set(id, what); draw(true); };
   if (why) return ended({ why });
-  const out = { why: "You are no longer signed in. What you wrote is kept in this tab." };
+  const out = { why: LEFT };
   if (!signedIn()) return ended(out);
   ended({ busy: true });
   try {
@@ -300,6 +302,163 @@ function questionsView() {
     h("section", { class: "cards" }, h("h2", null, "Answered and closed ", h("small", null, String(over.length))),
       over.length ? h("input", { id: "words", type: "search", placeholder: "Find by words", "aria-label": "Find by words", value: state.words }) : null,
       shown.length ? shown.map(questionCard) : h("p", { class: "empty card" }, over.length ? "None has these words." : "None yet.")),
+  ];
+}
+
+// ---- How you work
+
+const RULES = "doc.rules.rules";
+/** The draft of a line that is not there yet. A line's own draft is `way-` and its id. */
+const NEW = "new-way";
+const draftOf = (id) => (id ? `way-${id}` : NEW);
+
+/** The earlier versions are read again when the lines change. What was read stays until then. */
+async function readPast() {
+  const of = JSON.stringify(state.docs[RULES]?.ways ?? {});
+  const held = state.past;
+  if (held?.of === of && !(held.why && Date.now() > held.again)) return;
+  const wanted = { ...held, of, again: Infinity };
+  state.past = wanted;
+  try {
+    const answer = await fetch("api/ways");
+    const body = await answer.json();
+    if (!answer.ok) throw new Error(body.why);
+    Object.assign(wanted, { lines: body.lines, why: null });
+  } catch (e) {
+    Object.assign(wanted, { why: String(e.message ?? e), again: Date.now() + 5_000 });
+  }
+  draw();
+}
+
+/** Ask for one change of a line. `shown`: the line as it stood on the page; null for none. */
+async function changeWay(id, shown, line, key = draftOf(id)) {
+  const ended = (what) => { tries.set(key, what); draw(true); };
+  if (!signedIn()) return ended({ why: LEFT });
+  ended({ busy: true });
+  try {
+    const { error } = await send(`api/ways/${encodeURIComponent(id)}`, { shown, line });
+    // Unit owner has it and can still refuse it, so what was written stays.
+    if (error) return ended({ why: error });
+    drafted(key);
+    ended({ taken: true });
+  } catch (e) {
+    if (e.status === 401) ended({ why: LEFT });
+    else if (e.status) ended({ why: e.message });
+    else ended({ why: `The console did not reply, so it is not known whether your change was made (${e.message}). If the line stays as it was, try again.` });
+  }
+}
+
+/** Send what is written. What was changed meanwhile is shown first: `shown` is what stands now. */
+function sendWay(id, shown) {
+  const key = draftOf(id);
+  const draft = drafts[key];
+  const ended = (what) => { tries.set(key, what); draw(true); };
+  if (!id) {
+    // A try whose reply was lost can have made it.
+    if (!state.docs[RULES]?.ways?.[draft.id]) return written(draft.id, null);
+    drafted(key);
+    return ended({ taken: true });
+  }
+  if (JSON.stringify(shown) !== JSON.stringify(draft.shown)) {
+    drafted(key, { shown });
+    return ended({ why: "Nothing was sent: somebody changed this line meanwhile. It is shown above as it is now. Send again if your words are to replace it." });
+  }
+  return written(id, shown);
+
+  function written(to, was) {
+    const { line, why } = model.way(draft);
+    return why ? ended({ why }) : changeWay(to, was, line, key);
+  }
+}
+
+/** A tap on one of the page's buttons. What the card showed is what the change is made of. */
+function wayTap(button) {
+  const { way: what, line } = button.dataset;
+  const card = button.closest("[data-shown]");
+  const { id } = card.dataset;
+  const shown = JSON.parse(card.dataset.shown);
+  const key = draftOf(id);
+  if (tries.get(key)?.busy) return;
+  if (what === "send") return sendWay(id, shown);
+  if (what === "out") return changeWay(id, shown, null);
+  if (what === "back") return changeWay(id, shown, JSON.parse(line));
+  tries.delete(key);
+  if (what === "cancel") drafted(key);
+  else if (id) drafted(key, { text: shown.text, roles: shown.roles, shown });
+  // Its id is chosen once, so that a second try adds no second line.
+  else drafted(key, { text: "", roles: [], shown: null, id: `w-${[...crypto.getRandomValues(new Uint8Array(6))].map((b) => b.toString(16).padStart(2, "0")).join("")}` });
+  draw(true);
+  document.getElementById(`text-${key}`)?.focus();
+}
+
+const wayButton = (id, what, label, { busy, off = false, main = false, of = "", line = null } = {}) =>
+  h("button", { type: "button", class: main ? null : "plain", id: `${what}-${draftOf(id)}${line ? `-${of}` : ""}`, "data-way": what, "data-line": line && JSON.stringify(line), disabled: busy || off ? "" : null }, label);
+
+/** What is written of a line, and whom it is for. */
+function wayForm(id, busy) {
+  const key = draftOf(id);
+  const { roles } = drafts[key];
+  return [
+    field({ id: key }, "text", `The line, at most ${model.MOST_CHARS} characters`, model.MOST_CHARS),
+    h("fieldset", { class: "whom" }, h("legend", null, "It is for"), model.FOR.map((role) =>
+      h("label", { for: `${role}-${key}` }, h("input", { type: "checkbox", id: `${role}-${key}`, "data-draft": key, "data-role": role, checked: roles.includes(role) ? "" : null }), model.forWhom(role)))),
+    wayButton(id, "send", busy ? "Sending…" : "Send", { busy, main: true }), " ", wayButton(id, "cancel", "Leave it", { busy }),
+  ];
+}
+
+/** The end of a line's card: its buttons or its form, and what became of the last tap. */
+function wayEnd(id, ...buttons) {
+  const key = draftOf(id);
+  const { busy, why, taken } = tries.get(key) ?? {};
+  return h("div", { class: "answer" },
+    signedIn() ? (drafts[key] ? wayForm(id, busy) : buttons) : null,
+    why ? h("p", { class: "failed", role: "alert" }, "▲ ", why) : null,
+    taken ? h("p", { class: "taken", role: "status", "data-free": "" }, "✓ Taken. It holds from each role's next turn.") : null);
+}
+
+const wayFacts = ({ roles, thread, at }) => h("p", { class: "quiet" }, `For ${list(roles)}. `,
+  thread ? ["Said in ", thread.question ? h("a", { href: "#questions" }, prose(thread.title || thread.id)) : prose(thread.title || thread.id), thread.title ? h("small", null, ` ${thread.id}`) : "", at === null ? "" : `, ${clock(at)}`, "."]
+    : `The thread is not stated${at === null ? "" : `, said ${clock(at)}`}.`);
+
+/** The earlier versions of a line. Each can be put back with a tap, unless `off`. */
+const versions = (id, all, busy, off = false) => h("ol", { class: "versions" }, all.map((v, i) =>
+  h("li", null, h("b", null, prose(v.text)), wayFacts(v), v.from === null ? null : h("small", null, `Held from ${clock(v.from)}`),
+    signedIn() && !v.same ? h("div", { class: "answer" }, wayButton(id, "back", "Put it back", { busy, off, line: v.line, of: i })) : null)));
+
+const shownAs = (id, line) => ({ "data-id": id, "data-shown": JSON.stringify(line) });
+
+function wayCard({ id, line, text, earlier, ...facts }) {
+  const { busy } = tries.get(draftOf(id)) ?? {};
+  return h("li", { class: "card ask", "data-row": id, ...shownAs(id, line) },
+    h("h3", null, prose(text)), wayFacts(facts),
+    wayEnd(id, wayButton(id, "edit", "Correct it", { busy }), " ", wayButton(id, "out", "Take it out", { busy })),
+    earlier.length ? fold(`way ${id}`, some(earlier.length, "earlier version"), versions(id, earlier, busy)) : null);
+}
+
+function goneCard({ id, out, earlier }, full) {
+  const { busy } = tries.get(draftOf(id)) ?? {};
+  return h("li", { class: "card ask", "data-row": id, ...shownAs(id, null) },
+    h("p", null, h("small", null, out === null ? "Taken out" : `Taken out ${clock(out)}`)),
+    versions(id, earlier, busy, full), wayEnd(id));
+}
+
+function waysView() {
+  readPast();
+  const { status, past } = state;
+  const wrong = status.sources[RULES] || (status.refused.includes(RULES) && "they are not what their contract says");
+  if (wrong) return [h("section", { class: "cards" }, h("h2", null, "How you work"), h("p", { class: "empty card" }, `The lines cannot be shown: ${wrong}`))];
+  const { lines, gone, full } = model.ways(state.docs, past?.lines);
+  const cap = full ? `All ${model.MOST_WAYS} lines are in use. Take one out before you add another or put one back.` : `${lines.length} of at most ${model.MOST_WAYS} lines are in use.`;
+  return [
+    h("section", { class: "cards", "data-part": "lines" }, h("h2", null, "How you work ", h("small", null, String(lines.length))),
+      h("p", { class: "quiet" }, "Each line goes whole into every turn of the roles that it is for. A change is one tap. It holds from each role's next turn, and you can take it back here."),
+      signedIn() ? null : h("p", { class: "quiet" }, canSignIn() ? [h("a", { href: "signin" }, "Sign in"), " to change a line."] : "This page cannot take a change: no sign-in is set up."),
+      lines.length ? h("ul", { class: "ways" }, lines.map(wayCard)) : h("p", { class: "empty card" }, "There is no line yet.")),
+    h("section", { class: "cards", "data-part": "new", ...shownAs("", null) }, h("h2", null, "Add a line"), h("p", { class: full ? null : "quiet" }, full ? "▲ " : "", cap),
+      wayEnd("", wayButton("", "new", "Add a line", { off: full, main: true }))),
+    gone.length ? h("section", { class: "cards", "data-part": "gone" }, h("h2", null, "Taken out ", h("small", null, String(gone.length))),
+      h("ul", { class: "ways" }, gone.map((g) => goneCard(g, full)))) : null,
+    past?.why ? h("p", { class: "empty card" }, `The earlier versions cannot be read: ${past.why}`) : past?.lines ? null : h("p", { class: "quiet" }, "Reading the earlier versions…"),
   ];
 }
 
@@ -613,7 +772,7 @@ function accountsView() {
 }
 
 const VIEWS = {
-  "#questions": questionsView, "#active": activeView, "#queue": queueView, "#landed": landedView, "#health": healthView, "#accounts": accountsView,
+  "#questions": questionsView, "#active": activeView, "#queue": queueView, "#landed": landedView, "#health": healthView, "#accounts": accountsView, "#ways": waysView,
 };
 
 /** The view that the address names. */
@@ -651,7 +810,7 @@ function draw(own = false) {
   const above = document.getElementById("alerts");
   const warned = above.textContent === wrong.join("");
   const warn = () => { if (!warned) above.replaceChildren(...wrong.map((text) => h("p", null, text))); };
-  const page = ["#questions", "#landed", "#health", "#accounts"].includes(location.hash) ? location.hash : "#";
+  const page = ["#questions", "#landed", "#health", "#accounts", "#ways"].includes(location.hash) ? location.hash : "#";
   for (const link of document.querySelectorAll("nav a")) {
     if (link.getAttribute("href") === page) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
@@ -704,8 +863,11 @@ document.addEventListener("selectionchange", left);
 document.addEventListener("focusout", () => setTimeout(left));
 
 document.addEventListener("input", (e) => {
-  const { draft, field } = e.target.dataset;
-  if (draft) {
+  const { draft, field, role } = e.target.dataset;
+  if (role) {
+    const others = drafts[draft].roles.filter((r) => r !== role);
+    drafted(draft, { roles: e.target.checked ? [...others, role] : others });
+  } else if (draft) {
     drafted(draft, { [field]: e.target.value });
     if (field === "choice") { tries.delete(draft); draw(true); }
   }
@@ -716,6 +878,7 @@ document.addEventListener("input", (e) => {
 document.addEventListener("click", (e) => {
   const id = e.target.dataset?.send;
   if (id) reply(id);
+  else if (e.target.dataset?.way) wayTap(e.target);
 });
 onSession(() => draw(true));
 onSignOut(() => {

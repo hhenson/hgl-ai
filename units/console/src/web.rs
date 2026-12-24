@@ -1,6 +1,6 @@
 //! The page and its data, over plain HTTP on loopback. A TLS proxy gives it to the private
-//! network, as it does v2's console. No route here writes: the one that does is in `answer`,
-//! and those of the sign-in are in `signin`.
+//! network, as it does v2's console. No route here writes: those that do are in `answer`
+//! and `ways`, and those of the sign-in are in `signin`.
 
 use std::{convert::Infallible, net::SocketAddr, sync::Arc};
 
@@ -22,6 +22,7 @@ use crate::{
     redact::single_line,
     settings::Live,
     signin::{self, Auth},
+    ways::{self, Past},
 };
 
 pub struct App {
@@ -31,6 +32,8 @@ pub struct App {
     pub hub: Arc<dyn Hub>,
     pub live: Arc<Live>,
     pub auth: Arc<Auth>,
+    /// The earlier versions of the ways of working.
+    pub past: Past,
 }
 
 /// v2's headers, for a page that loads its own files and nothing else.
@@ -145,6 +148,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/live", get(live))
         .route("/api/timeline/{key}", get(timeline))
         .route("/api/threads/{id}/answer", post(answer::answer))
+        .route("/api/ways", get(ways::past))
+        .route("/api/ways/{id}", post(ways::change))
         .route("/healthz", get(|| async { "ok\n" }))
         .merge(signin::routes())
         .fallback(|| async { (StatusCode::NOT_FOUND, "not found\n") })

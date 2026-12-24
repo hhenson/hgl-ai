@@ -619,3 +619,37 @@ test("the hub's store has the level that its machine states, and stays, as old, 
   const [silent] = model.machines({ "doc.bridge.load.a": { host: "a", at: OLD, every_s: 30, now: { cpu_pct: 9 }, hub_store: of("fail") } }, NOW);
   assert.deepEqual([silent.silent, silent.cpu, silent.store.share, silent.store.mark, silent.store.old], [true, null, 21, "bad", OLD]);
 });
+
+test("each way of working has whom it is for, its thread and its earlier versions", () => {
+  const line = (text, more = {}) => ({ text, roles: ["all"], ...more });
+  const [first, second] = [line("Short."), line("Short: the decision first.", { roles: ["deputy", "architect"], thread: "c-39830001", at: "20261223T100000Z" })];
+  const all = {
+    "doc.rules.rules": { ways: { short: second, plain: line("Plain words.") } },
+    "doc.owner.thread.c-39830001": { id: "c-39830001", kind: "conversation", title: "How to write" },
+  };
+  const past = {
+    short: [{ at: "20261221T100000Z", line: first }, { at: "20261223T100100Z", line: second }],
+    old: [{ at: "20261220T100000Z", line: line("No tables.") }, { at: "20261222T100000Z", line: null }],
+  };
+  const { lines, gone, full } = model.ways(all, past);
+  assert.deepEqual(lines.map((l) => [l.id, l.roles, l.thread?.title, l.earlier.map((v) => [v.text, v.from])]), [
+    ["short", ["deputy", "architect"], "How to write", [["Short.", Date.UTC(2026, 11, 21, 10)]]],
+    ["plain", ["every role that writes to you"], undefined, []],
+  ]);
+  assert.deepEqual(gone.map((g) => [g.id, g.out, g.earlier.map((v) => v.text)]), [["old", Date.UTC(2026, 11, 22, 10), ["No tables."]]]);
+  assert.equal(full, false);
+  // The archive can be one change behind the rules.
+  const behind = model.ways({ "doc.rules.rules": { ways: {} } }, { short: past.short });
+  assert.deepEqual(behind.gone.map((g) => [g.out, g.earlier.map((v) => v.text)]), [[null, ["Short: the decision first.", "Short."]]]);
+  const most = Object.fromEntries(Array.from({ length: model.MOST_WAYS }, (_, i) => [`w${i}`, first]));
+  assert.equal(model.ways({ "doc.rules.rules": { ways: most } }).full, true);
+  assert.deepEqual(model.ways({}), { lines: [], gone: [], full: false });
+});
+
+test("a line is one line, for somebody, and keeps the thread where it began", () => {
+  const shown = { text: "Short.", roles: ["architect", "deputy"], thread: "c-39830001", at: "20261223T100000Z" };
+  assert.deepEqual(model.way({ text: " Short,\n and  plain. ", roles: ["deputy"], shown }).line, { text: "Short, and plain.", roles: ["deputy"], thread: "c-39830001" });
+  assert.deepEqual(model.way({ text: "New.", roles: ["deputy", "all"] }).line, { text: "New.", roles: ["all"] });
+  const none = [undefined, { text: " ", roles: ["all"] }, { text: "x", roles: [] }, { text: "x".repeat(201), roles: ["all"] }, { text: "Short.", roles: ["deputy", "architect"], shown }];
+  assert.deepEqual(none.map((d) => model.way(d).why), ["Write the line first.", "Write the line first.", "Choose whom it is for.", "A line has at most 200 characters. This one has 201.", "Nothing is changed yet."]);
+});

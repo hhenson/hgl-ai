@@ -58,6 +58,9 @@ export const question = (id, minutes, issue) => ({
   },
 });
 
+/** The rules with these ways of working, by their ids. */
+export const ways = (lines) => ({ "doc.rules.rules": { ways: lines } });
+
 /** The messages, in their order. The last one alone gives task 60 a place. */
 export const burst = () => [
   update(task(1, "BUILDING", 0)),

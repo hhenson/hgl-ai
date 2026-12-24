@@ -457,6 +457,51 @@ export function found(rows, words) {
   });
 }
 
+// ---- How you work ---------------------------------------------------------------------
+
+/** Whom a line can be for, as `doc.rules.v2` lists them; tests/contracts.rs compares the two. */
+export const FOR = ["all", "deputy", "controller", "architect", "designer", "triage", "implementor", "reviewer", "debugger", "test-writer", "pin-updater", "screen"];
+/** The caps of the rules (units/rules/src/ways.rs), said here before a tap. */
+export const MOST_WAYS = 60;
+export const MOST_CHARS = 200;
+
+export const forWhom = (role) => (role === "all" ? "every role that writes to you" : role);
+const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+/** The roles in one order. `all` has the others in it. */
+const whom = (roles) => (roles.includes("all") ? ["all"] : FOR.filter((r) => roles.includes(r)));
+
+/**
+ * The owner's ways of working, each with its earlier versions, the newest first; and the lines
+ * that were taken out, the last one first. `past` has the versions of each line by its id, the
+ * oldest first, as `api/ways` gives them. It can be one change behind the lines themselves.
+ */
+export function ways(docs, past = {}) {
+  const now = docs[RULES]?.ways ?? {};
+  const said = (line) => ({ line, text: line.text, roles: line.roles.map(forWhom), thread: thread(line.thread), at: time(line.at) });
+  const thread = (id) => (id ? { id, title: docs[ASKED + id]?.title ?? "", question: id.startsWith("q-") } : null);
+  const before = (id, line) => {
+    const all = (past[id] ?? []).toReversed();
+    return (line && equal(all[0]?.line, line) ? all.slice(1) : all).filter((v) => v.line).map((v) => ({ ...said(v.line), from: time(v.at), same: equal(v.line, line) }));
+  };
+  const lines = Object.entries(now).map(([id, line]) => ({ id, ...said(line), earlier: before(id, line) }));
+  const gone = Object.entries(past).filter(([id, all]) => !now[id] && all.some((v) => v.line))
+    .map(([id, all]) => ({ id, out: all.at(-1).line ? null : time(all.at(-1).at), earlier: before(id, null) }))
+    .sort((a, b) => (b.out ?? Infinity) - (a.out ?? Infinity) || text(a.id, b.id));
+  return { lines, gone, full: lines.length >= MOST_WAYS };
+}
+
+/** The line that `draft` makes of the one that was `shown`, or why it is none yet. */
+export function way({ text: own = "", roles = [], shown = null } = {}) {
+  const says = own.replace(/\s+/g, " ").trim();
+  const to = whom(roles);
+  if (!says) return { why: "Write the line first." };
+  if ([...says].length > MOST_CHARS) return { why: `A line has at most ${MOST_CHARS} characters. This one has ${[...says].length}.` };
+  if (!to.length) return { why: "Choose whom it is for." };
+  if (shown && says === shown.text && equal(to, whom(shown.roles))) return { why: "Nothing is changed yet." };
+  // It stays in the thread where it began. The console states when it is said.
+  return { line: { text: says, roles: to, ...(shown?.thread && { thread: shown.thread }) } };
+}
+
 // ---- For a person ---------------------------------------------------------------------
 
 /** The accounts whose sign-in ran out, as the coordinator states it, with what to do. */
