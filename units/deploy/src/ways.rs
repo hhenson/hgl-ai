@@ -51,15 +51,16 @@ impl Plan {
     }
 
     /// Name the way past what holds each unit. The round has named the one of its flight.
-    /// `fits`: the version of the unit can be installed on the platform.
-    pub(crate) fn name_ways(&mut self, fits: impl Fn(&Self, &str, &str, &str) -> bool) {
+    /// `fits`: the units whose version can be installed on their hosts, see `Proof::fitting`.
+    pub(crate) fn name_ways(&mut self, fits: &Set<String>) {
         let mut ways = Map::new();
         for unit in self.stalled.keys() {
             // An override that waits already is no reason to ask for another one.
             let mut asks = self.asks.values();
-            if !self.no_way.contains(unit)
+            if fits.contains(unit)
+                && !self.no_way.contains(unit)
                 && !asks.any(|r| r.unit == *unit && r.force.is_some())
-                && let Some(way) = self.way_past(unit, &fits)
+                && let Some(way) = self.way_past(unit)
             {
                 ways.insert(unit.clone(), way);
             }
@@ -70,17 +71,10 @@ impl Plan {
 
     // An override needs a passed artifact that nothing replaced, for each platform on which
     // a host runs the unit. Without one the way is the builder's.
-    fn way_past(
-        &self,
-        unit: &str,
-        fits: &impl Fn(&Self, &str, &str, &str) -> bool,
-    ) -> Option<String> {
+    fn way_past(&self, unit: &str) -> Option<String> {
         let version = self.wanted.get(unit)?;
         let (mut builds, mut named) = (Vec::new(), false);
         for platform in self.targets.get(unit)? {
-            if !fits(self, unit, version, platform) {
-                return None;
-            }
             let last = self.latest_attempt(unit, version, platform, None);
             let Some((id, a)) = last.filter(|(_, a)| a.passed) else {
                 if let Some(id) = self.marked(unit, version, platform) {

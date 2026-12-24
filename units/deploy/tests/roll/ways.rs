@@ -188,7 +188,8 @@ async fn a_unit_broken_by_a_lost_order_goes_on_once_it_is_repaired() {
     let p = f.tick().await;
     assert!(p.flight.is_none());
     assert_eq!(p.ended["demo"].id(), flight);
-    assert!(p.stalled["builder"].contains(&flight), "{:?}", p.stalled);
+    // The builder has the wanted version, though not healthy. The other unit waits.
+    assert!(p.stalled["deploy"].contains(&flight), "{:?}", p.stalled);
     // The agent looks, and it is not repaired.
     f.apply(&p, &local).await.unwrap();
     assert_eq!(builder(&f).await["state"], "broken");
