@@ -2292,10 +2292,14 @@ mod tests {
         assert_eq!(looked(12).await, Some(true));
         assert_eq!(looked(13).await, None, "another task's helper");
         // One citation without the other holds the report too, and proves nothing.
-        for cited in [json!(null), json!("ask-z")] {
-            let half = sent(&report(12), |m| m["env"]["about"]["ask"] = cited.clone());
+        for cited in [None, Some("ask-z")] {
+            let half = sent(&report(12), |m| {
+                let about = m["env"]["about"].as_object_mut().unwrap();
+                about.remove("ask");
+                about.extend(cited.map(|id| ("ask".to_owned(), json!(id))));
+            });
             let found = admit(&rig.bus, (OF, &value), None, &half).await;
-            assert!(matches!(found, Ok(None)), "{cited}");
+            assert!(matches!(found, Ok(None)), "{cited:?}");
         }
         // Once the ask is over, a report is a note as any other.
         let found = admit(&rig.bus, (OF, &desk()), None, &report(12)).await;
