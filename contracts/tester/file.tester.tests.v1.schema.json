@@ -19,7 +19,7 @@
     },
     "env": {"type": "object", "additionalProperties": {"type": "string"}},
     "release": {
-      "description": "v2 `Release`, the table `[release]`: a change to one of `paths`, or under one, is a release cut, and its gate and Ready builds run the night's steps too. Read only for the unit `repository` (hgl-ai#3548). The reader keeps v2's checks: neither list empty, no pattern in `paths`, each of `steps` a step of this file that runs at night, and one of them on each platform that has steps.",
+      "description": "v2 `Release`, the table `[release]`: a change to one of `paths`, or under one, is a release cut, and its gate and Ready builds run the night's steps too. So does a build whose comparison was not possible. The lander compares for itself, and a release cut lands only if each of `steps` that runs on the platform passed. Read only for the unit `repository` (hgl-ai#3548). The reader keeps v2's checks: neither list empty, no pattern in `paths`, each of `steps` a step of this file that runs at night, and one of them on each platform that has steps.",
       "type": "object",
       "properties": {
         "paths": {
