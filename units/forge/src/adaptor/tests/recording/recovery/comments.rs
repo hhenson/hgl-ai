@@ -114,6 +114,122 @@ async fn a_comment_edited_while_down_is_published_again_once() {
     }
 }
 
+/// The times of the forge are in whole seconds, so such an edit shows only in the text.
+#[tokio::test(start_paused = true)]
+async fn an_edit_in_the_second_of_the_creation_is_published_once() {
+    let (bus, _) = MemoryHub::scripted();
+    let mut told = vec![json!(["comment-created", 8, "one"])];
+    // The last one is as the comment was made, and is an edit all the same.
+    for text in ["one", "two", "three", "one"] {
+        if told.last().unwrap()[2] != text {
+            told.push(json!(["comment-edited", 8, text]));
+        }
+        let row = comment(8, text, EARLIER);
+        for _ in 0..2 {
+            let restarted = scripted(
+                &bus,
+                forge(std::slice::from_ref(&row))
+                    .ok("repos/Owner/alpha/issues/comments/8", &row.to_string()),
+            );
+            restarted.reconcile().await.unwrap();
+            assert_eq!(comments(&bus), told);
+            if told.len() > 1 {
+                // The webhook of that same edit adds nothing.
+                let hook = json!({"action":"edited","issue":issue(12),"comment":row});
+                delivery(&restarted, signed("issue_comment", hook))
+                    .await
+                    .unwrap();
+                assert_eq!(comments(&bus), told);
+            }
+        }
+    }
+}
+
+/// A start with this one comment on the issue.
+async fn start_with(bus: &MemoryHub, row: Value) {
+    scripted(bus, forge(&[row])).reconcile().await.unwrap();
+}
+
+/// The stored creation of the only comment.
+fn creation(bus: &MemoryHub) -> Message {
+    let mut found = events(bus).into_iter();
+    found.find(|m| m.body["kind"] == "comment-created").unwrap()
+}
+
+/// The receipt of the creation as it was before #4633: its place alone.
+async fn old_receipt(bus: &MemoryHub) {
+    let made = creation(bus);
+    let hub = bus.connect(ROLE);
+    let name = format!("doc.forge.seen.{}", made.env.id);
+    let doc = hub.doc_get(&name).await.unwrap().unwrap();
+    assert_eq!(doc.value["seq"], made.place.seq);
+    let place = json!(made.place.seq);
+    hub.doc_update(&name, place, doc.revision).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_comment_is_edited_only_if_its_whole_text_differs() {
+    // The first is cut by its length, the second by its escapes in the event.
+    for text in ["a".repeat(300_000), "\u{1}".repeat(200_000)] {
+        for old in [false, true] {
+            let (bus, _) = MemoryHub::scripted();
+            let mut row = comment(8, &text, EARLIER);
+            start_with(&bus, row.clone()).await;
+            if old {
+                old_receipt(&bus).await;
+            }
+            // A longer name leaves less room for the text in the event.
+            row["user"]["login"] = json!("person-with-more");
+            start_with(&bus, row).await;
+            assert_eq!(comments(&bus).len(), 1, "old {old}");
+            // The event does not show the last byte, so an old receipt cannot tell.
+            let mut other = text.clone();
+            other.pop();
+            other.push('b');
+            if old {
+                other.push('b');
+            }
+            for _ in 0..2 {
+                start_with(&bus, comment(8, &other, EARLIER)).await;
+                assert_eq!(comments(&bus).len(), 2, "old {old}");
+            }
+            assert_eq!(comments(&bus)[1][0], "comment-edited");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_edit_in_the_second_of_the_creation_is_found_after_the_event_is_gone() {
+    let (bus, _) = MemoryHub::scripted();
+    start_with(&bus, comment(8, "one", EARLIER)).await;
+    bus.remove(&creation(&bus).place);
+    start_with(&bus, comment(8, "one", EARLIER)).await;
+    assert_eq!(comments(&bus), Vec::<Value>::new());
+    for _ in 0..2 {
+        start_with(&bus, comment(8, "two", EARLIER)).await;
+        assert_eq!(comments(&bus), [json!(["comment-edited", 8, "two"])]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_creation_that_a_start_completes_keeps_the_digest_of_its_text() {
+    let (bus, _) = MemoryHub::scripted();
+    bus.cut("evt.forge.comment", 0);
+    let stopped = scripted(&bus, forge(&[comment(8, "one", EARLIER)]));
+    assert!(stopped.reconcile().await.is_err());
+    drop(stopped);
+    for _ in 0..2 {
+        start_with(&bus, comment(8, "two", EARLIER)).await;
+        assert_eq!(
+            comments(&bus),
+            [
+                json!(["comment-created", 8, "one"]),
+                json!(["comment-edited", 8, "two"]),
+            ]
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_comment_known_only_by_an_edit_gets_its_creation() {
     let (bus, _) = MemoryHub::scripted();

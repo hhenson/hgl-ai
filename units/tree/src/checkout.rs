@@ -23,6 +23,7 @@ fn clone_tree(_source: &Path, _target: &Path) -> std::io::Result<()> {
 }
 
 use crate::place::{Place, User, build_id, invalid, parse, real_dir, user_at};
+use crate::submodule::Fill;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -214,6 +215,9 @@ impl Trees {
         if exists && !reused {
             self.recover_partial(&p)?;
         }
+        if reused {
+            self.ready_submodules(&p)?;
+        }
         let mut result = json!({"key":key,"dir":dir,"reused":reused});
         if let Some(task) = &p.task {
             // A build or test run can be the first user on this host. Resolve
@@ -242,6 +246,7 @@ impl Trees {
                     self.check_worker_input(&p, &p.file(task)?)?;
                 }
                 let made = self.worker(&p, task, &ask, request, delivery)?;
+                self.fill_place(&p, Fill::Worker)?;
                 result["reused"] = made.reused.into();
                 if non_turn {
                     self.check_worker_input(&p, &made.file)?;
@@ -251,14 +256,43 @@ impl Trees {
                 }
                 made.file
             } else {
-                self.checkout(&p, task, &ask, reused)?
+                let file = self.checkout(&p, task, &ask, reused)?;
+                let gate = p.suffix == Some("gate");
+                self.fill_place(&p, if gate { Fill::Gate } else { Fill::Copy })?;
+                file
             };
             result["file"] = json!(file);
         } else {
             self.main_tree(&p, ask.at.as_deref(), reused)?;
+            self.fill_place(&p, Fill::Copy)?;
         }
         clean::write_fresh(dir, "user.json", &user)?;
         Ok(result)
+    }
+
+    /// After every checkout, before the user has the tree: a failure is tried again by the
+    /// next `make` or `copy`, which finds the tree recorded.
+    fn fill_place(&self, place: &Place, how: Fill) -> Result<()> {
+        let _guard = self.lock_clone(&place.repo)?;
+        self.verify_checkout(&place.dir, &place.repo)?;
+        self.fill_submodules(&place.dir.join("src"), how)
+    }
+
+    /// Before anything moves the checkout: its paths are still those of the stopped fill.
+    fn ready_submodules(&self, place: &Place) -> Result<()> {
+        let _guard = self.lock_clone(&place.repo)?;
+        if self.verify_checkout(&place.dir, &place.repo).is_err() {
+            // The checks that follow judge it.
+            return Ok(());
+        }
+        let src = place.dir.join("src");
+        self.drop_unfinished(&src)?;
+        if place.suffix != Some("gate")
+            && let Err(e) = self.note_submodules(&src)
+        {
+            tracing::warn!(key = %place.key, "reading the submodules: {e}");
+        }
+        Ok(())
     }
 
     fn check_worker_input(&self, place: &Place, file: &TaskFile) -> Result<()> {
@@ -290,6 +324,7 @@ impl Trees {
                     "unpushed HEAD in partial tree".into(),
                 ));
             }
+            self.keep_submodule_work(&src)?;
         }
         self.remove_dir(&place.dir)
     }
@@ -585,6 +620,9 @@ impl Trees {
                 self.git
                     .run(&dir.join("src"), ["reset", "--hard", "HEAD"])?;
                 self.git.run(&dir.join("src"), ["clean", "-ffdx"])?;
+                for next in [base, head] {
+                    self.vacate_submodules(&dir.join("src"), next, Fill::Gate)?;
+                }
             } else {
                 self.safe_to_move(dir, &f, &tips)?;
             }
@@ -668,6 +706,7 @@ impl Trees {
         let src = p.dir.join("src");
         if reused {
             self.clean_head(&p.dir, &p.repo)?;
+            self.vacate_submodules(&src, start, Fill::Copy)?;
             self.git.run(
                 &src,
                 ["checkout", "--no-overwrite-ignore", "--detach", start],

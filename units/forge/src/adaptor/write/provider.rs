@@ -9,7 +9,7 @@ use crate::{
     http::{self, Method, Request},
     not_found, resp,
 };
-use hgl_ai_kit::Time;
+use hgl_ai_kit::{Hub, Time};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -63,6 +63,7 @@ pub(super) struct Target<'a> {
     pub writer: u64,
     /// When this attempt began: before it sends anything.
     pub begun: Time,
+    pub hub: &'a dyn Hub,
 }
 
 fn unread(error: Error) -> Stop {
@@ -116,15 +117,58 @@ impl Target<'_> {
     }
 
     /// The marker is the last line: anyone can quote it, and only this account writes it.
-    fn marked(&self, row: &Value) -> bool {
+    fn marked(&self, row: &Value, marker: &str) -> bool {
         let last = row["body"]
             .as_str()
             .and_then(|b| b.trim_end().lines().next_back());
-        self.mine(row) && last.is_some_and(|l| l.trim_end() == self.asked.marker())
+        self.mine(row) && last.is_some_and(|l| l.trim_end() == marker)
     }
 
     fn with_marker(&self, body: &str) -> String {
         format!("{}\n\n{}\n", body.trim_end(), self.asked.marker())
+    }
+
+    /// The row that this key's write made, of rows whose number or ID is in `id`. An old
+    /// marker that another key can have had too proves nothing: such a row is refused,
+    /// unless the forge named it in its answer to the other key.
+    async fn own(
+        &self,
+        mut rows: Vec<Value>,
+        id: &str,
+    ) -> std::result::Result<Option<Value>, Stop> {
+        let marker = self.asked.marker();
+        if let Some(row) = rows.iter().find(|row| self.marked(row, &marker)) {
+            return Ok(Some(row.clone()));
+        }
+        let marker = self.asked.old_marker();
+        rows.retain(|row| self.marked(row, &marker));
+        let Some(clash) = self.asked.clash().filter(|_| !rows.is_empty()) else {
+            return Ok(rows.into_iter().next());
+        };
+        // The number of an issue is of one repository, which no document names.
+        if id == "id"
+            && let Some(made) = self.comment_of(&clash).await?
+        {
+            rows.retain(|row| row["id"] != made);
+        }
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        Err(Stop::Refused(format!(
+            "{} {} on the forge ends with the old marker of this key, which is also another \
+             key's, and nothing shows whose it is: if it is not this write, ask under a new key",
+            if id == "number" { "issue" } else { "comment" },
+            row[id]
+        )))
+    }
+
+    /// The comment that the forge said it made for the key with this document.
+    async fn comment_of(&self, document: &str) -> std::result::Result<Option<u64>, Stop> {
+        let doc = self.hub.doc_get(document).await;
+        let doc = doc.map_err(|_| Stop::Again(super::HUB.into()))?;
+        let record = doc.and_then(|doc| serde_json::from_value::<Record>(doc.value).ok());
+        let record = record.filter(|r| matches!(r.op.as_str(), "post_comment" | "close_issue"));
+        Ok(record.and_then(|record| record.sent?.made))
     }
 
     pub async fn look(&self, record: &Record, wrote: bool) -> std::result::Result<Look, Stop> {
@@ -137,7 +181,7 @@ impl Target<'_> {
                 first_attempt,
             } => {
                 let from = record.at.min(*first_attempt);
-                if let Some(row) = self.issue(from, sent).await? {
+                if let Some(row) = self.issue(from, record).await? {
                     let number = number_of(&row, "number");
                     let number =
                         number.ok_or_else(|| unread(resp("issues", "issue without a number")))?;
@@ -154,7 +198,7 @@ impl Target<'_> {
                 Ok(Look::Absent(Plan::new(Method::Post, path, Some(body))))
             }
             Op::Comment { number, body } => {
-                if let Some(row) = self.comment(*number, record.at, sent).await? {
+                if let Some(row) = self.comment(*number, record).await? {
                     let mut own = json!({"outcome":"posted"});
                     if let Some(at) = row["created_at"].as_str().and_then(timestamp) {
                         own["created_at"] = json!(at);
@@ -194,13 +238,9 @@ impl Target<'_> {
     }
 
     // v2's create_issue: found by its author and its last line.
-    async fn issue(
-        &self,
-        from: Time,
-        sent: Option<&Sent>,
-    ) -> std::result::Result<Option<Value>, Stop> {
+    async fn issue(&self, from: Time, record: &Record) -> std::result::Result<Option<Value>, Stop> {
         let issues = format!("{}/issues", self.api()?);
-        if let Some(made) = sent.and_then(|s| s.made) {
+        if let Some(made) = record.sent.as_ref().and_then(|s| s.made) {
             let path = format!("{issues}/{made}");
             let row = self.repo.get_opt("issue", &path, MAX_JSON).await;
             return Ok(row
@@ -208,10 +248,10 @@ impl Target<'_> {
                 .filter(|row| row["number"] == made && self.mine(row)));
         }
         let path = format!("{issues}?state=all&type=issues&since={}", since(from));
-        let rows = self.repo.list("issues", &path).await.map_err(unread)?;
-        let own = |row: &&Value| row["pull_request"].is_null() && self.marked(row);
-        let row = rows.iter().filter(own);
-        Ok(row.min_by_key(|row| row["number"].as_u64()).cloned())
+        let mut rows = self.repo.list("issues", &path).await.map_err(unread)?;
+        rows.retain(|row| row["pull_request"].is_null());
+        rows.sort_by_key(|row| row["number"].as_u64());
+        self.own(rows, "number").await
     }
 
     /// The labels that the new issue never got. One that it had and lost since has its
@@ -240,21 +280,20 @@ impl Target<'_> {
     async fn comment(
         &self,
         number: u64,
-        from: Time,
-        sent: Option<&Sent>,
+        record: &Record,
     ) -> std::result::Result<Option<Value>, Stop> {
         let issues = format!("{}/issues", self.api()?);
-        if let Some(made) = sent.and_then(|s| s.made) {
+        if let Some(made) = record.sent.as_ref().and_then(|s| s.made) {
             let path = format!("{issues}/comments/{made}");
             let row = self.repo.get_opt("issue comment", &path, MAX_JSON).await;
             let row = row.map_err(unread)?;
             return Ok(row.filter(|row| row["id"] == made && self.mine(row)));
         }
-        let path = format!("{issues}/{number}/comments?since={}", since(from));
+        let path = format!("{issues}/{number}/comments?since={}", since(record.at));
         // With no such issue the write itself is declined.
         let rows = self.repo.list_opt("issue comments", &path).await;
         let rows = rows.map_err(unread)?.unwrap_or_default();
-        Ok(rows.into_iter().find(|row| self.marked(row)))
+        self.own(rows, "id").await
     }
 
     fn new_comment(&self, number: u64, body: &str) -> std::result::Result<Plan, Stop> {
@@ -292,7 +331,7 @@ impl Target<'_> {
             if closed && sent.is_none() {
                 return there(false);
             }
-            if self.comment(number, record.at, sent).await?.is_some() {
+            if self.comment(number, record).await?.is_some() {
                 return Ok(Look::Commented);
             }
             return Ok(Look::Absent(self.new_comment(number, comment)?));
