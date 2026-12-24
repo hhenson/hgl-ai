@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use super::{Local, MacStepMode};
 use crate::Recipe;
-use crate::build::{HOST_OOM, Platform};
+use crate::build::{AdmissionWait, HOST_OOM, Platform};
 use crate::driver::{Options, SdkAuthority};
 use crate::exec::{Cancel, Executor, Out, ResourceWait as Wait, StepRun, Workspace};
 use crate::request::hgraph_release as release;
@@ -195,6 +195,7 @@ pub(super) fn ensure(
     opts: &Options,
     compiler: Option<&str>,
     cancel: &Cancel,
+    waiting: &mut dyn FnMut(Option<AdmissionWait>),
 ) -> Result<Option<(String, String)>, String> {
     let Some(cache) = Cache::configured(local) else {
         // The step's needs check names the missing prefix for rerouting.
@@ -259,7 +260,7 @@ pub(super) fn ensure(
     job.cache.install(tag, cancel, |stage, create, wait| {
         let scratch = tempfile::tempdir_in(&ws.tmp).map_err(|e| e.to_string())?;
         let src = scratch.path().canonicalize().map_err(|e| e.to_string())?;
-        let result = job.run(stage, &src, tag, create, wait);
+        let result = job.run(stage, &src, tag, create, wait, waiting);
         let cleaned = super::remove_dir(&scratch.keep());
         let commit = result?;
         cleaned.map_err(|e| format!("cleaning SDK inputs: {e:?}"))?;
@@ -411,6 +412,7 @@ impl Provision<'_> {
         tag: &str,
         create: bool,
         wait: &Wait,
+        waiting: &mut dyn FnMut(Option<AdmissionWait>),
     ) -> Result<String, String> {
         let local = self.local;
         let tools = create.then(|| fill_tools(src)).transpose()?;
@@ -424,7 +426,7 @@ impl Provision<'_> {
             .opts
             .admission
             .as_ref()
-            .map(|a| a.provision(MEM, wait))
+            .map(|a| a.provision(MEM, wait, waiting))
             .transpose()?;
         let jobs = reservation.as_ref().map_or(4, |r| r.1);
         let deps = &self.cache.deps;

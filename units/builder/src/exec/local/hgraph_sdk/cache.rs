@@ -661,7 +661,8 @@ mod tests {
             crate::Recipe::parse("repo = 'demo'\n[[step]]\nname = 'sdk'\nrun = 'true'").unwrap();
         let select = |tag| {
             fs::write(tmp.path().join("HGRAPH_TAG"), tag).unwrap();
-            local.provision_hgraph_sdk(&ws, &recipe, &Default::default(), None, &Cancel::default())
+            let (opts, cancel) = (Default::default(), Cancel::default());
+            local.provision_hgraph_sdk(&ws, &recipe, &opts, None, &cancel, &mut |_| ())
         };
         assert_eq!(select(TAG).unwrap(), Some((TAG.into(), SHA.into())));
         assert!(select("2.3.4").unwrap_err().contains("read-only"));

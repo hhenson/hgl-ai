@@ -1120,7 +1120,7 @@ async fn a_held_step_starts_when_the_rules_document_changes_its_figure() {
     // Each built-in check asks for 32 GiB. Another step holds 1 to the end of the test.
     let pool = site.worker.lane.pool().unwrap();
     let wait = crate::exec::ResourceWait::unbounded("the test", &Cancel::default());
-    let _held = pool.build().provision(1 << 30, &wait).unwrap();
+    let _held = pool.build().provision(1 << 30, &wait, &mut |_| ()).unwrap();
     site.submit(FIRST).await;
     pool.blocked.notified().await;
 

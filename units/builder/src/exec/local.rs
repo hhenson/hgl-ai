@@ -1617,8 +1617,9 @@ impl Executor for Local {
         opts: &crate::driver::Options,
         compiler: Option<&str>,
         cancel: &Cancel,
+        waiting: &mut dyn FnMut(Option<crate::build::AdmissionWait>),
     ) -> Result<Option<(String, String)>, String> {
-        hgraph_sdk::ensure(self, ws, recipe, opts, compiler, cancel)
+        hgraph_sdk::ensure(self, ws, recipe, opts, compiler, cancel, waiting)
     }
 
     fn has_tool(&self, tool: &str) -> Result<bool, HostError> {

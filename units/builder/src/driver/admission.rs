@@ -5,7 +5,7 @@ use super::capacity::{Capacity, CpuWindow, Growth, Hold, Sizing};
 use super::figures::Rules;
 use super::peaks::Peaks;
 use crate::Step;
-use crate::build::AdmissionBlock;
+use crate::build::{AdmissionBlock, AdmissionWait};
 use crate::exec::HostError;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -128,9 +128,9 @@ pub(super) struct Blocked {
 impl Blocked {
     /// Only measured figures from this check: a failed check, an unread step
     /// or a sampler without MemAvailable or idle cores leaves its figure out.
-    pub fn report(self, step: &str) -> crate::build::AdmissionWait {
+    pub fn report(self, step: &str) -> AdmissionWait {
         let view = self.view;
-        crate::build::AdmissionWait {
+        AdmissionWait {
             step: step.to_owned(),
             reason: self.reason,
             request_bytes: self.request,
@@ -1459,11 +1459,34 @@ impl BuildAdmission {
         self.host.build_profiling(&self.serial)
     }
 
-    /// A preparation command runs alone, before the scheduler starts the plan.
+    /// A preparation command runs alone, before the scheduler starts the plan. `show`
+    /// gets what it waits for at the pool, as a waiting step does, and `None` once that
+    /// wait ends, however it does.
     pub(crate) fn provision(
         &self,
         bytes: u64,
         wait: &crate::exec::ResourceWait,
+        show: &mut dyn FnMut(Option<AdmissionWait>),
+    ) -> Result<(Permit, usize, bool), String> {
+        let mut shown = None;
+        let result = self.provision_when_free(bytes, wait, |new| {
+            let rules = self.host.rules();
+            if rules.wait_moved(Some(&new), shown.as_ref()) {
+                shown = Some(new.clone());
+                show(Some(new));
+            }
+        });
+        if shown.is_some() {
+            show(None);
+        }
+        result
+    }
+
+    fn provision_when_free(
+        &self,
+        bytes: u64,
+        wait: &crate::exec::ResourceWait,
+        mut refused: impl FnMut(AdmissionWait),
     ) -> Result<(Permit, usize, bool), String> {
         let wake = wait.wake();
         let client = self.client(move || {
@@ -1493,6 +1516,9 @@ impl BuildAdmission {
             if let Some(permit) = permit {
                 let jobs = permit.jobs;
                 return Ok((permit, jobs, self.host.allows_slices));
+            }
+            if let Some(why) = client.blocked() {
+                refused(why.report("SDK installation"));
             }
             wait.again()?;
         }
@@ -2624,14 +2650,14 @@ mod tests {
         let policy = host.build();
         let cancel = crate::exec::Cancel::default();
         let wait = crate::exec::ResourceWait::new(&cancel);
-        let (permit, jobs, slices) = policy.provision(70, &wait).unwrap();
+        let (permit, jobs, slices) = policy.provision(70, &wait, &mut |_| ()).unwrap();
         assert_eq!(jobs, 3);
         assert!(slices);
         let client = policy.client(|| {});
         assert!(client.take(40, false).is_none());
         cancel.cancel();
         assert_eq!(
-            policy.provision(40, &wait).err().as_deref(),
+            policy.provision(40, &wait, &mut |_| ()).err().as_deref(),
             Some("stopped")
         );
         drop(permit);

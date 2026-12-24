@@ -23,10 +23,17 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
         &self,
         _: &Workspace,
         _: &Recipe,
-        _: &Options,
+        opts: &Options,
         _: Option<&str>,
         cancel: &Cancel,
+        waiting: &mut dyn FnMut(Option<crate::build::AdmissionWait>),
     ) -> Result<Option<(String, String)>, String> {
+        if let Some(policy) = &opts.admission {
+            let wait = crate::exec::ResourceWait::new(cancel);
+            return policy
+                .provision(32 << 30, &wait, waiting)
+                .map(|_permit| None);
+        }
         cancel.cancel();
         Err("stopped".into())
     }
@@ -1841,6 +1848,71 @@ fn a_backfill_leaves_the_shown_wait_in_place() {
     seen.dedup_by(|a, b| a.1 == b.1);
     assert_eq!(seen.iter().filter(|s| s.1.is_some()).count(), 1, "{seen:?}");
     assert_eq!(seen.last().unwrap().1, None);
+}
+
+/// hgl-ai#3247: a step refused in the same look that starts a later one is shown as the
+/// later one starts, where it could start beside it.
+#[test]
+fn a_backfill_shows_the_wait_that_it_passes() {
+    for (group, shown) in [(Some("lint"), Some("large")), (None, None)] {
+        let host = super::admission::Host::new(12 << 30, 32, true);
+        let peer = host.build().client(|| {});
+        let mut held = peer.take(8 << 30, false);
+        let build = pooled_build(&host, &[("large", 8, None), ("small", 1, group)]);
+        let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+        let mut seen = Vec::new();
+        let result = build.run::<2>(&exec, &Cancel::default(), |s| {
+            seen.push(s.admission.as_ref().map(|w| w.step.clone()));
+            // The peer releases while the later step starts.
+            drop(held.take());
+        });
+        assert_eq!(statuses(&result.summary), [StepStatus::Pass; 2]);
+        assert_eq!(seen[0].as_deref(), shown, "{group:?}: {seen:?}");
+        assert_eq!(seen.last(), Some(&None), "{group:?}");
+    }
+}
+
+/// hgl-ai#3221: an SDK installation that waits for the pool shows it before the first
+/// step, and no longer once it starts or the build is stopped.
+#[test]
+fn an_sdk_installation_shows_its_wait_until_it_starts_or_ends() {
+    for stopped in [false, true] {
+        let host = super::admission::Host::new(40 << 30, 32, true);
+        let peer = host.build().client(|| {});
+        let mut held = peer.take(16 << 30, false);
+        let mut build = pooled_build(&host, &[("sdk", 1, None)]);
+        build.recipe.steps[0].needs = vec!["sdk:hgraph-sdks".into()];
+        build.opts.sdk_authority = super::SdkAuthority::Current;
+        let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+        let cancel = Cancel::default();
+        let mut seen = Vec::new();
+        let result = build.run::<1>(&exec, &cancel, |s| {
+            seen.push((s.admission.clone(), s.steps.len()));
+            if stopped {
+                cancel.cancel();
+            } else {
+                drop(held.take());
+            }
+        });
+        let (wait, steps) = &seen[0];
+        let wait = wait.as_ref().expect("the wait is shown first");
+        assert_eq!(wait.step, "SDK installation");
+        assert_eq!(wait.reason, crate::build::AdmissionBlock::MemoryPool);
+        assert_eq!(
+            (wait.request_bytes, wait.charged_bytes),
+            (32 << 30, Some(16 << 30))
+        );
+        // Without a row of a step the service publishes no progress event.
+        assert_eq!((*steps, &seen[1]), (0, &(None, 0)));
+        assert!(seen[1..].iter().all(|(wait, _)| wait.is_none()));
+        assert_eq!(result.summary.admission, None);
+        let end = if stopped {
+            StepStatus::Stopped
+        } else {
+            StepStatus::Pass
+        };
+        assert_eq!(statuses(&result.summary), [end]);
+    }
 }
 
 #[test]

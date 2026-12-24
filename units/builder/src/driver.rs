@@ -911,6 +911,15 @@ fn drive_at_width<const WIDTH: usize>(
             opts,
             mirrors.get("HGL_AI_GIT_COMPILER").map(String::as_str),
             cancel,
+            // No step runs yet, so this reaches the build's record and no event.
+            &mut |wait| {
+                if let Some(wait) = &wait {
+                    tracing::info!(build = %s.id, "{}", crate::render::waiting(wait));
+                }
+                s.admission = wait;
+                s.wall_ms = started.elapsed().as_millis() as u64;
+                progress(&s);
+            },
         ) {
             Ok(selected) => selected_sdk = selected,
             Err(_) if cancel.is_cancelled() => {}

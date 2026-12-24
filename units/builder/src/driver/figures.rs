@@ -1,7 +1,7 @@
 //! Every figure of the step admission rules is a setting (hgl-ai#3128): `resources` of
 //! the host file at the start, then `builder.<figure>.<host>` of the rules document,
 //! which applies to waiting steps while the builder runs. 0 switches a rule off.
-use crate::{config::Builder, exec::ARTIFACT_LIMIT};
+use crate::{build::AdmissionWait, config::Builder, exec::ARTIFACT_LIMIT};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -9,7 +9,7 @@ use std::time::Duration;
 const LIMIT_GIB: u32 = crate::recipe::DEFAULT_MEMCAP_GB as u32;
 
 /// Each figure with its lowest and highest value in the rules document.
-pub(crate) const FIGURES: [(&str, u32, u32); 20] = [
+pub(crate) const FIGURES: [(&str, u32, u32); 22] = [
     ("step_pool_gib", 0, 65_536),
     ("step_reserve_gib", 0, 65_536),
     ("step_backfill_seconds", 0, u32::MAX),
@@ -32,6 +32,8 @@ pub(crate) const FIGURES: [(&str, u32, u32); 20] = [
     ("step_poll_ms", 100, 60_000),
     ("step_reprobe_heartbeats", 0, 1024),
     ("step_artifacts_mib", 0, 1 << 20),
+    ("step_wait_report_gib", 0, 65_536),
+    ("step_wait_report_cores", 0, 1024),
 ];
 
 /// How idle cores are sampled, and how often a waiting build looks again.
@@ -99,6 +101,10 @@ pub(super) struct Rules {
     pub reprobe: u32,
     /// See [`artifacts`]. Admission does not use it.
     pub artifacts: u64,
+    /// How far a memory figure of the pool, in bytes, and the idle cores move before a
+    /// waiting build shows them again ([`Rules::wait_moved`]).
+    pub report_bytes: u64,
+    pub report_cores: u32,
 }
 
 impl Rules {
@@ -124,6 +130,8 @@ impl Rules {
             times: Times::default(),
             reprobe: 32,
             artifacts: ARTIFACT_LIMIT,
+            report_bytes: 4 << 30,
+            report_cores: 16,
         }
     }
 
@@ -177,6 +185,9 @@ impl Rules {
             },
             reprobe: cfg.step_reprobe_heartbeats.unwrap_or(was.reprobe),
             artifacts: artifacts(cfg)?,
+            report_bytes: (cfg.step_wait_report_gib)
+                .map_or(was.report_bytes, |n| u64::from(n) << 30),
+            report_cores: cfg.step_wait_report_cores.unwrap_or(was.report_cores),
         })
     }
 
@@ -184,6 +195,33 @@ impl Rules {
     pub fn above(&self, peak: u64) -> u64 {
         let share = peak.saturating_mul(self.margin.into()).div_ceil(100);
         peak.saturating_add(share.max(self.least_margin))
+    }
+
+    /// Whether a build whose record shows the wait `shown` writes `new`: what holds the
+    /// step changed, or a figure moved far enough, so that a long wait does not rewrite
+    /// the record at each look. One that did not move never counts, also with 0.
+    pub fn wait_moved(&self, new: Option<&AdmissionWait>, shown: Option<&AdmissionWait>) -> bool {
+        let (new, old) = match (new, shown) {
+            (Some(new), Some(old)) => (new, old),
+            (new, old) => return new.is_some() != old.is_some(),
+        };
+        // A figure that appears or goes away is a change too.
+        let far = |a: Option<u64>, b: Option<u64>, least: u64| match (a, b) {
+            (Some(a), Some(b)) => a.abs_diff(b) >= least.max(1),
+            (a, b) => a.is_some() != b.is_some(),
+        };
+        let bytes = |a, b| far(a, b, self.report_bytes);
+        let cores = |w: &AdmissionWait| w.idle_cores.map(u64::from);
+        new.step != old.step
+            || new.reason != old.reason
+            || new.request_bytes != old.request_bytes
+            || new.pool_bytes != old.pool_bytes
+            || new.ahead_bytes != old.ahead_bytes
+            || new.unread_steps != old.unread_steps
+            || far(cores(new), cores(old), self.report_cores.into())
+            || bytes(new.charged_bytes, old.charged_bytes)
+            || bytes(new.resident_bytes, old.resident_bytes)
+            || bytes(new.available_bytes, old.available_bytes)
     }
 
     /// The figures under their settings' names.
@@ -218,6 +256,8 @@ impl Rules {
             "step_poll_ms": self.times.poll.as_millis() as u64,
             "step_reprobe_heartbeats": self.reprobe,
             "step_artifacts_mib": artifacts_mib(self.artifacts),
+            "step_wait_report_gib": self.report_bytes >> 30,
+            "step_wait_report_cores": self.report_cores,
         })
     }
 }
@@ -371,7 +411,8 @@ mod tests {
                 "step_peak_margin_percent":10,"step_peak_margin_mib":256,"step_unmeasured_gib":32,
                 "step_peak_runs":10,"step_peaks_kept":50,"step_min_jobs":2,
                 "step_sdk_jobs":4,"step_max_parallel":8,"step_cpu_sample_ms":average,
-                "step_cpu_burst_ms":250,"step_poll_ms":1000,"step_artifacts_mib":256})
+                "step_cpu_burst_ms":250,"step_poll_ms":1000,"step_artifacts_mib":256,
+                "step_wait_report_gib":4,"step_wait_report_cores":16})
         );
     }
 

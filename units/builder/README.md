@@ -141,6 +141,8 @@ the three times in milliseconds, which are never off.
 | `step_poll_ms` | 1000 | How often a waiting build looks again for what another builder process released. |
 | `step_reprobe_heartbeats` | 32 | macOS: the longest wait between two probes of a serial pool. 0: no probe. |
 | `step_artifacts_mib` | 256 | What the artifacts of one step may take together, and each packed program or test file alone. 0: no limit. |
+| `step_wait_report_gib` | 4 | How far a memory figure of the pool moves before a waiting build writes its record again. 0: each move counts. |
+| `step_wait_report_cores` | 16 | The same for the idle cores. |
 
 With a step pool a step reserves what it was measured to use (hgl-ai#4399): the highest
 `peak_bytes` of its recent runs and the margin, but no more than its limit or the pool.
@@ -219,7 +221,9 @@ While the first ready step of a running build waits for memory, the build's
 or a cleanup), what it asks for and the pool's figures. A figure that was
 not measured is left out. The builder logs the same as one `waiting:` line.
 Both change only when the step or the reason changes or a figure moves by
-4 GiB or 16 cores. `build status` reads the hub's record, which has no live
+`step_wait_report_gib` or `step_wait_report_cores`. An SDK installation that
+waits for memory before the first step shows the same, as the step
+`SDK installation`. `build status` reads the hub's record, which has no live
 step state, so it does not show the wait.
 
 ## What a pending record states
