@@ -295,7 +295,8 @@ impl Executor for Local {
         let mut out = super::Collected::default();
         let mut total = 0u64;
         let limit = target.limit;
-        // Something that can hold a report could not be read.
+        // Something that matches could not be read. Whatever its name is now, the
+        // attempt can make a report of it.
         let mut unread = false;
         // A glob matches files in a single directory. Use its ordinal
         // instead of copying absolute or child-controlled parent paths.
@@ -317,20 +318,20 @@ impl Executor for Local {
                 // A glob in a directory that was never produced has no matches.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => {
-                    unread |= selects_xml;
+                    unread = true;
                     out.reports_incomplete |= selects_xml;
                     continue;
                 }
             };
             let Ok(entries) = rustix::fs::Dir::read_from(&directory) else {
-                unread |= selects_xml;
+                unread = true;
                 out.reports_incomplete |= selects_xml;
                 continue;
             };
             let mut names = Vec::new();
             for entry in entries {
                 let Ok(entry) = entry else {
-                    unread |= selects_xml;
+                    unread = true;
                     out.reports_incomplete |= selects_xml;
                     continue;
                 };
@@ -339,8 +340,9 @@ impl Executor for Local {
                     if n != "." && n != ".." && wildcard(&pat, n) {
                         names.push(n.to_owned());
                     }
-                } else if name.to_bytes().ends_with(b".xml") && wildcard(&pat, name.to_bytes()) {
-                    out.reports_incomplete = true;
+                } else if wildcard(&pat, name.to_bytes()) {
+                    unread = true;
+                    out.reports_incomplete |= name.to_bytes().ends_with(b".xml");
                 }
             }
             names.sort();
@@ -365,7 +367,7 @@ impl Executor for Local {
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        unread |= name.ends_with(".xml");
+                        unread = true;
                         out.reports_incomplete |= name.ends_with(".xml");
                         let name = crate::redact::single_line(&name, 200);
                         out.left_out.push(format!("{name} {e}"));
@@ -373,7 +375,7 @@ impl Executor for Local {
                 }
             }
         }
-        // The attempt can open what is closed here, and move a report out of it. The
+        // The attempt can open what is closed here, and move or rename it. The
         // workspace was listed when it was made, so its files are known all the same.
         if target.before && unread {
             for (path, version) in self.states.files(ws) {

@@ -159,36 +159,69 @@ fn a_report_of_a_prerequisite_does_not_judge_the_first_attempt() {
     }
 }
 
-/// The pass is of the prerequisite, from a directory that was closed before the retry.
+/// The pass is of the prerequisite. Before the retry it could not be read, or not be named.
 #[test]
-fn a_report_moved_out_of_a_closed_directory_clears_no_failure() {
+fn a_report_that_could_not_be_listed_clears_no_failure_under_a_new_name() {
+    // The artifacts, and what the prerequisite, the first attempt and the retry do.
+    let mut cases = vec![
+        (
+            "'*.xml', 'sub/*.xml'",
+            "mkdir sub; mv old.xml sub; chmod 0 sub",
+            "chmod 700 sub; rm sub/old.xml",
+            "chmod 700 sub; mv sub/old.xml result.xml",
+        ),
+        (
+            "'*.txt', '*.xml'",
+            "mv old.xml old.txt; chmod 0 old.txt",
+            "rm -f old.txt",
+            "chmod 600 old.txt; mv old.txt result.xml",
+        ),
+    ];
+    // Other filesystems can refuse a name that is not UTF-8.
+    if cfg!(target_os = "linux") {
+        for (artifacts, seed) in [
+            ("'*.xml'", "mv old.xml \"$bytes.xml\""),
+            ("'*.txt', '*.xml'", "mv old.xml \"$bytes.txt\""),
+        ] {
+            cases.push((
+                artifacts,
+                seed,
+                "rm -f \"$bytes.xml\" \"$bytes.txt\"",
+                "for old in \"$bytes.xml\" \"$bytes.txt\"; do\n    \
+                 if test -f \"$old\"; then mv \"$old\" result.xml; fi\n  done",
+            ));
+        }
+    }
     for parser in ["junit", "catch2"] {
-        let recipe = format!(
-            "repo='fixture'\n[[step]]\nname='seed'\nrun='tests/check seed'\n\
-             [[step]]\nname='judged'\nrun='tests/check judged'\nneeds=['step:seed']\n\
-             parser='{parser}'\nartifacts=['*.xml', 'sub/*.xml']\n"
-        );
-        let script = r#"#!/bin/sh
+        for (artifacts, seed, first, retry) in &cases {
+            let recipe = format!(
+                "repo='fixture'\n[[step]]\nname='seed'\nrun='tests/check seed'\n\
+                 [[step]]\nname='judged'\nrun='tests/check judged'\nneeds=['step:seed']\n\
+                 parser='{parser}'\nartifacts=[{artifacts}]\n"
+            );
+            let script = format!(
+                r#"#!/bin/sh
 set -eu
+bytes=$(printf 'old\377')
 if test "$1" = seed; then
-  mkdir sub
-  echo '<testsuite><testcase name="x"/></testsuite>' >sub/old.xml
-  chmod 0 sub
-  exit
-fi
-chmod 700 sub
-if mkdir "$MARK/first" 2>/dev/null; then
-  rm sub/old.xml
+  echo '<testsuite><testcase name="x"/></testsuite>' >old.xml
+  {seed}
+elif mkdir "$MARK/first" 2>/dev/null; then
+  {first}
   echo '<testsuite><testcase name="x"><failure/></testcase></testsuite>' >result.xml
 else
-  mv sub/old.xml result.xml
+  {retry}
+  test -f result.xml
 fi
-"#;
-        let (_dir, summary) = drive(&recipe, script);
-        let judged = &summary.steps[1];
-        assert_eq!(judged.exit, Some(0), "{judged:?}");
-        assert!(judged.first_attempt.is_some(), "{judged:?}");
-        assert_eq!(judged.status, StepStatus::NotRun, "{judged:?}");
-        assert!(!judged.flaky && judged.artifacts.is_empty(), "{judged:?}");
+"#
+            );
+            let (_dir, summary) = drive(&recipe, &script);
+            let judged = &summary.steps[1];
+            let case = format!("{parser}, {seed}: {judged:?}");
+            assert_eq!(judged.exit, Some(0), "{case}");
+            assert!(judged.first_attempt.is_some(), "{case}");
+            assert_eq!(judged.status, StepStatus::NotRun, "{case}");
+            assert!(!judged.flaky && judged.artifacts.is_empty(), "{case}");
+        }
     }
 }
