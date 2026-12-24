@@ -23,7 +23,6 @@ const FOUND: i32 = 3;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fault {
     pub step: String,
-    /// Those that main still has, as the program gave them there.
     pub findings: Vec<Value>,
 }
 
@@ -32,8 +31,6 @@ pub struct Fault {
 pub struct Main {
     /// The commit that the change starts from.
     pub commit: String,
-    /// The newest main that the checkout knows. It can have a fault repaired.
-    pub now: String,
     /// Each path that differs from it, a renamed file by both.
     pub changed: BTreeSet<String>,
     /// The program that judges, for the result.
@@ -53,11 +50,22 @@ pub(crate) fn key(finding: &Value) -> String {
 
 impl Main {
     /// The same check of the tree and of the main that it starts from, each as one line of
-    /// JSON after one with its name.
+    /// JSON after one with its name. The checkout of main borrows the objects of the build's
+    /// own, which a step cannot write.
     fn script(&self, run: &str) -> String {
+        let commit = &self.commit;
         format!(
-            "echo 'at tree'\n{run} --json 2>/dev/null\n{}",
-            on(&self.commit, run)
+            "echo 'at tree'\n\
+             {run} --json 2>/dev/null\n\
+             echo 'at {commit}'\n\
+             main=\"$TMPDIR/main\"\n\
+             rm -rf \"$main\" && git init -q \"$main\" &&\n\
+             git rev-parse --path-format=absolute --git-path objects \
+             > \"$main/.git/objects/info/alternates\" &&\n\
+             git -C \"$main\" update-ref HEAD {commit} && git -C \"$main\" read-tree HEAD &&\n\
+             git -C \"$main\" checkout-index -q -a &&\n\
+             {run} --root \"$main\" --json 2>/dev/null\n\
+             exit 0\n"
         )
     }
 
@@ -90,31 +98,6 @@ impl Main {
         );
         Some((why, found))
     }
-
-    /// Those of `found` that the newest main still has, as the program gave them there.
-    /// None where it could not judge that main: a later build says it.
-    pub(crate) fn still(&self, found: &[Value], log: &str) -> Vec<Value> {
-        let known: BTreeSet<_> = found.iter().map(key).collect();
-        let mut now = reports(log).remove(self.now.as_str()).unwrap_or_default();
-        now.retain(|f| known.contains(&key(f)));
-        now
-    }
-}
-
-/// The check of main at `commit`. Its checkout borrows the objects of the build's own,
-/// which a step cannot write.
-fn on(commit: &str, run: &str) -> String {
-    format!(
-        "echo 'at {commit}'\n\
-         main=\"$TMPDIR/main\"\n\
-         rm -rf \"$main\" && git init -q \"$main\" &&\n\
-         git rev-parse --path-format=absolute --git-path objects \
-         > \"$main/.git/objects/info/alternates\" &&\n\
-         git -C \"$main\" update-ref HEAD {commit} && git -C \"$main\" read-tree HEAD &&\n\
-         git -C \"$main\" checkout-index -q -a &&\n\
-         {run} --root \"$main\" --json 2>/dev/null\n\
-         exit 0\n"
-    )
 }
 
 /// The findings of each report, by the name in the line before it.
@@ -160,48 +143,25 @@ impl StepContext<'_> {
         }) else {
             return Compared::Fails;
         };
-        // Its log, if it ran to its end. Each has the time of a step for itself.
-        let compare = |at: &str, script: String| {
-            let mut spec = spec.clone();
-            spec.name.push_str(at);
-            spec.script = script;
-            let log = self.opts.log_dir.join(format!("{}.log", spec.name));
-            let run = self.exec.run_step(self.ws, &spec, &log, cancel);
-            if run.unreachable {
-                return Err(());
-            }
-            let whole = run.exit == Some(0) && run.error.is_none() && run.limit.is_none();
-            Ok((whole && !run.stopped)
-                .then(|| String::from_utf8_lossy(&read_log(&log)).into_owned()))
-        };
-        let log = match compare("@main", main.script(&spec.script)) {
-            Ok(Some(log)) => log,
-            Ok(None) => return Compared::Fails,
-            Err(()) => return Compared::Lost,
-        };
-        let Some((why, found)) = main.excuse(&log) else {
+        let mut both = spec.clone();
+        both.name.push_str("@main");
+        both.script = main.script(&spec.script);
+        let log = self.opts.log_dir.join(format!("{}.log", both.name));
+        let run = self.exec.run_step(self.ws, &both, &log, cancel);
+        if run.unreachable {
+            return Compared::Lost;
+        }
+        let whole = run.exit == Some(0) && run.error.is_none() && run.limit.is_none();
+        if !whole || run.stopped {
+            return Compared::Fails;
+        }
+        let excused = main.excuse(&String::from_utf8_lossy(&read_log(&log)));
+        let Some((why, findings)) = excused else {
             return Compared::Fails;
         };
         tracing::warn!(step = %step.name, %why, "a check finds a fault of main");
-        // Only the alert needs the newest main, so the step passes without an answer.
-        let newest = if main.now == main.commit {
-            Some(log)
-        } else {
-            match compare("@now", on(&main.now, &spec.script)) {
-                Ok(log) => log,
-                Err(()) => return Compared::Lost,
-            }
-        };
-        match newest.map(|log| main.still(&found, &log)) {
-            None => {
-                tracing::warn!(step = %step.name, "the newest main could not be judged");
-            }
-            Some(findings) if !findings.is_empty() => {
-                let step = step.name.clone();
-                main.met.lock().unwrap().push(Fault { step, findings });
-            }
-            Some(_) => {}
-        }
+        let step = step.name.clone();
+        main.met.lock().unwrap().push(Fault { step, findings });
         Compared::Excused(crate::redact::single_line(&why, 400))
     }
 }

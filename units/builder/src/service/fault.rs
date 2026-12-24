@@ -155,9 +155,10 @@ fn event(build: &str, met: &Met, new: &[&Value]) -> Value {
         })
         .collect();
     let file = new[0]["file"].as_str().unwrap_or_default();
+    let at = format!("{:.12}", met.main);
     let (faults, them) = match new.len() {
-        1 => ("1 fault in main,".to_owned(), "it"),
-        n => (format!("{n} faults in main, the first"), "them"),
+        1 => (format!("1 fault in main at {at},"), "it"),
+        n => (format!("{n} faults in main at {at}, the first"), "them"),
     };
     let text = format!(
         "{step} finds {faults} in {file}, by {judge}. No change is held up by {them}. \

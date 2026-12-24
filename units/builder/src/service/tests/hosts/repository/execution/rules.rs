@@ -190,7 +190,6 @@ async fn a_fault_of_main_is_said_and_only_one_of_the_change_fails_it() {
     // A change of the file itself is of the change, also where main has the same finding.
     let mut main = Main {
         commit: "c".into(),
-        now: "n".into(),
         ..Default::default()
     };
     let found = |line: u32| json!({"rule":"literal","file":LIST,"line":line,"message":"a name"});
@@ -198,9 +197,6 @@ async fn a_fault_of_main_is_said_and_only_one_of_the_change_fails_it() {
     let log = at("tree", 1) + &at("c", 1);
     let (_, excused) = main.excuse(&log).unwrap();
     assert_eq!(excused, [found(1)]);
-    // What is told is of the newest main, where the line can be another.
-    assert_eq!(main.still(&excused, &at("n", 7)), [found(7)]);
-    assert_eq!(main.still(&excused, &log), Vec::<Value>::new());
     assert_eq!(main.excuse(&(at("tree", 1) + &at("n", 1))), None);
     main.changed.insert(LIST.into());
     assert_eq!(main.excuse(&log), None);
@@ -258,7 +254,7 @@ async fn a_fault_of_main_is_told_once() {
         panic!("{:?}", home.told().await);
     };
     let text = format!(
-        "checks-literals finds 1 fault in main, in {LIST}, by the installed checks. \
+        "checks-literals finds 1 fault in main at {first:.12}, in {LIST}, by the installed checks. \
          No change is held up by it. Check whether main or the rule is wrong"
     );
     assert_eq!(
@@ -302,27 +298,44 @@ async fn a_fault_of_main_is_told_once() {
     assert_eq!(home.told().await[2].body["total"], 2);
 }
 
-/// A change can start from an older main than the present one.
+/// A change can start from an older main. The event names that commit.
 #[tokio::test]
-async fn a_fault_that_main_has_repaired_is_not_told() {
+async fn a_fault_that_main_has_repaired_since_is_told_once_with_its_commit() {
     let home = Home::with_old_rules().await;
-    let other = "units/other/list.toml";
-    home.land(&[(LIST, "name\n")]);
-    let early = home.change(&[("units/demo/src/lib.rs", Some("a"))]);
-    home.land(&[(other, "name\n")]);
-    let late = home.change(&[("units/demo/src/lib.rs", Some("b"))]);
-    let now = home.land(&[(LIST, "repaired\n")]);
-    let (built, step) = home.rows("ready", &id(0), &early).await;
-    assert_eq!(built["status"], "pass", "{built}");
-    assert!(step["reason"].as_str().unwrap().contains(LIST), "{step}");
-    assert!(home.told().await.is_empty());
-    home.rows("ready", &id(1), &late).await;
-    let [told] = &home.told().await[..] else {
-        panic!("{:?}", home.told().await);
-    };
-    assert_eq!(told.body["main"], now);
-    assert_eq!(told.body["findings"][0]["file"], other);
-    assert_eq!(told.body["total"], 1);
+    let older = home.land(&[(LIST, "name\n")]);
+    let file = "units/demo/src/lib.rs";
+    let heads = ["a", "b"].map(|text| home.change(&[(file, Some(text))]));
+    home.land(&[(LIST, "repaired\n")]);
+    for (n, head) in heads.iter().enumerate() {
+        let (built, step) = home.rows("ready", &id(n), head).await;
+        assert_eq!(built["status"], "pass", "{built}");
+        assert_eq!(built["reused"], Value::Null);
+        assert!(step["reason"].as_str().unwrap().contains(LIST), "{step}");
+        let told = home.told().await;
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].body["main"], older);
+        assert_eq!(told[0].body["build"], id(0));
+        let text = told[0].body["text"].as_str().unwrap();
+        assert!(text.contains(&older[..12]), "{text}");
+    }
+}
+
+/// A finding is known as an event shows it.
+#[tokio::test]
+async fn findings_that_differ_only_in_what_is_redacted_are_one() {
+    let home = Home::with_old_rules().await;
+    for (n, line) in ["name seed=1\n", "name seed=2\n"].iter().enumerate() {
+        home.land(&[(LIST, line)]);
+        let text = n.to_string();
+        let head = home.change(&[("units/demo/src/lib.rs", Some(&text))]);
+        let (built, _) = home.rows("ready", &id(n), &head).await;
+        assert_eq!(built["status"], "pass", "{built}");
+        let told = home.told().await;
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].body["build"], id(0));
+        let message = &told[0].body["findings"][0]["message"];
+        assert_eq!(message, "a name [redacted]");
+    }
 }
 
 /// The review of #4676: the hub takes no event while it takes documents. That holds up no

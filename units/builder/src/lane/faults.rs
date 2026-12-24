@@ -19,7 +19,7 @@ const MESSAGE: usize = hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES / 64;
 pub(crate) struct Met {
     pub repo: String,
     pub step: String,
-    /// The commit of main that has the findings.
+    /// The commit of main that the change starts from. It has the findings.
     pub main: String,
     pub judge: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -60,7 +60,7 @@ impl Lane {
         let of = |Fault { step, findings }| Met {
             repo: job.meta.repo.clone(),
             step,
-            main: main.now.clone(),
+            main: main.commit.clone(),
             judge: main.judge.clone(),
             program: main.program.clone(),
             findings: findings.iter().map(told).collect(),
