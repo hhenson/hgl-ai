@@ -24,6 +24,10 @@ pub(crate) struct Life {
     /// Each opening of a removed place, with what its mark said.
     #[serde(default)]
     pub opened: Vec<Value>,
+    /// No record says which life ended here. Then no request opens the place, because a
+    /// late one could be of that life; only the operator does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unknown: bool,
 }
 
 fn read(path: &Path) -> Result<Option<Value>> {
@@ -50,30 +54,66 @@ impl Place {
     /// The life that the place is of, or for a removed place the one that it ended with.
     pub fn life(&self) -> Result<Life> {
         if let Some(life) = read(&self.root.join(LIFE))? {
+            if !life["life"].is_u64() {
+                return Err(invalid("the place's record names no life"));
+            }
             return place::parse(&life);
         }
         let Some(mark) = read(&self.mark())? else {
             return Ok(Life::default());
         };
+        // An opened place has its own record. The mark is only of the life before.
+        if real_dir(&self.root)? && !read_dir(&self.root)?.is_empty() {
+            return Err(invalid("the place has lost the record of its life"));
+        }
         let mut life: Life = place::parse(&mark)?;
         life.branch = mark["result"]["branch"].as_str().map(str::to_owned);
         Ok(life)
     }
 
-    /// [`Place::life`] of a place whose records may be damaged: the best that one of them
-    /// still says.
+    /// [`Place::life`] of a place whose records may be damaged. Only the record that has the
+    /// last word counts: an older one would let a late request of an ended life in.
     pub fn life_left(&self) -> Life {
-        for path in [self.root.join(LIFE), self.retired().join(LIFE), self.mark()] {
-            if let Ok(Some(text)) = read(&path)
-                && let Ok(mut life) = place::parse::<Life>(&text)
-            {
-                if let Some(branch) = text["result"]["branch"].as_str() {
-                    life.branch = Some(branch.to_owned());
-                }
-                return life;
+        let there = |path: &PathBuf| !matches!(path.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound);
+        let retired = self.retired();
+        let path = if there(&retired) {
+            let life = retired.join(LIFE);
+            if there(&life) {
+                life
+            } else {
+                self.journal_path(&retired)
             }
+        } else {
+            let life = self.root.join(LIFE);
+            if !there(&life) && there(&self.root) && !there(&self.mark()) {
+                // Its first life, which no record names.
+                return Life::default();
+            }
+            // Of a place that stands, a mark is only that of the life before.
+            if there(&life) || there(&self.root) {
+                life
+            } else {
+                self.mark()
+            }
+        };
+        let mut text = read(&path).ok().flatten().unwrap_or_default();
+        if text["result"]["key"]
+            .as_str()
+            .is_some_and(|key| key != self.key)
+        {
+            text = Value::Null;
         }
-        Life::default()
+        let mut life = place::parse::<Life>(&text).unwrap_or_default();
+        let number = text["life"].as_u64();
+        life.life = number.unwrap_or_default();
+        life.unknown |= number.is_none();
+        if let Some(branch) = text["result"]["branch"]
+            .as_str()
+            .or(text["branch"].as_str())
+        {
+            life.branch = Some(branch.to_owned());
+        }
+        life
     }
 
     fn keep_life(&self, life: &Life) -> Result<()> {
@@ -87,6 +127,7 @@ impl Place {
         let mark = read(&self.mark())?.unwrap_or_default();
         why["after"] = json!({"life":now.life,"result":mark["result"],"old":mark["old"]});
         now.life = life.unwrap_or(now.life);
+        now.unknown = false;
         now.opened.push(why);
         self.keep_life(&now)?;
         Ok(now)
@@ -109,7 +150,8 @@ impl Trees {
                 let _guard = self.lock_clone(&p.repo)?;
                 self.finish_place(p)?;
             }
-            if life <= p.life()?.life {
+            let ended = p.life()?;
+            if ended.unknown || life <= ended.life {
                 return Err(removed(&p.key));
             }
             p.open(Some(life), json!({"at":utc_now_stamp(),"life":life}))?;
@@ -162,24 +204,31 @@ impl Trees {
     }
 
     /// The mark of a place that is gone cannot be read, so no life gets past it. For the
-    /// operator: save it, and mark the place anew. The next life opens it.
+    /// operator: save it, and mark the place anew. A reopening by hand waits until someone
+    /// dealt with what is saved, since it may name unsaved work.
     pub(crate) fn renew_mark(&self, p: &Place) -> Result<Value> {
         let salvage = self.layout.salvage_dir();
         real_dir(&salvage)?;
         mkdir(&salvage)?;
         let name = p.root.file_name().unwrap_or_default().to_string_lossy();
         let mark = p.mark();
-        let saved = salvage.join(format!("mark-{name}-{}.json", utc_now_stamp()));
-        if let Err(e) = std::fs::hard_link(&mark, &saved)
-            && e.kind() != ErrorKind::AlreadyExists
-        {
-            return Err(TreeError::io(&mark, e));
-        }
-        publish(&mark, &json!({"key":p.key}))?;
-        Ok(
-            json!({"key":p.key,"dir":p.root,"branch":null,"local_branch":null,
-            "freed_bytes":0,"trees":[],"salvage":saved,"deregistered":false,"marked":true}),
-        )
+        let life = p.life_left();
+        // Each has a directory of its own: none takes the name of another.
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("mark-{name}-"))
+            .tempdir_in(&salvage)
+            .map_err(|e| TreeError::io(&salvage, e))?;
+        let saved = dir.path().join("mark.json");
+        std::fs::hard_link(&mark, &saved).map_err(|e| TreeError::io(&mark, e))?;
+        let _ = dir.keep();
+        let receipt = json!({"key":p.key,"dir":p.root,"branch":life.branch,"local_branch":null,
+            "freed_bytes":0,"trees":[],"salvage":saved,"deregistered":false,"marked":true});
+        publish(
+            &mark,
+            &json!({"result":receipt,"old":null,"life":life.life,"unknown":life.unknown,
+                "opened":life.opened}),
+        )?;
+        Ok(receipt)
     }
 
     /// Refuse while the mark names work that a new tree would start without: a salvage
@@ -188,11 +237,10 @@ impl Trees {
     fn check_saved(&self, p: &Place) -> Result<()> {
         let mark = read(&p.mark())?.unwrap_or_default();
         let unsaved = |what: String| {
-            let later = "or close the issue and open it again: its next life has a new place";
-            Err(TreeError::Refused(
-                "not-on-forge",
-                format!("{what}; {later}"),
-            ))
+            // A later life gets past the mark, unless nobody knows which one is later.
+            let later = "; or close the issue and open it again: its next life has a new place";
+            let later = if mark["unknown"] == true { "" } else { later };
+            Err(TreeError::Refused("not-on-forge", format!("{what}{later}")))
         };
         if let Some(saved) = mark["result"]["salvage"].as_str() {
             match Path::new(saved).symlink_metadata() {

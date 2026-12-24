@@ -103,20 +103,38 @@ on the host (hgl-ai#4780). An error that asking again may not end names the way.
 | a later `life` | close the issue and open it again |
 | `reopen KEY --reason TEXT` | on the host |
 
-`remove KEY --salvage` refuses a place with a user (`in-use`), one that is gone,
-and one whose repository's forge does not answer. Where the work fits in no patch, or
-tree cannot judge the place, the whole place moves to `salvage/kept-<place>-*`:
-work in a submodule, an ignored file, a merge or rebase that has not ended, a
-damaged checkout, a file that tree did not make, a main tree with changes, or a
-record that cannot be read. `kept.json` in it says why. Build output and the gate
-tree go. Each checkout stays a worktree of the shared clone, detached from its
-branch, so Git reads it, its index and its submodules there, and the task can
-have the branch again. Delete the directory once its work is dealt with.
+`remove KEY --salvage` refuses a place with a user (`in-use`), one whose user's
+record cannot be read (`user-unknown`), one that is gone, and one whose
+repository's forge does not answer. Where the work fits in no patch, or tree cannot
+judge the place, the whole place moves to `salvage/kept-<place>-*`: work in a
+submodule, a submodule whose own forge does not answer, an ignored file, a merge or
+rebase that has not ended, a damaged checkout, a file that tree did not make, a
+main tree with changes, or a record that cannot be read. `kept-<place>-*.json`
+beside it says why. Each checkout stays a worktree of the shared clone, detached
+from its branch, so Git reads it, its index and its submodules there, and the task
+can have the branch again. Delete both once the work is dealt with.
 
-It also ends a removal that cannot finish, because its journal is damaged or a
-file belongs to another user, and marks a removed place anew whose mark cannot be
-read. The task goes on in its next life. A `user.json` that cannot be read counts
-as no user: the service checks first that none of its turns runs there.
+Build output and the gate tree go. What cannot be deleted of them, or of a place
+whose work is saved, moves to `.left-<place>-*` beside the places, and the receipt
+counts only what is free. A place whose own files stay names it as `left`.
+
+A retired place is deleted only by the journal of its own removal, which says that
+the work is saved or on the forge. Without that journal its contents are kept. The
+first command reports a Git error, such as a locked branch. The next one clears a
+lock that no process has, and else leaves the branch in the clone.
+
+A removed place opens in a later life of its task. Where no record says which life
+ended, a late request could be of that one, so only `reopen` opens the place, after
+what was saved is dealt with. A removed place's damaged mark is saved in
+`salvage/mark-<place>-*/`.
+
+A tree's `user.json` that cannot be read may be that of a running build. No command
+clears it, nor the claim of a turn that its bridge has lost: if neither the bridge,
+the builder nor the tester of the host runs anything in the tree, move the file
+away on the host.
+
+`remove SEAT REPO ISSUE` does the same for a tree that v2 made. A move that was cut
+short goes on to the same directory.
 
 Run `sh ci/v3-gate.sh tree` from the repository root. The integration
 feature exercises the binary with isolated local Git repositories.

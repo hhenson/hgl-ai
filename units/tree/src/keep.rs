@@ -1,7 +1,8 @@
 //! The way past a place that tree can neither judge nor save as patches (hgl-ai#4780): the
 //! operator's `remove --salvage` moves it whole to `salvage/`. Its checkouts stay worktrees
 //! of the shared clone there, so Git still reads each one, its index and its submodules.
-//! Only build output and the gate tree go.
+//! Only build output and the gate tree go. What cannot be deleted of them, or of a place
+//! whose work is saved, stands aside as `.left-<name>-*` and never in `salvage/`.
 use super::*;
 use crate::place::{Place, invalid, publish, real_dir};
 use serde_json::{Value, json};
@@ -36,7 +37,21 @@ impl Place {
                 .any(|dir| dir.symlink_metadata().is_ok())
                 || self.life().is_err()
         };
+        let still = || {
+            format!(
+                "If the forge answers and asking again does not help, {} saves what the place \
+                 holds and removes it",
+                self.removal()
+            )
+        };
         match e {
+            // The first life may be over, or the last: no request can tell.
+            TreeError::Refused("removed", _) if self.life().is_ok_and(|life| life.unknown) => {
+                Some(format!(
+                    "No record says which life of the task ended here, so only \
+                     `hgl-ai tree reopen {key} --reason TEXT` on this host opens it"
+                ))
+            }
             // Not to a late request of a life that is over: a later one has the place.
             TreeError::Refused("removed", _) if self.removed().unwrap_or(false) => Some(format!(
                 "To work on the task again, close its issue and open it again, or run \
@@ -54,13 +69,11 @@ impl Place {
             | TreeError::Json { .. }
             | TreeError::Remove { .. }
             | TreeError::Submodule { .. }
+            // Such as a lock that a killed Git left.
+            | TreeError::Git { .. }
                 if stands() =>
             {
-                Some(format!(
-                    "If the forge answers and asking again does not help, {} saves what the \
-                     place holds and removes it",
-                    self.removal()
-                ))
+                Some(still())
             }
             _ => None,
         }
@@ -90,7 +103,6 @@ impl Trees {
     /// each removal, one rename commits it. Requires the place and clone locks.
     pub(crate) fn keep_place(&self, p: &Place, clone: &Path, why: &TreeError) -> Result<Value> {
         let kept = self.kept_dir(&p.root)?;
-        let trees = p.every(self)?;
         let life = p.life_left();
         let branch = p
             .task
@@ -98,46 +110,86 @@ impl Trees {
             .and_then(|task| p.file(task).ok())
             .and_then(|file| file.branch)
             .or(life.branch);
-        let mut copies = Vec::new();
-        let mut freed = 0;
-        for tree in trees {
-            if !real_dir(&tree.dir).unwrap_or(false) {
-                continue;
-            }
-            freed += match tree.suffix {
-                Some("gate") => dir_size(&tree.dir),
-                _ => dir_size(&tree.dir.join("build")),
-            };
-            if tree.suffix.is_some() {
-                copies.push(tree.key);
-            }
-        }
-        note(&p.root, &p.key, branch.as_deref(), why)?;
+        let copies: Vec<_> = p
+            .every(self)?
+            .into_iter()
+            .filter(|tree| tree.suffix.is_some() && real_dir(&tree.dir).unwrap_or(false))
+            .map(|tree| tree.key)
+            .collect();
         let receipt = json!({"key":p.key,"dir":p.root,"branch":branch,"local_branch":null,
-            "freed_bytes":freed,"trees":copies,"salvage":kept.path(),
+            "freed_bytes":0,"trees":copies,"salvage":kept.path(),
             "deregistered":false,"marked":p.task.is_some()});
         // No local branch goes: `old` is null.
         let journal = json!({"result":receipt,"old":null,"life":life.life,
-            "opened":life.opened,"kept":kept.path()});
-        publish(&p.journal_path(&p.root), &journal)?;
-        self.pin(clone, &p.root, &p.kept_trees(self)?)?;
-        std::fs::rename(&p.root, p.retired()).map_err(|e| TreeError::io(&p.root, e))?;
+            "unknown":life.unknown,"opened":life.opened,"disposal":"keep",
+            "kept":kept.path(),"why":reason(why)});
+        self.pin(clone, &p.root, &p.root, &p.kept_trees(self)?)?;
+        self.commit_removal(p, &journal)?;
         let _ = kept.keep();
         self.finish_place(p)
     }
 
-    /// [`Trees::finish_place`] for the operator: where the removal's record cannot be read,
-    /// or a file in the retired place cannot be deleted, keep what is left of it.
-    pub(crate) fn finish_or_keep(&self, p: &Place) -> Result<Value> {
+    /// [`Trees::finish_place`] for the operator. `again` says that an earlier command has
+    /// already tried it: then what still stops it is left out, and never the work.
+    pub(crate) fn finish_or_keep(&self, p: &Place, again: bool) -> Result<Value> {
         let known = self.journal(p).map(|(_, journal)| journal);
-        let why = match (self.finish_place(p), &known) {
-            (Err(why), Err(_)) => why,
-            (Err(why @ TreeError::Remove { .. }), Ok(_)) => why,
-            (done, _) => return done,
+        if again
+            && let Ok(journal) = &known
+            && let Some(branch) = journal["result"]["local_branch"].as_str()
+            && check_branch(branch).is_ok()
+        {
+            let clone = self.layout.clone_dir(&p.repo)?;
+            clear_stale_lock(&clone.join(format!("refs/heads/{branch}.lock")));
+        }
+        let mut why = match self.finish_place(p) {
+            Ok(done) => return Ok(done),
+            Err(why) => why,
         };
-        self.keep_rest(p, known.ok(), &why)
+        let mut journal = match known {
+            Ok(journal) => journal,
+            Err(_) => return self.keep_rest(p, None, &why),
+        };
+        let undeletable = matches!(why, TreeError::Remove { .. });
+        if !again && !undeletable {
+            return Err(why);
+        }
+        if journal["disposal"] == "keep" {
+            return self.keep_rest(p, Some(journal), &why);
+        }
+        if !undeletable && !journal["result"]["local_branch"].is_null() {
+            // The branch stays in the clone. `old` still guards a reopening by hand.
+            journal["result"]["local_branch"] = Value::Null;
+            publish(&p.journal_path(&p.retired()), &journal)?;
+            why = match self.finish_place(p) {
+                Ok(done) => return Ok(done),
+                Err(why) => why,
+            };
+        }
+        self.leave_rest(p, journal, &why)
     }
 
+    /// The journal says that the work is saved or on the forge, and `why` stops the
+    /// deletion: what is left stands aside, and the removal is done.
+    pub(crate) fn leave_rest(&self, p: &Place, journal: Value, why: &TreeError) -> Result<Value> {
+        tracing::warn!(key = %p.key, "a removed place is not deleted whole: {why}");
+        if p.task.is_some() {
+            publish(&p.mark(), &journal)?;
+        }
+        let (_, left) = self.put_away(&p.retired(), &p.root)?;
+        if p.task.is_none() {
+            let _ = std::fs::remove_file(p.mark());
+        }
+        let mut receipt = journal["result"].clone();
+        if let Some(left) = left {
+            let freed = receipt["freed_bytes"].as_u64().unwrap_or_default();
+            receipt["freed_bytes"] = freed.saturating_sub(dir_size(&left)).into();
+            receipt["left"] = json!(left);
+        }
+        Ok(receipt)
+    }
+
+    /// Keep what a retired place still holds, in a new directory. `known` is its journal,
+    /// where that can be read. Nothing here needs a branch to be deleted.
     pub(crate) fn keep_rest(
         &self,
         p: &Place,
@@ -145,74 +197,192 @@ impl Trees {
         why: &TreeError,
     ) -> Result<Value> {
         let clone = self.layout.clone_dir(&p.repo)?;
+        let path = p.journal_path(&p.retired());
         let kept = self.kept_dir(&p.root)?;
-        let mut journal = known.unwrap_or_else(|| {
-            let life = p.life_left();
-            json!({"result":{"key":p.key,"dir":p.root,"branch":life.branch,"local_branch":null,
-                    "freed_bytes":0,"trees":[],"salvage":null,"deregistered":false,
-                    "marked":p.task.is_some()},
-                "old":null,"life":life.life,"opened":life.opened})
-        });
+        let mut journal = match known {
+            Some(journal) => journal,
+            None => {
+                let life = p.life_left();
+                if path.symlink_metadata().is_ok() {
+                    // Whoever reads the kept place may still make sense of it.
+                    set_unread(&path, &p.retired(), ".removal.unread-")?;
+                }
+                json!({"result":{"key":p.key,"dir":p.root,"branch":life.branch,
+                        "local_branch":null,"freed_bytes":0,"trees":[],"salvage":null,
+                        "deregistered":false,"marked":p.task.is_some()},
+                    "old":null,"life":life.life,"unknown":life.unknown,"opened":life.opened})
+            }
+        };
         // A patch that was saved before stays the receipt's.
-        if journal["result"]["salvage"].is_null() {
+        if journal["result"]["salvage"].is_null() || journal["result"]["salvage"] == journal["kept"]
+        {
             journal["result"]["salvage"] = json!(kept.path());
         }
+        journal["disposal"] = "keep".into();
         journal["kept"] = json!(kept.path());
-        let branch = journal["result"]["branch"].as_str().map(str::to_owned);
-        note(&p.retired(), &p.key, branch.as_deref(), why)?;
-        self.pin(&clone, &p.root, &p.kept_trees(self)?)?;
-        publish(&p.journal_path(&p.retired()), &journal)?;
-        let _ = kept.keep();
-        self.finish_place(p)
+        journal["why"] = reason(why).into();
+        journal["result"]["local_branch"] = Value::Null;
+        self.pin(&clone, &p.root, &p.retired(), &p.kept_trees(self)?)?;
+        publish(&path, &journal)?;
+        let kept = kept.keep();
+        self.finish_place(p).inspect_err(|_| {
+            // Only where it is still empty.
+            if std::fs::remove_dir(&kept).is_ok() {
+                let _ = std::fs::remove_file(note_path(&kept));
+            }
+        })
     }
 
-    /// The last step of a removal that keeps the place. Until its rename, a retry repeats it.
-    pub(crate) fn set_aside(&self, p: &Place, clone: &Path, kept: &Path) -> Result<()> {
-        if kept.parent() != Some(self.layout.salvage_dir().as_path()) {
-            return Err(invalid("the removal journal names no kept place"));
-        }
+    /// Whether `dir` is a name that [`Trees::kept_dir`] gives.
+    pub(crate) fn is_kept(&self, dir: &Path) -> bool {
+        dir.parent() == Some(self.layout.salvage_dir().as_path())
+            && dir
+                .file_name()
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b"kept-"))
+    }
+
+    /// The last step of a removal that keeps the place, and the bytes that it freed. Until
+    /// its rename, a retry repeats it.
+    pub(crate) fn set_aside(&self, p: &Place, clone: &Path, journal: &Value) -> Result<u64> {
+        let kept = journal["kept"].as_str().map(Path::new);
+        let kept = kept
+            .filter(|dir| self.is_kept(dir))
+            .ok_or_else(|| invalid("the removal journal names no kept place"))?;
+        note(kept, &journal["result"], &journal["why"])?;
         let now = p.retired();
+        let mut freed = 0;
         for tree in p.every(self)? {
             if tree.suffix == Some("gate")
                 && let Some(name) = tree.dir.file_name()
-                && real_dir(&now.join(name)).unwrap_or(false)
-                && let Err(e) = self.remove_dir(&now.join(name))
             {
-                tracing::warn!(key = %tree.key, "a gate tree goes to salvage: {e}");
+                freed += self.discard(&now.join(name), &p.root);
             }
         }
-        self.move_kept(clone, &p.root, &now, kept, &p.kept_trees(self)?)
+        Ok(freed + self.move_kept(clone, &p.root, &now, kept, &p.kept_trees(self)?)?)
     }
 
-    /// A tree that v2 made, where its own salvage refuses for good.
+    /// Delete `dir`, which nobody misses. What cannot go stands aside, never in `salvage/`.
+    /// Returns the bytes that are really free.
+    fn discard(&self, dir: &Path, beside: &Path) -> u64 {
+        if !real_dir(dir).unwrap_or(false) {
+            return 0;
+        }
+        let size = dir_size(dir);
+        let Err(why) = self.remove_dir(dir) else {
+            return size;
+        };
+        tracing::warn!(dir = %dir.display(), "not deleted: {why}");
+        let left = match self.put_away(dir, beside) {
+            Ok((_, None)) => 0,
+            Ok((_, Some(left))) => dir_size(&left),
+            Err(e) => {
+                tracing::warn!(dir = %dir.display(), "it cannot stand aside: {e}");
+                dir_size(dir)
+            }
+        };
+        size.saturating_sub(left)
+    }
+
+    /// Take `dir` out of the way in one rename, to `.left-<name>-*` next to `beside`, and
+    /// delete what goes. Returns the bytes freed, and the directory where something is left.
+    pub(crate) fn put_away(&self, dir: &Path, beside: &Path) -> Result<(u64, Option<PathBuf>)> {
+        let size = dir_size(dir);
+        let name = beside.file_name().unwrap_or_default().to_string_lossy();
+        let parent = beside.parent().unwrap_or(beside);
+        let left = tempfile::Builder::new()
+            .prefix(&format!(".left-{name}-"))
+            .tempdir_in(parent)
+            .map_err(|e| TreeError::io(parent, e))?;
+        std::fs::rename(dir, left.path()).map_err(|e| TreeError::io(dir, e))?;
+        let left = left.keep();
+        match self.remove_dir(&left) {
+            Ok(()) => Ok((size, None)),
+            Err(e) => {
+                tracing::warn!(dir = %left.display(), "left behind: {e}");
+                Ok((size.saturating_sub(dir_size(&left)), Some(left)))
+            }
+        }
+    }
+
+    /// A tree that v2 made, where its own salvage refuses for good. The journal beside it
+    /// holds the move until it is done: a retry goes on with the same one.
     pub(crate) fn keep_legacy(
         &self,
         seat: &Seat,
         task: &TaskKey,
         review: bool,
         why: &TreeError,
-    ) -> Result<Removed> {
+    ) -> Result<Value> {
+        let dir = self.layout.task_dir(seat, task, review)?;
+        let kept = self.kept_dir(&dir)?;
+        let receipt = Removed {
+            key: tree_key(&self.host, seat, task, review),
+            branch: read_task(&dir).ok().and_then(|file| file.branch),
+            dir: dir.clone(),
+            local_branch: None,
+            freed_bytes: 0,
+            salvage: Some(kept.path().to_owned()),
+        };
+        let journal = json!({"result":receipt,"kept":kept.path(),"why":reason(why)});
+        publish(&beside(&dir, KEEPING), &journal)?;
+        let _ = kept.keep();
+        self.finish_legacy(task, &dir, &journal)
+    }
+
+    /// The journal of a [`Trees::keep_legacy`] of `dir` that stopped.
+    pub(crate) fn legacy_journal(&self, dir: &Path) -> Option<Value> {
+        let text = read_regular(&beside(dir, KEEPING)).ok()?;
+        let journal: Value = serde_json::from_str(&text).ok()?;
+        let ours = journal["result"]["dir"] == json!(dir)
+            && self.is_kept(Path::new(journal["kept"].as_str()?));
+        ours.then_some(journal)
+    }
+
+    pub(crate) fn finish_legacy(
+        &self,
+        task: &TaskKey,
+        dir: &Path,
+        journal: &Value,
+    ) -> Result<Value> {
+        let _guard = self.lock_clone(&task.repo)?;
+        let clone = self.layout.clone_dir(&task.repo)?;
+        let kept = Path::new(journal["kept"].as_str().unwrap_or_default());
+        let mut receipt = journal["result"].clone();
+        // With the tree in `kept` only the end is missing. What is at `dir` then is newer.
+        if real_dir(dir)? && read_dir(kept)?.is_empty() {
+            note(kept, &receipt, &journal["why"])?;
+            let whole = [PathBuf::new()];
+            self.pin(&clone, dir, dir, &whole)?;
+            receipt["freed_bytes"] = self.move_kept(&clone, dir, dir, kept, &whole)?.into();
+        } else {
+            self.unpin_kept(&clone)?;
+        }
+        let path = beside(dir, KEEPING);
+        std::fs::remove_file(&path).map_err(|e| TreeError::io(&path, e))?;
+        Ok(receipt)
+    }
+
+    /// A tree of v2 whose work is saved, and whose removal stops at each retry: the rest of
+    /// it stands aside. The receipt names the salvage that was written then.
+    pub(crate) fn leave_legacy(&self, seat: &Seat, task: &TaskKey, review: bool) -> Result<Value> {
         let _guard = self.lock_clone(&task.repo)?;
         let dir = self.layout.task_dir(seat, task, review)?;
-        let clone = self.layout.clone_dir(&task.repo)?;
-        let key = tree_key(&self.host, seat, task, review);
-        let branch = read_task(&dir).ok().and_then(|file| file.branch);
-        let freed_bytes = dir_size(&dir.join("build"));
-        let kept = self.kept_dir(&dir)?;
-        note(&dir, &key, branch.as_deref(), why)?;
-        let whole = [PathBuf::new()];
-        self.pin(&clone, &dir, &whole)?;
-        // Before the move: a guard that is dropped would delete what it then holds.
-        let kept = kept.keep();
-        self.move_kept(&clone, &dir, &dir, &kept, &whole)?;
-        Ok(Removed {
-            key,
+        let salvage = salvaged_before(&dir);
+        let branch = read_task_or_removing(&dir).ok().and_then(|f| f.branch);
+        let (freed_bytes, left) = self.put_away(&dir, &dir)?;
+        let _ = std::fs::remove_file(beside(&dir, REMOVING));
+        let mut receipt = json!(Removed {
+            key: tree_key(&self.host, seat, task, review),
             dir,
             branch,
             local_branch: None,
             freed_bytes,
-            salvage: Some(kept),
-        })
+            salvage,
+        });
+        if let Some(left) = left {
+            receipt["left"] = json!(left);
+        }
+        Ok(receipt)
     }
 
     /// A new, empty directory in `salvage/`. It is as deep below the work root as a place,
@@ -228,10 +398,11 @@ impl Trees {
             .map_err(|e| TreeError::io(&salvage, e))
     }
 
-    fn pin(&self, clone: &Path, was: &Path, trees: &[PathBuf]) -> Result<()> {
+    /// Lock the metadata of each checkout that was made below `was` and is now below `now`.
+    fn pin(&self, clone: &Path, was: &Path, now: &Path, trees: &[PathBuf]) -> Result<()> {
         for tree in trees {
-            let src = was.join(tree).join("src");
-            if let Some(meta) = self.metadata(clone, &[src.join(".git")], &src)? {
+            let link = was.join(tree).join("src/.git");
+            if let Some(meta) = self.metadata(clone, &[link], &now.join(tree).join("src"))? {
                 let lock = meta.join("locked");
                 if lock.symlink_metadata().is_err() {
                     replace(&lock, PINNED)?;
@@ -241,7 +412,34 @@ impl Trees {
         Ok(())
     }
 
+    /// Take our lock from each checkout that `free` picks by its registered link.
+    fn unpin(&self, clone: &Path, free: impl Fn(&Path) -> bool) -> Result<()> {
+        for entry in read_dir(&clone.join("worktrees"))? {
+            let meta = entry.path();
+            let lock = meta.join("locked");
+            if read_regular(&lock).is_ok_and(|text| text == PINNED) && free(&registered(&meta)) {
+                std::fs::remove_file(&lock).map_err(|e| TreeError::io(&lock, e))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Unlock what stands in `salvage/`, also after a stop just behind the rename. Without
+    /// its link Git would prune the metadata: then the lock stays.
+    fn unpin_kept(&self, clone: &Path) -> Result<()> {
+        let salvage = self.layout.salvage_dir();
+        self.unpin(clone, |link| {
+            link.starts_with(&salvage) && link.symlink_metadata().is_ok()
+        })
+    }
+
+    /// Before the checkouts of `root` are deleted: a move that stopped may have locked them.
+    pub(crate) fn unpin_below(&self, clone: &Path, root: &Path) -> Result<()> {
+        self.unpin(clone, |link| link.starts_with(root))
+    }
+
     /// Move `now`, a directory that was made as `was`, to `kept` with the checkouts in it.
+    /// Every step before the rename can be repeated. Returns the bytes freed.
     fn move_kept(
         &self,
         clone: &Path,
@@ -249,59 +447,43 @@ impl Trees {
         now: &Path,
         kept: &Path,
         trees: &[PathBuf],
-    ) -> Result<()> {
-        let mut moved = Vec::new();
+    ) -> Result<u64> {
+        let mut freed = 0;
         for tree in trees {
             let at = now.join(tree);
             if !real_dir(&at).unwrap_or(false) {
                 continue;
             }
-            let build = at.join("build");
-            if real_dir(&build).unwrap_or(false)
-                && let Err(e) = self.remove_dir(&build)
-            {
-                tracing::warn!(dir = %build.display(), "build output goes to salvage: {e}");
-            }
-            let (old, new) = (was.join(tree).join("src"), kept.join(tree).join("src"));
-            let links = [old.join(".git"), new.join(".git")];
+            freed += self.discard(&at.join("build"), was);
+            let links = [was, kept].map(|root| root.join(tree).join("src/.git"));
             if let Some(meta) = self.metadata(clone, &links, &at.join("src"))? {
                 replace(&meta.join("gitdir"), &format!("{}\n", links[1].display()))?;
                 self.leave_branch(clone, &meta)?;
-                self.repoint_modules(&meta, was, kept)?;
-                moved.push((meta, new.join(".git")));
+                self.free_modules(&meta)?;
             }
         }
-        mkdir(&self.layout.salvage_dir())?;
         std::fs::rename(now, kept).map_err(|e| TreeError::io(now, e))?;
-        for (meta, link) in moved {
-            let lock = meta.join("locked");
-            // Without its link Git would prune the metadata: then the lock stays.
-            if link.symlink_metadata().is_ok()
-                && read_regular(&lock).is_ok_and(|text| text == PINNED)
-            {
-                let _ = std::fs::remove_file(&lock);
-            }
+        if let Err(e) = self.unpin_kept(clone) {
+            tracing::warn!("a kept checkout stays locked: {e}");
         }
-        Ok(())
+        Ok(freed)
     }
 
     /// Git's own directory of the checkout whose `.git` is one of `links`. The pointer in
     /// `src` counts only where no other checkout has that directory.
     fn metadata(&self, clone: &Path, links: &[PathBuf], src: &Path) -> Result<Option<PathBuf>> {
-        let own = git_dir(src);
-        let mut pointed = None;
-        for entry in read_dir(&clone.join("worktrees"))? {
-            let meta = entry.path();
-            let link = read_regular(&meta.join("gitdir")).unwrap_or_default();
-            let link = Path::new(link.trim_end_matches(['\n', '\r']));
-            if links.iter().any(|l| l == link) {
-                return Ok(Some(meta));
-            }
-            if own.as_deref() == Some(meta.as_path()) && link.symlink_metadata().is_err() {
-                pointed = Some(meta);
-            }
+        let known: Vec<_> = read_dir(&clone.join("worktrees"))?
+            .iter()
+            .map(|entry| (registered(&entry.path()), entry.path()))
+            .collect();
+        if let Some((_, meta)) = known.iter().find(|(link, _)| links.contains(link)) {
+            return Ok(Some(meta.clone()));
         }
-        Ok(pointed)
+        let own = git_dir(src);
+        Ok(known
+            .into_iter()
+            .find(|(link, meta)| own.as_ref() == Some(meta) && link.symlink_metadata().is_err())
+            .map(|(_, meta)| meta))
     }
 
     /// Git gives a branch to one worktree: a kept one stands at its commit alone, so that
@@ -330,15 +512,9 @@ impl Trees {
         Ok(())
     }
 
-    /// A submodule's repository names its checkout by a relative path.
-    fn repoint_modules(&self, meta: &Path, was: &Path, kept: &Path) -> Result<()> {
-        let root = self.layout.root();
-        let part = |dir: &Path| {
-            let below = dir.strip_prefix(root).unwrap_or(dir);
-            format!("/{}/", below.display())
-        };
-        let (from, to) = (part(was), part(kept));
-        let git = &self.git.git;
+    /// A submodule's repository names its checkout by a path, which would still lead to the
+    /// place. Without it Git takes the directory whose `.git` led to the repository.
+    fn free_modules(&self, meta: &Path) -> Result<()> {
         let mut left = vec![meta.join("modules")];
         while let Some(dir) = left.pop() {
             for entry in read_dir(&dir)? {
@@ -347,37 +523,118 @@ impl Trees {
                 }
                 let module = entry.path();
                 let config = module.join("config");
-                if !config.is_file() || !module.join("objects").is_dir() {
+                if !config.is_file()
+                    && !(module.join("HEAD").is_file() && module.join("objects").is_dir())
+                {
+                    // A name with a slash.
                     left.push(module);
                     continue;
                 }
                 left.push(module.join("modules"));
-                let config = config.as_os_str();
-                let base: [&OsStr; 3] = ["config".as_ref(), "--file".as_ref(), config];
-                let name: &OsStr = "core.worktree".as_ref();
-                let at = git.output(root, base.into_iter().chain(["--get".as_ref(), name]))?;
-                let at = at.stdout.trim_end_matches('\n');
-                if !at.contains(&from) {
-                    continue;
-                }
-                let at = at.replacen(&from, &to, 1);
-                let set = git.output(root, base.into_iter().chain([name, at.as_ref()]))?;
-                if !set.ok {
-                    tracing::warn!(module = %module.display(), "its checkout moved: {}", set.stderr.trim());
+                for config in [config, module.join("config.worktree")] {
+                    if config.symlink_metadata().is_ok() {
+                        self.free_module(&module, &config)?;
+                    }
                 }
             }
         }
         Ok(())
     }
+
+    fn free_module(&self, module: &Path, config: &Path) -> Result<()> {
+        let mut lock = config.as_os_str().to_owned();
+        lock.push(".lock");
+        clear_stale_lock(Path::new(&lock));
+        let ask = |what: &str| {
+            let args: [&OsStr; 5] = [
+                "config".as_ref(),
+                "--file".as_ref(),
+                config.as_os_str(),
+                what.as_ref(),
+                "core.worktree".as_ref(),
+            ];
+            self.git.git.output(self.layout.root(), args)
+        };
+        match ask("--get")?.code {
+            Some(1) => return Ok(()),
+            Some(0) => {}
+            // Git works with no such file either. Its text stays beside it.
+            _ => return set_unread(config, module, "config.unread-"),
+        }
+        let set = ask("--unset-all")?;
+        if set.ok && ask("--get")?.code == Some(1) {
+            return Ok(());
+        }
+        Err(TreeError::Git {
+            args: format!(
+                "config --file {} --unset-all core.worktree",
+                config.display()
+            ),
+            code: set.code,
+            stderr: set.stderr.trim().to_owned(),
+        })
+    }
 }
 
-/// For the person who reads the kept directory.
-fn note(dir: &Path, key: &str, branch: Option<&str>, why: &TreeError) -> Result<()> {
-    let why = single_line(&why.to_string(), 1024);
+const KEEPING: &str = "keeping";
+const REMOVING: &str = "removing";
+
+/// A record of tree's own next to a tree of v2, which no listing takes for one.
+fn beside(dir: &Path, what: &str) -> PathBuf {
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    dir.with_file_name(format!(".{what}.{name}.json"))
+}
+
+/// Before a removal of a tree of v2 takes away its record: where its work is saved.
+pub(crate) fn note_salvage(dir: &Path, salvage: Option<&Path>) -> Result<()> {
+    publish(&beside(dir, REMOVING), &json!({"salvage":salvage}))
+}
+
+pub(crate) fn salvaged_before(dir: &Path) -> Option<PathBuf> {
+    let text = read_regular(&beside(dir, REMOVING)).ok()?;
+    let noted: Value = serde_json::from_str(&text).ok()?;
+    Some(noted["salvage"].as_str()?.into())
+}
+
+pub(crate) fn forget_salvage(dir: &Path) {
+    let _ = std::fs::remove_file(beside(dir, REMOVING));
+}
+
+/// The `.git` that a worktree's metadata names. Empty where that cannot be read.
+fn registered(meta: &Path) -> PathBuf {
+    let link = read_regular(&meta.join("gitdir")).unwrap_or_default();
+    link.trim_end_matches(['\n', '\r']).into()
+}
+
+/// Give a file that cannot be read an unused name in `dir`.
+fn set_unread(path: &Path, dir: &Path, prefix: &str) -> Result<()> {
+    let aside = tempfile::Builder::new()
+        .prefix(prefix)
+        .tempfile_in(dir)
+        .map_err(|e| TreeError::io(dir, e))?;
+    std::fs::rename(path, aside.path()).map_err(|e| TreeError::io(path, e))?;
+    let _ = aside.into_temp_path().keep();
+    Ok(())
+}
+
+fn reason(why: &TreeError) -> String {
+    single_line(&why.to_string(), 1024)
+}
+
+/// For the person who reads the kept directory: `<kept>.json` beside it, so that no file of
+/// the place has to give way.
+fn note(kept: &Path, receipt: &Value, why: &Value) -> Result<()> {
     publish(
-        &dir.join("kept.json"),
-        &json!({"key":key,"at":utc_now_stamp(),"branch":branch,"why":why}),
+        &note_path(kept),
+        &json!({"key":receipt["key"],"at":utc_now_stamp(),"branch":receipt["branch"],"why":why}),
     )
+}
+
+fn note_path(kept: &Path) -> PathBuf {
+    // `with_extension` would cut a repository's name at its dot.
+    let mut path = kept.as_os_str().to_owned();
+    path.push(".json");
+    path.into()
 }
 
 fn replace(path: &Path, text: &str) -> Result<()> {

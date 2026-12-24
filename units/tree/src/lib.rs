@@ -992,7 +992,7 @@ impl Trees {
             .clone_dir(&task.repo)
             .ok()
             .filter(|c| c.join("HEAD").is_file());
-        let mut salvage = None;
+        let mut salvage = resumed.then(|| keep::salvaged_before(&dir)).flatten();
         let checkout = src.join(".git").exists();
         // The recorded local branch goes with the tree unless another live tree has it now
         // (checked out, or named in its `task.json`): it took it over after an interrupted
@@ -1058,6 +1058,8 @@ impl Trees {
         // next create finishes it first (hgl-ai#89). A rename that fails leaves the tree
         // whole.
         if record.is_file() {
+            // A retry can no longer make the salvage, but still names it.
+            keep::note_salvage(&dir, salvage.as_deref())?;
             std::fs::rename(&record, &removing).map_err(|e| TreeError::io(&removing, e))?;
         }
         if checkout && let Some(clone) = &clone {
@@ -1105,6 +1107,7 @@ impl Trees {
             }
         }
         self.remove_dir(&dir)?;
+        keep::forget_salvage(&dir);
         let key = crate::tree_key(&self.host, seat, task, review);
         Ok(Some(Removed {
             key,
@@ -1935,7 +1938,8 @@ fn colliding<'a>(ours: impl Iterator<Item = &'a [u8]>, theirs: &[Vec<u8>]) -> (V
 }
 
 fn git_dir(src: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(src.join(".git")).ok()?;
+    // A FIFO there would hold the caller, and the locks that it has.
+    let text = read_regular(&src.join(".git")).ok()?;
     // As Git reads it: a name can end with a space.
     let text = text.trim_end_matches(['\n', '\r']);
     let p = PathBuf::from(text.strip_prefix("gitdir: ")?);

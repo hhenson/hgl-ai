@@ -22,7 +22,7 @@ fn clone_tree(_source: &Path, _target: &Path) -> std::io::Result<()> {
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
-use crate::place::{Place, User, build_id, invalid, parse, real_dir, user_at};
+use crate::place::{Place, User, build_id, invalid, parse, real_dir};
 use crate::submodule::Fill;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -656,7 +656,7 @@ impl Trees {
         };
         let seed = if p.suffix.is_some() && !reused {
             let primary = p.primary(self)?;
-            if let Some(owner) = user_at(&primary.dir)?
+            if let Some(owner) = primary.owner()?
                 && owner.build()
             {
                 return Err(owner.busy(&primary.key));

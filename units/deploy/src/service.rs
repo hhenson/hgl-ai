@@ -312,17 +312,6 @@ impl Deploy {
         Ok(None)
     }
 
-    // The kit has the record of a decided request, and answers by that.
-    async fn drop_ends(&self, h: &dyn Hub, p: &mut Plan) -> Result<()> {
-        for (id, end) in std::mem::take(&mut p.ends) {
-            let record = format!("doc.deploy.override.{id}");
-            if end.state == EndState::Pending || h.doc_get(&record).await?.is_none() {
-                p.ends.insert(id, end);
-            }
-        }
-        Ok(())
-    }
-
     async fn round(&self, h: &dyn Hub, p: &mut Plan) -> Result<()> {
         if let Some(path) = &self.options.file {
             p.take_settings(path);
@@ -349,7 +338,7 @@ impl Deploy {
         // First of all: what stops the round below can be the flight's own host.
         p.decide_end(&hosts, &unreadable, h.clock().now());
         p.settle_ended(&hosts, &unreadable);
-        self.drop_ends(h, p).await?;
+        p.drop_ends(h).await?;
         ensure!(
             unreadable.is_empty(),
             "unreadable host reports for {}",
@@ -983,10 +972,34 @@ impl Proof<'_> {
             let target = self.manifest(plan, name, version)?;
             providers.insert(name, offered(&target.provides));
         }
+        let still_consumes = |name: &str, consumes: &[String]| -> Result<()> {
+            for c in consumes {
+                ensure!(
+                    !old.provides.contains(c) || new.provides.contains(c),
+                    "{name} still consumes {c}"
+                );
+            }
+            Ok(())
+        };
         let mut instances = Vec::new();
-        for host in hosts.values() {
+        for (key, host) in hosts {
             for (name, r) in &host.units {
                 if *name == op.unit {
+                    continue;
+                }
+                // A broken install can leave the version unknown. Once its flight has
+                // ended, it holds no other roll for that. Either version of the flight can
+                // be there, or the reported prior one kept beside them, so all count as
+                // kept ones, and none as installed.
+                let ended = plan.ended.get(key).map(Flight::op);
+                if r.installed.is_none()
+                    && let Some(over) = ended.filter(|over| over.unit == *name)
+                {
+                    for version in [&over.version, &over.prior].into_iter().chain(&r.prior) {
+                        let kept = self.manifest(plan, name, version)?;
+                        known.extend(offered(&kept.provides));
+                        still_consumes(name, &kept.consumes)?;
+                    }
                     continue;
                 }
                 let installed = self.manifest(
@@ -1012,12 +1025,7 @@ impl Proof<'_> {
                     known.extend(offered(&prior.provides));
                 }
                 for other in std::iter::once(&installed).chain(prior.as_ref()) {
-                    for c in &other.consumes {
-                        ensure!(
-                            !old.provides.contains(c) || new.provides.contains(c),
-                            "{name} still consumes {c}"
-                        );
-                    }
+                    still_consumes(name, &other.consumes)?;
                 }
                 instances.push((name, installed.provides));
             }
@@ -1293,7 +1301,10 @@ pub async fn command(h: &dyn Hub, args: &[String]) -> Result<Value> {
             for key in h.doc_keys("doc.deploy.host.").await?{
                 let d=h.doc_get(&key).await?.context("missing report")?;
                 let r=&d.value["units"][unit];
-                if !r.is_null(){
+                // One that the host's settings no longer hold has no version to go back
+                // from, and gets no order (`Proof::host`).
+                let left=!r.is_null() && serde_json::from_value::<Record>(r.clone())?.left();
+                if !r.is_null() && !left{
                     let body=json!({"unit":unit,"version":r["prior"].as_str().context("no previous version")?,"prior":r["installed"].as_str().context("unknown installed version")?});
                     ensure!(pair.as_ref().is_none_or(|p|*p==body),"hosts disagree on rollback");
                     pair=Some(body);

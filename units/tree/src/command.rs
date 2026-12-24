@@ -115,7 +115,13 @@ impl Command for Tree {
 }
 
 impl Trees {
-    fn legacy_remove(&self, seat: &str, repo: &str, issue: &str, review: bool) -> Result<Value> {
+    pub(crate) fn legacy_remove(
+        &self,
+        seat: &str,
+        repo: &str,
+        issue: &str,
+        review: bool,
+    ) -> Result<Value> {
         let seat = Seat::new(seat)?;
         let task = TaskKey {
             repo: repo.into(),
@@ -123,19 +129,33 @@ impl Trees {
         };
         let dir = self.layout.task_dir(&seat, &task, review)?;
         let _held = self.inspect_lock(&dir)?;
-        let removed = match self.remove(&seat, &task, review) {
-            // Its record in place says that nothing was removed yet. This command is the
-            // operator's, so the tree goes to salvage whole.
-            Err(why)
-                if place::real_dir(&dir)?
-                    && dir.join(REMOVING_FILE).symlink_metadata().is_err() =>
-            {
-                Some(self.keep_legacy(&seat, &task, review, &why)?)
+        let begun = || -> Result<bool> {
+            Ok(place::real_dir(&dir)?
+                && dir.join(TASK_FILE).symlink_metadata().is_err()
+                && dir.join(REMOVING_FILE).is_file())
+        };
+        let again = begun()?;
+        let mut out = if let Some(journal) = self.legacy_journal(&dir) {
+            self.finish_legacy(&task, &dir, &journal)?
+        } else {
+            match self.remove(&seat, &task, review) {
+                Ok(None) => return Err(TreeError::Refused("gone", "no such tree".into())),
+                Ok(Some(removed)) => json!(removed),
+                Err(why) if !place::real_dir(&dir)? => return Err(why),
+                // Its record in place says that nothing was removed yet. This command is the
+                // operator's, so the tree goes to salvage whole.
+                Err(why) if !begun()? => self.keep_legacy(&seat, &task, review, &why)?,
+                // Its work is saved, and only the rest does not go.
+                Err(why) if again || matches!(why, TreeError::Remove { .. }) => {
+                    tracing::warn!("the rest of a removed tree stands aside: {why}");
+                    self.leave_legacy(&seat, &task, review)?
+                }
+                Err(why) => {
+                    let way = "Its work is saved. The same command again sets the rest aside";
+                    return Err(TreeError::Stalled(Box::new(why), way.into()));
+                }
             }
-            done => done?,
-        }
-        .ok_or_else(|| TreeError::Refused("gone", "no such tree".into()))?;
-        let mut out = json!(removed);
+        };
         out["deregistered"] = false.into();
         Ok(out)
     }

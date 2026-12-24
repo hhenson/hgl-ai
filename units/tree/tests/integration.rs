@@ -1417,7 +1417,8 @@ fn interrupted_main_removal_finishes_on_make_after_rename() {
     f.free("host-a=demo", build());
     let retired = main.with_file_name(".retired-demo");
     let marker = main.with_file_name(".removed-demo");
-    let journal = json!({"result":{"key":"host-a=demo","marked":false}});
+    let journal =
+        json!({"result":{"key":"host-a=demo","marked":false,"salvage":null},"disposal":"delete"});
     fs::write(&marker, journal.to_string()).unwrap();
     fs::rename(&main, &retired).unwrap();
     let made = f.ok(&["make"], ask);

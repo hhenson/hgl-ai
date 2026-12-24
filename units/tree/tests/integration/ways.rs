@@ -18,7 +18,8 @@ fn kept(f: &Fixture, key: &str) -> PathBuf {
     let gone = f.ok(&["remove", key, "--salvage"], Value::Null);
     let kept = PathBuf::from(gone["salvage"].as_str().unwrap());
     assert_eq!(kept.parent(), Some(f.root.join("work/salvage").as_path()));
-    let note: Value = serde_json::from_slice(&fs::read(kept.join("kept.json")).unwrap()).unwrap();
+    let note = format!("{}.json", kept.display());
+    let note: Value = serde_json::from_slice(&fs::read(note).unwrap()).unwrap();
     assert_eq!(note["key"], key);
     assert!(!note["why"].as_str().unwrap().is_empty());
     f.err(&["remove", key, "--salvage"], Value::Null, "gone");
@@ -39,6 +40,20 @@ fn goes_on(f: &Fixture, life: u64) -> PathBuf {
     assert_eq!(made["file"]["branch"], "q12-fix");
     assert_eq!(made["file"].get("local_branch"), None);
     dir(&made)
+}
+
+/// No record says which life ended: a request of any life can be a late one. The operator
+/// deals with what was saved, and opens the place.
+fn opened_by_hand(f: &Fixture, saved: &Path) {
+    let way = "only `hgl-ai tree reopen host-a=demo=12 --reason TEXT`";
+    for life in [70, 71, 72] {
+        f.err(&["make"], of(life), "removed");
+        stalled(f, &["make"], of(life), way);
+    }
+    stalled(f, &REOPEN, Value::Null, "unsaved work in salvage/");
+    fs::rename(saved, f.root.join("dealt-with")).unwrap();
+    f.ok(&REOPEN, Value::Null);
+    assert_eq!(f.ok(&["make"], of(72))["reused"], false);
 }
 
 fn with_identity(args: &[&str]) -> Vec<String> {
@@ -82,14 +97,19 @@ fn a_stopped_rebase_and_an_ignored_file() {
 
 #[test]
 fn a_record_that_cannot_be_read() {
-    for name in ["demo#12/task.json", "demo#12/user.json", "life.json"] {
+    for name in ["demo#12/task.json", "life.json"] {
         let f = Fixture::new();
-        let tree = dir(&f.ok(&["make"], make()));
+        f.ok(&["make"], of(70));
+        f.free(KEY, turn("impl"));
+        f.ok(&["remove", KEY], Value::Null);
+        // The mark of life 70 stays beside the place of the next one.
+        let tree = dir(&f.ok(&["make"], of(71)));
         let place = tree.parent().unwrap();
         fs::write(tree.join("src/draft"), "draft").unwrap();
+        fs::write(place.join("kept.json"), "theirs").unwrap();
         f.free(KEY, turn("impl"));
         fs::write(place.join(name), "{").unwrap();
-        stalled(&f, &["make"], make(), REMOVE);
+        stalled(&f, &["make"], of(71), REMOVE);
         stalled(&f, &["remove", KEY], Value::Null, REMOVE);
         // It hides no tree from the operator, and neither does a stray file.
         fs::write(place.with_file_name("notes.txt"), "stray").unwrap();
@@ -98,9 +118,81 @@ fn a_record_that_cannot_be_read() {
         assert_eq!(rows[0]["key"], KEY);
 
         let saved = kept(&f, KEY);
-        assert_eq!(fs::read_to_string(saved.join(name)).unwrap(), "{");
-        let draft = saved.join("demo#12/src/draft");
-        assert_eq!(fs::read_to_string(draft).unwrap(), "draft");
+        let read = |name: &str| fs::read_to_string(saved.join(name)).unwrap();
+        assert_eq!(read(name), "{");
+        assert_eq!(read("demo#12/src/draft"), "draft");
+        assert_eq!(read("kept.json"), "theirs");
+        f.err(&["make"], of(71), "removed");
+        if name == "life.json" {
+            opened_by_hand(&f, &saved);
+        } else {
+            goes_on(&f, 72);
+        }
+    }
+}
+
+/// The life of a place that stands is not that of the mark beside it.
+#[test]
+fn a_place_that_lost_the_record_of_its_life() {
+    let f = Fixture::new();
+    f.ok(&["make"], of(70));
+    f.free(KEY, turn("impl"));
+    f.ok(&["remove", KEY], Value::Null);
+    let tree = dir(&f.ok(&["make"], of(71)));
+    f.free(KEY, turn("impl"));
+    fs::remove_file(tree.with_file_name("life.json")).unwrap();
+    stalled(&f, &["make"], of(71), REMOVE);
+    stalled(&f, &["remove", KEY], Value::Null, REMOVE);
+    let saved = kept(&f, KEY);
+    opened_by_hand(&f, &saved);
+}
+
+/// A FIFO in place of a file stops nobody who holds the locks.
+#[test]
+fn a_checkout_whose_link_is_a_fifo() {
+    let f = Fixture::new();
+    let src = dir(&f.ok(&["make"], make())).join("src");
+    fs::write(src.join("draft"), "draft").unwrap();
+    f.free(KEY, turn("impl"));
+    let link = src.join(".git");
+    fs::remove_file(&link).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&link)
+            .status()
+            .unwrap()
+            .success()
+    );
+    stalled(&f, &["remove", KEY], Value::Null, REMOVE);
+    let draft = kept(&f, KEY).join("demo#12/src/draft");
+    assert_eq!(fs::read_to_string(draft).unwrap(), "draft");
+    goes_on(&f, 70);
+}
+
+/// The first command reports the lock. The next one clears it where nobody has it, and
+/// else leaves the branch.
+#[test]
+fn a_removal_that_cannot_delete_its_branch() {
+    for held in [false, true] {
+        let f = Fixture::new();
+        let tree = dir(&f.ok(&["make"], make()));
+        fs::write(tree.join("src/draft"), "draft").unwrap();
+        f.free(KEY, turn("impl"));
+        let branch = f.root.join("work/clones/demo/refs/heads/q12-fix");
+        let lock = branch.with_extension("lock");
+        let file = fs::File::create(&lock).unwrap();
+        let file = held.then_some(file);
+        stalled(&f, &SALVAGE, Value::Null, REMOVE);
+        stalled(&f, &["make"], of(70), REMOVE);
+        let gone = f.ok(&SALVAGE, Value::Null);
+        let patch = fs::read_to_string(gone["salvage"].as_str().unwrap()).unwrap();
+        assert!(patch.contains("draft"), "{patch}");
+        assert_eq!((lock.exists(), branch.exists()), (held, held));
+        f.err(&SALVAGE, Value::Null, "gone");
+        if let Some(file) = file {
+            drop(file);
+            fs::remove_file(&lock).unwrap();
+        }
         goes_on(&f, 70);
     }
 }
@@ -141,16 +233,20 @@ fn a_main_tree_that_is_not_clean() {
 #[test]
 fn a_mark_that_cannot_be_read() {
     let f = Fixture::new();
-    f.ok(&["make"], make());
+    f.ok(&["make"], of(70));
     f.free(KEY, turn("impl"));
     f.ok(&["remove", KEY], Value::Null);
     let mark = f.root.join("work/.tasks/.removed-demo#12");
-    fs::write(&mark, "{").unwrap();
-    stalled(&f, &["make"], of(70), REMOVE);
-    let gone = f.ok(&SALVAGE, Value::Null);
-    let saved = gone["salvage"].as_str().unwrap();
-    assert_eq!(fs::read_to_string(saved).unwrap(), "{");
-    goes_on(&f, 70);
+    // Each damaged mark is saved, also two at the same second.
+    let saved = ["{", "["].map(|text| {
+        fs::write(&mark, text).unwrap();
+        stalled(&f, &["make"], of(70), REMOVE);
+        let gone = f.ok(&SALVAGE, Value::Null);
+        PathBuf::from(gone["salvage"].as_str().unwrap())
+    });
+    assert_eq!(fs::read_to_string(&saved[0]).unwrap(), "{");
+    assert_eq!(fs::read_to_string(&saved[1]).unwrap(), "[");
+    opened_by_hand(&f, &saved[1]);
 }
 
 #[test]
@@ -169,25 +265,40 @@ fn a_removal_whose_journal_cannot_be_read() {
     fs::write(places.join(".retired-demo#12/.removal.json"), "{").unwrap();
     stalled(&f, &["remove", KEY], Value::Null, REMOVE);
     stalled(&f, &["make"], of(70), REMOVE);
-    let draft = kept(&f, KEY).join("demo#12/src/draft");
+    let saved = kept(&f, KEY);
+    let draft = saved.join("demo#12/src/draft");
     assert_eq!(fs::read_to_string(draft).unwrap(), "draft");
-    goes_on(&f, 70);
+    opened_by_hand(&f, &saved);
 }
 
-/// A tree has one user, also where another record of its place is damaged.
+/// A tree has one user, also where the record of it is damaged: a build or a test run may
+/// still work there.
 #[test]
 fn no_way_takes_a_tree_from_its_user() {
     let f = Fixture::new();
     let tree = dir(&f.ok(&["make"], make()));
     f.free(KEY, turn("impl"));
     f.ok(&["copy"], f.gate());
-    fs::write(tree.join("user.json"), "{").unwrap();
-    f.err(&SALVAGE, Value::Null, "in-use");
     let end = format!("`hgl-ai build override end {ID} --reason TEXT` ends it");
     stalled(&f, &SALVAGE, Value::Null, &end);
     f.free(&format!("{KEY}=gate"), build());
-    kept(&f, KEY);
-    goes_on(&f, 70);
+
+    let user = tree.join("user.json");
+    fs::write(&user, "{").unwrap();
+    let free = json!({"key":KEY,"user":turn("impl")});
+    let asks: [(&[&str], Value); 4] = [
+        (&["free"], free),
+        (&["make"], make()),
+        (&["remove", KEY], Value::Null),
+        (&SALVAGE, Value::Null),
+    ];
+    for (args, ask) in asks {
+        f.err(args, ask.clone(), "user-unknown");
+        stalled(&f, args, ask, "move the tree's user.json away on the host");
+    }
+    assert!(user.is_file() && tree.join("src/README").is_file());
+    fs::rename(&user, f.root.join("user.json")).unwrap();
+    assert_eq!(f.ok(&["make"], make())["reused"], true);
 }
 
 /// Without the forge nothing is known of the work yet, and the place stays.
@@ -195,11 +306,18 @@ fn no_way_takes_a_tree_from_its_user() {
 fn a_forge_that_does_not_answer_moves_nothing() {
     let f = Fixture::new();
     let tree = dir(&f.ok(&["make"], make()));
-    fs::write(tree.join("src/draft"), "draft").unwrap();
+    let src = tree.join("src");
+    fs::write(src.join("draft"), "draft").unwrap();
     f.free(KEY, turn("impl"));
     f.disconnect();
     f.err(&SALVAGE, Value::Null, "not-clean");
-    assert!(tree.join("src/draft").is_file());
+    // Nor where another step fails before the forge is asked.
+    fs::write(tree.join("task.json"), "{").unwrap();
+    f.err(&SALVAGE, Value::Null, "not-clean");
+    assert!(src.join("draft").is_file());
+    fs::rename(f.root.join("offline"), f.root.join("demo.git")).unwrap();
+    kept(&f, KEY);
+    goes_on(&f, 70);
 }
 
 #[test]
@@ -230,4 +348,28 @@ fn a_tree_of_v2_whose_files_no_patch_can_hold() {
     let draft = Path::new(gone["salvage"].as_str().unwrap()).join("src/draft");
     assert_eq!(fs::read_to_string(draft).unwrap(), "draft");
     assert_eq!(f.ok(&["list"], Value::Null), json!([]));
+}
+
+/// Stopped before its rename, or just behind it: the retry ends the same move.
+#[test]
+fn a_kept_tree_of_v2_whose_move_was_cut_short() {
+    for moved in [false, true] {
+        let f = Fixture::new();
+        let seat = f.root.join("work/worker");
+        let legacy = seat.join("demo-12");
+        let kept = f.root.join("work/salvage/kept-demo-12-abc123");
+        let at = if moved { &kept } else { &legacy };
+        fs::create_dir_all(&seat).unwrap();
+        fs::create_dir_all(&kept).unwrap();
+        fs::create_dir_all(at.join("src")).unwrap();
+        fs::write(at.join("src/draft"), "draft").unwrap();
+        let journal = seat.join(".keeping.demo-12.json");
+        let record = json!({"result":{"key":"host-a.worker.demo-12","dir":legacy,"salvage":kept},"kept":kept,"why":"stopped"});
+        fs::write(&journal, record.to_string()).unwrap();
+        let gone = f.ok(&["remove", "worker", "demo", "12"], Value::Null);
+        assert_eq!(gone["salvage"], json!(kept));
+        assert!(!legacy.exists() && !journal.exists());
+        assert_eq!(fs::read_to_string(kept.join("src/draft")).unwrap(), "draft");
+        f.err(&["remove", "worker", "demo", "12"], Value::Null, "gone");
+    }
 }

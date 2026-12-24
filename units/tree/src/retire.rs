@@ -36,7 +36,7 @@ impl Trees {
         if real_dir(&p.retired())? {
             let _guard = self.lock_clone(&p.repo)?;
             if salvage {
-                return self.finish_or_keep(p);
+                return self.finish_or_keep(p, true);
             }
             let receipt = self.finish_place(p)?;
             // A plain request may finish an earlier salvage's cleanup, but
@@ -47,6 +47,10 @@ impl Trees {
             return Ok(receipt);
         }
         let removed = p.removed()?;
+        if removed {
+            // An opening that stopped before its record left the directory empty.
+            let _ = std::fs::remove_dir(&p.root);
+        }
         if !real_dir(&p.root)? {
             if p.task.is_some() && !removed {
                 mkdir(p.root.parent().unwrap())?;
@@ -56,44 +60,59 @@ impl Trees {
             }
             return Err(TreeError::Refused("gone", format!("{key} is gone")));
         }
-        let mut unread = None;
         for tree in p.every(self)? {
-            match tree.check_user(None) {
-                Ok(_) => {}
-                Err(e) if salvage && !matches!(e, TreeError::Refused(..)) => unread = Some(e),
-                Err(e) => return Err(e),
-            }
+            tree.check_user(None)?;
         }
         let _guard = self.lock_clone(&p.repo)?;
         let clone = self.layout.clone_dir(&p.repo)?;
-        let mut forge_away = false;
-        let journal = match unread {
-            Some(e) => Err(e),
-            None => self.survey(p, &clone, salvage, &mut forge_away),
-        };
-        let journal = match journal {
+        let journal = match self.survey(p, &clone, salvage) {
             Ok(journal) => journal,
-            // Without the forge nothing is known yet: the caller asks again.
-            Err(why) if salvage && !forge_away => return self.keep_place(p, &clone, &why),
+            Err(why) if salvage => {
+                // Without the forge nothing is known of the work: the caller asks again.
+                self.forge_answers(p)?;
+                return self.keep_place(p, &clone, &why);
+            }
             Err(why) => return Err(why),
         };
-        publish(&p.journal_path(&p.root), &journal)?;
-        std::fs::rename(&p.root, p.retired()).map_err(|e| TreeError::io(&p.root, e))?;
+        self.commit_removal(p, &journal)?;
         if salvage {
-            return self.finish_or_keep(p);
+            return self.finish_or_keep(p, false);
         }
         self.finish_place(p)
     }
 
+    /// Whether the forge has the place's repository now. Asked apart from the clone, which
+    /// can be what is broken, and whatever step failed.
+    fn forge_answers(&self, p: &Place) -> Result<()> {
+        let url = self.remote.clone_url_for(&p.repo);
+        let args = ["ls-remote", "--heads", "--", &url];
+        if self.git.git.output(self.layout.root(), args)?.ok {
+            return Ok(());
+        }
+        Err(TreeError::BranchBlocked(
+            "the forge does not answer for the repository; the place is kept".into(),
+        ))
+    }
+
+    /// The one step of each removal: its journal, then the rename of the whole place.
+    pub(crate) fn commit_removal(&self, p: &Place, journal: &Value) -> Result<()> {
+        let mark = p.mark();
+        // The mark of an earlier removal never stands in for this one's journal.
+        if p.task.is_some()
+            && let Ok(text) = read_regular(&mark)
+            && let Ok(mut old) = serde_json::from_str::<Value>(&text)
+            && old.is_object()
+        {
+            old["superseded"] = true.into();
+            publish(&mark, &old)?;
+        }
+        publish(&p.journal_path(&p.root), journal)?;
+        std::fs::rename(&p.root, p.retired()).map_err(|e| TreeError::io(&p.root, e))
+    }
+
     /// Judge each tree of the place, and save its work where `salvage` asks for it. Returns
-    /// the removal's journal. `forge_away` says that an error is only a failed lookup.
-    fn survey(
-        &self,
-        p: &Place,
-        clone: &Path,
-        salvage: bool,
-        forge_away: &mut bool,
-    ) -> Result<Value> {
+    /// the removal's journal.
+    fn survey(&self, p: &Place, clone: &Path, salvage: bool) -> Result<Value> {
         let key = &p.key;
         let trees = p.trees(self)?;
         let mut tips = None;
@@ -148,9 +167,7 @@ impl Trees {
             let other_tip = tip.as_deref().filter(|oid| *oid != head);
             if (!kept || other_tip.is_some()) && tips.is_none() {
                 // Callers retry a failed lookup but park work reported as not-on-forge.
-                let listed = self.pushed_heads(clone, &tree.repo, "");
-                *forge_away = listed.is_err();
-                tips = Some(listed?.1);
+                tips = Some(self.pushed_heads(clone, &tree.repo, "")?.1);
             }
             let tips = tips.as_deref().unwrap_or_default();
             let commits = match (&file, kept, other_tip) {
@@ -221,7 +238,10 @@ impl Trees {
         let receipt = json!({"key":key,"dir":p.root,"branch":branch,"local_branch":local,
             "freed_bytes":dir_size(&p.root),"trees":copies,"salvage":saved,
             "deregistered":false,"marked":p.task.is_some()});
-        Ok(json!({"result":receipt,"old":old,"life":life.life,"opened":life.opened}))
+        Ok(
+            json!({"result":receipt,"old":old,"life":life.life,"unknown":life.unknown,
+            "opened":life.opened,"disposal":"delete"}),
+        )
     }
 
     /// Keep v2's patch path for a single tree. For multiple trees return
@@ -246,8 +266,8 @@ impl Trees {
 
     /// The record of the removal that retired the place, and where it is.
     pub(crate) fn journal(&self, p: &Place) -> Result<(PathBuf, Value)> {
-        // A mark can be that of an earlier removal, after which the place was opened
-        // again. The journal in the directory is always this one's.
+        // The journal in the directory is always this removal's. Once it is gone the mark has
+        // it too, unless that is still the one of an earlier removal.
         let moved = p.journal_path(&p.retired());
         let path = if moved.symlink_metadata().is_ok() {
             moved
@@ -257,8 +277,23 @@ impl Trees {
         let journal: Value =
             serde_json::from_str(&read_regular(&path).map_err(|e| TreeError::io(&path, e))?)
                 .map_err(|_| invalid("invalid removal journal"))?;
-        if journal["result"]["key"] != p.key {
+        let result = &journal["result"];
+        if result["key"] != p.key {
             return Err(invalid("removal journal names another place"));
+        }
+        // Only its own word deletes the place: where the work is, and that the rest may go.
+        let saved = result
+            .get("salvage")
+            .is_some_and(|saved| saved.is_null() || saved.is_string());
+        let told = match (journal["disposal"].as_str(), journal["kept"].as_str()) {
+            (Some("delete"), None) => true,
+            (Some("keep"), Some(kept)) => self.is_kept(Path::new(kept)),
+            _ => false,
+        };
+        if !saved || !told || journal["superseded"] == true {
+            return Err(invalid(
+                "the removal journal does not say what becomes of the place",
+            ));
         }
         Ok((path, journal))
     }
@@ -268,15 +303,25 @@ impl Trees {
         let retired = p.retired();
         let marker = p.mark();
         let (path, journal) = self.journal(p)?;
-        let receipt = &journal["result"];
+        let mut receipt = journal["result"].clone();
+        let keep = journal["disposal"] == "keep";
         // Keep the journal outside the directory before clearing it.
         if path != marker {
             publish(&marker, &journal)?;
         }
         let clone = self.layout.clone_dir(&p.repo)?;
         if real_dir(&clone)? {
-            self.git
-                .run(&clone, ["worktree", "prune", "--expire", "now"])?;
+            if !keep {
+                self.unpin_below(&clone, &p.root)?;
+            }
+            let pruned = self
+                .git
+                .run(&clone, ["worktree", "prune", "--expire", "now"]);
+            match pruned {
+                // What is kept is locked, and the next tree prunes too.
+                Err(e) if keep => tracing::warn!(key = %p.key, "pruning worktrees: {e}"),
+                pruned => drop(pruned?),
+            }
             if let (Some(branch), Some(old)) =
                 (receipt["local_branch"].as_str(), journal["old"].as_str())
             {
@@ -292,13 +337,14 @@ impl Trees {
                 }
             }
         }
-        match journal["kept"].as_str() {
-            Some(kept) => self.set_aside(p, &clone, Path::new(kept))?,
-            None => self.remove_dir(&retired)?,
+        if keep {
+            receipt["freed_bytes"] = self.set_aside(p, &clone, &journal)?.into();
+        } else {
+            self.remove_dir(&retired)?;
         }
         if p.task.is_none() {
             std::fs::remove_file(&marker).map_err(|e| TreeError::io(&marker, e))?;
         }
-        Ok(receipt.clone())
+        Ok(receipt)
     }
 }

@@ -1016,6 +1016,12 @@ fn the_operator_gets_past_work_in_a_submodule() {
     f.free(KEY, turn("impl"));
     let why = w.error(&["remove", KEY], Value::Null, "not-on-forge");
     assert!(why.contains("hgl-ai bridge override tree remove"), "{why}");
+    // A Git that was killed left it. No checkout may lead back to the place for that.
+    let module = f.git.run(&core, ["rev-parse", "--absolute-git-dir"]);
+    let module = PathBuf::from(module.unwrap().trim());
+    fs::write(module.join("config.lock"), "").unwrap();
+    let why = w.error(&["remove", KEY], Value::Null, "tree");
+    assert!(why.contains("hgl-ai bridge override tree remove"), "{why}");
 
     let gone = f.ok(&["remove", KEY, "--salvage"], Value::Null);
     assert!(!tree.parent().unwrap().exists());
@@ -1035,4 +1041,28 @@ fn the_operator_gets_past_work_in_a_submodule() {
     w.proved(&dir(&f.ok(&["make"], next)));
     // Another command prunes what no checkout uses. The kept one is in use.
     assert_eq!(rev(f, &kept.join(CORE), "HEAD"), mine);
+}
+
+/// Only the forge of the task's repository says that nothing is known yet. A submodule's can
+/// be gone for good, and the whole place holds its work as well.
+#[test]
+fn a_submodule_whose_forge_does_not_answer_is_kept_whole() {
+    let w = world();
+    let f = &w.f;
+    let tree = f.topic();
+    let core = tree.join("src").join(CORE);
+    let mine = commit(&f.git, &core, "mine", "mine", "mine");
+    f.free(KEY, turn("impl"));
+    w.hide("core");
+    f.disconnect();
+    w.error(&["remove", KEY, "--salvage"], Value::Null, "not-clean");
+    assert_eq!(rev(f, &core, "HEAD"), mine);
+    fs::rename(f.root.join("offline"), f.root.join("demo.git")).unwrap();
+    let gone = f.ok(&["remove", KEY, "--salvage"], Value::Null);
+    let kept = PathBuf::from(gone["salvage"].as_str().unwrap()).join("demo#12/src");
+    assert_eq!(rev(f, &kept.join(CORE), "HEAD"), mine);
+    w.show("core");
+    let mut next = again();
+    next["life"] = 70.into();
+    w.proved(&dir(&f.ok(&["make"], next)));
 }

@@ -58,6 +58,11 @@ pub(crate) enum Actor {
         name: String,
     },
 }
+/// The way past a claim that no service will end. The bridge and the builder have no
+/// override for it yet (hgl-ai#4780).
+const RELEASE: &str = "if neither its bridge, its builder nor its tester runs anything in the \
+                       tree, move the tree's user.json away on the host";
+
 impl User {
     pub fn read(v: &Value) -> Result<Self> {
         let user: Self = parse(v)?;
@@ -110,7 +115,10 @@ impl User {
     pub fn busy(&self, key: &str) -> TreeError {
         let end = match self {
             Self::Turn { .. } => {
-                "the turn's end frees it, or the start of its host's bridge".to_owned()
+                format!(
+                    "the turn's end frees it, or the start of its host's bridge. No command \
+                     does it by hand: {RELEASE}"
+                )
             }
             Self::Build { build } => {
                 format!("`hgl-ai build override end {build} --reason TEXT` ends it")
@@ -305,8 +313,23 @@ impl Place {
         clean::write_fresh(&self.dir, PUSHED_HEAD, &head)
     }
 
+    /// The tree's user. One whose record cannot be read may still work there, so nothing
+    /// takes the tree, the operator's removal included.
+    pub fn owner(&self) -> Result<Option<User>> {
+        // Nobody works in a file. A link can lead to where somebody does.
+        if matches!(self.dir.symlink_metadata(), Ok(m) if m.is_file()) {
+            return Ok(None);
+        }
+        user_at(&self.dir).map_err(|e| {
+            let key = &self.key;
+            let why =
+                format!("who uses {key} cannot be read ({e}). No command clears it: {RELEASE}");
+            TreeError::Refused("user-unknown", why)
+        })
+    }
+
     pub fn check_user(&self, expected: Option<&User>) -> Result<bool> {
-        if let Some(owner) = user_at(&self.dir)? {
+        if let Some(owner) = self.owner()? {
             if Some(&owner) != expected {
                 return Err(owner.busy(&self.key));
             }
