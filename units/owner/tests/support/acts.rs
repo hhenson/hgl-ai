@@ -430,10 +430,10 @@ async fn a_card_shown_again_is_judged_anew() {
     gate.rules_to(move |m| m.env.id.ends_with("-untapped") || hears.load(Ordering::Relaxed));
     gate.taps_on("t-1", "p-1", first).await;
     gate.free("p-1", false).await;
-    gate.up.stop().await.unwrap();
     gate.changes("accounts.a", moved.clone()).await;
 
     // The change is asked for again at the start.
+    gate.up.stop().await.unwrap();
     all.store(true, Ordering::Relaxed);
     gate.up = gate.fleet.start().await;
     gate.becomes("p-1", "waiting").await;
