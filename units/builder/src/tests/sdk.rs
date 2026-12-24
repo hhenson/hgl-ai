@@ -149,6 +149,8 @@ fn the_pool_charges_a_running_sdk_installer_what_it_holds_until_it_ends() {
     let service = root.join("service");
     let upstream = Upstream::new(&root.join("upstream"), &service);
     let sdk = root.join("sdk");
+    // A recorded lane has its archives by generation, and this is its first.
+    fs::rename(service.join("sources"), service.join("sources.1")).unwrap();
     let local = Local::new(service, keys(&sdk), Default::default());
     let local = local.recorded_with(Method::Rlimit).unwrap();
     let pool = Host::reading(64 << 30, 4 << 30);
