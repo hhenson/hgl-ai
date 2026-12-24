@@ -52,12 +52,15 @@ pub(super) async fn over(p: &Player, ctx: &Ctx, n: usize) -> Message {
 
 /// State holds this text of the first task's issue.
 async fn text(p: &Player, body: &str) {
-    let doc = json!({"repo":"hgl-ai","issue":2385,
-        "issue_text":{"title":"a task","author":"hgl-bot","body":body},
-        "folded":{"place":1,"id":"text"}});
     let state = p.connect("state");
     let key = "doc.state.thread.hgl-ai.2385";
-    match state.doc_get(key).await.unwrap() {
+    let old = state.doc_get(key).await.unwrap();
+    let edit = old.as_ref().map_or(0, |d| d.revision.0);
+    let doc = json!({"repo":"hgl-ai","issue":2385,
+        "issue_text":{"title":"a task","author":"hgl-bot","body":body,
+            "revision":{"updated_at":"2026-12-24T08:00:00Z","fingerprint":format!("{edit:064x}")}},
+        "folded":{"place":1,"id":"text"}});
+    match old {
         Some(d) => state.doc_update(key, doc, d.revision).await.unwrap(),
         None => state.doc_create(key, doc).await.unwrap(),
     };
@@ -257,7 +260,15 @@ async fn an_edit_names_a_question_of_a_worker_that_was_bound_after_it() {
 /// Each hold offers the place, also a second one by the same question.
 #[tokio::test]
 async fn a_question_that_the_text_names_again_offers_the_place_again() {
-    let (p, unit, ctx, _) = full().await;
+    for seen in [true, false] {
+        named_again(seen).await;
+    }
+}
+
+/// `seen`: the watcher looks between the two edits. Else a task that comes
+/// between them is refused, and nothing says that the question was gone.
+async fn named_again(seen: bool) {
+    let (p, unit, ctx, m) = full().await;
     let answering = p.answer_requests(&unit).await;
     let mut binding = bind_requests(&p)[0].body.clone();
     binding.as_object_mut().unwrap().remove("worker");
@@ -274,10 +285,16 @@ async fn a_question_that_the_text_names_again_offers_the_place_again() {
     })
     .await;
     text(&p, "Nothing to decide.").await;
-    handled(&ctx, &over(&p, &ctx, 1).await).await;
+    if seen {
+        handled(&ctx, &over(&p, &ctx, 1).await).await;
+    } else {
+        let next = label(&p, &m, 4, ("hgl-ai", 88)).await;
+        handled(&ctx, &next).await;
+    }
     assert_eq!(assigned(&p), [2385, 77]);
-    text(&p, "It waits for q-0123abcd again.").await;
+    text(&p, "Waits for q-0123abcd.").await;
     look().await;
+    assert_eq!(wakes(&p).len(), usize::from(seen));
     let said = held(&p, 2385);
     assert_eq!(said.len(), 2);
     handled(&ctx, &said[1]).await;

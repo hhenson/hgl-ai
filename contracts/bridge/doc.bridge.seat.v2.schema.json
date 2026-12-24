@@ -292,6 +292,11 @@
             },
             "description": "A task carried from v2: the families that v2 recorded for that head (req.bridge.bind `wrote`)."
           },
+          "life": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Added (hgl-ai#4465): the life of the task that this binding is of, from req.bridge.bind `life`, written with the binding and never changed: the place in EVT of the event that opened the task's issue again. Absent: the first life, as on every older binding. A turn under this binding is given it (cmd.roles.turn `life`), so that tree makes the task's place again. None for a topic's binding, which no bind writes."
+          },
           "layers": {
             "type": "object",
             "properties": {

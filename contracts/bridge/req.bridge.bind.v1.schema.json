@@ -45,6 +45,11 @@
       "const": true,
       "description": "Added (hgl-ai#3784): the task's issue was opened again, and this bind starts the new life of its worker. True or absent. On a worker that was cleared the bind is written, with the next number, and the worker is no longer cleared (doc.bridge.seat `cleared`). On a worker whose task is over and that is not cleared yet it is refused, as without the field: the coordinator asks again once evt.bridge.seat says `cleared`. On any other worker it changes nothing. Without it a bind for a cleared worker is refused, which keeps a late bind of the old life out."
     },
+    "life": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Added (hgl-ai#4465): the life of the task that the bind is of, by the place in EVT of the event that opened its issue again (the coordinator's). Absent: the task's first life. It goes in every bind of that life, whatever worker it is for and whether or not that worker was cleared: a worker first bound after the opening has it too. The bridge keeps it in the binding (doc.bridge.seat) and gives it to each turn under that binding (cmd.roles.turn `life`). It is not `number`, which each worker counts for itself, and it does not stand for `again`. Asked again for the same step with the same life, or with none, the bind is answered done; with another life, or with one where the binding has none, it is refused and nothing is written. Not read with `void`."
+    },
     "void": {
       "type": "boolean",
       "description": "Make `number` void, though it is not written: no later bind writes it."

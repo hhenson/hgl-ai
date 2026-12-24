@@ -52,8 +52,9 @@ one that waits for the owner (below). A task that a control seat works holds
 one only while it has a worker other than the pin updater's. No control holds a
 place without a worker, also not during a push. A control seat works a task if
 its topic wrote the change of the open pull request, as the turns show, and no
-implementor is bound. Such a task gets no implementor, also not by an operator's
-`assign` (hgl-ai#4571). The refusal, which `why` shows,
+implementor is bound. While the issue is open, the task stays that seat's after
+its pull request is closed: it is then the seat whose topic wrote last. Such a
+task gets no implementor, also not by an operator's `assign` (hgl-ai#4571). The refusal, which `why` shows,
 names the tasks that it counted.
 
 A task that waits for the owner's answer gives up its place until a turn takes
@@ -67,7 +68,8 @@ room to the tasks that wait. So does a question that comes while the task is
 idle: the watcher publishes an `owner-question-asked` decision for each hold of a
 task with a worker, also for one that began with another event, such as a pull
 request that became the task's. A question that is taken out of the text and named
-again is a new hold. The task keeps its worker, that worker's
+again is a new hold, and so is each edit of a text that names one, since the edits
+before it can have ended the hold. The task keeps its worker, that worker's
 place on the account and its pull request's place in the repository cap. The
 bridge starts the turn of the answer at once, without asking the coordinator. The
 task then counts again, so more tasks than N can be in hand for a time, and no
