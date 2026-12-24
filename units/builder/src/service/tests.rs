@@ -1618,7 +1618,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     let first = json!({"reread":"30s","kept_retry":"3600s","owner_retry":"30s","fetch_main":"600s","remote_grace":"10s",
         "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","rules_retry":"30s",
         "result_retry":"15s","reply_kept":"30s","look_retry":"30s","artifact_copy":"60s",
-        "artifact_retry":"5s"});
+        "artifact_retry":"5s","fault_known":"604800s"});
     assert_eq!(shown, json!({ "in_force": first }));
 
     // A wait that runs takes up the change, without a restart.
@@ -1635,7 +1635,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     let good = json!({"reread":"30s","kept_retry":"30s","owner_retry":"30s","fetch_main":"600s","remote_grace":"10s",
         "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","rules_retry":"30s",
         "result_retry":"15s","reply_kept":"30s","look_retry":"30s","artifact_copy":"60s",
-        "artifact_retry":"5s"});
+        "artifact_retry":"5s","fault_known":"604800s"});
     assert_eq!(shown, json!({ "in_force": good }));
     kept.await.unwrap();
 

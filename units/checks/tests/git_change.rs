@@ -194,6 +194,46 @@ fn a_reserved_unit_may_be_removed_whole() {
     assert_output(run(), 0, &["change: pass"]);
 }
 
+#[test]
+fn a_submodule_that_stays_keeps_a_reserved_unit() {
+    let repo = repo();
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write("units/kit/a.rs", "a\n");
+    repo.stage();
+    let vendor = repo.root().join("units/kit/vendor");
+    std::fs::create_dir(&vendor).unwrap();
+    let entry = format!("160000,{},units/kit/vendor", repo.rev("HEAD"));
+    repo.git(&["update-index", "--add", "--cacheinfo", &entry]);
+    repo.git(&["commit", "-qm", "submodule"]);
+    repo.git(&["checkout", "-q", "-B", "change", "main"]);
+    repo.git(&["rm", "-q", "units/kit/a.rs"]);
+    let run = || repo.check("change", &["--base", "main"]);
+    assert_output(run(), 3, &["unit-name", "units/kit/a.rs"]);
+    std::fs::remove_dir(&vendor).unwrap();
+    assert_output(run(), 0, &["change: pass"]);
+}
+
+/// Two names that are no UTF-8 and read the same as text. Linux alone takes such a name on
+/// each of its file systems.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_reserved_unit_is_found_by_a_file_whose_name_is_no_text() {
+    use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt};
+
+    let repo = repo();
+    let dir = repo.root().join("units/kit");
+    fs::create_dir(&dir).unwrap();
+    let [one, two] = [b"\xfe", b"\xff"].map(|name| dir.join(OsStr::from_bytes(name)));
+    fs::write(&one, "a\n").unwrap();
+    fs::write(&two, "b\n").unwrap();
+    repo.stage();
+    let run = || repo.check("change", &["--base", "main"]);
+    assert_output(run(), 3, &["unit-name", "a reserved name"]);
+    // One goes from the disk, and the other stays.
+    fs::remove_file(&one).unwrap();
+    assert_output(run(), 3, &["unit-name", "a reserved name"]);
+}
+
 /// How a native caller reads a run (README.md, "The native selection"): the one target
 /// that it may run, or none. `units` are those that the caller's own policy serves.
 fn selected(run: &std::process::Output, units: &[&str]) -> Option<String> {

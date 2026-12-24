@@ -7,6 +7,7 @@ use crate::{
     unit::HOME,
 };
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf};
@@ -15,7 +16,7 @@ const UNIT: &str = "checks";
 const PROGRAM: &str = "hgl-ai-checks";
 
 /// A passed artifact of `units/checks` whose files are here.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Landed {
     /// The commit of main that last changed the unit.
     pub version: String,
@@ -31,6 +32,8 @@ pub(super) struct Judge {
     pub identity: Value,
     /// What a result calls it.
     pub name: String,
+    /// It, unless it is the installed one.
+    pub program: Option<Landed>,
 }
 
 impl Lane {
@@ -96,32 +99,34 @@ impl Lane {
         let held = versions
             .lines()
             .find_map(|version| landed.iter().rfind(|l| l.version == version));
-        let Some(Landed { version, build }) = held else {
+        let Some(program @ Landed { version, build }) = held else {
             return Ok(Judge {
                 path: self.checks()?.to_owned(),
                 identity: self.installed_checks()?,
                 name: "the installed checks".into(),
+                program: None,
             });
         };
         // Beside the scratch of the steps, which can read it there and not write it.
-        let program = self.packed_checks(build);
+        let file = self.packed_checks(build);
         let dir = format!("{}/{JUDGE_DIR}", ws.tmp);
         let path = format!("{dir}/{PROGRAM}");
         if let Some(ssh) = &self.ssh {
-            let packed = program.parent().context("no program directory")?;
+            let packed = file.parent().context("no program directory")?;
             ssh.upload_tree(packed, &dir)
                 .map_err(|e| anyhow::anyhow!("checks: {e:?}"))?;
         } else {
             fs::create_dir_all(&dir)?;
             // A copy that a fork of another thread still has open cannot be started.
-            if fs::hard_link(&program, &path).is_err() {
-                fs::copy(&program, &path)?;
+            if fs::hard_link(&file, &path).is_err() {
+                fs::copy(&file, &path)?;
             }
         }
         Ok(Judge {
             path,
-            identity: json!({"version":version,"build":build}),
+            identity: json!(program),
             name: format!("checks {version:.12} of build {build}"),
+            program: Some(program.clone()),
         })
     }
 
@@ -142,7 +147,7 @@ impl Lane {
         ws: &Workspace,
         main: &str,
         tree: &str,
-        judge: String,
+        judge: Judge,
     ) -> Result<Option<Main>> {
         let Ok(commit) = self.branched_at(ws, main) else {
             return Ok(None);
@@ -155,7 +160,9 @@ impl Lane {
         Ok(Some(Main {
             commit,
             changed,
-            judge,
+            judge: judge.name,
+            program: judge.program,
+            met: Default::default(),
         }))
     }
 }

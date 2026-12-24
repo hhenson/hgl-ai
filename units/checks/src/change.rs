@@ -149,24 +149,6 @@ fn misnamed(diff: &Diff, units: &BTreeSet<String>) -> Vec<(String, String)> {
     found
 }
 
-/// The directories under `units/` that the change touches and that hold a file of the head.
-/// A checkout also lists a file that is in the index and gone from the disk, and the change
-/// does not name one that the base never had: so each is looked up until one is there.
-fn units(input: &Input, diff: &Diff) -> Result<BTreeSet<String>> {
-    let touched: BTreeSet<String> = diff.touched().into_iter().map(owner).collect();
-    let mut units = BTreeSet::new();
-    for path in input.head.paths()? {
-        let area = owner(&path);
-        let Some(unit) = area.strip_prefix("units/") else {
-            continue;
-        };
-        if touched.contains(&area) && !units.contains(unit) && input.head.read(&path)?.is_some() {
-            units.insert(unit.to_owned());
-        }
-    }
-    Ok(units)
-}
-
 const ONE_AREA: &str =
     "refused: a v3 change touches one of one unit, the kit, the contracts or the rest;";
 
@@ -184,7 +166,7 @@ pub fn check(input: &Input) -> Result<Report> {
     let areas = areas(&touched);
     let mut report = Report::new("change");
     report.set("areas", json!(areas.keys().collect::<Vec<_>>()));
-    for (file, message) in misnamed(&diff, &units(input, &diff)?) {
+    for (file, message) in misnamed(&diff, &input.head.units()?) {
         report.push(Finding::new("unit-name", file, message));
     }
     // Before the batch's members, which return early: the sum of a batch keeps it too.
