@@ -193,16 +193,15 @@ fn kept(why: impl Into<String>) -> Result<Clean> {
 }
 
 /// Pinned for every read of the checkout: no fsmonitor or untracked cache answering for
-/// the files, every untracked file shown.
-const PINNED: [&str; 8] = [
+/// the files, every untracked file shown. Paths are read with `-z`: without it Git quotes
+/// a name that has a quote, a control character or a backslash.
+const PINNED: [&str; 6] = [
     "-c",
     "core.fsmonitor=false",
     "-c",
     "core.untrackedCache=false",
     "-c",
     "status.showUntrackedFiles=all",
-    "-c",
-    "core.quotePath=false",
 ];
 
 /// Git states that mean an operation is in progress in the checkout.
@@ -583,7 +582,7 @@ impl Trees {
     /// The checkout's `HEAD`, and that no operation is in progress. `Err` is why not.
     pub(super) fn head_and_state(&self, src: &Path) -> std::result::Result<String, String> {
         let git_dir = self.pinned(src, &["rev-parse", "--absolute-git-dir"])?;
-        let git_dir = Path::new(git_dir.trim());
+        let git_dir = Path::new(git_dir.strip_suffix('\n').unwrap_or(&git_dir));
         for state in IN_PROGRESS {
             if git_dir.join(state).exists() {
                 return Err(format!("an operation is in progress ({state})"));
@@ -628,8 +627,11 @@ impl Trees {
     ) -> std::result::Result<bool, String> {
         let mut edits = false;
         // `S`: skip-worktree; a lower-case tag: assume-unchanged.
-        for line in self.pinned(src, &["ls-files", "-v"])?.lines() {
-            let tag = line.chars().next().unwrap_or(' ');
+        for entry in self
+            .pinned(src, &["ls-files", "-v", "-z"])?
+            .split_terminator('\0')
+        {
+            let tag = entry.chars().next().unwrap_or(' ');
             if tag == 'S' || tag.is_ascii_lowercase() {
                 return Err("an index entry is marked skip-worktree or assume-unchanged".into());
             }
@@ -639,13 +641,16 @@ impl Trees {
             &[
                 "status",
                 "--porcelain=v2",
+                "-z",
+                // A rename would have its old path in an entry of its own.
+                "--no-renames",
                 "--untracked-files=all",
                 "--ignored=matching",
                 "--ignore-submodules=none",
             ],
         )?;
-        for line in status.lines() {
-            match line.split_once(' ') {
+        for entry in status.split_terminator('\0') {
+            match entry.split_once(' ') {
                 Some(("!", path)) if is_build_output(src, path) => {}
                 Some(("!", path)) => return Err(format!("ignored {path} is not build output")),
                 Some(("?", path)) if salvage && !path.ends_with('/') => edits = true,
@@ -658,13 +663,14 @@ impl Trees {
                 Some(("1", fields))
                     if fields.starts_with('.')
                         && fields.split(' ').nth(1).is_some_and(|s| s.starts_with('S')) => {}
-                Some(("1" | "2", fields))
+                Some(("1", fields))
                     if salvage && fields.split_whitespace().nth(1) == Some("N...") =>
                 {
                     edits = true
                 }
                 Some(("?", path)) => return Err(format!("untracked {path}")),
-                _ if line.starts_with('#') => {}
+                // A header, which `status.showStash` adds.
+                Some(("#", _)) => {}
                 _ => return Err("uncommitted changes".into()),
             }
         }

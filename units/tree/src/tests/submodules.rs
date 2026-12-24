@@ -3,6 +3,9 @@ use super::*;
 
 /// A pushed tree of w1 with the submodule `lib` at `sub`, filled by Git alone.
 fn filled(e: &Env, issue: u64) -> (PathBuf, PathBuf) {
+    filled_at(e, issue, "sub")
+}
+fn filled_at(e: &Env, issue: u64, path: &str) -> (PathBuf, PathBuf) {
     let config = "[protocol \"file\"]\n\tallow = always\n";
     std::fs::write(e.root.join("gitconfig"), config).unwrap();
     if !e.root.join("lib.git").exists() {
@@ -11,7 +14,7 @@ fn filled(e: &Env, issue: u64) -> (PathBuf, PathBuf) {
         e.git
             .run(
                 &e.seed,
-                ["submodule", "add", "--quiet", "--name", "lib", &url, "sub"],
+                ["submodule", "add", "--quiet", "--name", "lib", &url, path],
             )
             .unwrap();
         commit(&e.git, &e.seed, "pinned", "pinned", "pins");
@@ -21,7 +24,7 @@ fn filled(e: &Env, issue: u64) -> (PathBuf, PathBuf) {
     e.git
         .run(&dir.join("src"), ["submodule", "update", "--init"])
         .unwrap();
-    let sub = dir.join("src/sub");
+    let sub = dir.join("src").join(path);
     assert!(sub.join("README").is_file());
     (dir, sub)
 }
@@ -199,4 +202,40 @@ fn a_repository_in_build_output_keeps_no_legacy_tree() {
         .unwrap()
         .unwrap();
     assert!(!dir.exists());
+}
+
+/// r31 on #4685, P1: Git quotes such a path where it is not read with `-z`. The case of
+/// the same name in `tests/integration/submodules.rs` has v3's removals.
+#[test]
+fn no_legacy_removal_loses_an_edit_below_a_path_that_git_quotes() {
+    let e = env();
+    let path = "sub\"one\n\ttwo é";
+    let (dir, sub) = filled_at(&e, 22, path);
+    let src = dir.join("src");
+    let listed = read_task(&dir).unwrap();
+    let kept = |why: &str| {
+        let error = e.trees.remove(&seat("w1"), &task(22), false).unwrap_err();
+        assert!(error.to_string().contains(why), "{error}");
+        let r = e.trees.remove_if_clean(&dir, &listed).unwrap();
+        assert!(matches!(&r, Clean::Kept(k) if k.contains(why)), "{r:?}");
+        assert_eq!(std::fs::read_to_string(sub.join("README")).unwrap(), "edit");
+    };
+    std::fs::write(sub.join("README"), "edit").unwrap();
+    kept("uncommitted changes");
+    e.git
+        .run(&src, ["rm", "--quiet", "--cached", path])
+        .unwrap();
+    commit(&e.git, &src, "dropped", "dropped", "dropped");
+    e.git.run(&src, ["push", "origin", "HEAD"]).unwrap();
+    kept(&format!("untracked {path}/"));
+    // Beside an edit that the patch can hold.
+    std::fs::write(src.join("README"), "ours").unwrap();
+    let error = e.trees.remove(&seat("w1"), &task(22), false).unwrap_err();
+    assert!(error.to_string().contains("untracked sub"), "{error}");
+    // An ordinary file of such a name goes into it.
+    std::fs::remove_dir_all(&sub).unwrap();
+    std::fs::write(&sub, "saved text").unwrap();
+    let gone = e.trees.remove(&seat("w1"), &task(22), false);
+    let patch = std::fs::read_to_string(gone.unwrap().unwrap().salvage.unwrap()).unwrap();
+    assert!(patch.contains("+saved text") && patch.contains("+ours"));
 }

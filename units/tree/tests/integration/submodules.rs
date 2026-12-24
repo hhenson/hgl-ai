@@ -938,3 +938,79 @@ fn a_commit_that_a_detached_head_left_keeps_the_tree() {
     f.git.run(&core, ["push", "origin", &to]).unwrap();
     f.ok(&["remove", KEY], Value::Null);
 }
+
+/// r31 on #4685, P1: Git quotes such a path where it is not read with `-z`. The case for
+/// v2's trees is in `src/tests/submodules.rs`.
+#[test]
+fn no_removal_loses_an_edit_below_a_path_that_git_quotes() {
+    let w = world();
+    let f = &w.f;
+    let path = "sub\"one\n\ttwo é";
+    let url = f.root.join("deep.git");
+    for branch in ["main", "topic"] {
+        f.git.run(&f.seed, ["checkout", branch]).unwrap();
+        let args = ["submodule", "add", "--quiet", "--force", "--name", "lib"];
+        f.git
+            .run(
+                &f.seed,
+                args.into_iter().chain([url.to_str().unwrap(), path]),
+            )
+            .unwrap();
+        record(f, &f.seed);
+        push(f, &f.seed, branch);
+        f.git
+            .run(&f.seed, ["submodule", "deinit", "--force", "--all"])
+            .unwrap();
+        fs::remove_dir_all(f.seed.join(path)).unwrap();
+    }
+    let edit = |tree: &Path| {
+        let file = tree.join("src").join(path).join("README");
+        assert!(file.is_file());
+        fs::write(&file, "edit").unwrap();
+        file
+    };
+    let held = |file: &Path| assert_eq!(fs::read_to_string(file).unwrap(), "edit");
+
+    // The main tree, and a copy without its record.
+    let main = edit(&dir(&f.ok(&["make"], main_tree())));
+    f.free("host-a=demo", build());
+    let why = w.error(&["remove", "host-a=demo"], Value::Null, "not-clean");
+    assert!(why.contains("uncommitted changes"), "{why}");
+    held(&main);
+    let head = rev(f, &f.seed, "topic");
+    let debug = dir(&f.ok(&["copy"], copy("debug", &head)));
+    let file = edit(&debug);
+    f.free(&format!("{KEY}=debug"), turn("debug"));
+    fs::remove_file(debug.join("task.json")).unwrap();
+    w.error(&["copy"], copy("debug", &head), "not-clean");
+    held(&file);
+    fs::write(&file, "deep").unwrap();
+    f.git
+        .run(file.parent().unwrap(), ["checkout", "README"])
+        .unwrap();
+
+    // The whole place, where the worker's commit dropped the submodule.
+    let tree = f.topic();
+    let src = tree.join("src");
+    f.git
+        .run(&src, ["rm", "--quiet", "--cached", path])
+        .unwrap();
+    record(f, &src);
+    push(f, &src, "topic");
+    let file = edit(&tree);
+    fs::write(src.join("README"), "ours").unwrap();
+    f.free(KEY, turn("impl"));
+    w.error(&["remove", KEY], Value::Null, "not-on-forge");
+    held(&file);
+    let why = w.error(&["remove", KEY, "--salvage"], Value::Null, "not-clean");
+    assert!(why.contains(r#"untracked sub\"one\n\ttwo é/"#), "{why}");
+    held(&file);
+    // Without the edit nobody works there, and the parent's own edit is saved.
+    f.git
+        .run(file.parent().unwrap(), ["checkout", "README"])
+        .unwrap();
+    let gone = f.ok(&["remove", KEY, "--salvage"], Value::Null);
+    let patch = fs::read_to_string(gone["salvage"].as_str().unwrap()).unwrap();
+    assert!(patch.contains("+ours"), "{patch}");
+    assert!(!tree.exists());
+}

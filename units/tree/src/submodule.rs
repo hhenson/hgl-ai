@@ -163,8 +163,8 @@ impl Trees {
         ];
         if let Err(e) = self.git.run(&at, args) {
             // Git moves nothing when an edit is in the way.
-            let status = ["status", "--porcelain", "--ignored", "-uall"];
-            if how == Fill::Worker && !self.git.run(&at, status)?.is_empty() {
+            let status = ["status", "--porcelain", "-z", "--ignored", "-uall"];
+            if how == Fill::Worker && !self.git.run_bytes_env(&at, status, &[])?.is_empty() {
                 return left(link, how, "has edits in files that the pin changes");
             }
             return Err(e);
@@ -204,7 +204,7 @@ impl Trees {
                 "--checkout",
                 "--no-recommend-shallow",
                 "--",
-                &format!(":(literal){}", link.path),
+                &literal(&link.path),
             ],
         )?;
         if self.found(src, &link.path)? != Found::Own || self.rev(&at, "HEAD")? != link.pin {
@@ -283,9 +283,11 @@ impl Trees {
             && link.symlink_metadata().is_ok_and(|m| m.is_file())
             && git_dir(&at).map(|dir| lexical(&dir)) == Some(module.clone())
         {
-            let tracked =
-                self.git
-                    .run_bytes_env(src, ["ls-files", "--stage", "-z", "--", &path], &[])?;
+            let tracked = self.git.run_bytes_env(
+                src,
+                ["ls-files", "--stage", "-z", "--", &literal(&path)],
+                &[],
+            )?;
             if tracked.is_empty() || tracked.starts_with(b"160000 ") {
                 self.clear(src, &path)?;
             } else {
@@ -460,7 +462,7 @@ impl Trees {
     fn served(&self, src: &Path, dir: &Path, commits: &[String]) -> Result<bool> {
         let address = self
             .git
-            .run(dir, ["config", "--get", "remote.origin.url"])?;
+            .run(dir, ["config", "-z", "--get", "remote.origin.url"])?;
         let task = src.parent().ok_or_else(|| invalid("missing checkout"))?;
         let tmp = clean::scratch_dir(task)?;
         let empty = tempfile::tempdir_in(&tmp).map_err(|e| TreeError::io(&tmp, e))?;
@@ -476,7 +478,7 @@ impl Trees {
             "--no-tags",
             "--no-write-fetch-head",
             "--",
-            address.trim_end_matches('\n'),
+            address.trim_end_matches('\0'),
         ];
         let ids = commits.iter().map(String::as_str);
         Ok(git.output_env(at, fetch.into_iter().chain(ids), &env)?.ok)
@@ -596,7 +598,8 @@ impl Trees {
             return Ok(false);
         }
         if self.commit_at(dir, "HEAD")?.is_none() {
-            return Ok(!self.git.run(dir, ["ls-files"])?.is_empty());
+            let args = ["ls-files", "-z"];
+            return Ok(!self.git.run_bytes_env(dir, args, &[])?.is_empty());
         }
         let args = [
             "diff-index",
@@ -740,7 +743,7 @@ impl Trees {
     /// Follow the address in `.gitmodules`. Git does nothing for one not yet known.
     fn sync_address(&self, src: &Path, link: &Link) -> Result<()> {
         if self.module_name(src, &link.path)?.is_some() {
-            let path = format!(":(literal){}", link.path);
+            let path = literal(&link.path);
             self.git
                 .run(src, ["submodule", "--quiet", "sync", "--", &path])?;
         }
@@ -869,6 +872,11 @@ impl Trees {
             }),
         }
     }
+}
+
+/// The pathspec of `path` and nothing else, whatever characters it has.
+fn literal(path: &str) -> String {
+    format!(":(literal){path}")
 }
 
 fn left(link: &Link, how: Fill, why: &str) -> Result<bool> {

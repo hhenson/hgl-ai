@@ -679,9 +679,11 @@ impl Trees {
             if !merged.ok {
                 let unmerged = self
                     .git
-                    .run(&src, ["diff", "--name-only", "--diff-filter=U"])
+                    .run_bytes_env(&src, ["diff", "--name-only", "-z", "--diff-filter=U"], &[])
                     .unwrap_or_default();
-                conflicts = unmerged.lines().map(str::to_string).collect();
+                conflicts = nul_paths(&unmerged)
+                    .map(|path| String::from_utf8_lossy(path).into_owned())
+                    .collect();
                 if conflicts.is_empty() {
                     let why = merged
                         .stderr
@@ -1125,16 +1127,18 @@ impl Trees {
         let checkout = self.checkout_head(src)?;
         // Read-only on the tree's own index: no optional locks, and the untracked files are
         // added to a copy of it, so a held or stale `index.lock` cannot stop the salvage.
-        let status = self.git.run(
+        let status = self.git.run_bytes_env(
             src,
             [
                 "--no-optional-locks",
                 "status",
                 "--porcelain",
+                "-z",
                 "--untracked-files=all",
             ],
+            &[],
         )?;
-        let diff = if status.trim().is_empty() {
+        let diff = if status.is_empty() {
             None
         } else {
             let base = checkout.as_deref().ok_or_else(|| {
@@ -1433,13 +1437,14 @@ impl Trees {
         name: &str,
         except: Option<&Path>,
     ) -> Result<Option<PathBuf>> {
-        let out = self.git.run(clone, ["worktree", "list", "--porcelain"])?;
+        let args = ["worktree", "list", "--porcelain", "-z"];
+        let out = self.git.run_bytes_env(clone, args, &[])?;
         let want = format!("branch refs/heads/{name}");
         let mut at: Option<PathBuf> = None;
-        for line in out.lines() {
-            if let Some(p) = line.strip_prefix("worktree ") {
-                at = Some(PathBuf::from(p));
-            } else if line == want
+        for line in nul_paths(&out) {
+            if let Some(p) = line.strip_prefix(b"worktree ") {
+                at = Some(PathBuf::from(OsStr::from_bytes(p)));
+            } else if line == want.as_bytes()
                 && let Some(p) = at.as_ref().filter(|p| p.exists())
                 && !except.is_some_and(|e| p.starts_with(e))
             {
@@ -1927,7 +1932,9 @@ fn colliding<'a>(ours: impl Iterator<Item = &'a [u8]>, theirs: &[Vec<u8>]) -> (V
 
 fn git_dir(src: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(src.join(".git")).ok()?;
-    let p = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+    // As Git reads it: a name can end with a space.
+    let text = text.trim_end_matches(['\n', '\r']);
+    let p = PathBuf::from(text.strip_prefix("gitdir: ")?);
     Some(if p.is_absolute() { p } else { src.join(p) })
 }
 
