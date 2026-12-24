@@ -437,6 +437,14 @@
       "properties": {
         "state": {
           "const": "declined"
+        },
+        "answer": {
+          "type": "object",
+          "properties": {
+            "choice": {
+              "const": "not_now"
+            }
+          }
         }
       },
       "required": [
