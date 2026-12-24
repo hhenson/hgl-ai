@@ -20,18 +20,21 @@ export function mustKeep() {
   localStorage.removeItem(PROBE);
 }
 
-/** Keep the session's page key, which the answer to a sign-in gives once. */
+/** Keep the session's page key, which the answer to a sign-in gives once. Only a newer one takes
+ *  its place: after a sign-out it opens nothing, and a tab that deleted it then could delete
+ *  the one that another tab has just kept. */
 export function keepPageKey(key) {
   if (!key) throw new Error("the console's answer has no page key. Sign in again.");
   keep(KEY, key);
 }
-export const dropPageKey = () => localStorage.removeItem(KEY);
 
-/** `headers` with the page key, if there is one. It is read each time: another tab may have
- *  signed in anew. */
-export function withPageKey(headers = {}) {
-  let key = null;
-  try { key = localStorage.getItem(KEY); } catch { /* It keeps nothing for this page. */ }
+/** The page key, or null. It is read each time: another tab may have signed in anew. */
+export function pageKey() {
+  try { return localStorage.getItem(KEY); } catch { return null; /* It keeps nothing for this page. */ }
+}
+
+/** `headers` with the page key `key`, if there is one. */
+export function withPageKey(headers = {}, key = pageKey()) {
   return key ? { ...headers, "X-HGL-Page-Key": key } : headers;
 }
 

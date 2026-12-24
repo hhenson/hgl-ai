@@ -243,7 +243,51 @@ test("what was written stays while an answer is not recorded, and goes with a si
 
   await page.run(() => [...document.querySelectorAll("#who button")].find((b) => b.textContent === "Sign out").click());
   await page.run(() => until(() => !document.getElementById("send-q-1")));
-  assert.deepEqual(await page.run(() => [sessionStorage.getItem("drafts"), document.querySelector(".failed")]), ["{}", null]);
+  assert.deepEqual(await page.run(() => [sessionStorage.getItem("drafts"), document.querySelector(".failed")]), [null, null]);
+});
+
+test("what was written before the page was loaded is shown to its own user alone", options, async (t) => {
+  const session = { sign_in: true, user: "Owner" };
+  for (const [first, on] of [
+    [() => sessionStorage.setItem("drafts", JSON.stringify({ of: "console:Owner", drafts: { "q-1": { choice: "option a" } } })), true],
+    [() => sessionStorage.setItem("drafts", JSON.stringify({ of: "console:Other", drafts: { "q-1": { choice: "option a" } } })), false],
+  ]) {
+    const page = await shown(t, { draw_ms: 0 }, { session, first });
+    page.say(update(question("q-1", 9)));
+    await page.run(() => until(() => document.getElementById("option-a-q-1")));
+    assert.deepEqual(await page.run(() => [document.getElementById("option-a-q-1").checked, sessionStorage.getItem("drafts") !== null]), [on, on]);
+  }
+});
+
+test("a browser that keeps no site data shows the page, and has what is written in memory", options, async (t) => {
+  const first = () => {
+    for (const name of ["localStorage", "sessionStorage"]) {
+      Object.defineProperty(window, name, { get() { throw new DOMException("Access is denied for this document.", "SecurityError"); } });
+    }
+  };
+  const page = await shown(t, { draw_ms: 0 }, { session: { sign_in: true, user: "Owner" }, first });
+  page.say(update(question("q-1", 9)));
+  await page.run(() => until(() => document.getElementById("option-a-q-1")));
+  await page.run(() => document.getElementById("option-a-q-1").click());
+  await page.run(() => document.getElementById("note-q-1").focus());
+  await page.type("not before noon");
+  await page.run(() => document.getElementById("send-q-1").click());
+  await page.run(() => until(() => document.querySelector(".failed")));
+  assert.equal(await page.run(() => document.getElementById("note-q-1").value), "not before noon");
+});
+
+test("a card that changes after its tap takes another one", options, async (t) => {
+  const page = await shown(t, { draw_ms: 0 }, { session: { sign_in: true, user: "Owner" } });
+  page.say(update(proposal("c-1", 5)));
+  await page.run(() => until(() => document.querySelector('[data-tap="accept"]')));
+  await page.run(() => {
+    window.card = document.querySelector('[data-row="c-1/p1"]');
+    card.querySelector('[data-tap="accept"]').click();
+  });
+  await page.run(() => until(() => card.textContent.includes("Your tap is recorded")));
+  page.say(update(proposal("c-1", 5, { shows: { key: "tasks_in_hand", now: 7, then: 8 } })));
+  await page.run(() => until(() => card.textContent.includes("its value now was 6, and is 7")));
+  assert.deepEqual(await page.run(() => [...card.querySelectorAll("[data-tap]")].map((b) => b.disabled)), [false, false]);
 });
 
 test("a card is tapped once, and says on its own element what came of it", options, async (t) => {
