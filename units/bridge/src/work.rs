@@ -611,21 +611,40 @@ async fn delist(
     job: &mut Job,
     over: &[Value],
 ) -> Result<bool> {
-    let Some(at) = next["handoff"]["revision"].as_u64() else {
-        return Ok(true);
+    match without(bus, doc, next, over).await? {
+        Some(record) => hand_over(bus, doc, next, job, record).await,
+        None => Ok(true),
+    }
+}
+
+/// The handoff that `value` names, without the waits `over`. None: it lists none.
+async fn without(bus: &Bus, doc: &Record, value: &Value, over: &[Value]) -> Result<Option<Value>> {
+    let Some(at) = value["handoff"]["revision"].as_u64() else {
+        return Ok(None);
     };
     let key = handoff_doc(seat::name_of(&doc.name));
     let Some(old) = bus.hub.doc_get_at(&key, Revision(at)).await? else {
-        return Ok(true);
+        return Ok(None);
     };
     let mut record = old.value;
     let Some(asked) = record["role"]["asked"].as_array_mut() else {
+        return Ok(None);
+    };
+    let listed = asked.extract_if(.., |id| over.contains(id)).count() > 0;
+    Ok(listed.then_some(record))
+}
+
+/// Take the wait `ask`, which a move ended, out of the handoff that `next`, the next
+/// value of `doc`, names. False: the seat moved, and nothing is written.
+pub(super) async fn unlist(bus: &Bus, doc: &Record, next: &mut Value, ask: &Value) -> Result<bool> {
+    let Some(record) = without(bus, doc, next, std::slice::from_ref(ask)).await? else {
         return Ok(true);
     };
-    if asked.extract_if(.., |id| over.contains(id)).count() == 0 {
-        return Ok(true);
-    }
-    hand_over(bus, doc, next, job, record).await
+    let Some(revision) = put_handoff(bus, doc, &record).await? else {
+        return Ok(false);
+    };
+    next["handoff"]["revision"] = json!(revision.0);
+    Ok(true)
 }
 
 /// Write `record` as the handoff that the turn of `job` is given.
@@ -2151,19 +2170,13 @@ mod tests {
         doc.save(&bus, staged(true)).await.unwrap();
         let closed = note("note.closed", "coordinator", Some(12));
         // A replay marked the send: the closing note waits for it.
-        assert!(
-            !topics::settle_parent(&bus, &mut doc, &closed)
-                .await
-                .unwrap()
-        );
+        let settled = topics::settle_parent(&bus, &mut doc, &closed).await;
+        assert_eq!(settled.unwrap(), topics::Settled::Later);
         assert_eq!(list(&doc.value, "asks").len(), 1);
         // Not marked, the ask and its draft go together.
         doc.save(&bus, staged(false)).await.unwrap();
-        assert!(
-            topics::settle_parent(&bus, &mut doc, &closed)
-                .await
-                .unwrap()
-        );
+        let settled = topics::settle_parent(&bus, &mut doc, &closed).await;
+        assert_eq!(settled.unwrap(), topics::Settled::Done);
         assert!(list(&doc.value, "asks").is_empty() && doc.value.get("events").is_none());
     }
 

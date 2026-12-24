@@ -9,6 +9,8 @@ use std::{
 };
 
 pub const ARG: &str = "--tester-exec-packed";
+/// The program that unpacks a packed step's tests: no search of `PATH` finds it.
+pub const TAR: &str = "/usr/bin/tar";
 pub(super) const EXIT: &str = "tester-packed-exit=";
 /// Why no program ran to its end, on one line.
 pub(super) const REFUSED: &str = "tester-packed-refused=";
@@ -281,7 +283,7 @@ fn execute() -> io::Result<u8> {
             "tar" => {
                 boundary.named(&cwd, &command[2])?;
                 boundary.check_links()?;
-                PathBuf::from("/usr/bin/tar")
+                PathBuf::from(TAR)
             }
             path => {
                 // Keep the name given: a program can go by its own link.
