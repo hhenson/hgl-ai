@@ -682,7 +682,7 @@ const hour = (ms) => h("time", { title: clock(ms) }, model.clock(ms, ms, 0));
 /** A hit in its sentence. One with a secret in it comes masked, with nothing to mark, or empty. */
 const sentence = (hit) => {
   if (hit.before || hit.hit || hit.after) return [hit.before, hit.hit ? h("mark", null, hit.hit) : null, hit.after];
-  return hit.decision?.line ?? "Open the message. Its text is not shown here: it may have a secret in it.";
+  return hit.decision?.line ?? "Open the message. Its text is not shown here: it may have a secret in it, or could not be checked.";
 };
 
 const threadLink = (thread, message, ...text) => h("a", { href: threads.address(thread, message) }, ...text);

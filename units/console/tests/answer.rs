@@ -218,6 +218,31 @@ impl Desk {
         let (status, body) = told.await;
         (status, body, ask)
     }
+
+    /// What the page is told where `reply` answers all that unit owner is asked, and how many
+    /// requests that were.
+    async fn served(
+        &mut self,
+        request: Request<Body>,
+        reply: impl Fn(&Value) -> Value,
+    ) -> (u16, Value, usize) {
+        let mut told = std::pin::pin!(self.told_whole(request));
+        let mut count = 0;
+        loop {
+            let ask = tokio::select! {
+                (status, body) = &mut told => return (status, body, count),
+                given = self.asked.next() => {
+                    let given = given.unwrap().unwrap();
+                    given.ack().await.unwrap();
+                    given.message.as_ref().unwrap().clone()
+                }
+            };
+            count += 1;
+            let mut reply = reply(&ask.body);
+            reply["id"] = json!(ask.env.id);
+            self.owner.answer(&ask, reply).await.unwrap();
+        }
+    }
 }
 
 fn error(body: &Value) -> String {
@@ -429,38 +454,56 @@ async fn a_hit_is_held_against_its_whole_message() {
         "hits": [hit("m-1", " weeks."), hit("m-2", "defghij"), hit("m-3", " days.")] }],
         "days": [] });
     let key = ["gh", "p_", "0123456789abctwodefghij"].concat();
-    let texts = [
-        ("m-1", "Every week.\nEvery two weeks.".to_owned()),
-        ("m-2", key),
-    ];
+    let message =
+        |id: &str, body: &str| json!({ "id": id, "sender": "owner", "at": at, "body": body });
+    let around = json!({ "thread": "c-0123abcd", "older": 0, "newer": 0, "messages": [
+        message("m-1", "Every week.\nEvery two weeks."), message("m-2", &key)] });
 
     let request = Reader::default().post(FIND, &json!({ "words": "two" }));
-    let mut told = std::pin::pin!(desk.told_whole(request));
-    // The search, and then each message once. The third is not there.
-    for _ in 0..4 {
-        let ask = tokio::select! {
-            told = &mut told => panic!("too little was asked: {told:?}"),
-            given = desk.asked.next() => {
-                let given = given.unwrap().unwrap();
-                given.ack().await.unwrap();
-                given.message.as_ref().unwrap().clone()
-            }
-        };
-        let text = texts.iter().find(|(id, _)| ask.body["message"] == *id);
-        let mut reply = match text {
-            _ if ask.body["words"] == "two" => json!({ "state": "done", "value": found }),
-            Some((id, text)) => json!({ "state": "done", "value": {
-                "thread": "c-0123abcd", "older": 0, "newer": 0,
-                "messages": [{ "id": id, "sender": "owner", "at": at, "body": text }] } }),
-            None => json!({ "state": "refused", "reason": "no message" }),
-        };
-        reply["id"] = json!(ask.env.id);
-        desk.owner.answer(&ask, reply).await.unwrap();
-    }
-    let (status, body) = told.await;
-    assert_eq!(status, 200);
+    let (status, body, count) = desk
+        .served(request, |ask| match ask["message"].as_str() {
+            None => json!({ "state": "done", "value": found }),
+            Some("m-3") => json!({ "state": "refused", "reason": "no message" }),
+            Some(_) => json!({ "state": "done", "value": around }),
+        })
+        .await;
+    // The search, one place for the first two hits, and one for the third, which is not there.
+    assert_eq!((status, count), (200, 3));
     let hits = body["threads"][0]["hits"].as_array().unwrap();
     let shown: Vec<_> = hits.iter().map(|h| (&h["hit"], &h["after"])).collect();
     let (none, two, weeks) = (json!(""), json!("two"), json!(" weeks."));
     assert_eq!(shown, [(&two, &weeks), (&none, &none), (&none, &none)]);
+}
+
+#[tokio::test]
+async fn a_search_asks_for_so_many_messages_and_leaves_the_rest_empty() {
+    let mut desk = Desk::new().await;
+    desk.hub.only("req.owner.find", &["console"]);
+    let at = "20261223T160000Z";
+    let threads: Vec<_> = (0..30)
+        .map(|n| {
+            json!({ "id": format!("c-{n:08x}"), "title": "T", "kind": "conversation",
+                "state": "open", "updated_at": at,
+                "hits": [{ "message": "m-1", "at": at, "hit": "two" }] })
+        })
+        .collect();
+    let found = json!({ "threads": threads, "days": [] });
+    let request = Reader::default().post(FIND, &json!({ "words": "two" }));
+    let (status, body, count) = desk
+        .served(request, |ask| {
+            let value = match ask["thread"].as_str() {
+                None => found.clone(),
+                Some(id) => json!({ "thread": id, "older": 0, "newer": 0, "messages": [
+                    { "id": "m-1", "sender": "owner", "at": at, "body": "one two" }] }),
+            };
+            json!({ "state": "done", "value": value })
+        })
+        .await;
+    assert_eq!((status, count), (200, 21));
+    let threads = body["threads"].as_array().unwrap();
+    let shown: Vec<_> = threads
+        .iter()
+        .map(|t| t["hits"][0]["hit"] == "two")
+        .collect();
+    assert_eq!(shown, [[true; 20].as_slice(), &[false; 10]].concat());
 }

@@ -125,8 +125,9 @@ Not shown yet: whether the coordinator gives an account work now, and why not (h
   read. Who a login is (`user`, `handle`) is left out and secrets are masked.
 - **A hit is given only as its whole message, masked, has it,** since a part of a secret has no shape
   to know it by. The message is taken from the thread's document, and an older one is asked of unit
-  owner, within `answer_seconds` for all. Where the sentence does not stand in it, or it did not come,
-  the page says that the text is not shown. Unit owner searches the text as it is: a search for a part
+  owner, within `answer_seconds` for all. One request serves the hits of a thread that are near each
+  other, and a search sends at most 20. Where the sentence does not stand in its message, or that did
+  not come or was not asked for, the page says that the text is not shown. Unit owner searches the text as it is: a search for a part
   of a secret still finds its thread.
 - **The right to send it** is withheld with that for an answer (`ASK_NOTHING`, hgl-ai#3931). Until then
   the page says that the console may not search yet. Threads that are linked from elsewhere open, with

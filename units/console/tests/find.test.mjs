@@ -245,6 +245,23 @@ test("a thread whose message is no longer in its document never stands outside t
   assert.deepEqual(days([page("c-1")], around), [["17", "c-1"]]);
 });
 
+test("a thread whose time is not sure at the end of a part does not move the parts after it", () => {
+  const of = { from: at(2026, 10, 1), to: at(2026, 11, 1) };
+  const on = (d) => at(2026, 10, d, 10);
+  // Made on the first of the days, and all that its document still has is after them.
+  const long = { id: "c-2", created_at: stamp(on(1)), updated_at: stamp(NOW), older: 30, messages: [{ id: "m-80", at: stamp(at(2026, 11, 20)) }] };
+  const docs = { ...doc("c-1", on(28)), "doc.owner.thread.c-2": long, ...doc("c-3", on(27)), ...doc("c-4", on(2)) };
+  const known = [{ threads: [thread("c-3", on(27)), thread("c-4", on(2))], days: [] }];
+  const days = (...first) => listed([{ threads: first, days: [] }, ...known], of, docs).map(([day, ...rows]) => [day.split(" ")[1], ...rows]);
+  const rest = [["27", "c-3"], ["2", "c-4"]];
+  assert.deepEqual(days(thread("c-1", on(28)), thread("c-2", NOW)), [["28", "c-1", "c-2"], ...rest]);
+  // A hit in those days need not be its newest message there.
+  const hits = [{ message: "m-9", at: stamp(on(3)), hit: "two" }];
+  assert.deepEqual(days(thread("c-1", on(28)), thread("c-2", NOW, { hits })), [["28", "c-1", "c-2"], ...rest]);
+  // One without a document has only its hit: it is not older than the first of the next part.
+  assert.deepEqual(days(thread("c-1", on(28)), thread("c-5", NOW, { hits })), [["28", "c-1"], ["27", "c-5", "c-3"], ["2", "c-4"]]);
+});
+
 test("decisions only: each in a row of its own, and one that was replaced leads to the newer", () => {
   const decision = (id, when, more) => ({ id, at: stamp(when), line: id, by: "owner", ...more });
   const newer = { thread: "c-00000002", id: "d-2" };

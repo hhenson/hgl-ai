@@ -202,30 +202,32 @@ export function finder(ask, changed, mark = () => null) {
  * When a thread stands in the list: by the rule of unit owner's search, the newest time in it that
  * the filter lets through, or the nearest to `around`. A result does not state it (`updated_at` can be
  * after the days that were asked for), so it is looked up in the thread's document. That has only
- * the newest messages: `null` where the time can be that of an older one.
+ * the newest messages: `null` where the time can be that of a message which it leaves out.
  */
 function stands(t, of, doc, until) {
   if (of.decided) return time(t.hits?.[0]?.decision?.at);
   const said = [...(doc?.messages ?? []), ...(doc?.decisions ?? []), ...(doc?.changes ?? []), ...(t.hits ?? []).map((h) => h.decision ?? h)];
   const all = [doc?.created_at, ...said.map((x) => x.at)].filter(Boolean).map(time)
     .filter((at) => at <= until && (of.from === null || at >= of.from) && (of.to === null || at < of.to));
+  // From here on the document has every message.
+  const kept = doc?.older ? time(doc.messages?.[0]?.at ?? doc.updated_at) : null;
   if (!of.around) {
-    if (all.length) return Math.max(...all);
+    const newest = Math.max(...all);
+    if (all.length && (kept === null || newest >= kept)) return newest;
     const last = time(t.updated_at);
     return (of.from === null || last >= of.from) && (of.to === null || last < of.to) ? last : null;
   }
   const around = time(of.around);
-  const kept = doc?.older ? time(doc.messages?.[0]?.at) : null;
   if (!all.length || (kept !== null && around < kept)) return null;
   return all.reduce((a, b) => (Math.abs(b - around) < Math.abs(a - around) ? b : a));
 }
 
 /**
- * The times at which `threads`, a part of the list, stand. Their order is unit owner's, so one whose
+ * The times at which `threads`, in the order of the list, stand. Their order is unit owner's, so one whose
  * time is not known stands with its neighbour: the one before it, or the next where it is the
- * first. `before` is the time of the last row of the part before. None is outside the filter.
+ * first. None is outside the filter.
  */
-function places(threads, of, docs, until, before) {
+function places(threads, of, docs, until) {
   const all = threads.map((t) => stands(t, of, docs[THREADS + t.id], until));
   let next = null;
   for (let i = all.length - 1; i >= 0; i -= 1) {
@@ -234,7 +236,7 @@ function places(threads, of, docs, until, before) {
     all[i] = Math.max(all[i], next ?? all[i]);
     next = all[i];
   }
-  let last = before;
+  let last = Infinity;
   return threads.map((t, i) => {
     // Without any neighbour: as near to its last change as the filter lets it be.
     const alone = () => (of.around ? time(of.around) : Math.min(time(t.updated_at), (of.to ?? Infinity) - 1));
@@ -252,16 +254,17 @@ const two = (n) => String(n).padStart(2, "0");
  */
 export function rows(pages, of, docs, until, now, locale = []) {
   const all = new Map();
-  let last = Infinity;
+  const parts = pages.map((page) => page.threads ?? []);
+  // Around a time each part has rows on both sides of those before it. Else the parts are one list.
+  const times = (of.around ? parts : [parts.flat()]).flatMap((part) => places(part, of, docs, until));
+  let n = 0;
   for (const page of pages) {
-    const found = page.threads ?? [];
-    // Around a time each part has rows on both sides of those before it.
-    const times = places(found, of, docs, until, of.around ? Infinity : last);
-    last = times.at(-1) ?? last;
-    for (const [i, t] of found.entries()) {
+    for (const t of page.threads ?? []) {
+      const at = times[n];
+      n += 1;
       const decision = of.decided ? t.hits?.[0]?.decision : null;
       const key = decision ? `${t.id}/${decision.id}` : t.id;
-      if (!all.has(key)) all.set(key, { key, kind: decision ? "decision" : "thread", at: times[i], thread: t });
+      if (!all.has(key)) all.set(key, { key, kind: decision ? "decision" : "thread", at, thread: t });
     }
     for (const line of page.days ?? []) {
       const key = [line.at, line.kind, line.repo, line.pr ?? line.issue, line.text].join(" ");

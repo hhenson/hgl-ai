@@ -13,7 +13,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use futures::{StreamExt, stream};
+use futures::future::join_all;
 use hgl_ai_kit::{
     HubError, Time,
     hub::{Answer as Heard, Draft, nats::MAX_MESSAGE_BYTES},
@@ -35,8 +35,11 @@ const RESULT: &str = "find-result.v1";
 /// What unit owner puts where it cut a sentence.
 const CUT: char = '\u{2026}';
 
-/// How many messages are asked for at a time, to hold hits against them.
+/// How many places are asked for at a time, to hold hits against their messages.
 const AT_ONCE: usize = 8;
+
+/// How many places one search asks for at most. The hits that are left then are not shown.
+const MOST: usize = 20;
 
 /// The rows under `name`, none where there are none.
 fn rows<'a>(value: &'a mut Value, name: &str) -> impl Iterator<Item = &'a mut Value> {
@@ -84,22 +87,24 @@ fn body_of<'a>(messages: &'a Value, id: &str) -> Option<&'a str> {
     messages.find(|m| m["id"] == id)?["body"].as_str()
 }
 
-/// The whole text of a message, masked, from unit owner.
-async fn whole(app: &App, thread: &str, message: &str, until: Time) -> Option<String> {
-    let place = json!({ "thread": thread, "message": message, "before": 0, "after": 0 });
+/// The messages around one of a thread, each whole, from unit owner. Null where none came.
+async fn around(app: &App, thread: &str, message: &str, until: Time) -> Value {
+    let place = json!({ "thread": thread, "message": message });
     let heard = app.hub.request(Draft::new(REQUEST, place), until).await;
     let Ok(Heard::Reply(reply)) = heard else {
-        return None;
+        return Value::Null;
     };
-    let (_, reply) = Reply::of(&reply.body)?;
-    let value = reply.value.filter(|v| schema::accepts(RESULT, v))?;
-    body_of(&value["messages"], message).map(redact)
+    let value = Reply::of(&reply.body).and_then(|(_, reply)| reply.value);
+    let value = value.filter(|v| schema::accepts(RESULT, v));
+    value.map_or(Value::Null, |mut v| v["messages"].take())
 }
 
 /// Hold each hit against its whole text ([`show`]): a decision's own line, a message as the
-/// thread's document has it, and else as unit owner gives it by `until`.
+/// thread's document has it, and else as unit owner gives it by `until`, for [`MOST`] places.
 async fn check_hits(app: &App, result: &mut Value, until: Time) {
-    let mut unknown = BTreeSet::new();
+    // The text of each message that the documents do not settle, and those still to ask for.
+    let mut texts: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
+    let mut left = Vec::new();
     for thread in rows(result, "threads") {
         let id = thread["id"].as_str().unwrap_or_default().to_owned();
         let doc = app.feed.doc(&format!("doc.owner.thread.{id}"));
@@ -114,19 +119,34 @@ async fn check_hits(app: &App, result: &mut Value, until: Time) {
                 Some(text) if stands_in(hit, text) => show(hit, Some(text)),
                 // An older message, or one that the document has shortened.
                 _ => {
-                    unknown.insert((id.clone(), message));
+                    let key = (id.clone(), message);
+                    if texts.insert(key.clone(), None).is_none() {
+                        left.push(key);
+                    }
                 }
             }
         }
     }
-    let texts: BTreeMap<(String, String), Option<String>> = stream::iter(unknown)
-        .map(|(thread, message)| async move {
-            let text = whole(app, &thread, &message, until).await;
-            ((thread, message), text)
-        })
-        .buffer_unordered(AT_ONCE)
-        .collect()
-        .await;
+    let mut asks = MOST;
+    while !left.is_empty() && asks > 0 && app.hub.clock().now() < until {
+        // One of a thread at a time: what comes around it can have the others.
+        let mut threads = BTreeSet::new();
+        let first = left.iter().filter(|(id, _)| threads.insert(id.clone()));
+        let round: Vec<_> = first.take(AT_ONCE.min(asks)).cloned().collect();
+        asks -= round.len();
+        let places = round
+            .iter()
+            .map(|(id, message)| around(app, id, message, until));
+        let given = join_all(places).await;
+        for ((thread, _), messages) in round.iter().zip(&given) {
+            for ((id, message), text) in &mut texts {
+                if id == thread && text.is_none() {
+                    *text = body_of(messages, message).map(redact);
+                }
+            }
+        }
+        left.retain(|key| !round.contains(key) && texts[key].is_none());
+    }
     for thread in rows(result, "threads") {
         let id = thread["id"].as_str().unwrap_or_default().to_owned();
         for hit in rows(thread, "hits") {
