@@ -362,6 +362,13 @@ that does not, until the larger one has waited `step_backfill_seconds` (default 
 at the start). From then on none passes it. This is on purpose: otherwise small steps
 could keep the pool too full for the large one for ever.
 
+On Linux less than the pool may be free also when no step runs. A step that has the pool
+to itself therefore waits for no more than seven eighths of what comes free, and then
+reserves what is free, with the jobs for that (hgl-ai#4604). What comes free is the whole
+pool, until a waiting step has seen the pool without steps for 30 minutes: then it is the
+most that was free in that time, but at least half of the pool. More that is free later
+counts at once.
+
 ## Running
 
 `hgl-ai-tester test serve` uses the kit hub settings and a `[tester]`
