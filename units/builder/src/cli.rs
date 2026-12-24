@@ -325,12 +325,25 @@ async fn control(h: &dyn Hub, host: &str, cmd: &str) -> Result<Done> {
     };
     let key = format!("doc.builder.control.{host}");
     let value = json!({"state":state});
-    let result = match h.doc_get(&key).await {
-        Ok(Some(d)) => h.doc_update(&key, value.clone(), d.revision).await,
-        Ok(None) => h.doc_create(&key, value.clone()).await,
-        Err(e) => Err(e),
+    let write = async {
+        match h.doc_get(&key).await? {
+            Some(d) => {
+                crate::service::note_written(h, &d.value, d.revision.0).await?;
+                h.doc_update(&key, value.clone(), d.revision).await?
+            }
+            None => h.doc_create(&key, value.clone()).await?,
+        };
+        Ok::<_, anyhow::Error>(())
     };
-    result.with_context(|| format!("run {cmd} on a builder's host as the builder service user"))?;
+    write.await.with_context(|| {
+        let mut why = format!("run {cmd} on a builder's host as the builder service user");
+        if matches!(cmd, "retire" | "resume") {
+            why.push_str(&format!(
+                ", or `hgl-ai build override {cmd} {host} --reason TEXT` as the operator"
+            ));
+        }
+        why
+    })?;
     display(value)
 }
 /// `build override` alone. `skip` and `unskip` are the kit's.
@@ -341,6 +354,14 @@ fresh BUILD                            build it again and replace its result
 without BUILD STEP                     build a landed artifact again without one step
 recipe UNIT [--repo REPO] [--host HOST]  take the unit's recipe from main now
 tree-remove PLACE                      save what is not on the forge and remove the place
+settle RECORD --host HOST              free the checkouts that a command of a former start
+                                       keeps, as nothing proves that it ended. On every
+                                       platform first make sure that it is gone: that no
+                                       process of it is found is no proof
+retire HOST                            its builder will not come back: it takes no build,
+                                       and another builder can end what it left
+resume HOST                            its builder, drained or retired, may take builds
+                                       again; a retired one does from its next start
 skip MESSAGE                           set aside a message that the builder cannot get past
 unskip MESSAGE                         give it to the builder again
 Each takes --reason TEXT [--thread ID] [--id ID].";
@@ -373,6 +394,7 @@ fn override_body(args: &[String]) -> Result<(Value, Asked)> {
         match flag.as_str() {
             "--host" if way == "recipe" => b["item"]["host"] = value.clone().into(),
             "--repo" if way == "recipe" => b["item"]["repo"] = value.clone().into(),
+            "--host" if way == "settle" => b["item"]["host"] = value.clone().into(),
             "--host" if way == "end" => {
                 ensure!(hgl_ai_kit::hub::is_host(value), "invalid override host");
                 asked.host = Some(value.clone());
@@ -392,6 +414,10 @@ fn override_body(args: &[String]) -> Result<(Value, Asked)> {
         tail.is_empty() && b["reason"].as_str().is_some_and(|s| !s.trim().is_empty()),
         "override requires --reason"
     );
+    ensure!(
+        way != "settle" || crate::container::valid_nonce(id) && b["item"]["host"].is_string(),
+        "settle RECORD --host HOST: RECORD is the 32 digits that the builder's error names"
+    );
     Ok((b, asked))
 }
 /// Whether the operator retired the builder of `host`. It takes no request any more.
@@ -408,15 +434,31 @@ fn untaken(id: &str, claim: &Value) -> Value {
     }
     row
 }
-/// The command that gets past the state of the build `row`.
-fn way_out(row: &Value) -> Option<String> {
+/// The command that gets past the state of the build `row`, whose builder has the state
+/// `control`.
+fn way_out(row: &Value, control: Option<&str>) -> Option<String> {
     let id = row["id"].as_str()?;
     let over = "hgl-ai build override";
     Some(match row["status"].as_str()? {
+        "queued" if matches!(control, Some("draining" | "retired")) => {
+            format!("{over} resume {} --reason TEXT", row["host"].as_str()?)
+        }
         "queued" | "running" => format!("{over} end {id} --reason TEXT"),
         // The same ask is at fault again.
         "not-run" if row["not_run_cause"] == "invalid-request" => return None,
-        "not-run" => format!("hgl-ai build again {id}"),
+        "not-run" => {
+            let again = format!("hgl-ai build again {id}");
+            // Its checkout was not free, and the reason names the command for that.
+            let mut parts = row["reason"].as_str().unwrap_or_default().split('`');
+            match parts.find(|part| part.starts_with(crate::exec::launch::SETTLE)) {
+                Some(settle) => {
+                    format!(
+                        "make sure that the former command is gone, then {settle}, then {again}"
+                    )
+                }
+                None => again,
+            }
+        }
         _ if row["replaced"].is_object() => format!("hgl-ai build again {id}"),
         "pass" | "fail" => format!("{over} fresh {id} --reason TEXT"),
         _ => return None,
@@ -447,7 +489,9 @@ async fn override_host(h: &dyn Hub, body: &Value) -> Result<Option<String>> {
             }
             host
         }
-        Some("recipe") if item["host"].is_string() => item["host"].as_str().unwrap().to_owned(),
+        Some("recipe" | "settle") if item["host"].is_string() => {
+            item["host"].as_str().unwrap().to_owned()
+        }
         _ => return Ok(None),
     };
     ensure!(
@@ -551,14 +595,26 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
         "status" => {
             let id = args.first().context("status BUILD")?;
             check_build_id(id)?;
+            let mut control = None;
             let mut row = match h.doc_get(&format!("doc.builder.build.{id}")).await? {
-                Some(d) => d.value,
+                Some(d) => {
+                    // Only a queued build's way out depends on it, and a turn's relay
+                    // refuses it: the row's reason names a drain there.
+                    if d.value["status"] == "queued"
+                        && h.identity() != hgl_ai_kit::hub::relay::IDENTITY
+                        && let Some(host) = d.value["host"].as_str()
+                    {
+                        control = h.doc_get(&format!("doc.builder.control.{host}")).await?;
+                    }
+                    d.value
+                }
                 None => {
                     let claim = h.doc_get(&claim_doc(id)).await?.context("unknown build")?;
                     untaken(id, &claim.value)
                 }
             };
-            if let Some(way) = way_out(&row) {
+            let state = control.as_ref().and_then(|d| d.value["state"].as_str());
+            if let Some(way) = way_out(&row, state) {
                 row["way_out"] = way.into();
             }
             display(row)
@@ -604,11 +660,12 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
             if cmd != "override" {
                 check_build_id(b["id"].as_str().context("build id")?)?;
             }
-            let version = if matches!(cmd, "run" | "again" | "override") {
-                2
-            } else {
-                1
+            let version = match cmd {
+                "override" => 3,
+                "run" | "again" => 2,
+                _ => 1,
             };
+            let way = b["way"].as_str().unwrap_or_default().to_owned();
             let mut draft = Draft::new(format!("req.builder.{cmd}"), b).v(version);
             if cmd == "override"
                 && let Some(host) = override_host(h, &draft.body).await?
@@ -626,12 +683,7 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                 .await?
             {
                 Answer::Reply(m) => Reply::of(&m.body).context("invalid reply")?.1,
-                Answer::NoAnswer { id } if cmd == "override" => bail!(
-                    "outcome unknown for {id}: ask again with --id {id}. If that builder will \
-                     not come back, run `hgl-ai builder retire --host HOST` on another \
-                     builder's host, and ask anew"
-                ),
-                Answer::NoAnswer { id } => bail!("outcome unknown for {id}"),
+                Answer::NoAnswer { id } => bail!(unanswered(cmd, &way, &id)),
             };
             ensure!(
                 reply.state != State::Refused,
@@ -654,6 +706,29 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
         }
         _ => bail!("unknown build command"),
     }
+}
+/// What to do after the request `id` had no answer.
+fn unanswered(cmd: &str, way: &str, id: &str) -> String {
+    let mut why = format!("outcome unknown for {id}");
+    if cmd != "override" {
+        return why;
+    }
+    why.push_str(&format!(": ask again with --id {id}. "));
+    why.push_str(&match way {
+        // Any builder does these.
+        "retire" | "resume" => format!(
+            "With no builder up, run `hgl-ai builder {way}` on that host as the builder \
+             service user"
+        ),
+        // No other builder has the record.
+        "settle" => "Only the builder of that host can settle its record: if it is down, \
+                     start it first"
+            .into(),
+        _ => "If that builder will not come back, `hgl-ai build override retire HOST \
+              --reason TEXT`, and ask anew"
+            .into(),
+    });
+    why
 }
 #[derive(Debug, Default, Serialize)]
 struct Stats {
@@ -784,6 +859,29 @@ mod tests {
             assert_eq!(second.env.v, first.env.v);
             assert_eq!(second.env.seat.as_deref(), Some("desk"));
         }
+    }
+
+    /// hgl-ai#4390: the bridge refuses a turn the builder's control record.
+    #[tokio::test]
+    async fn a_status_in_a_turn_reads_the_build_alone() {
+        let (hub, _, relay) = turn().await;
+        hub.reads("bridge", &["doc.builder.build.>".to_owned()]);
+        let builder = hub.connect("builder");
+        let control = "doc.builder.control.host-a";
+        let drained = json!({"state":"draining"});
+        builder.doc_create(control, drained).await.unwrap();
+        let name = format!("doc.builder.build.{BUILT}");
+        for (status, way) in [("queued", "end"), ("pass", "fresh")] {
+            let row = json!({"id":BUILT,"host":"host-a","status":status});
+            crate::service::replace(&builder, &name, row).await.unwrap();
+            let shown = command(relay.env(), &["status", BUILT]).await.unwrap();
+            assert_eq!(shown.value["status"], status);
+            let want = format!("hgl-ai build override {way} {BUILT} --reason TEXT");
+            assert_eq!(shown.value["way_out"], want);
+        }
+        assert!(hub.refused_reads().is_empty());
+        // The control: the relay's bridge has no right to it.
+        assert!(hub.connect("bridge.host-a").doc_get(control).await.is_err());
     }
 
     /// hgl-ai#3674
@@ -954,6 +1052,57 @@ mod tests {
         }
     }
 
+    const RECORD: &str = "0f6b1c2d3e4a59687788990a1b2c3d4e";
+
+    /// hgl-ai#4390
+    #[tokio::test(start_paused = true)]
+    async fn any_builder_may_take_a_retire_or_a_resume() {
+        use futures::FutureExt;
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        hub.rights(&crate::rights(true));
+        hub.only("req.builder.override", &["operator"]);
+        let op = hub.connect("operator");
+        for way in ["retire", "resume"] {
+            let args = [way, "host-a", "--reason", "its disk"].map(String::from);
+            let asked = client(&op, "override", &args, None).now_or_never();
+            assert!(asked.is_none());
+            let request = hub.stored().last().unwrap().decode().unwrap();
+            assert_eq!(request.env.host, None);
+            let want = json!({"way":way,"item":{"id":"host-a"},"reason":"its disk"});
+            assert_eq!(request.body, want);
+        }
+    }
+
+    /// hgl-ai#4390: no peer has the record, so to retire the host settles nothing.
+    #[test]
+    fn a_settle_without_an_answer_needs_the_builder_of_its_host() {
+        let why = unanswered("override", "settle", "o-1");
+        assert!(why.contains("ask again with --id o-1"), "{why}");
+        assert!(why.contains("start it first"), "{why}");
+        assert!(!why.contains("retire"), "{why}");
+        let why = unanswered("override", "end", "o-1");
+        assert!(why.contains("override retire HOST"), "{why}");
+        assert_eq!(unanswered("run", "", "o-1"), "outcome unknown for o-1");
+    }
+
+    /// hgl-ai#4390: the host's own command replaces what an override wrote.
+    #[tokio::test]
+    async fn a_host_command_keeps_that_an_override_was_done() {
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        hub.rights(&crate::rights(true));
+        let h = hub.connect("builder.host-a");
+        let plan = "doc.builder.steer.o1";
+        h.doc_create(plan, json!({"state":"active"})).await.unwrap();
+        let wrote = json!({"state":"active","override":"o1"});
+        let key = "doc.builder.control.host-a";
+        let at = h.doc_create(key, wrote).await.unwrap();
+        for cmd in ["drain", "retire"] {
+            control(&h, "host-a", cmd).await.unwrap();
+            let plan = h.doc_get(plan).await.unwrap().unwrap().value;
+            assert_eq!(plan["revision"], at.0, "{cmd}");
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn operator_requests_are_addressed_before_publication() {
         use futures::FutureExt;
@@ -982,6 +1131,11 @@ mod tests {
             (
                 "override",
                 vec!["tree-remove", "host-b=demo=12", "--reason", "done"],
+                "host-b",
+            ),
+            (
+                "override",
+                vec!["settle", RECORD, "--host", "host-b", "--reason", "gone"],
                 "host-b",
             ),
             ("override", vec!["end", copy, "--reason", "stop"], "host-b"),
@@ -1027,6 +1181,7 @@ mod tests {
             assert!(client(&op, cmd, &args, None).now_or_never().is_none());
             let request = hub.stored().last().unwrap().decode().unwrap();
             assert_eq!(request.env.host.as_deref(), Some(host));
+            assert_eq!(request.env.v, 3);
             if let Some(at) = args.iter().position(|a| a == "--repo") {
                 assert_eq!(request.body["item"]["repo"], args[at + 1].as_str());
             }
@@ -1098,6 +1253,11 @@ mod tests {
         assert!(parse(&[&again[..], &["--id", "o 1"]].concat()).is_err());
         assert!(parse(&["fresh", "20261218-160000-7a6b5c", "--repo", "hgl_std"]).is_err());
         assert!(parse(&["fresh", "20261218-160000-7a6b5c"]).is_err());
+        let (b, _) = parse(&["settle", RECORD, "--host", "host-a", "--reason", "gone"]).unwrap();
+        assert_eq!(b["item"], json!({"id":RECORD,"host":"host-a"}));
+        assert!(parse(&["settle", RECORD, "--reason", "gone"]).is_err());
+        let path = format!("records/{RECORD}");
+        assert!(parse(&["settle", &path, "--host", "host-a", "--reason", "gone"]).is_err());
     }
 
     #[tokio::test]
@@ -1106,7 +1266,7 @@ mod tests {
         hub.rights(&crate::rights(true));
         let done = client(&hub.connect("operator"), "override", &[], None).await;
         let mut own = vec!["end", "fresh", "without", "recipe", "tree-remove"];
-        own.extend(["skip", "unskip"]);
+        own.extend(["settle", "retire", "resume", "skip", "unskip"]);
         assert_eq!(done.unwrap().value, json!(own));
         assert!(hub.stored().is_empty());
     }
@@ -1168,6 +1328,30 @@ mod tests {
             let said = shown["way_out"].as_str().unwrap();
             let want = format!("hgl-ai build {way} {}", id(n));
             assert!(said.starts_with(&want), "{status}: {said}");
+        }
+        // hgl-ai#4390: a former command keeps the checkout, or the builder is stopped.
+        let settle = format!(
+            "{}{RECORD} --host host-a --reason TEXT",
+            crate::exec::launch::SETTLE
+        );
+        let held = json!({"id":id(5),"host":"host-a","status":"not-run",
+            "reason":format!("the checkout is not free: `{settle}` (record")});
+        let said = way_out(&held, None).unwrap();
+        let again = format!("then {settle}, then hgl-ai build again {}", id(5));
+        assert!(said.ends_with(&again), "{said}");
+        let control = "doc.builder.control.host-a";
+        for state in ["draining", "retired"] {
+            crate::service::replace(&builder, control, json!({"state":state}))
+                .await
+                .unwrap();
+            for (n, want) in [
+                (0, "resume host-a".to_owned()),
+                (1, format!("end {}", id(1))),
+            ] {
+                let shown = client(&op, "status", &[id(n)], None).await.unwrap().value;
+                let want = format!("hgl-ai build override {want} --reason TEXT");
+                assert_eq!(shown["way_out"], want, "{state}");
+            }
         }
         let claim = json!({"host":"host-a","landing":7,"asked":{"event":{"body":{
             "repo":"demo","unit":"release","platform":"linux"}}}});

@@ -388,6 +388,10 @@ read, and every write is guarded by its revision.
   topic's admission or closing write, under the seat's record held through
   it, and only once no send of them is publishing.
 
+A control seat's note that names no issue opens no topic, as `note.triage`, which names
+a repository alone (#4554). Its turn is the seat's own: the request has no `topic` and
+no `binding.number`, it claims no tree, and `evt.bridge.turn` names the note and no task.
+
 A new session starts at `task-only`, with the task's thread in one text,
 read under the state's key tokens. Its parts must agree on task and fold. A
 worker or a topic waits while the text is not whole. A reviewer is given the
@@ -568,6 +572,8 @@ uncertain outcome leaves the draft for recovery.
   only (`create_issue`), in its task's repository and with `unit:*` labels alone.
   The bridge puts a first line in its text that names the role, task and seat
   (#4455). A control seat's writes go as they are, and the forge unit checks them.
+- The role `triage` sends `req.forge.find` at v2 and `req.forge.write` at v3; every
+  other role sends v1 (#4554). Only v3 has `close_issue`, so only triage closes an issue.
 - A refusal gives the bridge's own reason in one line, masked and cut. An error of
   the hub or of a library gives no detail.
 - A request with no answer gives `unknown` with its id. So does a build or test

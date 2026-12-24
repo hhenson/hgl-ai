@@ -39,6 +39,8 @@ mod queue;
 mod replies;
 pub(crate) mod resources;
 mod routing;
+mod stalls;
+pub(crate) use stalls::note_written;
 #[cfg(test)]
 mod tests;
 type Bus = Arc<dyn Hub>;
@@ -137,14 +139,24 @@ impl Builder {
     pub fn service(hub: Bus) -> Service {
         Service::new("builder", env!("CARGO_PKG_VERSION"), hub)
             .consume(&["evt.lander.landed", "evt.coordinator.decision"])
-            .override_versions(&[2])
-            .ways(&["end", "fresh", "without", "recipe", "tree-remove"])
+            // `units/deploy` still sends v2.
+            .override_versions(&[2, 3])
+            .ways(&[
+                "end",
+                "fresh",
+                "without",
+                "recipe",
+                "tree-remove",
+                "settle",
+                "retire",
+                "resume",
+            ])
     }
     fn check(&self, m: &Message) -> Result<()> {
         let id = match m.env.kind.as_str() {
             "evt.coordinator.decision" => "evt.coordinator.decision.v2".into(),
             "req.builder.run" | "req.builder.again" => format!("{}.v2", m.env.kind),
-            "req.builder.override" => "override.builder.v2".into(),
+            "req.builder.override" => format!("override.builder.v{}", m.env.v),
             kind => format!("{kind}.v1"),
         };
         let errors = self.contracts.lock().unwrap().check(&id, &m.to_json());
@@ -1843,6 +1855,11 @@ impl Worker {
                     }
                 }
                 return Ok(changed);
+            }
+            "settle" => return self.set_aside(h.as_ref(), m, item).await,
+            "retire" | "resume" => {
+                let host = field(item, "id")?;
+                return self.set_control(h.as_ref(), m, &ov.way, host).await;
             }
             "recipe" => {
                 ensure!(
