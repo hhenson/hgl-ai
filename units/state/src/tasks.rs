@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 // The coordinator's rule for work that was not run (hgl-ai#3908).
 const NOT_RUN: &str = "not-run";
 
-/// How the detail of a wait begins while an `assign` waits behind it. The
-/// fleet's `status` line reads it back (hgl-ai#4213).
+/// The detail of `waits` while an `assign` waits behind its seat's unanswered
+/// ask (hgl-ai#4213). `state.detail` keeps the reason, so the two differ.
 pub(super) const HELD_ASSIGN: &str = "an assign waits behind an unanswered ask";
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1172,15 +1172,13 @@ impl Work {
             _ => {}
         }
     }
-    /// Whether an `assign` waits for a seat whose own build or test run has
-    /// no answer: the bridge starts no turn of that seat for it until then.
-    fn holds_assign(&self) -> bool {
+    /// Whether an `assign` waits for a seat that the bridge calls `waiting`: it
+    /// has an ask for a build or a test run with no answer.
+    fn holds_assign(&self, t: &Task, fleet: &Fleet) -> bool {
         self.waiting.iter().any(|(key, (on, kind))| {
             on == "turn"
                 && kind == "assign"
-                && matches!(key, Wait::Note(_, seat) if self.waiting.keys().any(
-                    |ask| matches!(ask, Wait::Request { key, .. } if key.is_from(seat))
-                ))
+                && matches!(key, Wait::Note(_, address) if fleet.awaits(t, address))
         })
     }
     fn state(&self) -> (&str, &str, &str) {
@@ -1419,11 +1417,7 @@ impl Work {
             |k, _| !matches!(k, Wait::Request { key, .. } if fleet.requests.get(key).is_none()),
         );
         let (name, on, detail) = self.state();
-        let detail = if matches!(on, "build" | "test") && self.holds_assign() {
-            behind_ask(detail)
-        } else {
-            detail.to_owned()
-        };
+        let held = matches!(on, "build" | "test" | "turn") && self.holds_assign(t, fleet);
         let prev = &self.row["state"];
         let mut ended = None;
         let mut row = json!({"id":e.msg.env.id,"place":e.msg.place.seq,"kind":e.kind,"sender":e.msg.env.sender,"at":e.at,"state":name});
@@ -1464,14 +1458,18 @@ impl Work {
             if !detail.is_empty() {
                 state["detail"] = json!(detail);
             }
-            let wait = json!({"on":on,"since":state["since"]});
-            if name == "WAITING" {
-                self.row["waits"] = wait;
-                extend(&mut self.row["waits"], pick(&state, &["detail"]));
-            } else {
-                remove(&mut self.row, &["waits"]);
-            }
             self.row["state"] = state;
+        }
+        let state = &self.row["state"];
+        if state["name"] == "WAITING" {
+            let mut waits = json!({"on":text(&state["for"]),"since":state["since"]});
+            extend(&mut waits, pick(state, &["detail"]));
+            if held {
+                waits["detail"] = json!(HELD_ASSIGN);
+            }
+            self.row["waits"] = waits;
+        } else {
+            remove(&mut self.row, &["waits"]);
         }
         self.append(t, e, row, out);
         out.insert(format!("doc.state.task.{}", t.key()), self.row.clone());
@@ -1552,19 +1550,6 @@ fn first_note(b: &Value, fixing: bool) -> (&'static str, &'static str) {
         _ if fixing => ("turn", "sendback"),
         _ => ("turn", "assign"),
     }
-}
-
-/// The detail of an ask's wait with an `assign` behind it. `detail` is one
-/// escaped line already, so it is only cut to the contract's 200.
-fn behind_ask(detail: &str) -> String {
-    if detail.is_empty() {
-        return HELD_ASSIGN.into();
-    }
-    let whole = format!("{HELD_ASSIGN}; {detail}");
-    if whole.chars().count() <= 200 {
-        return whole;
-    }
-    whole.chars().take(199).chain(['…']).collect()
 }
 
 fn summary(e: &Event) -> Option<String> {

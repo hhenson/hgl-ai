@@ -7721,70 +7721,84 @@ async fn a_workers_wait_says_that_its_build_was_not_run() {
     assert_eq!(get(&c, key).await["state"]["detail"], "the disk is full");
 }
 
+const HELD_ASSIGN: &str = "an assign waits behind an unanswered ask";
+
+fn seat_seven(role: &str) -> Value {
+    json!({"kind":"worker","role":role,"repo":"demo","issue":7})
+}
+
+/// The operator's `assign` for a worker of demo#7 that is already bound.
+fn assign_seven(role: &str, id: &str, seq: u64) -> Value {
+    let mut v = example(
+        "evt.coordinator.decision.v2",
+        "v3-sendback-to-a-bound-worker",
+    );
+    v["env"]["id"] = json!(format!("route-{id}"));
+    v["env"]["about"] = json!({"repo":"demo","issue":7});
+    v["body"]["action"] = json!("assign");
+    v["body"]["worker"] = seat_seven(role);
+    v["body"]["note"]["id"] = json!(id);
+    v["body"]["note"]["seq"] = json!(seq);
+    v
+}
+
+/// The bridge's word on the implementor of demo#7.
+fn bridge_seven(state: &str) -> Value {
+    let mut v = example("evt.bridge.seat.v1", "idle");
+    v["env"]["id"] = json!(format!("seat-seven-{state}"));
+    v["body"]["seat"] = seat_seven("impl");
+    v["body"]["task"]["issue"] = json!(7);
+    v["body"]["state"] = json!(state);
+    v
+}
+
+/// The implementor's report of a test run or a build that was not run.
+fn not_run_seven(on: &str, reason: &str) -> Value {
+    let mut v = if on == "test" {
+        example("evt.tester.not_run.v1", "custom-topic")
+    } else {
+        example("evt.builder.not_run.v1", "ready-worker")
+    };
+    v["body"]["notify_parts"] = seat_seven("impl");
+    v["body"]["reason"] = json!(reason);
+    v
+}
+
+async fn status_seven(c: &Ctx) -> String {
+    let shown = command::run(c.hub.as_ref(), &args(&["status"]))
+        .await
+        .unwrap();
+    let mut lines = shown.text.lines();
+    lines.find(|l| l.starts_with("demo#7 ")).unwrap().to_owned()
+}
+
 // hgl-ai#4213: only `WAITING test` was shown, and the operator's step was not.
 #[tokio::test]
 async fn an_assign_behind_an_unanswered_ask_is_shown() {
-    let worker = json!({"kind":"worker","role":"impl","repo":"demo","issue":7});
-    let reviewer = json!({"kind":"worker","role":"review","repo":"demo","issue":7});
     let key = "task.demo.7";
-    let mut test = example("evt.tester.not_run.v1", "custom-topic");
-    test["body"]["notify_parts"] = worker.clone();
-    let build = example("evt.builder.not_run.v1", "ready-worker");
-    for (on, report, reason) in [
-        ("test", &test, "ended by operator".to_owned()),
-        ("build", &build, "ended by operator".to_owned()),
-        ("build", &build, "no room; ".repeat(40)),
-    ] {
+    for on in ["test", "build"] {
         let (_, c) = context();
         let p = Projector::default();
-        let mut report = report.clone();
-        report["body"]["reason"] = json!(reason);
-        let line = async || {
-            let shown = command::run(c.hub.as_ref(), &args(&["status"]))
-                .await
-                .unwrap();
-            let mut lines = shown.text.lines().map(str::to_owned);
-            lines.find(|l| l.starts_with("demo#7 ")).unwrap()
-        };
-        apply(&p, &c, report, 1).await;
-        let alone = get(&c, key).await["state"].clone();
-        let alone_line = line().await;
-        assert_eq!(alone["for"], on);
-        assert!(reason.starts_with(alone["detail"].as_str().unwrap().trim_end_matches('…')));
+        apply(&p, &c, bridge_seven("waiting"), 1).await;
+        apply(&p, &c, not_run_seven(on, "no room"), 2).await;
+        let alone = get(&c, key).await;
+        let alone_line = status_seven(&c).await;
+        assert_eq!(alone["state"]["for"], on);
+        assert_eq!(alone["waits"]["detail"], "no room");
         assert!(!alone_line.contains("assign"), "{alone_line}");
-
-        let assign = |to: &Value, id: &str, seq: u64| {
-            let mut v = example(
-                "evt.coordinator.decision.v2",
-                "v3-sendback-to-a-bound-worker",
-            );
-            v["env"]["id"] = json!(format!("route-{id}"));
-            v["env"]["about"] = json!({"repo":"demo","issue":7});
-            v["body"]["action"] = json!("assign");
-            v["body"]["worker"] = to.clone();
-            v["body"]["note"]["id"] = json!(id);
-            v["body"]["note"]["seq"] = json!(seq);
-            v
-        };
         // The ask of one seat holds no note of another.
-        apply(&p, &c, assign(&reviewer, "assign-other", 121), 2).await;
-        assert_eq!(get(&c, key).await["state"], alone);
+        apply(&p, &c, assign_seven("review", "assign-other", 121), 3).await;
+        assert_eq!(get(&c, key).await["waits"], alone["waits"]);
 
         for handler in [&p, &Projector::default()] {
-            apply(handler, &c, assign(&worker, "assign-more", 122), 3).await;
+            apply(handler, &c, assign_seven("impl", "assign-more", 122), 4).await;
             let task = get(&c, key).await;
-            let detail = task["state"]["detail"].as_str().unwrap();
-            assert!(
-                detail.starts_with("an assign waits behind an unanswered ask; "),
-                "{detail}"
-            );
-            assert!(detail.chars().count() <= 200, "{detail}");
-            assert_eq!(task["waits"]["detail"], detail);
-            // The same wait goes on.
-            for field in ["name", "for", "since", "place"] {
-                assert_eq!(task["state"][field], alone[field]);
-            }
-            let line = line().await;
+            // The same wait goes on, with its reason.
+            assert_eq!(task["state"], alone["state"]);
+            assert_eq!(task["waits"]["detail"], HELD_ASSIGN);
+            assert_eq!(task["waits"]["on"], on);
+            assert_eq!(task["waits"]["since"], alone["waits"]["since"]);
+            let line = status_seven(&c).await;
             assert!(line.contains(&format!(" {on} (assign waits)")), "{line}");
         }
 
@@ -7792,12 +7806,95 @@ async fn an_assign_behind_an_unanswered_ask_is_shown() {
         let mut dropped = example("evt.bridge.note.v1", "ended-drop-cleared");
         dropped["env"]["about"]["issue"] = json!(7);
         dropped["body"]["task"]["issue"] = json!(7);
-        dropped["body"]["seat"] = worker.clone();
+        dropped["body"]["seat"] = seat_seven("impl");
         dropped["body"]["note"] = json!("assign-more");
         dropped["body"]["kind"] = json!("note.assign");
-        apply(&p, &c, dropped, 4).await;
-        assert_eq!(get(&c, key).await["state"], alone);
-        assert_eq!(line().await, alone_line);
+        apply(&p, &c, dropped, 5).await;
+        let task = get(&c, key).await;
+        assert_eq!(task["state"], alone["state"]);
+        assert_eq!(task["waits"], alone["waits"]);
+        assert_eq!(status_seven(&c).await, alone_line);
+    }
+}
+
+#[tokio::test]
+async fn an_assign_behind_an_ask_with_no_report_yet_is_shown() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let key = "task.demo.7";
+    apply(&p, &c, assign_seven("impl", "assign-more", 122), 1).await;
+    let before = get(&c, key).await;
+    assert_eq!(before["waits"]["detail"], "assign");
+    let line = status_seven(&c).await;
+    assert!(!line.contains("(assign waits)"), "{line}");
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, bridge_seven("waiting"), 2).await;
+        let task = get(&c, key).await;
+        assert_eq!(task["state"], before["state"]);
+        assert_eq!(task["waits"]["detail"], HELD_ASSIGN);
+        let line = status_seven(&c).await;
+        assert!(line.contains(" turn (assign waits)"), "{line}");
+    }
+    // The ask has its answer: the assign waits for its turn alone.
+    apply(&p, &c, bridge_seven("idle"), 3).await;
+    assert_eq!(get(&c, key).await["waits"], before["waits"]);
+}
+
+#[tokio::test]
+async fn an_admitted_assign_ends_the_asks_that_can_have_no_answer() {
+    for on in ["test", "build"] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let key = "task.demo.7";
+        apply(&p, &c, bridge_seven("waiting"), 1).await;
+        apply(&p, &c, not_run_seven(on, "ended by operator"), 2).await;
+        apply(&p, &c, assign_seven("impl", "assign-more", 122), 3).await;
+        let [_, start, end] = worker_turn("assign", "coordinator");
+        let of_seven = |mut v: Value| {
+            v["env"]["about"] = json!({"repo":"demo","issue":7});
+            v["body"]["seat"] = seat_seven("impl");
+            v["body"]["target"]["issue"] = json!(7);
+            v["body"]["task"]["issue"] = json!(7);
+            v["body"]["notes"][0]["id"] = json!("assign-more");
+            v["body"]["notes"][0]["seq"] = json!(122);
+            if v["body"]["phase"] == "started" {
+                v["body"]["note"]["seq"] = json!(122);
+            } else {
+                v["body"]["trigger"][0]["seq"] = json!(122);
+                v["body"]["trigger"][0]["issue"] = json!(7);
+            }
+            v
+        };
+        apply(&p, &c, of_seven(start.clone()), 4).await;
+        assert_eq!(get(&c, key).await["state"]["name"], "CODING");
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, of_seven(end.clone()), 5).await;
+            let task = get(&c, key).await;
+            assert_ne!(task["state"]["for"], on, "{}", task["state"]);
+            assert!(task.get("waits").is_none(), "{}", task["waits"]);
+        }
+        // Nothing holds the next one.
+        apply(&p, &c, bridge_seven("idle"), 6).await;
+        apply(&p, &c, assign_seven("impl", "assign-again", 123), 7).await;
+        let task = get(&c, key).await;
+        assert_eq!(task["state"]["for"], "turn");
+        assert_eq!(task["waits"]["detail"], "assign");
+        let line = status_seven(&c).await;
+        assert!(!line.contains("(assign waits)"), "{line}");
+    }
+}
+
+#[tokio::test]
+async fn a_reason_with_the_words_of_a_waiting_assign_shows_none() {
+    for reason in [HELD_ASSIGN.to_owned(), format!("{HELD_ASSIGN}; see log")] {
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, bridge_seven("waiting"), 1).await;
+        apply(&p, &c, not_run_seven("test", &reason), 2).await;
+        let task = get(&c, "task.demo.7").await;
+        assert_eq!(task["state"]["detail"], reason);
+        let line = status_seven(&c).await;
+        assert!(!line.contains("(assign waits)"), "{line}");
     }
 }
 

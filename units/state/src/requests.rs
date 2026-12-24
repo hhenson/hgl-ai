@@ -21,16 +21,6 @@ impl Request {
         self.task.as_ref() == Some(t)
     }
 
-    /// Whether the seat with this note address asked. A topic's notes come to
-    /// its control seat's address.
-    pub fn is_from(&self, address: &str) -> bool {
-        let topic = self.seat.strip_prefix("topic.");
-        self.seat == address
-            || topic
-                .and_then(|rest| rest.split('.').next())
-                .is_some_and(|name| address.strip_prefix("control.") == Some(name))
-    }
-
     pub fn read(e: &Event) -> Result<Option<Self>, ()> {
         let b = e.b;
         let env = &e.msg.env;
@@ -588,28 +578,5 @@ impl Requests {
             },
         });
         true
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_ask_is_from_the_address_of_its_seats_notes() {
-        for (seat, address, from) in [
-            ("worker.impl.demo.7", "worker.impl.demo.7", true),
-            ("worker.impl.demo.7", "worker.review.demo.7", false),
-            ("topic.designer.demo.7", "control.designer", true),
-            ("topic.designer.demo.7", "control.design", false),
-            ("control.designer", "control.designer", true),
-        ] {
-            let request = Request {
-                seat: seat.into(),
-                task: None,
-                ask: "ask".into(),
-            };
-            assert_eq!(request.is_from(address), from, "{seat} {address}");
-        }
     }
 }
