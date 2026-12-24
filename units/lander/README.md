@@ -136,8 +136,9 @@ of another way, line 8 names none. `drop` stands for
 - **Its turn.** It goes ahead of each ask that waits. It waits for a push that is under
   way. An earlier push that cannot be settled refuses it, with the command that sets that
   one aside. Overrides are served one at a time.
-- **Judged** for at most 60 s, so that evidence which does not come holds up no override.
-  Line 1 then says `not judged in time`.
+- **Judged** for at most `figures.override_judge_seconds` in each try, so that evidence which
+  does not come holds up no override. Line 1 then says `not judged in time`. With three tries
+  a refusal can take over three times as long.
 - **The settings** are read again for each try and last before the push. An override that
   they no longer allow is refused, unless its push was taken before that.
 - **The record.** An `evt.lander.status` has the lines as they stand. It is of the
@@ -149,11 +150,16 @@ of another way, line 8 names none. `drop` stands for
   queue with the landing. One for another head is judged next, and `evt.lander.refused` ends it.
 - **Refused** is final: send a new one. That is after three tries, as `main` can move
   between the judgement and the push, and at once for a head that moved or conflicts.
+  One that comes after the wait below is in memory only until the kit asks again. If the
+  lander restarts before that, or the kit does not ask within
+  `figures.override_late_seconds` and the answer goes, the same override gets three new
+  tries. It still lands the head once at most.
 - **No answer yet.** The lander takes other requests and events when an override takes
-  longer than 5 s. Then, and while its own push is not settled, or the hub or the lease is
-  lost, the kit asks again every 30 s, also after the command has stopped waiting. Repeat the
-  command with `--id ID` to read the outcome. How an override ended stays in
-  `doc.lander.dispatch` until the kit has recorded it, whatever other overrides follow.
+  longer than `figures.override_wait_seconds`. Then, and while its own push is not settled,
+  or the hub or the lease is lost, the kit asks again every 30 s, also after the command has
+  stopped waiting. Repeat the command with `--id ID` to read the outcome. How an override
+  ended stays in `doc.lander.dispatch` until the kit has recorded it, whatever other
+  overrides follow.
 - A lander from before #4306 does not start on the saved attempt of an override, until an
   attempt by the rules has followed it.
 
@@ -558,6 +564,9 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `figures.ask_seconds` | 30 | wait for the builder's reply |
 | `figures.risk_seconds` | 60 | wait for the forge to read the risk again, never past the lease |
 | `figures.git_seconds` | 60 | limit of one Git command |
+| `figures.override_wait_seconds` | 5 | how long an override that merges keeps the lander from other requests and events, below 300 |
+| `figures.override_judge_seconds` | 60 | limit of one judgement of such an override. Each of its three tries has its own |
+| `figures.override_late_seconds` | 600 | how long its answer is kept in memory for the kit to ask again, at least 60. The time that the lander waits for other overrides does not count. An older one goes when another is kept |
 | `figures.attempts_counted` | 20 | how many first attempts of a repository are counted, at most 200 |
 | `figures.attempts_hub_percent` | 10 | more hub refusals than this share of them is a warning |
 | `figures.review_search_limit` | 100000 | stage assignments the review judge tries on one path, 1 to 10000000. Past it the review is `missing` and the line names the limit. A change counts from the next look. Keep it the same as `review_search_limit` in `[coordinator.tuning]`: a path that one judge proves within its limit can be missing in the other |
