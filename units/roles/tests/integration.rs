@@ -11,6 +11,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Arc, atomic::AtomicI32},
 };
 hgl_ai_kit::command_player_test!();
 mod ask;
@@ -89,6 +90,8 @@ struct Fixture {
     cap: CommandPlayer,
     location: CommandPlayer,
     run: CommandPlayer,
+    /// The process that [`Fixture::asked`] waits for; 0 for none.
+    asking: Arc<AtomicI32>,
 }
 
 impl Fixture {
@@ -209,6 +212,7 @@ esac"#
             cap,
             location,
             run,
+            asking: Arc::default(),
         };
         f.adaptor("exec run/program \"$@\"");
         f

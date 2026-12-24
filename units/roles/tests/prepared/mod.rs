@@ -5,7 +5,10 @@ use std::{
     io::Read as _,
     net::{TcpListener, TcpStream},
     process::{Child, ChildStdin},
-    sync::mpsc::{self, RecvTimeoutError},
+    sync::{
+        atomic::Ordering::SeqCst,
+        mpsc::{self, RecvTimeoutError},
+    },
     thread,
     time::Duration,
 };
@@ -111,9 +114,12 @@ impl Fixture {
             pid: role.id() as i32,
             stdin: role.stdin.take().unwrap(),
         };
+        self.asking.store(asking.pid, SeqCst);
+        let running = self.asking.clone();
         // Its end wakes the listener, whether it asked or not.
         let done = thread::spawn(move || {
             let output = role.wait_with_output().unwrap();
+            running.store(0, SeqCst);
             drop(TcpStream::connect(address).unwrap());
             output
         });
@@ -442,8 +448,20 @@ fn a_hygiene_refusal_that_only_a_round_end_meets_is_the_reason_of_its_failure() 
 /// test program without a word of where it stood.
 const HANG: Duration = Duration::from_secs(120);
 
+/// For a stopped wait to reap its process.
+const REAP: Duration = Duration::from_secs(30);
+
 /// What `wait` gives. One that never ends fails the test by its name, `what`.
 fn within<T: Send + 'static>(what: &str, wait: impl FnOnce() -> T + Send + 'static) -> T {
+    within_or(what, || {}, wait)
+}
+
+/// The same, where `stop` ends the process that a hanging `wait` waits for.
+fn within_or<T: Send + 'static>(
+    what: &str,
+    stop: impl FnOnce(),
+    wait: impl FnOnce() -> T + Send + 'static,
+) -> T {
     let (done, ended) = mpsc::channel();
     let waiting = thread::spawn(move || {
         let _ = done.send(wait());
@@ -451,7 +469,12 @@ fn within<T: Send + 'static>(what: &str, wait: impl FnOnce() -> T + Send + 'stat
     // test-sleeps: exception: a hang guard around an event wait, to name the one that hangs
     match ended.recv_timeout(HANG) {
         Ok(got) => got,
-        Err(RecvTimeoutError::Timeout) => panic!("still waiting after {HANG:?}: {what}"),
+        Err(RecvTimeoutError::Timeout) => {
+            stop();
+            // test-sleeps: exception: a hang guard around the end of the stopped wait
+            let _ = ended.recv_timeout(REAP);
+            panic!("still waiting after {HANG:?}: {what}")
+        }
         // It panicked: its own words are the failure.
         Err(RecvTimeoutError::Disconnected) => {
             std::panic::resume_unwind(waiting.join().unwrap_err())
@@ -459,13 +482,31 @@ fn within<T: Send + 'static>(what: &str, wait: impl FnOnce() -> T + Send + 'stat
     }
 }
 
+/// The first role. Its end, also that of a failed test, kills and reaps it, and lets the
+/// `tree free` that it leaves behind go on.
+struct First {
+    role: Child,
+    hold: fs::File,
+}
+
+impl Drop for First {
+    fn drop(&mut self) {
+        let _ = self.role.kill();
+        let _ = self.role.wait();
+        let _ = self.hold.write_all(b"go\n");
+    }
+}
+
 /// Killed after its push, before its result: only the journal has its turn id.
 #[test]
 fn a_writer_that_died_after_its_push_is_still_named() {
-    let f = Fixture::new();
-    for name in ["hold", "started"] {
-        f.fifo(name);
-    }
+    let f = within("the fixture is made", || {
+        let f = Fixture::new();
+        for name in ["hold", "started"] {
+            f.fifo(name);
+        }
+        f
+    });
     fs::write(f.root.join("hold-on"), "free").unwrap();
     // Open for both, so that neither end of a pipe waits for the other to open.
     let open = |name: &str| {
@@ -473,15 +514,18 @@ fn a_writer_that_died_after_its_push_is_still_named() {
         both.read(true).write(true);
         both.open(f.root.join(name)).unwrap()
     };
-    let (mut hold, both) = (open("hold"), open("started"));
+    let (hold, both) = (open("hold"), open("started"));
     let mut started = BufReader::new(fs::File::open(f.root.join("started")).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut cmd = f.bound_command(&turn(FIRST, None), &listener);
-    let mut role = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
+    let first = First {
+        hold: hold.try_clone().unwrap(),
+        role: cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    };
     within("the first role asks the bridge", move || {
         serve(&listener, accept).unwrap()
     });
@@ -491,24 +535,33 @@ fn a_writer_that_died_after_its_push_is_still_named() {
         assert_eq!(line, "held\n");
         started
     });
-    role.kill().unwrap();
-    within("the killed role ends", move || role.wait().unwrap());
-    // Let the orphaned `tree free` end before the next turn. From here on it alone has
-    // `started` open for writing; `hold` stays open here, so that the line is not lost.
+    within("the killed role ends", move || drop(first));
+    // The orphaned `tree free` ends before the next turn. From here on it alone has
+    // `started` open for writing; `hold` stays open here, so that its line is not lost.
     drop(both);
-    hold.write_all(b"go\n").unwrap();
     within("the orphaned `tree free` ends", move || {
         let mut rest = String::new();
         started.read_to_string(&mut rest).unwrap();
         assert_eq!(rest, "");
     });
     drop(hold);
-    let head = f.head();
-    let (f, r, p) = within("the second turn ends", move || {
+    let (f, head) = within("Git reads the head", move || {
+        let head = f.head();
+        (f, head)
+    });
+    let asking = f.asking.clone();
+    let stop = || {
+        let pid = asking.load(SeqCst);
+        if pid > 0 {
+            // SAFETY: kill(2) reads and writes no memory. The id is cleared once reaped.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    };
+    let (f, r, p) = within_or("the second turn ends", stop, move || {
         let (r, p) = f.accepted(&turn(SECOND, Some(json!({"turn":"evt-first"}))));
         (f, r, p)
     });
-    f.pushed(&r);
+    within("Git shows the second turn's push", move || f.pushed(&r));
     let cp = &p["checkpoint"];
     assert_eq!(
         (&cp["committed"], &cp["pushed"]),
