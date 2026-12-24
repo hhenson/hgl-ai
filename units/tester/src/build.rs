@@ -279,6 +279,9 @@ pub struct StepSummary {
     pub cpu_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_bytes: Option<u64>,
+    /// What it held of the step pool, whatever it used and whatever its cap is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_bytes: Option<u64>,
     /// The memory cap it ran under; `None` where there is none (a Windows remote).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap_bytes: Option<u64>,
@@ -336,6 +339,7 @@ impl StepSummary {
             start_offset_ms: None,
             cpu_ms: None,
             peak_bytes: None,
+            reserved_bytes: None,
             cap_bytes: None,
             cache: None,
             cxx_cache: None,

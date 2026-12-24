@@ -159,7 +159,10 @@ impl Row {
             return false;
         };
         let back = self.routing.sendback.as_ref().is_some_and(|o| {
-            o.intent.action == "sendback" && o.intent.head == head && self.visits(o)
+            o.intent.action == "sendback"
+                && o.intent.head == head
+                && self.visits(o)
+                && !self.withdrawn(&o.intent)
         });
         // One that went to the controller is still reviewed if its PR is open.
         let refused = self.refused_ready.as_ref().is_some_and(|r| {
