@@ -619,6 +619,10 @@ impl Dispatch {
                 if !state["queue"].is_object() {
                     set_aside.push(unqueued(j.row.review.labels()));
                 }
+                // State keeps a member in the queue.
+                if crate::tier::has_label(j.row.review.labels(), "bundled") {
+                    set_aside.push("its label bundled: its bundle is assigned instead".into());
+                }
                 if !rules.starts(&task.repo, j.row.review.labels()) {
                     set_aside.push("start_labels has none of its labels alone".into());
                 }

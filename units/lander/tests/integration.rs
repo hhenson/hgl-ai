@@ -303,7 +303,7 @@ use hgl_ai_lander::{
     attempt::{Attempt, Bound, By, Evidence, Land},
     count::Fate,
     evidence::{Checked, Target},
-    journal::{Asked, Gate, Journal, Work, Works},
+    journal::{Asked, Gate, Journal, Saved, Work, Works},
     queue::Withdrawal,
     review_facts::MainFact,
     review_judge::{Limits, judge},

@@ -756,9 +756,14 @@ mod fixtures {
         assert!(git(&["ls-remote", "-q", &url("core"), "main"]));
         assert!(!git(&["ls-remote", "-q", &url("other"), "main"]));
 
-        // The adaptor's user sees that push, so a Ready does not stay pending.
+        // This forge answers as the adaptor's user, which sees each row that is there, and
+        // shows the settings of who has none. The push above may get its row only later.
         let feed = step(Step::Feed);
-        assert!(feed.contains("sees every push"), "{feed}");
+        assert!(
+            feed.contains("v3-forge sees all of the newest 10"),
+            "{feed}"
+        );
+        assert!(!feed.contains(access::WARNING), "{feed}");
 
         let worker = Worker {
             user: "v3-worker".into(),
