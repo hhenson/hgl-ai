@@ -5,7 +5,7 @@
 //! - `evt.usage.override` place advancement so stream order compares readings and
 //!   rewrites on `EVT`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use anyhow::{Result, bail};
 use hgl_ai_kit::clock::parse_stamp;
@@ -15,6 +15,7 @@ use serde::Deserialize;
 use crate::record::{
     MAX_UNPARSED_CHARS, OperatorHold, OperatorLimit, OperatorWindow, Runtime, UsageBucket,
     UsageExhaustion, UsageRecord, check_account, check_profile, check_stamp, check_user,
+    pending_exhaustion,
 };
 
 /// Signed-in payload fields of `evt.bridge.account.v1`.
@@ -82,6 +83,9 @@ impl AccountReading {
         for spent in &self.exhaustion {
             if spent.scope.is_empty() {
                 bail!("empty exhaustion scope");
+            }
+            if spent.plan.as_deref() == Some("") {
+                bail!("empty exhaustion plan");
             }
             check_stamp(&spent.observed_at)?;
             check_stamp(&spent.resets_at)?;
@@ -185,17 +189,14 @@ pub fn fold_reading(
     };
 
     next.inherit_exhaustion(prev);
-    if plan_changed(prev, reading) {
-        next.exhaustion.clear();
-    }
     next.exhaustion
-        .retain(|e| !window_gone(reading, &e.scope, &e.window));
-    // The plan that a carried exhaustion was spent under stays known through a reading
-    // that names none, for the comparison with the next plan.
-    if next.plan.is_none() && !next.exhaustion.is_empty() {
-        next.plan = prev.and_then(|p| p.plan.clone());
-    }
-    merge_reading_exhaustion(&mut next, &reading.exhaustion);
+        .retain(|e| !plan_changed(reading, e) && !window_gone(reading, &e.scope, &e.window));
+    let own = reading.exhaustion.iter().cloned().map(|mut spent| {
+        spent.plan = spent.plan.or_else(|| reading.plan.clone());
+        spent
+    });
+    let entries = std::mem::take(&mut next.exhaustion).into_iter().chain(own);
+    next.exhaustion = pending_exhaustion(entries, &next.observed_at);
     if let Some(op) = &next.operator {
         next.exhaustion.retain(|e| !op.holds(&e.scope, &e.window));
     }
@@ -203,11 +204,10 @@ pub fn fold_reading(
     Ok(FoldOutcome::Write(Box::new(next)))
 }
 
-/// The account has another plan than the document before it: what was spent under the
-/// old one says nothing of the new (hgl-ai#4622). An unknown plan is no other plan.
-fn plan_changed(prev: Option<&UsageRecord>, reading: &AccountReading) -> bool {
-    let old = prev.and_then(|p| p.plan.as_ref());
-    matches!((old, &reading.plan), (Some(old), Some(new)) if old != new)
+/// The account has another plan than the one that this window was spent under: that says
+/// nothing of the new plan (hgl-ai#4622). An unknown plan, on either side, is no other plan.
+fn plan_changed(reading: &AccountReading, spent: &UsageExhaustion) -> bool {
+    matches!((&spent.plan, &reading.plan), (Some(old), Some(new)) if old != new)
 }
 
 /// The account no longer has this window: a complete reading covers its scope and does
@@ -277,24 +277,6 @@ fn merge_buckets(
         }
     }
     out
-}
-
-fn merge_reading_exhaustion(next: &mut UsageRecord, incoming: &[UsageExhaustion]) {
-    let observed = parse_stamp(&next.observed_at);
-    let mut pending = BTreeMap::<(String, String), UsageExhaustion>::new();
-    for spent in next.exhaustion.drain(..).chain(incoming.iter().cloned()) {
-        if parse_stamp(&spent.resets_at) <= observed {
-            continue;
-        }
-        let key = (spent.scope.clone(), spent.window.clone());
-        if pending
-            .get(&key)
-            .is_none_or(|held| held.resets_at < spent.resets_at)
-        {
-            pending.insert(key, spent);
-        }
-    }
-    next.exhaustion = pending.into_values().collect();
 }
 
 /// Apply an `override.usage.v1` `rewrite` onto an existing `doc.usage.account` record.

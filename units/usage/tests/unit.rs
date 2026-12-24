@@ -657,12 +657,14 @@ fn rewrite_holds_exhaustion_and_scoped_limit_set_aside_match_contract_examples()
                 window: "5h".into(),
                 observed_at: "20261218T173000Z".into(),
                 resets_at: "20261218T200000Z".into(),
+                plan: None,
             },
             UsageExhaustion {
                 scope: "all".into(),
                 window: "week".into(),
                 observed_at: "20261218T173000Z".into(),
                 resets_at: "20261221T000000Z".into(),
+                plan: None,
             },
         ],
         limit_reached: Some("secondary".into()),
@@ -764,6 +766,7 @@ fn rewrite_holds_exhaustion_and_scoped_limit_set_aside_match_contract_examples()
             window: "week".into(),
             observed_at: "20261218T190000Z".into(),
             resets_at: "20261221T000000Z".into(),
+            plan: None,
         }],
         limit_reached: Some("secondary".into()),
         ..late.clone()
@@ -1846,6 +1849,7 @@ async fn f4_forget_clears_fold_state_for_next_reading_through_handle() {
         window: "5h".into(),
         observed_at: "20270101T000000Z".into(),
         resets_at: "20270102T000000Z".into(),
+        plan: None,
     }];
     let mut d = reading_draft(&bad);
     d.body = strip_nulls(d.body);
@@ -2362,6 +2366,7 @@ async fn a_rewrite_after_forget_holds() {
         window: "month".into(),
         observed_at: "20261218T160000Z".into(),
         resets_at: "20270101T000000Z".into(),
+        plan: None,
     }];
     r.limit_reached = Some("primary".into());
     give(&bus, &svc, &ctx, &r, "forgot-1").await;
@@ -2897,8 +2902,10 @@ fn exhaustion_ends_with_the_plan_or_the_window_it_was_of() {
         window: "week".into(),
         observed_at: "20261218T161000Z".into(),
         resets_at: "20261221T000000Z".into(),
+        plan: None,
     }];
     let after = fold(&record_from(&both, 1), &next, 2);
+    next.exhaustion[0].plan = Some("max".into());
     assert_eq!(after.exhaustion, next.exhaustion);
 }
 
@@ -2950,30 +2957,101 @@ fn a_reading_of_another_scope_ends_no_exhaustion() {
     }
 }
 
-/// hgl-ai#4622: readings that name no plan do not hide that it changed.
+/// hgl-ai#4622: each exhaustion ends with a change of the plan that it was observed
+/// under. A reading without a plan neither hides a change nor lends its windows a plan.
 #[test]
-fn a_plan_change_is_seen_through_readings_without_a_plan() {
-    for (last, stands) in [("max", false), ("pro", true)] {
+fn each_exhaustion_ends_with_a_change_of_its_own_plan() {
+    type Step<'a> = (
+        Option<&'a str>,
+        &'a str,
+        f64,
+        Vec<(&'a str, Option<&'a str>)>,
+    );
+    let (pro, max) = (Some("pro"), Some("max"));
+    let cases: [(&str, Vec<Step>); 5] = [
+        (
+            "changed after readings without a plan",
+            vec![
+                (pro, "all", 100.0, vec![]),
+                (None, "all", 10.0, vec![("all", pro)]),
+                (None, "all", 10.0, vec![("all", pro)]),
+                (max, "all", 10.0, vec![]),
+            ],
+        ),
+        (
+            "the same plan after a reading without one",
+            vec![
+                (pro, "all", 100.0, vec![]),
+                (None, "all", 10.0, vec![("all", pro)]),
+                (pro, "all", 10.0, vec![("all", pro)]),
+            ],
+        ),
+        (
+            "another window spent under an unknown plan",
+            vec![
+                (pro, "all", 100.0, vec![]),
+                (None, "spark", 100.0, vec![("all", pro)]),
+                (max, "spark", 10.0, vec![("spark", None)]),
+                (max, "all", 10.0, vec![("spark", None)]),
+            ],
+        ),
+        (
+            "the plan known only at the second look",
+            vec![
+                (None, "all", 100.0, vec![]),
+                (pro, "all", 100.0, vec![("all", None)]),
+                (None, "all", 10.0, vec![("all", pro)]),
+                (max, "all", 10.0, vec![]),
+            ],
+        ),
+        (
+            "spent again under the new plan",
+            vec![
+                (pro, "all", 100.0, vec![]),
+                (max, "all", 100.0, vec![]),
+                (max, "all", 10.0, vec![("all", max)]),
+            ],
+        ),
+    ];
+    for (name, steps) in cases {
         let mut rec: Option<UsageRecord> = None;
-        let steps = [
-            ("20261218T160000Z", Some("pro"), 100.0, Some("pro"), false),
-            ("20261218T160500Z", None, 10.0, Some("pro"), true),
-            ("20261218T161000Z", None, 10.0, Some("pro"), true),
-            ("20261218T161500Z", Some(last), 10.0, Some(last), stands),
-            // With nothing carried over, the plan is as the reading has it.
-            ("20261218T200000Z", None, 10.0, None, false),
-        ];
-        for (place, (at, plan, used_pct, kept, spent)) in (1..).zip(steps) {
-            let mut next = reading("host-1", "plans", at);
+        for (place, (plan, scope, used_pct, spent)) in (1..).zip(steps) {
+            let at = format!("20261218T16{:02}00Z", place * 5);
+            let mut next = reading("host-1", "plans", &at);
             next.plan = plan.map(Into::into);
+            next.buckets[0].scope = scope.into();
             next.buckets[0].used_pct = used_pct;
             let after = match fold_reading(rec.as_ref(), &next, place, None).unwrap() {
                 FoldOutcome::Write(rec) => *rec,
                 other => panic!("{other:?}"),
             };
-            assert_eq!(after.plan.as_deref(), kept, "{last}, {at}");
-            assert_eq!(after.exhaustion.len(), usize::from(spent), "{last}, {at}");
+            // The record's own plan is always the reading's.
+            assert_eq!(after.plan.as_deref(), plan, "{name}, {at}");
+            let held: Vec<_> = after
+                .exhaustion
+                .iter()
+                .map(|e| (e.scope.as_str(), e.plan.as_deref()))
+                .collect();
+            assert_eq!(held, spent, "{name}, {at}");
             rec = Some(after);
         }
     }
+}
+
+/// hgl-ai#4622: an operator's figure of 100% is no exhaustion, and leaves no plan behind.
+#[test]
+fn a_reading_without_a_plan_in_a_hold_has_no_plan() {
+    let first = record_from(&reading("host-1", "held-plan", "20261218T160000Z"), 1);
+    let mut full = first.buckets.clone();
+    full[0].used_pct = 100.0;
+    let held = apply_rewrite(&first, "ov-full", &full).unwrap();
+    let mut next = reading("host-1", "held-plan", "20261218T160500Z");
+    next.plan = None;
+    let after = match fold_reading(Some(&held), &next, 2, None).unwrap() {
+        FoldOutcome::Write(rec) => *rec,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(after.buckets[0].used_pct, 100.0);
+    assert!(after.exhaustion.is_empty());
+    assert_eq!(after.plan, None);
 }

@@ -171,6 +171,35 @@ pub struct UsageExhaustion {
     pub window: String,
     pub observed_at: String,
     pub resets_at: String,
+    /// The plan that it was observed under; absent where that reading named none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+}
+
+/// One entry for each window whose reset is after `observed`: the one with the latest
+/// reset. Of the same reset the first stands, with the first plan that is known.
+pub(crate) fn pending_exhaustion(
+    entries: impl IntoIterator<Item = UsageExhaustion>,
+    observed: &str,
+) -> Vec<UsageExhaustion> {
+    let observed = parse_stamp(observed);
+    let mut pending = BTreeMap::<(String, String), UsageExhaustion>::new();
+    for spent in entries {
+        if parse_stamp(&spent.resets_at) <= observed {
+            continue;
+        }
+        let key = (spent.scope.clone(), spent.window.clone());
+        match pending.get_mut(&key) {
+            Some(held) if held.resets_at > spent.resets_at => {}
+            Some(held) if held.resets_at == spent.resets_at => {
+                held.plan = held.plan.take().or(spent.plan);
+            }
+            _ => {
+                pending.insert(key, spent);
+            }
+        }
+    }
+    pending.into_values().collect()
 }
 
 /// Forecast of when a window will be spent.
@@ -282,37 +311,27 @@ pub struct UsageRecord {
 impl UsageRecord {
     /// A lower later reading cannot reopen a window before its observed reset.
     pub fn inherit_exhaustion(&mut self, previous: Option<&Self>) {
-        let observed = parse_stamp(&self.observed_at);
-        let mut pending = BTreeMap::<_, UsageExhaustion>::new();
-        if let Some(previous) = previous
-            .filter(|previous| previous.account == self.account && previous.runtime == self.runtime)
-        {
-            let newly_exhausted = previous.buckets.iter().filter_map(|bucket| {
-                let reset = bucket
-                    .resets_at
-                    .as_ref()
-                    .filter(|_| bucket.used_pct == 100.0)?;
-                Some(UsageExhaustion {
-                    scope: bucket.scope.clone(),
-                    window: bucket.window.clone(),
-                    observed_at: previous.observed_at.clone(),
-                    resets_at: reset.clone(),
-                })
-            });
-            for spent in previous.exhaustion.iter().cloned().chain(newly_exhausted) {
-                if parse_stamp(&spent.resets_at) <= observed {
-                    continue;
-                }
-                let key = (spent.scope.clone(), spent.window.clone());
-                if pending
-                    .get(&key)
-                    .is_none_or(|held| held.resets_at < spent.resets_at)
-                {
-                    pending.insert(key, spent);
-                }
-            }
-        }
-        self.exhaustion = pending.into_values().collect();
+        self.exhaustion.clear();
+        let Some(previous) = previous.filter(|previous| {
+            previous.account == self.account && previous.runtime == self.runtime
+        }) else {
+            return;
+        };
+        let newly_exhausted = previous.buckets.iter().filter_map(|bucket| {
+            let reset = bucket
+                .resets_at
+                .as_ref()
+                .filter(|_| bucket.used_pct == 100.0)?;
+            Some(UsageExhaustion {
+                scope: bucket.scope.clone(),
+                window: bucket.window.clone(),
+                observed_at: previous.observed_at.clone(),
+                resets_at: reset.clone(),
+                plan: previous.plan.clone(),
+            })
+        });
+        let entries = previous.exhaustion.iter().cloned().chain(newly_exhausted);
+        self.exhaustion = pending_exhaustion(entries, &self.observed_at);
     }
 
     pub fn key(&self) -> String {
@@ -374,6 +393,9 @@ impl UsageRecord {
         for spent in &self.exhaustion {
             if spent.scope.is_empty() {
                 bail!("empty exhaustion scope");
+            }
+            if spent.plan.as_deref() == Some("") {
+                bail!("empty exhaustion plan");
             }
             check_stamp(&spent.observed_at)?;
             check_stamp(&spent.resets_at)?;
