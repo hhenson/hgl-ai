@@ -39,6 +39,7 @@ mod replies;
 pub(crate) mod resources;
 mod routing;
 mod stalls;
+pub(crate) use stalls::note_written;
 #[cfg(test)]
 mod tests;
 type Bus = Arc<dyn Hub>;

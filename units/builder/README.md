@@ -596,7 +596,8 @@ recipe activation and `override recipe` on a per-host installation.
 - `override retire HOST` says that the builder of HOST will not come back. It takes no
   build, and a peer can `end` what it left. `override resume HOST` lets a drained or
   retired builder take builds again. A retired one has stopped: start it too. Any builder
-  does either. Its control record names the override and, in `was`, the record before.
+  does either, once: the request given again changes nothing after a later decision.
+  The control record names the override, whose own record has the one before.
 
 Both versions of the ways are read, 2 and 3, as `units/deploy` sends 2.
 

@@ -291,12 +291,17 @@ async fn control(h: &dyn Hub, host: &str, cmd: &str) -> Result<Done> {
     };
     let key = format!("doc.builder.control.{host}");
     let value = json!({"state":state});
-    let result = match h.doc_get(&key).await {
-        Ok(Some(d)) => h.doc_update(&key, value.clone(), d.revision).await,
-        Ok(None) => h.doc_create(&key, value.clone()).await,
-        Err(e) => Err(e),
+    let write = async {
+        match h.doc_get(&key).await? {
+            Some(d) => {
+                crate::service::note_written(h, &d.value, d.revision.0).await?;
+                h.doc_update(&key, value.clone(), d.revision).await?
+            }
+            None => h.doc_create(&key, value.clone()).await?,
+        };
+        Ok::<_, anyhow::Error>(())
     };
-    result.with_context(|| {
+    write.await.with_context(|| {
         let mut why = format!("run {cmd} on a builder's host as the builder service user");
         if matches!(cmd, "retire" | "resume") {
             why.push_str(&format!(
@@ -639,17 +644,7 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                 .await?
             {
                 Answer::Reply(m) => Reply::of(&m.body).context("invalid reply")?.1,
-                // Any builder does these.
-                Answer::NoAnswer { id } if matches!(way.as_str(), "retire" | "resume") => bail!(
-                    "outcome unknown for {id}: ask again with --id {id}. With no builder up, \
-                     run `hgl-ai builder {way}` on that host as the builder service user"
-                ),
-                Answer::NoAnswer { id } if cmd == "override" => bail!(
-                    "outcome unknown for {id}: ask again with --id {id}. If that builder will \
-                     not come back, `hgl-ai build override retire HOST --reason TEXT`, and ask \
-                     anew"
-                ),
-                Answer::NoAnswer { id } => bail!("outcome unknown for {id}"),
+                Answer::NoAnswer { id } => bail!(unanswered(cmd, &way, &id)),
             };
             ensure!(
                 reply.state != State::Refused,
@@ -672,6 +667,29 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
         }
         _ => bail!("unknown build command"),
     }
+}
+/// What to do after the request `id` had no answer.
+fn unanswered(cmd: &str, way: &str, id: &str) -> String {
+    let mut why = format!("outcome unknown for {id}");
+    if cmd != "override" {
+        return why;
+    }
+    why.push_str(&format!(": ask again with --id {id}. "));
+    why.push_str(&match way {
+        // Any builder does these.
+        "retire" | "resume" => format!(
+            "With no builder up, run `hgl-ai builder {way}` on that host as the builder \
+             service user"
+        ),
+        // No other builder has the record.
+        "settle" => "Only the builder of that host can settle its record: if it is down, \
+                     start it first"
+            .into(),
+        _ => "If that builder will not come back, `hgl-ai build override retire HOST \
+              --reason TEXT`, and ask anew"
+            .into(),
+    });
+    why
 }
 #[derive(Debug, Default, Serialize)]
 struct Stats {
@@ -842,6 +860,36 @@ mod tests {
             assert_eq!(request.env.host, None);
             let want = json!({"way":way,"item":{"id":"host-a"},"reason":"its disk"});
             assert_eq!(request.body, want);
+        }
+    }
+
+    /// hgl-ai#4390: no peer has the record, so to retire the host settles nothing.
+    #[test]
+    fn a_settle_without_an_answer_needs_the_builder_of_its_host() {
+        let why = unanswered("override", "settle", "o-1");
+        assert!(why.contains("ask again with --id o-1"), "{why}");
+        assert!(why.contains("start it first"), "{why}");
+        assert!(!why.contains("retire"), "{why}");
+        let why = unanswered("override", "end", "o-1");
+        assert!(why.contains("override retire HOST"), "{why}");
+        assert_eq!(unanswered("run", "", "o-1"), "outcome unknown for o-1");
+    }
+
+    /// hgl-ai#4390: the host's own command replaces what an override wrote.
+    #[tokio::test]
+    async fn a_host_command_keeps_that_an_override_was_done() {
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        hub.rights(&crate::rights(true));
+        let h = hub.connect("builder.host-a");
+        let plan = "doc.builder.steer.o1";
+        h.doc_create(plan, json!({"state":"active"})).await.unwrap();
+        let wrote = json!({"state":"active","override":"o1"});
+        let key = "doc.builder.control.host-a";
+        let at = h.doc_create(key, wrote).await.unwrap();
+        for cmd in ["drain", "retire"] {
+            control(&h, "host-a", cmd).await.unwrap();
+            let plan = h.doc_get(plan).await.unwrap().unwrap().value;
+            assert_eq!(plan["revision"], at.0, "{cmd}");
         }
     }
 

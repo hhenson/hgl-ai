@@ -2,10 +2,38 @@
 //! command that is not proven gone, and a builder that is drained or retired. The kit may
 //! give one request twice, so each way finds its own write by the request's id.
 use super::*;
+use hgl_ai_kit::hub::Revision;
 
 /// Which request set aside the missing proof of the record `nonce`.
 fn settled_doc(nonce: &str) -> String {
     format!("doc.builder.settled.{nonce}")
+}
+
+/// What the `retire` or `resume` of this id does, from the control record that it read:
+/// its refusal; or the new state, the record before and its revision, and the revision
+/// that it wrote, once another write replaces that.
+fn plan_doc(request: &str) -> String {
+    format!("doc.builder.steer.{request}")
+}
+
+/// Each writer of a control record calls this before it replaces the one at `revision`,
+/// so that the override that wrote it still finds that it did.
+pub(crate) async fn note_written(h: &dyn Hub, control: &Value, revision: u64) -> Result<()> {
+    let Some(request) = control["override"].as_str() else {
+        return Ok(());
+    };
+    let name = plan_doc(request);
+    while let Some(mut plan) = h.doc_get(&name).await?
+        && plan.value["revision"].is_null()
+    {
+        plan.value["revision"] = revision.into();
+        match h.doc_update(&name, plan.value, plan.revision).await {
+            Ok(_) => break,
+            Err(HubError::Conflict { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 impl Worker {
@@ -72,6 +100,9 @@ impl Worker {
             .await
     }
 
+    /// The request's plan fixes the revision that it may replace, or its refusal. So a
+    /// request given again, also to another builder, never undoes a later decision, and
+    /// has the answer of the first.
     async fn write_control(
         &self,
         h: &dyn Hub,
@@ -79,59 +110,79 @@ impl Worker {
         way: &str,
         host: &str,
     ) -> Result<Changed> {
-        let name = format!("doc.builder.control.{host}");
+        let (name, plan_name) = (format!("doc.builder.control.{host}"), plan_doc(request));
+        // Before the plan: with no plan yet, no write of this request is in what it read.
         let old = h.doc_get(&name).await?;
-        let state = if way == "retire" { "retired" } else { "active" };
-        let changed = |after: &Value, revision: u64| Changed {
-            before: after.get("was").cloned(),
-            after: Some(after.clone()),
+        let plan = match h.doc_get(&plan_name).await? {
+            Some(plan) => plan.value,
+            None => {
+                let plan = self.plan(h, way, host, old.as_ref()).await?;
+                match h.doc_create(&plan_name, plan.clone()).await {
+                    Ok(_) => plan,
+                    // Another builder has the same request.
+                    Err(HubError::Conflict { .. }) => {
+                        h.doc_get(&plan_name).await?.context("no plan")?.value
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        };
+        if let Some(why) = plan["refused"].as_str() {
+            bail!("{why}");
+        }
+        let next = json!({"state":plan["state"],"override":request});
+        let before = Some(plan["before"].clone()).filter(|v| !v.is_null());
+        let changed = |revision: u64| Changed {
+            before: before.clone(),
+            after: Some(next.clone()),
             revision: Some(revision),
             ..Default::default()
         };
-        if let Some(d) = &old
-            && d.value["override"] == request
-            && d.value["state"] == state
-        {
-            return Ok(changed(&d.value, d.revision.0));
-        }
-        ensure!(
-            self.is_builder(h, host, old.is_some()).await?,
-            "{host} is no builder"
-        );
-        let now = old.as_ref().map_or("active", |d| {
-            d.value["state"].as_str().unwrap_or("not readable")
-        });
-        if way == "retire" {
-            ensure!(
-                now != "retired",
-                "the builder of {host} is retired already: `hgl-ai build override resume {host} \
-                 --reason TEXT` ends that"
-            );
-        } else {
-            ensure!(
-                matches!(now, "draining" | "retired"),
-                "the builder of {host} is neither drained nor retired: its state is {now}"
-            );
-        }
-        let mut next = json!({"state":state,"override":request});
-        if let Some(d) = &old {
-            let mut was = d.value.clone();
-            if let Some(fields) = was.as_object_mut() {
-                fields.remove("was");
+        let wrote = match plan["read"].as_u64() {
+            Some(read) => {
+                note_written(h, &plan["before"], read).await?;
+                h.doc_update(&name, next.clone(), Revision(read)).await
             }
-            next["was"] = was;
-        }
-        let wrote = match &old {
-            Some(d) => h.doc_update(&name, next.clone(), d.revision).await,
             None => h.doc_create(&name, next.clone()).await,
         };
         match wrote {
-            Ok(revision) => Ok(changed(&next, revision.0)),
-            Err(HubError::Conflict { .. }) => bail!(
-                "the control record of {host} changed after it was read: look at it, and ask anew"
-            ),
-            Err(e) => Err(e.into()),
+            Ok(revision) => return Ok(changed(revision.0)),
+            Err(HubError::Conflict { .. }) => {}
+            Err(e) => return Err(e.into()),
         }
+        // This request's own write, or another's.
+        if let Some(d) = h.doc_get(&name).await?
+            && d.value["override"] == request
+        {
+            return Ok(changed(d.revision.0));
+        }
+        // Who replaced a write of this request noted it first.
+        let plan = h.doc_get(&plan_name).await?.context("no plan")?;
+        if let Some(revision) = plan.value["revision"].as_u64() {
+            return Ok(changed(revision));
+        }
+        bail!("the control record of {host} changed after it was read: look at it, and ask anew")
+    }
+
+    async fn plan(&self, h: &dyn Hub, way: &str, host: &str, old: Option<&Doc>) -> Result<Value> {
+        let now = old.map_or("active", |d| {
+            d.value["state"].as_str().unwrap_or("not readable")
+        });
+        let refused = if !self.is_builder(h, host, old.is_some()).await? {
+            format!("{host} is no builder")
+        } else if way == "retire" && now == "retired" {
+            format!(
+                "the builder of {host} is retired already: `hgl-ai build override resume {host} \
+                 --reason TEXT` ends that"
+            )
+        } else if way == "resume" && !matches!(now, "draining" | "retired") {
+            format!("the builder of {host} is neither drained nor retired: its state is {now}")
+        } else {
+            let state = if way == "retire" { "retired" } else { "active" };
+            return Ok(json!({"host":host,"state":state,
+                "read":old.map(|d| d.revision.0),"before":old.map(|d| &d.value)}));
+        };
+        Ok(json!({"host":host,"refused":refused}))
     }
 
     /// Whether `host` has a builder. With one hub identity for all builders no host file

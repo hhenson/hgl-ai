@@ -266,6 +266,61 @@ async fn retire_and_resume_change_the_state_that_they_are_for_and_no_other() {
     assert_eq!(doc(b.h.as_ref(), &name).await, after);
 }
 
+/// hgl-ai#4390: the kit gives a request again whose record it does not have yet.
+#[tokio::test(start_paused = true)]
+async fn a_request_given_again_undoes_no_later_decision() {
+    let (memory, _) = fleet();
+    let a = Site::new(&memory, LINUX).await;
+    let b = Site::new(&memory, MAC).await;
+    let (own, peer) = (placement::pair(&a, "x86_64").await, live(&b).await);
+    let ask = async |worker: &Worker, h: &Bus, id: &str, way: &str| {
+        let body = json!({"way":way,"item":{"id":LINUX},"reason":"its disk"});
+        let ov = serde_json::from_value(body.clone()).unwrap();
+        let mut m = message(&body);
+        m.env.id = id.into();
+        worker.way(h.clone(), &m, &ov).await
+    };
+    let name = format!("doc.builder.control.{LINUX}");
+    let drained = json!({"state":"draining"});
+    b.h.doc_create(&name, drained.clone()).await.unwrap();
+
+    let first = ask(&peer, &b.h, "o1", "resume").await.unwrap();
+    assert_eq!(first.before, Some(drained));
+    let second = ask(&peer, &b.h, "o2", "retire").await.unwrap();
+    // The whole record that it replaced.
+    assert_eq!(second.before, first.after);
+    let retired = doc(b.h.as_ref(), &name).await;
+    for (worker, h) in [(&peer, &b.h), (&own, &a.h)] {
+        assert_eq!(ask(worker, h, "o1", "resume").await.unwrap(), first);
+        assert_eq!(ask(worker, h, "o2", "retire").await.unwrap(), second);
+        assert_eq!(doc(b.h.as_ref(), &name).await, retired);
+    }
+
+    // It stopped between its plan and its write, and another decided meanwhile.
+    let gate = memory.gate(&format!("put:{name}"));
+    tokio::select! {
+        done = ask(&peer, &b.h, "o3", "resume") => panic!("{done:?}"),
+        () = gate.reached() => {}
+    }
+    retire(b.h.as_ref(), LINUX).await;
+    let late = ask(&peer, &b.h, "o3", "resume").await;
+    let why = late.unwrap_err().to_string();
+    assert!(why.contains("changed after it was read"), "{why}");
+    assert_eq!(doc(b.h.as_ref(), &name).await, json!({"state":"retired"}));
+
+    // Two builders have one request, and both read the same revision.
+    let gate = memory.gate(&format!("put:{name}"));
+    let winner = async {
+        gate.reached().await;
+        let done = ask(&own, &a.h, "o4", "resume").await;
+        gate.open();
+        done.unwrap()
+    };
+    let (loser, winner) = tokio::join!(ask(&peer, &b.h, "o4", "resume"), winner);
+    assert_eq!(loser.unwrap(), winner);
+    assert_eq!(doc(b.h.as_ref(), &name).await["state"], "active");
+}
+
 /// hgl-ai#4390: only a retired builder could run it.
 #[tokio::test(start_paused = true)]
 async fn an_ask_that_only_a_retired_builder_could_run_names_the_resume() {
@@ -282,5 +337,26 @@ async fn an_ask_that_only_a_retired_builder_could_run_names_the_resume() {
     let why = row["reason"].as_str().unwrap();
     let way = "`hgl-ai build override resume host-a --reason TEXT`";
     assert!(why.contains(way), "{why}");
+
+    // The host that the request names decides which builder could run it, and not the
+    // platform that a request without one gets.
+    for (id, pin, hint) in [
+        (SECOND, json!({"host":LINUX}), true),
+        (THIRD, json!({"host":MAC,"platform":"linux"}), false),
+    ] {
+        let mut ask = ready(id).id(id);
+        for k in ["platform", "arch"] {
+            ask.body.as_object_mut().unwrap().remove(k);
+        }
+        for (k, v) in pin.as_object().unwrap() {
+            ask.body[k] = v.clone();
+        }
+        let until = bridge.clock().now() + chrono::Duration::seconds(30);
+        reply(bridge.request(ask, until).await);
+        let row = get(b.h.as_ref(), id).await.unwrap().value;
+        assert_eq!(row["not_run_cause"], "no-builder", "{row}");
+        let why = row["reason"].as_str().unwrap();
+        assert_eq!(why.contains(way), hint, "{why}");
+    }
     service.stop().await.unwrap();
 }

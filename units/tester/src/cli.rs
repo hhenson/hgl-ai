@@ -191,7 +191,8 @@ pub(crate) async fn serve(
         Ok(())
     }
     .await;
-    // Keep tester.lock until any work dispatched before the error has ended.
+    // Keep tester.lock until any work dispatched before the error has ended,
+    // and a takeover that a stop interrupted.
     worker.shutdown().await;
     drop(lock);
     served?;
