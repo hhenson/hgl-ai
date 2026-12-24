@@ -5,6 +5,8 @@ mod http;
 mod ready;
 #[path = "integration/receiver.rs"]
 mod receiver;
+#[path = "integration/turn.rs"]
+mod turn;
 
 use axum::{Router, routing::get};
 use futures::StreamExt;
@@ -15,7 +17,10 @@ use hgl_ai_kit::{
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio::{net::TcpListener, process::Command};
 
 /// The built command: `bin/hgl-ai-forge` beside the pack's `tests/`, else Cargo's. A
@@ -27,6 +32,22 @@ fn program() -> PathBuf {
         return dir.parent().unwrap().join("bin/hgl-ai-forge");
     }
     env!("CARGO_BIN_EXE_hgl-ai-forge").into()
+}
+
+/// A new file that only its owner reads.
+fn private(dir: &Path, name: &str, text: &str) -> PathBuf {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = dir.join(name);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+    path
 }
 
 async fn next(events: &mut Deliveries, kind: &str) -> Message {
@@ -202,20 +223,7 @@ async fn signed_deliveries_after_catch_up_and_restart() {
         .unwrap();
     let url = format!("http://{addr}/hook");
     let dir = tempfile::tempdir().unwrap();
-    let private = |name: &str, text: &str| {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let path = dir.path().join(name);
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .unwrap()
-            .write_all(text.as_bytes())
-            .unwrap();
-        path
-    };
+    let private = |name: &str, text: &str| private(dir.path(), name, text);
     let settings = json!({"forge":{
         "hub":{"url":hub.url(),"credential":private("key",&hub.credential("forge").render())},
         "url":url,"api_base":base,"owner":"owner","repositories":["demo"],"main_branch":"main",
