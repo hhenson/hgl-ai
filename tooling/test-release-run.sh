@@ -169,6 +169,14 @@ case "$1 $2" in
     mv "$STUB/pulls.new" "$STUB/pulls.json"
     changed 'tap merged' ;;
   'api '*)
+    if [[ $2 == -X ]]; then
+      [[ $3 == POST && $4 == repos/example/*/git/refs && $5 == -f && $6 == ref=refs/tags/* && $7 == -f && $8 == sha=* ]]
+      repo=${4#repos/example/} repo=${repo%%/*} v=${6##*/} c=${8#sha=}
+      hub "$repo" update-ref "refs/tags/$v" "$c" "$(printf '0%.0s' {1..40})"
+      start_run "$repo" push "$v" "$c"
+      changed "$repo tagged"
+      exit
+    fi
     path=${*: -1}
     case $path in
       user) echo '{"login": "example"}'; exit ;;
@@ -179,9 +187,11 @@ case "$1 $2" in
     case $path in
       git/matching-refs/tags/*)
         hub "$repo" for-each-ref --format='{"ref":"%(refname)","object":{"sha":"%(objectname)"}}' "refs/tags/${path##*/}*" | jq -s . ;;
-      commits/*)
-        c=$(hub "$repo" rev-parse -q --verify "${path#commits/}^{commit}") || { echo 'gh: No commit found (HTTP 422)' >&2; exit 1; }
-        jq -n --arg c "$c" --arg t "$(hub "$repo" rev-parse "$c^{tree}")" '{sha: $c, commit: {tree: {sha: $t}}}' ;;
+      "$repo") jq -n --arg u "$STUB/github/$repo.git" '{clone_url: $u}' ;;
+      compare/*)
+        c=${path#compare/} c=${c%%...*}
+        hub "$repo" cat-file -e "$c" 2> /dev/null || absent
+        if hub "$repo" merge-base --is-ancestor "$c" main; then echo '{"status": "ahead"}'; else echo '{"status": "diverged"}'; fi ;;
       releases/tags/*) cat "$STUB/releases/$repo-${path##*/}" 2> /dev/null || absent ;;
       pulls\?*)
         head=${path#*head=} head=${head%%&*}
@@ -207,19 +217,13 @@ if read -r; then die 'it was given an answer'; fi
 [[ ! -f $STUB/forge-refuses ]] || die 'the version bump is not landed'
 hub "$R" rev-parse -q --verify "refs/tags/$V" > /dev/null && die "the tag $V already exists on GitHub"
 git -C "$STUB/forge/$R.git" merge-base --is-ancestor "$SHA" main || die "the expected cut $SHA is not on the forge"
-echo "checks pass"
-[[ ${3:-} == --go ]] || { echo 'dry run: add --go to sync and tag'; exit 0; }
-hub "$R" fetch -q "$STUB/forge/$R.git" "$SHA"
-m=$(hub "$R" rev-parse main)
-if ! hub "$R" merge-base --is-ancestor "$SHA" main; then
-  m=$(hub "$R" commit-tree "$SHA^{tree}" -p main -p "$SHA" -m sync)
-  hub "$R" update-ref refs/heads/main "$m"
-  changed "$R synced"
-fi
-hub "$R" update-ref "refs/tags/$V" "$m"
-start_run "$R" push "$V" "$m"
-changed "$R tagged"
-echo "tagged $V at ${m:0:8}; the Release workflow starts now. Tell the operator."
+[[ $3 != --go ]] || die 'its --go tags the sync commit, not the cut'
+hub "$R" fetch -q "$STUB/forge/$R.git" main
+for c in $(hub "$R" rev-list "$SHA..main"); do
+  p=$(hub "$R" rev-parse -q --verify "$c^2") || die "GitHub's main holds ${c:0:8}, which is not a sync merge"
+  hub "$R" merge-base --is-ancestor "$p" "$SHA" || die "${c:0:8}'s forge parent is not on the forge's main"
+done
+echo 'dry run: add --go to sync and tag'
 KIT
 cat > "$root/kit/forge-tag-sync.sh" <<'KIT'
 #!/usr/bin/env bash
@@ -240,13 +244,18 @@ cat > "$root/kit/github-sync.sh" <<'KIT'
 #!/usr/bin/env bash
 . "$(dirname "$0")/../bin/lib.sh"
 [[ $1 == --go ]]
-R=hgl_jetbrains_plugin
-if [[ -f $STUB/no-sync ]]; then echo "$R: REFUSED: GitHub moved on its own"; echo 'done: 0 synced, 1 need attention'; exit 0; fi
-hub "$R" fetch -q "$STUB/forge/$R.git" main
-f=$(hub "$R" rev-parse FETCH_HEAD)
-hub "$R" update-ref refs/heads/main "$(hub "$R" commit-tree "$f^{tree}" -p main -p "$f" -m sync)"
-changed "$R synced"
-echo 'done: 1 synced, 0 need attention'
+moved=0 refused=0
+for R in hgraph hgl-compiler hgl_jetbrains_plugin; do
+  if [[ -f $STUB/no-sync ]]; then echo "$R: REFUSED: GitHub moved on its own"; refused=$((refused + 1)); continue; fi
+  hub "$R" fetch -q "$STUB/forge/$R.git" main
+  f=$(hub "$R" rev-parse FETCH_HEAD)
+  if hub "$R" merge-base --is-ancestor "$f" main; then echo "$R: in sync"; continue; fi
+  hub "$R" update-ref refs/heads/main "$(hub "$R" commit-tree "$f^{tree}" -p main -p "$f" -m sync)"
+  echo "$R: synced"
+  moved=$((moved + 1))
+done
+[[ $moved == 0 ]] || changed 'mains synced'
+echo "done: $moved synced, $refused need attention"
 KIT
 cat > "$root/kit/release-plugin.sh" <<'KIT'
 #!/usr/bin/env bash
@@ -287,6 +296,13 @@ fresh() { # each repository: a base on both sides, then the cut and a later land
     echo old | tee "$w/Formula/hgl.rb" "$w/Formula/hgl-debug.rb" "$w/Formula/other.rb" > "$w/file"
     git -C "$w" add . && git -C "$w" commit -qm base
     git clone -q --bare "$w" "$STUB/github/$r.git"
+    if [[ $r == homebrew-hgraph ]]; then
+      git clone -q --bare "$w" "$STUB/forge/$r.git"
+      printf '#!/usr/bin/env bash\n. "%s/bin/lib.sh"\nchanged "tap on the forge"\n' "$root" > "$STUB/forge/$r.git/hooks/post-receive"
+      chmod +x "$STUB/forge/$r.git/hooks/post-receive"
+      rm -rf "$w"
+      continue
+    fi
     echo cut > "$w/file" && git -C "$w" commit -qam cut
     cut[$r]=$(git -C "$w" rev-parse HEAD)
     echo later > "$w/file" && git -C "$w" commit -qam later
@@ -312,6 +328,12 @@ stopped() { # stopped TEXT: one line with it and the command to go on with
   grep '^STOP: ' "$STUB/out" | grep -F -- "$1" | grep -qF "Go on with: " || fail "the STOP line does not say: $1"
   grep '^STOP: ' "$STUB/out" | grep -qF "bash $run_sh --go ${args[*]}" || fail 'the STOP line has not the command'
 }
+at_cut() { # at_cut REPO V: the tag is at the cut itself, on both sides
+  local side
+  for side in github forge; do
+    [[ $(git -C "$STUB/$side/$1.git" rev-parse "refs/tags/$2") == "${cut[$1]}" ]] || fail "the tag of $1 on $side is not at the cut"
+  done
+}
 changes() { # changes LINE...: exactly these, in this order
   [[ $(cat "$STUB/log") == "$(printf '%s\n' "$@")" ]] || fail "changes are not: $*"
 }
@@ -326,27 +348,34 @@ begin() { case=$1; fresh; args=(); }
 hgraph() { args+=("hgraph=0.9.42@${cut[hgraph]}"); }
 compiler() { args+=("hgl-compiler=2026.12.11@${cut[hgl-compiler]}"); }
 plugin() { args+=("hgl_jetbrains_plugin=2026.12.12@${cut[hgl_jetbrains_plugin]}"); }
-steps=(forge-release tag-back workflow files)
-all_compiler=('hgl-compiler synced' 'hgl-compiler tagged' 'hgl-compiler tag back' 'tap merged')
-all_plugin=('hgl_jetbrains_plugin synced' 'hgl_jetbrains_plugin tagged' 'hgl_jetbrains_plugin released' 'hgl_jetbrains_plugin tag back')
-all_hgraph=('hgraph synced' 'hgraph tagged' 'hgraph tag back')
+steps=(forge-release workflow files tag-back)
+all_compiler=('mains synced' 'hgl-compiler tagged' 'tap merged' 'tap on the forge' 'hgl-compiler tag back')
+all_plugin=('mains synced' 'hgl_jetbrains_plugin tagged' 'hgl_jetbrains_plugin released' 'hgl_jetbrains_plugin tag back')
+all_hgraph=('mains synced' 'hgraph tagged' 'hgraph tag back')
+# The first release syncs every main, so the others find GitHub's past their cut.
+all_three=("${all_hgraph[@]}" "${all_compiler[@]:1}" "${all_plugin[@]:1}")
 
 whole() {
   begin 'a fresh release of all three, in the order given'
   hgraph; compiler; plugin
   go --go "${args[@]}"
   ok
-  changes "${all_hgraph[@]}" "${all_compiler[@]}" "${all_plugin[@]}"
-  logged hgraph "${steps[@]}"
-  logged hgl-compiler "${steps[@]}" tap
-  logged hgl_jetbrains_plugin github-sync plugin-release tag-back workflow files
+  changes "${all_three[@]}"
+  at_cut hgraph 0.9.42
+  at_cut hgl-compiler 2026.12.11
+  at_cut hgl_jetbrains_plugin 2026.12.12
+  [[ $(git -C "$STUB/forge/homebrew-hgraph.git" rev-parse main) == $(git -C "$STUB/github/homebrew-hgraph.git" rev-parse main) ]] ||
+    fail 'the forge has not the tap'
+  logged hgraph github-sync "${steps[@]}"
+  logged hgl-compiler "${steps[@]}" tap tap-back
+  logged hgl_jetbrains_plugin plugin-release workflow files tag-back
   said 'run_minutes = 120, poll_seconds = 30'
 
   case='again after the end: nothing is done twice'
   go --go "${args[@]}"
   ok
-  changes "${all_hgraph[@]}" "${all_compiler[@]}" "${all_plugin[@]}"
-  logged hgl-compiler "${steps[@]}" tap
+  changes "${all_three[@]}"
+  logged hgl-compiler "${steps[@]}" tap tap-back
 
   begin 'a dry run changes nothing'
   compiler; plugin
@@ -354,9 +383,9 @@ whole() {
   ok
   changes ''
   [[ ! -e $root/install/release-run.log ]] || fail 'it wrote the log'
-  said 'forge-release: would: bring GitHub'
+  said 'forge-release: would: tag the cut'
   said 'before it: bring GitHub'
-  said 'tap: would follow'
+  said 'tap-back: would follow'
   : > "$STUB/forge-refuses"
   go "${args[@]}"
   [[ $rc == 1 ]] || fail "exit $rc of a dry run that found a stop"
@@ -375,7 +404,7 @@ killed_compiler() {
     go --go "${args[@]}"
     ok
     changes "${all_compiler[@]}"
-    logged hgl-compiler "${steps[@]}" tap
+    logged hgl-compiler "${steps[@]}" tap tap-back
   done
 }
 
@@ -389,8 +418,57 @@ killed_plugin() {
     go --go "${args[@]}"
     ok
     changes "${all_plugin[@]}"
-    logged hgl_jetbrains_plugin plugin-release tag-back workflow files
+    logged hgl_jetbrains_plugin plugin-release workflow files tag-back
   done
+}
+
+past_the_cut() {
+  begin "GitHub's main is past the cut"
+  compiler
+  hub=$STUB/github/hgl-compiler.git
+  git -C "$hub" fetch -q "$STUB/forge/hgl-compiler.git" main
+  later=$(git -C "$hub" rev-parse FETCH_HEAD)
+  git -C "$hub" update-ref refs/heads/main "$(git -C "$hub" commit-tree "$later^{tree}" -p main -p "$later" -m sync)"
+  go "${args[@]}"
+  ok
+  said "GitHub's main is past the cut and holds it"
+  changes ''
+  go --go "${args[@]}"
+  ok
+  changes "${all_compiler[@]:1}"
+  at_cut hgl-compiler 2026.12.11
+
+  begin "GitHub's main has other commits and not the cut"
+  compiler
+  hub=$STUB/github/hgl-compiler.git
+  git -C "$hub" update-ref refs/heads/main "$(git -C "$hub" commit-tree 'main^{tree}' -p main -m foreign)"
+  go --go "${args[@]}"
+  stopped 'which is not a sync merge'
+  changes ''
+
+  begin 'a sync that does not bring the cut'
+  compiler
+  : > "$STUB/no-sync"
+  go --go "${args[@]}"
+  stopped "GitHub's main does not hold the cut"
+  stopped 'REFUSED: GitHub moved on its own'
+  changes ''
+
+  begin 'past the cut, and the cut is refused for another reason'
+  compiler
+  git -C "$STUB/github/hgl-compiler.git" fetch -q "$STUB/forge/hgl-compiler.git" +main:main
+  : > "$STUB/forge-refuses"
+  go --go "${args[@]}"
+  stopped 'the version bump is not landed'
+  changes ''
+
+  begin "the forge's tap has a commit of its own"
+  compiler
+  tap=$STUB/forge/homebrew-hgraph.git
+  git -C "$tap" update-ref refs/heads/main "$(git -C "$tap" commit-tree 'main^{tree}' -p main -m own)"
+  go --go "${args[@]}"
+  stopped 'no fast-forward is possible'
+  changes "${all_compiler[@]:0:3}"
 }
 
 wrong_tag() {
@@ -406,23 +484,19 @@ wrong_tag() {
 
   begin 'a tag at the wrong commit'
   compiler
-  git -C "$STUB/github/hgl-compiler.git" update-ref refs/tags/2026.12.11 main
+  hub=$STUB/github/hgl-compiler.git
+  git -C "$hub" update-ref refs/tags/2026.12.11 main
   go --go "${args[@]}"
-  stopped 'does not hold the cut'
-  changes ''
-  git -C "$STUB/github/hgl-compiler.git" fetch -q "$STUB/forge/hgl-compiler.git" main
-  git -C "$STUB/github/hgl-compiler.git" update-ref refs/tags/2026.12.11 FETCH_HEAD
-  go --go "${args[@]}"
-  stopped 'whose tree is not that of the cut'
+  stopped 'on GitHub, not at the cut'
   changes ''
 
-  begin 'a plugin tag that is not at the release commit'
-  plugin
-  hub=$STUB/github/hgl_jetbrains_plugin.git
-  git -C "$hub" fetch -q "$STUB/forge/hgl_jetbrains_plugin.git" main
-  git -C "$hub" update-ref refs/tags/2026.12.12 "$(git -C "$hub" commit-tree "${cut[hgl_jetbrains_plugin]}^{tree}" -m same-tree)"
+  begin 'a tag at another commit with the files of the cut'
+  compiler
+  hub=$STUB/github/hgl-compiler.git
+  git -C "$hub" fetch -q "$STUB/forge/hgl-compiler.git" main
+  git -C "$hub" update-ref refs/tags/2026.12.11 "$(git -C "$hub" commit-tree "${cut[hgl-compiler]}^{tree}" -p "${cut[hgl-compiler]}" -m sync)"
   go --go "${args[@]}"
-  stopped 'not at the release commit'
+  stopped 'on GitHub, not at the cut'
   changes ''
 
   begin 'another tag of that version on the forge'
@@ -430,7 +504,7 @@ wrong_tag() {
   git -C "$STUB/forge/hgl-compiler.git" update-ref refs/tags/2026.12.11 main
   go --go "${args[@]}"
   stopped 'the forge has the tag 2026.12.11 at'
-  changes "${all_compiler[@]:0:2}"
+  changes "${all_compiler[@]:0:4}"
 }
 
 scripts() {
@@ -490,7 +564,7 @@ published() {
   echo hgl-debug-2026.12.11-linux-x86_64.tar.gz > "$STUB/lost"
   go --go "${args[@]}"
   stopped 'not published: hgl-debug-2026.12.11-linux-x86_64.tar.gz after 15 minutes'
-  changes "${all_compiler[@]:0:3}"
+  changes "${all_compiler[@]:0:2}"
 
   begin 'a version that is not on the package index'
   hgraph
@@ -511,13 +585,13 @@ published() {
   echo x > "$STUB/wrong-sum"
   go --go "${args[@]}"
   stopped 'Formula/hgl-debug.rb has the checksum'
-  changes "${all_compiler[@]:0:3}"
+  changes "${all_compiler[@]:0:2}"
   begin 'a wrong checksum of the bottle'
   compiler
   echo x > "$STUB/wrong-bottle"
   go --go "${args[@]}"
   stopped 'which is not that of a published file'
-  changes "${all_compiler[@]:0:3}"
+  changes "${all_compiler[@]:0:2}"
 }
 
 tap() {
@@ -526,14 +600,14 @@ tap() {
   : > "$STUB/extra-file"
   go --go "${args[@]}"
   stopped 'changes more than the formulas of 2026.12.11: Formula/other.rb'
-  changes "${all_compiler[@]:0:3}"
+  changes "${all_compiler[@]:0:2}"
 
   begin 'a tap branch that moves after the check'
   compiler
   : > "$STUB/head-moves"
   go --go "${args[@]}"
   stopped 'was not merged: Head branch was modified'
-  changes "${all_compiler[@]:0:3}"
+  changes "${all_compiler[@]:0:2}"
 }
 
 waits() {
@@ -587,7 +661,7 @@ refused() {
   go --go "${args[@]}"
   stopped 'gh is not signed in'
   rm "$STUB/signed-out"
-  for bad in hgl-compiler=2026.12.11 other=1.2.3@abcdef1 'hgl-compiler=v1@abcdef1' "hgl-compiler=1.2.3@main"; do
+  for bad in hgl-compiler=2026.12.11 other=1.2.3@abcdef1 'hgl-compiler=v1@abcdef1' "hgl-compiler=1.2.3@main" "hgl-compiler=1.2.3@${cut[hgl-compiler]:0:12}"; do
     go --go "${args[@]}" "$bad"
     [[ $rc == 2 ]] || fail "exit $rc for $bad"
   done
@@ -600,5 +674,5 @@ if [[ $# -gt 0 ]]; then
   exit
 fi
 # Each group has a folder of its own, so four run side by side.
-printf '%s\n' whole killed_compiler killed_plugin wrong_tag scripts workflow published tap waits refused |
+printf '%s\n' whole killed_compiler killed_plugin past_the_cut wrong_tag scripts workflow published tap waits refused |
   xargs -P 4 -n 1 bash "$tooling/test-release-run.sh"
