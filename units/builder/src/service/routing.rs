@@ -562,12 +562,37 @@ impl Worker {
             (Placement::InvalidSteps(_, reason), Placement::InvalidSteps(..)) => {
                 not_run(h, r, &reason, Some("invalid-request"))
             }
-            (_, Placement::Unsupported) if m.env.host.is_none() => unsupported(h, r),
+            (_, Placement::Unsupported) if m.env.host.is_none() => {
+                self.end_unsupported(h, r).await?
+            }
             (_, Placement::Away(builder, reason)) if m.env.host.is_none() => {
                 away(h, r, &builder, &reason)
             }
             _ => bail!(NOT_ELIGIBLE),
         }
+        Ok(())
+    }
+
+    /// [`unsupported`]. The reason names each builder that would do but is retired, with
+    /// the way to have it back.
+    pub(super) async fn end_unsupported(&self, h: &dyn Hub, r: &mut Value) -> Result<()> {
+        unsupported(h, r);
+        let cfg = &self.lane.cfg;
+        let own = (self.lane.exec.platform(), self.lane.arch.as_str());
+        let peers = cfg.peers.iter();
+        let peers = peers.map(|(host, p)| (host, (p.platform, p.arch.as_str())));
+        let mut why = "no eligible builder".to_owned();
+        for (host, (os, arch)) in peers.chain([(&cfg.host, own)]) {
+            if r["platform"] == os.as_str()
+                && r["arch"] == arch
+                && control(h, host).await? == "retired"
+            {
+                why.push_str(&format!(
+                    "; {host} is retired: `hgl-ai build override resume {host} --reason TEXT`"
+                ));
+            }
+        }
+        r["reason"] = crate::redact::single_line(&why, 240).into();
         Ok(())
     }
 

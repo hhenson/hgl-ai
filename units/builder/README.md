@@ -109,8 +109,8 @@ record. A restart of the host clears it, and no process gets a signal for
 it. A record that does not say in which start of the host it ran (from an
 older builder, or unreadable) counts from the builder start that first
 finds it (`records/<nonce>.boot`): restart the builder, then the host.
-Otherwise make sure that the command is gone, remove the record's `.json`
-file and restart the builder.
+Otherwise first make sure that the command is gone, then settle the record
+(see [Past a stall](#past-a-stall)).
 SSH steps use cap on Linux. macOS needs a native builder and Windows
 awaits the three commands (#2596).
 For local step admission set `resources.concurrency`, the builds at a time.
@@ -576,7 +576,7 @@ recipe activation and `override recipe` on a per-host installation.
 - `override end ID` ends a pending build as not run. That is also one that no job runs
   any more, since its last write failed or a start could not settle it.
 - Any other builder ends a build of one that will not come back: one that is retired
-  (`builder retire --host HOST`) or, with one hub identity for each builder, one that is
+  (`override retire HOST`) or, with one hub identity for each builder, one that is
   no longer in the host file. Its sign of life must be too old. For a removed one name
   the builder that is to act: `override end ID --host HOST`. `again` then places the
   build anew, as it does one that such a builder had ended as not run.
@@ -585,6 +585,20 @@ recipe activation and `override recipe` on a per-host installation.
   and `override end` ends it. `again` places it anew.
 - A build of a former start that cannot be settled does not stop the start. A checkout
   that cannot be freed is tried again every `waits.kept_retry`.
+- `override settle RECORD --host HOST` sets aside the missing proof that a command of a
+  former start has ended, for that one record: it holds no checkout any more. RECORD is
+  the 32 digits that the builder's error names. **First make sure on HOST that the
+  command is gone, on Linux as on macOS.** The builder refuses while it sees a process
+  with the record's nonce, but that it sees none proves nothing: a process can have
+  another environment, or one that cannot be read. On Linux look for processes that
+  work in the checkout (`fuser -v`, `lsof +D`). A builder with a remote executor keeps no
+  such record: it ends its commands there itself.
+- `override retire HOST` says that the builder of HOST will not come back. It takes no
+  build, and a peer can `end` what it left. `override resume HOST` lets a drained or
+  retired builder take builds again. A retired one has stopped: start it too. Any builder
+  does either. Its control record names the override and, in `was`, the record before.
+
+Both versions of the ways are read, 2 and 3, as `units/deploy` sends 2.
 
 ## At task end
 
@@ -595,7 +609,9 @@ Only the operator's `tree-remove` override passes `--salvage`. It records
 the path tree returns for saved work and finishes pending cleanup, keeping
 any artifacts still used by a successful build of main.
 
-Until #2411, run `builder drain`, `retire`, `resume` and `handover` on
+The operator retires and resumes a builder by an override
+([Past a stall](#past-a-stall)). With no builder up to do that, and until #2411
+for the others, run `builder drain`, `retire`, `resume` and `handover` on
 the builder host as the service user with the same host file as `serve`.
 These four controls use the builder's hub identity to update its private
 control record at the revision read. For a builder that is down, run

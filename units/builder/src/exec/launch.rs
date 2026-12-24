@@ -114,6 +114,8 @@ const CAPTURE_TIME: Duration = Duration::from_secs(1800);
 pub struct Launcher {
     recorder: Option<Arc<Recorder>>,
     waits: crate::waits::Live,
+    /// The builder's host, for the command that an error names.
+    host: Option<String>,
 }
 
 struct Recorder {
@@ -198,11 +200,17 @@ impl Launcher {
                 kept: Default::default(),
             })),
             waits: Default::default(),
+            host: None,
         }
     }
 
     pub(crate) fn with_waits(mut self, waits: crate::waits::Live) -> Launcher {
         self.waits = waits;
+        self
+    }
+
+    pub(crate) fn on_host(mut self, host: Option<String>) -> Launcher {
+        self.host = host;
         self
     }
 
@@ -352,7 +360,7 @@ impl Launcher {
         let Some(r) = &self.recorder else {
             return Ok(());
         };
-        r.settle(|dead| dead.touches(dir))
+        r.settle(self.host(), |dead| dead.touches(dir))
     }
 
     /// The same for every command that may write outside each of `others`.
@@ -360,12 +368,55 @@ impl Launcher {
         let Some(r) = &self.recorder else {
             return Ok(());
         };
-        r.settle(|dead| dead.leaves(others))
+        r.settle(self.host(), |dead| dead.leaves(others))
+    }
+
+    fn host(&self) -> &str {
+        self.host.as_deref().unwrap_or("HOST")
+    }
+
+    fn kept(&self, nonce: &str) -> Option<(&Recorder, Arc<Dead>)> {
+        let r = self.recorder.as_deref()?;
+        let dead = r.kept().iter().find(|d| d.nonce() == nonce).cloned();
+        dead.map(|dead| (r, dead))
+    }
+
+    /// Whether the record `nonce` is kept, for want of a proof that its command has ended.
+    /// An error: a process still carries the nonce, so the command has not.
+    pub fn keeps(&self, nonce: &str) -> io::Result<bool> {
+        let Some((_, dead)) = self.kept(nonce) else {
+            return Ok(false);
+        };
+        if !dead.past()
+            && let Some(process) = container::nonce_carriers(nonce).first()
+        {
+            return Err(io::Error::other(format!(
+                "process {} still runs, and it is of the command of record {nonce}: end it first",
+                process.pid()
+            )));
+        }
+        Ok(true)
+    }
+
+    /// Set aside the missing proof for the record `nonce`, so that it holds no checkout any
+    /// more. That no process carries the nonce is no proof ([`container::nonce_carriers`]):
+    /// the operator has made sure that the command is gone.
+    pub fn set_aside(&self, nonce: &str) -> io::Result<()> {
+        if self.keeps(nonce)?
+            && let Some((r, dead)) = self.kept(nonce)
+        {
+            r.remove(&dead)?;
+            tracing::warn!(record = %dead.path().display(), "set aside by an override");
+        }
+        Ok(())
     }
 }
 
+/// How the command begins that sets aside the missing proof of a record.
+pub(crate) const SETTLE: &str = "hgl-ai build override settle ";
+
 impl Recorder {
-    fn settle(&self, pick: impl Fn(&Dead) -> bool) -> io::Result<()> {
+    fn settle(&self, host: &str, pick: impl Fn(&Dead) -> bool) -> io::Result<()> {
         let r = self;
         // They stay listed meanwhile: a second caller must not read an empty list.
         let mut found = r.kept().clone();
@@ -376,15 +427,18 @@ impl Recorder {
                 container::kill_carriers(dead.nonce());
             }
             if !r.settled(dead)? {
-                unproven.get_or_insert(dead.path());
+                unproven.get_or_insert(dead);
             }
         }
         match unproven {
             None => Ok(()),
-            Some(name) => Err(io::Error::other(format!(
-                "the command of a former builder may still run (record {}); a reboot of the \
-                 host clears that",
-                name.display()
+            // The command comes first: a build's `reason` is cut at 240 bytes.
+            Some(dead) => Err(io::Error::other(format!(
+                "a former command may still write there. First make sure that it is gone, then \
+                 `{SETTLE}{} --host {host} --reason TEXT` (record {}; a restart of the host \
+                 clears it too)",
+                dead.nonce(),
+                dead.path().display()
             ))),
         }
     }
@@ -2007,6 +2061,57 @@ mod tests {
             let left = std::fs::read_dir(dir.path().join("records")).unwrap();
             assert_eq!(left.count(), 0);
         }
+    }
+
+    /// hgl-ai#4390
+    #[test]
+    fn a_record_that_is_set_aside_holds_nothing_and_any_other_still_does() {
+        for kind in 0..2 {
+            let dir = tempfile::tempdir().unwrap();
+            let place = |name: &str| dir.path().join(name).display().to_string();
+            let [a, b] = ["a", "b"].map(|name| {
+                let nonce = new_nonce().unwrap();
+                let boot = crate::procs::boot_id();
+                let record = left_in(dir.path(), &nonce, std::process::id(), Some(1), name, boot);
+                (nonce, record)
+            });
+            let launcher = launchers(dir.path())[kind].clone();
+            let launcher = launcher.on_host(Some("host-a".into()));
+            launcher.take_over().unwrap();
+            let why = launcher.settle(Some(&place("a"))).unwrap_err().to_string();
+            let way = format!("`{SETTLE}{} --host host-a --reason TEXT`", a.0);
+            assert!(why.contains(&way) && why.contains("make sure"), "{why}");
+            assert!(launcher.keeps(&a.0).unwrap());
+            launcher.set_aside(&a.0).unwrap();
+            assert!(!launcher.keeps(&a.0).unwrap() && !a.1.exists());
+            launcher.settle(Some(&place("a"))).unwrap();
+            assert!(launcher.settle(Some(&place("b"))).is_err() && b.1.exists());
+        }
+    }
+
+    /// hgl-ai#4390
+    #[cfg(all(feature = "integration", target_os = "linux"))]
+    #[test]
+    fn a_record_whose_command_is_seen_to_run_is_not_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let nonce = new_nonce().unwrap();
+        let record = left(dir.path(), &nonce, std::process::id(), Some(1));
+        let [launcher, _] = launchers(dir.path());
+        launcher.take_over().unwrap();
+        // It ends by itself as its input closes, also if the test fails.
+        let mut child = Command::new("cat")
+            .env(NONCE_ENV, &nonce)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let why = launcher.set_aside(&nonce).unwrap_err().to_string();
+        assert!(why.contains(&format!("process {} ", child.id())), "{why}");
+        assert!(record.exists() && launcher.unsettled());
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        launcher.set_aside(&nonce).unwrap();
+        assert!(!record.exists() && !launcher.unsettled());
     }
 
     /// hgl-ai#3007: on Linux cap can give its result while something still runs, so the
