@@ -1108,7 +1108,7 @@ async fn the_service_takes_the_events_of_the_proofs() {
     case.fleet.pass(bench, &linux).await;
     let mut verdict = fleet::example("tester/evt.tester.verdict.v1.examples/ok/gate-pass.json");
     (verdict["body"]["purpose"], verdict["body"]["unit"]) = (json!("release"), json!("repository"));
-    publish("tester", "verdict-1", verdict).await;
+    publish("tester.test-a", "verdict-1", verdict).await;
     bench.bus.until(state(linux, "passed")).await;
     // So does the builder's.
     let macos = build(&run, "macos-arm64");
@@ -1116,7 +1116,7 @@ async fn the_service_takes_the_events_of_the_proofs() {
     let name = "builder/evt.builder.built.v2.examples/ok/release-pass-unit.json";
     let mut built = fleet::example(name);
     built["body"]["unit"] = json!("repository");
-    publish("builder", "built-1", built).await;
+    publish("builder.build-a", "built-1", built).await;
     bench.bus.until(state(macos, "failed")).await;
     // A receipt, and an issue that is closed.
     publish("bridge.host-a", "receipt-1", receipt(9, &head(9), "clean")).await;

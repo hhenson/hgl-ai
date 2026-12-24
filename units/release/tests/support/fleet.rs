@@ -59,12 +59,12 @@ impl Unit for Fleet {
 impl Fleet {
     pub async fn start(bench: &Bench) -> (Self, Running) {
         let fleet = Self {
-            builder: bench.bus.connect("builder"),
-            tester: bench.bus.connect("tester"),
+            builder: bench.bus.connect("builder.build-a"),
+            tester: bench.bus.connect("tester.test-a"),
             asked: Arc::default(),
             count: Arc::default(),
         };
-        let hub = Arc::new(bench.bus.connect("builder"));
+        let hub = Arc::new(bench.bus.connect("builder.build-a"));
         let service = Service::new("builder", "0.1.0", hub).start(fleet.clone());
         (fleet, service.await.unwrap())
     }

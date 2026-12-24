@@ -1,18 +1,21 @@
 # Release
 
-Pieces R1 (hgl-ai#4348), R4 (hgl-ai#4351), R2 (hgl-ai#4349) and R3 (hgl-ai#4350) of the
-design on hgl-ai#4341: the release list, `status`, `plan`, `prepare`, which takes a release up
-to what it needs first, the client of GitHub, and the sync. The service publishes and tags
-nothing yet, and asks the owner nothing. What it writes is the run's document, issues, and
-`main` by the sync.
+Pieces R1 (hgl-ai#4348), R4 (hgl-ai#4351), R2 (hgl-ai#4349), R3 (hgl-ai#4350) and R5
+(hgl-ai#4352) of the design on hgl-ai#4341: the release list, `status`, `plan`, `prepare`,
+which takes a release through its proofs, reviews and blockers, the client of GitHub, and the
+sync. The service publishes and tags nothing yet, and asks the owner nothing. What it writes
+is its own documents, issues, and `main` by the sync.
 
 - Provides `file.release.release.v1` (the list, `release.toml`), `doc.release.run.v1`, the
   kit's `health` with the checks `list`, `prepare`, `public` and `sync` (the settings in
   force), `start-REPO` (why no run could be started) and `sync-REPO` (how its sync stands),
   and `override` with `skip` and `unskip`.
 - Consumes `evt.scheduler.tick.v1` (the schedules `release-prepare` and `github-sync`),
-  `evt.lander.landed.v1`
-  and `evt.release.published.v1`; asks `req.forge.write.v2`.
+  `evt.lander.landed.v1`, `evt.release.published.v1`, `evt.roles.receipt.v2`,
+  `evt.forge.issue.v1`, `evt.builder.built.v1` and `v2`, `evt.builder.not_run.v1`,
+  `evt.tester.verdict.v1`, `evt.tester.not_run.v1`; reads `doc.builder.build.v2` and
+  `doc.tester.run.v1` and `v2`; asks `req.forge.write.v2`, `req.forge.read.v1` and
+  `req.builder.run.v2`.
 - Commands: `hgl-ai release serve`, `status`, `plan REPO`, `prepare REPO [VERSION]`,
   `sync REPO`, `github-proof SCRATCH_REPO`.
 
@@ -62,6 +65,44 @@ service goes on from it. A read that fails is tried again every `retry_every` fo
 then the run stops with `hgl-ai release again REPO`. What trying again does not mend, such as a
 cut that names no release, stops it at once with `hgl-ai release withdraw REPO`.
 
+### Proofs, reviews and blockers
+
+Once the needs are there, all three are looked at together, at each event and every
+`look_every`, until all hold at one cut.
+
+| Step | Holds when |
+| --- | --- |
+| `proof` | On each platform of `gate.REPO` and each that the list adds, a release build of the cut and its whole tests passed. The unit asks for the build; the tester runs the tests by itself. Where the list names a commit status in its place, the cut has it with `success`, set by a login of `status_by` |
+| `reviews` | Each landing since the last release landed on its review, or the newest receipt for the head that landed is clean. A landing without a pull request cannot have one. A first release has no such range |
+| `blockers` | No issue of the repository is open with the label `release-blocker`, nor one with the label `bug` whose title starts with `P1` or `[P1]` |
+
+- **What is built** is the unit `repository`, for hgl-ai too: its units come with hgl-ai#4358.
+- **A pass counts only whole.** One with a step that changed paths chose or left out, that was
+  not run, or that was not made from the commit alone is a failure here (hgl-ai#4295). A step
+  that its recipe keeps from every release is not missing. Work that was replaced proves
+  nothing: the row goes on with the later build or run, or asks for a new build.
+- **What is missing gets one issue** in that repository, by the key
+  `CAUSE:REPO:START:N`, with at most `max_issues` open: a proof that failed, a commit status
+  that failed or is missing after `status_wait`, a landing without a review. Where an open P1
+  bug names the commit status in its title, that is the issue. A build or a run that was *not
+  run* gets none, but its command in `status`.
+- **The same cut goes on** when what was missing is there, when a blocker loses its label, or
+  when an issue is closed with no change. Closing one sets no check aside: a failed build is
+  made again, and what is still missing later gets another issue.
+- **A new cut** comes when a landing after the cut closed the issue, which is the landing's
+  task. It is at that landing, or with a version file at the first one from there that has the
+  version whole; if there is none, an issue asks for the version. Everything is proven anew.
+  If it is not known what a landing closed, because another than the lander merged it or the
+  lander has not said within `landed_wait`, it counts as the change.
+- **What cannot be read is not "none".** A label that the repository does not have holds the
+  run, and `status` names it.
+
+The hub keeps events for 14 days, so the unit keeps what it needs of them in documents of its
+own, which no other unit reads: `doc.release.landing.REPO.PR`, what a pull request landed as
+and the newest receipt of each head; and `doc.release.waits.REPO`, the causes of the run with
+their issues. A landing from before the unit kept them counts as not reviewed. The start of a
+run takes away the rows of what is out.
+
 ### Settings
 
 `[release]` of the service's host file, read at the start: `hub`; `forge` (`api_base`, `owner`,
@@ -84,6 +125,12 @@ says why, with every value in force.
 | `max_changes` | 1000 | Landings of one release, at most 2500 |
 | `max_title` | 200 | Characters of a headline, at most 200 |
 | `max_note_bytes` | 131072 | The note, at most 262144 |
+| `gate.REPO` | none | The platforms of its gate, such as `["linux-x86_64"]`, as the landing settings have them; those are the lander's alone to read. Without it nothing is proven, and `status` says so |
+| `status_by` | none | The forge logins whose commit status is a proof |
+| `status_wait` | `3h` | How long a commit status may be missing |
+| `landed_wait` | `15m` | How long the lander has to say what a landing was |
+| `max_issues` | 10 | Issues of one run for what is missing, open at once, at most 1000 |
+| `keep_receipts` | `30d` | A receipt whose pull request has not landed |
 
 ## The sync
 
@@ -213,7 +260,8 @@ demo: publishing 0.9.42 at 89abcdef0123, since 20261224T050000Z
 | A needed release is not out | `hgl-ai release prepare` for that repository |
 | A pin or a needed commit is not on GitHub | `hgl-ai release sync` for that repository |
 | A proof was not run | `hgl-ai build again`, `hgl-ai test again` |
-| A proof failed | `hgl-ai release override publish REPO COMMIT` |
+| A proof failed or its commit status is missing, a landing has no review, a blocker is open; each with its issue | `hgl-ai release override publish REPO COMMIT` |
+| A setting or a label is missing | None: the reason names it |
 | The sync | `hgl-ai release sync REPO`, of the repository that has to go first |
 
 But for `prepare` and `sync`, the commands themselves come with the later pieces. A run that cannot be read is named, the
