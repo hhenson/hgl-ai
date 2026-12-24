@@ -2206,7 +2206,7 @@ mod tests {
     async fn a_held_set_follows_what_is_done_by_hand() {
         use crate::testing::layout::{LaidOut, Layout};
         let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
-        let server = LaidOut::start(&layout, &["state"]).await;
+        let mut server = LaidOut::start(&layout, &["state"]).await;
         let hub = server
             .connect("state", Arc::new(crate::ScriptedClock::at_epoch()))
             .await
@@ -2256,6 +2256,14 @@ mod tests {
         purge("d").await;
         store.put("other", "1".into()).await.unwrap();
         assert_eq!(names().await.unwrap(), left[2..]);
+
+        // Nothing was written, but an older copy may be there since the connection was lost.
+        let was = held.newest().await.unwrap();
+        assert!(Arc::ptr_eq(&was, &held.newest().await.unwrap()));
+        server.while_stopped(|_| ()).await;
+        let is = held.newest().await.unwrap();
+        assert_eq!(was, is);
+        assert!(!Arc::ptr_eq(&was[left[2]], &is[left[2]]));
     }
 
     #[test]

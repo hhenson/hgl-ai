@@ -65,11 +65,16 @@ what the wake was published for, where a plain watch can still be behind it.
 - It waits or gives an error, and never what it had before. After an error call it again: also
   where the hub is written to faster than it is read.
 - With nothing written to the bucket it costs one question about its state. Else it costs five
-  calls, and one or two more where the bucket is written to meanwhile, and reads what was
+  calls, and two or three more where the bucket is written to meanwhile, and reads what was
   written under the prefix since the call before.
-- It reads all again where it cannot show that it goes on in the same bucket: one made again or
-  put back from an older copy, a key purged by hand, and where the last document that it was
-  given is deleted, or written more often between two calls than the bucket keeps revisions.
+- It keeps the bucket's state for that one question only where the state was the same before and
+  after the read, in one life of the bucket: the same creation time, on the same connection.
+  The hub gives a bucket that it restores a new creation time, and must stop for files that are
+  put back in its store. Never swap those under a server that runs.
+- It reads all again where it cannot show that it goes on in the same life of the bucket: one
+  made again or restored, and each time that the connection was made again. So too after a key
+  was purged by hand, and where the last document that it was given is deleted, or written more
+  often between two calls than the bucket keeps revisions.
 - Not seen: one revision taken out by hand with an older one of its key kept, where something
   else was written to the bucket during the call before or since. No unit may do it. The next
   write of that document mends it.

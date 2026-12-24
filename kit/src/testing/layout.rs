@@ -928,6 +928,8 @@ pub fn render_conf(listen: &str, port: u16, store_dir: &Path, accounts: &str) ->
 pub struct LaidOut {
     hub: TestHub,
     client: async_nats::Client,
+    /// Each time that the administrator's connection was made.
+    connected: tokio::sync::mpsc::UnboundedReceiver<()>,
     admin: jetstream::Context,
     credentials: BTreeMap<String, Credential>,
     _dir: OwnedDir,
@@ -956,17 +958,27 @@ impl LaidOut {
         std::fs::create_dir_all(&store).expect("the store's directory");
         let conf = render_conf("127.0.0.1", 0, &store, &accounts.expect("the accounts"));
         let hub = HubOptions::conf(conf).dir(dir.path()).start();
-        let admin = async_nats::ConnectOptions::new().nkey(admin.seed().to_owned());
+        let (made, mut connected) = tokio::sync::mpsc::unbounded_channel();
+        let admin = async_nats::ConnectOptions::new()
+            .nkey(admin.seed().to_owned())
+            .event_callback(move |event| {
+                if matches!(event, async_nats::Event::Connected) {
+                    let _ = made.send(());
+                }
+                std::future::ready(())
+            });
         let client = admin
             .connect(hub.url())
             .await
             .expect("the administrator connects");
+        connected.recv().await.expect("the first connection");
         let admin = jetstream::new(client.clone());
         let applied = layout.apply(&admin, |_| {}).await;
         applied.expect("the layout applies");
         Self {
             hub,
             client,
+            connected,
             admin,
             credentials,
             _dir: dir,
@@ -983,6 +995,16 @@ impl LaidOut {
     /// stream's snapshot.
     pub fn admin_client(&self) -> &async_nats::Client {
         &self.client
+    }
+
+    /// Stop the server, do `act` with the directory of its store, and start it again at the
+    /// same address: for a test that puts back the store's files. Each connection is made
+    /// again, and this returns once the administrator's is.
+    pub async fn while_stopped(&mut self, act: impl FnOnce(&Path)) {
+        self.hub.stop_graceful();
+        act(&self.hub.dir().join("store"));
+        self.hub.start_same_port();
+        self.connected.recv().await.expect("a new connection");
     }
 
     pub fn url(&self) -> &str {

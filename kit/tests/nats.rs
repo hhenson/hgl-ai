@@ -11,6 +11,7 @@ mod data;
 #[path = "sample_unit/sample.rs"]
 mod sample;
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -471,7 +472,7 @@ async fn a_held_set_misses_no_lost_deletion() {
 
 /// A held set that had read past the snapshot from which its bucket was put back has what
 /// was written since, and nothing that the bucket lost. The hub gives such a bucket a new
-/// creation time; one whose files were put back keeps it, and is a scripted case of the kit's.
+/// creation time, on which the set relies.
 #[tokio::test]
 async fn a_held_set_reads_a_restored_bucket_anew() {
     let f = Nats::start().await;
@@ -486,6 +487,7 @@ async fn a_held_set_reads_a_restored_bucket_anew() {
     };
     let held = hub.doc_hold("doc.shelf.back.").await.unwrap();
     hub.doc_create("doc.shelf.back.a", json!(1)).await.unwrap();
+    let made = hub.stream_state("doc.shelf.>").await.unwrap().created;
 
     let inbox = client.new_inbox();
     let mut chunks = client.subscribe(inbox.clone()).await.unwrap();
@@ -514,6 +516,7 @@ async fn a_held_set_reads_a_restored_bucket_anew() {
     }
     let state = hub.stream_state("doc.shelf.>").await.unwrap();
     assert_eq!(state.last, 1, "put back");
+    assert_ne!(state.created, made);
 
     let new = hub.doc_create("doc.shelf.back.new", json!(2)).await;
     assert_eq!(new.unwrap(), old.unwrap());
@@ -523,6 +526,64 @@ async fn a_held_set_reads_a_restored_bucket_anew() {
     let docs = held.newest().await.unwrap();
     let want = ["a", "new", "other"].map(|k| format!("doc.shelf.back.{k}"));
     assert_eq!(docs.keys().cloned().collect::<Vec<_>>(), want);
+}
+
+fn copy_all(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let to = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_all(&entry.path(), &to);
+        } else {
+            std::fs::copy(entry.path(), to).unwrap();
+        }
+    }
+}
+
+/// So too where the files of an older store were put back. The bucket then has its creation
+/// time, the last message that the set was given and as many keys as the set knows: only the
+/// connection, which was made again, shows that one key came back and another is gone.
+#[tokio::test]
+async fn a_held_set_reads_a_bucket_whose_files_were_put_back_anew() {
+    let mut f = Nats::start().await;
+    let hub = f.connect("shelf").await;
+    let held = hub.doc_hold("doc.shelf.back.").await.unwrap();
+    for key in ["a", "b"] {
+        let name = format!("doc.shelf.back.{key}");
+        hub.doc_create(&name, json!(1)).await.unwrap();
+    }
+    let z = "doc.shelf.back.z";
+    let was_z = hub.doc_create(z, json!(1)).await.unwrap();
+    let was = hub.stream_state("doc.shelf.>").await.unwrap();
+    let purge = async |f: &Nats, key: &str| {
+        let bucket = f.hub.admin().get_stream("KV_doc_shelf").await.unwrap();
+        let filter = format!("$KV.doc_shelf.back.{key}");
+        bucket.purge().filter(filter).await.unwrap();
+    };
+    let names = async || {
+        let docs = held.newest().await.unwrap();
+        let of = |name: &String| name.strip_prefix("doc.shelf.back.").unwrap().to_owned();
+        docs.keys().map(of).collect::<Vec<_>>()
+    };
+
+    let kept = OwnedDir::new("kit-store").unwrap();
+    f.hub
+        .while_stopped(|store| copy_all(store, kept.path()))
+        .await;
+    purge(&f, "a").await;
+    assert_eq!(names().await, ["b", "z"]);
+    f.hub
+        .while_stopped(|store| {
+            std::fs::remove_dir_all(store).unwrap();
+            copy_all(kept.path(), store);
+        })
+        .await;
+    let is = hub.stream_state("doc.shelf.>").await.unwrap();
+    assert_eq!((is.created, is.last), (was.created, was.last));
+    purge(&f, "b").await;
+    hub.doc_update(z, json!(2), was_z).await.unwrap();
+    assert_eq!(names().await, ["a", "z"]);
 }
 
 /// The hub's own text of the time, to the nanosecond, and never what a kept handle of

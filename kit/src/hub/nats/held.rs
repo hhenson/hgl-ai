@@ -6,14 +6,21 @@
 //! then `sigq`), so for a moment it misses a document whose writer knows that it is there. A
 //! reader of some keys of a bucket has no right to a consumer's state either.
 //!
+//! Two states of a bucket that are the same prove nothing where an older copy of it can be
+//! put back between them. So a state has its [`Life`] with it: in one life of a bucket its
+//! sequences only grow and its messages only go, and two states that are the same are of a
+//! bucket that stood still between them. That is the ground of every rule here.
+//!
 //! The copy goes on from the last message that it was given only where all of this holds,
 //! and is else filled anew:
-//! - that message is still at its place, with its time, so the bucket is the one it was;
+//! - the bucket is in the life of which the copy was read, before the read and after it;
+//! - that message is still at its place, with its time, so nothing after it was missed;
 //! - the hub counts as many keys under the prefix as the copy knows, so none was taken out
 //!   with no marker.
 //!
-//! A read is whole where the bucket did not change meanwhile and as many messages came as the
-//! hub counted. Where it is written to, a later message has to show that none was lost.
+//! A read is whole where the bucket stood still meanwhile and as many messages came as the
+//! hub counted. Only then is the state kept, as the copy's own. Where the bucket is written
+//! to, a later message has to show that none was lost, and no state is kept.
 
 use std::collections::HashSet;
 
@@ -23,10 +30,15 @@ use crate::hub::held::{HeldCopy, Source};
 /// The sequence and the time of a message: no two buckets have the same at one place.
 type At = (u64, time::OffsetDateTime);
 
+/// A time in which no older copy of the bucket was put back: when the bucket was made, and
+/// how often the connection was. A hub that puts one back gives it a new time. Files put back
+/// in the store keep the time, but the one server that has them must stop for it.
+type Life = (time::OffsetDateTime, u64);
+
 /// A bucket as the hub has it: the same again where nothing was written to it or taken out.
 #[derive(Debug, Clone, PartialEq)]
 struct State {
-    made: time::OffsetDateTime,
+    life: Life,
     first: u64,
     last: At,
     messages: u64,
@@ -70,6 +82,8 @@ trait Bucket: Send {
 /// A copy that follows its bucket.
 struct Following<B> {
     bucket: B,
+    /// The life of the bucket of which all in the copy was read.
+    life: Option<Life>,
     /// The bucket's state where the copy is of that state and no other.
     seen: Option<State>,
     /// The last message given: all under the prefix before it was given too, or replaced.
@@ -95,6 +109,7 @@ impl<B: Bucket> Following<B> {
     fn new(bucket: B) -> Self {
         Self {
             bucket,
+            life: None,
             seen: None,
             given: None,
             keys: HashSet::new(),
@@ -125,7 +140,7 @@ impl<B: Bucket> Following<B> {
         let counted = self.bucket.open(None).await?;
         let Some(anchor) = self.given else {
             if counted == 0 {
-                return self.still(state).await.map(Some);
+                return self.still(state, copy).await;
             }
             let mut read = 0;
             while read < counted {
@@ -145,8 +160,11 @@ impl<B: Bucket> Following<B> {
         };
         // With nothing written meanwhile the hub's count holds of the end. Else a later
         // message can stand in that count for one that was replaced, or lost on its way.
-        let still = self.still(state).await? && all_due;
-        if !still && !self.tail(copy).await? {
+        let Some(still) = self.still(state, copy).await? else {
+            return Ok(None);
+        };
+        let still = still && all_due;
+        if !still && !(self.tail(copy).await? && self.still(state, copy).await?.is_some()) {
             return Ok(None);
         }
         let known = self.keys.len() as u64;
@@ -157,10 +175,21 @@ impl<B: Bucket> Following<B> {
         Ok((counted == known).then_some(still))
     }
 
-    /// Whether the bucket is still as `state`, and the copy went no further.
-    async fn still(&mut self, state: &mut State) -> Result<bool> {
-        let was = std::mem::replace(state, self.bucket.state().await?);
-        Ok(was == *state && self.given.is_none_or(|(given, _)| given <= was.last.0))
+    /// The bucket's state. A copy read of another life of it is forgotten.
+    async fn ask(&mut self, copy: &mut HeldCopy) -> Result<State> {
+        let state = self.bucket.state().await?;
+        if self.life != Some(state.life) {
+            self.forget(copy);
+            self.life = Some(state.life);
+        }
+        Ok(state)
+    }
+
+    /// Whether the bucket is still as `state`, which is asked again; `None` where it is in
+    /// another life, so that what was read since is of neither.
+    async fn still(&mut self, state: &mut State, copy: &mut HeldCopy) -> Result<Option<bool>> {
+        let was = std::mem::replace(state, self.ask(copy).await?);
+        Ok((was.life == state.life).then(|| was == *state))
     }
 
     /// Read what came after `anchor`, the last message given, to the end of the bucket.
@@ -175,7 +204,7 @@ impl<B: Bucket> Following<B> {
                 match given.next() {
                     Some(first) if first.at == anchor => read = 1,
                     None if due > 0 => return Ok(None),
-                    // Another bucket, an older copy of this one, or it was replaced.
+                    // It was replaced, or taken out.
                     _ => {
                         self.forget(copy);
                         return Ok(None);
@@ -225,7 +254,7 @@ impl<B: Bucket> Following<B> {
 #[async_trait]
 impl<B: Bucket> Source for Following<B> {
     async fn catch_up(&mut self, copy: &mut HeldCopy) -> Result<()> {
-        let mut state = self.bucket.state().await?;
+        let mut state = self.ask(copy).await?;
         // Taken: a read that does not end leaves a copy of no state that was seen.
         match self.seen.take() {
             Some(seen) if seen == state => {
@@ -247,6 +276,11 @@ impl<B: Bucket> Source for Following<B> {
     }
 }
 
+/// How often the connection was made. It is counted before the new one carries anything.
+fn connects(conn: &Conn) -> u64 {
+    conn.client.statistics().connects.load(Ordering::SeqCst)
+}
+
 /// The bucket on the hub.
 struct Kept {
     conn: Arc<Conn>,
@@ -262,15 +296,22 @@ struct Kept {
 #[async_trait]
 impl Bucket for Kept {
     async fn state(&mut self) -> Result<State> {
-        let info = self.conn.stream_info(&self.stream).await?;
-        let state = info.state;
-        Ok(State {
-            made: info.created,
-            first: state.first_sequence,
-            last: (state.last_sequence, state.last_timestamp),
-            messages: state.messages,
-            bytes: state.bytes,
-        })
+        for _ in 0..=REOPENS {
+            let line = connects(&self.conn);
+            let info = self.conn.stream_info(&self.stream).await?;
+            // Else it is not known which connection the answer came on.
+            if line == connects(&self.conn) {
+                let state = info.state;
+                return Ok(State {
+                    life: (info.created, line),
+                    first: state.first_sequence,
+                    last: (state.last_sequence, state.last_timestamp),
+                    messages: state.messages,
+                    bytes: state.bytes,
+                });
+            }
+        }
+        Err(self.unended("the connection does not last"))
     }
 
     async fn open(&mut self, from: Option<u64>) -> Result<u64> {
@@ -295,8 +336,7 @@ impl Bucket for Kept {
         let subject = format!("{API_PREFIX}.CONSUMER.MSG.NEXT.{}.{name}", self.stream);
         let what = format!("reading {}", self.filter);
         let late = |_| conn.away(format!("{what}: no answer in {CONNECT_TIMEOUT:?}"));
-        let connects = || conn.client.statistics().connects.load(Ordering::SeqCst);
-        let began = connects();
+        let began = connects(conn);
         let given = conn.guarded(&subject, async {
             let batch = reader.fetch().max_messages(READ_BATCH).messages();
             let mut batch = batch.await.map_err(|e| conn.failed(&what, e))?;
@@ -324,7 +364,7 @@ impl Bucket for Kept {
         let given = given.await?;
         let end = match given.len() {
             READ_BATCH => End::Full,
-            1.. if began == connects() => End::Reached,
+            1.. if began == connects(conn) => End::Reached,
             _ => End::Unknown,
         };
         Ok((given, end))
@@ -369,6 +409,8 @@ mod tests {
         messages: BTreeMap<u64, (i64, String, Option<Value>)>,
         last: (u64, i64),
         time: i64,
+        /// When it was made, and how often the connection was.
+        life: (i64, u64),
         /// What the reader is still to give, and where it then goes on.
         reader: (VecDeque<u64>, u64),
         /// What each call does first, in order.
@@ -379,6 +421,15 @@ mod tests {
         lost: Option<u64>,
         missed: bool,
         calls: usize,
+    }
+
+    type Older = (BTreeMap<u64, (i64, String, Option<Value>)>, (u64, i64));
+
+    /// How an older copy is put back: by the hub, or as files while it is stopped.
+    #[derive(Debug, Clone, Copy)]
+    enum By {
+        Hub,
+        Files,
     }
 
     fn time(at: i64) -> time::OffsetDateTime {
@@ -403,6 +454,18 @@ mod tests {
         /// A stream purge of the key, which leaves no marker.
         fn purge(&mut self, key: &str) {
             self.messages.retain(|_, m| m.1 != key);
+        }
+
+        fn older(&self) -> Older {
+            (self.messages.clone(), self.last)
+        }
+
+        fn put_back(&mut self, older: Older, by: By) {
+            (self.messages, self.last) = older;
+            match by {
+                By::Hub => self.life.0 += 1,
+                By::Files => self.life.1 += 1,
+            }
         }
 
         fn call(&mut self) {
@@ -453,7 +516,7 @@ mod tests {
             Ok(self.on(|s| {
                 s.call();
                 State {
-                    made: time(0),
+                    life: (time(s.life.0), s.life.1),
                     first: s.messages.keys().next().copied().unwrap_or_default(),
                     last: (s.last.0, time(s.last.1)),
                     messages: s.messages.len() as u64,
@@ -633,24 +696,48 @@ mod tests {
         assert_eq!(values(&held.newest().await.unwrap()), [("a", 1), ("b", 1)]);
     }
 
-    /// An older copy of the bucket put back, with its creation time, and written past what
-    /// was read, to it or not that far.
+    /// An older copy of the bucket put back, and written past what was read, to it or not
+    /// that far.
     #[tokio::test]
     async fn an_older_copy_put_back_is_read_anew() {
-        for after in [0, 1, 2] {
+        for (after, by) in [0, 1, 2]
+            .into_iter()
+            .flat_map(|n| [(n, By::Hub), (n, By::Files)])
+        {
             let fake = Fake::default();
             let held = fake.held();
             fake.put("a", 1);
-            let older = fake.on(|s| (s.messages.clone(), s.last));
+            let older = fake.on(|s| s.older());
             fake.put("b", 1);
             assert_eq!(values(&held.newest().await.unwrap()), [("a", 1), ("b", 1)]);
-            fake.on(|s| (s.messages, s.last) = older);
+            fake.on(|s| s.put_back(older, by));
             let mut want = vec![("a", 1), ("c", 2), ("d", 2)];
             want.truncate(1 + after);
             for (key, value) in &want[1..] {
                 fake.put(key, *value);
             }
-            assert_eq!(values(&held.newest().await.unwrap()), want);
+            assert_eq!(values(&held.newest().await.unwrap()), want, "{by:?}");
+        }
+    }
+
+    /// So too where the hub then counts as many keys as the copy knows, and has the last
+    /// message that it was given: one key came back, and another was taken out.
+    #[tokio::test]
+    async fn a_key_that_came_back_does_not_stand_in_for_another() {
+        for by in [By::Hub, By::Files] {
+            let fake = Fake::default();
+            let held = fake.held();
+            for key in ["a", "b", "z"] {
+                fake.put(key, 1);
+            }
+            let older = fake.on(|s| s.older());
+            fake.on(|s| s.purge("a"));
+            assert_eq!(values(&held.newest().await.unwrap()), [("b", 1), ("z", 1)]);
+            fake.on(|s| s.put_back(older, by));
+            fake.on(|s| s.purge("b"));
+            fake.put("z", 2);
+            let docs = held.newest().await.unwrap();
+            assert_eq!(values(&docs), [("a", 1), ("z", 2)], "{by:?}");
         }
     }
 
@@ -705,67 +792,137 @@ mod tests {
         assert_eq!(values(&docs), [("b", 2), ("c", 2), ("z", 2)]);
     }
 
+    /// `newest()` until each hook has run, and then what it gives, twice.
+    async fn after_the_hooks(fake: &Fake, held: &Held, want: &[(&str, u64)], case: &str) {
+        // Put back as one of them goes on, that one may use up its tries.
+        while fake.on(|s| !s.hooks.is_empty()) {
+            let docs = held.newest().await;
+            let unended = matches!(docs, Err(HubError::Unreachable { .. }));
+            assert!(docs.is_ok() || unended, "{docs:?}");
+        }
+        for _ in 0..2 {
+            assert_eq!(values(&held.newest().await.unwrap()), want, "{case}");
+        }
+    }
+
     /// A read that went past the state of the bucket, or was of less, is not taken for that
-    /// state once an older copy with it is put back, also while the read goes on.
+    /// state once an older copy with it is put back: between two calls, or before any call
+    /// of the read, so also where the states before and after the read are the same.
     #[tokio::test]
     async fn a_state_that_was_not_read_is_no_short_cut() {
-        // Between two calls, or as the read goes on.
-        for back in [None, Some(1), Some(2), Some(3), Some(4)] {
-            for gone in [false, true] {
-                let fake = Fake::default();
-                let held = fake.held();
-                fake.put("a", 1);
-                let older = fake.on(|s| (s.messages.clone(), s.last));
-                let restore = move |s: &mut Stream| (s.messages, s.last) = older;
-                fake.at(1, move |s| match gone {
-                    true => s.purge("a"),
-                    false => {
-                        s.put("b", Some(json!(2)));
+        for by in [By::Hub, By::Files] {
+            for back in [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(5)] {
+                for (keys, gone) in [(1, false), (1, true), (2, false), (2, true)] {
+                    let fake = Fake::default();
+                    let held = fake.held();
+                    let want = [("a", 1), ("z", 1)];
+                    let want = &want[..keys];
+                    for (key, value) in want {
+                        fake.put(key, *value);
                     }
-                });
-                match back {
-                    Some(back) => fake.at(back, restore),
-                    None => {
-                        held.newest().await.unwrap();
-                        fake.on(restore);
+                    let older = fake.on(|s| s.older());
+                    let restore = move |s: &mut Stream| s.put_back(older, by);
+                    fake.at(1, move |s| match gone {
+                        true => s.purge("a"),
+                        false => {
+                            s.put("b", Some(json!(2)));
+                        }
+                    });
+                    match back {
+                        Some(back) => fake.at(back, restore),
+                        None => {
+                            held.newest().await.unwrap();
+                            fake.on(restore);
+                        }
                     }
-                }
-                // Put back as one of them goes on, that one may use up its tries.
-                while fake.on(|s| !s.hooks.is_empty()) {
-                    let docs = held.newest().await;
-                    let unended = matches!(docs, Err(HubError::Unreachable { .. }));
-                    assert!(docs.is_ok() || unended, "{docs:?}");
-                }
-                for _ in 0..2 {
-                    let docs = held.newest().await.unwrap();
-                    assert_eq!(values(&docs), [("a", 1)], "{back:?} {gone}");
+                    let case = format!("{by:?} {back:?} {keys} {gone}");
+                    after_the_hooks(&fake, &held, want, &case).await;
                 }
             }
         }
     }
 
-    /// So too the state asked at the end of a read that then went past it.
+    /// So too the state asked at the end of a read that then went past it, with the older
+    /// copy put back after it, or before any later call of it.
     #[tokio::test]
     async fn a_state_that_the_tail_went_past_is_no_short_cut() {
-        let fake = Fake::default();
-        let held = fake.held();
-        fake.put("a", 1);
-        fake.put("b", 1);
-        held.newest().await.unwrap();
-        fake.put("a", 2);
-        fake.at(4, |s| {
-            s.put("b", Some(json!(2)));
-        });
-        let older = Arc::new(Mutex::new(None));
-        let keep = older.clone();
-        fake.at(0, move |s| {
-            *keep.lock().unwrap() = Some((s.messages.clone(), s.last));
-            s.put("b", Some(json!(3)));
-        });
-        assert_eq!(values(&held.newest().await.unwrap()), [("a", 2), ("b", 3)]);
-        let older = older.lock().unwrap().take().unwrap();
-        fake.on(|s| (s.messages, s.last) = older);
-        assert_eq!(values(&held.newest().await.unwrap()), [("a", 2), ("b", 2)]);
+        for by in [By::Hub, By::Files] {
+            for back in [None, Some(0), Some(1), Some(2)] {
+                let fake = Fake::default();
+                let held = fake.held();
+                fake.put("a", 1);
+                fake.put("b", 1);
+                held.newest().await.unwrap();
+                fake.put("a", 2);
+                fake.at(4, |s| {
+                    s.put("b", Some(json!(2)));
+                });
+                let older = Arc::new(Mutex::new(None));
+                let keep = older.clone();
+                fake.at(0, move |s| {
+                    *keep.lock().unwrap() = Some(s.older());
+                    s.put("b", Some(json!(3)));
+                });
+                let restore = move |s: &mut Stream| {
+                    let older = older.lock().unwrap().take().unwrap();
+                    s.put_back(older, by);
+                };
+                match back {
+                    Some(back) => fake.at(back, restore),
+                    None => {
+                        let docs = held.newest().await.unwrap();
+                        assert_eq!(values(&docs), [("a", 2), ("b", 3)]);
+                        fake.on(restore);
+                    }
+                }
+                let case = format!("{by:?} {back:?}");
+                after_the_hooks(&fake, &held, &[("a", 2), ("b", 2)], &case).await;
+            }
+        }
+    }
+
+    /// A key taken out by hand after the keys were counted is in that answer still. The state
+    /// that lacks it is not the copy's own, so it is gone from the next.
+    #[tokio::test]
+    async fn a_state_that_lacks_a_key_of_the_copy_is_no_short_cut() {
+        for n in [2, 3, 4] {
+            let fake = Fake::default();
+            let held = fake.held();
+            fake.put("a", 1);
+            fake.put("z", 1);
+            held.newest().await.unwrap();
+            fake.put("z", 2);
+            fake.at(n, |s| s.purge("a"));
+            assert_eq!(values(&held.newest().await.unwrap()), [("a", 1), ("z", 2)]);
+            assert_eq!(values(&held.newest().await.unwrap()), [("z", 2)], "{n}");
+        }
+    }
+
+    /// An older copy put back as a read looks for the last message, and written past it: the
+    /// answer is not made of both, here without `a`, which came back.
+    #[tokio::test]
+    async fn an_answer_is_of_one_life_of_the_bucket() {
+        for by in [By::Hub, By::Files] {
+            let fake = Fake::default();
+            let held = fake.held();
+            fake.put("a", 1);
+            fake.put("b", 1);
+            let older = fake.on(|s| s.older());
+            fake.on(|s| s.put("a", None));
+            assert_eq!(values(&held.newest().await.unwrap()), [("b", 1)]);
+            fake.put("b", 2);
+            fake.at(4, |s| {
+                s.put("b", Some(json!(3)));
+            });
+            fake.at(0, move |s| {
+                s.put_back(older, by);
+                for n in 4..=7 {
+                    s.put("b", Some(json!(n)));
+                }
+            });
+            let docs = held.newest().await.unwrap();
+            assert_eq!(values(&docs), [("a", 1), ("b", 7)], "{by:?}");
+        }
     }
 
     /// A writer that is never still holds nothing up: one more delivery shows that none
@@ -784,7 +941,7 @@ mod tests {
             });
         }
         let (calls, docs) = fake.newest(&held).await;
-        assert_eq!((calls, values(&docs)), (7, vec![("a", 2), ("b", 3)]));
+        assert_eq!((calls, values(&docs)), (8, vec![("a", 2), ("b", 3)]));
     }
 
     /// Written without an end, each pull is full: an error in a bounded number of calls,
