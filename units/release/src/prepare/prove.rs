@@ -603,12 +603,13 @@ impl Preparer {
 
     // --- What the events say ------------------------------------------------------------
 
-    /// Keep what the lander says of a landing in a released repository.
+    /// Keep what the lander says of a landing in a released repository. One in any other can
+    /// be what a run needs.
     pub async fn landed(&self, msg: &Message) -> Result<()> {
         if self.releases(msg) {
             reviews::landed(self.hub.as_ref(), msg).await?;
-            self.wake();
         }
+        self.wake();
         Ok(())
     }
 

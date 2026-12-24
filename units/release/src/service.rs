@@ -1,8 +1,8 @@
 //! The `release` service: the kit's `health`, `up` and `override` with `skip` and
 //! `unskip`; `req.release.run` with `prepare` and `sync`; and the events that start a run or
 //! move one on, or start the sync. An event of a landing or a review is kept, and one of a
-//! build, a test run or an issue makes the runs be looked at. The runs themselves are [`Preparer`]'s and the sync is
-//! [`Syncer`]'s, and both go on beside the messages.
+//! build, a test run or an issue makes the runs be looked at. The runs themselves are
+//! [`Preparer`]'s and the sync is [`Syncer`]'s, and both go on beside the messages.
 
 use std::sync::Arc;
 
