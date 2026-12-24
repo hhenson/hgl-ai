@@ -1433,13 +1433,15 @@ pub(super) fn ended(
     ways::decide_ready(&mut next, &turn, out);
     if let Some(seq) = turn.get("ends_task") {
         // A close that was busy, or cut short, comes again: the task is not
-        // over until a close has run (roles, close). One that never prepared,
-        // or whose result shows no action, failed on the way to it.
+        // over until a close has run (roles, close). One whose preparation was
+        // never accepted, or whose result shows no action, failed on the way
+        // to it. Roles gives `place_removed` for one that did not act too.
         let acted = result["outcome"] == "clean"
             || result.get("place_removed").is_some()
             || result.get("run").is_some();
         let again = result["outcome"] == "busy"
             || result["unsent"] == true
+            || result["unconfirmed"] == true
             || !accepted(&turn)
             || !acted
             || (first.is_none() && out.ending.as_ref().is_some_and(|e| e["kind"] == "restart"));

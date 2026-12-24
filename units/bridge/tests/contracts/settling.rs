@@ -364,7 +364,7 @@ async fn a_close_that_fails_before_it_acts_runs_again() {
         w.h.ack(&landed).await;
         let doc = w.until(DOC, |d| d["closing"].is_object()).await;
         let end = &doc["turns"][1];
-        assert_eq!(end["body"]["ending"]["kind"], "start-failed", "{end:#}");
+        assert_eq!(end["body"]["outcome"], "prep-failed", "{end:#}");
         assert_eq!(end["prepared"] == true, saved, "{end:#}");
         assert!(w.roles.reply(2)["error"].is_string());
         assert!(doc.get("ended").is_none() && doc["handoff"].is_object());

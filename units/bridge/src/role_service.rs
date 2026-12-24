@@ -110,6 +110,10 @@ pub(super) async fn turn(
 pub(super) async fn take(job: &Job, handler: &Handler, result: &Value) -> Result<(TurnOut, bool)> {
     use prepared::Beyond;
     let mut out = job.outcome(&handler.bus, result)?;
+    if handler.unconfirmed() {
+        // Whatever it says, a close has not run: [`work::ended`] has it again.
+        out.result["unconfirmed"] = json!(true);
+    }
     let Some(beyond) = handler.beyond(result).await else {
         return Ok((out, true));
     };

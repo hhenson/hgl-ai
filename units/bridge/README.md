@@ -490,7 +490,8 @@ neither, or one of the two. An ended or closing task's debt is tried again each
 hour, and the clearing waits for it. A closing note waits while its host owes work. A
 closing turn that ended busy, or that a restart cut short, runs again after
 30 s on a free tree, with the note it kept, and the task ends with the one
-that ran. A close whose notes did not all go, whose result shows no action,
+that ran. A close whose preparation was not accepted, whose notes did not all
+go, whose result shows no action,
 or that a bind displaced runs again; each note keeps an id per
 close and place, so none goes twice. Work that `--over` left behind stays owed on its
 host and keeps the tree there. A restart that cut a turn short runs the

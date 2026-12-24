@@ -225,7 +225,8 @@ fn saved(
 /// The handoff that stands of a turn whose preparation does not. `turn` is the
 /// command's own. It is taken only beside the recovery of the debt that the
 /// turn took up, as [`work::pay`] would take that, and only where it is this
-/// turn's word on it. No model ran, so the model's part stays as it was.
+/// turn's word on it. No model ran, so the model's part stays as it was. The
+/// handoff of a debt that is paid already was kept with its checkpoint.
 fn recovered(value: &Value, turn: &Value, result: &Value) -> Option<Value> {
     let (end, role) = (result.get("owed_end")?, result["handoff"].get("role")?);
     let id = turn.get("owed").filter(|id| **id == end["turn"])?;
@@ -236,7 +237,8 @@ fn recovered(value: &Value, turn: &Value, result: &Value) -> Option<Value> {
     let mut rows = list(value, "turns").iter();
     let debt = rows
         .find(|t| t["id"] == *id && t["owed"].is_object())
-        .or(own.as_ref())?;
+        .or(own.as_ref())
+        .filter(|t| t["owed"].get("done").is_none())?;
     let (head, commits) = (&role["head"], list(end, "commits"));
     let at = if end["pushed"] == true {
         role["owed"] != true && *head == end["head"]
@@ -385,6 +387,14 @@ impl Handler {
         })
     }
 
+    /// Whether the command prepares for itself and no preparation of it was
+    /// accepted.
+    pub fn unconfirmed(&self) -> bool {
+        seat::is_bound(&self.cfg.name)
+            && self.turn == self.job
+            && !self.confirmed.load(Ordering::Acquire)
+    }
+
     /// [`recovered`], by the document as [`Self::beyond`] read it.
     pub async fn recovered(&self, turn: &Value, result: &Value) -> Option<Value> {
         recovered(&self.doc.lock().await.value, turn, result)
@@ -420,7 +430,7 @@ impl Handler {
                 Beyond::Stated
             });
         }
-        if !self.confirmed.load(Ordering::Acquire) {
+        if self.unconfirmed() {
             return Some(if acted {
                 Beyond::Unconfirmed
             } else {
@@ -826,6 +836,13 @@ mod tests {
         assert!(recovered(&owes, &json!({"id":T2}), &result(true)).is_none());
         assert!(recovered(&json!({}), &turn, &result(true)).is_none());
 
+        // The debt is paid, and its handoff is kept.
+        let mut paid = value(Some(H2));
+        paid["turns"][0]["owed"]["done"] = json!({"id":"done"});
+        for pushed in [false, true] {
+            assert!(recovered(&paid, &turn, &result(pushed)).is_none());
+        }
+
         // Nothing was committed: the forge has the head it had before.
         let mut still = result(false);
         still["owed_end"] = json!({"turn":"e1","head":H1,"commits":[],"pushed":false});
@@ -839,6 +856,74 @@ mod tests {
         refuses(&cut, true, "/owed_end/head", json!(H1));
     }
 
+    /// The job of the turn that the document shows.
+    async fn job(handler: &Handler) -> Job {
+        Job {
+            id: T2.into(),
+            turn: doc(handler).await["turn"].clone(),
+            request: json!({}),
+            delivered: false,
+            ready: false,
+        }
+    }
+
+    /// Roles says of a close that was not accepted that the place is not
+    /// removed. The task is not over: the close comes again.
+    #[tokio::test(start_paused = true)]
+    async fn a_close_whose_preparation_is_only_saved_comes_again() {
+        for confirmed in [false, true] {
+            let (p, handler) = begun("impl", None).await;
+            let key = seat::document(&handler.cfg.name);
+            let hub = &handler.bus.hub;
+            let live = hub.doc_get(&key).await.unwrap().unwrap();
+            let mut closes = live.value;
+            closes["turn"]["ends_task"] = json!(7);
+            hub.doc_update(&key, closes, live.revision).await.unwrap();
+            let job = job(&handler).await;
+            if !confirmed {
+                p.hub.cut("evt.bridge.turn", 0);
+            }
+            let good = line(&says(false, None, "none"));
+            let reply = handler.prepared(&good).await;
+            assert_eq!(reply["accepted"].is_object(), confirmed, "{reply}");
+            let value = doc(&handler).await;
+            assert!(value["turn"]["prepared"].is_object());
+            for outcome in ["prep-failed", "clean"] {
+                let result = json!({"outcome":outcome,"why":"no answer","place_removed":false,
+                    "messages":[]});
+                let (out, _) = role_service::take(&job, &handler, &result).await.unwrap();
+                let now = hub.clock().now();
+                let next = work::ended(&value, &out, None, false, now).unwrap();
+                assert_eq!(next.get("ended").is_some(), confirmed, "{outcome}");
+                assert_eq!(next.get("closing").is_some(), !confirmed, "{outcome}");
+            }
+        }
+    }
+
+    /// The save paid the debt and kept its handoff, and its confirmation
+    /// failed. A later word that the same debt was refused replaces neither.
+    #[tokio::test(start_paused = true)]
+    async fn a_saved_checkpoint_keeps_its_handoff_against_a_later_statement() {
+        let (p, handler) = begun("impl", Some(json!({"host":PLAYED_HOST}))).await;
+        let job = job(&handler).await;
+        p.hub.cut("evt.bridge.turn", 0);
+        let reply = handler.prepared(&line(&after(H2, true))).await;
+        assert!(reply["error"].is_string(), "{reply}");
+        let value = doc(&handler).await;
+        assert!(value["turns"][0]["owed"]["done"].is_object());
+        assert_eq!(value["handoff"]["turn"], T1);
+        let result = json!({"outcome":"prep-failed","why":"no answer","messages":[],
+            "owed_end":{"turn":"e1","head":H2,"committed":H2,"commits":[H2],"pushed":false,
+                "refusal":"hook"},
+            "handoff":{"role":{"turn":T2,"head":H1,"commits":[H2],"owed":true}}});
+        let (out, _) = role_service::take(&job, &handler, &result).await.unwrap();
+        assert!(out.result.get("handoff").is_none(), "{}", out.result);
+        let now = handler.bus.hub.clock().now();
+        let next = work::ended(&value, &out, None, false, now).unwrap();
+        assert_eq!(next["handoff"], value["handoff"]);
+        assert_eq!(next["turns"][0], value["turns"][0]);
+    }
+
     /// What a command says of its own work after a preparation that was only
     /// saved proves no binding and keeps no session. The saved start stands,
     /// and the turn owes its tree.
@@ -846,7 +931,7 @@ mod tests {
     async fn a_result_after_an_unconfirmed_preparation_proves_nothing() {
         for confirmed in [false, true] {
             let (p, handler) = begun("impl", None).await;
-            let turn = doc(&handler).await["turn"].clone();
+            let job = job(&handler).await;
             if !confirmed {
                 p.hub.cut("evt.bridge.turn", 0);
             }
@@ -854,13 +939,6 @@ mod tests {
             let reply = handler.prepared(&good).await;
             assert_eq!(reply["accepted"].is_object(), confirmed, "{reply}");
             let value = doc(&handler).await;
-            let job = Job {
-                id: T2.into(),
-                turn,
-                request: json!({}),
-                delivered: false,
-                ready: false,
-            };
             let now = handler.bus.hub.clock().now();
             let end = async |result: Value| {
                 let (out, _) = role_service::take(&job, &handler, &result).await.unwrap();
