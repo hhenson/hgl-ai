@@ -199,16 +199,16 @@ impl Need {
             return fixed(whole.map_or(self.cap, |job| rules.total.max(job)));
         }
         let runs = peaks.recent(&self.repo, &self.step, rules.peak_runs);
-        if let Some(peak) = runs.iter().map(|(peak, _)| *peak).max() {
+        if !runs.is_empty() {
             return Reserves {
                 runs: runs
                     .iter()
                     .map(|&(p, jobs)| (rules.above(p), jobs))
                     .collect(),
                 job: self.job_bytes.unwrap_or(0),
-                // The margin may ask for more than the step can get. It then has the pool
-                // alone.
-                most: self.cap.min(rules.total.max(peak)),
+                // One that needs more than the pool has it alone. Refused, it would never be
+                // measured again, and its peak would never drop out (hgl-ai#4482).
+                most: self.cap.min(rules.total),
             };
         }
         // Without a measured run, the recipe's own estimate for its jobs, where it has one.
@@ -3027,11 +3027,11 @@ mod tests {
         };
         assert!(asks().starts_with(&format!("requests {} bytes", 40u64 << 30)));
         let mut done = crate::build::StepSummary::new("compile", crate::build::StepStatus::Pass);
-        done.peak_bytes = Some(20 << 30);
+        done.peak_bytes = Some(200 << 20);
         done.peak_at_us = Some(1);
         outgoing.record("demo", "20261222-084810-e20dc0", &done);
-        // The peak is more than the pool, so no margin would help.
-        assert!(asks().starts_with(&format!("requests {} bytes", 20u64 << 30)));
+        // Now the pool can hold it, whatever the host has free at this moment.
+        assert!(client.admit(0, "demo", &step, 1).is_ok());
     }
 
     /// A failed read after a good sample, on either side of the MemAvailable

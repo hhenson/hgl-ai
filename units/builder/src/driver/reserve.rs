@@ -160,16 +160,22 @@ fn a_measured_peak_counts_with_the_jobs_of_its_run() {
     assert_eq!(grant(), (16, 1024 + 256));
 }
 
-/// A margin alone never keeps a step out of the pool. A peak above the pool does.
+/// hgl-ai#4482: a run that went above the pool must not keep the step out for good. It has
+/// the whole pool, and is measured again.
 #[test]
-fn a_peak_near_the_pools_size_leaves_the_step_the_whole_pool() {
+fn a_peak_above_the_pool_leaves_the_step_the_whole_pool() {
     let host = pool();
-    let unit = step("unit", "memcap_gb=60");
+    let unit = step("unit", "memcap_gb=60\nmemory_per_job_mib=1024");
+    set(&host, |c| c.step_peak_runs = Some(1));
     ended(&host, 1, StepStatus::Pass, 47 * GIB);
     assert_eq!(reserved(&host, "gate", &unit), 48 * GIB);
-    ended(&host, 2, StepStatus::Pass, 50 * GIB);
-    let refused = host.build().client(|| {}).admit(0, "gate", &unit, 1);
-    assert!(refused.is_err());
+    ended(&host, 2, StepStatus::Fail, 60 * GIB);
+    let held = ask(&host.build().client(|| {}), "gate", &unit).unwrap();
+    assert_eq!(held.reserved, 48 * GIB);
+    assert!(host.build().client(|| {}).take(1, false).is_none());
+    drop(held);
+    ended(&host, 3, StepStatus::Pass, GIB);
+    assert!(reserved(&host, "gate", &unit) < 48 * GIB);
 }
 
 #[test]
