@@ -1929,6 +1929,12 @@ impl Trees {
         )))
     }
 
+    /// Whether `head` has a commit that origin's `main` lacks.
+    pub(crate) async fn beyond_main(&self, head: &str) -> Result<bool> {
+        let tip = self.main_tip().await?;
+        Ok(!self.holds(&self.checkout, &tip, head)?)
+    }
+
     /// The untracked local files that a merge of `base` onto `head` would replace. The
     /// checkout is clean, so each is an ignored one, which Git overwrites without a word.
     fn in_the_way(&self, src: &Path, head: &str, base: &str) -> Result<Named> {

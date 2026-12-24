@@ -3,6 +3,7 @@ mod checkout;
 pub mod command;
 mod confined;
 mod evidence;
+mod keep;
 mod lock;
 mod model;
 mod place;
@@ -72,6 +73,9 @@ pub enum TreeError {
     MissingCommit(String),
     #[error("{0}")]
     BranchBlocked(String),
+    /// An error of a task's place, and the way past it.
+    #[error("{0}")]
+    Stalled(Box<TreeError>, String),
 }
 
 impl TreeError {
@@ -276,6 +280,8 @@ impl Trees {
                 }
                 self.remove_dir(&dir)?;
             }
+            // An earlier removal's note says nothing of the tree that is made now.
+            keep::forget_salvage(&dir);
             self.git.run(&clone, ["worktree", "prune"])?;
             for sub in ["tmp", "build"] {
                 mkdir(&dir.join(sub))?;
@@ -980,8 +986,19 @@ impl Trees {
         let dir = dir.to_path_buf();
         let record = dir.join(TASK_FILE);
         let removing = dir.join(REMOVING_FILE);
-        let resumed = !record.is_file() && removing.is_file();
-        let file = read_task(&dir).or_else(|_| read_task_file(&removing)).ok();
+        // A record that cannot be read gives up neither a branch nor a file.
+        let own = keep::set_aside_record(&dir);
+        let marked = own.is_some();
+        let noted = keep::saved_legacy(&dir);
+        let resumed = !record.is_file() && (marked || noted.is_some());
+        if resumed && !marked && !keep::no_source(&dir) {
+            return Err(TreeError::Invalid(format!(
+                "{}: files are left there that an earlier removal may not have saved; the tree is kept",
+                dir.display()
+            )));
+        }
+        let known = noted.as_ref().map(|noted| noted.file.clone());
+        let file = read_task(&dir).ok().or(own).or(known);
         let freed_bytes = dir_size(&dir);
         let src = dir.join("src");
         let clone = self
@@ -989,12 +1006,15 @@ impl Trees {
             .clone_dir(&task.repo)
             .ok()
             .filter(|c| c.join("HEAD").is_file());
-        let mut salvage = None;
+        let again = noted.is_some();
+        let mut salvage = noted.and_then(|noted| noted.salvage);
         let checkout = src.join(".git").exists();
         // The recorded local branch goes with the tree unless another live tree has it now
         // (checked out, or named in its `task.json`): it took it over after an interrupted
         // removal (hgl-ai#89), and keeps it.
         let local = file.as_ref().and_then(|f| f.local()).map(str::to_string);
+        // It stays with the note alone: only the tree's own record gives it up.
+        let local = local.filter(|_| record.is_file() || marked);
         let taken = match (&clone, &local) {
             (Some(c), Some(b)) => self.live_tree_of(c, &task.repo, b, Some(&dir))?,
             _ => None,
@@ -1055,8 +1075,21 @@ impl Trees {
         // `task.json`: a removal that stops after this leaves no tree to reuse, and the
         // next create finishes it first (hgl-ai#89). A rename that fails leaves the tree
         // whole.
-        if record.is_file() {
-            std::fs::rename(&record, &removing).map_err(|e| TreeError::io(&removing, e))?;
+        let set_aside = record.is_file();
+        if set_aside {
+            // A retry can no longer make the salvage, but still names it.
+            if let Some(file) = &file {
+                keep::note_salvage(&dir, salvage.as_deref(), file, false)?;
+            }
+            std::fs::rename(&record, &removing).map_err(|e| {
+                keep::forget_salvage(&dir);
+                TreeError::io(&removing, e)
+            })?;
+        }
+        if (set_aside || marked && again)
+            && let Some(file) = &file
+        {
+            keep::note_salvage(&dir, salvage.as_deref(), file, true)?;
         }
         if checkout && let Some(clone) = &clone {
             let args: [&std::ffi::OsStr; 4] = [
@@ -1103,6 +1136,7 @@ impl Trees {
             }
         }
         self.remove_dir(&dir)?;
+        keep::forget_salvage(&dir);
         let key = crate::tree_key(&self.host, seat, task, review);
         Ok(Some(Removed {
             key,
@@ -1941,7 +1975,8 @@ fn colliding<'a>(ours: impl Iterator<Item = &'a [u8]>, theirs: &[Vec<u8>]) -> (V
 }
 
 fn git_dir(src: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(src.join(".git")).ok()?;
+    // A FIFO there would hold the caller, and the locks that it has.
+    let text = read_regular(&src.join(".git")).ok()?;
     // As Git reads it: a name can end with a space.
     let text = text.trim_end_matches(['\n', '\r']);
     let p = PathBuf::from(text.strip_prefix("gitdir: ")?);
@@ -2058,6 +2093,23 @@ pub(crate) fn read_regular(p: &Path) -> std::io::Result<String> {
     use std::io::Read;
     let mut text = String::new();
     open_regular(p)?.take(1 << 20).read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// The most that a record of a place holds. A removal bounds what it lists far below that,
+/// so the openings of a task never fill it.
+pub(crate) const RECORD_BYTES: u64 = 64 << 20;
+
+/// [`read_regular`] for a record of a place, which names saved work: whole or an error.
+pub(crate) fn read_record(p: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    open_regular(p)?
+        .take(RECORD_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > RECORD_BYTES {
+        return Err(std::io::Error::other("larger than any record of tree"));
+    }
     Ok(text)
 }
 
