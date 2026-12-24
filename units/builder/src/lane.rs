@@ -3,6 +3,7 @@
 mod checks;
 pub(crate) mod compare;
 mod files;
+pub(crate) mod pins;
 mod placement;
 mod reviewed;
 mod site;
@@ -35,7 +36,7 @@ use std::{
 };
 
 /// The Ready reuse policy a stored `ready_key` was written under.
-const READY_POLICY: &str = "ready.v3";
+const READY_POLICY: &str = "ready.v4";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Settings {
@@ -968,16 +969,23 @@ impl Lane {
         let whole = whole::planned(unit, purpose)
             .then(|| self.plan_whole(&ws, &landed, &candidate, main, b["full"] == true))
             .transpose()?;
+        let pins = pins::moved(&landed, &candidate);
         let mut recipe = if matches!(purpose, "iterate" | "custom") {
             candidate
         } else {
-            landed.clone()
+            // Before its revision is taken, which then names the recipe that runs.
+            let mut recipe = landed.clone();
+            pins::take(&mut recipe, &pins);
+            recipe
         };
         ensure!(recipe.repo == repo, "wrong recipe repository");
         let recipe_rev = digest(&serde_json::to_vec(&recipe)?);
         meta.recipe_rev = Some(recipe_rev);
         if let Some(rev) = b["recipe_rev"].as_u64() {
             ensure!(rev == recipe_rev, "stale recipe");
+        }
+        if proof {
+            self.pins_landed(&ws, &pins, cancel)?;
         }
         let platform = self.exec.platform();
         let decisions: Vec<_> = recipe
@@ -1063,6 +1071,9 @@ impl Lane {
         let log_dir = self.logs(&ws, id, meta.issue.is_some())?;
         fs::create_dir_all(&log_dir)?;
         self.install(&log_dir, "unit", unit.as_bytes())?;
+        if !pins.is_empty() {
+            self.install(&log_dir, pins::LOG, pins::log(&pins).as_bytes())?;
+        }
         let mut env = driver::build_env(id, &ws);
         if let Some(commit) = &stamp {
             env.push((driver::STAMP_ENV.into(), commit.clone()));
