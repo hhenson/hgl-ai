@@ -411,7 +411,12 @@ states `base_changed` as false, and the comparison stands. After a change of the
 the task waits for a new Ready.
 
 - The pull request ends as closed, not as merged: the adaptor's user may not merge.
-  One that the forge already shows as merged gets no comment.
+  One that the forge already shows as merged gets no comment, unless it landed by an
+  override.
+- For a landing by an override (`mark: override`) the comment says so, with who asked, each
+  prerequisite that did not hold and the reason (#4329). These texts stand in a code block,
+  masked and cut as those of a [review receipt](#review-receipt). The reason is last, so a
+  cut takes none of the rest.
 - The landing is saved in `doc.forge.landed.*` first, and one worker does the rest.
   A repeat finds the comment by its marker and the author, and closes only what is
   open. Once all is done nothing is closed again, so what a person opens later stays
