@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, bail};
 
 use super::{Client, Session, Step};
 use crate::sources::{Extra, Foreign, wrong};
@@ -44,19 +44,31 @@ impl Session<'_> {
     }
 
     /// GitHub's `main`, at `at`, has to have the tree that the copy has under the forge's
-    /// `main`. Trying again does not mend one that has not.
+    /// `main`. Trying again does not mend one that has not, unless it is the merge of a later
+    /// commit than that `main`: then another sync brought it there, and the forge has to be
+    /// looked at again.
     async fn same_tree(&self, at: &str, main: &str) -> Result<()> {
         let held = self.get(&["git", "commits", at], &[]).await?;
         let held = held.context("GitHub does not have the commit of its main")?;
         let ours = self.client.git.tree(&self.repo, main).await?;
-        match held["tree"]["sha"] == ours.as_str() {
-            true => Ok(()),
-            false => Err(wrong(format!(
-                "GitHub's main of {} is at {at}, and its tree is not that of the forge's {main}: \
-                 a sync went wrong, or somebody pushed there",
-                self.repo
-            ))),
+        if held["tree"]["sha"] == ours.as_str() {
+            return Ok(());
         }
+        let why = format!(
+            "GitHub's main of {} is at {at}, and its tree is not that of the forge's {main}",
+            self.repo
+        );
+        if let Some(second) = super::parents(&held).get(1)
+            && second != main
+            && self.behind(second, main).await?
+        {
+            bail!(
+                "{why}: it brings in {second}, which follows that, so the forge is looked at again"
+            );
+        }
+        Err(wrong(format!(
+            "{why}: a sync went wrong, or somebody pushed there"
+        )))
     }
 }
 

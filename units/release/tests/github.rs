@@ -222,7 +222,9 @@ async fn what_a_preparation_reads() {
     w.public("max_tag_depth = 1");
     let e = error(w.client.tagged(REPO, "0.9.1").await);
     assert!(
-        is_wrong(&e) && e.to_string().contains("at no commit"),
+        is_wrong(&e)
+            && e.to_string()
+                .contains("`max_tag_depth` of [release.public]"),
         "{e}"
     );
     w.public("max_tag_depth = 2");
@@ -336,7 +338,12 @@ async fn a_release_page_is_made_once_and_only_on_its_tag() {
         let page = &page;
         async move { page.page("1.0", &at, "1.0", "Note").await }
     };
-    assert!(is_wrong(&error(make(cut.clone()).await)));
+    // The tag was made just now, and GitHub does not show it yet.
+    let e = error(make(cut.clone()).await);
+    assert!(
+        !is_wrong(&e) && e.to_string().contains("does not show the tag 1.0"),
+        "{e}"
+    );
     w.set("refs/tags/1.0", &other);
     assert!(is_wrong(&error(make(cut.clone()).await)));
     assert!(w.hub.state().pages.is_empty());
@@ -351,6 +358,41 @@ async fn a_release_page_is_made_once_and_only_on_its_tag() {
     let unseen = ("releases/tags/1.0".to_owned(), 1);
     w.hub.state().unseen.extend([unseen]);
     assert_eq!(make(cut).await.unwrap(), Put::Made);
+}
+
+/// A repository with many releases: the list is read as far as the tag, and only one page of
+/// it counts against `max_bytes`.
+#[tokio::test]
+async fn a_long_list_of_releases_is_read_as_far_as_it_has_to_be() {
+    let w = World::new();
+    let cut = w.main();
+    w.public("page_size = 2\nmax_bytes = 8000");
+    let page = w.client.step(REPO, Step::Page).await.unwrap();
+    let there = |tag: &str, draft: bool| {
+        json!({
+            "id": 1, "tag_name": tag, "name": tag, "target_commitish": cut, "draft": draft,
+            "body": "x".repeat(3000),
+        })
+    };
+    for n in 1..=9 {
+        let tag = format!("0.{n}");
+        w.hub.state().pages.insert(tag.clone(), there(&tag, false));
+    }
+    w.set("refs/tags/0.2x", &cut);
+    w.set("refs/tags/1.0", &cut);
+    let lists = || w.calls().iter().filter(|c| *c == "GET releases").count();
+    // A draft of the tag is on the second page.
+    w.hub
+        .state()
+        .pages
+        .insert("0.2x".into(), there("0.2x", true));
+    let e = error(page.page("0.2x", &cut, "0.2x", "Note").await);
+    assert!(is_wrong(&e) && e.to_string().contains("draft"), "{e}");
+    assert_eq!(lists(), 2);
+    // There is none yet: the whole list says so, though it is longer than one answer may be.
+    let made = page.page("1.0", &cut, "1.0", "Note").await;
+    assert_eq!(made.unwrap(), Put::Made);
+    assert_eq!(lists(), 5);
 }
 
 /// The release pages that were written since the last time.
@@ -772,6 +814,19 @@ async fn what_a_part_made_before_it_failed_is_taken_away_too() {
     only_main(&w);
 }
 
+/// Without a token to take the refs away, each is named, and so is what else is left.
+#[tokio::test]
+async fn what_cannot_be_taken_away_is_named_also_without_a_token() {
+    let w = World::scratch();
+    w.hub.state().installed.as_mut().unwrap().remove("workflows");
+    let done = prove(&w.client, SCRATCH).await;
+    let line = text(&done).lines().find(|l| l.contains("may be left"));
+    let line = line.unwrap_or_else(|| panic!("{}", text(&done)));
+    for part in ["heads/proof-tap-", "tags/proof-", "token for tag"] {
+        assert!(line.contains(part), "{part}: {line}");
+    }
+}
+
 #[tokio::test]
 async fn a_right_that_is_missing_fails_its_parts_and_no_others() {
     for (right, failed) in [
@@ -1066,6 +1121,22 @@ async fn a_sync_with_another_tree_stays_a_stop_until_the_trees_are_equal() {
     let (w, stopped, _) = synced(w, &brought).await;
     assert!(!stopped);
     assert_eq!(pushes(&w.calls()), 1);
+}
+
+/// Another service brought a later landing there. The one that looked before that is not
+/// told of a fault: it looks at the forge again.
+#[tokio::test]
+async fn a_main_that_a_later_sync_brought_up_is_no_stop() {
+    let w = World::new();
+    let first = landed(&w, &w.main());
+    let second = landed(&w, &first);
+    w.client.bring_up(REPO, &second, BY).await.unwrap();
+    let e = error(w.client.is_synced(REPO, &first).await);
+    assert!(
+        !is_wrong(&e) && e.to_string().contains("looked at again"),
+        "{e}"
+    );
+    assert!(w.client.is_synced(REPO, &second).await.unwrap());
 }
 
 #[tokio::test]

@@ -13,7 +13,7 @@ use hgl_ai_kit::{
 use serde_json::{Value, json};
 
 use super::{Client, Method, Put, Session, Step, app::Rights};
-use crate::redact::line;
+use crate::{git::Refused, redact::line};
 
 const WORKFLOW: &str = "hgl-ai-proof.yml";
 
@@ -313,14 +313,15 @@ impl Proof<'_> {
                 format!("{word} was taken: `{step}` does not need `workflows write`"),
             )),
             // GitHub names the right that is missing. Any other failure says nothing of it.
-            Err(e) if e.root_cause().to_string().contains("workflow") => {
-                let why = super::shown(&e.root_cause().to_string(), &alone.figures);
-                Ok((
-                    (),
-                    format!("{word} was refused: `{step}` needs `workflows write` ({why})"),
-                ))
-            }
-            Err(e) => Err(e),
+            Err(e) => match e.downcast_ref::<Refused>() {
+                Some(refused) if refused.0.contains("workflow") => {
+                    let why = super::shown(&refused.to_string(), &alone.figures);
+                    let text =
+                        format!("{word} was refused: `{step}` needs `workflows write` ({why})");
+                    Ok(((), text))
+                }
+                _ => Err(e),
+            },
         }
     }
 
@@ -366,10 +367,16 @@ impl Proof<'_> {
         if let Err(e) = self.clean_page().await {
             left.push(format!("the release page may be left: {e:#}"));
         }
-        let tags = self.step(Step::Tag).await?;
-        for name in self.refs() {
-            if let Err(e) = Self::clean_ref(&tags, &name).await {
-                left.push(format!("{name} may be left: {e:#}"));
+        match self.step(Step::Tag).await {
+            Ok(tags) => {
+                for name in self.refs() {
+                    if let Err(e) = Self::clean_ref(&tags, &name).await {
+                        left.push(format!("{name} may be left: {e:#}"));
+                    }
+                }
+            }
+            Err(e) => {
+                left.push(format!("{} may be left: {e:#}", self.refs().join(", ")));
             }
         }
         ensure!(left.is_empty(), "{}", left.join("; "));

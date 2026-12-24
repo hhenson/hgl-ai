@@ -127,7 +127,13 @@ impl World {
         let on = repo.line.iter().find(|c| c.landing.commit == commit);
         let tree = on.unwrap().landing.tree.clone();
         let commit = commit.into();
-        repo.public.insert(tag.into(), Tagged { commit, tree, at });
+        let tagged = Tagged {
+            commit,
+            tree,
+            at,
+            parents: Vec::new(),
+        };
+        repo.public.insert(tag.into(), tagged);
     }
 
     /// The forge never had the commit.
@@ -143,6 +149,23 @@ impl World {
         let mut state = self.lock();
         let public = &mut state.repos.get_mut(repo).unwrap().public;
         public.get_mut(tag).unwrap().commit = "f".repeat(40);
+    }
+
+    /// The commit that the tag is on names these parents.
+    pub fn parents(&self, repo: &str, tag: &str, parents: &[&str]) {
+        let mut state = self.lock();
+        let public = &mut state.repos.get_mut(repo).unwrap().public;
+        let parents = parents.iter().map(|p| (*p).to_owned()).collect();
+        public.get_mut(tag).unwrap().parents = parents;
+    }
+
+    /// The last landing has the tree of `of`, as a revert to it has.
+    pub fn like(&self, repo: &str, of: &str) {
+        let mut state = self.lock();
+        let line = &mut state.repos.get_mut(repo).unwrap().line;
+        let tree = line.iter().find(|c| c.landing.commit == of);
+        let tree = tree.unwrap().landing.tree.clone();
+        line.last_mut().unwrap().landing.tree = tree;
     }
 
     /// The forge gets the tag: the release is out.
