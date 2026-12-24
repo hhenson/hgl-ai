@@ -1,0 +1,12 @@
+{
+  "builder": {
+    "step_peak_margin_mib": {
+      "build-1": 0,
+      "build-2": 1048576
+    },
+    "step_unmeasured_gib": {
+      "build-1": 1,
+      "build-2": 32
+    }
+  }
+}
