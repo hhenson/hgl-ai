@@ -22,7 +22,8 @@ pub(super) fn in_force(value: &Value) -> Option<&Value> {
 
 /// The first binding of the worker's life now: the last that a bind with
 /// `again` wrote, and 0 where the task was never opened again. What the
-/// document keeps from before it (bindings, turns) is a record only.
+/// document keeps from before it (bindings, turns) is a record only. It is not
+/// the task's `life`, a place in EVT that a binding keeps for tree.
 pub(super) fn life(value: &Value) -> u64 {
     list(value, "bindings")
         .iter()
@@ -175,6 +176,17 @@ pub(super) enum Bind {
     Write(Value),
 }
 
+/// Whether the binding that a step wrote is the one that `request` asks for, so
+/// that a bind asked again is done. A request without a `life` asks for any.
+pub(super) fn asked(binding: &Value, request: &Value) -> bool {
+    ["number", "host", "account", "model"]
+        .iter()
+        .all(|key| binding[*key] == request[*key])
+        && request
+            .get("life")
+            .is_none_or(|life| binding["life"] == *life)
+}
+
 /// What `req.bridge.bind` does to the document read. `host` is the host asked.
 /// `admitted`: whether the note of the turn that the document shows has its
 /// end naming that turn. A turn whose note has none never ran.
@@ -212,10 +224,7 @@ pub(super) fn bind(
         .iter()
         .find(|b| b["step"] == request["step"])
     {
-        let same = ["number", "host", "account", "model"]
-            .iter()
-            .all(|key| b[*key] == request[*key]);
-        return if same {
+        return if asked(b, request) {
             Ok(Bind::Done)
         } else {
             refused(format!("this step wrote binding {}", b["number"]))
@@ -289,7 +298,7 @@ pub(super) fn bind(
         }
         binding["left_work"] = json!(owes);
     }
-    for key in ["account", "model", "carried", "wrote"] {
+    for key in ["account", "model", "carried", "wrote", "life"] {
         if let Some(value) = request.get(key) {
             binding[key] = value.clone();
         }
@@ -454,6 +463,39 @@ mod tests {
         let mut void = request(1, "one");
         void["void"] = json!(true);
         assert!(refusal(&doc, &void).contains("is written"));
+    }
+
+    /// The task was opened again: each bind of that life says so, for a worker
+    /// that the task never had before too.
+    #[test]
+    fn a_binding_keeps_the_life_that_its_bind_names() {
+        let of = |n: u64, life: u64| {
+            let mut bind = request(n, "one");
+            bind["again"] = json!(true);
+            bind["life"] = json!(life);
+            bind
+        };
+        let new = write(None, &of(1, 118204));
+        assert_eq!(new["bindings"][0]["life"], 118204);
+        // Its own numbers and lives are counted as before.
+        assert_eq!(life(&new), 0);
+
+        let doc = write(Some(&cleared()), &of(4, 118204));
+        assert_eq!(in_force(&doc).unwrap()["life"], 118204);
+        assert_eq!(life(&doc), 4);
+        for n in 0..2 {
+            assert!(doc["bindings"][n].get("life").is_none());
+        }
+        // The same step is done with this life or with none, and is of no other.
+        let mut same = of(4, 118204);
+        for _ in 0..2 {
+            let asked = bind(Some(&doc), &same, "again", "one", true, now()).unwrap();
+            assert!(matches!(asked, Bind::Done));
+            same.as_object_mut().unwrap().remove("life");
+        }
+        assert!(refusal(&doc, &of(4, 118205)).contains("wrote binding 4"));
+        let first = write(None, &request(1, "one"));
+        assert!(refusal(&first, &of(1, 118204)).contains("wrote binding 1"));
     }
 
     #[test]
