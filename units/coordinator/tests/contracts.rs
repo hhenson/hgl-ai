@@ -35,6 +35,7 @@ fn contracts() -> Vec<PathBuf> {
         "roles",
         "builder",
         "tester",
+        "owner",
     ]
     .map(|name| root.join(name))
     .into()
@@ -1870,6 +1871,8 @@ mod followed;
 mod landing;
 #[path = "contracts/late_state.rs"]
 mod late_state;
+#[path = "contracts/question.rs"]
+mod question;
 #[path = "contracts/review.rs"]
 mod review;
 #[path = "contracts/room.rs"]
