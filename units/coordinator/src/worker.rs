@@ -155,22 +155,36 @@ pub struct Holds {
 
 impl Holds {
     pub(crate) fn covers(&self, worker: &Worker, host: &str, login: Option<&str>) -> bool {
+        let mut over = self.over(&worker.role, Some(worker), host, login);
+        over.next().is_some()
+    }
+
+    /// The holds that keep a worker of this role from the account. Without a
+    /// `worker`, one on a task or a seat is left out: it is of no account.
+    pub(crate) fn over<'a>(
+        &'a self,
+        role: &'a str,
+        worker: Option<&'a Worker>,
+        host: &'a str,
+        login: Option<&'a str>,
+    ) -> impl Iterator<Item = &'a Value> {
         // Rules owns expiry. Only the revision removing a hold releases it.
-        self.holds.iter().any(|hold| {
+        self.holds.iter().filter(move |hold| {
             let target = &hold["covers"];
             match target["kind"].as_str() {
                 Some("fleet") => true,
                 Some("host") => target["host"] == host,
                 Some("account") => target["account"].as_str() == login,
-                Some("role") => target["role"] == worker.role,
-                Some("task") => {
-                    target["task"]["repo"] == worker.task.repo
-                        && target["task"]["issue"] == worker.task.issue
-                }
+                Some("role") => target["role"] == role,
+                Some("task") => worker.is_some_and(|w| {
+                    target["task"]["repo"] == w.task.repo && target["task"]["issue"] == w.task.issue
+                }),
                 Some("seat") => {
                     target["seat"]["kind"] == "worker"
-                        && serde_json::from_value::<Worker>(target["seat"].clone())
-                            .is_ok_and(|w| w == *worker)
+                        && worker.is_some_and(|own| {
+                            serde_json::from_value::<Worker>(target["seat"].clone())
+                                .is_ok_and(|w| w == *own)
+                        })
                 }
                 _ => {
                     hold["seats"].as_array().is_none_or(Vec::is_empty)
@@ -312,7 +326,7 @@ impl Rules {
     pub(crate) fn usable(&self, o: &Offered, usage: &[UsageRecord], now: Time) -> bool {
         self.accounts.get(&o.account).is_some_and(|account| {
             self.usage_dispatch
-                .profile_usage(&o.account, account, &o.model, usage, now)
+                .against(&o.account, account, &o.model, usage, now)
                 .is_ok()
         })
     }
@@ -577,34 +591,11 @@ impl Pool<'_> {
                         return Err(Refusal::new(Cause::Family, why).into());
                     }
                     // Then what can end. All of it must.
-                    let mut against = Vec::new();
-                    if self.rules.dispatch_hold.covers(w, host, Some(login)) {
-                        against.push(Refusal::new(Cause::Hold, "dispatch hold"));
-                    }
-                    if let Some(limit) = account.workers
-                        && counts.account(login) >= limit
-                    {
-                        let places = limit.saturating_sub(own.account(login));
-                        against.push(Refusal::limit(places, "account limit"));
-                    }
-                    if let Some(limit) = account.models.get(model).map(|l| l.workers)
-                        && counts.model(login, model) >= limit
-                    {
-                        let why = format!("model limit for {model}");
-                        let places = limit.saturating_sub(own.model(login, model));
-                        against.push(Refusal::limit(places, why));
-                    }
-                    let used = match self
-                        .rules
-                        .usage_dispatch
-                        .profile_usage(login, account, model, self.usage, self.now)
-                    {
-                        Ok(used) => used,
-                        Err(why) => {
-                            against.push(why);
-                            f64::INFINITY
-                        }
-                    };
+                    let holds = &self.rules.dispatch_hold;
+                    let holds: Vec<_> = holds.over(&w.role, Some(w), host, Some(login)).collect();
+                    let standing = self.standing(&holds, login, account, model, counts, own);
+                    let against = standing.refusals();
+                    let used = standing.used;
                     let familiar = self
                         .snapshot
                         .workers
@@ -694,7 +685,7 @@ impl Pool<'_> {
             aside.extend(full.map(String::from));
             active.insert(w.task.clone());
         }
-        let counts = self.counts(w, &BTreeSet::new());
+        let counts = self.counts(Some(w), &BTreeSet::new());
         let own = self.kept(&w.task, w, None);
         let none = BTreeSet::new();
         let (mut options, passed) =
@@ -888,7 +879,7 @@ impl Pool<'_> {
     ) -> Result<Recommendation, Refusal> {
         let s = self.snapshot;
         let start = w.role == "impl" && request == Request::Bind;
-        let counts = self.counts(w, &BTreeSet::new());
+        let counts = self.counts(Some(w), &BTreeSet::new());
         let writers = if review(&w.role) {
             self.writers(&w.task)?
         } else {
@@ -925,9 +916,9 @@ impl Pool<'_> {
         if start {
             passed.extend(silent.into_iter().map(|b| {
                 let login = b.account.as_deref().unwrap_or_default();
-                let why = format!("{login}: the bridge of {} does not answer", b.host);
+                let why = crate::standing::no_answer(&b.host);
                 Passed {
-                    why: Refusal::new(Cause::Hold, why),
+                    why: why.told(|why| format!("{login}: {why}")),
                     binding: Some(b),
                 }
             }));
@@ -1228,7 +1219,7 @@ impl Pool<'_> {
             };
         let mut plan = Landing::default();
         while !remaining.is_empty() {
-            let mut counts = self.counts(worker, &plan.landed);
+            let mut counts = self.counts(Some(worker), &plan.landed);
             if let Some(binding) = charge
                 && !plan.landed.contains(&worker.task)
             {
