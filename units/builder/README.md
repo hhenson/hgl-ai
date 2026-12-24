@@ -219,10 +219,10 @@ A start reads the peaks from the hub's records of this host's builds. The builde
 processes of a lane share those of their steps in `ledger/.peaks`, so a handover
 loses none. The newest runs are those whose step ended last; its time is in the build's summary (`peak_at_us`). A
 write that fails is tried again at each admission check and before the
-process ends. Their waiting steps form one line, by the time each joined: an
-earlier step that fits goes before a small step that would pass a protected
-request, in either process. What an earlier step asks for follows from the
-peaks and the figures at the time of each check.
+process ends. Their waiting steps form one line, by the time each joined, with
+gates first (see below): an earlier step that fits goes before a small step
+that would pass a protected request, in either process. What an earlier step
+asks for follows from the peaks and the figures at the time of each check.
 
 While the first ready step of a running build waits for memory, the build's
 `status.json` in its log directory has `admission`: the step, what holds it
@@ -235,6 +235,15 @@ waits for memory before the first step shows the same, as the step
 `SDK installation`. `build status` reads the hub's record, which has no live
 step state, so it does not show the wait.
 
+## Gates go first
+
+A waiting build with purpose `gate` gets the next free place, or the checkout that it
+waits for, before waiting builds with purpose `iterate`, `custom` or `ready` (#3139).
+Its steps go before theirs in the pool in the same way, over both builders of a
+handover, but not before a step that has waited for `step_backfill_seconds`. Gates keep
+the order in which they were asked, and a gate passes no `artifact` or `release` build.
+No running build is stopped for one.
+
 ## What a pending record states
 
 `doc.builder.build.<id>` says where the build is, also for a build without a
@@ -243,8 +252,9 @@ and the next one makes it good.
 
 - **Queued and waiting:** `reason` says for what, in words: the checkout, a
   place on the host, or the end of a drain. `queue_position` is its place among
-  the waiting builds of its host. Those that have their checkout come first. A
-  build that starts at once states neither.
+  the waiting builds of its host. Those that have their checkout come first, and
+  of those that wait for the same, gates (see above). A build that starts at once
+  states neither.
 - **Running:** `steps` has a row for each step that started, ended or was left
   out, with its `selection`, `trigger_skip` or `reason`. `total_steps` counts
   only the steps that this build runs, with the packing. `usual_ms` is the

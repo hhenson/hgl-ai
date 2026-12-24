@@ -964,6 +964,54 @@ async fn queued_records_say_what_they_wait_for() {
     assert_eq!(row["status"], "running");
 }
 
+/// hgl-ai#3139
+#[tokio::test(start_paused = true)]
+async fn a_gate_gets_the_first_free_place() {
+    const LAST: &str = "20261218-163500-4c2a22";
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    let asked = [
+        (FIRST, "iterate"),
+        (SECOND, "iterate"),
+        (THIRD, "gate"),
+        (LAST, "gate"),
+    ];
+    let mut docs = Vec::new();
+    for (issue, (id, purpose)) in asked.into_iter().enumerate() {
+        let mut r = record(id, "queued");
+        r["issue"] = (issue + 1).into();
+        r["purpose"] = purpose.into();
+        h.doc_create(&key(id), r).await.unwrap();
+        docs.push(get(h.as_ref(), id).await.unwrap());
+    }
+    let trees: Vec<_> = docs.iter().map(|d| worker.tree_lock(&d.value)).collect();
+    let end = Cancel::default();
+    // The builder is full, and then one place at a time is free.
+    let others = worker.slots.available_permits() - 1;
+    let _others = worker.slots.acquire_many(others as u32).await.unwrap();
+    let busy = worker.slots.acquire().await.unwrap();
+    let mut claims = Vec::new();
+    for (d, tree) in docs.iter_mut().zip(&trees) {
+        let mut claim = Box::pin(worker.claim_tree(h.as_ref(), d, &end, tree));
+        assert!(claim.as_mut().now_or_never().is_none());
+        claims.push(claim);
+    }
+    for (i, position) in [3, 4, 1, 2].into_iter().enumerate() {
+        assert!(claims[i].as_mut().now_or_never().is_none());
+        let r = get(h.as_ref(), asked[i].0).await.unwrap().value;
+        assert_eq!(r["queue_position"], position);
+    }
+    drop(busy);
+    let order = [2, 3, 0, 1];
+    for (n, &next) in order.iter().enumerate() {
+        for &later in &order[n + 1..] {
+            assert!(claims[later].as_mut().now_or_never().is_none());
+        }
+        let (_tree, _slot) = claims[next].as_mut().await.unwrap().unwrap();
+    }
+}
+
 /// hgl-ai#3877: the hub wrote what a queued build waits for and its reply was lost.
 #[tokio::test(start_paused = true)]
 async fn a_lost_reply_to_a_statement_ends_no_build() {

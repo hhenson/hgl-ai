@@ -7,6 +7,7 @@ use crate::{
     exec::Cancel,
     lane::{Lane, Prepared, field, task_issue},
     request::{self, asked_body},
+    turn::Turn,
 };
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
@@ -53,6 +54,9 @@ fn key(id: &str) -> String {
 }
 fn judged(r: &Value) -> bool {
     matches!(r["status"].as_str(), Some("pass" | "fail"))
+}
+fn turn(r: &Value) -> Turn {
+    Turn::of(r["purpose"].as_str().unwrap_or_default())
 }
 fn pending(r: &Value) -> bool {
     matches!(r["status"].as_str(), Some("running" | "queued"))
@@ -295,16 +299,16 @@ impl Unit for Builder {
     }
 }
 
-type TreeLocks = Arc<Mutex<HashMap<(String, u64), std::sync::Weak<tokio::sync::Semaphore>>>>;
+type TreeLocks = Arc<Mutex<HashMap<(String, u64), std::sync::Weak<queue::Turns>>>>;
 #[derive(Clone)]
 pub struct Worker {
     lane: Arc<Lane>,
     admin: Arc<dyn Admin>,
     active: Arc<Mutex<HashMap<String, Cancel>>>,
-    slots: Arc<tokio::sync::Semaphore>,
+    slots: Arc<queue::Turns>,
     line: queue::Line,
     replies: Arc<replies::Replies>,
-    main_tree: Arc<tokio::sync::Semaphore>,
+    main_tree: Arc<queue::Turns>,
     task_trees: TreeLocks,
     unsubmitted: Arc<Mutex<BTreeSet<String>>>,
     retry_landing: Arc<tokio::sync::Notify>,
@@ -338,9 +342,9 @@ impl Worker {
             admin: lane.clone(),
             lane,
             active: Default::default(),
-            slots: Arc::new(tokio::sync::Semaphore::new(slots)),
+            slots: Arc::new(queue::Turns::new(slots)),
             task_trees: Default::default(),
-            main_tree: Arc::new(tokio::sync::Semaphore::new(1)),
+            main_tree: Arc::new(queue::Turns::new(1)),
             line: Default::default(),
             replies: Default::default(),
             unsubmitted: Default::default(),
@@ -637,6 +641,7 @@ impl Worker {
             return Ok(());
         };
         let tree_lock = self.tree_lock(&d.value);
+        let turn = turn(&d.value);
         let Some((mut main_guard, permit)) = self
             .claim_tree(h.as_ref(), &mut d, cancel, &tree_lock)
             .await?
@@ -787,11 +792,11 @@ impl Worker {
             // If a leader did not run, take a new checkout and verify
             // the inputs again before acting on its vacated claim.
             let _retaken = if released {
-                Some(acquire(&tree_lock, cancel).await?)
+                Some(acquire(&tree_lock, turn, cancel).await?)
             } else {
                 None
             };
-            let _permit = acquire(&self.slots, cancel).await?;
+            let _permit = acquire(&self.slots, turn, cancel).await?;
             if released {
                 // The files of a program can have gone in the meantime. Then another one
                 // judges, and the inputs are no longer the same.
@@ -1136,7 +1141,8 @@ impl Worker {
 }
 
 async fn acquire<'a>(
-    slots: &'a tokio::sync::Semaphore,
+    line: &'a queue::Turns,
+    turn: Turn,
     cancel: &Cancel,
 ) -> Result<tokio::sync::SemaphorePermit<'a>> {
     let stop = Arc::new(tokio::sync::Notify::new());
@@ -1145,7 +1151,7 @@ async fn acquire<'a>(
     tokio::select! {
         biased;
         _=stop.notified()=>bail!("ended"),
-        permit=slots.acquire()=>Ok(permit?)
+        permit=line.take(turn)=>permit
     }
 }
 
