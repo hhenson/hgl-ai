@@ -42,6 +42,46 @@ fn disabled_and_foreground_runs_leave_the_store_alone() {
     assert!(!tmp.path().join("lane/fetch.1").exists());
 }
 
+/// hgl-ai#2189: the stop of a build ends its wait, whoever still has the lock.
+#[test]
+fn a_stop_ends_the_wait_for_a_lock_that_another_still_holds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut store = CxxStore::new(root, "demo", 1 << 20);
+    let mirror = root.join("mirror.git");
+    let held = [store.root.join("store.lock"), root.join("mirror.lock")]
+        .map(|path| FileLock::lock(&path).unwrap());
+    let local = Local::new(root.join("lane"), Default::default(), Default::default());
+    let cancel = Cancel::default();
+    store.cancel = cancel.clone();
+    let (waits, waiting) = std::sync::mpsc::channel();
+    let errors = std::thread::scope(|scope| {
+        let lookup = scope.spawn(|| {
+            waits.send(()).unwrap();
+            store.select("").err().unwrap()
+        });
+        let fetch = scope.spawn(|| {
+            waits.send(()).unwrap();
+            local.main_history(&mirror, "", &cancel).unwrap_err()
+        });
+        for _ in 0..2 {
+            waiting.recv().unwrap();
+        }
+        cancel.cancel();
+        [lookup.join().unwrap(), fetch.join().unwrap()]
+    });
+    for error in errors {
+        assert_eq!(error.to_string(), "stopped");
+    }
+    assert!(!mirror.exists(), "the fetch began without its lock");
+    // The stopped build publishes nothing, and its slot is still cleaned.
+    let ws = workspace(root);
+    let error = store.publish(&ws, &"a".repeat(40), true).unwrap_err();
+    assert_eq!(error.to_string(), "stopped");
+    assert!(Path::new(&ws.build).join("ccache").exists());
+    drop(held);
+}
+
 #[test]
 fn promotions_follow_main_and_eviction_respects_readers_across_reopens() {
     let tmp = tempfile::tempdir().unwrap();

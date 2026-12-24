@@ -303,6 +303,11 @@ A build of main may install a missing SDK. So may a gate or Ready build of the u
 from main. The tag is that of the job's compiler. Without an activated recipe, and for
 any other build, a missing SDK ends the build as not run.
 
+An install writes the path and size of each of its files to `.hgl-ai-files` in the SDK.
+The builder compares them at its start and when a build selects the SDK, not at each
+heartbeat. It no longer offers a damaged SDK: a lane that can install it does so again.
+An SDK without the list is served unchecked.
+
 cap grants no home, and Git stops at an account configuration it cannot read.
 Git that the builder runs gets a private copy of the system's and the
 account's configuration, with the includes that hold for the command's
@@ -648,6 +653,10 @@ step names, outside the step's sandbox, grants and limits. The rule holds for
 every transport: a Unix socket, a TCP port on loopback (sccache's default is
 4226) or a TCP port on another address. The sandbox does not stop a step from
 reaching such a server over TCP.
+
+A C++ step can opt into ccache. Each call is keyed on its preprocessed source, so a hit
+still runs the preprocessor. A build waits at most ten seconds for a lock of the store of
+seeds, and a stop ends that wait. Then it goes on without a seed, or keeps no candidate.
 
 A server that the step starts itself is fine: it runs inside the step's sandbox
 and limits.

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{Cancel, Local, Workspace, artifact_directory};
+use crate::exec::ResourceWait;
 use crate::exec::local::remove_dir;
 use crate::lock::FileLock;
 
@@ -20,11 +21,23 @@ mod macos;
 
 const INDEX_LIMIT: u64 = 16 << 20;
 
+/// The longest wait for a lock of the store. The build keeps its place meanwhile, and a
+/// seed or a candidate is optional: after this the build goes on without it.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+
+fn lock(path: &Path, cancel: &Cancel) -> io::Result<FileLock> {
+    ResourceWait::within("C++ cache store", LOCK_WAIT, cancel)
+        .lock(path)
+        .map_err(io::Error::other)
+}
+
 pub struct CxxStore {
     root: PathBuf,
     repo: String,
     limit: u64,
     pub(crate) seed: Option<Seed>,
+    /// The build's stop, which also ends a wait for the store's lock.
+    cancel: Cancel,
 }
 
 pub(crate) struct Seed {
@@ -65,6 +78,7 @@ impl Local {
         // The mirror belongs to this generation. Only supervisors write
         // the store, so a takeover can keep it across generations.
         let mut store = CxxStore::new(&self.root, repo, self.cxx_cache_bytes);
+        store.cancel = cancel.clone();
         let mirror = fetch.join(format!("cxx-{:x}.git", Sha256::digest(repo)));
         match self
             .main_history(&mirror, url, cancel)
@@ -79,7 +93,7 @@ impl Local {
     // Neither the checkout nor its refs are evidence of landing. Keep this
     // bare mirror outside the step grants, using only the lane's transport.
     fn main_history(&self, mirror: &Path, url: &str, cancel: &Cancel) -> io::Result<String> {
-        let _lock = FileLock::lock(&mirror.with_extension("lock"))?;
+        let _lock = lock(&mirror.with_extension("lock"), cancel)?;
         fs::create_dir_all(mirror)?;
         let query = |args: &[&str]| {
             let cmd = self.git_command(mirror, args);
@@ -130,6 +144,7 @@ impl CxxStore {
             repo: repo.into(),
             limit,
             seed: None,
+            cancel: Cancel::default(),
         }
     }
 
@@ -142,7 +157,7 @@ impl CxxStore {
         if !self.root.symlink_metadata()?.is_dir() {
             return Err(io::Error::other("invalid C++ cache root"));
         }
-        let guard = FileLock::lock(&self.root.join("store.lock"))?;
+        let guard = lock(&self.root.join("store.lock"), &self.cancel)?;
         let mut records: Vec<Record> = match File::options()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)

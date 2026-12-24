@@ -652,6 +652,53 @@ fn junit_from_reports_and_log() {
     }
 }
 
+/// hgl-ai#1605: a report whose writer died. No cut makes a test pass or be lost silently.
+#[test]
+fn a_cut_off_junit_report_is_incomplete() {
+    let whole = concat!(
+        "<?xml version=\"1.0\"?>\n<testsuites><testsuite name=\"s\">",
+        "<testcase name=\"first\"/>",
+        "<testcase name=\"second\"><failure message=\"boom\">at a.cpp:3</failure></testcase>",
+        "</testsuite></testsuites>"
+    );
+    let read = |xml: &str, artifact: bool| {
+        let files = match artifact {
+            true => vec![("artifacts/check/report.xml".to_owned(), xml.as_bytes())],
+            false => vec![],
+        };
+        parse(ParserKind::Junit, xml.as_bytes(), None, &Reports { files })
+    };
+    let second = whole.find("<testcase name=\"second").unwrap();
+    for artifact in [true, false] {
+        let p = read(whole, artifact);
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        assert_eq!(p.tests.len(), 2);
+        for (cut, _) in whole.char_indices().skip(second) {
+            let p = read(&whole[..cut], artifact);
+            assert_eq!(p.tests[0].name, "first");
+            assert_eq!(p.tests[0].outcome, Outcome::Pass);
+            let closed = cut >= whole.find("</testsuite>").unwrap();
+            assert_eq!(p.tests.len(), 1 + usize::from(closed), "{cut}");
+            assert_eq!(p.errors.len(), 1, "{cut}");
+            assert!(p.errors[0].message.contains("incomplete"), "{cut}");
+            assert_eq!(p.errors[0].source.is_some(), artifact);
+        }
+        let cut = whole.find("</failure>").unwrap();
+        let p = read(&whole[..cut], artifact);
+        let told = &p.errors[0];
+        assert!(told.message.contains("the test second, which failed: boom"));
+        assert_eq!((told.start, told.end), (second as u64, cut as u64));
+    }
+    // A cut before the first element, and other text of a log after a whole report.
+    assert!(
+        read("<?xml version=\"1.0\"?>\n", true).errors[0]
+            .message
+            .contains("incomplete")
+    );
+    let p = read(&format!("{whole}\nwarning: a < b\n"), false);
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+}
+
 #[test]
 fn hgl_test() {
     let (p, _) = run(ParserKind::HglTest, "hgl-test.txt");

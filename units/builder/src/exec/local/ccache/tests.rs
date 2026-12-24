@@ -235,6 +235,93 @@ fn the_hashed_clang_of_apple_is_cached_by_its_own_path_and_no_other_is() {
     }
 }
 
+/// hgl-ai#2173, hgl-ai#2178: no header list of an earlier compile decides a hit.
+#[test]
+fn every_cached_compile_is_keyed_on_its_preprocessed_source() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let clang = root.join("clang++");
+    fs::write(
+        &clang,
+        "#!/bin/sh\necho \"$CCACHE_NODIRECT $CCACHE_NOHASHDIR \
+         ${CCACHE_DEPEND-no} ${CCACHE_DIRECT-no} ${CCACHE_HASHDIR-no}\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&clang, fs::Permissions::from_mode(0o755)).unwrap();
+    for flag in ["-MD", "-MMD"] {
+        // env stands in for ccache and runs the compiler with what it was given.
+        let out = Command::new("/bin/bash")
+            .arg(publish(&root).unwrap())
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .env("HGL_AI_CXX_HOST", "macos")
+            .env("HGL_AI_CXX_APPLE", &root)
+            .env("HGL_AI_CCACHE", "/usr/bin/env")
+            .envs(["CCACHE_DEPEND", "CCACHE_DIRECT", "CCACHE_HASHDIR"].map(|key| (key, "1")))
+            .args(["clang++", flag, "-c", "unit.cpp"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{flag}");
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "1 1 no no no\n",
+            "{flag}"
+        );
+    }
+}
+
+// Each source stays as it is. Only the header that the compiler reads for it changes.
+fn changed_headers(work: &Path, env: &[(String, String)]) {
+    let work = work.join("headers");
+    fs::create_dir(&work).unwrap();
+    let out = replay_shell()
+        .current_dir(&work)
+        .envs(env.iter().cloned())
+        .env("CCACHE_STATSLOG", work.join(LOG))
+        .arg("-ec")
+        .arg(
+            r##"
+            check() {
+                "$CXX" "$@" -MF unit.d -o unit.o
+                "$HGL_AI_REAL_CXX" "$@" -MF plain.d -o plain.o
+                "$CXX" unit.o -o actual
+                "$HGL_AI_REAL_CXX" plain.o -o expected
+                ./actual > actual.txt
+                ./expected > expected.txt
+                cmp actual.txt expected.txt
+                grep -qx "$want" actual.txt
+            }
+            mkdir system fallback generated
+            printf '#include <%s>\n#include <stdio.h>\nint main() { printf("%%d\\n", VALUE); }\n' \
+                sys_value.h > system.cpp
+            printf '#include "%s"\n#include <stdio.h>\nint main() { printf("%%d\\n", VALUE); }\n' \
+                config.h > hidden.cpp
+            for want in 1 2; do
+                echo "#define VALUE $want" > system/sys_value.h
+                check -isystem system -MMD -c system.cpp
+            done
+            want=3
+            echo '#define VALUE 3' > fallback/config.h
+            check -Igenerated -Ifallback -MD -c hidden.cpp
+            want=4
+            echo '#define VALUE 4' > generated/config.h
+            check -Igenerated -Ifallback -MD -c hidden.cpp
+            check -Igenerated -Ifallback -MD -c hidden.cpp
+        "##,
+        )
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Four different inputs, and the last one again.
+    let counts = parse(&fs::read(work.join(LOG)).unwrap());
+    assert_eq!((counts.hits, counts.misses, counts.uncacheable), (1, 4, 0));
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires Apple Clang"]
@@ -464,6 +551,7 @@ fn cross_job_objects_follow_compiler_inputs() {
             fs::remove_file(job.join(LOG)).unwrap();
         }
         if i == 0 {
+            changed_headers(&work, &env);
             #[cfg(target_os = "macos")]
             {
                 extensionless_bypass(&ws, &work.join("extensionless"), &env);
