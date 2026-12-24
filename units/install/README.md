@@ -633,7 +633,8 @@ key is this App's: the unit's own proof is #4349.
   before any change, since who has its token would get the new rights (#4646). A user of an
   earlier version has `NAME@v3.invalid`. `install release` refuses that: name another user, or,
   if it is the release's alone, set the address to `NAME@release.v3.invalid` on the forge.
-  `install landing` takes it, unless a tag protection names it.
+  `install landing` takes it, unless a tag protection names it or the forge does not show the
+  tag protections of each repository that it sees.
 - **No other `main`:** the `main` of every repository where the user may write must be protected
   with a push and a merge whitelist, and only the tap's names it. After the right to write the
   command asks the forge, as this user, whether it could move `main`. If so it takes the right

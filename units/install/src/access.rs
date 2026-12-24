@@ -313,15 +313,16 @@ impl<'a> Api<'a> {
         let all = self.visible_to(Some(name))?;
         let all = all.context("the forge does not say what its user may see")?;
         for repo in all.keys() {
-            let rules = self.get(&format!("/repos/{repo}/tag_protections"))?;
-            for rule in rules.iter().filter_map(Value::as_array).flatten() {
-                let users = listed(rule, "whitelist_usernames");
+            let rules = self.tag_rules(repo).with_context(|| {
+                format!("whether {name} is the user of the unit release cannot be told")
+            })?;
+            for rule in rules {
                 ensure!(
-                    !users.iter().any(|n| same(n, name)),
-                    "the tag protection {} of {repo} names {name}, as it does the user of the \
+                    !rule.users.iter().any(|n| same(n, name)),
+                    "the tag protection {:?} of {repo} names {name}, as it does the user of the \
                      unit release. If {name} is that user, name another one here. Else take it \
                      off that protection",
-                    rule["name_pattern"]
+                    rule.pattern
                 );
             }
         }
@@ -1436,8 +1437,8 @@ mod tests {
         tokens: RefCell<Vec<(u64, &'static str, &'static str)>>,
         /// The names of those of the workers' own user.
         own: RefCell<Vec<&'static str>>,
-        /// Who may make the release tags.
-        tags: RefCell<Vec<&'static str>>,
+        /// The answer on the tag protections.
+        tags: RefCell<(u16, Value)>,
     }
 
     const TEMP: &str = "hgl-v3-tmp-1";
@@ -1462,9 +1463,7 @@ mod tests {
                 return (200, json!({"data": if first { all } else { json!([]) }}));
             }
             if path == "/repos/o/one/tag_protections" {
-                let rule = json!({"name_pattern": "/^v?[0-9]/",
-                    "whitelist_usernames": *self.tags.borrow()});
-                return (200, json!([rule]));
+                return self.tags.borrow().clone();
             }
             if path == "/repos/o/one/branches/main" {
                 return (200, json!({"commit": {"id": "c1"}}));
@@ -1658,7 +1657,7 @@ mod tests {
             refuse: Default::default(),
             tokens: Default::default(),
             own: Default::default(),
-            tags: Default::default(),
+            tags: RefCell::new((200, json!([]))),
             rule: RefCell::new(json!({
                 "enable_push": true, "enable_push_whitelist": true,
                 "push_whitelist_usernames": ["v2"], "required_approvals": 1,
@@ -1794,18 +1793,40 @@ mod tests {
             let there = json!({"email": format!("{name}@{MAIL}"), "restricted": true});
             forge.users.borrow_mut().insert(name.into(), there);
         }
-        forge.tags.replace(vec!["owner", "V3-Worker"]);
-        for step in [Step::Check, Step::Users] {
-            let why = format!("{:#}", at(step).unwrap_err());
-            assert!(why.contains("of o/one names v3-worker"), "{why}");
-            assert!(forge.writes.borrow().is_empty());
+        let rule = |users: Value| {
+            json!([{"id": 1, "name_pattern": "/^v?[0-9]/", "whitelist_usernames": users,
+                "whitelist_teams": []}])
+        };
+        let unknown = "in an unknown form";
+        for (status, answer, why) in [
+            (200, rule(json!(["owner", "V3-Worker"])), "names v3-worker"),
+            // What the forge does not show is never taken for no rule.
+            (404, Value::Null, "too old to protect tags"),
+            (500, Value::Null, "answered 500"),
+            (200, Value::Null, unknown),
+            (200, json!({}), unknown),
+            (200, json!(["x"]), unknown),
+            (200, rule(Value::Null), unknown),
+            (200, rule(json!("v3-worker")), unknown),
+            (200, rule(json!([{"login": "v3-worker"}])), unknown),
+        ] {
+            forge.tags.replace((status, answer));
+            for step in [Step::Check, Step::Users] {
+                let said = format!("{:#}", at(step).unwrap_err());
+                assert!(said.contains(why), "{why}: {said}");
+                assert!(forge.writes.borrow().is_empty(), "{said}");
+            }
         }
-        forge.tags.replace(vec!["owner", "v3-release"]);
+        for users in [json!([]), json!(["owner", "v3-release"])] {
+            forge.tags.replace((200, rule(users)));
+            at(Step::Check).unwrap();
+        }
+        forge.tags.replace((200, json!([])));
         at(Step::Check).unwrap();
         at(Step::Users).unwrap();
         at(Step::Allow).unwrap();
         // An undo only takes away, so it asks for less.
-        forge.tags.replace(vec!["v3-lander"]);
+        forge.tags.replace((404, Value::Null));
         at(Step::Undo).unwrap();
         assert_eq!(forge.members.borrow()["v3-lander"], "read");
     }

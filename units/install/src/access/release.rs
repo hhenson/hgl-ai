@@ -52,11 +52,38 @@ fn elsewhere(other: &str, prefix: &str) -> bool {
     first.is_ascii_alphabetic() && first != 'v' && !prefix.starts_with(first)
 }
 
-struct Rule {
+pub(super) struct Rule {
     id: u64,
-    pattern: String,
-    users: Vec<String>,
+    pub(super) pattern: String,
+    pub(super) users: Vec<String>,
     teams: Vec<String>,
+}
+
+impl Api<'_> {
+    /// Who may make which tags of `repo`. An answer that does not say it is an error, and
+    /// never no rule: rights are given by what is not in here.
+    pub(super) fn tag_rules(&self, repo: &str) -> Result<Vec<Rule>> {
+        let rules = self.get(&format!("/repos/{repo}/tag_protections"))?;
+        let rules = rules.with_context(|| {
+            format!("the forge has no {repo}, or it is too old to protect tags by its API")
+        })?;
+        let read = |rule: &Value| {
+            let names = |key: &str| -> Option<Vec<String>> {
+                let all = rule[key].as_array()?.iter();
+                all.map(|n| n.as_str().map(str::to_owned)).collect()
+            };
+            Some(Rule {
+                id: rule["id"].as_u64()?,
+                pattern: rule["name_pattern"].as_str()?.into(),
+                users: names("whitelist_usernames")?,
+                teams: names("whitelist_teams")?,
+            })
+        };
+        let rules = rules.as_array().map(|all| all.iter().map(read).collect());
+        rules.flatten().with_context(|| {
+            format!("the forge shows the tag protections of {repo} in an unknown form")
+        })
+    }
 }
 
 impl Request {
@@ -68,18 +95,8 @@ impl Request {
     /// push a tag that one of several matching rules allows it, so any other rule that could
     /// cover a release tag may name no further user.
     fn tag_rule(&self, api: &Api, repo: &str, prefix: &str) -> Result<Option<Rule>> {
-        let rules = api.get(&format!("/repos/{repo}/tag_protections"))?;
-        let rules = rules.with_context(|| {
-            format!("the forge has no {repo}, or it is too old to protect tags by its API")
-        })?;
         let mut own = None;
-        for rule in rules.as_array().context("the forge lists no rules")? {
-            let rule = Rule {
-                id: rule["id"].as_u64().context("a protection has no id")?,
-                pattern: rule["name_pattern"].as_str().unwrap_or_default().into(),
-                users: listed(rule, "whitelist_usernames"),
-                teams: listed(rule, "whitelist_teams"),
-            };
+        for rule in api.tag_rules(repo)? {
             if rule.pattern == pattern(prefix) {
                 // One that matches is enough for the forge, so the other could let in more.
                 ensure!(
@@ -477,7 +494,8 @@ mod tests {
                         ("GET", []) => {
                             // It names only those who can read the repository.
                             let mut shown = rules.clone();
-                            for rule in &mut shown {
+                            let whole = |r: &&mut Value| r["whitelist_usernames"].is_array();
+                            for rule in shown.iter_mut().filter(whole) {
                                 let mut users = listed(rule, "whitelist_usernames");
                                 users.retain(|u| u == "owner" || !self.may(&repo, u).is_empty());
                                 rule["whitelist_usernames"] = json!(users);
@@ -735,6 +753,28 @@ mod tests {
         }
         // `rel-` is the beginning of the second one's tags.
         assert!(elsewhere("rel*", "") && !elsewhere("rel*", "rel-") && !elsewhere("", ""));
+    }
+
+    #[test]
+    fn a_rule_that_the_forge_does_not_show_whole_is_no_rule_of_nobody() {
+        let whole = json!({"id": 1, "name_pattern": "v*", "whitelist_usernames": [],
+            "whitelist_teams": []});
+        for key in [
+            "id",
+            "name_pattern",
+            "whitelist_usernames",
+            "whitelist_teams",
+        ] {
+            let (_dir, forge, r) = setup();
+            let mut rule = whole.clone();
+            rule[key] = json!({});
+            forge.tags.borrow_mut().insert("o/tap".into(), vec![rule]);
+            let mut r = r.clone();
+            r.tags.insert("o/tap".into(), "".into());
+            let why = step(&forge, &r, Step::Check).unwrap_err();
+            assert!(why.contains("of o/tap in an unknown form"), "{key}: {why}");
+            assert!(forge.writes.borrow().is_empty());
+        }
     }
 
     #[test]
