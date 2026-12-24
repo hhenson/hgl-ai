@@ -12,6 +12,7 @@ and asks the owner nothing. What it writes is its own documents, issues, and `ma
   `evt.release.stopped.v1` (hgl-ai#4564), and `override` with `skip` and `unskip`.
 - Consumes `evt.scheduler.tick.v1` (the schedules `release-prepare` and `github-sync`),
   `evt.lander.landed.v1`, `evt.release.published.v1`, `evt.roles.receipt.v2`,
+  `evt.coordinator.decision.v2` (a review that it asked for, and the end of a task),
   `evt.forge.issue.v1`, `evt.builder.built.v1` and `v2`, `evt.builder.not_run.v1`,
   `evt.tester.verdict.v1`, `evt.tester.not_run.v1`; reads `doc.builder.build.v2` and
   `doc.tester.run.v1` and `v2`; asks `req.forge.write.v2`, `req.forge.read.v1`,
@@ -123,8 +124,16 @@ Once the needs are there, all three are looked at together, at each event and ev
 - **What a review finds** is written on the issue, which then needs an author, and not before.
   Until the forge adaptor says that it is there, it is asked again after `look_every`. If the
   forge declines the comment, `status` says so and names the receipt.
-  If it is closed by hand after findings and no landing closed it, one more review is asked for,
-  with the findings and the closing: one closing, one request.
+  Where there is nothing to mend, say why there, take off the label that gives the issue to an
+  author, and close it. If no landing closed it, that asks for one more review, with the
+  findings and the closing. Once `hgl-ai release status` says that the issue has to be opened
+  again, open it: a review runs only while it is open.
+- **A closing ends the review that is out,** also if the issue is opened again at once. The
+  coordinator may hear of it at any time later than the unit, so the unit goes by the
+  coordinator's own events: a `review` that it decided and then the end of the task, with no
+  receipt between them. The next look then asks again, under a new id, and at no other time:
+  a review too many could pass over what the first one found. While the issue is closed,
+  `status` says to open it.
 - **A receipt of a revoked bridge does not count,** by the lander's rule: up to `through_seq` of
   its row in `landing.revoked`, or without that all of them, and no copy of one that came later.
   So that a copy is known, a clean receipt counts only with a `receipt_checkout` that holds, as

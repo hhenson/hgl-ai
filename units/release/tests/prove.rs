@@ -74,6 +74,24 @@ impl Case {
         self.bench.preparer().receipt(&msg).await.unwrap();
     }
 
+    /// The coordinator says what it did for the task of the issue 800: it asked for the review
+    /// of #4, or ended the task.
+    async fn decided(&self, action: &str, id: &str) {
+        let name = "coordinator/evt.coordinator.decision.v2.examples/ok/review.json";
+        let mut whole = example(name);
+        whole["env"]["id"] = json!(id);
+        whole["env"]["about"] = json!({ "repo": "hgraph", "issue": 800 });
+        whole["body"]["action"] = json!(action);
+        if action == "review" {
+            whole["env"]["about"]["pr"] = json!(4);
+            whole["env"]["about"]["head"] = json!(head(4));
+        } else {
+            (whole["body"]["rule"], whole["body"]["to"]) = (json!("task-end"), Value::Null);
+        }
+        let msg = self.event(whole, "evt.coordinator.decision.v2");
+        self.bench.preparer().decided(&msg).await.unwrap();
+    }
+
     /// A change lands on its review, for the task `issue`.
     async fn fix(&self, pr: u64, issue: Option<u64>) -> String {
         let commit = self
@@ -1804,7 +1822,10 @@ async fn an_issue_that_is_closed_by_hand_after_findings_gets_one_more_review() {
         "base": case.first, "findings": [first], "closing": { "closed_at": at },
     });
     assert_eq!(taken[1].2, body);
-    assert!(case.status().await.contains("(decision review-2)"));
+    let row = landing(&case).await;
+    assert_eq!(row["request"]["tried"]["answer"]["decision"], "review-2");
+    let text = case.status().await;
+    assert!(text.contains("it has to be opened again"), "{text}");
 
     // The second review finds something too, and it is closed by hand again.
     case.receipt(receipt(4, 800, "findings")).await;
@@ -1826,6 +1847,224 @@ async fn an_issue_that_is_closed_by_hand_after_findings_gets_one_more_review() {
         (case.bench.reviews.taken().len(), case.reviews().len()),
         (3, 1)
     );
+}
+
+/// The issue is closed while its review is out, and the coordinator ends that: the next look
+/// asks for the review again, under a new id. It is the same if the issue was opened again
+/// before the unit looked. While the coordinator has not ended it, however long that takes, it
+/// is not asked for again.
+#[tokio::test]
+async fn a_closing_while_the_review_is_out_asks_for_it_again() {
+    for quick in [false, true] {
+        let case = unreviewed().await;
+        case.decided("review", "review-1").await;
+        case.close(800).await;
+        if quick {
+            case.issue("issue-opened", 800, &[]).await;
+        }
+        for _ in 0..3 {
+            case.bench.clock.advance(Duration::hours(1));
+            case.look().await;
+            let text = case.status().await;
+            let stands = match quick {
+                true => "(decision review-1)",
+                false => "it has to be opened again",
+            };
+            assert!(text.contains(stands), "{quick}: {text}");
+        }
+        assert_eq!(case.bench.reviews.taken().len(), 1);
+
+        case.decided("closed", "end-1").await;
+        let mut asked = 1;
+        if !quick {
+            case.bench.reviews.say(Says::Closed);
+            case.look().await;
+            let text = case.status().await;
+            assert!(text.contains("is closed: open it again"), "{text}");
+            case.issue("issue-opened", 800, &[]).await;
+            case.bench.reviews.say(Says::Asked);
+            case.bench.clock.advance(Duration::hours(1));
+            asked += 1;
+        }
+        case.look().await;
+        asked += 1;
+        let next = format!("review-{asked}");
+        case.decided("review", &next).await;
+        for _ in 0..3 {
+            case.bench.clock.advance(Duration::hours(1));
+            case.look().await;
+        }
+        let taken = case.bench.reviews.taken();
+        assert_eq!(taken.len(), asked, "{quick}");
+        let ids: std::collections::BTreeSet<_> = taken.iter().map(|t| &t.0).collect();
+        assert_eq!(ids.len(), asked);
+        assert!(taken.iter().all(|t| t.2 == taken[0].2), "{taken:?}");
+        let text = case.status().await;
+        assert!(text.contains(&format!("(decision {next})")), "{text}");
+
+        case.receipt(receipt(4, 800, "clean")).await;
+        assert_eq!(states(&case.look().await)[1], "done");
+        assert_eq!(case.reviews().len(), 1);
+    }
+}
+
+/// The review that was asked for after a closing has findings, and the unit is told of them
+/// late. The coordinator has them and nothing is out, so a request now would start a review
+/// that knows nothing of them, and its clean receipt would pass over them.
+#[tokio::test]
+async fn findings_that_are_told_late_are_not_passed_over_by_another_review() {
+    let case = unreviewed().await;
+    case.decided("review", "review-1").await;
+    case.close(800).await;
+    case.issue("issue-opened", 800, &[]).await;
+    case.decided("closed", "end-1").await;
+    case.look().await;
+    case.decided("review", "review-2").await;
+    for _ in 0..3 {
+        case.bench.clock.advance(Duration::hours(1));
+        case.look().await;
+    }
+    assert_eq!(case.bench.reviews.taken().len(), 2);
+    case.receipt(receipt(4, 800, "findings")).await;
+    case.bench.clock.advance(Duration::hours(1));
+    let run = case.look().await;
+    assert_eq!(states(&run)[1], "open");
+    assert_eq!(case.bench.reviews.taken().len(), 2);
+    assert!(case.status().await.contains("The review has findings"));
+}
+
+/// The coordinator takes a request before it hears of the closing, also one after an opening
+/// that the unit knows of: it ends that review too, and the unit asks again.
+#[tokio::test]
+async fn a_review_that_was_asked_for_behind_the_closing_is_asked_for_again() {
+    let case = Case::new().await;
+    case.bench.reviews.say(Says::NotYet);
+    case.by_hand(4).await;
+    case.prepare().await;
+    case.close(800).await;
+    case.issue("issue-opened", 800, &[]).await;
+    case.bench.reviews.say(Says::Asked);
+    case.bench.clock.advance(Duration::hours(1));
+    case.look().await;
+    case.decided("review", "review-2").await;
+    case.look().await;
+    assert_eq!(case.bench.reviews.taken().len(), 2);
+    case.decided("closed", "end-1").await;
+    case.look().await;
+    assert_eq!(case.bench.reviews.taken().len(), 3);
+}
+
+/// The answer to a request is lost, and by the time that it is sent again its review has ended.
+/// The id keeps its answer, so a new one follows.
+#[tokio::test]
+async fn an_answer_that_names_a_review_that_has_ended_asks_again() {
+    let case = Case::new().await;
+    case.by_hand(4).await;
+    // The issue before and after it is filed, and the request, are written. The answer is not.
+    case.bench.bus.cut("doc.release.landing.hgraph.4", 3);
+    case.prepare().await;
+    let request = landing(&case).await["request"].clone();
+    assert_eq!(request["tried"], Value::Null);
+    assert_eq!(case.bench.reviews.taken().len(), 1);
+    case.decided("review", "review-1").await;
+    case.close(800).await;
+    case.issue("issue-opened", 800, &[]).await;
+    case.decided("closed", "end-1").await;
+    case.look().await;
+    assert_eq!(landing(&case).await["request"]["id"], request["id"]);
+    case.look().await;
+    let taken = case.bench.reviews.taken();
+    assert_eq!(taken.len(), 2);
+    assert_ne!(json!(taken[1].0), request["id"]);
+}
+
+/// The bridge sends the old findings again while the next review is out. That copy is no answer
+/// to it, so a closing that is over before the unit looks still asks for the review again.
+#[tokio::test]
+async fn a_copy_of_the_findings_does_not_hide_a_closing() {
+    let case = unreviewed().await;
+    let findings = || answers(receipt(4, 800, "findings"), 4000);
+    case.decided("review", "review-1").await;
+    case.receipt(findings()).await;
+    case.look().await;
+    case.close(800).await;
+    case.decided("closed", "end-1").await;
+    case.look().await;
+    assert_eq!(case.bench.reviews.taken().len(), 2);
+    case.decided("review", "review-2").await;
+    case.receipt(findings()).await;
+    case.issue("issue-opened", 800, &[]).await;
+    case.bench.clock.advance(Duration::minutes(1));
+    case.close(800).await;
+    case.issue("issue-opened", 800, &[]).await;
+    case.look().await;
+    assert_eq!(case.bench.reviews.taken().len(), 2);
+    case.decided("closed", "end-2").await;
+    case.look().await;
+    assert_eq!(case.bench.reviews.taken().len(), 3);
+}
+
+/// After findings the issue is closed by hand. The coordinator wants it open: the closing stays
+/// in each request, also in the one that is made once the issue is open again. It is the same
+/// where the coordinator takes the first one before it hears of the closing, and so ends it.
+#[tokio::test]
+async fn a_closing_after_findings_stays_in_the_request_once_the_issue_is_open_again() {
+    for late in [false, true] {
+        let case = unreviewed().await;
+        case.decided("review", "review-1").await;
+        case.receipt(receipt(4, 800, "findings")).await;
+        let place = case.seq.get();
+        case.look().await;
+        case.bench.clock.advance(Duration::minutes(1));
+        let at = case.time();
+        case.bench
+            .reviews
+            .say(if late { Says::Asked } else { Says::Closed });
+        case.close(800).await;
+        case.look().await;
+        assert_eq!(case.bench.reviews.taken().len(), 2);
+        if late {
+            case.decided("review", "review-2").await;
+        }
+        case.decided("closed", "end-1").await;
+        case.bench.reviews.say(Says::Closed);
+        case.bench.clock.advance(Duration::hours(1));
+        case.look().await;
+        assert_eq!(case.bench.reviews.taken().len(), 3, "{late}");
+        let text = case.status().await;
+        assert!(text.contains("is closed: open it again"), "{text}");
+
+        case.issue("issue-opened", 800, &[]).await;
+        case.bench.reviews.say(Says::Asked);
+        for _ in 0..3 {
+            case.bench.clock.advance(Duration::hours(1));
+            case.look().await;
+        }
+        let taken = case.bench.reviews.taken();
+        assert_eq!(taken.len(), 4, "{late}");
+        let body = json!({
+            "base": case.first, "findings": [place], "closing": { "closed_at": at },
+        });
+        assert!(taken[1..].iter().all(|t| t.2 == body), "{taken:?}");
+    }
+}
+
+/// What a clean receipt has settled is not asked for again.
+#[tokio::test]
+async fn a_closing_after_a_clean_receipt_asks_for_nothing() {
+    let case = unreviewed().await;
+    case.decided("review", "review-1").await;
+    case.receipt(receipt(4, 800, "clean")).await;
+    case.close(800).await;
+    case.decided("closed", "end-1").await;
+    for _ in 0..2 {
+        let run = case.look().await;
+        assert_eq!(states(&run)[1], "done");
+        case.bench.clock.advance(Duration::hours(2));
+    }
+    let row = landing(&case).await;
+    assert_eq!(row["request"]["tried"]["answer"]["is"], "asked");
+    assert_eq!(case.bench.reviews.taken().len(), 1);
 }
 
 /// Closed while no run was open, or opened again before the unit looked.
@@ -2770,7 +3009,12 @@ async fn the_service_takes_the_events_of_the_proofs() {
         run.is_some_and(|run| step(&run.value, "blockers")["state"] == "done")
     };
     bench.bus.until(blockers_done).await;
-    let ids = ["verdict-1", "built-1", "receipt-1", "closed-1"];
+    // What the coordinator decided about any task: this one is no review of the unit's.
+    let name = "coordinator/evt.coordinator.decision.v2.examples/ok/review.json";
+    let mut decided = example(name);
+    decided["env"]["about"]["repo"] = json!("hgraph");
+    publish("coordinator", "decided-1", decided).await;
+    let ids = ["verdict-1", "built-1", "receipt-1", "closed-1", "decided-1"];
     let done = running.wait(|s| ids.iter().all(|id| s.handled.iter().any(|h| h.1 == *id)));
     let done = done.await;
     assert!(
