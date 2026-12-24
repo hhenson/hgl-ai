@@ -6,8 +6,9 @@ use crate::{
     managed::CUT,
     requests::{WORKERS, readers},
 };
-use async_nats::jetstream::Context as Jetstream;
-use hgl_ai_kit::Deliveries;
+use anyhow::anyhow;
+use async_nats::jetstream::{Context as Jetstream, consumer::PullConsumer};
+use hgl_ai_kit::{Deliveries, hub::nats::request_consumer};
 use std::sync::Arc;
 
 const FILES: [&str; 2] = ["builder.toml", "tester.toml"];
@@ -142,11 +143,26 @@ async fn take(reader: &mut Deliveries) -> Result<()> {
     Ok(())
 }
 
-/// End a reader. The hub has dropped its pull once it answers the same connection.
-async fn gone(client: &NatsHub, reader: Deliveries) -> Result<()> {
+/// End a reader. The hub keeps its last pulls until they end, and the kit gives back what
+/// they bring (hgl-ai#4165). So each brings one more request, which is taken here after it.
+async fn gone(js: &Jetstream, client: &NatsHub, reader: Deliveries) -> Result<()> {
     drop(reader);
     let unit = client.identity().split('.').next().context("unit")?;
+    // The hub has every pull of this connection once it answers it.
     client.doc_get(&format!("doc.{unit}.none")).await?;
+    let req = js.get_stream("REQ").await?;
+    let shared = request_consumer(unit);
+    for (name, subject) in [
+        (format!("{shared}~"), format!("_req.{unit}.one.ask.run")),
+        (shared, format!("req.{unit}.run")),
+    ] {
+        let consumer: PullConsumer = req.get_consumer(&name).await.map_err(|e| anyhow!("{e}"))?;
+        ask(js, &subject).await?;
+        let mut pulled = consumer.batch().max_messages(1).messages().await?;
+        let back = pulled.next().await.context("no request")?;
+        let back = back.map_err(|e| anyhow!("{e}"))?;
+        back.double_ack().await.map_err(|e| anyhow!("{e}"))?;
+    }
     Ok(())
 }
 
@@ -167,7 +183,7 @@ async fn worked(pair: &Pair, js: &Jetstream) -> Result<()> {
             ask(js, &subject).await?;
             take(&mut reader).await?;
         }
-        gone(&client, reader).await?;
+        gone(js, &client, reader).await?;
         let name = format!("doc.{unit}.kept");
         client
             .doc_create(&name, serde_json::json!({"kept": unit}))
@@ -208,14 +224,14 @@ async fn a_pair_that_ran_becomes_this_hosts_and_no_request_is_lost_or_run_twice(
     let taken = reader.next().await.context("no request")??;
     refused(pair.moved().await.unwrap_err(), "not drained");
     taken.ack().await?;
-    gone(&running, reader).await?;
+    gone(&js, &running, reader).await?;
     // Work that nobody has taken.
     ask(&js, "_req.builder.one.ask.run").await?;
     refused(pair.moved().await.unwrap_err(), "not drained");
     let own = pair.connect("builder").await?;
     let mut reader = own.requests("builder").await?;
     take(&mut reader).await?;
-    gone(&own, reader).await?;
+    gone(&js, &own, reader).await?;
     // Another installer's contracts, and a reader that is not the kit's.
     let mut host = pair.host()?;
     let single = host
