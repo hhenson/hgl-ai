@@ -82,6 +82,10 @@ fn resolved(path: &Path) -> std::io::Result<PathBuf> {
             Err(e) if e.kind() == ErrorKind::NotFound => break,
             Err(e) => return Err(e),
         };
+        // To join nothing would end the path of a file with a slash.
+        if at == path {
+            return Ok(real);
+        }
         let rest = path.strip_prefix(at).expect("one of its ancestors");
         if rest.components().all(|c| matches!(c, Component::Normal(_))) {
             return Ok(real.join(rest));
