@@ -123,19 +123,34 @@ impl Preparer {
         let wanted = figures.gate(r).map(|gate| proof::wanted(r, gate));
         let by_status = |rows: &Vec<Proof>| rows.iter().any(|p| p.status.is_some());
         let unset = match &wanted {
-            None => Some(format!(
-                "`gate.{repo}` of [release.prepare] does not say on which platforms {repo} is \
-                 proven. Nothing is asked for until it does."
+            None => Some((
+                format!("gate.{repo}"),
+                format!(
+                    "`gate.{repo}` of [release.prepare] does not say on which platforms {repo} \
+                     is proven. Nothing is asked for until it does."
+                ),
             )),
-            Some(rows) if by_status(rows) && figures.status_by.is_empty() => Some(
+            Some(rows) if by_status(rows) && figures.status_by.is_empty() => Some((
+                "status_by".into(),
                 "`status_by` of [release.prepare] does not say whose commit statuses count. \
                  Nothing is asked for until it does."
                     .into(),
-            ),
+            )),
             Some(_) => None,
         };
-        if let Some(reason) = unset {
-            w.waits.notes = vec![note("proof", reason)];
+        if let Some((key, reason)) = unset {
+            // This look goes no further. What one before found stays until another comes there.
+            let gate = format!("gate.{repo}");
+            w.waits.notes.retain(|n| {
+                let stop = n.stop.as_ref();
+                stop.is_some_and(|(cause, of)| cause != "setting" || *of != gate && *of != key)
+            });
+            for note in &mut w.waits.notes {
+                note.kept = true;
+            }
+            w.waits
+                .notes
+                .insert(0, note("proof", reason, Some(("setting", &key))));
             w.save(hub).await?;
             self.steps(held, [false; 3]).await?;
             return Ok(Looked::Waits(None));
@@ -219,6 +234,7 @@ impl Preparer {
             if let Some(here) = here {
                 let m = &missing[here];
                 cause.what.clone_from(&m.what);
+                cause.never = m.never;
                 if blocks {
                     cause.ended = None;
                     (cause.open_at, cause.reopened) = (newest.clone(), false);
@@ -409,7 +425,7 @@ impl Preparer {
                          A label that the repository does not have has to be made there.",
                         line(why.trim_end_matches('.'))
                     );
-                    notes.push(note("blockers", reason));
+                    notes.push(note("blockers", reason, Some(("setting", label))));
                     found = None;
                 }
             }
@@ -519,9 +535,12 @@ impl Preparer {
                  waits for that until {}, and then asks for a review of each.",
                 utc_stamp(until)
             );
-            notes.push(note("reviews", reason));
+            notes.push(note("reviews", reason, None));
         }
-        if !missing.is_empty() && *revoked == Revoked::Unknown {
+        // At a new cut the lander may have to say anew what landed. The file is no better then.
+        let landing = |n: &Note| n.stop.as_ref().is_some_and(|(_, of)| of == "landing");
+        let known = waits.notes.iter().any(landing);
+        if (known || !missing.is_empty()) && *revoked == Revoked::Unknown {
             let why = self.rules.now().err();
             let why = why.map_or_else(|| "they could not be read".into(), |e| format!("{e:#}"));
             let reason = format!(
@@ -529,7 +548,7 @@ impl Preparer {
                  receipt for a landing counts, and no review is asked for.",
                 line(&why)
             );
-            notes.push(note("reviews", reason));
+            notes.push(note("reviews", reason, Some(("setting", "landing"))));
         }
         let reviewed = missing.is_empty() && unheard == 0;
         Ok((missing, reviewed))
@@ -560,7 +579,8 @@ impl Preparer {
                     let Refused(why) = e.downcast()?;
                     let why = line(&why);
                     let reason = format!("The commit statuses of the cut are not known: {why}");
-                    notes.push(note("proof", reason));
+                    let stop = ("unread", "commit-statuses");
+                    notes.push(note("proof", reason, Some(stop)));
                 }
             }
         }
@@ -698,6 +718,7 @@ impl Preparer {
             ended: (m.step == "reviews" && m.issue.is_some()).then(|| self.ended(How::Settled)),
             open_at: None,
             reopened: false,
+            never: m.never,
         }
     }
 
@@ -1026,9 +1047,16 @@ pub async fn waits_of(hub: &dyn Hub, run: &Run) -> Result<Waits> {
     }
 }
 
-fn note(step: &str, reason: String) -> Note {
+/// `stop`: the cause that a person has to put right, and what it names.
+fn note(step: &str, reason: String, stop: Option<(&str, &str)>) -> Note {
     let step = step.into();
-    Note { step, reason }
+    let stop = stop.map(|(cause, of)| (cause.to_owned(), of.to_owned()));
+    Note {
+        step,
+        reason,
+        stop,
+        kept: false,
+    }
 }
 
 /// Whether an issue's title names the commit status.

@@ -202,7 +202,8 @@ pub async fn start(
     syncer: Syncer,
     installed: Installed,
 ) -> hub::Result<Running> {
-    let (preparer, syncer) = (Arc::new(preparer), Arc::new(syncer));
+    let syncer = Arc::new(syncer);
+    let preparer = Arc::new(preparer.beside(syncer.clone()));
     let drives = [
         tokio::spawn(preparer.clone().drive()),
         tokio::spawn(syncer.clone().drive()),
