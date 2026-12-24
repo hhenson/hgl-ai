@@ -3,9 +3,10 @@ use chrono::{DateTime, FixedOffset};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+use crate::fact::exact_commit;
 use crate::{ForgejoForge, MAX_JSON, MAX_LIST, PAGE_LIMIT, http, sha_at};
 
-use super::{Anchor, NO_PUSH, Origin, Target, UPSTREAM};
+use super::{Anchor, Hole, NO_PUSH, Origin, Target, UPSTREAM, Unplaced};
 
 /// One PR's branch in the activity feed of its repository.
 pub(super) struct Feed<'a> {
@@ -47,6 +48,8 @@ struct Opened {
     base: u64,
     settled: u64,
     recent: u64,
+    /// As in [`History`].
+    cut: bool,
 }
 
 impl Opened {
@@ -95,6 +98,7 @@ impl History {
             base: self.base,
             settled: self.settled,
             recent: self.recent,
+            cut: self.cut,
         })
     }
 
@@ -355,7 +359,7 @@ impl<'a> Feed<'a> {
         timeline: &Value,
         targets: &[Target],
         progress: &super::Progress,
-    ) -> Result<Option<(u64, Anchor)>, StatusCode> {
+    ) -> Result<Option<(u64, Anchor)>, Unplaced> {
         let pull = self.pull;
         let origin = progress.origin();
         let feed = self.opened(Some(timeline), &origin).await?;
@@ -380,11 +384,17 @@ impl<'a> Feed<'a> {
         };
         let mut tips = vec![feed.initial.clone()];
         for action in updates {
-            tips.push(transition(action, tips.last().ok_or(UPSTREAM)?)?);
+            let tip = tips.last().ok_or(UPSTREAM)?;
+            let next = transition(action, tip).map_err(|status| {
+                // Rows past the read limit are unread, not missing.
+                let hole = (!feed.cut).then(|| hole(action, tip)).flatten();
+                hole.map_or(Unplaced::Status(status), Unplaced::Hole)
+            })?;
+            tips.push(next);
         }
         let tip = tips.last().ok_or(UPSTREAM)?;
         if pull["head"]["sha"] != *tip {
-            return Err(UPSTREAM);
+            return Err(UPSTREAM.into());
         }
         let positions = positions(&tips, &feed, targets, progress)?;
         let anchor = feed.anchor(&tips, targets, &positions, matched_push);
@@ -683,16 +693,30 @@ pub(in crate::adaptor) async fn activity_position(
 }
 
 fn transition(action: &Value, previous: &str) -> Result<String, StatusCode> {
-    let after = push(action).ok_or(UPSTREAM)?;
-    let head = sha_at(&after, "/HeadCommit/Sha1").ok_or(UPSTREAM)?;
-    let compare = after["CompareURL"]
-        .as_str()
-        .and_then(|url| url.rsplit_once("/compare/"))
-        .and_then(|(_, range)| range.split_once("..."));
-    if head == previous || compare != Some((previous, head)) {
+    let (before, head) = edge(action).ok_or(UPSTREAM)?;
+    if head == previous || before != previous {
         return Err(UPSTREAM);
     }
-    Ok(head.to_owned())
+    Ok(head)
+}
+
+/// The heads that the row says the branch went from and to.
+fn edge(action: &Value) -> Option<(String, String)> {
+    let after = push(action)?;
+    let head = sha_at(&after, "/HeadCommit/Sha1")?;
+    let (_, range) = after["CompareURL"].as_str()?.rsplit_once("/compare/")?;
+    let (before, to) = range.split_once("...")?;
+    (to == head).then(|| (before.to_owned(), head.to_owned()))
+}
+
+/// The row starts at another head than `previous`, where the row before it ended.
+fn hole(action: &Value, previous: &str) -> Option<Hole> {
+    let (missing, after) = edge(action)?;
+    (missing != previous && exact_commit(&missing)).then(|| Hole {
+        before: previous.to_owned(),
+        missing,
+        after,
+    })
 }
 
 fn push(action: &Value) -> Option<Value> {
@@ -732,6 +756,7 @@ mod tests {
         super::super::current_position(repo, pr, pull, seen, moved, signed)
             .await
             .map(|found| (found.push, found.updates))
+            .map_err(StatusCode::from)
     }
 
     // The branch was made at A before PR 7, and B is its one verified push.
@@ -770,10 +795,10 @@ mod tests {
                 reopen: None,
             })
             .collect();
-        feed.prove_current(&timeline, &targets, &progress)
-            .await
-            .ok()
-            .flatten()
+        let proof = feed.prove_current(&timeline, &targets, &progress).await;
+        // What was not read is not missing.
+        assert!(!matches!(proof, Err(Unplaced::Hole(_))), "{proof:?}");
+        proof.ok().flatten()
     }
 
     #[tokio::test(start_paused = true)]
@@ -914,6 +939,30 @@ mod tests {
             );
             assert_eq!(
                 current_position(&repo, 7, &pull, &seen, true, None).await,
+                Err(UPSTREAM)
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_push_missing_between_two_others_is_named() {
+        for needs_sync in [false, true] {
+            let (repo, pull, seen) = restart(
+                json!({"through":0,"moves":[],"needs_sync":needs_sync}),
+                A,
+                json!([push(82, B), push(84, A)]),
+                vec![action(15, C, A), action(13, A, B)],
+            );
+            let found = super::super::current_position(&repo, 7, &pull, &seen, true, None).await;
+            let hole = Hole {
+                before: B.into(),
+                missing: C.into(),
+                after: A.into(),
+            };
+            assert_eq!(found.err(), Some(Unplaced::Hole(hole)));
+            // The webhook of a push is deferred as by any history without proof.
+            assert_eq!(
+                current_position(&repo, 7, &pull, &seen, true, Some(84)).await,
                 Err(UPSTREAM)
             );
         }

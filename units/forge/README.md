@@ -47,6 +47,7 @@ command without its group is one of these.
 | --- | --- |
 | A webhook was lost, or an unknown count of threads | `read REPO N` |
 | A Ready that waits for the forge, its history, a row or a file of another version | Mend what the health check `ready-*` names, or `skip` its ID. The task's next Ready goes on |
+| A Ready whose reason names a commit with no recorded push | None confirms the head yet (#4545). The Ready goes on by itself if the forge shows the push. `skip` drops it, and the task's next Ready meets the same hole |
 | A refused Ready | A new Ready, once what the refusal names is right |
 | The creation of a pull request whose answer was lost | None is needed: it is looked for, and sent again after `settle_s` of `[forge.write]` |
 | The task's pull request is closed | Open it again on the forge, then a new Ready |
@@ -271,7 +272,9 @@ Push rows within each open period must match consecutive ref updates.
 The last period ends at the live tip. A force push checks both endpoints,
 and an empty range still takes one update. A verified push keeps its
 activity position across retries and restarts.
-Missing or inconsistent history defers publication. The pending batch
+Missing or inconsistent history defers publication. If the feed lacks a push
+between two others, the Ready's reason names the commit and the pushes on both
+sides of it (#4545). The pending batch
 saves both the timeline position and the branch update count.
 
 Each verified position also saves its place in the activity feed. A
