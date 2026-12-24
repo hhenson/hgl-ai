@@ -367,6 +367,7 @@ impl Dispatch {
             seat: Some(ask.seat.clone()),
             supersedes: Some(stall.id.clone()),
             conflict: None,
+            over: false,
         };
         let (decision, step) = if let Some((pr, head)) = change {
             let again = self.again(hub, &j.row, &s, (pr, head.as_str()), asked.clone());
@@ -378,7 +379,7 @@ impl Dispatch {
             let id = order.id.clone();
             (id, Stepped::turn(asked, None, aside, Some(order)))
         } else {
-            if let Err(why) = at_rest(hub, &j.row, worker).await? {
+            if let Err(why) = at_rest(hub, &j.row, worker, false).await? {
                 return refused(why);
             }
             let aside = held(hub, worker, &binding).await?.into_iter().collect();
