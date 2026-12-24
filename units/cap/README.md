@@ -153,6 +153,8 @@ the command that long after its start or its last complete count. `census_retrie
 incomplete counts in a row are repeated after 50 ms, the next ones after the ordinary
 500 ms. The file is read again at each such count, a bad value keeps the last good ones,
 and the error of a stopped command names the values in force.
+Once the command itself has exited, its result is lost only when at least eight counts
+in a row were incomplete and 15 s have passed since the exit or the last complete count.
 
 Run `sh ci/v3-gate.sh cap` from the repository root. The integration tier
 checks actual stderr against the schema, releases a blocked child after its
