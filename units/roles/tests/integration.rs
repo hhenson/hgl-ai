@@ -561,6 +561,39 @@ fn a_restarted_bridge_pushes_the_owed_commit_once() {
     );
 }
 
+/// hgl-ai#4523: state folds a comment after the turn began that it was made before.
+#[test]
+fn a_late_comment_reaches_the_saved_session_once_its_turn_ends_well() {
+    let f = Fixture::new();
+    let prompt = || fs::read_to_string(f.root.join("prompt")).unwrap();
+    let say = |id: u64, text: &str| json!({"id":id,"author":"alex","body":text,"at":"2026-12-01T10:00:00Z"});
+    let mut j = assign();
+    j["thread"]["text"]["comments"] = json!([say(8, "in time")]);
+    let r = f.turn(&j);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert!(prompt().contains("in time"));
+
+    j["thread"]["text"]["comments"] = json!([say(7, "folded late"), say(8, "in time")]);
+    j["binding"]["session"] = json!("continued");
+    let next = |j: &mut Value, n: u64| {
+        j["turn_id"] = json!(format!("20261219T1{n}0000Z-host-a-impl-demo-12-1-{n}"));
+    };
+    // A run without an allowance may have read nothing, so the next one is told again.
+    f.run.answer("claude-quota.json").unwrap();
+    next(&mut j, 2);
+    let r = f.turn(&j);
+    assert_eq!(r["outcome"], "quota", "{r}");
+    f.run.answer("codex-ok.json").unwrap();
+    next(&mut j, 3);
+    let r = f.turn(&j);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert!(prompt().contains("folded late") && !prompt().contains("in time"));
+    next(&mut j, 4);
+    let r = f.turn(&j);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert!(prompt().contains("No comment on the task is new") && !prompt().contains("folded"));
+}
+
 #[test]
 fn a_dead_turn_keeps_its_link_and_the_followup_resumes() {
     let f = Fixture::new();
