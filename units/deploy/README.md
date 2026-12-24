@@ -313,15 +313,22 @@ order stays open until the new agent runs:
 3. The new agent ends the order. If the old one still runs after `health_seconds`,
    at least 120, it rolls back.
 
-If the new agent does not start, a service that systemd starts by `OnFailure`
-(hgl-ai#4069) rolls the helper back and starts the old agent, which records a
-failed roll with its pin. It acts only while the helper has the version in the
-file. The file is removed as the order ends, or stops as `broken`, so a later
-crash puts nothing back. An agent that finds no such order at its start removes it
-too. An older version does not: roll back to one only with an operator watching.
+If the new agent fails, systemd runs the way back before it starts the agent
+again: `ExecStopPost` of the agent's own service (hgl-ai#4069). It rolls the
+helper back, and the old agent then records a failed roll with its pin. If the
+way back is cut off or refused, the agent starts all the same, and its next
+failure repeats it. It acts only while the helper has the version in the file,
+and only if the run that failed began with the program that is there now. So a
+crash of the old agent after the install puts nothing back: the new one starts.
+The file is removed before the report says that the order is over, so a
+later crash puts nothing back. If it cannot be removed, the order stays open and
+the agent tries again in each round. A `broken` order is open too: what is
+installed can be a version that does not start, so its way back stays until the
+order is ended. An agent that finds no such order at its start removes it too. An
+older version does not: roll back to one only with an operator watching.
 
-systemd does not say which agent failed. If the old one crashes after the install,
-or the hub is away as the new one starts, a good version also counts as failed.
+systemd does not say why the new agent failed. If the hub is away as it starts, a
+good version also counts as failed.
 To clear its pin is not enough, as its build stays in `failed_builds`. That
 version comes back only by `hgl-ai deploy override roll`, and a later landing
 rolls once the pin is gone.
@@ -386,9 +393,12 @@ is not supported: each start and install refuses it and says why.
 
 `--reserved install-idle` is `install` for a pair of which nothing runs: it wants
 both services idle, disabled and without a job. So the login can bring the program
-up to date before it moves a single service to the pair, without root (hgl-ai#4069).
-It takes the same `check` first and keeps the selected slot. The agent never uses it:
-a roll of a pair that is down stays refused.
+up to date before it moves a single service to the pair, without root
+(hgl-ai#4069). It takes the same `check` first and keeps the selected slot. For a
+moment there is no program at all, so that a service which somebody starts
+meanwhile has the new one or none. One that had started just before is found, and
+the version before comes back. The agent never uses it: a roll of a pair that is
+down stays refused.
 
 `sudo DIR/hgl-ai-deploy verify` checks all of this, changes no service, and ends
 with `ready to roll` or the reason. It shows the manager, the limit in force and

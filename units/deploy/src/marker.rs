@@ -25,22 +25,34 @@ impl Marker {
         writeln!(file, "{stamp}")?;
         file.sync_all()?;
         std::fs::rename(&new, &self.0)?;
-        self.sync_dir()
+        Ok(self.sync_dir()?)
     }
-    /// The order is over. A later crash of the agent puts nothing back.
-    pub(crate) fn remove(&self) {
-        let removed = match std::fs::remove_file(&self.0) {
-            Err(e) if e.kind() == ErrorKind::NotFound => return,
-            Err(e) => Err(e.into()),
-            Ok(()) => self.sync_dir(),
-        };
-        if let Err(e) = removed {
+    /// The order is over, and a later crash of the agent puts nothing back. Until this
+    /// is done, also on the disk, the report must not say that the order is over.
+    pub(crate) fn remove(&self) -> Result<()> {
+        match std::fs::remove_file(&self.0) {
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+            // Also when it was gone: the attempt before can have failed at the next step.
+            _ => {}
+        }
+        match self.sync_dir() {
+            // Without the directory there is no marker.
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            synced => Ok(synced?),
+        }
+    }
+    /// The agent has no order for itself: what is left is from an older one.
+    pub(crate) fn tidy(&self) {
+        if let Err(e) = self.remove() {
             tracing::warn!(path = %self.0.display(), error = %e, "cannot remove the marker");
         }
     }
-    fn sync_dir(&self) -> Result<()> {
-        let dir = self.0.parent().context("no directory")?;
-        Ok(std::fs::File::open(dir)?.sync_all()?)
+    pub(crate) fn there(&self) -> bool {
+        self.0.symlink_metadata().is_ok()
+    }
+    fn sync_dir(&self) -> std::io::Result<()> {
+        let dir = self.0.parent().ok_or(ErrorKind::NotFound)?;
+        std::fs::File::open(dir)?.sync_all()
     }
 }
 
