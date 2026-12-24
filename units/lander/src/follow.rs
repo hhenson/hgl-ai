@@ -568,6 +568,16 @@ async fn record(
         let later = stepped(ws, (main, shown), &dirs).await?;
         units.retain(|unit| !later.contains_key(&unit.unit));
     }
+    // The base can be below a landing of this lander, as when Forge told late of an older
+    // merge. That landing names its units itself.
+    let mut own = BTreeSet::new();
+    for GateUnit { unit, .. } in &units {
+        let step = &steps[unit];
+        if step != main && own_landing(hub, remotes, repo, unit, step).await? {
+            own.insert(unit.clone());
+        }
+    }
+    units.retain(|unit| !own.contains(&unit.unit));
     steps.retain(|unit, _| units.iter().any(|named| named.unit == *unit));
     let mut body = json!({
         "merge": {"merge_commit": merge, "resulting_main": shown},
@@ -688,6 +698,28 @@ async fn stepped(
     Ok(units)
 }
 
+/// Whether this step of `main` is a landing of this lander that names the unit. Forge need
+/// not have told of it yet. One that is not stated is taken to name it: the saved attempt
+/// states it, or its event was there and is gone.
+async fn own_landing(
+    hub: &dyn Hub,
+    remotes: &Remotes,
+    repo: &str,
+    unit: &str,
+    step: &str,
+) -> Result<bool> {
+    let lands = remotes.made(step).await?;
+    for land in &lands {
+        let id = landed_id(repo, land.pr, step);
+        if stated(hub, &id, step).await? {
+            let landed = hub.fetch(&id).await?.context("lost landing")?;
+            let mut rows = landed.body["units"].as_array().into_iter().flatten();
+            return Ok(rows.any(|row| row["unit"] == unit));
+        }
+    }
+    Ok(!lands.is_empty())
+}
+
 /// The versions that the recorded landing `id` named, where `cursor` lacks them: its
 /// place was not saved, or the cursor began anew.
 async fn named_by(hub: &dyn Hub, remotes: &Remotes, cursor: &Cursor, id: &str) -> Result<Versions> {
@@ -696,7 +728,7 @@ async fn named_by(hub: &dyn Hub, remotes: &Remotes, cursor: &Cursor, id: &str) -
     let marks = [By::Followed.mark(), By::Owner.mark()];
     let units = landed.body["units"].as_array().into_iter().flatten();
     let units: Vec<_> = units.filter_map(|row| row["unit"].as_str()).collect();
-    // This lander's own landing is one step, and names a unit of that step alone.
+    // This lander's own landing is found at its step: see [own_landing].
     if units.is_empty() || !marks.iter().any(|mark| landed.body["mark"] == *mark) {
         return Ok(versions);
     }

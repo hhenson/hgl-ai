@@ -26,7 +26,7 @@ pub(super) async fn merged(fleet: &Fleet, main: &str, head: &str) -> Result<Stri
     Ok(merge)
 }
 
-async fn moved(fleet: &Fleet, main: &str) -> Result<()> {
+pub(super) async fn moved(fleet: &Fleet, main: &str) -> Result<()> {
     let args = ["update-ref", MAIN, main];
     fleet.rig.primary.run_checked(&args, None, None).await?;
     Ok(())

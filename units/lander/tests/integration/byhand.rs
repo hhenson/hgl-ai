@@ -1,7 +1,7 @@
 //! A served repository on which a person merges by hand (hgl-ai#4328): each merge
 //! is recorded once with the mark `owner`, and the lander's own landing is not
 //! recorded again.
-use super::follow::{MANIFEST, merged, recorded, told, unmoved};
+use super::follow::{MANIFEST, merged, moved, recorded, told, unmoved};
 use super::renew::{left_open, renew};
 use super::repository::with_text;
 use super::*;
@@ -76,21 +76,52 @@ async fn the_landers_own_landing_is_not_recorded_again() -> Result<()> {
     Ok(())
 }
 
-/// A merge of this head of pull request 34 by the lander's address, on `main`.
-async fn by_a_lander(fleet: &Fleet, head: &str) -> Result<String> {
-    let (ws, s) = (&fleet.rig.primary, &fleet.rig.staged);
+/// A merge of this head onto `base` by the lander's address, on `main`.
+async fn by_a_lander(fleet: &Fleet, base: &str, head: &str) -> Result<String> {
+    let ws = &fleet.rig.primary;
     let who = CommitIdentity {
         name: "hgl-ai lander".into(),
         email: "lander@hgl-ai.invalid".into(),
     };
     let tree = ws.tree_of(head).await?;
     let merge = ws
-        .commit_tree(&tree, &[&s.main, head], "own", &who, Time::UNIX_EPOCH)
+        .commit_tree(&tree, &[base, head], "own", &who, Time::UNIX_EPOCH)
         .await?;
-    ws.run_checked(&["update-ref", MAIN, &merge], None, None)
-        .await?;
-    told(fleet, "pr-34", 34, head, &merge).await?;
+    moved(fleet, &merge).await?;
     Ok(merge)
+}
+
+/// The mark on the forge of this lander's attempt to land this head of pull request 34.
+async fn attempted(fleet: &Fleet, base: &str, head: &str, by: By) -> Result<()> {
+    let (ws, r) = (&fleet.rig.primary, &fleet.rig);
+    let land = Land {
+        pr: 34,
+        base: base.into(),
+        head: head.into(),
+        visit: visit_of(&r.visit, 34),
+        by,
+        evidence: (by == By::Rules).then(|| Evidence {
+            issues: vec![],
+            facts: "f".repeat(64),
+            hub: vec![Bound {
+                stream: "EVT".into(),
+                subject: "evt.forge.pr".into(),
+                after: 1,
+                created: Time::UNIX_EPOCH,
+            }],
+            settings: "0".repeat(64),
+        }),
+    };
+    let attempt = Attempt::new(&r.receiver, &hgl_ai_kit::hub::new_id(), Some(land));
+    let mark = r.remote.mark(&r.mark, &attempt).await?;
+    let args = ["cat-file", "commit", &mark];
+    let text = r.remote.ws.run_checked(&args, None, None).await?;
+    let args = ["hash-object", "-t", "commit", "-w", "--stdin"];
+    ws.run_checked(&["mktree"], None, Some(b"")).await?;
+    ws.run_checked(&args, None, Some(text.as_bytes())).await?;
+    ws.run_checked(&["update-ref", MARK, &mark], None, None)
+        .await?;
+    Ok(())
 }
 
 /// EVT no longer holds the event of the lander's own landing. The mark that states
@@ -104,35 +135,10 @@ async fn a_landers_merge_without_its_event_is_told_apart_by_the_mark() -> Result
         let inner = with_text(ws, &r.staged.main, "docs/inner", "1\n").await?;
         let outer = with_text(ws, &inner, "docs/outer", "2\n").await?;
         if let Some(by) = marked {
-            let land = Land {
-                pr: 34,
-                base: r.staged.main.clone(),
-                head: outer.clone(),
-                visit: visit_of(&r.visit, 34),
-                by,
-                evidence: (by == By::Rules).then(|| Evidence {
-                    issues: vec![],
-                    facts: "f".repeat(64),
-                    hub: vec![Bound {
-                        stream: "EVT".into(),
-                        subject: "evt.forge.pr".into(),
-                        after: 1,
-                        created: Time::UNIX_EPOCH,
-                    }],
-                    settings: "0".repeat(64),
-                }),
-            };
-            let attempt = Attempt::new(&r.receiver, &hgl_ai_kit::hub::new_id(), Some(land));
-            let mark = r.remote.mark(&r.mark, &attempt).await?;
-            let args = ["cat-file", "commit", &mark];
-            let text = r.remote.ws.run_checked(&args, None, None).await?;
-            let args = ["hash-object", "-t", "commit", "-w", "--stdin"];
-            ws.run_checked(&["mktree"], None, Some(b"")).await?;
-            ws.run_checked(&args, None, Some(text.as_bytes())).await?;
-            ws.run_checked(&["update-ref", MARK, &mark], None, None)
-                .await?;
+            attempted(&fleet, &r.staged.main, &outer, by).await?;
         }
-        let own = by_a_lander(&fleet, &outer).await?;
+        let own = by_a_lander(&fleet, &r.staged.main, &outer).await?;
+        told(&fleet, "pr-34", 34, &outer, &own).await?;
         if marked.is_some() {
             // Its head came with the landing of 34, which only the mark tells of.
             told(&fleet, "pr-36", 36, &inner, &own).await?;
@@ -208,6 +214,78 @@ async fn a_unit_whose_lock_alone_was_refreshed_since_is_named() -> Result<()> {
     assert_eq!(body["units"][0]["unit"], "demo");
     assert_eq!(body["merge"]["resulting_main"], last);
     running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#4683: this lander's landing puts a unit back as an older merge had it. Forge tells
+/// late of that older one, so the next fast-forward by hand is compared with it, and its
+/// steps are over the lander's own. Forge tells of the own one before that, or last.
+#[tokio::test]
+async fn a_unit_that_the_landers_own_landing_named_is_not_named_again() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let rules =
+        include_str!("../../../../contracts/lander/evt.lander.landed.v1.examples/ok/by-rules.json");
+    let forced = include_str!(
+        "../../../../contracts/lander/evt.lander.landed.v1.examples/ok/by-override.json"
+    );
+    for (by, example, own_last) in [
+        (By::Rules, rules, false),
+        (By::Rules, rules, true),
+        (By::Override, forced, false),
+        (By::Override, forced, true),
+    ] {
+        let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+        let (ws, base) = (&fleet.rig.primary, fleet.rig.staged.main.clone());
+        let old_head = with_text(ws, &base, "units/demo/unit.toml", MANIFEST).await?;
+        let old_head = with_text(ws, &old_head, "units/demo/c", "1\n").await?;
+        let old = merged(&fleet, &base, &old_head).await?;
+        let head = with_text(ws, &old, "units/demo/c", "2\n").await?;
+        let changed = merged(&fleet, &old, &head).await?;
+        let back = with_text(ws, &changed, "units/demo/c", "1\n").await?;
+        attempted(&fleet, &changed, &back, by).await?;
+        let own = by_a_lander(&fleet, &changed, &back).await?;
+        let next = with_text(ws, &own, "docs/c", "3\n").await?;
+        moved(&fleet, &next).await?;
+
+        let example: Value = serde_json::from_str(example)?;
+        let mut body = example["body"].clone();
+        body["merge"] =
+            json!({"merge_commit": own, "resulting_main": own, "previous_main": changed});
+        body["units"] = json!([{"unit": "demo", "platforms": ["linux-x86_64"]}]);
+        let digest = format!("{:x}", Sha256::digest(format!("demo\0{}\0{own}", 34)));
+        let landing = Draft::new(LANDED, body)
+            .id(format!("merged-{}", &digest[..24]))
+            .about(About {
+                repo: Some("demo".into()),
+                pr: Some(34),
+                head: Some(back.clone()),
+                ..Default::default()
+            });
+        fleet.hub("lander").publish(landing).await?;
+
+        told(&fleet, "pr-41", 41, &head, &changed).await?;
+        if !own_last {
+            told(&fleet, "pr-34", 34, &back, &own).await?;
+        }
+        told(&fleet, "pr-40", 40, &old_head, &old).await?;
+        told(&fleet, "pr-42", 42, &next, &next).await?;
+        if own_last {
+            told(&fleet, "pr-34", 34, &back, &own).await?;
+        }
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        until(&lander, &hub, |hub| passed(hub, &next) && passed(hub, &own)).await;
+        assert_eq!(recorded(&hub), [34, 41, 40, 42]);
+        // The first is the lander's own.
+        for event in &stated(&hub, LANDED)[1..] {
+            let about = &event.env.about;
+            assert_eq!(
+                event.body["units"],
+                json!([]),
+                "{by:?} {own_last} {about:?}"
+            );
+        }
+        running.stop().await?;
+    }
     Ok(())
 }
 

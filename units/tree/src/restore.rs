@@ -7,7 +7,7 @@ use crate::{check_branch, check_head};
 use crate::{Result, TaskFile, TreeError, Trees};
 
 // Bound Git's argument list even for repositories with many published branches.
-const TIPS_PER_COMMAND: usize = 1024;
+pub(crate) const TIPS_PER_COMMAND: usize = 1024;
 
 fn blocked(why: &str) -> TreeError {
     TreeError::BranchBlocked(format!("detached checkout: {why}"))
@@ -22,11 +22,30 @@ impl Trees {
         repo: &str,
         branch: &str,
     ) -> Result<(String, Vec<String>)> {
-        let url = self.remote.clone_url_for(repo);
+        self.advertised(src, &self.remote.clone_url_for(repo), Some(branch))
+    }
+
+    /// [`Trees::pushed_heads`] of the repository at `url`, an address or a remote's name.
+    /// Without a `branch`, its tags too.
+    pub(crate) fn advertised(
+        &self,
+        src: &Path,
+        url: &str,
+        branch: Option<&str>,
+    ) -> Result<(String, Vec<String>)> {
         let listed = self
             .git
-            .run_bytes_env(src, ["ls-remote", "--heads", "--", &url], &[])
+            .run_bytes_env(
+                src,
+                ["ls-remote", "--heads"]
+                    .into_iter()
+                    .chain(branch.is_none().then_some("--tags"))
+                    .chain(["--", url]),
+                &[],
+            )
             .map_err(|_| blocked("could not list branches on origin"))?;
+        let tags = branch.is_none();
+        let branch = branch.unwrap_or_default();
         let wanted = format!("refs/heads/{branch}");
         let mut target = None;
         let mut tips = Vec::new();
@@ -42,8 +61,14 @@ impl Trees {
                 .ok_or_else(|| blocked("unreadable origin branch listing"))?;
             let name = fields
                 .next()
-                .filter(|name| name.starts_with(b"refs/heads/"))
+                .filter(|name| {
+                    name.starts_with(b"refs/heads/") || tags && name.starts_with(b"refs/tags/")
+                })
                 .ok_or_else(|| blocked("unreadable origin branch listing"))?;
+            if name.ends_with(b"^{}") {
+                // What the annotated tag of the line before names.
+                continue;
+            }
             if name == wanted.as_bytes() {
                 target = Some(oid.to_string());
             }
@@ -64,9 +89,10 @@ impl Trees {
             "--no-tags",
             "--no-prune",
             "--no-write-fetch-head",
+            "--no-recurse-submodules",
             "--refmap=",
             "--",
-            &url,
+            url,
         ];
         for batch in tips.chunks(TIPS_PER_COMMAND) {
             self.git
