@@ -126,19 +126,23 @@ pub fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
 pub fn digest(input: &[u8]) -> u64 {
     u64::from_be_bytes(Sha256::digest(input)[..8].try_into().unwrap()) >> 1
 }
-/// The task a run is for, by the issue it names. A pull request's number is no
-/// issue. An artifact, release or nightly run and a rehearsal are for no task,
-/// whatever their build says about its origin.
-pub fn task(r: &Value) -> Option<Value> {
-    let shared = match r["kind"].as_str() {
+/// Whether a run is shared work: an artifact, release or nightly run and a
+/// rehearsal are for no task, whatever their build says about its origin. A
+/// custom request for the same artifact is its asker's own.
+pub fn shared(r: &Value) -> bool {
+    match r["kind"].as_str() {
         Some("custom") => false,
         Some("rehearsal") => true,
         _ => matches!(
             r["purpose"].as_str(),
             Some("artifact" | "release" | "nightly")
         ),
-    };
-    let issue = r["about"]["issue"].as_u64().filter(|_| !shared)?;
+    }
+}
+/// The task a run is for, by the issue it names. A pull request's number is no
+/// issue. Shared work is for no task ([`shared`]).
+pub fn task(r: &Value) -> Option<Value> {
+    let issue = r["about"]["issue"].as_u64().filter(|_| !shared(r))?;
     Some(json!({"repo":r["repo"],"issue":issue}))
 }
 
@@ -912,7 +916,11 @@ fn only_an_issue_on_task_work_names_a_task() {
         assert_eq!(of("release", purpose, both.clone()), None);
         // A role can ask for its own tests of such a build.
         assert_eq!(of("custom", purpose, both.clone()), bound);
+        // The envelopes of a run follow the same rule (hgl-ai#3215).
+        assert!(shared(&json!({"kind":"release","purpose":purpose})));
+        assert!(!shared(&json!({"kind":"custom","purpose":purpose})));
     }
+    assert!(!shared(&json!({"kind":"release","purpose":"gate"})));
     assert_eq!(of("rehearsal", "custom", both), None);
 }
 
