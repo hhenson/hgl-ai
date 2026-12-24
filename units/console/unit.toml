@@ -7,7 +7,7 @@ consumes = [
   "doc.state.host.v1", "doc.rules.v2",
   "doc.deploy.host.v1", "doc.builder.build.v2", "doc.tester.run.v1", "doc.tester.run.v2",
   "doc.usage.account.v1", "alive.v1", "doc.bridge.load.v1", "doc.owner.thread.v1",
-  "req.owner.answer.v1", "req.owner.answer.v2",
+  "req.owner.answer.v2",
   "req.owner.find.v1", "find-result.v1",
   "doc.coordinator.accounts.v1",
 ]
