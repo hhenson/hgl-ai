@@ -279,6 +279,102 @@ impl Bridge {
 mod tests {
     use super::*;
 
+    thread_local! {
+        static LOG: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Writes to its thread's [`LOG`]: a test here runs on one thread.
+    struct ThreadLog;
+
+    impl std::io::Write for ThreadLog {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            LOG.with(|log| log.borrow_mut().extend_from_slice(bytes));
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retune_error_shows_no_text_of_the_host_file() {
+        use kit::testing::player::{PLAYED_HOST, Player};
+        const MARKER: &str = "marker-0b1e";
+        // For the whole process: a scoped one can miss the lines of a call that
+        // another test's thread made first. No other test here sets one.
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(|| ThreadLog)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let write = |tuning: &str, rest: &str| {
+            let text = format!(
+                "[bridge]\nhost='{PLAYED_HOST}'\nroles='roles'\ndata_dir='d'\n\
+                 [bridge.tuning]\n{tuning}\n{rest}\n"
+            );
+            std::fs::write(&file, text).unwrap();
+        };
+        write("quiet_beats=3", "");
+        let opts = Options::load_from(&file).unwrap();
+        let p = Player::new(&["../../contracts".into()]).unwrap();
+        let bus = Bus {
+            hub: p.connect(&p.identity("bridge")),
+            contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        let mut bridge = Bridge {
+            shown: Default::default(),
+            waiting: Default::default(),
+            accounts: Default::default(),
+            drain: service::Drain::load(&bus, PLAYED_HOST).await.unwrap(),
+            opts,
+            boot: utc_stamp(bus.hub.clock().now()),
+            seats: BTreeMap::new(),
+            state: Default::default(),
+            bound: BTreeMap::new(),
+            astray: Default::default(),
+            binds: Vec::new(),
+            chores: Default::default(),
+            turns: Turns::new(),
+            bus,
+        };
+        bridge.retune();
+        let line = bridge.shown.check().line();
+        assert!(line.starts_with("ok"), "{line}");
+
+        for (tuning, rest) in [
+            // Not TOML, in the bridge's own table and in another unit's.
+            (format!("quiet_beats={MARKER}"), String::new()),
+            (format!("quiet_beats='{MARKER}"), String::new()),
+            (
+                "quiet_beats=5".into(),
+                format!("[other]\ntoken='{MARKER}' {MARKER}"),
+            ),
+            // TOML, with a value that the bridge does not take.
+            (format!("quiet_beats='{MARKER}'"), String::new()),
+        ] {
+            write(&tuning, &rest);
+            LOG.with(|log| log.borrow_mut().clear());
+            bridge.retune();
+            let log = LOG.with(|log| String::from_utf8(log.borrow().clone()).unwrap());
+            assert!(log.contains("the settings stay as they were"), "{log}");
+            assert!(!log.contains(MARKER), "{log}");
+            let check = bridge.shown.check();
+            let line = check.line();
+            assert!(line.starts_with("warn"), "{line}");
+            assert!(line.contains("quiet_beats 3,"), "{line}");
+            assert!(!format!("{check:?}").contains(MARKER), "{line}");
+            assert_eq!(bridge.state.tuning.quiet_beats, 3);
+        }
+    }
+
     #[test]
     fn the_health_check_shows_the_figures_in_force() {
         let shown = Shown::default();
