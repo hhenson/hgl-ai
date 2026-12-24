@@ -1,0 +1,23 @@
+{
+  "env": {
+    "id": "01JFX456400000000000000004",
+    "kind": "evt.release.stopped",
+    "v": 1,
+    "time": "20261224T103001Z",
+    "sender": "release",
+    "about": {
+      "repo": "hgraph"
+    }
+  },
+  "body": {
+    "what": "run",
+    "cause": "not_run",
+    "of": "20261224-052532-91c020",
+    "reason": "The proof on macos-arm64 was not run.",
+    "command": "hgl-ai test again 20261224-052532-91c020",
+    "at": "20261224T103000Z",
+    "run": "tick-release-prepare-1766500000000000000-g3-12",
+    "step": "proof",
+    "version": "0.9.42"
+  }
+}
