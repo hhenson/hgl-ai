@@ -286,6 +286,7 @@ async fn a_later_attempt_cannot_move_a_copy_of_the_primary() -> Result<()> {
     let before = h.doc_get(KEY).await?.unwrap();
     let record = journal.record().unwrap().clone();
     let on_a = copy_refs(&a.remote).await?;
+    let asked = peers.adaptor.asked();
     for remote in [&stale, &redirected] {
         let staged = remote
             .stage(34, &a.staged.main, &a.staged.head, Time::UNIX_EPOCH)
@@ -301,6 +302,8 @@ async fn a_later_attempt_cannot_move_a_copy_of_the_primary() -> Result<()> {
             );
             assert_eq!(h.doc_get(KEY).await?.unwrap(), before);
             assert_eq!(journal.record(), Some(&record));
+            // Nor is the forge asked to read the risk for a copy.
+            assert_eq!(peers.adaptor.asked(), asked);
             assert_eq!(copy_refs(&stale).await?, shown);
             assert_eq!(copy_refs(&a.remote).await?, on_a);
         }

@@ -1645,15 +1645,23 @@ impl Lander {
             if !journal.queue().asks().contains(ask) {
                 return Ok(Next::Again);
             }
-            match journal.proving(&staged).await {
-                Ok(proving) => proving,
-                Err(e) => {
+            match journal.proving(remotes, &gate, &staged).await {
+                Err(e) if lease_lost(&e) => {
                     self.let_go(&ask.repo, &mut slot).await;
                     return Err(e);
                 }
+                proving => proving,
             }
         };
-        let proof = match proving.wait(&gate).await {
+        let proof = match proving {
+            Ok(proving) => proving.wait(&gate).await,
+            Err(e) => {
+                // The next round looks first whether the last attempt lets one start.
+                lane.mark = None;
+                Err(e)
+            }
+        };
+        let proof = match proof {
             Ok(proof) => proof,
             Err(e) => {
                 if !self.still(r, s, ask).await? {

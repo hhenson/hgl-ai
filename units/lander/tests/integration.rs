@@ -528,7 +528,11 @@ impl Attempts for Journal {
         current: impl AsyncFn() -> Result<u64>,
     ) -> Result<()> {
         let read = gate.events.iter().map(|m| m.place.seq).max().unwrap();
-        let proof = self.proving(&staged).await?.wait(gate).await?;
+        let proof = self
+            .proving(remote, gate, &staged)
+            .await?
+            .wait(gate)
+            .await?;
         self.dispatch(remote, staged, mark, gate, &proof, current, || read)
             .await
     }

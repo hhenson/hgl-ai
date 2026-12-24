@@ -987,8 +987,26 @@ impl Journal {
         self.save(kept).await
     }
 
-    /// The ask of this head, for the proof that [Self::dispatch] needs.
-    pub async fn proving(&mut self, staged: &Staged) -> Result<Proving> {
+    /// The identity of the forge, where an attempt can be made on it. Before any
+    /// write: the receiver that answered for the change takes it.
+    async fn primary(&self, remote: &Remotes, gate: &Gate<'_>) -> Result<String> {
+        let primary = remote.identity().await?;
+        if let Ok(asked) = gate.asked {
+            ensure!(asked.receiver == primary, OTHER_PRIMARY);
+        }
+        self.follows(remote, &primary).await?;
+        Ok(primary)
+    }
+
+    /// The ask of this head, for the proof that [Self::dispatch] needs. A copy of the
+    /// forge gets no read of the risk either.
+    pub async fn proving(
+        &mut self,
+        remote: &Remotes,
+        gate: &Gate<'_>,
+        staged: &Staged,
+    ) -> Result<Proving> {
+        self.primary(remote, gate).await?;
         ensure!(self.overriding().is_none(), UNSETTLED);
         self.refresh().await?;
         let ask = self.to_dispatch(staged)?;
@@ -1026,12 +1044,8 @@ impl Journal {
         read: impl Fn() -> u64,
     ) -> Result<()> {
         self.sent = Sent::No;
-        // Before any write. The receiver that answered for the change takes it.
-        let primary = remote.identity().await?;
-        if let Ok(asked) = gate.asked {
-            ensure!(asked.receiver == primary, OTHER_PRIMARY);
-        }
-        self.follows(remote, &primary).await?;
+        // Again: the forge was waited for since [Self::proving].
+        let primary = self.primary(remote, gate).await?;
         ensure!(self.overriding().is_none(), UNSETTLED);
         self.refresh().await?;
         let mut kept = self.kept.clone();
