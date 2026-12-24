@@ -18,7 +18,7 @@ use std::{
     fs::{File, Permissions},
     io::Write,
     os::unix::fs::PermissionsExt as _,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 pub struct Bare {
@@ -77,37 +77,7 @@ impl Bare {
         out: &mut dyn Write,
         control: &mut Control<'_>,
     ) -> (Value, Run) {
-        // The handler of every turn has a checkout. This one's is the empty directory, and
-        // no operation that would use it as one is open to the seat.
-        let trees = Trees::new(self.cwd.clone(), Git::default());
-        let handler = TurnHandler {
-            job: j,
-            trees: &trees,
-            dir: &self.cwd,
-            scope: None,
-            kept: &WorkRecord::default(),
-            out: Default::default(),
-        };
-        let mut result = json!({"outcome":"clean","messages":[]});
-        let mut run = Run::default();
-        let launched = launch::launch(
-            env, &handler, &self.cwd, prompt, idle, out, control, &mut run,
-        );
-        if let Err(e) = launched.await {
-            run.failed(e);
-        }
-        if let Some(why) = &run.error {
-            fail(j, &mut result, why, run.ending.take());
-        } else if run.quota {
-            result["outcome"] = json!("quota");
-            result["why"] = json!("allowance spent");
-        }
-        if let Some(proof) = run.proof.take() {
-            result["run"] = proof;
-        }
-        if run.launched {
-            result["messages"] = json!([record::usage(j, &run)]);
-        }
+        let (result, run, _) = run_apart(env, j, &self.cwd, prompt, idle, out, control).await;
         (result, run)
     }
 
@@ -116,4 +86,49 @@ impl Bare {
         result["record"] = self.draft.finish(j, &result, "", &self.cwd, ran);
         result
     }
+}
+
+/// The run of a turn that has no checkout, in the private directory `cwd`: the turn's
+/// result without its record, the run, and what the run gave to send.
+pub async fn run_apart(
+    env: &Env,
+    j: &Job,
+    cwd: &Path,
+    prompt: String,
+    idle: Idle,
+    out: &mut dyn Write,
+    control: &mut Control<'_>,
+) -> (Value, Run, Vec<Value>) {
+    let mut result = json!({"outcome":"clean","messages":[]});
+    // The handler of every turn has a checkout. This one's is the private directory, and no
+    // operation that would use it as one is open to these roles.
+    let trees = Trees::new(cwd.to_owned(), Git::default());
+    let kept = WorkRecord::default();
+    let handler = TurnHandler {
+        job: j,
+        trees: &trees,
+        dir: cwd,
+        scope: None,
+        kept: &kept,
+        out: Default::default(),
+    };
+    let mut run = Run::default();
+    let launched = launch::launch(env, &handler, cwd, prompt, idle, out, control, &mut run);
+    if let Err(e) = launched.await {
+        run.failed(e);
+    }
+    if let Some(why) = &run.error {
+        fail(j, &mut result, why, run.ending.take());
+    } else if run.quota {
+        result["outcome"] = json!("quota");
+        result["why"] = json!("allowance spent");
+    }
+    if let Some(proof) = run.proof.take() {
+        result["run"] = proof;
+    }
+    if run.launched {
+        result["messages"] = json!([record::usage(j, &run)]);
+    }
+    let sent = handler.out.into_inner().messages;
+    (result, run, sent)
 }

@@ -588,7 +588,7 @@ mod tests {
                 let v = closing(role, kind);
                 assert!(!crate::close::is_closing(&v), "{role} {kind}");
                 let j = Job::parse(&v).unwrap();
-                assert!(j.closes() && j.bare() && !j.escalated() && !j.writes());
+                assert!(j.closes() && j.apart() && !j.escalated() && !j.writes());
             }
         }
         let v = closing("architect", "landed");
