@@ -309,6 +309,7 @@ impl Feed {
                 "beat_seconds": s.tuning.beat_seconds,
                 "draw_ms": s.tuning.draw_ms,
                 "glide_ms": s.tuning.glide_ms,
+                "weekday_days": s.tuning.weekday_days,
             });
         }
         let old = now - chrono::Duration::hours(state.shown.tuning.landed_hours.into());

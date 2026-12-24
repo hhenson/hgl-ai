@@ -236,6 +236,18 @@ test("a build says what runs, how far it is and what the change does not need", 
   assert.ok(!JSON.stringify(rows).includes("75"));
 });
 
+test("a test run's count is of the steps that it runs", () => {
+  const night = { name: "night", status: "skipped", trigger_skip: "trigger-mismatch" };
+  const done = (steps, total_steps = 2) => model.runs({ "doc.tester.run.r-1": build("r-1", { total_steps, steps }) }, STATUS)[0].done;
+  assert.equal(done([{ name: "unit", status: "running" }, night]), "0 of 1 steps done");
+  assert.equal(done([{ name: "unit", status: "pass" }, night]), "1 of 1 steps done");
+  // One that could not run counts.
+  assert.equal(done([{ name: "unit", status: "fail" }, { name: "web", status: "skipped", reason: "a step before it failed" }, night], 3), "2 of 2 steps done");
+  // Before the first row it is not known what is left out.
+  assert.equal(done([]), "");
+  assert.equal(done([night], 1), "");
+});
+
 test("a service is shown as it was last stated, those that need a look first", () => {
   const unit = (more) => ({ state: "idle", installed: "a".repeat(40), reason: null, ...more });
   const daemon = (ready) => ({ status: { daemon: { running_version: "b".repeat(40), pid: 1, started_at: at, ready } } });
@@ -306,12 +318,16 @@ test("a time of today is the time alone, 24 hours, in the reader's zone", () => 
   process.env.TZ = "Asia/Dubai";
   try {
     const now = model.time("20261223T140000Z"); // 18:00 there
-    const at = (stamp) => model.clock(model.time(stamp), now, "en-US");
+    const at = (stamp, days = 6) => model.clock(model.time(stamp), now, days, "en-US");
     assert.equal(at("20261223T133000Z"), "17:30");
     // Midnight is the zone's own, and it is 00, not 24.
     assert.equal(at("20261222T201500Z"), "00:15");
     assert.equal(at("20261222T195900Z"), "Tue 23:59");
     assert.equal(at("20261223T201500Z"), "Thu 00:15");
+    // How far the weekday goes is a setting.
+    assert.equal(at("20261218T081500Z"), "Fri 12:15");
+    assert.equal(at("20261218T081500Z", 5), "Dec 18, 2026, 12:15");
+    assert.equal(at("20261222T195900Z", 0), "Dec 22, 2026, 23:59");
     assert.equal(at("20261212T081500Z"), "Dec 12, 2026, 12:15");
     assert.equal(at(null), "");
   } finally {
@@ -447,6 +463,8 @@ test("an account in short has its even pace, its workers and whether it is spent
     ["e", "Week", null, 0, false, null, null],
   ]);
   assert.deepEqual(rows[1].others.map((w) => w.name), ["5 hours", "Week, opus"]);
+  // A second later the mark is where it was.
+  assert.deepEqual(model.allowances(all, NOW + 1000), rows);
 });
 
 test("a machine has its last figures, and none once it is silent", () => {
