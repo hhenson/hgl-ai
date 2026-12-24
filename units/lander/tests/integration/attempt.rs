@@ -74,7 +74,7 @@ async fn an_attempt_states_every_place_that_the_judgement_read() -> Result<()> {
     let settings = std::fs::read(fleet.dir.path().join("landing.toml"))?;
     assert_eq!(evidence["settings"], digest(&settings));
 
-    let bound = mark.land.unwrap().evidence.hub;
+    let bound = mark.land.unwrap().evidence.unwrap().hub;
     let mut names = Vec::new();
     for b in &bound {
         // Each is what the hub says of it, and nothing came after it.
