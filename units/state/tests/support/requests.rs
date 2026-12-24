@@ -1012,3 +1012,159 @@ async fn newer_verdict_settles_the_stop_while_its_predecessor_is_missing() {
     ];
     check_release_prefix(&older, Some(&b)).await;
 }
+
+/// Verdict A, B that replaces it and was not run, and C that retries B.
+fn retried_release(pass: &Value, settled: bool) -> [Value; 3] {
+    let a = example("evt.tester.verdict.v1", "ready-worker");
+    let mut b = test_retry(pass);
+    b["body"]["id"] = json!("20261220-110000-cd0007");
+    b["body"]["replaces"] = a["body"]["id"].clone();
+    let mut c = if settled { a.clone() } else { test_retry(pass) };
+    c["body"]["id"] = json!("20261220-110100-cd0008");
+    c["body"]["replaces"] = a["body"]["id"].clone();
+    c["body"]["retry_of"] = b["body"]["id"].clone();
+    // The link alone orders the two: by this stamp C would be the older.
+    c["body"]["started_at"] = json!("20261220T100000Z");
+    if !settled {
+        c["body"]["reason"] = json!("the retry stopped");
+    }
+    [a, b, c]
+}
+
+const ORDERS: [[usize; 3]; 6] = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+];
+
+#[tokio::test]
+async fn a_retry_takes_the_place_of_the_attempt_it_names_in_every_order() {
+    let pass = built("ready-worker");
+    let key = "seat.worker.impl.demo.7";
+    for settled in [true, false] {
+        let events = retried_release(&pass, settled);
+        let last = &events[2]["body"];
+        for order in ORDERS {
+            let (_, c) = context();
+            let p = Projector::default();
+            apply(&p, &c, seat(&pass), 1).await;
+            apply(&p, &c, pass.clone(), 2).await;
+            let mut retried = false;
+            for (seq, i) in (3..).zip(order) {
+                apply(&p, &c, events[i].clone(), seq).await;
+                retried |= i == 2;
+                if !retried {
+                    continue;
+                }
+                let waits = get(&c, key).await["waits"].clone();
+                let state = get(&c, "task.demo.7").await["state"].clone();
+                if settled {
+                    assert!(waits.is_null(), "{order:?} at {i}");
+                    assert_eq!(state["name"], "QUEUED", "{order:?} at {i}");
+                } else {
+                    assert_eq!(waits["run_id"], last["id"], "{order:?} at {i}");
+                    assert_eq!(state["detail"], last["reason"], "{order:?} at {i}");
+                }
+            }
+            let before = picture(&c).await;
+            let again = events[order[2]].clone();
+            apply(&Projector::default(), &c, again, 5).await;
+            assert_eq!(picture(&c).await, before, "{order:?}");
+
+            // A retry of the retry, whose verdict ends the wait for good.
+            let mut next = events[0].clone();
+            next["body"]["id"] = json!("20261220-110200-cd0009");
+            next["body"]["replaces"] = last["replaces"].clone();
+            next["body"]["retry_of"] = last["id"].clone();
+            apply(&p, &c, next.clone(), 6).await;
+            for old in [&events[1], &events[2]] {
+                assert!(get(&c, key).await.get("waits").is_none(), "{order:?}");
+                apply(&p, &c, old.clone(), 7 + (old == &events[2]) as u64).await;
+            }
+            assert!(get(&c, key).await.get("waits").is_none(), "{order:?}");
+            // It is the verdict in force: fresh work replaces it.
+            let mut fresh = test_retry(&pass);
+            fresh["body"]["id"] = json!("20261220-110300-cd0010");
+            fresh["body"]["replaces"] = next["body"]["id"].clone();
+            apply(&p, &c, fresh.clone(), 9).await;
+            assert_eq!(get(&c, key).await["waits"]["run_id"], fresh["body"]["id"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_result_with_the_same_replaces_and_no_retry_of_is_the_fresh_one_again() {
+    let pass = built("ready-worker");
+    let [a, b, mut c] = retried_release(&pass, false);
+    c["body"].as_object_mut().unwrap().remove("retry_of");
+    let (_, ctx) = context();
+    let p = Projector::default();
+    for (seq, v) in (1..).zip([seat(&pass), pass, a, b.clone(), c]) {
+        apply(&p, &ctx, v, seq).await;
+    }
+    let waits = &get(&ctx, "seat.worker.impl.demo.7").await["waits"];
+    assert_eq!(waits["run_id"], b["body"]["id"]);
+}
+
+#[tokio::test]
+async fn a_retry_of_a_custom_test_stays_when_the_first_stop_comes_late() {
+    let pass = built("ready-worker");
+    let [_, mut b, mut c] = retried_release(&pass, false);
+    for v in [&mut b, &mut c] {
+        v["body"]["kind"] = json!("custom");
+        v["body"].as_object_mut().unwrap().remove("replaces");
+    }
+    for order in [[&b, &c], [&c, &b]] {
+        let (_, ctx) = context();
+        let p = Projector::default();
+        apply(&p, &ctx, seat(&pass), 1).await;
+        for (seq, v) in (2..).zip(order) {
+            apply(&p, &ctx, v.clone(), seq).await;
+        }
+        let waits = &get(&ctx, "seat.worker.impl.demo.7").await["waits"];
+        assert_eq!(waits["run_id"], c["body"]["id"]);
+        let task = get(&ctx, "task.demo.7").await;
+        assert_eq!(task["state"]["detail"], c["body"]["reason"]);
+    }
+}
+
+#[tokio::test]
+async fn a_late_stop_cannot_reopen_the_gate_that_its_retry_settled() {
+    let head = "b".repeat(40);
+    let push = forge_pr_at("synchronized", &head);
+    let first = "20261218-172000-9c04ed";
+    let mut passed = example("evt.tester.verdict.v1", "retry");
+    let mut stopped = example("evt.tester.not_run.v1", "retry");
+    let b = stopped["body"].as_object_mut().unwrap();
+    b.remove("notify_parts");
+    b.remove("retry_of");
+    for field in ["build", "kind", "purpose", "base_sha"] {
+        stopped["body"][field] = passed["body"][field].clone();
+    }
+    stopped["body"]["id"] = passed["body"]["retry_of"].clone();
+    for v in [&mut stopped, &mut passed] {
+        v["env"]["about"] = push["env"]["about"].clone();
+        v["body"]["repo"] = json!("demo");
+        v["body"]["head"] = json!(head);
+        v["body"]["replaces"] = json!(first);
+    }
+    for order in [[&stopped, &passed], [&passed, &stopped]] {
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, ready_for(17, &"a".repeat(40)), 1).await;
+        apply(&p, &c, push.clone(), 2).await;
+        for (seq, v) in (3..).zip(order) {
+            apply(&p, &c, v.clone(), seq).await;
+            let waits = get(&c, "pr.demo.18").await.get("waits").is_some();
+            assert_eq!(waits, seq == 3 && v == &stopped);
+        }
+        assert_eq!(get(&c, "pr.demo.18").await["gate_replaced"], json!([first]));
+        assert_eq!(get(&c, "task.demo.17").await["state"]["name"], "QUEUED");
+        let before = picture(&c).await;
+        apply(&Projector::default(), &c, order[1].clone(), 4).await;
+        assert_eq!(picture(&c).await, before);
+    }
+}

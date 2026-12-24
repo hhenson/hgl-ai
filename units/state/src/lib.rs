@@ -1532,7 +1532,7 @@ impl Unit for Projector {
         Some(self.way(ctx, req, ov).await)
     }
     async fn way(&self, ctx: &Ctx, req: &Message, ov: &Override) -> WayOutcome {
-        if !schema::accepts("override.state.v1", &req.body) {
+        if !schema::accepts(&format!("override.state.v{}", req.env.v), &req.body) {
             return WayOutcome::Refused("invalid rebuild".into());
         }
         match self.rebuild(ctx.hub.as_ref(), req, ov).await {
@@ -1556,6 +1556,7 @@ pub async fn start_with(
     let (gated, gate) = reading::gate(hub.clone());
     let running = Service::new("state", env!("CARGO_PKG_VERSION"), gated)
         .consume(&schema::events())
+        .override_versions(&[1, 2])
         .ways(command::WAYS)
         .start(projector.clone())
         .await?;

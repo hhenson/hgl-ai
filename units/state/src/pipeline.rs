@@ -30,6 +30,9 @@ pub struct Table {
     #[serde(with = "saved::pairs")]
     lifecycle: BTreeMap<(String, u64), Lifecycle>,
     orphans: BTreeSet<(String, u64)>,
+    // The test runs that a retry took the place of. They are no replaced
+    // work, so `gate_replaced` does not list them.
+    retried: BTreeSet<String>,
     unresolved_heads: BTreeSet<((String, u64), String)>,
 }
 // One PR head can have a pending Ready from each task that owned the PR
@@ -255,6 +258,9 @@ impl Table {
             .map(Vec::as_slice)
             .unwrap_or_default()
     }
+    pub(super) fn retried(&self, result: &ResultWork) -> bool {
+        self.retried.contains(&result.id)
+    }
     pub fn needs_discovery(&self, e: &Event) -> bool {
         let Some(key) = e.pr() else { return false };
         e.task().is_some()
@@ -472,6 +478,12 @@ impl Table {
                 }
             }
         }
+        if e.unit == "tester"
+            && is_result(e.kind)
+            && let Some(id) = e.b["retry_of"].as_str()
+        {
+            self.retried.insert(id.into());
+        }
         if self.heads.obsolete(e, repo) {
             // Keep the replacement list visible even on first sight of
             // the PR. A replaced result cannot establish a task link or
@@ -665,7 +677,7 @@ impl Table {
             | "evt.tester.not_run"
             | "evt.builder.built"
             | "evt.tester.verdict"
-                if head.is_some() =>
+                if head.is_some() && !self.retried.contains(&ResultWork::read(e).id) =>
             {
                 row.result(e)
             }

@@ -99,10 +99,11 @@ fn retry_wait(e: &Event) -> Value {
     wait
 }
 
-// Fresh names the verdict it replaces. Again omits that link, and any
-// result may be published before its predecessors. Preserve every verdict
-// until explicit replacement evidence accounts for it, even if another
-// unlinked verdict arrived later.
+// Fresh names the verdict it replaces. Again names the attempt that it
+// retries, and carries that attempt's `replaces` on. An older tester gives
+// neither on again. Any result may be published before its predecessors.
+// Preserve every verdict until explicit replacement evidence accounts for
+// it, even if another unlinked verdict arrived later.
 #[derive(Default, Serialize, Deserialize)]
 struct Release {
     verdicts: BTreeMap<String, RunStart>,
@@ -141,8 +142,8 @@ impl Stopped {
         if let Some(later) = self.start.later_than(&old.start) {
             return later;
         }
-        // Again omits retry_of. At equal precision keep its unlinked
-        // stop over a late fresh stop that only names the old verdict.
+        // At equal precision keep the stop of again, linked or not, over a
+        // late fresh stop that only names the old verdict.
         !self.fresh || old.fresh
     }
 }
@@ -154,27 +155,39 @@ enum Change {
 }
 
 impl Release {
-    fn record(&mut self, e: &Event) -> Change {
+    // `retried` has each attempt that a retry names, this result's too.
+    fn record(&mut self, e: &Event, retried: &BTreeSet<String>) -> Change {
         let parent = e.b["replaces"].as_str();
+        let retry_of = e.b["retry_of"].as_str();
+        // Without `retry_of` it is the fresh result again. A retry has the
+        // same `replaces` and is an attempt of its own.
         if let Some(id) = parent
             && !self.replaced.insert(id.into())
+            && retry_of.is_none()
         {
             return Change::Keep;
         }
+        if let Some(stop) = &self.retry
+            && retry_of.is_some_and(|id| stop.wait["run_id"] == id)
+        {
+            self.retry = None;
+        }
+        let work = pipeline::ResultWork::read(e).id;
         let start = RunStart {
             tester: text(&e.b["host"]).into(),
             stamp: text(&e.b["started_at"]).into(),
             place: self.starts.get(text(&e.b["id"])).copied(),
         };
-        if e.kind == "evt.tester.verdict" {
-            self.verdicts
-                .entry(pipeline::ResultWork::read(e).id)
-                .or_insert(start);
+        if retried.contains(&work) {
+            // Its retry came first and stands in its place. What this one
+            // replaced still counts.
+        } else if e.kind == "evt.tester.verdict" {
+            self.verdicts.entry(work).or_insert(start);
         } else {
             let stop = Stopped {
                 wait: retry_wait(e),
                 start,
-                fresh: parent.is_some(),
+                fresh: parent.is_some() && retry_of.is_none(),
             };
             if self.retry.as_ref().is_none_or(|old| stop.supersedes(old)) {
                 self.retry = Some(stop);
@@ -184,7 +197,7 @@ impl Release {
         let mut active = self
             .verdicts
             .iter()
-            .filter(|(id, _)| !self.replaced.contains(*id))
+            .filter(|(id, _)| !self.replaced.contains(*id) && !retried.contains(*id))
             .map(|(_, start)| start)
             .peekable();
         if active.peek().is_none() {
@@ -216,6 +229,8 @@ impl Release {
 struct Attempts {
     build: Option<Build>,
     replaced: BTreeSet<String>,
+    // The test runs that a retry took the place of, by its `retry_of`.
+    retried: BTreeSet<String>,
     release: Release,
 }
 
@@ -250,6 +265,11 @@ impl Attempts {
 
     fn record(&mut self, e: &Event) {
         let b = e.b;
+        if e.unit == "tester"
+            && let Some(id) = b["retry_of"].as_str()
+        {
+            self.retried.insert(id.into());
+        }
         if e.unit == "builder" {
             if let Some(id) = b["replaces"].as_str() {
                 self.replaced.insert(id.into());
@@ -458,7 +478,9 @@ impl Requests {
         let test = e.unit == "tester";
         let handoff = !test && b["status"] == "pass" && b["test"].is_object();
         let change = if test && b["kind"] == "release" {
-            attempts.release.record(e)
+            attempts.release.record(e, &attempts.retried)
+        } else if test && attempts.retried.contains(&pipeline::ResultWork::read(e).id) {
+            Change::Keep
         } else if handoff {
             Change::Wait(
                 json!({"on":"test", "since":e.stamp, "ask":request.ask, "result":"running"}),
