@@ -1,23 +1,48 @@
-//! `hgl-ai issues find`: `req.forge.find`, asked of the adaptor, which has the copy. In a
-//! control seat's turn it goes by the turn's relay, like every command of the kit.
-use crate::{adaptor::FindFigures, schema, text::plain};
+//! `hgl-ai issues`: what the adaptor is asked of the issues by hand or in a seat's turn. It
+//! reads its copy (`req.forge.find`) and writes on the forge (`req.forge.write`; [`write`]).
+//! In a turn it goes by the turn's relay, like every command of the kit, and the bridge
+//! gives the version of the request.
+use crate::{
+    adaptor::{FindFigures, WriteFigures},
+    schema,
+    text::plain,
+};
 use anyhow::{Context as _, Result, anyhow, bail};
 use chrono::{Duration, Local, NaiveDate, TimeZone, Utc};
 use hgl_ai_kit::{
-    Answer, Draft, Hub, Reply, State,
+    Answer, Clock as _, Draft, Hub, Reply, State, Time, UtcClock,
     clock::{parse_stamp, utc_stamp},
     command::{self, Command, Ctx, Done, Usage, WithValue},
     settings,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::io::{BufRead, Write};
+
+mod write;
+
+const FIND: &str = "req.forge.find";
 
 const TEXT: &str = "usage: hgl-ai issues find WORDS... [--repo R] [--open] [--from D] [--to D]
                           [--limit N] [--after NEXT] [--json]
-Finds issues and pull requests by their titles, texts and comments, the newest first. Each
-word must be there, in any order, also inside a longer word; words in quotes are one phrase.
---repo can be given more than once. D is a day of this machine, YYYY-MM-DD, or a time,
-YYYYMMDDTHHMMSSZ: --from and --to go by the last change, and --to a day has that day too.";
+       hgl-ai issues list --repo R [--open|--closed] [--label L] [--without L] [--from D]
+                          [--to D] [--limit N] [--after NEXT] [--json]
+       hgl-ai issues show REPO#N [--after NEXT] [--json]
+       hgl-ai issues new --repo R --title T --body-file F [--label L] [--key K] [--json]
+       hgl-ai issues comment REPO#N --body-file F [--key K] [--json]
+       hgl-ai issues label REPO#N add|remove NAME [--thread ID] [--key K] [--json]
+       hgl-ai issues close REPO#N --reason-file F [--key K] [--json]
+find finds issues and pull requests by their titles, texts and comments, the newest first.
+Each word must be there, in any order, also inside a longer word; words in quotes are one
+phrase. list gives the issues of a repository, the open ones unless --closed is given, by
+their numbers: those with every --label and with no --without. show gives one with its text
+and its comments. --repo, --label and --without can be given more than once, but new takes
+one --repo. D is a day of this machine, YYYY-MM-DD, or a time, YYYYMMDDTHHMMSSZ: --from and --to
+go by the last change, and --to a day has that day too. F can be - for standard input.
+Each write has a key, by which it is made once. It is printed on standard error before the
+write is sent: where a run is stopped or gets no answer, the same command with that --key
+asks again, and makes nothing twice.
+A label that lowers the risk needs the --thread of the owner's direction.";
 
 fn usage(why: impl std::fmt::Display) -> anyhow::Error {
     Usage(format!("{why}\n{TEXT}")).into()
@@ -47,66 +72,177 @@ fn stamp(zone: &impl TimeZone, flag: &str, at: &str, days: i64) -> Result<String
     Ok(utc_stamp(time.with_timezone(&Utc)))
 }
 
-/// The body of the request for these arguments, whole, before the hub is reached.
-pub(crate) fn parse(args: &[&str], zone: &impl TimeZone) -> Result<Value> {
-    let ["issues", "find", rest @ ..] = args else {
-        return Err(usage("issues has one command, find"));
-    };
-    let (mut body, mut words, mut repos) = (json!({}), Vec::new(), Vec::new());
-    let mut rest = rest.iter();
-    while let Some(&arg) = rest.next() {
-        if !arg.starts_with("--") {
-            // An argument of several words came in the quotes of the shell.
-            words.push(
-                match arg.contains(char::is_whitespace) && !arg.contains('"') {
-                    true => format!("\"{arg}\""),
-                    false => arg.to_owned(),
-                },
-            );
-            continue;
-        }
-        let field = match arg {
-            "--open" => "state",
-            "--repo" => "repos",
-            "--from" => "from",
-            "--to" => "to",
-            "--limit" => "limit",
-            "--after" => "after",
-            _ => return Err(usage(format!("unexpected argument {arg:?}"))),
-        };
-        if body.get(field).is_some() {
-            return Err(usage(format!("{arg} is given twice")));
-        }
-        if arg == "--open" {
-            body[field] = json!("open");
-            continue;
-        }
-        let value = rest.next();
-        let value = *value.ok_or_else(|| usage(format!("{arg} needs a value")))?;
-        match arg {
-            "--repo" => repos.push(value),
-            "--from" => body[field] = json!(stamp(zone, arg, value, 0)?),
-            "--to" => body[field] = json!(stamp(zone, arg, value, 1)?),
-            "--limit" => {
-                let n: u64 = value
-                    .parse()
-                    .map_err(|_| usage(format!("--limit {value:?} is no number")))?;
-                body[field] = json!(n);
+/// What the command line has.
+struct Given<'a> {
+    words: Vec<&'a str>,
+    flags: Vec<(&'a str, &'a str)>,
+}
+
+impl<'a> Given<'a> {
+    /// `bare` take no value, `one` have one, and `many` can come more than once.
+    fn read(args: &[&'a str], bare: &[&str], one: &[&str], many: &[&str]) -> Result<Self> {
+        let (mut words, mut flags) = (Vec::new(), Vec::<(&str, &str)>::new());
+        let mut rest = args.iter();
+        while let Some(&arg) = rest.next() {
+            if !arg.starts_with("--") {
+                words.push(arg);
+                continue;
             }
-            _ => body[field] = json!(value),
+            if ![bare, one, many].iter().any(|all| all.contains(&arg)) {
+                return Err(usage(format!("unexpected argument {arg:?}")));
+            }
+            if !many.contains(&arg) && flags.iter().any(|(flag, _)| *flag == arg) {
+                return Err(usage(format!("{arg} is given twice")));
+            }
+            let value = match bare.contains(&arg) {
+                true => "",
+                false => *rest
+                    .next()
+                    .ok_or_else(|| usage(format!("{arg} needs a value")))?,
+            };
+            flags.push((arg, value));
         }
+        Ok(Self { words, flags })
     }
+
+    fn all(&self, flag: &str) -> Vec<&'a str> {
+        let own = self.flags.iter().filter(|(name, _)| *name == flag);
+        own.map(|(_, value)| *value).collect()
+    }
+
+    fn one(&self, flag: &str) -> Option<&'a str> {
+        self.all(flag).first().copied()
+    }
+
+    fn need(&self, flag: &str) -> Result<&'a str> {
+        self.one(flag)
+            .ok_or_else(|| usage(format!("{flag} is missing")))
+    }
+
+    /// The fields that a search and a list both have.
+    fn bounds(&self, zone: &impl TimeZone) -> Result<Value> {
+        let mut body = json!({});
+        for (flag, field, days) in [("--from", "from", 0), ("--to", "to", 1)] {
+            if let Some(at) = self.one(flag) {
+                body[field] = json!(stamp(zone, flag, at, days)?);
+            }
+        }
+        if let Some(n) = self.one("--limit") {
+            let n: u64 = n
+                .parse()
+                .map_err(|_| usage(format!("--limit {n:?} is no number")))?;
+            body["limit"] = json!(n);
+        }
+        if let Some(after) = self.one("--after") {
+            body["after"] = json!(after);
+        }
+        let repos = self.all("--repo");
+        if !repos.is_empty() {
+            body["repos"] = json!(repos);
+        }
+        Ok(body)
+    }
+}
+
+/// `REPO#N`.
+fn issue(word: &str) -> Result<(&str, u64)> {
+    let parts = word.split_once('#');
+    let parts = parts.and_then(|(repo, n)| Some((repo, n.parse::<u64>().ok()?)));
+    parts.ok_or_else(|| usage(format!("{word:?} is not an issue, REPO#N")))
+}
+
+/// One request, whole, before the hub is reached.
+pub(crate) struct Asked {
+    pub kind: &'static str,
+    pub v: u32,
+    pub body: Value,
+}
+
+impl Asked {
+    fn new(kind: &'static str, v: u32, body: Value) -> Result<Self> {
+        let id = format!("{kind}.v{v}");
+        if !schema::accepts(&id, &body) {
+            return Err(usage(format!("the arguments do not match {id}")));
+        }
+        Ok(Self { kind, v, body })
+    }
+}
+
+/// What a command takes from where it runs.
+pub(crate) struct Place<'a, Z> {
+    pub zone: &'a Z,
+    pub now: Time,
+    /// The text of a file, or of standard input for `-`.
+    pub read: &'a mut dyn FnMut(&str) -> Result<String>,
+}
+
+pub(crate) fn parse<Z: TimeZone>(args: &[&str], place: &mut Place<'_, Z>) -> Result<Asked> {
+    match args {
+        ["issues", "find", rest @ ..] => find(rest, place.zone),
+        ["issues", "list", rest @ ..] => list(rest, place.zone),
+        ["issues", "show", rest @ ..] => show(rest),
+        ["issues", op, rest @ ..] => write::parse(op, rest, place),
+        _ => Err(usage("issues needs a command")),
+    }
+}
+
+fn find(args: &[&str], zone: &impl TimeZone) -> Result<Asked> {
+    let one = ["--from", "--to", "--limit", "--after"];
+    let given = Given::read(args, &["--open"], &one, &["--repo"])?;
+    let words = given.words.iter().map(|word| {
+        // An argument of several words came in the quotes of the shell.
+        match word.contains(char::is_whitespace) && !word.contains('"') {
+            true => format!("\"{word}\""),
+            false => (*word).to_owned(),
+        }
+    });
+    let words: Vec<String> = words.collect();
     if words.is_empty() {
         return Err(usage("find needs a word to look for"));
     }
+    let mut body = given.bounds(zone)?;
     body["words"] = json!(words.join(" "));
-    if !repos.is_empty() {
-        body["repos"] = json!(repos);
+    if given.one("--open").is_some() {
+        body["state"] = json!("open");
     }
-    if !schema::accepts("req.forge.find.v1", &body) {
-        return Err(usage("the arguments do not match req.forge.find.v1"));
+    Asked::new(FIND, 1, body)
+}
+
+fn list(args: &[&str], zone: &impl TimeZone) -> Result<Asked> {
+    let one = ["--from", "--to", "--limit", "--after"];
+    let many = ["--repo", "--label", "--without"];
+    let given = Given::read(args, &["--open", "--closed"], &one, &many)?;
+    if let Some(word) = given.words.first() {
+        return Err(usage(format!("unexpected argument {word:?}")));
     }
-    Ok(body)
+    given.need("--repo")?;
+    let mut body = given.bounds(zone)?;
+    // A list is of one state.
+    body["state"] = match (given.one("--open"), given.one("--closed")) {
+        (Some(_), Some(_)) => return Err(usage("give one of --open and --closed")),
+        (_, None) => json!("open"),
+        (None, Some(_)) => json!("closed"),
+    };
+    for (flag, field) in [("--label", "labels"), ("--without", "without_labels")] {
+        let labels = given.all(flag);
+        if !labels.is_empty() {
+            body[field] = json!(labels);
+        }
+    }
+    Asked::new(FIND, 2, body)
+}
+
+fn show(args: &[&str]) -> Result<Asked> {
+    let given = Given::read(args, &[], &["--after"], &[])?;
+    let [word] = given.words[..] else {
+        return Err(usage("show needs one issue, REPO#N"));
+    };
+    let (repo, number) = issue(word)?;
+    let mut body = json!({ "issue": { "repo": repo, "number": number } });
+    if let Some(after) = given.one("--after") {
+        body["after"] = json!(after);
+    }
+    Asked::new(FIND, 2, body)
 }
 
 fn time(at: &Value) -> String {
@@ -117,23 +253,68 @@ fn time(at: &Value) -> String {
     )
 }
 
+/// The labels of a row, where its answer has them.
+fn labels(row: &Value) -> String {
+    let all = row["labels"].as_array().into_iter().flatten();
+    let all: Vec<_> = all.filter_map(Value::as_str).collect();
+    match all.is_empty() {
+        true => String::new(),
+        false => format!("  [{}]", all.join(", ")),
+    }
+}
+
+/// `REPO#N  STATE  TITLE  [LABELS]`
+fn head(row: &Value) -> String {
+    let word = |field: &str| row[field].as_str().unwrap_or_default();
+    let head = format!(
+        "{}#{}  {}  {}{}",
+        word("repo"),
+        row["issue"],
+        word("state"),
+        word("title"),
+        labels(row)
+    );
+    plain(&head, false)
+}
+
+/// One issue. Each line of others' text is set in, so that none looks like one of ours.
+fn shown(issue: &Value) -> String {
+    let mut s = format!(
+        "{}\nOpened {}, last changed {}\n",
+        head(issue),
+        time(&issue["created_at"]),
+        time(&issue["updated_at"])
+    );
+    for text in issue["texts"].as_array().into_iter().flatten() {
+        let mut line = match text["comment"].as_u64() {
+            Some(id) => format!("comment {id}"),
+            None => "text".into(),
+        };
+        if let Some(by) = text["by"].as_str() {
+            line.push_str(&format!(" by {}", plain(by, false)));
+        }
+        if text["at"].is_string() {
+            line.push_str(&format!(", {}", time(&text["at"])));
+        }
+        s.push_str(&format!("\n{line}:\n"));
+        let body = plain(text["text"].as_str().unwrap_or_default(), true);
+        for line in body.lines() {
+            s.push_str(format!("    {line}").trim_end());
+            s.push('\n');
+        }
+        if text["goes_on"] == true {
+            s.push_str("(it is cut here and goes on in the next part)\n");
+        }
+    }
+    s.push('\n');
+    s
+}
+
 /// What a person reads of an answer. The text is others' words.
 fn printed(v: &Value) -> String {
-    let mut s = String::new();
+    let mut s = v.get("issue").map(shown).unwrap_or_default();
     for row in v["issues"].as_array().into_iter().flatten() {
-        let word = |field: &str| row[field].as_str().unwrap_or_default();
-        let head = format!(
-            "{}#{}  {}  {}",
-            word("repo"),
-            row["issue"],
-            word("state"),
-            word("title")
-        );
-        s.push_str(&format!(
-            "{}  {}\n",
-            time(&row["updated_at"]),
-            plain(&head, false)
-        ));
+        s.push_str(&format!("{}  {}\n", time(&row["updated_at"]), head(row)));
         for hit in row["hits"].as_array().into_iter().flatten() {
             let part = |field: &str| hit[field].as_str().unwrap_or_default();
             let place = match hit["comment"].as_u64() {
@@ -172,35 +353,69 @@ fn printed(v: &Value) -> String {
     s
 }
 
-pub(crate) async fn ask(hub: &dyn Hub, body: Value, wait: u32) -> Result<Done> {
+/// What came of a request.
+enum Came {
+    Done(Value),
+    /// Its body and the reason.
+    Refused(Value, anyhow::Error),
+}
+
+/// Send it, and wait for its reply.
+async fn send(hub: &dyn Hub, asked: &Asked, wait: u32, limit: &str) -> Result<Came> {
     let until = hub.clock().now() + Duration::seconds(wait.into());
-    let answer = hub
-        .request(Draft::new("req.forge.find", body), until)
-        .await?;
-    let reply = match answer {
+    let draft = Draft::new(asked.kind, asked.body.clone()).v(asked.v);
+    let reply = match hub.request(draft, until).await? {
         Answer::Reply(m) => m,
-        Answer::NoAnswer { id } => bail!(
-            "no answer to {id} in {wait} seconds ([forge.find] answer_wait_s): see the health \
-             of forge, and ask again"
-        ),
+        Answer::NoAnswer { id } => bail!("no answer to {id} in time ({limit})"),
     };
     let (id, reply) = Reply::of(&reply.body).context("invalid reply")?;
     if reply.state == State::Refused {
         let value = reply.body(&id);
         let reason = reply.with_reason().reason.unwrap_or_default();
-        let why = anyhow!("find refused: {} ({id})", plain(&reason, false));
-        return Err(WithValue::new(why, value).into());
+        let why = anyhow!("refused: {} ({id})", plain(&reason, false));
+        return Ok(Came::Refused(value, why));
     }
-    let value = reply.value.context("a search with no result")?;
-    let text = printed(&value);
-    Ok(Done::new(value, text))
+    let value = reply.value.context("a reply with no result")?;
+    Ok(Came::Done(value))
+}
+
+/// Ask it, each kind for its own time. `err` is told the key of a write before it is sent.
+pub(crate) async fn ask(
+    hub: &dyn Hub,
+    asked: Asked,
+    caller: &Caller,
+    err: &mut dyn Write,
+) -> Result<Done> {
+    if asked.kind == write::KIND {
+        return write::ask(hub, asked, caller.write.limit_s, err).await;
+    }
+    let wait = caller.find.answer_wait_s;
+    let hint = "[forge.find] answer_wait_s: see the health of forge, and ask again";
+    match send(hub, &asked, wait, hint).await? {
+        Came::Done(value) => {
+            let text = printed(&value);
+            Ok(Done::new(value, text))
+        }
+        Came::Refused(value, why) => Err(WithValue::new(why, value).into()),
+    }
 }
 
 /// What the command reads of `[forge]`, which on most machines is not the adaptor's.
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct Caller {
+pub(crate) struct Caller {
     find: FindFigures,
+    write: WriteFigures,
+}
+
+/// The text of a file that a command names.
+fn read_text(file: &str, stdin: &mut dyn BufRead) -> Result<String> {
+    let limit = command::MAX_REQUEST_BYTES;
+    if file == "-" {
+        return command::read_bounded(stdin, "standard input", limit);
+    }
+    let read = std::fs::File::open(file).with_context(|| format!("opening {file}"))?;
+    command::read_bounded(read, file, limit)
 }
 
 pub struct Issues;
@@ -215,23 +430,39 @@ impl Command for Issues {
     }
 
     fn run(&self, ctx: &Ctx) -> Result<Done> {
+        self.run_with_io(ctx, &mut std::io::empty(), &mut std::io::sink())
+    }
+
+    fn run_with_io(
+        &self,
+        ctx: &Ctx,
+        stdin: &mut dyn BufRead,
+        _out: &mut dyn Write,
+    ) -> Result<Done> {
         if ctx.request.is_some() {
             return Err(usage("issues takes no --request"));
         }
         let args: Vec<&str> = ctx.args.iter().map(String::as_str).collect();
-        let body = parse(&args, &Local)?;
+        let asked = parse(
+            &args,
+            &mut Place {
+                zone: &Local,
+                now: UtcClock.now(),
+                read: &mut |file| read_text(file, stdin),
+            },
+        )?;
         // There may be no host file in a seat's turn.
         let caller = ctx
             .host_file()
             .ok()
             .and_then(|file| settings::load_from::<Caller>(&file, "forge").ok());
-        let wait = caller.unwrap_or_default().find.answer_wait_s;
+        let caller = caller.unwrap_or_default();
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
             .block_on(async {
                 let hub = command::hub(ctx, || Ok(settings::load_from(&ctx.host_file()?, "hub")?));
-                ask(hub.await?.as_ref(), body, wait).await
+                ask(hub.await?.as_ref(), asked, &caller, &mut std::io::stderr()).await
             })
     }
 }

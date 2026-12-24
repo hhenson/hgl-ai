@@ -1,0 +1,245 @@
+//! `close_issue` of version 3 (hgl-ai#4550): the reason first, then the close.
+use super::*;
+
+const BOTH: [&str; 2] = ["POST issues/12/comments", "PATCH issues/12"];
+
+fn close(key: &str) -> Value {
+    json!({"op":"close_issue","key":key,"repo":"demo","number":12,"comment":"A duplicate of demo#13."})
+}
+
+impl Rig {
+    fn v3(&self, id: &str, body: &Value) -> Message {
+        let mut msg = self.message(id, "bridge.host-a", body);
+        msg.env.v = 3;
+        msg.env.role = Some("triage".into());
+        msg
+    }
+
+    fn closed(&self, id: &str, body: &Value) -> bool {
+        let reply = self.end(self.begin(self.v3(id, body)));
+        is_closed(&reply)
+    }
+
+    fn not_closed(&self, id: &str, body: &Value) -> String {
+        let reply = self.end(self.begin(self.v3(id, body)));
+        assert_eq!(reply.state, State::Refused, "{reply:?}");
+        reply.reason.unwrap()
+    }
+
+    /// Somebody else does this to issue 12.
+    fn set_state(&self, state: &str) {
+        self.board(|b| b.issues.get_mut(&12).unwrap()["state"] = json!(state));
+    }
+
+    fn state(&self) -> Value {
+        self.board(|b| b.issues[&12]["state"].clone())
+    }
+}
+
+/// What a `done` reply says, which is as the contract has it.
+fn is_closed(reply: &Reply) -> bool {
+    assert_eq!(reply.state, State::Done, "{reply:?}");
+    let value = reply.value.as_ref().unwrap();
+    let dir = contracts();
+    let errors = contract::check(&[dir.path().to_owned()], "forge-write-result.v2", value);
+    assert!(errors.is_empty(), "{value}: {errors:?}");
+    assert_eq!(
+        (&value["op"], &value["key"]),
+        (&json!("close_issue"), &json!("k"))
+    );
+    value["closed"].as_bool().unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_issue_gets_the_reason_and_is_closed_once_for_the_key() {
+    let mut rig = Rig::new();
+    let mut body = close("k");
+    body["comment"] = json!("It has password: abcdef0123456789");
+    assert!(rig.closed("a", &body));
+    assert_eq!(
+        (rig.writes(), rig.state()),
+        (BOTH.map(String::from).into(), json!("closed"))
+    );
+    rig.board(|b| {
+        let text = "It has [redacted]\n\n<!-- hgl-ai-key:k -->\n";
+        assert_eq!(b.comments[&12][0]["body"], text);
+    });
+    rig.restart();
+    let again = rig.end(rig.begin(rig.v3("a", &body)));
+    assert!(again.repeated && is_closed(&again));
+    // Under another request it was closed by an earlier attempt, and also once somebody
+    // has opened it again: a new close takes a new key.
+    assert!(!rig.closed("b", &body));
+    rig.set_state("open");
+    assert!(!rig.closed("c", &body));
+    assert_eq!(
+        (rig.writes(), rig.state()),
+        (BOTH.map(String::from).into(), json!("open"))
+    );
+    let why = rig.not_closed("d", &close("k"));
+    assert!(why.contains("the key names another write"), "{why}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_close_after_a_lost_answer_makes_nothing_twice() {
+    for faults in [vec![Fault::Done], vec![Fault::Fine, Fault::Done]] {
+        let rig = Rig::new();
+        rig.board(|b| b.faults.extend(faults));
+        assert!(rig.closed("a", &close("k")));
+        assert_eq!(
+            (rig.writes(), rig.waited()),
+            (BOTH.map(String::from).into(), 5)
+        );
+        assert!(!rig.closed("b", &close("k")));
+        assert_eq!(rig.writes(), BOTH);
+    }
+    // One that never arrived is made again once it cannot arrive.
+    let [comment, patch] = BOTH;
+    for (faults, writes) in [
+        (vec![Fault::Lost], [comment, comment, patch]),
+        (vec![Fault::Fine, Fault::Lost], [comment, patch, patch]),
+    ] {
+        let rig = Rig::new();
+        rig.board(|b| b.faults.extend(faults));
+        assert!(rig.closed("a", &close("k")));
+        assert_eq!(
+            (rig.writes(), rig.waited()),
+            (writes.map(String::from).into(), 120)
+        );
+        assert_eq!(rig.board(|b| b.comments[&12].len()), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_at_any_point_of_a_close_makes_nothing_twice() {
+    // The document is written as the key is bound, before and after the comment is sent,
+    // once it is found, before and after the close is sent, and once that is confirmed.
+    for at in 1..=6 {
+        let mut rig = Rig::new();
+        let key = format!("doc.forge.write.{}", crate::fact::digest("k"));
+        rig.bus.cut(&key, at);
+        let msg = rig.v3("a", &close("k"));
+        let mut asked = rig.begin(msg.clone());
+        assert!(poll(&mut asked).is_none(), "{at}");
+        drop(asked);
+        rig.restart();
+        is_closed(&rig.end(rig.begin(msg)));
+        assert_eq!(rig.writes(), BOTH, "{at}");
+        assert_eq!(rig.state(), "closed");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_issue_that_is_closed_already_gets_no_comment() {
+    let rig = Rig::new();
+    rig.set_state("closed");
+    assert!(!rig.closed("a", &close("k")));
+    assert!(!rig.closed("b", &close("k")));
+    assert!(rig.writes().is_empty());
+    // One that somebody closes after the comment is not closed by this.
+    let rig = Rig::new();
+    rig.board(|b| b.faults.push_back(Fault::Done));
+    let mut asked = rig.begin(rig.v3("a", &close("k")));
+    assert!(poll(&mut asked).is_none());
+    rig.set_state("closed");
+    assert!(!is_closed(&rig.end(asked)));
+    assert_eq!(rig.writes(), BOTH[..1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_issue_that_somebody_opened_again_since_is_not_closed_again() {
+    let rig = Rig::new();
+    rig.board(|b| b.faults.extend([Fault::Fine, Fault::Done]));
+    let mut asked = rig.begin(rig.v3("a", &close("k")));
+    assert!(poll(&mut asked).is_none());
+    rig.set_state("open");
+    is_closed(&rig.end(asked));
+    assert_eq!(
+        (rig.writes(), rig.state()),
+        (BOTH.map(String::from).into(), json!("open"))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_operator_and_a_bridge_for_triage_close_an_issue() {
+    let rig = Rig::new();
+    for (sender, role) in [
+        ("bridge.host-a", None),
+        ("bridge.host-a", Some("implementor")),
+        ("bridge.host-a", Some("controller")),
+        ("bridge", Some("triage")),
+        ("release", Some("triage")),
+        ("owner", Some("triage")),
+        ("coordinator", Some("triage")),
+    ] {
+        let mut msg = rig.v3("a", &close("k"));
+        msg.env.sender = sender.into();
+        msg.env.role = role.map(Into::into);
+        let reply = rig.end(rig.begin(msg));
+        assert_eq!(reply.state, State::Refused, "{sender} {role:?}");
+    }
+    assert!(rig.board(|b| b.reads.is_empty() && b.writes.is_empty()));
+    let keys = || async { rig.ingress.hub.doc_keys("doc.forge.write.").await.unwrap() };
+    assert!(keys().await.is_empty());
+    // Once the key is bound, another role still learns nothing of it.
+    assert!(rig.closed("b", &close("k")));
+    let mut other = rig.v3("c", &close("k"));
+    other.env.role = Some("reviewer".into());
+    let reply = rig.end(rig.begin(other));
+    assert!(reply.reason.unwrap().contains("only the operator"));
+    let rig = Rig::new();
+    let mut msg = rig.v3("a", &close("k"));
+    (msg.env.sender, msg.env.role) = ("operator".into(), None);
+    assert!(is_closed(&rig.end(rig.begin(msg))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pull_request_or_no_issue_is_refused_and_nothing_is_written() {
+    let rig = Rig::new();
+    rig.board(|b| b.issues.get_mut(&12).unwrap()["pull_request"] = json!({"merged":false}));
+    let why = rig.not_closed("a", &close("k"));
+    assert!(why.contains("demo#12 is a pull request"), "{why}");
+    let mut nowhere = close("k2");
+    nowhere["number"] = json!(99);
+    let why = rig.not_closed("b", &nowhere);
+    assert!(why.contains("no issue #99"), "{why}");
+    assert!(rig.writes().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_the_forge_refuses_of_a_close_goes_on_under_the_same_key() {
+    // Without the reason it is not closed.
+    let rig = Rig::new();
+    rig.board(|b| b.faults.push_back(Fault::Status(403)));
+    let why = rig.not_closed("a", &close("k"));
+    assert!(why.contains("HTTP 403"), "{why}");
+    assert_eq!(
+        (rig.writes(), rig.state()),
+        (vec![BOTH[0].to_owned()], json!("open"))
+    );
+    assert!(rig.closed("b", &close("k")));
+    // It waits on an open issue: the reason is there, and is not written again.
+    let rig = Rig::new();
+    rig.board(|b| b.faults.extend([Fault::Fine, Fault::Status(412)]));
+    let why = rig.not_closed("a", &close("k"));
+    assert!(why.contains("the reason is on demo#12"), "{why}");
+    assert!(why.contains("waits on an open one"), "{why}");
+    assert!(rig.closed("b", &close("k")));
+    assert_eq!(rig.writes(), [BOTH[0], BOTH[1], BOTH[1]]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn version_3_has_the_older_writes_and_the_older_ones_have_no_close() {
+    let rig = Rig::new();
+    for v in [1, 2] {
+        let mut msg = rig.v3("a", &close("k"));
+        msg.env.v = v;
+        assert_eq!(rig.end(rig.begin(msg)).state, State::Refused);
+    }
+    let posted = rig.end(rig.begin(rig.v3("b", &comment("k", 12))));
+    assert_eq!(posted.state, State::Done);
+    // The same write, whatever version it is asked in.
+    let again = rig.done("c", "bridge.host-a", &comment("k", 12));
+    assert_eq!(Some(again), posted.value);
+    assert_eq!(rig.writes(), BOTH[..1]);
+}
