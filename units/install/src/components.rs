@@ -243,6 +243,17 @@ pub fn busy_apart(sys: &dyn System, apps: &[&str]) -> Result<Vec<String>> {
     Ok(busy)
 }
 
+/// [`busy_apart`] of all that have a login of their own beside the hub in `home`.
+pub fn busy_beside(sys: &dyn System, home: &std::path::Path) -> Result<Vec<String>> {
+    let mut apart = vec![];
+    for app in APART {
+        if crate::hub::apart(home, app)?.is_some() {
+            apart.push(*app);
+        }
+    }
+    busy_apart(sys, &apart)
+}
+
 fn show(sys: &dyn System, cmd: Cmd, services: impl Iterator<Item = String>) -> Units {
     let cmd = cmd
         .args(["--no-pager", "--no-ask-password"])
