@@ -45,6 +45,11 @@ struct Row {
     /// The last closing of the issue, until it is opened again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     closing: Option<Closing>,
+    /// It was closed at some time, also if it is open again. The coordinator can hear of that
+    /// at any time later than this unit, and it then ends the review that is out. So no answer
+    /// of it is the last word: the review is asked for again until its receipt is there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    was_closed: bool,
     /// The last request for the review.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     request: Option<Request>,
@@ -317,8 +322,8 @@ pub async fn asked(
 
 /// Keep that the issue of a review was closed at the forge's time `closed_at`, by the event at
 /// the place `seq`, or with no time that it was opened again. Whether it is one of a review.
-/// A closing ends the review that is out, so its request is given up in the same write: a quick
-/// closing and opening is not missed.
+/// A closing ends the review that is out. That is kept in the same write, so a quick closing and
+/// opening is not missed.
 pub async fn closing(
     hub: &dyn Hub,
     repo: &str,
@@ -331,14 +336,11 @@ pub async fn closing(
     };
     let key = of.value["row"].as_str().context("it names no row")?;
     let at = closed_at.map(str::to_owned);
-    let now = utc_stamp(hub.clock().now());
     change(hub, key.to_owned(), |row| {
         // The same closing told again stays at its place.
         if row.closing.as_ref().map(|c| &c.at) != at.as_ref() {
             row.closing = at.map(|at| Closing { at, seq });
-            // Also at the opening: the coordinator can have taken a request before it heard of
-            // the closing, which then ended that review too.
-            row.give_up(issue, now);
+            row.was_closed |= row.closing.is_some();
         }
     })
     .await?;
