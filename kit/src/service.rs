@@ -132,7 +132,8 @@ pub struct Ctx {
 /// A unit's own part of a service. The kit does the rest.
 #[async_trait]
 pub trait Unit: Send + Sync + 'static {
-    /// Checks of the unit's own, after the kit's.
+    /// Checks of the unit's own, after the kit's. Until the service manager is told that the
+    /// unit is ready, they are also asked while one of the unit's other calls runs.
     async fn checks(&self, _ctx: &Ctx) -> Vec<Check> {
         Vec::new()
     }
@@ -365,10 +366,20 @@ impl Service {
         let now = hub.clock().now();
         let file = self.host_file.clone();
         let ready = self.notify.map(|to| ready::Ready::new(to, file, now));
+        let not_ready = ready.as_ref().map(|r| r.trouble.clone());
         let beats = alive::start(&self.unit, &up, hub, self.host_file, trouble.clone());
+        let unit = Arc::new(unit);
+        let telling = ready.map(|ready| Telling {
+            ctx: ctx.clone(),
+            unit: unit.clone(),
+            status: rx.clone(),
+            gate: gate.clone(),
+            alive: trouble.clone(),
+            ready,
+        });
         let runner = Runner {
             ctx,
-            unit: Arc::new(unit),
+            unit,
             up,
             ways: self.ways,
             overrides: self.overrides,
@@ -378,7 +389,7 @@ impl Service {
             status,
             gate: gate.clone(),
             alive: trouble,
-            ready,
+            not_ready,
         };
         let task = tokio::spawn(async move {
             let stop = async {
@@ -388,7 +399,28 @@ impl Service {
                 }
             };
             // The runner holds several envelopes across awaits. Box it once per service.
-            let work = Box::pin(runner.run(requests, messages));
+            let work = Box::pin(async move {
+                let mut telling = telling;
+                // First, and before any message.
+                if let Some(t) = &mut telling
+                    && t.tell().await
+                {
+                    telling = None;
+                }
+                let telling = async {
+                    if let Some(t) = telling {
+                        t.until_told().await;
+                    }
+                    std::future::pending::<()>().await;
+                };
+                // Beside the work, one piece of which may take the unit hours: the service
+                // manager ends a start that is not ready in time.
+                tokio::select! {
+                    biased;
+                    () = telling => unreachable!("pending once it is told"),
+                    ended = runner.run(requests, messages) => ended,
+                }
+            });
             let returns = Returns::new();
             let ended = returns.of(until_stopped(&gate, work, stop)).await;
             // The readers are dropped, and the process may end once this task has. Each
@@ -568,8 +600,57 @@ struct Runner<U> {
     status: watch::Sender<Status>,
     gate: Arc<Quiesce>,
     alive: alive::Trouble,
-    /// The service manager is still to be told that the unit is ready.
-    ready: Option<ready::Ready>,
+    /// Why the service manager is not told yet that the unit is ready.
+    not_ready: Option<ready::Trouble>,
+}
+
+/// The service manager is still to be told that the unit is ready.
+struct Telling<U> {
+    ctx: Ctx,
+    unit: Arc<U>,
+    status: watch::Receiver<Status>,
+    gate: Arc<Quiesce>,
+    alive: alive::Trouble,
+    ready: ready::Ready,
+}
+
+impl<U: Unit> Telling<U> {
+    /// One try: `true`, told.
+    async fn tell(&mut self) -> bool {
+        let _unit = self.gate.unit().await;
+        let of_unit = self.unit.checks(&self.ctx).await;
+        // Read once the unit has answered, with no wait from here to the notice: the work goes
+        // on meanwhile, and may get stuck. By the status: a message that is tried again is
+        // stuck until the unit got past it.
+        let stuck = self.status.borrow().stuck.clone();
+        let mut checks = vec![messages_check(&self.ctx.unit, stuck)];
+        checks.extend(of_unit);
+        checks.extend(self.alive.check());
+        self.ready.tell(&checks, self.ctx.hub.clock().now())
+    }
+
+    async fn until_told(mut self) {
+        let clock = self.ctx.hub.clock();
+        loop {
+            clock.until(self.ready.again).await;
+            if self.tell().await {
+                return;
+            }
+        }
+    }
+}
+
+/// Whether the service of `unit` gets past its messages: `stuck`, the id of the one that it
+/// does not, and why.
+fn messages_check(unit: &str, stuck: Option<(String, String)>) -> Check {
+    match stuck {
+        None => Check::ok("messages", "none stuck"),
+        Some((id, why)) => Check::fail(
+            "messages",
+            format!("cannot get past {id}: {why}"),
+            format!("mend it, or set it aside: override {unit} skip"),
+        ),
+    }
 }
 
 /// Remember the first choice even if the shared delivery comes again to a
@@ -602,18 +683,6 @@ impl<U: Unit> Runner<U> {
         let clock = self.ctx.hub.clock();
         let gate = self.gate.clone();
         loop {
-            // First, and before any message: one may take the unit hours.
-            if self.ready.as_ref().is_some_and(|r| r.again <= clock.now()) {
-                let _unit = gate.unit().await;
-                self.tell_ready().await;
-            }
-            let notice = self.ready.as_ref().map(|r| r.again);
-            let notice = async {
-                match notice {
-                    Some(t) => clock.until(t).await,
-                    None => futures::future::pending().await,
-                }
-            };
             let again = self.stuck.as_ref().map(|s| s.again);
             let retry = async {
                 match again {
@@ -646,16 +715,7 @@ impl<U: Unit> Runner<U> {
                     let Stuck { delivery, message, .. } = self.stuck.take().expect("stuck");
                     self.handle(delivery, message).await?;
                 }
-                () = notice => {}
             }
-        }
-    }
-
-    async fn tell_ready(&mut self) {
-        let checks = self.checks().await;
-        let now = self.ctx.hub.clock().now();
-        if self.ready.as_mut().is_some_and(|r| r.tell(&checks, now)) {
-            self.ready = None;
         }
     }
 
@@ -1075,17 +1135,12 @@ impl<U: Unit> Runner<U> {
     }
 
     async fn checks(&self) -> Vec<Check> {
-        let mut checks = vec![match &self.stuck {
-            None => Check::ok("messages", "none stuck"),
-            Some(s) => Check::fail(
-                "messages",
-                format!("cannot get past {}: {}", s.message.env.id, s.why),
-                format!("mend it, or set it aside: override {} skip", self.ctx.unit),
-            ),
-        }];
+        let stuck = self.stuck.as_ref();
+        let stuck = stuck.map(|s| (s.message.env.id.clone(), s.why.clone()));
+        let mut checks = vec![messages_check(&self.ctx.unit, stuck)];
         checks.extend(self.unit.checks(&self.ctx).await);
         checks.extend(self.alive.check());
-        checks.extend(self.ready.as_ref().and_then(ready::Ready::check));
+        checks.extend(self.not_ready.as_ref().and_then(ready::Trouble::check));
         checks
     }
 

@@ -23,6 +23,9 @@ use std::{fs::Permissions, io::Write, os::unix::fs::PermissionsExt as _};
 pub const NOTHING_SENT: &str = "a controller's turn sends no note and no question. End with \
      what you did, or what you could not do and who can: that is the summary of the turn";
 
+/// The longest `text` of note.escalate.v1, in characters.
+const MAX_TEXT: usize = 8192;
+
 /// The one note of the turn. [`Job::parse`] has checked the seat, its topic and the binding.
 pub fn check(j: &Job) -> Result<()> {
     let [item] = j.items() else {
@@ -44,7 +47,9 @@ pub fn check(j: &Job) -> Result<()> {
             && env.get("to_parts").is_none()
             && about["repo"] == j.repo()
             && about["issue"] == j.issue()
-            && text.is_some_and(|s| !s.trim().is_empty()),
+            // The decision, which `coordinator again` names.
+            && about["step"].as_str().is_some_and(id)
+            && text.is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= MAX_TEXT),
         "a controller's turn takes the coordinator's escalation of its topic's task alone"
     );
     ensure!(
@@ -146,6 +151,33 @@ mod tests {
         v
     }
 
+    #[test]
+    fn an_escalation_names_its_decision_and_its_text_fits() {
+        for name in [WITH_PR, WITHOUT_PR] {
+            let v = escalated(name);
+            let mut bad = v.clone();
+            let about = &mut bad["notes"][0]["note"]["env"]["about"];
+            about.as_object_mut().unwrap().remove("step");
+            assert!(Job::parse(&bad).is_err(), "{name}");
+            for step in [json!(""), json!("two words"), json!(120950), Value::Null] {
+                let mut bad = v.clone();
+                bad["notes"][0]["note"]["env"]["about"]["step"] = step.clone();
+                assert!(Job::parse(&bad).is_err(), "{name} {step}");
+            }
+        }
+        let mut v = escalated(WITHOUT_PR);
+        // Characters count, not bytes.
+        for (length, fits) in [(MAX_TEXT, true), (MAX_TEXT + 1, false)] {
+            v["notes"][0]["note"]["body"]["text"] = json!("é".repeat(length));
+            assert_eq!(Job::parse(&v).is_ok(), fits, "{length}");
+        }
+        for name in ["no-text", "empty-text", "text-over-bound"] {
+            let bad = contract(&format!("roles/note.escalate.v1.examples/bad/{name}.json"));
+            v["notes"][0]["note"]["body"] = bad["body"].clone();
+            assert!(Job::parse(&v).is_err(), "{name}");
+        }
+    }
+
     fn told(v: &Value, relay: bool) -> String {
         prompt::escalate(&Job::parse(v).unwrap(), &Limits::default(), relay)
     }
@@ -225,6 +257,8 @@ mod tests {
             "hgl-ai coordinator again",
             "does not serve it in a turn yet",
             "what you could not do and who can",
+            "for ESCALATION, is `about.step`",
+            r#""step":"route-review-no-family-120801""#,
         ] {
             assert!(s.contains(part), "{part}: {s}");
         }

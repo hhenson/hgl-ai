@@ -487,8 +487,9 @@ passes `about` on as it is and does not check the step yet (#2691).
 
 A controller's turn takes one `note.escalate.v1` from the coordinator, in the
 controller's topic of the task (#3642). `to` names the seat, and `about` the
-task. A pull request and a head can be missing. Any other note, sender or seat
-is refused.
+task and, as `step`, the coordinator's decision. A pull request and a head can
+be missing. Any other note, sender or seat is refused, as is a note without the
+decision or with a text over the contract's 8192 characters.
 
 It takes no tree, so a worker of the task can have its turn at the same time.
 There is no checkout, no round end and no handoff. The run starts in an empty
