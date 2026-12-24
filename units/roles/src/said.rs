@@ -145,7 +145,7 @@ mod tests {
                     j.owners_words() && j.control() && !j.inbox(),
                     "{role} {kind}"
                 );
-                assert!(!j.escalated() && !j.writes() && !j.checkout());
+                assert!(!j.escalated() && !j.writes() && j.apart());
                 assert!(j.review.is_none());
                 assert_eq!(j.seat, v["topic"]["seat"]);
             }

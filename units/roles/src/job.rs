@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 #[derive(Deserialize)]
 pub struct Binding {
     pub host: String,
-    /// 0 for a control seat's turn on a note that names no task: its binding has none.
+    /// 0: none, as a control seat's turn without a topic has. Every other turn has one.
     #[serde(default)]
     pub number: u64,
     /// This and the next three are empty for the pin updater, whose binding has none.
@@ -69,6 +69,9 @@ pub struct Job {
     /// Each `note.pin` of a pin updater's turn, in delivery order.
     #[serde(skip)]
     pub pins: Vec<crate::pin::Pin>,
+    /// The one `note.triage` of a triage turn.
+    #[serde(skip)]
+    pub triage: Option<crate::triage::Pass>,
     pub create: Option<Value>,
     /// The EVT place at which the task's issue was opened again. Absent: its first life.
     pub life: Option<u64>,
@@ -137,9 +140,12 @@ impl Job {
     pub fn parse(v: &Value) -> Result<Self> {
         let mut j: Self = serde_json::from_value(v.clone()).context("invalid worker request")?;
         let reviewer = j.role == "reviewer";
-        let control = matches!(j.role.as_str(), "architect" | "designer" | "controller");
+        let triage = j.role == "triage";
+        let control = triage || matches!(j.role.as_str(), "architect" | "designer" | "controller");
         let pins = j.role == "pin-updater";
-        if control {
+        if triage {
+            j.triage = Some(crate::triage::Pass::parse(&j, v)?);
+        } else if control {
             if v["topic"].is_null() && j.owners_words() {
                 j.take_inbox()?;
             } else {
@@ -185,7 +191,7 @@ impl Job {
         };
         ensure!(
             turn_id(&j.turn_id)
-                && (b.number > 0) != j.inbox()
+                && (b.number > 0) != j.taskless()
                 && matches(&b.host, r"^[a-z0-9][a-z0-9-]{0,31}$")
                 && runs,
             "invalid turn id or binding"
@@ -239,6 +245,9 @@ impl Job {
                     .all(|n| n["env"].is_object() && n.get("body").is_some()),
                 "bad history"
             );
+        }
+        if triage {
+            return Ok(j);
         }
         if reviewer || control {
             if j.owners_words() {
@@ -375,13 +384,18 @@ impl Job {
         self.seat = json!({"kind":"control","name":name});
         Ok(())
     }
-    /// Whether a control seat runs the turn, in a topic of its own or from its inbox.
+    /// Whether a control seat runs the turn, in a topic of its own or without a task.
     pub fn control(&self) -> bool {
-        self.seat["kind"] == "topic" || self.inbox()
+        self.seat["kind"] == "topic" || self.taskless()
     }
-    /// Whether a control seat runs the turn for a note that names no task.
-    pub fn inbox(&self) -> bool {
+    /// Whether a control seat runs the turn for no task, and so in no topic and under no
+    /// number of a binding: a triage pass, or the owner's words that name none.
+    pub fn taskless(&self) -> bool {
         self.seat["kind"] == "control"
+    }
+    /// Whether the turn is for the owner's words that name no task.
+    pub fn inbox(&self) -> bool {
+        self.taskless() && self.triage.is_none()
     }
     /// Whether a control seat's turn brings the owner's words (hgl-ai#3867). It has no
     /// checkout. A worker gets them in its task's tree, as any other note.
@@ -396,13 +410,13 @@ impl Job {
     pub fn escalated(&self) -> bool {
         self.role == "controller" && !self.owners_words()
     }
-    /// Whether the turn has a checkout of the task's tree.
-    pub fn checkout(&self) -> bool {
-        !self.escalated() && !self.owners_words()
+    /// Whether the turn has no checkout, and so no round end.
+    pub fn apart(&self) -> bool {
+        self.escalated() || self.owners_words() || self.triage.is_some()
     }
     /// Whether the run may write the task's tree.
     pub fn writes(&self) -> bool {
-        self.review.is_none() && self.checkout()
+        self.review.is_none() && !self.apart()
     }
     /// Who answers for a verdict: a worker, or the control seat of a topic.
     pub fn reviewer(&self) -> Value {
@@ -425,13 +439,16 @@ impl Job {
         self.binding.session.as_deref()
     }
     pub fn repo(&self) -> &str {
-        self.seat["repo"].as_str().unwrap_or_default()
+        match &self.triage {
+            Some(pass) => &pass.repo,
+            None => self.seat["repo"].as_str().unwrap_or_default(),
+        }
     }
     pub fn issue(&self) -> u64 {
         self.seat["issue"].as_u64().unwrap_or_default()
     }
     pub fn serves(&self) -> String {
-        if self.inbox() {
+        if self.taskless() {
             return self.seat["name"].as_str().unwrap_or_default().into();
         }
         format!(
@@ -447,26 +464,31 @@ impl Job {
     pub fn session_name(&self) -> String {
         hgl_ai_kit::adaptor::binding::session_name(&self.binding.model, &self.serves())
     }
-    /// Null in a turn from the inbox, which is of no task.
+    /// Null in a turn without a task.
     pub fn task(&self) -> Value {
-        if self.inbox() {
+        if self.taskless() {
             return Value::Null;
         }
         json!({"repo":self.repo(),"issue":self.issue()})
     }
-    /// `v` without the fields that a turn from the inbox has nothing for.
-    pub fn stated(&self, mut v: Value) -> Value {
-        if self.inbox()
-            && let Some(fields) = v.as_object_mut()
-        {
-            for key in ["about", "task", "binding"] {
-                fields.remove(key);
-            }
+    /// What the turn's messages are about: its task, for a triage pass the repository, and
+    /// null for the owner's words that name no task.
+    pub fn about(&self) -> Value {
+        match &self.triage {
+            Some(pass) => json!({"repo":pass.repo}),
+            None => self.task(),
         }
-        v
     }
-    /// The binding as the seat adaptor takes it. It wants a number, also where a turn from
-    /// the inbox has none.
+    /// `message` with what it is about, where the turn has that.
+    pub fn told(&self, mut message: Value) -> Value {
+        let about = self.about();
+        if !about.is_null() {
+            message["about"] = about;
+        }
+        message
+    }
+    /// The binding as the seat adaptors take it. A seat without a topic has no number, and
+    /// they need one: no later turn resumes its session, so it is always the first.
     pub fn copy(&self) -> Value {
         json!({"seat":self.seat,"number":self.binding.number.max(1)})
     }

@@ -3,8 +3,9 @@
 `roles turn --request FILE --json` runs one implementor or reviewer turn, or an
 architect's turn for one sign-off, or a designer's for one read of a contract
 change, or the controller's for one escalation, or one of these three for the
-owner's words. The bridge supplies the binding, deliveries and task context.
-It publishes the returned messages and merges the returned parts of the handoff. The role has no hub
+owner's words, or the triage seat's for one pass over a repository's issues. The
+bridge supplies the binding, deliveries and task context. It publishes the
+returned messages and merges the returned parts of the handoff. The role has no hub
 connection. Soft warnings go to stdout while the model runs. Decisions come
 from the bridge on stdin.
 
@@ -23,7 +24,7 @@ the adaptor's `where` under cap.
 The settings are `[roles]` of the host file, read again whenever one
 acts. A bad table is refused whole, the last good one stays in force, and
 the message of what a wait ended names the value. All are durations but
-`merge_main`, the numbers of `bundle_*`, which triage's prompt shows, and
+`merge_main`, the two numbers of `bundle_*`, which triage's prompt shows, and
 `comment_bytes`, which a prompt shows where it cuts.
 
 | Setting | Default | Range | What it is |
@@ -38,8 +39,6 @@ the message of what a wait ended names the value. All are durations but
 | `checkout_git` | `5m` | 0 s to 1 h | for another Git process in the checkout to end, before the commit is given up; `0s` tries once |
 | `checkout_git_retry` | `2s` | 1 s to 60 s | between two tries of that commit |
 | `merge_main` | `true` | `true`, `false` | whether the role brings the task's branch up to date with `main` |
-| `bundle_passes` | `1` | 1 to 24 | how often a day triage goes through a repository's open issues for bundles, first in the morning |
-| `bundle_new_issues` | `10` | 1 to 1000 | how many new open issues in a repository start a pass in between |
 | `bundle_least` | `4` | 2 to 50, at most `bundle_most` | the smallest usual size of a bundle, in issues |
 | `bundle_most` | `8` | 2 to 50 | the largest size of a bundle, in issues |
 | `comment_bytes` | `65536` | 1024 to 8388608 | the bytes of a task's comments that one prompt has at most |
@@ -96,7 +95,8 @@ no model.
 
 With `--prepared-v1` a turn asks the bridge before it acts (#2965). It sends
 one `cmd.bridge.prepared.v1` line to the bridge's private endpoint and waits
-up to `bridge_answer`. The flag needs a bound worker and that endpoint, or
+up to `bridge_answer`. A triage pass has no bound number and asks nothing. The
+flag needs a bound worker and that endpoint, or
 the command fails before any effect. The run and the Git commands never get
 the bridge's endpoint or token. Without the flag nothing is asked.
 
@@ -316,7 +316,7 @@ owner unit refuses a withdrawal by a seat that did not ask. At a sign-off or a
 contract read a question is no answer to the request: the turn still needs one,
 and fails without it. The question goes out all the same.
 
-A reviewer is refused. Its turn never gets the answer.
+A reviewer is refused, and so is a triage pass. Their turns never get the answer.
 
 ## Reaching the hub from a turn
 
@@ -329,14 +329,16 @@ back unchanged. The bridge checks the role again.
 | Role | `read`, `list` | `send` |
 | --- | --- | --- |
 | controller | yes | `req.rules.set`, `req.builder.again`, `req.tester.again`, `req.coordinator.again`, `req.builder.log`, `req.tester.log`, `req.forge.find` |
+| triage | yes | `req.builder.log`, `req.tester.log`, `req.forge.find`, and `req.forge.write` with `create_issue`, `post_comment`, `add_label`, `remove_label` or `close_issue` in the repository of its pass |
 | any other control seat | yes | `req.builder.log`, `req.tester.log`, `req.forge.find` |
 | a worker | no | `req.forge.find`, `req.forge.write` |
 
 Anything else is refused here with its reason. Events go out with
 `hgl-ai note send`, and none from a controller's turn. The prompt names the
 commands of the row. The turns of a control seat so far are an architect's
-sign-off, a designer's contract read, a controller's escalation and the turn
-of each for the owner's words. One from the inbox has no relay.
+sign-off, a designer's contract read, a controller's escalation, the turn of each
+for the owner's words, and a triage pass, which has the relay without the flag.
+The owner's words that name no task come without the flag, and have no relay.
 
 Where the bridge gives no line within `relay_answer`:
 
@@ -409,9 +411,11 @@ turn of the session has them again, as far as they fit then.
 
 Triage's rule on bundles is `skills/triage.md` (#4061), from ROLE-28 of
 `docs/roles.md` at `8d2e0a130`. `relay::commands` gives it to the role triage
-with the figures in force. Nothing uses it yet: roles refuses a triage turn,
-no unit starts one on a schedule or by a count of new issues, and a turn
-cannot write to the forge.
+with the figures in force. It differs from ROLE-28 in one point: a pull request
+closes its bundle only, since the lander refuses one that closes another issue,
+and the next pass closes the members. When a pass starts is the coordinator's,
+by `triage` of `doc.rules`: `bundle_passes` and `bundle_new_issues` are no
+settings here, and a `[roles]` that still has one is refused.
 
 ## Replies
 
@@ -537,8 +541,9 @@ passes `about` on as it is and does not check the step yet (#2691).
 A controller's turn takes one `note.escalate.v1` from the coordinator, in the
 controller's topic of the task (#3642). `to` names the seat, and `about` the
 task and, as `step`, the coordinator's decision. A pull request and a head can
-be missing. Any other note but the owner's words is refused, and any other sender or seat, as is a note without the
-decision or with a text over the contract's 8192 characters.
+be missing. Any other note but the owner's words is refused, and any other
+sender or seat, as is a note without the decision or with a text over the
+contract's 8192 characters.
 
 It takes no tree, so a worker of the task can have its turn at the same time.
 There is no checkout, no round end and no handoff. The run starts in an empty
@@ -556,7 +561,7 @@ The turn itself returns the run's usage and what it asked the owner.
 
 An architect's, a designer's or a controller's turn takes one `note.answer.v1`
 or `note.said.v1` from the owner (#3867, `src/said.rs`). Any other control seat
-is refused, as it is for every note.
+is refused.
 
 | The note | The turn |
 | --- | --- |
@@ -576,6 +581,38 @@ binding. `note send` is refused.
 
 From the inbox the session has no earlier message of the conversation. The
 prompt says so, and that the seat can ask back.
+
+## Triage pass
+
+A triage turn takes one `note.triage.v1` from the coordinator (#4555). `about`
+names the repository and no task, so there is no topic, no binding number and no
+saved session. Any other note or sender is refused, as is a request with a
+topic, a session or a debt.
+
+It takes no tree, and has no round end and no handoff. The run starts in a
+private directory with the files of the forge's `main`, without Git's data and
+without submodules, and the prompt names their commit. They come by the host's
+shared clone, `clones/<repo>` under `work_root` of `[tree]`, which is only read:
+the fetch goes to a repository of the turn's own that borrows its objects.
+Without that clone, or without an answer of the forge, the turn is `prep-failed`
+and no model runs. Cap runs it in its `seat` profile, and only the session
+directory is writable.
+
+It finds and writes issues through the relay while it runs. `note send --kind
+done` gives its count, one `evt.roles.done.v2` whose `about` has the repository
+alone. Without it the turn fails. Any other note and `ask` are refused. A write to
+another repository than the pass's is refused too.
+
+Every pass has the same binding, so the role has the seat adaptor forget the
+session before the run and after it. If the first fails, the turn is
+`prep-failed`; if the second fails or an end stops it, a clean pass becomes
+`failed` and gives no count.
+
+The adaptors get the binding `{"seat":{"kind":"control","name":"triage"},"number":1}`:
+the turn has no number, and one for each pass would leave a directory behind for
+each pass that is killed (#4801). The claim lock allows one pass at a time on a
+host. The bridge sends `req.forge.find` as version 2 and `req.forge.write` as
+version 3 for this role.
 
 ## End of a task
 

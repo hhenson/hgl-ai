@@ -10,14 +10,14 @@ use crate::{
     note_send::TurnHandler,
     prepared, prompt, record,
     redact::single_line,
-    run_lock::RunLock,
+    run_lock::{Idle, RunLock},
     soft_limit::Control,
     turn::{claim_lock, fail, session},
     work::WorkRecord,
 };
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
-use std::{fs::Permissions, io::Write, os::unix::fs::PermissionsExt as _};
+use std::{fs::Permissions, io::Write, os::unix::fs::PermissionsExt as _, path::Path};
 
 /// Why `note send` is refused. State would show a `blocked` in place of the escalation's
 /// reason.
@@ -98,48 +98,71 @@ pub async fn turn(
         return Ok(result);
     }
 
-    // The handler of every turn has a checkout. This one's is the empty directory, and no
-    // operation that would use it as one is open to this seat.
-    let trees = Trees::new(cwd.clone(), Git::default());
-    let handler = TurnHandler {
-        job: j,
-        trees: &trees,
-        dir: &cwd,
-        scope: None,
-        kept: &WorkRecord::default(),
-        out: Default::default(),
-    };
     let (limits, relay) = (Limits::read(env), control.bridge.is_some());
     let prompt = if j.owners_words() {
         prompt::said(j, &limits, relay)
     } else {
         prompt::escalate(j, &limits, relay)
     };
-    let mut run = Run::default();
-    let launched = launch::launch(env, &handler, &cwd, prompt, idle, out, control, &mut run);
-    if let Err(e) = launched.await {
-        run.failed(e);
-    }
-    // As a worker's, they go out whatever became of the run: the seat has their ids.
-    let mut messages = handler.out.into_inner().messages;
-    if let Some(why) = &run.error {
-        fail(j, &mut result, why, run.ending.take());
-    } else if run.quota {
-        result["outcome"] = json!("quota");
-        result["why"] = json!("allowance spent");
-    } else if let Some(why) = crate::said::owes(j, &messages) {
+    let (mut result, run, mut messages) = run_apart(env, j, &cwd, prompt, idle, out, control).await;
+    if result["outcome"] == "clean"
+        && let Some(why) = crate::said::owes(j, &messages)
+    {
         fail(j, &mut result, &why, None);
     }
-    if let Some(proof) = run.proof.take() {
-        result["run"] = proof;
-    }
-    if run.launched {
-        messages.push(record::usage(j, &run));
+    // As a worker's, its words go out whatever became of the run: the seat has their ids.
+    if let Some(usage) = result["messages"].as_array_mut() {
+        messages.append(usage);
     }
     result["messages"] = json!(messages);
     let ran = run.launched.then_some(&run);
     result["record"] = draft.finish(j, &result, "", &cwd, ran);
     Ok(result)
+}
+
+/// The run of a turn that has no checkout, in the private directory `cwd`: the turn's
+/// result without its record, the run, and what the run gave to send.
+pub async fn run_apart(
+    env: &Env,
+    j: &Job,
+    cwd: &Path,
+    prompt: String,
+    idle: Idle,
+    out: &mut dyn Write,
+    control: &mut Control<'_>,
+) -> (Value, Run, Vec<Value>) {
+    let mut result = json!({"outcome":"clean","messages":[]});
+    // The handler of every turn has a checkout. This one's is the private directory, and no
+    // operation that would use it as one is open to these roles.
+    let trees = Trees::new(cwd.to_owned(), Git::default());
+    let kept = WorkRecord::default();
+    let handler = TurnHandler {
+        job: j,
+        trees: &trees,
+        dir: cwd,
+        scope: None,
+        kept: &kept,
+        out: Default::default(),
+    };
+    let mut run = Run::default();
+    let launched = launch::launch(env, &handler, cwd, prompt, idle, out, control, &mut run);
+    if let Err(e) = launched.await {
+        run.failed(e);
+    }
+    if let Some(why) = &run.error {
+        fail(j, &mut result, why, run.ending.take());
+    } else if run.quota {
+        result["outcome"] = json!("quota");
+        result["why"] = json!("allowance spent");
+    }
+    if let Some(proof) = run.proof.take() {
+        result["run"] = proof;
+    }
+    if run.launched {
+        result["messages"] = json!([record::usage(j, &run)]);
+    }
+    let sent = handler.out.into_inner().messages;
+    (result, run, sent)
 }
 
 #[cfg(test)]
