@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "req.release.run: the operator's commands on a release run and on the sync (hgl-ai#4343, the design on hgl-ai#4341, sections 3 and 5). New: v2 has no such request. None of them publishes, and none stands for the owner's yes. `prepare`: `hgl-ai release prepare REPO [VERSION]` starts a run. A repository has at most one, so it is refused while one is not over. `sync`: `hgl-ai release sync REPO` syncs now, without waiting for the tick. `again`: `hgl-ai release again REPO` goes on at the step that stopped, with a new limit. It answers no question. `withdraw`: `hgl-ai release withdraw REPO` ends a run that has no tag yet, and withdraws its question. `abandon`: `hgl-ai release abandon REPO VERSION` ends the run and records that the number is never used again. It moves and removes no tag. The reply is reply.v1: `accepted` once `doc.release.run.<repo>` has it, or `refused` with the reason: the repository is not in the list, there is no such run, the run is past the point where the action applies, or `version` or `run` is not the run's. For `sync` `accepted` says that the sync has started, and `hgl-ai release status` shows its end. The ways out that set a control aside are `override.release`.",
+  "type": "object",
+  "required": [
+    "action",
+    "repo"
+  ],
+  "properties": {
+    "action": {
+      "type": "string",
+      "enum": [
+        "prepare",
+        "sync",
+        "again",
+        "withdraw",
+        "abandon"
+      ]
+    },
+    "repo": {
+      "description": "A repository of the release list. For `sync` one of its `sync` rows too.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+    },
+    "version": {
+      "description": "abandon: the version of the run, required. prepare: the version to release. Absent there: the next one by the list.",
+      "type": "string",
+      "pattern": "^[0-9][0-9A-Za-z.+-]{0,63}$"
+    },
+    "run": {
+      "description": "again, withdraw, abandon: the `id` of the run that the sender read. Where the repository has another run by now, the request is refused.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$"
+    },
+    "reason": {
+      "description": "withdraw, abandon: why, for the record.",
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "oneOf": [
+    {
+      "description": "`abandon REPO VERSION`.",
+      "properties": {
+        "action": {
+          "const": "abandon"
+        }
+      },
+      "required": [
+        "version"
+      ]
+    },
+    {
+      "description": "The other four.",
+      "properties": {
+        "action": {
+          "enum": [
+            "prepare",
+            "sync",
+            "again",
+            "withdraw"
+          ]
+        }
+      }
+    }
+  ]
+}
