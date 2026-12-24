@@ -1,4 +1,5 @@
 //! A gate on the staged merge of the asks that are to land before it (hgl-ai#4864).
+use super::super::queue_renew::{done, edit, renewal, set_aside};
 use super::*;
 
 const SAME: [&str; 3] = ["units/demo/src/a", "units/demo/src/b", "units/next/src/a"];
@@ -474,5 +475,41 @@ async fn a_drop_during_a_look_has_the_fence_moved_before_a_base_is_used() -> Res
     assert_eq!(last[0][1], base);
     assert_eq!(kept(&run).await?, [base.as_str()]);
     run.running.stop().await?;
+    Ok(())
+}
+
+/// The saved gate of the second names a part of its commit. A renewal of the document drops
+/// that row. Without one the document reads, and the row counts for nothing.
+#[tokio::test]
+async fn a_saved_base_that_is_no_commit_holds_up_no_ask() -> Result<()> {
+    for renewed in [true, false] {
+        let run = begun(&SAME, (6, 3), "").await?;
+        run.until(|hub| gates(hub).len() == 3).await?;
+        let (at, _) = edit(&run.fleet, |value| {
+            let mut rows = value["gates"].as_array_mut().unwrap().iter_mut();
+            let row = rows.find(|row| row["request"] == "land-35").unwrap();
+            assert_eq!(row["on"], json!(["land-34"]));
+            row["main"] = json!(row["main"].as_str().unwrap()[..12]);
+            if renewed {
+                value["fences"] = json!(7);
+            }
+        })
+        .await?;
+        let run = run.restarted().await?;
+        if renewed {
+            done(renewal(&run.fleet, at).await?);
+            let said = set_aside(&run.hub);
+            assert!(said.contains("gates row"), "{said}");
+        }
+        end(&run, 34, Work::Pass).await?;
+        run.until_or_refused(|hub| gates(hub).len() == 4).await?;
+        assert_eq!(landings(&run.hub), [34]);
+        assert_eq!(gates(&run.hub)[3], (35, run.fleet.on(MAIN).await?));
+        end(&run, 35, Work::Pass).await?;
+        run.until_or_refused(|hub| landings(hub).len() == 3).await?;
+        assert_eq!(landings(&run.hub), [34, 35, 36]);
+        assert_eq!(asked_for(&run.hub), [34, 35, 36, 35]);
+        run.running.stop().await?;
+    }
     Ok(())
 }

@@ -404,9 +404,10 @@ impl Remotes {
     }
 
     /// Bring a kept staged merge into the workspace, which is empty after a restart. One
-    /// that is gone from the forge cannot be compared, so its gate does not count.
+    /// that is gone from the forge cannot be compared, so its gate does not count. The same
+    /// goes for a saved row that names no commit: it holds up nothing.
     pub(crate) async fn fetch_ahead(&self, base: &str) -> Result<()> {
-        if !self.ws.commit_exists(base).await? {
+        if full_head(base) && !self.ws.commit_exists(base).await? {
             self.ws
                 .fetch_ref_history(&self.forge, &ahead_ref(base), "refs/hgl/ahead")
                 .await?;

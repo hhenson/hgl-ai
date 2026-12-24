@@ -432,8 +432,8 @@ is the document's, and `ID` the identity that the forge's receiver has now.
   told. Then push anew, or use `merge`.
   One that only the public queue, an accepted request or the attempt names is passed over where
   its asker has heard: its landing is stated in a later second than the ask, it was dropped, or a newer ask took its place.
-- **The rest** is kept row by row. If the rows do not fit together, the queue is empty and every
-  ask is lost.
+- **The rest** is kept row by row. A gate whose base is no commit ID is dropped and asked for
+  again. If the rows do not fit together, the queue is empty and every ask is lost.
 - **The record** (`evt.lander.override`, `override.lander.v3`) names in `set_aside` what was at
   fault, what became of the attempt, each lost ask and each dropped part, in at most 64 lines of
   256 characters. The last one says how many are left out and how many are cut, and the plan has
