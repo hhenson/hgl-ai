@@ -17,7 +17,7 @@ fn is_unit(name: &str) -> bool {
 }
 
 /// What the worker chose. The platform waits for the head that the round end pushed.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Choice {
     unit: Option<String>,
     os: Option<String>,

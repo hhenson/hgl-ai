@@ -162,7 +162,7 @@ struct Rig {
 impl Rig {
     async fn new() -> Self {
         let dir = OwnedDir::new("bridge").unwrap();
-        let single = dir.path().join("contracts");
+        let single = dir.path().join("hub-contracts");
         let contracts = scope::scoped("../../contracts".as_ref(), single, false);
         let layout = Layout::read(&contracts).unwrap();
         let bridge = format!("bridge.{HOST}");
@@ -206,13 +206,12 @@ impl Rig {
         let (monitored, monitor) = monitored(&dir.path().join("monitored"));
         let file = format!(
             "[bridge]\nhost = '{HOST}'\nroles = '{at}/bin/roles'\ndata_dir = '{at}/bridge'\n\
-             contracts = '{}'\n[bridge.hub]\nurl = '{}'\ncredential = '{at}/key'\n\
+             contracts = '{at}/contracts'\n[bridge.hub]\nurl = '{}'\ncredential = '{at}/key'\n\
              [bridge.logins.login]\nuser = '{}'\nruntime = 'codex'\nlogin_dir = true\n\
              [tree]\nwork_root = '{at}/work'\n\
              [load]\nvolumes = [{{ name = 'system', path = '/' }}]\n\
              [hub_store]\nmonitor = '{monitor}'\nwarn_percent = 60\nfail_percent = 85\n\
              [install]\nbase = '{at}'\n[seat-codex]\nhost = '{HOST}'\n",
-            contracts.display(),
             live.url(),
             user()
         );

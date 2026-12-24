@@ -243,6 +243,14 @@ pub(super) fn closes(value: &Value, ask: &Value, msg: &Message) -> bool {
         && of == task(msg)
 }
 
+/// Whether `msg` is the coordinator's `assign` to the worker of `value`. Every
+/// note of a worker is of its one task.
+pub(super) fn assigns(value: &Value, msg: &Message) -> bool {
+    value["seat"]["kind"] == "worker"
+        && msg.env.kind == "note.assign"
+        && msg.env.sender == "coordinator"
+}
+
 /// Whether `msg` may end `ask` of the document `value`: it closes its task, or
 /// it is the reply that the row asks for. The reply's work is proven at the
 /// note's admission ([`replies::prove`]).
@@ -829,7 +837,8 @@ mod tests {
             host: "third".into(),
             roles: "roles".into(),
             data_dir: dir.path().into(),
-            contracts: "../../contracts".into(),
+            staged: None,
+            tree: None,
             models: Default::default(),
             adaptors: Default::default(),
             tuning: Default::default(),
@@ -838,7 +847,7 @@ mod tests {
             file: None,
             played: None,
         };
-        let p = kit::testing::player::Player::new(std::slice::from_ref(&opts.contracts)).unwrap();
+        let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
         let old = p.connect("bridge.first");
         let legacy = p.connect("bridge.second");
         let bus = Bus {

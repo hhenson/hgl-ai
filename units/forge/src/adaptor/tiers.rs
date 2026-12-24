@@ -140,7 +140,8 @@ impl Tiers {
             (Some(((pr, why), more)), _) => Check::warn(
                 "tier",
                 format!("{figures}; {pr} has no tier label: {why}; {more} more{told}"),
-                "define tier-1, tier-2 and tier-3 in the repository and let the forge token set labels",
+                "define tier-1, tier-2 and tier-3 in the repository and let the forge token set labels, \
+                 or set the label by hand",
             ),
             (None, Some(why)) => Check::warn(
                 "tier",

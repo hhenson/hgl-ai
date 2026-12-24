@@ -37,7 +37,37 @@ fn fit_rows(run: &mut Value) -> Result<bool> {
     Ok(serde_json::to_vec(run)?.len() <= RUN_LIMIT)
 }
 
+/// Halve what the failed tests show of their output, but for the first line of each. False
+/// if there is no more to give. Then only the first tests stay.
+fn shorten_failures(run: &mut Value) -> bool {
+    let Some(rows) = run["tests"]["failures"].as_array_mut() else {
+        return false;
+    };
+    let mut shorter = false;
+    for row in rows.iter_mut() {
+        let lines: Vec<_> = row["message"]
+            .as_str()
+            .unwrap_or_default()
+            .split('\n')
+            .collect();
+        if let [first, rest @ ..] = &lines[..]
+            && !rest.is_empty()
+        {
+            let kept = &rest[rest.len().div_ceil(2)..];
+            row["message"] = [&[*first], kept].concat().join("\n").into();
+            shorter = true;
+        }
+    }
+    if !shorter && rows.len() > crate::render::SHOWN {
+        rows.truncate(crate::render::SHOWN);
+        shorter = true;
+    }
+    shorter
+}
+
 fn fit_result(run: &mut Value) -> Result<()> {
+    // The output is also in the log. A verdict and its rows are only here.
+    while serde_json::to_vec(run)?.len() > RUN_LIMIT && shorten_failures(run) {}
     if !fit_rows(run)? {
         // A partial list cannot substantiate a verdict. Keep the evidence
         // local and report why the result could not be delivered.
@@ -233,7 +263,11 @@ impl Unit for Tester {
     async fn checks(&self, _: &Ctx) -> Vec<hgl_ai_kit::Check> {
         use hgl_ai_kit::Check;
         let lane = &self.jobs.lane;
-        let mut checks = vec![Check::ok("tester", &lane.cfg.host), lane.figures_check()];
+        let mut checks = vec![
+            Check::ok("tester", &lane.cfg.host),
+            lane.figures_check(),
+            lane.rustup_check(),
+        ];
         if self.jobs.serving.lock().unwrap().is_none() {
             checks.push(Check::ok("standby", "no work until the other tester ends"));
         }
@@ -673,10 +707,7 @@ impl Worker {
     /// An error and its first cause for this host's log.
     fn logged(&self, e: &anyhow::Error) -> (String, String) {
         let cfg = &self.lane.cfg;
-        let known = [
-            (cfg.contracts.as_path(), "[contracts]"),
-            (cfg.root.as_path(), "[root]"),
-        ];
+        let known = [(cfg.root.as_path(), "[root]")];
         let line = |e: &(dyn std::error::Error + 'static)| {
             crate::redact::local(&crate::recipe::logged(e), &known, HUB_MESSAGE)
         };
@@ -684,7 +715,7 @@ impl Worker {
     }
     fn shared(&self, text: &str, max: usize) -> String {
         let cfg = &self.lane.cfg;
-        crate::redact::shared(text, &[&cfg.contracts, &cfg.root], max)
+        crate::redact::shared(text, &[&cfg.root], max)
     }
     fn check_submission(r: &Value) -> Result<&str> {
         let id = field(r, "id")?;
@@ -1227,8 +1258,7 @@ impl Worker {
         // unreachable hub, and takes requests until then.
         let doc = h.doc_get(&name).await?;
         let doc = doc.context("unknown build").map_err(refusal)?;
-        // An error is this host's own, and is tried again.
-        if let Some(why) = self.lane.judge_build(&name, &doc.value)? {
+        if let Some(why) = self.lane.judge_build(&name, &doc.value) {
             return Err(Refusal(why).into());
         }
         crate::asker::check_build(r, &doc.value).map_err(refusal)
@@ -1333,10 +1363,9 @@ mod tests {
         let p = Player::new(&examples.roots()).unwrap();
         let hub = p.connect("tester");
         let root = tempfile::tempdir().unwrap();
-        let cfg = serde_json::from_value(
-            json!({"host":"test-a","root":root.path(),"contracts":"unused","tree":"unused"}),
-        )
-        .unwrap();
+        let cfg =
+            serde_json::from_value(json!({"host":"test-a","root":root.path(),"tree":"unused"}))
+                .unwrap();
         let w = Worker::new(Lane::new(cfg).unwrap());
         let request = p
             .contracts
@@ -1412,7 +1441,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let worker = || {
                 let cfg = serde_json::from_value(
-                    json!({"host":"test-a","root":dir.path(),"contracts":"unused","tree":"unused"}),
+                    json!({"host":"test-a","root":dir.path(),"tree":"unused"}),
                 )
                 .unwrap();
                 Worker::new(Lane::new(cfg).unwrap())
@@ -1489,16 +1518,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_result_that_is_too_large_loses_output_before_rows() {
+        let shown = format!("why{}\nlast", "\nx".repeat(5000));
+        let failures = vec![json!({"step":"unit","name":"t","message":shown}); 200];
+        let mut run = json!({"status":"fail","steps":[{"name":"unit","status":"fail","exit":101}],
+            "tests":{"passed":0,"failed":200,"skipped":0,"failures":failures}});
+        let steps = run["steps"].clone();
+        fit_result(&mut run).unwrap();
+        assert!(serde_json::to_vec(&run).unwrap().len() <= RUN_LIMIT);
+        assert_eq!((&run["status"], &run["steps"]), (&json!("fail"), &steps));
+        assert_eq!(run["tests"]["failures"].as_array().unwrap().len(), 200);
+        let message = run["tests"]["failures"][199]["message"].as_str().unwrap();
+        assert!(message.starts_with("why\nx\n") && message.ends_with("\nlast"));
+
+        // Without more output to lose, the first tests stay.
+        let failures = vec![json!({"step":"unit","name":"n".repeat(300)}); 4000];
+        run["tests"]["failures"] = json!(failures);
+        fit_result(&mut run).unwrap();
+        assert_eq!((&run["status"], &run["steps"]), (&json!("fail"), &steps));
+        assert_eq!(run["tests"]["failures"].as_array().unwrap().len(), 20);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn takeover_keeps_tree_claim_and_queued_work_until_cap_is_proven() {
         let examples = Examples::new();
         let p = Player::new(&examples.roots()).unwrap();
         let hub = p.connect("tester");
         let dir = tempfile::tempdir().unwrap();
-        let cfg = serde_json::from_value(
-            json!({"host":"test-a","root":dir.path(),"contracts":"unused","tree":"unused"}),
-        )
-        .unwrap();
+        let cfg =
+            serde_json::from_value(json!({"host":"test-a","root":dir.path(),"tree":"unused"}))
+                .unwrap();
         let lane = Lane::new(cfg).unwrap();
         let records = lane.launcher.records().unwrap().clone();
         use crate::exec::record::{Container, Record};
@@ -1541,10 +1591,7 @@ mod tests {
         let p = Player::new(&examples.roots()).unwrap();
         let h = p.connect("tester");
         let root = tempfile::tempdir().unwrap();
-        let cfg = serde_json::from_value(
-            json!({"host":"test-a","root":root.path(),"contracts":"unused"}),
-        )
-        .unwrap();
+        let cfg = serde_json::from_value(json!({"host":"test-a","root":root.path()})).unwrap();
         let worker = Worker::new(Lane::new(cfg).unwrap());
         let mut signal = Vec::new();
         let mut done = Vec::new();
@@ -1641,10 +1688,9 @@ mod tests {
         h.doc_create(&key(id), interrupted).await.unwrap();
         let dir = tempfile::tempdir().unwrap();
         for _ in 0..2 {
-            let cfg = serde_json::from_value(
-                json!({"host":"test-a","root":dir.path(),"tree":"unused","contracts":"unused"}),
-            )
-            .unwrap();
+            let cfg =
+                serde_json::from_value(json!({"host":"test-a","root":dir.path(),"tree":"unused"}))
+                    .unwrap();
             let worker = Worker::new(Lane::new(cfg).unwrap());
             worker.start(h.clone()).await.unwrap();
             worker.shutdown().await;

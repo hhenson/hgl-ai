@@ -40,16 +40,20 @@ impl Drop for Daemon {
     }
 }
 
+/// What the account of the tester has set and no step may see. A step has another `HOME`.
+const NOT_PASSED_ON: [&str; 7] = [
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "XDG_DATA_HOME",
+    "CARGO_HOME",
+    "TESTER_TEST_NOT_NAMED",
+];
+
 /// The program as `identity` on `host`, with its files in `dir`. `more` is the
 /// rest of its settings.
-fn daemon(
-    live: &LaidOut,
-    identity: &str,
-    host: &str,
-    dir: &Path,
-    contracts: &Path,
-    more: &str,
-) -> Daemon {
+fn daemon(live: &LaidOut, identity: &str, host: &str, dir: &Path, more: &str) -> Daemon {
     let place = |name: &str| dir.join(name);
     fs::write(place("key"), live.credential(identity).render()).unwrap();
     // A tester that runs here already reads it.
@@ -77,13 +81,14 @@ fn daemon(
         place("settings.toml"),
         format!(
             "[hub]\nurl = {:?}\ncredential = {:?}\n\
-             [tester]\nhost = {host:?}\nroot = {:?}\ncontracts = {contracts:?}\n{more}",
+             [tester]\nhost = {host:?}\nroot = {:?}\n{more}",
             live.url(),
             place("key"),
             place("root"),
         ),
     )
     .unwrap();
+    fs::create_dir_all(place("rustup/toolchains")).unwrap();
     let mut log = fs::OpenOptions::new();
     let log = log.create(true).append(true).open(place("log")).unwrap();
     let program = Command::new(program())
@@ -91,6 +96,8 @@ fn daemon(
         .env("HGL_AI_HOST_FILE", place("settings.toml"))
         .env("HGL_AI_CAP", place("cap"))
         .env_remove("HGL_AI_LOG")
+        .envs(NOT_PASSED_ON.map(|name| (name, place("account"))))
+        .env("RUSTUP_HOME", place("rustup"))
         .stderr(log)
         .spawn();
     Daemon(program.unwrap())
@@ -194,7 +201,7 @@ async fn again_of_a_passed_run_is_refused_and_the_next_build_is_tested() {
         let operator = live.connect("operator", Arc::new(UtcClock)).await.unwrap();
         let kinds = ["evt.tester.verdict", "evt.tester.not_run"].map(String::from);
         let mut results = operator.consume("results", &kinds).await.unwrap();
-        let _daemon = daemon(&live, "tester", "test-a", dir.path(), &root, "");
+        let _daemon = daemon(&live, "tester", "test-a", dir.path(), "");
         let log = dir.path().join("log");
 
         build(&builder, &event, &record, "20261219-090500-ab12cd").await;
@@ -215,6 +222,69 @@ async fn again_of_a_passed_run_is_refused_and_the_next_build_is_tested() {
 
         build(&builder, &event, &record, "20261219-090501-ab12cd").await;
         passed(&mut results, "20261219-090501-ab12cd").await;
+        serving.abort();
+    })
+    .await;
+}
+
+/// hgl-ai#4342: without `HOME` the builder's tests failed, and the account's has sign-ins.
+#[tokio::test]
+async fn each_step_has_an_empty_home_of_its_own_and_no_variable_that_is_not_named() {
+    guarded(async {
+        let contracts = examples::Examples::new();
+        let [root] = contracts.roots();
+        let layout = Layout::read(&root).unwrap();
+        let live = LaidOut::start(&layout, &["tester", "builder", "operator"]).await;
+        let example = |path: &str| -> Value {
+            serde_json::from_slice(&fs::read(root.join("builder").join(path)).unwrap()).unwrap()
+        };
+        let event = example("evt.builder.built.v1.examples/ok/gate-task.json");
+        let record = example("doc.builder.build.v2.examples/ok/gate-pass-replaced.json");
+
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().canonicalize().unwrap();
+        fs::create_dir(at.join("account")).unwrap();
+        let unset: String = NOT_PASSED_ON[1..]
+            .iter()
+            .map(|name| format!("test -z \"${{{name}+set}}\"\n"))
+            .collect();
+        // The double of cap lets a step write beside the tester's root.
+        let check = format!(
+            r#"#!/bin/sh
+set -eu
+{unset}test "$HOME" != "{at}/account"
+test -z "$(ls -A "$HOME")"
+: >"$HOME/mine"
+test "$RUSTUP_HOME" = "{at}/rustup"
+echo "$HOME" >>"{at}/homes"
+echo "test $1 ... ok"
+"#,
+            at = at.display()
+        );
+        let mut recipe = "repo='demo'\nunit='builder'\n".to_owned();
+        for (name, needs) in [("one", ""), ("two", ""), ("after", "'step:one'")] {
+            recipe.push_str(&format!(
+                "[[step]]\nname='{name}'\nrun='tests/check {name}'\nparser='cargo'\nneeds=[{needs}]\n"
+            ));
+        }
+        let pack = [(PACK[0].0, recipe), (PACK[1].0, check)];
+
+        let builder = Arc::new(live.connect("builder", Arc::new(UtcClock)).await.unwrap());
+        let serving = tokio::spawn(serve_artifacts(builder.clone(), pack));
+        let operator = live.connect("operator", Arc::new(UtcClock)).await.unwrap();
+        let kinds = ["evt.tester.verdict", "evt.tester.not_run"].map(String::from);
+        let mut results = operator.consume("results", &kinds).await.unwrap();
+        let _daemon = daemon(&live, "tester", "test-a", &at, "");
+        build(&builder, &event, &record, "20261219-090500-ab12cd").await;
+        passed(&mut results, "20261219-090500-ab12cd").await;
+
+        let homes = fs::read_to_string(at.join("homes")).unwrap();
+        let homes: std::collections::BTreeSet<_> = homes.lines().map(Path::new).collect();
+        assert_eq!(homes.len(), 3, "{homes:?}");
+        for home in homes {
+            assert!(home.starts_with(at.join("root")), "{home:?}");
+            assert!(!home.exists(), "{home:?}");
+        }
         serving.abort();
     })
     .await;
@@ -250,7 +320,7 @@ async fn two_testers_test_each_build_once_and_answer_each_request_once() {
             let host = testers[i].strip_prefix("tester.").unwrap();
             let peer = testers[1 - i].strip_prefix("tester.").unwrap();
             let more = format!("[tester.peers.{peer}]\nplatform = {os:?}\narch = {arch:?}\n");
-            daemon(&live, testers[i], host, dirs[i].path(), &root, &more)
+            daemon(&live, testers[i], host, dirs[i].path(), &more)
         });
         for _ in testers {
             let d = results.next().await.unwrap().unwrap();
@@ -364,7 +434,7 @@ impl Site {
     /// Start the program and wait until it is up. Its `id` tells it from others.
     async fn start(&mut self) -> (Daemon, Value) {
         let dir = self.dir.path();
-        let daemon = daemon(&self.live, "tester", "test-a", dir, &self.root, "");
+        let daemon = daemon(&self.live, "tester", "test-a", dir, "");
         (daemon, next(&mut self.ups).await["id"].clone())
     }
     async fn build(&self, id: &str) {

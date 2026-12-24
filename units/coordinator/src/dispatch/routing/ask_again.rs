@@ -13,14 +13,15 @@ pub(super) struct Again {
     /// The NOTE places of the request that it repeats, and of those that one
     /// repeats in turn. A receipt for any of them answers it.
     notes: Vec<u64>,
-    /// How many receipts these had when the operator asked. None earned credit.
+    /// How many receipts these had when it was asked for. None earned credit.
     answers: usize,
 }
 
 impl Again {
     /// What the note says after the request's own text.
     pub(super) fn text(&self) -> String {
-        format!(". Asked again, by the operator's word: {}", self.by.reason)
+        let who = self.by.who();
+        format!(". Asked again, by {who}'s word: {}", self.by.reason)
     }
 
     /// Turn the request's decision into this one's. It binds nobody.
@@ -35,7 +36,8 @@ impl Again {
         if !self.set_aside.is_empty() {
             reason += &format!("; set aside: {}", self.set_aside.join("; "));
         }
-        body["reason"] = json!(format!("{reason}; the operator: {}", self.by.reason));
+        let who = self.by.who();
+        body["reason"] = json!(format!("{reason}; {who}: {}", self.by.reason));
     }
 }
 
@@ -147,7 +149,7 @@ impl Dispatch {
 
     /// Send such an order, or finish one that was cut. One whose note is out
     /// is always recorded. Before that, the request it repeats must still stand
-    /// with no answer since the operator asked.
+    /// with no answer since it was asked for.
     pub(in crate::dispatch) async fn ask_again(
         &self,
         hub: &dyn Hub,
@@ -168,6 +170,11 @@ impl Dispatch {
             if !stands || !row.reviews_now(order) {
                 let why = "the review request that it repeats stands no longer";
                 return Ok(Handled::Refused(why.into()));
+            }
+            if let Some(a) = &order.again
+                && !row.one_more.stands(&a.by)
+            {
+                return Ok(Handled::Refused(GONE.into()));
             }
             // The receipt is folded before the route that judges it.
             if let (Some(a), Some(seat)) = (&order.again, &i.recipient)

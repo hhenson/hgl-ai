@@ -177,7 +177,7 @@ pub(super) async fn amend(h: &H, unit: &str, name: &str, change: impl FnOnce(&mu
 }
 
 /// `from`'s record again as `id`, changed by `change`.
-async fn copy(h: &H, unit: &str, from: &str, id: &str, change: impl FnOnce(&mut Value)) {
+pub(super) async fn copy(h: &H, unit: &str, from: &str, id: &str, change: impl FnOnce(&mut Value)) {
     let hub = h.p.connect(&h.p.identity(unit));
     let kind = if unit == "tester" {
         "doc.tester.run."
@@ -1086,7 +1086,7 @@ async fn a_reply_admitted_from_a_bare_sender_ends_its_wait_after_the_cutover() {
         running.stop().await.unwrap();
         gate.open();
         assert_eq!(ids(&h.record().await), json!(["ask-a", "ask-held"]));
-        h.opts.contracts = cut_over(h._dir.path());
+        h.opts.tree = Some(cut_over(h._dir.path()));
         let running = h.start().await;
         h.ack(&place).await;
         h.p.hub
@@ -1109,7 +1109,7 @@ async fn a_reply_admitted_from_a_bare_sender_ends_its_wait_after_the_cutover() {
 async fn a_per_host_reply_is_taken_from_the_host_of_its_work() {
     for case in ["build", "release", "direct"] {
         let mut h = H::new(json!([])).await;
-        h.opts.contracts = cut_over(h._dir.path());
+        h.opts.tree = Some(cut_over(h._dir.path()));
         for unit in ["builder", "tester"] {
             h.p.hub.unit(unit, unit, true);
         }

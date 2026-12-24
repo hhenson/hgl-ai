@@ -171,6 +171,13 @@ pub(crate) async fn unasked(hub: &dyn Hub, task: &Task, at: u64, why: &str) -> R
     once(hub, task, id, at, "override", "park", reason).await
 }
 
+/// Report that the controller's one more turn did not go out.
+pub(crate) async fn not_given(hub: &dyn Hub, task: &Task, at: u64, why: &str) -> Result<()> {
+    let id = format!("not-given-{at}-{}", crate::review::scope(task));
+    let reason = format!("the worker gets no more turn: {why}");
+    once(hub, task, id, at, "asked", "park", reason).await
+}
+
 /// Report a proof that earns no credit because its history is incomplete.
 pub(crate) async fn unproved(
     hub: &dyn Hub,
@@ -256,13 +263,14 @@ async fn behind(hub: &dyn Hub) -> Result<Vec<String>> {
     Ok(found)
 }
 
-/// Wake each parked row, each ask and operator's step that is due again,
+/// Wake each parked row, each ask, bind and operator's step that is due again,
 /// and the tasks that wait for an allowance.
 pub async fn watch(hub: Arc<dyn Hub>) -> Result<()> {
     tokio::select! {
         ended = folds(hub.clone()) => ended,
         ended = crate::again::watch(&crate::again::LAND, hub.clone()) => ended,
         ended = crate::again::watch(&crate::again::STEP, hub.clone()) => ended,
+        ended = crate::again::watch(&crate::again::BIND, hub.clone()) => ended,
         ended = crate::again::watch(&crate::again::RUN, hub.clone()) => ended,
         ended = crate::allowance::watch(hub) => ended,
     }

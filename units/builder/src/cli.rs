@@ -138,8 +138,8 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
     }
     ensure!(cmd == "serve" && args.is_empty(), "unexpected arguments");
     let key = format!("doc.builder.control.{}", cfg.host);
-    let contracts =
-        Contracts::open(std::slice::from_ref(&cfg.contracts)).map_err(anyhow::Error::msg)?;
+    // Its own, so that an old and a new builder on one host each read theirs.
+    let contracts = Contracts::built().map_err(anyhow::Error::msg)?;
     std::fs::create_dir_all(&cfg.root)?;
     let _lock = crate::lock::FileLock::try_lock(&cfg.root.join("builder.lock"))?
         .context("already serving")?;
@@ -371,6 +371,10 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                 rows.retain(|r| r["unit"] == unit.as_str());
             }
             if cmd == "list" {
+                // `status` has the texts of an artifact's files.
+                for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+                    row.remove("files");
+                }
                 return display(rows.into());
             }
             let mut groups: BTreeMap<String, Vec<Summary>> = BTreeMap::new();
@@ -539,13 +543,9 @@ mod tests {
         (hub, clock)
     }
     #[cfg(feature = "integration")]
-    fn host_a(
-        root: &std::path::Path,
-        contracts: &crate::integration::examples::Examples,
-    ) -> Settings {
-        assert!(contracts.manifest().is_file());
+    fn host_a(root: &std::path::Path) -> Settings {
         serde_json::from_value(json!({"host":"host-a","root":root,
-            "contracts":contracts.roots()[0],"tree":"unused","checks":"unused",
+"tree":"unused","checks":"unused",
             "toolchain":"example"}))
         .unwrap()
     }
@@ -555,7 +555,6 @@ mod tests {
     async fn each_start_gives_the_boot_of_the_host() {
         let (hub, clock) = hub();
         let root = tempfile::tempdir().unwrap();
-        let contracts = crate::integration::examples::Examples::new();
         let builder = Arc::new(hub.connect("builder.host-a"));
         let ups = |hub: &hgl_ai_kit::hub::memory::MemoryHub| {
             let mut stored = hub.stored();
@@ -565,12 +564,7 @@ mod tests {
         // The system can correct the time of its boot between two reads.
         let mut boots = vec![way::boot().unwrap()];
         for start in 1..=2 {
-            let service = administer(
-                builder.clone(),
-                host_a(root.path(), &contracts),
-                "serve",
-                &[],
-            );
+            let service = administer(builder.clone(), host_a(root.path()), "serve", &[]);
             let stop = async {
                 hub.until(|h| ups(h).len() == start).await;
                 control(builder.as_ref(), "host-a", "handover")
@@ -595,8 +589,7 @@ mod tests {
             let (hub, clock) = hub();
             hub.unit("bridge", "bridge", true);
             let root = tempfile::tempdir().unwrap();
-            let contracts = crate::integration::examples::Examples::new();
-            let cfg = host_a(root.path(), &contracts);
+            let cfg = host_a(root.path());
             let builder = Arc::new(hub.connect("builder.host-a"));
             let service = administer(builder.clone(), cfg, "serve", &[]);
             let bridge = hub.connect("bridge.host-a");
@@ -741,7 +734,7 @@ mod tests {
         let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
         hub.rights(&crate::rights(true));
         let cfg: Settings = serde_json::from_value(json!({"host":"host-b","root":"r","tree":"t",
-            "checks":"c","toolchain":"x","contracts":"c",
+            "checks":"c","toolchain":"x",
             "peers":{"host-a":{"platform":"linux","arch":"x86_64"}}}))
         .unwrap();
         let host = |cmd: &str, args: &[&str]| {

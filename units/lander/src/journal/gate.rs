@@ -1,16 +1,19 @@
-//! One unit, explicit platform verdicts and exact-head evidence. The test
-//! peers supply scope, recipes and the current EVT position.
-use super::{GateUnit, LandAsk, Remotes, Staged};
+//! Every required target with explicit platform verdicts, and exact-head
+//! evidence. The test peers supply scope, recipes and the current EVT position.
+use super::{GateUnit, LandAsk, Proved, Remotes, Staged};
 use crate::{
     attempt::{Bound, Evidence, digest},
     builds::{Change, DispatchPass, Want},
+    contract_read,
     evidence::{
         Checked, Passed, Review, Target, Writers, complete_originals, main_carries, reviews,
     },
+    follow,
     git::full_head,
-    history,
+    history, plan,
+    required::Source,
     review_facts::MainFact,
-    review_judge::{Judgement, Limits, Outcome, judge_with},
+    review_judge::{Judgement, Limits, Outcome, judge_early, judge_with},
     review_policy::PolicyDoc,
     risk,
     standing::{Broken, Standing, Status, ends, fails, on},
@@ -26,6 +29,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
+
+/// By target and platform.
+pub type Works = BTreeMap<(String, String), Work>;
 
 pub struct Work {
     pub build: u64,
@@ -46,6 +52,9 @@ pub struct Asked {
     pub issues: Vec<u64>,
     /// Evidence for this visit is stored after this EVT place.
     pub after: u64,
+    /// The first EVT place proved to be of this visit, or 0 if the lander saw
+    /// no other visit before.
+    pub began: u64,
 }
 
 /// A bound place as the hub gave it, before what it holds was read.
@@ -75,10 +84,14 @@ pub struct Gate<'a> {
     pub hold_labels: &'a dyn Fn() -> Vec<String>,
     /// The review judge's figures.
     pub limits: Limits,
+    /// The target that changed. What else is to be proved is worked out again
+    /// at each check (`required::Source`).
     pub unit: &'a str,
     /// The owner's rows that chose the unit, if they did (`plan::unit_of`).
     pub rows: Option<&'a Value>,
-    pub work: &'a BTreeMap<String, Work>,
+    /// The installed `hgl-ai-checks`.
+    pub checks: Option<&'a Path>,
+    pub work: &'a Works,
     pub revoked: &'a dyn Fn(&str, u64) -> bool,
     /// Whether an event about the change was delivered after these.
     pub news: &'a dyn Fn() -> bool,
@@ -89,8 +102,11 @@ pub struct Gate<'a> {
 #[derive(PartialEq, Eq)]
 pub(super) struct Decision {
     pub review: Judgement,
-    pub unit: GateUnit,
+    /// The changed target first.
+    targets: Vec<GateUnit>,
+    /// Of each target on each of its platforms, in that order.
     passes: Vec<DispatchPass>,
+    pub read: Option<contract_read::Read>,
     settings: String,
     questions: Questions,
     risk: risk::At,
@@ -99,7 +115,8 @@ pub(super) struct Decision {
 }
 
 fn judged(policy: Result<&PolicyDoc, &str>, facts: &Checked<'_>, limits: &Limits) -> Judgement {
-    judge_with(policy, &facts.change, &facts.receipts, limits)
+    let (change, receipts) = (&facts.change, &facts.receipts);
+    judge_early(policy, change, receipts, limits, &facts.early)
 }
 
 /// The review that the landing asks for. `waived`: the tier at which the landing
@@ -158,12 +175,35 @@ fn require_unheld(pr: &[String], holds: &[String]) -> Result<()> {
 }
 
 impl Decision {
+    pub(super) fn changed(&self) -> Result<&GateUnit> {
+        self.targets.first().context("no gate target")
+    }
+
+    /// The exact evidence, for the record of the attempt.
+    pub(super) fn proofs(&self) -> Vec<Proved> {
+        let targets = self.targets.iter();
+        let each = targets.flat_map(|t| t.platforms.iter().map(move |p| (&t.unit, p)));
+        each.zip(&self.passes)
+            .map(|((unit, platform), pass)| Proved {
+                unit: unit.clone(),
+                platform: platform.clone(),
+                build: pass.build,
+                verdict: pass.verdict,
+                records: pass
+                    .records
+                    .iter()
+                    .map(|(key, revision)| (key.clone(), revision.0))
+                    .collect(),
+            })
+            .collect()
+    }
+
     /// Each place that the decision rests on. Ask before reading them for
     /// the check whose result is pushed: a stream made again after this has
     /// another time, and the receiver refuses.
     pub(super) async fn before(&self, hub: &dyn Hub) -> Result<Vec<Before>> {
         let mut before = Vec::new();
-        for kind in history::kinds() {
+        for kind in history::kinds(self.read.is_some()) {
             before.push(Before {
                 at: hub.stream_state(kind).await?,
                 revision: None,
@@ -415,7 +455,12 @@ impl Gate<'_> {
         };
         st.take(4, require_clear_threads(target, &originals));
         let seen = st.take(1, crate::tier::from_originals(target, &originals));
-        let settings = st.take(5, self.read_settings());
+        let settings = self.read_settings().and_then(|read| {
+            // Its line can have been set since the round began.
+            ensure!(!follow::is_followed(&read.1, target.repo), follow::REFUSED);
+            Ok(read)
+        });
+        let settings = st.take(5, settings);
         let (Some(seen), Some((settings, file))) = (seen, settings) else {
             st.take::<()>(1, Err(anyhow::anyhow!("not judged without the settings")));
             return (st, None);
@@ -423,11 +468,12 @@ impl Gate<'_> {
         // Under other rows the paths can need another gate.
         if self
             .rows
-            .is_some_and(|rows| rows != crate::plan::rows(&file, target.repo))
+            .is_some_and(|rows| rows != plan::rows(&file, target.repo))
         {
             st.take::<()>(1, Err(anyhow::anyhow!("landing settings changed")));
         }
-        let after = seen.after.max(self.asked.map_or(0, |a| a.after));
+        let present = contract_read::Present::of(&seen, self.asked.ok());
+        let after = present.after;
         let read = risk::Read {
             events: self.events,
             issues: self.issues,
@@ -442,21 +488,11 @@ impl Gate<'_> {
         }
         let names = risk.as_ref().map(|(_, labels)| &labels.issue.current[..]);
         let policy = PolicyDoc::read(hub, &self.limits).await;
-        let writer_family = policy
-            .as_ref()
-            .is_ok_and(PolicyDoc::may_count_writer_family);
+        let rules = policy.as_ref().map_err(String::as_str);
         let facts = self
-            .facts(
-                remote,
-                target,
-                names,
-                &originals,
-                after,
-                &file,
-                writer_family,
-            )
+            .facts(remote, target, names, &originals, after, &file, rules)
             .await;
-        let facts = match facts {
+        let mut facts = match facts {
             Ok(facts) => Some(facts),
             Err(e) => {
                 let unread = (!e.is::<Broken>()).then(|| format!("the review is not judged: {e}"));
@@ -467,6 +503,25 @@ impl Gate<'_> {
                 none
             }
         };
+        // On line 1: the coordinator asks for the read itself, and would take
+        // another line for a missing review or sign-off.
+        let read = match self.unit {
+            plan::CONTRACTS => {
+                // By the rules read above, at each check: they can name another
+                // designer while the gate runs.
+                let designer = policy.as_ref().ok().and_then(PolicyDoc::designer);
+                let read = revocations(&file).and_then(|listed| {
+                    contract_read::check(target, &originals, present, designer, |who, seq| {
+                        (self.revoked)(who, seq) || listed(who, seq)
+                    })
+                });
+                st.take(1, read)
+            }
+            _ => None,
+        };
+        if let (Some(facts), Some(read)) = (&mut facts, &read) {
+            facts.early = contract_read::early(target, &originals, after, read, &facts.receipts);
+        }
         // Taken below, in the order of the lines. The review needs it here.
         let tier = match &risk {
             Some((_, labels)) => Some(
@@ -483,7 +538,6 @@ impl Gate<'_> {
         };
         let mut review = None;
         if let Some(facts) = &facts {
-            let rules = policy.as_ref().map_err(String::as_str);
             // Unread labels are not `unknown`, which a rule can accept: without
             // the document the review is not judged and a finding ends nothing.
             let judged = names.map(|_| judged(rules, facts, &self.limits));
@@ -586,7 +640,7 @@ impl Gate<'_> {
         let (
             Some(facts),
             Some(review),
-            Some((platforms, passes)),
+            Some((targets, passes)),
             Some(questions),
             Some((risk, _)),
             None,
@@ -596,11 +650,9 @@ impl Gate<'_> {
         };
         let decision = Decision {
             review,
-            unit: GateUnit {
-                unit: self.unit.into(),
-                platforms,
-            },
+            targets,
             passes,
+            read,
             settings,
             questions,
             risk,
@@ -625,9 +677,9 @@ impl Gate<'_> {
         Ok((text, file))
     }
 
-    /// `writer_family`: whether the policy can count a review by a family that wrote
-    /// the change. If not, such a review must not cause a Git read: what it names
-    /// could stop a landing that needs nothing of it.
+    /// A review by a family that wrote the change causes a Git read only if a stage of
+    /// the rule for this change could use it: what it names could stop a landing that
+    /// needs nothing of it (#3512). Without `names` no rule is judged.
     #[allow(clippy::too_many_arguments)]
     async fn facts<'a>(
         &self,
@@ -637,7 +689,7 @@ impl Gate<'_> {
         originals: &[&Message],
         after: u64,
         file: &Value,
-        writer_family: bool,
+        policy: Result<&PolicyDoc, &str>,
     ) -> Result<Checked<'a>> {
         let broken = |at: String| anyhow::Error::new(Broken(at));
         let chain = Writers::trace(&target, originals).map_err(broken)?;
@@ -663,9 +715,43 @@ impl Gate<'_> {
             (self.revoked)(sender, seq) || listed(sender, seq)
         })
         .map_err(anyhow::Error::msg)?;
+        let mut mains = BTreeMap::new();
+        let build = |on_main: &BTreeSet<&str>, mains: &BTreeMap<&str, MainFact>| {
+            Checked::from_originals(
+                target,
+                names.unwrap_or_default(),
+                writers.clone(),
+                reviews.clone(),
+                |s| on_main.contains(s),
+                |s| {
+                    mains
+                        .get(s)
+                        .cloned()
+                        .unwrap_or_else(|| MainFact::NotCarried("unverified review".into()))
+                },
+            )
+        };
+        // First the others: a stage can exclude the families that signed off.
+        let others = reviews.eligible.iter();
+        let others = others.filter(|r| !r.by_writer_family(&writers));
+        prove_ancestors(
+            remote,
+            target.main,
+            others.filter_map(Review::base),
+            &mut on_main,
+        )
+        .await?;
+        let early = build(&on_main, &mains);
+        let rule = names.map(|_| judge_with(policy, &early.change, &[], &self.limits));
+        let usable = |old_main| {
+            rule.as_ref().map_or_else(BTreeSet::new, |rule| {
+                early.usable_by_writer_family(policy, rule, old_main)
+            })
+        };
+        let mut own = usable(false);
         let credible = || {
             let all = reviews.eligible.iter();
-            all.filter(|r| writer_family || !r.by_writer_family(&writers))
+            all.filter(|r| !r.by_writer_family(&writers) || own.contains(&r.seq()))
         };
         prove_ancestors(
             remote,
@@ -676,7 +762,6 @@ impl Gate<'_> {
         .await?;
         // One proof per distinct reviewed main, scoped to this gate pass.
         // The judge still decides independently for each original and stage.
-        let mut mains = BTreeMap::new();
         for reviewed in credible().filter_map(|r| r.reviewed_main(|s| on_main.contains(s))) {
             if reviewed != target.main && !mains.contains_key(reviewed) {
                 let fact =
@@ -684,19 +769,27 @@ impl Gate<'_> {
                 mains.insert(reviewed, fact);
             }
         }
-        Ok(Checked::from_originals(
-            target,
-            names.unwrap_or_default(),
-            writers,
-            reviews,
-            |s| on_main.contains(s),
-            |s| {
-                mains
-                    .get(s)
-                    .cloned()
-                    .unwrap_or_else(|| MainFact::NotCarried("unverified review".into()))
-            },
-        ))
+        let facts = build(&on_main, &mains).with_unread_bases(&own);
+        let open = facts.unanswered_finding(policy, rule.as_ref());
+        let Some(open) = open.filter(|open| !open.old_main) else {
+            return Ok(facts);
+        };
+        // An open finding stops the landing. Whether it waits for a review of this main
+        // (#3526) can depend on the base of one that no stage can use.
+        let later = usable(true);
+        let later = reviews
+            .eligible
+            .iter()
+            .filter(|r| r.seq() > open.at && later.contains(&r.seq()));
+        own.extend(later.clone().map(Review::seq));
+        prove_ancestors(
+            remote,
+            target.main,
+            later.filter_map(Review::base),
+            &mut on_main,
+        )
+        .await?;
+        Ok(build(&on_main, &mains).with_unread_bases(&own))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -709,12 +802,17 @@ impl Gate<'_> {
         originals: &[&Message],
         after: u64,
         file: &Value,
-    ) -> Result<(Vec<String>, Vec<DispatchPass>)> {
-        let platforms = platforms(file, target.repo, self.unit)?;
-        ensure!(
-            platforms.len() == self.work.len(),
-            "incomplete platform plan"
-        );
+    ) -> Result<(Vec<GateUnit>, Vec<DispatchPass>)> {
+        let source = Source {
+            ws: &remote.ws,
+            file,
+            repo: target.repo,
+            staged,
+            checks: self.checks,
+        };
+        let targets = Box::pin(source.targets(self.unit)).await?;
+        let needed: usize = targets.iter().map(|t| t.platforms.len()).sum();
+        ensure!(needed == self.work.len(), "incomplete platform plan");
         let at = |seq| {
             let event = originals
                 .iter()
@@ -728,15 +826,19 @@ impl Gate<'_> {
             Ok::<_, anyhow::Error>(event)
         };
         let change = match self.unit {
-            crate::plan::REPOSITORY => Some(Change::read(&remote.ws, staged).await?),
+            plan::REPOSITORY => Some(Change::read(&remote.ws, staged).await?),
             _ => None,
         };
         let mut passes = Vec::new();
-        for platform in &platforms {
-            let work = self.work.get(platform).context("missing gate platform")?;
+        let each = targets
+            .iter()
+            .flat_map(|t| t.platforms.iter().map(move |p| (&t.unit, p)));
+        for (unit, platform) in each {
+            let work = self.work.get(&(unit.clone(), platform.clone()));
+            let work = work.context("missing gate platform")?;
             let want = Want {
                 target,
-                unit: self.unit,
+                unit,
                 platform,
                 tree: &staged.tree,
                 build_recipe: work.build_recipe,
@@ -749,7 +851,7 @@ impl Gate<'_> {
                     .await?,
             );
         }
-        Ok((platforms, passes))
+        Ok((targets, passes))
     }
 }
 

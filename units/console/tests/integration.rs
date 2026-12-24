@@ -66,12 +66,28 @@ fn layout() -> Layout {
 
 /// The good examples of a contract, by their file's name.
 fn examples(contract: &str) -> impl Iterator<Item = (String, Value)> {
-    let unit = contract.split('.').nth(1).unwrap();
+    // `alive.v1` is of no unit.
+    let unit = match contract.split('.').collect::<Vec<_>>()[..] {
+        [_, _] => "common",
+        ref id => id[1],
+    };
     let dir = format!("{unit}/{contract}.examples/ok/");
     CONTRACTS.iter().filter_map(move |(name, text)| {
         let file = name.strip_prefix(&dir)?.strip_suffix(".json")?;
         Some((file.to_owned(), serde_json::from_str(text).unwrap()))
     })
+}
+
+/// `value` without who gave an answer or tapped, wherever that stands.
+fn without_who(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            fields.retain(|name, _| name != "user" && name != "handle");
+            fields.values_mut().for_each(without_who);
+        }
+        Value::Array(all) => all.iter_mut().for_each(without_who),
+        _ => {}
+    }
 }
 
 fn ask(address: &str, path: &str, host: &str) -> (u16, BufReader<TcpStream>) {
@@ -142,20 +158,23 @@ impl Page {
     }
 }
 
+/// The identity of `unit`, that of `host` where its row gives each host one.
+fn identity(layout: &Layout, unit: &str, host: &str) -> String {
+    match layout.units.iter().any(|u| u.unit == unit && u.per_host) {
+        true => format!("{unit}.{host}"),
+        false => unit.to_owned(),
+    }
+}
+
 #[tokio::test]
 async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
+    let layout = layout();
+    let own = |unit: &str| identity(&layout, unit, "host-a");
+    let (builder, tester, bridge) = (own("builder"), own("tester"), own("bridge"));
     let units = [
-        "console",
-        "state",
-        "rules",
-        "builder",
-        "tester",
-        "deploy",
-        "usage",
-        "owner",
-        "bridge.host-a",
+        "console", "state", "rules", &builder, &tester, "deploy", "usage", "owner", &bridge,
     ];
-    let live = LaidOut::start(&layout(), &units).await;
+    let live = LaidOut::start(&layout, &units).await;
     let connect = |who: &'static str| live.connect(who, Arc::new(UtcClock));
     let state = connect("state").await.unwrap();
     let rules = connect("rules").await.unwrap();
@@ -185,31 +204,23 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
         ("doc.state.host", "doc.state.host.v1"),
         ("doc.state.thread", "doc.state.thread.v2"),
         ("doc.deploy.host", "doc.deploy.host.v1"),
+        ("doc.rules.alive", "alive.v1"),
+        ("doc.bridge.alive", "alive.v1"),
         ("doc.builder.build", "doc.builder.build.v2"),
         ("doc.tester.run", "doc.tester.run.v2"),
         ("doc.usage.account", "doc.usage.account.v1"),
         ("doc.bridge.load", "doc.bridge.load.v1"),
         ("doc.owner.thread", "doc.owner.thread.v1"),
     ] {
-        // The bridge has an identity for each host.
-        let unit = match of.split('.').nth(1).unwrap() {
-            "bridge" => "bridge.host-a",
-            unit => unit,
-        };
-        let hub = live.connect(unit, Arc::new(UtcClock)).await.unwrap();
+        let unit = own(of.split('.').nth(1).unwrap());
+        let hub = live.connect(&unit, Arc::new(UtcClock)).await.unwrap();
         let before = others.len();
         for (file, mut doc) in examples(contract) {
             let name = format!("{of}.{file}");
             hub.doc_create(&name, doc.clone()).await.unwrap();
             // Of a question's thread the page is not given who answered.
             if contract == "doc.owner.thread.v1" {
-                let said = doc["messages"].as_array_mut().into_iter().flatten();
-                for said in said.filter_map(Value::as_object_mut) {
-                    said.retain(|field, _| field != "user" && field != "handle");
-                }
-                if let Some(answer) = doc.get_mut("answer").and_then(Value::as_object_mut) {
-                    answer.retain(|field, _| field != "user" && field != "handle");
-                }
+                without_who(&mut doc);
             }
             // Of a thread only the title is shown.
             if contract == "doc.state.thread.v2" {
@@ -256,12 +267,18 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
         .expect(&said)
         .to_owned();
 
-    // The page's data are the documents.
+    // The page's data are the documents, and that the console itself runs.
     let mut page = Page::open(&address);
+    let sign = |p: &Page| {
+        let mut names = p.docs.keys();
+        names.find(|n| n.starts_with("doc.console.alive.")).cloned()
+    };
     page.until(|p| {
         let sources = p.status["sources"].as_object();
-        sources.is_some_and(|s| s.values().all(Value::is_null))
+        sign(p).is_some() && sources.is_some_and(|s| s.values().all(Value::is_null))
     });
+    let runs = page.docs.remove(&sign(&page).unwrap()).unwrap();
+    assert_eq!(runs["unit"], "console");
     let order = json!({ "queue_priority": fleet["queue_priority"] });
     assert_eq!(page.docs.remove("doc.rules.rules"), Some(order));
     let (shown, rest): (Map<_, _>, Map<_, _>) =

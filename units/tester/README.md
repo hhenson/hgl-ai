@@ -6,8 +6,7 @@ select the suites whose `on` names `nightly` on the newest artifact of
 each unit. An artifact built with an omission is passed over, and a unit
 whose packed `tests.toml` has no such suite gets no run. A recipe that
 cannot be read in time, or that names another repository or unit, does not
-cancel the night: the run ends with that reason. A host that cannot read
-the builder's contract plans nothing, and the tick is tried again.
+cancel the night: the run ends with that reason.
 The tick saves its builds and run IDs in a private hub document, and is
 then done. The worker reads the recipes beside the service, saves which
 runs remain, and queues them. So a builder that is slow or away delays the
@@ -151,8 +150,10 @@ test, the launcher atomically replaces the setup record. A surviving
 setup record proves the test was never authorized, so recovery can
 release the claim once cap exits. Ambiguous records still block startup.
 
-A file that `run` names and the pack does not have ends the step as not run, and
-the reason names it. A file that a step leaves and the tester does not keep is
+A step whose `run` names a file or directory that the pack does not have fails at
+once, and the reason names it (hgl-ai#4213). The cause is in the change, so the
+worker that asked gets this result as any other, and no retry is made. A step that
+cannot start for another reason (the host, a need) is not run. A file that a step leaves and the tester does not keep is
 in the tester's log with its size and the limit, and in the step's reason where
 it was a report that the verdict needs.
 
@@ -183,6 +184,16 @@ A step that fails is tried once more. If a stop cuts off that retry, the step
 keeps the exit, errors, tests and log of its first attempt, and its reason ends
 in `the retry was stopped`. It counts as failed if another step's failure
 stopped it, and as `stopped` if the whole run was stopped (hgl-ai#3856).
+
+The result of a failed step names its failed tests in `tests.failures`, also where the
+recipe names no `parser` or the wrong one: the log is then read as `cargo test`, `ctest`,
+`pytest` and `hgl test` output (hgl-ai#4205). A `message` is the reason, and below it the
+last lines of what the test printed, masked as a log reply is. If no failed test can be
+read, the step itself is the one failure, under its own name and with its own last lines.
+So `tests.failed` is never 0 in a run that failed by a step; for such a step it is the
+least that failed. A result names up to 20 tests of each step. `start` and `end` say where
+the whole output is, for `hgl-ai test log`. A result too large for a hub message gives up
+these lines first.
 
 The first permit starts cap. Its inner launcher reports readiness and
 waits for a second permit before starting a test. Cancellation before
@@ -269,7 +280,9 @@ no other takes them over. A request passed to it gets no answer until then.
 ## Running
 
 `hgl-ai-tester test serve` uses the kit hub settings and a `[tester]`
-section with `host`, `root` and `contracts`.
+section with `host` and `root`. It checks with the contracts that the
+program was built with (hgl-ai#4083) and reads no contract directory. A
+`contracts` setting, as the installer still writes it, is not read.
 `resources` and `sdk` are optional. `artifact_wait_seconds` (1 to 3600,
 default 300) is how long the builder may take to answer one read of an
 artifact or a recipe, and `artifact_tries` (1 to 100, default 3) how often
@@ -280,12 +293,18 @@ how long an ended run waits for its last progress events.
 files that one test step leaves may take together. `build_artifacts_gib` (1 to
 1024, default 16) is what a run takes of one build. `standby_return_seconds` (1
 to 300, default 2) is after how long a request that a standby gave back is given
-again. The builder has its own
+again. `failed_tests` (1 to 20, default 10) is how many failed tests of a step show the
+end of their output, `failed_lines` (1 to 1000, default 40) how many lines each, and
+`failed_line_bytes` (40 to 4096, default 300) how much of a line. One test shows at most
+64 KiB. The builder has its own
 `step_artifacts_mib` for what a build step leaves, so a build can be larger
 than a tester takes. The refusal then names the file, its size and this limit.
-The running service reads these six, and `peers`, again before each use, so a
-change needs no restart. A run keeps the `step_artifacts_mib` that it started
-with. A value out of range, or a file that does not load, keeps the last
+`step_env` (default `["RUSTUP_HOME"]`) names the variables that a step takes over from the
+tester's own environment, and `rustup_home` (an absolute path, default none) is the
+`RUSTUP_HOME` of a step where the tester has none set.
+The running service reads these eleven, and `peers`, again before each use, so a
+change needs no restart. A run keeps the `step_artifacts_mib` and the `failed_`
+figures that it started with. A value out of range, or a file that does not load, keeps the last
 good ones.
 The service's own `health` shows the values in force, and the log has each
 change. `resources.step_min_jobs` (0 to 1024, default 2) is the least jobs
@@ -294,6 +313,19 @@ of range stops the start. The tester logs the value at its start if
 `resources.concurrency` is set, and a restart applies a change. On macOS a
 step gets its session's fixed share of the cores, or its recipe's `min_jobs`
 where that is more. `HGL_AI_CAP` selects the cap program.
+Each attempt of a step gets a new, empty `HOME` of its own, below the run's directory and
+removed when the step ends (hgl-ai#4342). It is never the home of the tester's account,
+and a recipe cannot set it. Of the tester's environment a step gets `PATH` and what
+`step_env` names, no more. `HOME`, `TMPDIR` and the four `XDG_*_HOME` variables are
+refused there. Leave `CARGO_HOME` out: it can hold a registry sign-in. If `RUSTUP_HOME`
+has a `toolchains` directory, a step may read it, and not write it. Without that variable
+rustup's `cargo` looks in the new `HOME` and finds no toolchain, so a host whose tester
+does not have it set needs `rustup_home`. The service that `hgl-ai install pair` writes
+does not set it. The check `steps' rustup home` of `health` warns if a step gets none, or
+one without toolchains, and the log says the same at the start.
+No step has the host's Cargo home either, so a packed test brings its own crates and
+index. The builder's `a_real_cargo_fetch_repairs_corrupt_locked_archive` still reads the
+host's. It is to change in hgl-ai#4317, as a change here may not touch that unit (`one-area`).
 A step has no named Unix socket on Linux. One with `sockets = true` in
 `tests.toml` gets them below its own `TMPDIR` and nowhere else: the tester
 passes that directory to cap as `--sockets` (hgl-ai#3463). It is for Linux;

@@ -6,6 +6,7 @@ use crate::build::{BuildStatus, Platform, StepStatus, Summary};
 use crate::exec::{Cancel, Executor, HostError, StepRun, StepSpec, Workspace};
 use crate::recipe::Recipe;
 
+mod failed;
 mod repeats;
 mod scope;
 
@@ -990,6 +991,7 @@ fn ready_steps_backfill_and_keep_cargo_groups_exclusive() {
         ("CARGO_BUILD_JOBS".into(), "90".into()),
         ("RUST_TEST_THREADS".into(), "2".into()),
         ("TMPDIR".into(), "wrong".into()),
+        ("HOME".into(), "wrong".into()),
         ("CARGO_TARGET_DIR".into(), "wrong".into()),
     ]);
     let release = Gate::new();
@@ -1014,6 +1016,7 @@ fn ready_steps_backfill_and_keep_cargo_groups_exclusive() {
             _ => unreachable!(),
         };
         assert!(get("TMPDIR").ends_with(&format!("/s{index}")));
+        assert!(get("HOME").ends_with(&format!("/s{index}.home")));
         let jobs = get("CARGO_BUILD_JOBS").parse::<usize>().unwrap();
         assert_eq!(jobs, 1);
         assert_eq!(get("RUST_TEST_THREADS"), jobs.min(2).to_string());

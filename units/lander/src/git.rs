@@ -5,6 +5,7 @@
 
 use std::path::Path;
 use std::process::{Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -109,6 +110,8 @@ pub struct GitWorkspace {
     dir: tempfile::TempDir,
     disable_authenticated_redirects: bool,
     timeout: Duration,
+    /// See [Self::was_cut].
+    cut: AtomicBool,
 }
 
 impl GitWorkspace {
@@ -120,6 +123,7 @@ impl GitWorkspace {
             dir,
             disable_authenticated_redirects: false,
             timeout: GIT_TIMEOUT,
+            cut: AtomicBool::new(false),
         };
         ws.run_checked(&["init", "--bare", "--quiet", "--template="], None, None)
             .await?;
@@ -137,6 +141,25 @@ impl GitWorkspace {
     /// How long each command has from now on.
     pub fn set_timeout(&mut self, timeout: Duration) {
         self.timeout = timeout;
+    }
+
+    /// Whether a command was killed, by its time limit or a signal. It can have left a
+    /// lock, which fails each later command that needs it.
+    pub fn was_cut(&self) -> bool {
+        self.cut.load(Ordering::Relaxed)
+    }
+
+    async fn exec(
+        &self,
+        cmd: tokio::process::Command,
+        stdin: Option<&[u8]>,
+        name: &str,
+    ) -> Result<Output> {
+        let done = exec_with_timeout(cmd, stdin, name, self.timeout).await;
+        if !done.as_ref().is_ok_and(|out| out.status.code().is_some()) {
+            self.cut.store(true, Ordering::Relaxed);
+        }
+        done
     }
 
     pub fn path(&self) -> &Path {
@@ -343,7 +366,7 @@ impl GitWorkspace {
         args.push(&refspec);
         let mut cmd = self.base_command(Some(endpoint))?;
         cmd.env("LC_ALL", "C").args(args);
-        let out = exec_with_timeout(cmd, None, "push", self.timeout).await?;
+        let out = self.exec(cmd, None, "push").await?;
         if out.status.success() {
             Ok(PushStatus::Pushed)
         } else if out.status.code() == Some(1) && rejected(&out.stdout, &refspec) {
@@ -378,7 +401,7 @@ impl GitWorkspace {
         );
         let mut cmd = self.base_command(Some(endpoint))?;
         cmd.env("LC_ALL", "C").args(args);
-        let out = exec_with_timeout(cmd, None, "push", self.timeout).await?;
+        let out = self.exec(cmd, None, "push").await?;
         Ok(Pushed {
             taken: out.status.success(),
             stale: String::from_utf8_lossy(&out.stdout).contains("\t[rejected] (stale info)"),
@@ -487,6 +510,36 @@ impl GitWorkspace {
         Ok(files.split_terminator('\0').find(unit).map(String::from))
     }
 
+    /// The text of each `COMMIT:PATH`, in this order. `None`: there is no such file.
+    pub async fn texts(&self, names: &[String]) -> Result<Vec<Option<String>>> {
+        anyhow::ensure!(
+            names.iter().all(|name| !name.contains('\n')),
+            "invalid Git object name"
+        );
+        let asked: String = names.iter().map(|name| format!("{name}\n")).collect();
+        let args = ["cat-file", "--batch=%(objecttype) %(objectsize)"];
+        let out = self
+            .run_checked(&args, None, Some(asked.as_bytes()))
+            .await?;
+        read_batch(&out, names)
+    }
+
+    /// Run an installed program on this input, for as long as one Git command has.
+    pub(crate) async fn run_program(
+        &self,
+        program: &Path,
+        args: &[&str],
+        input: &[u8],
+    ) -> Result<Output> {
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.current_dir(self.dir.path())
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        exec_with_timeout(cmd, Some(input), "program", self.timeout).await
+    }
+
     pub async fn run_checked(
         &self,
         args: &[&str],
@@ -512,7 +565,7 @@ impl GitWorkspace {
         let mut cmd = self.base_command(endpoint)?;
         cmd.args(args);
         let name = args.first().copied().unwrap_or("command");
-        exec_with_timeout(cmd, stdin, name, self.timeout).await
+        self.exec(cmd, stdin, name).await
     }
 
     pub(crate) async fn run_commit_tree(
@@ -530,8 +583,9 @@ impl GitWorkspace {
             .env("GIT_AUTHOR_DATE", stamp)
             .env("GIT_COMMITTER_DATE", stamp)
             .args(args);
-        let out =
-            exec_with_timeout(cmd, Some(message.as_bytes()), "commit-tree", self.timeout).await?;
+        let out = self
+            .exec(cmd, Some(message.as_bytes()), "commit-tree")
+            .await?;
         if !out.status.success() {
             return Err(invalid("git commit-tree failed"));
         }
@@ -591,6 +645,49 @@ impl GitWorkspace {
                 .env("GIT_CONFIG_VALUE_0", format!("Authorization: {header}"));
         }
         Ok(cmd)
+    }
+}
+
+/// The answer of `cat-file --batch` with a type and a size in each header.
+fn read_batch(out: &str, names: &[String]) -> Result<Vec<Option<String>>> {
+    let bad = || invalid("incomplete Git objects");
+    let mut rest = out;
+    let mut texts = Vec::new();
+    for name in names {
+        let (header, tail) = rest.split_once('\n').ok_or_else(bad)?;
+        if header.strip_prefix(name.as_str()) == Some(" missing") {
+            texts.push(None);
+            rest = tail;
+            continue;
+        }
+        let size = header
+            .strip_prefix("blob ")
+            .and_then(|n| n.parse::<usize>().ok());
+        let (text, tail) = size
+            .and_then(|n| tail.split_at_checked(n))
+            .ok_or_else(bad)?;
+        rest = tail.strip_prefix('\n').ok_or_else(bad)?;
+        texts.push(Some(text.to_owned()));
+    }
+    anyhow::ensure!(rest.is_empty(), "unexpected Git objects");
+    Ok(texts)
+}
+
+#[cfg(test)]
+#[test]
+fn a_batch_has_one_whole_text_for_each_name() {
+    let names = ["a:x".to_owned(), "a:gone".into(), "a:y".into()];
+    let whole = "blob 4\nb\n\nc\na:gone missing\nblob 0\n\n";
+    let texts = read_batch(whole, &names).unwrap();
+    assert_eq!(texts, [Some("b\n\nc".into()), None, Some(String::new())]);
+    for bad in [
+        "",
+        "blob 4\nb\n\nc\na:gone missing\n",
+        "blob 9\nb\n\nc\na:gone missing\nblob 0\n\n",
+        "tree 4\nb\n\nc\na:gone missing\nblob 0\n\n",
+        "blob 4\nb\n\nc\na:gone missing\nblob 0\n\nmore",
+    ] {
+        assert!(read_batch(bad, &names).is_err(), "{bad:?}");
     }
 }
 

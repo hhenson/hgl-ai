@@ -32,6 +32,10 @@ read hgl-ai's `docs/install.md` and `docs/release-back-install.md`.
 
 ## Sync, tag, and publish
 
+The owner runs the direct flow as one command: `tooling/release-run.sh REPO=VERSION@SHA ...`
+says what it would do and `--go` does it. Settings and steps are in `tooling/release-run.conf`.
+It writes one line for each finished step to its log. Choosing the version and cut stays manual.
+
 - Determine the destination before any sync or tag. Check public main
   and tags at entry and after interruption. Verify the full tree including
   gitlinks and record the Forge and public commit IDs.

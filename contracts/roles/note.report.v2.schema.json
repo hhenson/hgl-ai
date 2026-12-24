@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "description": "As note.report.v1 `text`: UTF-8 Markdown for the asker's turn. It says that no report came, and why where the bridge knows."
+    },
+    "of": {
+      "enum": [
+        "debug",
+        "tests"
+      ],
+      "description": "What was asked for: evt.roles.asked `ask`."
+    },
+    "ask": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "The ask whose wait this ends: the evt.roles.asked envelope id, as env.about.ask carries it."
+    },
+    "build": {
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+      "description": "The build that the ask names, where it names one."
+    },
+    "run": {
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+      "description": "The test run that the ask names, where it names one."
+    },
+    "waited_s": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "The limit that passed, in seconds: the bridge's setting `helper_report_s` when it sent this note."
+    }
+  },
+  "required": [
+    "text",
+    "of",
+    "ask",
+    "waited_s"
+  ],
+  "description": "note.report v2: the bridge's own word that no report came for an ask within its limit (hgl-ai#4217). A helper's report stays note.report.v1, and neither version takes the other's body. The bridge of the host that the asker is bound to sends it, to the asker alone, once for each ask: env.about.ask is the ask, env.sender is `bridge.<host>`, and env.seat, env.seat_parts and env.role are absent, since no helper speaks. It ends the wait as a report does and starts the asker's turn. It proves nothing about the work, and it does not end the helper's own task. A report that comes later is a note.report.v1 that ends no wait."
+}

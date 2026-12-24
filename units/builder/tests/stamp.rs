@@ -91,7 +91,7 @@ impl Rig {
         let player = Player::new(&roots).unwrap();
         let hub: Arc<dyn Hub> = player.connect("builder");
         let cfg = serde_json::from_value(json!({"host":"host-a","root":root.join("service"),
-            "contracts":roots[0],"tree":tree,"checks":support.join("checks"),
+            "tree":tree,"checks":support.join("checks"),
             "toolchain":"example"}))
         .unwrap();
         let worker = Worker::new(Lane::new(cfg).await.unwrap());

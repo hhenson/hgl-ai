@@ -98,6 +98,7 @@ impl Asked {
             trigger: self.trigger,
             worker: &self.worker,
             binding: &self.binding,
+            again: false,
         }
     }
 }
@@ -271,6 +272,12 @@ impl Row {
         let issue = self.review.issue_state;
         let landed = self.closing.end.as_ref().filter(|e| e.landing.is_some());
         !issue.closed() && landed.is_none_or(|e| issue.opened > e.trigger)
+    }
+
+    /// Whether the next lifetime waits for a bind of this one.
+    pub(super) fn reopens_after_bind(&self) -> bool {
+        let end = self.closing.end.as_ref();
+        self.work.ended && self.reopens() && end.is_some_and(|e| !e.binds.is_empty())
     }
 
     /// Take in each PR that is proved to be the task's and is not in its
@@ -450,6 +457,7 @@ impl Journal {
         row.deferred = None;
         row.awaits = None;
         row.short = None;
+        row.spent = None;
         row.work = Work {
             ended: true,
             prior: std::mem::take(&mut row.work.prior),
@@ -497,7 +505,7 @@ impl Dispatch {
         hub: &dyn Hub,
         j: &mut Journal,
         rev: &mut Revision,
-    ) -> Result<()> {
+    ) -> Result<Option<Unanswered>> {
         // What was issued before the end is on record before it.
         self.hand_back(hub, j, rev).await?;
         if let Some(order) = j.row.closing.end.as_mut().and_then(|e| e.told.take()) {
@@ -512,15 +520,17 @@ impl Dispatch {
         // An outstanding bind can still be written. Void its number, or
         // clear the worker that it made.
         let Some(end) = &j.row.closing.end else {
-            return Ok(());
+            return Ok(None);
         };
         if end.binds.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
+        let mut silent = None;
+        let again = j.row.reopened();
         let mut open = Vec::new();
         let mut written = Vec::new();
         for asked in &end.binds {
-            match self.revoke(hub, asked).await? {
+            match self.revoke(hub, asked, again, &mut silent).await? {
                 Evidence::Written => {
                     if hub.fetch(&asked.id).await?.is_none() {
                         hub.publish(asked.decision()).await?;
@@ -537,7 +547,8 @@ impl Dispatch {
             end.add(seat);
         }
         *rev = j.save(hub, Some(*rev)).await?;
-        self.notify(hub, j, rev).await
+        self.notify(hub, j, rev).await?;
+        Ok(silent)
     }
 
     async fn notify(&self, hub: &dyn Hub, j: &mut Journal, rev: &mut Revision) -> Result<()> {
@@ -577,8 +588,14 @@ impl Dispatch {
 
     // A bridge that does not answer leaves the bind open. Should it write
     // the binding later, its evt.bridge.seat brings the worker here.
-    async fn revoke(&self, hub: &dyn Hub, asked: &Asked) -> Result<Evidence> {
-        let bind = asked.bind();
+    async fn revoke(
+        &self,
+        hub: &dyn Hub,
+        asked: &Asked,
+        again: bool,
+        silent: &mut Option<Unanswered>,
+    ) -> Result<Evidence> {
+        let bind = asked.bind().again(again);
         if hub.fetch(&asked.id).await?.is_some() {
             return Ok(Evidence::Written);
         }
@@ -587,8 +604,12 @@ impl Dispatch {
             return Ok(evidence);
         }
         let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
-        hub.request(bind.void(), until).await?;
-        reconcile(hub, &bind, "", &mut None).await
+        let answer = hub.request(bind.void(), until).await?;
+        let evidence = reconcile(hub, &bind, "", &mut None).await?;
+        if evidence == Evidence::Unknown && matches!(answer, Answer::NoAnswer { .. }) {
+            *silent = Some(Unanswered::of(&bind));
+        }
+        Ok(evidence)
     }
 
     /// A seat bound after its task ended gets the same note.
@@ -620,7 +641,10 @@ impl Dispatch {
         rev: &mut Revision,
         trigger: u64,
     ) -> Result<()> {
-        self.close_out(hub, j, rev).await?;
+        // The row keeps that the issue is open, and `bind_again` comes back here.
+        if let Some(silent) = self.close_out(hub, j, rev).await? {
+            return Err(silent.into());
+        }
         self.settled(j)?;
         j.row.next(hub).await?;
         *rev = j.save(hub, Some(*rev)).await?;

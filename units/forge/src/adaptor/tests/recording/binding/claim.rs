@@ -221,6 +221,9 @@ async fn interrupted_reset_preserves_refusal_before_and_after_commit() {
         assert!(futures::poll!(&mut attempt).is_pending());
         let mut claim = hub.doc_get(&key).await.unwrap().unwrap();
         assert_eq!(claim.value["unsent"], false);
+        // The reset takes the time of the create with it.
+        let sent = claim.value.as_object_mut().unwrap().remove("sent");
+        assert!(sent.is_some());
         claim.value["unsent"] = json!(true);
         claim.value["refused"] = json!([msg.env.id]);
         claim.value["reasons"] = json!({(msg.env.id.as_str()): {"cause":"forge","to":"operator",
@@ -295,4 +298,95 @@ async fn concurrent_claim(other_assignment: bool) {
         assert!(matches!(replay, Handled::Stuck(_)));
     }
     assert_eq!(state.lock().unwrap().posts, 1);
+}
+
+fn settle() -> chrono::Duration {
+    chrono::Duration::seconds(WriteFigures::default().settle_s.into())
+}
+
+/// The create never arrived and its answer was lost. After `settle_s` it is sent again.
+#[tokio::test(start_paused = true)]
+async fn a_create_that_never_arrived_is_sent_again_once_it_can_arrive_no_more() {
+    let (bus, clock) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        delay_commit: true,
+        ..Default::default()
+    }));
+    let service = start(&bus, &state);
+    let msg = ready_note(&service);
+    assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+    {
+        let mut f = state.lock().unwrap();
+        f.in_flight = None;
+        f.delay_commit = false;
+    }
+    // Also after a stop.
+    let service = start(&bus, &state);
+    clock.advance(settle() - chrono::Duration::seconds(1));
+    let Handled::Stuck(why) = apply(&service, &msg).await else {
+        panic!("not stuck")
+    };
+    assert!(why.contains("is sent again 120 seconds after"), "{why}");
+    assert_eq!(state.lock().unwrap().posts, 1);
+    clock.advance(chrono::Duration::seconds(1));
+    assert_eq!(apply(&service, &msg).await, Handled::Done);
+    assert_eq!(state.lock().unwrap().posts, 2);
+    assert_eq!(state.lock().unwrap().pulls.len(), 2);
+    let bound = bus.stored().iter().map(|m| m.decode().unwrap()).any(|m| {
+        m.body["whole"] == true && m.env.about.as_ref().is_some_and(|a| a.issue == Some(12))
+    });
+    assert!(bound);
+}
+
+/// The first create arrives between the look and the second one, which the forge refuses.
+#[tokio::test(start_paused = true)]
+async fn a_second_create_that_is_refused_leaves_the_claim_to_the_first() {
+    let (bus, clock) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        delay_commit: true,
+        ..Default::default()
+    }));
+    let service = start(&bus, &state);
+    let msg = ready_note(&service);
+    assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+    let first = {
+        let mut f = state.lock().unwrap();
+        f.delay_commit = false;
+        f.rejected = Some(Ok(Reply::new(409, "")));
+        f.in_flight.take().unwrap()
+    };
+    clock.advance(settle());
+    let Handled::Stuck(why) = apply(&service, &msg).await else {
+        panic!("not stuck")
+    };
+    assert!(why.contains("HTTP 409"), "{why}");
+    state.lock().unwrap().pulls.push(first);
+    assert_eq!(apply(&service, &msg).await, Handled::Done);
+    assert_eq!(state.lock().unwrap().posts, 2);
+    assert_eq!(state.lock().unwrap().pulls.len(), 2);
+}
+
+/// A claim from before the time was saved waits from the first look at it.
+#[tokio::test(start_paused = true)]
+async fn a_lost_create_of_an_older_version_is_sent_again_too() {
+    let (bus, clock) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        delay_commit: true,
+        ..Default::default()
+    }));
+    let service = start(&bus, &state);
+    let msg = ready_note(&service);
+    assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+    let key = format!("doc.forge.binding.{}", crate::fact::digest(&("demo", 12)));
+    let hub = service.hub.clone();
+    let mut doc = hub.doc_get(&key).await.unwrap().unwrap();
+    assert!(doc.value.as_object_mut().unwrap().remove("sent").is_some());
+    hub.doc_update(&key, doc.value, doc.revision).await.unwrap();
+    state.lock().unwrap().delay_commit = false;
+    clock.advance(settle());
+    assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+    assert_eq!(state.lock().unwrap().posts, 1);
+    clock.advance(settle());
+    assert_eq!(apply(&service, &msg).await, Handled::Done);
+    assert_eq!(state.lock().unwrap().posts, 2);
 }

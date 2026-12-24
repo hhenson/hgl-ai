@@ -4,6 +4,10 @@ use hgl_ai_kit::clock::parse_stamp;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+#[path = "unit/accounts.rs"]
+mod accounts;
+#[path = "unit/cause.rs"]
+mod cause;
 #[path = "unit/review_failover.rs"]
 mod review_failover;
 
@@ -87,6 +91,7 @@ impl Fixture {
         self.pool()
             .recommend(&task(n).worker(role), CLASS, Request::Bind, None)
             .map(|p| p.binding)
+            .map_err(|refusal| refusal.why)
     }
     fn bound(&mut self, n: u64, role: &str, account: &str, model: &str) {
         self.snapshot
@@ -366,7 +371,8 @@ fn review_failover_counts_the_slot_it_is_about_to_free() {
     ]))
     .unwrap();
     for n in [2, 3] {
-        assert!(pick(&f, n, "review").unwrap_err().contains("account limit"));
+        let why = pick(&f, n, "review").unwrap_err().why;
+        assert!(why.contains("account limit"), "{why}");
     }
     let next = f
         .pool()
@@ -650,7 +656,7 @@ fn only_a_later_handover_leaving_work_on_the_owed_host_releases_it() {
     });
     let rebind = |f: &Fixture| f.pool().recommend(&w, CLASS, Request::Rebind, Some("c"));
     f.snapshot.seat(seat.clone()).unwrap();
-    assert!(rebind(&f).unwrap_err().contains("host required: b"));
+    assert!(rebind(&f).unwrap_err().why.contains("host required: b"));
 
     seat["bindings"][1]["left_work"] = json!("b");
     f.snapshot.seat(seat.clone()).unwrap();
@@ -666,7 +672,7 @@ fn only_a_later_handover_leaving_work_on_the_owed_host_releases_it() {
         .unwrap()
         .push(json!({"body":{"binding":3},"owed":{"host":"b"}}));
     f.snapshot.seat(seat).unwrap();
-    assert!(rebind(&f).unwrap_err().contains("host required: b"));
+    assert!(rebind(&f).unwrap_err().why.contains("host required: b"));
 }
 
 #[test]
@@ -776,7 +782,8 @@ fn an_open_ask_allows_failover_but_no_rebind_for_a_later_build() {
         .asks
         .insert("debug".into(), ["first".into()].into());
     let on_c = |f: &Fixture, request| f.pool().recommend(&helper, CLASS, request, Some("c"));
-    assert_eq!(on_c(&f, Request::Rebind).unwrap_err(), "earlier ask open");
+    let open = on_c(&f, Request::Rebind).unwrap_err();
+    assert_eq!(open.why, "earlier ask open");
     assert!(on_c(&f, Request::Failover).is_ok());
     f.snapshot.tasks.get_mut(&task(1)).unwrap().asks.clear();
     assert!(on_c(&f, Request::Rebind).is_ok());
@@ -797,11 +804,11 @@ fn an_outgoing_author_only_excludes_its_family_if_it_wrote() {
         .unwrap();
     assert!(f.select(1, "review").is_err());
     f.snapshot.workers.get_mut(&w).unwrap().cleared = false;
-    assert!(pick(&f).unwrap_err().contains("independent"));
+    assert!(pick(&f).unwrap_err().why.contains("independent"));
     f.rules.mix[1]
         .models
         .push(serde_json::from_value(offer("frontier", &["c"])).unwrap());
-    assert!(pick(&f).unwrap_err().contains("independent"));
+    assert!(pick(&f).unwrap_err().why.contains("independent"));
 }
 
 #[test]
@@ -821,7 +828,7 @@ fn a_held_reviewer_still_needs_an_independent_family_after_failover() {
     .unwrap();
     let pick = |f: &Fixture| f.pool().recommend(&w, CLASS, Request::Failover, None);
     // Neither a writer nor an offer without a configured account suffices.
-    assert!(pick(&f).unwrap_err().contains("independent"));
+    assert!(pick(&f).unwrap_err().why.contains("independent"));
     // The hold affects today's landing count, but c can review after release.
     f.rules.mix[1].models[2].accounts.push("c".into());
     assert_eq!(pick(&f).unwrap().binding.host, "b");
@@ -893,7 +900,7 @@ fn an_existing_review_conflict_allows_an_unrelated_replacement_author() {
             .unwrap();
         f.rules.mix[0].models.remove(0);
         let pick = |f: &Fixture| f.pool().recommend(&w, CLASS, request, None);
-        assert!(pick(&f).unwrap_err().contains("independent"));
+        assert!(pick(&f).unwrap_err().why.contains("independent"));
         f.rules.mix[0]
             .models
             .push(serde_json::from_value(offer("balanced", &["c"])).unwrap());
@@ -977,6 +984,7 @@ fn a_window_without_a_threshold_still_needs_unused_allowance() {
             scope: "all".into(),
             window: "session".into(),
             used_pct: 100.,
+            resets_at: None,
         });
         assert!(f.select(1, "impl").is_err());
         f.usage[0].buckets.last_mut().unwrap().used_pct = 99.;
@@ -1189,6 +1197,7 @@ fn a_new_author_may_not_invalidate_a_bound_review() {
         f.pool()
             .recommend(&w, CLASS, Request::Failover, None)
             .unwrap_err()
+            .why
             .contains("independent")
     );
     f.rules.mix[0].models[0].accounts.push("c".into());

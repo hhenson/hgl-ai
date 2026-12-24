@@ -2,7 +2,7 @@
 //! accounts for it.
 use super::*;
 
-const PAGE: &str = "issues/41/timeline?limit=50";
+const PAGE: &str = "issues/41/timeline?page=0";
 
 fn high(from: Option<u64>) -> Vec<(u64, String, Option<u64>)> {
     vec![(41, "Risk-High".into(), from)]

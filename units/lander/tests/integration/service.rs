@@ -15,7 +15,12 @@ use hgl_ai_lander::{
 use std::sync::Mutex;
 
 mod attempt;
+mod byhand;
+mod follow;
 mod loss;
+mod matrix;
+mod merge;
+mod renew;
 mod repository;
 
 pub(super) const LANDED: &str = "evt.lander.landed";
@@ -139,6 +144,10 @@ pub(super) enum Work {
     /// Passes by this plan of this `tests.toml`: each step, and whether its
     /// `on` leaves it out.
     Planned(&'static str, &'static [(&'static str, bool)]),
+    /// Passes all but this target on this system, which stays silent.
+    Without(&'static str, &'static str),
+    /// Passes, with another test recipe for this target.
+    Swapped(&'static str),
 }
 
 pub(super) type Connect = Box<dyn Fn(&str) -> Arc<dyn Hub>>;
@@ -449,7 +458,12 @@ async fn play_gate(
             .is_some();
         builder.answer(&m, reply.body(&m.env.id)).await?;
         delivery.ack().await?;
-        if !known && work != Work::Silent {
+        let silent = match work {
+            Work::Silent => true,
+            Work::Without(unit, os) => m.body["unit"] == unit && m.body["platform"] == os,
+            _ => false,
+        };
+        if !known && !silent {
             answer_gate(builder.as_ref(), tester.as_ref(), work, &m, &id, &tree).await?;
         }
     }
@@ -483,7 +497,7 @@ async fn answer_gate(
         "../../../../contracts/builder/evt.builder.built.v2.examples/ok/gate.json"
     ))?;
     let mut built = example["body"].clone();
-    for k in ["id", "repo", "head", "unit"] {
+    for k in ["id", "repo", "head", "unit", "platform", "arch"] {
         built[k] = m.body[k].clone();
     }
     built["base_sha"] = m.body["base"].clone();
@@ -538,10 +552,17 @@ async fn answer_gate(
     run["asked"]["event"]["build"] = json!(id);
     run["asked"]["event"]["unit"] = built["unit"].clone();
     run["asked"]["event"]["id"] = json!(format!("built-{id}"));
-    for k in ["repo", "head", "unit", "base_sha", "tree"] {
+    for k in [
+        "repo", "head", "unit", "base_sha", "tree", "platform", "arch",
+    ] {
         run[k] = built[k].clone();
     }
     run["recipe_rev"] = json!(recipe_rev(tests));
+    if let Work::Swapped(unit) = work
+        && run["unit"] == unit
+    {
+        run["recipe_rev"] = json!(recipe_rev("another recipe"));
+    }
     if let Some(rows) = ran {
         run["steps"] = rows;
         run["test_plan"] = built["test_plan"].clone();
@@ -1109,17 +1130,17 @@ async fn the_reply_names_the_entry_that_took_the_ask() -> Result<()> {
     let ask = async |who: &str, id: &str| fleet.ask(who, fleet.landing().id(id)).await;
     fleet.publish(&fleet.facts().await?).await?;
     let (_lander, running) = fleet.start(fleet.site()).await?;
-    let own = json!({"request":"console-1","place":1,"of":1});
-    assert_eq!(ask("operator", "console-1").await?.value, Some(own.clone()));
+    let own = json!({"request":"owner-1","place":1,"of":1});
+    assert_eq!(ask("owner", "owner-1").await?.value, Some(own.clone()));
     assert_eq!(ask("coordinator", "land-34").await?.value, Some(own));
     // The second ask renewed the entry.
-    let item = json!({"repo":"demo","pr":34,"head":fleet.rig.staged.head,"at":2,"id":"console-1"});
+    let item = json!({"repo":"demo","pr":34,"head":fleet.rig.staged.head,"at":2,"id":"owner-1"});
     let body = json!({"way":"drop","item":item,"reason":"stuck"});
     let drop = Draft::new("req.lander.override", body).id("drop-1");
     assert_eq!(fleet.ask("operator", drop).await?.state, Said::Done);
     // The same request sent again, whose answer was lost.
     let again = ask("coordinator", "land-34").await?;
-    assert_eq!(again.value, Some(json!({"request":"console-1"})));
+    assert_eq!(again.value, Some(json!({"request":"owner-1"})));
     running.stop().await?;
     Ok(())
 }
@@ -1144,6 +1165,139 @@ async fn a_moved_head_and_a_conflict_are_refused_without_a_gate() -> Result<()> 
         assert!(fleet.gates.lock().unwrap().is_empty());
         running.stop().await?;
     }
+    Ok(())
+}
+
+/// An ask at the owner's word, with its thread (hgl-ai#3972).
+fn worded(fleet: &Fleet) -> Draft {
+    let mut ask = fleet.landing();
+    ask.body = json!({"thread":"q-9c8d7e6f"});
+    ask
+}
+
+fn says_word(m: &Message, sender: &str) {
+    let (status, record) = row(m, 8);
+    assert_eq!(status, "holds");
+    let word = format!(" by land-34, at the owner's word from {sender}, thread q-9c8d7e6f");
+    assert!(record.contains(&word), "{record}");
+}
+
+#[tokio::test]
+async fn the_owners_ask_lands_with_all_evidence_and_is_recorded() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let reply = fleet.ask("owner", worded(&fleet)).await?;
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    until(&lander, &hub, landed).await;
+    let landing = &stated(&hub, LANDED)[0];
+    assert_eq!(fleet.on(MAIN).await?, landing.body["merge"]["merge_commit"]);
+    // The same gate, asked for once.
+    assert_eq!(fleet.gates.lock().unwrap().len(), 1);
+    let last = stated(&hub, STATUS).pop().unwrap();
+    assert_eq!(last.body["outcome"], "ready");
+    says_word(&last, "owner");
+    running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_owners_word_stands_for_no_missing_review() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    let mut facts = fleet.facts().await?;
+    facts.retain(|m| m.env.kind != "evt.roles.receipt");
+    fleet.publish(&facts).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("owner", worded(&fleet)).await?;
+    let judged = |hub: &MemoryHub| {
+        let last = stated(hub, STATUS).pop();
+        last.is_some_and(|m| row(&m, 4).0 == "holds")
+    };
+    until(&lander, &hub, judged).await;
+    let last = stated(&hub, STATUS).pop().unwrap();
+    assert_eq!(last.body["outcome"], "not_ready");
+    assert_eq!(row(&last, 2).0, "missing");
+    says_word(&last, "owner");
+    assert!(stated(&hub, LANDED).is_empty());
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+    running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_owners_ask_ends_at_a_head_that_has_moved() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let s = &fleet.rig.staged;
+    let ws = &fleet.rig.primary;
+    let files = [("a", "1\n"), ("b", "other\n"), ("tests.toml", TESTS)];
+    let next = unit_commit(ws, &[&s.main], "demo", &files).await?;
+    ws.run_checked(&["update-ref", "refs/pull/34/head", &next], None, None)
+        .await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("owner", worded(&fleet)).await?;
+    until(&lander, &hub, ended).await;
+    assert_eq!(stated(&hub, REFUSED)[0].body["kind"], "BLOCKED");
+    let last = stated(&hub, STATUS).pop().unwrap();
+    says_word(&last, "owner");
+    // It would be refused too.
+    assert!(!row(&last, 8).1.contains("override merge"), "{}", last.body);
+    assert!(fleet.gates.lock().unwrap().is_empty());
+    assert_eq!(fleet.on(MAIN).await?, s.main);
+    running.stop().await?;
+    Ok(())
+}
+
+/// The hub refuses them. One that is on the hub all the same is refused here.
+#[tokio::test]
+async fn console_and_slack_cannot_ask() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    for sender in ["console", "slack"] {
+        assert!(fleet.ask(sender, worded(&fleet)).await.is_err());
+        let mut wire: Value = serde_json::from_str(include_str!(
+            "../../../../contracts/lander/req.lander.land.v1.examples/ok/owner-word.json"
+        ))?;
+        let id = format!("land-{sender}");
+        wire["env"]["id"] = json!(id);
+        wire["env"]["sender"] = json!(sender);
+        wire["env"]["reply"] = json!(format!("_INBOX.{sender}.{id}"));
+        wire["env"]["about"] = json!(fleet.landing().about);
+        hub.inject("req.lander.land", serde_json::to_vec(&wire)?);
+        let answer = |hub: &MemoryHub| {
+            let mut all = hub.replies().into_iter();
+            all.find_map(|(_, m)| Reply::of(&m.body).filter(|(of, _)| *of == id))
+        };
+        hub.until(|hub| answer(hub).is_some()).await;
+        let (_, reply) = answer(&hub).unwrap();
+        assert_eq!(reply.state, Said::Refused, "{reply:?}");
+        assert_eq!(reply.reason.as_deref(), Some("unauthorized Land sender"));
+    }
+    assert_eq!(fleet.asks().await?, json!([]));
+    running.stop().await?;
+    Ok(())
+}
+
+/// An earlier lander took it from the console.
+#[tokio::test]
+async fn a_queued_ask_of_the_console_lands_after_a_restart() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("owner", worded(&fleet)).await?;
+    running.stop().await?;
+    drop(lander);
+    fleet.clock.advance(seconds(600));
+    let own = fleet.hub("lander");
+    let mut saved = own.doc_get(KEY).await?.unwrap();
+    saved.value["accepted"]["land-34"]["fixed"]["sender"] = json!("console");
+    own.doc_update(KEY, saved.value, saved.revision).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    until(&lander, &hub, landed).await;
+    assert_eq!(stated(&hub, LANDED).len(), 1);
+    assert!(stated(&hub, REFUSED).is_empty());
+    says_word(&stated(&hub, STATUS).pop().unwrap(), "console");
+    running.stop().await?;
     Ok(())
 }
 
@@ -1337,7 +1491,7 @@ async fn a_late_finding_stops_the_push_and_other_work_does_not() -> Result<()> {
 }
 
 #[tokio::test]
-async fn only_a_named_overrider_drops_an_ask_and_merge_stays_closed() -> Result<()> {
+async fn only_a_named_overrider_drops_an_ask_or_merges() -> Result<()> {
     let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
     fleet.publish(&fleet.facts().await?).await?;
     let (lander, running) = fleet.start(fleet.site()).await?;
@@ -1352,14 +1506,15 @@ async fn only_a_named_overrider_drops_an_ask_and_merge_stays_closed() -> Result<
         let body = json!({"way":way,"item":item,"reason":"stuck"});
         Draft::new("req.lander.override", body).id(id)
     };
-    let merge = fleet.ask("operator", request("merge", "merge-1")).await?;
-    assert_eq!(merge.state, Said::Refused);
-    assert!(merge.reason.unwrap().contains("#2962"));
     let landing = fleet.dir.path().join("landing.toml");
     let text = std::fs::read_to_string(&landing)?;
     std::fs::write(&landing, text.replace("['operator']", "[]"))?;
-    let denied = fleet.ask("operator", request("drop", "drop-1")).await?;
-    assert_eq!(denied.state, Said::Refused);
+    for (way, id) in [("drop", "drop-1"), ("merge", "merge-1")] {
+        let denied = fleet.ask("operator", request(way, id)).await?;
+        assert_eq!(denied.state, Said::Refused);
+        assert!(denied.reason.unwrap().contains("do not name this sender"));
+    }
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
     assert_eq!(fleet.asks().await?.as_array().unwrap().len(), 1);
     std::fs::write(&landing, text)?;
     let dropped = fleet.ask("operator", request("drop", "drop-2")).await?;
@@ -1695,8 +1850,8 @@ async fn a_dropped_head_comes_back_only_by_a_person_or_a_new_push() -> Result<()
     };
     fleet.publish(&fleet.facts().await?).await?;
     let (lander, running) = fleet.start(fleet.site()).await?;
-    ask("operator", "console-1").await?;
-    dropped(&fleet, "console-1", "drop-1").await?;
+    ask("owner", "owner-1").await?;
+    dropped(&fleet, "owner-1", "drop-1").await?;
     refused(ask("coordinator", "late-1").await?);
     running.stop().await?;
     drop(lander);
@@ -1705,11 +1860,11 @@ async fn a_dropped_head_comes_back_only_by_a_person_or_a_new_push() -> Result<()
     let (_lander, running) = fleet.start(fleet.site()).await?;
     refused(ask("coordinator", "late-2").await?);
     // A person's word admits it, and theirs alone.
-    assert_eq!(ask("operator", "console-2").await?.state, Said::Accepted);
+    assert_eq!(ask("owner", "owner-2").await?.state, Said::Accepted);
     refused(ask("coordinator", "late-3").await?);
-    assert_eq!(fleet.asks().await?[0]["request"], "console-2");
+    assert_eq!(fleet.asks().await?[0]["request"], "owner-2");
     assert_eq!(fleet.asks().await?[0]["revision"], 1);
-    dropped(&fleet, "console-2", "drop-2").await?;
+    dropped(&fleet, "owner-2", "drop-2").await?;
     // The branch leaves the head and comes back.
     let forge = fleet.hub("forge");
     let push = async |n: u64, head: &str| {
@@ -1765,7 +1920,7 @@ async fn a_drop_of_a_stale_head_keeps_the_drop_of_the_live_one() -> Result<()> {
     let (_lander, running) = fleet.start(fleet.site()).await?;
     refused(ask("coordinator", live, "live-3").await?);
     refused(ask("coordinator", stale, "stale-3").await?);
-    let reply = ask("operator", live, "live-4").await?;
+    let reply = ask("owner", live, "live-4").await?;
     assert_eq!(reply.state, Said::Accepted, "{reply:?}");
     running.stop().await?;
     Ok(())
@@ -1777,7 +1932,7 @@ async fn a_drop_for_another_task_refuses_no_ask_for_the_right_one() -> Result<()
     let (_lander, running) = fleet.start(fleet.site()).await?;
     let mut wrong = fleet.landing().id("wrong");
     wrong.about.as_mut().unwrap().issue = Some(13);
-    fleet.ask("operator", wrong).await?;
+    fleet.ask("owner", wrong).await?;
     dropped(&fleet, "wrong", "drop-1").await?;
     let reply = fleet.ask("coordinator", fleet.landing()).await?;
     assert_eq!(reply.state, Said::Accepted, "{reply:?}");
@@ -1890,9 +2045,7 @@ async fn a_drop_while_an_ask_is_judged_sends_no_build_and_no_status() -> Result<
         judging.open();
         // The next ask is judged after the dropped one is done with.
         let again = hub.gate("get:doc.rules.rules");
-        fleet
-            .ask("operator", fleet.landing().id("land-34-2"))
-            .await?;
+        fleet.ask("owner", fleet.landing().id("land-34-2")).await?;
         again.reached().await;
         Ok::<_, anyhow::Error>(())
     };

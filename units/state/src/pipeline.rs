@@ -269,7 +269,7 @@ impl Table {
             self.first_link.entry(key).or_insert(t);
         }
     }
-    fn link(&self, key: &(String, u64)) -> Option<&Task> {
+    pub fn link(&self, key: &(String, u64)) -> Option<&Task> {
         self.links.get(key).or_else(|| self.first_link.get(key))
     }
     pub fn closed(&self, key: &(String, u64)) -> bool {
@@ -667,7 +667,7 @@ pub(super) fn is_result(kind: &str) -> bool {
 
 // Restatements identify the original work. A test also depends on
 // the build that supplied its artifacts, even without a known base.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct ResultWork {
     pub id: String,
     build: Option<String>,

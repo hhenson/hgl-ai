@@ -78,7 +78,22 @@ pub const RELAY_ANSWER: Wait = Wait {
     least: 61,
     most: 600,
 };
-const ALL: [&Wait; 7] = [
+/// For another git process in the checkout to end, before the commit of a round end is
+/// given up (hgl-ai#4242). 0 tries once.
+pub const CHECKOUT_GIT: Wait = Wait {
+    name: "checkout_git",
+    default: 300,
+    least: 0,
+    most: 3600,
+};
+/// Between two tries of that commit.
+pub const CHECKOUT_GIT_RETRY: Wait = Wait {
+    name: "checkout_git_retry",
+    default: 2,
+    least: 1,
+    most: 60,
+};
+const ALL: [&Wait; 9] = [
     &RUN_GRACE,
     &RUN_KILL_WAIT,
     &FORGE_ANSWER,
@@ -86,6 +101,8 @@ const ALL: [&Wait; 7] = [
     &CHILD_KILL_WAIT,
     &BRIDGE_ANSWER,
     &RELAY_ANSWER,
+    &CHECKOUT_GIT,
+    &CHECKOUT_GIT_RETRY,
 ];
 
 /// Something that is done unless the host file says no.

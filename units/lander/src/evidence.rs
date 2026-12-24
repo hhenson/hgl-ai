@@ -150,12 +150,14 @@ pub struct Checked<'a> {
     pub(crate) target: Target<'a>,
     pub change: Change,
     pub receipts: Vec<Receipt>,
+    /// Those that cannot be the final review (`contract_read::early`).
+    pub(crate) early: BTreeSet<u64>,
     excluded: Excluded,
 }
 
 // Keep one bounded diagnostic per kind outside the facts used for judging.
 // Neither a revoked finding nor its checkout can establish a review stage.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Excluded {
     receipt: Option<Refusal>,
     signoff: Option<Refusal>,
@@ -177,7 +179,7 @@ pub(crate) fn earlier(after: u64) -> String {
     format!("from before the branch's present visit, which counts after EVT {after}")
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Reviews<'a> {
     pub eligible: Vec<Review<'a>>,
     excluded: Excluded,
@@ -265,6 +267,7 @@ fn identity(m: &Message, t: Target<'_>, signoff: bool) -> Result<Seat, &'static 
 
 /// Filter once at the original EVT place, before reading review bases. Keep an
 /// invalid identity for refusal diagnostics but never trust its delta base.
+#[derive(Clone)]
 pub(crate) struct Review<'a> {
     event: &'a Message,
     signoff: bool,
@@ -272,6 +275,10 @@ pub(crate) struct Review<'a> {
 }
 
 impl<'a> Review<'a> {
+    pub(crate) fn seq(&self) -> u64 {
+        self.event.place.seq
+    }
+
     /// Whether a family that wrote the change gave this review.
     pub(crate) fn by_writer_family(&self, writers: &Writers) -> bool {
         let family = self.event.body["family"].as_str();
@@ -423,6 +430,62 @@ impl<'a> Checked<'a> {
         authors.is_ok_and(|a| a.contains(&r.family))
     }
 
+    /// The places of the writer families' receipts that could fill a stage of the rule in
+    /// `judged` if Git proved all that they name. `old_main`: instead those that could
+    /// answer a finding but for the `main` they saw ([`Open::old_main`]).
+    pub(crate) fn usable_by_writer_family(
+        &self,
+        policy: Result<&PolicyDoc, &str>,
+        judged: &Judgement,
+        old_main: bool,
+    ) -> BTreeSet<u64> {
+        let own = self.receipts.iter();
+        let own = own.filter(|r| r.authenticated() && self.by_writer_family(r));
+        own.filter(|r| {
+            let proved = Receipt {
+                proof: ProofFact::Proven {
+                    kind: Proof::Bridge,
+                    note: None,
+                },
+                main: if old_main || r.main == MainFact::Current {
+                    MainFact::Current
+                } else {
+                    MainFact::Disjoint
+                },
+                ..(*r).clone()
+            };
+            if old_main {
+                !self.wrote(r) && judged.takes(policy, &self.change, &proved)
+            } else {
+                judged.can_fill(policy, &self.change, &proved)
+            }
+        })
+        .map(|r| r.seq)
+        .collect()
+    }
+
+    /// Say of each writer family's receipt not in `read` that its base was not checked:
+    /// that Git did not prove it says nothing of the base.
+    pub(crate) fn with_unread_bases(mut self, read: &BTreeSet<u64>) -> Self {
+        let authors = self.change.authors.known();
+        for r in &mut self.receipts {
+            if let ProofFact::Refused(why) = &mut r.proof
+                && !r.seat.is_empty()
+                && !read.contains(&r.seq)
+                && authors.is_ok_and(|a| a.contains(&r.family))
+            {
+                *why = "review base not checked: no stage can use this review".into();
+            }
+        }
+        self
+    }
+
+    /// Whether a seat that wrote the change gave this receipt.
+    fn wrote(&self, r: &Receipt) -> bool {
+        let seats = self.change.contributors.known();
+        seats.is_ok_and(|s| s.contains(&r.seat))
+    }
+
     /// The last finding at this head that no later clean review answers. A receipt that
     /// can earn no credit answers nothing: none of a seat that wrote the change, and none
     /// that every stage of the rule in `judged` refuses. Without a rule none of a family
@@ -434,10 +497,6 @@ impl<'a> Checked<'a> {
         judged: Option<&Judgement>,
     ) -> Option<Open> {
         let last = (*self.change.last_finding.known().ok()?)?;
-        let wrote = |r: &Receipt| {
-            let seats = self.change.contributors.known();
-            seats.is_ok_and(|s| s.contains(&r.seat))
-        };
         let judged = judged.filter(|j| j.rule().is_some());
         let eligible = |r: &Receipt| match judged {
             Some(j) => j.takes(policy, &self.change, r),
@@ -448,7 +507,7 @@ impl<'a> Checked<'a> {
             if r.verdict != "clean"
                 || r.seq <= last
                 || !matches!(r.proof, ProofFact::Proven { .. })
-                || wrote(r)
+                || self.wrote(r)
             {
                 continue;
             }
@@ -617,6 +676,7 @@ impl<'a> Checked<'a> {
             target: t,
             change,
             receipts,
+            early: BTreeSet::new(),
             excluded: reviews.excluded,
         }
     }

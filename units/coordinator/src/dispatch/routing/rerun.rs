@@ -6,7 +6,7 @@
 //! What to do is saved in the task's row with the event. The request's ID
 //! comes from the build or the run that it repeats, so that a stop between
 //! two steps, or the same event again, starts nothing twice.
-use super::report::Halted;
+use super::report::{Decides, Halted};
 use super::*;
 use crate::{
     again::{self, Later, RUN},
@@ -102,7 +102,7 @@ impl Rerun {
             ),
             said: vec![("reason".to_owned(), self.reason.clone())],
         };
-        Report::new(halted, to, tuning)
+        Report::new(halted, Decides::Control(to), tuning)
     }
 }
 
@@ -197,6 +197,10 @@ impl Dispatch {
                 *rev = j.save(hub, Some(*rev)).await?;
             }
             return Ok(());
+        }
+        if self.landing.followed(&task.repo) {
+            // Kept in the row until the repository is served.
+            return again::set(&RUN, hub, &task, trigger, None).await;
         }
         for i in 0..j.row.reruns.len() {
             if let Some(later) = Box::pin(self.rerun(hub, j, rev, i)).await?

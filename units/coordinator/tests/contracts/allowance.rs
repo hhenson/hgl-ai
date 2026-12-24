@@ -58,6 +58,7 @@ async fn spent(n: u64, timed: bool) -> (Player, UnitToml, Ctx, Message) {
     }
     assert_eq!(assigned(&p), Vec::<u64>::new());
     assert_eq!(waiting(&ctx).await.len(), 2);
+    assert_eq!(super::room::waits_for(&p), ["allowance", "allowance"]);
     (p, unit, ctx, m)
 }
 
@@ -358,6 +359,7 @@ async fn logins_that_are_signed_out_get_no_worker_until_they_are_signed_in() {
     }
     assert_eq!((assigned(&p), binds(&p)), (vec![], 0));
     assert_eq!(waiting(&ctx).await.len(), 2);
+    assert_eq!(super::room::waits_for(&p), ["owner", "owner"]);
     let parked = p.hub.stored().pop().unwrap().decode().unwrap();
     let why = parked.body["reason"].as_str().unwrap();
     assert!(why.contains("claude-a: signed-out"), "{why}");

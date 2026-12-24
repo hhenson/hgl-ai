@@ -124,6 +124,24 @@ async fn a_ready_stops_reading_at_the_last_verified_position() {
     assert_eq!(events[2].body["push"], 83);
 }
 
+// Each new row moves the older ones on by one place, also past a whole page.
+#[tokio::test(start_paused = true)]
+async fn rows_that_arrive_during_the_read_do_not_end_it() {
+    let more: [fn(&mut Forge); 2] = [|f| f.unrelated += 1, |f| f.unrelated += 60];
+    for more in more {
+        let (bus, _) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge {
+            unrelated: 60,
+            change: Some(("activities/feeds?page=2", 1, more)),
+            ..Default::default()
+        }));
+        let ingress = start(&bus, &state);
+        assert_eq!(apply(&ingress, &ready_note(&ingress)).await, Handled::Done);
+        assert!(state.lock().unwrap().change.is_none());
+        assert_eq!(snapshots(&bus).len(), 1);
+    }
+}
+
 // Forgejo leaves the rows out and gives no error (#3657).
 #[tokio::test(start_paused = true)]
 async fn a_feed_with_no_push_of_the_branch_says_so_and_goes_on_once_they_are_seen() {
@@ -144,7 +162,7 @@ async fn a_feed_with_no_push_of_the_branch_says_so_and_goes_on_once_they_are_see
         }
         let again = why(apply(&ingress, &ready).await);
         for part in [
-            "activity feed was read to its end and has no push of branch tasks/demo-12",
+            "activity feed has no push of branch tasks/demo-12",
             "may not be allowed to see the pusher's activity",
         ] {
             assert!(again.contains(part), "{again}");

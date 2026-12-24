@@ -17,8 +17,23 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The reserved unit whose directory is the root (contracts/README.md).
 pub const REPOSITORY: &str = "repository";
-/// The other names that no directory under `units/` has.
-const RESERVED: [&str; 3] = [REPOSITORY, "kit", "contracts"];
+/// `kit/`. Each unit builds against it, so its gate has every unit too.
+pub const KIT: &str = "kit";
+/// `contracts/`.
+pub const CONTRACTS: &str = "contracts";
+/// The targets that no directory under `units/` has the name of.
+const RESERVED: [&str; 3] = [REPOSITORY, KIT, CONTRACTS];
+
+/// Whether this is a directory under `units/`, which alone can be deployed.
+pub fn is_unit(target: &str) -> bool {
+    !RESERVED.contains(&target)
+}
+
+/// The kit and the contracts have no recipe of their own: `main` holds a
+/// reviewed plan for each (units/builder/README.md).
+pub fn is_area(target: &str) -> bool {
+    matches!(target, KIT | CONTRACTS)
+}
 
 /// The owner's rows that choose the gate of a path: `units` of the repository.
 pub fn rows<'a>(file: &'a Value, repo: &str) -> &'a Value {
@@ -40,15 +55,70 @@ pub fn out_of_date(repo: &str, unit: &str) -> anyhow::Error {
     fails(1, why)
 }
 
-/// The directory of a unit's `tests.toml`, as a prefix.
-pub fn directory(unit: &str) -> String {
+/// The release test recipe of a target, as a Git object name. A change of the
+/// kit or the contracts is tested by the plan of `main`, never by its own.
+pub fn tests_file(repo: &str, unit: &str, staged: &Staged) -> String {
+    let (main, merge) = (&staged.main, &staged.merge);
     match unit {
-        REPOSITORY => String::new(),
-        unit => format!("units/{unit}/"),
+        REPOSITORY => format!("{merge}:tests.toml"),
+        KIT | CONTRACTS => format!("{main}:units/builder/plans/{repo}/{unit}/tests.toml"),
+        unit => format!("{merge}:units/{unit}/tests.toml"),
     }
 }
 
-/// One change, one gate (V6). The owner's rows choose it, never the change.
+/// The paths that a change of this target can have (`tier::check_scope`).
+pub fn scope(unit: &str, rows: &Value) -> Vec<String> {
+    match unit {
+        REPOSITORY => vec![crate::tier::WHOLE.into()],
+        KIT => {
+            let units = rows.as_object().into_iter().flat_map(|rows| rows.keys());
+            let locks = units
+                .filter(|unit| is_unit(unit))
+                .map(|unit| format!("units/{unit}/Cargo.lock"));
+            let mut scope: Vec<_> = [format!("{KIT}/")].into_iter().chain(locks).collect();
+            scope.sort();
+            scope
+        }
+        CONTRACTS => vec![format!("{CONTRACTS}/")],
+        unit => vec![format!("units/{unit}/")],
+    }
+}
+
+fn kit_dependency(path: &str) -> bool {
+    matches!(path, "kit/Cargo.toml" | "kit/Cargo.lock")
+}
+
+fn unit_lock(path: &str) -> bool {
+    path.strip_prefix("units/")
+        .and_then(|rest| rest.strip_suffix("/Cargo.lock"))
+        .is_some_and(|unit| !unit.is_empty() && !unit.contains('/'))
+}
+
+/// The kit's dependencies, with the locks of the units that have them
+/// (`only_dependencies` in units/checks/src/change.rs).
+fn refresh(paths: &BTreeSet<String>) -> bool {
+    paths.iter().any(|p| kit_dependency(p))
+        && paths.iter().all(|p| kit_dependency(p) || unit_lock(p))
+}
+
+/// The units that these paths of a merge by another lander touch, which can be
+/// several. As after a landing by the rules, a refresh of the kit is none.
+pub fn units(paths: &BTreeSet<String>) -> BTreeSet<String> {
+    if refresh(paths) {
+        return BTreeSet::new();
+    }
+    let plain = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-';
+    let below = paths.iter().filter_map(|p| p.strip_prefix("units/"));
+    below
+        .filter_map(|rest| rest.split_once('/'))
+        .map(|(unit, _)| unit)
+        .filter(|unit| is_unit(unit) && unit.bytes().all(plain))
+        .map(String::from)
+        .collect()
+}
+
+/// One change, one target (V6). The owner's rows choose it, never the change.
+/// What else it has to prove is `required::targets`.
 /// A fault of the settings leaves the ask waiting: they are read at each look.
 pub fn unit_of(repo: &str, rows: &Value, paths: &BTreeSet<String>) -> Result<String> {
     if rows.as_object().is_none_or(|rows| rows.is_empty()) {
@@ -68,20 +138,31 @@ pub fn unit_of(repo: &str, rows: &Value, paths: &BTreeSet<String>) -> Result<Str
             listed => listed.is_null(),
         })
     };
+    let refresh = refresh(paths);
     let mut units = BTreeSet::new();
     for path in paths {
         let unit = match path.split_once('/') {
             _ if whole => None,
-            Some(("units", rest)) => rest.split_once('/').map(|(unit, _)| unit),
-            Some((area @ ("kit" | "contracts"), _)) => {
-                return Err(blocked(format!("no gate yet for {area}/ (#2695): {path}")));
+            Some(("units", rest)) => match rest.split_once('/') {
+                Some((unit, _)) if !is_unit(unit) => {
+                    return Err(blocked(format!("units/{unit}/ has a reserved name")));
+                }
+                Some(_) if refresh => Some(KIT),
+                unit => unit.map(|(unit, _)| unit),
+            },
+            Some((area, _)) if is_area(area) => {
+                // The owner opens it, once its builds and tests are served.
+                if rows.get(area).is_none() {
+                    let why = format!(
+                        "no gate yet for {area}/: the landing settings have no row {area}: {path}"
+                    );
+                    return Err(blocked(why));
+                }
+                Some(area)
             }
             _ => None,
         };
         units.insert(match unit {
-            Some(unit) if RESERVED.contains(&unit) => {
-                return Err(blocked(format!("units/{unit}/ has a reserved name")));
-            }
             Some(unit) => unit,
             None if covered(path) => REPOSITORY,
             None => return Err(blocked(format!("no gate covers {path}"))),
@@ -454,6 +535,22 @@ mod tests {
         names.iter().map(|s| s.to_string()).collect()
     }
 
+    #[test]
+    fn a_followed_merge_names_each_unit_that_it_touches() {
+        for (touched, named) in [
+            (&["units/b/x", "units/a/x/y", "docs/a"][..], &["a", "b"][..]),
+            (&["docs/a", "kit/src/a.rs", "contracts/a/b"], &[]),
+            (&["units/a/x", "kit/Cargo.toml"], &["a"]),
+            // The kit's refresh deploys nothing.
+            (&["kit/Cargo.lock", "units/a/Cargo.lock"], &[]),
+            (&["units/a/Cargo.lock"], &["a"]),
+            // A file beside the units, and names that no unit has.
+            (&["units/README.md", "units/kit/x", "units/A b/x"], &[]),
+        ] {
+            assert_eq!(units(&paths(touched)), paths(named), "{touched:?}");
+        }
+    }
+
     fn ends_ask(e: &anyhow::Error) -> bool {
         e.downcast_ref::<crate::standing::Unmet>()
             .is_some_and(|unmet| unmet.is_end())
@@ -535,6 +632,81 @@ mod tests {
             let e = unit(&none, &["src/a"]).unwrap_err();
             assert!(e.to_string().contains("set github.gate.demo.units."), "{e}");
             assert!(!ends_ask(&e));
+        }
+    }
+
+    #[test]
+    fn the_kit_and_the_contracts_have_a_gate_only_by_a_row_of_their_own() {
+        let row = json!({"verdicts":["linux-x86_64"]});
+        let rows = json!({"tree":row,"cap":row,"kit":row,"contracts":row,"repository":row});
+        let unit = |names: &[&str]| unit_of("demo", &rows, &paths(names));
+        for (names, target) in [
+            (&["kit/src/a"][..], "kit"),
+            (&["kit/Cargo.toml", "kit/src/a"], "kit"),
+            (&["kit/Cargo.lock", "units/tree/Cargo.lock"], "kit"),
+            (
+                &[
+                    "kit/Cargo.toml",
+                    "units/cap/Cargo.lock",
+                    "units/tree/Cargo.lock",
+                ],
+                "kit",
+            ),
+            (&["contracts/a/b.json"], "contracts"),
+            // Without the kit it is that unit's own change.
+            (&["units/tree/Cargo.lock"], "tree"),
+        ] {
+            assert_eq!(unit(names).unwrap(), target, "{names:?}");
+        }
+        for names in [
+            &["kit/src/a", "units/tree/Cargo.lock"][..],
+            &["kit/Cargo.toml", "kit/src/a", "units/tree/Cargo.lock"],
+            &["kit/Cargo.toml", "units/tree/Cargo.toml"],
+            &["kit/Cargo.toml", "units/tree/sub/Cargo.lock"],
+            &["units/cap/Cargo.lock", "units/tree/Cargo.lock"],
+            &["kit/src/a", "contracts/a"],
+            &["contracts/a", "units/tree/src/a"],
+            &["contracts/a", "docs/a"],
+        ] {
+            let e = unit(names).unwrap_err();
+            assert!(e.to_string().contains("crosses units"), "{names:?}: {e}");
+            assert!(ends_ask(&e), "{names:?}");
+        }
+        let e = unit(&["kit/Cargo.lock", "units/kit/Cargo.lock"]).unwrap_err();
+        assert!(e.to_string().contains("reserved name"), "{e}");
+        assert_eq!(
+            scope(KIT, &rows),
+            ["kit/", "units/cap/Cargo.lock", "units/tree/Cargo.lock"]
+        );
+        assert_eq!(scope(CONTRACTS, &rows), ["contracts/"]);
+        assert_eq!(scope("tree", &rows), ["units/tree/"]);
+        assert_eq!(scope(REPOSITORY, &rows), [crate::tier::WHOLE]);
+    }
+
+    #[test]
+    fn the_kit_and_the_contracts_are_tested_by_the_plan_of_main() {
+        let staged = Staged {
+            pr: 34,
+            main: "b".repeat(40),
+            head: "a".repeat(40),
+            tree: "c".repeat(40),
+            merge: "d".repeat(40),
+        };
+        for (unit, at, path) in [
+            (
+                "kit",
+                &staged.main,
+                "units/builder/plans/demo/kit/tests.toml",
+            ),
+            (
+                "contracts",
+                &staged.main,
+                "units/builder/plans/demo/contracts/tests.toml",
+            ),
+            ("tree", &staged.merge, "units/tree/tests.toml"),
+            ("repository", &staged.merge, "tests.toml"),
+        ] {
+            assert_eq!(tests_file("demo", unit, &staged), format!("{at}:{path}"));
         }
     }
 

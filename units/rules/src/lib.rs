@@ -1,4 +1,4 @@
-//! One writer for doc.rules, shared by the owner channels, controller and deploy.
+//! One writer for doc.rules, shared by unit owner, the operator, controller and deploy.
 pub mod command;
 pub mod dispatch_hold;
 mod edit;
@@ -74,14 +74,14 @@ impl Unit for Rules {
         {
             return Reply::refused("invalid req.rules.set.v1");
         }
-        match store::apply(ctx.hub.as_ref(), store::Input::Request(m)).await {
+        match store::request(ctx.hub.as_ref(), m).await {
             Ok(reply) => reply,
             Err(err) => {
-                if err.downcast_ref::<hub::HubError>().is_some() {
-                    Reply::refused("hub write incomplete, retry with the same request id")
-                } else {
-                    Reply::refused(redact::single_line(&err.to_string(), 256))
+                let mut reply = Reply::refused(redact::single_line(&err.to_string(), 256));
+                if err.is::<edit::NeedsTap>() {
+                    reply.value = Some(serde_json::json!({"needs":"tap"}));
                 }
+                reply
             }
         }
     }

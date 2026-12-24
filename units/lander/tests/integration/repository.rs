@@ -8,8 +8,22 @@ const DEMO: &str = "[github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n";
 
 /// A child of this commit with one more file.
 async fn with_file(ws: &GitWorkspace, parent: &str, path: &str) -> Result<String> {
+    with_text(ws, parent, path, "new\n").await
+}
+
+/// A child of this commit with this text at this path.
+pub(super) async fn with_text(
+    ws: &GitWorkspace,
+    parent: &str,
+    path: &str,
+    text: &str,
+) -> Result<String> {
     let blob = ws
-        .run_checked(&["hash-object", "-w", "--stdin"], None, Some(b"new\n"))
+        .run_checked(
+            &["hash-object", "-w", "--stdin"],
+            None,
+            Some(text.as_bytes()),
+        )
         .await?;
     let entry = format!("100644,{},{path}", blob.trim());
     ws.run_checked(&["read-tree", parent], None, None).await?;
@@ -29,7 +43,7 @@ async fn with_file(ws: &GitWorkspace, parent: &str, path: &str) -> Result<String
 }
 
 /// `main` with one more file if named, and a head that adds these.
-async fn change(dir: &str, main: Option<&str>, files: &[&str]) -> Result<Rig> {
+pub(super) async fn change(dir: &str, main: Option<&str>, files: &[&str]) -> Result<Rig> {
     change_with(TESTS, dir, main, files).await
 }
 
@@ -62,16 +76,26 @@ async fn played(
     units: &str,
     work: Work,
 ) -> Result<(Fleet, MemoryHub, Arc<Lander>, Running)> {
+    let (fleet, hub) = set_up(rig, units, work).await?;
+    let (lander, running) = begin(&fleet).await?;
+    Ok((fleet, hub, lander, running))
+}
+
+pub(super) async fn set_up(rig: Rig, units: &str, work: Work) -> Result<(Fleet, MemoryHub)> {
     let clock = ScriptedClock::at_epoch();
     let hub = memory(clock.clone());
     let of = hub.clone();
     let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
-    let fleet = Fleet::of(connect, clock, work, rig, units).await?;
+    Ok((Fleet::of(connect, clock, work, rig, units).await?, hub))
+}
+
+/// The change is ready to land, and its landing is asked for.
+pub(super) async fn begin(fleet: &Fleet) -> Result<(Arc<Lander>, Running)> {
     fleet.publish(&fleet.facts().await?).await?;
     let (lander, running) = fleet.start(fleet.site()).await?;
     let reply = fleet.ask("coordinator", fleet.landing()).await?;
     assert_eq!(reply.state, Said::Accepted, "{reply:?}");
-    Ok((fleet, hub, lander, running))
+    Ok((lander, running))
 }
 
 #[tokio::test]

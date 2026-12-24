@@ -166,7 +166,7 @@ fn copy_dir(from: &Path, to: &Path) {
 }
 
 async fn play_examples(roots: &[PathBuf]) -> contract::Report {
-    contract::service_with(roots, &manifest(), fixtures, |hub| async move {
+    let mut report = contract::service_with(roots, &manifest(), fixtures, |hub| async move {
         let now = hub.clock().now();
         dispatch()
             .start(
@@ -176,7 +176,16 @@ async fn play_examples(roots: &[PathBuf]) -> contract::Report {
             )
             .await
     })
-    .await
+    .await;
+    // The good request answers an escalation that no example makes, so this one
+    // refusal is right. review/routing/one_more.rs plays the request in full.
+    let good = "req.coordinator.again.v1.examples/ok/controller.json: ";
+    let all = report.findings.len();
+    report
+        .findings
+        .retain(|f| !(f.contains(good) && f.contains("there is no escalation")));
+    assert_eq!(all - report.findings.len(), 1, "{:?}", report.findings);
+    report
 }
 
 /// The bridge's document for the implementor of the labelled issue.
@@ -378,6 +387,7 @@ async fn no_independent_final_review_parks_the_task_and_names_the_reason() {
         why.contains("review-final") && why.contains("only"),
         "{why}"
     );
+    assert_eq!(decision.body["for"], "family");
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
@@ -444,7 +454,7 @@ async fn an_unanswered_bind_reserves_room_and_retries_the_same_step_with_a_fresh
         let request = p.hub.stored()[0].decode().unwrap();
         p.clock.set(request.env.until.unwrap());
     });
-    assert!(matches!(outcome, Handled::Stuck(_)));
+    assert_eq!(outcome, Handled::Done);
     assert_eq!(p.hub.stored().len(), 1);
 
     let answering = p.answer_requests(&unit).await;
@@ -494,7 +504,7 @@ async fn a_late_refusal_cannot_release_an_inflight_binding_without_a_fence() {
             p.clock.set(req.env.until.unwrap());
             req
         });
-        assert!(matches!(outcome, Handled::Stuck(_)));
+        assert_eq!(outcome, Handled::Done);
         let mut binding = request.body.clone();
         let worker = binding.as_object_mut().unwrap().remove("worker").unwrap();
         let seat =
@@ -562,6 +572,54 @@ async fn a_late_refusal_cannot_release_an_inflight_binding_without_a_fence() {
             assigned.body["number"].as_u64()
         );
     }
+}
+
+fn bind_requests(p: &Player) -> Vec<Message> {
+    let sent = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+    sent.filter(|m| m.env.kind == "req.bridge.bind").collect()
+}
+
+/// Handle the event while this host's bridge gives no answer. A bind on any
+/// other host is done.
+async fn with_silence(d: Dispatch, p: &Player, ctx: &Ctx, m: &Message, silent: &str) -> Handled {
+    let mut n = bind_requests(p).len();
+    let answers = async {
+        loop {
+            p.hub.until(|_| bind_requests(p).len() > n).await;
+            let bind = bind_requests(p)[n].clone();
+            n += 1;
+            if bind.body["host"] == silent {
+                p.clock.set(bind.env.until.unwrap());
+                continue;
+            }
+            let bridge = format!("bridge.{}", bind.body["host"].as_str().unwrap());
+            let reply = Reply::done().body(&bind.env.id);
+            p.connect(&bridge).answer(&bind, reply).await.unwrap();
+        }
+    };
+    tokio::select! {
+        outcome = d.handle(ctx, m) => outcome,
+        _ = answers => unreachable!(),
+    }
+}
+
+/// The wakes of binds with no answer, once the watch has published this many.
+async fn binds_due(p: &Player, ctx: &Ctx, n: usize) -> Vec<Message> {
+    let due = || {
+        let sent = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+        sent.filter(|m| m.body["rule"] == "bind-again")
+            .collect::<Vec<_>>()
+    };
+    let watch = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+    p.hub.until(|_| due().len() >= n).await;
+    watch.abort();
+    due()
+}
+
+async fn open_binds(ctx: &Ctx) -> (hgl_ai_kit::Level, String) {
+    let checks = dispatch().checks(ctx).await;
+    let check = checks.into_iter().find(|c| c.name == "open-binds").unwrap();
+    (check.level, check.detail)
 }
 
 async fn answer_bind(p: &Player, index: usize, reply: Reply) {
@@ -923,7 +981,7 @@ async fn a_fenced_binding_ends_the_retry_without_another_void() {
             p.clock.set(req.env.until.unwrap());
             req
         });
-        assert!(matches!(result, Handled::Stuck(_)));
+        assert_eq!(result, Handled::Done);
         let mut binding = request.body;
         let worker = binding.as_object_mut().unwrap().remove("worker").unwrap();
         let mut seat = json!({"seat":worker,"repo":worker["repo"],
@@ -980,7 +1038,7 @@ async fn unanswered_bind_with_running_turn(
         p.clock.set(req.env.until.unwrap());
         req
     });
-    assert!(matches!(outcome, Handled::Stuck(_)));
+    assert_eq!(outcome, Handled::Done);
 
     let worker = &request.body["worker"];
     let mut end = example("bridge/evt.bridge.turn.v2.examples/ok/ended.json");
@@ -1802,8 +1860,12 @@ impl Drop for HostFile {
     }
 }
 
+#[path = "contracts/accounts.rs"]
+mod accounts;
 #[path = "contracts/allowance.rs"]
 mod allowance;
+#[path = "contracts/followed.rs"]
+mod followed;
 #[path = "contracts/landing.rs"]
 mod landing;
 #[path = "contracts/late_state.rs"]

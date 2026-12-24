@@ -1,6 +1,6 @@
 //! Account rotation, from routing/rotation.rs. A login identifies the account on
 //! its serving host. A guard supplies the collection age and the windows to gate.
-use crate::Account;
+use crate::{Account, Cause, Refusal, standing::Against};
 use hgl_ai_kit::{Time, clock::parse_stamp};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,10 +26,12 @@ pub struct Bucket {
     pub scope: String,
     pub window: String,
     pub used_pct: f64,
+    pub resets_at: Option<String>,
 }
 #[derive(Debug, Deserialize)]
 pub struct Exhaustion {
     scope: String,
+    window: Option<String>,
     resets_at: String,
 }
 #[derive(Debug, Default, Deserialize)]
@@ -61,15 +63,71 @@ struct Limit {
     stop_at_pct: Option<f64>,
 }
 
-fn used(buckets: impl Iterator<Item = f64>) -> Result<f64, String> {
+const STALE: &str = "usage reading is stale";
+const SPENT: &str = "account spent";
+
+fn used(buckets: impl Iterator<Item = f64>) -> Result<f64, Refusal> {
     let mut used: Option<f64> = None;
     for pct in buckets {
         if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
-            return Err("invalid usage".into());
+            return Err(Refusal::new(Cause::Unread, "invalid usage"));
         }
         used = Some(used.map_or(pct, |u| u.max(pct)));
     }
-    used.ok_or_else(|| "no collected usage".into())
+    used.ok_or_else(|| Refusal::new(Cause::Unread, "no collected usage"))
+}
+
+/// The reading that says what is left of this login.
+pub(crate) fn reading<'a>(
+    login: &str,
+    account: &Account,
+    records: &'a [UsageRecord],
+) -> Option<&'a UsageRecord> {
+    records
+        .iter()
+        .filter(|r| {
+            r.host == account.host
+                && r.runtime == account.runtime
+                && r.user.as_ref() == Some(&account.user)
+                && r.login.as_deref() == Some(login)
+                && r.replaced_by.is_none()
+        })
+        .max_by_key(|r| {
+            (
+                r.place,
+                parse_stamp(&r.collected_at),
+                parse_stamp(&r.observed_at),
+                &r.account,
+            )
+        })
+}
+
+impl Bucket {
+    fn resets(&self) -> Option<Time> {
+        self.resets_at.as_deref().and_then(parse_stamp)
+    }
+
+    fn spent(&self) -> Against {
+        Against::new(Cause::Spent, SPENT)
+            .until(self.resets())
+            .window(&self.scope, Some(&self.window), None)
+    }
+}
+
+impl Exhaustion {
+    fn spent(&self) -> Against {
+        Against::new(Cause::Spent, SPENT)
+            .until(parse_stamp(&self.resets_at))
+            .window(&self.scope, self.window.as_deref(), None)
+    }
+}
+
+/// A window that is spent by its figure and by an earlier reading is one cause.
+fn add_spent(found: &mut Vec<Against>, spent: Against) {
+    match found.iter_mut().find(|a| a.same_window(&spent)) {
+        Some(known) => known.extend(&spent),
+        None => found.push(spent),
+    }
 }
 
 impl Policy {
@@ -86,89 +144,138 @@ impl Policy {
             .min()
     }
 
-    /// Return the fullest applicable bucket, for ordering accounts that pass.
-    pub(crate) fn profile_usage(
+    /// Each time at which what `against` says can change with no event.
+    pub(crate) fn turns(&self, records: &[UsageRecord]) -> Vec<Time> {
+        let mut stamps = Vec::new();
+        let mut turns = Vec::new();
+        for r in &self.reservations {
+            stamps.push(Some(r.since.as_str()));
+            stamps.push(r.until.as_deref());
+        }
+        for r in records {
+            stamps.push(Some(r.collected_at.as_str()));
+            stamps.extend(r.exhaustion.iter().map(|e| Some(e.resets_at.as_str())));
+            stamps.extend(r.buckets.iter().map(|b| b.resets_at.as_deref()));
+            let own = |g: &&Guard| r.login.as_ref() == Some(&g.profile);
+            for guard in self.guards.values().filter(own) {
+                // It is too old once more than this many whole seconds passed.
+                let age = chrono::TimeDelta::try_seconds(guard.max_age_s.saturating_add(1));
+                let read = [&r.observed_at, &r.collected_at].map(|at| parse_stamp(at));
+                let old = read.into_iter().flatten();
+                turns.extend(old.filter_map(|at| at.checked_add_signed(age?)));
+            }
+        }
+        turns.extend(stamps.into_iter().flatten().filter_map(parse_stamp));
+        turns
+    }
+
+    fn guards(&self, login: &str, runtime: &str, model: &str) -> impl Iterator<Item = &Guard> {
+        self.guards
+            .values()
+            .filter(move |g| g.profile == login && g.runtime == runtime && g.model == model)
+    }
+
+    /// The rules' own stop figure of each window, the lowest where two guards
+    /// give one.
+    pub(crate) fn stops(
+        &self,
+        login: &str,
+        runtime: &str,
+        model: &str,
+    ) -> BTreeMap<(&str, &str), f64> {
+        let mut stops = BTreeMap::new();
+        for limit in self.guards(login, runtime, model).flat_map(|g| &g.limits) {
+            if let Some(stop) = limit.stop_at_pct {
+                let window = (limit.scope.as_str(), limit.window.as_str());
+                let lowest = stops.entry(window).or_insert(stop);
+                *lowest = stop.min(*lowest);
+            }
+        }
+        stops
+    }
+
+    /// The fullest applicable bucket, for ordering accounts that pass, or all
+    /// that usage holds against the model. The first of it is the refusal.
+    pub(crate) fn against(
         &self,
         login: &str,
         account: &Account,
         model: &str,
         records: &[UsageRecord],
         now: Time,
-    ) -> Result<f64, String> {
-        let record = records
-            .iter()
-            .filter(|r| {
-                r.host == account.host
-                    && r.runtime == account.runtime
-                    && r.user.as_ref() == Some(&account.user)
-                    && r.login.as_deref() == Some(login)
-                    && r.replaced_by.is_none()
-            })
-            .max_by_key(|r| {
-                (
-                    r.place,
-                    parse_stamp(&r.collected_at),
-                    parse_stamp(&r.observed_at),
-                    &r.account,
-                )
-            })
-            .ok_or("no collected usage")?;
-        let stale = "usage reading is stale";
-        let observed = parse_stamp(&record.observed_at).ok_or(stale)?;
-        let collected = parse_stamp(&record.collected_at).ok_or(stale)?;
-        if observed > collected || collected > now {
-            return Err(stale.into());
+    ) -> Result<f64, Vec<Against>> {
+        let Some(record) = reading(login, account, records) else {
+            return Err(vec![Against::new(Cause::Unread, "no collected usage")]);
+        };
+        let stale = || Against::new(Cause::Unread, STALE);
+        let mut found = Vec::new();
+        let read = parse_stamp(&record.observed_at)
+            .zip(parse_stamp(&record.collected_at))
+            .filter(|(observed, collected)| observed <= collected && *collected <= now);
+        if read.is_none() {
+            found.push(stale());
         }
-        if self.reservations.iter().any(|r| {
-            r.runtime == record.runtime
+        for r in &self.reservations {
+            let until = r.until.as_deref().and_then(parse_stamp);
+            if r.runtime == record.runtime
                 && r.account == record.account
                 && parse_stamp(&r.since).is_none_or(|t| t <= now)
-                && r.until
-                    .as_deref()
-                    .and_then(parse_stamp)
-                    .is_none_or(|t| now < t)
-        }) {
-            return Err("account reserved".into());
+                && until.is_none_or(|t| now < t)
+            {
+                found.push(Against::new(Cause::Reserved, "account reserved").until(until));
+            }
         }
+        // No figure of such a reading says anything.
+        let Some((observed, collected)) = read else {
+            return Err(found);
+        };
         let exhausted = |scope: &str| {
-            record
-                .exhaustion
-                .iter()
-                .any(|e| e.scope == scope && parse_stamp(&e.resets_at).is_none_or(|t| now < t))
+            let own = record.exhaustion.iter().filter(|e| e.scope == scope);
+            own.filter(|e| parse_stamp(&e.resets_at).is_none_or(|t| now < t))
+                .map(Exhaustion::spent)
+                .collect::<Vec<_>>()
         };
-        if record.limit_reached.is_some() || exhausted("all") || exhausted(model) {
-            return Err("account spent".into());
+        for spent in exhausted("all").into_iter().chain(exhausted(model)) {
+            add_spent(&mut found, spent);
         }
-        let guards = || {
-            self.guards
-                .values()
-                .filter(|g| g.profile == login && g.runtime == record.runtime && g.model == model)
-        };
-        for guard in guards() {
+        let before_guards = found.len();
+        for guard in self.guards(login, &record.runtime, model) {
             if guard.account != record.account
                 || (now - observed).num_seconds() > guard.max_age_s
                 || (now - collected).num_seconds() > guard.max_age_s
             {
-                return Err(stale.into());
+                found.push(stale());
+                continue;
             }
             for limit in &guard.limits {
-                let pct = used(
-                    record
-                        .buckets
-                        .iter()
-                        .filter(|b| b.scope == limit.scope && b.window == limit.window)
-                        .map(|b| b.used_pct),
-                )?;
-                if exhausted(&limit.scope) || pct >= 100.0 {
-                    return Err("account spent".into());
+                let own = |b: &&Bucket| b.scope == limit.scope && b.window == limit.window;
+                let buckets: Vec<_> = record.buckets.iter().filter(own).collect();
+                let pct = match used(buckets.iter().map(|b| b.used_pct)) {
+                    Ok(pct) => pct,
+                    Err(why) => {
+                        found.push(why.into());
+                        continue;
+                    }
+                };
+                for spent in exhausted(&limit.scope) {
+                    add_spent(&mut found, spent);
                 }
-                if let Some(stop) = limit.stop_at_pct
+                if pct >= 100.0 {
+                    for b in buckets.iter().filter(|b| b.used_pct >= 100.0) {
+                        add_spent(&mut found, b.spent());
+                    }
+                } else if let Some(stop) = limit.stop_at_pct
                     && pct >= stop
                 {
-                    return Err(format!(
+                    let why = format!(
                         "{} {} is {pct}% used (rotation limit {stop}%)",
                         limit.scope, limit.window
-                    ));
+                    );
+                    let over = buckets.iter().filter(|b| b.used_pct >= stop);
+                    let stopped = Against::new(Cause::Stop, why)
+                        .until(over.filter_map(|b| b.resets()).max())
+                        .window(&limit.scope, Some(&limit.window), Some(stop));
+                    found.push(stopped);
                 }
             }
         }
@@ -177,24 +284,45 @@ impl Policy {
         let applies = |scope: &str| {
             scope == "all"
                 || scope == model
-                || guards().any(|g| g.limits.iter().any(|l| l.scope == scope))
+                || self
+                    .guards(login, &record.runtime, model)
+                    .any(|g| g.limits.iter().any(|l| l.scope == scope))
         };
-        let mut counted = record
+        let counted: Vec<_> = record
             .buckets
             .iter()
             .filter(|b| applies(&b.scope))
-            .map(|b| b.used_pct)
-            .peekable();
-        if counted.peek().is_none() && !record.buckets.is_empty() {
+            .collect();
+        let pct = if counted.is_empty() && !record.buckets.is_empty() {
             let scopes: BTreeSet<_> = record.buckets.iter().map(|b| &b.scope).collect();
-            return Err(format!(
+            let why = format!(
                 "no collected usage for {model}: the reading has only the scopes {scopes:?}, and no guard names one"
-            ));
+            );
+            Err(Refusal::new(Cause::Unread, why))
+        } else {
+            used(counted.iter().map(|b| b.used_pct))
+        };
+        match &pct {
+            Ok(_) => {
+                for b in counted.iter().filter(|b| b.used_pct >= 100.0) {
+                    add_spent(&mut found, b.spent());
+                }
+            }
+            Err(why) => found.push(why.clone().into()),
         }
-        let pct = used(counted)?;
-        if pct >= 100.0 {
-            return Err("account spent".into());
+        if record.limit_reached.is_some() {
+            // The vendor names no window. It is the spent one that the reading
+            // shows, if any, and is refused before what a guard says.
+            let shown = found.iter().position(Against::is_spent);
+            let limit = match shown {
+                Some(at) => found.remove(at),
+                None => Against::new(Cause::Spent, SPENT),
+            };
+            found.insert(shown.unwrap_or(before_guards).min(before_guards), limit);
         }
-        Ok(pct)
+        match pct {
+            Ok(pct) if found.is_empty() => Ok(pct),
+            _ => Err(found),
+        }
     }
 }

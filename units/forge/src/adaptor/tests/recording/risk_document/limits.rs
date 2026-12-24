@@ -27,6 +27,35 @@ async fn a_refresh_answers_at_most_the_configured_number_of_requests() {
     assert_eq!(named, [json!(["a", "b"]), json!(["c"])]);
 }
 
+/// The issues that a shown review cites are not the pull request's (#3767).
+#[tokio::test(start_paused = true)]
+async fn a_shown_review_that_cites_more_issues_than_the_limit_changes_nothing() {
+    // As many as the pull request's own text names.
+    let references = 2;
+    let rig = Rig::new().await;
+    let rig = rig
+        .limited(Figures {
+            references,
+            ..Figures::default()
+        })
+        .await;
+    let before = asked(&rig, "a").await["read"].clone();
+    assert_eq!(before["complete"], true);
+    let example = "roles/evt.roles.receipt.v2.examples/ok/findings.json";
+    let example = std::fs::read(contracts().path().join(example)).unwrap();
+    let mut body = serde_json::from_slice::<Value>(&example).unwrap()["body"].take();
+    let cited = (100..200).map(|n| format!("see #{n}, !{n} and owner/tools#{n}\n"));
+    body["evidence"] = json!(cited.collect::<String>());
+    let shown = format!("{}\n\n<!-- marker -->", receipts::text(&body));
+    rig.world(|w| w.comments = vec![json!({"id":1,"body":shown})]);
+    let after = asked(&rig, "b").await["read"].clone();
+    assert_eq!(after["complete"], true);
+    assert_eq!(after["closing"], before["closing"]);
+    // The same words of a person count.
+    rig.world(|w| w.comments = vec![json!({"id":2,"body":body["evidence"]})]);
+    assert_eq!(asked(&rig, "c").await["read"]["complete"], false);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_document_over_the_configured_size_can_still_be_marked_old() {
     let rig = Rig::new().await;

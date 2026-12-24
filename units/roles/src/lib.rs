@@ -102,6 +102,9 @@ impl Trees {
 pub enum TreeError {
     #[error("{0}")]
     Invalid(String),
+    /// Another git holds the checkout, and a journaled commit waits for its end.
+    #[error("{0}")]
+    Busy(String),
     #[error("{path}: {source}")]
     Io {
         path: PathBuf,

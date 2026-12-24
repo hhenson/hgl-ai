@@ -289,9 +289,18 @@ const GATE: &str = "[github.gate.hgl-ai]\nreview_receipt = true\nlander_serves =
                     [github.gate.hgl-ai.units.repository]\nverdicts = [\"linux-x86_64\"]\n\
                     [landing]\noverriders = []\n";
 
+/// The identity of `unit`, that of `host` where its row gives each host one.
+fn identity(layout: &Layout, unit: &str, host: &str) -> String {
+    match layout.units.iter().any(|u| u.unit == unit && u.per_host) {
+        true => format!("{unit}.{host}"),
+        false => unit.to_owned(),
+    }
+}
+
 /// A live hub with the other units' documents, and the program's host file.
 async fn rig(edit: impl FnOnce(&mut Value)) -> (LaidOut, Played, OwnedDir, PathBuf) {
     let layout = Layout::read("../../contracts".as_ref()).unwrap();
+    let builder = identity(&layout, "builder", "host-a");
     let units = [
         "coordinator",
         "operator",
@@ -302,7 +311,7 @@ async fn rig(edit: impl FnOnce(&mut Value)) -> (LaidOut, Played, OwnedDir, PathB
         "usage",
         "bridge.host-a",
         "bridge.host-b",
-        "builder",
+        &builder,
     ];
     let live = LaidOut::start(&layout, &units).await;
     let clock = || Arc::new(UtcClock);
@@ -431,6 +440,29 @@ async fn the_built_program_ends_each_task_once_and_frees_its_place() {
             "note.landed"
         ]
     );
+}
+
+#[tokio::test]
+async fn the_built_program_states_each_account_and_follows_the_rules() {
+    let (live, _played, _dir, settings) = rig(|_| ()).await;
+    let clock = || Arc::new(UtcClock);
+    let hub = live.connect("coordinator", clock()).await.unwrap();
+    let mut docs = hub.doc_watch("doc.coordinator.accounts").await.unwrap();
+    let _program = Program::start(&settings);
+    let first = docs.next().await.unwrap().unwrap().value;
+    let held = &first["accounts"]["claude-b"];
+    assert_eq!(held["cause"], "hold", "{first}");
+    assert_eq!(held["detail"], "plan change");
+
+    let rules = live.connect("rules", clock()).await.unwrap();
+    let mut doc = rules.doc_get("doc.rules.rules").await.unwrap().unwrap();
+    doc.value["dispatch_hold"]["holds"] = json!([]);
+    rules
+        .doc_update("doc.rules.rules", doc.value, doc.revision)
+        .await
+        .unwrap();
+    let next = docs.next().await.unwrap().unwrap().value;
+    assert_eq!(next["accounts"]["claude-b"]["open"], true, "{next}");
 }
 
 const HEAD: &str = "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f";
@@ -816,7 +848,9 @@ async fn the_built_program_asks_again_for_a_workers_build_that_was_not_run() {
     let (live, played, _dir, settings) =
         rig(|rules| rules["stall_limits"]["not_run_wait"] = json!("1s")).await;
     let clock = Arc::new(UtcClock);
-    let builder = live.connect("builder", clock).await.unwrap();
+    let layout = Layout::read("../../contracts".as_ref()).unwrap();
+    let builder = identity(&layout, "builder", "host-a");
+    let builder = live.connect(&builder, clock).await.unwrap();
     let mut asks = builder.requests("builder").await.unwrap();
     let mut binds = played.bridge.requests("bridge").await.unwrap();
     played.label(FIRST).await;

@@ -9,15 +9,20 @@ other words. It reads the host file, `HGL_AI_HOST_FILE` or the kit's default,
 and of it `[bridge]`, which install writes (#2412), `[tree] work_root`, `[load]` and, on
 the hub's host, `[hub_store]` (see the load of the machine):
 
-- `host`, `roles`, `data_dir` and `contracts`, as below;
+- `host`, `roles` and `data_dir`, as below;
 - `[bridge.hub]`: `url`, and `credential`, the path of the key file of
   `bridge.<host>`;
 - `[bridge.logins.<account>]`: `runtime`, `user` and `login_dir`, for the
   account report below.
 
 An unknown key is refused. The staged files are the program, that file, the key,
-the `contracts` directory, the `roles` program, and a `seat-<runtime>` on `PATH`
-for each login's runtime. `roles` and the adaptors get the program's environment.
+the `roles` program, and a `seat-<runtime>` on `PATH` for each login's runtime.
+`roles` and the adaptors get the program's environment.
+
+The bridge checks with the contracts built into its own program (kit, "The
+contracts in the program"), so an old and a new bridge on one host each read their
+own. It reads no contracts directory. The key `contracts`, which install still
+writes for an older bridge, is accepted and not read.
 
 One bridge serves from a data directory: it holds `bridge.lock` there, and a
 second one ends at once. The boot that it states is the machine's, so a restart
@@ -187,19 +192,19 @@ slow one delays no turn.
 
 `Bridge::start` takes the kit hub as `bridge.<host>`, the host boot and
 `Options`. `Bridge::serve` does the same until a stop. The kit reads the `[bridge]` table with `Options::load`.
-It names `host`, the `roles` program, `data_dir` for the local seat lock
-and activity, and the `contracts` directory for schema checks. `adaptors`
+It names `host`, the `roles` program and `data_dir` for the local seat lock
+and activity. `adaptors`
 names the seat program of a runtime where it is not `seat-<runtime>`.
-`played`, which no host file can set, answers a test's readings of a login in place
-of that program.
+No host file can set `played`, which answers a test's readings of a login in place
+of that program, or `tree`, a test's contracts directory in place of the built-in ones.
 `[bridge.tuning]` sets these figures, none of them 0:
 `close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10),
 `late_note_s` (30), `held_notes` (64), `return_after_s` (1), `hub_retry_s` (2, at most 30), `usage_every_s` (900),
 `usage_min_s` (60), `usage_limit_s` (300), `usage_age_s` (3600), `load_every_s` (30, at
 most `load_history_every_s`), `load_history_every_s` (600), `load_history_s` (86400, at
 most 288 times `load_history_every_s`), `host_every_s` (600), `hub_store_wait_s` (5, in
-force at most `load_every_s`), `hub_store_answer_bytes` (1048576) and `volume_wait_s`
-(5, in force at most `load_every_s`). The file is
+force at most `load_every_s`), `hub_store_answer_bytes` (1048576), `volume_wait_s`
+(5, in force at most `load_every_s`) and `helper_report_s` (3600). The file is
 read again at each beat of 30 s, so a change
 needs no restart. A file that does not parse, or a value that is not valid,
 leaves the last good ones in force. The health check `settings` shows those,
@@ -277,7 +282,8 @@ read, and every write is guarded by its revision.
   The topics are those that the seats served here list, tracked or not, and
   an idle one counts as it is though its desk moved.
   A worker's own waits hold its recovery, its notes and the tree until the
-  answer of each or its task's closure is here: one answered build starts no
+  answer of each, its task's closure, or an `assign` for work that is over
+  without a result is here: one answered build starts no
   turn under another. An ask goes only at its note's guarded admission, so
   other notes wait behind it, also after a restart. The turn's reservation
   saves the ids of the asks that its note ends (`answers`), so a restart or a
@@ -546,6 +552,18 @@ check reads every build or run record, and is made only for an attempt after the
 first. The bridge looks at the records again just before it claims the note. The
 hub has no write across documents, so a replacement that lands between that read
 and the claim is not seen.
+
+Work that was stopped or not run gives no reply. Once every try at it has ended so,
+and none is under way, an `assign` to the worker ends the wait and starts its turn
+(hgl-ai#4213), whether it came before that end or after. Until then the note waits
+as any other. The records are read again just before the note is claimed.
+
+A wait for a helper's report has a limit (hgl-ai#4217): `helper_report_s`, read
+again at each beat. Once a debug or tests ask is that old, `src/unreported.rs` sends
+its asker `note.report.v2`, once for each ask, which says that no report came and
+whether a helper is bound to the task. It ends the wait and starts the asker's turn.
+An ask that is still a draft, or whose report is already queued here, is left alone.
+A report that comes later starts a turn as any other note does.
 
 Where a turn's events need a sender's seat name, a note from no seat under an
 identity with a dot (per host) is named by its unit (`seat-ref.v1`).
