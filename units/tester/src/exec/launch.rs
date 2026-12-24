@@ -231,6 +231,8 @@ pub struct Launch {
     pub(super) readable: Vec<PathBuf>,
     /// The one directory below which the command may have named Unix sockets.
     pub(super) sockets: Option<PathBuf>,
+    /// The command may open a pseudo-terminal.
+    pub(super) terminal: bool,
     diagnostics: Option<PathBuf>,
     pub(super) registration: Option<crate::driver::SliceRegistration>,
 }
@@ -325,6 +327,7 @@ impl Launcher {
             roots: writable.collect(),
             readable: Vec::new(),
             sockets: None,
+            terminal: false,
             diagnostics: None,
             registration: None,
         })
@@ -549,6 +552,9 @@ impl Launch {
         }
         if let Some(dir) = &self.sockets {
             command.arg("--sockets").arg(dir);
+        }
+        if self.terminal {
+            command.arg("--terminal");
         }
         if self.packed {
             // Grant the tester executable itself. Recipe variables are data

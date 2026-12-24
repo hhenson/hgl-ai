@@ -179,14 +179,33 @@ impl Remotes {
         Ok(merge.map(|merge| (attempt, merge)))
     }
 
-    /// Whether `main` holds this commit.
-    pub(crate) async fn on_main(&self, commit: &str) -> Result<bool> {
+    /// The merges on `main` that joined this head to it.
+    pub(crate) async fn merges_of(&self, head: &str) -> Result<Vec<String>> {
         let main = self
             .ws
             .fetch_ref_history(&self.forge, MAIN, "refs/hgl/main")
             .await?
             .context("main is absent")?;
-        self.ws.is_ancestor(commit, &main).await
+        if !self.ws.is_ancestor(head, &main).await? {
+            return Ok(Vec::new());
+        }
+        let range = format!("{head}..{main}");
+        let args = ["rev-list", "--merges", "--parents", &range];
+        let merges = self.ws.run_checked(&args, None, None).await?;
+        let joined = merges.lines().filter_map(|row| {
+            let mut commits = row.split_whitespace();
+            let merge = commits.next()?;
+            let mut brought = commits.skip(1);
+            brought.any(|parent| parent == head).then(|| merge.into())
+        });
+        Ok(joined.collect())
+    }
+
+    /// [Self::advance_mark_if] on the forge with this receiver and on no other: the new mark
+    /// names it, and another receiver refuses that.
+    pub(crate) async fn fence_for(&self, receiver: &str, allowed: &Allowed<'_>) -> Result<String> {
+        let previous = self.current_mark().await?.unwrap_or_default();
+        self.advance_from(receiver, &previous, allowed).await
     }
 
     /// The first Git action on startup or takeover: no older push can land

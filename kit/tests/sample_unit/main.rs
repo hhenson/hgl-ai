@@ -726,9 +726,15 @@ impl Raced {
     }
 
     async fn start(&self) -> Running {
+        self.start_reading(&[]).await
+    }
+
+    /// The same, where the requests `read_only` only read.
+    async fn start_reading(&self, read_only: &[&str]) -> Running {
         Service::new("sample", "v1", self.player.connect("sample"))
             .boot(chrono::DateTime::UNIX_EPOCH, None)
             .started(chrono::DateTime::UNIX_EPOCH)
+            .read_only(read_only)
             .start(self.asked.clone())
             .await
             .unwrap()
@@ -866,6 +872,60 @@ async fn a_late_refusal_held_back_does_not_replace_a_later_answer() {
     held.open();
     settled(&mut first, &earlier).await;
     assert_eq!(r.ended(), (vec![did], 1));
+}
+
+/// A request that only reads leaves no document (hgl-ai#4856): in time it is answered at
+/// each delivery, and late it is refused, first taken late or not. A refusal as late does
+/// not replace the answer that is there.
+#[tokio::test]
+async fn a_request_that_only_reads_leaves_no_document() {
+    const REPLY: &str = "_INBOX.operator.read";
+    let r = Raced::new();
+    let did = Reply::value(json!("did"));
+    let place = r.ask_on(REPLY);
+    // In time, twice: each stops before the hub has its acknowledgement.
+    for asked in [1, 2] {
+        r.player
+            .hub
+            .cut(&format!("ack:{}/{}", place.stream, place.seq), 0);
+        assert!(r.start_reading(&["work"]).await.join().await.is_err());
+        assert_eq!(r.ended(), (vec![did.clone(); asked], asked));
+    }
+    // Given again late: refused, and its asker keeps the answer.
+    r.late();
+    let mut running = r.start_reading(&["work"]).await;
+    settled(&mut running, &place).await;
+    assert_eq!(r.ended(), (vec![did.clone(); 2], 2));
+    let kept = r.player.hub.take_reply(REPLY).unwrap();
+    assert_eq!(reply_of(&kept.body), did);
+    // First taken late: refused, and the unit is not asked.
+    running.stop().await.unwrap();
+    let place = r.ask(2);
+    r.late();
+    let mut running = r.start_reading(&["work"]).await;
+    settled(&mut running, &place).await;
+    let late = Reply::refused(LATE_REASON);
+    assert_eq!(r.ended(), (vec![did.clone(), did, late], 2));
+    let writes = r.player.hub.writes();
+    assert!(writes.is_empty(), "{writes:?}");
+}
+
+/// Every request that the unit does not name keeps its claim, in time and late.
+#[tokio::test]
+async fn a_request_that_is_not_named_as_a_read_keeps_its_claim() {
+    for late in [false, true] {
+        let r = Raced::new();
+        let place = r.ask(1);
+        if late {
+            r.late();
+        }
+        let mut running = r.start_reading(&["wor", "req.sample.work"]).await;
+        settled(&mut running, &place).await;
+        let writes = r.player.hub.writes();
+        let names: Vec<_> = writes.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(names, ["doc.sample.request-claim.req.sample.work.r1"]);
+        assert_eq!(writes[0].value["late"], late);
+    }
 }
 
 /// Asked again under its id with other content, it is refused with why.

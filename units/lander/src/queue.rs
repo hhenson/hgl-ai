@@ -119,7 +119,9 @@ impl Accepted {
 
     /// The ask as it was first sent.
     pub(crate) fn asked(&self, repo: &str, id: &str) -> Option<LandAsk> {
-        LandAsk::named(repo, id, &self.fixed["about"])
+        let ask = LandAsk::named(repo, id, &self.fixed["about"])?;
+        let asked_at = self.intake;
+        Some(LandAsk { asked_at, ..ask })
     }
 
     pub(crate) fn spent(&self, id: &str) -> Spent {
@@ -449,15 +451,16 @@ impl LandAsk {
             pr,
             issue: issue.filter(|issue| *issue > 0 && *issue != pr),
             head: head.into(),
-            asked_at: Time::UNIX_EPOCH,
+            asked_at: compact::deserialize(&about["asked_at"]).unwrap_or(Time::UNIX_EPOCH),
             request: request.into(),
             revision: 1,
             under_way: false,
         })
     }
 
-    /// The entry after an attempt that did not land.
-    pub(crate) fn waits_again(mut self) -> Result<Self> {
+    /// The entry after an attempt at this revision that did not land.
+    pub(crate) fn waits_again(mut self, tried: u64) -> Result<Self> {
+        self.revision = self.revision.max(tried);
         self.bump()?;
         self.under_way = false;
         Ok(self)
@@ -597,7 +600,7 @@ impl Queue {
     }
 
     /// The entry whose drop waits for its push to be settled.
-    fn drop_target(value: &Value, asks: &[LandAsk]) -> Result<Option<LandAsk>> {
+    pub(crate) fn drop_target(value: &Value, asks: &[LandAsk]) -> Result<Option<LandAsk>> {
         let drop_state = value.get("dropping").context("missing drop state")?;
         let dropping = Option::<LandAsk>::deserialize(drop_state)?;
         if let Some(target) = &dropping {

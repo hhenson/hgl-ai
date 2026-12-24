@@ -352,12 +352,12 @@ fn dropped(ask: &LandAsk, after: Value) -> Changed {
 }
 
 /// The answer to a `queue-renew` that is done.
-fn renewed(repo: &str, by: &str, done: Renewed) -> Result<Changed> {
-    Ok(Changed {
+fn renewed(done: Renewed) -> Changed {
+    Changed {
         set_aside: done.set_aside,
-        before: Some(journal::shown(repo, by, done.before)?),
+        before: journal::shown(done.before),
         ..Default::default()
-    })
+    }
 }
 
 /// Where the saved queue cannot be read: why, with the operator's whole command past it.
@@ -857,7 +857,7 @@ impl Lander {
                 return match Journal::renewed(hub, repo, id).await {
                     Ok(Some(done)) => {
                         self.poke(Some(repo));
-                        renewed(repo, id, done).map(Some)
+                        Ok(Some(renewed(done)))
                     }
                     Err(e) if lease_lost(&e) => Ok(None),
                     _ => Err(no),
@@ -918,7 +918,7 @@ impl Lander {
         match tried {
             Ok(done) => {
                 r.news.send_modify(|n| *n += 1);
-                renewed(repo, id, done).map(Some)
+                Ok(Some(renewed(done)))
             }
             Err(e) if e.is::<NotRenewed>() => Err(e),
             Err(e) if began || matches!(e.downcast_ref(), Some(LeaseError::Held { .. })) => {

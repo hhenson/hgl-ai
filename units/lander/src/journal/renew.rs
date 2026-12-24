@@ -1,6 +1,7 @@
 //! The way `queue-renew` (hgl-ai#4581): past a dispatch document that cannot be read. What
 //! still reads is kept row by row, git says what became of a lost attempt, and the asker of
-//! each lost ask is told. Nothing lands by it.
+//! each lost ask is told. Nothing lands by it. What was decided is saved before any of it is
+//! done, so that a repeat does the same.
 use super::*;
 use crate::{
     follow,
@@ -11,14 +12,22 @@ use crate::{
     settings::seconds,
     standing::{End, refused, refused_id},
 };
+use hgl_ai_kit::{EventStep, Place};
 use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 /// The bounds that `override-record.v1` gives for what a way set aside.
 const ENTRIES: usize = 64;
 const ENTRY: usize = 256;
-/// A greater old document is named in the override's record, which is an event too.
-const INLINE: usize = 512 << 10;
+/// The room for the old document in the override's record, which is an event too: that has
+/// 1 MiB, and what was set aside and the request take some.
+const INLINE: usize = (1 << 20) - (128 << 10);
+/// The room of the whole list of what was set aside, and of a line of it.
+const LISTED: usize = 256 << 10;
+const LISTED_LINE: usize = 1024;
+const TOO_LARGE: &str = "the old document is too large for this record: the lander's private \
+                         copy under this request has it whole";
 const LOST: &str = "the lander's saved queue was lost: ask again";
 const LEASE: &str = "part `_lease`: it could not be read";
 const CHANGED: &str = "the saved document has changed since this override began: send a new one";
@@ -59,39 +68,85 @@ pub(crate) struct Renewed {
     pub set_aside: Vec<String>,
 }
 
+impl Renewal<'_> {
+    /// Whether it is still as the operator said, and still allowed.
+    async fn holds(&self) -> Result<()> {
+        ensure!(
+            self.remotes.identity().await? == self.receiver,
+            NotRenewed("the forge does not have that receiver now".into())
+        );
+        (self.allowed)()
+    }
+
+    /// No push of an earlier attempt can land after this. Only the forge that the operator
+    /// named takes it.
+    async fn fence(&self) -> Result<()> {
+        let mark = self.remotes.fence_for(self.receiver, self.allowed);
+        mark.await.map(drop)
+    }
+}
+
 /// An ask that the old document or the public queue names.
 #[derive(Default)]
 struct Known {
-    /// `None`: nothing that reads says which pull request it is for.
+    /// `None`: nothing that reads says which head of which pull request it is for.
     ask: Option<LandAsk>,
     /// It is the ask of the last attempt.
     own: bool,
     /// The old queue has it as open.
     open: bool,
-    /// The public queue has it.
-    public: bool,
     /// It was refused, and not by this way.
     refused: bool,
 }
 
 /// The lost attempt, which landed.
-struct Landed {
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Settled {
     /// The pull request, head and task that the event is about.
     ask: LandAsk,
     merge: String,
+    /// The body of the event. `None`: it was stated before.
+    event: Option<Value>,
+}
+
+struct Landed {
+    settled: Settled,
     nonce: String,
-    /// `None`: it is stated already.
-    event: Option<Draft>,
     /// Of an override: its request, and what the kit is to hear.
     ended: Option<(String, Ended)>,
 }
 
+/// What was decided. It is saved once, before any of it is done.
+#[derive(Debug, Serialize, Deserialize)]
 struct Plan {
-    kept: Kept,
-    landed: Option<Landed>,
+    /// The name of the document that has the new queue.
+    queue: String,
+    landed: Option<Settled>,
     /// The asks to refuse.
     lost: Vec<LandAsk>,
-    set_aside: Vec<String>,
+    /// The fences that the landing ends, each at its revision: a later one stays.
+    fences: BTreeMap<String, Revision>,
+    /// All that was set aside, of which the answer has as much as it can.
+    listed: Vec<String>,
+}
+
+struct Sorted {
+    kept: Kept,
+    landed: Option<Landed>,
+    lost: Vec<LandAsk>,
+    /// The fault, the attempt and the asks.
+    first: Vec<String>,
+    /// Each part that is dropped.
+    parts: Vec<String>,
+}
+
+/// Decides, and carries out. It needs no lease: [Journal::while_held] keeps that.
+struct Sorter<'a> {
+    hub: Arc<dyn Hub>,
+    repo: &'a str,
+    r: &'a Renewal<'a>,
+    /// The document of the old value.
+    copy: String,
 }
 
 fn copy_key(repo: &str, by: &str) -> Result<String> {
@@ -124,6 +179,17 @@ fn named(asks: &Value) -> impl Iterator<Item = (&str, &Value)> {
     })
 }
 
+/// Each part of the old documents that says what this request asked for.
+fn abouts<'a>(id: &str, raw: &'a Value, public: &'a Value) -> Vec<&'a Value> {
+    let sent = &raw["accepted"][id]["fixed"]["about"];
+    let rows = named(&public["asks"]).chain(named(&raw["asks"]));
+    let rows = rows.filter(|(request, _)| *request == id);
+    let own = &raw["attempt"]["ask"];
+    let own = (own["request"] == id).then_some(own);
+    let shown = rows.map(|(_, row)| row).chain(own);
+    std::iter::once(sent).chain(shown).collect()
+}
+
 /// The ask with this request, by the best of what reads.
 fn ask_of(repo: &str, id: &str, raw: &Value, public: &Value, read: &Readable) -> Option<LandAsk> {
     if let Some(ask) = read.asks.iter().find(|a| a.request == id) {
@@ -133,12 +199,22 @@ fn ask_of(repo: &str, id: &str, raw: &Value, public: &Value, read: &Readable) ->
     if let Some(ask) = sent.and_then(|sent| sent.asked(repo, id)) {
         return Some(ask);
     }
-    let rows = named(&public["asks"]).chain(named(&raw["asks"]));
-    let own = &raw["attempt"]["ask"];
-    let own = own["request"].as_str().map(|request| (request, own));
-    rows.chain(own)
-        .filter(|(request, _)| *request == id)
-        .find_map(|(_, row)| LandAsk::named(repo, id, row))
+    let all = abouts(id, raw, public);
+    let whole = all.iter().find_map(|about| LandAsk::named(repo, id, about));
+    // One can have the pull request and another the head.
+    whole.or_else(|| {
+        let first = |name: &str, sound: fn(&Value) -> bool| {
+            let mut values = all.iter().map(|about| &about[name]);
+            values.find(|value| sound(value)).cloned()
+        };
+        let head = |head: &Value| head.as_str().is_some_and(crate::git::full_head);
+        let about = json!({
+            "pr": first("pr", Value::is_u64),
+            "head": first("head", head),
+            "issue": first("issue", Value::is_u64)
+        });
+        LandAsk::named(repo, id, &about)
+    })
 }
 
 /// The attempt is of an override, whose request is in no queue.
@@ -217,16 +293,44 @@ fn listed(what: &str, requests: &[&str]) -> Vec<String> {
     lines
 }
 
-/// `first` is whole where it can be. What is left out is in the old document.
-fn bounded(first: Vec<String>, parts: Vec<String>) -> Vec<String> {
-    let mut lines: Vec<String> = first.into_iter().chain(parts).collect();
-    if lines.len() > ENTRIES {
-        let more = lines.len() - (ENTRIES - 1);
-        lines.truncate(ENTRIES - 1);
-        lines.push(format!("and {more} more, which the old document shows"));
+/// Everything that was set aside. The asks are first, and the parts can be too many.
+fn inventory(first: Vec<String>, parts: Vec<String>) -> Vec<String> {
+    let cut = |line: &String| -> String { redact(line).chars().take(LISTED_LINE).collect() };
+    let mut lines: Vec<String> = first.iter().map(cut).collect();
+    let mut room = LISTED;
+    for (i, part) in parts.iter().enumerate() {
+        let part = cut(part);
+        if room < part.len() {
+            let more = parts.len() - i;
+            lines.push(format!(
+                "{more} more parts, which only the old document shows"
+            ));
+            break;
+        }
+        room -= part.len();
+        lines.push(part);
     }
-    let cut = |line: &String| redact(line).chars().take(ENTRY).collect();
-    lines.iter().map(cut).collect()
+    lines
+}
+
+/// As much of it as the record can have.
+fn bounded(listed: &[String]) -> Vec<String> {
+    let cut = |line: &String| line.chars().take(ENTRY).collect();
+    let mut lines: Vec<String> = listed.iter().map(cut).collect();
+    if lines.len() <= ENTRIES && lines == listed {
+        return lines;
+    }
+    let more = lines.len().saturating_sub(ENTRIES - 1);
+    lines.truncate(ENTRIES - 1);
+    lines.push(format!(
+        "{more} more. The lander's private plan under this request has each line whole"
+    ));
+    lines
+}
+
+/// Whether the record can have the old document.
+fn fits(raw: &Value) -> bool {
+    raw.to_string().len() <= INLINE
 }
 
 impl Kept {
@@ -266,22 +370,14 @@ impl Journal {
         let read = lease.and_then(|_| Self::restore(repo, &doc.value));
         Ok(read
             .ok()
-            .and_then(|kept| Self::answer(repo, &kept, by, copy.value)))
+            .and_then(|kept| Self::answer(&kept, by, copy.value)))
     }
 
-    /// The answer that a document which reads has for the renewal with this copy.
-    fn answer(repo: &str, kept: &Kept, by: &str, copy: Value) -> Option<Renewed> {
-        let set_aside = match kept.renewed.get(by) {
-            Some(lines) => lines.clone(),
-            // Only its lease was at fault. That went with the first write, and a crash
-            // after it leaves nothing else to do.
-            None if Self::restore(repo, &copy).is_ok() => vec![LEASE.into()],
-            None => return None,
-        };
-        Some(Renewed {
-            before: copy,
-            set_aside,
-        })
+    /// The answer that a document which reads has for this renewal. Only the renewal's own
+    /// write put it there.
+    fn answer(kept: &Kept, by: &str, before: Value) -> Option<Renewed> {
+        let set_aside = kept.renewed.get(by)?.clone();
+        Some(Renewed { before, set_aside })
     }
 
     /// Get past the dispatch document of `repo`. `began`: whether something is written, by
@@ -298,11 +394,12 @@ impl Journal {
         let doc = hub.doc_get(&name).await?;
         let doc = doc.with_context(|| NotRenewed(format!("there is no {name}")))?;
         let now = doc.revision;
+        let bad = doc.value.get("_lease").cloned();
         let (doc, lease) = split(doc);
         if lease.is_ok()
             && let Ok(kept) = Self::restore(repo, &doc.value)
         {
-            let done = copy.and_then(|copy| Self::answer(repo, &kept, r.by, copy));
+            let done = copy.and_then(|copy| Self::answer(&kept, r.by, copy));
             return done.with_context(|| {
                 NotRenewed(format!("the lander can read {name} at revision {now}"))
             });
@@ -329,11 +426,7 @@ impl Journal {
             }
             .into());
         }
-        ensure!(
-            r.remotes.identity().await? == r.receiver,
-            NotRenewed("the forge does not have that receiver now".into())
-        );
-        (r.allowed)()?;
+        r.holds().await?;
         let raw = match copy {
             Some(copy) => copy,
             None => {
@@ -342,6 +435,25 @@ impl Journal {
                 doc.value.clone()
             }
         };
+        if let Some(bad) = bad.filter(|_| lease.is_err()) {
+            if let Ok(mut kept) = Self::restore(repo, &raw) {
+                // Nothing else is at fault. One write drops the lease and has the answer. It
+                // is at the revision that was read, so it fences an older holder.
+                r.fence().await?;
+                let listed = [LEASE, TOO_LARGE];
+                let listed = &listed[..if fits(&raw) { 1 } else { 2 }];
+                let set_aside: Vec<_> = listed.iter().map(|line| line.to_string()).collect();
+                kept.renewed.insert(r.by.into(), set_aside.clone());
+                r.holds().await?;
+                hub.doc_update(&name, kept.value()?, now).await?;
+                return Ok(Renewed {
+                    before: raw,
+                    set_aside,
+                });
+            }
+            // The next write drops it.
+            write_once(hub.as_ref(), &format!("{key}.lease"), bad).await?;
+        }
         let held = holdable(&raw);
         if lease.is_err() || doc.value != held {
             // At the revision that was read, so it fences an older holder.
@@ -359,55 +471,58 @@ impl Journal {
             count_first: r.figures.attempts_counted,
             reason_chars: r.figures.attempts_reason_chars,
         };
-        let done = journal.rewrite(raw, &held, r).await;
+        let done = journal.rewrite(raw, &held, r, key).await;
         if let Err(e) = journal.release().await {
             tracing::warn!(repo, why = %redact(&e.to_string()), "lease not released");
         }
         done
     }
 
-    async fn rewrite(&mut self, raw: Value, held: &Value, r: &Renewal<'_>) -> Result<Renewed> {
+    async fn rewrite(
+        &mut self,
+        raw: Value,
+        held: &Value,
+        r: &Renewal<'_>,
+        copy: String,
+    ) -> Result<Renewed> {
         ensure!(self.lease.value() == held, NotRenewed(CHANGED.into()));
-        // No push of an earlier attempt can land after this.
-        r.remotes.advance_mark_if(r.allowed).await?;
-        self.lease.refresh().await?;
-        let public = self.hub.doc_get(&queue::public_key(&self.repo)?).await?;
-        let public = public.map(|doc| doc.value).unwrap_or_default();
-        let mut plan = self.sort(&raw, &public, r, true).await?;
-        if let Err(e) = plan.kept.sound(&self.repo) {
-            let why = redact(&format!("{e:#}"));
-            tracing::warn!(repo = self.repo, %why, "the rows do not fit together: none is kept");
-            plan = self.sort(&raw, &public, r, false).await?;
-        }
-        let Plan {
-            mut kept,
-            landed,
-            lost,
-            set_aside,
-        } = plan;
-        self.lease.refresh().await?;
-        (r.allowed)()?;
-        if let Some(landed) = &landed {
-            if let Some(event) = &landed.event {
-                state_once(self.hub.as_ref(), event.clone()).await?;
+        let (hub, repo) = (self.hub.clone(), self.repo.clone());
+        let sorter = Sorter {
+            hub: hub.clone(),
+            repo: &repo,
+            r,
+            copy,
+        };
+        self.while_held(r.fence()).await?;
+        let key = format!("{}.plan", sorter.copy);
+        let plan = match hub.doc_get(&key).await? {
+            Some(saved) => serde_json::from_value(saved.value)
+                .map_err(|_| anyhow::Error::msg(NotRenewed(CHANGED.into())))?,
+            None => {
+                let plan = self.while_held(sorter.plan(&raw)).await?;
+                // Git was read between the fence and this, so it was that forge's.
+                self.while_held(r.holds()).await?;
+                self.lease.refresh().await?;
+                write_once(hub.as_ref(), &key, json!(plan)).await?;
+                plan
             }
-            self.end_fences(landed.ask.pr).await?;
-        }
-        for ask in &lost {
-            let event = Draft::new("evt.lander.refused", lost_body(ask))
-                .id(refused_id(&ask.request))
-                .about(ask.about());
-            state_once(self.hub.as_ref(), event).await?;
-        }
-        kept.renewed.insert(r.by.into(), set_aside.clone());
+        };
+        let queue = hub.doc_get(&plan.queue).await?;
+        let queue = queue.context("the plan has lost its queue")?;
+        let kept = Self::restore(&repo, &queue.value)?;
+        let set_aside = kept.renewed.get(r.by).cloned();
+        let set_aside = set_aside.context("the plan has no answer")?;
+        self.while_held(r.holds()).await?;
+        self.while_held(sorter.carry_out(&plan)).await?;
+        self.while_held(r.holds()).await?;
         self.lease.refresh().await?;
         self.save_if(kept, r.allowed).await?;
-        if let Some(landed) = landed
+        if let Some(landed) = plan.landed
             && let Err(e) = r.remotes.mirror_main(&landed.merge, r.receiver).await
         {
             // The next landing brings it.
             let why = redact(&format!("{e:#}"));
-            tracing::warn!(repo = self.repo, %why, "the second host lacks the last landing");
+            tracing::warn!(repo, %why, "the second host lacks the last landing");
         }
         Ok(Renewed {
             before: raw,
@@ -415,53 +530,184 @@ impl Journal {
         })
     }
 
-    /// What stays, what landed and what is lost. A repeat gives the same, but that what it
-    /// has stated is found stated. `whole`: as much as reads. Else no ask and no attempt.
+    /// Do this work, and refresh the lease each time that half of it is over. Without the
+    /// lease the work ends where it stands.
+    async fn while_held<T>(&mut self, work: impl Future<Output = Result<T>>) -> Result<T> {
+        let clock = self.hub.clock();
+        tokio::pin!(work);
+        loop {
+            let half = self.lease.record().until - self.ttl / 2;
+            tokio::select! {
+                biased;
+                done = &mut work => return done,
+                () = clock.until(half) => self.lease.refresh().await?,
+            }
+        }
+    }
+}
+
+impl Sorter<'_> {
+    async fn plan(&self, raw: &Value) -> Result<Plan> {
+        let hub = self.hub.as_ref();
+        let public = hub.doc_get(&queue::public_key(self.repo)?).await?;
+        let public = public.map(|doc| doc.value).unwrap_or_default();
+        let read = Readable::of(self.repo, raw);
+        let known = self.known(raw, &public, &read).await?;
+        let mut sorted = self.sort(raw, &read, &known, true).await?;
+        if let Err(e) = sorted.kept.sound(self.repo) {
+            let why = redact(&format!("{e:#}"));
+            tracing::warn!(repo = self.repo, %why, "the rows do not fit together: none is kept");
+            sorted = self.sort(raw, &read, &known, false).await?;
+        }
+        let Sorted {
+            mut kept,
+            landed,
+            lost,
+            mut first,
+            mut parts,
+        } = sorted;
+        let mut fences = BTreeMap::new();
+        if let Some(landed) = &landed {
+            let under = fences_key(self.repo, landed.settled.ask.pr)?;
+            for key in hub.doc_keys(&under).await? {
+                if let Some(doc) = hub.doc_get(&key).await? {
+                    fences.insert(key, doc.revision);
+                }
+            }
+        }
+        if !fits(raw) {
+            first.insert(1, TOO_LARGE.into());
+        }
+        let bad_lease = hub.doc_get(&format!("{}.lease", self.copy)).await?;
+        if bad_lease.is_some() {
+            parts.insert(0, LEASE.into());
+        }
+        let listed = inventory(first, parts);
+        kept.renewed.insert(self.r.by.into(), bounded(&listed));
+        let value = kept.value()?;
+        let digest = format!("{:x}", Sha256::digest(value.to_string()));
+        let queue = format!("{}.queue-{}", self.copy, &digest[..16]);
+        write_once(hub, &queue, value).await?;
+        Ok(Plan {
+            queue,
+            landed: landed.map(|landed| landed.settled),
+            lost,
+            fences,
+            listed,
+        })
+    }
+
+    /// State what landed and what is lost, and end the fences of the landing. A repeat finds
+    /// what is done.
+    async fn carry_out(&self, plan: &Plan) -> Result<()> {
+        let hub = self.hub.as_ref();
+        if let Some(landed) = &plan.landed
+            && let Some(body) = &landed.event
+        {
+            let id = landed_id(self.repo, landed.ask.pr, &landed.merge);
+            let event = Draft::new("evt.lander.landed", body.clone());
+            state_once(hub, event.id(id).about(landed.ask.about())).await?;
+        }
+        for (key, revision) in &plan.fences {
+            match hub.doc_delete(key, *revision).await {
+                // It is gone, or a later drop made it.
+                Ok(()) | Err(HubError::Conflict { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        for ask in &plan.lost {
+            let event = Draft::new("evt.lander.refused", lost_body(ask))
+                .id(refused_id(&ask.request))
+                .about(ask.about());
+            state_once(hub, event).await?;
+        }
+        Ok(())
+    }
+
+    /// What stays, what landed and what is lost. `whole`: as much as reads. Else no ask and
+    /// no attempt.
     async fn sort(
         &self,
         raw: &Value,
-        public: &Value,
-        r: &Renewal<'_>,
+        read: &Readable,
+        known: &BTreeMap<String, Known>,
         whole: bool,
-    ) -> Result<Plan> {
-        let repo = self.repo.as_str();
-        let read = Readable::of(repo, raw);
-        let known = self.known(raw, public, &read).await?;
+    ) -> Result<Sorted> {
+        let repo = self.repo;
         let mut parts = read.dropped.clone();
         let mut kept = self.beside(raw, &mut parts)?;
-        let first = self.count_first;
+        let first = self.r.figures.attempts_counted;
+        if raw["repo"] != repo {
+            parts.push(format!("repo: it does not name {repo}"));
+        }
+        if raw["through"].as_u64()
+            != Some(read.accepted.values().map(Accepted::seq).max().unwrap_or(0))
+        {
+            parts.push("through: it is not the last place of accepted".into());
+        }
+        if let Err(e) = Queue::drop_target(raw, &read.asks) {
+            parts.push(format!("dropping: {e:#}"));
+        }
 
-        let stays = |a: &LandAsk| whole && known.get(&a.request).is_some_and(|k| !k.refused);
+        // A saved refusal is a decision: from then on its ask only ends. Where the decision
+        // does not read, the ask is lost.
+        let refusal = raw.get("refusal").filter(|refusal| !refusal.is_null());
+        let decided = refusal.and_then(|refusal| {
+            let decided = Refusal::deserialize(refusal).ok()?;
+            let ask = &decided.ask;
+            let same =
+                |a: &&LandAsk| (&a.request, a.pr, &a.head) == (&ask.request, ask.pr, &ask.head);
+            let sound = schema::accepts("evt.lander.refused.v1", &decided.body)
+                && decided.body["request"] == ask.request
+                && read.asks.iter().any(|a| same(&a));
+            sound.then_some(decided)
+        });
+        let undecided = |id: &str| {
+            let names = |refusal: &Value| {
+                refusal["ask"]["request"] == id || refusal["body"]["request"] == id
+            };
+            decided.is_none() && refusal.is_some_and(names)
+        };
+        let is_decided = |id: &str| decided.as_ref().is_some_and(|d| d.ask.request == id);
+        let stays = |a: &LandAsk| {
+            let open = known.get(&a.request).is_some_and(|k| !k.refused);
+            whole && open && !undecided(&a.request)
+        };
+
         let attempt = &raw["attempt"];
-        let record = Record::deserialize(attempt).ok().filter(|record| {
+        let record = self.attempt(attempt).and_then(|record| {
             let own = !record.outstanding()
                 || record.over.is_some()
                 || read.asks.contains(&record.ask) && stays(&record.ask);
-            whole
-                && own
-                && record.validate(repo).is_ok()
-                && serde_json::to_value(record).is_ok_and(|same| same == *attempt)
+            ensure!(whole && own, "its ask does not stay as it was");
+            Ok(record)
         });
         let none = raw.get("attempt").is_some_and(Value::is_null);
+        if let Err(e) = &record
+            && !none
+        {
+            parts.push(format!("attempt: {e:#}"));
+        }
+        let record = record.ok();
         let settled = record.is_some() || none || is_over(raw);
         let landed = match settled {
             true => None,
-            false => self.landed_last(raw, &known, r).await?,
+            false => self.landed_last(raw, known).await?,
         };
-        let mut lines = vec![match Self::restore(repo, raw) {
+        let mut lines = vec![match Journal::restore(repo, raw) {
             Ok(_) => LEASE.into(),
             Err(e) => format!("{e:#}"),
         }];
         lines.extend(match (&record, &landed) {
             (Some(record), _) => Some(format!("the attempt {} stays as it was", record.nonce)),
-            (None, Some(landed)) => Some(format!("the attempt landed as {}", landed.merge)),
+            (None, Some(landed)) => Some(format!("the attempt landed as {}", landed.settled.merge)),
             _ if none => None,
             _ if is_over(raw) => Some("the attempt was over, and its record is dropped".into()),
             _ => Some("the attempt did not land, and its record is dropped".into()),
         });
         if let Some(landed) = &landed {
             kept.counted.add(&landed.nonce, Fate::Landed, first);
-            kept.fences.retain(|f| f.pr != landed.ask.pr);
+            kept.fences.retain(|f| f.pr != landed.settled.ask.pr);
             kept.ends.extend(landed.ended.clone());
         } else if !settled && let Some(nonce) = attempt["nonce"].as_str().filter(|n| hub::is_id(n))
         {
@@ -478,50 +724,67 @@ impl Journal {
             let of_lost = record.is_none() && k.own && !no_drop;
             !is_active(id) && (of_lost || raw["dropping"]["request"] == id)
         };
-        let has_landed = |k: &Known| {
-            let ask = k.ask.as_ref();
+        // One that is decided ends by its own refusal, also where an override landed the head.
+        let has_landed = |id: &str, k: &Known| {
+            let ask = k.ask.as_ref().filter(|_| !is_decided(id));
             landed.as_ref().is_some_and(|landed| {
-                ask.is_some_and(|a| a.pr == landed.ask.pr && a.head == landed.ask.head)
+                let done = &landed.settled.ask;
+                ask.is_some_and(|a| a.pr == done.pr && a.head == done.head)
             })
         };
         let mut asks = Vec::new();
         for ask in &read.asks {
-            let over = known
-                .get(&ask.request)
-                .is_none_or(|k| has_landed(k) || is_dropped(&ask.request, k));
-            if over || !stays(ask) {
+            let id = ask.request.as_str();
+            let Some(k) = known.get(id) else { continue };
+            if has_landed(id, k) || is_dropped(id, k) || !stays(ask) {
                 continue;
             }
-            if !ask.under_way || is_active(&ask.request) {
+            // Its attempt is lost, also where its row does not show one under way.
+            let tried = ask.under_way || k.own && !is_over(raw);
+            if !tried || is_active(id) {
                 asks.push(ask.clone());
-            } else if let Ok(ask) = ask.clone().waits_again() {
+                continue;
+            }
+            let own = &attempt["ask"];
+            let at = own["revision"].as_u64().filter(|_| own["request"] == id);
+            if let Ok(ask) = ask.clone().waits_again(at.unwrap_or(0)) {
                 asks.push(ask);
             }
         }
 
         let (mut lost, mut untold) = (Vec::new(), Vec::new());
         let (mut gone, mut withdrawn) = (Vec::new(), Vec::new());
-        for (id, k) in &known {
+        let mut dropped = None;
+        for (id, k) in known {
             if asks.iter().any(|a| a.request == *id) {
                 continue;
             }
             if k.refused {
                 gone.push(id.as_str());
-            } else if has_landed(k) {
+            } else if has_landed(id, k) {
                 // The attempt's own line has it.
             } else if is_dropped(id, k) {
                 withdrawn.push(id.as_str());
             } else if let Some(ask) = &k.ask {
-                if k.open || !self.is_closed(ask, k, &read, &kept, r).await? {
-                    lost.push(ask.clone());
+                if !k.open {
+                    let all = match dropped.take() {
+                        Some(all) => all,
+                        None => self.dropped(&kept).await?,
+                    };
+                    let closed = all.contains(id) || self.is_closed(ask, read).await?;
+                    dropped = Some(all);
+                    if closed {
+                        continue;
+                    }
                 }
+                lost.push(ask.clone());
             } else {
                 untold.push(id.as_str());
             }
         }
         let told: Vec<_> = lost.iter().map(|a| a.request.as_str()).collect();
         lines.extend(listed("lost asks, each refused", &told));
-        let what = "lost asks of no known pull request, so nobody is told";
+        let what = "lost asks of no known pull request and head, so nobody is told";
         lines.extend(listed(what, &untold));
         lines.extend(listed(
             "left the queue, as the operator's drop waited",
@@ -530,36 +793,53 @@ impl Journal {
         lines.extend(listed("left the queue, as refused before", &gone));
 
         let accepted = match whole {
-            true => read.accepted,
+            true => read.accepted.clone(),
             false => BTreeMap::new(),
         };
         let dropping = active.clone().filter(|_| !no_drop);
-        kept.queue = Queue::of(repo, asks, accepted, dropping);
-        kept.attempt = record;
-        if let Some(refusal) = raw.get("refusal").filter(|refusal| !refusal.is_null()) {
-            let refusal = Refusal::deserialize(refusal).ok();
-            kept.refusal = refusal.filter(|r| kept.queue.refusable(&r.ask).is_ok());
+        if refusal.is_some() {
+            // The row can have another revision than the decision.
+            kept.refusal = decided.as_ref().and_then(|decided| {
+                let mut same = asks.iter().filter(|a| a.request == decided.ask.request);
+                let ask = same.find(|a| !a.under_way)?.clone();
+                let body = decided.body.clone();
+                Some(Refusal { ask, body })
+            });
             if kept.refusal.is_none() {
                 parts.push("refusal: it does not read, or its ask left".into());
             }
         }
+        kept.gates
+            .retain(|gate| asks.iter().any(|ask| ask.request == gate.request));
+        kept.queue = Queue::of(repo, asks, accepted, dropping);
+        kept.attempt = record;
         if !whole {
             parts.insert(
                 0,
                 "the queue: its rows do not fit together, so none stays".into(),
             );
         }
-        Ok(Plan {
+        Ok(Sorted {
             kept,
             landed,
             lost,
-            set_aside: bounded(lines, parts),
+            first: lines,
+            parts,
         })
+    }
+
+    /// The saved attempt, if it passes today's checks as it is.
+    fn attempt(&self, attempt: &Value) -> Result<Record> {
+        let record = Record::deserialize(attempt)?;
+        record.validate(self.repo)?;
+        let same = serde_json::to_value(&record)? == *attempt;
+        ensure!(same, "invalid journal shape");
+        Ok(record)
     }
 
     /// The rows beside the queue and the attempt. What does not read is dropped.
     fn beside(&self, raw: &Value, dropped: &mut Vec<String>) -> Result<Kept> {
-        let mut kept = Kept::empty(&self.repo)?;
+        let mut kept = Kept::empty(self.repo)?;
         // Each names a document later on.
         let sound = |f: &Fence| f.pr > 0 && f.task > 0 && crate::git::full_head(&f.head);
         kept.fences = rows(raw, "fences", sound, dropped);
@@ -591,18 +871,24 @@ impl Journal {
         let mut all = BTreeMap::<String, Known>::new();
         for (id, row) in named(&raw["asks"]) {
             let k = all.entry(id.into()).or_default();
-            k.open = true;
+            // The ID itself can be the damage, and then it can be of another request.
+            let sent = read
+                .accepted
+                .get(id)
+                .and_then(|sent| sent.asked(self.repo, id));
+            k.open |= sent.is_none_or(|sent| row["pr"] == sent.pr || row["head"] == sent.head);
             k.own |= row["under_way"] == true;
         }
         let rows = raw["asks"].as_array();
         for (id, row) in named(&public["asks"]) {
             let k = all.entry(id.into()).or_default();
-            k.public = true;
             k.own |= rows.is_none() && row["under_way"] == true;
         }
-        // A row that names no request can be of any that was accepted.
-        if rows.is_none_or(|rows| named(&raw["asks"]).count() < rows.len()) {
-            for (id, _) in read.accepted.iter().filter(|(_, a)| a.opened()) {
+        // A row that does not read can be of any request that was accepted, whatever ID it
+        // names.
+        if rows.is_none_or(|rows| read.asks.len() < rows.len()) {
+            let sent = raw["accepted"].as_object().into_iter().flatten();
+            for (id, _) in sent.filter(|(id, row)| hub::is_id(id) && row["joined"].is_null()) {
                 all.entry(id.clone()).or_default();
             }
         }
@@ -618,7 +904,12 @@ impl Journal {
             }
         }
         for (id, k) in &mut all {
-            k.ask = ask_of(&self.repo, id, raw, public, read);
+            k.ask = ask_of(self.repo, id, raw, public, read);
+        }
+        if all.values().any(|k| k.ask.is_none()) {
+            self.find(&mut all, raw, public).await?;
+        }
+        for (id, k) in &mut all {
             let told = self.hub.fetch(&refused_id(id)).await?;
             let told = told.filter(|m| m.place.stream == hub::EVENTS);
             let ours = k.ask.as_ref().map(lost_body);
@@ -627,37 +918,116 @@ impl Journal {
         Ok(all)
     }
 
-    /// Whether an ask that the old queue does not show as open had ended before. Each end
-    /// leaves something: a landing, a drop or a newer ask. A refusal is looked for before.
-    async fn is_closed(
+    /// What the events say of the asks that no document tells the target of. Each status of
+    /// an ask names it. Of one that has none, the pull request can still be known: then it is
+    /// told at the head that Forge last named.
+    async fn find(
         &self,
-        ask: &LandAsk,
-        k: &Known,
-        read: &Readable,
-        kept: &Kept,
-        r: &Renewal<'_>,
-    ) -> Result<bool> {
+        all: &mut BTreeMap<String, Known>,
+        raw: &Value,
+        public: &Value,
+    ) -> Result<()> {
+        let statuses = ["evt.lander.status".to_owned()];
+        let tail = self.hub.events_tail().await?;
+        let mut at = Place::new(hub::EVENTS, 0);
+        loop {
+            let step = self.hub.event_next(&statuses, &at, &tail).await?;
+            let Some(place) = step.place().cloned() else {
+                break;
+            };
+            at = place;
+            let EventStep::Event(m) = step else { continue };
+            let about = m.env.about.as_ref().map(|about| json!(about));
+            let about = about.filter(|about| about["repo"] == self.repo);
+            let id = m.body["request"].as_str().unwrap_or_default();
+            if let Some(about) = about
+                && let Some(k) = all.get_mut(id).filter(|k| k.ask.is_none())
+            {
+                k.ask = LandAsk::named(self.repo, id, &about);
+            }
+        }
+        for (id, k) in all.iter_mut() {
+            if k.ask.is_some() {
+                continue;
+            }
+            let abouts = abouts(id, raw, public);
+            let pr = abouts.iter().find_map(|about| about["pr"].as_u64());
+            let Some(pr) = pr.filter(|pr| *pr > 0) else {
+                continue;
+            };
+            let facts = self.r.history.lock().await.of_pull(self.repo, pr).await;
+            let facts = match facts {
+                Err(e) if !e.is::<HubError>() => {
+                    let why = redact(&format!("{e:#}"));
+                    tracing::warn!(repo = self.repo, pr, %why, "head not known");
+                    Vec::new()
+                }
+                facts => facts?,
+            };
+            let mut heads = facts.iter().rev().filter(|m| m.env.kind == "evt.forge.pr");
+            let head = heads.find_map(|m| m.env.about.as_ref()?.head.clone());
+            let issue = abouts.iter().find_map(|about| about["issue"].as_u64());
+            let about = json!({"pr": pr, "head": head, "issue": issue});
+            k.ask = LandAsk::named(self.repo, id, &about);
+        }
+        Ok(())
+    }
+
+    /// The requests whose ask an operator dropped.
+    async fn dropped(&self, kept: &Kept) -> Result<BTreeSet<String>> {
+        let mut all: BTreeSet<_> = kept.drops.iter().map(|d| d.ask.request.clone()).collect();
+        let under = format!("doc.lander.dropped.{}.", queue::token(self.repo)?);
+        for key in self.hub.doc_keys(&under).await? {
+            let doc = self.hub.doc_get(&key).await?;
+            let request = doc.map(|doc| doc.value["ask"]["request"].clone());
+            all.extend(request.and_then(|id| id.as_str().map(str::to_owned)));
+        }
+        Ok(all)
+    }
+
+    /// Whether an ask that the old queue does not show as open had ended before, by a newer
+    /// one or by a landing that its asker has heard of. That `main` holds its head does not
+    /// say so. A refusal and a drop are looked for before.
+    async fn is_closed(&self, ask: &LandAsk, read: &Readable) -> Result<bool> {
         let place = read.accepted.get(&ask.request).map(Accepted::seq);
         let newer = |a: &Accepted| {
             a.opened() && a.pr() == Some(ask.pr) && place.is_some_and(|place| a.seq() > place)
         };
         let other = |a: &LandAsk| a.pr == ask.pr && a.request != ask.request;
-        if read.asks.iter().any(other)
-            || read.accepted.values().any(newer)
-            || kept.drops.iter().any(|d| d.ask.request == ask.request)
-        {
+        if read.asks.iter().any(other) || read.accepted.values().any(newer) {
             return Ok(true);
         }
-        // A person can ask for a dropped head again, and the public queue shows that.
-        if !k.public {
-            let (pr, task, head) = (ask.pr, ask.task(), ask.head.as_str());
-            let fenced = |f: &Fence| (f.pr, f.task, f.head.as_str()) == (pr, task, head);
-            let key = format!("{}{task}.{head}", fences_key(&self.repo, pr)?);
-            if kept.fences.iter().any(fenced) || self.hub.doc_get(&key).await?.is_some() {
+        for merge in self.r.remotes.merges_of(&ask.head).await? {
+            let landed = self
+                .hub
+                .fetch(&landed_id(self.repo, ask.pr, &merge))
+                .await?;
+            let landed = landed.filter(|m| m.place.stream == hub::EVENTS);
+            // The same head can be asked for again after its landing.
+            if landed.is_some_and(|m| m.env.time.timestamp() >= ask.asked_at.timestamp()) {
                 return Ok(true);
             }
         }
-        r.remotes.on_main(&ask.head).await
+        Ok(false)
+    }
+
+    /// The request of the override that made this landing, by what is left of its attempt and
+    /// by the claim that the kit saved of the request.
+    async fn override_of(&self, attempt: &Value, land: &Land) -> Result<Option<String>> {
+        let request = attempt["ask"]["request"].as_str();
+        let Some(id) = request.filter(|id| land.by == By::Override && hub::is_id(id)) else {
+            return Ok(None);
+        };
+        let key = format!("doc.lander.override-claim.{id}");
+        let Some(claim) = self.hub.doc_get(&key).await? else {
+            return Ok(None);
+        };
+        let (body, item) = (&claim.value["body"], &claim.value["body"]["item"]);
+        let named = body["way"] == "merge"
+            && item["repo"] == self.repo
+            && item["pr"] == land.pr
+            && item["head"] == land.head;
+        Ok(named.then(|| id.to_owned()))
     }
 
     /// The last landing on the forge, if it is the lost attempt's: one that is not stated,
@@ -666,24 +1036,26 @@ impl Journal {
         &self,
         raw: &Value,
         known: &BTreeMap<String, Known>,
-        r: &Renewal<'_>,
     ) -> Result<Option<Landed>> {
+        let r = self.r;
         let Some((made, merge)) = r.remotes.last_landing().await? else {
             return Ok(None);
         };
         let Some(land) = made.land else {
             return Ok(None);
         };
-        let repo = self.repo.as_str();
+        let repo = self.repo;
         let id = landed_id(repo, land.pr, &merge);
         let stated = self.hub.fetch(&id).await?;
         let stated = stated.is_some_and(|m| m.place.stream == hub::EVENTS);
         let attempt = &raw["attempt"];
         let named = attempt["ask"]["pr"] == land.pr && attempt["ask"]["head"] == land.head;
         let of_land = |a: &&LandAsk| a.pr == land.pr && a.head == land.head;
+        // Any one part of the attempt can be the damaged one.
+        let same = named || attempt["nonce"] == made.nonce || attempt["staged"]["merge"] == merge;
         let own = known.values().filter(|k| k.own);
         let own = own.filter_map(|k| k.ask.as_ref()).any(|a| of_land(&a));
-        if stated && !named && !own && attempt["nonce"] != made.nonce {
+        if stated && !same && !own {
             return Ok(None);
         }
         let ask = known.values().filter_map(|k| k.ask.as_ref()).find(of_land);
@@ -700,23 +1072,28 @@ impl Journal {
                     }
                     task => task?,
                 };
-                let about = json!({"pr":land.pr,"head":land.head,"issue":task});
+                let saved = attempt["ask"]["issue"].as_u64().filter(|_| same);
+                let issue = task.or(saved);
+                let about = json!({"pr":land.pr,"head":land.head,"issue":issue});
                 LandAsk::named(repo, &id, &about)
             }
         };
         let ask = ask.context("the mark names no change")?;
         // What an override saved, where the attempt that it is in is this one.
-        let request = attempt["ask"]["request"].as_str();
-        let request = request.filter(|id| named && land.by == By::Override && hub::is_id(id));
-        let over = request.and_then(|_| Over::deserialize(&attempt["over"]).ok());
-        let ended = request.map(|request| {
+        let request = match same {
+            true => self.override_of(attempt, &land).await?,
+            false => None,
+        };
+        let over = request.as_ref();
+        let over = over.and_then(|_| Over::deserialize(&attempt["over"]).ok());
+        let ended = request.clone().map(|request| {
             let unmet = over.as_ref().map(|over| over.unmet.clone());
             let merged = Merged {
                 merge: merge.clone(),
                 previous_main: land.base.clone(),
                 unmet: unmet.unwrap_or_default(),
             };
-            (request.to_owned(), Ended::Landed(merged))
+            (request, Ended::Landed(merged))
         });
         let event = match stated {
             true => None,
@@ -750,29 +1127,22 @@ impl Journal {
                 let valid = |body: &Value| schema::accepts("evt.lander.landed.v1", body);
                 let body = forced.filter(valid).unwrap_or(body);
                 ensure!(valid(&body), "invalid landed event");
-                Some(
-                    Draft::new("evt.lander.landed", body)
-                        .id(id)
-                        .about(ask.about()),
-                )
+                Some(body)
             }
         };
+        let settled = Settled { ask, merge, event };
         Ok(Some(Landed {
-            ask,
-            merge,
+            settled,
             nonce: made.nonce,
-            event,
             ended,
         }))
     }
 }
 
-/// The old document as the override's record has it.
-pub(crate) fn shown(repo: &str, by: &str, before: Value) -> Result<Value> {
-    if before.to_string().len() <= INLINE {
-        return Ok(before);
-    }
-    Ok(json!({"kept_in": copy_key(repo, by)?}))
+/// The old document as the override's record has it. `None`: it is too large, as what was set
+/// aside says.
+pub(crate) fn shown(before: Value) -> Option<Value> {
+    fits(&before).then_some(before)
 }
 
 #[cfg(test)]
@@ -788,11 +1158,18 @@ mod tests {
         assert!(lines.iter().all(|line| line.len() <= ENTRY), "{lines:?}");
         assert!(ids.iter().all(|id| lines.iter().any(|l| l.contains(id))));
         let parts = vec!["\u{e9}".repeat(2 * ENTRY); 2 * ENTRIES];
-        let all = bounded(lines.clone(), parts);
-        assert_eq!(all[..5], lines);
-        assert_eq!(all.len(), ENTRIES);
-        assert!(all.iter().all(|line| line.chars().count() <= ENTRY));
-        let more = 5 + 2 * ENTRIES - (ENTRIES - 1);
-        assert!(all[ENTRIES - 1].starts_with(&format!("and {more} more")));
+        let all = inventory(lines.clone(), parts.clone());
+        assert_eq!(all.len(), 5 + parts.len());
+        assert_eq!(all[5..], parts);
+        let shown = bounded(&all);
+        assert_eq!(shown[..5], lines);
+        assert_eq!(shown.len(), ENTRIES);
+        assert!(shown.iter().all(|line| line.chars().count() <= ENTRY));
+        let more = all.len() - (ENTRIES - 1);
+        assert!(shown[ENTRIES - 1].starts_with(&format!("{more} more")));
+        assert_eq!(bounded(&lines), lines);
+        // However many parts there are, the plan has room for them.
+        let many = inventory(lines, vec!["x".repeat(LISTED_LINE); LISTED / 256]);
+        assert!(many.iter().map(String::len).sum::<usize>() < 2 * LISTED);
     }
 }

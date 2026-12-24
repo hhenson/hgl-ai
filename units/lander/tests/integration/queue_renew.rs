@@ -7,8 +7,10 @@ use super::skip::shown;
 use super::unread::spoil;
 use super::*;
 use hgl_ai_kit::LockRecord;
+use std::pin::Pin;
 
 const COPY: &str = "doc.lander.renewal.demo.renew-1";
+const PLAN: &str = "doc.lander.renewal.demo.renew-1.plan";
 
 fn receiver(fleet: &Fleet) -> Result<String> {
     let id = fleet.rig.primary.path().join("hooks/id");
@@ -27,18 +29,45 @@ async fn renewal(fleet: &Fleet, at: u64) -> Result<Reply> {
 }
 
 /// The reply, and how often the kit had to ask again. Each of its waits is over at once.
-async fn answered(fleet: &Fleet, running: &mut Running, at: u64) -> Result<(Reply, usize)> {
-    let ask = renewal(fleet, at);
-    tokio::pin!(ask);
+async fn reply_of(
+    fleet: &Fleet,
+    running: &mut Running,
+    mut ask: Pin<&mut impl Future<Output = Result<Reply>>>,
+) -> Result<(Reply, usize)> {
     for tries in 1..=9 {
         tokio::select! {
             biased;
-            reply = &mut ask => return Ok((reply?, tries - 1)),
+            reply = ask.as_mut() => return Ok((reply?, tries - 1)),
             _ = running.wait(move |s| s.deferred.len() >= tries) => {}
         }
         fleet.clock.advance(seconds(RETRY));
     }
     anyhow::bail!("no answer")
+}
+
+async fn answered(fleet: &Fleet, running: &mut Running, at: u64) -> Result<(Reply, usize)> {
+    let ask = renewal(fleet, at);
+    tokio::pin!(ask);
+    reply_of(fleet, running, ask).await
+}
+
+/// Put these asks in the public queue, as where its last write is still owed.
+async fn owe_public(fleet: &Fleet, asks: Value) -> Result<()> {
+    spoil(fleet, QUEUE, &json!({"repo":"demo","asks":asks})).await
+}
+
+/// A lander took the ask of 34 and stopped.
+async fn left_queued(fleet: &Fleet) -> Result<()> {
+    let facts = fleet.facts().await?;
+    fleet.publish(&facts).await?;
+    let (lander, mut running) = fleet.start(fleet.site()).await?;
+    running.wait(|s| s.handled.len() >= facts.len()).await;
+    let reply = fleet.ask("coordinator", fleet.landing()).await?;
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    running.stop().await?;
+    drop(lander);
+    fleet.clock.advance(seconds(600));
+    Ok(())
 }
 
 /// Change the saved document, whose lease is over. Its revision, and its value.
@@ -314,9 +343,14 @@ async fn a_lease_that_cannot_be_read_goes_and_one_in_force_is_waited_for() -> Re
     Ok(())
 }
 
-/// This write fails, and nothing follows it until the kit asks again. `false`: there was no
-/// such write.
-async fn renewed_despite(point: &str, after: usize) -> Result<bool> {
+fn writes_of(hub: &MemoryHub, point: &str) -> usize {
+    let documents = hub.writes().iter().filter(|w| w.name == point).count();
+    documents + stated(hub, point).len()
+}
+
+/// This write fails, and nothing follows it until the kit asks again. How many such writes
+/// a renewal has.
+async fn renewed_despite(point: &str, after: Option<usize>) -> Result<usize> {
     let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
     left_open(&fleet, &hub, true).await?;
     let main = fleet.on(MAIN).await?;
@@ -326,30 +360,321 @@ async fn renewed_despite(point: &str, after: usize) -> Result<bool> {
     })
     .await?;
     let (_lander, mut running) = fleet.start(fleet.site()).await?;
-    hub.cut(point, after);
-    let (reply, waited) = answered(&fleet, &mut running, at).await?;
+    let before = writes_of(&hub, point);
+    if let Some(after) = after {
+        hub.cut(point, after);
+    }
+    let (reply, _) = answered(&fleet, &mut running, at).await?;
     done(reply);
+    let writes = writes_of(&hub, point) - before;
     assert_eq!(record(&hub, "renew-1")["before"], raw);
     let said = set_aside(&hub);
     assert!(said.contains("land-35") && said.contains(&main), "{said}");
-    assert_eq!(refused(&hub), ["land-35"], "{point} {after}");
+    assert_eq!(refused(&hub), ["land-35"], "{point} {after:?}");
     let landed = stated(&hub, LANDED);
-    assert_eq!(landed.len(), 1, "{point} {after}");
+    assert_eq!(landed.len(), 1, "{point} {after:?}");
     assert_eq!(landed[0].body["merge"]["merge_commit"], main);
     assert_eq!(attempt_of(&hub), Value::Null);
     assert_eq!(fleet.asks().await?, json!([]));
     running.stop().await?;
-    Ok(waited > 0)
+    Ok(writes)
 }
 
 #[tokio::test]
-async fn a_renewal_that_stops_at_any_write_is_done_once() -> Result<()> {
-    for point in [COPY, KEY, LANDED, REFUSED, QUEUE] {
-        let mut after = 0;
-        while renewed_despite(point, after).await? {
-            after += 1;
+async fn a_renewal_of_which_any_write_fails_is_done_once() -> Result<()> {
+    for point in [COPY, KEY, PLAN, LANDED, REFUSED, QUEUE] {
+        let writes = renewed_despite(point, None).await?;
+        assert!(writes > 0, "{point}");
+        for after in 0..writes {
+            renewed_despite(point, Some(after)).await?;
         }
-        assert!(after > 0, "{point}");
+    }
+    Ok(())
+}
+
+/// Hold the hub at `point` once `when` holds there. The ask has no answer by then.
+async fn held_at(
+    hub: &MemoryHub,
+    mut ask: Pin<&mut impl Future<Output = Result<Reply>>>,
+    point: &str,
+    when: impl Fn(&MemoryHub) -> bool,
+) {
+    let mut gate = hub.gate(point);
+    loop {
+        tokio::select! {
+            biased;
+            reply = ask.as_mut() => panic!("answered before {point}: {reply:?}"),
+            () = gate.reached() => {}
+        }
+        if when(hub) {
+            return;
+        }
+        let next = hub.gate(point);
+        gate.open();
+        gate = next;
+    }
+}
+
+/// End the lander where it stands, its lease in force, and start another one. The hub gives
+/// the override's request again.
+async fn restarted(
+    fleet: &Fleet,
+    hub: &MemoryHub,
+    lander: Arc<Lander>,
+    running: Running,
+) -> Result<(Arc<Lander>, Running)> {
+    let ended = running.stop_unless(async {}).await;
+    assert!(ended.is_none(), "{ended:?}");
+    drop(lander);
+    let next = fleet.start(fleet.site()).await?;
+    let is_request = |m: Message| m.env.id == "renew-1" && m.env.kind == "req.lander.override";
+    let all = hub.stored();
+    let request = all.iter().find(|s| s.decode().is_ok_and(is_request));
+    hub.redeliver(&request.unwrap().place);
+    Ok(next)
+}
+
+fn last_of(hub: &MemoryHub, name: &str) -> Value {
+    let last = hub.writes().into_iter().rfind(|w| w.name == name);
+    last.map_or(Value::Null, |w| w.value)
+}
+
+/// Whether the new queue is saved.
+fn is_renewed(hub: &MemoryHub) -> bool {
+    last_of(hub, KEY)["renewed"].is_object()
+}
+
+/// The lander is gone after each step that it has written: the copy, the lease, the mark, the
+/// plan, the landing, the refusal, the queue and its public view. Nothing that is left of the
+/// attempt names the landing.
+#[tokio::test]
+async fn a_renewal_goes_on_in_the_next_lander_wherever_the_last_one_was() -> Result<()> {
+    type When = fn(&MemoryHub) -> bool;
+    let [put, wrote, view] = [
+        format!("put:{KEY}"),
+        format!("wrote:{KEY}"),
+        format!("wrote:{QUEUE}"),
+    ];
+    let cases: [(&str, &str, When); 8] = [
+        ("", put.as_str(), |hub| writes_of(hub, COPY) > 0),
+        ("", wrote.as_str(), |hub| {
+            last_of(hub, KEY)["_lease"].is_object()
+        }),
+        (PLAN, put.as_str(), |hub| {
+            let queue = format!("{COPY}.queue-");
+            hub.writes().iter().any(|w| w.name.starts_with(&queue))
+        }),
+        (LANDED, put.as_str(), |hub| writes_of(hub, PLAN) > 0),
+        (REFUSED, put.as_str(), |hub| writes_of(hub, LANDED) > 0),
+        ("", put.as_str(), |hub| writes_of(hub, REFUSED) > 0),
+        ("", wrote.as_str(), is_renewed),
+        ("", view.as_str(), is_renewed),
+    ];
+    for (n, (cut, point, when)) in cases.into_iter().enumerate() {
+        let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+        left_open(&fleet, &hub, true).await?;
+        let main = fleet.on(MAIN).await?;
+        let head = fleet.rig.staged.head.clone();
+        let fence_key = format!("doc.lander.fence.demo.34.12.{head}");
+        let fence = json!({"pr":34,"task":12,"head":head,"after":1});
+        let own = fleet.hub("lander");
+        let made = own.doc_create(&fence_key, fence.clone()).await?;
+        let (at, raw) = edit(&fleet, |value| {
+            value["attempt"] = json!(7);
+            let row = value["asks"][0].as_object_mut().unwrap();
+            row.remove("under_way");
+            add_bad_row(&fleet, value);
+        })
+        .await?;
+        let mark = fleet.on(MARK).await?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        if !cut.is_empty() {
+            hub.cut(cut, 0);
+        }
+        let ask = renewal(&fleet, at);
+        tokio::pin!(ask);
+        held_at(&hub, ask.as_mut(), point, when).await;
+        assert_eq!(fleet.on(MARK).await? != mark, n > 1, "{n}");
+        let (_lander, mut running) = restarted(&fleet, &hub, lander, running).await?;
+        // A drop that comes after the plan is no matter of this landing.
+        let later = cut == LANDED;
+        if later {
+            own.doc_update(&fence_key, fence, made).await?;
+        }
+        let (reply, _) = reply_of(&fleet, &mut running, ask).await?;
+        done(reply);
+        assert_eq!(record(&hub, "renew-1")["before"], raw, "{n}");
+        let said = set_aside(&hub);
+        assert!(said.contains(&format!("landed as {main}")), "{n} {said}");
+        assert_eq!(refused(&hub), ["land-35"], "{n}");
+        let landed = stated(&hub, LANDED);
+        assert_eq!(landed.len(), 1, "{n}");
+        assert_eq!(landed[0].body["merge"]["merge_commit"], main);
+        assert_eq!(fleet.on(MAIN).await?, main);
+        assert_eq!(fleet.asks().await?, json!([]), "{n}");
+        assert_eq!(own.doc_get(&fence_key).await?.is_some(), later, "{n}");
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// Only the lease is at fault, and the lander is gone after it kept the copy. A document that
+/// somebody else has mended by then is no work of this renewal.
+#[tokio::test]
+async fn a_renewal_that_has_only_its_copy_claims_no_repair_of_another() -> Result<()> {
+    for mended in [false, true] {
+        let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+        left_queued(&fleet).await?;
+        let (at, _) = edit(&fleet, |value| value["_lease"] = json!(7)).await?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        let ask = renewal(&fleet, at);
+        tokio::pin!(ask);
+        let point = format!("put:{KEY}");
+        held_at(&hub, ask.as_mut(), &point, |hub| writes_of(hub, COPY) > 0).await;
+        let (_lander, mut running) = restarted(&fleet, &hub, lander, running).await?;
+        if mended {
+            edit(&fleet, |_| ()).await?;
+        }
+        let (reply, _) = reply_of(&fleet, &mut running, ask).await?;
+        if mended {
+            let why = refusal(reply);
+            assert!(why.contains("the lander can read"), "{why}");
+        } else {
+            done(reply);
+            assert!(set_aside(&hub).contains("_lease"));
+        }
+        assert_eq!(fleet.asks().await?[0]["request"], "land-34");
+        assert!(refused(&hub).is_empty());
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// The forge's address leads to another repository after the first answer.
+#[tokio::test]
+async fn a_forge_that_changes_during_the_renewal_gets_no_mark() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    left_open(&fleet, &hub, true).await?;
+    let (at, _) = edit(&fleet, |value| value["attempt"] = json!(7)).await?;
+    let mark = fleet.on(MARK).await?;
+    let (_lander, mut running) = fleet.start(fleet.site()).await?;
+    let ask = renewal(&fleet, at);
+    let hook = fleet.rig.primary.path().join("hooks/on-identity");
+    // The question itself is still answered with the old one.
+    std::fs::write(hook, "printf another >\"$here/id\"\n")?;
+    tokio::pin!(ask);
+    let (reply, waited) = reply_of(&fleet, &mut running, ask).await?;
+    let why = refusal(reply);
+    assert!(why.contains("does not have that receiver"), "{why}");
+    assert_eq!(waited, 1);
+    assert_eq!(fleet.on(MARK).await?, mark);
+    assert!(stated(&hub, LANDED).is_empty() && refused(&hub).is_empty());
+    assert_eq!(writes_of(&hub, PLAN), 0);
+    running.stop().await?;
+    Ok(())
+}
+
+/// The row alone does not show the attempt that it had.
+#[tokio::test]
+async fn the_ask_of_a_missed_attempt_has_a_new_revision_whatever_its_row_shows() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    left_open(&fleet, &hub, false).await?;
+    let tried = attempt_of(&hub)["ask"]["revision"].as_u64().unwrap();
+    let (at, _) = edit(&fleet, |value| {
+        let row = value["asks"][0].as_object_mut().unwrap();
+        row.remove("under_way");
+        row["revision"] = json!(1);
+    })
+    .await?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    done(renewal(&fleet, at).await?);
+    assert_eq!(fleet.asks().await?[0]["revision"], tried + 1);
+    assert!(refused(&hub).is_empty());
+    running.stop().await?;
+    Ok(())
+}
+
+/// The public queue does not have it yet. Its row names another request, or its target is
+/// left in the events alone: in a status, or in what Forge told of the pull request.
+#[tokio::test]
+async fn a_damaged_ask_that_only_the_old_queue_had_is_refused_by_its_own_request() -> Result<()> {
+    for damage in ["request", "status", "forge"] {
+        let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+        left_queued(&fleet).await?;
+        let head = fleet.rig.staged.head.clone();
+        if damage == "status" {
+            let about = fleet.landing().about.unwrap();
+            let status = Draft::new(STATUS, json!({"request":"land-34"}));
+            fleet.hub("lander").publish(status.about(about)).await?;
+        }
+        let (at, _) = edit(&fleet, |value| {
+            if damage == "request" {
+                value["asks"][0]["request"] = json!("another");
+                return;
+            }
+            value["asks"][0]["head"] = json!(7);
+            value["accepted"]["land-34"] = json!(7);
+            if damage == "status" {
+                value["asks"][0]["pr"] = json!("34");
+            }
+        })
+        .await?;
+        owe_public(&fleet, json!([])).await?;
+        let (_lander, running) = fleet.start(fleet.site()).await?;
+        done(renewal(&fleet, at).await?);
+        let told = stated(&hub, REFUSED);
+        let told = told.iter().find(|m| m.body["request"] == "land-34");
+        let about = told.unwrap().env.about.as_ref().unwrap();
+        assert_eq!((about.pr, about.head.as_ref()), (Some(34), Some(&head)));
+        assert_eq!(fleet.asks().await?, json!([]));
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// The head came onto `main` with another change, and nobody has told the asker.
+#[tokio::test]
+async fn an_ask_whose_head_is_on_main_without_a_landing_is_refused() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    left_queued(&fleet).await?;
+    let to_head = ["update-ref", MAIN, &fleet.rig.staged.head];
+    fleet.rig.primary.run_checked(&to_head, None, None).await?;
+    spoil(&fleet, KEY, &json!("text")).await?;
+    let at = fleet.hub("lander").doc_get(KEY).await?.unwrap().revision;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    done(renewal(&fleet, at.0).await?);
+    assert_eq!(refused(&hub), ["land-34"]);
+    running.stop().await?;
+    Ok(())
+}
+
+/// The refusal was decided and not stated. The ask ends by it, also where its row shows
+/// another revision, and where the decision itself does not read.
+#[tokio::test]
+async fn an_ask_that_was_to_be_refused_is_not_judged_again() -> Result<()> {
+    for reads in [true, false] {
+        let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+        left_queued(&fleet).await?;
+        let line = "demo#34: decided before BLOCKED";
+        let (at, _) = edit(&fleet, |value| {
+            let body = json!({"failure":"blocked","kind":"BLOCKED","line":line,"retry":false,
+                "request":"land-34"});
+            value["refusal"] = json!({"ask":value["asks"][0],"body":body});
+            value["asks"][0]["revision"] = json!(6);
+            if !reads {
+                value["refusal"]["body"] = json!(7);
+            }
+        })
+        .await?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        done(renewal(&fleet, at).await?);
+        retried(&fleet, &lander, &hub, &idle, ended).await;
+        let told = stated(&hub, REFUSED);
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].body["request"], "land-34");
+        assert_eq!(told[0].body["line"] == line, reads);
+        assert!(stated(&hub, LANDED).is_empty());
+        running.stop().await?;
     }
     Ok(())
 }
@@ -358,7 +683,7 @@ async fn a_renewal_that_stops_at_any_write_is_done_once() -> Result<()> {
 /// override itself is still to be answered.
 #[tokio::test]
 async fn a_lost_attempt_of_an_override_is_stated_with_what_was_saved_of_it() -> Result<()> {
-    for whole in [true, false] {
+    for damage in ["mark", "head", "over"] {
         let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
         let (lander, mut running) = fleet.start(fleet.site()).await?;
         hub.cut(LANDED, 0);
@@ -372,9 +697,11 @@ async fn a_lost_attempt_of_an_override_is_stated_with_what_was_saved_of_it() -> 
             }
             let (at, _) = edit(&fleet, |value| {
                 assert_eq!(value["attempt"]["state"], "Landed");
-                value["attempt"]["mark"] = json!(7);
-                if !whole {
-                    value["attempt"]["over"]["unmet"] = json!(7);
+                let attempt = &mut value["attempt"];
+                match damage {
+                    "mark" => attempt["mark"] = json!(7),
+                    "head" => attempt["ask"]["head"] = json!(7),
+                    _ => attempt["over"]["unmet"] = json!(7),
                 }
             })
             .await?;
@@ -389,7 +716,7 @@ async fn a_lost_attempt_of_an_override_is_stated_with_what_was_saved_of_it() -> 
         assert_eq!(landed.len(), 1);
         let body = &landed[0].body;
         assert_eq!(body["merge"]["merge_commit"], main);
-        if whole {
+        if damage != "over" {
             assert_eq!(body["mark"], "override");
             assert_eq!(body["override"]["request"], "merge-1");
         } else {
