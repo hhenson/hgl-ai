@@ -10,10 +10,10 @@ use crate::{
     git::{GitWorkspace, full_head},
     history::{History, Remade, View, is_fact},
     hygiene,
-    journal::{Asked, Foreign, Gate, GateUnit, Journal, Works},
+    journal::{Asked, Gate, GateUnit, Journal, Works},
     landing::{MAIN, Remotes, Staged, pull_ref},
     loss::{self, Lost},
-    overrides::Renewed,
+    overrides::Aside,
     plan::{self, State, Told},
     queue::{LandAsk, NotNow, Withdrawal, public_key},
     redact::redact,
@@ -497,7 +497,7 @@ impl Lander {
         ensure!(ov.way == "drop", CLOSED);
         let repo = ov.item.repo.as_deref().context("missing repository")?;
         ensure!(!follow::is_followed(&file, repo), follow::REFUSED);
-        let renewed = match Renewed::of(&ov.item)? {
+        let aside = match Aside::of(&ov.item)? {
             Some(named) => {
                 let remotes = self.site.remotes(repo, &s, None).await?;
                 let mut remotes = remotes.context("no Git remotes")?;
@@ -511,18 +511,24 @@ impl Lander {
         let mut slot = r.slot.lock().await;
         // The kit records this answer for good, so give it only once the
         // journal says whether the entry was dropped.
-        let (ask, action) = loop {
+        let (ask, after) = loop {
             let tried = async {
                 let journal = self.journal(&mut slot, repo, &s.figures).await?;
                 let tail = self.hub.stream_state("evt.>").await?;
                 let (by, item) = (&req.env.id, json!(ov.item));
-                match &renewed {
-                    Some((named, remotes)) => {
-                        let dropped = journal.drop_renewed(by, &item, &tail, remotes, named);
-                        dropped.await
-                    }
-                    None => journal.drop_ask(by, &item, &tail).await,
+                if let Some((named, remotes)) = &aside {
+                    let done = journal.set_aside(by, &item, &tail, remotes, named);
+                    return done.await.map(Some);
                 }
+                let dropped = journal.drop_ask(by, &item, &tail).await?;
+                Ok(dropped.map(|(ask, action)| {
+                    // An unsettled push is settled first: landed, or dropped.
+                    let after = match action {
+                        Withdrawal::Removed => Value::Null,
+                        Withdrawal::Reconcile => json!({"dropping":ask.request}),
+                    };
+                    (ask, after)
+                }))
             }
             .await;
             match tried {
@@ -539,16 +545,12 @@ impl Lander {
                 Err(e) => return Err(e),
             }
         };
-        // The mark has moved.
-        slot.fenced &= renewed.is_none();
+        // The mark can have moved.
+        slot.fenced &= aside.is_none();
         r.news.send_modify(|n| *n += 1);
         Ok(Changed {
             before: Some(json!(ask)),
-            // An unsettled push is settled first: landed, or dropped.
-            after: Some(match action {
-                Withdrawal::Removed => Value::Null,
-                Withdrawal::Reconcile => json!({"dropping":ask.request}),
-            }),
+            after: Some(after),
             ..Default::default()
         })
     }
@@ -740,13 +742,16 @@ impl Lander {
                     asks.retain(|a| Some(a) != refusing.as_ref());
                     trouble = Some(format!("{e:#}"));
                 }
-                Err(e) => {
-                    // It stays until the operator acts, and holds up every ask.
-                    if e.is::<Foreign>()
-                        && let Err(untold) = self.tell_all(&mut lane.told, &asks, &e).await
-                    {
-                        let why = redact(&untold.to_string());
-                        tracing::warn!(repo = lane.repo, %why, "status not sent");
+                Err(mut e) => {
+                    // A push that is not settled holds up every ask.
+                    if journal.outstanding() && !lease_lost(&e) {
+                        if let Ok(now) = remotes.identity().await {
+                            e = journal.stuck(&e, &now);
+                        }
+                        if let Err(untold) = self.tell_all(&mut lane.told, &asks, &e).await {
+                            let why = redact(&untold.to_string());
+                            tracing::warn!(repo = lane.repo, %why, "status not sent");
+                        }
                     }
                     self.let_go(&lane.repo, &mut slot).await;
                     return Err(e);

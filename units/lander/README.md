@@ -91,24 +91,38 @@ event of this run is within what was read; otherwise it says what is unproven.
 The place of the lander's own status event stands for the EVT tail
 until the kit reads it (#2649).
 
-### After the forge's `renew`
+### An attempt that holds up the others
 
-`renew N` (`units/forge/README.md`) gives the repository another identity (#4297).
+The lander keeps the last attempt, and settles it before the next. After the forge's
+`renew N` (`units/forge/README.md`) the repository has another identity (#4297). An
+attempt that is over, landed or missed, does not hold up the next one then. One that is
+not over does: a copy of the repository has another identity too and must not settle it.
+Other faults can hold up all as well, such as a backup without the attempt's mark.
 
-- **The last attempt is over** (landed and stated, or missed): nothing to do. The next
-  attempt names the new identity.
-- **It is not over:** it stays pending and nothing lands, as a copy of the repository
-  has another identity too and must not settle it. Line 1 of each open ask and the
-  health check `landing` give the command:
-  1. See that the forge's address leads to the renewed repository and not to a copy.
-  2. Run `hgl-ai land override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID
-     --attempt NONCE --receiver ID --reason TEXT` as line 1 has it. `ID` is the new
-     identity, and the lander asks the forge for it again.
-  3. The lander then reads `main`. If the merge is there, it states the landing. If not,
-     the ask is dropped, and the owner or the operator can ask for that head again.
+Line 1 of each ask that waits for this has the reason and the command that sets the
+attempt aside. It needs no change of the code or of the lander's documents:
 
-  `evt.lander.override` keeps the attempt, the new identity, the sender and the reason.
-  A `drop` without the two options leaves the attempt pending.
+```
+hgl-ai land override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID \
+  --attempt NONCE --was OLD_ID --receiver NEW_ID [--outcome landed|missed] --reason TEXT
+```
+
+1. See that the forge's address leads to the right repository and not to a copy. The IDs are
+   those of the attempt, the identity that it was made for and the forge's identity now. The
+   lander compares all of them. The two identities can be the same.
+2. Run it as line 1 has it. An attempt that is over is set aside at once. For one that is not
+   over the answer is a refusal that says whether `main` holds its landing.
+3. Then run it again with `--outcome`. `landed` needs `main` to hold it, and the lander
+   states the landing. The second host gets it with the next one. `missed` is taken
+   whatever `main` shows: if `main` does hold it, no `evt.lander.landed` tells of it. Either
+   way the mark moves first, so no late push of the attempt can land.
+
+- The attempt's own ask leaves the queue, as after any `drop`: the owner or the operator can
+  ask for that head again. The other asks stay.
+- It passes no test, review or hold. Each ask is judged as always.
+- `evt.lander.override` keeps who asked, when and why, the ask, the attempt with its merge,
+  both identities, what `main` showed and the outcome. A refused one is recorded too.
+- A `drop` without these options leaves the attempt as it is.
 
 ### A followed repository
 
@@ -456,8 +470,8 @@ A status line has at most 512 characters, whatever these allow.
 passes on. `land` alone is refused and never starts the service.
 `override` alone lists the ways. Use `override merge REPO#PR HEAD` or
 `override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID` with the values
-from `pending`. `--attempt NONCE --receiver ID` settle an attempt from before the forge's
-[`renew`](#after-the-forges-renew). The kit also supports `skip ID` and `unskip ID`. Each request
+from `pending`. With `--attempt` it
+[sets the last attempt aside](#an-attempt-that-holds-up-the-others). The kit also supports `skip ID` and `unskip ID`. Each request
 takes `--reason TEXT` and optionally `--thread ID`. Alternatively supply the
 whole body with `override --request FILE`. If the outcome is unknown, repeat
 the same request with `--id ID` using the override ID in the diagnostic.
@@ -604,7 +618,8 @@ evidence writes are unit tests of `history.rs`. `loss.rs` has the changes that l
 past a loss and those that wait.
 
 `renew.rs` gives the played receiver another identity after a landing, and while an attempt
-is not over.
+is not over. There and where the mark is lost the operator sets the attempt aside, and
+the next ask lands.
 
 `follow.rs` has a followed repository: a merge recorded once, over a restart and each write
 that fails, and asks, overrides and a line set in the middle of an attempt that move nothing.

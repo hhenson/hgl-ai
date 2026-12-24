@@ -11,27 +11,57 @@ use serde_json::{Value, json};
 
 pub const WAYS: [&str; 4] = ["merge", "drop", SKIP, UNSKIP];
 
-/// What `drop` also names where the forge's `renew` came before an attempt was
-/// over (#4297): that attempt, and the identity that the repository has now.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Renewed {
-    pub attempt: String,
-    pub receiver: String,
+/// What the operator says became of an attempt that is not over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Landed,
+    Missed,
 }
 
-impl Renewed {
+impl Outcome {
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Self::Landed => "landed",
+            Self::Missed => "missed",
+        }
+    }
+}
+
+/// What `drop` also names to set the last attempt aside, where it holds up every
+/// other (#4297): the attempt, the identity that it was made for and the one
+/// that the forge has now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Aside {
+    pub attempt: String,
+    pub was: String,
+    pub receiver: String,
+    pub outcome: Option<Outcome>,
+}
+
+const ASIDE: [&str; 4] = ["attempt", "was", "receiver", "outcome"];
+
+impl Aside {
     pub(crate) fn of(item: &Item) -> Result<Option<Self>> {
-        let named = ["attempt", "receiver"].map(|k| item.extra.get(k));
-        if named == [None, None] {
+        let named = ASIDE.map(|k| item.extra.get(k));
+        if named.iter().all(Option::is_none) {
             return Ok(None);
         }
-        let ids = named.map(|v| v.and_then(Value::as_str).filter(|id| hub::is_id(id)));
-        let [Some(attempt), Some(receiver)] = ids else {
-            bail!("name both the attempt and the receiver, each by its ID");
+        let outcome = match named[3].map(Value::as_str) {
+            None => None,
+            Some(Some("landed")) => Some(Outcome::Landed),
+            Some(Some("missed")) => Some(Outcome::Missed),
+            Some(_) => bail!("the outcome is landed or missed"),
+        };
+        let id = |v: Option<&Value>| {
+            let id = v.and_then(Value::as_str).filter(|id| hub::is_id(id));
+            let id = id.context("name the attempt, was and the receiver, each by its ID")?;
+            Ok::<_, anyhow::Error>(id.to_owned())
         };
         Ok(Some(Self {
-            attempt: attempt.into(),
-            receiver: receiver.into(),
+            attempt: id(named[0])?,
+            was: id(named[1])?,
+            receiver: id(named[2])?,
+            outcome,
         }))
     }
 }
@@ -81,11 +111,10 @@ pub fn draft(args: &[String], request: Option<&Value>) -> Result<Draft> {
             "--ask-id" if body["way"] == "drop" && body["item"].get("id").is_none() => {
                 body["item"]["id"] = json!(value)
             }
-            "--attempt" if body["way"] == "drop" && body["item"].get("attempt").is_none() => {
-                body["item"]["attempt"] = json!(value)
-            }
-            "--receiver" if body["way"] == "drop" && body["item"].get("receiver").is_none() => {
-                body["item"]["receiver"] = json!(value)
+            "--attempt" | "--was" | "--receiver" | "--outcome"
+                if body["way"] == "drop" && body["item"].get(&flag[2..]).is_none() =>
+            {
+                body["item"][&flag[2..]] = json!(value)
             }
             _ => bail!("invalid or repeated override option"),
         }
@@ -107,7 +136,7 @@ pub fn draft(args: &[String], request: Option<&Value>) -> Result<Draft> {
                 "expected REPO#PR HEAD and, for drop, --at REVISION --ask-id LAND_ID"
             );
             if ov.way == "drop" {
-                Renewed::of(&ov.item)?;
+                Aside::of(&ov.item)?;
             }
         }
         SKIP | UNSKIP => ensure!(
@@ -263,24 +292,38 @@ mod tests {
     }
 
     #[test]
-    fn a_drop_names_a_renewed_attempt_whole_or_not_at_all() -> Result<()> {
+    fn a_drop_names_an_attempt_whole_or_not_at_all() -> Result<()> {
         let base = format!(
             "drop demo#34 {} --at 2 --ask-id old --reason renewed",
             "a".repeat(40)
         );
         let of = |tail: &str| draft(&args(&format!("{base} {tail}")), None);
-        let body = of("--attempt n-1 --receiver r-2")?.body;
-        let ov: Override = serde_json::from_value(body.clone())?;
-        let named = Renewed::of(&ov.item)?.unwrap();
-        assert_eq!((&*named.attempt, &*named.receiver), ("n-1", "r-2"));
-        assert_eq!(draft(&[], Some(&body))?.body, body);
+        let ids = "--attempt n-1 --was r-1 --receiver r-2";
+        for (tail, outcome) in [
+            ("", None),
+            (" --outcome landed", Some(Outcome::Landed)),
+            (" --outcome missed", Some(Outcome::Missed)),
+        ] {
+            let body = of(&format!("{ids}{tail}"))?.body;
+            let ov: Override = serde_json::from_value(body.clone())?;
+            let named = Aside {
+                attempt: "n-1".into(),
+                was: "r-1".into(),
+                receiver: "r-2".into(),
+                outcome,
+            };
+            assert_eq!(Aside::of(&ov.item)?, Some(named));
+            assert_eq!(draft(&[], Some(&body))?.body, body);
+        }
         let plain: Override = serde_json::from_value(of("")?.body)?;
-        assert_eq!(Renewed::of(&plain.item)?, None);
+        assert_eq!(Aside::of(&plain.item)?, None);
         for tail in [
             "--attempt n-1",
-            "--receiver r-2",
-            "--attempt n/1 --receiver r-2",
-            "--attempt n-1 --receiver r-2 --receiver r-3",
+            "--outcome missed",
+            "--attempt n-1 --receiver r-2",
+            "--attempt n/1 --was r-1 --receiver r-2",
+            "--attempt n-1 --was r-1 --receiver r-2 --receiver r-3",
+            "--attempt n-1 --was r-1 --receiver r-2 --outcome lost",
         ] {
             assert!(of(tail).is_err(), "{tail}");
         }
