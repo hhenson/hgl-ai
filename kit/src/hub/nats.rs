@@ -663,6 +663,21 @@ impl NatsHub {
         msg: &Message,
         headers: Option<async_nats::HeaderMap>,
     ) -> Result<SendReceipt> {
+        let sent = self.put_where(subject, msg_id, msg, headers, false).await?;
+        Ok(sent.expect("a put on no condition is stored"))
+    }
+
+    /// [`Self::put_with`]; `first` stores it only where `subject` holds no message yet, by
+    /// the stream's own check of the last sequence of the subject in the step that stores
+    /// it. `None`: it held one.
+    async fn put_where(
+        &self,
+        subject: &str,
+        msg_id: &str,
+        msg: &Message,
+        headers: Option<async_nats::HeaderMap>,
+        first: bool,
+    ) -> Result<Option<SendReceipt>> {
         msg.env
             .check()
             .map_err(|why| HubError::Invalid(format!("{subject}: {why}")))?;
@@ -679,21 +694,74 @@ impl NatsHub {
             None => Publish::build(),
         };
         let publish = publish.message_id(msg_id).payload(bytes.into());
+        let publish = match first {
+            true => publish.expected_last_subject_sequence(0),
+            false => publish,
+        };
         let what = format!("publishing {subject}");
         let conn = &self.conn;
         let ack = conn
             .guarded(subject, async {
                 let ack = conn.js.send_publish(subject.to_owned(), publish).await;
-                ack.map_err(|e| conn.failed(&what, e))?
-                    .await
-                    .map_err(|e| conn.failed(&what, e))
+                let ack = ack.map_err(|e| conn.failed(&what, e))?.await;
+                ack.map_err(|e| match e.kind() {
+                    // Not a fault: the subject holds a message.
+                    jetstream::context::PublishErrorKind::WrongLastSequence if first => {
+                        HubError::Conflict {
+                            key: subject.to_owned(),
+                            expected: 0,
+                        }
+                    }
+                    _ => conn.failed(&what, e),
+                })
             })
-            .await?;
-        Ok(SendReceipt {
+            .await;
+        let ack = match ack {
+            Err(HubError::Conflict { .. }) if first => return Ok(None),
+            ack => ack?,
+        };
+        Ok(Some(SendReceipt {
             id: msg.env.id.clone(),
             place: Place::new(&ack.stream, ack.sequence),
             duplicate: ack.duplicate,
-        })
+        }))
+    }
+
+    /// [`Hub::answer`]; `first` is [`Hub::answer_first`]: whether the reply was stored.
+    async fn answer_where(&self, request: &Message, body: Value, first: bool) -> Result<bool> {
+        let (id, kind) = (&request.env.id, &request.env.kind);
+        let subject = request.env.reply.clone();
+        let subject =
+            subject.ok_or_else(|| HubError::NoRoute(format!("request {id} has no reply")))?;
+        // `reply.v1`: it names the request it answers.
+        if body.get("id").and_then(Value::as_str) != Some(id.as_str()) {
+            let why = format!("a reply to {id} names another request");
+            return Err(HubError::Invalid(why));
+        }
+        // On the reply subject of this request, of the unit that it is to: its asker's
+        // key, and the digest of its kind and id.
+        let unit = unit_of(kind).unwrap_or_default();
+        let rest = subject.strip_prefix(&format!("{REPLY_PREFIX}.{unit}."));
+        let tokens: Vec<&str> = rest.unwrap_or_default().split('.').collect();
+        let ours = match tokens[..] {
+            [nkey, _] if kind.starts_with("req.") && is_token(nkey) => {
+                subject == reply_subject(unit, nkey, kind, id)
+            }
+            _ => false,
+        };
+        if !ours {
+            let why = format!("{subject} is not the reply subject of {kind} {id}");
+            return Err(HubError::Invalid(why));
+        }
+        let mut draft = Draft::new(reply_kind(kind), body);
+        draft.about = request.env.about.clone();
+        let reply = self.message(draft);
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert(REQUEST_HEADER, binding(request).as_str());
+        let sent = self
+            .put_where(&subject, &reply.env.id, &reply, Some(headers), first)
+            .await?;
+        Ok(sent.is_some())
     }
 
     /// The store of `bucket`, opened once.
@@ -1764,38 +1832,11 @@ impl Hub for NatsHub {
     }
 
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
-        let (id, kind) = (&request.env.id, &request.env.kind);
-        let subject = request.env.reply.clone();
-        let subject =
-            subject.ok_or_else(|| HubError::NoRoute(format!("request {id} has no reply")))?;
-        // `reply.v1`: it names the request it answers.
-        if body.get("id").and_then(Value::as_str) != Some(id.as_str()) {
-            let why = format!("a reply to {id} names another request");
-            return Err(HubError::Invalid(why));
-        }
-        // On the reply subject of this request, of the unit that it is to: its asker's
-        // key, and the digest of its kind and id.
-        let unit = unit_of(kind).unwrap_or_default();
-        let rest = subject.strip_prefix(&format!("{REPLY_PREFIX}.{unit}."));
-        let tokens: Vec<&str> = rest.unwrap_or_default().split('.').collect();
-        let ours = match tokens[..] {
-            [nkey, _] if kind.starts_with("req.") && is_token(nkey) => {
-                subject == reply_subject(unit, nkey, kind, id)
-            }
-            _ => false,
-        };
-        if !ours {
-            let why = format!("{subject} is not the reply subject of {kind} {id}");
-            return Err(HubError::Invalid(why));
-        }
-        let mut draft = Draft::new(reply_kind(kind), body);
-        draft.about = request.env.about.clone();
-        let reply = self.message(draft);
-        let mut headers = async_nats::HeaderMap::new();
-        headers.insert(REQUEST_HEADER, binding(request).as_str());
-        self.put_with(&subject, &reply.env.id, &reply, Some(headers))
-            .await
-            .map(drop)
+        self.answer_where(request, body, false).await.map(drop)
+    }
+
+    async fn answer_first(&self, request: &Message, body: Value) -> Result<bool> {
+        self.answer_where(request, body, true).await
     }
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
