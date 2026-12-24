@@ -99,7 +99,11 @@ pub fn stalls(run: &Run, waits: &Waits, list: &List) -> Vec<Stall> {
     });
     let issue_of = |key: &str| {
         let cause = waits.causes.iter().find(|cause| cause.key == key)?;
-        Some(format!(" Issue {}#{} asks for it.", run.repo, cause.issue?))
+        let (repo, issue) = (&run.repo, cause.issue?);
+        Some(match cause.ended {
+            None => format!(" Issue {repo}#{issue} asks for it."),
+            Some(_) => format!(" Issue {repo}#{issue}, which asked for it, is closed."),
+        })
     };
     if !run.done("proof") {
         out.extend(run.proofs.iter().filter_map(|proof| {
