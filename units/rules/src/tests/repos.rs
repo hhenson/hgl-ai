@@ -1,0 +1,108 @@
+//! The names of `repos`, `queue_priority` and `triage.repos` (hgl-ai#4579).
+use super::{deputy::refused, *};
+
+#[tokio::test]
+async fn each_name_is_in_repos_and_none_comes_twice() {
+    let (_, ctx) = fixture();
+    // Without `repos` any name may have priority, and none gets passes.
+    ok(&ctx, &set("any", "queue_priority", json!(["b"]))).await;
+    ok(&ctx, &set("empty", "triage", json!({"repos":[]}))).await;
+    ok(&ctx, &set("none", "triage", json!({"new_issues":5}))).await;
+    let triage = |names: &[&str]| json!({"repos":names});
+    refused(
+        &ctx,
+        &set("early", "triage", triage(&["a"])),
+        "triage.repos names a, which is not in repos",
+    )
+    .await;
+    ok(&ctx, &set("repos", "repos", json!(["a", "b", "c"]))).await;
+    ok(&ctx, &set("triage", "triage", triage(&["c", "a"]))).await;
+    for (i, (key, value, why)) in [
+        ("repos", json!(["a", "b", "c", "a"]), "repos names a twice"),
+        (
+            "queue_priority",
+            json!(["b", "gone"]),
+            "queue_priority names gone, which is not in repos",
+        ),
+        (
+            "triage",
+            triage(&["a", "c", "a"]),
+            "triage.repos names a twice",
+        ),
+        (
+            "triage",
+            triage(&["a", "gone"]),
+            "triage.repos names gone, which is not in repos",
+        ),
+        // The other side of each pair.
+        (
+            "repos",
+            json!(["a", "c"]),
+            "queue_priority names b, which is not in repos",
+        ),
+        (
+            "repos",
+            json!(["a", "b"]),
+            "triage.repos names c, which is not in repos",
+        ),
+        (
+            "repos",
+            Value::Null,
+            "triage.repos names c, which is not in repos",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        refused(&ctx, &set(&format!("bad{i}"), key, value), why).await;
+    }
+    // Once no list has the name, it can go.
+    ok(&ctx, &set("fewer", "triage", triage(&["a"]))).await;
+    ok(&ctx, &set("drop", "repos", json!(["b", "a"]))).await;
+}
+
+/// Earlier versions checked neither list against `repos`.
+#[tokio::test]
+async fn stored_names_that_are_not_in_repos_block_nothing_else() {
+    let (_, ctx) = fixture();
+    let h = ctx.hub.as_ref();
+    let stored = json!({
+        "repos":["a", "a"],
+        "queue_priority":["gone"],
+        "triage":{"repos":["lost", "lost"]},
+    });
+    h.doc_create(RULES, stored.clone()).await.unwrap();
+    let kept = ok(&ctx, &set("other", "tasks_in_hand", json!(2))).await;
+    // Nor does another field of the section count as a change of its list.
+    let mut triage = stored["triage"].clone();
+    triage["new_issues"] = json!(5);
+    ok(&ctx, &set("field", "triage", triage)).await;
+    recover_latest(&ctx).await;
+
+    let why = "queue_priority names gone, which is not in repos";
+    let still = set("still", "queue_priority", json!(["a", "gone"]));
+    refused(&ctx, &still, why).await;
+    ok(&ctx, &set("queue", "queue_priority", json!(["a"]))).await;
+    ok(&ctx, &set("triage", "triage", json!({"repos":["a"]}))).await;
+    ok(&ctx, &set("repos", "repos", json!(["a", "gone"]))).await;
+
+    // A revert may not bring the settled lists back.
+    let back = revert("back", &kept["revision"]);
+    refused(&ctx, &back, "repos names a twice").await;
+    ok(&ctx, &set("one", "repos", json!(["a"]))).await;
+}
+
+#[tokio::test]
+async fn a_revert_brings_back_no_name_that_is_not_in_repos() {
+    let (_, ctx) = fixture();
+    let stored = json!({"repos":["a"], "triage":{"repos":["lost"]}});
+    ctx.hub.doc_create(RULES, stored).await.unwrap();
+    let kept = ok(&ctx, &set("other", "tasks_in_hand", json!(2))).await;
+    ok(&ctx, &set("settle", "triage", json!({"repos":["a"]}))).await;
+    refused(
+        &ctx,
+        &revert("back", &kept["revision"]),
+        "triage.repos names lost, which is not in repos",
+    )
+    .await;
+}

@@ -46,6 +46,12 @@ to 64. A key of `context.layers` is a role of a `seat` row or a worker's role
 reverts may not add or change a row that breaks one of these. A stored one can
 be corrected or removed and blocks no other edit, hold expiry or recovery.
 
+`repos` and `triage.repos` have no name twice. Each name of `triage.repos` is in
+`repos`, and so is each of `queue_priority` where `repos` is set. So a name that
+one of them still has cannot be taken out of `repos`. Edits and reverts check a
+list when it changes, and a pair when either of its lists does. A stored document
+that breaks one of these blocks no other edit, hold expiry or recovery.
+
 `SETTERS` in `src/edit.rs` is the one table of who may set which key. A key
 without a row is open to the owner, the operator and the controller. The rows
 for the owner and the operator alone are `runbook`, `seat`, `context`,
