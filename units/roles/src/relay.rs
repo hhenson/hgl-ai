@@ -110,6 +110,15 @@ pub async fn pass(
         return Err(why);
     }
     let bridge = bridge.ok_or("this turn has no bridge to pass it to")?;
+    own(bridge, operation, value).await
+}
+
+/// One operation of the role itself, which no row limits. The answer is as [`pass`] has it.
+pub async fn own(
+    bridge: &Bridge,
+    operation: &str,
+    value: &Value,
+) -> Result<Option<Vec<u8>>, String> {
     let connect = TcpStream::connect(bridge.address);
     ask(&bridge.env, connect, &bridge.token, operation, value).await
 }

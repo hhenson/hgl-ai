@@ -235,7 +235,9 @@ impl Job {
             );
         }
         if reviewer || control {
-            if j.escalated() {
+            if j.closes() {
+                crate::distil::check(&j)?;
+            } else if j.escalated() {
                 crate::escalate::check(&j)?;
             } else {
                 j.review = Some(crate::review::Review::parse(&j)?);
@@ -357,11 +359,21 @@ impl Job {
     }
     /// Whether the controller runs the turn, for one `note.escalate`. It has no checkout.
     pub fn escalated(&self) -> bool {
-        self.role == "controller"
+        self.role == "controller" && !self.closes()
+    }
+    /// Whether the note ends the task of a control seat's topic (hgl-ai#3424). The turn
+    /// has no checkout.
+    pub fn closes(&self) -> bool {
+        let closing = |i: &Item| crate::close::closing_kind(&i.note);
+        self.control() && self.items().iter().any(closing)
+    }
+    /// Whether the turn has no checkout.
+    pub fn bare(&self) -> bool {
+        self.escalated() || self.closes()
     }
     /// Whether the run may write the task's tree.
     pub fn writes(&self) -> bool {
-        self.review.is_none() && !self.escalated()
+        self.review.is_none() && !self.bare()
     }
     /// Who answers for a verdict: a worker, or the control seat of a topic.
     pub fn reviewer(&self) -> Value {

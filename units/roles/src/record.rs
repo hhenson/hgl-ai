@@ -56,7 +56,7 @@ impl Draft {
         r["phase"] = json!("ended");
         r["outcome"] = result["outcome"].clone();
         if let Some(run) = run {
-            if !j.escalated() {
+            if !j.bare() {
                 r["start_head"] = json!(start);
             }
             r["can_write"] = json!(j.writes());
@@ -105,7 +105,7 @@ impl Draft {
 /// separate from audit commands. Ignore the rest of the vendor file.
 #[derive(serde::Deserialize)]
 pub struct Capture {
-    summary: Option<String>,
+    pub summary: Option<String>,
     #[serde(default)]
     actions: Vec<Value>,
     #[serde(default)]

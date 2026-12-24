@@ -406,6 +406,28 @@ pub fn escalate(j: &Job, limits: &Limits, relay: bool) -> String {
     s
 }
 
+/// A control seat's last turn on a task, for the layer of its role (hgl-ai#3424).
+pub fn distil(j: &Job, place: &crate::distil::Place, limits: &Limits) -> String {
+    let b = &j.binding;
+    let mut s = format!(
+        "You are seat `{}` ({}) on host `{}`, running {} with {} model `{}`.\nTask {}#{} is over, as the note below says, and this is your last turn on it: your session on it is then forgotten. The layer of your role is `{}` in the repository `{}`. This turn has no checkout: the current directory is empty and read-only. Do not build, test, push or write to the forge.\n{}",
+        j.serves(),
+        j.role,
+        b.host,
+        b.runtime,
+        b.family,
+        b.model,
+        j.repo(),
+        j.issue(),
+        place.path,
+        place.repo,
+        include_str!("../skills/distil.md")
+    );
+    s.push_str(&crate::relay::commands(&j.role, limits));
+    context(j, limits, &mut s);
+    s
+}
+
 /// The designer's read of a contract change (hgl-ai#2692).
 pub fn read(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool) -> String {
     let b = &j.binding;

@@ -574,6 +574,9 @@ async fn execute(
     out: &mut dyn Write,
     control: &mut Control<'_>,
 ) -> Result<Value> {
+    if j.closes() {
+        return crate::distil::turn(env, j, out, control).await;
+    }
     if j.escalated() {
         return crate::escalate::turn(env, j, out, control).await;
     }
