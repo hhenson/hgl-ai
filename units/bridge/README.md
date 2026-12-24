@@ -207,7 +207,8 @@ of that program, `played_tree`, which answers for `hgl-ai tree`, or `tree`, a te
 most `load_history_every_s`), `load_history_every_s` (600), `load_history_s` (86400, at
 most 288 times `load_history_every_s`), `host_every_s` (600), `hub_store_wait_s` (5, in
 force at most `load_every_s`), `hub_store_answer_bytes` (1048576), `volume_wait_s`
-(5, in force at most `load_every_s`), `helper_report_s` (3600), `tree_limit_s` (600) and `override_wait_s` (300). The file is
+(5, in force at most `load_every_s`), `helper_report_s` (3600), `tree_limit_s` (600), `override_wait_s` (300) and
+`wait_receipts` (32, at most 64). The file is
 read again at each beat of 30 s, so a change
 needs no restart. A file that does not parse, or a value that is not valid,
 leaves the last good ones in force. The health check `settings` shows those,
@@ -621,6 +622,16 @@ uses the recovery journal. The lease ages across retries, and settlement
 can free space before release. A restart hold
 is durable before its first held beat. Wait cancellations save the
 request identity and reply in the seat revision that removes the ask.
+These receipts are the private field `wait_ends`. A seat of any kind keeps the
+newest `wait_receipts` of them (`[bridge.tuning]`): the write that adds one
+drops the oldest beyond that number. A receipt has the request as asked, or
+its SHA-256 where that is over 4 KiB, so a field that no contract bounds
+cannot fill the document. A repeat of a request is answered done
+while its receipt is there, and is refused after that.
+
+The document of a control seat keeps its newest end and any that is not marked
+published (#2539): the write that adds an end drops the marked ones. A worker's
+and a topic's keep every end, which the lander reads.
 
 The shared request consumer locates a turn or wait by the serving seat
 document. A remote owner receives the request by revision through
@@ -697,8 +708,8 @@ manifest names the note kinds and role events read by ID. The kit
 player only recognizes static filters (#2540). The tests check its
 diagnostics and exercise both the dynamic inbox and event recovery
 under manifest read limits. `tests/contracts/workers.rs` runs one or two
-bridges with a scripted `roles` and seat adaptor. Live delivery order and seat history are
-tracked in #2538 and #2539.
+bridges with a scripted `roles` and seat adaptor. Live delivery order is
+tracked in #2538.
 
 The `integration` feature adds the contract tests that start the player's program, a
 shell or a scripted adaptor (hgl-ai#3362). The live hub test is there too.
@@ -758,6 +769,24 @@ The coordinator's `note.report.v3`, its refusal of the ask, ends the wait at onc
 
 Where a turn's events need a sender's seat name, a note from no seat under an
 identity with a dot (per host) is named by its unit (`seat-ref.v1`).
+
+## Contract reads and the target of a reply
+
+A contract read (#2691) is the coordinator's `note.assign` to the designer's topic, whose
+ID is `note-` and its step. It reads the tree under the claim that a review and a sign-off
+take. Its done or blocked goes out with the turn's result, once, under the binding that
+took the note. The bridge fills `about` (task, pull request, head, step, and the note as
+`ask`) and refuses any other. A done of a turn that did not end clean is not sent. In any
+other turn a designer's done or blocked names no step and no ask.
+
+A `note.build` states no unit and no purpose, so the build's record has to be of the
+repository, head, unit, purpose, platform, CPU and host that its request names. That
+request has to be the one that the wait's row keeps: its draft until the builder or the
+tester takes it, and its task and scope, with the private `unit` and `host`, after that. An
+automatic test ends a wait only for a build that passed, from the host that the run names.
+One that was asked for again also needs the run that it took over from: a retry, one of the
+same event without a result in force; a `fresh` run, the one whose record commits it, with
+its ID, build and event.
 
 ## v2 tests
 

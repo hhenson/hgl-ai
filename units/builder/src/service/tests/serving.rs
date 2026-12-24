@@ -706,12 +706,15 @@ async fn a_retry_counts_only_the_reports_that_it_wrote() {
     };
     let old = report("old", "<failure message=\"first\"/>");
     let new = report("new", "<failure message=\"again\"/>");
-    // One length, so that only its ctime tells an old file with new bytes.
+    // One length, so that only its ctime tells an old file with new bytes. Without a
+    // version to compare, or with another one, there is no report. Apple's `stat` has `-f`.
     assert_eq!(old.len(), new.len());
     let in_place = format!(
-        "v=$(stat -c %i:%s:%y report.xml); touch -r report.xml stamp\n\
+        "version() {{ stat -c %i:%s:%y report.xml 2>/dev/null || stat -f %i:%z:%m report.xml; }}\n\
+         v=$(version) && [ -n \"$v\" ] || {{ rm report.xml; exit 1; }}\n\
+         touch -r report.xml stamp\n\
          printf '%s' '{new}' > report.xml; touch -r stamp report.xml\n\
-         [ \"$v\" = \"$(stat -c %i:%s:%y report.xml)\" ] || rm report.xml\nexit 1"
+         [ \"$v\" = \"$(version)\" ] || rm report.xml\nexit 1"
     );
     // What the retry does, and what the build then reports.
     for (retry, status, passed, failing) in [

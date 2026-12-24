@@ -4,7 +4,7 @@ use agent::{Daemon, Status};
 use futures::StreamExt;
 use hgl_ai_kit::service::{BUILD_COMMIT, started_at, tell_ready};
 use limits::Live;
-use local::{Helper, Image, Inspection, Report};
+use local::{Helper, Image, Inspection, Report, Settled};
 use marker::{Marker, OWN};
 use proof::{Flight, Proof};
 
@@ -328,6 +328,8 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
     let clock = h.clock();
     let mut ready = std::pin::pin!(tell_ready(clock.as_ref()));
     let mut told = false;
+    // The same for the guard that runs this agent on a Mac.
+    crate::mac::guard::tell_ready();
     loop {
         tokio::select! {
             // In this order: a turn can take longer than a start may.
@@ -426,7 +428,10 @@ impl Deployer<'_, '_> {
         self.proof.hub.clock().now().timestamp_micros()
     }
     fn in_stage(&self) -> Duration {
-        let spent = self.now().saturating_sub(self.record.since_us).max(0);
+        self.spent(self.record.since_us)
+    }
+    fn spent(&self, since_us: i64) -> Duration {
+        let spent = self.now().saturating_sub(since_us).max(0);
         Duration::from_micros(spent as u64)
     }
     fn health_budget(&self) -> Duration {
@@ -975,7 +980,7 @@ impl Deployer<'_, '_> {
             )));
         }
         let service = self.store.host.services.contains(&self.flight.op().unit);
-        if service && self.started(self.plan, &installed).is_none() {
+        if service && !self.alone(&installed) && self.started(self.plan, &installed).is_none() {
             return Ok(Err(format!(
                 "{stamp} is installed, but did not start since the switch"
             )));
@@ -994,6 +999,11 @@ impl Deployer<'_, '_> {
             State::Broken => *image == self.change().1,
             _ => false,
         }
+    }
+
+    /// Of a version put back: its process runs alone, since before the roll or not.
+    fn alone(&self, image: &Image) -> bool {
+        self.record.alone.as_deref() == Some(self.flight.id()) && self.put_back(image)
     }
 
     // A dying probe can retain the lock. Retry observations only, sharing
@@ -1098,6 +1108,10 @@ impl Deployer<'_, '_> {
                         }
                         Some(true) => {
                             self.before_wait().await?;
+                            let status = self.record.status.as_ref();
+                            if let Some(daemon) = status.and_then(|s| s.daemon.as_ref()) {
+                                self.local.prove(daemon.pid).await?;
+                            }
                             self.local.settle(true).await?;
                             return self.finish(false).await;
                         }
@@ -1166,6 +1180,8 @@ impl Deployer<'_, '_> {
         if !already_restored {
             if self.record.state != State::RollingBack {
                 self.record.switch_seq = Plan::load(self.proof.hub).await?.0.seq;
+                // One of an earlier roll-back can be in the future, if the clock was set back.
+                self.record.works_us = None;
                 // It stays failed where the roll-back breaks, too.
                 if !self.record.withdrawn {
                     self.mark_failed();
@@ -1197,14 +1213,25 @@ impl Deployer<'_, '_> {
             self.record.prior_without = self.flight.without.clone();
             self.before_wait().await?;
             // The helper can repeat this, so ask again in the next rounds.
-            if let Err(e) = self.local.settle(false).await {
-                tracing::warn!(error = %e, "cannot restore the service");
-                if self.in_stage() < self.health_budget() {
+            match self.local.settle(false).await {
+                Ok(Settled::Done) => self.record.alone = None,
+                Ok(Settled::Alone) => self.record.alone = Some(self.flight.id().into()),
+                // As long as the work of that process takes. The limit below is for a helper
+                // that fails, and begins again after this.
+                Ok(Settled::Pending) => {
+                    self.record.works_us = Some(self.now());
                     return self.save().await;
                 }
-                return self
-                    .halt("cannot restore the service on the previous version")
-                    .await;
+                Err(e) => {
+                    tracing::warn!(error = %e, "cannot restore the service");
+                    let since = self.record.since_us.max(self.record.works_us.unwrap_or(0));
+                    if self.spent(since) < self.health_budget() {
+                        return self.save().await;
+                    }
+                    return self
+                        .halt("cannot restore the service on the previous version")
+                        .await;
+                }
             }
             self.enter(State::Restoring).await?;
         }
@@ -1232,9 +1259,7 @@ impl Deployer<'_, '_> {
         let op = self.flight.op();
         p.up.get(&op.host)?.get(&op.unit).filter(|u| {
             self.store.host.boot().has(u)
-                && (u["running_commit"] == image.version
-                    // A stamp names the commit that was built, or the version.
-                    || u["running_commit"] == p.head(&op.unit, &image.version)
+                && (self.runs(p, image, u)
                     // The version put back can be from before the stamp. It runs
                     // alone, and the one that failed was proved to have a stamp.
                     || (self.put_back(image) && u["running_commit"].is_null()))
@@ -1242,6 +1267,14 @@ impl Deployer<'_, '_> {
                     .as_u64()
                     .is_some_and(|seq| seq > self.record.switch_seq)
         })
+    }
+
+    /// By the commit in an `up` or a health answer. None there is no proof.
+    fn runs(&self, p: &Plan, image: &Image, v: &Value) -> bool {
+        let commit = &v["running_commit"];
+        *commit == image.version
+            // A stamp names the commit that was built, or the version.
+            || *commit == p.head(&self.flight.op().unit, &image.version)
     }
 
     // A roll never passes after its deadline. A version already put back
@@ -1264,8 +1297,10 @@ impl Deployer<'_, '_> {
 
     // Two processes run until the drain, and either can take the request.
     // Ask until the one that published this `up` answers. A process that
-    // restarts meanwhile publishes another.
-    async fn ask_started(&self, image: &Image, up: &Value) -> Option<(Value, Value)> {
+    // restarts meanwhile publishes another. One that was put back and runs alone is known
+    // by the commit in its answer: its own `up` can be from before the roll, and that of
+    // the failed one has taken its place in the set.
+    async fn ask_started(&self, image: &Image, up: Option<&Value>) -> Option<(Value, Value)> {
         let op = self.flight.op();
         let h = self.proof.hub;
         let limits = self.store.host.limits.values;
@@ -1276,18 +1311,21 @@ impl Deployer<'_, '_> {
         let every = Duration::from_secs(limits.health_every_seconds);
         let answer = wait_for_evidence(budget, every, || async {
             let (p, _) = Plan::load(h).await.ok()?;
-            let up = self.started(&p, image).unwrap_or(up);
+            let up = self.started(&p, image).or(up);
             let request = Draft::new(format!("req.{}.health", op.unit), json!({}));
             let answer = ask(h, limits.ask_wait(), request.host(&op.host)).await;
             let v = answer.ok()?;
             // The helper stopped the other process before a restored one
             // is asked. So that one can be built on a kit without IDs.
-            let own = if v["id"].is_null() {
-                self.put_back(image)
-            } else {
-                v["id"] == up["id"]
+            let same = |up: &&Value| match v["id"].is_null() {
+                true => self.put_back(image),
+                false => v["id"] == up["id"],
             };
-            own.then(|| (up.clone(), v))
+            if let Some(up) = up.filter(same) {
+                return Some((up.clone(), v));
+            }
+            let own = self.alone(image) && self.runs(&p, image, &v);
+            own.then(|| (json!({"running_version": v["version"]}), v))
         })
         .await;
         if answer.is_none() {
@@ -1311,7 +1349,7 @@ impl Deployer<'_, '_> {
             previous: self.record.prior.clone(),
             daemon: None,
         };
-        if service && up.is_none() {
+        if service && up.is_none() && !self.alone(image) {
             let (now, late) = (self.now(), self.in_stage() >= self.health_budget());
             self.record.status = Some(status.clone());
             let ready = self.store.host.limits.ready_seconds;
@@ -1329,9 +1367,10 @@ impl Deployer<'_, '_> {
             }
             return None;
         }
-        let result = if let Some(started) = up.as_mut().filter(|_| service) {
-            self.ask_started(image, started).await.map(|(own, v)| {
-                *started = own;
+        let result = if service {
+            let answer = self.ask_started(image, up.as_ref()).await;
+            answer.map(|(own, v)| {
+                up = Some(own);
                 v
             })
         } else {

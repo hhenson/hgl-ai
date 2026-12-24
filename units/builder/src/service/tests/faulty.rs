@@ -22,8 +22,9 @@ pub(super) struct Faulty {
 }
 
 impl Faulty {
-    /// `pick` gets each call of `get`, `keys`, `create`, `put` or `publish`, with the name of
-    /// the document or event, or the prefix, and the value that a document is to have.
+    /// `pick` gets each call of `get`, `keys`, `create`, `put`, `publish` or `note` (to a
+    /// seat by its parts), with the name of the document, the prefix of the names or the
+    /// subject, and the value that a document is to have.
     pub(super) fn picked(
         hub: &Bus,
         pick: impl Fn(&str, &str, &Value) -> Fault + Send + Sync + 'static,
@@ -89,7 +90,14 @@ impl Hub for Faulty {
         self.hub.send_note(seat, note).await
     }
     async fn send_note_to(&self, seat: &Seat, note: Draft) -> Result<SendReceipt> {
-        self.hub.send_note_to(seat, note).await
+        let name = format!("note.{}", seat.key().unwrap());
+        self.call(
+            "note",
+            &name,
+            &Value::Null,
+            self.hub.send_note_to(seat, note),
+        )
+        .await
     }
     async fn request(&self, request: Draft, until: Time) -> Result<Answer> {
         self.hub.request(request, until).await

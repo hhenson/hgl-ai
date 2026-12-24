@@ -3,7 +3,7 @@ use anyhow::Result;
 use futures::StreamExt;
 use hgl_ai_deploy::{
     Deploy, Host, Options, Plan, Record, Schemas,
-    local::{Helper, Image, Inspection, Report},
+    local::{Helper, Image, Inspection, Report, Settled},
     proto::HostKeys,
     rights::{Given, Installer},
     round::Store,
@@ -33,6 +33,9 @@ mod ends;
 mod evidence;
 #[path = "roll/files.rs"]
 mod files;
+#[path = "roll/guard.rs"]
+#[cfg(feature = "integration")]
+mod guard;
 #[path = "roll/hand_over.rs"]
 mod hand_over;
 #[path = "roll/inputs.rs"]
@@ -66,6 +69,9 @@ mod restores;
 mod retries;
 #[path = "roll/rights.rs"]
 mod rights;
+#[path = "roll/supervised.rs"]
+#[cfg(feature = "integration")]
+mod supervised;
 #[path = "roll/units.rs"]
 mod units;
 #[path = "roll/versions.rs"]
@@ -587,6 +593,12 @@ struct Fake {
     halfway: bool,
     // How often the service cannot be put back.
     unsettled: Mutex<usize>,
+    // The helper saw only the process of the version put back.
+    alone: bool,
+    // How often a process still works that was told to stop.
+    pending: Mutex<usize>,
+    // The process that the drain has to keep.
+    proved: Mutex<Option<u32>>,
     // The helper gives no status before an install.
     mute: bool,
     // When each inspection with a deadline began, and that deadline.
@@ -623,6 +635,9 @@ impl Fake {
             killed: false,
             halfway: false,
             unsettled: Mutex::new(0),
+            alone: false,
+            pending: Mutex::new(0),
+            proved: Mutex::new(None),
             mute: false,
             looks: Mutex::new(vec![]),
             answer: None,
@@ -764,13 +779,25 @@ impl Helper for Fake {
         authority.permit()?;
         Ok(())
     }
-    async fn settle(&self, success: bool) -> Result<()> {
+    async fn prove(&self, pid: u32) -> Result<()> {
+        *self.proved.lock().unwrap() = Some(pid);
+        Ok(())
+    }
+    async fn settle(&self, success: bool) -> Result<Settled> {
+        let mut works = self.pending.lock().unwrap();
+        if !success && *works > 0 {
+            *works -= 1;
+            return Ok(Settled::Pending);
+        }
         let mut left = self.unsettled.lock().unwrap();
         if !success && *left > 0 {
             *left -= 1;
             anyhow::bail!("switch in progress");
         }
-        Ok(())
+        Ok(match self.alone && !success {
+            true => Settled::Alone,
+            false => Settled::Done,
+        })
     }
     async fn command_health(&self) -> Result<Value> {
         self.log("health");

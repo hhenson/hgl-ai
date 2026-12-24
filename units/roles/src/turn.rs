@@ -245,7 +245,7 @@ impl Checkout {
         let tip = match self.trees.main_tip().await {
             Ok(tip) => tip,
             Err(e) => {
-                let why = single_line(&e.to_string(), 300);
+                let why = self.trees.diagnostic(&e.to_string());
                 return Ok(Some((format!("it could not be fetched ({why})"), vec![])));
             }
         };
@@ -714,7 +714,7 @@ async fn run_held(
     control: &mut Control<'_>,
 ) -> Result<Value> {
     let mut ck = Checkout::lock_primary(made, j)?;
-    ck.trees.git.stop = control.stop.clone();
+    ck.trees.git.under(control.stop.clone());
     if let Some(review) = &j.review {
         return review_turn(env, j, review, &ck, idle, out, control).await;
     }
