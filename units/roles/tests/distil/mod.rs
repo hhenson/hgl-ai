@@ -70,14 +70,15 @@ impl Fixture {
         for key in ["round_end", "handoff", "place_removed"] {
             assert!(r.get(key).is_none(), "{key}: {r}");
         }
-        assert_eq!(r["record"]["can_write"], false);
+        // A turn that failed on its way to `prepared` has no record.
+        assert_ne!(r["record"]["can_write"], true);
         (r, prepared, sent)
     }
 
-    fn kept(&self) -> usize {
-        let files = fs::read_dir(self.root.join("state/hgl-ai/roles")).unwrap();
-        let names = files.map(|f| f.unwrap().file_name().into_string().unwrap());
-        names.filter(|n| n.starts_with("closing-")).count()
+    fn settled(&self) -> bool {
+        let note = landed()["notes"][0]["note"]["env"]["id"].take();
+        let name = format!("closing-{}.json", note.as_str().unwrap());
+        read(self.root.join("state/hgl-ai/roles").join(name))["settled"].is_object()
     }
 }
 
@@ -150,7 +151,14 @@ fn a_proposal_opens_one_task_in_the_layer_s_repository() {
     }
     let summary = r["record"]["summary"].as_str().unwrap();
     assert!(summary.contains("farm#57"), "{summary}");
-    assert_eq!(f.kept(), 0);
+
+    // The bridge did not save that end, and runs the close again.
+    assert!(f.settled());
+    let (again, prepared, sent) = f.closing(&landed(), |asked| panic!("{asked}"));
+    assert_eq!(prepared["session"], "none");
+    assert_eq!(again["outcome"], "clean", "{again}");
+    assert_eq!(again["record"]["summary"], r["record"]["summary"]);
+    assert!(sent.is_empty() && f.cap.runs().len() == 1);
 }
 
 #[test]
@@ -161,7 +169,7 @@ fn a_turn_with_nothing_to_propose_ends_clean() {
     assert!(r.get("why").is_none() && r["run"].is_object(), "{r}");
     assert!(sent.is_empty());
 
-    f.last_words(SESSION, "Nothing to add.");
+    let f = Fixture::distiller("Nothing to add.");
     let (r, _, sent) = f.closing(&landed(), |asked| read_of(asked, "Fix it."));
     assert_eq!(r["outcome"], "clean", "{r}");
     assert!(r["why"].as_str().unwrap().contains("no JSON"), "{r}");
@@ -170,10 +178,10 @@ fn a_turn_with_nothing_to_propose_ends_clean() {
 
 #[test]
 fn no_model_runs_without_a_layer_or_for_a_change_to_one() {
-    let f = Fixture::distiller(PROPOSAL);
+    let (f, g) = (Fixture::distiller(PROPOSAL), Fixture::distiller(PROPOSAL));
     let no_layer = |_: &Value| json!({"ok":{"revision":7,"value":{"context":{}}}});
     let own = |asked: &Value| read_of(asked, "<!-- hgl-ai:layer-change -->\nA line.");
-    for (r, prepared, sent) in [f.closing(&landed(), no_layer), f.closing(&landed(), own)] {
+    for (r, prepared, sent) in [f.closing(&landed(), no_layer), g.closing(&landed(), own)] {
         assert_eq!(r["outcome"], "clean", "{r}");
         assert_eq!(prepared["session"], "none");
         assert_eq!(r["messages"], json!([]));
@@ -181,50 +189,116 @@ fn no_model_runs_without_a_layer_or_for_a_change_to_one() {
         let summary = r["record"]["summary"].as_str().unwrap();
         assert!(summary.starts_with("No change"), "{summary}");
     }
+    assert!(f.cap.runs().is_empty() && g.cap.runs().is_empty());
+}
+
+/// The close as the bridge gives it to the turn `run`.
+fn again(run: i32) -> Value {
+    let mut req = landed();
+    req["turn_id"] = json!(format!(
+        "20261219T1100{run:02}Z-host-a-architect-demo-12-1-{run}"
+    ));
+    req
+}
+
+/// Ten runs of a close whose write the forge does not confirm. Its search answers `found`.
+fn unconfirmed(found: &Value) -> Value {
+    let f = Fixture::distiller(PROPOSAL);
+    let answer = |run: i32, asked: &Value| {
+        let Some(send) = asked.get("send") else {
+            return read_of(asked, "Fix it.");
+        };
+        if send["kind"] == "req.forge.find" {
+            return found.clone();
+        }
+        match run % 3 {
+            0 => json!({"error":"no route"}),
+            1 => json!({"error":"no answer in time","unknown":"req-1"}),
+            _ => json!({"ok":{"id":"req-1","state":"refused",
+                "reason":"not confirmed in time: it is not shown"}}),
+        }
+    };
+    let (r, prepared, sent) = f.closing(&again(1), |asked| answer(1, asked));
+    assert_eq!(r["outcome"], "busy", "{r}");
+    assert_eq!(prepared["session"], "new");
+    let [write] = sent.as_slice() else {
+        panic!("{sent:?}")
+    };
+    // A run on another host has the proposal nowhere but in the record.
+    let summary = r["record"]["summary"].as_str().unwrap();
+    assert!(summary.contains("A drain waits"), "{summary}");
+    for run in 2..10 {
+        let (r, prepared, sent) = f.closing(&again(run), |asked| answer(run, asked));
+        assert_eq!(r["outcome"], "busy", "{run}: {r}");
+        assert_eq!(prepared["session"], "none");
+        assert_eq!(&sent, &[write.clone()], "{run}");
+        assert!(!f.settled());
+    }
+    let (r, _, sent) = f.closing(&again(10), |asked| answer(10, asked));
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert!(f.settled() && f.cap.runs().len() == 1);
+    let [last, find] = sent.as_slice() else {
+        panic!("{sent:?}")
+    };
+    assert_eq!(last, write);
+    let (_dir, mut contracts) = schemas();
+    let errors = contracts.check_value("req.forge.find.v1", &find["body"]);
+    assert!(errors.is_empty(), "{errors:?} {find}");
+    assert_eq!(find["body"]["repos"], json!(["farm"]));
+    let words = find["body"]["words"].as_str().unwrap().trim_matches('"');
+    let text = write["body"]["body"].as_str().unwrap();
+    assert!(text.contains(words), "{words}: {text}");
+    r
+}
+
+#[test]
+fn a_write_that_is_not_confirmed_is_sent_again_as_it_was_and_not_for_ever() {
+    let r = unconfirmed(&json!({"ok":{"id":"req-2","state":"done",
+        "value":{"issues":[],"as_of":"20261219T100000Z"}}}));
+    let summary = r["record"]["summary"].as_str().unwrap();
+    assert!(summary.contains("A drain waits"), "{summary}");
+    let why = r["why"].as_str().unwrap();
+    assert!(why.contains("not known to be open, and may be"), "{why}");
+}
+
+#[test]
+fn a_task_that_another_run_opened_is_found_at_the_last_try() {
+    let r = unconfirmed(&json!({"ok":{"id":"req-2","state":"done","value":{
+        "issues":[{"repo":"farm","issue":57,"title":"Layer of the role architect: Other words",
+            "state":"open","updated_at":"20261219T100000Z"}],"as_of":"20261219T100000Z"}}}));
+    assert!(r.get("why").is_none(), "{r}");
+    let summary = r["record"]["summary"].as_str().unwrap();
+    assert!(summary.contains("farm#57"), "{summary}");
+}
+
+/// Ten runs that fail with `outcome`, and the summary of the one after them.
+fn faulty(f: &Fixture, outcome: &str, answer: impl Fn(&Value) -> Value) -> String {
+    for run in 1..=10 {
+        let (r, _, sent) = f.closing(&again(run), &answer);
+        assert_eq!(r["outcome"], outcome, "{run}: {r}");
+        assert!(sent.is_empty());
+    }
+    let (r, prepared, sent) = f.closing(&again(11), &answer);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert_eq!(prepared["session"], "none");
+    assert!(sent.is_empty() && f.settled());
+    r["record"]["summary"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn rules_that_cannot_be_read_do_not_keep_the_topic_for_ever() {
+    let f = Fixture::distiller(PROPOSAL);
+    let away = |_: &Value| json!({"error":"the hub is away"});
+    let summary = faulty(&f, "prep-failed", away);
+    assert!(summary.contains("the hub is away"), "{summary}");
     assert!(f.cap.runs().is_empty());
 }
 
 #[test]
-fn a_write_without_an_answer_is_sent_again_as_it_was_and_not_for_ever() {
+fn a_run_that_never_starts_does_not_keep_the_topic_for_ever() {
     let f = Fixture::distiller(PROPOSAL);
-    let mut first = Value::Null;
-    for run in 1..=10 {
-        let mut req = landed();
-        req["turn_id"] = json!(format!(
-            "20261219T1100{run:02}Z-host-a-architect-demo-12-1-{run}"
-        ));
-        let (r, prepared, sent) = f.closing(&req, |asked| match asked.get("send") {
-            Some(_) if run % 2 == 0 => json!({"error":"no route"}),
-            Some(_) => json!({"error":"no answer in time","unknown":"req-1"}),
-            None => read_of(asked, "Fix it."),
-        });
-        assert_eq!(sent.len(), 1);
-        if run == 1 {
-            first = sent[0].clone();
-        }
-        assert_eq!(sent[0], first, "{run}");
-        assert_eq!(prepared["session"], if run == 1 { "new" } else { "none" });
-        assert_eq!(f.cap.runs().len(), 1);
-        let (outcome, kept) = if run < 10 { ("busy", 1) } else { ("clean", 0) };
-        assert_eq!(r["outcome"], outcome, "{run}: {r}");
-        assert_eq!(f.kept(), kept, "{run}");
-        if run == 10 {
-            // The proposal is not lost with the task.
-            let summary = r["record"]["summary"].as_str().unwrap();
-            assert!(summary.contains("A drain waits"), "{summary}");
-        }
-    }
-}
-
-#[test]
-fn a_refusal_of_the_forge_ends_the_close() {
-    let f = Fixture::distiller(PROPOSAL);
-    let (r, _, sent) = f.closing(&landed(), |asked| match asked.get("send") {
-        Some(_) => json!({"ok":{"id":"req-1","state":"refused","reason":"no such repository"}}),
-        None => read_of(asked, "Fix it."),
-    });
-    assert_eq!(sent.len(), 1);
-    assert_eq!(r["outcome"], "clean", "{r}");
-    assert!(r["why"].as_str().unwrap().contains("no such repository"));
-    assert_eq!(f.kept(), 0);
+    f.run.answer("cannot-start.json").unwrap();
+    let summary = faulty(&f, "failed", |asked| read_of(asked, "Fix it."));
+    assert!(summary.contains("10 tries failed"), "{summary}");
+    assert_eq!(f.cap.runs().len(), 10);
 }

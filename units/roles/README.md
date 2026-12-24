@@ -598,12 +598,21 @@ relay, so the turn needs `--prepared-v1`. Nothing is pushed.
 | no place for the role's layer, or the task was itself opened by such a turn | `clean`, the reason in `summary` | none |
 | no line proposed | `clean` | ran |
 | the task is open | `clean`, its number in `summary` | ran |
-| the answer cannot be read, or the forge refuses the task | `clean` with `why`, the text in `summary` | ran |
-| no answer of the forge | `busy`; the bridge runs the close again, which sends the same write | none in the later run |
-| no answer after ten tries | `clean` with `why`, the text in `summary` | none |
+| the answer cannot be read, or its proposal is too long for `summary` | `clean` with `why` | ran |
+| the task is not known to be open: no answer, or a refusal, which can also mean "not confirmed yet" | `busy`, the proposal in `summary`; the bridge runs the close again, which sends the same write | none in the later run |
+| the same after ten tries, and the forge's search does not have the task | `clean` with `why`, the proposal in `summary` | none |
+| the rules or the task's thread cannot be read | `prep-failed`; after ten tries `clean`, the reason in `summary` | none |
+| the run fails before it has a session | `failed`; after ten tries `clean`, the reason in `summary` | none after ten tries |
 
-The write waits in `closing-NOTE.json` in the role's state directory until it is
-settled. Its `key` is a digest of the note and the text, so it makes one task. A
+`closing-NOTE.json` in the role's state directory has the tries, the write and
+how the close ended, for a bridge that runs it again. A close removes those that
+are 30 days old. The write's `key` is a digest of the note and the seat alone.
+The forge binds a key to one text and one sender. So a run on another host, where
+the file is not, makes no second task: its write is refused, and at the last try
+the role searches for the note's ID to find the first one. The search leaves out
+private repositories.
+
+The run may read and look up only, a controller's too: no rule, hold or retry. A
 task opened this way starts with the line `<!-- hgl-ai:layer-change -->`. The
 prompt does not have the layer's text: no session loads the layers yet.
 

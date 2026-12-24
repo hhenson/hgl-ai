@@ -423,7 +423,7 @@ pub fn distil(j: &Job, place: &crate::distil::Place, limits: &Limits) -> String 
         place.repo,
         include_str!("../skills/distil.md")
     );
-    s.push_str(&crate::relay::commands(&j.role, limits));
+    s.push_str(&crate::relay::lookups());
     context(j, limits, &mut s);
     s
 }

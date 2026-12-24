@@ -2,8 +2,10 @@
 //! started by the coordinator's `landed` or `closed` note. The model proposes a short change
 //! to its role's layer, or none. The role opens a task for a proposal. Nothing is pushed.
 //!
-//! The bridge runs a closing turn that ends `busy` again. So the write is kept on disk until
-//! the forge has answered it, and a later run sends that same one and starts no model.
+//! The bridge runs a closing turn again until its end is saved. So what became of the close is
+//! kept on disk: a later run sends the same write and starts no model, one that was settled
+//! says the same again, and the tries are counted. A run on another host has no such file.
+//! There the key of the write, which is the note's alone, keeps the forge from a second task.
 use crate::{
     Env,
     bare::Bare,
@@ -13,7 +15,7 @@ use crate::{
     prepared::Bridge,
     prompt,
     redact::{redact, single_line},
-    relay::{self, WRITE},
+    relay::{self, FIND, WRITE},
     soft_limit::Control,
     turn::{session, state_dir},
 };
@@ -25,6 +27,7 @@ use sha2::{Digest, Sha256};
 use std::{
     io::{ErrorKind, Write},
     path::Path,
+    time::Duration,
 };
 
 /// Why `note send` and `ask` are refused: the topic is cleared after this turn.
@@ -34,9 +37,11 @@ pub const NOTHING_SENT: &str = "the last turn on a task sends no note and no que
 /// The first line of a task that this turn opens. The closing turn of such a task proposes
 /// nothing more.
 const MARKER: &str = "<!-- hgl-ai:layer-change -->";
+/// How the title of such a task starts.
+const TITLE: &str = "Layer of the role ";
 const RULES: &str = "doc.rules.rules";
-/// How often one write is sent before the turn gives it up. Else a forge that never answers
-/// would keep the topic for good.
+/// How often the close is tried up to the model's answer, and then how often its write is
+/// sent. Else a fault that stays would keep the topic for good.
 const TRIES: u32 = 10;
 const MAX_LINES: usize = 10;
 /// As a layer line of handoff.v1, in characters.
@@ -65,27 +70,41 @@ struct Proposal {
     lines: Vec<Line>,
 }
 
-/// A write that the forge has not answered yet.
-#[derive(Debug, Deserialize, Serialize)]
+/// A close is kept on disk so long, for a bridge that did not save its end.
+const KEPT_FOR: Duration = Duration::from_secs(30 * 24 * 3600);
+
+/// What became of a close so far.
+#[derive(Debug, Default, Deserialize, Serialize)]
 struct Kept {
-    write: Value,
+    /// Of the write, where there is one, and else of the runs before it.
     tries: u32,
+    /// What went wrong last.
+    #[serde(default)]
+    why: String,
+    write: Option<Value>,
+    settled: Option<Settled>,
+}
+
+/// How the close ended, for the turn's record.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+struct Settled {
+    summary: Option<String>,
+    why: Option<String>,
 }
 
 /// What the turn has to do.
 enum Plan {
     Ask(Place),
-    Send(Kept),
-    /// No model runs, for this reason.
-    Nothing(String),
+    Send(Value),
+    /// No model runs.
+    End(Settled),
 }
 
 #[derive(Debug, PartialEq)]
 enum Filed {
     Made(u64),
-    /// The forge's own no.
-    Refused(String),
-    /// It may have been made or not. The same write again is safe.
+    /// Not known to be made. The forge also refuses a write that it took and does not show
+    /// yet, so a refusal is no proof. The same write again is safe.
     Open(String),
 }
 
@@ -138,10 +157,29 @@ pub async fn turn(
     // Before anything runs: no error may lose what a run did.
     let first = started(&j.turn_id).context("no time in the turn's ID")?;
     let note = j.items()[0].note["env"]["id"].as_str().unwrap_or_default();
-    let file = state_dir(env)?.join(format!("closing-{note}.json"));
-    let plan = match kept(&file) {
-        Some(kept) => Plan::Send(kept),
-        None => control.step(plan(&bridge, j)).await?,
+    let dir = state_dir(env)?;
+    prune(&dir);
+    let file = dir.join(format!("closing-{note}.json"));
+    let mut kept = read_kept(&file);
+    let plan = if let Some(settled) = &kept.settled {
+        Plan::End(settled.clone())
+    } else if let Some(write) = &kept.write {
+        Plan::Send(write.clone())
+    } else if kept.tries >= TRIES {
+        Plan::End(nothing(&format!("{TRIES} tries failed: {}", kept.why)))
+    } else {
+        // Counted first, so that a role that dies comes to an end too.
+        kept.tries += 1;
+        let counted = keep(&file, &kept);
+        match control.step(plan(&bridge, j)).await {
+            Ok(plan) => plan,
+            Err(e) if counted => {
+                kept.why = single_line(&e.to_string(), 300);
+                keep(&file, &kept);
+                return Err(e);
+            }
+            Err(e) => Plan::End(nothing(&e.to_string())),
+        }
     };
     // As the bridge has it: a turn that prepares `none` runs no model.
     let runs = match plan {
@@ -154,13 +192,13 @@ pub async fn turn(
 
     let mut result = json!({"outcome":"clean","messages":[]});
     let mut run = None;
-    let mut summary = None;
+    let mut end = Settled::default();
     let write = match plan {
-        Plan::Nothing(why) => {
-            summary = Some(format!("No change to a layer is proposed: {why}."));
+        Plan::End(settled) => {
+            end = settled;
             None
         }
-        Plan::Send(kept) => Some(kept),
+        Plan::Send(write) => Some(write),
         Plan::Ask(place) => {
             let prompt = prompt::distil(j, &place, &Limits::read(env));
             let (ended, ran) = bare.run(env, j, prompt, idle, out, control).await;
@@ -168,103 +206,160 @@ pub async fn turn(
             let ran = run.insert(ran);
             let said = ran.capture.as_ref().and_then(|c| c.summary.as_deref());
             let said = said.or(ran.result["summary"].as_str()).unwrap_or_default();
-            // A run that failed or was cut short proposes nothing.
-            let read = (result["outcome"] == "clean").then(|| proposal(said));
-            match read {
-                Some(Ok(Some(p))) => Some(Kept {
-                    write: write(j, (note, &first), &place, &p),
-                    tries: 0,
-                }),
-                Some(Err(e)) => {
-                    let why = format!("no proposal can be read in the answer: {e}");
-                    result["why"] = json!(single_line(&why, 512));
-                    None
+            if result["outcome"] == "clean" {
+                match taken(said, |p| write(j, (note, &first), &place, p)) {
+                    Ok(write) => {
+                        kept.tries = 0;
+                        write
+                    }
+                    Err(e) => {
+                        end.why = Some(format!("no proposal can be taken from the answer: {e}"));
+                        None
+                    }
                 }
-                Some(Ok(None)) | None => None,
+            } else {
+                // A run that failed or was cut short proposes nothing.
+                let why = result["failure"]["why"].as_str();
+                let why = why.or(result["why"].as_str()).unwrap_or_default();
+                kept.why = single_line(why, 300);
+                None
             }
         }
     };
-    if let Some(mut kept) = write {
-        // Counted before it is sent, so that a role that dies here comes to an end too.
+    if let Some(write) = write {
         kept.tries += 1;
-        let saved = keep(&file, &kept);
-        if let Err(e) = &saved {
-            tracing::warn!("the proposal is sent once only, as it cannot be kept: {e:#}");
-        }
-        let last = kept.tries >= TRIES || saved.is_err();
-        let (repo, title) = (&kept.write["repo"], &kept.write["title"]);
-        let named = |v: &Value| v.as_str().unwrap_or_default().to_owned();
-        let not_filed = |why: &str| {
-            let text = named(&kept.write["body"]);
-            format!("Not filed ({why}): {}. {text}", named(title))
-        };
-        match control.step(send(&bridge, &kept.write)).await {
+        kept.write = Some(write.clone());
+        let last = !keep(&file, &kept) || kept.tries >= TRIES;
+        let filed = control.step(async {
+            match send(&bridge, &write).await {
+                // Another run of this close can have opened it, with other words.
+                Filed::Open(why) if last => match look(&bridge, &write, note).await {
+                    Some(number) => Filed::Made(number),
+                    None => Filed::Open(why),
+                },
+                filed => filed,
+            }
+        });
+        match filed.await {
             Filed::Made(number) => {
-                summary = Some(format!("Opened {}#{number}: {}", named(repo), named(title)));
+                let text = |key: &str| write[key].as_str().unwrap_or_default();
+                end.summary = Some(format!(
+                    "Opened {}#{number}: {}",
+                    text("repo"),
+                    text("title")
+                ));
             }
-            Filed::Open(why) if !last => {
-                result["outcome"] = json!("busy");
-                let why = format!("the task for the layer is not known to be open: {why}");
-                result["why"] = json!(single_line(&why, 512));
+            Filed::Open(why) => {
+                let why = single_line(&why, 300);
+                // Whole in the record, also of a turn that comes again: that can be on
+                // another host.
+                end.summary = Some(format!("{}\n{why}", whole(&write)));
+                end.why = Some(format!(
+                    "the task for the layer is not known to be open, and may be: {why}"
+                ));
+                if !last {
+                    result["outcome"] = json!("busy");
+                }
             }
-            Filed::Refused(why) | Filed::Open(why) => {
-                summary = Some(not_filed(&why));
-                let why = format!("no task was opened for the layer: {why}");
-                result["why"] = json!(single_line(&why, 512));
-            }
-        }
-        if result["outcome"] != "busy"
-            && let Err(e) = std::fs::remove_file(&file)
-            && e.kind() != ErrorKind::NotFound
-        {
-            tracing::warn!("a proposal that is settled stays on disk: {e}");
         }
     }
+    if result["outcome"] != "busy" {
+        // As the bridge decides whether the close is over (its `work::ended`).
+        if result["outcome"] == "clean" || result.get("run").is_some() {
+            kept.settled = Some(end.clone());
+        }
+        keep(&file, &kept);
+    }
+    if let Some(why) = &end.why {
+        result["why"] = json!(single_line(why, 512));
+    }
     let mut result = bare.finish(j, result, run.as_ref());
-    if let Some(text) = summary {
-        result["record"]["summary"] = json!(single_line(&text, MAX_SUMMARY));
+    if let Some(text) = &end.summary {
+        result["record"]["summary"] = json!(single_line(text, MAX_SUMMARY));
     }
     Ok(result)
 }
 
-/// The write of an earlier run of this close. One that cannot be read is no write: the model
-/// is asked again.
-fn kept(file: &Path) -> Option<Kept> {
-    let text = match crate::read_regular(file) {
-        Ok(text) => text,
-        Err(e) => {
-            if e.kind() != ErrorKind::NotFound {
-                tracing::warn!("a kept proposal is not read: {e}");
-            }
-            return None;
-        }
-    };
-    serde_json::from_str(&text)
-        .inspect_err(|e| tracing::warn!("a kept proposal is not read: {e}"))
-        .ok()
+fn nothing(why: &str) -> Settled {
+    Settled {
+        summary: Some(format!("No change to a layer is proposed: {why}.")),
+        why: None,
+    }
 }
 
-fn keep(file: &Path, kept: &Kept) -> Result<()> {
-    let dir = file.parent().context("no state directory")?;
-    let mut new = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer(&mut new, kept)?;
-    new.as_file().sync_all()?;
-    new.persist(file)?;
-    Ok(())
+/// The proposal as the record has it where no task is known to be open.
+fn whole(write: &Value) -> String {
+    let text = |key: &str| write[key].as_str().unwrap_or_default();
+    format!("Not known to be filed: {}\n{}", text("title"), text("body"))
+}
+
+/// The write for the model's last words. The record has to hold its proposal whole beside
+/// the reason why no task is known to be open. None: there is no proposal.
+fn taken(said: &str, write: impl FnOnce(&Proposal) -> Value) -> Result<Option<Value>> {
+    let Some(proposal) = proposal(said)? else {
+        return Ok(None);
+    };
+    let write = write(&proposal);
+    let bytes = single_line(&whole(&write), usize::MAX).len();
+    ensure!(
+        bytes + 700 <= MAX_SUMMARY,
+        "it is too long: the task would have {bytes} bytes"
+    );
+    Ok(Some(write))
+}
+
+/// One that cannot be read is as none: the model is asked again.
+fn read_kept(file: &Path) -> Kept {
+    let read = crate::read_regular(file).and_then(|text| Ok(serde_json::from_str(&text)?));
+    read.unwrap_or_else(|e| {
+        if e.kind() != ErrorKind::NotFound {
+            tracing::warn!("what is kept of a close is not read: {e}");
+        }
+        Kept::default()
+    })
+}
+
+/// Whether it is on disk.
+fn keep(file: &Path, kept: &Kept) -> bool {
+    let write = || -> Result<()> {
+        let dir = file.parent().context("no state directory")?;
+        let mut new = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(&mut new, kept)?;
+        new.as_file().sync_all()?;
+        new.persist(file)?;
+        Ok(())
+    };
+    let written = write();
+    if let Err(e) = &written {
+        tracing::warn!("a close is not kept on disk: {e:#}");
+    }
+    written.is_ok()
+}
+
+/// Remove what is kept of old closes.
+fn prune(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let ours = entry.file_name().to_string_lossy().starts_with("closing-");
+        let changed = entry.metadata().and_then(|m| m.modified()).ok();
+        let age = changed.and_then(|at| at.elapsed().ok());
+        if ours && age.is_some_and(|age| age > KEPT_FOR) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 async fn plan(bridge: &Bridge, j: &Job) -> Result<Plan> {
     let rules = document(bridge, RULES).await?;
     let Some(place) = place(&rules, &j.role) else {
-        return Ok(Plan::Nothing(format!(
+        return Ok(Plan::End(nothing(&format!(
             "the rules name no place for the layer of the role {}",
             j.role
-        )));
+        ))));
     };
     let repo = key_token(j.repo()).map_err(|e| anyhow!(e))?;
     let thread = document(bridge, &format!("doc.state.thread.{repo}.{}", j.issue())).await?;
     Ok(if changes_layer(&thread) {
-        Plan::Nothing("the task was itself a change to a layer".into())
+        Plan::End(nothing("the task was itself a change to a layer"))
     } else {
         Plan::Ask(place)
     })
@@ -360,10 +455,14 @@ fn write(j: &Job, (note, first): (&str, &str), place: &Place, p: &Proposal) -> V
             body += &format!("  - in place of: {old}\n");
         }
     }
+    // `look` finds the task by the note.
+    body += &format!("\nThe closing note: {note}\n");
     body += "\nThe seat did not have the text of the layer: check each line against it first. Nothing is changed yet. The change is built, reviewed and landed as any other.\n";
-    let digest = Sha256::digest(json!([note, body, p.title]).to_string());
+    // Of the note and the seat alone: the forge binds a key to one text and one sender for
+    // good, so no run of this close with other words or on another host makes a second task.
+    let digest = Sha256::digest(json!([note, j.seat]).to_string());
     json!({"op":"create_issue","key":format!("distil:{digest:x}"),"repo":place.repo,
-        "title":format!("Layer of the role {role}: {}", p.title),"body":body,"labels":[],
+        "title":format!("{TITLE}{role}: {}", p.title),"body":body,"labels":[],
         "first_attempt":first})
 }
 
@@ -376,6 +475,21 @@ async fn send(bridge: &Bridge, write: &Value) -> Filed {
     }
 }
 
+/// The task that a run of this close opened, if the forge's search has it. The search can be
+/// behind, and leaves out a private repository.
+async fn look(bridge: &Bridge, write: &Value, note: &str) -> Option<u64> {
+    let body = json!({"words":format!("\"{note}\""),"repos":[write["repo"]]});
+    let asked = json!({"kind":FIND,"body":body});
+    let line = relay::own(bridge, "send", &asked).await.ok()??;
+    found(&serde_json::from_slice(&line).ok()?)
+}
+
+fn found(reply: &Value) -> Option<u64> {
+    let issues = reply["ok"]["value"]["issues"].as_array()?;
+    let ours = |i: &&Value| i["title"].as_str().is_some_and(|t| t.starts_with(TITLE));
+    issues.iter().find(ours)?["issue"].as_u64()
+}
+
 fn filed(write: &Value, line: &[u8]) -> Filed {
     let reply: Value = serde_json::from_slice(line).unwrap_or_default();
     if let Some(why) = reply["error"].as_str() {
@@ -386,7 +500,7 @@ fn filed(write: &Value, line: &[u8]) -> Filed {
         return Filed::Open("the answer is no reply".into());
     };
     if reply.state == State::Refused {
-        return Filed::Refused(reply.with_reason().reason.unwrap_or_default());
+        return Filed::Open(reply.with_reason().reason.unwrap_or_default());
     }
     let made = reply.value.unwrap_or_default();
     match made["number"].as_u64() {
@@ -547,7 +661,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_forge_s_own_no_and_a_number_settle_the_write() {
+    fn only_a_number_under_the_key_settles_the_write() {
         let write = json!({"key":"distil:1"});
         let read = |reply: Value| filed(&write, reply.to_string().as_bytes());
         let done = |value: Value| json!({"ok":{"id":"req-1","state":"done","value":value}});
@@ -556,7 +670,7 @@ mod tests {
             Filed::Made(57)
         );
         let refused = json!({"ok":{"id":"req-1","state":"refused","reason":"no such repository"}});
-        assert_eq!(read(refused), Filed::Refused("no such repository".into()));
+        assert_eq!(read(refused), Filed::Open("no such repository".into()));
         for open in [
             done(json!({"key":"distil:2","number":57})),
             done(json!({"key":"distil:1","number":0})),
@@ -567,5 +681,47 @@ mod tests {
             assert!(matches!(read(open.clone()), Filed::Open(_)), "{open}");
         }
         assert!(matches!(filed(&write, b"{"), Filed::Open(_)));
+    }
+
+    #[test]
+    fn the_key_is_the_note_s_and_the_seat_s_whatever_the_words_are() {
+        let key = |role: &str, note: &str, title: &str| {
+            let j = Job::parse(&closing(role, "landed")).unwrap();
+            let p = Proposal {
+                title: title.into(),
+                lines: vec![],
+            };
+            write(&j, (note, "2026-12-19T08:00:00Z"), &at(), &p)["key"].clone()
+        };
+        let first = key("architect", "note-1", "A");
+        assert_eq!(first, key("architect", "note-1", "B"));
+        assert_ne!(first, key("architect", "note-2", "A"));
+        assert_ne!(first, key("designer", "note-1", "A"));
+    }
+
+    #[test]
+    fn a_proposal_that_the_record_cannot_hold_whole_is_not_taken() {
+        let j = Job::parse(&closing("architect", "landed")).unwrap();
+        let of = |chars: usize| {
+            let line = json!({"line":"x".repeat(chars),"rests_on":"demo#12",
+                "replaces":"y".repeat(chars)});
+            let said = json!({"title":"T","lines":vec![line; MAX_LINES]}).to_string();
+            let first = "2026-12-19T08:00:00Z";
+            taken(&said, |p| write(&j, ("note-1", first), &at(), p))
+        };
+        let shown = single_line(&whole(&of(200).unwrap().unwrap()), MAX_SUMMARY - 700);
+        assert!(shown.contains("landed as any other"), "{shown}");
+        assert!(of(MAX_LINE).is_err());
+    }
+
+    #[test]
+    fn a_task_is_found_by_the_start_of_its_title() {
+        let reply = |title: &str| {
+            json!({"ok":{"id":"req-1","state":"done","value":{"as_of":"20261219T100000Z",
+                "issues":[{"repo":"farm","issue":57,"title":title}]}}})
+        };
+        assert_eq!(found(&reply("Layer of the role architect: T")), Some(57));
+        assert_eq!(found(&reply("About that note")), None);
+        assert_eq!(found(&json!({"error":"no route"})), None);
     }
 }

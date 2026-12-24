@@ -19,7 +19,7 @@ use tokio::{
 
 pub const MAX_REPLY: u64 = MAX_REQUEST_BYTES as u64 * 7 + 128 * 1024;
 /// A search of the forge adaptor's copy of the issues.
-const FIND: &str = "req.forge.find";
+pub const FIND: &str = "req.forge.find";
 /// A write on the forge. The bridge takes only a new issue of the task's repository from a
 /// worker.
 pub const WRITE: &str = "req.forge.write";
@@ -66,6 +66,24 @@ fn refusal(control: bool, role: &str, operation: &str, value: &Value) -> Option<
     Some(format!("the role {role} may not send {kind}{why}"))
 }
 
+/// Why a run of a control seat's last turn on a task may not ask this: it reads and looks up
+/// only, whatever the seat's row has (hgl-ai#3424).
+fn closing_refusal(role: &str, operation: &str, value: &Value) -> Option<String> {
+    let kind = value["kind"].as_str().unwrap_or_default();
+    (operation == "send" && !ANY.contains(&kind)).then(|| {
+        format!("the role {role} may not send {kind} in its last turn on a task: it only reads")
+    })
+}
+
+/// The commands that [`closing_refusal`] leaves, for the prompt.
+pub fn lookups() -> String {
+    format!(
+        "Commands that reach the hub from this turn\n{}{}",
+        include_str!("../skills/control.md"),
+        include_str!("../skills/relay.md")
+    )
+}
+
 /// The commands of a run that has the relay, for its prompt, and triage's rule on bundles.
 pub fn commands(role: &str, limits: &Limits) -> String {
     let mut text = format!(
@@ -107,6 +125,11 @@ pub async fn pass(
     value: &Value,
 ) -> Result<Option<Vec<u8>>, String> {
     if let Some(why) = refusal(job.control(), &job.role, operation, value) {
+        return Err(why);
+    }
+    if job.closes()
+        && let Some(why) = closing_refusal(&job.role, operation, value)
+    {
         return Err(why);
     }
     let bridge = bridge.ok_or("this turn has no bridge to pass it to")?;
@@ -243,6 +266,23 @@ mod tests {
                 );
             }
             assert!(refusal(false, role, "send", &json!({"kind":[LOG]})).is_some());
+        }
+    }
+
+    #[test]
+    fn a_last_turn_on_a_task_only_reads() {
+        let refused = |kind: &str| closing_refusal("controller", "send", &json!({"kind":kind}));
+        for kind in ANY {
+            assert_eq!(refused(kind), None);
+        }
+        for kind in CONTROLLER.into_iter().chain([WRITE, ""]) {
+            assert!(refused(kind).is_some(), "{kind}");
+        }
+        assert_eq!(closing_refusal("controller", "read", &json!({})), None);
+        let text = lookups();
+        assert!(text.contains("hgl-ai status"), "{text}");
+        for command in ["rules set", "hold set", "build again", "coordinator again"] {
+            assert!(!text.contains(command), "{command}: {text}");
         }
     }
 
