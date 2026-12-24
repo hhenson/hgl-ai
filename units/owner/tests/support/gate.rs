@@ -17,14 +17,14 @@ fn powers() -> Value {
     })
 }
 
-fn task(id: &str) -> Value {
+pub(super) fn task(id: &str) -> Value {
     json!({ "id": id, "act": "task", "sentence": "File a task: keep the log.",
         "request": { "kind": WRITE, "body": { "op": "create_issue", "key": "deputy:mine",
             "first_attempt": "2036-01-01T00:00:00Z", "repo": "demo", "title": "Keep the log",
             "body": "It is gone after a restart." } } })
 }
 
-fn priority(id: &str, op: &str, label: &str) -> Value {
+pub(super) fn priority(id: &str, op: &str, label: &str) -> Value {
     json!({ "id": id, "act": "priority", "sentence": "Put demo#12 first.",
         "request": { "kind": WRITE, "body": { "op": op, "key": "k", "repo": "demo",
             "number": 12, "label": label } } })
@@ -35,7 +35,7 @@ fn pass(id: &str, to: &str, message: &str) -> Value {
         "message": message })
 }
 
-fn decision(id: &str, message: &str) -> Value {
+pub(super) fn decision(id: &str, message: &str) -> Value {
     json!({ "id": id, "act": "decision", "sentence": "Record the cadence.",
         "line": "Release every two weeks.", "message": message })
 }
@@ -46,7 +46,7 @@ pub(super) fn of(mut body: Value, note: &str) -> Value {
     body
 }
 
-fn filed(_: &Message) -> Reply {
+pub(super) fn filed(_: &Message) -> Reply {
     Reply::value(json!({ "op": "create_issue", "key": "k", "number": 40, "created": true }))
 }
 
@@ -139,7 +139,7 @@ impl Gate {
     }
 
     /// The forge answers each write with `reply` from here on.
-    fn forge(&self, reply: impl Fn(&Message) -> Reply + Send + 'static) {
+    pub(super) fn forge(&self, reply: impl Fn(&Message) -> Reply + Send + 'static) {
         self.forge_or_not(move |m: &Message| Some(reply(m)));
     }
 
@@ -149,7 +149,11 @@ impl Gate {
     }
 
     /// The unit whose identity is `who` answers each request with `reply`, where it gives one.
-    fn answers(&self, who: &str, reply: impl Fn(&Message) -> Option<Reply> + Send + 'static) {
+    pub(super) fn answers(
+        &self,
+        who: &str,
+        reply: impl Fn(&Message) -> Option<Reply> + Send + 'static,
+    ) {
         let hub = self.fleet.bus.connect(who);
         let unit = who.split('.').next().unwrap().to_owned();
         // Another identity is given no request, and the test would wait for good.
@@ -1006,7 +1010,7 @@ const TEST: &str = "req.tester.again";
 const RUN: &str = "req.bridge.run";
 const TURN: &str = "20261223T150000Z-host-a-impl-demo-12-1-1";
 
-fn commit(c: char) -> String {
+pub(super) fn commit(c: char) -> String {
     c.to_string().repeat(40)
 }
 
@@ -1017,7 +1021,7 @@ fn land(id: &str, head: &str) -> Value {
             "about": { "repo": "demo", "pr": 16, "head": head } } })
 }
 
-fn deploy(id: &str, version: &str) -> Value {
+pub(super) fn deploy(id: &str, version: &str) -> Value {
     json!({ "id": id, "act": "deploy", "sentence": "Roll the bridge.",
         "request": { "kind": ROLL, "body": { "unit": "bridge", "version": version } } })
 }
@@ -1039,7 +1043,7 @@ fn end_run(id: &str, action: &str) -> Value {
 }
 
 /// The lander's reply to an ask that is queued under the id `request`.
-fn queued(request: &str) -> Reply {
+pub(super) fn queued(request: &str) -> Reply {
     let mut reply = Reply::accepted();
     reply.value = Some(json!({ "request": request }));
     reply
@@ -1048,7 +1052,7 @@ fn queued(request: &str) -> Reply {
 impl Gate {
     /// With the rows of these acts, which wait for a tap unless the owner asked and `asked`
     /// says otherwise.
-    async fn acts(asked: &str) -> Self {
+    pub(super) async fn acts(asked: &str) -> Self {
         let gate = Self::new().await;
         let row = json!({ "asked": asked, "alone": "tap" });
         let table = json!({ "land": row, "deploy": row, "again": row, "end_run": row });
@@ -1074,20 +1078,20 @@ impl Gate {
         self.writes_doc("state", name, task).await;
     }
 
-    async fn runs(&self, host: &str, version: &str) {
+    pub(super) async fn runs(&self, host: &str, version: &str) {
         let units = json!({ "units": { "bridge": { "installed": version } } });
         let name = format!("doc.deploy.host.{host}");
         self.writes_doc("deploy", &name, units).await;
     }
 
-    async fn tells(&mut self, who: &str, kind: &str, head: Option<&str>, body: Value) {
+    pub(super) async fn tells(&mut self, who: &str, kind: &str, head: Option<&str>, body: Value) {
         let id = format!("e-{}", self.fleet.bus.stored().len());
         publishes(&self.fleet, who, (kind, &id), head, body).await;
         assert_eq!(handled(&mut self.up, &id).await, Handled::Done);
     }
 
     /// Wait until the unit has written down that the request of `id` was accepted.
-    async fn taken(&self, id: &str) {
+    pub(super) async fn taken(&self, id: &str) {
         let name = format!("doc.owner.doing.{}.{id}", self.thread);
         let is = |h: &MemoryHub| {
             let mut all = h.writes().into_iter();
@@ -1156,7 +1160,7 @@ fn not_landed(request: &str, line: &str, retry: bool) -> Value {
         "request": request })
 }
 
-fn rolled(host: &str, version: &str) -> Value {
+pub(super) fn rolled(host: &str, version: &str) -> Value {
     json!({ "host": host, "unit": "bridge", "version": version,
         "build": "20261218-021501-7f3a01" })
 }

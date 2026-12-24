@@ -3,11 +3,11 @@
 First slice of hgl-ai#2397: an agent's question becomes one thread, the owner's answer is
 recorded on it once, and its seat gets the answer as a note. Conversations too.
 
-- Provides `doc.owner.thread.v1` (its `proposals` too), `evt.owner.answer.v1`, `evt.owner.said.v1`,
+- Provides `doc.owner.thread.v1` (its `proposals` too), `doc.owner.acts.v1`, `evt.owner.answer.v1`, `evt.owner.said.v1`,
   `evt.owner.decided.v1`, `req.owner.answer.v1` and `.v2`, `req.owner.find.v1` with its result
   `find-result.v1`, `req.owner.import.v1`, the notes `note.answer.v1` and `note.said.v1`, the kit's `health`, and `override.owner.v1` with the way `close`.
 - Consumes `evt.roles.question.v1`, `evt.release.question.v1`, `evt.bridge.note.v1` (what became of its notes),
-  `evt.rules.changed.v1` (one that names a thread), `doc.rules.v2` (the control seats that a
+  `evt.rules.changed.v1` (one that names a thread, or takes back what a card did), `doc.rules.v2` (the control seats that a
   conversation can go to, and the deputy's menu of models), `doc.state.day.v1` (the lines of the day, for the search), `evt.roles.proposed.v1` and
   `doc.state.task.v1` (the gate), and its own first two events. For the acts of other units:
   `doc.state.pr.v1`, `doc.state.thread.v2` and `doc.deploy.host.v1` (the cards),
@@ -185,6 +185,33 @@ it names no thread it gets a conversation of its own, and no seat gets a note of
 comment that it files links that thread. A button for a rule or a
 way is refused for now: it does not say which value its page showed.
 
+## How each act does by its own cards
+
+`doc.owner.acts` (`src/acts.rs`) has a row for each act with a card that has had its word, from the
+last `acts_cards` of them. It is written at the start and after each write of a thread. It changes
+nothing: the page may offer a row, and the owner taps.
+
+- **A card** is a proposal that waited for a tap and got the owner's word. What the table did at
+  once is none, nor a plain button, a proposal refused before its tap, or one closed with its thread.
+- **`unchanged`:** accepted, whatever came of the request then. **`replaced`:** by a better proposal
+  of the deputy; the unit's own new card for a moved head does not count.
+- **`undone`,** also counted as `unchanged`: taken back at most seven times 24 hours after its end.
+
+  | Act | Taken back by |
+  | --- | --- |
+  | `rule`, `way` | The key has its earlier value again, by whomever (`evt.rules.changed`). So a hold that is cleared early counts, and one that ends in its time does not |
+  | `decision` | Its strike |
+  | `priority` | A later proposal or button. A label changed on the forge is not seen |
+  | `deploy` | The version before is there again (`evt.deploy.rolled`, `evt.deploy.rolled_back`) |
+  | The others | Nothing: no record of this unit says it |
+
+- **`offer`:** the last `acts_cards` were all taken and none was undone. Never for `way`.
+- **A key that always needs a tap** does not count for `rule`: `powers`, and each key of which unit
+  rules has said so. It says so only where the table let the change through, so until then the
+  cards of such a key count. An offer that is taken lets none of them through: unit rules asks for
+  the tap all the same.
+- The document does not say whether the row is at once already: that is in `powers`.
+
 ## Search
 
 `req.owner.find` is answered from memory (`src/index.rs`, `src/find.rs`). The unit reads every
@@ -351,7 +378,7 @@ events for 14 days only, and `thread show` puts it together again.
 | `doc.owner.change.<thread>.<change>` | A change that the record dropped |
 | `doc.owner.pending.<request>` | An input that is not finished, and what a decision's event says |
 | `doc.owner.note.<note>` | The thread and the message that a note carries, the model chosen, and the proposal that passed it on |
-| `doc.owner.proposed.<thread>.<proposal>` | A proposal whole, what the rules made of it, its tap, and the taps after which its card was shown again; its last state once the record has dropped it |
+| `doc.owner.proposed.<thread>.<proposal>` | A proposal whole, what the rules made of it, its tap, and the taps after which its card was shown again; whether its key needs a tap, and when it was taken back; its last state once the record has dropped it |
 | `doc.owner.doing.<thread>.<proposal>` | An act on its way, as it goes out, and what its events said so far |
 | `doc.owner.count.<act>` | What was done at once on the last day that had such an act |
 
@@ -427,6 +454,7 @@ shows the values in force.
 | `days_again_seconds` | 30 | 1 to 3600 | Until the lines of the day are followed again, where the hub ended that |
 | `act_wait_seconds` | 60 | 5 to 3600 | The wait for the reply to an act's request, and until it is asked again |
 | `touch_seconds` | 60 | 5 to 600 | The age that a touch of the passkey can have, for a change of `powers` |
+| `acts_cards` | 20 | 1 to 500 | The last cards of an act that `doc.owner.acts` counts, and that are enough for an offer; a change shows with the next write of a thread |
 
 `[owner] console_url`, with no default, is the console's address, for the link to a thread.
 

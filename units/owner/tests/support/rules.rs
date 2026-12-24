@@ -12,7 +12,7 @@ use super::{
 
 const SET: &str = "req.rules.set";
 
-fn set(id: &str, key: &str, value: Value) -> Value {
+pub(super) fn set(id: &str, key: &str, value: Value) -> Value {
     let act = if key.starts_with("ways") {
         "way"
     } else {
@@ -79,7 +79,7 @@ async fn answer(hub: &dyn Hub, m: &Message) -> Reply {
 
 impl Gate {
     /// The rules let the deputy change them as `leave` says, where the owner asked.
-    async fn ruled(leave: &str) -> Self {
+    pub(super) async fn ruled(leave: &str) -> Self {
         let gate = Gate::new().await;
         let row = json!({ "asked": leave, "alone": "tap" });
         gate.fleet.table(json!({ "rule": row, "way": row })).await;
@@ -104,7 +104,7 @@ impl Gate {
 
     /// Unit rules answers from here on, also what waits. It answers an id once: the hub gives a
     /// request that is settled to it again, and then its receipt says what was done.
-    fn rules(&self) {
+    pub(super) fn rules(&self) {
         let hub = self.fleet.bus.connect("rules");
         tokio::spawn(async move {
             let mut asked = hub.requests("rules").await.unwrap();
@@ -126,7 +126,7 @@ impl Gate {
     }
 
     /// The owner's tap on a card that shows `now`.
-    async fn taps_on(&self, id: &str, proposal: &str, now: Value) -> Reply {
+    pub(super) async fn taps_on(&self, id: &str, proposal: &str, now: Value) -> Reply {
         let with = json!({ "session": "ses-1", "shown": now });
         self.taps("console", id, "accept", proposal, with).await
     }
@@ -144,7 +144,7 @@ impl Gate {
 
     /// The changes of the thread, once the unit has read every event of the rules: they are
     /// read in order, and this one more names another thread.
-    async fn changed(&mut self) -> Vec<Value> {
+    pub(super) async fn changed(&mut self) -> Vec<Value> {
         let id = format!("mark-{}", self.fleet.bus.stored().len());
         let mark = rule("c-ffffffff", json!(["fleet"]));
         self.fleet.rule_changed(&mut self.up, &id, mark).await;

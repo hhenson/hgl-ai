@@ -52,7 +52,7 @@ use crate::{
 };
 
 /// `<thread>.<proposal>` ([`Proposed`]).
-const PROPOSED: &str = "doc.owner.proposed.";
+pub(crate) const PROPOSED: &str = "doc.owner.proposed.";
 /// `<thread>.<proposal>`: an act on its way ([`Doing`]).
 const DOING: &str = "doc.owner.doing.";
 /// `<act>`: what was done at once today ([`Count`]).
@@ -65,15 +65,15 @@ const SET_V: u32 = 1;
 
 /// A proposal as it came, and what the rules made of it then.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct Proposed {
+pub(crate) struct Proposed {
     /// The event that brought it.
-    event: String,
+    pub event: String,
     /// Whole, in the state that it got first. What a rule's card shows as `now` is the value
     /// that it showed last.
-    proposal: Proposal,
+    pub proposal: Proposal,
     /// The older proposal that it replaces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    replaces: Option<String>,
+    pub replaces: Option<String>,
     /// The deputy's name then.
     deputy: String,
     /// Its note carried the owner's words.
@@ -94,13 +94,19 @@ struct Proposed {
     tries: u32,
     /// The owner's request that ended the wait for its event ([`waits`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    dropped: Option<String>,
+    pub dropped: Option<String>,
     /// The owner pressed a plain button, and the deputy proposed nothing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    button: bool,
+    pub button: bool,
+    /// Unit rules said that its key needs a tap, whatever the table says.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_tap: bool,
+    /// When it was taken back, where that was within a week ([`crate::acts`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undone: Option<String>,
     /// As the record had it last, once the record has dropped it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    last: Option<Proposal>,
+    pub last: Option<Proposal>,
 }
 
 /// An act that is let through, as it goes out.
@@ -135,7 +141,7 @@ impl Doing {
 }
 
 /// The id of the act that a proposal is.
-fn act_id(thread: &str, proposal: &str) -> String {
+pub(crate) fn act_id(thread: &str, proposal: &str) -> String {
     derived("act", &format!("{thread}.{proposal}"))
 }
 
@@ -236,14 +242,14 @@ async fn rules(hub: &dyn Hub) -> Result<(Value, u64)> {
 }
 
 /// The section of the rules that `key` is in.
-fn section(key: &str) -> &str {
+pub(crate) fn section(key: &str) -> &str {
     key.split_once('.').map_or(key, |(section, _)| section)
 }
 
 /// The value of `key` in the rules, null where it has none. A key is read as unit rules
 /// writes it (`write` in `units/rules/src/edit.rs`): in a section that is a map all that
 /// follows is one name.
-fn value_of(rules: &Value, key: &str) -> Value {
+pub(crate) fn value_of(rules: &Value, key: &str) -> Value {
     let Some((section, sub)) = key.split_once('.') else {
         return rules[key].clone();
     };
@@ -410,6 +416,26 @@ pub(crate) async fn keep(hub: &dyn Hub, thread: &str, p: &Proposal) -> Result<()
     Ok(())
 }
 
+/// Write something down on the proposal's own document, where it does not say so yet.
+pub(crate) async fn mark(
+    hub: &dyn Hub,
+    thread: &str,
+    id: &str,
+    set: impl Fn(&mut Proposed),
+) -> Result<()> {
+    let name = proposed_name(thread, id);
+    while let Some(doc) = hub.doc_get(&name).await? {
+        let revision = doc.revision;
+        let there: Proposed = decode(doc)?;
+        let mut s = there.clone();
+        set(&mut s);
+        if s == there || written(hub.doc_update(&name, encode(&s), revision).await)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Give `t` every proposal, each with its texts whole.
 pub(crate) async fn whole(hub: &dyn Hub, t: &mut Thread) -> Result<()> {
     let mut dropped = Vec::new();
@@ -568,6 +594,8 @@ async fn weigh(
         tries: 0,
         dropped: None,
         button: came.button,
+        needs_tap: false,
+        undone: None,
         last: None,
     };
     // The one that it replaces makes room for it.
@@ -1942,6 +1970,7 @@ async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Sent
         State::Accepted => return Ok(Sent::Later("accepted, and not done yet".into())),
         // Which keys always need a tap, unit rules alone knows.
         State::Refused if rule && doing.by == Leave::Table && value["needs"] == "tap" => {
+            mark(hub, thread, id, |s| s.needs_tap = true).await?;
             let (rules, _) = rules(hub).await?;
             let now = value_of(&rules, key(body));
             again(hub, thread, id, now, Some(doing.tries), limits).await?;
