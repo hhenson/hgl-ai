@@ -402,7 +402,9 @@ sender that `landing.overriders` names, and a served repository.
   units. The head, `main` and the branch's visit are not: the receiver checks them in the
   push, and the pull request has to be open. The attempt says `by: override` and has no evidence.
 - **When.** It needs no ask and no place in the queue. It waits for a merge that is under
-  way, and for no ask that waits for evidence.
+  way, and for no ask that waits for evidence. It runs beside the unit's other requests
+  and events, and beside an override for another repository. The kit asks for its end every
+  30 seconds, so the answer can come that much later than the landing.
 - **Status.** `evt.lander.status` has the override's ID as its `request`, and each line as it
   stands. The summary says that the override sets it aside. What cannot be judged, or not
   within a third of the lease (`lease_seconds` / `lease_refreshes`), is line 1 `missing`
@@ -415,7 +417,7 @@ sender that `landing.overriders` names, and a served repository.
   while the sender waits (5 minutes), and is then the reason of the refusal. Send a new
   override for another try.
 - **Once.** The attempt is saved before its one push. After a lost answer or a restart it
-  is settled from Git, and `doc.lander.merge.<id>` keeps how it ended. One whose push did
+  is settled from Git, and `doc.lander.merge.<id>` keeps how it ended, also a refusal. One whose push did
   not land and whose sender waits no more is refused, and not pushed again. The same
   `--id` gives the same answer.
 - An override is not among the [counted](#attempt) attempts. One that is not over can hold
@@ -662,7 +664,9 @@ past a loss and those that wait.
 
 `overrides.rs` lands a head with no gate and no review by `override merge`, and one that
 crosses units. A moved head and a conflict are refused with `main` and the mark as they
-were. A lander stopped before and after the push answers once.
+were. A lander stopped before and after the push answers once. A judgement that hangs
+stops neither the landing nor the unit's other requests, and the lease outlasts a slow
+workspace.
 
 `renew.rs` gives the played receiver another identity after a landing, and while an attempt
 is not over. There and where the mark is lost the operator sets the attempt aside, and

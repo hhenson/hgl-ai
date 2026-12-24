@@ -1068,7 +1068,12 @@ impl Journal {
 
     /// How this `override merge` ended, if it has.
     pub async fn merged(&self, request: &str) -> Result<Option<Merged>> {
-        let doc = self.hub.doc_get(&merged_key(request)?).await?;
+        Self::merge_ended(self.hub.as_ref(), request).await
+    }
+
+    /// The same, read without the lease.
+    pub async fn merge_ended(hub: &dyn Hub, request: &str) -> Result<Option<Merged>> {
+        let doc = hub.doc_get(&merged_key(request)?).await?;
         let ended = doc.map(|d| serde_json::from_value(d.value));
         ended.transpose().context("invalid end of an override")
     }
@@ -1079,12 +1084,15 @@ impl Journal {
         open.is_some_and(|r| r.ask.request == request)
     }
 
-    /// Whether this override has ended or has a push to settle, read without the
-    /// lease.
+    /// Spend an override that has no push to settle: a later run of it gives this
+    /// answer.
+    pub async fn refuse_merge(&self, request: &str, why: String) -> Result<()> {
+        let ended = json!(Merged::Refused(why));
+        write_once(self.hub.as_ref(), &merged_key(request)?, ended).await
+    }
+
+    /// Whether this override has a push to settle, read without the lease.
     pub async fn merge_began(hub: &dyn Hub, repo: &str, request: &str) -> Result<bool> {
-        if hub.doc_get(&merged_key(request)?).await?.is_some() {
-            return Ok(true);
-        }
         let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
         let doc = hub.doc_get(&name).await?;
         Ok(doc.is_some_and(|d| {

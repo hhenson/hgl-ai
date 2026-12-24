@@ -33,9 +33,9 @@ use hgl_ai_kit::{
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
+use std::sync::{Arc, Weak};
+use tokio::sync::{Mutex, Notify, mpsc, watch};
 
 /// The two Git ends of a repository. The test tier plays the forge. On any
 /// forge a landing needs the receiver's answer (#2962).
@@ -192,7 +192,8 @@ enum Next {
 struct Merging {
     req: Message,
     ov: Override,
-    answer: oneshot::Sender<Option<WayOutcome>>,
+    /// Dropped when the try ends, also where [Lander::work] is dropped with it.
+    trying: Arc<()>,
 }
 
 pub struct Lander {
@@ -215,6 +216,8 @@ pub struct Lander {
     started: Time,
     merging: mpsc::UnboundedSender<Merging>,
     merges: Mutex<mpsc::UnboundedReceiver<Merging>>,
+    /// The overrides handed over whose try has not ended.
+    trying: std::sync::Mutex<BTreeMap<String, Weak<()>>>,
 }
 
 struct Front(Arc<Lander>);
@@ -328,6 +331,7 @@ impl Lander {
         Ok(Arc::new(Self {
             merging,
             merges: Mutex::new(merges),
+            trying: Default::default(),
             history: Mutex::new(history),
             remade: Notify::new(),
             // Envelopes carry whole seconds.
@@ -636,12 +640,15 @@ impl Lander {
 
     /// `override merge` (#4327): land the head that it names without the evidence.
     /// It takes the repository's slot, so it goes ahead of every ask that waits
-    /// and only a merge under way comes first. `None`: not yet, and the kit runs it
-    /// again under the same ID. So it is until its push is settled, or, before
-    /// any push, until its sender waits no more.
-    async fn merge(&self, req: &Message, ov: &Override) -> Option<WayOutcome> {
+    /// and only a merge under way comes first. This is one try. Its end is kept
+    /// under the override's ID, where the kit's next ask finds it. One that keeps
+    /// none is tried again then: until its push is settled, or, before any push,
+    /// while its sender waits.
+    async fn merge(&self, req: &Message, ov: &Override) {
         let id = &req.env.id;
-        let repo = ov.item.repo.as_deref()?;
+        let Some(repo) = ov.item.repo.as_deref() else {
+            return;
+        };
         let s = self.settings.current();
         let remotes = self.own_remotes(repo, &s).await;
         // A new workspace reads the whole history once. Do that before the lease
@@ -654,27 +661,38 @@ impl Lander {
         let mut slot = r.slot.lock().await;
         let tried = Box::pin(self.merge_now(req, ov, &s, remotes, &mut slot)).await;
         r.news.send_modify(|n| *n += 1);
-        let e = match tried {
-            Ok(outcome) => return Some(outcome),
-            Err(e) => e,
+        let why = match tried {
+            Ok(Merged::Landed { .. }) => return,
+            Ok(Merged::Refused(why)) => why,
+            Err(e) => {
+                self.note(repo, Some(format!("override {id}: {e:#}")));
+                if lease_lost(&e) {
+                    self.let_go(repo, &mut slot).await;
+                    return;
+                }
+                // The next ask begins another try, and the one after has its end.
+                let next = self.now() + seconds(s.figures.retry_seconds) * 2;
+                if req.env.until.is_some_and(|until| next < until) {
+                    return;
+                }
+                format!("{e:#}")
+            }
         };
-        self.note(repo, Some(format!("override {id}: {e:#}")));
-        if lease_lost(&e) {
-            self.let_go(repo, &mut slot).await;
-            return None;
-        }
         // While its push is not settled it can have landed: that is no refusal.
-        if slot.journal.as_ref().is_none_or(|j| j.merging(id)) {
-            return None;
+        let Some(journal) = slot.journal.as_ref().filter(|j| !j.merging(id)) else {
+            return;
+        };
+        let kept = match journal.merged(id).await {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => journal.refuse_merge(id, redact(&why)).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = kept {
+            self.note(repo, Some(format!("override {id}: {e:#}")));
         }
-        let next = self.now() + seconds(s.figures.retry_seconds);
-        if req.env.until.is_some_and(|until| next < until) {
-            return None;
-        }
-        Some(WayOutcome::Refused(redact(&format!("{e:#}"))))
     }
 
-    /// One try, under the repository's slot. An error is no answer yet.
+    /// One try, under the repository's slot. An error is no end yet.
     async fn merge_now(
         &self,
         req: &Message,
@@ -682,15 +700,15 @@ impl Lander {
         s: &Settings,
         remotes: Result<Remotes>,
         slot: &mut Slot,
-    ) -> Result<WayOutcome> {
-        let refuse = |why: String| Ok(WayOutcome::Refused(why));
+    ) -> Result<Merged> {
+        let refuse = |why: String| Ok(Merged::Refused(why));
         let id = &req.env.id;
         let repo = ov.item.repo.as_deref().context("missing repository")?;
         // The mark moves below, so the loop needs another.
         slot.fenced = false;
         let journal = self.journal(slot, repo, &s.figures).await?;
         if let Some(merged) = journal.merged(id).await? {
-            return Ok(ended(merged));
+            return Ok(merged);
         }
         // An unsettled push of a followed repository waits for the owner's line.
         let file = landing_file(s)?;
@@ -700,7 +718,7 @@ impl Lander {
         let settled = settle(journal, &remotes, show).await;
         settled.context("an earlier push is not settled")?;
         if let Some(merged) = journal.merged(id).await? {
-            return Ok(ended(merged));
+            return Ok(merged);
         }
         // Its sender was told that the outcome is not known, and can ask again.
         if req.env.until.is_none_or(|until| until <= self.now()) {
@@ -765,7 +783,8 @@ impl Lander {
         });
 
         journal.refresh().await?;
-        let (mut judged, held) = self.as_it_stands(s, &ask, remotes, &staged, &mark).await?;
+        let stands = self.as_it_stands(s, &ask, remotes, &staged, &mark, journal);
+        let (mut judged, held) = stands.await?;
         remotes = held;
         judged.targets = units.clone();
         journal.refresh().await?;
@@ -786,7 +805,7 @@ impl Lander {
         // Also after an error: only `main` says whether it landed.
         settle(journal, &remotes, show).await?;
         match journal.merged(id).await? {
-            Some(merged) => Ok(ended(merged)),
+            Some(merged) => Ok(merged),
             None => {
                 sent?;
                 anyhow::bail!("the push did not land")
@@ -797,7 +816,8 @@ impl Lander {
     /// Each prerequisite of an override as it stands, for the record. Nothing here
     /// can keep the override from landing: what fails or hangs in the judging is
     /// itself what did not hold. The remotes come back, or new ones where a
-    /// judgement that was cut short can have left a lock in the workspace.
+    /// judgement that was cut short can have left a lock in the workspace. Those
+    /// read the whole history again, so the lease is refreshed meanwhile.
     async fn as_it_stands(
         &self,
         s: &Settings,
@@ -805,6 +825,7 @@ impl Lander {
         remotes: Remotes,
         staged: &Staged,
         mark: &str,
+        journal: &mut Journal,
     ) -> Result<(Judged, Remotes)> {
         let mut lane = Lane::new(ask.repo.clone());
         lane.remotes = Some(remotes);
@@ -820,11 +841,21 @@ impl Lander {
         let remotes = match (&looked, lane.remotes.take()) {
             (Some(_), Some(remotes)) => remotes,
             _ => {
-                let remotes = self.own_remotes(&ask.repo, s).await?;
-                let main = &staged.main;
-                let again = remotes.stage(ask.pr, main, &ask.head, self.now()).await?;
-                ensure!(again == *staged, "the staged merge changed");
-                remotes
+                let mut restaged = Box::pin(async {
+                    let remotes = self.own_remotes(&ask.repo, s).await?;
+                    let main = &staged.main;
+                    let again = remotes.stage(ask.pr, main, &ask.head, self.now()).await?;
+                    ensure!(again == *staged, "the staged merge changed");
+                    anyhow::Ok(remotes)
+                });
+                loop {
+                    let next = self.now() + seconds(share);
+                    tokio::select! {
+                        biased;
+                        remotes = &mut restaged => break remotes?,
+                        () = clock.until(next) => journal.refresh().await?,
+                    }
+                }
             }
         };
         let why = match looked {
@@ -870,43 +901,67 @@ impl Lander {
     }
 
     /// Run each `override merge` beside the landing loops, which judge for longer
-    /// than an override should wait. The slot of its repository keeps them apart.
+    /// than an override should wait. The slot of its repository keeps them apart,
+    /// and one repository's override waits for no other's.
     async fn merge_each(&self) -> Result<()> {
         let mut merges = self.merges.lock().await;
-        while let Some(m) = merges.recv().await {
-            // The service that asked has stopped. The hub gives the request again.
-            if m.answer.is_closed() {
-                continue;
+        let mut tries = FuturesUnordered::new();
+        loop {
+            tokio::select! {
+                next = merges.recv() => {
+                    let Merging { req, ov, trying } = next.context("the overrides ended")?;
+                    tries.push(Box::pin(async move {
+                        self.merge(&req, &ov).await;
+                        drop(trying);
+                    }));
+                }
+                Some(()) = tries.next() => {}
             }
-            let outcome = self.merge(&m.req, &m.ov).await;
-            let _ = m.answer.send(outcome);
         }
-        anyhow::bail!("the overrides ended")
     }
 
-    /// Have [Self::work] run an `override merge` that is allowed. `None`, not yet,
-    /// also where that has ended.
+    /// Have [Self::work] try an `override merge` that is allowed, and do not wait
+    /// for it: the kit takes no other request or event before this returns.
+    /// `None`, not yet: the kit asks again, and then has the end that was kept.
     async fn hand_over(&self, req: &Message, ov: &Override) -> Option<WayOutcome> {
         let Some(repo) = ov.item.repo.as_deref() else {
             return Some(WayOutcome::Refused("missing repository".into()));
         };
-        // One that has pushed is settled and answered, whoever may override by now.
-        match Journal::merge_began(self.hub.as_ref(), repo, &req.env.id).await {
-            Ok(true) => {}
-            Ok(false) => {
+        let id = &req.env.id;
+        // Before the read: a try that ends after it is not begun again.
+        let tried = {
+            let mut trying = self.trying.lock().expect("overrides");
+            trying.retain(|_, t| t.strong_count() > 0);
+            trying.contains_key(id)
+        };
+        let hub = self.hub.as_ref();
+        let stands = async {
+            let end = Journal::merge_ended(hub, id).await?;
+            // One that has pushed is settled and answered, whoever may override by now.
+            let began = end.is_none() && !tried && Journal::merge_began(hub, repo, id).await?;
+            anyhow::Ok((end, began))
+        };
+        match stands.await {
+            Ok((Some(end), _)) => return Some(ended(end)),
+            Ok(_) if tried => return None,
+            Ok((None, true)) => {}
+            Ok((None, false)) => {
                 if let Err(e) = may_merge(&self.settings.current(), req, ov) {
                     return Some(WayOutcome::Refused(redact(&e.to_string())));
                 }
             }
             Err(e) => {
-                self.note(repo, Some(format!("override {}: {e:#}", req.env.id)));
+                self.note(repo, Some(format!("override {id}: {e:#}")));
                 return None;
             }
         }
-        let (answer, outcome) = oneshot::channel();
+        let trying = Arc::new(());
+        let handed = Arc::downgrade(&trying);
+        let mut all = self.trying.lock().expect("overrides");
+        all.insert(id.clone(), handed);
         let (req, ov) = (req.clone(), ov.clone());
-        self.merging.send(Merging { req, ov, answer }).ok()?;
-        outcome.await.ok().flatten()
+        let _ = self.merging.send(Merging { req, ov, trying });
+        None
     }
 
     /// Ends once EVT was made again. What a start could not save of the
@@ -2079,7 +2134,7 @@ impl Unit for Front {
         }
     }
 
-    /// A merge can have to wait. The unit's other requests go on meanwhile.
+    /// A merge runs in [Lander::work]. The unit's other requests go on meanwhile.
     async fn way_or_later(&self, ctx: &Ctx, req: &Message, ov: &Override) -> Option<WayOutcome> {
         match ov.way.as_str() {
             "merge" => self.0.hand_over(req, ov).await,
