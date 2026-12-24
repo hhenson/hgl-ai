@@ -23,6 +23,24 @@ In practice:
 - **Triage and architect:** file the fix.
 - **Controller:** route it with priority.
 
+**ROLE-29 — Work that depends on the owner's decision waits** (all roles, every
+repository, v2 and v3). Owner, 2026-12-24 (hgl-ai#4341): "If there is a spec question or
+anything that I need to decide that should wait rather than forging ahead and wasting
+resources".
+
+1. **Before a task is given out:** does it rest on an open question to the owner (the
+   specification, behaviour that users see, a rule of the owner's)? Then it is `blocked`
+   on that question and nobody codes it, not on a trial basis and not "with the
+   recommended option".
+2. **A worker that meets such a question** stops there, sends the question (short, with
+   options and a recommendation) and ends its turn: no branch for each option, no
+   reviews, no builds. The part of the task that does not depend on it may go on only as
+   a pull request of its own.
+3. **What an earlier ruling, the specification or a principle settles** is not a question
+   to the owner: settle it, and say from what.
+4. **Questions come early.** Triage and the architect look for them when an issue is made
+   ready, not the reviewer at the end.
+
 ## 1. Team
 
 ```
