@@ -473,8 +473,6 @@ async fn play_gate(
             let key = format!("doc.builder.build.{id}");
             builder.doc_create(&key, queued).await?;
         }
-        builder.answer(&m, reply.body(&m.env.id)).await?;
-        delivery.ack().await?;
         let silent = match work {
             Work::Silent => true,
             Work::Slow(_) => slow,
@@ -482,15 +480,23 @@ async fn play_gate(
             Work::LinuxAsX86 => m.body["platform"] != "linux",
             _ => false,
         };
-        if !known && !silent {
-            waiting.push((m, id));
+        // Git runs before the answer, so that the events follow that at once.
+        let tree = match known || silent {
+            true => None,
+            false => {
+                let [base, head] = ["base", "head"].map(|k| m.body[k].as_str().unwrap());
+                ws.merge_tree(base, head).await?
+            }
+        };
+        builder.answer(&m, reply.body(&m.env.id)).await?;
+        delivery.ack().await?;
+        if let Some(tree) = tree {
+            waiting.push((m, id, tree));
         }
         if matches!(work, Work::Together(all) if nth < all) {
             continue;
         }
-        for (m, id) in waiting.drain(..) {
-            let [base, head] = ["base", "head"].map(|k| m.body[k].as_str().unwrap());
-            let tree = ws.merge_tree(base, head).await?.unwrap();
+        for (m, id, tree) in waiting.drain(..) {
             answer_gate(builder.as_ref(), tester.as_ref(), work, &m, &id, &tree).await?;
         }
     }
@@ -2296,6 +2302,8 @@ async fn a_later_platform_that_cannot_be_planned_leaves_the_turn_to_the_next() -
     let (fleet, hub) = Fleet::on_memory(Work::LinuxAsX86).await?;
     let units = "[github.gate.demo.units.demo]\nverdicts=['macos-arm64','linux-arm64']\n";
     Fleet::rows(fleet.dir.path(), units)?;
+    // The turn of one alone.
+    fleet.figures("gates_ahead=1")?;
     let s = &fleet.rig.staged;
     let ws = &fleet.rig.primary;
     let files = [("a", "3\n"), ("tests.toml", TESTS)];
