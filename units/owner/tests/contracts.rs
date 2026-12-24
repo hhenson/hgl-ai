@@ -130,6 +130,7 @@ async fn seed(hub: &dyn Hub) {
             about: None,
             ask: None,
             import: None,
+            ended: false,
             release: None,
         };
         let opened = serde_json::to_value(opened).unwrap();
