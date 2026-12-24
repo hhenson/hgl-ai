@@ -404,9 +404,21 @@ inputs can take over an unsubmitted claim. Owners record directory
 presence at completion and startup. The destination rechecks local
 directories before admission and verifies versions and files at checkout.
 
-The kit forwards a shared request once. Reads and retries follow saved
-work. For a `no-builder` result, one whose builder was away, or an
-unpinned release missing inputs, retry uses the original request and
+A landed package goes to the builder that has most of the others of its
+commit's list. Of builders with equally many, the one with more built at that
+commit comes first. A build of another commit that still waits or runs counts too,
+once its version is known from its record, a snapshot or the Git source. So the
+packages of consecutive landings meet on one host, which can pack the release.
+
+The kit forwards a shared request once. The builder that it passed an artifact
+request to looks at the packages again. If another builder has more of them by
+now, it refuses the request and names that one: ask again, with `--host HOST` to
+be sure of it. On a tie, or where the request names its builder, it stays.
+Without the recipe of the commit, only a builder with all the SDKs of this one
+counts.
+
+Reads and retries follow saved work. For a `no-builder` result, one whose
+builder was away, or an unpinned release missing inputs, retry uses the original request and
 current inventory. A worker defaults to its own installed builder, a
 tree pins its host and a custom build follows the named artifact. Each
 landed platform has one hub claim. Its revision fences reassignment,

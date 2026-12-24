@@ -59,24 +59,79 @@ impl Worker {
         if producer["head"] == body["head"] {
             return Ok(true);
         }
+        // Missing comparison data is not proof of a different version.
+        let actual = self.version_of(h, producer, head, platform).await?;
+        Ok(actual.is_none_or(|actual| actual == version))
+    }
+
+    /// The version that `producer`, which has none yet, builds at `head`, where a
+    /// snapshot or the Git history tells it.
+    async fn version_of(
+        &self,
+        h: &dyn Hub,
+        producer: &Value,
+        head: &str,
+        platform: &str,
+    ) -> Result<Option<String>> {
+        let unit = field(producer, "unit")?;
         if let Some(index) = self.package_snapshot(h, head).await?
             && let Some(actual) = index[platform][unit].as_str()
         {
-            return Ok(actual == version);
+            return Ok(Some(actual.to_owned()));
         }
-        if let Some(src) = self.lane.cfg.placement_sources.get(field(body, "repo")?)
+        let sources = &self.lane.cfg.placement_sources;
+        if let Some(src) = sources.get(field(producer, "repo")?)
             && crate::recipe::unit_ok(unit)
         {
             let lane = self.lane.clone();
             let (src, dir, head) = (src.clone(), crate::unit::dir(unit), head.to_owned());
-            if let Ok(actual) =
-                tokio::task::spawn_blocking(move || lane.version_at(&src, &dir, &head)).await?
+            let found = tokio::task::spawn_blocking(move || lane.version_at(&src, &dir, &head));
+            return Ok(found.await?.ok());
+        }
+        Ok(None)
+    }
+
+    /// The pending builds of other commits that are known to make a package that
+    /// `packages`, the list of the commit of `body`, requires.
+    pub(super) async fn coming_packages(
+        &self,
+        h: &dyn Hub,
+        body: &Value,
+        packages: &Value,
+        rows: &[Value],
+    ) -> Result<BTreeSet<String>> {
+        let mut coming = BTreeSet::new();
+        for r in rows {
+            if !pending(r)
+                || r["purpose"] != "artifact"
+                || r["repo"] != body["repo"]
+                || r["head"] == body["head"]
+                || !r["without"].is_null()
             {
-                return Ok(actual == version);
+                continue;
+            }
+            let (Some(id), Some(unit), Some(os), Some(arch)) = (
+                r["id"].as_str(),
+                r["unit"].as_str(),
+                r["platform"].as_str(),
+                r["arch"].as_str(),
+            ) else {
+                continue;
+            };
+            let platform = format!("{os}-{arch}");
+            let Some(required) = packages[&platform][unit].as_str() else {
+                continue;
+            };
+            let version = match (r["version"].as_str(), r["head"].as_str()) {
+                (Some(version), _) => Some(version.to_owned()),
+                (None, Some(head)) => self.version_of(h, r, head, &platform).await?,
+                (None, None) => None,
+            };
+            if version.as_deref() == Some(required) {
+                coming.insert(id.to_owned());
             }
         }
-        // Missing comparison data is not proof of a different version.
-        Ok(true)
+        Ok(coming)
     }
 
     // Wait without holding the main tree, an execution slot or a queue
