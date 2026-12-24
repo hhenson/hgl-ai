@@ -161,6 +161,104 @@ async fn an_issue_that_somebody_opened_again_since_is_not_closed_again() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_close_reads_only_the_recent_timeline_and_in_one_answer() {
+    const OLD: &str = "2020-01-01T00:00:00Z";
+    // With recent rows before the close, and with none.
+    for recent in [120, 0] {
+        let rig = Rig::new();
+        rig.board(|b| {
+            // This account closed it before, too, which is not the close of this key.
+            b.record(12, json!({"type":"close","updated_at":OLD}));
+            for _ in 0..120 {
+                b.record(12, json!({"type":"comment","updated_at":OLD}));
+            }
+            if recent > 0 {
+                b.record(12, json!({"type":"close"}));
+            }
+            for _ in 0..recent {
+                b.record(12, json!({"type":"comment"}));
+            }
+            b.faults.extend([Fault::Fine, Fault::Lost, Fault::Done]);
+        });
+        let mut asked = rig.begin(rig.v3("a", &close("k")));
+        // The first close never arrived, and no older one is taken for it.
+        for _ in 0..24 {
+            assert!(poll(&mut asked).is_none());
+            assert_eq!(rig.writes(), BOTH);
+            rig.clock.advance(chrono::Duration::seconds(5));
+        }
+        assert!(poll(&mut asked).is_none());
+        let writes = [BOTH[0], BOTH[1], BOTH[1]];
+        assert_eq!(rig.writes(), writes);
+        // The second did. Since then a row before it was deleted, and somebody opened the
+        // issue again.
+        rig.board(|b| {
+            b.timeline.get_mut(&12).unwrap().remove(1);
+            b.record(12, json!({"type":"reopen"}));
+        });
+        rig.set_state("open");
+        assert!(is_closed(&rig.end(asked)));
+        assert_eq!(
+            (rig.writes(), rig.state()),
+            (writes.map(String::from).into(), json!("open"))
+        );
+        // No page has a place that a hidden or a deleted row could shift.
+        rig.board(|b| {
+            let mut reads = b.reads.iter().filter(|read| read.contains("/timeline"));
+            assert!(reads.all(|read| read.starts_with("issues/12/timeline?page=0&since=")));
+        });
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_close_looked_for_long_after_is_found_or_made_whatever_came_since() {
+    // It never arrived, or only its answer was lost.
+    for (fault, arrived) in [(Fault::Lost, false), (Fault::Done, true)] {
+        let mut rig = Rig::new();
+        let start = rig.clock.now();
+        let at = |minutes: i64| {
+            let at = start + chrono::Duration::minutes(minutes);
+            json!(at.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        };
+        rig.board(|b| {
+            // An older close of this account, within the time that is read.
+            b.record(12, json!({"type":"close","updated_at":at(-5)}));
+            b.faults.extend([Fault::Fine, fault]);
+        });
+        let mut asked = rig.begin(rig.v3("a", &close("k")));
+        assert!(poll(&mut asked).is_none());
+        assert_eq!(rig.writes(), BOTH);
+        drop(asked);
+        rig.restart();
+        rig.clock.advance(chrono::Duration::days(1));
+        rig.board(|b| {
+            for row in b.timeline.get_mut(&12).unwrap().iter_mut().skip(1) {
+                row["updated_at"] = at(0);
+            }
+            // Many in a short time, and then few.
+            for n in 0..200 {
+                let minutes = if n < 100 { 1 + n / 10 } else { 7 * (n - 99) };
+                b.record(12, json!({"type":"comment","updated_at":at(minutes)}));
+            }
+            b.largest = 40;
+        });
+        rig.set_state("open");
+        assert_eq!(rig.closed("b", &close("k")), !arrived);
+        let [comment, patch] = BOTH;
+        let (writes, state) = if arrived {
+            (vec![comment, patch], "open")
+        } else {
+            (vec![comment, patch, patch], "closed")
+        };
+        assert_eq!(
+            (rig.writes(), rig.state()),
+            (writes.into_iter().map(String::from).collect(), json!(state))
+        );
+        assert!(rig.board(|b| b.reads.iter().any(|read| read.contains("&before="))));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn only_the_operator_and_a_bridge_for_triage_close_an_issue() {
     let rig = Rig::new();
     for (sender, role) in [
