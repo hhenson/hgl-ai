@@ -175,7 +175,7 @@ mod tests {
     const OLD: &str = "20261219-101502-aaaaaa";
 
     fn worker(dir: &std::path::Path) -> Worker {
-        let cfg = json!({"host":"test-a","root":dir,"tree":"unused"});
+        let cfg = json!({"host":"test-a","root":dir});
         Worker::new(Lane::new(serde_json::from_value(cfg).unwrap()).unwrap())
     }
 

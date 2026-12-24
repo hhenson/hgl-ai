@@ -545,7 +545,8 @@ such a base, and the gate is not run.
   below: the ask waits, line 5 says so, and no later ask is stacked on it. It ends the ask once
   those below have landed. The same goes for "not run".
 - **A late ask goes on top.** If one that depends on it has a gate already, it lands after that
-  one, whatever its place in the queue.
+  one, whatever its place in the queue. After a restart the lander reads from Git what each ask
+  changes before it orders them.
 - **A conflict with one below** ends nothing. Line 5 names that one, and the ask waits without a place.
 - **Past the figure** an ask waits without a place too, and line 5 says so.
 - **Not stacked** are `repository`, `kit`, `contracts` and `release`, and any ask above a change

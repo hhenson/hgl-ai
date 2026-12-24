@@ -223,7 +223,7 @@ mod tests {
                 &["a", "b"],
                 [1, 0, 2],
             ),
-            // After a restart no change is known.
+            // No change is known.
             (&[], &[gate("b", &[])], &["b"], [1, 0, 2]),
         ];
         for (n, (units, gates, live, wanted)) in cases.into_iter().enumerate() {
