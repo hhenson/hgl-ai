@@ -22,7 +22,7 @@ use futures::future::join_all;
 use hgl_ai_kit::{
     About, Doc, Draft, Hub, HubError, Message, Place, Revision, Seat,
     clock::{parse_stamp, utc_stamp},
-    hub::nats::MAX_MESSAGE_BYTES,
+    hub::nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, to_value};
@@ -30,10 +30,11 @@ use serde_json::{Value, json, to_value};
 use crate::{
     event::{Ask, Body, Event, Refused, Sender, Signed, fold, note_text, refuse},
     gate,
+    import::mark_id,
     model::{
         self, Answer, Change, ChangeKind, Choice, Decision, DecisionRef, Fate, Leave, Left, Limits,
-        OPERATOR, OWNER, Priority, Speaker, Thread, Via, check_id, conversation_id, derived,
-        parse_issue,
+        OPERATOR, OWNER, Priority, Speaker, Thread, ThreadState, Via, check_id, conversation_id,
+        derived, parse_issue,
     },
     redact::redact,
     release::{Cut, RELEASE, Release, YES},
@@ -92,6 +93,9 @@ pub struct Opened {
     /// A thread of v2: the digest of what came in ([`crate::import`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import: Option<String>,
+    /// It has its end in v2, so it is v2's no more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
     /// Unit release asked, about this version and commit. `seat` is then its name, and no
     /// note goes there: it reads the event of the answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -189,7 +193,10 @@ pub(crate) async fn opened_at(hub: &dyn Hub, id: &str) -> Result<Option<(Opened,
         return Ok(None);
     };
     let revision = doc.revision;
-    Ok(Some((decode(doc)?, revision)))
+    let mut how: Opened = decode(doc)?;
+    // One written before its repository was checked: the hub takes no message about it.
+    how.about = how.about.filter(|about| about.check().is_ok());
+    Ok(Some((how, revision)))
 }
 
 /// Write `value` over `revision`, or where nothing is yet.
@@ -294,6 +301,25 @@ pub(crate) async fn keep(hub: &dyn Hub, id: &str, left: &Left, of: Option<Revisi
     Ok(())
 }
 
+/// Before the first record of `t`: take the number from each message that an import which was
+/// stopped left there, and that `t` does not have.
+pub(crate) async fn unplace(hub: &dyn Hub, t: &Thread) -> Result<()> {
+    for name in hub.doc_keys(&format!("{WHOLE}{}.", t.id)).await? {
+        while let Some(doc) = hub.doc_get(&name).await? {
+            let revision = doc.revision;
+            let mut whole: Whole = decode(doc)?;
+            let own = whole.message.id.as_deref().is_some_and(|id| t.has(id));
+            if own || whole.n.take().is_none() {
+                break;
+            }
+            if written(hub.doc_update(&name, encode(&whole), revision).await)? {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A thread before and after an event, and the revision that has it.
 pub struct Recorded {
     /// `None`: the event was recorded before.
@@ -321,8 +347,35 @@ async fn with_decision(hub: &dyn Hub, mut t: Thread, id: &str) -> Result<Thread>
     Ok(t)
 }
 
-/// What `ev` is folded into: the question whole, and the decision that `ev` changes.
+/// Whether `t`, which `how` opened, is a thread of v2, which takes the words for it
+/// ([`crate::import`]), also where the record has dropped the message that says so.
+pub(crate) async fn is_v2s(hub: &dyn Hub, t: &Thread, how: Option<&Opened>) -> Result<bool> {
+    if t.is_v2s() {
+        return Ok(true);
+    }
+    if t.older == 0 || how.is_none_or(|how| how.import.is_none() || how.ended) {
+        return Ok(false);
+    }
+    Ok(match t.state {
+        // One that has its end in v2 came in with it, and no thread opens again.
+        ThreadState::Open => true,
+        // Closed here, or in v2 before the opening said so.
+        ThreadState::Closed => whole(hub, t.clone()).await?.is_v2s(),
+        _ => false,
+    })
+}
+
+/// What `ev` is folded into: the question whole, and the decision that `ev` changes. Refused
+/// where the thread is v2's, but for the operator's close.
 async fn base(hub: &dyn Hub, t: Thread, ev: &Event, opened: Option<&Opened>) -> Result<Thread> {
+    if !matches!(ev.body, Body::Closed { .. }) && is_v2s(hub, &t, opened).await? {
+        return Err(refuse(format!(
+            "{} is v2's until v2 is retired: answer it there, and what is said there comes in \
+             with the next import",
+            t.id
+        ))
+        .into());
+    }
     let t = with_question(t, opened);
     match &ev.body {
         Body::Correct { decision, .. } | Body::Strike { decision } => {
@@ -728,6 +781,7 @@ pub async fn question(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<(
             about: task(about),
             ask: Some(ask.clone()),
             import: None,
+            ended: false,
             release,
         };
         if !create(hub, &format!("{OPENED}{}", ev.thread), &how).await?
@@ -887,6 +941,7 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
                     }),
                     ask: None,
                     import: None,
+                    ended: false,
                     release: None,
                 };
                 (thread, Some(how))
@@ -897,7 +952,7 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
             check_id(thread).map_err(refuse)?;
             match thread_doc(hub, thread).await? {
                 None => return Err(refuse(format!("no thread {thread}")).into()),
-                Some((t, _)) if t.is_v2s() => {
+                Some((t, _)) if is_v2s(hub, &t, opened(hub, thread).await?.as_ref()).await? => {
                     return Err(refuse(format!("{thread} is v2's until v2 is retired")).into());
                 }
                 Some(_) => (thread.to_owned(), None),
@@ -915,6 +970,7 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
                     about: None,
                     ask: None,
                     import: None,
+                    ended: false,
                     release: None,
                 };
                 (thread, Some(how))
@@ -939,6 +995,7 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
                 about: None,
                 ask: None,
                 import: None,
+                ended: false,
                 release: None,
             };
             (thread, (!there).then_some(how))
@@ -1092,7 +1149,26 @@ async fn check(hub: &dyn Hub, i: &Input, limits: &Limits, console: Option<&str>)
         ))
         .into());
     }
+    let size = kept_size(next, &i.ev.id, limits);
+    if size > MAX_DOC_BYTES {
+        return Err(refuse(format!(
+            "too long to keep: with the text of its option it would be {size} bytes, over the \
+             hub's limit of {MAX_DOC_BYTES}; shorten it by {} bytes or more",
+            size - MAX_DOC_BYTES
+        ))
+        .into());
+    }
     Ok(())
+}
+
+/// The size of the largest document that [`record`] writes for `t` with the new message
+/// `id`, with room for what comes later: the message's number and the end of its note.
+fn kept_size(mut t: Thread, id: &str, limits: &Limits) -> usize {
+    let left = t.bound(limits);
+    let own = left.cut.iter().filter(|m| m.id.as_deref() == Some(id));
+    let own = own.map(|m| encode(m).to_string().len());
+    let answer = left.answer.iter().map(|a| encode(a).to_string().len());
+    own.chain(answer).fold(t.encoded_len(), usize::max) + ENVELOPE_ROOM
 }
 
 /// The plain button that the input is.
@@ -1581,17 +1657,26 @@ pub async fn show_full(hub: &dyn Hub, id: &str) -> Result<Option<Thread>> {
     let Some((t, _)) = thread_doc(hub, id).await? else {
         return Ok(None);
     };
-    let mut t = match t.partial() {
+    match all_of(hub, t.clone()).await {
+        Ok(whole) => Ok(Some(whole)),
+        Err(Error::Hub(e @ HubError::Unreachable { .. })) => Err(e.into()),
+        Err(why) => {
+            tracing::warn!(thread = id, %why, "only the record can be read here");
+            Ok(Some(in_order(t)))
+        }
+    }
+}
+
+/// The whole of the record `t`, or an error where a part of it cannot be read. It is still
+/// partial where messages are missing.
+pub(crate) async fn all_of(hub: &dyn Hub, t: Thread) -> Result<Thread> {
+    Ok(in_order(match t.partial() {
         false => t,
-        true => match whole(hub, t.clone()).await {
-            Ok(whole) => whole,
-            Err(Error::Hub(e @ HubError::Unreachable { .. })) => return Err(e.into()),
-            Err(why) => {
-                tracing::warn!(thread = id, %why, "only the record can be read here");
-                t
-            }
-        },
-    };
+        true => whole(hub, t).await?,
+    }))
+}
+
+fn in_order(mut t: Thread) -> Thread {
     // The record has them as they were written; a reader wants them as they were made.
     t.decisions
         .sort_by(|a, b| (&a.at, &a.id).cmp(&(&b.at, &b.id)));
@@ -1599,12 +1684,13 @@ pub async fn show_full(hub: &dyn Hub, id: &str) -> Result<Option<Thread>> {
         .sort_by_key(|c| (c.at.clone(), c.revision, c.id.clone()));
     // Of one second, those that the record has dropped came first.
     t.proposals.sort_by(|a, b| a.at.cmp(&b.at));
-    Ok(Some(t))
+    t
 }
 
 async fn whole(hub: &dyn Hub, t: Thread) -> Result<Thread> {
     let id = t.id.clone();
-    let mut t = with_question(t, opened(hub, &id).await?.as_ref());
+    let how = opened(hub, &id).await?;
+    let mut t = with_question(t, how.as_ref());
     let mut dropped = Vec::new();
     for name in hub.doc_keys(&format!("{WHOLE}{id}.")).await? {
         let Some(whole) = read::<Whole>(hub, &name).await? else {
@@ -1626,7 +1712,10 @@ async fn whole(hub: &dyn Hub, t: Thread) -> Result<Thread> {
             _ => {}
         }
     }
-    if let Some(a) = read::<Answer>(hub, &format!("{ANSWERED}{id}")).await? {
+    // With none in the record it is of a write that did not come to its end.
+    if t.answer.is_some()
+        && let Some(a) = read::<Answer>(hub, &format!("{ANSWERED}{id}")).await?
+    {
         let fate = t.answer.take().map(|a| a.fate).unwrap_or_default();
         t.answer = Some(Answer { fate, ..a });
     }
@@ -1642,8 +1731,17 @@ async fn whole(hub: &dyn Hub, t: Thread) -> Result<Thread> {
         t.changes.extend(there);
     }
     gate::whole(hub, &mut t).await?;
+    // An import once gave the messages new numbers, and left the mark of a thread that was no
+    // longer v2's under one that another message had then.
+    let more = dropped.len() as u64 > t.older;
+    t.older = t.older.saturating_sub(dropped.len() as u64);
+    // The mark keeps its number, and is shown while it holds.
+    let ended = matches!(t.state, ThreadState::Answered | ThreadState::Withdrawn);
+    if more || ended || how.is_some_and(|how| how.ended) {
+        let mark = mark_id(&t.id);
+        dropped.retain(|(_, m)| m.id.as_ref() != Some(&mark));
+    }
     dropped.sort_by_key(|(n, _)| *n);
-    t.older -= dropped.len() as u64;
     let kept = std::mem::take(&mut t.messages);
     t.messages = dropped.into_iter().map(|(_, m)| m).chain(kept).collect();
     t.cut = t.older > 0;
@@ -1661,7 +1759,7 @@ pub fn line(t: &Thread) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{ThreadKind, ThreadState};
+    use crate::model::ThreadKind;
 
     #[test]
     fn urgency_order() {

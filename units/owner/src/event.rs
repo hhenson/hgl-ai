@@ -339,8 +339,9 @@ pub fn validate_event(ev: &Event) -> Result<(), Refused> {
 
 /// Fold `ev` into `rec` (absent before the thread's first event); `seat` is the one that a
 /// conversation starts with. The new record, or why the event is refused. Pure: no I/O.
-/// The caller has seen that the record does not have the event yet ([`Thread::has`]), and has
-/// put the decision that the event is about into `rec`.
+/// The caller has seen that the record does not have the event yet ([`Thread::has`]) and that
+/// the thread is not v2's ([`crate::store::is_v2s`]), and has put the decision that the event
+/// is about into `rec`.
 pub fn fold(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refused> {
     let mut t = folded(rec, ev, seat)?;
     t.find_projects();
@@ -493,13 +494,6 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
         };
     };
 
-    if old.is_v2s() && !matches!(ev.body, Body::Closed { .. }) {
-        return Err(refuse(format!(
-            "{} is v2's until v2 is retired: answer it there, and what is said there comes in \
-             with the next import",
-            old.id
-        )));
-    }
     let mut t = old.clone();
     // An event that an `unskip` gives comes after later ones, and sets nothing back.
     t.seq = t.seq.max(ev.seq.unwrap_or(0));

@@ -50,6 +50,8 @@ struct Plan {
     record: Option<(Thread, Option<Revision>)>,
     /// The decision that this one replaces, and itself.
     replaces: Option<(DecisionRef, DecisionRef)>,
+    /// It is a step on the way ([`step`]): look again after it.
+    more: bool,
 }
 
 /// Look what the import of `body` would write, and write nothing. `has` gives the thread that
@@ -58,27 +60,43 @@ async fn plan(
     hub: &dyn Hub,
     body: &Value,
     has: impl Fn(&str) -> Option<String>,
+    limits: &Limits,
 ) -> store::Result<Plan> {
     let old: Old = serde_json::from_value(body.clone()).map_err(|e| refuse(e.to_string()))?;
     match (old.thread, old.decision) {
-        (Some(t), None) => thread(hub, *t).await,
+        (Some(t), None) => thread(hub, *t, limits).await,
         (None, Some(row)) => decision(hub, *row, has).await,
         _ => Err(refuse("it is one thread or one decision").into()),
     }
 }
 
-/// Import `body`: each step is done once, however often this runs.
+/// Import `body`: each step is done once, however often this runs. What the hub has and cannot
+/// be read refuses this row, and holds up no other.
 pub async fn take(
     hub: &dyn Hub,
     body: &Value,
     has: impl Fn(&str) -> Option<String>,
     limits: &Limits,
 ) -> store::Result<Taken> {
+    match steps(hub, body, has, limits).await {
+        Err(Error::Hub(HubError::Invalid(why))) => Err(refuse(why).into()),
+        done => done,
+    }
+}
+
+async fn steps(
+    hub: &dyn Hub,
+    body: &Value,
+    has: impl Fn(&str) -> Option<String>,
+    limits: &Limits,
+) -> store::Result<Taken> {
     loop {
-        let plan = plan(hub, body, &has).await?;
+        let plan = plan(hub, body, &has, limits).await?;
+        let more = plan.more;
         match write(hub, plan, limits).await {
             // Something was written meanwhile: look again.
             Err(Error::Hub(HubError::Conflict { .. })) => {}
+            Ok(_) if more => {}
             done => return done,
         }
     }
@@ -87,17 +105,20 @@ pub async fn take(
 async fn write(hub: &dyn Hub, plan: Plan, limits: &Limits) -> store::Result<Taken> {
     let id = &plan.taken.thread;
     let name = format!("{OPENED}{id}");
-    // A new thread begins with its opening. For one that is there it comes last: it says that
-    // this version is in.
+    // A new thread begins with its opening, also over one that a stopped import left. For one
+    // that is there it comes last: it says that this version is in.
+    let new = matches!(plan.record, Some((_, None)));
     let (first, last) = match plan.opening {
-        Some((opening, None)) => (Some(opening), None),
-        Some((opening, revision)) => (None, Some((opening, revision))),
-        None => (None, None),
+        opening if new => (opening, None),
+        opening => (None, opening),
     };
-    if let Some(opening) = first {
-        store::put(hub, &name, &opening, None).await?;
+    if let Some((opening, revision)) = first {
+        store::put(hub, &name, &opening, revision).await?;
     }
     if let Some((mut t, revision)) = plan.record {
+        if revision.is_none() {
+            store::unplace(hub, &t).await?;
+        }
         store::keep(hub, id, &t.bound(limits), revision).await?;
         store::put(hub, &format!("{THREAD}{id}"), &t, revision).await?;
     }
@@ -112,7 +133,7 @@ async fn write(hub: &dyn Hub, plan: Plan, limits: &Limits) -> store::Result<Take
 
 // ---- Threads ----
 
-async fn thread(hub: &dyn Hub, old: Thread) -> store::Result<Plan> {
+async fn thread(hub: &dyn Hub, old: Thread, limits: &Limits) -> store::Result<Plan> {
     let id = old.id.clone();
     if old.partial() {
         let whole = "it is not whole here: take it from `hgl-ai thread show ID --json`";
@@ -140,6 +161,7 @@ async fn thread(hub: &dyn Hub, old: Thread) -> store::Result<Plan> {
         opening: None,
         record: None,
         replaces: None,
+        more: false,
     };
     if there.as_ref().map_or(record.is_some(), |(o, _)| o.by != by) {
         return Err(refuse(format!("{id} is another thread here")).into());
@@ -148,6 +170,8 @@ async fn thread(hub: &dyn Hub, old: Thread) -> store::Result<Plan> {
         .as_ref()
         .is_some_and(|(o, _)| o.import.as_ref() == Some(&digest));
     let mut new = whole(old)?;
+    // Made before any step is written: it can refuse the file.
+    let mut opening = opening(&new, by, digest, !new.is_open())?;
     let (record, revision) = match record {
         None => (new, None),
         Some(_) if same => return Ok(nothing(true)),
@@ -158,17 +182,29 @@ async fn thread(hub: &dyn Hub, old: Thread) -> store::Result<Plan> {
                     refuse(format!("{id} came in before, and is another thread now")).into(),
                 );
             }
-            // The whole of it, with the messages that the record has dropped.
-            let there = store::show_full(hub, &id)
-                .await?
-                .unwrap_or_else(|| t.clone());
-            stays(&mut new, there);
+            let how = there.as_ref().map(|(how, _)| how);
+            let v2s = store::is_v2s(hub, &t, how).await?;
+            opening.ended |= !v2s;
+            // With the messages that the record has dropped. Without them they would come in anew.
+            let there = store::all_of(hub, t.clone()).await?;
+            if there.partial() {
+                let n = there.older;
+                return Err(refuse(format!("{id} is not whole on the hub: {n} missing")).into());
+            }
+            stays(&mut new, &t, there, v2s);
+            if let Some(step) = step(&t, &new, limits) {
+                return Ok(Plan {
+                    record: Some((step, Some(revision))),
+                    more: true,
+                    ..nothing(false)
+                });
+            }
             (new, Some(revision))
         }
     };
     let opening = match there {
         Some(_) if same => None,
-        there => Some((opening(&record, by, digest)?, there.map(|(_, r)| r))),
+        there => Some((opening, there.map(|(_, r)| r))),
     };
     Ok(Plan {
         opening,
@@ -178,26 +214,79 @@ async fn thread(hub: &dyn Hub, old: Thread) -> store::Result<Plan> {
 }
 
 /// Keep in `new`, as v2 has the thread now, what was put into it here since it came in.
-fn stays(new: &mut Thread, there: Thread) {
+/// `there` is the whole of `record`, and `v2s` says whether it is still v2's.
+///
+/// What the record has dropped stays dropped, under the number that it has, and v2's new
+/// words go behind what is there: so nothing beside the record changes for a reader before
+/// the record is written, wherever an import is stopped.
+fn stays(new: &mut Thread, record: &Thread, there: Thread, v2s: bool) {
     let mark = mark_id(&there.id);
-    let added = there.messages.into_iter().filter(|m| {
-        let id = m.id.as_deref().unwrap_or_default();
-        !new.has(id) && id != mark
-    });
-    let added: Vec<_> = added.collect();
-    new.messages.extend(added);
-    // A decision as it was corrected, struck or replaced here.
-    new.decisions
-        .retain(|d| there.decisions.iter().all(|old| old.id != d.id));
-    new.decisions.extend(there.decisions);
-    new.changes = there.changes;
-    // The operator closed it here.
-    if new.is_open() {
+    // The operator closed it here, or `new` is of an older file than its end.
+    if new.is_open() && !there.is_open() {
         new.state = there.state;
+        new.answer = there.answer;
+        if !v2s {
+            new.messages.retain(|m| m.id.as_deref() != Some(&mark));
+        }
     }
+    let (mut kept, dropped): (Vec<_>, Vec<_>) = there
+        .messages
+        .into_iter()
+        .partition(|m| m.id.as_deref().is_none_or(|id| record.has(id)));
+    kept.retain(|m| m.id.as_deref() != Some(&mark) || new.has(&mark));
+    for m in std::mem::take(&mut new.messages) {
+        if let Some(old) = kept.iter_mut().find(|old| old.id == m.id) {
+            *old = m;
+        } else if dropped.iter().all(|old| old.id != m.id) {
+            kept.push(m);
+        }
+    }
+    new.messages = kept;
+    new.older = record.older;
+    // A decision as it was corrected, struck or replaced here. A new one goes behind them, as
+    // the first are dropped first, and one that is not in the record yet would be seen.
+    let mut decisions = there.decisions;
+    for d in std::mem::take(&mut new.decisions) {
+        if decisions.iter().all(|old| old.id != d.id) {
+            decisions.push(d);
+        }
+    }
+    new.decisions = decisions;
+    new.changes = there.changes;
+    // v2 has none.
+    new.proposals = there.proposals;
     new.projects.extend(there.projects);
     new.updated_at = new.updated_at.clone().max(there.updated_at);
     new.seq = there.seq;
+}
+
+/// Where the record cannot keep all of v2's new words at once: `now` with as many of them as
+/// it can. So each message is in a record before one is written that drops it, and nothing
+/// stands beside the record that a stopped import never brought in.
+fn step(now: &Thread, new: &Thread, limits: &Limits) -> Option<Thread> {
+    let there = |m: &&model::Message| m.id.as_deref().is_none_or(|id| now.has(id));
+    let fresh: Vec<_> = new.messages.iter().skip_while(there).cloned().collect();
+    // They stand last, and the record keeps the last ones.
+    let kept = |t: &Thread| {
+        let mut t = t.clone();
+        t.bound(limits);
+        t.messages.len()
+    };
+    let mut n = kept(new);
+    if n >= fresh.len() {
+        return None;
+    }
+    loop {
+        let mut t = now.clone();
+        t.messages.extend_from_slice(&fresh[..n]);
+        t.find_projects();
+        // The last one is always kept, so this ends.
+        let fit = kept(&t).max(1);
+        if fit >= n {
+            return Some(t);
+        }
+        n = fit;
+    }
 }
 
 /// The id of the message that says that a thread is v2's.
@@ -270,7 +359,7 @@ fn said(id: String, sender: &str, at: &str, body: &str) -> model::Message {
     }
 }
 
-fn opening(t: &Thread, by: String, digest: String) -> Result<Opened, Refused> {
+fn opening(t: &Thread, by: String, digest: String, ended: bool) -> Result<Opened, Refused> {
     let seat = Seat::from_key(&format!("control.{}", t.seat));
     let seat = seat.map_err(|e| refuse(format!("its seat {:?}: {e}", t.seat)))?;
     let about = t.repo_issue().map(|(repo, issue)| About {
@@ -296,6 +385,7 @@ fn opening(t: &Thread, by: String, digest: String) -> Result<Opened, Refused> {
         about,
         ask,
         import: Some(digest),
+        ended,
         release: None,
     })
 }
@@ -323,6 +413,7 @@ async fn decision(
                 about: None,
                 ask: None,
                 import: None,
+                ended: false,
                 release: None,
             };
             (id, (!there).then_some((how, None)))
@@ -402,6 +493,7 @@ async fn decision(
             opening: None,
             record: None,
             replaces,
+            more: false,
         });
     }
     if let Some((older, _)) = &replaces {
@@ -424,5 +516,6 @@ async fn decision(
         opening,
         record: Some((t, revision)),
         replaces,
+        more: false,
     })
 }
