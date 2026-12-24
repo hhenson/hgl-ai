@@ -680,6 +680,14 @@ fn is_of(short: &str, whole: &str) -> bool {
     short == whole || start.is_some_and(cut)
 }
 
+/// The text of the message of a decision that came in with an import starts so, then `<id>: `.
+pub(crate) const DECISION_LINE: &str = "Decision ";
+
+/// The id of that message.
+pub(crate) fn decision_message(id: &str) -> String {
+    derived("decision-message", id)
+}
+
 /// The least bytes that a record can be set to keep of a text or of a message's links.
 const TEXT_MIN: usize = 1024;
 
@@ -724,7 +732,21 @@ impl Message {
             let (id, sender) = (m.id.clone(), m.sender.clone());
             (id, sender, m.user.clone(), m.at.clone(), m.relayed)
         };
-        by(self) == by(whole) && is_of(&self.body, &whole.body) && are_of(&self.links, &whole.links)
+        let links = match self.may_link() {
+            true => are_of(&self.links, &whole.links),
+            false => self.links == whole.links,
+        };
+        by(self) == by(whole) && is_of(&self.body, &whole.body) && links
+    }
+
+    /// Whether it can have links: a seat's, or that of a decision which came in with an import. The
+    /// owner's and the operator's words have none.
+    pub(crate) fn may_link(&self) -> bool {
+        let decision = || {
+            let (id, _) = self.body.strip_prefix(DECISION_LINE)?.split_once(": ")?;
+            Some(self.id.as_deref()? == decision_message(id))
+        };
+        ![OWNER, OPERATOR].contains(&self.sender.as_str()) || decision().unwrap_or_default()
     }
 }
 

@@ -332,18 +332,19 @@ async fn make_room(hub: &dyn Hub, id: &str, key: &str, older: u64) -> Result<()>
         if !whole.is_ok_and(|whole| moves(&whole)) {
             break;
         }
-        // The first is taken where a stop came before the delete, and then has the same.
+        // Where a stop came before the delete, one of them has the copy. One that has something else
+        // stays, and the next is tried.
         let first = format!("{WHOLE}{id}.{}{key}", mend::NUMBERED);
-        let other = format!("{first}.{}", doc.revision.0);
-        for new in [first, other] {
-            if create(hub, &new, &doc.value).await?
-                || hub
-                    .doc_get(&new)
-                    .await?
-                    .is_some_and(|d| d.value == doc.value)
-            {
+        let mut to = first.clone();
+        for n in 0u64.. {
+            let there = match create(hub, &to, &doc.value).await? {
+                true => break,
+                false => hub.doc_get(&to).await?,
+            };
+            if there.is_some_and(|there| there.value == doc.value) {
                 break;
             }
+            to = format!("{first}.{n}");
         }
         match hub.doc_delete(&name, doc.revision).await {
             Ok(()) => break,

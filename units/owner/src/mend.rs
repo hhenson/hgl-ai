@@ -97,16 +97,17 @@ pub(crate) fn is_its_own(name: &str, whole: &Whole, messages: &[Message], older:
     let (Some(key), message) = (key(name), &whole.message) else {
         return false;
     };
-    let mut of_key = messages.iter().filter(|m| m.id.as_deref() == Some(key));
+    let linked = message.links.is_empty() || message.may_link();
     if let Some(id) = &message.id {
-        return id == key && of_key.all(|m| m.is_of(message));
+        let there = messages.iter().find(|m| m.id.as_deref() == Some(key));
+        return id == key && there.map_or(linked, |m| m.is_of(message));
     }
     // One with no id is kept by its number, and was dropped, or is about to be.
     let Some(n) = number(key).filter(|n| whole.n == Some(*n)) else {
         return false;
     };
     let Some(at) = n.checked_sub(older) else {
-        return true;
+        return linked;
     };
     let there = usize::try_from(at).ok().and_then(|at| messages.get(at));
     there.is_some_and(|m| m.id.is_none() && m.is_of(message))
@@ -368,6 +369,15 @@ mod tests {
         let t = mended(ID, &t, None, AT).unwrap();
         let mut seats = message("m-1");
         seats["sender"] = json!("seat-a");
+        let mut dropped = message("m-2");
+        dropped["links"] = json!([{ "to": "demo#99", "text": "x".repeat(1100) }]);
+        let mut seats_link = dropped.clone();
+        seats_link["sender"] = json!("seat-a");
+        let by_other = format!("{WHOLE}{ID}.m-2");
+        let imported = crate::model::decision_message("dec-1");
+        let by_decision = format!("{WHOLE}{ID}.{imported}");
+        let imported = json!({ "id": imported, "sender": "owner", "at": AT,
+            "body": "Decision dec-1: So.", "links": [{ "to": "demo#99" }] });
         let mut struck = line.clone();
         struck["struck_at"] = json!(3);
         for (name, value, new) in [
@@ -399,6 +409,22 @@ mod tests {
                 &decision,
                 json!({ "decision": struck, "of": 4 }),
                 Mend::Removed,
+            ),
+            // The owner's words have no links, but for a decision that was brought in.
+            (
+                &by_other,
+                json!({ "message": dropped, "n": 3 }),
+                Mend::Removed,
+            ),
+            (
+                &by_other,
+                json!({ "message": seats_link, "n": 3 }),
+                Mend::Good,
+            ),
+            (
+                &by_decision,
+                json!({ "message": imported, "n": 3 }),
+                Mend::Good,
             ),
             // One with no id, by the number that it was dropped with, also where that is the id of
             // another message by now.

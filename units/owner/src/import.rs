@@ -466,10 +466,10 @@ async fn decision(
     }
     let links = [Some(row.link), d.issue.clone()].into_iter().flatten();
     let links = links.map(|to| Link { to, text: None }).collect();
-    let line = format!("Decision {}: {}", d.id, d.line);
+    let line = format!("{}{}: {}", model::DECISION_LINE, d.id, d.line);
     let own = model::Message {
         links,
-        ..said(derived("decision-message", &d.id), &d.by, &d.at, &line)
+        ..said(model::decision_message(&d.id), &d.by, &d.at, &line)
     };
     let own_id = own.id.clone().unwrap_or_default();
     let newer = DecisionRef {
