@@ -663,6 +663,28 @@ impl Handling<'_> {
         Ok(Said::Asked(id.context("the review is not out")?))
     }
 
+    /// The plan, whose pick is by a reading from after the journal was loaded. None
+    /// if a question to the owner holds the task by then.
+    async fn plan_now(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+        at: u64,
+    ) -> Result<Option<Plan>> {
+        let plan = Box::pin(self.plan_landed(hub, j)).await?;
+        if plan.pick.is_err() || j.fresh() {
+            return Ok(Some(plan));
+        }
+        // The owner can have been asked since, too.
+        self.reading.end();
+        self.see_held(hub, j, rev, at).await?;
+        if j.row.held {
+            return Ok(None);
+        }
+        Ok(Some(Box::pin(self.plan_landed(hub, j)).await?))
+    }
+
     /// Pick the reviewer that the rules ask for first, of no family that wrote
     /// the change.
     async fn plan_landed(&self, hub: &dyn Hub, j: &mut Journal) -> Result<Plan> {
@@ -875,8 +897,15 @@ impl Handling<'_> {
     }
 
     /// Whether the unsent request of the row still is what the rules ask for.
-    /// If not, its bind is settled and the row has no request.
-    async fn still_due(&self, hub: &dyn Hub, j: &mut Journal, rev: &mut Revision) -> Result<bool> {
+    /// If not, its bind is settled and the row has no request. One that a question
+    /// holds stays as it is.
+    async fn still_due(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+        at: u64,
+    ) -> Result<bool> {
         let order = j.row.routing.review.clone().context("no review order")?;
         let landed = j.row.routing.landed.as_ref();
         if landed.is_some_and(|l| l.retired.as_ref() == Some(&order.id)) {
@@ -887,7 +916,9 @@ impl Handling<'_> {
         if order.revision == now || hub.fetch(&order.id).await?.is_some() {
             return Ok(true);
         }
-        let plan = Box::pin(self.plan_landed(hub, j)).await?;
+        let Some(plan) = self.plan_now(hub, j, rev, at).await? else {
+            return Ok(true);
+        };
         if plan.pick.is_ok_and(|(want, _)| want == order.intent) {
             j.row.routing.review = Some(Order {
                 revision: plan.revision,
@@ -967,23 +998,16 @@ impl Handling<'_> {
         if (reviews && sent && !unread) || j.row.held {
             return Ok(true);
         }
-        let due = reviews && !sent && self.still_due(hub, j, rev).await?;
+        let due = reviews && !sent && self.still_due(hub, j, rev, at).await?;
         let done = if due {
             if self.held_now(hub, j, rev, at).await? {
                 return Ok(true);
             }
             self.send_landed(hub, j, rev, true).await?
         } else {
-            let mut plan = Box::pin(self.plan_landed(hub, j)).await?;
-            if plan.pick.is_ok() && !j.fresh() {
-                // The owner can have been asked since, too.
-                self.reading.end();
-                self.see_held(hub, j, rev, at).await?;
-                if j.row.held {
-                    return Ok(true);
-                }
-                plan = Box::pin(self.plan_landed(hub, j)).await?;
-            }
+            let Some(plan) = self.plan_now(hub, j, rev, at).await? else {
+                return Ok(true);
+            };
             let landed = j.row.routing.landed.as_ref();
             let none_out = landed.is_some_and(|l| l.asked.is_none());
             match plan.pick {

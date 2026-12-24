@@ -20,6 +20,12 @@ fn refused(name: &str, pool: &Value) -> bool {
     name == "doc.coordinator.pool" && pool["row"]["task"]["issue"] == 11
 }
 
+/// The row that the pool holds.
+async fn pool(ctx: &Ctx) -> Value {
+    let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
+    pool.unwrap().value["row"].clone()
+}
+
 /// The account of this reading has no allowance left.
 async fn spend(p: &Player, reading: &str) {
     revise(p, "usage", reading, |r| {
@@ -239,42 +245,109 @@ async fn work_that_is_due_waits_for_a_question_asked_since_the_task_before() {
     }
 }
 
+/// The mix can offer claude-c, which has no allowance left.
+async fn spent_account(p: &Player, ctx: &Ctx) {
+    quota::add_account(p, ctx, "claude-a", "claude-c").await;
+    let (key, _) = quota::reading(ctx, "claude-c").await;
+    spend(p, &key).await;
+}
+
+/// The implementor of demo#11 ran out on claude-c.
+async fn no_account(p: &Player, ctx: &Ctx) {
+    implementor(p, 11).await;
+    revise(
+        p,
+        "bridge.host-a",
+        "doc.bridge.seat.worker.impl.demo.11",
+        |d| d["bindings"][0]["account"] = json!("claude-c"),
+    )
+    .await;
+    play(ctx, &queued(p, 60, 11).await).await;
+    for name in ["wrote-11", "quota-11"] {
+        let example = if name == "wrote-11" {
+            "started"
+        } else {
+            "failed"
+        };
+        let m = turn(p, example, name, |m| {
+            if name == "quota-11" {
+                quota::on_quota(m, "claude-c");
+            }
+            m.env.about.as_mut().unwrap().issue = Some(11);
+            m.body["seat"]["issue"] = json!(11);
+            m.body["task"]["issue"] = json!(11);
+        });
+        play(ctx, &m).await;
+    }
+}
+
+/// The retry of a landed change's review was cut before its decision, and then the
+/// rules changed. demo#11 finds no account, and since then the reviewer's own is spent.
+#[tokio::test]
+async fn an_unsent_review_of_a_landed_change_is_planned_by_a_reading_of_its_own() {
+    for since in ["nothing", "a question", "a spent account"] {
+        let (p, unit, ctx, crash) = Due::Landed.setup().await;
+        spent_account(&p, &ctx).await;
+        quota::offered(&p, &["claude-c"]).await;
+        let answering = p.answer_requests(&unit).await;
+        p.hub.cut("evt.coordinator.decision", 0);
+        let cut = service().handle(&ctx, &crash).await;
+        assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
+        let order = &pool(&ctx).await["routing"]["review"];
+        assert_eq!(
+            (&order["sent"], &order["bind"]),
+            (&json!(false), &json!(false))
+        );
+        let picked = order["revision"].clone();
+
+        no_account(&p, &ctx).await;
+        assert_eq!((asks(&p).len(), quota::waiting(&ctx).await), (1, 1));
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["tasks_in_hand"] = json!(1)
+        })
+        .await;
+        let rules = ctx.hub.doc_get("doc.rules.rules").await.unwrap().unwrap();
+        assert_ne!(json!(rules.revision), picked);
+        let (own, _) = quota::reading(&ctx, "codex-b").await;
+
+        let known = quota::binds(&p).len();
+        let p = Arc::new(p);
+        let event = {
+            let p = p.clone();
+            async move {
+                match since {
+                    "a question" => ask(&p, "q-0123abcd", Some("demo#73")).await,
+                    "a spent account" => spend(&p, &own).await,
+                    _ => {}
+                }
+            }
+        };
+        let m = offer(&p, "rules-1");
+        let ctx = altered::during(&ctx, refused, Box::pin(event));
+        play(&ctx, &m).await;
+        let sent = usize::from(since == "nothing");
+        assert_eq!(asks(&p).len(), 1 + sent, "{since}");
+        assert_eq!(quota::binds(&p).len(), known, "{since}");
+        let waits = 1 + usize::from(since == "a spent account");
+        assert_eq!(quota::waiting(&ctx).await, waits, "{since}");
+        assert_eq!(
+            quota::held(&ctx).await.len(),
+            usize::from(since == "a question")
+        );
+        assert!(answering.findings().is_empty());
+    }
+}
+
 /// demo#11 and then demo#12 ran out. The first finds no account. The second's own
 /// has room again, so nothing is bound for its note.
 #[tokio::test]
 async fn a_repeat_on_the_same_binding_goes_by_a_reading_of_its_own() {
     for since in ["nothing", "a question", "a spent account"] {
         let (p, unit, ctx) = quota::writing(&["claude-c"]).await;
-        quota::add_account(&p, &ctx, "claude-a", "claude-c").await;
-        let (key, _) = quota::reading(&ctx, "claude-c").await;
-        spend(&p, &key).await;
+        spent_account(&p, &ctx).await;
         play(&ctx, &quota::author_ran_out(&p)).await;
 
-        implementor(&p, 11).await;
-        revise(
-            &p,
-            "bridge.host-a",
-            "doc.bridge.seat.worker.impl.demo.11",
-            |d| d["bindings"][0]["account"] = json!("claude-c"),
-        )
-        .await;
-        play(&ctx, &queued(&p, 60, 11).await).await;
-        for name in ["wrote-11", "quota-11"] {
-            let example = if name == "wrote-11" {
-                "started"
-            } else {
-                "failed"
-            };
-            let m = turn(&p, example, name, |m| {
-                if name == "quota-11" {
-                    quota::on_quota(m, "claude-c");
-                }
-                m.env.about.as_mut().unwrap().issue = Some(11);
-                m.body["seat"]["issue"] = json!(11);
-                m.body["task"]["issue"] = json!(11);
-            });
-            play(&ctx, &m).await;
-        }
+        no_account(&p, &ctx).await;
         assert_eq!(quota::waiting(&ctx).await, 2);
         quota::read_again(&p, &ctx, "claude-a").await;
         let (own, _) = quota::reading(&ctx, "claude-a").await;
