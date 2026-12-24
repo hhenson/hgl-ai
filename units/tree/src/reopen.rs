@@ -274,7 +274,16 @@ impl Trees {
             .tempdir_in(&salvage)
             .map_err(|e| TreeError::io(&salvage, e))?;
         let saved = dir.path().join("mark.json");
-        std::fs::hard_link(&mark, &saved).map_err(|e| TreeError::io(&mark, e))?;
+        if !there(&p.numbered()) {
+            p.keep_number(life.life)?;
+        }
+        let moved = if mark.is_dir() {
+            // No file replaces it. Until the next mark the number keeps the place shut.
+            std::fs::rename(&mark, &saved)
+        } else {
+            std::fs::hard_link(&mark, &saved)
+        };
+        moved.map_err(|e| TreeError::io(&mark, e))?;
         let _ = dir.keep();
         let receipt = json!({"key":p.key,"dir":p.root,"branch":life.branch,"local_branch":null,
             "freed_bytes":0,"trees":[],"salvage":saved,"deregistered":false,"marked":true});
@@ -283,9 +292,6 @@ impl Trees {
             &json!({"result":receipt,"old":null,"life":life.life,"unknown":life.unknown,
                 "opened":life.opened,"saved":[saved]}),
         )?;
-        if !there(&p.numbered()) {
-            p.keep_number(life.life)?;
-        }
         Ok(receipt)
     }
 

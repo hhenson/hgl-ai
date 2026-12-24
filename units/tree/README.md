@@ -122,7 +122,7 @@ A retired place is deleted only by the whole journal of its own removal, which s
 that the work is saved or on the forge, and while each patch and bundle that it
 names is there. Without that its contents are kept, also
 where an earlier version began the removal. Work that was saved before stays the
-receipt's `salvage`, and `kept` names the rest. `reopen` waits for both. A removal
+receipt's `salvage`, as a new index where a file of it is lost, and `kept` names the rest. `reopen` waits for both. A removal
 that has begun goes on without the forge. A submodule that is kept no longer names
 its checkout: `core.worktree` and includes leave its configuration, with a copy
 beside it. The

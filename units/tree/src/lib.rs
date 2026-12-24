@@ -985,7 +985,8 @@ impl Trees {
         let dir = dir.to_path_buf();
         let record = dir.join(TASK_FILE);
         let removing = dir.join(REMOVING_FILE);
-        let marked = removing.is_file();
+        // A record that cannot be read gives up neither a branch nor a file.
+        let marked = keep::set_aside_record(&dir).is_some();
         let noted = keep::saved_legacy(&dir);
         let resumed = !record.is_file() && (marked || noted.is_some());
         if resumed && !marked && !keep::no_source(&dir) {

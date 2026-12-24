@@ -4310,8 +4310,10 @@ fn a_retired_place_goes_only_by_the_word_of_its_own_journal() {
             "saved":[kept],"kept":kept,"disposal":"keep"})
     };
     type Damage<'a> = &'a dyn Fn(&Env) -> Option<Value>;
-    let damaged: [Damage; 8] = [
+    let damaged: [Damage; 9] = [
         &|_| None,
+        // A directory in its place.
+        &|_| Some(Value::Null),
         &|_| Some(json!({"result":{"key":key}})),
         &|_| {
             let mut journal = whole.clone();
@@ -4351,6 +4353,11 @@ fn a_retired_place_goes_only_by_the_word_of_its_own_journal() {
         e.trees.commit_removal(&p, &whole).unwrap();
         let path = p.journal_path(&p.retired());
         match journal(&e) {
+            Some(Value::Null) => {
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir(&path).unwrap();
+                std::fs::write(path.join("held"), "held").unwrap();
+            }
             Some(journal) => publish(&path, &journal).unwrap(),
             None => std::fs::remove_file(&path).unwrap(),
         }
@@ -4449,7 +4456,7 @@ fn a_gate_tree_that_cannot_be_separated_holds_the_move() {
 #[test]
 fn a_legacy_removal_that_stops_at_each_retry_is_ended() {
     // The deletion of the tree can take its record first, or stop only when all is gone.
-    for lost in ["nothing", "record", "tree"] {
+    for lost in ["nothing", "record", "record's text", "tree"] {
         let e = env();
         let (_w1, _src1, src2, branch) = two_trees(&e, 92);
         std::fs::write(src2.join("dirty.txt"), "unsaved\n").unwrap();
@@ -4464,6 +4471,7 @@ fn a_legacy_removal_that_stops_at_each_retry_is_ended() {
         };
         assert!(way.contains("The same command again"), "{way}");
         match lost {
+            "record's text" => std::fs::write(dir.join(REMOVING_FILE), "{").unwrap(),
             "record" => std::fs::remove_file(dir.join(REMOVING_FILE)).unwrap(),
             "tree" => std::fs::remove_dir_all(&dir).unwrap(),
             _ => assert!(dir.join(REMOVING_FILE).is_file()),
@@ -4483,20 +4491,25 @@ fn a_legacy_removal_that_stops_at_each_retry_is_ended() {
     }
 }
 
-/// hgl-ai#4780: the note of an earlier salvage says nothing of work that came after it.
+/// hgl-ai#4780: the note of an earlier salvage says nothing of work that came after it, also
+/// beside a set-aside record that cannot be read.
 #[test]
 fn a_salvage_note_alone_discards_no_later_work() {
-    for committed in [false, true] {
+    for (committed, damaged) in [(false, false), (false, true), (true, false), (true, true)] {
         let e = env();
-        let (_w1, _src1, src2, _branch) = two_trees(&e, 91);
+        let (_w1, _src1, src2, branch) = two_trees(&e, 91);
         let dir = e.root.join("work/w2/demo-91");
         let earlier = e.root.join("work/salvage/earlier.patch");
         std::fs::create_dir_all(earlier.parent().unwrap()).unwrap();
         std::fs::write(&earlier, "earlier").unwrap();
         let file = read_task(&dir).unwrap();
         crate::keep::note_salvage(&dir, Some(&earlier), &file, committed).unwrap();
+        let tip = commit(&e.git, &src2, "mine.txt", "mine\n", "later commit");
         std::fs::write(src2.join("later.txt"), "later work\n").unwrap();
         std::fs::remove_file(dir.join(TASK_FILE)).unwrap();
+        if damaged {
+            std::fs::write(dir.join(REMOVING_FILE), "{").unwrap();
+        }
         let gone = e.trees.legacy_remove("w2", "demo", "91", false).unwrap();
         assert!(!dir.exists());
         let salvage = PathBuf::from(gone["salvage"].as_str().unwrap());
@@ -4508,5 +4521,9 @@ fn a_salvage_note_alone_discards_no_later_work() {
         };
         let later = std::fs::read_to_string(later).unwrap();
         assert!(later.contains("later work"), "{later}");
+        // Only a record that can be read gives up the branch.
+        let clone = e.root.join("work/clones/demo");
+        let own = format!("refs/heads/{branch}@w2");
+        assert_eq!(e.git.run(&clone, ["rev-parse", &own]).unwrap().trim(), tip);
     }
 }

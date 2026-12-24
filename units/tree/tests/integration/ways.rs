@@ -209,7 +209,7 @@ fn a_first_life_whose_mark_is_lost() {
 /// other copy goes.
 #[test]
 fn a_removal_that_lost_a_patch() {
-    for replaced in [false, true] {
+    for lost in ["patch", "patch for a directory", "index"] {
         let f = Fixture::new();
         let tree = dir(&f.ok(&["make"], make()));
         let test = dir(&f.ok(&["copy"], copy("test", &f.head)));
@@ -228,13 +228,22 @@ fn a_removal_that_lost_a_patch() {
         let patches = fs::read(index.as_str().unwrap()).unwrap();
         let patches: Value = serde_json::from_slice(&patches).unwrap();
         let patch = Path::new(patches[KEY].as_str().unwrap());
-        fs::remove_file(patch).unwrap();
-        if replaced {
-            fs::create_dir(patch).unwrap();
+        let other = &patches[format!("{KEY}=test")];
+        let index = Path::new(index.as_str().unwrap());
+        let gone = if lost == "index" { index } else { patch };
+        fs::remove_file(gone).unwrap();
+        if lost == "patch for a directory" {
+            fs::create_dir(gone).unwrap();
         }
         stalled(&f, &["remove", KEY], Value::Null, REMOVE);
         let gone = f.ok(&SALVAGE, Value::Null);
-        assert_eq!(gone["salvage"], *index);
+        // A new index names all that is left of them.
+        let named = fs::read(gone["salvage"].as_str().unwrap()).unwrap();
+        let named: Value = serde_json::from_slice(&named).unwrap();
+        let named: Vec<_> = named.as_object().unwrap().values().collect();
+        let left = if lost == "index" { patch } else { index };
+        assert_eq!(named.len(), 2, "{named:?}");
+        assert!(named.contains(&other) && named.contains(&&json!(left)));
         let kept = Path::new(gone["kept"].as_str().unwrap());
         for name in ["demo#12", "demo#12-test"] {
             let draft = kept.join(name).join("src/draft");
@@ -358,7 +367,14 @@ fn a_mark_that_cannot_be_read() {
     });
     assert_eq!(fs::read_to_string(&saved[0]).unwrap(), "{");
     assert_eq!(fs::read_to_string(&saved[1]).unwrap(), "[");
-    opened_by_hand(&f, &saved[1]);
+    // Nor does a directory in its place hold the task.
+    fs::remove_file(&mark).unwrap();
+    fs::create_dir(&mark).unwrap();
+    stalled(&f, &["make"], of(70), REMOVE);
+    let gone = f.ok(&SALVAGE, Value::Null);
+    let saved = Path::new(gone["salvage"].as_str().unwrap());
+    assert!(saved.is_dir() && mark.is_file());
+    opened_by_hand(&f, saved);
 }
 
 #[test]

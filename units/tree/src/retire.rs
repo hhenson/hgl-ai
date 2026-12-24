@@ -270,7 +270,10 @@ impl Trees {
 
     /// Keep v2's patch path for a single tree. For multiple trees return
     /// one index of all the patches, each beside its optional Git bundle.
-    fn salvage_path(&self, mut patches: BTreeMap<String, PathBuf>) -> Result<Option<PathBuf>> {
+    pub(crate) fn salvage_path(
+        &self,
+        mut patches: BTreeMap<String, PathBuf>,
+    ) -> Result<Option<PathBuf>> {
         if patches.len() <= 1 {
             return Ok(patches.pop_first().map(|(_, path)| path));
         }
@@ -367,6 +370,12 @@ impl Trees {
         let keep = journal["disposal"] == "keep";
         // Keep the journal outside the directory before clearing it.
         if path != marker {
+            if marker.is_dir() {
+                // No file replaces it.
+                let salvage = self.layout.salvage_dir();
+                mkdir(&salvage)?;
+                keep::set_unread(&marker, &salvage, "mark-unread-")?;
+            }
             publish(&marker, &journal)?;
         }
         if p.task.is_some() {

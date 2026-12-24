@@ -208,12 +208,13 @@ impl Trees {
             None => {
                 let life = p.life_left();
                 let old;
-                (saved, old) = self.saved_before(p);
+                let files;
+                (saved, files, old) = self.saved_before(p)?;
                 keep_unread(&path, &p.retired())?;
                 json!({"result":{"key":p.key,"dir":p.root,"branch":life.branch,
                         "local_branch":null,"freed_bytes":0,"trees":[],"salvage":null,
                         "deregistered":false,"marked":p.task.is_some()},
-                    "old":old,"life":life.life,"unknown":life.unknown,"opened":life.opened})
+                    "old":old,"files":files,"life":life.life,"unknown":life.unknown,"opened":life.opened})
             }
         };
         // What was saved before stays the receipt's salvage, with the rest beside it.
@@ -242,8 +243,10 @@ impl Trees {
 
     /// What a removal whose journal is not whole still says of work that it saved, and of the
     /// branch tip that it was to delete. An earlier version's says nothing of the place
-    /// itself. The mark has the same once the journal is deleted.
-    fn saved_before(&self, p: &Place) -> (Vec<String>, Option<String>) {
+    /// itself. The mark has the same once the journal is deleted. Returns what the receipt is
+    /// to name, each file as a journal lists it, and the tip.
+    #[allow(clippy::type_complexity)]
+    fn saved_before(&self, p: &Place) -> Result<(Vec<String>, Vec<Value>, Option<String>)> {
         let salvage = self.layout.salvage_dir();
         let (mut saved, mut old) = (Vec::new(), None);
         for path in [p.journal_path(&p.retired()), p.mark()] {
@@ -261,10 +264,13 @@ impl Trees {
                     })
             };
             let mut named = saved_paths(&journal);
-            if !named.iter().all(there) {
-                // Such as the index of patches that are still there.
-                let files = journal["files"].as_array().into_iter().flatten();
-                named.extend(files.filter_map(|f| Some(f["path"].as_str()?.to_owned())));
+            let files = journal["files"].as_array().into_iter().flatten();
+            let files: Vec<_> = files
+                .filter_map(|file| Some(file["path"].as_str()?.to_owned()))
+                .collect();
+            if !named.iter().chain(&files).all(there) {
+                // An index, or a patch that names a staged one or a bundle, may be lost.
+                named.extend(files);
             }
             for path in named {
                 if there(&path) && !saved.contains(&path) {
@@ -276,7 +282,21 @@ impl Trees {
                 .filter(|tip| check_head(tip).is_ok());
             old = old.or(tip.map(str::to_owned));
         }
-        (saved, old)
+        let files = saved.iter().map(|path| json!({"path":path})).collect();
+        if saved.len() > 1 {
+            // The receipt names one path: a new index of all that is still there.
+            let named = saved.iter().map(|path| {
+                let path = PathBuf::from(path);
+                let name = path.strip_prefix(&salvage).unwrap_or(&path);
+                (name.display().to_string(), path)
+            });
+            let index = self.salvage_path(named.collect())?;
+            saved = index
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect();
+        }
+        Ok((saved, files, old))
     }
 
     /// Whether `dir` is a name that [`Trees::kept_dir`] gives.
@@ -728,9 +748,7 @@ pub(crate) fn saved_legacy(dir: &Path) -> Option<Noted> {
     let noted: Value = serde_json::from_str(&text).ok()?;
     let salvage = noted.get("salvage")?.as_str().map(PathBuf::from);
     let file: TaskFile = serde_json::from_value(noted["task"].clone()).ok()?;
-    let name = layout::task_dir_name(&file.task(), file.review);
-    let ours = dir.file_name() == Some(name.as_ref())
-        && dir.parent().and_then(Path::file_name) == Some(file.seat.as_str().as_ref())
+    let ours = is_record_of(&file, dir)
         && match read_task_file(&dir.join(REMOVING_FILE)) {
             Ok(own) => own == file,
             Err(_) => noted["committed"] == true,
@@ -738,11 +756,24 @@ pub(crate) fn saved_legacy(dir: &Path) -> Option<Noted> {
     ours.then_some(Noted { salvage, file })
 }
 
+fn is_record_of(file: &TaskFile, dir: &Path) -> bool {
+    let name = layout::task_dir_name(&file.task(), file.review);
+    dir.file_name() == Some(OsStr::new(&name))
+        && dir.parent().and_then(Path::file_name) == Some(OsStr::new(file.seat.as_str()))
+}
+
+/// The record that a removal of the tree in `dir` set aside once its work was saved. One that
+/// is damaged, or of another tree, says nothing.
+pub(crate) fn set_aside_record(dir: &Path) -> Option<TaskFile> {
+    let file = read_task_file(&dir.join(REMOVING_FILE)).ok()?;
+    is_record_of(&file, dir).then_some(file)
+}
+
 /// Whether the work of the tree in `dir` is saved, so that the rest may go. With the note
-/// alone nothing may be left in `src`: that would be work which the note does not know.
+/// alone, also beside a damaged record, nothing may be left in `src`: that would be work which the note does not know.
 pub(crate) fn legacy_saved(dir: &Path) -> bool {
     dir.join(TASK_FILE).symlink_metadata().is_err()
-        && (dir.join(REMOVING_FILE).is_file() || saved_legacy(dir).is_some() && no_source(dir))
+        && (set_aside_record(dir).is_some() || saved_legacy(dir).is_some() && no_source(dir))
 }
 
 pub(crate) fn no_source(dir: &Path) -> bool {
@@ -778,20 +809,21 @@ fn keep_unread(path: &Path, dir: &Path) -> Result<()> {
             let _ = copy.keep();
             Ok(())
         }
-        // Nothing can replace a directory, and it says nothing.
+        // No file replaces a directory, and it says nothing.
         Ok(_) => set_unread(path, dir, PREFIX),
         Err(_) => Ok(()),
     }
 }
 
-/// Give a file that cannot be read an unused name in `dir`.
-fn set_unread(path: &Path, dir: &Path, prefix: &str) -> Result<()> {
+/// Move what cannot be read, a file or a directory, into a new directory in `dir`.
+pub(crate) fn set_unread(path: &Path, dir: &Path, prefix: &str) -> Result<()> {
     let aside = tempfile::Builder::new()
         .prefix(prefix)
-        .tempfile_in(dir)
+        .tempdir_in(dir)
         .map_err(|e| TreeError::io(dir, e))?;
-    std::fs::rename(path, aside.path()).map_err(|e| TreeError::io(path, e))?;
-    let _ = aside.into_temp_path().keep();
+    let name = path.file_name().unwrap_or_default();
+    std::fs::rename(path, aside.path().join(name)).map_err(|e| TreeError::io(path, e))?;
+    let _ = aside.keep();
     Ok(())
 }
 
