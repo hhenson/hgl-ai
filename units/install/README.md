@@ -564,6 +564,9 @@ key is this App's: the unit's own proof is #4349.
   0600 file of the login's own in PEM form; no message shows what it holds) and the hub. Then
   it makes a temporary administrator on the forge, as `install landing` does, and checks there.
   A refusal has changed nothing, and the last line says that the administrator is gone.
+- **Program and list must come from the same commit.** The unit has the list built in, and
+  nothing compares the two yet (#4438): with another file the rights on the forge would not be
+  those that the unit works by.
 - **The rights come from the release list.** Each `[[release]]` repository: the user may write,
   and its release tags are protected. Each `[[sync]]` row with `from = "github"`, the tap: it
   may push `main`. Each other `[[sync]]` row: it may read. A repository that left the list is
