@@ -1186,67 +1186,6 @@ fn plain_retry_finishes_stopped_salvage_without_returning_its_path() {
     f.err(&["make"], make(), "removed");
 }
 
-/// `remove KEY --salvage` for the request `id`, first asked at `at`.
-fn remove_for<'a>(id: &'a str, at: &'a str) -> [&'a str; 7] {
-    ["remove", KEY, "--salvage", "--for", id, "--asked", at]
-}
-const LONG_AGO: &str = "20000101T000000Z";
-const LATER: &str = "29990101T000000Z";
-
-/// The answer of a removal was lost: the same request gets it again, and no other does.
-#[test]
-fn a_removal_asked_again_gives_its_own_result() {
-    let f = Fixture::new();
-    let worker = dir(&f.ok(&["make"], make()));
-    fs::write(worker.join("src/draft"), "save this edit").unwrap();
-    f.free(KEY, turn("impl"));
-    // It stops after the rename, before its cleanup is done.
-    let blocked = f.root.join("work/clones/demo/refs/heads/q12-fix.lock");
-    fs::write(&blocked, "held").unwrap();
-    f.err(&remove_for("r1", LONG_AGO), Value::Null, "tree");
-    assert!(!worker.exists());
-    fs::remove_file(blocked).unwrap();
-    let saved = f.ok(&remove_for("r1", LONG_AGO), Value::Null);
-    let patch = fs::read_to_string(saved["salvage"].as_str().unwrap()).unwrap();
-    assert!(patch.contains("save this edit"));
-    assert_eq!(f.ok(&remove_for("r1", LONG_AGO), Value::Null), saved);
-    f.err(&remove_for("r2", LONG_AGO), Value::Null, "gone");
-    f.err(&["remove", KEY, "--salvage"], Value::Null, "gone");
-}
-
-/// A later life has the place: what was asked before it takes nothing of it.
-#[test]
-fn a_removal_asked_again_leaves_the_place_of_a_later_life() {
-    let f = Fixture::new();
-    f.ok(&["make"], make());
-    f.free(KEY, turn("impl"));
-    let first = f.ok(&remove_for("r1", LONG_AGO), Value::Null);
-    let worker = dir(&f.ok(&["make"], of(7)));
-    f.free(KEY, turn("impl"));
-    assert_eq!(f.ok(&remove_for("r1", LONG_AGO), Value::Null), first);
-    f.err(&remove_for("r2", LONG_AGO), Value::Null, "reopened");
-    assert!(worker.join("src/README").is_file());
-    // One of this life goes, and both keep their results.
-    let second = f.ok(&remove_for("r3", LATER), Value::Null);
-    assert!(!worker.exists());
-    assert_eq!(f.ok(&remove_for("r3", LATER), Value::Null), second);
-    assert_eq!(f.ok(&remove_for("r1", LONG_AGO), Value::Null), first);
-}
-
-/// It leaves no mark, which would refuse the task's trees from then on.
-#[test]
-fn a_salvage_of_a_place_that_never_was_changes_nothing() {
-    let f = Fixture::new();
-    f.err(&["remove", KEY, "--salvage"], Value::Null, "gone");
-    for _ in 0..2 {
-        f.err(&remove_for("r1", LONG_AGO), Value::Null, "gone");
-    }
-    assert!(!f.root.join("work/.tasks/.removed-demo#12").exists());
-    f.err(&remove_for("no id", LONG_AGO), Value::Null, "bad-request");
-    f.err(&remove_for("r1", "today"), Value::Null, "bad-request");
-    f.ok(&["make"], make());
-}
-
 #[test]
 fn removal_after_rename_keeps_the_mark_and_retries_cleanup() {
     let f = Fixture::new();

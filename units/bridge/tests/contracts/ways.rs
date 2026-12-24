@@ -930,6 +930,13 @@ async fn the_tree_ways_run_tree_on_its_host_once() {
     branch["value"] = json!("--force");
     let why = refused(&h, "r3", branch).await;
     assert!(why.contains("is no branch"), "{why}");
+    for (id, tail) in [("r5", ""), ("r6", "=12=gate")] {
+        let item = json!({"id":format!("{PLAYED_HOST}=demo{tail}"),"host":PLAYED_HOST});
+        let mut body = override_of("tree-set-branch", item);
+        body["value"] = json!("q12-fix");
+        let why = refused(&h, id, body).await;
+        assert!(why.contains("has no branch to set"), "{why}");
+    }
     let elsewhere = json!({"id":"second=demo=12","host":"second"});
     let why = refused(&h, "r4", override_of("tree-remove", elsewhere)).await;
     assert!(why.contains("the tree is on second"), "{why}");

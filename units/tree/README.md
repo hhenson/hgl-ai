@@ -113,14 +113,6 @@ separate staged patch if the index has different edits. Gate copies are
 disposable. Renaming the whole place commits removal. A retry finishes
 Git cleanup and leaves a mark for the task.
 
-A caller that may ask again adds `--for ID --asked YYYYMMDDTHHMMSSZ`: its request's id
-and when that was first asked. The removal keeps the id. The same request then gets the
-removal's own result again, with `salvage`, and removes nothing, also once a later life
-has the place. A place that was opened again at or after that time is refused as
-`reopened`. A main tree keeps no such record: its second removal is `gone`, or takes the
-one made since, which holds no work. `--salvage` leaves no mark where the task has no
-place here; at a task's end `remove KEY` still does.
-
 Files directly in the place, or directly in a task, test or debug tree beside
 `src`, are in no Git. A removal copies them to `salvage/files-<task>-*` unless
 the task's work landed, that is, `main` on the forge has both the commit that

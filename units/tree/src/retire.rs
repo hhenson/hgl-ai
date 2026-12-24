@@ -7,24 +7,7 @@ use serde_json::{Value, json};
 const JOURNAL: &str = ".removal.json";
 
 impl Trees {
-    /// `by`: the request that a caller may ask again, and when it was first asked. The
-    /// removal keeps its id, so the same request finds its own result and removes no
-    /// place of a later life.
-    pub(crate) fn retire(
-        &self,
-        key: &str,
-        salvage: bool,
-        by: Option<(&str, &str)>,
-    ) -> Result<Value> {
-        let asked = match by {
-            Some((id, at)) => Some((
-                Some(id)
-                    .filter(|id| hgl_ai_kit::hub::is_id(id))
-                    .ok_or_else(|| invalid("--for takes a request's id"))?,
-                parse_stamp(at).ok_or_else(|| invalid("--asked takes YYYYMMDDTHHMMSSZ"))?,
-            )),
-            None => None,
-        };
+    pub(crate) fn retire(&self, key: &str, salvage: bool) -> Result<Value> {
         let p = Place::parse(self, key)?;
         if p.suffix.is_some() {
             return Err(invalid("remove takes a whole place"));
@@ -33,11 +16,6 @@ impl Trees {
         if real_dir(&p.retired())? {
             let _guard = self.lock_clone(&p.repo)?;
             let receipt = self.finish_place(&p)?;
-            if let Some((id, _)) = asked
-                && let Some(own) = p.removed_for(id)?
-            {
-                return Ok(own);
-            }
             // A plain request may finish an earlier salvage's cleanup, but
             // only the salvage command can return that saved work's path.
             if !salvage && !receipt["salvage"].is_null() {
@@ -45,34 +23,13 @@ impl Trees {
             }
             return Ok(receipt);
         }
-        if let Some((id, _)) = asked
-            && let Some(own) = p.removed_for(id)?
-        {
-            return Ok(own);
-        }
         let removed = p.removed()?;
         if !real_dir(&p.root)? {
-            // The way out is for a place that is there. Only a task's end marks one that
-            // never was, so that a late request does not make it.
-            if salvage && p.task.is_some() && !removed {
-                return Err(TreeError::Refused(
-                    "gone",
-                    format!("{key} is not on this host"),
-                ));
-            }
             if p.task.is_some() && !removed {
                 mkdir(p.root.parent().unwrap())?;
                 publish(&p.mark(), &json!({"key":key}))?;
             }
             return Err(TreeError::Refused("gone", format!("{key} is gone")));
-        }
-        if let Some((_, at)) = asked
-            && let Some(opened) = p.opened_since(at)?
-        {
-            return Err(TreeError::Refused(
-                "reopened",
-                format!("{key} was opened again at {opened}, after the request"),
-            ));
         }
         let trees = p.trees(self)?;
         for tree in &trees {
@@ -245,7 +202,7 @@ impl Trees {
         publish(
             &journal,
             &json!({"result":receipt,"old":old,"saved":files,"life":life.life,
-                "opened":life.opened,"request":asked.map(|(id, _)| id)}),
+                "opened":life.opened}),
         )?;
         std::fs::rename(&p.root, p.retired()).map_err(|e| TreeError::io(&p.root, e))?;
         self.finish_place(&p)

@@ -47,10 +47,7 @@ impl Command for Tree {
             "free" | "make" | "copy" => args.is_empty(),
             "remove" => matches!(
                 args,
-                [_] | [_, "--salvage"]
-                    | [_, "--salvage", "--for", _, "--asked", _]
-                    | [_, _, _]
-                    | [_, _, _, "--review"]
+                [_] | [_, "--salvage"] | [_, _, _] | [_, _, _, "--review"]
             ),
             "set-branch" => args.len() == 2,
             "reopen" => matches!(args, [_, "--reason", _]),
@@ -81,10 +78,7 @@ impl Command for Tree {
             ("free", _) => trees.free(request),
             ("set-branch", [key, branch]) => trees.change_branch(key, branch),
             ("reopen", [key, _, reason]) => trees.reopen(key, reason),
-            ("remove", [key] | [key, "--salvage"]) => trees.retire(key, args.len() == 2, None),
-            ("remove", [key, "--salvage", "--for", id, "--asked", at]) => {
-                trees.retire(key, true, Some((id, at)))
-            }
+            ("remove", [key] | [key, "--salvage"]) => trees.retire(key, args.len() == 2),
             ("remove", [seat, repo, issue, ..]) => {
                 trees.legacy_remove(seat, repo, issue, args.len() == 4)
             }
