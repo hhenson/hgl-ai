@@ -2389,6 +2389,73 @@ mod ready {
         running.stop().await.unwrap();
     }
 
+    /// [`Warming`], whose message and whose way read `doc.sample.slow`, where a test holds them.
+    struct Long(Warming);
+
+    #[async_trait::async_trait]
+    impl Unit for Long {
+        async fn checks(&self, ctx: &Ctx) -> Vec<hgl_ai_kit::Check> {
+            self.0.checks(ctx).await
+        }
+
+        async fn handle(&self, ctx: &Ctx, _: &Message) -> Handled {
+            drop(ctx.hub.doc_get("doc.sample.slow").await);
+            Handled::Done
+        }
+
+        async fn way(
+            &self,
+            ctx: &Ctx,
+            _: &Message,
+            _: &hgl_ai_kit::Override,
+        ) -> hgl_ai_kit::WayOutcome {
+            drop(ctx.hub.doc_get("doc.sample.slow").await);
+            hgl_ai_kit::WayOutcome::Done(hgl_ai_kit::Changed::default())
+        }
+    }
+
+    /// PC-22: a unit that gets well during a long message or request is said to be ready
+    /// then, and not once it is through: systemd would have ended it (hgl-ai#4669).
+    #[tokio::test]
+    async fn systemd_is_told_while_a_long_piece_of_work_runs() {
+        for request in [false, true] {
+            let mut player = Player::new(&contracts()).unwrap();
+            let slow = player.hub.gate("get:doc.sample.slow");
+            let (name, unit, file) = (name(), Warming::default(), host_file(""));
+            let manager = manager(&name.name);
+            let mut running = warming(&player, &file)
+                .notify_socket(name.name.as_ref())
+                .consume(&["evt.feed.say"])
+                .ways(&["loosen"])
+                .start(Long(unit.clone()))
+                .await
+                .unwrap();
+            if request {
+                let body = json!({ "way": "loosen", "item": { "id": "m9" }, "reason": "r" });
+                let request = override_request("l1", "20261218T010000Z", body);
+                player.hub.inject("req.sample.override", request);
+            } else {
+                say(&mut player, "long");
+            }
+            slow.reached().await;
+            let mut asked = unit.asked.subscribe();
+            player.clock.advance(chrono::Duration::seconds(5));
+            asked.changed().await.unwrap();
+            silent(&manager);
+            unit.well.store(true, Ordering::SeqCst);
+            player.clock.advance(chrono::Duration::seconds(5));
+            told(&manager).await;
+            let status = running.status();
+            assert!(status.handled.is_empty() && status.answered.is_empty());
+            slow.open();
+            running
+                .wait(|s| s.handled.len() + s.answered.len() == 1)
+                .await;
+            running.stop().await.unwrap();
+            silent(&manager);
+        }
+    }
+
     /// A notice that does not arrive stops nothing and is sent again.
     #[tokio::test]
     async fn a_notice_that_cannot_be_sent_is_tried_again() {
