@@ -7,7 +7,6 @@ mod keep;
 mod lock;
 mod model;
 mod place;
-mod redact;
 mod reopen;
 mod retire;
 mod task_tree;
@@ -28,7 +27,7 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use crate::redact::single_line;
+use hgl_ai_kit::redact::single_line;
 
 pub use git::Git;
 
