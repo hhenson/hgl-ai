@@ -79,8 +79,10 @@ pub const REPLY_PREFIX: &str = "_reply";
 pub const HISTORY: i64 = 5;
 /// A delivery not acknowledged in this time comes again (v2's `INBOX_ACK_WAIT`).
 pub const ACK_WAIT: Duration = Duration::from_secs(300);
-/// Only a seat inbox removes the pending cap on a durable note consumer.
-const INBOX_PENDING: i64 = -1;
+/// No cap on the deliveries that a durable has given and not had settled: one held, or put
+/// off for a while, keeps its slot, so under a cap enough of them stop what comes after. For
+/// a seat's inbox and a unit's requests; a durable of events or notes is serial.
+const UNCAPPED: i64 = -1;
 /// Largest message, the encoded JSON, that is sent (v2's `MAX_NOTE_BYTES`).
 pub const MAX_MESSAGE_BYTES: usize = 1 << 20;
 /// Largest document: a message and what a unit keeps beside it, as a held message's
@@ -444,12 +446,12 @@ impl Conn {
                 "{what}: incompatible note consumer"
             )));
         }
-        if current.max_ack_pending == INBOX_PENDING {
+        if current.max_ack_pending == UNCAPPED {
             return Ok(Some(PullConsumer::new(current, info, self.js.clone())));
         }
         // Preserve the original subjects and other settings. JetStream
         // updates by name. Refuse to bind if the generation changed.
-        current.max_ack_pending = INBOX_PENDING;
+        current.max_ack_pending = UNCAPPED;
         match stream.update_consumer(current).await {
             Ok(c) if c.cached_info().created == info.created => Ok(Some(c)),
             Ok(_) => Err(HubError::Invalid(format!(
@@ -465,7 +467,7 @@ impl Conn {
     /// ephemeral reader of a new name, waiting out the consumer limit.
     async fn open(&self, stream: &str, config: pull::Config) -> Result<PullConsumer> {
         if stream == NOTES
-            && config.max_ack_pending == INBOX_PENDING
+            && config.max_ack_pending == UNCAPPED
             && let Some(name) = config.durable_name.clone()
         {
             return Box::pin(self.open_inbox(&name, config)).await;
@@ -605,7 +607,7 @@ impl NatsHub {
         let mut config = self.durable(durable, filters);
         // Any finite cap could hide the answer behind that many held notes.
         // Reader still pulls just one message on demand, including on reopen.
-        config.max_ack_pending = INBOX_PENDING;
+        config.max_ack_pending = UNCAPPED;
         let reader = self.reader(NOTES, config).await?;
         let info = reader.consumer.cached_info();
         Ok(NoteInbox {
@@ -1812,6 +1814,9 @@ impl Hub for NatsHub {
             ack_policy: AckPolicy::Explicit,
             ack_wait: ACK_WAIT,
             max_deliver: -1,
+            // A way that answers not yet is put off: it must not hold up the requests after
+            // it, one of which may be what it waits for (hgl-ai#4669).
+            max_ack_pending: UNCAPPED,
             ..Default::default()
         };
         let shared = self.deliveries(self.reader(REQUESTS, config.clone()).await?);
@@ -2101,9 +2106,13 @@ impl Hub for NatsHub {
             ..Default::default()
         };
         // The hub gives the last of each key in the order of the bucket, so a reader made
-        // again goes on after the last that it gave, as with one document.
+        // again goes on after the last that it gave, as with one document. Before the first,
+        // that is where the hub put the new consumer: before the first value that it is to
+        // give, or at the end of the bucket. The last of each key asked for once more would
+        // pass over a revision written since (hgl-ai#4669).
         let mut reader = self.reader(&stream, config).await?;
         reader.watched = Some((prefix.to_owned(), info.created));
+        reader.last = Some(reader.consumer.cached_info().delivered.stream_sequence);
         reader.check_bucket().await?;
         Ok(revisions(reader, unit, &bucket))
     }
@@ -2280,7 +2289,7 @@ mod tests {
         let stream = hub.conn.stream(NOTES).await.unwrap();
         let seat = Seat::from_key("control.desk").unwrap();
         let mut config = hub.durable("seat", seat.note_filters().unwrap());
-        config.max_ack_pending = INBOX_PENDING;
+        config.max_ack_pending = UNCAPPED;
         let name = config.durable_name.as_deref().unwrap();
         let mut reversed = config.filter_subjects.clone();
         reversed.reverse();
@@ -2301,7 +2310,7 @@ mod tests {
             tokio::join!(hub.note_inbox("seat", &seat), hub.note_inbox("seat", &seat));
         drop((first.unwrap(), second.unwrap()));
         let unlimited = admin.consumer_info(name).await.unwrap();
-        assert_eq!(unlimited.config.max_ack_pending, INBOX_PENDING);
+        assert_eq!(unlimited.config.max_ack_pending, UNCAPPED);
         admin.delete_consumer(name).await.unwrap();
         let other = Seat::from_key("worker.impl.x.2")
             .unwrap()
@@ -2333,7 +2342,7 @@ mod tests {
             .unwrap();
         let seat = Seat::from_key("worker.impl.x.1").unwrap();
         let mut config = hub.durable("seat", seat.note_filters().unwrap());
-        config.max_ack_pending = INBOX_PENDING;
+        config.max_ack_pending = UNCAPPED;
         let mut reader = hub.reader(NOTES, config).await.unwrap();
         let name = consumer_name(hub.identity(), "seat");
         let stream = server.admin().get_stream(NOTES).await.unwrap();
@@ -2341,7 +2350,7 @@ mod tests {
         reader.reopen().await.unwrap();
         assert_eq!(
             reader.consumer.cached_info().config.max_ack_pending,
-            INBOX_PENDING
+            UNCAPPED
         );
         stream.delete_consumer(&name).await.unwrap();
         let other = Seat::from_key("worker.impl.x.2")

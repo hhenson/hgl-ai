@@ -1180,7 +1180,8 @@ pub trait Hub: Send + Sync {
     /// (`doc.state.task.`): the current value of each, then each write and deletion after
     /// it, one made later too. All in the order of the writes. One reader on the hub,
     /// however many documents there are. A document that was already gone at the start can
-    /// be given as deleted.
+    /// be given as deleted. Where the hub loses the reader, revisions that it still keeps
+    /// can come before a document's current one, in their order.
     async fn doc_watch_all(&self, _prefix: &str) -> Result<Revisions> {
         Err(HubError::Invalid("watching a prefix is unsupported".into()))
     }
