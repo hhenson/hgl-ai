@@ -720,6 +720,8 @@ mod tests {
         let now = [(MAIN.to_owned(), a.clone()), (MARK.to_owned(), n.clone())];
         let said = r.case(&now.into(), None);
         assert!(said.contains(&format!("{git} -d {MARK} {n}\n")), "{said}");
+        // It has the record's lock until then, and the next one waits for that.
+        drop(r);
         let r = Record::open(&place, 7).unwrap();
         assert!(r.case(&BTreeMap::new(), Some(5)).contains("process 5"));
     }
