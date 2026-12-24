@@ -16,6 +16,7 @@ mod progress;
 mod rehearsals;
 mod replay;
 mod requests;
+mod reserve;
 mod sdk;
 mod stated;
 mod stop;
