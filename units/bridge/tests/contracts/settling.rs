@@ -490,7 +490,8 @@ async fn a_look_that_fails_after_the_other_host_ended_the_turn_is_taken_again_at
 async fn a_worker_set_aside_keeps_the_notes_that_the_hub_dropped() {
     const NOTE: &str = "doc.bridge.note.kept";
     let mut w = W::new().await;
-    w.roles.answers(quiet());
+    // A writer's turn with no round end would owe one, which runs alone in between.
+    w.roles.answers(wrote(H1));
     let hub = Lossy::new(&w, PLAYED_HOST, vec![]);
     let running = w.start_on(hub.clone(), w.h.opts.clone()).await;
     w.bind("impl", 1).await;
