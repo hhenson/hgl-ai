@@ -579,6 +579,62 @@ async fn unit_version_follows_the_first_parent_of_a_landing() {
     );
 }
 
+/// A kit change that refreshes the units' locks builds no artifact, so no release may ask
+/// for one of that commit (hgl-ai#2689).
+#[tokio::test]
+async fn a_lock_refresh_of_the_kit_makes_no_version_of_a_unit() {
+    let place = tempfile::tempdir().unwrap();
+    let src = place.path().canonicalize().unwrap();
+    let cfg = json!({"host":"host-a","root":src.join("service"),"tree":"unused",
+        "checks":"unused","toolchain":"example"});
+    let lane = Lane::new(serde_json::from_value(cfg).unwrap())
+        .await
+        .unwrap();
+    git(&src, &["init", "-b", "main"]);
+    let list = "[[release]]\n[[release.platform]]\nname='linux-x86_64'\nunits=['demo','release']\n";
+    // Each lands as a merge of its branch, as the lander does it.
+    let mut n = 0;
+    let mut land = |files: &[&str]| {
+        n += 1;
+        git(&src, &["switch", "-q", "-C", "change"]);
+        for file in files {
+            let path = src.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let text = match file.ends_with("release.toml") {
+                true => list.to_owned(),
+                false => n.to_string(),
+            };
+            fs::write(path, text).unwrap();
+        }
+        git(&src, &["add", "units", "kit"]);
+        git(&src, &["commit", "-m", "change"]);
+        git(&src, &["switch", "-q", "main"]);
+        git(&src, &["merge", "-q", "--no-ff", "-m", "land", "change"]);
+        let head = git(&src, &["rev-parse", "HEAD"]);
+        let dir = src.to_str().unwrap();
+        let version = lane.version(dir, "units/demo").unwrap();
+        let packages = lane.package_versions(dir, &head).unwrap();
+        assert_eq!(packages["linux-x86_64"]["demo"], version);
+        (head, version)
+    };
+    git(&src, &["commit", "--allow-empty", "-m", "base"]);
+    let lock = "units/demo/Cargo.lock";
+    let kit = ["kit/Cargo.toml", "kit/Cargo.lock", lock];
+    let (first, version) = land(&["units/demo/a", lock, "kit/a", "units/release/release.toml"]);
+    assert_eq!(version, first);
+    assert_eq!(land(&kit).1, first);
+    assert_eq!(land(&kit).1, first);
+    // The unit's own change of its lock is a landing of the unit.
+    let (own, version) = land(&[lock]);
+    assert_eq!(version, own);
+    assert_eq!(land(&kit).1, own);
+    let (next, version) = land(&["units/demo/a"]);
+    assert_eq!(version, next);
+    // Where the kit's version is asked for, it is as ever.
+    let (last, _) = land(&kit);
+    assert_eq!(lane.version(src.to_str().unwrap(), "kit").unwrap(), last);
+}
+
 #[tokio::test]
 async fn restart_releases_only_the_tree_owned_by_the_interrupted_build() {
     let place = tempfile::tempdir().unwrap();
