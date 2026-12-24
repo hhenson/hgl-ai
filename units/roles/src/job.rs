@@ -7,6 +7,8 @@ use sha2::{Digest, Sha256};
 #[derive(Deserialize)]
 pub struct Binding {
     pub host: String,
+    /// 0 for a control seat's turn on a note that names no task: its binding has none.
+    #[serde(default)]
     pub number: u64,
     /// This and the next three are empty for the pin updater, whose binding has none.
     #[serde(default)]
@@ -138,7 +140,11 @@ impl Job {
         let control = matches!(j.role.as_str(), "architect" | "designer" | "controller");
         let pins = j.role == "pin-updater";
         if control {
-            j.take_topic(&v["topic"])?;
+            if v["topic"].is_null() && j.owners_words() {
+                j.take_inbox()?;
+            } else {
+                j.take_topic(&v["topic"])?;
+            }
         }
         let b = &j.binding;
         let worker = j.seat["role"].as_str().unwrap_or_default();
@@ -179,7 +185,7 @@ impl Job {
         };
         ensure!(
             turn_id(&j.turn_id)
-                && b.number > 0
+                && (b.number > 0) != j.inbox()
                 && matches(&b.host, r"^[a-z0-9][a-z0-9-]{0,31}$")
                 && runs,
             "invalid turn id or binding"
@@ -235,13 +241,15 @@ impl Job {
             );
         }
         if reviewer || control {
-            if j.escalated() {
+            if j.owners_words() {
+                crate::said::check(&j)?;
+            } else if j.escalated() {
                 crate::escalate::check(&j)?;
             } else {
                 j.review = Some(crate::review::Review::parse(&j)?);
             }
             ensure!(
-                j.resume().is_some() || j.thread.is_some(),
+                j.inbox() || j.resume().is_some() || j.thread.is_some(),
                 "new session needs the task thread"
             );
             return Ok(j);
@@ -351,17 +359,50 @@ impl Job {
         self.seat = json!({"kind":"topic","name":name,"repo":seat["repo"],"issue":seat["issue"]});
         Ok(())
     }
-    /// Whether a control seat runs the turn, in a topic of its own.
+    /// The owner's words that name no task come to the control seat itself. The turn has no
+    /// topic, no number of a binding and a session of its own.
+    fn take_inbox(&mut self) -> Result<()> {
+        let name = &self.seat["name"];
+        ensure!(
+            self.seat["kind"] == "control"
+                && name
+                    .as_str()
+                    .is_some_and(|s| matches(s, r"^[a-z0-9][a-z0-9_-]{0,31}$"))
+                && self.target["kind"] == "inbox"
+                && self.binding.session.is_none(),
+            "expected the control seat's own inbox"
+        );
+        self.seat = json!({"kind":"control","name":name});
+        Ok(())
+    }
+    /// Whether a control seat runs the turn, in a topic of its own or from its inbox.
     pub fn control(&self) -> bool {
-        self.seat["kind"] == "topic"
+        self.seat["kind"] == "topic" || self.inbox()
+    }
+    /// Whether a control seat runs the turn for a note that names no task.
+    pub fn inbox(&self) -> bool {
+        self.seat["kind"] == "control"
+    }
+    /// Whether a control seat's turn brings the owner's words (hgl-ai#3867). It has no
+    /// checkout. A worker gets them in its task's tree, as any other note.
+    pub fn owners_words(&self) -> bool {
+        matches!(self.role.as_str(), "architect" | "designer" | "controller")
+            && self.items().iter().any(|i| {
+                let kind = &i.note["env"]["kind"];
+                kind == "note.answer" || kind == "note.said"
+            })
     }
     /// Whether the controller runs the turn, for one `note.escalate`. It has no checkout.
     pub fn escalated(&self) -> bool {
-        self.role == "controller"
+        self.role == "controller" && !self.owners_words()
+    }
+    /// Whether the turn has a checkout of the task's tree.
+    pub fn checkout(&self) -> bool {
+        !self.escalated() && !self.owners_words()
     }
     /// Whether the run may write the task's tree.
     pub fn writes(&self) -> bool {
-        self.review.is_none() && !self.escalated()
+        self.review.is_none() && self.checkout()
     }
     /// Who answers for a verdict: a worker, or the control seat of a topic.
     pub fn reviewer(&self) -> Value {
@@ -390,6 +431,9 @@ impl Job {
         self.seat["issue"].as_u64().unwrap_or_default()
     }
     pub fn serves(&self) -> String {
+        if self.inbox() {
+            return self.seat["name"].as_str().unwrap_or_default().into();
+        }
         format!(
             "{}-{}#{}",
             self.seat["role"]
@@ -403,11 +447,28 @@ impl Job {
     pub fn session_name(&self) -> String {
         hgl_ai_kit::adaptor::binding::session_name(&self.binding.model, &self.serves())
     }
+    /// Null in a turn from the inbox, which is of no task.
     pub fn task(&self) -> Value {
+        if self.inbox() {
+            return Value::Null;
+        }
         json!({"repo":self.repo(),"issue":self.issue()})
     }
+    /// `v` without the fields that a turn from the inbox has nothing for.
+    pub fn stated(&self, mut v: Value) -> Value {
+        if self.inbox()
+            && let Some(fields) = v.as_object_mut()
+        {
+            for key in ["about", "task", "binding"] {
+                fields.remove(key);
+            }
+        }
+        v
+    }
+    /// The binding as the seat adaptor takes it. It wants a number, also where a turn from
+    /// the inbox has none.
     pub fn copy(&self) -> Value {
-        json!({"seat":self.seat,"number":self.binding.number})
+        json!({"seat":self.seat,"number":self.binding.number.max(1)})
     }
     pub fn items(&self) -> &[Item] {
         self.notes.as_deref().unwrap_or_default()

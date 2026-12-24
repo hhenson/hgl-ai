@@ -266,7 +266,8 @@ impl TurnHandler<'_> {
 
     fn publish_for_task(&self, d: Draft) -> Result<Value> {
         let j = self.job;
-        ensure!(!j.escalated(), crate::escalate::NOTHING_SENT);
+        ensure!(!j.escalated(), crate::escalate::NO_NOTE);
+        ensure!(!j.owners_words(), crate::said::NO_NOTE);
         check_target(&d, j.review.as_ref())?;
         let b = &j.binding;
         let head = self.trees.head()?;
@@ -278,7 +279,10 @@ impl TurnHandler<'_> {
         let mut build = Value::Null;
         if let Some(review) = &j.review {
             let scope = self.scope.context("no review checkout")?;
-            ensure!(out.messages.is_empty(), "already answered the request");
+            ensure!(
+                out.messages.iter().all(crate::ask::is_words),
+                "already answered the request"
+            );
             scope.check(self.trees, review)?;
             about = review.about.clone();
             if d.kind != "blocked" {

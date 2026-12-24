@@ -1,6 +1,7 @@
 //! The controller's turn for one `note.escalate` (hgl-ai#3642): what the coordinator could
 //! not decide. It takes no tree and has no round end. Its finding is the summary of the
 //! turn's record, and what it settles goes out through the relay while it runs.
+//! A control seat's turn for the owner's words ([`crate::said`]) runs the same way.
 use crate::{
     Env, Git, Trees,
     job::{Job, id},
@@ -18,10 +19,10 @@ use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::{fs::Permissions, io::Write, os::unix::fs::PermissionsExt as _};
 
-/// Why `note send` and `ask` are refused. State would show a `blocked` in place of the
-/// escalation's reason, and the answer to a question comes to no turn of this seat.
-pub const NOTHING_SENT: &str = "a controller's turn sends no note and no question. End with \
-     what you did, or what you could not do and who can: that is the summary of the turn";
+/// Why `note send` is refused. State would show a `blocked` in place of the escalation's
+/// reason.
+pub const NO_NOTE: &str = "a controller's turn sends no note. End with what you did, or what \
+     you could not do and who can: that is the summary of the turn";
 
 /// The longest `text` of note.escalate.v1, in characters.
 const MAX_TEXT: usize = 8192;
@@ -59,6 +60,7 @@ pub fn check(j: &Job) -> Result<()> {
     Ok(())
 }
 
+/// The turn of a control seat without a checkout.
 pub async fn turn(
     env: &Env,
     j: &Job,
@@ -67,7 +69,12 @@ pub async fn turn(
 ) -> Result<Value> {
     // Not the key of the task's tree: a worker can have its turn there meanwhile.
     let seat = j.seat["name"].as_str().unwrap_or_default();
-    let key = format!("{}={}={}={seat}", j.binding.host, j.repo(), j.issue());
+    let host = &j.binding.host;
+    let key = if j.inbox() {
+        format!("{host}={seat}")
+    } else {
+        format!("{host}={}={}={seat}", j.repo(), j.issue())
+    };
     let _claim = claim_lock(env, &key)?;
     let idle = RunLock::new(env, &key)?.settle().await?;
     let private = tempfile::Builder::new()
@@ -92,7 +99,7 @@ pub async fn turn(
     }
 
     // The handler of every turn has a checkout. This one's is the empty directory, and no
-    // operation that would use it as one is open to the controller.
+    // operation that would use it as one is open to this seat.
     let trees = Trees::new(cwd.clone(), Git::default());
     let handler = TurnHandler {
         job: j,
@@ -102,24 +109,35 @@ pub async fn turn(
         kept: &WorkRecord::default(),
         out: Default::default(),
     };
-    let prompt = prompt::escalate(j, &Limits::read(env), control.bridge.is_some());
+    let (limits, relay) = (Limits::read(env), control.bridge.is_some());
+    let prompt = if j.owners_words() {
+        prompt::said(j, &limits, relay)
+    } else {
+        prompt::escalate(j, &limits, relay)
+    };
     let mut run = Run::default();
     let launched = launch::launch(env, &handler, &cwd, prompt, idle, out, control, &mut run);
     if let Err(e) = launched.await {
         run.failed(e);
     }
+    // As a worker's, they go out whatever became of the run: the seat has their ids.
+    let mut messages = handler.out.into_inner().messages;
     if let Some(why) = &run.error {
         fail(j, &mut result, why, run.ending.take());
     } else if run.quota {
         result["outcome"] = json!("quota");
         result["why"] = json!("allowance spent");
+    } else if let Some(thread) = crate::said::unanswered(j, &messages) {
+        let why = format!("the owner's message in {thread} got no reply");
+        fail(j, &mut result, &why, None);
     }
     if let Some(proof) = run.proof.take() {
         result["run"] = proof;
     }
     if run.launched {
-        result["messages"] = json!([record::usage(j, &run)]);
+        messages.push(record::usage(j, &run));
     }
+    result["messages"] = json!(messages);
     let ran = run.launched.then_some(&run);
     result["record"] = draft.finish(j, &result, "", &cwd, ran);
     Ok(result)
@@ -257,6 +275,7 @@ mod tests {
             "hgl-ai coordinator again",
             "does not serve it in a turn yet",
             "what you could not do and who can",
+            "hgl-ai ask --title",
             "for ESCALATION, is `about.step`",
             r#""step":"route-review-no-family-120801""#,
         ] {

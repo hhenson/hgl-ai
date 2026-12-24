@@ -28,6 +28,7 @@ mod relay;
 mod replies;
 mod review;
 mod run_lock;
+mod said;
 #[cfg(test)]
 mod scripted;
 #[cfg(test)]

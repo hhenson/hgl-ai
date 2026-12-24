@@ -547,7 +547,8 @@ pub(crate) fn fail(j: &Job, result: &mut Value, why: &str, ending: Option<Value>
     let why = single_line(why, 512);
     result["outcome"] = "failed".into();
     let ending = ending.unwrap_or_else(|| json!({"kind":"crashed","why":why}));
-    result["failure"] = json!({"turn_id":j.turn_id,"task":j.task(),"why":why,"ending":ending});
+    let failure = json!({"turn_id":j.turn_id,"task":j.task(),"why":why,"ending":ending});
+    result["failure"] = j.stated(failure);
 }
 
 pub async fn turn(
@@ -574,7 +575,7 @@ async fn execute(
     out: &mut dyn Write,
     control: &mut Control<'_>,
 ) -> Result<Value> {
-    if j.escalated() {
+    if !j.checkout() {
         return crate::escalate::turn(env, j, out, control).await;
     }
     let key = format!("{}={}={}", j.binding.host, j.repo(), j.issue());
@@ -1280,7 +1281,7 @@ async fn review_turn(
         result["why"] = json!("allowance spent");
     } else if let Err(e) = scope.check(&ck.trees, review) {
         fail(j, &mut result, &e.to_string(), None);
-    } else if messages.is_empty() {
+    } else if messages.iter().all(ask::is_words) {
         let why = match review.kind {
             Kind::Review => "missing review receipt",
             Kind::Signoff => "missing sign-off",
@@ -1289,7 +1290,8 @@ async fn review_turn(
         fail(j, &mut result, why, None);
     }
     if result["outcome"] != "clean" {
-        messages.clear();
+        // What a control seat said to the owner is no answer to the request, and stands.
+        messages.retain(ask::is_words);
     }
     if let Some(proof) = run.proof.take() {
         result["run"] = proof;

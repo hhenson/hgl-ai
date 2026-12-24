@@ -21,9 +21,11 @@ impl Draft {
             .collect::<Vec<_>>();
         Self {
             started: Instant::now(),
-            record: json!({"id":j.turn_id,"started_at":utc_now_stamp(),"notes":notes,
+            record: j.stated(
+                json!({"id":j.turn_id,"started_at":utc_now_stamp(),"notes":notes,
             "host":b.host,"seat":j.seat,"role":j.role,"binding":b.number,
             "task":j.task(),"target":j.target,"can_write":false,"family":null}),
+            ),
         }
     }
     pub fn round_end(&mut self, end: &Value, committed: bool) {
@@ -56,7 +58,7 @@ impl Draft {
         r["phase"] = json!("ended");
         r["outcome"] = result["outcome"].clone();
         if let Some(run) = run {
-            if !j.escalated() {
+            if j.checkout() {
                 r["start_head"] = json!(start);
             }
             r["can_write"] = json!(j.writes());
@@ -152,10 +154,11 @@ pub fn usage(j: &Job, run: &Run) -> Value {
         "agy" => "gemini",
         other => other,
     };
-    json!({"kind":"evt.roles.run","about":j.task(),"body":{
+    let body = j.stated(json!({
         "kind":"provider_turn","runtime":b.runtime,"account":&fingerprint[..12],"host":b.host,
         "seat":j.seat,"task":j.task(),"binding":b.number,"provider":provider,"family":b.family,
-        "model":b.model,"at":utc_now_stamp(),"input_tokens":run.usage["input_tokens"],"output_tokens":run.usage["output_tokens"]}})
+        "model":b.model,"at":utc_now_stamp(),"input_tokens":run.usage["input_tokens"],"output_tokens":run.usage["output_tokens"]}));
+    j.stated(json!({"kind":"evt.roles.run","about":j.task(),"body":body}))
 }
 
 // The bridge merges the returned parts. Omitting model preserves the previous
