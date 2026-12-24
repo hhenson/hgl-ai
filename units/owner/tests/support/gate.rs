@@ -132,14 +132,21 @@ impl Gate {
     }
 
     /// The forge answers each write with `reply` from here on.
-    fn forge(&self, reply: fn(&Message) -> Reply) {
+    fn forge(&self, reply: impl Fn(&Message) -> Reply + Send + 'static) {
+        self.forge_or_not(move |m: &Message| Some(reply(m)));
+    }
+
+    /// [`Gate::forge`], which gives no reply where there is none.
+    fn forge_or_not(&self, reply: impl Fn(&Message) -> Option<Reply> + Send + 'static) {
         let hub = self.fleet.bus.connect("forge");
         tokio::spawn(async move {
             let mut asked = hub.requests("forge").await.unwrap();
             while let Some(Ok(d)) = asked.next().await {
                 let m = d.message.clone().unwrap();
-                let body = reply(&m).body(&m.env.id);
-                hub.answer(&m, body).await.unwrap();
+                let replied = reply(&m);
+                if let Some(reply) = replied {
+                    hub.answer(&m, reply.body(&m.env.id)).await.unwrap();
+                }
                 d.ack().await.unwrap();
             }
         });
@@ -716,12 +723,18 @@ async fn a_stop_leaves_no_act_half_done() {
             gate.fleet.table(json!({})).await;
         }
 
+        // Seen from before the start: the document goes with the end.
+        let mut left = gate.fleet.owner().doc_watch(&doing).await.unwrap();
         gate.up = gate.fleet.start().await;
         if !answered {
             gate.forge(filed);
         }
         gate.becomes("p-1", "done").await;
+        while !left.next().await.unwrap().unwrap().is_deleted() {}
         let writes = gate.fleet.sent(WRITE);
+        if step == "an end that is not cleared up" {
+            assert_eq!(writes.len(), 1, "an act that has its end goes out no more");
+        }
         let (_, env, body) = &writes[0];
         for (_, other, same) in &writes {
             assert_eq!((&other["id"], same), (&env["id"], body), "{step}");
@@ -731,6 +744,93 @@ async fn a_stop_leaves_no_act_half_done() {
         assert!(gate.fleet.pending().await.is_empty(), "{step}");
         gate.up.stop().await.unwrap();
     }
+}
+
+/// A refusal that says only that the outcome is not known is no end: the same write goes out
+/// again, so the forge makes it once.
+#[tokio::test]
+async fn a_write_whose_outcome_is_not_known_goes_out_again() {
+    let unknown = [
+        "not confirmed in time: the forge gave no answer to the write. Ask again under the same \
+         key: it is not made twice",
+        "the hub could not be read or written",
+        "the time of the request is over, and nothing was written",
+    ];
+    let mut gate = Gate::new().await;
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    gate.forge(move |m| {
+        let n = asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        unknown
+            .get(n)
+            .map_or_else(|| filed(m), |why| Reply::refused(*why))
+    });
+    let note = gate.note.clone();
+    gate.proposes(of(task("p-1"), &note)).await;
+    for (n, why) in unknown.iter().enumerate() {
+        let replied = |h: &MemoryHub| {
+            let all = h.replies().into_iter();
+            all.filter(|(_, m)| m.env.kind == "reply.forge.write")
+                .count()
+                > n
+        };
+        gate.fleet.bus.until(replied).await;
+        // The unit has read that reply before it answers this.
+        let (level, detail) = gate.fleet.check(&format!("h-{n}"), "proposals").await;
+        assert!(level == Level::Warn && detail.contains(*why), "{detail}");
+        assert_eq!(gate.proposal("p-1").await["state"], "doing", "{why}");
+        gate.fleet.clock.advance(Duration::seconds(60));
+    }
+    gate.becomes("p-1", "done").await;
+    let writes = gate.fleet.sent(WRITE);
+    assert_eq!(writes.len(), 4);
+    for (_, env, body) in &writes {
+        assert_eq!((&env["id"], body), (&writes[0].1["id"], &writes[0].2));
+    }
+    let t = gate.fleet.thread(&gate.thread).await;
+    assert_eq!(t["changes"].as_array().unwrap().len(), 1);
+}
+
+/// A write that waits for the forge holds up no other, also one that comes after it.
+#[tokio::test]
+async fn the_acts_go_out_side_by_side() {
+    let mut gate = Gate::new().await;
+    gate.forge_or_not(|m| (m.body["title"] != "Slow").then(|| filed(m)));
+    let note = gate.note.clone();
+    let mut slow = task("p-1");
+    slow["request"]["body"]["title"] = json!("Slow");
+    gate.proposes(of(slow, &note)).await;
+    gate.writes(1).await;
+    gate.proposes(of(task("p-2"), &note)).await;
+    gate.becomes("p-2", "done").await;
+    assert_eq!(gate.proposal("p-1").await["state"], "doing");
+}
+
+/// A proposal that is refused leaves the owner the card that it was to replace, and one that
+/// replaces another needs no room beside it.
+#[tokio::test]
+async fn a_refused_proposal_replaces_nothing() {
+    let tuning = Tuning {
+        proposals_kept: 1,
+        ..Tuning::default()
+    };
+    let mut gate = Gate::with(Live::fixed(tuning)).await;
+    gate.proposes(task("p-1")).await;
+    let instead = |mut body: Value| {
+        body["replaces"] = json!("p-1");
+        body
+    };
+    gate.proposes(instead(pass("p-2", "seat-arc", "none")))
+        .await;
+    let full = gate.fleet.show(&["show", &gate.thread]).await.unwrap();
+    let refused = named(&full.value, "p-2").unwrap();
+    assert!(why(refused).contains("no message"), "{refused}");
+    assert_eq!(gate.proposal("p-1").await["state"], "waiting");
+
+    gate.proposes(instead(task("p-3"))).await;
+    assert_eq!(gate.proposal("p-3").await["state"], "waiting");
+    let full = gate.fleet.show(&["show", &gate.thread]).await.unwrap();
+    let older = named(&full.value, "p-1").unwrap();
+    assert_eq!(older["state"], "replaced");
 }
 
 /// The record drops the oldest that have ended and shortens long texts, and `show` has all.

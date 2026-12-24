@@ -3,7 +3,7 @@ use super::*;
 /// State whose result the run waits for. It runs nothing itself, so it has no
 /// position. The wait goes on without the statement.
 async fn wait_on(h: &dyn Hub, id: &str, other: &str) {
-    let why = format!("waits for test run {other} of the same build");
+    let why = format!("{}{other} of the same build", line::WAITS_FOR_RUN);
     if let Err(e) = line::state(h, id, None, &why).await {
         tracing::warn!(%id, %e, "could not state what the run waits for");
     }

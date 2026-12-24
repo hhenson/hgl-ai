@@ -82,12 +82,15 @@ does it as the act's row in `powers` of the rules says. Design: page 9, "What it
   refused in both columns. The note has that message whole, and the deputy's sentence apart.
 - **A tap** (`accept`, `decline` of `req.owner.answer.v2`): `accept` from the page with a passkey
   session, or relayed by the operator. The row is read again: one that says never by then refuses.
-- **The ends:** `done`, `declined`, `refused` with its reason, `replaced`, `closed` with its thread. A
-  note that is dropped makes its `pass` refused.
+- **The ends:** `done`, `declined`, `refused` with its reason, `replaced` (not by one that is
+  refused), `closed` with its thread. A note that is dropped makes its `pass` refused.
 - **A stop:** the act is written down as it goes out before the record says `doing`, under an id made
   from the thread's and the proposal's. It goes out again as it was written down, and nothing is
-  compared. A request is sent by a task of its own, so the owner's next words do not wait for it. The
-  health check `proposals` warns where one has no end after `act_wait_seconds`.
+  compared. One that has its end goes out no more.
+- **The requests** are sent by a task of its own, side by side, so neither the owner's next words nor
+  another act waits for one. A refusal that says only that the outcome is not known (`undecided`) is
+  no end: the act stays `doing`, and the same request goes out again after `act_wait_seconds`, under
+  the same key, so the write is made once. The health check `proposals` warns of it.
 - **The key and `first_attempt`** of a write are the unit's, not the model's. A task's text begins
   with who wrote it and its thread, as a link where `[owner] console_url` is set.
 - **The card of a priority** has `now`, whether the issue has it. It has no title: `doc.state.task`

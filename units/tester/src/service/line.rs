@@ -4,6 +4,9 @@
 //! line: it needs no place.
 use super::*;
 
+/// How the reason starts where the run waits for another one, whose id follows.
+pub(super) const WAITS_FOR_RUN: &str = "waits for test run ";
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum At {
     /// Another run of the same task goes first.
@@ -50,7 +53,7 @@ impl Line {
             At::Task => {
                 let mut others = self.0.iter().filter(|e| e.task == own.task);
                 let why = match others.find(|e| e.at != At::Task) {
-                    Some(first) => format!("waits for test run {} of the same task", first.id),
+                    Some(first) => format!("{WAITS_FOR_RUN}{} of the same task", first.id),
                     None => "waits for another test run of the same task".into(),
                 };
                 Some((ahead(At::Place) + ahead(At::Task) + 1, why))

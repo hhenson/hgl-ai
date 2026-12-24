@@ -144,6 +144,7 @@ fn options(dir: &Path, roles: PathBuf) -> Options {
         logins: logins(),
         file: None,
         played: Some(reads(dir.into())),
+        played_tree: None,
     }
 }
 
@@ -194,6 +195,45 @@ fn seeded() -> Vec<(&'static str, Value)> {
     ]
 }
 
+fn worker(role: &str, issue: u64) -> Value {
+    json!({"kind":"worker","role":role,"repo":"demo","issue":issue})
+}
+
+/// The body of an event's example, by its file.
+fn example(file: &str) -> Value {
+    let text = std::fs::read(contracts().join("bridge").join(file)).unwrap();
+    serde_json::from_slice::<Value>(&text).unwrap()["body"].clone()
+}
+
+/// What the ok overrides act on: notes to a worker of another host, and the end
+/// of a turn that wrote. The example of `drop` names a note's document at
+/// revision 2 and that of `move` one at 3, so these are the bucket's first.
+async fn seed_ways(hub: &dyn kit::Hub, sender: &dyn kit::Hub) -> kit::hub::Result<()> {
+    // A seat that no example binds.
+    let seat = worker("test", 12);
+    let mut end = example("evt.bridge.turn.v2.examples/ok/ended.json");
+    end["seat"] = seat.clone();
+    hub.doc_create(
+        "doc.bridge.seat.worker.test.demo.12",
+        json!({"seat":seat,"repo":"demo","issue":12,
+            "bindings":[{"number":1,"host":"host-a","account":"claude-a",
+                "model":"claude-opus-5-5","level":"task-only","proven":true,"step":"seeded"}],
+            "turns":[{"id":"evt-0012-7c1e","body":end,"model_ran":true,"published":true}]}),
+    )
+    .await?;
+    let to = worker("impl", 18);
+    let seat = serde_json::from_value(to.clone()).unwrap();
+    for id in ["note-0012-7c1e", "note-0011-7c1e", "note-0013-7c1e"] {
+        let draft = Draft::new("note.said", json!({"text":"work"})).id(id);
+        sender.send_note_to(&seat, draft).await?;
+        if id != "note-0013-7c1e" {
+            let name = format!("doc.bridge.note.{id}");
+            hub.doc_create(&name, json!({"note":id,"seat":to})).await?;
+        }
+    }
+    Ok(())
+}
+
 /// The accounts and the mix that the ok binds name.
 fn example_rules() -> Value {
     let mut rules = rules(json!([]));
@@ -204,6 +244,11 @@ fn example_rules() -> Value {
     ] {
         rules["accounts"][name] = json!({"host":host,"user":own(),"runtime":runtime});
     }
+    let seats = rules["seat"].as_array_mut().unwrap();
+    seats.push(
+        json!({"name":"controller","role":"controller","model":"claude-opus-5-5",
+        "account":"claude-a"}),
+    );
     rules["models"] = json!({"model-a":{"family":"gpt"},"claude-opus-5-5":{"family":"claude"},
         "kimi-code/k3.1-pro":{"family":"kimi"}});
     rules["mix"] = json!([{"role":"impl","class":"standard","models":[
@@ -216,13 +261,16 @@ fn example_rules() -> Value {
 async fn service() {
     let dir = tempfile::tempdir().unwrap();
     let opts = options(dir.path(), "roles".into());
+    let sender = std::sync::OnceLock::new();
     let report = contract::service_with(
         &[contracts()],
         Path::new("unit.toml"),
         |p| {
             p.fixtures = Fixtures::new().doc("doc.rules.v2", "rules", example_rules());
+            sender.set(p.connect(&p.identity("builder"))).ok().unwrap();
         },
-        |hub| async move {
+        |hub| async {
+            seed_ways(&*hub, &**sender.get().unwrap()).await?;
             for (name, value) in seeded() {
                 hub.doc_create(name, value).await?;
             }
@@ -231,26 +279,23 @@ async fn service() {
         },
     )
     .await;
-    // #2540: kit only sees static Service::consume filters. Exercise the
-    // dynamic inbox and fetch by ID with the same manifest read limits.
-    if report.findings.is_empty() {
-        report.assert_clean();
-        return;
+    // The examples of a tree are of another host, and roles has no Ready by an
+    // override yet (hgl-ai#4378).
+    let refused = [
+        ("ready", "roles runs no such turn yet (hgl-ai#4378)"),
+        ("tree-remove", "the tree is on host-a"),
+        ("tree-set-branch", "the tree is on host-a"),
+    ];
+    assert_eq!(
+        report.findings.len(),
+        refused.len(),
+        "{:#?}",
+        report.findings
+    );
+    for (found, (way, why)) in report.findings.iter().zip(refused) {
+        let of = format!("override.bridge.v1.examples/ok/{way}.json");
+        assert!(found.contains(&of) && found.contains(why), "{found}");
     }
-    let expected: Vec<_> = [
-        "note.build.v1",
-        "note.test.v1",
-        "note.answer.v1",
-        "note.report.v1",
-        "note.closed.v1",
-        "note.landed.v1",
-        "evt.roles.question.v1",
-        "evt.roles.asked.v1",
-    ]
-    .into_iter()
-    .map(|id| format!("bridge consumes {id} but reads no subject of it"))
-    .collect();
-    assert_eq!(report.findings, expected);
     assert!(report.played.iter().any(|f| f.ends_with("end-wait.json")));
 }
 

@@ -11,11 +11,15 @@
 //! A note and a decision go out at once. A request can wait long for its reply, so a task of
 //! its own sends it ([`Work::run`]), and the owner's next words do not wait for it.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
 
 use chrono::SecondsFormat;
+use futures::{StreamExt, stream::FuturesUnordered};
 use hgl_ai_kit::{
-    About, Answer, Check, Draft, Hub, HubError, Message, Reply, Seat, State,
+    About, Answer, Check, Draft, Hub, HubError, Message, Reply, Seat, State, Time,
     clock::utc_stamp,
     hub::{is_repo, nats::MAX_MESSAGE_BYTES},
 };
@@ -179,7 +183,8 @@ impl Step<'_> {
 }
 
 /// Do `step` on the record: the proposal as it is then. One that is not there yet is recorded
-/// with it, and ends the one that it replaces.
+/// with it, and ends the one that it replaces, unless it is refused itself: the owner keeps the
+/// older card then.
 async fn step(
     hub: &dyn Hub,
     thread: &str,
@@ -191,6 +196,7 @@ async fn step(
     loop {
         let (mut t, revision) = thread_doc(hub, thread).await?.ok_or_else(gone)?;
         let at = t.proposals.iter().position(|p| p.id == id);
+        let mut replaces = None;
         let mut p = match at {
             Some(at) => t.proposals[at].clone(),
             None => {
@@ -201,12 +207,7 @@ async fn step(
                 if let Some(last) = s.last {
                     return Ok(last);
                 }
-                let older = t.proposals.iter_mut();
-                let mut older = older.filter(|o| s.replaces.as_ref() == Some(&o.id));
-                if let Some(older) = older.find(|o| o.state == ProposalState::Waiting) {
-                    older.state = ProposalState::Replaced;
-                    older.ended_at = Some(s.proposal.at.clone());
-                }
+                replaces = s.replaces;
                 let mut p = s.proposal;
                 // The thread was closed between its coming and its record.
                 if t.state == ThreadState::Closed && p.state == ProposalState::Waiting {
@@ -218,6 +219,15 @@ async fn step(
         };
         if !step.take(&mut t, &mut p) && at.is_some() {
             return Ok(p);
+        }
+        if p.state != ProposalState::Refused
+            && let Some(older) = t
+                .proposals
+                .iter_mut()
+                .find(|o| replaces.as_ref() == Some(&o.id) && o.state == ProposalState::Waiting)
+        {
+            older.state = ProposalState::Replaced;
+            older.ended_at = Some(p.at.clone());
         }
         match at {
             Some(at) => t.proposals[at] = p.clone(),
@@ -393,7 +403,11 @@ async fn weigh(
         tap: None,
         last: None,
     };
-    let open = t.proposals.iter().filter(|p| !p.state.ended()).count();
+    // The one that it replaces makes room for it.
+    let gives_way =
+        |p: &Proposal| p.state == ProposalState::Waiting && s.replaces.as_ref() == Some(&p.id);
+    let open = t.proposals.iter();
+    let open = open.filter(|p| !p.state.ended() && !gives_way(p)).count();
     let verdict: Result<&str> = if t.state == ThreadState::Closed {
         s.proposal.state = ProposalState::Closed;
         s.proposal.ended_at = Some(at);
@@ -956,12 +970,15 @@ pub(crate) async fn note_ended(
 
 // ---- The requests ----
 
+/// Stands for the list of what is on its way, where that cannot be read.
+const LIST: &str = "the list";
+
 /// The task that sends what is let through and waits for the replies.
 #[derive(Default)]
 pub struct Work {
     new: Notify,
-    /// Why something is still on its way.
-    late: Mutex<Option<String>>,
+    /// The acts that were sent and have no end yet, by their documents, and why.
+    late: Mutex<BTreeMap<String, String>>,
 }
 
 impl Work {
@@ -970,64 +987,117 @@ impl Work {
         self.new.notify_one();
     }
 
-    fn late(&self, why: Option<String>) {
-        *self.late.lock().unwrap_or_else(PoisonError::into_inner) = why;
+    fn late(&self) -> MutexGuard<'_, BTreeMap<String, String>> {
+        self.late.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn check(&self) -> Check {
-        let late = self.late.lock().unwrap_or_else(PoisonError::into_inner);
-        match &*late {
+        let late = self.late();
+        match late.first_key_value() {
             None => Check::ok("proposals", "every act that was let through has its end"),
-            Some(why) => Check::warn(
+            Some((name, why)) => Check::warn(
                 "proposals",
-                format!("not every act has its end: {why}"),
+                format!(
+                    "{} without an end, first {}: {why}",
+                    late.len(),
+                    name.strip_prefix(DOING).unwrap_or(name)
+                ),
                 "see the health of the unit that is asked; the same request goes out again",
             ),
         }
     }
 
-    /// Send for good, first what a stop left on its way.
+    /// Send for good, first what a stop left on its way. The acts go out side by side, so one
+    /// that waits holds up no other, also none that comes later. One without an end goes out
+    /// again after `act_wait_seconds`.
     pub async fn run(&self, hub: &dyn Hub, live: &Live, index: &Arc<Index>) {
-        let hub = &Noted { hub, index };
+        let hub: &dyn Hub = &Noted { hub, index };
+        let clock = hub.clock();
+        let mut going = FuturesUnordered::new();
+        let mut busy = BTreeSet::new();
+        // Until when each is left alone.
+        let mut held = BTreeMap::<String, Time>::new();
+        // To read the list now; and once one of those that are busy is back, as its document can
+        // be newer than what it read.
+        let (mut list, mut missed) = (true, false);
         loop {
-            let late = self
-                .send(hub, live)
-                .await
-                .unwrap_or_else(|e| Some(e.to_string()));
-            let again = late.is_some();
-            if let Some(why) = &late {
-                tracing::warn!(%why, "an act has no end yet");
+            if std::mem::take(&mut list) {
+                match hub.doc_keys(DOING).await {
+                    Ok(names) => {
+                        self.late().retain(|name, _| names.contains(name));
+                        for name in names {
+                            if busy.contains(&name) {
+                                missed = true;
+                            } else if !held.contains_key(&name) {
+                                busy.insert(name.clone());
+                                going.push(one(hub, name, live));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.late().insert(LIST.into(), e.to_string());
+                        held.insert(LIST.into(), clock.now() + live.refresh().act_wait());
+                    }
+                }
             }
-            self.late(late);
-            if !again {
-                self.new.notified().await;
-                continue;
-            }
-            let clock = hub.clock();
-            tokio::select! {
-                () = self.new.notified() => {}
-                () = clock.until(clock.now() + live.refresh().act_wait()) => {}
-            }
-        }
-    }
-
-    /// Send each act that is on its way; the last one that has no end yet, and why. One holds
-    /// up no other.
-    async fn send(&self, hub: &dyn Hub, live: &Live) -> Result<Option<String>> {
-        let mut late = None;
-        for name in hub.doc_keys(DOING).await? {
-            let key = name.strip_prefix(DOING).unwrap_or_default();
-            let Some((thread, id)) = key.split_once('.') else {
-                continue;
+            let due = held.values().min().copied();
+            let timer = async {
+                match due {
+                    Some(at) => clock.until(at).await,
+                    None => std::future::pending().await,
+                }
             };
-            match send(hub, thread, id, live).await {
-                Ok(None) => {}
-                Ok(Some(why)) => late = Some(format!("{id} in {thread}: {why}")),
-                Err(e) => late = Some(format!("{id} in {thread}: {e}")),
+            tokio::select! {
+                () = self.new.notified() => list = true,
+                Some((name, how)) = going.next() => {
+                    busy.remove(&name);
+                    let why = match how {
+                        Ok(why) => why,
+                        Err(e) => Some(e.to_string()),
+                    };
+                    if let Some(why) = why {
+                        tracing::warn!(act = name, %why, "an act has no end yet");
+                        held.insert(name.clone(), clock.now() + live.refresh().act_wait());
+                        self.late().insert(name, why);
+                    } else {
+                        self.late().remove(&name);
+                    }
+                    list = std::mem::take(&mut missed);
+                }
+                () = timer => {
+                    let now = clock.now();
+                    held.retain(|_, until| *until > now);
+                    list = true;
+                }
             }
         }
-        Ok(late)
     }
+}
+
+/// [`send`] of the document `name`, with that name.
+async fn one(hub: &dyn Hub, name: String, live: &Live) -> (String, Result<Option<String>>) {
+    let key = name.strip_prefix(DOING).unwrap_or_default();
+    let how = match key.split_once('.') {
+        Some((thread, id)) => send(hub, thread, id, live).await,
+        None => Ok(None),
+    };
+    (name, how)
+}
+
+/// Whether a refusal says only that the outcome is not known, or that nothing was tried. The
+/// same request goes out again then: under its key the forge adaptor makes the write once. Its
+/// reply has no field for this, so these are its words (`units/forge/src/adaptor/write.rs`) and
+/// the kit's for a request that it did not hand on.
+fn undecided(why: &str) -> bool {
+    [
+        "late: ",
+        "not confirmed in time",
+        "the time of the request is over",
+        "the hub could not be read or written",
+    ]
+    .iter()
+    .any(|words| why.starts_with(words))
+        || why.contains("Ask again under the same key")
 }
 
 /// Send what is on its way, as it was written down; why it has no end yet.
@@ -1038,10 +1108,23 @@ async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Opti
     let tuning = live.refresh();
     let limits = &tuning.limits();
     let now = thread_doc(hub, thread).await?;
-    let now = now.and_then(|(t, _)| t.proposal(id).map(|p| p.state));
-    // The record does not say so yet: what let it through comes again, and goes on with it.
-    if matches!(now, None | Some(ProposalState::Waiting)) {
-        return Ok(None);
+    let now = match now.and_then(|(t, _)| t.proposal(id).map(|p| p.state)) {
+        Some(state) => Some(state),
+        // The record can have dropped it.
+        None => read::<Proposed>(hub, &proposed_name(thread, id))
+            .await?
+            .and_then(|s| s.last)
+            .map(|last| last.state),
+    };
+    match now {
+        Some(ProposalState::Doing) => {}
+        // The record does not say so yet: what let it through comes again, and goes on with it.
+        None | Some(ProposalState::Waiting) => return Ok(None),
+        // The unit was stopped before the document went. Nothing goes out any more.
+        Some(_) => {
+            forget(hub, &doing_name(thread, id)).await?;
+            return Ok(None);
+        }
     }
     let Out::Write { body } = &doing.out else {
         tell(hub, thread, id, &doing, limits).await?;
@@ -1060,8 +1143,7 @@ async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Opti
         State::Accepted => return Ok(Some("accepted, and not done yet".into())),
         State::Refused => {
             let why = reply.reason.unwrap_or_default();
-            // The kit's word for a request that was not looked at. It is asked anew.
-            if why.starts_with("late: ") {
+            if undecided(&why) {
                 return Ok(Some(why));
             }
             Err(why)
