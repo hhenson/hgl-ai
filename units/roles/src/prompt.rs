@@ -1,6 +1,7 @@
 //! The task portions of v2 prompt::build.
 use crate::{
     job::Job,
+    limits::Limits,
     redact::{escape, redact, single_line},
     review::{Delta, Review, Scope},
     target::Ask,
@@ -247,8 +248,8 @@ fn comments(j: &Job, s: &mut String) {
     }
 }
 
-/// `relay`: whether the run reaches the hub through its bridge.
-pub fn signoff(j: &Job, r: &Review, scope: &Scope, relay: bool) -> String {
+/// `relay`: the settings, where the run reaches the hub through its bridge.
+pub fn signoff(j: &Job, r: &Review, scope: &Scope, relay: Option<&Limits>) -> String {
     let b = &j.binding;
     let mut s = format!(
         "You are seat `{}` (architect) on host `{}`, running {} with {} model `{}`.\nYour sign-off is asked for {}#{} for task {}#{} at head {} on main {}. The task checkout is read-only. Do not edit, build, test, push or write to the forge.\n",
@@ -271,8 +272,8 @@ pub fn signoff(j: &Job, r: &Review, scope: &Scope, relay: bool) -> String {
         s,
         "Send exactly one answer. To sign off, send this JSON with `hgl-ai note send --kind signoff --body-file -` on stdin, with what you checked as evidence and any limitations. To withhold it, send `hgl-ai note send --kind blocked --body-file -` with each objection, its file and line. The bridge publishes the answer.\n{receipt}"
     );
-    if relay {
-        s.push_str(&crate::relay::commands(&j.role));
+    if let Some(limits) = relay {
+        s.push_str(&crate::relay::commands(&j.role, limits));
     }
     context(j, &mut s);
     s
