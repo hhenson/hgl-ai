@@ -5,6 +5,7 @@ use hgl_ai_deploy::{
     Deploy, Host, Options, Plan, Record, Schemas,
     local::{Helper, Image, Inspection, Report},
     proto::HostKeys,
+    rights::{Given, Installer},
     round::Store,
 };
 use hgl_ai_kit::{
@@ -63,6 +64,8 @@ mod restarts;
 mod restores;
 #[path = "roll/retries.rs"]
 mod retries;
+#[path = "roll/rights.rs"]
+mod rights;
 #[path = "roll/units.rs"]
 mod units;
 #[path = "roll/versions.rs"]
@@ -130,6 +133,7 @@ impl Fleet {
             hub: String::new(),
             credential: PathBuf::new(),
             signer: None,
+            installer: None,
             agent: None,
             file: Some(file),
         };
@@ -157,6 +161,7 @@ impl Fleet {
             credential: PathBuf::new(),
             agent: None,
             signer: None,
+            installer: None,
             file: self.opts.file.clone(),
         }
     }
@@ -331,19 +336,37 @@ impl Fleet {
             .unwrap()
             .value
     }
+    /// Those that are staged for its landing.
+    fn add_files(&self, doc: &mut Value) {
+        let (unit, head) = (doc["unit"].as_str().unwrap(), doc["head"].as_str().unwrap());
+        let staged = self.dir.path().join(head).join(unit);
+        let mut files = json!({});
+        for name in ["unit.toml", "release.toml"] {
+            if let Ok(text) = std::fs::read_to_string(staged.join(name)) {
+                files[format!("units/{unit}/{name}")] = json!(text);
+            }
+        }
+        doc["files"] = files;
+    }
     async fn result(&self, mut doc: Value) {
         let (unit, event, kind, schema) = if doc["kind"] == "release" {
             ("tester", "verdict", "run", "doc.tester.run.v1")
         } else {
             ("builder", "built", "build", "doc.builder.build.v2")
         };
+        // The program goes by the files of the record. The played installer needs none.
+        if self.memory.is_none() && doc["purpose"] == "artifact" && unit == "builder" {
+            self.add_files(&mut doc);
+        }
         self.check(schema, &doc);
         let id = doc["id"].as_str().unwrap();
         self.hub(unit)
             .doc_create(&format!("doc.{unit}.{kind}.{id}"), doc.clone())
             .await
             .unwrap();
-        doc.as_object_mut().unwrap().remove("asked");
+        for key in ["asked", "files"] {
+            doc.as_object_mut().unwrap().remove(key);
+        }
         if unit == "tester" {
             doc["word"] = doc["status"].clone();
         }
@@ -767,6 +790,24 @@ impl Helper for Fake {
     }
 }
 
+/// An installer that has the files of each version, and gives every right.
+struct Generous;
+#[async_trait::async_trait]
+impl Installer for Generous {
+    async fn give(&self, request: &Value, _: &hgl_ai_deploy::limits::Limits) -> Result<Given> {
+        let units = request["in_use"].as_object().unwrap().values();
+        let versions = units.flat_map(|v| v.as_array().unwrap());
+        Ok(Given {
+            read: versions.map(|v| v.as_str().unwrap().into()).collect(),
+            ..Default::default()
+        })
+    }
+}
+fn deploy(opts: Options, key: &Credential) -> Deploy {
+    let deploy = Deploy::new(opts, key.keypair()).unwrap();
+    deploy.with_installer(Arc::new(Generous))
+}
+
 async fn memory() -> (Fleet, hgl_ai_kit::Running) {
     signed_memory(&Credential::generate("signer").unwrap()).await
 }
@@ -793,8 +834,7 @@ async fn signed_memory(key: &Credential) -> (Fleet, hgl_ai_kit::Running) {
     );
     f.memory = Some((hub, clock));
     let opts = f.opts();
-    let running = Deploy::new(opts, key.keypair())
-        .unwrap()
+    let running = deploy(opts, key)
         .start(
             f.clients["deploy"].clone(),
             parse_stamp(BOOT).unwrap(),
@@ -1101,7 +1141,12 @@ async fn jetstream_on(host: &str, set: Option<Value>, story: impl AsyncFnOnce(&F
     let dir = f.dir.path();
     std::fs::write(dir.join("conn"), hub.credential("deploy").render()).unwrap();
     std::fs::write(dir.join("sign"), key.render()).unwrap();
-    let settings = json!({"deploy":{"repo":"hgl-ai","host":"demo","keys":f.opts.keys,"manifests":dir,"taken":f.opts.taken,"credential":dir.join("conn"),"signer":dir.join("sign"),"hub":hub.url()}});
+    let said = r#"{"ok":true,"messages":[],"left_out":[]}"#;
+    let text = format!("#!/bin/sh\ncat > /dev/null\necho '{said}'\n");
+    std::fs::write(dir.join("installer"), text).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    std::fs::set_permissions(dir.join("installer"), mode).unwrap();
+    let settings = json!({"deploy":{"repo":"hgl-ai","host":"demo","keys":f.opts.keys,"manifests":dir,"taken":f.opts.taken,"credential":dir.join("conn"),"signer":dir.join("sign"),"hub":hub.url(),"installer":dir.join("installer")}});
     let path = dir.join("host.toml");
     std::fs::write(&path, toml::to_string(&settings).unwrap()).unwrap();
     if let Some(set) = set {
@@ -4317,6 +4362,7 @@ async fn rules_wake_a_bridgeless_agent_without_a_release_set() {
         hub: String::new(),
         credential: PathBuf::new(),
         signer: None,
+        installer: None,
         agent: Some(hgl_ai_deploy::local::Config {
             platform: "linux-x86_64".into(),
             units: Default::default(),

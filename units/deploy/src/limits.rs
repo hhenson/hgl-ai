@@ -107,6 +107,9 @@ pub struct Limits {
     pub command_health_seconds: u64,
     /// The reboot helper.
     pub reboot_seconds: u64,
+    /// One `install rights` of the service before an order, the hub's reload included. No
+    /// wait of an agent, so `helper_seconds` does not bound it.
+    pub rights_seconds: u64,
     /// Health has `behind` for a host that lacks a wanted version for longer.
     pub behind_seconds: u64,
     /// Between two looks for a new program of the service or the agent.
@@ -145,6 +148,7 @@ impl Default for Limits {
             ask_seconds: 30,
             command_health_seconds: 30,
             reboot_seconds: 30,
+            rights_seconds: 120,
             behind_seconds: 3600,
             binary_every_seconds: 30,
             exit_poll_milliseconds: 20,
@@ -178,6 +182,9 @@ impl Limits {
     }
     pub(crate) fn reboot_wait(&self) -> Duration {
         Duration::from_secs(self.reboot_seconds)
+    }
+    pub(crate) fn rights_wait(&self) -> Duration {
+        Duration::from_secs(self.rights_seconds)
     }
     pub(crate) fn binary_every(&self) -> Duration {
         Duration::from_secs(self.binary_every_seconds)
@@ -231,6 +238,11 @@ impl Limits {
             ("ask_seconds", self.ask_seconds, wait),
             ("command_health_seconds", self.command_health_seconds, wait),
             ("reboot_seconds", self.reboot_seconds, wait),
+            (
+                "rights_seconds",
+                self.rights_seconds,
+                self.missing_round_seconds,
+            ),
             ("ready_seconds", self.ready_seconds, day),
             ("behind_seconds", self.behind_seconds, day),
             ("exit_poll_milliseconds", self.exit_poll_milliseconds, 1000),
@@ -463,6 +475,8 @@ mod tests {
                 "command_health_seconds 601 <= 600",
             ),
             ("reboot_seconds = 601", "reboot_seconds 601 <= 600"),
+            ("rights_seconds = 0", "0 < rights_seconds 0"),
+            ("rights_seconds = 901", "rights_seconds 901 <= 900"),
             ("ready_seconds = 0", "0 < ready_seconds 0"),
             ("behind_seconds = 0", "0 < behind_seconds 0"),
             (
@@ -474,6 +488,9 @@ mod tests {
             let error = read(&format!("[deploy.limits]\n{limits}\n")).unwrap_err();
             assert!(error.to_string().contains(why), "{limits}: {error}");
         }
+        // Good before `rights_seconds` came, which no figure of an agent bounds.
+        let short = "helper_seconds = 90\nown_end_seconds = 90\ninspect_seconds = 90\n";
+        read(&format!("[deploy.limits]\n{short}")).unwrap();
         // Each threshold is out of place alone, and in place together.
         read("[deploy.limits]\nrest = 0.4\nretire = 0.5\nwarn = 0.6\npressure = 0.9\n").unwrap();
     }

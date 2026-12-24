@@ -130,6 +130,15 @@ pub fn run_reserved_fixture(
     run_reserved(&cmd.finish_by(deadline), reservation)
 }
 
+/// With a file as its input, and nothing that outlives an expired caller: the whole
+/// process group is ended.
+pub(crate) fn run_with_input(cmd: &Cmd, input: std::fs::File) -> io::Result<Output> {
+    let deadline = cmd
+        .deadline
+        .ok_or_else(|| io::Error::other("missing command deadline"))?;
+    run_until(cmd, Some(input.into()), deadline)
+}
+
 fn run_until(cmd: &Cmd, input: Option<Stdio>, deadline: Instant) -> io::Result<Output> {
     // Neither spawn nor reaping a killed child has a bounded OS wait.
     // Keep ownership with the worker even when the caller must return.

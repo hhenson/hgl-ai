@@ -11,6 +11,7 @@ pub mod proto;
 mod prune;
 mod requests;
 mod restart;
+pub mod rights;
 pub mod round;
 mod service;
 pub mod slots;

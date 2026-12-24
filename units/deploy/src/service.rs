@@ -4,9 +4,13 @@ use hgl_ai_kit::{Changed, Ctx, Handled, Override, Running, Service, Unit, WayOut
 use limits::{Limits, Live};
 use nkeys::KeyPair;
 use proof::{Cancelled, Flight, Proof, Replaced, Roll, Spoilt, Unprovided};
+use rights::{Installer, Program};
 use ways::{Fit, Refused};
 
 pub(crate) type Hosts = Map<String, Host>;
+
+/// Where install stages its own command, in the home of a login (units/install).
+const INSTALLER: &str = ".local/bin/v3/units/install/bin/hgl-ai-install";
 
 #[derive(Deserialize)]
 pub struct Options {
@@ -24,6 +28,11 @@ pub struct Options {
     pub hub: String,
     pub credential: PathBuf,
     pub signer: Option<PathBuf>,
+    /// The staged `hgl-ai-install` of the hub's login, for the service. Where the host file
+    /// does not name it, `load` takes the place where install stages it. `None`: only an
+    /// override rolls.
+    #[serde(default)]
+    pub installer: Option<PathBuf>,
     pub agent: Option<local::Config>,
     /// The host file, for the settings that a running process reads again.
     #[serde(skip)]
@@ -47,6 +56,10 @@ impl Options {
                 archive
             };
             options.taken = Some(beside.with_file_name("manifests-taken"));
+        }
+        if options.installer.is_none() {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            options.installer = home.map(|home| home.join(INSTALLER));
         }
         options.file = Some(path.to_owned());
         Ok(options)
@@ -101,6 +114,7 @@ pub struct Deploy {
     pub options: Options,
     signer: KeyPair,
     live: Live,
+    installer: Option<Arc<dyn Installer>>,
 }
 
 impl Deploy {
@@ -110,12 +124,20 @@ impl Deploy {
                 && !options.keys.restart.contains(&signer.public_key()),
             "not an install key"
         );
+        let program = options.installer.clone().map(Program);
         Ok(Self {
+            installer: program.map(|program| Arc::new(program) as Arc<dyn Installer>),
             schemas: Arc::new(Schemas::built()?),
             options,
             signer,
             live: Live::default(),
         })
+    }
+
+    /// Another way to `install rights` than the program of the options.
+    pub fn with_installer(mut self, installer: Arc<dyn Installer>) -> Self {
+        self.installer = Some(installer);
+        self
     }
 
     /// The figures in force in this process, for what runs beside its events.
@@ -806,6 +828,24 @@ impl Deploy {
                 if forced && unit == "release" {
                     proof.check_together(&builds).await?;
                 }
+                // Last of all, so that only an order that is due changes the hub.
+                let given = match &self.installer {
+                    Some(installer) => proof.give_rights(installer.as_ref(), p, &hosts, &op).await,
+                    None => Err(anyhow::anyhow!(
+                        "no `installer` in [deploy], so nobody can give {unit} its rights on the hub"
+                    )),
+                };
+                if let Err(e) = given {
+                    p.stalled.insert(unit.clone(), e.to_string());
+                    if !forced {
+                        if started {
+                            return Err(e);
+                        }
+                        stalled.get_or_insert(e);
+                        break;
+                    }
+                    tracing::warn!(%unit, %version, error = %e, "an override goes on without");
+                }
                 let fingerprint = if forced {
                     None
                 } else {
@@ -1370,6 +1410,14 @@ impl Unit for Deploy {
             )];
         };
         let mut checks = vec![];
+        let installer = self.options.installer.as_deref();
+        if !installer.is_some_and(std::path::Path::is_file) {
+            checks.push(Check::warn(
+                "rights",
+                "no installer is there, so only an override rolls",
+                "set `installer` in [deploy] of the service, see units/deploy/README.md",
+            ));
+        }
         let mut documents = vec![("set".to_owned(), prune::size(&plan), plan.limits.clone())];
         for host in plan.health.active.keys() {
             if let Some(d) = ctx.hub.doc_get(&host_key(host)).await.ok().flatten() {
@@ -1520,6 +1568,7 @@ impl Unit for Deploy {
             let mut skipped = vec![
                 "contract order".to_string(),
                 "pin and previous failure checks".into(),
+                "the wait for its rights on the hub".into(),
             ];
             if unit == "release" {
                 // The packages can be newer than the last tick.

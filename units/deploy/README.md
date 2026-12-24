@@ -214,6 +214,32 @@ each host with the unit has that version. A signed order is for one host: while
 another one has a different version and that is wanted, it ends with a reason
 in `closed`, unless the rules pin the unit at the order's version.
 
+### Rights on the hub
+
+A new version can need rights on the hub that the one before did not have. Last of all
+before each order the service runs `install rights` (units/install) on the hub's host. It
+names the unit's versions in use: wanted, installed and kept on any host, and the one to
+order. It gives the files from their build records. A right goes with the last version in
+use that has it.
+
+`installer` in `[deploy]` of the service's host file is the path of `hgl-ai-install` of the
+same login, read at the start. Left out, it is where install stages that command,
+`.local/bin/v3/units/install/bin/hgl-ai-install` in the login's home. Health warns with
+`rights` where no file is there.
+
+- The unit waits while there is no installer or it fails, and while the hub lacks a right
+  of the unit's own that this version needs. `stalled` in deploy status has the reason.
+  Each tick asks again, so after `install apply` the roll goes on by itself. Other units go
+  on, unless the unit has the version on one host already.
+- It also waits if no build record has the version's files, as nobody knows its rights
+  then. That holds for a version that the host has or kept, too: while the unit was not in
+  the agent's settings, a right that only this version has can have gone.
+- A left-out right of the operator's or of the hub's settings holds nothing.
+- An override asks too, and rolls whatever the answer. `stalled` then has what is missing.
+  It is the way on, also for a rollback, while the installer cannot run.
+- A unit that a host's agent no longer has does not count for that host. A version that
+  runs there by hand can lose a right that no other version in use has.
+
 ## Limits
 
 The hub refuses a document above 1 MiB + 64 KiB. The figures down to
@@ -247,6 +273,7 @@ is a setting in `[deploy.limits]` of the host file:
 | `ask_seconds` | 30 | One request to another unit, a health question too. A command takes the figure of the set. |
 | `command_health_seconds` | 30 | The health command of a unit that is no service. It also ends with what is left of `health_seconds`. |
 | `reboot_seconds` | 30 | The reboot helper. |
+| `rights_seconds` | 120 | One `install rights` before an order. Keep it above `reload_seconds` of the hub's profile. |
 | `behind_seconds` | 3600 | Health has `behind` for a host that lacks a wanted version for longer. |
 | `binary_every_seconds` | 30 | Between two looks of the service and the agent for their own new program. They end at the second look that shows it. A change counts at once, from the last look. |
 | `exit_poll_milliseconds` | 20 | Between two looks whether a helper has ended, once its output has. |
@@ -262,6 +289,7 @@ checked together: `0 < rest < retire < warn < pressure <= 0.926`,
 `0 < health_every_seconds <= health_restored_seconds <= health_seconds`,
 `own_end_seconds`, `authorisation_seconds`, `inspect_seconds`, `ask_seconds`,
 `command_health_seconds` and `reboot_seconds` at most `helper_seconds`,
+`rights_seconds` at most `missing_round_seconds`,
 `inspect_every_seconds` and `inspect_once_seconds` at most `inspect_seconds`,
 `2 * binary_every_seconds <= max(own_end_seconds, health_seconds)`,
 `max(helper_seconds, health_seconds) + 120 + fetch_save_seconds <= missing_round_seconds <= 86400`,

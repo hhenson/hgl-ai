@@ -397,6 +397,7 @@ mod tests {
             hub: String::new(),
             credential: PathBuf::new(),
             signer: None,
+            installer: None,
             agent: None,
             file: None,
         };
