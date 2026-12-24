@@ -14,6 +14,9 @@ pub const MARK: &str = "refs/lander/mark";
 pub const MAIN: &str = "refs/heads/main";
 const PROBE: &str = "refs/lander/probe/";
 
+/// Whether the settings still allow what is about to be written.
+pub type Allowed<'a> = dyn Fn() -> Result<()> + Sync + 'a;
+
 pub struct Remotes {
     pub ws: GitWorkspace,
     pub forge: GitEndpoint,
@@ -135,14 +138,25 @@ impl Remotes {
     /// after it. Losing the CAS means the caller must stop and reacquire
     /// before attempting any recovery.
     pub async fn advance_mark(&self) -> Result<String> {
-        let receiver = self.identity().await?;
-        let previous = self.current_mark().await?.unwrap_or_default();
-        self.advance_from(&receiver, &previous).await
+        self.advance_mark_if(&|| Ok(())).await
     }
 
-    async fn advance_from(&self, receiver: &str, previous: &str) -> Result<String> {
+    /// [Self::advance_mark], where `allowed` is asked last before the push.
+    pub(crate) async fn advance_mark_if(&self, allowed: &Allowed<'_>) -> Result<String> {
+        let receiver = self.identity().await?;
+        let previous = self.current_mark().await?.unwrap_or_default();
+        self.advance_from(&receiver, &previous, allowed).await
+    }
+
+    async fn advance_from(
+        &self,
+        receiver: &str,
+        previous: &str,
+        allowed: &Allowed<'_>,
+    ) -> Result<String> {
         let fence = Attempt::new(receiver, &hub::new_id(), None);
         let next = self.mark(previous, &fence).await?;
+        allowed()?;
         self.ws
             .push_ref(&self.forge, &next, MARK, Some(previous))
             .await?;
@@ -296,7 +310,7 @@ impl Remotes {
     ) -> Result<(String, bool)> {
         self.require(primary).await?;
         let current = self.bound(mark).await?;
-        let new_mark = self.advance_from(primary, &current).await?;
+        let new_mark = self.advance_from(primary, &current, &|| Ok(())).await?;
         Ok((new_mark, self.on_primary(staged).await?))
     }
 

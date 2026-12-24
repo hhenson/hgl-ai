@@ -6,7 +6,7 @@ use super::*;
 const FOLLOW: &str = "doc.lander.follow.demo";
 pub(super) const MANIFEST: &str = "name='demo'\nplatforms=['linux-x86_64','linux-arm64']\n";
 
-fn settings(fleet: &Fleet, line: &str) -> Result<()> {
+pub(super) fn settings(fleet: &Fleet, line: &str) -> Result<()> {
     let text = format!("[landing]\noverriders=['operator']\n[github.gate.demo]\n{line}\n");
     Ok(std::fs::write(fleet.dir.path().join("landing.toml"), text)?)
 }
@@ -175,6 +175,37 @@ async fn a_merge_told_of_late_names_all_its_units() -> Result<()> {
     Ok(())
 }
 
+/// Two merges of one unit, and Forge tells of the later one first. Deploy takes the last
+/// landing stated of a unit, and the coordinator the last one for the present `main`.
+#[tokio::test]
+async fn a_merge_told_of_late_brings_back_no_older_main_or_unit() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    settings(&fleet, "followed=true")?;
+    let (ws, base) = (&fleet.rig.primary, fleet.rig.staged.main.clone());
+    let head = with_text(ws, &base, "units/demo/unit.toml", MANIFEST).await?;
+    // This one is in the first merge alone.
+    let other = MANIFEST.replace("demo", "other");
+    let head = with_text(ws, &head, "units/other/unit.toml", &other).await?;
+    let first = merged(&fleet, &base, &head).await?;
+    let next = with_text(ws, &first, "units/demo/c", "3\n").await?;
+    let second = merged(&fleet, &first, &next).await?;
+    told(&fleet, "pr-35", 35, &next, &second).await?;
+    told(&fleet, "pr-34", 34, &head, &first).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    until(&lander, &hub, |hub| recorded(hub).len() > 1).await;
+    assert_eq!(recorded(&hub), [35, 34]);
+    let landed = stated(&hub, LANDED);
+    for (event, (merge, unit)) in landed.iter().zip([(&second, "demo"), (&first, "other")]) {
+        assert_eq!(event.body["merge"]["merge_commit"], *merge);
+        assert_eq!(event.body["merge"]["resulting_main"], second);
+        let units = event.body["units"].as_array().unwrap();
+        assert_eq!(units.len(), 1, "{units:?}");
+        assert_eq!(units[0]["unit"], unit);
+    }
+    running.stop().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn what_cannot_be_read_in_a_merge_holds_up_no_other() -> Result<()> {
     let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
@@ -190,11 +221,13 @@ async fn what_cannot_be_read_in_a_merge_holds_up_no_other() -> Result<()> {
     let head = with_bytes(ws, &base, &files).await?;
     let first = merged(&fleet, &base, &head).await?;
     told(&fleet, "pr-34", 34, &head, &first).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    // Recorded after the next merge, it would leave the unit to that one.
+    until(&lander, &hub, |hub| !recorded(hub).is_empty()).await;
     // Here the name that is not UTF-8 alone shows the unit.
     let head = with_bytes(ws, &first, &[(b"units/demo/\xfe", b"2\n")]).await?;
     let second = merged(&fleet, &first, &head).await?;
     told(&fleet, "pr-35", 35, &head, &second).await?;
-    let (lander, running) = fleet.start(fleet.site()).await?;
     until(&lander, &hub, |hub| recorded(hub).len() > 1).await;
     for event in stated(&hub, LANDED) {
         let units = event.body["units"].as_array().unwrap();
