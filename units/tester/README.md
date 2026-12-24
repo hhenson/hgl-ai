@@ -323,6 +323,9 @@ rustup's `cargo` looks in the new `HOME` and finds no toolchain, so a host whose
 does not have it set needs `rustup_home`. The service that `hgl-ai install pair` writes
 does not set it. The check `steps' rustup home` of `health` warns if a step gets none, or
 one without toolchains, and the log says the same at the start.
+No step has the host's Cargo home either, so a packed test brings its own crates and
+index. The builder's `a_real_cargo_fetch_repairs_corrupt_locked_archive` still reads the
+host's. It is to change in hgl-ai#4317, as a change here may not touch that unit (`one-area`).
 A step has no named Unix socket on Linux. One with `sockets = true` in
 `tests.toml` gets them below its own `TMPDIR` and nowhere else: the tester
 passes that directory to cap as `--sockets` (hgl-ai#3463). It is for Linux;
