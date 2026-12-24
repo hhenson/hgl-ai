@@ -352,6 +352,19 @@ fn a_spent_allowance_a_refusal_and_a_crash_are_told_apart() {
     assert_eq!(r["quota"], false);
     assert_eq!(r["ended"], json!({"kind": "exited", "status": 1}));
 
+    // The provider's content refusal, after work.
+    let flagged = h.run("codex-a", 1, MODEL, None, "flagged");
+    let r = flagged.result();
+    assert_eq!(r["refused"], true, "{}", flagged.stdout);
+    assert_eq!(
+        (r["activity"].clone(), r["quota"].clone()),
+        (json!(true), json!(false))
+    );
+    assert_eq!(
+        r["error"],
+        "This content was flagged for possible cybersecurity risk."
+    );
+
     let crash = h.run("codex-a", 1, MODEL, None, "crash");
     let r = crash.result();
     assert_eq!(r["result_ok"], Value::Null, "{}", crash.stdout);
