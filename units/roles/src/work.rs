@@ -2670,9 +2670,13 @@ impl Trees {
             // Without `-f` Git leaves a file that came meanwhile, names it and fails.
             self.on_paths(src, index, &["checkout-index", "-u", "--"], &paths)
                 .map_err(|e| {
+                    // Not the command: its paths would take the room of what Git said.
+                    let why = match e {
+                        TreeError::Git { stderr, .. } => self.diagnostic(&stderr),
+                        e => self.diagnostic(&e.to_string()),
+                    };
                     TreeError::Invalid(format!(
-                        "a merge of main that the role began is not wholly undone: {}",
-                        self.diagnostic(&e.to_string())
+                        "a merge of main that the role began is not wholly undone: checkout-index: {why}"
                     ))
                 })?;
         }
