@@ -3,8 +3,9 @@
 //! that the tree names, and a login that reads the forge. Without one of them a build
 //! ends as not run, and it says so one gate at a time.
 use super::*;
-use crate::tools::has;
+use crate::{sys::Output, tools::has};
 use hgl_ai_kit::Check;
+use std::os::unix::fs::DirBuilderExt;
 
 /// The Rust that this program's tree names (`rust-toolchain.toml`, by build.rs).
 const SERIES: &str = env!("HGL_AI_RUST_SERIES");
@@ -22,6 +23,9 @@ const RUST: [&str; 6] = [
 /// What else the units with a Mac gate need, by their recipes and tests, and Cargo's linker.
 const OTHERS: [&str; 7] = ["cc", "git", "jq", "tar", "bash", "sqlite3", "nats-server"];
 const READ_SECONDS: u32 = 30;
+/// No prompt, no settings and no key of the account.
+const SSH: &str = "ssh -F none -oBatchMode=yes -oIdentitiesOnly=yes -oIdentityFile=none \
+                   -oIdentityAgent=none";
 
 /// `[build_home]` of a stage, and what is in force. A key that no stage named has its
 /// default, also that of a later release.
@@ -112,11 +116,11 @@ fn path(host: &Host) -> String {
     }
 }
 
-/// `program` in the environment of those launchers.
-fn launched(host: &Host, program: &str) -> Cmd {
+/// `program` in the environment of those launchers, with `home` for the home.
+fn launched(host: &Host, program: &str, home: &Path) -> Cmd {
     Cmd::new(program)
-        .cwd(&host.home)
-        .env("HOME", host.home.display().to_string())
+        .cwd(home)
+        .env("HOME", home.display().to_string())
         .env("PATH", path(host))
         .env("CARGO_HOME", host.home.join("cargo").display().to_string())
 }
@@ -171,7 +175,11 @@ fn in_series(series: &str, release: &str) -> bool {
 fn rust(sys: &dyn System, host: &Host) -> Result<String> {
     mac::toolchain(host)?;
     let rustc = host.home.join("toolchain/bin/rustc");
-    let cmd = launched(host, rustc.to_str().context("bad toolchain path")?);
+    let cmd = launched(
+        host,
+        rustc.to_str().context("bad toolchain path")?,
+        &host.home,
+    );
     let out = sys.run(&cmd.arg("-vV").bounded_output(1 << 16))?;
     ensure!(out.ok(), "rustc in toolchain/bin does not run");
     let release = out.stdout.lines().find_map(|l| l.strip_prefix("release: "));
@@ -186,6 +194,82 @@ fn rust(sys: &dyn System, host: &Host) -> Result<String> {
     Ok(release.to_owned())
 }
 
+/// A configuration file with the entries of `git config --show-scope --null --list`, as
+/// the builder writes it for its own Git (units/builder, `git_config`).
+fn git_config(list: &str) -> Option<String> {
+    let quote = |text: &str| {
+        let text = text.replace('\\', r"\\").replace('"', "\\\"");
+        format!("\"{}\"", text.replace('\n', r"\n"))
+    };
+    let mut out = String::new();
+    let mut fields = list.split_terminator('\0');
+    while let Some(scope) = fields.next() {
+        let entry = fields.next()?;
+        if !matches!(scope, "system" | "global") {
+            continue;
+        }
+        let (key, value) = match entry.split_once('\n') {
+            Some((key, value)) => (key, Some(value)),
+            None => (entry, None),
+        };
+        let (section, rest) = key.split_once('.')?;
+        // An include's entries are in the list already.
+        if matches!(section, "include" | "includeif") {
+            continue;
+        }
+        let (name, line) = match rest.rsplit_once('.') {
+            Some((part, name)) => (name, format!("[{section} {}]", quote(part))),
+            None => (rest, format!("[{section}]")),
+        };
+        let value = value.map(|v| format!(" = {}", quote(v)));
+        out += &format!("{line}\n\t{name}{}\n", value.unwrap_or_default());
+    }
+    Some(out)
+}
+
+/// The question to the forge as the builder's Git asks it: that has the account's
+/// configuration and an empty home, so no `.netrc` and no key of the real one helps. ssh
+/// takes its home from the account and not from `HOME`, and gets no key by its options.
+/// The configuration can hold the login. It is in the private `dir` alone, never on a
+/// command line.
+fn ask(sys: &dyn System, host: &Host, dir: &Path, url: &str, limit: Duration) -> Result<Output> {
+    let list = launched(host, "git", &host.home)
+        .args(["config", "--includes", "--show-scope", "--null", "--list"])
+        .bounded_output(1 << 20);
+    let list = sys.run(&list)?;
+    ensure!(list.ok(), "Git does not show its configuration");
+    let config = git_config(&list.stdout).context("unexpected Git configuration")?;
+    let (home, file) = (dir.join("home"), dir.join("gitconfig"));
+    for dir in [dir, &home] {
+        fs::DirBuilder::new().mode(0o700).create(dir)?;
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&file)?
+        .write_all(config.as_bytes())?;
+    let cmd = launched(host, "git", &home)
+        .env("GIT_CONFIG_GLOBAL", file.display().to_string())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CEILING_DIRECTORIES", dir.display().to_string())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_SSH_COMMAND", SSH)
+        .args(["-c", "credential.helper=", "-c", "core.askPass="])
+        .args(["ls-remote", "--", url, "HEAD"])
+        .bounded_output(1 << 20)
+        .time_limit(Some(limit));
+    Ok(sys.run(&cmd)?)
+}
+
+/// The end of what an ask made, also of one that was cut off.
+fn clear(dir: &Path) -> std::io::Result<()> {
+    match fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Whether Git reads a repository of the forge as the workers do. The builder's Git asks
 /// nobody and uses no credential helper, so neither may help here. What Git says is not
 /// repeated: it can hold an address or a header.
@@ -197,16 +281,24 @@ fn reads(sys: &dyn System, host: &Host, given: &BuildHome) -> Check {
     };
     let repo = given.repository.as_deref().unwrap_or(REPOSITORY);
     let seconds = given.read_seconds.unwrap_or(READ_SECONDS);
-    let cmd = launched(host, "git")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes")
-        .args(["-c", "credential.helper=", "-c", "core.askPass="])
-        .args(["ls-remote", "--", &url.replace("{repo}", repo), "HEAD"])
-        .bounded_output(1 << 20)
-        .time_limit(Some(Duration::from_secs(seconds.into())));
+    // The host's lock is held, so nobody else uses it.
+    let dir = host.base.join("cache/.forge-read");
+    let url = url.replace("{repo}", repo);
+    let time = Duration::from_secs(seconds.into());
+    let answer = clear(&dir)
+        .map_err(Into::into)
+        .and_then(|()| ask(sys, host, &dir, &url, time));
+    if clear(&dir).is_err() {
+        let dir = dir.display();
+        return Check::fail(
+            name,
+            format!("{dir} cannot be removed, and it can hold the forge's login"),
+            "remove it, then run doctor again",
+        );
+    }
     let what = format!("{repo} (build_home.repository)");
     let limit = format!("{seconds} s (build_home.read_seconds)");
-    let why = match sys.run(&cmd) {
+    let why = match answer {
         Ok(out) if out.ok() => {
             return Check::ok(name, format!("can read {what}, limit {limit}"));
         }
@@ -245,7 +337,6 @@ pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
 mod tests {
     use super::mac::home::*;
     use super::*;
-    use crate::sys::Output;
     use hgl_ai_kit::Level;
 
     fn given(text: &str) -> Result<BuildHome> {
@@ -362,19 +453,55 @@ mod tests {
         Ok(())
     }
 
+    /// What Git says of an account's configuration that has the login in an included file.
+    const LIST: &str = "system\0core.bare\0global\0include.path\n~/login\0global\0\
+        http.https://forge.invalid/.extraheader\nX: \"SECRET\\\0local\0user.name\nme\0\
+        command\0a.b\nc\0";
+
+    #[test]
+    fn a_copy_of_the_configuration_has_the_accounts_entries_and_no_include() {
+        assert_eq!(
+            git_config(LIST).unwrap(),
+            "[core]\n\tbare\n[http \"https://forge.invalid/\"]\n\textraheader = \
+             \"X: \\\"SECRET\\\\\"\n"
+        );
+        assert_eq!(git_config("").as_deref(), Some(""));
+        assert_eq!(
+            git_config("global\0a.b\nx\ny\0").unwrap(),
+            "[a]\n\tb = \"x\\ny\"\n"
+        );
+        assert_eq!(git_config("global\0"), None);
+    }
+
     /// The staged `rustc` and the workers' Git, with one answer each.
     struct Played(Output, Output);
     impl System for Played {
         fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
             let env = |key: &str| cmd.env.iter().find(|(k, _)| k == key).unwrap().1.as_str();
-            let home = env("HOME");
-            assert_eq!(cmd.cwd.as_deref(), Some(Path::new(home)));
-            assert_eq!(env("CARGO_HOME"), format!("{home}/cargo"));
+            assert_eq!(cmd.cwd.as_deref(), Some(Path::new(env("HOME"))));
+            let home = env("CARGO_HOME").strip_suffix("/cargo").unwrap();
             assert!(env("PATH").contains(&format!("{home}/toolchain/bin:")));
+            if cmd.args[0] == "config" {
+                assert_eq!(env("HOME"), home);
+                assert_eq!(
+                    cmd.line(),
+                    "git config --includes --show-scope --null --list"
+                );
+                return Ok(Output::success(LIST));
+            }
             if cmd.program != "git" {
+                assert_eq!(env("HOME"), home);
                 assert_eq!(cmd.line(), format!("{home}/toolchain/bin/rustc -vV"));
                 return Ok(self.0.clone());
             }
+            // An empty home, and the configuration in a file that only this login reads.
+            assert_ne!(env("HOME"), home);
+            assert_eq!(fs::read_dir(env("HOME"))?.count(), 0);
+            let config = Path::new(env("GIT_CONFIG_GLOBAL"));
+            assert_eq!(fs::read_to_string(config)?, git_config(LIST).unwrap());
+            assert_eq!(config.metadata()?.mode() & 0o777, 0o600);
+            assert_eq!(config.parent().unwrap().metadata()?.mode() & 0o777, 0o700);
+            assert_eq!(env("GIT_CONFIG_NOSYSTEM"), "1");
             assert_eq!(env("GIT_TERMINAL_PROMPT"), "0");
             assert_eq!(cmd.limits(), (Some(Duration::from_secs(7)), 1 << 20));
             assert_eq!(
@@ -430,7 +557,12 @@ mod tests {
                 "cannot read demo (build_home.repository) within 7 s (build_home.read_seconds)",
             ),
         ] {
+            // What a run that was cut off left is no hindrance.
+            let left = home.path.join("cache/.forge-read");
+            fs::create_dir_all(left.join("home"))?;
+            put(&left.join("gitconfig"), "old", 0o600)?;
             let out = look(&host, &good, answer);
+            assert!(!left.exists());
             assert_eq!((out[2].level, out[2].detail.as_str()), (Level::Fail, why));
             assert!(!out[2].line().contains("SECRET") && !out[2].line().contains("invalid"));
         }
@@ -460,25 +592,83 @@ mod fixtures {
     use crate::sys::RealSystem;
     use hgl_ai_kit::Level;
 
+    /// A forge that answers `ls-remote` for this header alone.
+    fn forge(login: String) -> Result<String> {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let site = format!("http://{}", listener.local_addr()?);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                let head: Vec<_> = lines
+                    .map_while(|line| line.ok().filter(|line| !line.is_empty()))
+                    .collect();
+                let there = head
+                    .first()
+                    .is_some_and(|l| l.starts_with("GET /demo.git/"));
+                let body = if there && head.contains(&login) {
+                    let one = format!("{} HEAD\0agent=x\n", "1".repeat(40));
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: \
+                         application/x-git-upload-pack-advertisement\r\nConnection: close\r\n\r\n\
+                         001e# service=git-upload-pack\n0000{:04x}{one}0000",
+                        one.len() + 4
+                    )
+                } else {
+                    "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        .into()
+                };
+                // Git may have gone already.
+                let _ = stream.write_all(body.as_bytes());
+            }
+        });
+        Ok(site)
+    }
+
+    /// hgl-ai#4586: the builder's Git has an empty home, so only the configuration counts.
     #[test]
-    fn git_reads_a_repository_that_is_there_and_no_other() -> Result<()> {
+    fn only_a_login_that_the_builders_git_has_reads_the_forge() -> Result<()> {
+        use base64::Engine;
         let home = Home::new(BUILD_DIRS)?;
         let mut host = home.open()?;
-        let forge = home.dir.path().canonicalize()?.join("forge");
-        let bare = forge.join("demo.git").display().to_string();
-        let init = launched(&host, "git").args(["init", "-q", "--bare", &bare]);
-        ensure!(RealSystem.run(&init)?.ok(), "no repository");
-        let url = format!("file://{}/{{repo}}.git", forge.display());
+        let login = base64::engine::general_purpose::STANDARD.encode("me:secret");
+        let login = format!("Authorization: Basic {login}");
+        let site = forge(login.clone())?;
+        let url = format!("{site}/{{repo}}.git");
         let tree = toml::Table::from_iter([("clone_url".to_owned(), url.into())]);
         host.tables.insert("tree".into(), tree.into());
-        for (repository, level) in [("demo", Level::Ok), ("other", Level::Fail)] {
+        let level = |repository: &str| {
             let given = BuildHome {
                 repository: Some(repository.into()),
                 ..BuildHome::default()
             };
             let row = reads(&RealSystem, &host, &given);
-            assert_eq!(row.level, level, "{row:?}");
-        }
+            assert!(!home.path.join("cache/.forge-read").exists());
+            assert!(!row.line().contains("secret"), "{row:?}");
+            row.level
+        };
+        assert_eq!(level("demo"), Level::Fail);
+
+        let netrc = "machine 127.0.0.1 login me password secret\n";
+        put(&home.path.join(".netrc"), netrc, 0o600)?;
+        // Git with the real home takes it, the builder's does not.
+        let url = format!("{site}/demo.git");
+        let own = launched(&host, "git", &host.home)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["ls-remote", &url, "HEAD"]);
+        assert!(RealSystem.run(&own)?.ok());
+        assert_eq!(level("demo"), Level::Fail);
+        fs::remove_file(home.path.join(".netrc"))?;
+
+        // The login of an included file counts, also by a path from the home.
+        let config = "[include]\n\tpath = ~/login.git\n";
+        put(&home.path.join(".gitconfig"), config, 0o600)?;
+        let header = format!("[http \"{site}/\"]\n\textraHeader = \"{login}\"\n");
+        put(&home.path.join("login.git"), &header, 0o600)?;
+        assert_eq!(level("demo"), Level::Ok);
+        assert_eq!(level("other"), Level::Fail);
         Ok(())
     }
 }
