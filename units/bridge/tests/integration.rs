@@ -66,7 +66,7 @@ if [[ $request =~ '"notes":[{'.*'"id":"gated"' ]]; then read -r _ < "DIR/go"; fi
 if [ "$session" = '"none"' ]; then
   echo '{"outcome":"clean","messages":[]}'
 elif [[ $request =~ '"notes":[{'.*'"id":"own-' ]]; then
-  printf '{"outcome":"clean","messages":[],"record":{"phase":"ended","id":"%s","host":"HOST","seat":{"kind":"control","name":"desk"},"thinking":{"kind":"full","runtime":"codex","text":"%0300000d"}}}\n' "$turn" 0
+  printf '{"outcome":"clean","messages":[],"record":{"phase":"ended","id":"%s","host":"HOST","seat":{"kind":"control","name":"desk"},"family":"gpt","can_write":false,"notes":[],"started_at":"20261217T000000Z","ended_at":"20261217T000001Z","duration_ms":1000,"outcome":"clean","thinking":{"kind":"full","runtime":"codex","text":"%0300000d"}}}\n' "$turn" 0
 elif [[ $request =~ '"notes":[{'.*'"id":"asks"' ]]; then
   echo '{"outcome":"clean","messages":[{"kind":"req.builder.run","about":{"repo":"demo","issue":12},"body":{"id":"BUILD","repo":"demo","issue":12,"head":"HEAD_SHA","purpose":"iterate","unit":"demo"}}],"run":{"session":"saved-session","result_ok":true}}'
 elif [[ $request =~ '"notes":[{'.*'"id":"ships"' ]]; then
@@ -1270,13 +1270,13 @@ async fn a_control_seat_outlives_the_limit_of_its_document() {
 
     rig.desk_note("gated").await;
     next(&mut turns, |b| of(b, "started", "gated")).await;
+    let mut doc = bridge.doc_watch(DESK).await.unwrap();
     let admin = rig.live.admin();
     let events = admin.get_stream("EVT").await.unwrap();
     let kept = events.cached_info().config.clone();
     let mut full = kept.clone();
     full.max_message_size = 1;
     admin.update_stream(&full).await.unwrap();
-    let mut doc = bridge.doc_watch(DESK).await.unwrap();
     fs::write(&gate, "go\n").unwrap();
     let decided = loop {
         let value = doc.next().await.unwrap().unwrap().value;
