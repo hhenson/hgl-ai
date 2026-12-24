@@ -542,7 +542,7 @@ async fn makes_void(p: &Player, open: &Value, n: usize) {
 }
 
 /// The step is refused once the bind is void, also in a later try than the one
-/// that made it so (#4435).
+/// that made it so, and when the request is given again after a stop (#4435).
 #[tokio::test]
 async fn a_refusal_names_the_bind_that_was_made_void_before_it() {
     for cut in [None, Some("doc.coordinator.steps")] {
@@ -568,6 +568,14 @@ async fn a_refusal_names_the_bind_that_was_made_void_before_it() {
             open["number"]
         );
         assert!(why.ends_with(&void), "{cut:?}: {why}");
+        // The kit gives a request with no record to a new process: only the
+        // row can tell it of the bind.
+        assert_eq!(refusal(take(&ctx, &ask).await), why, "{cut:?}");
+        // It is told to no other request.
+        let mut other = ask.clone();
+        other.env.id = "ov-3".into();
+        let theirs = refusal(take(&ctx, &other).await);
+        assert!(!theirs.contains("already set aside"), "{cut:?}: {theirs}");
         // Nothing was bound, and no decision says that it was.
         assert_eq!(sent(&p, "req.bridge.bind").len(), binds.len() + 1);
         assert_eq!(sent(&p, "evt.coordinator.decision").len(), decided);

@@ -1060,7 +1060,13 @@ impl Work {
                     let place = e.msg.place.seq;
                     self.wait_not_run(Wait::Landing, "build", text(&b["line"]), place);
                 } else {
-                    self.wait(Wait::Landing, "change", text(&b["failure"]));
+                    // The failure of a clash is only `blocked`; its line names it.
+                    let detail = if b["kind"] == "CONFLICT" {
+                        &b["line"]
+                    } else {
+                        &b["failure"]
+                    };
+                    self.wait(Wait::Landing, "change", text(detail));
                 }
             }
             "evt.usage.cost" => {

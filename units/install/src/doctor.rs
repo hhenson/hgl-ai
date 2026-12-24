@@ -612,8 +612,8 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         ));
     }
     if host.role == Role::Hub {
-        let units = components::read(host, hub::APPLICATIONS);
         let apart = components::apart(host);
+        let units = components::read(host, &components::known(&apart));
         checks.extend(components::rows(&s, &units, &apart));
         checks.extend(
             apart

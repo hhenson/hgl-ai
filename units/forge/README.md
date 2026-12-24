@@ -1173,6 +1173,7 @@ remain on #2392.
 `cargo test --locked` runs the unit and contract tests. With
 `--features integration` the integration binary also tests the HTTP transport
 on loopback and runs the program against JetStream and a loopback API
-fixture, including restart and redelivery. The receiver tests start a real Forgejo
+fixture, including restart and redelivery, and a worker's issue search and new issue
+as its bridge asks for them. The receiver tests start a real Forgejo
 with a protected `main` and play the lander. The release test binaries embed
 the contract fixtures and hub layout for use outside a checkout.

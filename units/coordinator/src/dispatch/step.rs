@@ -30,6 +30,14 @@ pub(super) struct Stepped {
     done: bool,
 }
 
+/// An open bind that a request made void. A refusal of the same request names
+/// it, also after a restart.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Voided {
+    request: String,
+    what: String,
+}
+
 impl Stepped {
     /// The repeated review request that is not on record yet.
     pub(super) fn open_review(&self) -> Option<&routing::Order> {
@@ -263,7 +271,7 @@ impl Dispatch {
         }
         let tuning = self.tuning.get();
         let mut last = String::new();
-        // Kept over the tries: once it is saved, the row no longer shows it.
+        // Kept here too, for when the row that names it cannot be saved.
         let mut voided = None;
         let refused = |why: String, voided: Option<String>| {
             WayOutcome::Refused(match voided {
@@ -470,12 +478,14 @@ impl Dispatch {
         if let Some((true, set_aside)) = mine {
             return Ok(Ok(set_aside));
         }
-        if ask.over
-            && mine.is_none()
-            && let Err(why) =
-                Box::pin(self.void_elsewhere(hub, &mut j, &mut rev, ask, voided)).await?
-        {
-            return refused(why);
+        if let Some(v) = j.row.voided.as_ref().filter(|v| v.request == request) {
+            *voided = Some(v.what.clone());
+        }
+        if ask.over && mine.is_none() {
+            let done = self.void_elsewhere(hub, &mut j, &mut rev, (request, ask), voided);
+            if let Err(why) = Box::pin(done).await? {
+                return refused(why);
+            }
         }
         let mut set_aside: Vec<_> = voided.iter().cloned().collect();
         // Finish what is open first: this step, or what stands before it.
@@ -655,7 +665,7 @@ impl Dispatch {
         hub: &dyn Hub,
         j: &mut Journal,
         rev: &mut Revision,
-        ask: &Ask,
+        (request, ask): (&str, &Ask),
         voided: &mut Option<String>,
     ) -> Result<Result<(), String>> {
         let Some(step) = &j.row.pending else {
@@ -695,11 +705,11 @@ impl Dispatch {
             Evidence::Voided => (),
         }
         let (worker, binding) = (step.worker.clone(), pick.binding.clone());
-        // Before the save, whose answer can be lost.
-        *voided = Some(format!(
+        let what = format!(
             "the open bind {} on {}, whose bridge does not answer: its number is void",
             binding.number, binding.host
-        ));
+        );
+        *voided = Some(what.clone());
         let (asked, resent) = (step.asked.is_some(), step.resent.is_some());
         let incomplete = step.incomplete_labels && !resent;
         j.reservations
@@ -711,6 +721,10 @@ impl Dispatch {
             // If this step is refused, the task waits on for a place.
             j.row.wants_room = true;
         }
+        j.row.voided = Some(Box::new(Voided {
+            request: request.into(),
+            what,
+        }));
         j.row.pending = None;
         j.row.deferred = None;
         if asked {
