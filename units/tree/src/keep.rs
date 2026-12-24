@@ -209,10 +209,7 @@ impl Trees {
                 let life = p.life_left();
                 let old;
                 (saved, old) = self.saved_before(p);
-                if path.symlink_metadata().is_ok() {
-                    // Whoever reads the kept place may still make sense of it.
-                    set_unread(&path, &p.retired(), ".removal.unread-")?;
-                }
+                keep_unread(&path, &p.retired())?;
                 json!({"result":{"key":p.key,"dir":p.root,"branch":life.branch,
                         "local_branch":null,"freed_bytes":0,"trees":[],"salvage":null,
                         "deregistered":false,"marked":p.task.is_some()},
@@ -221,9 +218,10 @@ impl Trees {
         };
         // What was saved before stays the receipt's salvage, with the rest beside it.
         saved.retain(|path| journal["kept"] != **path);
-        if !saved.is_empty() {
-            journal["result"]["kept"] = json!(kept.path());
-        }
+        journal["result"]["kept"] = match saved.is_empty() {
+            true => Value::Null,
+            false => json!(kept.path()),
+        };
         saved.push(kept.path().display().to_string());
         journal["result"]["salvage"] = json!(saved[0]);
         journal["saved"] = json!(saved);
@@ -254,9 +252,22 @@ impl Trees {
             if journal["result"]["key"] != p.key || journal["superseded"] == true {
                 continue;
             }
-            for path in saved_paths(&journal) {
-                let there = Path::new(&path).starts_with(&salvage) && Path::new(&path).exists();
-                if there && !saved.contains(&path) {
+            // An empty directory is one that an earlier try did not come to fill.
+            let there = |path: &String| {
+                let path = Path::new(path);
+                path.starts_with(&salvage)
+                    && path.symlink_metadata().is_ok_and(|m| {
+                        m.is_file() || m.is_dir() && !read_dir(path).is_ok_and(|d| d.is_empty())
+                    })
+            };
+            let mut named = saved_paths(&journal);
+            if !named.iter().all(there) {
+                // Such as the index of patches that are still there.
+                let files = journal["files"].as_array().into_iter().flatten();
+                named.extend(files.filter_map(|f| Some(f["path"].as_str()?.to_owned())));
+            }
+            for path in named {
+                if there(&path) && !saved.contains(&path) {
                     saved.push(path);
                 }
             }
@@ -344,14 +355,22 @@ impl Trees {
     ) -> Result<Value> {
         let dir = self.layout.task_dir(seat, task, review)?;
         let kept = self.kept_dir(&dir)?;
-        let receipt = Removed {
+        // An earlier try may have saved work and lost the record in the tree since.
+        let noted = saved_legacy(&dir);
+        let file = read_task(&dir).ok();
+        let file = file.or(noted.as_ref().map(|noted| noted.file.clone()));
+        let earlier = noted.and_then(|noted| noted.salvage);
+        let mut receipt = json!(Removed {
             key: tree_key(&self.host, seat, task, review),
-            branch: read_task(&dir).ok().and_then(|file| file.branch),
+            branch: file.and_then(|file| file.branch),
             dir: dir.clone(),
             local_branch: None,
             freed_bytes: 0,
-            salvage: Some(kept.path().to_owned()),
-        };
+            salvage: Some(earlier.clone().unwrap_or_else(|| kept.path().to_owned())),
+        });
+        if earlier.is_some() {
+            receipt["kept"] = json!(kept.path());
+        }
         let journal = json!({"result":receipt,"kept":kept.path(),"why":reason(why)});
         publish(&beside(&dir, KEEPING), &journal)?;
         let _ = kept.keep();
@@ -386,6 +405,7 @@ impl Trees {
         } else {
             self.unpin_kept(&clone)?;
         }
+        forget_salvage(dir);
         let path = beside(dir, KEEPING);
         std::fs::remove_file(&path).map_err(|e| TreeError::io(&path, e))?;
         Ok(receipt)
@@ -396,7 +416,10 @@ impl Trees {
     pub(crate) fn leave_legacy(&self, seat: &Seat, task: &TaskKey, review: bool) -> Result<Value> {
         let _guard = self.lock_clone(&task.repo)?;
         let dir = self.layout.task_dir(seat, task, review)?;
-        let (salvage, file) = saved_legacy(&dir).unwrap_or_default();
+        let (salvage, file) = saved_legacy(&dir)
+            .map(|noted| (noted.salvage, noted.file))
+            .unzip();
+        let salvage = salvage.flatten();
         let file = read_task_or_removing(&dir).ok().or(file);
         let branch = file.and_then(|file| file.branch);
         let (freed_bytes, left) = self.put_away(&dir, &dir)?;
@@ -418,16 +441,16 @@ impl Trees {
     /// The receipt of a removal that stopped when the tree was gone already.
     pub(crate) fn gone_legacy(&self, seat: &Seat, task: &TaskKey, review: bool) -> Result<Value> {
         let dir = self.layout.task_dir(seat, task, review)?;
-        let (salvage, file) =
+        let noted =
             saved_legacy(&dir).ok_or_else(|| TreeError::Refused("gone", "no such tree".into()))?;
         forget_salvage(&dir);
         Ok(json!(Removed {
             key: tree_key(&self.host, seat, task, review),
             dir,
-            branch: file.and_then(|file| file.branch),
+            branch: noted.file.branch,
             local_branch: None,
             freed_bytes: 0,
-            salvage,
+            salvage: noted.salvage,
         }))
     }
 
@@ -653,7 +676,9 @@ impl Trees {
 /// salvage first.
 pub(crate) fn saved_paths(journal: &Value) -> Vec<String> {
     let mut paths: Vec<String> = Vec::new();
+    // The rest of the place is named three times, so that a damaged mark still guards it.
     let more = journal["saved"].as_array().into_iter().flatten();
+    let more = more.chain([&journal["result"]["kept"], &journal["kept"]]);
     for path in std::iter::once(&journal["result"]["salvage"]).chain(more) {
         if let Some(path) = path.as_str()
             && !paths.iter().any(|known| known == path)
@@ -674,24 +699,58 @@ fn beside(dir: &Path, what: &str) -> PathBuf {
 }
 
 /// Before a removal of a tree of v2 takes away its record: where its work is saved, and the
-/// record, because the one in the tree can go before the rest does.
+/// record, because the one in the tree can go before the rest does. `committed` once the
+/// record has left `task.json`: until then the tree is live, and its work can go on.
 pub(crate) fn note_salvage(
     dir: &Path,
     salvage: Option<&Path>,
-    file: Option<&TaskFile>,
+    file: &TaskFile,
+    committed: bool,
 ) -> Result<()> {
     publish(
         &beside(dir, REMOVING),
-        &json!({"salvage":salvage,"task":file}),
+        &json!({"salvage":salvage,"task":file,"committed":committed}),
     )
 }
 
-/// What [`note_salvage`] noted. `Some` says that the work of the tree is saved.
-pub(crate) fn saved_legacy(dir: &Path) -> Option<(Option<PathBuf>, Option<TaskFile>)> {
+pub(crate) struct Noted {
+    pub salvage: Option<PathBuf>,
+    pub file: TaskFile,
+}
+
+/// What [`note_salvage`] noted of the removal that stopped in `dir`. It is of this tree by
+/// the record that the removal set aside, or where that is gone by its own word.
+pub(crate) fn saved_legacy(dir: &Path) -> Option<Noted> {
+    if dir.join(TASK_FILE).symlink_metadata().is_ok() {
+        return None;
+    }
     let text = read_regular(&beside(dir, REMOVING)).ok()?;
     let noted: Value = serde_json::from_str(&text).ok()?;
     let salvage = noted.get("salvage")?.as_str().map(PathBuf::from);
-    Some((salvage, serde_json::from_value(noted["task"].clone()).ok()))
+    let file: TaskFile = serde_json::from_value(noted["task"].clone()).ok()?;
+    let name = layout::task_dir_name(&file.task(), file.review);
+    let ours = dir.file_name() == Some(name.as_ref())
+        && dir.parent().and_then(Path::file_name) == Some(file.seat.as_str().as_ref())
+        && match read_task_file(&dir.join(REMOVING_FILE)) {
+            Ok(own) => own == file,
+            Err(_) => noted["committed"] == true,
+        };
+    ours.then_some(Noted { salvage, file })
+}
+
+/// Whether the work of the tree in `dir` is saved, so that the rest may go. With the note
+/// alone nothing may be left in `src`: that would be work which the note does not know.
+pub(crate) fn legacy_saved(dir: &Path) -> bool {
+    dir.join(TASK_FILE).symlink_metadata().is_err()
+        && (dir.join(REMOVING_FILE).is_file() || saved_legacy(dir).is_some() && no_source(dir))
+}
+
+pub(crate) fn no_source(dir: &Path) -> bool {
+    let src = dir.join("src");
+    match src.symlink_metadata() {
+        Ok(m) => m.is_dir() && read_dir(&src).is_ok_and(|held| held.is_empty()),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 pub(crate) fn forget_salvage(dir: &Path) {
@@ -702,6 +761,27 @@ pub(crate) fn forget_salvage(dir: &Path) {
 fn registered(meta: &Path) -> PathBuf {
     let link = read_regular(&meta.join("gitdir")).unwrap_or_default();
     link.trim_end_matches(['\n', '\r']).into()
+}
+
+/// Copy a journal that is not whole into `dir`, for whoever reads the kept place. It keeps
+/// its name until the next one replaces it: only it may name what was saved before.
+fn keep_unread(path: &Path, dir: &Path) -> Result<()> {
+    const PREFIX: &str = ".removal.unread-";
+    match path.symlink_metadata() {
+        Ok(m) if m.is_file() => {
+            let copy = tempfile::Builder::new()
+                .prefix(PREFIX)
+                .tempdir_in(dir)
+                .map_err(|e| TreeError::io(dir, e))?;
+            std::fs::hard_link(path, copy.path().join("removal.json"))
+                .map_err(|e| TreeError::io(path, e))?;
+            let _ = copy.keep();
+            Ok(())
+        }
+        // Nothing can replace a directory, and it says nothing.
+        Ok(_) => set_unread(path, dir, PREFIX),
+        Err(_) => Ok(()),
+    }
 }
 
 /// Give a file that cannot be read an unused name in `dir`.

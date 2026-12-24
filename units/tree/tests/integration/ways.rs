@@ -179,6 +179,71 @@ fn a_mark_that_lost_the_life() {
     }
 }
 
+/// The first life has no number, but its removal leaves a trace beside the mark.
+#[test]
+fn a_first_life_whose_mark_is_lost() {
+    for bare in [false, true] {
+        let f = Fixture::new();
+        f.ok(&["make"], make());
+        f.free(KEY, turn("impl"));
+        f.ok(&["remove", KEY], Value::Null);
+        let mark = f.root.join("work/.tasks/.removed-demo#12");
+        fs::remove_file(&mark).unwrap();
+        if bare {
+            // What earlier versions wrote for a place that was never made.
+            fs::write(&mark, json!({"key":KEY}).to_string()).unwrap();
+            stalled(&f, &["make"], of(70), REMOVE);
+            let gone = f.ok(&SALVAGE, Value::Null);
+            fs::remove_file(gone["salvage"].as_str().unwrap()).unwrap();
+        } else {
+            stalled(&f, &["make"], make(), REMOVE);
+            f.err(&SALVAGE, Value::Null, "gone");
+        }
+        f.err(&["make"], make(), "removed");
+        f.ok(&REOPEN, Value::Null);
+        assert_eq!(f.ok(&["make"], make())["reused"], false);
+    }
+}
+
+/// The receipt names an index of the patches. Each of them must be there before the only
+/// other copy goes.
+#[test]
+fn a_removal_that_lost_a_patch() {
+    for replaced in [false, true] {
+        let f = Fixture::new();
+        let tree = dir(&f.ok(&["make"], make()));
+        let test = dir(&f.ok(&["copy"], copy("test", &f.head)));
+        for dir in [&tree, &test] {
+            fs::write(dir.join("src/draft"), "draft").unwrap();
+        }
+        f.free(KEY, turn("impl"));
+        f.free(&format!("{KEY}=test"), turn("test"));
+        let lock = f.root.join("work/clones/demo/refs/heads/q12-fix.lock");
+        fs::write(&lock, "held").unwrap();
+        f.err(&SALVAGE, Value::Null, "tree");
+        fs::remove_file(&lock).unwrap();
+        let mark = fs::read(f.root.join("work/.tasks/.removed-demo#12")).unwrap();
+        let mark: Value = serde_json::from_slice(&mark).unwrap();
+        let index = &mark["result"]["salvage"];
+        let patches = fs::read(index.as_str().unwrap()).unwrap();
+        let patches: Value = serde_json::from_slice(&patches).unwrap();
+        let patch = Path::new(patches[KEY].as_str().unwrap());
+        fs::remove_file(patch).unwrap();
+        if replaced {
+            fs::create_dir(patch).unwrap();
+        }
+        stalled(&f, &["remove", KEY], Value::Null, REMOVE);
+        let gone = f.ok(&SALVAGE, Value::Null);
+        assert_eq!(gone["salvage"], *index);
+        let kept = Path::new(gone["kept"].as_str().unwrap());
+        for name in ["demo#12", "demo#12-test"] {
+            let draft = kept.join(name).join("src/draft");
+            assert_eq!(fs::read_to_string(draft).unwrap(), "draft");
+        }
+        goes_on(&f, 70);
+    }
+}
+
 /// The first request of the next life can be for a copy.
 #[test]
 fn a_copy_finishes_a_removal_that_was_cut_short() {

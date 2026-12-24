@@ -985,11 +985,16 @@ impl Trees {
         let dir = dir.to_path_buf();
         let record = dir.join(TASK_FILE);
         let removing = dir.join(REMOVING_FILE);
-        let noted = (!record.is_file())
-            .then(|| keep::saved_legacy(&dir))
-            .flatten();
-        let resumed = !record.is_file() && (removing.is_file() || noted.is_some());
-        let (saved, known) = noted.unwrap_or_default();
+        let marked = removing.is_file();
+        let noted = keep::saved_legacy(&dir);
+        let resumed = !record.is_file() && (marked || noted.is_some());
+        if resumed && !marked && !keep::no_source(&dir) {
+            return Err(TreeError::Invalid(format!(
+                "{}: files are left there that an earlier removal may not have saved; the tree is kept",
+                dir.display()
+            )));
+        }
+        let known = noted.as_ref().map(|noted| noted.file.clone());
         let file = read_task(&dir)
             .or_else(|_| read_task_file(&removing))
             .ok()
@@ -1001,12 +1006,15 @@ impl Trees {
             .clone_dir(&task.repo)
             .ok()
             .filter(|c| c.join("HEAD").is_file());
-        let mut salvage = saved;
+        let again = noted.is_some();
+        let mut salvage = noted.and_then(|noted| noted.salvage);
         let checkout = src.join(".git").exists();
         // The recorded local branch goes with the tree unless another live tree has it now
         // (checked out, or named in its `task.json`): it took it over after an interrupted
         // removal (hgl-ai#89), and keeps it.
         let local = file.as_ref().and_then(|f| f.local()).map(str::to_string);
+        // With the note alone it stays: only the tree's own record gives it up.
+        let local = local.filter(|_| !resumed || marked);
         let taken = match (&clone, &local) {
             (Some(c), Some(b)) => self.live_tree_of(c, &task.repo, b, Some(&dir))?,
             _ => None,
@@ -1044,8 +1052,9 @@ impl Trees {
                         })?;
                 }
                 let made = file.as_ref().map(|f| f.start.as_str());
-                salvage =
-                    self.salvage_tree(&src, seat, task, &dir, &tips, SalvageOrigin::Legacy(made))?;
+                salvage = self
+                    .salvage_tree(&src, seat, task, &dir, &tips, SalvageOrigin::Legacy(made))?
+                    .map(|(patch, _)| patch);
             } else if let Some(c) = &clone {
                 if checkout {
                     tracing::warn!(src = %src.display(), "worktree metadata unavailable; its uncommitted changes are not salvaged");
@@ -1066,13 +1075,21 @@ impl Trees {
         // `task.json`: a removal that stops after this leaves no tree to reuse, and the
         // next create finishes it first (hgl-ai#89). A rename that fails leaves the tree
         // whole.
-        if record.is_file() {
+        let set_aside = record.is_file();
+        if set_aside {
             // A retry can no longer make the salvage, but still names it.
-            keep::note_salvage(&dir, salvage.as_deref(), file.as_ref())?;
+            if let Some(file) = &file {
+                keep::note_salvage(&dir, salvage.as_deref(), file, false)?;
+            }
             std::fs::rename(&record, &removing).map_err(|e| {
                 keep::forget_salvage(&dir);
                 TreeError::io(&removing, e)
             })?;
+        }
+        if (set_aside || marked && again)
+            && let Some(file) = &file
+        {
+            keep::note_salvage(&dir, salvage.as_deref(), file, true)?;
         }
         if checkout && let Some(clone) = &clone {
             let args: [&std::ffi::OsStr; 4] = [
@@ -1142,7 +1159,8 @@ impl Trees {
         dir: &Path,
         tips: &[String],
         origin: SalvageOrigin<'_>,
-    ) -> Result<Option<PathBuf>> {
+    ) -> Result<Option<(PathBuf, Option<PathBuf>)>> {
+        let mut staged_patch = None;
         let checkout = self.checkout_head(src)?;
         // Read-only on the tree's own index: no optional locks, and the untracked files are
         // added to a copy of it, so a held or stale `index.lock` cannot stop the salvage.
@@ -1210,6 +1228,7 @@ impl Trees {
                     let mut both = format!("# staged patch: {}\n", path.display()).into_bytes();
                     both.extend(diff);
                     diff = both;
+                    staged_patch = Some(path);
                 }
                 if diff.is_empty() {
                     return Err(TreeError::Invalid(
@@ -1227,7 +1246,8 @@ impl Trees {
             tips,
             diff,
         };
-        self.save(src, seat, task, s)
+        let patch = self.save(src, seat, task, s)?;
+        Ok(patch.map(|patch| (patch, staged_patch)))
     }
 
     /// The one salvage (PROTO-14, hgl-ai#89), before anything deletes or resets a ref: every

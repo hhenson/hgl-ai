@@ -57,6 +57,9 @@ impl Trees {
                 // With the number of a life left behind, the mark was lost.
                 let lost = p.numbered().symlink_metadata().is_ok();
                 publish(&p.mark(), &json!({"key":key,"life":0,"unknown":lost}))?;
+                if !lost {
+                    p.keep_number(0)?;
+                }
             } else if salvage && p.task.is_some() && p.life().is_err() {
                 return self.renew_mark(p);
             }
@@ -125,6 +128,7 @@ impl Trees {
         let mut copies = Vec::new();
         let mut unpublished = Vec::new();
         let mut patches = BTreeMap::new();
+        let mut files = Vec::new();
         for tree in trees {
             if tree.suffix.is_some() {
                 copies.push(tree.key.clone())
@@ -212,7 +216,7 @@ impl Trees {
                     .into_iter()
                     .collect::<Vec<_>>();
                 let who = Seat::new(tree.suffix.unwrap_or("task"))?;
-                let patch = self
+                let (patch, staged) = self
                     .salvage_tree(
                         &src,
                         &who,
@@ -222,6 +226,10 @@ impl Trees {
                         SalvageOrigin::Advertised(tips),
                     )?
                     .ok_or_else(|| invalid("could not save unpublished work"))?;
+                let bundle = patch.with_extension("bundle");
+                files.push(patch.clone());
+                files.extend(staged);
+                files.extend(bundle.symlink_metadata().is_ok().then_some(bundle));
                 patches.insert(tree.key, patch);
             }
         }
@@ -232,6 +240,18 @@ impl Trees {
             ));
         }
         let saved = self.salvage_path(patches)?;
+        files.extend(saved.clone());
+        files.sort();
+        files.dedup();
+        let files = files
+            .iter()
+            .map(|path| {
+                let bytes = path
+                    .symlink_metadata()
+                    .map_err(|e| TreeError::io(path, e))?;
+                Ok(json!({"path":path,"bytes":bytes.len()}))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let life = if p.task.is_some() {
             p.life()?
         } else {
@@ -244,7 +264,7 @@ impl Trees {
         Ok(
             json!({"result":receipt,"old":old,"life":life.life,"unknown":life.unknown,
             "opened":life.opened,"disposal":"delete",
-            "saved":saved.iter().collect::<Vec<_>>()}),
+            "saved":saved.iter().collect::<Vec<_>>(),"files":files}),
         )
     }
 
@@ -301,12 +321,33 @@ impl Trees {
             return false;
         };
         let disposed = match (journal["disposal"].as_str(), journal["kept"].as_str()) {
-            // The patch may be the only copy once the place is gone.
-            (Some("delete"), None) => saved
-                .iter()
-                .all(|path| path.as_str().is_some_and(|p| Path::new(p).exists())),
+            // The files may be the only copy once the place is gone: each patch that an
+            // index names, each staged patch and each bundle.
+            (Some("delete"), None) => {
+                let files = journal["files"].as_array();
+                let there = |file: &Value| {
+                    file["path"].as_str().is_some_and(|path| {
+                        Path::new(path)
+                            .symlink_metadata()
+                            .is_ok_and(|m| m.is_file() && file["bytes"].as_u64() == Some(m.len()))
+                    })
+                };
+                files.is_some_and(|files| {
+                    files.iter().all(there)
+                        && saved
+                            .iter()
+                            .all(|path| files.iter().any(|file| file["path"] == *path))
+                })
+            }
             (Some("keep"), Some(kept)) => {
-                self.is_kept(Path::new(kept)) && saved.last() == Some(&journal["kept"])
+                // The receipt names the rest apart from what was saved before.
+                let rest = &journal["result"]["kept"];
+                let told = if saved.len() > 1 {
+                    *rest == journal["kept"]
+                } else {
+                    rest.is_null()
+                };
+                told && self.is_kept(Path::new(kept)) && saved.last() == Some(&journal["kept"])
             }
             _ => false,
         };
@@ -327,6 +368,10 @@ impl Trees {
         // Keep the journal outside the directory before clearing it.
         if path != marker {
             publish(&marker, &journal)?;
+        }
+        if p.task.is_some() {
+            // Without the mark this still tells that the place was removed.
+            p.keep_number(journal["life"].as_u64().unwrap_or_default())?;
         }
         let clone = self.layout.clone_dir(&p.repo)?;
         if real_dir(&clone)? {

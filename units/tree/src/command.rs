@@ -129,11 +129,7 @@ impl Trees {
         };
         let dir = self.layout.task_dir(&seat, &task, review)?;
         let _held = self.inspect_lock(&dir)?;
-        let begun = || -> Result<bool> {
-            Ok(place::real_dir(&dir)?
-                && dir.join(TASK_FILE).symlink_metadata().is_err()
-                && (dir.join(REMOVING_FILE).is_file() || keep::saved_legacy(&dir).is_some()))
-        };
+        let begun = || -> Result<bool> { Ok(place::real_dir(&dir)? && keep::legacy_saved(&dir)) };
         let again = begun()?;
         let mut out = if let Some(journal) = self.legacy_journal(&dir) {
             self.finish_legacy(&task, &dir, &journal)?

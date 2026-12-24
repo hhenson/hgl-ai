@@ -82,7 +82,7 @@ impl Place {
             // Of a place that was never made here. Earlier versions wrote the key alone.
             None => {
                 let alone = mark.as_object().is_some_and(|mark| mark.len() == 1);
-                mark["key"] == self.place_key() && (number || alone)
+                mark["key"] == self.place_key() && (number || alone && !numbered)
             }
         };
         if !whole {
@@ -90,12 +90,16 @@ impl Place {
         }
         let mut life: Life = place::parse(&mark)?;
         life.unknown |= !number && mark.get("result").is_some();
+        // A later life was opened since, whose place and mark are lost.
+        let last = read(&self.numbered()).ok().flatten();
+        let last = last.and_then(|last| last["life"].as_u64());
+        life.unknown |= last.is_some_and(|last| last > life.life);
         life.branch = mark["result"]["branch"].as_str().map(str::to_owned);
         Ok(life)
     }
 
-    /// Beside the place, and written once it has a life record of its own. Without it a
-    /// place with no record is of its first life, which no request numbered.
+    /// Beside the place, and written once a request numbers its life and at each removal, also
+    /// of the first life. Without it a place with no record was never numbered or removed.
     pub fn numbered(&self) -> PathBuf {
         self.root.with_file_name(format!(
             ".life-{}",
@@ -165,7 +169,7 @@ impl Place {
         self.keep_number(life.life)
     }
 
-    fn keep_number(&self, life: u64) -> Result<()> {
+    pub(crate) fn keep_number(&self, life: u64) -> Result<()> {
         publish(&self.numbered(), &json!({"life":life}))
     }
 
@@ -279,6 +283,9 @@ impl Trees {
             &json!({"result":receipt,"old":null,"life":life.life,"unknown":life.unknown,
                 "opened":life.opened,"saved":[saved]}),
         )?;
+        if !there(&p.numbered()) {
+            p.keep_number(life.life)?;
+        }
         Ok(receipt)
     }
 

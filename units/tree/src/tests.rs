@@ -4280,7 +4280,7 @@ fn a_retired_place_with_a_file_that_cannot_go_stands_aside() {
     std::fs::create_dir_all(&left).unwrap();
     std::fs::write(left.join("theirs"), "x").unwrap();
     let journal = serde_json::json!({"result":{"key":p.key,"salvage":null},"old":null,"life":7,
-        "unknown":false,"saved":[],"disposal":"delete"});
+        "unknown":false,"saved":[],"files":[],"disposal":"delete"});
     publish(&p.journal_path(&p.retired()), &journal).unwrap();
     let why = TreeError::Remove {
         path: left,
@@ -4302,7 +4302,7 @@ fn a_retired_place_goes_only_by_the_word_of_its_own_journal() {
     use serde_json::{Value, json};
     let key = "build-1=demo=12";
     let whole = json!({"result":{"key":key,"salvage":null},"old":null,"life":8,"unknown":false,
-        "saved":[],"disposal":"delete"});
+        "saved":[],"files":[],"disposal":"delete"});
     // Each names a kept directory of tree's own, and one part that does not fit.
     let keep = |e: &Env, salvage: Value, life: Value| {
         let kept = json!(e.root.join("work/salvage/kept-x"));
@@ -4310,7 +4310,7 @@ fn a_retired_place_goes_only_by_the_word_of_its_own_journal() {
             "saved":[kept],"kept":kept,"disposal":"keep"})
     };
     type Damage<'a> = &'a dyn Fn(&Env) -> Option<Value>;
-    let damaged: [Damage; 7] = [
+    let damaged: [Damage; 8] = [
         &|_| None,
         &|_| Some(json!({"result":{"key":key}})),
         &|_| {
@@ -4324,6 +4324,12 @@ fn a_retired_place_goes_only_by_the_word_of_its_own_journal() {
             let mut journal = whole.clone();
             journal["result"]["salvage"] = "missing.patch".into();
             journal["saved"] = json!(["missing.patch"]);
+            Some(journal)
+        },
+        &|e| {
+            // The receipt does not name the directory with the rest.
+            let mut journal = keep(e, "missing.patch".into(), 8.into());
+            journal["saved"] = json!(["missing.patch", journal["kept"]]);
             Some(journal)
         },
         &|e| Some(keep(e, Value::Null, 8.into())),
@@ -4372,13 +4378,29 @@ fn an_earlier_versions_removal_keeps_its_patch() {
     std::fs::write(&patch, "staged").unwrap();
     let journal =
         serde_json::json!({"result":{"key":p.key,"salvage":patch},"old":null,"life":8,"opened":[]});
-    publish(&p.journal_path(&p.retired()), &journal).unwrap();
+    let path = p.journal_path(&p.retired());
+    publish(&path, &journal).unwrap();
     assert!(e.trees.remove_place(&p.key, false).is_err());
+    // A stop before the new journal leaves the old one where the retry finds it.
+    let clone = e.root.join("work/clones/demo");
+    std::fs::create_dir_all(&clone).unwrap();
+    std::fs::write(clone.join("worktrees"), "no directory").unwrap();
+    assert!(e.trees.remove_place(&p.key, true).is_err());
+    let left: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(left, journal);
+    std::fs::remove_dir_all(&clone).unwrap();
     let done = e.trees.remove_place(&p.key, true).unwrap();
     assert_eq!(done["salvage"], serde_json::json!(patch));
     let kept = PathBuf::from(done["kept"].as_str().unwrap());
     assert!(kept.join("demo#12/src/rest").is_file());
     assert_eq!(p.life().unwrap().life, 8);
+    // The receipt alone guards both.
+    let mark = std::fs::read_to_string(p.mark()).unwrap();
+    let mut mark: serde_json::Value = serde_json::from_str(&mark).unwrap();
+    mark.as_object_mut().unwrap().remove("saved");
+    mark.as_object_mut().unwrap().remove("kept");
+    publish(&p.mark(), &mark).unwrap();
     for (n, saved) in [&patch, &kept].into_iter().enumerate() {
         let why = e.trees.reopen(&p.key, "again").unwrap_err().to_string();
         let name = saved.file_name().unwrap().to_str().unwrap();
@@ -4458,5 +4480,33 @@ fn a_legacy_removal_that_stops_at_each_retry_is_ended() {
             .create(&seat("w2"), &task(92), &implement("Paths"))
             .unwrap();
         assert!(!made.reused);
+    }
+}
+
+/// hgl-ai#4780: the note of an earlier salvage says nothing of work that came after it.
+#[test]
+fn a_salvage_note_alone_discards_no_later_work() {
+    for committed in [false, true] {
+        let e = env();
+        let (_w1, _src1, src2, _branch) = two_trees(&e, 91);
+        let dir = e.root.join("work/w2/demo-91");
+        let earlier = e.root.join("work/salvage/earlier.patch");
+        std::fs::create_dir_all(earlier.parent().unwrap()).unwrap();
+        std::fs::write(&earlier, "earlier").unwrap();
+        let file = read_task(&dir).unwrap();
+        crate::keep::note_salvage(&dir, Some(&earlier), &file, committed).unwrap();
+        std::fs::write(src2.join("later.txt"), "later work\n").unwrap();
+        std::fs::remove_file(dir.join(TASK_FILE)).unwrap();
+        let gone = e.trees.legacy_remove("w2", "demo", "91", false).unwrap();
+        assert!(!dir.exists());
+        let salvage = PathBuf::from(gone["salvage"].as_str().unwrap());
+        let later = if committed {
+            assert_eq!(salvage, earlier);
+            PathBuf::from(gone["kept"].as_str().unwrap()).join("src/later.txt")
+        } else {
+            salvage
+        };
+        let later = std::fs::read_to_string(later).unwrap();
+        assert!(later.contains("later work"), "{later}");
     }
 }

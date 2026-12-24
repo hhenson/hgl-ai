@@ -119,7 +119,8 @@ whose work is saved, moves to `.left-<place>-*` beside the places, and the recei
 counts only what is free. A place whose own files stay names it as `left`.
 
 A retired place is deleted only by the whole journal of its own removal, which says
-that the work is saved or on the forge. Without that its contents are kept, also
+that the work is saved or on the forge, and while each patch and bundle that it
+names is there. Without that its contents are kept, also
 where an earlier version began the removal. Work that was saved before stays the
 receipt's `salvage`, and `kept` names the rest. `reopen` waits for both. A removal
 that has begun goes on without the forge. A submodule that is kept no longer names
