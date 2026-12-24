@@ -37,10 +37,11 @@ is() {
     [ "$(ctl show -P MainPID "v3-$1.service")" = "${2#* }" ]
     [ "$(ctl show -P ActiveState "v3-$1.service")" = "$3" ]
 }
-# Kill the process LAST of slot a, which systemd then starts again.
+# Kill the process LAST of slot a, which systemd then starts again. Its line can be
+# read already.
 crash() {
     ctl kill --signal=SIGKILL --kill-whom=all v3-a.service
-    until read -r up <&6 && [ "$up" = "$1" ]; do :; done
+    until [ "$up" = "$1" ]; do read -r up <&6; done
     read -r up <&6
     ctl start v3-a.service
     is a "$up" active
@@ -134,6 +135,37 @@ old=$up
 is a "$old" active
 echo 'another-boot 99999999999' > "private/$(readlink private/live)/until"
 "$helper" abandon
+is a "$old" active
+
+# One that crashes during the install, with the new file not yet in place, has
+# the right version too. The helper waits there until this script goes on.
+mkfifo placing placed
+exec 8<> placing 9<> placed
+cp /usr/bin/install real/install
+cat > install <<SCRIPT
+#!/bin/sh
+$base/real/install "\$@" || exit
+echo placing > $base/placing
+read -r go < $base/placed
+SCRIPT
+chmod 755 install
+mount --bind install /usr/bin/install
+{ stage two 2 || { echo failed >&8; false; }; } 8<> placing 9>&- &
+staging=$!
+read -r word <&8
+[ "$word" = placing ]
+ctl reset-failed v3-a.service
+crash "$old"
+old=$up
+[ "${old% *}" = one ]
+echo go >&9
+wait "$staging"
+umount /usr/bin/install
+exec 8>&- 9>&-
+"$helper" start-b
+"$helper" rollback
+"$helper" abandon
+idle b
 is a "$old" active
 
 # The switch ends while the old process works on. No roll until it has ended.

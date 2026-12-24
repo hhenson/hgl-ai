@@ -221,3 +221,64 @@ async fn a_failed_roll_takes_its_contracts_with_it() {
     assert!(set(&f).await["unprovided"].is_null());
     running.stop().await.unwrap();
 }
+
+/// The install broke with nobody able to say which version is there, the host went, and
+/// the operator ended the flight. Another unit rolls on another host, unless a version
+/// that can be there still consumes what the roll takes away.
+#[tokio::test(start_paused = true)]
+async fn a_broken_unit_of_unknown_version_holds_no_other_unit_once_its_flight_ended() {
+    for withdrawn in [false, true] {
+        let (f, mut running) = memory().await;
+        f.seed().await;
+        match withdrawn {
+            false => declare(&f, &[(MAIN, "deploy", "consumes")]),
+            true => declare(
+                &f,
+                &[(MAIN, "builder", "consumes"), (OLD, "deploy", "provides")],
+            ),
+        }
+        let mut other = f.report().await;
+        other["units"].as_object_mut().unwrap().remove("builder");
+        f.hub("deploy")
+            .doc_create("doc.deploy.host.other", other)
+            .await
+            .unwrap();
+        let p = f.tick().await;
+        let flight = p.flight.as_ref().unwrap();
+        assert_eq!(
+            (&*flight.op().unit, &*flight.op().host),
+            ("builder", "demo")
+        );
+        let flight = flight.id().to_owned();
+        let local = Fake::new(false);
+        // Not the pair of the order.
+        let image = |version: &str, build: &str| Image {
+            version: version.into(),
+            build: build.into(),
+        };
+        *local.image.lock().unwrap() = Inspection::Incomplete {
+            candidate: image(OLD, BASE),
+            prior: image(MAIN, BUILD),
+        };
+        f.apply(&p, &local).await.unwrap();
+        let broken = f.report().await["units"]["builder"].clone();
+        assert_eq!(
+            (&broken["state"], &broken["installed"]),
+            (&json!("broken"), &Value::Null)
+        );
+        ends::demo_goes(&f).await;
+        ends::asked(&f, &mut running, "e1", &flight).await;
+        let p = f.tick().await;
+        assert_eq!(p.ended["demo"].id(), flight);
+        if withdrawn {
+            assert!(p.flight.is_none());
+            let why = &p.stalled["deploy"];
+            assert!(why.contains("builder still consumes"), "{why}");
+        } else {
+            let next = p.flight.as_ref();
+            let next = next.unwrap_or_else(|| panic!("{:?}", p.stalled)).op();
+            assert_eq!((&*next.unit, &*next.host), ("deploy", "other"));
+        }
+        running.stop().await.unwrap();
+    }
+}

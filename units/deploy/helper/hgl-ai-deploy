@@ -94,14 +94,18 @@ check() {
     printf '%s\nchecked %s over %s\n' "${hash%% *}" "$candidate" "$installed"
 }
 
+# Put the files of the set $1 in place. Note in $2 the time just before that and in
+# $3 the time just after, where given: `put_back` ends what started in between.
 replace() {
     for dest in $files; do
         tmp=$(/usr/bin/mktemp "$dest.XXXXXXXX")
         /usr/bin/install -m 0755 "$1/${dest##*/}" "$tmp"
         fsync "$tmp"
+        [ -z "$2" ] || note_uptime "$2"
         /usr/bin/mv -fT "$tmp" "$dest"
         fsync "${dest%/*}"
     done
+    [ -z "$3" ] || note_uptime "$3"
     match_set '' "$1"
 }
 
@@ -122,8 +126,6 @@ deploy() {
     fsync "$state"
     [ "$phase" = complete ] || die "incomplete $phase"
     match_set '' "$active"
-    # Before `settled`: what runs then and started earlier has the old version.
-    note_uptime "$next/from"
     if [ -n "$manager" ]; then
         case $(/usr/bin/cat "$state/slot") in
             a) "$manager" "$1" a b ;;
@@ -156,7 +158,7 @@ deploy() {
             die 'a service started meanwhile, so the version before is back'
         fi
     fi
-    replace "$next/new"
+    replace "$next/new" "$next/from" ''
     verify_installed "$next" "$next/new"
 }
 
@@ -169,8 +171,7 @@ rollback() {
     [ "$action" = install ] || die 'no install to roll back'
     match_set "$live/old" "$live/old"
     publish_phase "$live" rollback
-    replace "$live/old"
-    note_uptime "$live/until"
+    replace "$live/old" '' "$live/until"
     /usr/bin/cp "$live/journal" "$live/restored"
     printf 'rollback %s over %s\n' "$previous" "$installed" >> "$live/restored"
     fsync "$live/restored"
