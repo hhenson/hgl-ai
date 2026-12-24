@@ -819,6 +819,6 @@ async fn a_landing_before_a_request_takes_effect_ends_it() {
     assert_eq!(p.flight.as_ref().expect("an order").op().build, build);
     assert!(p.asks.is_empty() && p.closed.len() == 1);
     let reason = &p.closed[0].reason;
-    assert!(reason.contains("landed or was asked for later"), "{reason}");
+    assert_eq!(*reason, format!("{next} landed later"));
     running.stop().await.unwrap();
 }

@@ -123,11 +123,11 @@ async fn checks(f: &Fleet) -> Vec<hgl_ai_kit::Check> {
     let mut keys = f.opts.keys.clone();
     keys.install.push(key.public_key());
     let opts = Options {
-        contracts: f.opts.contracts.clone(),
         repo: f.opts.repo.clone(),
         host: f.opts.host.clone(),
         keys,
         manifests: PathBuf::new(),
+        taken: None,
         hub: String::new(),
         credential: PathBuf::new(),
         agent: None,
@@ -604,11 +604,11 @@ fn full_set() -> Value {
 
 pub(super) async fn start(f: &Fleet, key: &Credential) -> hgl_ai_kit::Running {
     let opts = Options {
-        contracts: f.opts.contracts.clone(),
         repo: f.opts.repo.clone(),
         host: f.opts.host.clone(),
         keys: f.opts.keys.clone(),
         manifests: f.opts.manifests.clone(),
+        taken: f.opts.taken.clone(),
         hub: String::new(),
         credential: PathBuf::new(),
         agent: None,

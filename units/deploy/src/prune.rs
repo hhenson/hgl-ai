@@ -523,9 +523,7 @@ impl Plan {
             (_, Some((version, at))) => (Some(version.clone()), Some(*at)),
             _ => (wanted.cloned(), None),
         };
-        // It stands where it was taken, so a landing or a roll since then wins.
-        let last = self.roll_of(&unit).map_or(0, |(_, at)| *at);
-        let at = ask.taken_at.unwrap_or(self.seq).max(last);
+        let at = self.seq;
         if let Some(ask) = self.asks.get_mut(id) {
             ask.set_at = Some(at);
             (ask.instead_of, ask.instead_at) = (instead_of, instead_at);
@@ -715,20 +713,21 @@ impl Plan {
         for (id, reason) in ended {
             self.close(&id, &reason, &at);
         }
-        // One that has yet to set the target is too late if what is wanted now
-        // landed or was asked for since it was taken.
-        let places = self.places.as_ref().map(|p| &p.wanted);
+        // One that has yet to set the target is too late if another version
+        // landed since it was taken.
         let late: Vec<_> = self
             .asks
             .iter()
             .filter(|(_, r)| r.signed.is_none() && r.force.is_none() && r.set_at.is_none())
             .filter_map(|(id, r)| {
-                let wanted = self.wanted.get(&r.unit).filter(|now| **now != r.version)?;
-                let place = places.and_then(|places| places.get(&r.unit))?;
-                (*place > r.taken_at?).then(|| {
-                    let reason = format!("{wanted} landed or was asked for later");
-                    (id.clone(), reason)
-                })
+                self.wanted.get(&r.unit).filter(|now| **now != r.version)?;
+                let places = self.places.as_ref()?;
+                let found = places.found.get(&r.unit);
+                let own = |version: &String| found.is_none_or(|found| !found.contains(version));
+                let landings = self.landings_to(&r.unit, u64::MAX);
+                let (last, place) = landings.into_iter().find(|(version, _)| own(version))?;
+                (*last != r.version && place > r.taken_at?)
+                    .then(|| (id.clone(), format!("{last} landed later")))
             })
             .collect();
         for (id, reason) in late {
@@ -1885,12 +1884,16 @@ mod tests {
     async fn a_long_retry_chain_keeps_only_its_end() {
         let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
         let hub = hub.connect("deploy");
-        let schemas = Schemas::open(PathBuf::from("../../contracts")).unwrap();
+        let schemas = Schemas::built().unwrap();
         let proof = Proof {
             hub: &hub,
             schemas: &schemas,
             repo: "hgl-ai",
-            manifests: std::path::Path::new(""),
+            files: files::Files {
+                archive: None,
+                taken: None,
+                keep: false,
+            },
         };
         let version = "2".repeat(40);
         let id = |n: u64| format!("20261218-{n:06}-abcdef");
