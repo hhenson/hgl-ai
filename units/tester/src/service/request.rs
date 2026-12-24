@@ -420,11 +420,11 @@ fn submission_of(m: &Message, mut first: Value) -> Result<Value> {
     Ok(run)
 }
 
-/// What an earlier delivery of a late request saved. An absent
-/// binding or an expiry marker leaves nothing to answer with. The write of an
-/// earlier delivery can still be on its way to either of these, so a marker on
-/// the same precondition shuts it out before the request is refused. If that
-/// write won, it is the answer.
+/// What an earlier delivery of a late request saved. An absent binding or an
+/// expiry marker leaves nothing to answer with. The write of an earlier
+/// delivery can still be on its way to either of these, so a marker on the
+/// same precondition shuts it out before the request is refused. If that write
+/// won, it is the answer.
 async fn saved_submission(h: &dyn Hub, m: &Message) -> Result<Option<Value>> {
     let name = binding_name(m);
     let settle = || async {
