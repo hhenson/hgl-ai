@@ -754,9 +754,14 @@ async fn the_command_searches_by_the_relay_of_a_turn() {
             read: &mut |_| unreachable!("a search reads no file"),
         };
         let asked = parse(&["issues", "find", words, "--open"], &mut place).unwrap();
-        ask(&turn, asked, &command::Caller::default())
-            .await
-            .unwrap()
+        ask(
+            &turn,
+            asked,
+            &command::Caller::default(),
+            &mut std::io::sink(),
+        )
+        .await
+        .unwrap()
     };
     let done = run("passkey").await;
     assert_eq!(done.value["issues"].as_array().unwrap().len(), 1);

@@ -10,6 +10,7 @@ use hgl_ai_kit::{
     hub::new_id,
 };
 use serde_json::{Value, json};
+use std::io::Write;
 
 pub(super) const KIND: &str = "req.forge.write";
 
@@ -116,10 +117,19 @@ fn printed(body: &Value, value: &Value) -> Option<String> {
     })
 }
 
-/// Whatever goes wrong once it may be sent, the key is told, by which it is asked again.
-pub(super) async fn ask(hub: &dyn Hub, asked: Asked, wait: u32) -> Result<Done> {
+/// The key, by which it is asked again, is told before it is sent, since the run can be
+/// stopped while it waits, and again with whatever goes wrong.
+pub(super) async fn ask(
+    hub: &dyn Hub,
+    asked: Asked,
+    wait: u32,
+    err: &mut dyn Write,
+) -> Result<Done> {
     let key = asked.body["key"].as_str().unwrap_or_default();
     let again = format!("the same command with --key {key} asks again, and makes nothing twice");
+    // Not on standard output, which has one result. A closed one does not stop the write.
+    drop(writeln!(err, "forge: {again}"));
+    drop(err.flush());
     match send(hub, &asked, wait, "[forge.write] limit_s").await {
         Ok(Came::Done(value)) => match printed(&asked.body, &value) {
             Some(text) => Ok(Done::new(value, text)),

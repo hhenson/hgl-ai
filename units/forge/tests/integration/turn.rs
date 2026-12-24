@@ -113,6 +113,13 @@ async fn issues(
         .await
         .unwrap();
     assert!(run.status.success(), "{run:?}");
+    // Beside the one result, a write tells its key.
+    let told = String::from_utf8(run.stderr).unwrap();
+    assert_eq!(
+        told.contains("--key "),
+        send.0 == "req.forge.write",
+        "{told}"
+    );
     // It went by the relay, and once.
     let sent = relay.exchanges();
     assert_eq!(sent.len(), 1, "{sent:?}");

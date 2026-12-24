@@ -39,8 +39,9 @@ their numbers: those with every --label and with no --without. show gives one wi
 and its comments. --repo, --label and --without can be given more than once, but new takes
 one --repo. D is a day of this machine, YYYY-MM-DD, or a time, YYYYMMDDTHHMMSSZ: --from and --to
 go by the last change, and --to a day has that day too. F can be - for standard input.
-Each write has a key, by which it is made once. Where a write ends without an answer, its
-key is printed: the same command with that --key asks again, and makes nothing twice.
+Each write has a key, by which it is made once. It is printed on standard error before the
+write is sent: where a run is stopped or gets no answer, the same command with that --key
+asks again, and makes nothing twice.
 A label that lowers the risk needs the --thread of the owner's direction.";
 
 fn usage(why: impl std::fmt::Display) -> anyhow::Error {
@@ -378,10 +379,15 @@ async fn send(hub: &dyn Hub, asked: &Asked, wait: u32, limit: &str) -> Result<Ca
     Ok(Came::Done(value))
 }
 
-/// Ask it, each kind for its own time.
-pub(crate) async fn ask(hub: &dyn Hub, asked: Asked, caller: &Caller) -> Result<Done> {
+/// Ask it, each kind for its own time. `err` is told the key of a write before it is sent.
+pub(crate) async fn ask(
+    hub: &dyn Hub,
+    asked: Asked,
+    caller: &Caller,
+    err: &mut dyn Write,
+) -> Result<Done> {
     if asked.kind == write::KIND {
-        return write::ask(hub, asked, caller.write.limit_s).await;
+        return write::ask(hub, asked, caller.write.limit_s, err).await;
     }
     let wait = caller.find.answer_wait_s;
     let hint = "[forge.find] answer_wait_s: see the health of forge, and ask again";
@@ -456,7 +462,7 @@ impl Command for Issues {
             .build()?
             .block_on(async {
                 let hub = command::hub(ctx, || Ok(settings::load_from(&ctx.host_file()?, "hub")?));
-                ask(hub.await?.as_ref(), asked, &caller).await
+                ask(hub.await?.as_ref(), asked, &caller, &mut std::io::stderr()).await
             })
     }
 }

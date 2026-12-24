@@ -639,9 +639,9 @@ hgl-ai issues close REPO#N --reason-file F [--key K] [--json]
 ```
 
 They ask in v3, and in a seat's turn in the version that the bridge gives. `-` is standard
-input. Each run makes a new key. A run without an answer, or that is refused, prints its key:
-the same command with `--key` asks for the same write. The command waits `limit_s` of its own
-host.
+input. Each run makes a new key and prints it on standard error before the write is sent, so
+that it is known also where the run is stopped: the same command with `--key` asks for the
+same write. The command waits `limit_s` of its own host.
 
 ## Review receipt
 

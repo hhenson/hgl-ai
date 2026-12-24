@@ -256,6 +256,11 @@ fn entries(repo: &str, value: &Value) -> Result<Vec<LandAsk>> {
         .collect()
 }
 
+/// The error of a saved document names the part at fault, a field of it (hgl-ai#4371).
+pub(crate) fn in_part<T>(name: &str, read: Result<T>) -> Result<T> {
+    read.with_context(|| format!("part `{name}`"))
+}
+
 /// Read a public queue for display. The active ask can sort after another
 /// entry when both arrived in one second.
 pub fn read_document(repo: &str, value: &Value) -> Result<Vec<LandAsk>> {
@@ -396,11 +401,38 @@ impl Queue {
     }
 
     pub fn restore(repo: &str, value: &Value) -> Result<Self> {
-        let asks = entries(repo, value)?;
-        let through = value["through"].as_u64().context("missing REQ position")?;
-        let accepted = BTreeMap::<String, Accepted>::deserialize(&value["accepted"])?;
+        ensure!(value.is_object(), "it is not an object");
+        let named = match value["repo"] == repo {
+            true => Ok(()),
+            false => Err(anyhow::anyhow!("it does not name {repo}")),
+        };
+        in_part("repo", named)?;
+        let asks = in_part("asks", entries(repo, value))?;
+        let through = value["through"].as_u64().context("no REQ position");
+        let through = in_part("through", through)?;
+        let accepted = BTreeMap::<String, Accepted>::deserialize(&value["accepted"]);
+        let accepted = in_part("accepted", accepted.map_err(Into::into))?;
+        let places = in_part("accepted", Self::places(repo, &accepted))?;
+        let last = match places.last().copied().unwrap_or(0) == through {
+            true => Ok(()),
+            false => Err(anyhow::anyhow!("not the last place of `accepted`")),
+        };
+        in_part("through", last)?;
+        in_part("asks", Self::check_asks(&asks, &accepted))?;
+        let dropping = in_part("dropping", Self::drop_target(value, &asks))?;
+        Ok(Self {
+            repo: repo.into(),
+            asks,
+            through,
+            accepted,
+            dropping,
+        })
+    }
+
+    /// The REQ place of each accepted request.
+    fn places(repo: &str, accepted: &BTreeMap<String, Accepted>) -> Result<BTreeSet<u64>> {
         let mut places = BTreeSet::new();
-        for (id, r) in &accepted {
+        for (id, r) in accepted {
             check_land(&r.fixed, &r.body)?;
             ensure!(
                 hub::is_id(id)
@@ -415,17 +447,19 @@ impl Queue {
                 "invalid accepted Land request"
             );
         }
+        Ok(places)
+    }
+
+    fn check_asks(asks: &[LandAsk], accepted: &BTreeMap<String, Accepted>) -> Result<()> {
         ensure!(
-            places.last().copied().unwrap_or(0) == through
-                && asks
-                    .iter()
-                    .all(|a| accepted.get(&a.request).is_some_and(|r| {
-                        let about = &r.fixed["about"];
-                        about["pr"] == a.pr
-                            && about["head"] == a.head
-                            && about["issue"].as_u64().unwrap_or(a.pr) == a.task()
-                            && r.intake.timestamp() == a.asked_at.timestamp()
-                    })),
+            asks.iter()
+                .all(|a| accepted.get(&a.request).is_some_and(|r| {
+                    let about = &r.fixed["about"];
+                    about["pr"] == a.pr
+                        && about["head"] == a.head
+                        && about["issue"].as_u64().unwrap_or(a.pr) == a.task()
+                        && r.intake.timestamp() == a.asked_at.timestamp()
+                })),
             "missing or inconsistent Land history"
         );
         ensure!(
@@ -433,6 +467,11 @@ impl Queue {
                 .all(|w| accepted[&w[0].request].seq < accepted[&w[1].request].seq),
             "invalid dispatch order"
         );
+        Ok(())
+    }
+
+    /// The entry whose drop waits for its push to be settled.
+    fn drop_target(value: &Value, asks: &[LandAsk]) -> Result<Option<LandAsk>> {
         let drop_state = value.get("dropping").context("missing drop state")?;
         let dropping = Option::<LandAsk>::deserialize(drop_state)?;
         if let Some(target) = &dropping {
@@ -441,13 +480,7 @@ impl Queue {
                 "drop target changed"
             );
         }
-        Ok(Self {
-            repo: repo.into(),
-            asks,
-            through,
-            accepted,
-            dropping,
-        })
+        Ok(dropping)
     }
 
     fn display_order(&self) -> Vec<&LandAsk> {

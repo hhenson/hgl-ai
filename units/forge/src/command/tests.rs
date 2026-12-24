@@ -2,6 +2,7 @@ use super::*;
 use chrono::FixedOffset;
 use futures::StreamExt as _;
 use hgl_ai_kit::hub::memory::MemoryHub;
+use std::{cell::RefCell, rc::Rc};
 
 const FILE: &str = "It is done.\n";
 
@@ -191,7 +192,22 @@ fn a_write_has_a_key_and_the_same_command_with_it_asks_the_same() {
     );
 }
 
+/// Standard error, which the test reads while the command still waits.
+#[derive(Clone, Default)]
+struct Told(Rc<RefCell<Vec<u8>>>);
+
+impl Write for Told {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// What the command says where the forge's side of the hub answers so. None: not at all.
+/// Each write has told its key by the time that the request is there.
 async fn told(args: &[&str], answer: Option<Reply>) -> Result<Done> {
     let (bus, clock) = MemoryHub::scripted();
     bus.only(write::KIND, &["operator"]);
@@ -200,15 +216,21 @@ async fn told(args: &[&str], answer: Option<Reply>) -> Result<Done> {
     let mut requests = forge.requests("forge").await.unwrap();
     let operator = bus.connect("operator");
     let caller = Caller::default();
+    let key = asked.body["key"].as_str().unwrap().to_owned();
+    let err = Told::default();
+    let mut out = err.clone();
     let served = async {
         let given = requests.next().await.unwrap().unwrap();
         let msg = given.message.clone().unwrap();
+        let said = String::from_utf8(err.0.borrow().clone()).unwrap();
+        assert_eq!(said.lines().count(), 1, "{said}");
+        assert!(said.contains(&format!("--key {key} ")), "{said}");
         match answer {
             Some(reply) => forge.answer(&msg, reply.body(&msg.env.id)).await.unwrap(),
             None => clock.advance(Duration::hours(1)),
         }
     };
-    let (done, ()) = tokio::join!(ask(&operator, asked, &caller), served);
+    let (done, ()) = tokio::join!(ask(&operator, asked, &caller, &mut out), served);
     done
 }
 
@@ -235,6 +257,11 @@ async fn a_write_says_what_came_of_it_and_how_to_ask_again() {
         let value = &error.downcast_ref::<WithValue>().unwrap().value;
         assert_eq!(value["key"], "k-1");
     }
+    // Also a key that nobody gave, on which a later run rests.
+    let made = json!({"op":"create_issue","key":"any","number":13,"created":true});
+    let new = ["new", "--repo", "demo", "--title", "T", "--body-file", "F"];
+    let done = told(&new, Some(Reply::value(made))).await.unwrap();
+    assert_eq!(done.text, "demo#13 is made");
     let declined = json!({"op":"post_comment","key":"k-1","outcome":"declined"});
     let comment = ["comment", "demo#12", "--body-file", "F", "--key", "k-1"];
     let error = told(&comment, Some(Reply::value(declined))).await;

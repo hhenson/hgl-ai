@@ -87,9 +87,13 @@ async fn live_service_and_commands() {
         path
     };
     let url = live.url();
+    let list = host_file("list.toml", include_str!("../release.toml").into());
     let served = host_file(
         "served.toml",
-        format!("[release.hub]\nurl = {url:?}\ncredential = {service:?}\n"),
+        format!(
+            "[release]\nlist = {list:?}\n\
+             [release.hub]\nurl = {url:?}\ncredential = {service:?}\n"
+        ),
     );
     // The caller's file has no table of the unit.
     let called = host_file(
@@ -554,7 +558,7 @@ fn the_proof_runs_over_http_and_git() {
         "{shown}{:?}",
         String::from_utf8(done.stderr)
     );
-    assert_eq!(shown.lines().count(), 14, "{shown}");
+    assert_eq!(shown.lines().count(), 16, "{shown}");
     assert!(
         shown.lines().all(|line| line.starts_with("proved")),
         "{shown}"

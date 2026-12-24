@@ -157,6 +157,20 @@ struct File {
     release: Vec<toml::Table>,
 }
 
+/// Whether the text of a list says the same as [`OWN`]. Comments and the order of the keys
+/// say nothing.
+pub fn is_own(text: &str) -> Result<bool> {
+    // The parser's own error quotes the text.
+    let table = |text: &str| toml::from_str::<toml::Table>(text).map_err(|_| anyhow!("not TOML"));
+    Ok(table(text)? == table(OWN)?)
+}
+
+/// How much it has, for `health`.
+pub fn count(list: &List) -> String {
+    let (released, synced) = (list.releases.len(), list.sync.len());
+    format!("{released} released, {synced} only synced")
+}
+
 impl List {
     /// The list of this version of the unit.
     pub fn own() -> Result<Self> {
