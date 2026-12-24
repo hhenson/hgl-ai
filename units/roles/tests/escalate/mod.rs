@@ -59,11 +59,11 @@ exec run/program "$@"
     }
 
     fn finds(&self, req: &Value) {
-        self.says(&session(req), FINDING);
+        self.last_words(&session(req), FINDING);
     }
 
     /// The adaptor's capture has the model's last words.
-    pub fn says(&self, session: &str, words: &str) {
+    pub fn last_words(&self, session: &str, words: &str) {
         let captures = self.root.join(session).join("captures");
         fs::create_dir_all(&captures).unwrap();
         let file = captures.join("turn.json");

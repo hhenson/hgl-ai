@@ -16,7 +16,7 @@ impl Fixture {
         let text = fs::read_to_string(&adaptor).unwrap();
         fs::write(&adaptor, text.replace("= controller ]", "= architect ]")).unwrap();
         fs::write(f.root.join("session"), SESSION).unwrap();
-        f.says(SESSION, says);
+        f.last_words(SESSION, says);
         f
     }
 
@@ -161,7 +161,7 @@ fn a_turn_with_nothing_to_propose_ends_clean() {
     assert!(r.get("why").is_none() && r["run"].is_object(), "{r}");
     assert!(sent.is_empty());
 
-    f.says(SESSION, "Nothing to add.");
+    f.last_words(SESSION, "Nothing to add.");
     let (r, _, sent) = f.closing(&landed(), |asked| read_of(asked, "Fix it."));
     assert_eq!(r["outcome"], "clean", "{r}");
     assert!(r["why"].as_str().unwrap().contains("no JSON"), "{r}");
