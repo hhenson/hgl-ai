@@ -520,7 +520,7 @@ pub struct Closed {
 }
 
 /// Write `value` as the document `name`, whatever is there.
-async fn put(hub: &dyn Hub, name: &str, value: &Value) -> Result<()> {
+async fn write_down(hub: &dyn Hub, name: &str, value: &Value) -> Result<()> {
     loop {
         let done = match hub.doc_get(name).await? {
             Some(there) if there.value == *value => return Ok(()),
@@ -548,9 +548,9 @@ async fn closing(
     {
         return Ok(there.after);
     }
-    put(hub, &format!("{CLOSED_OVER}{request}"), before).await?;
+    write_down(hub, &format!("{CLOSED_OVER}{request}"), before).await?;
     let closing = Closing { of: of.0, after };
-    put(hub, &name, &encode(&closing)).await?;
+    write_down(hub, &name, &encode(&closing)).await?;
     Ok(closing.after)
 }
 
