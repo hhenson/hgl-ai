@@ -307,7 +307,7 @@ fn stopped_in(body: &Value, boot: &str) -> bool {
 }
 
 impl Drain {
-    async fn load(bus: &Bus, host: &str, boot: Time) -> kit::hub::Result<Self> {
+    pub(super) async fn load(bus: &Bus, host: &str, boot: Time) -> kit::hub::Result<Self> {
         let name = format!("doc.bridge.drains.{host}");
         let doc = bus.hub.doc_get(&name).await?;
         let mark = bus.hub.doc_get(&unsure_mark(host)).await?;

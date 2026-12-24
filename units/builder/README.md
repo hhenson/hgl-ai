@@ -141,6 +141,8 @@ the three times in milliseconds, which are never off.
 | `step_poll_ms` | 1000 | How often a waiting build looks again for what another builder process released. |
 | `step_reprobe_heartbeats` | 32 | macOS: the longest wait between two probes of a serial pool. 0: no probe. |
 | `step_artifacts_mib` | 256 | What the artifacts of one step may take together, and each packed program or test file alone. 0: no limit. |
+| `step_wait_report_gib` | 4 | How far a memory figure of the pool moves before a waiting build writes its record again. 0: each move counts. |
+| `step_wait_report_cores` | 16 | The same for the idle cores. |
 
 With a step pool a step reserves what it was measured to use (hgl-ai#4399): the highest
 `peak_bytes` of its recent runs and the margin, but no more than its limit or the pool.
@@ -222,7 +224,9 @@ While the first ready step of a running build waits for memory, the build's
 or a cleanup), what it asks for and the pool's figures. A figure that was
 not measured is left out. The builder logs the same as one `waiting:` line.
 Both change only when the step or the reason changes or a figure moves by
-4 GiB or 16 cores. `build status` reads the hub's record, which has no live
+`step_wait_report_gib` or `step_wait_report_cores`. An SDK installation that
+waits for memory before the first step shows the same, as the step
+`SDK installation`. `build status` reads the hub's record, which has no live
 step state, so it does not show the wait.
 
 ## What a pending record states
@@ -591,11 +595,22 @@ raise a pin together with the cases that need it.
 
 Deploy verifies a roll by `running_commit` in the started service's `up`.
 An artifact build of `hgl-ai` compiles with `HGL_AI_BUILD_COMMIT` set to
-the unit's version, taken from the verified checkout of main. A recipe
-cannot set it. No other build has it. The stamp is part of the work and
-admission identity: a gate's pass does not answer for the artifact, and
-a later request for the same version and tree reuses the stamped work.
-Other repositories have no stamp, so a gate answers for their artifacts.
+the unit's version, taken from the verified checkout of main. No other build
+has it. The stamp is part of the work and admission identity: a gate's pass
+does not answer for the artifact, and a later request for the same version
+and tree reuses the stamped work. Other repositories have no stamp, so a gate
+answers for their artifacts.
+
+Only the builder sets the variable. It drops it from a recipe's `env`, and
+refuses, before a step runs, a unit whose recipe names it in a step's `run`, or
+which has a tracked `*.sh` that names it. A gate and a Ready build of `hgl-ai`
+refuse this too, so that no such change lands.
+
+A script can still change the variable without its name, as `env -i` does. So
+the `pack` step also fails if the program `hgl-ai-<unit>` of a service, from
+Cargo's messages or a step's `artifacts`, does not hold the stamp. A unit is a
+service where its `contracts/<unit>/hub.toml` has an `identity`. This finds a
+lost stamp. It does not prove which commit `up` reports.
 
 The build record holds the stamp in `stamp`. At its start a builder replaces
 each of its host's passing `hgl-ai` artifacts without one, as `fresh` does,

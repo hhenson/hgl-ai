@@ -94,6 +94,34 @@ pub(crate) async fn events(
     Ok((turns, folded))
 }
 
+/// A task's retained events as one fold left them.
+pub(crate) struct Line(Vec<Event>);
+
+impl Line {
+    /// The ID and the EVT place of each event of one kind, in EVT order.
+    pub fn of(&self, kind: &str) -> Vec<(String, u64)> {
+        let rows = self.0.iter().filter(|e| e.kind == kind);
+        rows.map(|e| (e.id.clone(), e.place)).collect()
+    }
+}
+
+/// The task's whole timeline, or none while state has not written all of it or
+/// is writing it anew. A landing in it has every earlier event beside it.
+pub(crate) async fn whole(hub: &dyn Hub, task: &Task) -> Result<Option<Line>> {
+    let Some(parts) = read_parts(hub, task).await? else {
+        return Ok(None);
+    };
+    // The first part is written last.
+    let header = |p: &Part| (p.parts, p.folded.place, p.folded.id.clone());
+    let now = read_part(hub, task, 1).await?;
+    if now.as_ref().map(header) != parts.first().map(header) {
+        return Ok(None);
+    }
+    let rows: Vec<_> = parts.into_iter().flat_map(|p| p.rows).collect();
+    let ordered = rows.windows(2).all(|pair| pair[0].place < pair[1].place);
+    Ok(ordered.then_some(Line(rows)))
+}
+
 pub(crate) struct Label {
     pub place: u64,
     pub id: String,

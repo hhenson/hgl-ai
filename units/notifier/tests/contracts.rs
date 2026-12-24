@@ -80,6 +80,7 @@ async fn the_service() {
         "evt.deploy.rolled_back",
         "evt.receiver.report",
         "evt.builder.fault",
+        "evt.release.stopped",
         "evt.lander.override",
         "evt.state.override",
         "evt.usage.override",

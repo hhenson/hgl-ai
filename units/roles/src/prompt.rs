@@ -406,6 +406,77 @@ pub fn escalate(j: &Job, limits: &Limits, relay: bool) -> String {
     s
 }
 
+/// The architect's turn for a worker's lines for a context layer (hgl-ai#3433).
+pub fn lines(j: &Job, limits: &Limits) -> String {
+    let b = &j.binding;
+    let place = match j.layer.get() {
+        Some(place) => match &place.path {
+            Some(path) => format!("`{path}` in {}", place.repo),
+            None => format!("the `AGENTS.md` and the docs of {}", place.repo),
+        },
+        None => "a place that is not known".into(),
+    };
+    let mut s = String::new();
+    // The base comes before all else, with the same bytes in every session of its versions.
+    for layer in j.base.get().into_iter().flatten() {
+        let (name, file, repo) = (&layer.name, layer.place.file(), &layer.place.repo);
+        let _ = match &layer.read {
+            Ok((commit, text)) => {
+                let text = text.trim_end();
+                writeln!(
+                    s,
+                    "Context: {name}, `{file}` in {repo} at {commit}\n{text}\n"
+                )
+            }
+            Err(why) => writeln!(s, "The text of {name} is not at hand: {why}\n"),
+        };
+    }
+    if let Some(topics) = j.topics.as_ref().filter(|t| !t.is_empty()) {
+        s.push_str("Your open topics\n");
+        for topic in topics {
+            let _ = writeln!(s, "{topic}");
+        }
+    }
+    let _ = write!(
+        s,
+        "You are seat `{}` (architect) on host `{}`, running {} with {} model `{}`.\nA worker's task is over, and its handoff had lines for {}, which is {place}. Decide whether the layer should change. This turn belongs to no task and has no checkout: the current directory is empty and read-only. Do not build, test or push.\n{}",
+        j.serves(),
+        b.host,
+        b.runtime,
+        b.family,
+        b.model,
+        crate::lines::layer(j),
+        include_str!("../skills/lines.md")
+    );
+    s.push_str(&crate::relay::commands(&j.role, limits));
+    s.push_str("The note, with text from the worker\n");
+    let note = &j.items()[0].note;
+    let _ = writeln!(s, "{}\n{}", note["env"], note["body"]);
+    s
+}
+
+/// A control seat's last turn on a task, for the layer of its role (hgl-ai#3424).
+pub fn distil(j: &Job, place: &crate::distil::Place, limits: &Limits) -> String {
+    let b = &j.binding;
+    let mut s = format!(
+        "You are seat `{}` ({}) on host `{}`, running {} with {} model `{}`.\nTask {}#{} is over, as the note below says, and this is your last turn on it: your session on it is then forgotten. The layer of your role is `{}` in the repository `{}`. This turn has no checkout: the current directory is empty and read-only. Do not build, test, push or write to the forge.\n{}",
+        j.serves(),
+        j.role,
+        b.host,
+        b.runtime,
+        b.family,
+        b.model,
+        j.repo(),
+        j.issue(),
+        place.path,
+        place.repo,
+        include_str!("../skills/distil.md")
+    );
+    s.push_str(&crate::relay::lookups());
+    context(j, limits, &mut s);
+    s
+}
+
 /// The triage seat's pass over the open issues of one repository (hgl-ai#4555). `commit` is
 /// that of the files in the current directory.
 pub fn triage(j: &Job, limits: &Limits, commit: &str) -> String {

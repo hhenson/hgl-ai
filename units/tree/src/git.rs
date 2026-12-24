@@ -98,19 +98,7 @@ impl Git {
         // busy fails as before. No sleep: the failed spawn and a yield are the pacing.
         let mut busy = None;
         for _ in 0..200 {
-            match Command::new(&self.program)
-                .args(&args)
-                .current_dir(cwd)
-                .env_remove("GIT_DIR")
-                .env_remove("GIT_WORK_TREE")
-                .env_remove("GIT_COMMON_DIR")
-                .envs(self.env.iter().map(|(k, v)| (k, v)))
-                .envs(env.iter().map(|(k, v)| (k, v)))
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .env("LC_ALL", "C")
-                .stdin(Stdio::null())
-                .output()
-            {
+            match self.command(cwd, &args, env).stdin(Stdio::null()).output() {
                 Ok(out) => return Ok(out),
                 Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
                     busy = Some(e);
@@ -123,6 +111,21 @@ impl Git {
             &self.program,
             busy.expect("busy after 200 attempts"),
         ))
+    }
+
+    fn command(&self, cwd: &Path, args: &[OsString], env: &[(&str, &OsStr)]) -> Command {
+        let mut command = Command::new(&self.program);
+        command
+            .args(args)
+            .current_dir(cwd)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C");
+        command
     }
 
     /// Run and return stdout bytes unchanged, including non-UTF-8 patch content.
@@ -324,6 +327,74 @@ impl TreeGit {
             .map(|(k, v)| (k.as_str(), v.as_os_str()))
             .collect();
         self.git.run_bytes_env(cwd, args, &vars)
+    }
+
+    /// Delete the ref `name`, which is at `old`, and its log. Git holds the ref's lock while
+    /// `held` runs, so no other Git changes either. An error of `held` leaves both. No hook
+    /// runs.
+    pub(crate) fn delete_ref_holding(
+        &self,
+        cwd: &Path,
+        name: &str,
+        old: &str,
+        held: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        use std::io::{BufRead as _, BufReader, Read as _, Seek as _, Write as _};
+        let args = ["-c", "core.hooksPath=/dev/null", "update-ref", "--stdin"];
+        let (args, vars) = self.args_env(cwd, args, &[])?;
+        let vars: Vec<_> = vars
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_os_str()))
+            .collect();
+        let failed = |e| TreeError::io(&self.git.program, e);
+        // A file, not a pipe: Git never waits for someone to read what it has to say.
+        let mut errors = tempfile::tempfile().map_err(failed)?;
+        let mut child = self
+            .git
+            .command(cwd, &args, &vars)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(errors.try_clone().map_err(failed)?)
+            .spawn()
+            .map_err(failed)?;
+        let mut input = child.stdin.take().expect("a piped stdin");
+        let mut answers = BufReader::new(child.stdout.take().expect("a piped stdout"));
+        // A Git that stopped closes its end: its answer is missing, and stderr says why.
+        let mut ask = |lines: &str, answer: &str| -> bool {
+            let mut line = String::new();
+            let sent = input
+                .write_all(lines.as_bytes())
+                .and_then(|()| input.flush());
+            while sent.is_ok() && answers.read_line(&mut line).is_ok_and(|n| n > 0) {
+                if line.trim_end() == answer {
+                    return true;
+                }
+                line.clear();
+            }
+            false
+        };
+        let locked = ask(
+            &format!("start\ndelete {name} {old}\nprepare\n"),
+            "prepare: ok",
+        );
+        let done = if locked { held() } else { Ok(()) };
+        let deleted = locked && done.is_ok() && ask("commit\n", "commit: ok");
+        // Without a commit, the end of its input makes Git give the lock back.
+        drop(input);
+        drop(answers);
+        let status = child.wait().map_err(failed)?;
+        done?;
+        if deleted && status.success() {
+            return Ok(());
+        }
+        let mut why = Vec::new();
+        let _ = errors.rewind().and_then(|()| errors.read_to_end(&mut why));
+        let why = String::from_utf8_lossy(&why);
+        Err(TreeError::Git {
+            args: format!("update-ref --stdin: delete {name}"),
+            code: status.code(),
+            stderr: why.trim().to_string(),
+        })
     }
 
     pub(crate) fn check<I, S>(&self, cwd: &Path, args: I) -> Result<bool>

@@ -93,7 +93,7 @@
         "task",
         "ask"
       ],
-      "description": "Added (card): end a seat's wait on one build or test run, named by its ask. The check: in one put-if-revision of doc.bridge.seat.<seat>, the bridge removes the ask only where the document lists that ask id; otherwise it refuses, and the reply names the ask the seat waits on, if any. So a late end for one build never ends a wait on another."
+      "description": "Added (card): end a seat's wait on one build or test run, named by its ask. The check: in one put-if-revision of doc.bridge.seat.<seat>, the bridge removes the ask only where the document lists that ask id; otherwise it refuses, and the reply names the ask the seat waits on, if any. So a late end for one build never ends a wait on another. The same request asked again is answered done while the bridge keeps its receipt (doc.bridge.seat `asks`). After that it is refused, since the ask is not listed any more. It never ends another wait, since it names its ask."
     }
   },
   "required": [

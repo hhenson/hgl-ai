@@ -107,7 +107,7 @@ impl Draft {
 /// separate from audit commands. Ignore the rest of the vendor file.
 #[derive(serde::Deserialize)]
 pub struct Capture {
-    summary: Option<String>,
+    pub summary: Option<String>,
     #[serde(default)]
     actions: Vec<Value>,
     #[serde(default)]
@@ -146,9 +146,10 @@ pub fn capture(session: &Path, result: &Value) -> Option<Capture> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// The task and the binding's number. A triage pass has neither.
+/// The task and the binding's number. A turn without a topic states neither, though
+/// [`crate::lines`]'s has a number for the seat adaptor.
 fn bound(j: &Job, record: &mut Value) {
-    if j.triage.is_none() {
+    if !j.taskless() {
         record["task"] = j.task();
         record["binding"] = json!(j.binding.number);
     }
@@ -167,7 +168,11 @@ pub fn usage(j: &Job, run: &Run) -> Value {
         "seat":j.seat,"provider":provider,"family":b.family,
         "model":b.model,"at":utc_now_stamp(),"input_tokens":run.usage["input_tokens"],"output_tokens":run.usage["output_tokens"]});
     bound(j, &mut body);
-    json!({"kind":"evt.roles.run","about":j.about(),"body":body})
+    let mut event = json!({"kind":"evt.roles.run","body":body});
+    if !j.has_lines() {
+        event["about"] = j.about();
+    }
+    event
 }
 
 // The bridge merges the returned parts. Omitting model preserves the previous

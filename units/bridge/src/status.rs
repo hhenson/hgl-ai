@@ -519,6 +519,11 @@ impl View {
             format!("`hgl-ai bridge override {way} {id}{words} --at {at} --reason REASON`")
         };
         let past = format!("{}, or {}", way(ways::MOVE), way(ways::DROP));
+        // What follows a cure. A closure of the coordinator's is not moved either.
+        let else_past = match open.begun {
+            true => format!(". The close of its task has begun with {id}, so it is not dropped"),
+            false => format!(", or {past}"),
+        };
         // A control seat's bridge takes its topics' notes.
         let served = match seat {
             Seat::Topic { name, .. } => name.clone(),
@@ -530,11 +535,15 @@ impl View {
                     let bind = "has no binding in force: the coordinator binds it, or";
                     Why::new("unbound", format!("{name} {bind} {past}"))
                 }
+                _ if open.begun => {
+                    let text = format!("no bridge serves {served}: serve it again{else_past}");
+                    Why::new("away", text)
+                }
                 _ => Why::new("away", format!("no bridge serves {served}: {past}")),
             });
         };
         if let Some(since) = self.away(host) {
-            let away = format!("the bridge of {host} is away ({since}): start it, or {past}");
+            let away = format!("the bridge of {host} is away ({since}): start it{else_past}");
             return Ok(Why::new("away", away));
         }
         if open.unread {
@@ -553,7 +562,7 @@ impl View {
         }
         let said = self.said(&served);
         if said["state"] == "stopped" {
-            let text = format!("{host} answered stopped: restart it, or {past}");
+            let text = format!("{host} answered stopped: restart it{else_past}");
             return Ok(Why::new("stopped", text));
         }
         if let Some(why) = self.wait(note, &docs) {
@@ -570,7 +579,7 @@ impl View {
             // No turn starts without them, for a `deliver` neither.
             Some("held") if reason == Some(passed::UNREAD) => {
                 let text = format!("{served} is held: {}", passed::UNREAD);
-                let text = format!("{text}. Correct them with `hgl-ai rules`, or {past}");
+                let text = format!("{text}. Correct them with `hgl-ai rules`{else_past}");
                 return Ok(Why::new("held", text));
             }
             _ if !holds.is_empty() => {
@@ -594,7 +603,10 @@ impl View {
                 return Ok(Why::new("limited", text));
             }
             Some("off") => {
-                return Ok(Why::new("off", format!("{served} is off: {past}")));
+                return Ok(Why::new(
+                    "off",
+                    format!("{served} is off: serve it again{else_past}"),
+                ));
             }
             _ => {}
         }
@@ -755,6 +767,8 @@ struct Open {
     revision: Option<u64>,
     /// It has a document that cannot be read.
     unread: bool,
+    /// The close of its task has begun with it, so no override drops it ([`topics`]).
+    begun: bool,
     msg: Option<Message>,
 }
 
@@ -776,6 +790,7 @@ impl Open {
             seat,
             revision: doc.as_ref().map(|doc| doc.revision.0),
             unread,
+            begun: read.is_some_and(|doc| topics::close_begun(&doc.value)),
             msg: bus.hub.fetch(&note.id).await?,
             note,
         }))
@@ -1043,9 +1058,20 @@ mod tests {
         .await;
         let doc = json!({"note":"moved","seat":unbound});
         let at = rig.doc("doc.bridge.note.moved", doc).await;
+        // The close of a task has begun with this one, and its desk is served nowhere.
+        let desk = json!({"kind":"control","name":"desk"});
+        rig.taken("closure", &desk).await;
+        let doc = json!({"note":"closure","seat":desk,"closes":true});
+        rig.doc("doc.bridge.note.closure", doc).await;
 
         let done = rig.look().await;
-        assert_eq!(list(&done.value, "notes").len(), 2, "{}", done.value);
+        assert_eq!(list(&done.value, "notes").len(), 3, "{}", done.value);
+        let text = text_of(&done, "closure");
+        assert!(
+            text.contains("no bridge serves desk: serve it again"),
+            "{text}"
+        );
+        assert!(!text.contains("override drop"), "{text}");
         let none = note(&done, "none");
         assert_eq!(none["waits"], "away");
         assert_eq!(none["revision"], Value::Null);
