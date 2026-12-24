@@ -88,8 +88,9 @@ cut that names no release, stops it at once with `hgl-ai release withdraw REPO`.
 
 - **Each names the run** that was there when the command was given and its version, and is
   refused where the run or its version is another by then. Without a run nothing is asked for.
-  A run whose id cannot be read is named `unread-REVISION`, by its document; a request that
-  names none is refused there.
+  A run whose id cannot be read is named `unread-REVISION`, by its document, and so is one whose
+  id begins with `unread-`: such a name is never an id. A request that names none is refused
+  there.
 - **A request that comes twice acts once,** also with others between: what it is for is in
   `doc.release.acted.ID` before it acts, and then what came of it, a refusal too. That stays, as
   the kit's own claim of each request does.
@@ -98,9 +99,10 @@ cut that names no release, stops it at once with `hgl-ai release withdraw REPO`.
   is kept, and each abandoned number that can be read, whatever else its row or the run lost.
 - **What a run waits for, or the row of a landing, that cannot be read** stops the run with
   `withdraw`; where every check held, the first is a stop of its own, `waits`. The next run takes
-  the first away when it starts. Of the row it keeps each part that can be read, and the issue
-  that asks for the review also by `doc.release.asked.REPO.ISSUE`, so no second one is filed. If
-  one receipt cannot be read, none of the row counts: the review is asked for again.
+  the first away when it starts. Of the row it keeps what it landed as, where that can be read,
+  and the issue that asks for the review, by `doc.release.asked.REPO.ISSUE`, so no second one is
+  filed; where that does not name one for sure, another is. It keeps no receipt, since a later
+  one can be missing: the review is asked for again.
 - **A need that never comes** is mended by another cut. With a version file that takes a new
   version too, since the cut is where the version landed: the same one gives the same cut.
 - **No way yet:** a landing that no receipt can name waits for `override publish`

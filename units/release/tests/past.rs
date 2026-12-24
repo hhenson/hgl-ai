@@ -184,6 +184,75 @@ async fn a_request_that_was_overtaken_says_what_became_of_the_run() {
     }
 }
 
+/// The same with `again`: the run ended with the stop that was to be lifted, and another run may
+/// have come since.
+#[tokio::test]
+async fn an_again_that_was_overtaken_is_refused() {
+    for next in [false, true] {
+        let bench = stopped().await;
+        bench.bus.cut(RUN, 0);
+        let error = bench.preparer().act(&asked("act-1", Act::Again)).await;
+        assert!(error.unwrap_err().is::<HubError>());
+        does(&bench, "end-1", Act::Withdraw).await;
+        if next {
+            bench.prepare("hgraph", "ask-2").await;
+        }
+        let run = bench.run("hgraph").await;
+        for _ in 0..2 {
+            let why = refuses(&bench, &asked("act-1", Act::Again)).await;
+            let says = if next { "is over" } else { "is withdrawn" };
+            assert!(why.contains(says), "{why}");
+        }
+        assert_eq!(bench.run("hgraph").await, run);
+    }
+}
+
+/// Every id that an envelope can have is one to remember a request by.
+#[tokio::test]
+async fn a_request_with_the_longest_id_acts_once() {
+    for id in ["_".repeat(160), "-".repeat(160)] {
+        let bench = stopped().await;
+        does(&bench, &id, Act::Withdraw).await;
+        bench.prepare("hgraph", "ask-2").await;
+        does(&bench, &id, Act::Withdraw).await;
+        assert_eq!(bench.run("hgraph").await["state"], "preparing");
+    }
+}
+
+/// A run without an id is named by its revision. The run that comes after it has that very name
+/// for its id: the late request does not end it, and a request can still name it.
+#[tokio::test]
+async fn a_name_by_the_revision_is_never_the_id_of_another_run() {
+    let bench = stopped().await;
+    spoil(
+        &bench,
+        RUN,
+        json!({ "state": "preparing", "version": "0.9.42" }),
+    )
+    .await;
+    let read = async || {
+        let doc = run::of(&bench.unit(), "hgraph").await.unwrap().unwrap();
+        run::handle(&doc)
+    };
+    let name = read().await;
+    let named = |id, run| Asked {
+        run: Some(run),
+        version: Some("0.9.42"),
+        ..asked(id, Act::Withdraw)
+    };
+    let does = async |asked: &Asked<'_>| bench.preparer().act(asked).await.unwrap();
+    assert_eq!(does(&named("end-1", &name)).await, Started::Yes);
+    let next = bench.prepare("hgraph", &name).await;
+    assert_eq!(
+        (&next["id"], &next["version"]),
+        (&json!(name), &json!("0.9.42"))
+    );
+    let why = refuses(&bench, &named("end-2", &name)).await;
+    assert!(why.contains("any more"), "{why}");
+    let own = read().await;
+    assert_eq!(does(&named("end-3", &own)).await, Started::Yes);
+}
+
 /// The hub goes away at each write of a request, and the request comes again after a restart.
 #[tokio::test]
 async fn a_request_that_is_cut_off_anywhere_is_finished_by_the_next_try() {
