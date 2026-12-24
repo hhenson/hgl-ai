@@ -2,11 +2,26 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use hgl_ai_kit::{UtcClock, command, hub::nats::NatsHub, settings};
-use hgl_ai_notifier::{sender, service, settings::Live, way};
+use hgl_ai_notifier::{sender, service, settings::Live, wake, way};
 
 #[derive(serde::Deserialize)]
 struct Settings {
     hub: settings::HubSettings,
+}
+
+/// A read goes with the unit's hub where the host file has it, or else with the caller's.
+#[derive(serde::Deserialize)]
+struct Reader {
+    hub: Option<settings::HubSettings>,
+}
+
+fn reader(ctx: &command::Ctx) -> Result<settings::HubSettings> {
+    let path = ctx.host_file()?;
+    let own: Reader = settings::load_from(&path, "notifier")?;
+    Ok(match own.hub {
+        Some(hub) => hub,
+        None => settings::load_from(&path, "hub")?,
+    })
 }
 
 struct Notifier;
@@ -30,9 +45,18 @@ impl command::Command for Notifier {
             }
             ["override"] => return Ok(way::list()),
             ["override", rest @ ..] => Some(way::parse(rest)?),
+            ["wakes"] => {
+                return tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(async {
+                        let hub = command::hub(ctx, || reader(ctx)).await?;
+                        Ok(wake::show(hub.as_ref()).await?)
+                    });
+            }
             [] | ["serve"] => None,
             _ => {
-                let text = "usage: hgl-ai notifier serve | health | override";
+                let text = "usage: hgl-ai notifier serve | health | wakes | override";
                 return Err(command::Usage(text.into()).into());
             }
         };

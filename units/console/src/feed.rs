@@ -71,7 +71,11 @@ const SOURCES: [Source; 11] = [
         "doc.state.thread.v2",
         &["issue_text.title"],
     ),
-    all("doc.rules.rules", "doc.rules.v2", &["queue_priority", "ways"]),
+    all(
+        "doc.rules.rules",
+        "doc.rules.v2",
+        &["queue_priority", "ways"],
+    ),
     all("doc.state.host.", "doc.state.host.v1", &["host", "units"]),
     all("doc.deploy.host.", "doc.deploy.host.v1", &["units"]),
     live(
