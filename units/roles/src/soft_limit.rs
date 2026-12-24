@@ -127,7 +127,7 @@ impl<'a> Control<'a> {
         }
         let mut warning = json!({"id":id,"kind":"evt.roles.limit","body":body});
         if !self.job.distils() {
-            warning["about"] = self.job.task();
+            warning["about"] = self.job.about();
         }
         json!({ "warning": warning })
     }

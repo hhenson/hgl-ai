@@ -7,7 +7,8 @@ use sha2::{Digest, Sha256};
 #[derive(Deserialize)]
 pub struct Binding {
     pub host: String,
-    /// 0 where the request has none: [`crate::distil`]'s turn alone goes without.
+    /// 0 where the request has none, as a control seat's turn without a topic. Every other turn
+    /// has one, and [`crate::distil`]'s takes one from its note.
     #[serde(default)]
     pub number: u64,
     /// This and the next three are empty for the pin updater, whose binding has none.
@@ -80,6 +81,9 @@ pub struct Job {
     pub layers: Value,
     /// A control seat's open topics.
     pub topics: Option<Vec<Value>>,
+    /// The one `note.triage` of a triage turn.
+    #[serde(skip)]
+    pub triage: Option<crate::triage::Pass>,
     pub create: Option<Value>,
     /// The EVT place at which the task's issue was opened again. Absent: its first life.
     pub life: Option<u64>,
@@ -148,10 +152,13 @@ impl Job {
     pub fn parse(v: &Value) -> Result<Self> {
         let mut j: Self = serde_json::from_value(v.clone()).context("invalid worker request")?;
         let reviewer = j.role == "reviewer";
-        let control = matches!(j.role.as_str(), "architect" | "designer" | "controller");
+        let triage = j.role == "triage";
+        let control = triage || matches!(j.role.as_str(), "architect" | "designer" | "controller");
         let pins = j.role == "pin-updater";
         let distil = crate::distil::is(v);
-        if distil {
+        if triage {
+            j.triage = Some(crate::triage::Pass::parse(&j, v)?);
+        } else if distil {
             j.take_seat(v)?;
         } else if control {
             j.take_topic(&v["topic"])?;
@@ -195,7 +202,7 @@ impl Job {
         };
         ensure!(
             turn_id(&j.turn_id)
-                && b.number > 0
+                && (b.number > 0) != triage
                 && matches(&b.host, r"^[a-z0-9][a-z0-9-]{0,31}$")
                 && runs,
             "invalid turn id or binding"
@@ -252,6 +259,9 @@ impl Job {
         }
         if distil {
             crate::distil::check(&j)?;
+            return Ok(j);
+        }
+        if triage {
             return Ok(j);
         }
         if reviewer || control {
@@ -389,15 +399,15 @@ impl Job {
     }
     /// Whether a control seat runs the turn, in a topic of its own or without one.
     pub fn control(&self) -> bool {
-        self.seat["kind"] == "topic" || self.distils()
+        self.seat["kind"] == "topic" || self.taskless()
     }
-    /// Whether the architect runs the turn, for one `note.distil`. It has no task.
-    pub fn distils(&self) -> bool {
+    /// Whether a control seat runs the turn without a topic, and so without a task.
+    pub fn taskless(&self) -> bool {
         self.seat["kind"] == "control"
     }
-    /// Whether the turn has no checkout, and so no round end.
-    pub fn treeless(&self) -> bool {
-        self.escalated() || self.distils()
+    /// Whether the architect runs the turn, for one `note.distil`.
+    pub fn distils(&self) -> bool {
+        self.taskless() && self.triage.is_none()
     }
     /// Why the turn may send no note and no question, if it may not.
     pub fn silent(&self) -> Option<&'static str> {
@@ -410,9 +420,13 @@ impl Job {
     pub fn escalated(&self) -> bool {
         self.role == "controller"
     }
+    /// Whether the turn has no checkout, and so no round end.
+    pub fn apart(&self) -> bool {
+        self.escalated() || self.taskless()
+    }
     /// Whether the run may write the task's tree.
     pub fn writes(&self) -> bool {
-        self.review.is_none() && !self.treeless()
+        self.review.is_none() && !self.apart()
     }
     /// Who answers for a verdict: a worker, or the control seat of a topic.
     pub fn reviewer(&self) -> Value {
@@ -435,14 +449,17 @@ impl Job {
         self.binding.session.as_deref()
     }
     pub fn repo(&self) -> &str {
-        self.seat["repo"].as_str().unwrap_or_default()
+        match &self.triage {
+            Some(pass) => &pass.repo,
+            None => self.seat["repo"].as_str().unwrap_or_default(),
+        }
     }
     pub fn issue(&self) -> u64 {
         self.seat["issue"].as_u64().unwrap_or_default()
     }
     pub fn serves(&self) -> String {
-        if self.distils() {
-            return self.seat["name"].as_str().unwrap().to_owned();
+        if self.taskless() {
+            return self.seat["name"].as_str().unwrap_or_default().into();
         }
         format!(
             "{}-{}#{}",
@@ -460,8 +477,18 @@ impl Job {
     pub fn task(&self) -> Value {
         json!({"repo":self.repo(),"issue":self.issue()})
     }
+    /// What the turn's messages are about: its task, or for a triage pass the repository.
+    /// [`Job::distils`]'s are about nothing, and leave it out.
+    pub fn about(&self) -> Value {
+        match &self.triage {
+            Some(pass) => json!({"repo":pass.repo}),
+            None => self.task(),
+        }
+    }
+    /// The binding as the seat adaptors take it. A triage pass has no number, and they need
+    /// one: its session is forgotten after each turn, so it is always the first.
     pub fn copy(&self) -> Value {
-        json!({"seat":self.seat,"number":self.binding.number})
+        json!({"seat":self.seat,"number":self.binding.number.max(1)})
     }
     pub fn items(&self) -> &[Item] {
         self.notes.as_deref().unwrap_or_default()

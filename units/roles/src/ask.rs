@@ -376,6 +376,7 @@ impl TurnHandler<'_> {
         if let Some(why) = j.silent() {
             anyhow::bail!(why);
         }
+        ensure!(j.triage.is_none(), crate::triage::COUNT_ALONE);
         ensure!(
             j.review.is_none(),
             "a review or a sign-off cannot ask the owner: its turn never gets the answer. Say it \

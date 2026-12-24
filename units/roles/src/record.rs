@@ -20,13 +20,9 @@ impl Draft {
             .map(|n| json!({"id":n.note["env"]["id"],"kind":n.note["env"]["kind"]}))
             .collect::<Vec<_>>();
         let mut record = json!({"id":j.turn_id,"started_at":utc_now_stamp(),"notes":notes,
-            "host":b.host,"seat":j.seat,"role":j.role,"binding":b.number,
-            "task":j.task(),"target":j.target,"can_write":false,"family":null});
-        if j.distils() {
-            // It has no task, and its number is the adaptor's alone.
-            let fields = record.as_object_mut().unwrap();
-            fields.retain(|key, _| !matches!(key.as_str(), "task" | "binding"));
-        }
+            "host":b.host,"seat":j.seat,"role":j.role,
+            "target":j.target,"can_write":false,"family":null});
+        bound(j, &mut record);
         Self {
             started: Instant::now(),
             record,
@@ -62,7 +58,7 @@ impl Draft {
         r["phase"] = json!("ended");
         r["outcome"] = result["outcome"].clone();
         if let Some(run) = run {
-            if !j.treeless() {
+            if !j.apart() {
                 r["start_head"] = json!(start);
             }
             r["can_write"] = json!(j.writes());
@@ -150,6 +146,15 @@ pub fn capture(session: &Path, result: &Value) -> Option<Capture> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// The task and the binding's number. A turn without a topic states neither, though
+/// [`crate::distil`]'s has a number for the seat adaptor.
+fn bound(j: &Job, record: &mut Value) {
+    if !j.taskless() {
+        record["task"] = j.task();
+        record["binding"] = json!(j.binding.number);
+    }
+}
+
 pub fn usage(j: &Job, run: &Run) -> Value {
     let b = &j.binding;
     let fingerprint = format!("{:x}", Sha256::digest(b.account.as_bytes()));
@@ -158,14 +163,14 @@ pub fn usage(j: &Job, run: &Run) -> Value {
         "agy" => "gemini",
         other => other,
     };
-    let mut event = json!({"kind":"evt.roles.run","about":j.task(),"body":{
+    let mut body = json!({
         "kind":"provider_turn","runtime":b.runtime,"account":&fingerprint[..12],"host":b.host,
-        "seat":j.seat,"task":j.task(),"binding":b.number,"provider":provider,"family":b.family,
-        "model":b.model,"at":utc_now_stamp(),"input_tokens":run.usage["input_tokens"],"output_tokens":run.usage["output_tokens"]}});
-    if j.distils() {
-        event.as_object_mut().unwrap().remove("about");
-        let body = event["body"].as_object_mut().unwrap();
-        body.retain(|key, _| !matches!(key.as_str(), "task" | "binding"));
+        "seat":j.seat,"provider":provider,"family":b.family,
+        "model":b.model,"at":utc_now_stamp(),"input_tokens":run.usage["input_tokens"],"output_tokens":run.usage["output_tokens"]});
+    bound(j, &mut body);
+    let mut event = json!({"kind":"evt.roles.run","body":body});
+    if !j.distils() {
+        event["about"] = j.about();
     }
     event
 }

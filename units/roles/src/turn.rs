@@ -548,7 +548,7 @@ pub(crate) fn fail(j: &Job, result: &mut Value, why: &str, ending: Option<Value>
     result["outcome"] = "failed".into();
     let ending = ending.unwrap_or_else(|| json!({"kind":"crashed","why":why}));
     result["failure"] = json!({"turn_id":j.turn_id,"why":why,"ending":ending});
-    if !j.distils() {
+    if !j.taskless() {
         result["failure"]["task"] = j.task();
     }
 }
@@ -577,7 +577,10 @@ async fn execute(
     out: &mut dyn Write,
     control: &mut Control<'_>,
 ) -> Result<Value> {
-    if j.treeless() {
+    if j.triage.is_some() {
+        return crate::triage::turn(env, j, out, control).await;
+    }
+    if j.apart() {
         return crate::escalate::turn(env, j, out, control).await;
     }
     let key = format!("{}={}={}", j.binding.host, j.repo(), j.issue());

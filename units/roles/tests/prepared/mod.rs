@@ -65,11 +65,11 @@ pub fn serve(
 
 impl Fixture {
     pub fn bound_command(&self, req: &Value, listener: &TcpListener) -> Command {
-        self.bridged_command(req, listener, &ARGS)
+        self.bridged(req, listener, &ARGS)
     }
 
-    /// The turn as the bridge at `listener` starts it with `args`.
-    pub fn bridged_command(&self, req: &Value, listener: &TcpListener, args: &[&str]) -> Command {
+    /// The turn as a bridge at `listener` starts it, with the arguments `args`.
+    pub fn bridged(&self, req: &Value, listener: &TcpListener, args: &[&str]) -> Command {
         let from = self.command(req);
         let mut cmd = Command::new(program());
         for (key, value) in from.get_envs() {

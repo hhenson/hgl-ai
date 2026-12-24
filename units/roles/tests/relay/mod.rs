@@ -115,11 +115,20 @@ pub fn send(kind: &str) -> Value {
 impl Fixture {
     /// Run the bound turn `req`, and `test` while its run waits.
     pub fn while_held(&self, req: &Value, test: impl FnOnce(Held)) -> Value {
-        let accepts = |bridge: &TcpListener| assert!(serve(bridge, accept).is_some());
-        self.while_held_with(req, &ARGS, accepts, test)
+        self.held(req, &ARGS, test)
     }
 
-    /// The same with other `args`. `first` answers what the turn asks before its run.
+    /// The same with the arguments `args`. Only a bound turn prepares.
+    pub fn held(&self, req: &Value, args: &[&str], test: impl FnOnce(Held)) -> Value {
+        let accepts = |bridge: &TcpListener| {
+            if args == ARGS {
+                assert!(serve(bridge, accept).is_some());
+            }
+        };
+        self.while_held_with(req, args, accepts, test)
+    }
+
+    /// The same, where `first` answers what the turn asks before its run.
     pub fn while_held_with(
         &self,
         req: &Value,
@@ -144,7 +153,7 @@ impl Fixture {
         let bridge = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = bridge.local_addr().unwrap();
         let role = self
-            .bridged_command(req, &bridge, args)
+            .bridged(req, &bridge, args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
