@@ -9,7 +9,7 @@ use crate::{
     redact::{escape, redact},
     relay::{MAX_REPLY, WRITE},
 };
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use hgl_ai_kit::{
     HubError, Reply, State,
     clock::parse_stamp,
@@ -133,9 +133,13 @@ pub async fn send_in_turn(
     Ok(Done::new(made, text))
 }
 
+/// Exit 1. The result has the reason as it came, and only the terminal's text is escaped.
+fn refused(why: &str) -> anyhow::Error {
+    WithValue::new(anyhow!(escape(why)), json!({"error":why})).into()
+}
+
 /// Exit 10: whether the issue was made is not known here.
 fn unanswered(why: &str, id: Option<&str>) -> anyhow::Error {
-    let why = escape(why);
     let text = format!(
         "no answer came on the new issue: {why}. Run the same command again: in this turn it \
          makes no second issue"
@@ -146,9 +150,9 @@ fn unanswered(why: &str, id: Option<&str>) -> anyhow::Error {
     }
     let error = HubError::Unreachable {
         url: "the turn's relay".into(),
-        reason: why,
+        reason: escape(why),
     };
-    WithValue::new(anyhow::Error::new(error).context(text), value).into()
+    WithValue::new(anyhow::Error::new(error).context(escape(&text)), value).into()
 }
 
 /// Send it, and wait for its answer. The role ends the wait: it gives the bridge's line, or
@@ -180,14 +184,14 @@ async fn ask<S: AsyncRead + AsyncWrite + Unpin>(
     if let Some(why) = reply["error"].as_str() {
         return Err(match reply["unknown"].as_str() {
             Some(id) => unanswered(why, Some(id)),
-            None => anyhow!(escape(why)),
+            None => refused(why),
         });
     }
     let Some((_, reply)) = Reply::of(&reply["ok"]) else {
         return Err(unanswered("the relay's line is no reply", None));
     };
     if reply.state == State::Refused {
-        bail!(escape(&reply.with_reason().reason.unwrap_or_default()));
+        return Err(refused(&reply.with_reason().reason.unwrap_or_default()));
     }
     let made = reply.value.unwrap_or_default();
     if made["key"] != body["key"] || made["number"].as_u64().is_none_or(|n| n == 0) {
@@ -338,7 +342,7 @@ mod tests {
         );
         assert_eq!(made.await.unwrap()["number"], 13);
 
-        let whole = "issue #13 was made without unit:x: the forge token may not set labels";
+        let whole = "the key is another sender's: \"a\\b\"\na new write takes a new key";
         for line in [
             json!({"error":whole}),
             json!({"ok":{"id":"r1","state":"refused","reason":whole}}),
@@ -346,8 +350,11 @@ mod tests {
             let e = answered(&format!("{line}\n")).await.unwrap_err();
             assert_eq!(
                 (exit_code_for(&e), e.to_string()),
-                (EXIT_FAIL, whole.into())
+                (EXIT_FAIL, escape(whole))
             );
+            assert!(!e.to_string().contains('\n'));
+            let value = &e.downcast_ref::<WithValue>().unwrap().value;
+            assert_eq!(*value, json!({ "error": whole }));
         }
 
         for (line, id) in [

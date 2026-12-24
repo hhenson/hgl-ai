@@ -370,11 +370,17 @@ fn a_worker_is_told_why_no_issue_came_and_sends_nothing_else() {
         }
 
         let whole = "issue #13 was made without unit:builder: the forge token may not set labels";
+        let quoted =
+            "the key names another write, or another sender's: \"a new write\" takes a new key";
         let bridge = "a worker may propose an issue only in the repository of its task: demo";
         for (reply, why) in [
             (
                 json!({"ok":{"id":"req-1","state":"refused","reason":whole}}),
                 whole,
+            ),
+            (
+                json!({"ok":{"id":"req-1","state":"refused","reason":quoted}}),
+                quoted,
             ),
             (json!({ "error": bridge }), bridge),
         ] {
