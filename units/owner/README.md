@@ -216,19 +216,20 @@ Each state in which the unit refuses, waits or stops, against the card in
 
 | What stalls | Where it shows | The way past it |
 | --- | --- | --- |
-| A question that nothing will answer: asked twice, overtaken, its asker gone | `hgl-ai thread list --open` | `close` |
+| A question that nothing will answer: asked twice, overtaken, its asker gone | `hgl-ai thread list --open`, which names the command | `close` |
 | An open thread of v2, once v2 is gone | the refusal | `close` |
 | An act that is `doing` and has no end, also in a thread that has its own | the health check `proposals`, the refusal of a tap | `close`. For a landing or a roll the owner's `decline` too |
 | An act whose document cannot be read | the health check `proposals` | `close` |
-| A thread's record that cannot be read or that its contract refuses: nothing lands, and its messages are stuck | the health checks `texts` and `messages`, `hgl-ai thread list` | `close`, which mends it |
+| A thread's record that cannot be read or that its contract refuses: nothing lands, and its messages are stuck | `hgl-ai thread list`, and the health checks `messages` and, from the unit's next start or write of it, `texts` | `close`, which mends it |
+| A record under a key that is of no thread: nothing lands | as above | **none yet**: `override.owner.v1` lets no way name such a key. It needs one that removes a record by its key and revision |
 | A thread with as many open proposals as it can have | the reason of the refused one | decline one, or a new conversation |
 | A proposal that waits for a tap, or whose head or value has moved | its card | the owner's tap, or `decline`; a new proposal |
-| An act that the table of powers does not let through | its reason | `hgl-ai rules set` |
+| An act that the table of powers does not let through | its reason | `hgl-ai rules set powers.ACT`, by the owner or the operator |
 | An input between its steps | the health check `inputs` | it goes on by itself. Where it cannot, say it again; `close` where its record is why |
 | An input whose document cannot be read | the health check `inputs` | say it again. Nothing waits for the document, which stays |
 | An event that the unit cannot get past | the health check `messages` | `skip`, then `unskip` |
 | A note that no seat took | `hgl-ai thread show`: `not taken by any seat` | say it again. One that still waits is the bridge's: `hgl-ai bridge override` |
-| No seat for a conversation | the health check `controller` | `hgl-ai rules set` |
+| No seat for a conversation | the health check `controller`, the refusal | `hgl-ai rules set seat`, by the owner or the operator |
 | Words for the thread of a day, or for the question of a release | the refusal | a new conversation |
 | Words of the terminal that are always refused | the health check `terminal` | nothing waits for them: move their file away |
 | A yes to a release, a tap without its passkey, a change of `powers` | the refusal | none: they are the owner's alone |
@@ -236,10 +237,12 @@ Each state in which the unit refuses, waits or stops, against the card in
 
 - **`close` ends the open proposals of its thread,** those on their way too. Whether such an act was
   done is not known: its request is not taken back, and what its event says later is not recorded.
+  The same tap or button again is told so.
 - **How a thread ended stays.** On one that is answered, withdrawn or closed `close` ends only what is
   still open in it, or mends its record. With neither it is refused.
 - **To mend** (`src/mend.rs`) is to write the record anew from each part that can be read. The record
-  of the override has the one before.
+  of the override has the one before. A record that names another thread gives nothing: the question
+  comes from `doc.owner.opened`, and no word of the owner is moved.
 
 ## The words of the terminal
 

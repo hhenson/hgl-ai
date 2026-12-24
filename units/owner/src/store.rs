@@ -146,10 +146,47 @@ pub(crate) fn decode<T: serde::de::DeserializeOwned>(doc: Doc) -> Result<T> {
     serde_json::from_value(doc.value).map_err(|e| {
         let mut why = format!("{name} cannot be read: {e}");
         if let Some(id) = name.strip_prefix(THREAD) {
-            why.push_str(&format!(" ({} mends it)", close(id)));
+            why = match check_id(id) {
+                Ok(()) => format!("{why} ({} mends it)", close(id)),
+                Err(_) => no_key(id),
+            };
         }
         HubError::Invalid(why).into()
     })
+}
+
+/// Why the record under the key `id`, which is of no thread, stops the landings. The way out
+/// `close` cannot name such a key.
+pub(crate) fn no_key(id: &str) -> String {
+    format!(
+        "{THREAD}{id} is the key of no thread, so nothing lands, and no command removes it yet: \
+         tell of it on hgl-ai#4779"
+    )
+}
+
+/// What is wrong with the record `doc` as the hub has it, for a reader that goes by the
+/// contract, as the lander does: a null, say, is lost once the record is read.
+fn flaw(doc: &Doc) -> Option<String> {
+    let id = doc.name.strip_prefix(THREAD)?;
+    if check_id(id).is_err() {
+        return Some(no_key(id));
+    }
+    let bad = mend::readable(&doc.value, id).is_none();
+    bad.then(|| {
+        format!(
+            "{} is not the doc.owner.thread.v1 of its key, so nothing lands ({} mends it)",
+            doc.name,
+            close(id)
+        )
+    })
+}
+
+/// The refusal of what v3 cannot do in the thread `id`, which is v2's.
+pub(crate) fn v2s(id: &str) -> Refused {
+    refuse(format!(
+        "{id} is v2's until v2 is retired. Once v2 is gone, {} ends it",
+        close(id)
+    ))
 }
 
 pub(crate) async fn read<T: serde::de::DeserializeOwned>(
@@ -187,7 +224,24 @@ pub(crate) async fn thread_doc(hub: &dyn Hub, id: &str) -> Result<Option<(Thread
         return Ok(None);
     };
     let revision = doc.revision;
-    Ok(Some((decode(doc)?, revision)))
+    Ok(Some((record_of(doc, id)?, revision)))
+}
+
+/// The thread `id` of its record `doc`. The words of another thread that stands there are not its.
+fn record_of(doc: Doc, id: &str) -> Result<Thread> {
+    let t: Thread = decode(doc)?;
+    if t.id != id {
+        let why = match check_id(id) {
+            Ok(()) => format!(
+                "{THREAD}{id} cannot be read: it holds the thread {} ({} mends it)",
+                t.id,
+                close(id)
+            ),
+            Err(_) => no_key(id),
+        };
+        return Err(HubError::Invalid(why).into());
+    }
+    Ok(t)
 }
 
 pub(crate) async fn opened(hub: &dyn Hub, id: &str) -> Result<Option<Opened>> {
@@ -901,7 +955,11 @@ pub async fn conversation_seat(hub: &dyn Hub, wanted: Option<&str>) -> Result<(S
             "conversations address the deputy, the controller, the architect or a designer",
         )
         .into()),
-        None => Err(refuse("the rules have no controller seat").into()),
+        None => Err(refuse(
+            "the rules have no controller seat: the owner or the operator sets one with \
+             `hgl-ai rules set seat JSON --reason TEXT`",
+        )
+        .into()),
     }
 }
 
@@ -1002,7 +1060,7 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
             match thread_doc(hub, thread).await? {
                 None => return Err(refuse(format!("no thread {thread}")).into()),
                 Some((t, _)) if is_v2s(hub, &t, opened(hub, thread).await?.as_ref()).await? => {
-                    return Err(refuse(format!("{thread} is v2's until v2 is retired")).into());
+                    return Err(v2s(thread).into());
                 }
                 Some(_) => (thread.to_owned(), None),
             }
@@ -1680,15 +1738,29 @@ pub(crate) fn written(done: hgl_ai_kit::hub::Result<Revision>) -> Result<bool> {
 /// that leaves room for the ones that it has answered and not counted off yet.
 const READS: usize = 4;
 
-/// Every thread, newest first. One that cannot be read is named and left out.
+/// Every thread, newest first, and what is wrong with the records of others. One that can be
+/// read and that its contract refuses is in both.
 pub async fn list(hub: &dyn Hub) -> Result<(Vec<Thread>, Vec<String>)> {
     let (mut all, mut bad) = (Vec::new(), Vec::new());
     for names in hub.doc_keys(THREAD).await?.chunks(READS) {
-        let reads = names.iter().map(|name| read::<Thread>(hub, name));
+        let reads = names.iter().map(|name| hub.doc_get(name));
         for read in join_all(reads).await {
-            match read {
-                Ok(Some(t)) => all.push(t),
-                Ok(None) => {}
+            let doc = match read {
+                Ok(Some(doc)) => doc,
+                Ok(None) => continue,
+                Err(HubError::Invalid(why)) => {
+                    bad.push(why);
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let flaw = flaw(&doc);
+            let id = doc.name.strip_prefix(THREAD).unwrap_or_default().to_owned();
+            match record_of(doc, &id) {
+                Ok(t) => {
+                    all.push(t);
+                    bad.extend(flaw);
+                }
                 Err(Error::Hub(HubError::Invalid(why))) => bad.push(why),
                 Err(e) => return Err(e),
             }
@@ -1716,16 +1788,26 @@ pub fn by_urgency(mut v: Vec<Thread>) -> Vec<Thread> {
 /// The whole thread, every message and every word. The bridge of a control seat's turn may
 /// read the record alone: the thread is then as the record has it, still marked as partial.
 pub async fn show_full(hub: &dyn Hub, id: &str) -> Result<Option<Thread>> {
+    Ok(show_checked(hub, id).await?.map(|(t, _)| t))
+}
+
+/// [`show_full`], and what is wrong with the record as the hub has it ([`flaw`]).
+pub(crate) async fn show_checked(
+    hub: &dyn Hub,
+    id: &str,
+) -> Result<Option<(Thread, Option<String>)>> {
     check_id(id).map_err(refuse)?;
-    let Some((t, _)) = thread_doc(hub, id).await? else {
+    let Some(doc) = hub.doc_get(&format!("{THREAD}{id}")).await? else {
         return Ok(None);
     };
+    let flaw = flaw(&doc);
+    let t = record_of(doc, id)?;
     match all_of(hub, t.clone()).await {
-        Ok(whole) => Ok(Some(whole)),
+        Ok(whole) => Ok(Some((whole, flaw))),
         Err(Error::Hub(e @ HubError::Unreachable { .. })) => Err(e.into()),
         Err(why) => {
             tracing::warn!(thread = id, %why, "only the record can be read here");
-            Ok(Some(in_order(t)))
+            Ok(Some((in_order(t), flaw)))
         }
     }
 }

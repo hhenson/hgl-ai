@@ -231,7 +231,12 @@ impl Unit for Owner {
                 "controller",
                 format!("a conversation goes to {}", seat.written()),
             ),
-            Err(e) => Check::warn("controller", e.to_string(), "see hgl-ai rules show"),
+            Err(e) => Check::warn(
+                "controller",
+                e.to_string(),
+                "see hgl-ai rules show; the owner or the operator corrects them with \
+                 `hgl-ai rules set seat JSON --reason TEXT`",
+            ),
         };
         let [search, texts] = self.index.checks(self.live.refresh().slow());
         let acts = self.work.check(hub).await;

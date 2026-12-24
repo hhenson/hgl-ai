@@ -364,7 +364,7 @@ pub(crate) fn answer_line(t: &Thread, a: &Answer) -> String {
 }
 
 /// What the card of an act says that was on its way when the operator closed its thread.
-const ENDED: &str = "ended by the operator with its thread: whether it was done is not known, and \
+pub(crate) const ENDED: &str = "ended by the operator with its thread: whether it was done is not known, and \
                      a request that went out is not taken back";
 
 /// Stands in the place of what is missing of a message of the terminal.

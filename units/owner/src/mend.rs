@@ -23,17 +23,26 @@ pub(crate) fn readable(value: &Value, id: &str) -> Option<Thread> {
 
 /// The record of the thread `id` with each part of `raw` that can be read. A state that says how
 /// the thread ended stays. With none that can be read it is open, or answered where its answer is
-/// there. `at` stands for a time that is lost.
+/// there. `at` stands for a time that is lost. A `raw` that names another thread gives nothing:
+/// the words in it are of that one, and none is turned into a word on this one.
 pub(crate) fn mended(id: &str, raw: &Value, opened: Option<&Opened>, at: &str) -> Result<Thread> {
     let kind = match id.starts_with("q-") {
         true => ThreadKind::Question,
         false => ThreadKind::Conversation,
     };
-    let title = opened.and_then(|how| how.ask.as_ref());
-    let title = title.map_or("The title could not be read", |ask| ask.title.as_str());
+    let ask = opened.and_then(|how| how.ask.as_ref());
+    let title = ask.map_or("The title could not be read", |ask| ask.title.as_str());
     let seat = opened.map_or_else(|| "unknown".to_owned(), |how| how.seat.written());
-    let base = json!({ "id": id, "kind": kind, "title": title, "state": ThreadState::Open,
+    let mut base = json!({ "id": id, "kind": kind, "title": title, "state": ThreadState::Open,
         "seat": seat, "created_at": at, "updated_at": at, "seq": 0 });
+    if let Some(ask) = ask {
+        base["priority"] = json!(ask.priority);
+        if let Some(issue) = &ask.issue {
+            base["issue"] = json!(issue);
+        }
+    }
+    let another = raw["id"].as_str().is_some_and(|there| there != id);
+    let raw = if another { &Value::Null } else { raw };
     // Each part is tried by itself in a record that is good without it.
     let with = |field: &str, part: Value| {
         let mut value = base.clone();
@@ -47,7 +56,7 @@ pub(crate) fn mended(id: &str, raw: &Value, opened: Option<&Opened>, at: &str) -
         }
         if with(field, part.clone()) {
             value[field] = part.clone();
-        } else if let Some(parts) = part.as_array() {
+        } else if let Some(parts) = part.as_array().filter(|_| with(field, json!([]))) {
             let good = parts.iter().filter(|part| with(field, json!([part])));
             value[field] = good.cloned().collect();
         }
@@ -86,6 +95,32 @@ mod tests {
             (AT, "20261224T110000Z")
         );
         assert_eq!(t.state, ThreadState::Open);
+    }
+
+    /// A list in the place of one value is no part of it.
+    #[test]
+    fn a_list_replaces_no_single_value() {
+        let raw = json!({ "id": ID, "title": [1], "state": [], "seat": ["seat-a"], "seq": [],
+            "messages": [message("m-1"), 3] });
+        let t = mended(ID, &raw, None, AT).unwrap();
+        assert_eq!(
+            (t.seq, t.seat.as_str(), t.messages.len()),
+            (0, "unknown", 1)
+        );
+        assert_eq!(t.state, ThreadState::Open);
+    }
+
+    /// The owner's words on another question are none on this one.
+    #[test]
+    fn nothing_of_another_thread_is_taken() {
+        let raw = json!({ "id": "q-89ab4567", "kind": "question", "title": "Another?",
+            "state": "answered", "seat": "seat-a", "created_at": AT, "updated_at": AT, "seq": 7,
+            "answer": { "choice": "reject", "user": "github:o", "at": AT },
+            "messages": [message("m-1")] });
+        assert!(readable(&raw, ID).is_none());
+        let t = mended(ID, &raw, None, AT).unwrap();
+        assert_eq!((t.id.as_str(), t.state), (ID, ThreadState::Open));
+        assert!(t.answer.is_none() && t.messages.is_empty() && t.title != "Another?");
     }
 
     /// How a thread ended is never turned, and nothing at all still makes a record.

@@ -1110,7 +1110,7 @@ impl Gate {
     }
 
     /// The owner's request `id` once more, as after a stop before its reply.
-    async fn again(&self, id: &str) -> store::Result<store::Outcome> {
+    pub(super) async fn again(&self, id: &str) -> store::Result<store::Outcome> {
         let all = self.fleet.sent_requests();
         let msg = all.iter().find(|m| m.env.id == id).unwrap();
         let limits = Live::default().refresh().limits();

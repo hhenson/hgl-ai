@@ -21,13 +21,11 @@ use hgl_ai_kit::{
 use serde_json::{Value, json};
 
 use crate::{
-    mend,
-    model::{Thread, check_id, derived, message_id},
+    model::{Thread, check_id, day_title, derived, message_id},
     schema,
     settings::Live,
     store::{self, Error},
     text::fold,
-    way::close,
 };
 
 const DAY: &str = "doc.state.day.";
@@ -183,18 +181,15 @@ impl Index {
             let Some(id) = self.held().touched.pop_first() else {
                 return Ok(());
             };
-            let read = store::show_full(hub, &id).await;
+            let read = store::show_checked(hub, &id).await;
             let mut held = self.held();
             held.unread.remove(&id);
             held.version += 1;
             let version = held.version;
             match read {
-                Ok(Some(t)) => {
-                    if mend::readable(&store::encode(&t), &id).is_none() {
-                        let why = format!(
-                            "not a doc.owner.thread.v1, so nothing lands: {} mends it",
-                            close(&id)
-                        );
+                Ok(Some((t, flaw))) => {
+                    // It is searched all the same.
+                    if let Some(why) = flaw {
                         held.unread.insert(id.clone(), why);
                     }
                     let before = held.threads.remove(&id);
@@ -208,10 +203,10 @@ impl Index {
                     held.threads.remove(&id);
                     held.unread.insert(id, why);
                 }
-                // Its id is of no thread, so no way names it.
-                Err(Error::Refused(why)) => {
+                Err(Error::Refused(_)) => {
                     held.threads.remove(&id);
-                    held.unread.insert(id, why.0);
+                    let why = store::no_key(&id);
+                    held.unread.insert(id, why);
                 }
                 Err(e) => {
                     held.touched.insert(id);
@@ -317,7 +312,9 @@ impl Index {
             held.days.len()
         );
         let mut wrong = Vec::new();
-        if let Some((name, why)) = held.unread.first_key_value() {
+        // A thread before a day: it stops the landings.
+        let first = held.unread.iter();
+        if let Some((name, why)) = first.min_by_key(|(name, _)| day_title(name).is_some()) {
             let n = held.unread.len();
             wrong.push(format!("{n} cannot be read, first {name}: {why}"));
         }
@@ -328,8 +325,8 @@ impl Index {
             true => Check::ok("texts", said),
             false => {
                 said.push_str(&format!("; {}", wrong.join("; ")));
-                let fix = "the days come back by themselves, and unit state corrects one; \
-                           `hgl-ai thread override close THREAD --reason TEXT` mends a thread";
+                let fix = "the days come back by themselves, and unit state corrects one; for a \
+                           thread the detail says what to do";
                 Check::warn("texts", said, fix)
             }
         };

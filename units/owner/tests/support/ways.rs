@@ -1,5 +1,7 @@
 //! The way out `close`: from each stalled state to the work going on.
 
+use futures::StreamExt as _;
+
 use super::{
     gate::{Gate, leftovers, of},
     *,
@@ -170,4 +172,145 @@ async fn an_input_that_cannot_be_read_holds_up_no_other() {
     fleet.question(&mut up).await;
     fleet.said("r-1", accept(Q)).await;
     assert_eq!(fleet.notes(1).await[0].1["kind"], "note.answer");
+}
+
+/// The reply to a tap or a button was lost, and the operator closed the thread after its write
+/// went out: the same request again never says that nothing was asked.
+#[tokio::test]
+async fn a_replay_after_the_close_says_that_the_outcome_is_not_known() {
+    for by in ["tap", "button"] {
+        let mut gate = Gate::new().await;
+        gate.forge_or_not(|_| None);
+        let thread = gate.thread.clone();
+        let done = match by {
+            "tap" => {
+                gate.proposes(task("p-1", "Slow")).await;
+                gate.accepts("t-1", "p-1").await
+            }
+            _ => {
+                let with = json!({ "id": thread, "session": "ses-1" });
+                gate.presses("console", "t-1", task("p-1", "Slow"), with)
+                    .await
+            }
+        };
+        assert_eq!(done.state, State::Done, "{by}: {done:?}");
+        gate.writes(1).await;
+        assert_eq!(gate.fleet.closes("o-1", &thread).await.state, State::Done);
+        let Err(store::Error::Refused(why)) = gate.again("t-1").await else {
+            panic!("{by}: taken")
+        };
+        assert!(why.0.contains("whether it was done is not known"), "{why}");
+        assert!(!why.0.contains("nothing was asked"), "{why}");
+        assert_eq!(gate.fleet.sent(WRITE).len(), 1, "{by}");
+    }
+}
+
+/// The close drops the ended card from the record, as fewer are kept by then: its act that cannot
+/// be read is cleared up all the same, also where a stop left it.
+#[tokio::test]
+async fn an_act_that_the_record_dropped_is_cleared_up() {
+    let mut gate = Gate::new().await;
+    gate.forge_or_not(|_| None);
+    let (thread, note) = (gate.thread.clone(), gate.note.clone());
+    gate.proposes(of(task("p-1", "Slow"), &note)).await;
+    gate.writes(1).await;
+    gate.proposes(task("p-2", "Next")).await;
+    gate.up.stop().await.unwrap();
+    let doing = format!("doc.owner.doing.{thread}.p-1");
+    gate.fleet.breaks(&doing, json!({ "by": "?" })).await;
+    let fewer = Tuning {
+        proposals_kept: 1,
+        ..Tuning::default()
+    };
+    let start = || service::start(gate.fleet.owner(), Arc::new(Live::fixed(fewer)));
+    let up = start().await.unwrap();
+    assert_eq!(gate.fleet.closes("o-1", &thread).await.state, State::Done);
+    let t = gate.fleet.thread(&thread).await;
+    let kept = t["proposals"].as_array().unwrap();
+    assert!(kept.len() == 1 && kept[0]["id"] == "p-2", "{kept:?}");
+    assert!(leftovers(&gate.fleet).await.is_empty());
+    up.stop().await.unwrap();
+
+    let hub = gate.fleet.owner();
+    hub.doc_create(&doing, json!({ "by": "?" })).await.unwrap();
+    let mut left = hub.doc_watch(&doing).await.unwrap();
+    let _up = start().await.unwrap();
+    while !left.next().await.unwrap().unwrap().is_deleted() {}
+    assert_eq!(gate.fleet.sent(WRITE).len(), 1);
+}
+
+/// What the lander refuses is named with its key and the way, also where reading the record hides
+/// it, and the close mends it.
+#[tokio::test]
+async fn a_record_that_the_contract_refuses_is_named_and_mended() {
+    for change in [
+        json!({ "seq": [] }),
+        json!({ "title": [1] }),
+        json!({ "issue": null }),
+    ] {
+        let fleet = Fleet::new().await;
+        let mut up = fleet.start().await;
+        fleet.question(&mut up).await;
+        let open = fleet.show(&["list", "--open"]).await.unwrap();
+        assert!(open.text.contains("hgl-ai thread override close ID"));
+        up.stop().await.unwrap();
+        let name = format!("doc.owner.thread.{Q}");
+        fleet.breaks(&name, change.clone()).await;
+        let _up = fleet.start().await;
+        let (level, detail) = fleet.check("h-1", "texts").await;
+        assert_eq!(level, Level::Warn, "{change}");
+        let listed = fleet.show(&["list"]).await.err().unwrap();
+        for said in [detail, format!("{listed:#}")] {
+            let way = format!("hgl-ai thread override close {Q}");
+            assert!(said.contains(&name) && said.contains(&way), "{said}");
+        }
+        assert_eq!(fleet.closes("o-1", Q).await.state, State::Done, "{change}");
+        let t = fleet.thread(Q).await;
+        assert!(hgl_ai_owner::schema::accepts("doc.owner.thread.v1", &t));
+        assert_eq!(t["state"], "closed", "{change}");
+        assert!(fleet.show(&["list"]).await.is_ok(), "{change}");
+    }
+}
+
+/// An answered question under the key of another one: none of its words come over.
+#[tokio::test]
+async fn the_words_of_another_question_are_not_taken() {
+    let fleet = Fleet::new().await;
+    let mut up = fleet.start().await;
+    fleet.question(&mut up).await;
+    let other = "q-89ab4567";
+    fleet.seat_says(worker(), other, "ask-2", ask()).await;
+    assert_eq!(handled(&mut up, "ask-2").await, Handled::Done);
+    fleet.said("r-1", accept(other)).await;
+    let name = format!("doc.owner.thread.{Q}");
+    fleet.breaks(&name, fleet.thread(other).await).await;
+
+    assert_eq!(fleet.closes("o-1", Q).await.state, State::Done);
+    let t = fleet.thread(Q).await;
+    assert_eq!(
+        (&t["id"], &t["state"], &t["issue"]),
+        (&json!(Q), &json!("closed"), &json!("demo#12"))
+    );
+    assert!(t["answer"].is_null() && t["decisions"].is_null(), "{t}");
+    assert_eq!(fleet.texts(Q).await, ["closed by the operator: it waits"]);
+    let record = &fleet.sent("evt.owner.override")[0].2;
+    assert_eq!(record["before"]["id"], other);
+    assert_eq!(fleet.thread(other).await["state"], "answered");
+}
+
+/// A key that is of no thread is named as that: `close` cannot name it.
+#[tokio::test]
+async fn a_key_of_no_thread_is_named() {
+    let fleet = Fleet::new().await;
+    let name = "doc.owner.thread.stray";
+    let hub = fleet.owner();
+    hub.doc_create(name, json!({})).await.unwrap();
+    let _up = fleet.start().await;
+    let (level, detail) = fleet.check("h-1", "texts").await;
+    assert_eq!(level, Level::Warn);
+    let listed = fleet.show(&["list"]).await.err().unwrap();
+    for said in [detail, format!("{listed:#}")] {
+        assert!(said.contains(name) && said.contains("no command"), "{said}");
+        assert!(!said.contains("override close"), "{said}");
+    }
 }
