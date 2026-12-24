@@ -10,9 +10,6 @@ use kit::{
 };
 use ways::{DELIVER, DROP, MOVE, READY, TREE_REMOVE, TREE_SET_BRANCH, TURNS};
 
-/// How long the command waits for the answer, as the other units' do.
-const WAIT: chrono::Duration = chrono::Duration::minutes(5);
-
 const TEXT: &str = "usage: hgl-ai bridge override WAY ITEM --reason REASON [--thread ID] [--id ID]
   deliver NOTE --at REVISION|none     start this note's turn though its seat is held or limited
   drop NOTE --at REVISION|none        give the note up: it starts no turn
@@ -151,8 +148,8 @@ pub(super) fn parse(args: &[&str], contracts: &mut Contracts) -> Result<Order> {
 
 impl Order {
     /// Send it as `hub`'s identity, which has to be the operator's, and wait for
-    /// the answer.
-    pub async fn send(&self, hub: &dyn Hub) -> Result<Done> {
+    /// the answer as long as `[bridge.tuning] override_wait_s` says.
+    pub async fn send(&self, hub: &dyn Hub, (tuning, wrong): &tuning::InForce) -> Result<Done> {
         let mut draft = Draft::new("req.bridge.override", self.body.clone());
         if let Some(id) = &self.id {
             draft = draft.id(id);
@@ -160,13 +157,17 @@ impl Order {
         if let Some(host) = &self.host {
             draft = draft.host(host);
         }
-        let until = hub.clock().now() + WAIT;
+        let until = hub.clock().now() + tuning.override_wait();
         let (id, reply) = match hub.request(draft, until).await? {
             Answer::Reply(m) => Reply::of(&m.body).context("invalid reply")?,
             // The bridge may still do it: a deliver waits for the note's turn.
             Answer::NoAnswer { id } => {
+                let wrong = wrong.as_ref().map(|why| format!(", the default: {why}"));
                 let why = format!(
-                    "no answer to {id}, so its outcome is not known: ask again with --id {id}"
+                    "no answer to {id} in {} s ([bridge.tuning] override_wait_s{}), so its \
+                     outcome is not known: ask again with --id {id}",
+                    tuning.override_wait_s,
+                    wrong.unwrap_or_default()
                 );
                 return Err(WithValue::new(anyhow::Error::msg(why), json!({"id":id})).into());
             }
@@ -251,6 +252,32 @@ mod tests {
             assert_eq!(order.body, body);
             assert_eq!(order.host.as_deref(), host, "{args:?}");
             assert_eq!(order.id.as_deref(), Some("r1"));
+        }
+    }
+
+    /// No bridge answers. The command says for how long it waited, and what sets that.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_that_does_not_come_is_waited_for_as_the_setting_says() {
+        let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+        let args: Vec<_> = "drop n1 --at none --reason r --id r1".split(' ').collect();
+        let order = parse(&args, &mut contracts()).unwrap();
+        let tuning = Tuning {
+            override_wait_s: 20,
+            ..Default::default()
+        };
+        let (hub, wrong) = (p.connect("operator"), Some("it is bad".to_owned()));
+        let in_force = (tuning, wrong);
+        let mut sent = std::pin::pin!(order.send(&*hub, &in_force));
+        p.clock.advance(chrono::Duration::zero());
+        assert!(futures::poll!(sent.as_mut()).is_pending());
+        p.clock.advance(chrono::Duration::seconds(20));
+        let error = sent.await.unwrap_err().to_string();
+        for part in [
+            "in 20 s",
+            "override_wait_s, the default: it is bad",
+            "--id r1",
+        ] {
+            assert!(error.contains(part), "{error}");
         }
     }
 

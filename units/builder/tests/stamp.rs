@@ -1,6 +1,8 @@
 #![cfg(feature = "integration")]
 //! Deploy verifies a roll by `running_commit` in the started service's `up`
 //! (hgl-ai#3467). A real service of this tree is built, packed and started.
+//! The kit and the contracts of this tree are built by their reviewed plans, and their
+//! suites run from the packs alone (hgl-ai#2689).
 //! It needs the checkout, so the release recipe (tests.toml) does not run it.
 use futures::StreamExt;
 use hgl_ai_builder::{
@@ -194,6 +196,13 @@ fn copy_tree(to: &Path, paths: &[&str]) {
     }
 }
 
+fn cargo_home() -> PathBuf {
+    std::env::var_os("CARGO_HOME").map_or_else(
+        || PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cargo"),
+        PathBuf::from,
+    )
+}
+
 struct Program(Child);
 impl Drop for Program {
     fn drop(&mut self) {
@@ -212,10 +221,7 @@ async fn a_packed_service_names_the_version_that_deploy_verifies() {
     if !with_cap("a_packed_service_names_the_version_that_deploy_verifies") {
         return;
     }
-    let cargo_home = std::env::var_os("CARGO_HOME").map_or_else(
-        || PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cargo"),
-        PathBuf::from,
-    );
+    let cargo_home = cargo_home();
     let mut rig = Rig::new("hgl-ai", "usage", |src| {
         copy_tree(src, &["contracts", "kit", "units/usage"]);
         let run = format!(
@@ -326,4 +332,83 @@ async fn the_gate_of_another_repository_still_answers_for_its_artifact() {
     let gate = rig.build("gate", &head).await;
     let artifact = rig.build("artifact", &head).await;
     assert_eq!(artifact["reused"]["from"], gate["id"]);
+}
+
+/// Build `unit` of this tree by its reviewed plan, and run its suites from the pack alone.
+/// The fixture says only where the crates are, how many jobs run and that nothing is
+/// optimised.
+async fn runs_from_its_pack(test: &str, unit: &'static str) {
+    if !with_cap(test) {
+        return;
+    }
+    // Two of these tests at once keep to four jobs.
+    let env = format!("CARGO_BUILD_JOBS=2 CARGO_HOME='{}'", cargo_home().display());
+    let plan = format!("units/builder/plans/hgl-ai/{unit}");
+    let mut rig = Rig::new("hgl-ai", unit, |src| {
+        copy_tree(src, &["contracts", "kit", &plan]);
+        let file = src.join(&plan).join("recipe.toml");
+        let text = fs::read_to_string(&file).unwrap();
+        let text = text
+            .replace("run = \"cargo ", &format!("run = \"{env} cargo "))
+            .replace(" --release", "");
+        assert!(text.contains(&env));
+        fs::write(file, text).unwrap();
+    })
+    .await;
+    let readme = format!("{unit}/README.md");
+    let text = fs::read_to_string(rig.src.join(&readme)).unwrap();
+    let head = rig.commit(&readme, &(text + "\nA change.\n"));
+    let row = rig.build("gate", &head).await;
+    println!("the record has {} bytes", row.to_string().len());
+
+    // Only what the record names can be fetched.
+    let place = OwnedDir::new("area-pack").unwrap();
+    let kept = rig.root.join("service/artifacts");
+    let kept = kept.join(row["id"].as_str().unwrap());
+    let steps = row["steps"].as_array().unwrap().iter();
+    for path in steps.filter_map(|s| s["artifacts"].as_array()).flatten() {
+        let path = path.as_str().unwrap().strip_prefix("artifacts/").unwrap();
+        let to = place.path().join(path);
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::copy(kept.join(path), to).unwrap();
+    }
+    let pack = place.path().join("pack");
+    fs::rename(&rig.src, rig.root.join("away")).unwrap();
+    let scratch = OwnedDir::new("area-tmp").unwrap();
+    let run = |cwd: &str, run: &str| {
+        let mut sh = Command::new("sh");
+        sh.args(["-c", run]).current_dir(pack.join(cwd));
+        let out = sh.env("TMPDIR", scratch.path()).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        (out.status.success(), text)
+    };
+    let tests = fs::read_to_string(pack.join("tests.toml")).unwrap();
+    let tests: Value = toml::from_str(&tests).unwrap();
+    assert_eq!(tests["unit"], unit);
+    for step in tests["step"].as_array().unwrap() {
+        let command = step["run"].as_str().unwrap();
+        let (passed, text) = run(step["cwd"].as_str().unwrap_or("."), command);
+        assert!(passed, "{command}: {text}");
+        assert!(!text.contains("running 0 tests"), "{command}: {text}");
+    }
+    let lost = "contracts/builder/hub.toml";
+    fs::remove_file(pack.join(lost)).unwrap();
+    let (passed, text) = run(".", "tests/contracts");
+    assert!(
+        !passed && text.contains(&format!("missing: {lost}")),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "a recipe step there has no network")]
+async fn the_kit_runs_its_suites_from_its_pack_alone() {
+    runs_from_its_pack("the_kit_runs_its_suites_from_its_pack_alone", "kit").await;
+}
+
+#[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "a recipe step there has no network")]
+async fn the_contracts_run_their_suite_from_their_pack_alone() {
+    let test = "the_contracts_run_their_suite_from_their_pack_alone";
+    runs_from_its_pack(test, "contracts").await;
 }

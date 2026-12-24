@@ -180,6 +180,21 @@ pub fn run_capped(cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> 
     }
 }
 
+/// Whether `tool` is a program to run: one in a directory of `path`. A packed step
+/// unpacks its tests with `tar` at its own place and never looks for it, so for that
+/// tool it is `tar` that must be there (hgl-ai#3630).
+fn has_program(tool: &str, path: &std::ffi::OsStr, tar: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let runs = |p: &Path| {
+        p.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    match tool {
+        "tar" => runs(tar),
+        _ => std::env::split_paths(path).any(|dir| runs(&dir.join(tool))),
+    }
+}
+
 impl Executor for Local {
     fn kind(&self) -> &'static str {
         "local"
@@ -194,14 +209,12 @@ impl Executor for Local {
         self.sdk.keys().cloned().collect()
     }
     fn has_tool(&self, tool: &str) -> Result<bool, HostError> {
-        use std::os::unix::fs::PermissionsExt;
-        Ok(
-            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|dir| {
-                dir.join(tool)
-                    .metadata()
-                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            }),
-        )
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        Ok(has_program(
+            tool,
+            &path,
+            Path::new(super::launch::packed::TAR),
+        ))
     }
     fn verify_retry(&self) -> bool {
         self.inputs
@@ -599,4 +612,29 @@ fn verification_needs_only_search_access_above_the_work_directory() {
         .map(|input| input.unchanged(&root, &path));
     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(verified.unwrap());
+}
+
+/// hgl-ai#3630: `tool:tar` is about the `tar` that unpacks a packed step.
+#[test]
+fn the_tar_tool_is_the_one_that_a_packed_step_unpacks_with() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let program = |path: &Path, mode: u32| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let bin = dir.path().join("bin");
+    program(&bin.join("tar"), 0o755);
+    program(&bin.join("other"), 0o755);
+    let path = std::env::join_paths([&bin]).unwrap();
+    let packed = dir.path().join("usr/bin/tar");
+    // A `tar` that a search of the path finds is not the one that unpacks.
+    assert!(!has_program("tar", &path, &packed));
+    assert!(has_program("other", &path, &packed));
+    assert!(!has_program("missing", &path, &packed));
+    program(&packed, 0o644);
+    assert!(!has_program("tar", &path, &packed));
+    program(&packed, 0o755);
+    assert!(has_program("tar", std::ffi::OsStr::new(""), &packed));
 }

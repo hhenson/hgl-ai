@@ -89,8 +89,21 @@ impl Completion {
             return 0;
         }
         let saved = self.summary.artifacts.iter();
+        // Each standalone suite of the log is a report. Cases of a log that ends
+        // inside a suite are still one.
         let inline = self.parsed.tests.iter().any(|t| t.source.is_none());
-        saved.filter(|p| p.ends_with(".xml")).count() + usize::from(inline)
+        let inline = (self.parsed.inline_suites as usize).max(usize::from(inline));
+        saved.filter(|p| p.ends_with(".xml")).count() + inline
+    }
+
+    /// The pass that a selected step gets for an attempt that gave no test: it
+    /// shows nothing, so one that is judged not a pass takes it back.
+    fn made_up_pass(&self, step: &Step, selected: bool) -> bool {
+        selected
+            && uses_xml(step)
+            && self.summary.status == StepStatus::Pass
+            && self.parsed.tests.is_empty()
+            && self.parsed.unnamed == (1, 0, 0)
     }
 
     fn take_first_attempt(&mut self) -> Box<FailedAttempt> {
@@ -423,7 +436,15 @@ impl StepContext<'_> {
         // failures visible even when a later repetition passes.
         if self.opts.times > 1 {
             let logs = self.log(step);
-            let reports = first.xml_reports(step);
+            // The most reports that any repetition wrote. A repetition that passed with
+            // fewer is not a pass (hgl-ai#3184), whichever order they came in.
+            let mut most = first.xml_reports(step);
+            let selected = self.opts.only.is_some();
+            // Each passing repetition: its reports, and whether its pass was made up.
+            let mut passed = Vec::new();
+            if first.summary.status == StepStatus::Pass {
+                passed.push((most, first.made_up_pass(step, selected)));
+            }
             // The row keeps the first failure. Whether to go on is a matter of
             // the latest repetition: one that is inconclusive ends the loop.
             let mut last = first.summary.status;
@@ -457,14 +478,20 @@ impl StepContext<'_> {
                         attempt.artifacts = vec![];
                         let mut next =
                             self.finish(step, &at, attempt, cancel, &mut versions, run, n);
-                        // Less evidence than the first repetition gave is not
-                        // a pass: this one did not write a report.
-                        if next.summary.status == StepStatus::Pass
-                            && next.xml_reports(step) < reports
-                        {
-                            next.summary.status = StepStatus::NotRun;
-                            next.summary.reason = Some(INCOMPLETE_XML.into());
+                        // Less evidence than an earlier repetition gave is not
+                        // a pass: this one did not write a report. It adds no pass.
+                        let wrote = next.xml_reports(step);
+                        let made_up = next.made_up_pass(step, selected);
+                        if next.summary.status == StepStatus::Pass {
+                            if wrote < most {
+                                next.summary.status = StepStatus::NotRun;
+                                next.summary.reason = Some(INCOMPLETE_XML.into());
+                                next.parsed.unnamed.0 -= u64::from(made_up);
+                            } else {
+                                passed.push((wrote, made_up));
+                            }
                         }
+                        most = most.max(wrote);
                         let offset = first.summary.log_bytes;
                         for test in &mut next.parsed.tests {
                             if test.source.is_none() {
@@ -507,6 +534,19 @@ impl StepContext<'_> {
                         }
                     }
                     std::io::copy(&mut std::fs::File::open(&logs)?, &mut joined)?;
+                }
+                // A repetition that passed before one that wrote more was not a pass either.
+                let mut lacking = false;
+                for &(wrote, made_up) in &passed {
+                    if wrote < most {
+                        lacking = true;
+                        first.parsed.unnamed.0 =
+                            first.parsed.unnamed.0.saturating_sub(made_up.into());
+                    }
+                }
+                if lacking && first.summary.status == StepStatus::Pass {
+                    first.summary.status = StepStatus::NotRun;
+                    first.summary.reason = Some(INCOMPLETE_XML.into());
                 }
                 joined.persist(&logs)?;
                 Ok(())
@@ -906,6 +946,19 @@ fn packed_completion(
     times: u32,
     budget: u64,
 ) -> Completion {
+    packed_selected(root, recipe, script, times, budget, None)
+}
+
+/// [`packed_completion`] of a run that selects steps, as `only` names them.
+#[cfg(all(test, feature = "integration"))]
+fn packed_selected(
+    root: PathBuf,
+    recipe: &Recipe,
+    script: &str,
+    times: u32,
+    budget: u64,
+    only: Option<Vec<String>>,
+) -> Completion {
     use crate::exec::{launch::Launcher, local::Local};
     use std::os::unix::fs::PermissionsExt;
     let step = &recipe.steps[0];
@@ -939,6 +992,7 @@ fn packed_completion(
     let opts = Options {
         release: true,
         times,
+        only,
         log_dir: root,
         ..Default::default()
     };

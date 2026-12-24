@@ -67,12 +67,12 @@
       }
     },
     "compared": {
-      "description": "Added (hgl-ai#3548), a gate or Ready build of the unit `repository`: the commit that its changes were compared with to choose steps by their `paths`. A gate: `base_sha`. Ready: the merge base of the head and `main`. Absent where the comparison was not possible: no path then leaves out a step.",
+      "description": "Added (hgl-ai#3548), a gate or Ready build of the unit `repository`: the commit that its changes were compared with to choose steps by their `paths`. A gate: `base_sha`. Ready: the merge base of the head and `main`. Absent where the comparison was not possible: no path then leaves out a step, and with `[release]` in `tests.toml` the build is planned as a release cut.",
       "type": "string",
       "pattern": "^[0-9a-f]{40}$"
     },
     "test_plan": {
-      "description": "Added (hgl-ai#3548), only on a gate or Ready build of the unit `repository`: the steps of `tests.toml` that its tester runs. The builder plans both recipe files once, by v2's rules (`on`, `paths`, `needs`, `inert`, `[release]`), and the tester follows. One row for each step of `tests.toml` for this `platform` and `arch`: its name alone if it runs, else also why it is left out, by one word of `summary.v1`. The reader refuses what no schema word can say: a name twice. Absent: `tests.toml` runs whole.",
+      "description": "Added (hgl-ai#3548), only on a gate or Ready build of the unit `repository`: the steps of `tests.toml` that its tester runs. The builder plans both recipe files once, by v2's rules (`on`, `paths`, `needs`, `inert`, `[release]`), and the tester follows. One row for each step of `tests.toml` for this `platform` and `arch`: its name alone if it runs, else also why it is left out, by one word of `summary.v1`. The schema does not say what else the tester refuses: a plan on a build of another unit or purpose; a name twice; a step left out by path where `compared` is absent; a step of `tests.toml` with no row; a row for a step that `tests.toml` does not have for this `platform` and `arch`; a step left out by its trigger that has no `on`. Absent: `tests.toml` runs whole.",
       "type": "array",
       "items": {
         "type": "object",

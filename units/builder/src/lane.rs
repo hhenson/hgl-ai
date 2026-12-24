@@ -789,22 +789,31 @@ impl Lane {
         self.version_at(src, dir, "HEAD")
     }
 
+    /// The last commit of `rev`'s first parents that changed `dir`. For a unit, a commit
+    /// of the kit that only refreshed the unit's lock does not count: its landing builds
+    /// no artifact, so a release would wait for one for good (hgl-ai#2689).
     pub(crate) fn version_at(&self, src: &str, dir: &str, rev: &str) -> Result<String> {
-        let version = self.git(
-            src,
-            &[
-                "log",
-                "--first-parent",
-                "-m",
-                "-1",
-                "--format=%H",
-                rev,
-                "--",
-                dir,
-            ],
-        )?;
+        let log = ["log", "--first-parent", "-m", "--format=%H"];
+        let last = |of: &[&str]| self.git(src, &[&log[..], &["-1", rev, "--"], of].concat());
+        let version = last(&[dir])?;
         crate::check_head(&version)?;
-        Ok(version)
+        if !dir.starts_with("units/") {
+            return Ok(version);
+        }
+        let lock = format!("{dir}/Cargo.lock");
+        let own = last(&[dir, &format!(":(exclude){lock}")])?;
+        if own == version || own.is_empty() {
+            return Ok(version);
+        }
+        // The commits since then changed no more of the unit than its lock.
+        let range = format!("{own}..{rev}");
+        let since = |path: &str| self.git(src, &[&log[..], &[&range, "--", path]].concat());
+        let kit = since(crate::unit::KIT)?;
+        let kit: std::collections::HashSet<_> = kit.lines().collect();
+        if let Some(own) = since(&lock)?.lines().find(|commit| !kit.contains(commit)) {
+            return Ok(own.into());
+        }
+        Ok(own)
     }
 
     // A Ready result can pre-empt a gate checkout only when the merge
