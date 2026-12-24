@@ -44,7 +44,7 @@ impl Fixture {
     }
 
     /// The request for the owner's message in a conversation that names no task.
-    fn from_inbox(&self, role: &str) -> Value {
+    fn in_inbox(&self, role: &str) -> Value {
         let path = "roles/note.said.v1.examples/ok/in-a-thread-no-model.json";
         let mut req = self.in_topic(role, contract(path));
         for key in ["topic", "topics", "thread"] {
@@ -127,7 +127,7 @@ fn a_control_seat_asks_and_replies_to_the_answer_with_an_outcome() {
 #[test]
 fn a_conversation_that_names_no_task_gets_its_reply_from_the_inbox() {
     let f = Fixture::control("designer");
-    let req = f.from_inbox("designer");
+    let req = f.in_inbox("designer");
     f.agent(&format!(
         "{}hgl-ai ask reply {CONVERSATION} --body 'Nothing broke.' >sent\n{ASK}",
         refused(&format!("ask withdraw {CONVERSATION}"), "conversation"),
@@ -161,7 +161,7 @@ fn a_conversation_that_names_no_task_gets_its_reply_from_the_inbox() {
 #[test]
 fn a_message_of_the_owner_without_a_reply_fails_the_turn() {
     let f = Fixture::control("architect");
-    let req = f.from_inbox("architect");
+    let req = f.in_inbox("architect");
     f.agent(ASK);
     let r = f.turn(&req);
     assert_eq!(r["outcome"], "failed", "{r}");
