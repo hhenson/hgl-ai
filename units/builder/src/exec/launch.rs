@@ -58,6 +58,53 @@ const PIPED_LOG_BYTES: u64 = 64 << 20;
 /// More than any pipe holds.
 const PIPE_BYTES: usize = 1 << 20;
 
+/// Copy the output of a child to its log, at most `most` bytes, until the pipe closes or
+/// the child has ended (`finish`) and the pipe is empty. A descendant that keeps the pipe
+/// open, or floods it, holds up nothing: what the child wrote fits in the pipe.
+fn copy_output(
+    reader: &mut impl io::Read,
+    log: &mut impl io::Write,
+    most: u64,
+    finish: &std::sync::atomic::AtomicBool,
+) -> io::Result<()> {
+    let mut buf = vec![0u8; 64 << 10];
+    let mut kept = 0u64;
+    let mut late = 0;
+    let mut written = Ok(());
+    loop {
+        // Before the read: a pipe that was empty while the child ran can hold its last
+        // output by now.
+        let ended = finish.load(std::sync::atomic::Ordering::Acquire);
+        if ended && late >= PIPE_BYTES {
+            return written;
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => return written,
+            Ok(n) => {
+                if ended {
+                    late += buf.len();
+                }
+                let room = most.saturating_sub(kept).min(n as u64);
+                if room > 0 && written.is_ok() {
+                    written = log.write_all(&buf[..room as usize]);
+                    kept += room;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if ended {
+                    return written;
+                }
+                std::thread::park_timeout(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let why = format!("reading the output: {e}");
+                return written.and(Err(io::Error::new(e.kind(), why)));
+            }
+        }
+    }
+}
+
 /// A captured command's memory: Git's, with no time limit (as before it was recorded).
 const CAPTURE_MEM: u64 = 8 << 30;
 const CAPTURE_TIME: Duration = Duration::from_secs(1800);
@@ -660,7 +707,6 @@ impl Launch {
         cancel: &Cancel,
         most: u64,
     ) -> StepRun {
-        use std::io::{Read as _, Write as _};
         let mut r = StepRun {
             cap: Some(spec.mem_bytes),
             ..StepRun::default()
@@ -695,49 +741,17 @@ impl Launch {
         let finish = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let copier = {
             let finish = finish.clone();
-            std::thread::spawn(move || {
-                let mut buf = vec![0u8; 64 << 10];
-                let mut kept = 0u64;
-                let mut late = 0;
-                let mut written = Ok(());
-                loop {
-                    // Once the child has ended, a descendant flooding the pipe cannot
-                    // keep the copier alive: what the child wrote fits in the pipe.
-                    if finish.load(std::sync::atomic::Ordering::Acquire) {
-                        if late >= PIPE_BYTES {
-                            break;
-                        }
-                        late += buf.len();
-                    }
-                    match reader.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            let room = most.saturating_sub(kept).min(n as u64);
-                            if room > 0 && written.is_ok() {
-                                written = file.write_all(&buf[..room as usize]);
-                                kept += room;
-                            }
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            // Drain what is already available after the child ends, then
-                            // release the log even if a descendant keeps the pipe open.
-                            if finish.load(std::sync::atomic::Ordering::Acquire) {
-                                break;
-                            }
-                            std::thread::park_timeout(Duration::from_millis(10));
-                        }
-                        Err(_) => break,
-                    }
-                }
-                written
-            })
+            std::thread::spawn(move || copy_output(&mut reader, &mut file, most, &finish))
         };
         // The command, and with it this process's copies of the write end, is consumed
         // by the spawn.
         let mut r = self.capped(cmd, spec, writer.into(), Box::new(err), cancel, r);
         finish.store(true, std::sync::atomic::Ordering::Release);
         copier.thread().unpark();
-        if let Ok(Err(e)) = copier.join()
+        let copied = copier
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("the copy of the output panicked")));
+        if let Err(e) = copied
             && r.error.is_none()
         {
             r.error = Some(format!("the log is not whole: {}: {e}", log.display()));
@@ -1708,6 +1722,40 @@ mod tests {
             5,
             "shell is allowed in local.rs only"
         );
+    }
+
+    /// hgl-ai#4609: the child writes its last output and ends right after the copier found
+    /// the pipe empty. An interrupted read is tried again, and a failed one is an error.
+    #[test]
+    fn the_copier_reads_what_came_between_an_empty_pipe_and_the_end() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Pipe<'a>(Vec<io::Result<&'static [u8]>>, &'a AtomicBool);
+        impl io::Read for Pipe<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let next = self.0.remove(0);
+                if matches!(&next, Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
+                    self.1.store(true, Ordering::Release);
+                    std::thread::current().unpark();
+                }
+                next.map(|text| {
+                    buf[..text.len()].copy_from_slice(text);
+                    text.len()
+                })
+            }
+        }
+        let empty = || Err(io::ErrorKind::WouldBlock.into());
+        let copy = |reads| {
+            let (finish, mut log) = (AtomicBool::new(false), Vec::new());
+            let copied = copy_output(&mut Pipe(reads, &finish), &mut log, 8, &finish);
+            (log, copied.map_err(|e| e.to_string()))
+        };
+        let interrupted = Err(io::ErrorKind::Interrupted.into());
+        let reads = vec![Ok(&b"one "[..]), empty(), interrupted, Ok(b"two"), empty()];
+        assert_eq!(copy(reads), (b"one two".to_vec(), Ok(())));
+
+        let (log, copied) = copy(vec![Ok(b"one"), Err(io::Error::other("broken"))]);
+        assert_eq!(log, b"one");
+        assert_eq!(copied.unwrap_err(), "reading the output: broken");
     }
 
     /// hgl-ai#4609: a macOS step writes a pipe. Its log is still whole, however long; a

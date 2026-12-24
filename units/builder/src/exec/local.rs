@@ -1131,7 +1131,7 @@ fn step_environment(
             if name == "PATH"
                 && let Some(tools) = apple
             {
-                val = tools.path(&val);
+                val = tools.path(&val).map_err(std::io::Error::other)?;
             }
             let mut pair = std::ffi::OsString::from(format!("{name}="));
             pair.push(val);
@@ -3187,7 +3187,10 @@ touch "$TMPDIR/proof""#
         std::fs::create_dir_all(root.join("usr/bin")).unwrap();
         std::fs::create_dir_all(root.join("SDKs/MacOSX.sdk")).unwrap();
         for name in ["cc", "clang"] {
-            std::fs::write(root.join("usr/bin").join(name), "").unwrap();
+            let program = root.join("usr/bin").join(name);
+            std::fs::write(&program, "").unwrap();
+            let run = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+            std::fs::set_permissions(program, run).unwrap();
         }
         let tools = crate::cache::apple::at(&root).unwrap();
         let step = StepSpec {
@@ -3212,7 +3215,7 @@ touch "$TMPDIR/proof""#
         let sdks: Vec<_> = args.iter().filter(|a| a.starts_with("SDKROOT=")).collect();
         let own = format!("SDKROOT={}", tools.sdk.display());
         assert_eq!(sdks, [&own.as_str(), &"SDKROOT=recipe"]);
-        let path = tools.path(&std::env::var_os("PATH").unwrap());
+        let path = tools.path(&std::env::var_os("PATH").unwrap()).unwrap();
         assert!(args.contains(&format!("PATH={}", path.display()).as_str()));
     }
 

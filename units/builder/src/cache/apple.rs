@@ -45,44 +45,51 @@ pub fn find() -> Result<Tools, String> {
     if outcome != super::fetch_env::Outcome::Passed || !dir.starts_with('/') {
         return Err(failed("names no developer directory"));
     }
-    at(Path::new(&dir)).ok_or_else(|| {
-        failed(&format!(
-            "names {dir}, which has no clang with a macOS SDK of Xcode or of the Command \
-             Line Tools"
-        ))
-    })
+    at(Path::new(&dir)).map_err(|why| failed(&format!("names {dir}, {why}")))
 }
 
-pub(crate) fn at(dir: &Path) -> Option<Tools> {
+/// The tools below `dir`, or what is wrong with it.
+pub(crate) fn at(dir: &Path) -> Result<Tools, &'static str> {
     // `DEVELOPER_DIR` may name the application.
     let root = [dir.join("Contents/Developer"), dir.to_owned()]
         .into_iter()
-        .find_map(|p| p.canonicalize().ok())?;
-    LAYOUTS.iter().find_map(|(bins, sdk)| {
+        .find_map(|p| p.canonicalize().ok())
+        .ok_or("which is not there")?;
+    if root.as_os_str().as_encoded_bytes().contains(&b':') {
+        return Err("which has a colon in its path, so no PATH can hold it");
+    }
+    let found = LAYOUTS.iter().find_map(|(bins, sdk)| {
         let tools = Tools {
             bins: bins.iter().map(|b| root.join(b)).collect(),
             sdk: root.join(sdk),
             root: root.clone(),
         };
         tools.is_there().then_some(tools)
-    })
+    });
+    found.ok_or(
+        "which has no cc and clang that this account can run, with a macOS SDK, of Xcode or \
+         of the Command Line Tools",
+    )
 }
 
 impl Tools {
     pub fn is_there(&self) -> bool {
-        let cc = |name| self.bins[0].join(name).is_file();
+        use rustix::fs::{Access, access};
+        let cc = |name| {
+            let program = self.bins[0].join(name);
+            program.is_file() && access(&program, Access::EXEC_OK).is_ok()
+        };
         cc("cc") && cc("clang") && self.sdk.is_dir()
     }
 
     /// `path` with the real tools right before `/usr/bin`: what the operator put before the
     /// system's own programs stays before them.
-    pub fn path(&self, path: &OsStr) -> OsString {
+    pub fn path(&self, path: &OsStr) -> Result<OsString, std::env::JoinPathsError> {
         let mut dirs: Vec<_> = std::env::split_paths(path).collect();
         let at = dirs.iter().position(|d| d == Path::new("/usr/bin"));
         let at = at.unwrap_or(dirs.len());
         dirs.splice(at..at, self.bins.iter().cloned());
-        // Only a directory with a colon in its name cannot be joined.
-        std::env::join_paths(dirs).unwrap_or_else(|_| path.to_owned())
+        std::env::join_paths(dirs)
     }
 }
 
@@ -91,14 +98,21 @@ mod tests {
     use super::*;
     use std::fs;
 
+    fn program(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, "").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
     #[test]
     fn xcode_and_the_command_line_tools_each_give_their_compiler_and_sdk() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let make = |bin: &str, sdk: &str| {
             fs::create_dir_all(root.join(bin)).unwrap();
-            fs::write(root.join(bin).join("clang"), "").unwrap();
-            fs::write(root.join(bin).join("cc"), "").unwrap();
+            for name in ["cc", "clang"] {
+                program(&root.join(bin).join(name), 0o755);
+            }
             fs::create_dir_all(root.join(sdk)).unwrap();
         };
         make("clt/usr/bin", "clt/SDKs/MacOSX.sdk");
@@ -114,7 +128,7 @@ mod tests {
         assert_eq!(clt.sdk, root.join("clt/SDKs/MacOSX.sdk"));
         let there = root.join("clt/usr/bin").display().to_string();
         let want = format!("/opt/bin:{there}:/usr/bin:/bin:/usr/bin");
-        assert_eq!(clt.path(path), OsString::from(want));
+        assert_eq!(clt.path(path).unwrap(), OsString::from(want));
 
         // The application by a link, as `DEVELOPER_DIR` may have it.
         std::os::unix::fs::symlink(root.join("Xcode 27.app"), root.join("Xcode.app")).unwrap();
@@ -123,12 +137,28 @@ mod tests {
         assert_eq!(found.root, xcode);
         let (first, second) = (root.join(bin), xcode.join("usr/bin"));
         let want = format!("/bin:{}:{}", first.display(), second.display());
-        assert_eq!(found.path(OsStr::new("/bin")), OsString::from(want));
+        assert_eq!(
+            found.path(OsStr::new("/bin")).unwrap(),
+            OsString::from(want)
+        );
 
-        // Without its SDK a compiler is of no use.
+        // Neither a compiler that cannot run nor one without its SDK is of use, and a
+        // PATH cannot name every directory.
+        for name in ["cc", "clang"] {
+            program(&clt.bins[0].join(name), 0o644);
+            assert!(!clt.is_there(), "{name}");
+            let why = at(&root.join("clt")).unwrap_err();
+            assert!(why.contains("can run"), "{why}");
+            program(&clt.bins[0].join(name), 0o755);
+        }
+        assert!(clt.is_there());
+        fs::rename(root.join("clt"), root.join("c:lt")).unwrap();
+        let why = at(&root.join("c:lt")).unwrap_err();
+        assert!(why.contains("a colon in its path"), "{why}");
+        fs::rename(root.join("c:lt"), root.join("clt")).unwrap();
         fs::remove_dir(&clt.sdk).unwrap();
         assert!(!clt.is_there());
-        assert_eq!(at(&root.join("clt")), None);
-        assert_eq!(at(&root.join("missing")), None);
+        assert!(at(&root.join("clt")).unwrap_err().contains("SDK"));
+        assert_eq!(at(&root.join("missing")), Err("which is not there"));
     }
 }
