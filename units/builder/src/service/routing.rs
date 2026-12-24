@@ -1,6 +1,6 @@
 //! Read-only placement. The kit pins the first decision. At the
 //! destination only eligibility matters, even if the load has changed, and
-//! for an artifact whether it still has the packages that it was chosen for.
+//! for an artifact whether another builder has more of its packages by now.
 use super::*;
 use crate::{
     lane::{Peer, reserved_check},
@@ -8,13 +8,13 @@ use crate::{
 };
 
 const NOT_ELIGIBLE: &str = "builder no longer eligible: ask for a new build";
-const LOST_PACKAGES: &str =
-    "this builder has lost packages that another one has: ask for a new build";
 
 enum Target<'a> {
     Request(Option<&'a str>),
     // An election is provisional until the owner commits the submission.
     Claim(&'a str),
+    // The kit passed the request to this builder. It stays unless another has more packages.
+    Passed(&'a str),
     // Any builder that is not retired, also one that takes no work now.
     Later,
     // The builder of this host alone, as if the operator had resumed it and it were up.
@@ -336,6 +336,22 @@ impl Worker {
         {
             return Ok(Placement::Run(owner.to_owned()));
         }
+        if let Target::Passed(here) = target {
+            let Some(own) = rows.iter().find(|r| r.label == here).cloned() else {
+                return Ok(Placement::Run(here.to_owned()));
+            };
+            // The passer may know the recipe where this builder does not. Then only one that
+            // can run all that this one can is surely fit for the build.
+            if recipe.is_none() {
+                let sdks = own.sdks.unwrap_or_default();
+                rows.retain(|r| {
+                    r.label == here
+                        || r.platform == own.platform
+                            && r.arch == own.arch
+                            && r.sdks.as_ref().is_some_and(|has| has.is_superset(&sdks))
+                });
+            }
+        }
         let mut missing = false;
         // Only a choice among several candidates needs the saved load
         // and slot history. In particular, named validation is local.
@@ -362,7 +378,7 @@ impl Worker {
             }
             // Keep a still-eligible owner with the best package affinity.
             // Load changes alone must not bounce an election between peers.
-            if let Target::Claim(owner) = target
+            if let Target::Claim(owner) | Target::Passed(owner) = target
                 && rows.iter().any(|r| r.label == owner)
             {
                 if b["unit"] == "release"
@@ -576,7 +592,12 @@ impl Worker {
             )
             .await?;
         if matches!(local, Placement::Run(_)) {
-            ensure!(!self.passed_for_lost(h, m).await?, LOST_PACKAGES);
+            if let Some(host) = self.better_host(h, m).await? {
+                bail!(
+                    "{host} has more of the packages of this commit by now: ask for a new \
+                     build, with `--host {host}` to name it"
+                );
+            }
             return Ok(());
         }
         // Do not turn a stale or misaddressed delivery into a durable
@@ -609,36 +630,24 @@ impl Worker {
         Ok(())
     }
 
-    /// Whether the kit passed the artifact request `m` here although this builder has lost
-    /// packages, so that another one now has more of those it goes with. The kit passes a
-    /// request once, so the asker has to ask again, and the records are right by then. A
-    /// request whose asker named this builder stays.
-    async fn passed_for_lost(&self, h: &dyn Hub, m: &Message) -> Result<bool> {
-        let (b, here) = (&m.body, &self.lane.cfg.host);
+    /// The builder that now has more of the packages that the artifact request `m` goes
+    /// with, if the kit passed `m` here. A tie stays here, and so does a request whose asker
+    /// named this builder. The kit passes a request once, so the asker has to ask again. The
+    /// passer may choose by other data each time: only naming the host is sure to end that.
+    async fn better_host(&self, h: &dyn Hub, m: &Message) -> Result<Option<String>> {
+        let (b, here) = (&m.body, self.lane.cfg.host.as_str());
         if b["purpose"] != "artifact" {
-            return Ok(false);
-        }
-        // Without a loss here the passer knew better: it sees its own files. To refuse
-        // then could send the request round for good.
-        let lost = |r: &Value| {
-            r["host"] == *here
-                && r["repo"] == b["repo"]
-                && r["purpose"] == "artifact"
-                && r["status"] == "pass"
-                && r["removed"] != true
-                && r["package_present"] == false
-        };
-        if !records(h).await?.iter().any(lost) {
-            return Ok(false);
+            return Ok(None);
         }
         // The kit's record of where a shared request went (`kit/README.md`).
         let route = format!("doc.builder.request-host.{}.{}", m.env.kind, m.env.id);
         let route = h.doc_get(&route).await?;
         if !route.is_some_and(|d| d.value["passed"] == true) {
-            return Ok(false);
+            return Ok(None);
         }
-        let placed = self.recheck_claim(h, b, Some(here)).await?.host();
-        Ok(placed.as_deref() != Some(here.as_str()))
+        let sender = Some(m.env.sender.as_str());
+        let plan = self.select_plan(h, b, sender, Target::Passed(here), None, None);
+        Ok(plan.await?.host().filter(|host| host != here))
     }
 
     /// [`unsupported`]. The reason names each builder that would do but is retired, with

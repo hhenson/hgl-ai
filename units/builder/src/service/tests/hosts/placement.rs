@@ -475,6 +475,86 @@ async fn stale_package_evidence_is_corrected_only_at_the_owner_after_routing() {
     assert!(h.doc_get(&key(THIRD)).await.unwrap().is_none());
 }
 
+/// Both have the package `demo` when the request is passed on. What the peer has or makes
+/// of the package `extra` by its admission decides, with the recipe known here or not. An
+/// SDK that the peer lacks keeps the request here while the recipe is not known.
+#[tokio::test(start_paused = true)]
+async fn a_passed_artifact_request_goes_by_the_packages_at_its_admission() {
+    let (version, extra, head) = ("b".repeat(40), "c".repeat(40), "a".repeat(40));
+    for (known, sdk) in [(false, false), (true, false), (false, true)] {
+        for (status, made, better) in [
+            (None, &extra, false),
+            (Some("pass"), &extra, true),
+            (Some("running"), &extra, true),
+            (Some("running"), &version, false),
+        ] {
+            let (memory, _) = fleet();
+            let a = Site::new(&memory, LINUX).await;
+            let _b = Site::new(&memory, MAC).await;
+            let mut worker = pair(&a, "x86_64").await;
+            if sdk {
+                let mut lane = Lane::for_shell(worker.lane.cfg.clone()).await.unwrap();
+                let sdks = [("own".into(), "sdk".into())].into();
+                let local = Local::new(lane.cfg.root.clone(), sdks, Default::default());
+                lane.exec = Arc::new(local.on_platform(Platform::Linux));
+                lane.arch = "x86_64".into();
+                worker = Worker::new(lane);
+            }
+            // An accepted build stays queued.
+            a.control("draining").await;
+            let h = a.h.as_ref();
+            let exact = worker.lane.cfg.root.join("placement").join(&head);
+            fs::create_dir_all(&exact).unwrap();
+            let list = json!({"linux-x86_64":{"demo":version,"extra":extra,"next":head}});
+            fs::write(exact.join("packages.json"), list.to_string()).unwrap();
+            if known {
+                let recipe = RECIPE.replace("unit='demo'", "unit='next'");
+                fs::write(exact.join("next"), recipe).unwrap();
+            }
+            fs::create_dir_all(worker.lane.cfg.root.join("artifacts").join(FIRST)).unwrap();
+            let package = |id: &str, host: &str, unit: &str, version: &str, status: &str| {
+                let mut row = record(id, status);
+                row["purpose"] = "artifact".into();
+                row["host"] = host.into();
+                row["unit"] = unit.into();
+                row["version"] = version.into();
+                row["package_present"] = (status == "pass").into();
+                row
+            };
+            for (id, host) in [(FIRST, LINUX), (SECOND, MAC)] {
+                let row = package(id, host, "demo", &version, "pass");
+                h.doc_create(&key(id), row).await.unwrap();
+            }
+            if let Some(status) = status {
+                let row = package(THIRD, MAC, "extra", made, status);
+                h.doc_create(&key(THIRD), row).await.unwrap();
+            }
+            let passed = json!({"host":LINUX,"passed":true});
+            let route = "doc.builder.request-host.req.builder.run.passed";
+            h.doc_create(route, passed).await.unwrap();
+            let id = "20261218-163500-4c2a22";
+            let mut ask = gate();
+            ask.env.id = "passed".into();
+            ask.env.sender = "operator".into();
+            ask.env.host = Some(LINUX.into());
+            ask.body = json!({"id":id,"repo":"demo","unit":"next","head":head,
+                "purpose":"artifact","platform":"linux","arch":"x86_64"});
+            let answer = worker.request(a.h.clone(), &ask).await;
+            let case = format!("known={known} sdk={sdk} status={status:?} made={made}");
+            if better && !sdk {
+                let why = answer.err().expect(&case).to_string();
+                assert!(why.contains("`--host host-b`"), "{case}: {why}");
+                assert!(h.doc_get(&key(id)).await.unwrap().is_none(), "{case}");
+            } else {
+                assert!(answer.is_ok(), "{case}");
+                assert_eq!(get(h, id).await.unwrap().value["host"], LINUX, "{case}");
+            }
+            worker.quiesce();
+            worker.drained().await;
+        }
+    }
+}
+
 #[cfg(feature = "integration")]
 mod git_cases {
     use super::*;
@@ -1116,7 +1196,7 @@ mod git_cases {
         assert_eq!(answer.env.sender, "builder.host-a");
         assert_eq!(answer.body["state"], "refused");
         let reason = answer.body["reason"].as_str().unwrap();
-        assert!(reason.contains("lost packages"), "{reason}");
+        assert!(reason.contains("`--host host-b`"), "{reason}");
         assert_eq!(get(h, FIRST).await.unwrap().value["package_present"], false);
         assert!(h.doc_get(&key(id)).await.unwrap().is_none());
 
@@ -1145,9 +1225,20 @@ mod git_cases {
         assert_eq!(answer.body["state"], "accepted", "{}", answer.body);
         assert_eq!(get(h, addressed).await.unwrap().value["host"], LINUX);
 
-        // A retry follows its saved work.
-        let saved = json!({"event":{"body":body(FIRST)}});
-        a.worker.validate_local(h, &saved, None).await.unwrap();
+        // A retry follows its saved work, though the peer has more of the packages.
+        let ended = "20261218-163500-4c2a25";
+        let mut saved = record(ended, "not-run");
+        saved["purpose"] = "artifact".into();
+        saved["unit"] = "next".into();
+        saved["head"] = head.clone().into();
+        saved["asked"] = json!({"event":{"body":body(ended)}});
+        h.doc_create(&key(ended), saved).await.unwrap();
+        let again = Draft::new("req.builder.again", json!({"id":ended}));
+        let answer = reply(op.request(again.v(2).id("retry"), until).await);
+        assert_eq!(answer.body["state"], "accepted", "{}", answer.body);
+        assert_eq!(answer.env.sender, "builder.host-a");
+        let retry = answer.body["value"]["id"].as_str().unwrap();
+        assert_eq!(get(h, retry).await.unwrap().value["host"], LINUX);
         owner.stop().await.unwrap();
         peer.stop().await.unwrap();
         for worker in [&a.worker, &b.worker] {
