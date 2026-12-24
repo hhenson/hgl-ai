@@ -24,6 +24,8 @@ consumes = [
   "cmd.seat.describe.v1", "cmd.seat.usage.v1", "cmd.tree.list.v1", "cmd.tree.remove.v2", "cmd.tree.set-branch.v1",
   "req.builder.run.v2", "req.tester.run.v1", "req.builder.log.v1",
   "req.tester.log.v1", "req.forge.find.v1", "req.forge.write.v1", "req.rules.set.v1",
+  # For the triage role alone (hgl-ai#4554).
+  "req.forge.find.v2", "req.forge.write.v3",
   "req.scheduler.trigger.v1", "req.builder.again.v2", "req.tester.again.v1",
   "req.coordinator.again.v1",
   "doc.builder.build.v2", "doc.tester.run.v1", "doc.tester.run.v2", "doc.owner.thread.v1",
