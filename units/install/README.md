@@ -160,8 +160,11 @@ the command line.
    Stage replaces nothing that it staged before, unless the program's table
    says `replace = true`. Then the program and its settings become the ones in
    the table, which has to be complete. Stop a service before its program is
-   replaced (`systemctl --user stop hgl-v3-<component>.service`): stage refuses
-   while it is not seen stopped. Settings alone may change while it runs, and
+   replaced: stage refuses while it is not seen stopped. On Linux run
+   `systemctl --user stop hgl-v3-<component>.service`. In a Mac's seat home
+   empty `queue-bridge`, and have the launchd job `org.hgl-ai.v3.bridge`
+   stopped (`launchctl print system/org.hgl-ai.v3.bridge` says `not running`).
+   Settings alone may change while it runs, and
    those that it reads only at its start need a restart. The word may stay in
    the table. The contracts tree, the landing policy, the skills and
    `[tree]` cannot be replaced this way. The owner replaces the policy, see
@@ -677,8 +680,9 @@ on another. Host, user, names, models and figures here are examples:
 when the rules unit, the coordinator and the lander that all run are builds that
 know it. An older rules unit refuses the field. An older coordinator or lander
 cannot read the review rules that have it, and the coordinator's `pool` row stays
-ok all the same. One that knows it has a `writer-family` row in doctor, which
-says `on` and names the stage.
+ok all the same. A coordinator that knows it has a `writer-family` row in doctor,
+which says `on` and names the stage. That is its reading alone: the lander has no
+such row and can still refuse the field. Check the lander's build apart.
 
 Set the keys in the order of the file, since each is checked against those
 before it:
@@ -693,8 +697,9 @@ done
 
 The mix needs a row for each class and role that the first task takes. The
 first stage of every path of `review` asks for the role `review`, whatever its
-`id`. A later stage asks for `review-<id>`. Without that row the task stops at
-its Ready.
+`id`. Without that row the task stops at its Ready. A later stage asks for
+`review-<id>`. Without that one the task stops only at that stage, after the
+receipts before it, and the coordinator escalates that it has no route.
 
 **Every login has a guard.** Only a guard names the vendor account behind a
 login. Without one, a login that was signed in as another account is not
@@ -720,8 +725,11 @@ noticed.
 Before its sign-in AGY needs its account selected, see step 5. Once their logins
 are signed in, add them the same way, from a second file.
 Its keys add to the maps and replace `review` and `mix`. From then on the
-reviewer is of another family. Wait until no review is open: one that is moves
-to a reviewer of the new rules:
+reviewer is of another family. Wait until no review and no Land ask is open
+(`.local/bin/v3/units/lander/bin/hgl-ai-lander pending`). An open review moves to
+a reviewer of the new rules.
+A clean receipt whose Land ask is open does not count under them, and the change
+is reviewed again:
 
 ```json
 {
@@ -823,7 +831,7 @@ More rows name what would stop or harm a task later:
   stop. It is read from the hub's monitor port, with no key and no request, and so shows
   on a full hub too. If the port does not answer, it warns. `doctor --json` has the same
   row for a program that watches the hub.
-- `test tools`, where the tester is staged. It reads each `tests.toml` on `main` of
+- `test tools`, where the tester is staged. It reads each `tests.toml` on `main_branch` of
   the tree's shared clones, as last fetched, and names each `tool:` that a step for
   this host needs and the launchers' `PATH` does not have, with those steps. The
   launchers do not look in `/usr/local/bin`: if the tool is there, link it in
@@ -961,24 +969,32 @@ service = "forgejo.service"         # the default
   It is never one of those who may push `main` or merge into it. Forgejo lets everyone
   who may write merge, unless the rule of `main` has a merge whitelist. So the command
   refuses a rule without one, or one that names the adaptor's user (#3689) or the
-  workers'.
+  workers'. It also refuses a rule that names teams in either whitelist, since a user of
+  v3 can be in one.
 - **A stored token that lacks a right.** Each run asks the forge what the adaptor's
   token may do. If it lacks a scope, or the forge no longer knows it, the run stops
   the adaptor, makes a new token, replaces the file and starts the adaptor. The old
-  token still works: remove it on the forge. A token that may do too much is not
-  noticed, and the lander's is not asked about. For those remove the file and run
-  the command again.
+  token still works, and the run names the one to keep: remove the user's others on
+  the forge. If the run ends before that start, its last line says that the adaptor
+  may stay stopped until a run ends well. Each new token is named as it is made. One
+  that reached no file is named again in the error, to be removed. A token that may do
+  too much is not noticed, and the lander's is not asked about. For those remove the
+  file and run the command again.
 - **Pushes that the adaptor cannot see.** The adaptor proves the opening of a pull
-  request from the branch's pushes in the repository's activity feed. Forgejo leaves
-  out, without an error, those of an account that is `private` or hides its activity,
-  and the Ready then stays pending (#3657). So each run compares the newest `feed_rows`
-  rows of the feed as the administrator and as the adaptor's user see it, in each
-  repository that a ready row names. For an account that may write and has no push
-  there, it asks for these two settings. Each account that it finds is named in a
-  `WARNING` line, there and again at the end. The run goes on, since not every account
-  pushes a task's branch. Set the account to `limited`: on Forgejo 15.0.12 a `PATCH` of
+  request from the branch's pushes and the opening itself in the repository's activity
+  feed. Forgejo leaves out, without an error, the rows of an account that is `private` or
+  hides its activity, and the Ready then stays pending (#3657). So each run compares the
+  newest `feed_rows` rows of the feed, of every kind, as the administrator and as the
+  adaptor's user see them, in each repository that a ready row names. It asks for the two
+  settings of each account with missing rows, and of each that may write and has no row.
+  Each that it finds, or cannot find out about, is named in a `WARNING` line, there and
+  again at the end. The run goes on, since not every account pushes a task's branch. Set
+  the account to `limited`: on Forgejo 15.0.12 a `PATCH` of
   the user to `public` answers 200 and changes nothing. Only the account itself can
   show its activity again. A pending Ready then goes on by itself.
+- **As whom it asks.** For that comparison the administrator asks the forge as others
+  (`Sudo`): as the adaptor's user, and for `GET /user/settings` as each account that it
+  asks about, the owner's own included. It names them. It only reads as another user.
 - **The webhook's secret.** Forgejo 15.0.12 answers 200 to a new secret for a webhook
   and keeps the old one. So a webhook with another secret than the adaptor's file gives
   way to a new one.

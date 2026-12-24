@@ -738,6 +738,7 @@ mod fixtures {
     use super::home::*;
     use super::*;
     use crate::client::launch::{INTERRUPT, fixtures::Run};
+    use crate::sys::Output;
     use hgl_ai_kit::testing::layout::Layout;
     use std::process::Command;
 
@@ -845,12 +846,21 @@ echo confined
         }
 
         fn stage(&self, layout: &Layout, tables: &str, stopped: bool) -> Result<()> {
+            self.stage_by(layout, tables, |_, _| stopped)
+        }
+
+        fn stage_by(
+            &self,
+            layout: &Layout,
+            tables: &str,
+            stopped: impl Fn(&Host, &str) -> bool,
+        ) -> Result<()> {
             let s = toml::from_str(&format!(
                 "host='one'\nmachine='{}'\nuser='{}'\nendpoint='nats://127.0.0.1:0'\n{tables}",
                 identity("uname", "-n")?,
                 identity("id", "-un")?
             ))?;
-            self.home.open()?.stage_on(layout, s, |_, _| stopped)
+            self.home.open()?.stage_on(layout, s, stopped)
         }
 
         fn refused(&self, layout: &Layout, tables: &str, why: &str) -> Result<()> {
@@ -1077,6 +1087,74 @@ echo confined
             );
             f.launch(app, SYSTEM_PATH)?;
         }
+        Ok(())
+    }
+
+    /// launchd with one answer for the bridge's job.
+    struct Launchd(Output);
+    impl System for Launchd {
+        fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
+            assert_eq!(
+                cmd.line(),
+                "/bin/launchctl print system/org.hgl-ai.v3.bridge"
+            );
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn the_bridge_of_a_seat_home_is_replaced_only_where_its_job_is_stopped() -> Result<()> {
+        let f = Fixture::new(SEAT_DIRS)?;
+        let layout = crate::hub::workers(true)?;
+        let (old, new) = ("#!/bin/sh\necho old\n", "#!/bin/sh\necho new\n");
+        let stage = |code: &str, says: &Output| -> Result<()> {
+            let table = f.table("bridge.one", code, "replace=true\n")?;
+            let launchd = Launchd(says.clone());
+            f.stage_by(&layout, &table, |host, app| stopped(&launchd, host, app))
+        };
+        let parent = f.home.path.parent().context("parent")?.display();
+        let user = identity("id", "-un")?;
+        let job = |state: &str| {
+            Output::success(format!(
+                "system/org.hgl-ai.v3.bridge = {{\n\tstate = {state}\n\tprogram = \
+                 {parent}/launch-bridge\n\tusername = {user}\n}}\n"
+            ))
+        };
+        let (dormant, running) = (job("not running"), job("running\n\tpid = 41"));
+        let program = || fs::read_to_string(f.home.path.join("services/bin/bridge"));
+        // The first stage replaces nothing, so nothing has to be stopped.
+        stage(old, &Output::failure(1, ""))?;
+        assert_eq!(program()?, old);
+
+        let ready = f.home.path.join("queue-bridge/ready");
+        for (what, asked, says) in [
+            ("it runs", true, running.clone()),
+            ("it runs on after its request went", false, running),
+            ("launchd is about to start it", true, dormant.clone()),
+            ("launchd gives no answer", false, Output::failure(1, "")),
+            ("launchd says nothing of it", false, Output::success("")),
+        ] {
+            if asked {
+                put(&ready, "", 0o600)?;
+            }
+            let before = f.state()?;
+            let e = stage(new, &says).err().context(what)?.to_string();
+            assert!(e.contains("bridge is not seen stopped"), "{what}: {e}");
+            assert!(
+                e.contains("empty queue-bridge and stop the launchd job org.hgl-ai.v3.bridge")
+                    && !e.contains("systemctl"),
+                "{what}: {e}"
+            );
+            assert_eq!(f.state()?, before, "{what}");
+            if asked {
+                fs::remove_file(&ready)?;
+            }
+        }
+        stage(new, &dormant)?;
+        assert_eq!(program()?, new);
+        // Nor does a job run that launchd does not know.
+        stage(old, &Output::failure(113, ""))?;
+        assert_eq!(program()?, old);
         Ok(())
     }
 }
