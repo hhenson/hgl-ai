@@ -17,6 +17,10 @@ use crate::redact::line;
 
 const WORKFLOW: &str = "hgl-ai-proof.yml";
 
+/// To open the pull request that `tap` merges. In the tap a workflow opens it, so no step
+/// of the unit has this right.
+const OPEN: &[(&str, &str)] = &[("contents", "read"), ("pull_requests", "write")];
+
 /// What came of one part.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum End {
@@ -61,9 +65,9 @@ fn workflow(stamp: &str) -> String {
     )
 }
 
-/// The rights of all steps together.
+/// The rights of all steps together, and [`OPEN`].
 fn needed() -> Rights {
-    let mut needed = Rights::new();
+    let mut needed = super::owned(OPEN);
     for (name, may) in Step::ALL.into_iter().flat_map(Step::rights) {
         let held = needed.entry(name).or_insert_with(|| may.clone());
         if may == "write" {
@@ -225,7 +229,8 @@ impl Proof<'_> {
 
     async fn watch(&self, branch: &str, commit: &str) -> Result<((), String)> {
         let watch = self.step(Step::Watch).await?;
-        let run = watch.finished(commit, "workflow_dispatch", branch).await?;
+        let run = watch.finished(WORKFLOW, commit, "workflow_dispatch", branch);
+        let run = run.await?;
         let checks = watch.checks(commit).await?;
         ensure!(!checks.is_empty(), "GitHub shows no check at {commit}");
         let text = format!("{} ended well, with its check", line(&run.html_url));
@@ -249,7 +254,7 @@ impl Proof<'_> {
     /// seen for the App's.
     async fn tag_starts(&self, tag: &str, commit: &str) -> Result<((), String)> {
         let watch = self.step(Step::Watch).await?;
-        let run = watch.finished(commit, "push", tag).await?;
+        let run = watch.finished(WORKFLOW, commit, "push", tag).await?;
         let text = format!("the tag started {}, which ended well", line(&run.html_url));
         Ok(((), text))
     }
@@ -273,7 +278,10 @@ impl Proof<'_> {
         let head = git.change(self.repo, main, &files, &name).await?;
         tap.put(&format!("heads/{name}"), &head, None).await?;
         let body = json!({ "title": name, "head": name, "base": "main", "body": "A proof." });
-        let pull = tap.write(Method::POST, &["pulls"], &body).await?;
+        let open = self
+            .client
+            .apart(self.repo, "the proof's pull request", OPEN);
+        let pull = open.await?.write(Method::POST, &["pulls"], &body).await?;
         let number = pull["number"].as_u64();
         let number = number.context("GitHub gave a pull request without a number")?;
         tap.checks(&head).await?;

@@ -96,8 +96,13 @@ with a token of its own. The service uses `read` now; the later pieces use the o
 | `page` | contents write | The release page |
 | `start` | actions write | Starting a workflow |
 | `watch` | actions and checks read | Waiting for it |
-| `tap` | contents and pull requests write, checks read | Merging the tap's pull request |
+| `tap` | contents write, pull requests and checks read | Merging the tap's pull request |
 | `issue` | issues write | Issues |
+
+No step writes to pull requests: the tap's own workflow opens its pull request, and merging is
+a write to the contents. So the service does not use the App's right `pull_requests: write` of
+hgl-ai#4341, section 4. Only `github-proof` does, with a token of its own, to open the pull
+request that `tap` then merges.
 
 - **The token** is for that repository and those rights; one that GitHub gives with others is
   not used. It ends within the hour, and a longer step gets a new one. It is in memory: in
@@ -108,7 +113,8 @@ with a token of its own. The service uses `read` now; the later pieces use the o
 - **A write reads first.** What is right counts as done, what is missing is made once and
   read back, what is wrong is refused. A tag is never moved. `main` moves only forward and
   only from the commit where it was seen; a pull request is merged only at the head that was
-  checked. So a step that was stopped anywhere can be done again.
+  checked. A run of a workflow counts only by the workflow's file: another one at the same
+  commit is not taken for it. So a step that was stopped anywhere can be done again.
 
 ### Settings
 

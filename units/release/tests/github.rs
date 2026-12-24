@@ -30,6 +30,7 @@ use github::{API, GitHub, OWNER, WEB, design, rights};
 const REPO: &str = "hgraph";
 const TAP: &str = "homebrew-hgraph";
 const SCRATCH: &str = "a-scratch";
+const FILE: &str = "release.yml";
 
 /// A clock that is at once where one waits for.
 #[derive(Clone)]
@@ -139,13 +140,16 @@ async fn each_step_has_a_token_of_its_own_with_its_rights_alone() {
         let minted = w.hub.state().minted.pop().unwrap();
         assert_eq!(minted, (repo.to_owned(), step.rights()));
     }
-    // The rights that the owner gave the App are what the steps need, and no more.
+    // The App of the design has what the steps need. It may also write to pull requests,
+    // which no step does.
     let mut all = rights(&[("metadata", "read")]);
     for (name, may) in Step::ALL.into_iter().flat_map(Step::rights) {
         if all.get(&name).is_none_or(|held| held != "write") {
             all.insert(name, may);
         }
     }
+    let may = all.insert("pull_requests".into(), "write".into());
+    assert_eq!(may.as_deref(), Some("read"));
     assert_eq!(all, design());
 }
 
@@ -346,7 +350,7 @@ async fn a_workflow_is_started_once_and_waited_for() {
     let main = w.main();
     w.set("refs/heads/release/1.0", &main);
     let start = w.client.step(REPO, Step::Start).await.unwrap();
-    let begin = || start.start("release.yml", "release/1.0", &main);
+    let begin = || start.start(FILE, "release/1.0", &main);
     w.hub.state().lose = Some(0);
     assert!(begin().await.is_err());
     assert_eq!(begin().await.unwrap(), Put::Was);
@@ -354,13 +358,16 @@ async fn a_workflow_is_started_once_and_waited_for() {
 
     let watch = w.client.step(REPO, Step::Watch).await.unwrap();
     let event = "workflow_dispatch";
-    let done = watch.finished(&main, event, "release/1.0").await.unwrap();
+    let done = watch
+        .finished(FILE, &main, event, "release/1.0")
+        .await
+        .unwrap();
     assert_eq!(done.head_sha, main);
 
     // One that failed is over at once, with its address.
     w.hub.state().ends = Some("failure");
     let from = w.clock.now();
-    let e = error(watch.finished(&main, event, "release/1.0").await).to_string();
+    let e = error(watch.finished(FILE, &main, event, "release/1.0").await).to_string();
     assert!(
         e.contains("failure") && e.contains(&format!("{WEB}/runs/")),
         "{e}"
@@ -369,11 +376,50 @@ async fn a_workflow_is_started_once_and_waited_for() {
 
     // One that goes on, and one that never came, end with the limit.
     w.hub.state().ends = None;
-    let e = error(watch.finished(&main, event, "release/1.0").await).to_string();
+    let e = error(watch.finished(FILE, &main, event, "release/1.0").await).to_string();
     assert!(e.contains("not over in 900s"), "{e}");
     assert_eq!(w.clock.now(), from + Duration::minutes(15));
-    let e = error(watch.finished(&main, "push", "1.0").await).to_string();
-    assert!(e.contains("no workflow has started"), "{e}");
+    let e = error(watch.finished(FILE, &main, "push", "1.0").await).to_string();
+    assert!(e.contains("release.yml has not started"), "{e}");
+}
+
+#[tokio::test]
+async fn a_run_of_another_workflow_at_the_commit_is_not_taken_for_it() {
+    let w = World::new();
+    let main = w.main();
+    let (branch, event) = ("release/1.0", "workflow_dispatch");
+    w.set("refs/heads/release/1.0", &main);
+    let start = w.client.step(REPO, Step::Start).await.unwrap();
+    let begin = |file: &'static str| start.start(file, branch, &main);
+    let watch = w.client.step(REPO, Step::Watch).await.unwrap();
+    // Another one was started on the branch, and ended well. Its file is not this one's end
+    // or beginning either.
+    for other in ["ci.yml", "old-release.yml", "release.yml.yml"] {
+        assert_eq!(begin(other).await.unwrap(), Put::Made);
+    }
+    let e = error(watch.finished(FILE, &main, event, branch).await).to_string();
+    assert!(e.contains("release.yml has not started"), "{e}");
+    assert_eq!(begin(FILE).await.unwrap(), Put::Made);
+    assert_eq!(begin(FILE).await.unwrap(), Put::Was);
+
+    // A tag starts two. The one that fails has the lower number.
+    w.hub.state().tag_starts = vec![FILE, "ci.yml"];
+    w.set("refs/tags/1.0", &main);
+    w.hub.state().ends_of.insert(FILE, Some("failure"));
+    let e = error(watch.finished(FILE, &main, "push", "1.0").await).to_string();
+    assert!(e.contains("failure"), "{e}");
+    let ci = watch
+        .finished("ci.yml", &main, "push", "1.0")
+        .await
+        .unwrap();
+    assert!(
+        ci.path.starts_with(".github/workflows/ci.yml"),
+        "{}",
+        ci.path
+    );
+    w.hub.state().ends_of.insert(FILE, None);
+    let e = error(watch.finished(FILE, &main, "push", "1.0").await).to_string();
+    assert!(e.contains("not over"), "{e}");
 }
 
 #[tokio::test]
@@ -595,7 +641,7 @@ async fn what_shows_nothing_is_not_called_proved() {
     assert!(text(&done).contains("rule violations"), "{}", text(&done));
     // A tag that starts nothing, and a workflow that fails.
     let w = World::scratch();
-    w.hub.state().tag_starts = false;
+    w.hub.state().tag_starts = Vec::new();
     let done = prove(&w.client, SCRATCH).await;
     assert_eq!(open(&done), pairs(&[("tag starts", "failed")]));
     let w = World::scratch();

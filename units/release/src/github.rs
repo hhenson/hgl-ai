@@ -102,12 +102,32 @@ impl Step {
             Self::Tap => &[
                 ("checks", "read"),
                 ("contents", "write"),
-                ("pull_requests", "write"),
+                // Merging it is a write to the contents.
+                ("pull_requests", "read"),
             ],
             Self::Issue => &[("issues", "write")],
         };
-        let owned = |(name, may): &(&str, &str)| ((*name).into(), (*may).into());
-        rights.iter().map(owned).collect()
+        owned(rights)
+    }
+}
+
+fn owned(rights: &[(&str, &str)]) -> Rights {
+    let owned = |(name, may): &(&str, &str)| ((*name).into(), (*may).into());
+    rights.iter().map(owned).collect()
+}
+
+/// What a session's token is asked for: that of a step, or one of [`proof`]'s own.
+struct Grant {
+    word: &'static str,
+    rights: Rights,
+}
+
+impl Grant {
+    fn of(step: Step) -> Self {
+        Self {
+            word: step.word(),
+            rights: step.rights(),
+        }
     }
 }
 
@@ -146,7 +166,7 @@ pub struct Run {
     pub id: u64,
     #[serde(default)]
     pub name: Option<String>,
-    /// The workflow's file.
+    /// The workflow's file, from the root of the repository. `@` and a ref can follow.
     pub path: String,
     pub event: String,
     /// The branch, or the tag that was pushed.
@@ -158,6 +178,12 @@ pub struct Run {
 }
 
 impl Run {
+    /// Whether it is of the workflow in this file of `.github/workflows/`.
+    fn is_of(&self, file: &str) -> bool {
+        let path = self.path.split('@').next().unwrap_or_default();
+        path.strip_prefix(".github/workflows/") == Some(file)
+    }
+
     /// Whether it is over, and with success. One that failed is an error with its address.
     pub fn over(&self) -> Result<bool> {
         if self.status != "completed" {
@@ -192,7 +218,7 @@ pub struct Session<'a> {
     api: String,
     owner: String,
     repo: String,
-    step: Step,
+    grant: Grant,
     /// Replaced before it ends: a step can last longer than a token.
     token: Mutex<Token>,
 }
@@ -246,16 +272,35 @@ impl Client {
             "the release list does not give {repo} the step {}",
             step.word()
         );
+        self.open(repo, Grant::of(step)).await
+    }
+
+    /// A token of the proof's own, which no step has: for the scratch repository alone.
+    async fn apart(
+        &self,
+        repo: &str,
+        word: &'static str,
+        rights: &[(&str, &str)],
+    ) -> Result<Session<'_>> {
+        ensure!(
+            matches!(&self.reach, Reach::Scratch(scratch) if scratch == repo),
+            "only the proof has a token for {word}, on its scratch repository"
+        );
+        let rights = owned(rights);
+        self.open(repo, Grant { word, rights }).await
+    }
+
+    async fn open(&self, repo: &str, grant: Grant) -> Result<Session<'_>> {
         let figures = self.figures.now(&self.list);
         let (api, owner) = place(&figures)?;
-        let token = self.mint(&figures, &api, &owner, repo, step).await?;
+        let token = self.mint(&figures, &api, &owner, repo, &grant).await?;
         Ok(Session {
             client: self,
             figures,
             api,
             owner,
             repo: repo.to_owned(),
-            step,
+            grant,
             token: Mutex::new(token),
         })
     }
@@ -295,19 +340,19 @@ impl Client {
         api: &str,
         owner: &str,
         repo: &str,
-        step: Step,
+        grant: &Grant,
     ) -> Result<Token> {
         let installed = self.installed_at(figures, api, owner, repo).await?;
-        let rights = step.rights();
+        let Grant { word, rights } = grant;
         let id = installed.id.to_string();
         let url = address(api, &["app", "installations", &id, "access_tokens"], &[])?;
-        let wanted = app::wanted(repo, &rights);
+        let wanted = app::wanted(repo, rights);
         let reply = self
             .as_app(figures, Method::POST, &url, Some(&wanted))
             .await?;
-        let what = format!("a token for {} on {repo}", step.word());
+        let what = format!("a token for {word} on {repo}");
         ensure!(reply.status == 201, "{}", said(&reply, figures, &what));
-        app::token(&reply.body, owner, repo, &rights, self.now())
+        app::token(&reply.body, owner, repo, rights, self.now())
     }
 
     /// A request with the App's own statement. Its answers are read by their status, and
@@ -427,7 +472,9 @@ impl Session<'_> {
         let mut token = self.token.lock().await;
         if self.client.now() + self.figures.renew_before >= token.until {
             let (figures, api, owner) = (&self.figures, &self.api, &self.owner);
-            let new = self.client.mint(figures, api, owner, &self.repo, self.step);
+            let new = self
+                .client
+                .mint(figures, api, owner, &self.repo, &self.grant);
             *token = new.await?;
         }
         Ok(of(&token.secret))
@@ -457,7 +504,7 @@ impl Session<'_> {
     }
 
     fn refused(&self, reply: &Reply, what: &str) -> anyhow::Error {
-        let step = self.step.word();
+        let step = self.grant.word;
         anyhow!("{} [step {step}]", said(reply, &self.figures, what))
     }
 
@@ -594,8 +641,7 @@ impl Session<'_> {
         if held.as_deref() == Some(commit) {
             return Ok(Put::Made);
         }
-        pushed
-            .with_context(|| format!("GitHub did not take {name} [step {}]", self.step.word()))?;
+        pushed.with_context(|| format!("GitHub did not take {name} [step {}]", self.grant.word))?;
         self.holds(name, held.as_deref(), Some(commit))?;
         Ok(Put::Made)
     }
@@ -677,19 +723,26 @@ impl Session<'_> {
         Ok(runs.into_iter().filter(|r| r.head_sha == commit).collect())
     }
 
-    /// The newest run at `commit` that `event` started for this branch or tag.
-    pub async fn run(&self, commit: &str, event: &str, name: &str) -> Result<Option<Run>> {
+    /// The newest run at `commit` of the workflow in `file` that `event` started for this
+    /// branch or tag. One commit can have runs of other workflows too.
+    pub async fn run(
+        &self,
+        file: &str,
+        commit: &str,
+        event: &str,
+        name: &str,
+    ) -> Result<Option<Run>> {
         let runs = self.runs(commit).await?.into_iter();
         Ok(runs
-            .filter(|r| r.event == event && r.head_branch.as_deref() == Some(name))
+            .filter(|r| r.is_of(file) && r.event == event && r.head_branch.as_deref() == Some(name))
             .max_by_key(|r| r.id))
     }
 
     /// Wait until that run is over with success, `run_wait` at most.
-    pub async fn finished(&self, commit: &str, event: &str, name: &str) -> Result<Run> {
+    pub async fn finished(&self, file: &str, commit: &str, event: &str, name: &str) -> Result<Run> {
         let until = self.client.now() + self.figures.run_wait;
         loop {
-            let run = self.run(commit, event, name).await?;
+            let run = self.run(file, commit, event, name).await?;
             if let Some(run) = &run
                 && run.over()?
             {
@@ -699,9 +752,9 @@ impl Session<'_> {
             if now >= until {
                 let waited = self.figures.run_wait.num_seconds();
                 match run {
-                    None => bail!("no workflow has started for {name} in {waited}s"),
+                    None => bail!("{file} has not started for {name} in {waited}s"),
                     Some(run) => bail!(
-                        "a workflow for {name} is not over in {waited}s: {}",
+                        "{file} for {name} is not over in {waited}s: {}",
                         line(&run.html_url)
                     ),
                 }
@@ -714,8 +767,8 @@ impl Session<'_> {
     /// Start the workflow of a file on a branch, unless one is there for it at `commit`.
     pub async fn start(&self, file: &str, branch: &str, commit: &str) -> Result<Put> {
         ref_parts(&format!("heads/{branch}"))?;
-        let there = self.run(commit, "workflow_dispatch", branch).await?;
-        if there.is_some() {
+        let there = self.run(file, commit, "workflow_dispatch", branch);
+        if there.await?.is_some() {
             return Ok(Put::Was);
         }
         let path = ["actions", "workflows", file, "dispatches"];

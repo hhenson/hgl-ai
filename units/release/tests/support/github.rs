@@ -110,9 +110,12 @@ pub struct State<S> {
     pub ends: Option<&'static str>,
     /// How often a new workflow is not known yet.
     pub unknown_for: usize,
-    /// Whether a tag of the App starts a workflow.
-    pub tag_starts: bool,
-    pub started: Vec<(String, String)>,
+    /// The files of the workflows that a tag of the App starts.
+    pub tag_starts: Vec<&'static str>,
+    /// Those that end in another way than `ends`, by their file.
+    pub ends_of: BTreeMap<&'static str, Option<&'static str>>,
+    /// Those that were started: the file, the branch and its commit.
+    pub started: Vec<(String, String, String)>,
     pub pages: BTreeMap<String, Value>,
     pub pulls: Vec<Pull>,
     pub issues: Vec<bool>,
@@ -193,7 +196,8 @@ impl<S: Store> GitHub<S> {
             bypass: true,
             ends: Some("success"),
             unknown_for: 0,
-            tag_starts: true,
+            tag_starts: vec!["hgl-ai-proof.yml"],
+            ends_of: BTreeMap::new(),
             started: Vec::new(),
             pages: BTreeMap::new(),
             pulls: Vec::new(),
@@ -339,21 +343,31 @@ impl<S: Store> GitHub<S> {
         ))
     }
 
-    /// The runs at a commit: those that were started, and one for each tag.
+    /// The runs at a commit: those of each tag, and then those that were started.
     fn runs(&self, commit: &str) -> Vec<Value> {
         let state = self.state();
         let refs = state.store.refs();
         let tags = refs.iter().filter(|(_, at)| *at == commit);
         let tags = tags.filter_map(|(name, _)| name.strip_prefix("refs/tags/"));
-        let tags = tags.filter(|_| state.tag_starts).map(|tag| ("push", tag));
-        let started = state.started.iter().filter(|(_, at)| at == commit);
-        let started = started.map(|(branch, _)| ("workflow_dispatch", branch.as_str()));
-        let status = state.ends.map_or("in_progress", |_| "completed");
-        let run = |(id, (event, name)): (usize, (&str, &str))| {
+        let files = |tag| {
+            state
+                .tag_starts
+                .iter()
+                .map(move |file| (*file, "push", tag))
+        };
+        let tags = tags.flat_map(files);
+        let started = state.started.iter().filter(|(_, _, at)| at == commit);
+        let started = started.map(|(file, on, _)| (&**file, "workflow_dispatch", &**on));
+        let run = |(id, (file, event, name)): (usize, (&str, &str, &str))| {
+            let ends = state.ends_of.get(file).copied().unwrap_or(state.ends);
+            let status = ends.map_or("in_progress", |_| "completed");
+            // GitHub shows the file with or without the ref that it is from.
+            let from = if event == "push" { "@refs/tags/x" } else { "" };
             json!({
-                "id": id, "name": "Proof", "path": ".github/workflows/proof.yml", "event": event,
+                "id": id, "name": "Proof", "event": event,
+                "path": format!(".github/workflows/{file}{from}"),
                 "head_branch": name, "head_sha": commit, "status": status,
-                "conclusion": state.ends, "html_url": format!("{WEB}/runs/{id}"),
+                "conclusion": ends, "html_url": format!("{WEB}/runs/{id}"),
             })
         };
         tags.chain(started).enumerate().map(run).collect()
@@ -454,11 +468,11 @@ impl<S: Store> GitHub<S> {
                     }
                 }
             }
-            ("POST", ["actions", "workflows", _, "dispatches"]) => {
+            ("POST", ["actions", "workflows", file, "dispatches"]) => {
                 let branch = word("ref");
                 let mut state = self.state();
                 let at = state.store.refs()[&format!("refs/heads/{branch}")].clone();
-                state.started.push((branch, at));
+                state.started.push(((*file).to_owned(), branch, at));
                 answer(204, Value::Null)
             }
             ("GET", ["commits", _, "check-runs"]) => {
