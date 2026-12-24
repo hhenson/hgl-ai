@@ -906,6 +906,33 @@ fn a_retry_that_cannot_start_leaves_the_failure() {
     assert_eq!(log, b"error: first");
 }
 
+/// The second ruling on #4676: the comparison that decides the step serves the alert too.
+#[test]
+fn an_excused_step_runs_no_command_for_its_alert_alone() {
+    let found = serde_json::json!({"rule":"r","file":"f","message":"m"});
+    let report = |at: &str| format!("at {at}\n{}\n", serde_json::json!({"findings":[found]}));
+    let mut build = Build::new(&[("checks-units", &[])]);
+    let main = std::sync::Arc::new(super::known::Main {
+        commit: "older".into(),
+        ..Default::default()
+    });
+    build.opts.main = Some(main.clone());
+    let ran = std::sync::Mutex::new(Vec::new());
+    let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
+        ran.lock().unwrap().push(step.name.clone());
+        let compares = step.name.ends_with("@main");
+        std::fs::write(log, report("tree") + &report("older")).unwrap();
+        StepRun {
+            exit: Some(if compares { 0 } else { 3 }),
+            ..Default::default()
+        }
+    });
+    let driven = build.run::<1>(&exec, &Cancel::default(), |_| {});
+    assert_eq!(statuses(&driven.summary), [StepStatus::Pass]);
+    assert_eq!(*ran.lock().unwrap(), ["checks-units", "checks-units@main"]);
+    assert_eq!(main.met.lock().unwrap()[0].findings, [found]);
+}
+
 #[test]
 fn replay_matching_tree_platform_and_step_outcomes() {
     use std::sync::atomic::{AtomicUsize, Ordering};
