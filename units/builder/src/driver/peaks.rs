@@ -15,6 +15,9 @@ struct Measured {
     own: bool,
     at: i64,
     peak: u64,
+    /// The jobs it had. 0: not known, as an older builder leaves them out.
+    #[serde(default)]
+    jobs: usize,
 }
 
 /// Peaks by scope, step and build id. The id only recognises a run already
@@ -56,9 +59,11 @@ pub(crate) fn scope(build: &Value) -> String {
 }
 
 /// A step that failed used its memory too. One that was stopped did not show its peak.
-fn measured(step: &StepSummary) -> Option<u64> {
+/// The peak with the jobs that the step had.
+fn measured(step: &StepSummary) -> Option<(u64, usize)> {
     let ended = matches!(step.status, StepStatus::Pass | StepStatus::Fail);
-    step.peak_bytes.filter(|n| *n > 0 && ended)
+    let peak = step.peak_bytes.filter(|n| *n > 0 && ended)?;
+    Some((peak, step.jobs.unwrap_or(0)))
 }
 
 impl Peaks {
@@ -79,10 +84,16 @@ impl Peaks {
                 let Ok(step) = serde_json::from_value::<StepSummary>(row.clone()) else {
                     continue;
                 };
-                if let Some(peak) = measured(&step) {
+                if let Some((peak, jobs)) = measured(&step) {
                     let own = step.peak_at_us.is_some();
                     let at = step.peak_at_us.unwrap_or(ended);
-                    self.add(&scope, &step.name, id, Measured { own, at, peak });
+                    let run = Measured {
+                        own,
+                        at,
+                        peak,
+                        jobs,
+                    };
+                    self.add(&scope, &step.name, id, run);
                 }
             }
         }
@@ -103,7 +114,8 @@ impl Peaks {
         let recent = steps.entry(step.into()).or_default();
         let known = recent.entry(id.into()).or_insert(run);
         (known.own, known.at) = (known.own, known.at).max((run.own, run.at));
-        known.peak = known.peak.max(run.peak);
+        // The jobs are those of the higher peak.
+        (known.peak, known.jobs) = (known.peak, known.jobs).max((run.peak, run.jobs));
     }
 
     /// Keep the newest `kept` runs of each step.
@@ -186,11 +198,16 @@ impl Peaks {
 
     /// Whether the step measured a new peak. It is unshared until it is published.
     pub fn record(&mut self, scope: &str, id: &str, step: &StepSummary) -> bool {
-        let Some((peak, at)) = measured(step).zip(step.peak_at_us) else {
+        let Some(((peak, jobs), at)) = measured(step).zip(step.peak_at_us) else {
             return false;
         };
-        let own = true;
-        self.add(scope, &step.name, id, Measured { own, at, peak });
+        let run = Measured {
+            own: true,
+            at,
+            peak,
+            jobs,
+        };
+        self.add(scope, &step.name, id, run);
         self.trim();
         self.unshared = true;
         true
@@ -209,15 +226,26 @@ impl Peaks {
         Ok(())
     }
 
-    /// The highest peak of the step's last `runs` measured runs.
-    pub fn highest(&self, scope: &str, step: &str, runs: usize) -> Option<u64> {
-        let recent = self.saved.get(scope)?.get(step)?;
-        let mut newest: Vec<_> = recent
-            .iter()
-            .map(|(id, run)| (run.at, id, run.peak))
+    /// The step's last `runs` measured runs, newest first: the peak and the jobs of each.
+    pub fn recent(&self, scope: &str, step: &str, runs: usize) -> Vec<(u64, usize)> {
+        let known = self.saved.get(scope).and_then(|steps| steps.get(step));
+        let mut newest: Vec<_> = known
+            .into_iter()
+            .flatten()
+            .map(|(id, run)| (run.at, id, run.peak, run.jobs))
             .collect();
         newest.sort_unstable_by(|a, b| b.cmp(a));
-        newest.iter().take(runs).map(|(.., peak)| *peak).max()
+        newest.truncate(runs);
+        newest
+            .iter()
+            .map(|&(.., peak, jobs)| (peak, jobs))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub fn highest(&self, scope: &str, step: &str, runs: usize) -> Option<u64> {
+        let recent = self.recent(scope, step, runs);
+        recent.iter().map(|(peak, _)| *peak).max()
     }
 }
 
@@ -436,6 +464,7 @@ mod tests {
                 own: true,
                 at: 3,
                 peak: 22,
+                jobs: 0,
             };
             assert_eq!(peaks.saved["demo"]["test"]["run-1"], run);
         }

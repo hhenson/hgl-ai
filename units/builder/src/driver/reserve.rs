@@ -126,18 +126,38 @@ fn a_waiting_step_takes_a_changed_default_at_once() {
     assert_eq!(held.reserved, 32 * GIB);
 }
 
-/// The jobs that it gets now do not make a measured step ask for more.
+/// hgl-ai#4461: a peak says what the jobs of its run used. A run on a busy host has few,
+/// and the next may have many.
 #[test]
-fn a_job_estimate_counts_only_until_the_first_measured_run() {
+fn a_measured_peak_counts_with_the_jobs_of_its_run() {
+    const MIB: u64 = 1 << 20;
     let host = pool();
     let unit = step("unit", "memory_per_job_mib=1024\njob_budget_mib=16384");
     let client = host.build().client(|| {});
-    let first = ask(&client, "gate", &unit).unwrap();
-    assert_eq!((first.jobs, first.reserved), (16, 16 * GIB));
-    drop(first);
-    ended(&host, 1, StepStatus::Pass, 2 * GIB);
-    let later = ask(&client, "gate", &unit).unwrap();
-    assert_eq!((later.jobs, later.reserved), (16, 2 * GIB + (256 << 20)));
+    let grant = || {
+        let permit = ask(&client, "gate", &unit).unwrap();
+        (permit.jobs, permit.reserved / MIB)
+    };
+    let ran = |n: i64, jobs, peak| {
+        let mut row = StepSummary::new("unit", StepStatus::Pass);
+        (row.peak_bytes, row.peak_at_us) = (Some(peak), Some(n));
+        row.jobs = Some(jobs);
+        host.record("gate", &format!("b{n:02}"), &row);
+    };
+    // Without a measured run, the estimate for each job.
+    assert_eq!(grant(), (16, 16 * 1024));
+    // The 14 jobs that the measured run did not have add the estimate.
+    ran(1, 2, 2 * GIB);
+    assert_eq!(grant(), (16, 2048 + 256 + 14 * 1024));
+    // With 10 GiB free, it gets as many as fit.
+    let other = host.build().client(|| {});
+    let held = other.take(38 * GIB, false).unwrap();
+    assert_eq!(grant(), (9, 2048 + 256 + 7 * 1024));
+    drop(held);
+    // Once a run had as many jobs, its peak counts, whatever the estimate says.
+    set(&host, |c| c.step_peak_runs = Some(1));
+    ran(2, 16, GIB);
+    assert_eq!(grant(), (16, 1024 + 256));
 }
 
 /// A margin alone never keeps a step out of the pool. A peak above the pool does.

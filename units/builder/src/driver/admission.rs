@@ -187,23 +187,64 @@ impl Need {
         self.limit && self.cap > rules.total && self.job_bytes.is_some()
     }
 
-    /// The least that it reserves, and whether each job that it gets adds to that.
-    fn minimum(&self, peaks: &Peaks, rules: &Rules) -> (u64, bool) {
+    /// What it reserves with a number of jobs.
+    fn reserves(&self, peaks: &Peaks, rules: &Rules) -> Reserves {
+        let fixed = |bytes| Reserves {
+            runs: vec![(bytes, 0)],
+            job: 0,
+            most: u64::MAX,
+        };
         if self.limit {
             let whole = self.job_bytes.filter(|_| self.exclusive(rules));
-            return (whole.map_or(self.cap, |job| rules.total.max(job)), false);
+            return fixed(whole.map_or(self.cap, |job| rules.total.max(job)));
         }
-        if let Some(peak) = peaks.highest(&self.repo, &self.step, rules.peak_runs) {
-            // The margin may ask for more than the step can get. It then has the pool alone.
-            let most = self.cap.min(rules.total.max(peak));
-            return (rules.above(peak).min(most), false);
+        let runs = peaks.recent(&self.repo, &self.step, rules.peak_runs);
+        if let Some(peak) = runs.iter().map(|(peak, _)| *peak).max() {
+            return Reserves {
+                runs: runs
+                    .iter()
+                    .map(|&(p, jobs)| (rules.above(p), jobs))
+                    .collect(),
+                job: self.job_bytes.unwrap_or(0),
+                // The margin may ask for more than the step can get. It then has the pool
+                // alone.
+                most: self.cap.min(rules.total.max(peak)),
+            };
         }
         // Without a measured run, the recipe's own estimate for its jobs, where it has one.
         match self.job_bytes {
-            Some(job) => (job, true),
-            None if self.capped => (self.cap, false),
-            None => (self.cap.min(rules.unmeasured), false),
+            Some(job) => Reserves { job, ..fixed(0) },
+            None if self.capped => fixed(self.cap),
+            None => fixed(self.cap.min(rules.unmeasured)),
         }
+    }
+}
+
+/// What a step reserves, by the jobs that it gets.
+struct Reserves {
+    /// What each run that counts asks for, and the jobs that it had.
+    runs: Vec<(u64, usize)>,
+    /// The recipe's estimate for each job above those (hgl-ai#4461): a peak measured with
+    /// few jobs says nothing of more.
+    job: u64,
+    most: u64,
+}
+
+impl Reserves {
+    fn with(&self, jobs: usize) -> u64 {
+        let of = |&(bytes, had): &(u64, usize)| {
+            let more = self.job.saturating_mul(jobs.saturating_sub(had) as u64);
+            bytes.saturating_add(more)
+        };
+        let highest = self.runs.iter().map(of).max().unwrap_or(0);
+        highest.min(self.most)
+    }
+
+    /// As many of `jobs` as `free` bytes hold, at least one, and what they reserve.
+    fn within(&self, jobs: usize, free: u64) -> (usize, u64) {
+        let mut each = (1..=jobs).rev().map(|n| (n, self.with(n)));
+        each.find(|(_, bytes)| *bytes <= free)
+            .unwrap_or((jobs.min(1), self.with(1)))
     }
 }
 
@@ -226,16 +267,16 @@ impl Ask {
     /// depends on the idle cores: the two builders measure those at other times, and must
     /// agree on whether it may start.
     fn least(&self, peaks: &Peaks, rules: &Rules, free: Capacity) -> (u64, u64) {
-        let need = self.need.as_ref();
-        let (minimum, by_jobs) = need.map_or((self.minimum, true), |n| n.minimum(peaks, rules));
         let busy = Capacity { cores: 0, ..free };
-        let jobs = |s: &Sizing| {
-            let jobs = busy.sized(s, rules.min_jobs) as u64;
-            Some(s.job_bytes?.saturating_mul(jobs))
-        };
-        let sizing = self.sizing.as_ref().filter(|_| by_jobs);
-        let sized = sizing.and_then(jobs).unwrap_or(0);
-        (minimum, minimum.max(sized))
+        let sizing = self.sizing.as_ref();
+        let jobs = sizing.map_or(1, |s| busy.sized(s, rules.min_jobs));
+        if let Some(need) = &self.need {
+            let reserves = need.reserves(peaks, rules);
+            return (reserves.with(1), reserves.within(jobs, free.bytes).1);
+        }
+        let job = sizing.and_then(|s| s.job_bytes).unwrap_or(0);
+        let sized = job.saturating_mul(jobs as u64);
+        (self.minimum, self.minimum.max(sized))
     }
 }
 
@@ -1590,7 +1631,8 @@ impl Client {
         };
         // Its enforced limit is lowered to that same grant at dispatch.
         let exclusive = need.exclusive(&rules);
-        let (minimum, by_jobs) = need.minimum(&state.peaks, &rules);
+        let reserves = need.reserves(&state.peaks, &rules);
+        let minimum = reserves.with(1);
         // Once queued, retries already include time spent taking the lock.
         let key = (self.id, index);
         if !state.queue.iter().any(|w| w.key == key) {
@@ -1651,12 +1693,7 @@ impl Client {
                 }
                 None => free.jobs(step, starting, rules.min_jobs),
             };
-            let bytes = if by_jobs {
-                minimum.max(step.job_bytes().saturating_mul(jobs as u64))
-            } else {
-                minimum
-            };
-            (jobs, bytes)
+            reserves.within(jobs, free.bytes)
         });
         drop(state);
         match self.host.fence.get() {
@@ -2627,6 +2664,7 @@ mod tests {
         drop((first, second));
         let mut passed = crate::build::StepSummary::new("compile", crate::build::StepStatus::Pass);
         passed.peak_bytes = Some(20 << 30);
+        passed.jobs = Some(16);
         passed.peak_at_us = Some(1);
         host.record("demo", "20261222-100000-aaaaaa", &passed);
         let large = a.admit(1, "demo", &step, 2).unwrap().unwrap();
