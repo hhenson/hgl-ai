@@ -786,7 +786,7 @@ async fn publish(
                     return Err(refuse(
                         Cause::Branch,
                         format!(
-                            "the task's pull request #{pr} of branch {} is closed, and a task has one: open it again on the forge and send a new Ready, another branch does not help",
+                            "the task's pull request #{pr} of branch {} is closed, and a task has one: the operator has to open it again on the forge, then send a new Ready. Another branch does not help",
                             intent.branch
                         ),
                     ));

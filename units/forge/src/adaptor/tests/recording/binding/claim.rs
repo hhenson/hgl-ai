@@ -221,6 +221,9 @@ async fn interrupted_reset_preserves_refusal_before_and_after_commit() {
         assert!(futures::poll!(&mut attempt).is_pending());
         let mut claim = hub.doc_get(&key).await.unwrap().unwrap();
         assert_eq!(claim.value["unsent"], false);
+        // The reset takes the time of the create with it.
+        let sent = claim.value.as_object_mut().unwrap().remove("sent");
+        assert!(sent.is_some());
         claim.value["unsent"] = json!(true);
         claim.value["refused"] = json!([msg.env.id]);
         claim.value["reasons"] = json!({(msg.env.id.as_str()): {"cause":"forge","to":"operator",
