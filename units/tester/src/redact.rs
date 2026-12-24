@@ -316,10 +316,15 @@ fn name_paths(s: &str, known: &[(&std::path::Path, &str)]) -> String {
         let path = path.trim_end_matches('/');
         let mut named = String::new();
         let mut at = 0;
+        // Nothing that lets a path start reaches back into the path before. So each look
+        // back ends at the last character of that one, and a long list is read once.
+        let last = path.chars().next_back().map_or(0, char::len_utf8);
+        let mut back = 0;
         // Only looked at: what is around one path can also be around the next.
         for (from, _) in s.match_indices(path) {
             let end = from + path.len();
-            let word = s[..from].rsplit(char::is_whitespace).next();
+            let word = s[back..from].rsplit(char::is_whitespace).next();
+            back = end - last;
             if BEFORE_PATH.is_match(word.unwrap_or_default()) && AFTER_PATH.is_match(&s[end..]) {
                 named.push_str(&s[at..from]);
                 named.push_str(name);
@@ -637,6 +642,26 @@ pub(crate) mod tests {
             "/usr/include/x.h",
         ] {
             assert_eq!(shared_lines(other, &[root]), other);
+        }
+    }
+
+    /// hgl-ai#3196
+    #[test]
+    fn a_long_list_of_configured_paths_is_searched_once() {
+        // A look back from each path to the start of the word would not end in a test's time.
+        let root = std::path::Path::new("/srv/a");
+        for (part, told) in [
+            ("/srv/a:", "[path]:"),
+            ("-I/srv/a,", "-I[path],"),
+            ("/mnt/srv/a:", "/mnt/srv/a:"),
+            ("/srv/ab", "/srv/ab"),
+        ] {
+            let list = shared_lines(&part.repeat(200_000), &[root]);
+            assert!(list == told.repeat(200_000), "{part}");
+        }
+        // The path before is still seen: these go on from it.
+        for text in ["/mnt/srv/a/srv/a", "/mnt/srv/a-I/srv/a"] {
+            assert_eq!(shared_lines(text, &[root]), text);
         }
     }
 
