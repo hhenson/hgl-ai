@@ -1556,4 +1556,6 @@ programs, played peers and disposable local JetStream servers, including
 v3's hub beside a stand-in of v2's, both 10100 conflicts, interrupted retirement, a late pull across restart and
 connection loss during checks. When the recipe supplies `install-tests.tar`,
 the integration harness also runs the packed `tests.toml` steps in a fresh
-directory with four test threads. No live host setup.
+directory with four test threads. `tests.toml` names the tests that the tester's
+sandbox can never run. They run by `sh ci/v3-gate.sh --integration install` alone,
+on Linux. No live host setup.
