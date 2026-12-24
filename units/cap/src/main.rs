@@ -5,6 +5,11 @@ use hgl_ai_cap::{
     CapSpec, Method, PREFIX, SoftLimits,
     sandbox::{self, Profile},
 };
+#[cfg(target_os = "linux")]
+use hgl_ai_cap::{
+    SHARE_ENV, SLICE_ENV,
+    admission::{self, Host, Inside, Nested, Share},
+};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
@@ -92,6 +97,41 @@ fn soft_duration(s: &str) -> Result<(Duration, String), String> {
     Ok((duration(s)?, s.into()))
 }
 
+/// The status when the host gave no share of its memory, so nothing ran (as `timeout` has it).
+#[cfg(target_os = "linux")]
+const NOT_ADMITTED: i32 = 125;
+
+#[cfg(target_os = "linux")]
+enum Admission {
+    /// In an admitted cap, which holds this one: its share too, unless a sandbox forbids it.
+    Inside {
+        _share: Option<Inside>,
+    },
+    Share(Share),
+}
+
+/// Wait for the host to have room (hgl-ai#3177, v2's hgl-ai#3051).
+#[cfg(target_os = "linux")]
+fn admit(bytes: u64) -> std::io::Result<Admission> {
+    let var = |name| std::env::var(name).ok();
+    let (share, slice) = (var(SHARE_ENV), var(SLICE_ENV));
+    if admission::confined() {
+        admission::in_sandbox(share.as_deref())?;
+        return Ok(Admission::Inside { _share: None });
+    }
+    let file = hgl_ai_kit::settings::default_path().ok();
+    let (default, read) = hgl_ai_cap::admission_settings(file);
+    let host = Host::native(default, read)?;
+    let say = |line| eprintln!("{PREFIX}: {line}");
+    match host.join(share.as_deref(), slice.as_deref(), say)? {
+        Nested::Inside(inside) => Ok(Admission::Inside {
+            _share: Some(inside),
+        }),
+        Nested::Loose => host.admit_now(bytes, say).map(Admission::Share),
+        Nested::Outside => host.admit(bytes, say).map(Admission::Share),
+    }
+}
+
 fn run(args: Args) -> std::io::Result<i32> {
     let spec = CapSpec {
         mem_bytes: args.size,
@@ -134,7 +174,27 @@ fn run(args: Args) -> std::io::Result<i32> {
         None => Command::new(program),
     };
     cmd.args(&args.command[1..]);
-    hgl_ai_cap::run_command(&spec, Method::detect(), &cmd, soft, launch.as_ref())
+    #[cfg(target_os = "linux")]
+    let _signals = hgl_ai_cap::catch_signals();
+    // Held until the command and all that it started have ended.
+    #[cfg(target_os = "linux")]
+    let admission = match admit(spec.mem_bytes) {
+        Ok(admission) => admission,
+        Err(e) => {
+            let why = e.to_string();
+            eprintln!("{PREFIX}: {}; the command did not run", why.escape_debug());
+            return Ok(NOT_ADMITTED);
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let share = match &admission {
+        Admission::Share(share) => Some(share.admitted()),
+        Admission::Inside { .. } => None,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let share = None;
+    let method = Method::detect();
+    hgl_ai_cap::run_command(&spec, method, &cmd, soft, launch.as_ref(), share.as_ref())
 }
 
 fn main() -> ExitCode {
