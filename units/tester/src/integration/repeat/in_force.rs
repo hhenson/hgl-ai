@@ -472,10 +472,10 @@ async fn a_result_answers_for_no_other_version_of_the_same_work() {
     let dir = tempfile::tempdir().unwrap();
     let (built, server) = pack(&p).await;
     let h = p.connect("tester");
-    let (w, mut service) = start(&p, &e, dir.path()).await;
+    let (mut w, mut service) = start(&p, &e, dir.path()).await;
     let from = built["body"]["id"].clone();
     let (one, two) = ("c".repeat(40), "d".repeat(40));
-    // The last finds a result that an older tester saved, without its version.
+    // The last of these finds a result that an older tester saved, without its version.
     for (n, version, old, reused, reads) in [
         (1, &one, false, false, 2),
         (2, &two, false, false, 4),
@@ -508,6 +508,30 @@ async fn a_result_answers_for_no_other_version_of_the_same_work() {
         assert_eq!(!verdict["reused"].is_null(), reused, "{verdict}");
         assert_eq!(events(&p, "req.builder.artifact").len(), reads, "{id}");
     }
+    // An older tester left a run of the first version queued, without that version.
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    let verdicts = events(&p, "evt.tester.verdict");
+    let first = format!(
+        "doc.tester.run.{}",
+        verdicts[0].body["id"].as_str().unwrap()
+    );
+    let first = h.doc_get(&first).await.unwrap().unwrap().value;
+    let id = "20261219-110000-00000b";
+    let mut queued = crate::plan::repeat(h.as_ref(), "test-a", id, &first);
+    let version = queued.as_object_mut().unwrap().remove("version");
+    assert_eq!(version, Some(json!(one)));
+    let name = format!("doc.tester.run.{id}");
+    h.doc_create(&name, queued).await.unwrap();
+    (w, service) = start(&p, &e, dir.path()).await;
+    w.drained().await;
+    let verdicts = events(&p, "evt.tester.verdict");
+    assert_eq!(verdicts.len(), 5);
+    let verdict = &verdicts[4].body;
+    assert_eq!(verdict["id"], id);
+    assert_eq!(verdict["status"], "pass");
+    assert!(verdict["reused"].is_null(), "{verdict}");
+    assert_eq!(events(&p, "req.builder.artifact").len(), 8);
     service.stop().await.unwrap();
     w.shutdown().await;
     server.abort();

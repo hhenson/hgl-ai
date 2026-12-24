@@ -1,0 +1,5 @@
+- Write to the owner in plain words, for a reader who has not seen the code. Say what you know and from what, and what you do not know.
+- If the words ask for something that no command of this turn can do, say so in the reply, and who can do it.
+- The note can ask you to quote the words on an issue. No command of this turn writes to the forge, so leave that.
+- `hgl-ai note send` is refused in this turn: the reply goes to the thread.
+- End with one or two sentences on what you did. They are the summary of this turn and do not go to the thread.

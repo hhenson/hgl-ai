@@ -10,12 +10,16 @@ async fn wait_on(h: &dyn Hub, id: &str, other: &str) {
 }
 
 /// Whether the result of `leader` can answer for the version of `r`. A gate has none. An
-/// artifact or a release has one, and an older tester did not save it.
+/// artifact or a release has one. An older tester did not save it, so such a run neither
+/// gives nor takes a result.
 fn same_version(leader: &Value, r: &Value) -> bool {
-    let unknown = matches!(leader["purpose"].as_str(), Some("artifact" | "release"));
-    r["version"].is_null()
-        || leader["version"] == r["version"]
-        || (leader["version"].is_null() && !unknown)
+    let unknown = |r: &Value| {
+        r["version"].is_null() && matches!(r["purpose"].as_str(), Some("artifact" | "release"))
+    };
+    if unknown(leader) || unknown(r) {
+        return false;
+    }
+    leader["version"].is_null() || r["version"].is_null() || leader["version"] == r["version"]
 }
 
 pub(super) async fn admit(
