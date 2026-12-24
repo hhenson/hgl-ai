@@ -110,6 +110,8 @@ struct Lane {
     words: BTreeMap<String, String>,
     /// The main of each gate, as the journal has it.
     gates: Vec<AskedOn>,
+    /// The asks whose last gate request the builder did not take.
+    untaken: BTreeSet<String>,
     /// The landed merge that the second host is still to have on `main`, with the forge's
     /// identity, and the last one that it has.
     owed: Option<(String, String)>,
@@ -131,6 +133,7 @@ impl Lane {
             stuck: None,
             words: BTreeMap::new(),
             gates: Vec::new(),
+            untaken: BTreeSet::new(),
             owed: None,
             mirrored: None,
             served: false,
@@ -190,6 +193,9 @@ impl Judged {
 struct Ahead {
     /// How many more asks can have one.
     left: u32,
+    /// The pull request of the first ask whose gate is under way. It lands before each
+    /// ask after it.
+    first: Option<u64>,
     /// The requests to send once every ask was looked at.
     open: Vec<(LandAsk, Vec<Draft>)>,
 }
@@ -968,7 +974,7 @@ impl Lander {
     }
 
     /// Look at every ask once. `true`: look again now. An ask that waits for
-    /// evidence holds up no other. Those that lack their gate alone get one, in
+    /// evidence holds up no other. One whose gate is under way lands before those after it. Those that lack their gate alone get one, in
     /// queue order ([Ahead]).
     async fn round(&self, lane: &mut Lane) -> Result<(bool, Option<String>)> {
         let s = self.settings.current();
@@ -1138,6 +1144,7 @@ impl Lander {
         let open = |request: &String| open.contains(request);
         lane.told.retain(|request, _| open(request));
         lane.unproven.retain(|request, _| open(request));
+        lane.untaken.retain(open);
         lane.asked.retain(|_, (request, _)| open(request));
         // As soon as a head is known: evidence counts only from here on.
         let unseen = self.see(&mut lane.visits, &lane.repo, remotes, &asks).await;
@@ -1151,6 +1158,7 @@ impl Lander {
         };
         let mut ahead = Ahead {
             left: s.figures.gates_ahead,
+            first: None,
             open: Vec::new(),
         };
         for (ask, place) in &asks {
@@ -1391,6 +1399,10 @@ impl Lander {
         let lacks_gate = waits && judged.gating && judged.standing.only_gate_open();
         let gates = lacks_gate && ahead.left > 0;
         ahead.left -= u32::from(gates);
+        // Without a builder that takes it, its gate can stay out for long.
+        if gates && !lane.untaken.contains(&ask.request) {
+            ahead.first.get_or_insert(ask.pr);
+        }
         // Judging took a while. A drop or a newer ask can have come since.
         if (!waits || news) && !self.still(r, s, ask).await? {
             return Ok(Next::Again);
@@ -1412,6 +1424,17 @@ impl Lander {
             let why = lane.stuck.as_deref().unwrap_or(UNFENCED);
             judged.standing.gone |= lane.stuck.is_some();
             let body = judged.unproven(ask, place, why)?;
+            if lane.told.get(&ask.request) != Some(&body) {
+                self.tell(ask, &body).await?;
+                lane.told.insert(ask.request.clone(), body);
+            }
+            return Ok(Next::Waits);
+        }
+        if end.is_none()
+            && let Some(first) = ahead.first
+        {
+            let why = format!("#{first} is ahead in the queue, and its gate is under way");
+            let body = judged.unproven(ask, place, &why)?;
             if lane.told.get(&ask.request) != Some(&body) {
                 self.tell(ask, &body).await?;
                 lane.told.insert(ask.request.clone(), body);
@@ -1827,9 +1850,13 @@ impl Lander {
             }
             match failed {
                 Some(e) => {
+                    lane.untaken.insert(ask.request);
                     trouble.get_or_insert(e.context(format!("{}#{}", ask.repo, ask.pr)));
                 }
-                None => sent = true,
+                None => {
+                    lane.untaken.remove(&ask.request);
+                    sent = true;
+                }
             }
         }
         match trouble {

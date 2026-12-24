@@ -8,6 +8,7 @@ use crate::{
     landing::Staged,
     past::{AskedOn, Base, Past},
     queue::LandAsk,
+    redact::redact,
     standing::{self, Status, Unmet, blocked, ends, fails},
 };
 use anyhow::{Context, Result, ensure};
@@ -263,12 +264,16 @@ impl Gate<'_> {
         }
     }
 
-    /// The earlier main of a gate, if that counts on the staged one.
-    async fn earlier_main(&self, main: &str) -> Result<Option<Base>> {
-        match self.past {
-            Some(past) if main != self.staged.main => past.counts(main).await,
-            _ => Ok(None),
-        }
+    /// The earlier main of a gate, if that counts on the staged one. One that cannot be
+    /// compared does not, so a gate on the main of now can go ahead. The checks of an
+    /// attempt fail on it ([Past::require]).
+    async fn earlier_main(&self, main: &str) -> Option<Base> {
+        let past = self.past.filter(|_| main != self.staged.main)?;
+        past.counts(main).await.unwrap_or_else(|e| {
+            let why = redact(&format!("{e:#}"));
+            tracing::warn!(main, %why, "an earlier gate cannot be compared");
+            None
+        })
     }
 
     fn request(&self, main: &str, platform: &str, after: &str) -> Result<Draft> {
@@ -354,7 +359,7 @@ impl Gate<'_> {
                 continue;
             };
             let on = built.body["base_sha"].as_str().unwrap_or_default();
-            let base = self.earlier_main(on).await?;
+            let base = self.earlier_main(on).await;
             let (main, tree) = match &base {
                 Some(base) => (&base.main, &base.tree),
                 None => (&self.staged.main, &self.staged.tree),
@@ -432,9 +437,17 @@ impl Gate<'_> {
             Some(main.to_owned())
         };
         if let Some(main) = self.past.and_then(on)
-            && let Some(base) = self.earlier_main(&main).await?
+            && let Some(base) = self.earlier_main(&main).await
         {
-            let state = self.work(hub, platform, &base.main, &refusals).await;
+            let state = self
+                .work(
+                    hub,
+                    platform,
+                    &base.main,
+                    Some(base.tree.as_str()),
+                    &refusals,
+                )
+                .await;
             // What neither proves the gate nor ends the ask is asked for anew.
             let anew = |e: &anyhow::Error| {
                 !e.is::<HubError>() && !e.downcast_ref::<Unmet>().is_some_and(Unmet::is_end)
@@ -443,15 +456,18 @@ impl Gate<'_> {
                 return state;
             }
         }
-        self.work(hub, platform, &self.staged.main, &refusals).await
+        self.work(hub, platform, &self.staged.main, None, &refusals)
+            .await
     }
 
-    /// Where the work stands that was asked for on this main.
+    /// Where the work stands that was asked for on this main. `tree`: what a build on an
+    /// earlier one has to state, also for its failure to count.
     async fn work(
         &self,
         hub: &dyn Hub,
         platform: &str,
         main: &str,
+        tree: Option<&str>,
         refusals: &BTreeMap<String, String>,
     ) -> Result<State> {
         let mut after = String::new();
@@ -496,6 +512,10 @@ impl Gate<'_> {
                 continue;
             };
             ensure!(stated(b) == platform, "a gate built on another platform");
+            ensure!(
+                tree.is_none_or(|tree| b["base_sha"] == *main && b["tree"] == *tree),
+                "the build {id} states another main or tree"
+            );
             if any_replaced(&records(hub, BUILD, &id).await?) {
                 after = id;
                 continue;

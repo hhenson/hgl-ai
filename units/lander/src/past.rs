@@ -51,9 +51,19 @@ fn carries(unit: &str) -> bool {
     !plan::is_area(unit) && ![plan::REPOSITORY, plan::RELEASE].contains(&unit)
 }
 
+/// Whether this path is of the plan that the builder holds a first unit to. It reads that
+/// from main (units/builder/src/lane/reviewed.rs).
+fn plans(unit: &str, path: &str) -> bool {
+    let below = path.strip_prefix("units/builder/plans/");
+    below.is_some_and(|below| below.split('/').nth(1) == Some(unit))
+}
+
 /// Whether this path is known to be no input of the unit's gate. `units/checks` judges
 /// every unit.
 fn spares(unit: &str, path: &str) -> bool {
+    if plans(unit, path) {
+        return false;
+    }
     let mut parts = path.splitn(3, '/');
     match (parts.next(), parts.next(), parts.next()) {
         (Some("design" | "docs"), Some(_), _) => true,
@@ -150,6 +160,9 @@ mod tests {
         for (unit, path, spared) in [
             ("tree", "units/cap/src/lib.rs", true),
             ("tree", "units/builder/recipe.toml", true),
+            ("tree", "units/builder/plans/hgl-ai/tree/recipe.toml", false),
+            ("tree", "units/builder/plans/hgl-ai/tree", false),
+            ("tree", "units/builder/plans/hgl-ai/cap/recipe.toml", true),
             ("tree", "docs/roles.md", true),
             ("tree", "design/v3/5-build-and-change.md", true),
             ("tree", "units/tree/src/lib.rs", false),

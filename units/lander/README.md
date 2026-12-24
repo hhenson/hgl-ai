@@ -505,6 +505,8 @@ Several asks have their gates at once, and landings stay one at a time (#4751, `
   and `seat-agy` (`reads` in `src/past.rs`; a new read of another unit needs its row there).
   Any other path, such as `kit/`, `contracts/`, the root's files, `.cargo/` or `ci/`,
   can be one, so the gate no longer counts.
+  So can `units/builder/plans/<repo>/<unit>/`, the plan that the builder holds a first unit to.
+- An earlier `main` that cannot be compared does not count either.
 - `repository`, `kit`, `contracts` and `release` need a gate on the exact `main`.
 - It is worked out at each look and at both checks of an attempt. Line 5 names the earlier
   `main`, and so do the `proofs` in `doc.lander.dispatch`.
@@ -512,6 +514,9 @@ Several asks have their gates at once, and landings stay one at a time (#4751, `
   the `main` of each, saved before its request leaves, so a restart repeats none after
   `main` moved. Once that `main` no longer counts, the gate is asked for on the one of now,
   whatever the earlier one answers.
+- **They land in queue order.** An ask whose gate is under way lands before each ask after it.
+  One of those with its pass waits, and line 1 names the pull request ahead. An ask that lacks
+  other evidence, or whose gate the builder does not take, holds up no other.
 - **Which asks:** those that lack only their gate, in queue order. One with its pass takes no
   place. Of two asks for one unit both have a gate, and the landing of the first asks for that
   of the second again: no gate is on the staged merge of the asks before it yet.
@@ -932,8 +937,8 @@ systems. `checks.sh` plays `hgl-ai-checks`. One result is withheld, one is of an
 recipe, main moves, an inventory does not fit, and the designer's read is late.
 
 `ahead.rs` has three asks whose gates overlap, a `main` that moves under a gate, also under
-one that then fails, a restart between the gates, two asks for one unit and the figure
-`gates_ahead`.
+one that then fails, a restart between the gates, the order of the landings, a gate that no
+builder takes, two asks for one unit and the figure `gates_ahead`.
 
 The integration tier runs isolated NATS servers and bare Git repositories.
 Played peers publish the request, gate events, work documents and rules.

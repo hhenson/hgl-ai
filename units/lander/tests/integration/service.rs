@@ -155,6 +155,8 @@ pub(super) enum Work {
     Together(usize),
     /// Passes all but this target, whose build is recorded and does not end.
     Slow(&'static str),
+    /// Passes all but this target, whose requests always come too late.
+    Late(&'static str),
     /// Passes, with another test recipe for this target.
     Swapped(&'static str),
 }
@@ -451,6 +453,7 @@ async fn play_gate(
         let refusal = match work {
             Work::Refused => Some("no builder of the platform"),
             Work::Once(why) if nth == 1 => Some(why),
+            Work::Late(unit) if m.body["unit"] == unit => Some("late: received after its until"),
             _ => None,
         };
         if let Some(why) = refusal {
