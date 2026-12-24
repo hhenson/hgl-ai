@@ -39,6 +39,9 @@ pub struct Tuning {
     pub draw_ms: u32,
     /// Milliseconds that a movement on the page takes. 0: nothing moves.
     pub glide_ms: u32,
+    /// Days from now within which a time on another day has its weekday, not its date.
+    /// At most 6: a week away the weekday is today's.
+    pub weekday_days: u32,
 }
 
 impl Default for Tuning {
@@ -51,6 +54,7 @@ impl Default for Tuning {
             answer_seconds: 15,
             draw_ms: 1000,
             glide_ms: 300,
+            weekday_days: 6,
         }
     }
 }
@@ -61,7 +65,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut u32,
 }
 
-const KEYS: [Key; 7] = [
+const KEYS: [Key; 8] = [
     Key {
         name: "landed_hours",
         range: 1..=720,
@@ -96,6 +100,11 @@ const KEYS: [Key; 7] = [
         name: "glide_ms",
         range: 0..=2000,
         slot: |t| &mut t.glide_ms,
+    },
+    Key {
+        name: "weekday_days",
+        range: 0..=6,
+        slot: |t| &mut t.weekday_days,
     },
 ];
 

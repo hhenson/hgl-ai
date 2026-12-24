@@ -50,7 +50,7 @@ who signed in with a passkey.
   request; no comment and no issue text.
 - **Health**, `#health`. Each build and test run that has not ended: for how long, how long
   it usually takes, the step that runs and what was left out as not needed. Of the steps
-  that it runs, how many are done (`total_steps`). One that waits has its place in the line
+  that it runs, how many are done (`total_steps`, of a test run less those left out). One that waits has its place in the line
   of its host and the reason. Then each service on each host: whether it runs, by its own
   sign of life (`doc.<unit>.alive`), else as it was last stated. One whose sign is older
   than three times its `every_s` is silent. The units are those with an identity in the
@@ -287,6 +287,7 @@ defaults in v2's `crates/config/src/console.rs`; Apple's issuer is the origin of
 | `answer_seconds` | 15 | 1 to 120 | For unit owner's reply to an answer |
 | `draw_ms` | 1000 | 0 to 60000 | How long the page gathers changes before it draws again; "Live" in its header names it |
 | `glide_ms` | 300 | 0 to 2000 | How long a movement on the page takes; 0: nothing moves |
+| `weekday_days` | 6 | 0 to 6 | Within how many days from now a time on another day has its weekday, not its date; 0: always the date |
 
 | `[console.sign_in]` | Default | Range | |
 | --- | --- | --- | --- |

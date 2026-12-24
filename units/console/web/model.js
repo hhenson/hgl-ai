@@ -655,6 +655,10 @@ export function runs(docs, status) {
     const issue = p?.task.issue ?? r.issue;
     const running = steps.filter((s) => s.status === "running").map((s) => s.name);
     const ended = steps.filter((s) => s.status !== "running" && !leftOut(s)).length;
+    // A build's total is of those that it runs. A test run's has those left out too, and which
+    // they are is known from its first row on.
+    const tests = kind === "Tests";
+    const total = tests && !steps.length ? 0 : (r.total_steps ?? 0) - (tests ? steps.filter(leftOut).length : 0);
     const key = `${p?.task.repo ?? r.repo}.${issue}`;
     const { says, area } = sentence(titled(docs, key));
     return {
@@ -671,7 +675,7 @@ export function runs(docs, status) {
       live: r.status === "running",
       reason: r.reason ?? "",
       // Of those that it runs. The count in the task's progress has the others too.
-      done: r.status === "running" && r.total_steps ? `${Math.min(ended, r.total_steps)} of ${r.total_steps} steps done` : "",
+      done: r.status === "running" && total > 0 ? `${Math.min(ended, total)} of ${total} steps done` : "",
       place: r.status === "queued" ? r.queue_position ?? null : null,
       now: running.length ? running : p?.step ? [p.step] : [],
       usual: p?.usual ? length(p.usual * 1000) : "",
@@ -781,6 +785,7 @@ function span(window) {
 /**
  * Each account in short: its longest window with the use that would last until the reset
  * at an even pace, its other windows, the workers bound to it, and whether it is spent.
+ * The pace is in whole percents, so the page does not change with each second.
  */
 export function allowances(docs, now) {
   const bound = new Map();
@@ -794,7 +799,7 @@ export function allowances(docs, now) {
     const all = windows.filter((w) => w.scope === "all");
     const [main = null] = [...(all.length ? all : windows)].sort((p, q) => (q.long ?? Infinity) - (p.long ?? Infinity));
     const left = main?.long && main.resets ? time(main.resets) - now : null;
-    const pace = left === null || left < 0 || left > main.long ? null : 100 * (1 - left / main.long);
+    const pace = left === null || left < 0 || left > main.long ? null : Math.round(100 * (1 - left / main.long));
     // Spent for all its models. Of several windows the last reset counts.
     const spent = [...all.filter((w) => w.used >= 100).map((w) => w.resets),
       ...(a.exhaustion ?? []).filter((e) => e.scope === "all").map((e) => e.resets_at)]
@@ -927,13 +932,15 @@ export function when(stamp, now) {
   return at > now ? `in ${length(at - now)}` : `${length(now - at)} ago`;
 }
 
-/** A time in the browser's zone, 24 hours. The date comes before it only on another day. */
-export function clock(ms, now, locale = []) {
+/**
+ * A time in the browser's zone, 24 hours. On another day the weekday comes before it, and the
+ * date instead from `days` days away on.
+ */
+export function clock(ms, now, days, locale = []) {
   if (ms === null) return "";
   const [at, today] = [new Date(ms), new Date(now)];
   const time = at.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
   if (at.toDateString() === today.toDateString()) return time;
-  // Of the days around today the weekday says enough.
-  if (Math.abs(ms - now) < 6 * 86_400_000) return `${at.toLocaleDateString(locale, { weekday: "short" })} ${time}`;
+  if (Math.abs(ms - now) < days * 86_400_000) return `${at.toLocaleDateString(locale, { weekday: "short" })} ${time}`;
   return `${at.toLocaleDateString(locale, { dateStyle: "medium" })}, ${time}`;
 }
