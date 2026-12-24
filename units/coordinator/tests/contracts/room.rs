@@ -142,15 +142,30 @@ async fn an_end_admits_the_task_that_has_waited_longest() {
 }
 
 /// The owner's rule of 2026-12-24 (#4401). The bridge starts the turn of the
-/// answer by itself, so the task is in hand again at once.
+/// answer by itself, so the task is in hand again at once. A question that
+/// another seat asked of the task is the same (#4570).
 #[tokio::test]
 async fn a_task_that_waits_for_the_owner_lends_its_place_until_the_answer() {
+    for own in [true, false] {
+        lends_its_place(own).await;
+    }
+}
+
+async fn lends_its_place(own: bool) {
+    use super::question::{answer, ask};
+    const Q: &str = "q-0123abcd";
     let (p, unit, ctx, m) = full().await;
     let answering = p.answer_requests(&unit).await;
     let mut binding = bind_requests(&p)[0].body.clone();
     let worker = binding.as_object_mut().unwrap().remove("worker").unwrap();
+    let asks = if own {
+        json!([{"id":Q,"kind":"question"}])
+    } else {
+        ask(&p, Q, Some("hgl-ai#2385")).await;
+        json!([])
+    };
     let doc = json!({"seat":worker,"repo":"hgl-ai","issue":FIRST,"bindings":[binding],
-        "asks":[{"id":"q-0123abcd","kind":"question"}]});
+        "asks":asks});
     let bridge = p.connect("bridge.host-a");
     bridge.doc_create(IMPL_DOC, doc).await.unwrap();
     // The turn that asked is over.
@@ -162,10 +177,13 @@ async fn a_task_that_waits_for_the_owner_lends_its_place_until_the_answer() {
     let over = Message::decode(&over, Place::new("EVT", 9)).unwrap();
     for _ in 0..2 {
         assert_eq!(dispatch().handle(&ctx, &over).await, Handled::Done);
-        assert_eq!(assigned(&p), [FIRST, 77]);
+        assert_eq!(assigned(&p), [FIRST, 77], "{own}");
     }
 
     // The answer is there. The first task works again beside the second.
+    if !own {
+        answer(&p, Q, "answered").await;
+    }
     let running = example("bridge/doc.bridge.seat.v2.examples/ok/worker-running.json");
     revise(&p, "bridge.host-a", IMPL_DOC, |d| {
         d["asks"] = json!([]);
@@ -683,7 +701,7 @@ async fn a_bind_that_the_bridge_states_late_is_finished_by_its_event() {
 }
 
 /// The worker's document as its bridge wrote it, with this put in.
-async fn seat_doc(p: &Player, issue: u64, bindings: Value, with: Value) -> String {
+pub(super) async fn seat_doc(p: &Player, issue: u64, bindings: Value, with: Value) -> String {
     let key = format!("doc.bridge.seat.worker.impl.hgl-ai.{issue}");
     let mut doc = json!({"seat":{"kind":"worker","role":"impl","repo":"hgl-ai","issue":issue},
         "repo":"hgl-ai","issue":issue,"bindings":bindings});

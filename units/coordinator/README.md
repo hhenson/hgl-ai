@@ -50,20 +50,33 @@ to be bound, with a turn running or not, until the task ends or the worker is
 cleared. So a blocked task with a bound implementor holds its place, but for
 one that waits for the owner (below). A task that a control seat works holds
 one only while it has a worker other than the pin updater's. No control holds a
-place without a worker, also not during a push. The refusal, which `why` shows,
+place without a worker, also not during a push. A control seat works a task if
+its topic wrote the change of the open pull request, as the turns show, and no
+implementor is bound. While the issue is open, the task stays that seat's after
+its pull request is closed: it is then the seat whose topic wrote last. Such a
+task gets no implementor, also not by an operator's `assign` (hgl-ai#4571). The refusal, which `why` shows,
 names the tasks that it counted.
 
 A task that waits for the owner's answer gives up its place until a turn takes
 the answer (the owner, 2026-12-24, hgl-ai#4401). For this case that replaces the
 rule of 2026-12-19 (hgl-ai#2452), by which a started task holds its place until
 it ends. It waits if the seat document of one of its workers has an open
-`question` while no worker of the task runs a turn, waits for a build, a test
-run or a helper, or is about to be bound. The end of the turn that leaves it so
-offers the room to the tasks that wait. The task keeps its worker, that worker's
+`question`, or if a question of any seat holds it (next section, hgl-ai#4570),
+while no worker of the task runs a turn, waits for a build, a test run or a
+helper, or is about to be bound. The end of the turn that leaves it so offers the
+room to the tasks that wait. So does a question that comes while the task is
+idle: the watcher publishes an `owner-question-asked` decision for each hold of a
+task with a worker, also for one that began with another event, such as a pull
+request that became the task's. A question that is taken out of the text and named
+again is a new hold, and so is each edit of a text that names one, since the edits
+before it can have ended the hold. The task keeps its worker, that worker's
 place on the account and its pull request's place in the repository cap. The
 bridge starts the turn of the answer at once, without asking the coordinator. The
 task then counts again, so more tasks than N can be in hand for a time, and no
-new one starts until the count is below N.
+new one starts until the count is below N. The same holds for the next step of a
+task whose last question is over, and for a step that the operator takes under
+the hold: the task counts while that step's worker is about to be bound or at
+work.
 
 ### A question to the owner
 
@@ -87,7 +100,7 @@ still told of a worker that stands still. What came meanwhile is kept, and count
 after the answer.
 
 `doc.coordinator.held` lists the tasks that are held. The watcher follows it, the
-questions and the texts that name one, and publishes an `owner-question-over`
+questions and the texts of the issues, and publishes an `owner-question-over`
 decision when a question of a task is over. The coordinator then looks again. If
 none is left, work in hand goes on, and a task that has yet to start is offered
 room with the others, in the usual order.

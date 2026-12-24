@@ -1,5 +1,5 @@
 //! An open question to the owner holds its task (#4503).
-use super::room::{assigned, label, roomy, waits_for};
+use super::room::{assigned, full, label, roomy, seat_doc, waits_for};
 use super::step::{assign, request, set_aside, take};
 use super::*;
 use hgl_ai_coordinator::why;
@@ -28,9 +28,17 @@ pub(super) async fn answer(p: &Player, id: &str, state: &str) {
 }
 
 fn wakes(p: &Player) -> Vec<Message> {
+    by_rule(p, "owner-question-over")
+}
+
+/// The watcher's word that a question holds a task with a worker.
+pub(super) fn holds(p: &Player) -> Vec<Message> {
+    by_rule(p, "owner-question-asked")
+}
+
+fn by_rule(p: &Player, rule: &str) -> Vec<Message> {
     let sent = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
-    sent.filter(|m| m.body["rule"] == "owner-question-over")
-        .collect()
+    sent.filter(|m| m.body["rule"] == rule).collect()
 }
 
 /// The newest wake that follows from what the owner's questions say now, which
@@ -44,12 +52,15 @@ pub(super) async fn over(p: &Player, ctx: &Ctx, n: usize) -> Message {
 
 /// State holds this text of the first task's issue.
 async fn text(p: &Player, body: &str) {
-    let doc = json!({"repo":"hgl-ai","issue":2385,
-        "issue_text":{"title":"a task","author":"hgl-bot","body":body},
-        "folded":{"place":1,"id":"text"}});
     let state = p.connect("state");
     let key = "doc.state.thread.hgl-ai.2385";
-    match state.doc_get(key).await.unwrap() {
+    let old = state.doc_get(key).await.unwrap();
+    let edit = old.as_ref().map_or(0, |d| d.revision.0);
+    let doc = json!({"repo":"hgl-ai","issue":2385,
+        "issue_text":{"title":"a task","author":"hgl-bot","body":body,
+            "revision":{"updated_at":"2026-12-24T08:00:00Z","fingerprint":format!("{edit:064x}")}},
+        "folded":{"place":1,"id":"text"}});
+    match old {
         Some(d) => state.doc_update(key, doc, d.revision).await.unwrap(),
         None => state.doc_create(key, doc).await.unwrap(),
     };
@@ -181,6 +192,115 @@ async fn an_edit_that_takes_the_question_out_of_the_text_starts_the_task() {
     watch.abort();
     handled(&ctx, &wakes(&p)[0]).await;
     assert_eq!(assigned(&p), [2385]);
+    assert!(answering.findings().is_empty());
+}
+
+/// Nothing of the first task goes on, so no event of it offers its place
+/// (#4570). The watcher follows the texts of the tasks with a worker as well.
+#[tokio::test]
+async fn a_question_about_an_idle_task_offers_its_place() {
+    for named in [true, false] {
+        let (mut p, unit, ctx, _) = full().await;
+        let mut binding = bind_requests(&p)[0].body.clone();
+        binding.as_object_mut().unwrap().remove("worker");
+        seat_doc(&p, 2385, json!([binding]), json!({})).await;
+        let answering = p.answer_requests(&unit).await;
+        let watch = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+        if named {
+            ask(&p, Q, Some("hgl-ai#2385")).await;
+        } else {
+            ask(&p, Q, None).await;
+            text(&p, "Waits for q-0123abcd.").await;
+        }
+        p.hub.until(|_| !holds(&p).is_empty()).await;
+        watch.abort();
+        assert_eq!(assigned(&p), [2385]);
+        for _ in 0..2 {
+            handled(&ctx, &holds(&p)[0]).await;
+            assert_eq!(assigned(&p), [2385, 77], "{named}");
+        }
+        // A restart says nothing twice.
+        hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
+        let first = |m: &&Message| m.env.about.as_ref().unwrap().issue == Some(2385);
+        assert_eq!(holds(&p).iter().filter(first).count(), 1);
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+        assert_eq!(p.refused_reads(&unit), Vec::<String>::new());
+    }
+}
+
+fn held(p: &Player, issue: u64) -> Vec<Message> {
+    let mut said = holds(p);
+    said.retain(|m| m.env.about.as_ref().unwrap().issue == Some(issue));
+    said
+}
+
+/// The question was open, and the watcher had looked, before the worker came.
+#[tokio::test]
+async fn an_edit_names_a_question_of_a_worker_that_was_bound_after_it() {
+    let (p, unit, ctx, _) = full().await;
+    let answering = p.answer_requests(&unit).await;
+    let mut binding = bind_requests(&p)[0].body.clone();
+    binding.as_object_mut().unwrap().remove("worker");
+    // The hold of another task shows that the watcher has looked.
+    seat_doc(&p, 500, json!([binding]), json!({})).await;
+    ask(&p, Q, None).await;
+    ask(&p, OTHER, Some("hgl-ai#500")).await;
+    let watch = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+    p.hub.until(|_| !held(&p, 500).is_empty()).await;
+    seat_doc(&p, 2385, json!([binding]), json!({})).await;
+    text(&p, "Waits for q-0123abcd.").await;
+    p.hub.until(|_| !held(&p, 2385).is_empty()).await;
+    watch.abort();
+    handled(&ctx, &held(&p, 2385)[0]).await;
+    assert_eq!(assigned(&p), [2385, 77]);
+    assert!(answering.findings().is_empty());
+}
+
+/// Each hold offers the place, also a second one by the same question.
+#[tokio::test]
+async fn a_question_that_the_text_names_again_offers_the_place_again() {
+    for seen in [true, false] {
+        named_again(seen).await;
+    }
+}
+
+/// `seen`: the watcher looks between the two edits. Else a task that comes
+/// between them is refused, and nothing says that the question was gone.
+async fn named_again(seen: bool) {
+    let (p, unit, ctx, m) = full().await;
+    let answering = p.answer_requests(&unit).await;
+    let mut binding = bind_requests(&p)[0].body.clone();
+    binding.as_object_mut().unwrap().remove("worker");
+    seat_doc(&p, 2385, json!([binding]), json!({})).await;
+    let look = async || hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
+    ask(&p, Q, None).await;
+    text(&p, "Waits for q-0123abcd.").await;
+    look().await;
+    handled(&ctx, &held(&p, 2385)[0]).await;
+    assert_eq!(assigned(&p), [2385, 77]);
+
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(2);
+    })
+    .await;
+    text(&p, "Nothing to decide.").await;
+    if seen {
+        handled(&ctx, &over(&p, &ctx, 1).await).await;
+    } else {
+        let next = label(&p, &m, 4, ("hgl-ai", 88)).await;
+        handled(&ctx, &next).await;
+    }
+    assert_eq!(assigned(&p), [2385, 77]);
+    text(&p, "Waits for q-0123abcd.").await;
+    look().await;
+    assert_eq!(wakes(&p).len(), usize::from(seen));
+    let said = held(&p, 2385);
+    assert_eq!(said.len(), 2);
+    handled(&ctx, &said[1]).await;
+    assert_eq!(assigned(&p), [2385, 77, 66]);
+    look().await;
+    assert_eq!(held(&p, 2385).len(), 2);
     assert!(answering.findings().is_empty());
 }
 
