@@ -45,6 +45,9 @@ pub(super) fn open_login_file(path: &Path) -> io::Result<File> {
 
 impl Rules {
     pub(super) fn new(opts: &LaunchOptions) -> io::Result<Self> {
+        if opts.sockets.is_some() {
+            broker::supported()?;
+        }
         let attr = landlock_ruleset_attr {
             handled_access_fs: ALL.into(),
             handled_access_net: 0,
@@ -103,6 +106,16 @@ impl Rules {
                 Path::new(path),
                 LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
             )?;
+        }
+        // A pseudo-terminal's other end is made below /dev/pts, so the run's own cannot be
+        // told from the account's others. No listing (hgl-ai#3633).
+        if opts.terminal {
+            for path in ["/dev/ptmx", "/dev/pts"] {
+                rules.grant(
+                    Path::new(path),
+                    LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
+                )?;
+            }
         }
         if opts.home_tools()
             && let Some(home) = std::env::var_os("HOME")
@@ -198,7 +211,10 @@ impl Rules {
             program: std::env::current_exe()?,
             ruleset: above_shell(&self.fd)?,
             refused: above_shell(&write)?,
-            refusal: Refusal(read.into()),
+            refusal: Refusal {
+                pipe: read.into(),
+                calls: Arc::default(),
+            },
             scratch: self.scratch.path().into(),
             host_file: self.host_file.clone(),
             sockets,
@@ -286,21 +302,30 @@ impl Step {
         if let Some((its, ours, root)) = self.sockets {
             drop(its);
             // Without the thread the line closes, and the step refuses to start.
-            let _ = broker::serve(root, ours);
+            let _ = broker::serve(root, ours, self.refusal.calls.clone());
         }
         self.refusal
     }
 }
 
-/// Why the step did not start the command, if it did not.
-pub(crate) struct Refusal(File);
+/// Why the step did not start the command, if it did not, and what the supervisor of its
+/// sockets refused.
+pub(crate) struct Refusal {
+    pipe: File,
+    calls: Arc<broker::Refused>,
+}
 
 impl Refusal {
+    /// The socket calls that a limit refused, and the limit.
+    pub(crate) fn calls(&self) -> Option<String> {
+        self.calls.text()
+    }
+
     /// The exit status and the message. Call once the run has ended.
     pub(crate) fn read(mut self) -> Option<(i32, String)> {
         // One write of the step, below the size a pipe keeps whole.
         let mut buf = [0; REFUSAL_MAX];
-        let n = self.0.read(&mut buf).ok().filter(|n| *n > 0)?;
+        let n = self.pipe.read(&mut buf).ok().filter(|n| *n > 0)?;
         let text = String::from_utf8_lossy(&buf[..n]);
         let (code, message) = text.split_once(' ')?;
         Some((code.parse().ok()?, message.to_owned()))

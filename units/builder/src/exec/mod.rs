@@ -381,6 +381,13 @@ pub enum HostError {
     Failed(String),
 }
 
+impl HostError {
+    pub(crate) fn into_reason(self) -> String {
+        let (Self::Unreachable(why) | Self::Failed(why)) = self;
+        why
+    }
+}
+
 /// What one cleanup pass could not do: each step is tried, then all are reported, one
 /// failure a line.
 #[derive(Default)]
@@ -803,6 +810,15 @@ pub trait Executor: Send + Sync {
     /// Whether some command is not proven gone, before another try to end it.
     fn unsettled(&self) -> bool {
         false
+    }
+    /// Whether this executor keeps the record `nonce` of a former command that is not
+    /// proven gone. An error: a process of it still runs.
+    fn keeps(&self, _nonce: &str) -> Result<bool, HostError> {
+        Ok(false)
+    }
+    /// Set aside the missing proof for that record: it holds no checkout any more.
+    fn set_aside(&self, _nonce: &str) -> Result<(), HostError> {
+        Ok(())
     }
     /// Bind the lane's hub lease `(locks, generation)` to this executor before its takeover
     /// (BUILD-19: `owner/<locks>.<generation>` on a remote). No-op for executors that do
