@@ -15,6 +15,9 @@ mod logins;
 #[path = "settling.rs"]
 mod settling;
 #[cfg(feature = "integration")]
+#[path = "unread.rs"]
+mod unread;
+#[cfg(feature = "integration")]
 #[path = "unreported.rs"]
 mod unreported;
 #[path = "ways.rs"]
@@ -543,6 +546,10 @@ impl W {
 
     fn check(&mut self) {
         self.h.check();
+        self.check_turns();
+    }
+
+    fn check_turns(&self) {
         assert!(self.h.p.hub.refused_reads().is_empty());
         let turns = self.h.events("evt.bridge.turn");
         for turn in &turns {

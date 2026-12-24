@@ -225,8 +225,53 @@ fn a_symlink_before_a_parent_component_disables_the_one_of_exception() {
     });
 }
 
+/// The base has no link: the change redirects the file that the caller refers to.
+#[cfg(unix)]
+#[test]
+fn a_changed_alias_cannot_hide_an_old_field_from_one_of() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let alias = "contracts/demo/alias";
+    let write_caller = |repo: &Fixture, caller: &str| {
+        repo.write(caller, r#"{"$ref":"alias","required":["b"]}"#);
+        repo.write(alias, r#"{"type":"object","properties":{"a":{}}}"#);
+    };
+    check_one_of(write_caller, |repo| {
+        repo.write(alias, r#"{"$ref":"target.v1.schema.json"}"#);
+    });
+    check_one_of(write_caller, |repo| {
+        let alias = repo.root().join(alias);
+        fs::remove_file(&alias).unwrap();
+        symlink("target.v1.schema.json", alias).unwrap();
+    });
+    // A directory on the way that becomes a link: the file at the plain path stays.
+    check_one_of(
+        |repo, caller| {
+            repo.write(caller, r#"{"$ref":"alias/../entry","required":["b"]}"#);
+            repo.write("contracts/demo/alias/keep", "");
+            repo.write("contracts/demo/entry", "{}");
+            repo.write("contracts/demo/sub/dir/keep", "");
+            repo.write(
+                "contracts/demo/sub/entry",
+                r#"{"$ref":"../target.v1.schema.json"}"#,
+            );
+        },
+        |repo| {
+            let alias = repo.root().join(alias);
+            fs::remove_dir_all(&alias).unwrap();
+            symlink("sub/dir", alias).unwrap();
+        },
+    );
+}
+
 #[cfg(unix)]
 fn check_one_of_with_link(write_caller: impl FnOnce(&Fixture, &str)) {
+    check_one_of(write_caller, |_| {});
+}
+
+/// `redirect` is a part of the change, before the target grows.
+#[cfg(unix)]
+fn check_one_of(write_caller: impl FnOnce(&Fixture, &str), redirect: impl FnOnce(&Fixture)) {
     use hgl_ai_kit::testing::schema::Schemas;
     use serde_json::json;
 
@@ -251,6 +296,7 @@ fn check_one_of_with_link(write_caller: impl FnOnce(&Fixture, &str)) {
     assert_eq!(validate_old_value(), Vec::<String>::new());
 
     repo.git(&["checkout", "-q", "-b", "change"]);
+    redirect(&repo);
     repo.write(
         "contracts/demo/target.v1.examples/ok/two.json",
         r#"{"b":"y"}"#,
