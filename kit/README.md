@@ -189,7 +189,8 @@ alive_every = "60s"   # the default; from 1s to 600s
 Under `Type=notify` a service sends `READY=1` to `NOTIFY_SOCKET` once: when it takes its
 requests and no check of its health fails. A warning does not hold it up. Until then health
 is asked again every `ready_every`, and health has the warning `ready` with what fails and
-the wait in force. Without `NOTIFY_SOCKET`, as under `Type=exec` and on macOS, nothing
+the wait in force. It is asked also while the unit handles a message or a request, however
+long that takes, so `Unit::checks` can run beside them. Without `NOTIFY_SOCKET`, as under `Type=exec` and on macOS, nothing
 changes.
 
 ```toml
