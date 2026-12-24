@@ -2827,7 +2827,6 @@ fn pathspecs_follow_a_command_only_where_a_path_is_left_out() {
 }
 
 /// `git` arguments with the write-safety settings first.
-
 fn args(rest: &[&str]) -> Vec<String> {
     SAFE.iter().chain(rest).map(|s| s.to_string()).collect()
 }
