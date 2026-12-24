@@ -145,7 +145,7 @@ the order's ID in `flight` of deploy status. There are two such cases:
   over. Until then, or while the unit is still broken, the flight is in `ended`
   and that host gets no other order.
   A broken unit whose version nobody can tell then holds another roll only by the
-  contracts of the two versions of that order.
+  contracts of the two versions of that order and of the prior one in the report.
 
 Any other flight is refused. The request is in `ends` of deploy status until a
 tick decides it, at the latest after `wait`. The command shows `pending` and the
@@ -439,11 +439,11 @@ beside the new one, for hours if need be:
   new version. `abandon` ends it too and starts it from the version put back.
 
 `abandon` ends a process with SIGKILL to its whole service, so the work of the
-version that is taken back is lost. It knows that version by the start of the
-process: `from` and `until` beside the journal hold the boot and the uptime
-when the new file came and went, each noted right beside its rename. An old
-process that started again earlier in the install, or after the file was put back,
-works on. A repeated `abandon` therefore does nothing.
+version that is taken back is lost. It knows that version by the SHA-256 of the
+program that the service's main process runs, so an old process that started again
+at any moment of an install or roll-back, with the right version, works on. A
+repeated `abandon` therefore does nothing. The service must run the program itself,
+not a script: what a script runs is its interpreter.
 
 Both services need a `TimeoutStopSec` as long as their work can take, as
 systemd's own default kills them after 90 seconds, and `KillMode=mixed`, else

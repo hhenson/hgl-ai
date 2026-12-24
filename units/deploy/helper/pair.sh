@@ -101,19 +101,23 @@ unused() {
     esac
 }
 
-# Does the unit's process date from between two uptimes, in hundredths of a
-# second? A unit without a process has none that does.
-started_between() {
+# Does the unit's process run the program with this SHA-256? The kernel's link leads
+# to the file it was started from, also once another has its name. A unit without a
+# process has none that does.
+runs() {
     run /bin/sh -c '
         pid=$(/usr/bin/systemctl "$1" show --property=MainPID --value "$2") || exit 20
-        [ "$pid" != 0 ] && read -r stat < "/proc/$pid/stat" || exit 21
-        # What follows the name starts with field 3. The start is field 22.
-        set -- "$3" "$4" ${stat##*) }
-        [ "${22}" -ge "$1" ] || exit 21
-        [ "${22}" -le "$2" ] || exit 21' started "$scope" "$@" && return
+        [ "$pid" != 0 ] || exit 21
+        if sum=$(/usr/bin/sha256sum "/proc/$pid/exe"); then
+            [ "${sum%% *}" = "$3" ] || exit 21
+        else
+            [ ! -e "/proc/$pid" ] || exit 22
+            exit 21
+        fi' runs "$scope" "$@" && return
     case $? in
         20) die "$where does not answer" ;;
         21) return 1 ;;
+        22) die "cannot read which program $1 runs" ;;
         124) die "$where: no answer within $limit" ;;
         *) die "cannot ask $where" ;;
     esac
@@ -149,14 +153,14 @@ case $1 in
         ctl stop "$unit"
         clear_failed "$unit" ;;
     # A unit that hands over. The old process ends when its work has, which can
-    # take hours. `keep` does nothing to a process that runs, unless it started
-    # between the two uptimes: that one has the version that was taken back.
+    # take hours. `keep` does nothing to a process that runs, unless that
+    # runs the program with the given digest: the version that was taken back.
     release)
         ctl enable "$other"
         ctl disable "$unit"
         ctl --no-block stop "$unit" ;;
     keep)
-        if started_between "$unit" "$3" "$4"; then cut "$unit"; fi
+        if [ -n "$3" ] && runs "$unit" "$3"; then cut "$unit"; fi
         clear_failed "$unit"
         ctl start "$unit" ;;
     cut) cut "$unit" ;;

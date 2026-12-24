@@ -7,20 +7,26 @@ set -eu
 src=$(cd "$(dirname "$0")" && pwd)
 . "$src/rehearse-setup.sh"
 
-# Told to stop, a process says so, works on, and in the end fails.
+# The helper tells versions by the program that runs, so each is a real one: a shell
+# with its name behind it. Told to stop, a process says so, works on, and in the end
+# fails.
 program() {
-    printf '#!/bin/sh\n# %s\n' "$1"
-    cat <<SCRIPT
+    cat "$(readlink -f /bin/sh)"
+    printf '\n%s\n' "$1"
+}
+cat > run.sh <<SCRIPT
 trap 'echo told > $base/home/\$1.told; read -r go < $base/home/\$1.end; exit 3' TERM
-echo "$1 \$\$" > $base/home/\$1.runs
-echo "$1 \$\$" > $base/home/\$1.up
+version=\$(tail -n 1 /proc/\$\$/exe)
+echo "\$version \$\$" > $base/home/\$1.runs
+echo "\$version \$\$" > $base/home/\$1.up
 systemd-notify --ready
 tail -f /dev/null & wait
 SCRIPT
-}
+chmod 644 run.sh
 for slot in a b; do
     mkfifo "home/$slot.told" "home/$slot.end" "home/$slot.up"
     sed -i 's/^\[Service\]/&\nKillMode=mixed\nTimeoutStopSec=infinity/; s/^RestartSec=.*/RestartSec=0/' "$units/v3-$slot.service"
+    sed -i "s|^ExecStart=.*|ExecStart=$base/program $base/run.sh $slot|" "$units/v3-$slot.service"
 done
 exec 6<> home/a.up 7<> home/b.up
 chown -R 1:1 home
@@ -40,6 +46,7 @@ is() {
 # Kill the process LAST of slot a, which systemd then starts again. Its line can be
 # read already.
 crash() {
+    ctl reset-failed v3-a.service
     ctl kill --signal=SIGKILL --kill-whom=all v3-a.service
     until [ "$up" = "$1" ]; do read -r up <&6; done
     read -r up <&6
@@ -119,11 +126,6 @@ stage two 2
 "$helper" start-b
 crash "$old"
 came_back
-# The same after a reboot in between, with the uptime counted from zero.
-stage two 2
-echo 'another-boot 99999999999' > "private/$(readlink private/live)/from"
-crash "$old"
-came_back
 # One that crashes after the file was put back has the right version.
 stage two 2
 "$helper" start-b
@@ -133,40 +135,63 @@ old=$up
 [ "${old% *}" = one ]
 "$helper" abandon
 is a "$old" active
-echo 'another-boot 99999999999' > "private/$(readlink private/live)/until"
 "$helper" abandon
 is a "$old" active
 
-# One that crashes during the install, with the new file not yet in place, has
-# the right version too. The helper waits there until this script goes on.
+# Nor is one ended that crashes right before the new file is renamed into place, or
+# right after the old one is back, also where that rollback is cut off and comes again.
+# At that rename, `how` says what happens.
 mkfifo placing placed
 exec 8<> placing 9<> placed
-cp /usr/bin/install real/install
-cat > install <<SCRIPT
+cp /usr/bin/mv real/mv
+cat > mv <<SCRIPT
 #!/bin/sh
-$base/real/install "\$@" || exit
-echo placing > $base/placing
-read -r go < $base/placed
+case "\$*" in
+    *" $base/program") read -r how < $base/how ;;
+    *) how=go ;;
+esac
+case \$how in
+    wait) echo placing > $base/placing; read -r go < $base/placed ;;
+    cut) $base/real/mv "\$@"; exit 1 ;;
+esac
+exec $base/real/mv "\$@"
 SCRIPT
-chmod 755 install
-mount --bind install /usr/bin/install
-{ stage two 2 || { echo failed >&8; false; }; } 8<> placing 9>&- &
+chmod 755 mv
+mount --bind mv /usr/bin/mv
+right_version() {
+    old=$up
+    [ "${old% *}" = one ]
+}
+left_alone() {
+    "$helper" rollback
+    "$helper" abandon
+    selected a
+    idle b
+    is a "$old" active
+}
+echo wait > how
+{ stage two 2 || { echo failed >&8; false; }; } 9>&- &
 staging=$!
 read -r word <&8
 [ "$word" = placing ]
-ctl reset-failed v3-a.service
 crash "$old"
-old=$up
-[ "${old% *}" = one ]
+right_version
 echo go >&9
 wait "$staging"
-umount /usr/bin/install
-exec 8>&- 9>&-
+echo go > how
 "$helper" start-b
-"$helper" rollback
-"$helper" abandon
-idle b
-is a "$old" active
+left_alone
+stage two 2
+"$helper" start-b
+echo cut > how
+if "$helper" rollback; then echo 'the rollback was not cut off' >&2; exit 1; fi
+[ "$(cat private/live/phase)" = rollback ]
+crash "$old"
+right_version
+echo go > how
+left_alone
+umount /usr/bin/mv
+exec 8>&- 9>&-
 
 # The switch ends while the old process works on. No roll until it has ended.
 stage two 2

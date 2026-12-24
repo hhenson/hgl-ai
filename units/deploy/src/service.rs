@@ -989,12 +989,13 @@ impl Proof<'_> {
                 }
                 // A broken install can leave the version unknown. Once its flight has
                 // ended, it holds no other roll for that. Either version of the flight can
-                // be there, so both count as kept ones, and neither as installed.
+                // be there, or the reported prior one kept beside them, so all count as
+                // kept ones, and none as installed.
                 let ended = plan.ended.get(key).map(Flight::op);
                 if r.installed.is_none()
                     && let Some(over) = ended.filter(|over| over.unit == *name)
                 {
-                    for version in [&over.version, &over.prior] {
+                    for version in [&over.version, &over.prior].into_iter().chain(&r.prior) {
                         let kept = self.manifest(plan, name, version)?;
                         known.extend(offered(&kept.provides));
                         still_consumes(name, &kept.consumes)?;
