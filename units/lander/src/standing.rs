@@ -1,7 +1,8 @@
 //! Where an ask stands: v2's nine prerequisites (`crates/gh/src/land/check.rs`
 //! `NAMES`, `Line`, `Report`), filled by the same judge that dispatches.
 use crate::{
-    evidence::WriterConflict, git::full_head, journal::GateUnit, queue::LandAsk, redact::redact,
+    evidence::WriterConflict, git::full_head, journal::GateUnit, overrides::is_plain,
+    queue::LandAsk, redact::redact,
 };
 use hgl_ai_kit::clock::utc_stamp;
 use serde::Serialize;
@@ -46,6 +47,8 @@ pub struct Unmet {
     why: String,
     /// The build or test run that was not run.
     lacked: Option<String>,
+    /// No override lands this head either.
+    gone: bool,
 }
 
 impl Unmet {
@@ -85,6 +88,7 @@ pub(crate) fn not_run(why: String) -> Unmet {
         }),
         why,
         lacked: None,
+        gone: false,
     }
 }
 
@@ -108,6 +112,7 @@ pub(crate) fn on(item: usize, why: impl Into<String>) -> anyhow::Error {
         end: None,
         why: why.into(),
         lacked: None,
+        gone: false,
     }
     .into()
 }
@@ -120,6 +125,7 @@ pub(crate) fn fails(item: usize, why: impl Into<String>) -> anyhow::Error {
         end: None,
         why: why.into(),
         lacked: None,
+        gone: false,
     }
     .into()
 }
@@ -137,12 +143,29 @@ pub(crate) fn ends(
         end: Some(End { failure, kind }),
         why: why.into(),
         lacked: None,
+        gone: false,
     }
     .into()
 }
 
 pub(crate) fn blocked(why: impl Into<String>) -> anyhow::Error {
     ends(Status::Fails, "blocked", "BLOCKED", why)
+}
+
+/// This head cannot land any more, or not on this `main`, by an override either.
+pub(crate) fn gone(kind: &'static str, why: impl Into<String>) -> anyhow::Error {
+    Unmet {
+        item: None,
+        status: Status::Fails,
+        end: Some(End {
+            failure: "blocked",
+            kind,
+        }),
+        why: why.into(),
+        lacked: None,
+        gone: true,
+    }
+    .into()
 }
 
 /// The head at which the chain of turns breaks.
@@ -157,12 +180,37 @@ impl std::fmt::Display for Broken {
 
 impl std::error::Error for Broken {}
 
+/// How long a line of a status is at most. The operator's command shows as much of a
+/// refusal.
+pub(crate) const LINE: usize = 512;
+
+/// `why`, `then` and the operator's `command`, which always stays whole: the reason gets
+/// what the command leaves. The reason is masked before it is cut, as half a secret has
+/// no shape, and has only what the command shows of a refusal ([crate::overrides]).
+pub(crate) fn way_past(why: &str, then: &str, command: &str) -> String {
+    let mut why = why.to_owned();
+    // Again, as a character that went can leave another shape.
+    for _ in 0..2 {
+        let plain = |c| if is_plain(c) { c } else { ' ' };
+        why = redact(&why).chars().map(plain).collect();
+    }
+    let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Of a long command the shortest words are left, and something of the reason.
+    let then = match LINE < command.len() + then.len() + 20 {
+        true => ": ",
+        false => then,
+    };
+    let room = LINE.saturating_sub(command.len() + then.len());
+    let why: String = why.chars().take(room).collect();
+    format!("{why}{then}{command}")
+}
+
 /// v2's status_line: printable ASCII, at most 512.
 fn line(text: &str) -> String {
     redact(text)
         .chars()
         .map(|c| if c.is_ascii_graphic() { c } else { ' ' })
-        .take(512)
+        .take(LINE)
         .collect()
 }
 
@@ -182,6 +230,8 @@ pub struct Standing {
     review: Option<Value>,
     /// Who brought the owner's word for the ask, and its thread.
     pub(crate) word: Option<String>,
+    /// No override lands this head now, so none is named.
+    pub(crate) gone: bool,
 }
 
 impl Standing {
@@ -202,6 +252,7 @@ impl Standing {
             Err(e) => e,
         };
         let unmet = e.downcast_ref::<Unmet>();
+        self.gone |= unmet.is_some_and(|u| u.gone);
         let row = Row {
             status: unmet.map_or(Status::Missing, |u| u.status),
             record: line(&if item == 2 && e.is::<Broken>() {
@@ -274,6 +325,14 @@ impl Standing {
         ended.and_then(|r| r.lacked).into_iter().collect()
     }
 
+    /// The lines of the status that do not hold, for the record of an override.
+    pub(crate) fn unmet(&self) -> Vec<Value> {
+        let rows = (1..=7).map(|n| (n, self.row(n)));
+        rows.filter(|(_, r)| r.status != Status::Holds)
+            .map(|(n, r)| json!({"item":n,"name":NAMES[n - 1],"status":r.status,"record":r.record}))
+            .collect()
+    }
+
     /// `evt.lander.status.v1`, its body.
     pub fn status(
         &self,
@@ -286,6 +345,14 @@ impl Standing {
         if let Some(word) = &self.word {
             asked += &line(&format!(", at the owner's word from {word}"));
         }
+        // The way out (#4306), where it can land this head.
+        if !self.holds() && !self.gone {
+            let (repo, pr, head) = (&ask.repo, ask.pr, &ask.head);
+            asked += &format!(
+                ". Past what is unmet: hgl-ai land override merge {repo}#{pr} {head} --reason TEXT"
+            );
+        }
+        let asked = line(&asked);
         let rows: Vec<_> = (1..=9)
             .map(|n| match n {
                 8 => Row {
@@ -368,4 +435,24 @@ pub fn refused(ask: &LandAsk, end: End, why: &str, main: Option<&str>) -> Value 
         body["main"] = json!(main);
     }
     body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reason_is_masked_before_it_is_cut_and_the_command_shows_it() {
+        let command = format!("hgl-ai {}", "c".repeat(400));
+        // The secret begins where the reason is cut.
+        let lead = "x".repeat(LINE - command.len() - 15);
+        let secret = format!("ghp_{}", "S3cret".repeat(6));
+        let url = "fatal: \"https://forge.example/a?b='c'\"";
+        for why in [format!("{lead} {secret}"), format!("{url} {secret}")] {
+            let said = way_past(&why, ": ", &command);
+            assert!(said.len() <= LINE && said.ends_with(&command), "{said}");
+            assert!(!said.contains("ghp_") && !said.contains("S3c"), "{said}");
+            assert_eq!(crate::overrides::refusal_reason(Some(&said)), said);
+        }
+    }
 }

@@ -81,3 +81,23 @@ fn an_empty_prefix_in_the_paths_of_the_repository_is_refused() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn the_command_that_drops_an_unstated_refusal_stays_whole() {
+    let ask = LandAsk {
+        repo: "r".repeat(100),
+        pr: 1_234_567,
+        issue: None,
+        head: "a".repeat(40),
+        asked_at: Time::UNIX_EPOCH,
+        request: "i".repeat(160),
+        revision: 12_345,
+        under_way: false,
+    };
+    let why = anyhow::anyhow!("{}", "a long reason ".repeat(60));
+    let said = unstated(&ask, &why).to_string();
+    assert!(said.len() <= crate::standing::LINE, "{said}");
+    assert!(said.starts_with("this ask is refused"), "{said}");
+    let end = format!(" --ask-id {} --reason TEXT", ask.request);
+    assert!(said.ends_with(&end), "{said}");
+}

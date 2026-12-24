@@ -650,6 +650,13 @@ impl Queue {
         Ok(())
     }
 
+    /// An override landed this pull request, so no entry of it is needed any more,
+    /// `but` one.
+    pub(crate) fn landed(&mut self, pr: u64, but: Option<&str>) {
+        self.asks
+            .retain(|a| a.pr != pr || a.under_way || but == Some(a.request.as_str()));
+    }
+
     /// Reconcile against fenced Git history before this transition. A
     /// successful move still owes its landed event even if a drop arrived.
     pub fn settle(&mut self, expected: &LandAsk, landed: bool) -> Result<Settlement> {

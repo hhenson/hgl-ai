@@ -105,7 +105,7 @@ async fn a_landers_merge_without_its_event_is_told_apart_by_the_mark() -> Result
                 head: r.staged.head.clone(),
                 visit: visit_of(&r.visit, 34),
                 by: By::Rules,
-                evidence: Evidence {
+                evidence: Some(Evidence {
                     issues: vec![],
                     facts: "f".repeat(64),
                     hub: vec![Bound {
@@ -115,7 +115,7 @@ async fn a_landers_merge_without_its_event_is_told_apart_by_the_mark() -> Result
                         created: Time::UNIX_EPOCH,
                     }],
                     settings: "0".repeat(64),
-                },
+                }),
             };
             let attempt = Attempt::new(&r.receiver, &hgl_ai_kit::hub::new_id(), Some(land));
             let mark = r.remote.mark(&r.mark, &attempt).await?;

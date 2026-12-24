@@ -236,8 +236,7 @@ async fn record(
         By::Owner => &now,
     };
     let (base, previous) = before(ws, main, head, mains).await?;
-    let paths = paths(ws, &base, main).await?;
-    let mut units = required::touched(ws, file, repo, shown, &paths).await?;
+    let mut units = touched(ws, file, repo, (base.as_str(), main), shown).await?;
     let mut later = BTreeSet::new();
     for GateUnit { unit, .. } in &units {
         if named_since(ws, unit, main, shown).await? {
@@ -245,27 +244,14 @@ async fn record(
         }
     }
     units.retain(|unit| !later.contains(&unit.unit));
-    let body = |units: &[GateUnit]| {
-        let mut body = json!({
-            "merge": {"merge_commit": merge, "resulting_main": shown},
-            "units": units,
-            "mark": by.mark()
-        });
-        if previous {
-            body["merge"]["previous_main"] = json!(base);
-        }
-        body
-    };
-    // No gate of this lander judged its manifest. One that cannot be named does
-    // not hold up the others.
-    units.retain(|unit| {
-        let named = schema::accepts("evt.lander.landed.v1", &body(std::slice::from_ref(unit)));
-        if !named {
-            tracing::warn!(repo, pr, unit = %unit.unit, "a unit of a merge cannot be named");
-        }
-        named
+    let mut body = json!({
+        "merge": {"merge_commit": merge, "resulting_main": shown},
+        "units": units,
+        "mark": by.mark()
     });
-    let body = body(&units);
+    if previous {
+        body["merge"]["previous_main"] = json!(base);
+    }
     ensure!(
         schema::accepts("evt.lander.landed.v1", &body),
         "invalid landed event"
@@ -302,6 +288,34 @@ async fn named_since(ws: &GitWorkspace, unit: &str, main: &str, now: &str) -> Re
         }
     }
     Ok(false)
+}
+
+/// The units that differ between `base` and `main`, each with its gate's platforms as
+/// the tree of `shown` has them: `main`, or a later one.
+/// No gate of this lander has judged their manifests. One that the landed event cannot
+/// name does not hold up the others.
+pub(crate) async fn touched(
+    ws: &GitWorkspace,
+    file: &Value,
+    repo: &str,
+    (base, main): (&str, &str),
+    shown: &str,
+) -> Result<Vec<GateUnit>> {
+    let paths = paths(ws, base, main).await?;
+    let mut units = required::touched(ws, file, repo, shown, &paths).await?;
+    units.retain(|unit| {
+        let body = json!({
+            "merge": {"merge_commit": main, "resulting_main": main},
+            "units": [unit],
+            "mark": "followed"
+        });
+        let named = schema::accepts("evt.lander.landed.v1", &body);
+        if !named {
+            tracing::warn!(repo, main, unit = %unit.unit, "a unit of a merge cannot be named");
+        }
+        named
+    });
+    Ok(units)
 }
 
 /// Whether the merge is recorded, with whatever mark: a landing of this lander
