@@ -1973,17 +1973,22 @@ fn a_pipe_in_the_place_of_a_salvage_is_not_read() {
 /// Review of #4821: a commit message can name the salvage of another task.
 #[test]
 fn a_commit_message_names_no_file_of_a_salvage() {
-    for named in [true, false] {
+    for (named, pipe) in [(true, false), (false, false), (false, true)] {
         let f = Fixture::new();
         let src = dir(&f.ok(&["make"], make())).join("src");
         let salvage = f.root.join("work/salvage");
         fs::create_dir_all(&salvage).unwrap();
-        let other = salvage.join("other.patch");
+        let other = salvage.join("task-demo-99-20261224T000000Z.patch");
         let head = f.head(src.parent().unwrap());
         let text = format!(
             "# hgl-ai salvage of task demo#99 at 20261224T000000Z\n# staged changes against {head}\n"
         );
-        fs::write(&other, text).unwrap();
+        if pipe {
+            let made = Command::new("mkfifo").arg(&other).status().unwrap();
+            assert!(made.success());
+        } else {
+            fs::write(&other, text).unwrap();
+        }
         let message = format!("mine\n\n# staged patch: {}\n", other.display());
         commit(&f.git, &src, "mine", "mine", &message);
         fs::write(src.join("draft"), "draft").unwrap();
@@ -1998,7 +2003,7 @@ fn a_commit_message_names_no_file_of_a_salvage() {
         let (_, refused) = f.call(&REOPEN, Value::Null);
         let why = refused["error"].as_str().unwrap();
         assert!(why.contains(patch.file_name().unwrap().to_str().unwrap()));
-        assert!(!why.contains("other.patch"), "{why}");
+        assert!(!why.contains("task-demo-99"), "{why}");
     }
 }
 

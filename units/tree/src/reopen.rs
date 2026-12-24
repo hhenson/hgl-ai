@@ -277,6 +277,9 @@ impl Trees {
         let (Some(path), Some(checkout)) = (named, checkout) else {
             return Ok(None);
         };
+        if !salvage_of(lines().next()).is_some_and(|tree| named_for(&path, tree)) {
+            return Ok(None);
+        }
         let Some(staged) = saved_text(&path)? else {
             // What stands there and is no regular file is named unread.
             return Ok(path.symlink_metadata().is_ok().then_some(path));
@@ -295,6 +298,18 @@ fn salvage_of(line: Option<&[u8]>) -> Option<&[u8]> {
     let line = line?.strip_prefix(b"# hgl-ai salvage of ")?;
     let end = line.windows(4).rposition(|w| w == b" at ")?;
     Some(&line[..end])
+}
+
+/// Whether `path` has the name that a salvage patch of `tree`, `<seat> <repo>#<issue>`, gets.
+fn named_for(path: &Path, tree: &[u8]) -> bool {
+    let stem = std::str::from_utf8(tree).ok().and_then(|tree| {
+        let (seat, task) = tree.split_once(' ')?;
+        let (repo, issue) = task.rsplit_once('#')?;
+        Some(format!("{seat}-{repo}-{issue}-"))
+    });
+    let name = path.file_name().and_then(OsStr::to_str);
+    stem.zip(name)
+        .is_some_and(|(stem, name)| name.starts_with(&stem) && name.ends_with(".patch"))
 }
 
 /// What a file of a salvage says. `None` where it is gone or no regular file: one that
