@@ -183,13 +183,15 @@ impl Known {
             };
             let doc = bus.hub.doc_get(&dispatch::note_key(&id)).await?;
             self.read(bus, name, &id, doc.as_ref());
-            // The end of a turn here, or at a clearing, has its own path.
-            let over = doc.is_some_and(|doc| {
-                doc.value.get("end").is_some_and(|end| {
-                    self.away.contains(&id)
-                        || (end["kind"] == "drop" && end.get("cleared").is_none())
-                })
-            });
+            // The end of a turn here, or at a clearing, has its own path. Only a
+            // document that can be read says that this note has an end.
+            let over = !self.unread.contains(&id)
+                && doc.is_some_and(|doc| {
+                    doc.value.get("end").is_some_and(|end| {
+                        self.away.contains(&id)
+                            || (end["kind"] == "drop" && end.get("cleared").is_none())
+                    })
+                });
             if over {
                 ids.insert(id);
                 gone.extend(pending.remove(i));
@@ -200,6 +202,16 @@ impl Known {
         }
         self.keep(&ids);
         Ok(gone)
+    }
+
+    /// Read again the documents that had a `deliver`, as a pass that would act on
+    /// one begins: a move or a drop since the last beat refused it.
+    pub async fn confirm(&mut self, bus: &Bus, name: &str) -> Result<()> {
+        for id in self.delivers.clone() {
+            let doc = bus.hub.doc_get(&dispatch::note_key(&id)).await?;
+            self.read(bus, name, &id, doc.as_ref());
+        }
+        Ok(())
     }
 
     /// The bridge answered stopped: no `deliver` starts a turn in this boot.

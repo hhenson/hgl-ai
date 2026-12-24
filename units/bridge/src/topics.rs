@@ -293,6 +293,22 @@ impl SeatRt {
         settle_parent(bus, &mut doc, msg).await
     }
 
+    /// End the seat's own wait that `msg`, which was moved to another seat, is
+    /// proven to answer. False: that is not known yet, and is asked again.
+    pub(super) async fn released(&mut self, bus: &Bus, msg: &Message) -> Result<bool> {
+        let mut doc = bus.record(&self.doc).await?;
+        Ok(
+            match ways::release(bus, &doc.name, &doc.value, msg).await? {
+                ways::Release::Nothing => true,
+                ways::Release::Later => false,
+                ways::Release::Ends(next, _) => {
+                    doc.save(bus, next).await?;
+                    true
+                }
+            },
+        )
+    }
+
     /// Take the pending note `i`, which names a task, to its topic.
     pub(super) async fn on_topic(
         &mut self,
@@ -409,7 +425,8 @@ impl SeatRt {
         let barred = state.barred(&cfg, &task, bus.hub.clock().now()).is_some();
         // A reply to the seat's own older ask passes the topic's waits, which
         // stay.
-        if (!passes && (barred || state.holding(&cfg, &task).is_some()))
+        let kept = barred || state.holding(&cfg, &task).is_some();
+        if (kept && !passes)
             || (dispatch::waits(&bus.senders, &value, &msg)
                 && !dispatch::replies_to(&bus.senders, &own, &msg))
             || dispatch::publishing(&bus.senders, &value, &journal, &msg)
@@ -446,6 +463,7 @@ impl SeatRt {
             self.known.because(&msg.env.id, work::no_inputs(name)?);
             return Ok(Taken::Waits);
         };
+        job.delivered = kept;
         // A closure ends the seat's own asks before the admission, and a
         // reply's wait goes once its note is claimed. Both under the seat's
         // record held through it: a replay marks under that record.

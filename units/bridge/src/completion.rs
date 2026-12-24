@@ -38,7 +38,12 @@ impl Job {
         if cfg.role == "controller" {
             request["rules"] = json!({"revision":revision,"text":cfg.text});
         }
-        Self { id, turn, request }
+        Self {
+            id,
+            turn,
+            request,
+            delivered: false,
+        }
     }
 
     pub async fn publish(&self, bus: &Bus) -> Result<()> {

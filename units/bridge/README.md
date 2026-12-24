@@ -284,11 +284,14 @@ without its group is one of these.
 
 - `deliver` leaves a row in the note's document. The seat's bridge reads the documents of
   the notes that wait at each beat and lets that one note past the hold and the login, once.
+  The turn claims the revision that has the row, so one that a move or a drop refused starts
+  nothing.
 - `drop` keeps the whole note in `doc.bridge.aside.<id>` and writes the note's end.
 - `move` takes a control seat of the rules or a worker of the note's task. It sends that
   seat a `note.moved`, whose bridge fetches the first note itself. The first seat's copy is
-  acknowledged once the note has its end, and the ask that it answers leaves that seat's
-  list. A note of the coordinator is refused: `drop` it, then
+  acknowledged once the note has its end. The ask that it answers leaves that seat's
+  list by the same proof as an admission there: a reply whose work was replaced ends no
+  wait. Until that is settled the request is asked again. A note of the coordinator is refused: `drop` it, then
   `hgl-ai coordinator override step`.
 - `tree remove` and `tree set-branch` run `hgl-ai tree` for at most `tree_limit_s`.
 

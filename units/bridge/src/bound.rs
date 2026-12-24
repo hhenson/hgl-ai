@@ -846,6 +846,7 @@ impl Bound {
         let closing = self.seen.get("closing").is_some() || self.pending.iter().any(closes);
         // A note that a `deliver` names passes the hold, and so does the round
         // end that must run before it.
+        self.known.confirm(bus, &self.name).await?;
         let passes = self.waiting_here().any(|msg| self.known.delivers(msg));
         let debt = bindings::due(&self.seen, host, now, closing, state.tuning.debt_retry());
         let owes = bindings::owing(&self.seen, host).next().is_some();
@@ -983,6 +984,7 @@ impl Bound {
                 self.known.because(&id, why);
                 return Ok(());
             };
+            job.delivered = held || (barred && !last);
             // Decided with the waits' records held: a topic's ask written
             // after the scan is seen here.
             let Some(held) = admission.hold(bus).await else {

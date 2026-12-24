@@ -108,6 +108,45 @@ pub(super) fn settle(note: &mut Value, outcome: &str) {
     }
 }
 
+/// What a note that was moved away does to the waits of one seat's document.
+pub(super) enum Release {
+    /// None of them is proven to be answered by it. Such a wait goes on.
+    Nothing,
+    /// Not known yet, or a send of the ask is being published.
+    Later,
+    /// The document without that wait, and the ask's id.
+    Ends(Value, Value),
+}
+
+/// Judge the waits of the seat document `name` by the note `msg`, which went to
+/// another seat, with the proof that its admission would need here.
+pub(super) async fn release(
+    bus: &Bus,
+    name: &str,
+    value: &Value,
+    msg: &Message,
+) -> Result<Release> {
+    for ask in list(value, "asks") {
+        match replies::prove(bus, value, ask, msg).await {
+            Ok(None) => continue,
+            Ok(Some(_)) => {}
+            Err(error) => {
+                tracing::warn!("a moved reply to {name} is not proven: {error:#}");
+                return Ok(Release::Later);
+            }
+        }
+        let journal = dispatch::journal(bus, name, value).await?;
+        if dispatch::publishing(&bus.senders, value, &journal, msg) {
+            return Ok(Release::Later);
+        }
+        let (mut next, id) = (value.clone(), ask["id"].clone());
+        // The reply is there, so the ask of a turn that still runs is over too.
+        dispatch::retire(&mut next, |a| a["id"] == id);
+        return Ok(Release::Ends(next, id));
+    }
+    Ok(Release::Nothing)
+}
+
 fn push(note: &mut Value, field: &str, row: Value) -> Result<()> {
     let fields = note.as_object_mut().context("invalid note document")?;
     let rows = fields.entry(field).or_insert(json!([]));
@@ -514,7 +553,10 @@ impl Ways {
                 let msg = found.msg.as_ref().context("the moved note is gone")?;
                 completion::moved(&self.bus, request, msg, &row["from"], &row["to"]).await?;
                 self.tell(request, msg, &row["to"]).await?;
-                if let Some(ask) = self.release(msg, &row["from"]).await? {
+                let Some(ended) = self.release(request, found, row).await? else {
+                    return Ok(None);
+                };
+                if let Some(ask) = ended {
                     let seat: Seat = serde_json::from_value(row["from"].clone())?;
                     changed.set_aside =
                         vec![format!("the wait of {} for {ask}", seat::key(&seat)?)];
@@ -545,60 +587,95 @@ impl Ways {
         Ok(())
     }
 
-    /// Take the ask that the note answers from the first seat's list. The ask's
-    /// id, also where it is gone already.
-    async fn release(&self, msg: &Message, from: &Value) -> Result<Option<String>> {
-        let Some(id) = msg.env.about.as_ref().and_then(|a| a.ask.clone()) else {
-            return Ok(None);
-        };
-        let answers = |value: &Value| {
-            let asks = list(value, "asks").iter();
-            asks.into_iter()
-                .find(|a| a["id"] == id && replies::candidate(&self.bus.senders, value, a, msg))
-                .cloned()
-        };
-        let from: Seat = serde_json::from_value(from.clone())?;
+    /// Take the wait that the note is proven to answer from the first seat's
+    /// list. None: not yet, and it is asked again. Else the ask, where the move
+    /// ended a wait: the mark says so to a later try, which finds it gone.
+    async fn release(
+        &self,
+        request: &str,
+        found: &Found,
+        row: &Value,
+    ) -> Result<Option<Option<String>>> {
+        let msg = found.msg.as_ref().context("the moved note is gone")?;
+        if msg.env.about.as_ref().is_none_or(|a| a.ask.is_none()) {
+            return Ok(Some(None));
+        }
+        let mark = format!("doc.bridge.move-way.{request}");
+        let from: Seat = serde_json::from_value(row["from"].clone())?;
         let mut names = vec![seat::key(&from)?];
         if let Seat::Control { name } | Seat::Topic { name, .. } = &from {
             names.extend(topics::name(name, msg)?);
             names.push(name.clone());
         }
         names.dedup();
-        for name in names {
-            if seat::is_bound(&name) {
-                // Any bridge may write these, at the revision that it read.
-                let record = self.bus.bound.open(&name);
-                let mut record = record.lock().await;
-                record
-                    .amend(&self.bus, &|value: &Value| {
-                        Ok(answers(value).map(|_| {
-                            let mut next = value.clone();
-                            dispatch::clear(&mut next, &json!([id]));
-                            next
-                        }))
-                    })
-                    .await?;
-                continue;
-            }
-            let key = seat::document(&name);
-            let Some(doc) = self.bus.hub.doc_get(&key).await? else {
-                continue;
-            };
-            if answers(&doc.value).is_none() {
-                continue;
-            }
-            let now = self.bus.hub.clock().now();
-            // The bridge that holds the lease is the one writer. It ends the wait
-            // as it finds the note moved ([`dispatch`], `refresh`).
-            let held = doc.value.get("serving").is_some() && now - doc.created < activity::GAP;
-            if !held {
-                let mut next = doc.value.clone();
-                dispatch::clear(&mut next, &json!([id]));
-                self.bus.check("doc.bridge.seat.v2", &next)?;
-                self.bus.hub.doc_update(&key, next, doc.revision).await?;
+        // Moved back before this: the wait has its answer there again.
+        let back = ours(&names[0], &found.seat()?);
+        let mut later = false;
+        for name in names.iter().filter(|_| !back) {
+            later |= !self.release_at(&mark, name, msg).await?;
+        }
+        if later {
+            return Ok(None);
+        }
+        let Some(mark) = self.bus.hub.doc_get(&mark).await? else {
+            return Ok(Some(None));
+        };
+        // Its work was replaced since the mark: the wait goes on after all.
+        let (ask, name) = (&mark.value["ask"], mark.value["seat"].as_str());
+        let key = seat::document(name.context("no seat")?);
+        let now = self.bus.hub.doc_get(&key).await?;
+        let goes_on = now.is_some_and(|d| list(&d.value, "asks").iter().any(|a| a["id"] == *ask));
+        Ok(Some(ask.as_str().filter(|_| !goes_on).map(str::to_owned)))
+    }
+
+    /// [`Ways::release`] in the document of one seat. False: not yet.
+    async fn release_at(&self, mark: &str, name: &str, msg: &Message) -> Result<bool> {
+        let key = seat::document(name);
+        let marked = async |ask: &Value| match self
+            .bus
+            .hub
+            .doc_create(mark, json!({"ask":ask,"seat":name}))
+            .await
+        {
+            Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+            Err(e) => Err(e),
+        };
+        if seat::is_bound(name) {
+            // Any bridge may write these, at the revision that it read.
+            let record = self.bus.bound.open(name);
+            let mut record = record.lock().await;
+            loop {
+                record.reload(&self.bus).await?;
+                match release(&self.bus, &key, &record.value, msg).await? {
+                    Release::Nothing => return Ok(true),
+                    Release::Later => return Ok(false),
+                    Release::Ends(next, ask) => {
+                        marked(&ask).await?;
+                        if record.save_if_current(&self.bus, next).await? {
+                            return Ok(true);
+                        }
+                    }
+                }
             }
         }
-        Ok(held::reply(msg).then_some(id))
+        let Some(doc) = self.bus.hub.doc_get(&key).await? else {
+            return Ok(true);
+        };
+        let (next, ask) = match release(&self.bus, &key, &doc.value, msg).await? {
+            Release::Nothing => return Ok(true),
+            Release::Later => return Ok(false),
+            Release::Ends(next, ask) => (next, ask),
+        };
+        marked(&ask).await?;
+        // The bridge that holds the lease is the one writer. It ends the wait as
+        // it finds the note moved ([`SeatRt::released`]).
+        let now = self.bus.hub.clock().now();
+        if doc.value.get("serving").is_some() && now - doc.created < activity::GAP {
+            return Ok(false);
+        }
+        self.bus.check("doc.bridge.seat.v2", &next)?;
+        self.bus.hub.doc_update(&key, next, doc.revision).await?;
+        Ok(true)
     }
 
     /// Run **tree** on this host for the operator.

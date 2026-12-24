@@ -379,7 +379,12 @@ impl Order<'_> {
             }
         }
         turn["start"] = start;
-        Ok(Some(Job { id, turn, request }))
+        Ok(Some(Job {
+            id,
+            turn,
+            request,
+            delivered: false,
+        }))
     }
 }
 
@@ -457,6 +462,9 @@ pub(super) async fn begin(
         let name = seat::name_of(&doc.name);
         let to = json!(ways::addressee(name, msg)?);
         let old = bus.hub.doc_get(&key).await?;
+        if job.delivered && !old.as_ref().is_some_and(|old| ways::delivers(&old.value)) {
+            return Ok(Begun::Not);
+        }
         let mut value = json!({"seat":to,"note":msg.env.id,"seq":msg.place.seq});
         if let Some(old) = &old {
             if !passed::readable(bus, &msg.env.id, &old.value) {
@@ -2238,6 +2246,7 @@ mod tests {
             value: Value::Null,
         }));
         let job = Job {
+            delivered: false,
             id: "20261218T000000Z-one-impl-1".into(),
             turn: json!({"id":"20261218T000000Z-one-impl-1","binding":1,"started_at":"20261218T000000Z",
                 "notes":[],"end_id":"t1-end","task":{"repo":"demo","issue":12},

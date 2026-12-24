@@ -389,14 +389,17 @@ pub(super) fn clear(value: &mut Value, ids: &Value) {
     let ids = ids.as_array().map_or(&[][..], Vec::as_slice);
     // Recovery can repeat admission after this turn has sent its own asks.
     let turn = value["turn"]["id"].clone();
+    retire(value, |a| {
+        (!turn.is_string() || a["turn"] != turn) && ids.contains(&a["id"])
+    });
+}
+
+/// End the asks that `over` takes, those of the turn that runs too.
+pub(super) fn retire(value: &mut Value, over: impl Fn(&Value) -> bool) {
     let Some(asks) = value.get_mut("asks").and_then(Value::as_array_mut) else {
         return;
     };
-    let cleared: Vec<_> = asks
-        .extract_if(.., |a| {
-            (!turn.is_string() || a["turn"] != turn) && ids.contains(&a["id"])
-        })
-        .collect();
+    let cleared: Vec<_> = asks.extract_if(.., |a| over(a)).collect();
     // The original sender may still be offline when the task closes.
     // Retire its ask draft in the same revision, leaving withdrawals intact.
     if !cleared.is_empty()
@@ -543,11 +546,11 @@ impl SeatRt {
         let away = self.pending.iter().filter_map(|d| d.message.as_ref().ok());
         let away: Vec<_> = away.filter(|m| self.known.away(m)).cloned().collect();
         for msg in away {
-            self.answered(bus, &msg).await?;
+            self.released(bus, &msg).await?;
         }
         for d in gone {
             let msg = d.message.as_ref().ok().context("no message")?;
-            if self.known.away(msg) && !self.answered(bus, &msg.clone()).await? {
+            if self.known.away(msg) && !self.released(bus, &msg.clone()).await? {
                 held::queue(&mut self.pending, d);
             } else {
                 d.ack().await?;
@@ -606,8 +609,13 @@ impl SeatRt {
                     }
                     // A restart after a topic took the note: the seat's own
                     // asks that it answers are settled before it goes.
-                    if (topic.is_some() || self.known.away(msg)) && !self.answered(bus, msg).await?
-                    {
+                    // So is the wait that a moved note answers.
+                    let settled = if self.known.away(msg) {
+                        self.released(bus, msg).await?
+                    } else {
+                        topic.is_none() || self.answered(bus, msg).await?
+                    };
+                    if !settled {
                         held::queue(&mut self.pending, d);
                         return Ok(());
                     }
@@ -698,6 +706,7 @@ impl SeatRt {
         if self.pending.is_empty() {
             return Ok(());
         }
+        self.known.confirm(bus, &self.cfg.name).await?;
         let mut doc = bus.record(&self.doc).await?;
         let seat_journal = journal(bus, &doc.name, &doc.value).await?;
         let mut own = doc.value.clone();
@@ -710,15 +719,14 @@ impl SeatRt {
             };
             let msg = d.message.as_ref().unwrap();
             let topic = topics::name(&self.cfg.name, msg)?;
-            let passes = self.known.delivers(msg);
-            if self.owed.holds(msg, bus.hub.clock().now())
-                || self.known.stays(msg)
-                || (!passes && state.holding(&self.cfg, &task(msg)).is_some())
-                || (!passes
-                    && topic.is_none()
+            let kept = state.holding(&self.cfg, &task(msg)).is_some()
+                || (topic.is_none()
                     && state
                         .barred(&self.cfg, &task(msg), bus.hub.clock().now())
-                        .is_some())
+                        .is_some());
+            if self.owed.holds(msg, bus.hub.clock().now())
+                || self.known.stays(msg)
+                || (kept && !self.known.delivers(msg))
                 || (waits(&bus.senders, &own, msg) && !for_topic(bus, &self.cfg.name, msg).await?)
                 || publishing(&bus.senders, &own, &seat_journal, msg)
             {
@@ -742,6 +750,12 @@ impl SeatRt {
             }
             let key = note_key(&msg.env.id);
             let old = bus.hub.doc_get(&key).await?;
+            // The claim replaces this revision, so what lets the note past the
+            // hold is read in it too.
+            if kept && !old.as_ref().is_some_and(|old| ways::delivers(&old.value)) {
+                i += 1;
+                continue;
+            }
             if let Some(old) = &old {
                 if !passed::readable(bus, &msg.env.id, &old.value) {
                     i += 1;
