@@ -7,7 +7,7 @@
       "items": {
         "type": "string"
       },
-      "description": "The arguments after the command's name. Added (#2964): `--prepared-v1` on the invocation of a bound turn (a worker's or a topic's, whose request has `binding.number`): roles then sends exactly one `prepared` (cmd.bridge.prepared.v1) on the bridge's private endpoint before any effect of the turn, and launches, mutates or removes only after a matching `accepted`. An older roles binary accepts only the exact command and refuses the invocation, so it cannot write unprepared; a request field alone could be ignored. Without the flag the turn is the legacy form, which every earlier example is, and sends no `prepared`."
+      "description": "The arguments after the command's name. Added (#2964): `--prepared-v1` on the invocation of a bound turn (a worker's or a topic's, whose request has `binding.number`): roles then sends one `prepared` (cmd.bridge.prepared.v1) on the bridge's private endpoint before any effect of the turn's own work, and launches, mutates or removes only after a matching `accepted`. The recovery of the old writer's debt comes first, and a turn that stops after the owed round end sends none. An older roles binary accepts only the exact command and refuses the invocation, so it cannot write unprepared; a request field alone could be ignored. Without the flag the turn is the legacy form, which every earlier example is, and sends no `prepared`."
     },
     "request": {
       "type": "object",

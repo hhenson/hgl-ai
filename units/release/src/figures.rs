@@ -4,7 +4,7 @@
 //! nothing: the last good one stays in force, and `health` says so with what is in force.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{Mutex, PoisonError},
 };
@@ -34,6 +34,12 @@ struct Table {
     max_changes: Option<usize>,
     max_title: Option<usize>,
     max_note_bytes: Option<usize>,
+    gate: BTreeMap<String, Vec<String>>,
+    status_by: Vec<String>,
+    status_wait: Option<String>,
+    landed_wait: Option<String>,
+    max_issues: Option<usize>,
+    keep_receipts: Option<String>,
 }
 
 /// What is in force.
@@ -57,6 +63,19 @@ pub struct Figures {
     pub max_changes: usize,
     pub max_title: usize,
     pub max_note_bytes: usize,
+    /// The platforms of each repository's gate, as the landing settings have them. Those are
+    /// the lander's to read, so they are said here again. Without a row nothing is proven.
+    gate: BTreeMap<String, Vec<String>>,
+    /// The forge logins whose commit status counts as a proof.
+    pub status_by: Vec<String>,
+    /// How long a commit status may be missing before an issue asks for it.
+    pub status_wait: Duration,
+    /// How long the lander has to say what a landing was, once an issue is closed.
+    pub landed_wait: Duration,
+    /// The most issues that a run has open at once for what is missing.
+    pub max_issues: usize,
+    /// How long a receipt is kept whose pull request has not landed.
+    pub keep_receipts: Duration,
 }
 
 impl Default for Figures {
@@ -73,6 +92,12 @@ impl Default for Figures {
             max_changes: 1000,
             max_title: 200,
             max_note_bytes: 131_072,
+            gate: BTreeMap::new(),
+            status_by: Vec::new(),
+            status_wait: Duration::hours(3),
+            landed_wait: Duration::minutes(15),
+            max_issues: 10,
+            keep_receipts: Duration::days(30),
         }
     }
 }
@@ -148,9 +173,33 @@ impl Kept for Figures {
                 Duration::zero(),
             )?;
         }
+        for (repo, platforms) in &table.gate {
+            ensure!(
+                list.release(repo).is_some(),
+                "gate.{repo}: not a released repository of the list"
+            );
+            let known: BTreeSet<_> = platforms.iter().collect();
+            ensure!(
+                !known.is_empty()
+                    && known.len() == platforms.len()
+                    && known.iter().all(|p| crate::proof::is_platform(p)),
+                "gate.{repo} is not a list of platforms such as linux-x86_64, each once"
+            );
+        }
+        let login = |s: &String| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic());
+        ensure!(
+            table.status_by.iter().all(login),
+            "status_by is not a list of forge logins"
+        );
         let d = Self::default();
         Ok(Self {
             serves: table.serves,
+            gate: table.gate,
+            status_by: table.status_by,
+            status_wait: wait("status_wait", table.status_wait, d.status_wait)?,
+            landed_wait: wait("landed_wait", table.landed_wait, d.landed_wait)?,
+            max_issues: count("max_issues", table.max_issues, d.max_issues, 1000)?,
+            keep_receipts: wait("keep_receipts", table.keep_receipts, d.keep_receipts)?,
             every_days: table.every_days,
             timeout: table.timeout,
             fetch_wait: wait("fetch_wait", table.fetch_wait, d.fetch_wait)?,
@@ -183,7 +232,8 @@ impl Kept for Figures {
         format!(
             "prepares {serves}; every_days: {}; timeout: {}; fetch_wait {}s, ask_wait {}s, \
              retry_every {}s, retry_for {}s, look_every {}s, max_changes {}, max_title {}, \
-             max_note_bytes {}",
+             max_note_bytes {}, gate: {}; status_by {}, status_wait {}s, landed_wait {}s, \
+             max_issues {}, keep_receipts {}s",
             of(&|r| self.every_days(r).map(|d| d.to_string())),
             of(&|r| self.timeout(r).map(str::to_owned)),
             self.fetch_wait.num_seconds(),
@@ -194,6 +244,15 @@ impl Kept for Figures {
             self.max_changes,
             self.max_title,
             self.max_note_bytes,
+            of(&|r| Some(self.gate(r).map_or("not set".into(), |g| g.join(" ")))),
+            match self.status_by.is_empty() {
+                true => "nobody".into(),
+                false => self.status_by.join(" "),
+            },
+            self.status_wait.num_seconds(),
+            self.landed_wait.num_seconds(),
+            self.max_issues,
+            self.keep_receipts.num_seconds(),
         )
     }
 }
@@ -201,6 +260,11 @@ impl Kept for Figures {
 impl Figures {
     pub fn serves(&self, repo: &str) -> bool {
         self.serves.iter().any(|r| r == repo)
+    }
+
+    /// The platforms of its gate. `None`: nobody has said them.
+    pub fn gate(&self, r: &Entry) -> Option<&[String]> {
+        self.gate.get(&r.repo).map(Vec::as_slice)
     }
 
     /// Every how many days a release is prepared: the setting, or else the list's figure.

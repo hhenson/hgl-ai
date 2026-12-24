@@ -366,6 +366,46 @@ async fn a_started_run_that_did_not_run_ends_once_across_recovery() {
     }
 }
 
+/// hgl-ai#3245: a packed recipe that does not parse is a run that is not run, and
+/// the parser quotes the line it refuses, with its values. Others are told the
+/// place only.
+#[tokio::test]
+async fn a_recipe_that_does_not_parse_is_told_by_its_place_only() {
+    let examples = Examples::new();
+    let p = Player::new(&examples.roots()).unwrap();
+    let h = p.connect("tester");
+    let root = tempfile::tempdir().unwrap();
+    let (run, _) = running(&p, h.as_ref(), false).await;
+    let id = field(&run, "id").unwrap();
+    let w = worker(root.path());
+    let text = "repo='demo'\n[env]\nSERVICE_URL='private-value' oops\n";
+    let refused = crate::Recipe::parse(text).unwrap_err();
+    assert!(refused.to_string().contains("private-value"));
+    w.finish(h.as_ref(), id, &Err(refused.into()))
+        .await
+        .unwrap();
+    let saved = get(h.as_ref(), id).await.unwrap().value;
+    assert_eq!(saved["status"], "not-run");
+    let reason = saved["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("TOML parse error at line 3, column "),
+        "{reason}"
+    );
+    assert!(!saved.to_string().contains("private-value"), "{saved}");
+    let events: Vec<_> = p.hub.stored().iter().map(|m| m.decode().unwrap()).collect();
+    let [event] = events.as_slice() else {
+        panic!("{events:?}")
+    };
+    assert_eq!(event.env.kind, "evt.tester.not_run");
+    assert_eq!(event.body["reason"], reason);
+    assert!(!event.body.to_string().contains("private-value"));
+    // A refusal that carries such an error is told the same way.
+    let refused = crate::Recipe::parse(text).unwrap_err();
+    let refusal = refusal(refused.into());
+    assert!(refusal.is::<Refusal>());
+    assert!(!refusal.to_string().contains("private-value"), "{refusal}");
+}
+
 #[tokio::test]
 async fn legacy_release_retry_preserves_the_saved_verdict() {
     let examples = Examples::new();
@@ -730,6 +770,50 @@ async fn closing_an_issue_leaves_runs_that_only_share_its_number_or_origin() {
             .collect();
         assert_eq!(ended.len(), 1);
         assert_eq!(ended[0].body["task"].is_object(), *bound, "{saved}");
+        // hgl-ai#3215: the envelope puts no shared run on the issue either.
+        let about = ended[0].env.about.as_ref().unwrap();
+        assert_eq!(about.issue.is_some(), *bound, "{saved}");
+        assert_eq!(about.repo.as_deref(), Some("demo"));
+    }
+}
+
+/// hgl-ai#3215: the envelopes of an artifact, release or nightly run carry no
+/// issue, whatever its build or request names. (`lane::shared` keeps a custom
+/// request for the same artifact on its own issue.)
+#[tokio::test]
+async fn shared_runs_start_on_no_issue() {
+    let examples = Examples::new();
+    let p = Player::new(&examples.roots()).unwrap();
+    let h = p.connect("tester");
+    let (own, _) = running(&p, h.as_ref(), false).await;
+    for (n, purpose, issue) in [
+        (1, "artifact", None),
+        (2, "release", None),
+        (3, "nightly", None),
+        (4, "gate", Some(12)),
+    ] {
+        let mut run = own.clone();
+        let id = format!("20261218-111111-00000{n}");
+        run["id"] = id.clone().into();
+        run["about"] = json!({"repo":"demo","issue":12,"pr":34});
+        planned_for(&mut run, purpose);
+        publish::started(h.as_ref(), &run).await.unwrap();
+        let sent: Vec<_> = p
+            .hub
+            .stored()
+            .iter()
+            .map(|m| m.decode().unwrap())
+            .filter(|m| m.env.kind == "evt.tester.run" && m.body["run"] == id)
+            .collect();
+        let [started] = sent.as_slice() else {
+            panic!("{sent:?}")
+        };
+        let about = started.env.about.as_ref().unwrap();
+        assert_eq!(about.issue, issue, "{purpose}: {about:?}");
+        assert_eq!(about.repo.as_deref(), Some("demo"));
+        assert_eq!(about.pr, Some(34));
+        assert_eq!(about.head.as_deref(), run["head"].as_str());
+        assert_eq!(started.body["task"].is_object(), issue.is_some());
     }
 }
 
