@@ -273,7 +273,7 @@ impl Dispatch {
                 passes.opened.insert(task.issue);
             }
         }
-        self.settle(hub, &rules, (before, passes), revision, m)
+        self.settle_passes(hub, &rules, (before, passes), revision, m)
             .await
     }
 
@@ -294,14 +294,14 @@ impl Dispatch {
                 });
             }
             let rules = rules_now(hub).await?;
-            self.settle(hub, &rules, (before, passes), Some(revision), m)
+            self.settle_passes(hub, &rules, (before, passes), Some(revision), m)
                 .await?;
         }
         Ok(())
     }
 
     /// Start a pass if enough issues count by now, or save what changed.
-    async fn settle(
+    async fn settle_passes(
         &self,
         hub: &dyn Hub,
         rules: &Rules,
