@@ -188,6 +188,18 @@ async fn play_examples(roots: &[PathBuf]) -> contract::Report {
         .findings
         .retain(|f| !(f.contains(good) && f.contains("there is no escalation")));
     assert_eq!(all - report.findings.len(), 1, "{:?}", report.findings);
+    // Nor does an example prove whose pull request the good requests for the
+    // review of a landed head name. review/routing/landed.rs plays those in full.
+    let good = "req.coordinator.review.v1.examples/ok/";
+    let right = [
+        "are not known: it is proved to be of no task yet",
+        "not read yet",
+    ];
+    let all = report.findings.len();
+    report
+        .findings
+        .retain(|f| !(f.contains(good) && right.iter().any(|why| f.contains(why))));
+    assert_eq!(all - report.findings.len(), 3, "{:?}", report.findings);
     report
 }
 

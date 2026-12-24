@@ -4,7 +4,7 @@
 use crate::{
     Env,
     job::Job,
-    limits::{BUNDLE_LEAST, BUNDLE_MOST, BUNDLE_NEW_ISSUES, BUNDLE_PASSES, Limits, RELAY_ANSWER},
+    limits::{BUNDLE_LEAST, BUNDLE_MOST, Limits, RELAY_ANSWER},
     prepared::{Bridge, exchange},
     redact::single_line,
 };
@@ -19,9 +19,9 @@ use tokio::{
 
 pub const MAX_REPLY: u64 = MAX_REQUEST_BYTES as u64 * 7 + 128 * 1024;
 /// A search of the forge adaptor's copy of the issues.
-const FIND: &str = "req.forge.find";
+pub const FIND: &str = "req.forge.find";
 /// A write on the forge. The bridge takes only a new issue of the task's repository from a
-/// worker.
+/// worker. Triage has [`WRITES`], and no other control seat has one.
 pub const WRITE: &str = "req.forge.write";
 /// What a worker may send. It reads and lists nothing.
 const WORKER: [&str; 2] = [FIND, WRITE];
@@ -34,9 +34,35 @@ const CONTROLLER: [&str; 4] = [
     "req.tester.again",
     "req.coordinator.again",
 ];
+/// The writes that triage may ask for (hgl-ai#4555).
+const WRITES: [&str; 5] = [
+    "create_issue",
+    "post_comment",
+    "add_label",
+    "remove_label",
+    "close_issue",
+];
 
-/// Why an operation does not pass, if it does not.
-fn refusal(control: bool, role: &str, operation: &str, value: &Value) -> Option<String> {
+/// Why a write of the pass over `repo` does not pass, if it does not.
+fn write_refusal(repo: &str, body: &Value) -> Option<String> {
+    let op = body["op"].as_str().unwrap_or("a write without op");
+    if !WRITES.contains(&op) {
+        let may = WRITES.join(", ");
+        return Some(format!("the role triage may not {op}: it may {may}"));
+    }
+    (body["repo"].as_str() != Some(repo))
+        .then(|| format!("the role triage may not {op} there: this pass writes to {repo} alone"))
+}
+
+/// Why an operation does not pass, if it does not. What a write asks for is
+/// [`write_refusal`]'s.
+fn refusal(
+    control: bool,
+    role: &str,
+    repo: &str,
+    operation: &str,
+    value: &Value,
+) -> Option<String> {
     if operation != "send" {
         return (!control).then(|| {
             format!(
@@ -56,6 +82,9 @@ fn refusal(control: bool, role: &str, operation: &str, value: &Value) -> Option<
     if ANY.contains(&kind) || (role == "controller" && CONTROLLER.contains(&kind)) {
         return None;
     }
+    if role == "triage" && kind == WRITE {
+        return write_refusal(repo, &value["body"]);
+    }
     let why = match kind.split('.').next() {
         Some("evt") if role == "controller" => ": its turn sends no event",
         Some("evt") => ": an event goes out with `hgl-ai note send`",
@@ -64,6 +93,24 @@ fn refusal(control: bool, role: &str, operation: &str, value: &Value) -> Option<
         _ => "",
     };
     Some(format!("the role {role} may not send {kind}{why}"))
+}
+
+/// Why a run of a control seat's last turn on a task may not ask this: it reads and looks up
+/// only, whatever the seat's row has (hgl-ai#3424).
+fn closing_refusal(role: &str, operation: &str, value: &Value) -> Option<String> {
+    let kind = value["kind"].as_str().unwrap_or_default();
+    (operation == "send" && !ANY.contains(&kind)).then(|| {
+        format!("the role {role} may not send {kind} in its last turn on a task: it only reads")
+    })
+}
+
+/// The commands that [`closing_refusal`] leaves, for the prompt.
+pub fn lookups() -> String {
+    format!(
+        "Commands that reach the hub from this turn\n{}{}",
+        include_str!("../skills/control.md"),
+        include_str!("../skills/relay.md")
+    )
 }
 
 /// The commands of a run that has the relay, for its prompt, and triage's rule on bundles.
@@ -75,6 +122,9 @@ pub fn commands(role: &str, limits: &Limits) -> String {
     if role == "controller" {
         text += include_str!("../skills/controller.md");
     }
+    if role == "triage" {
+        text += include_str!("../skills/triage-issues.md");
+    }
     text += include_str!("../skills/relay.md");
     if role == "triage" {
         text += &bundles(limits);
@@ -85,12 +135,7 @@ pub fn commands(role: &str, limits: &Limits) -> String {
 /// ROLE-28 of v2's `docs/roles.md`, with the figures in force.
 fn bundles(limits: &Limits) -> String {
     let mut text = include_str!("../skills/triage.md").to_owned();
-    for (place, count) in [
-        ("{passes}", &BUNDLE_PASSES),
-        ("{new}", &BUNDLE_NEW_ISSUES),
-        ("{least}", &BUNDLE_LEAST),
-        ("{most}", &BUNDLE_MOST),
-    ] {
+    for (place, count) in [("{least}", &BUNDLE_LEAST), ("{most}", &BUNDLE_MOST)] {
         text = text.replace(place, &limits.count(count).to_string());
     }
     let figures = limits.counts();
@@ -106,10 +151,24 @@ pub async fn pass(
     operation: &str,
     value: &Value,
 ) -> Result<Option<Vec<u8>>, String> {
-    if let Some(why) = refusal(job.control(), &job.role, operation, value) {
+    if let Some(why) = refusal(job.control(), &job.role, job.repo(), operation, value) {
+        return Err(why);
+    }
+    if job.closes()
+        && let Some(why) = closing_refusal(&job.role, operation, value)
+    {
         return Err(why);
     }
     let bridge = bridge.ok_or("this turn has no bridge to pass it to")?;
+    own(bridge, operation, value).await
+}
+
+/// One operation of the role itself, which no row limits. The answer is as [`pass`] has it.
+pub async fn own(
+    bridge: &Bridge,
+    operation: &str,
+    value: &Value,
+) -> Result<Option<Vec<u8>>, String> {
     let connect = TcpStream::connect(bridge.address);
     ask(&bridge.env, connect, &bridge.token, operation, value).await
 }
@@ -165,7 +224,13 @@ mod tests {
     const LOG: &str = "req.builder.log";
 
     fn refused(control: bool, role: &str, kind: &str) -> Option<String> {
-        refusal(control, role, "send", &json!({"kind":kind,"body":{}}))
+        refusal(
+            control,
+            role,
+            "demo",
+            "send",
+            &json!({"kind":kind,"body":{}}),
+        )
     }
 
     #[test]
@@ -178,11 +243,15 @@ mod tests {
         ];
         for role in ["controller", "architect", "designer", "triage"] {
             for operation in ["read", "list"] {
-                assert_eq!(refusal(true, role, operation, &json!({})), None);
+                assert_eq!(refusal(true, role, "demo", operation, &json!({})), None);
             }
             for kind in [LOG, "req.tester.log", "req.forge.find"] {
                 assert_eq!(refused(true, role, kind), None);
             }
+            let send = json!({"kind":WRITE,"body":{"op":"close_issue","repo":"demo"}});
+            let got = refusal(true, role, "demo", "send", &send);
+            let why = format!("the role {role} may not send req.forge.write");
+            assert_eq!(got, (role != "triage").then_some(why));
             for kind in only_controller {
                 let passes = refused(true, role, kind).is_none();
                 assert_eq!(passes, role == "controller", "{role} {kind}");
@@ -196,7 +265,6 @@ mod tests {
                 ("note.report", "no note to another seat"),
                 ("override.forge", "only the operator"),
                 ("req.builder.run", "may not send req.builder.run"),
-                ("req.forge.write", "may not send req.forge.write"),
                 ("req.bridge.run", "may not send"),
                 ("req.state.override", "may not send"),
                 ("req.builder.log.v1", "may not send"),
@@ -205,12 +273,12 @@ mod tests {
                 let got = refused(true, role, kind).unwrap();
                 assert!(got.contains(why) && got.contains(role), "{kind}: {got}");
             }
-            assert!(refusal(true, role, "send", &json!({"kind":[LOG]})).is_some());
+            assert!(refusal(true, role, "demo", "send", &json!({"kind":[LOG]})).is_some());
         }
         // A worker passes the two of the forge, whatever its role is called.
         for role in ["implementor", "reviewer", "pin-updater", "controller"] {
             for operation in ["read", "list"] {
-                let got = refusal(false, role, operation, &json!({})).unwrap();
+                let got = refusal(false, role, "demo", operation, &json!({})).unwrap();
                 assert!(got.contains(&format!("{role} may not {operation}")));
             }
             for kind in ["req.forge.find", "req.forge.write"] {
@@ -233,7 +301,51 @@ mod tests {
                     "{got}"
                 );
             }
-            assert!(refusal(false, role, "send", &json!({"kind":[LOG]})).is_some());
+            assert!(refusal(false, role, "demo", "send", &json!({"kind":[LOG]})).is_some());
+        }
+    }
+
+    #[test]
+    fn triage_asks_for_its_own_writes_alone() {
+        let asked = |body: Value| {
+            let send = json!({"kind":WRITE,"body":body});
+            refusal(true, "triage", "demo", "send", &send)
+        };
+        for op in WRITES {
+            assert_eq!(asked(json!({"op":op,"repo":"demo"})), None);
+            for other in [json!("example-repo"), json!(["demo"]), Value::Null] {
+                let why = asked(json!({"op":op,"repo":other})).unwrap();
+                assert!(why.contains("writes to demo alone"), "{why}");
+            }
+        }
+        for op in [
+            "rename_label",
+            "set_dependency",
+            "remove_dependency",
+            "merge",
+        ] {
+            let why = asked(json!({"op":op})).unwrap();
+            assert!(why.contains(&format!("may not {op}")), "{why}");
+        }
+        for body in [json!({}), json!({"op":["close_issue"]}), Value::Null] {
+            assert!(asked(body).unwrap().contains("a write without op"));
+        }
+    }
+
+    #[test]
+    fn a_last_turn_on_a_task_only_reads() {
+        let refused = |kind: &str| closing_refusal("controller", "send", &json!({"kind":kind}));
+        for kind in ANY {
+            assert_eq!(refused(kind), None);
+        }
+        for kind in CONTROLLER.into_iter().chain([WRITE, ""]) {
+            assert!(refused(kind).is_some(), "{kind}");
+        }
+        assert_eq!(closing_refusal("controller", "read", &json!({})), None);
+        let text = lookups();
+        assert!(text.contains("hgl-ai status"), "{text}");
+        for command in ["rules set", "hold set", "build again", "coordinator again"] {
+            assert!(!text.contains(command), "{command}: {text}");
         }
     }
 
@@ -250,6 +362,7 @@ mod tests {
             ] {
                 assert!(text.contains(command), "{role}: {text}");
             }
+            assert!(!text.contains("hgl-ai issues list"), "{role}: {text}");
             for command in ["rules set", "build again", "test again"] {
                 assert_eq!(text.contains(command), more, "{role}: {command}");
             }
@@ -264,7 +377,7 @@ mod tests {
             ("HGL_AI_HOST_FILE".into(), file.clone().into()),
             ("XDG_STATE_HOME".into(), state.path().into()),
         ]);
-        let told = |table: &str, figures: [&str; 4]| {
+        let told = |table: &str, figures: [&str; 2]| {
             std::fs::write(&file, format!("[roles]\n{table}\n")).unwrap();
             let text = commands("triage", &Limits::read(&env));
             assert!(text.contains("hgl-ai status") && !text.contains("rules set"));
@@ -277,16 +390,12 @@ mod tests {
         told(
             "",
             [
-                "Passes a day for each repository: 1,",
-                "has 10 new open issues",
                 "Start with 4 to 8 issues",
                 "bundle_least is 4, bundle_most is 8.",
             ],
         );
-        let set = "bundle_passes = 2\nbundle_new_issues = 25\nbundle_least = 3\nbundle_most = 6";
+        let set = "bundle_least = 3\nbundle_most = 6";
         let figures = [
-            "Passes a day for each repository: 2,",
-            "has 25 new open issues",
             "Start with 3 to 6 issues",
             "bundle_least is 3, bundle_most is 6",
         ];
@@ -295,9 +404,14 @@ mod tests {
         for part in [
             "neither bundled nor given out alone: it waits",
             "A work place for the compiler takes one bundle",
+            "the bundles that landed since the last pass",
+            "loses the label `ready`",
+            "with no closing word",
         ] {
             assert!(text.contains(part), "{part}: {text}");
         }
+        // The lander refuses a landing that closes a member (hgl-ai#4555).
+        assert!(!text.contains("Closes #"), "{text}");
         let kept = told("bundle_most = 0", figures);
         assert!(kept.contains("the last good value; the host file is refused: bundle_most"));
     }

@@ -54,8 +54,26 @@ included: on Linux the filter below refuses `socket` and `socketpair` for every
 family, so `--sockets` is refused, and on macOS Seatbelt denies `network*`. The
 memory and time limits are those of any run.
 
-Linux requires Landlock ABI 3 for filesystem grants. It grants read access
+A `source` run changes a file's mode and times only below those same directories
+(hgl-ai#3573). Landlock does not restrict such changes, so on Linux the filter hands
+`chmod`, `fchmod`, `fchmodat`, `fchmodat2` and `utimensat` to cap, outside the sandbox.
+Cap pins the file, checks that it is below one of the directories and makes the change
+itself. A path whose last part is a link is refused unless the call changes the link
+itself. So is a path through a process's entries in `/proc` other than the caller's own
+`self/fd` and `self/cwd`, as for `--sockets`. Everything else that changes metadata is refused, inside the directories too:
+owners, extended attributes, the older `utime` calls, all such 32-bit calls, and every
+`ioctl` but a few that ask about terminals and pipes. The other profiles on Linux
+do not restrict metadata.
+
+Linux requires Landlock ABI 6 (Linux 6.12) for filesystem grants and the signal scope.
+On an older kernel a sandboxed command does not start. Cap grants read access
 to the resolver file even when the system keeps it outside `/etc`.
+
+On Linux a sandboxed run, in every profile, can signal only its own processes and those
+of a sandbox inside it (hgl-ai#3067). A signal to any other process of the account, cap
+and the shell of its scope included, fails with `EPERM`, so a `pkill` by pattern in one
+turn leaves the other turns alone. Cap itself still signals the whole tree. The macOS
+profiles allow a signal to the same sandbox only. A run with no sandbox has no such limit.
 
 On Linux a sandboxed run, in every profile, has no named Unix socket until
 hgl-ai#3096, neither the login's nor one of its own. Otherwise it could ask the
@@ -100,7 +118,7 @@ are made the same way, unchecked. In such a run:
   name. For an unnamed one the kernel would pick an abstract name.
 - `getsockname` of a bound socket gives the last part of its path, and the peer of a
   connection sees cap's process number.
-- A cap inside it can start no run that asks.
+- A cap inside it can start no run that asks, and no `source` run.
 - A call that waits, such as a `connect` to a full listener, holds a thread of cap and up
   to the socket's send buffer, outside the run's memory limit. `socket_calls` (128) in
   `[cap]` of the host file is how many cap holds at once. One more fails with `EAGAIN`,
@@ -141,6 +159,8 @@ the command that long after its start or its last complete count. `census_retrie
 incomplete counts in a row are repeated after 50 ms, the next ones after the ordinary
 500 ms. The file is read again at each such count, a bad value keeps the last good ones,
 and the error of a stopped command names the values in force.
+Once the command itself has exited, its result is lost only when at least eight counts
+in a row were incomplete and 15 s have passed since the exit or the last complete count.
 
 Run `sh ci/v3-gate.sh cap` from the repository root. The integration tier
 checks actual stderr against the schema, releases a blocked child after its

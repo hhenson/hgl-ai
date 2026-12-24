@@ -17,6 +17,7 @@ mod ask;
 mod busy;
 mod close;
 mod conflict;
+mod distil;
 mod ended;
 mod escalate;
 mod main_moved;
@@ -26,6 +27,8 @@ mod platform;
 mod prepared;
 mod relay;
 mod review;
+mod stalled;
+mod triage;
 
 #[path = "support/inputs.rs"]
 mod inputs;
@@ -140,6 +143,9 @@ tree)
     elif [ "$2" = free ]; then
         free/program "$@" >released || { cat released; exit 1; }
         sed 's/=gate"/"/' released
+    elif [ -f make-answer ]; then
+        # A refusal that tree's examples do not have.
+        cat make-answer; exit 1
     elif [ -f task-main ]; then
         tree/program "$@" >made || { cat made; exit 1; }
         if [ -f detached ]; then
@@ -342,6 +348,15 @@ impl Fixture {
         j["handoff"] = json!({"revision":1,"record":handoff});
         j["handoff"]["record"]["role"]["asked"] = json!([OTHER_ASK, "evt-ready"]);
         j
+    }
+}
+
+/// The turn failed for `reason`, and its text gives the operator each of `ways`.
+fn names(result: &Value, reason: &str, ways: &[&str]) {
+    let why = result["failure"]["why"].as_str().or(result["why"].as_str());
+    let why = why.unwrap_or_else(|| panic!("no reason: {result}"));
+    for part in std::iter::once(&reason).chain(ways) {
+        assert!(why.contains(*part), "{part}: {why}");
     }
 }
 

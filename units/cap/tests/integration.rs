@@ -505,16 +505,42 @@ fn every_writable_grant_of_a_fetch_is_writable() {
     }
 }
 
+/// What a change of a file's metadata would alter. Any change sets the last two.
+fn state(path: &std::path::Path) -> [i64; 6] {
+    use std::os::unix::fs::MetadataExt;
+    let m = path.symlink_metadata().unwrap();
+    let (mode, owner) = (m.mode().into(), m.uid().into());
+    [
+        mode,
+        owner,
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+    ]
+}
+
 /// The listing and the extraction of a recipe source, as the builder runs them.
 #[test]
 fn a_source_run_extracts_into_its_run_directory_and_writes_nowhere_else() {
+    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     for name in ["made/tree", "run/tree", "other"] {
         std::fs::create_dir_all(root.join(name)).unwrap();
     }
-    std::fs::write(root.join("made/tree/file"), "fixture").unwrap();
+    let file = root.join("made/tree/file");
+    std::fs::write(&file, "fixture").unwrap();
+    // The archive's mode and time, which the extraction sets.
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let times = std::fs::FileTimes::new().set_modified(old);
+    std::fs::File::open(&file)
+        .unwrap()
+        .set_times(times)
+        .unwrap();
     std::fs::write(root.join("other/private"), "private").unwrap();
+    let before = ["other", "other/private"].map(|name| state(&root.join(name)));
     let made = Command::new("tar")
         .args(["-czf", "run/archive", "-C", "made/tree", "file"])
         // On macOS, no second entry for the file's attributes.
@@ -540,6 +566,9 @@ fn a_source_run_extracts_into_its_run_directory_and_writes_nowhere_else() {
             std::fs::read(root.join("run/tree/file")).unwrap(),
             b"fixture"
         );
+        let made = root.join("run/tree/file").metadata().unwrap();
+        assert_eq!(made.permissions().mode() & 0o7777, 0o500);
+        assert_eq!(made.modified().unwrap(), old);
     }
     run(&[
         "sh",
@@ -547,14 +576,273 @@ fn a_source_run_extracts_into_its_run_directory_and_writes_nowhere_else() {
         r#"if tar -xf run/archive -C other 2>/dev/null; then exit 11; fi
         if (echo no > other/new) 2>/dev/null; then exit 12; fi
         if (echo no > new) 2>/dev/null; then exit 13; fi
-        if cat other/private 2>/dev/null; then exit 14; fi"#,
+        if cat other/private 2>/dev/null; then exit 14; fi
+        for name in other other/private; do
+            if chmod 700 "$name" 2>/dev/null; then exit 15; fi
+            if touch -t 200001010000 "$name" 2>/dev/null; then exit 16; fi
+        done
+        chmod 700 run/tree/file
+        touch -t 200001010000 run/tree/file"#,
     ]);
+    let after = ["other", "other/private"].map(|name| state(&root.join(name)));
+    assert_eq!(after, before);
     assert!(!root.join("new").exists());
     let left: Vec<_> = std::fs::read_dir(root.join("other"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
     assert_eq!(left, ["private"]);
+}
+
+/// Runs only as the command of the test below, with `run` writable, and `other/file`
+/// outside it both by name and as standard input.
+#[test]
+#[cfg(target_os = "linux")]
+fn metadata_helper() {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let Some(root) = std::env::var_os("CAP_METADATA").map(PathBuf::from) else {
+        return;
+    };
+    // FS_IOC_SETFLAGS, and the number of fchmodat2, which libc may not wrap.
+    const SET_FLAGS: usize = 0x4008_6602;
+    const FCHMODAT2: libc::c_long = 452;
+    let call = |nr: libc::c_long, args: [usize; 5]| {
+        let [a, b, c, d, e] = args;
+        // SAFETY: each pointer among the arguments is null or to a value that is live.
+        errno(unsafe { libc::syscall(nr, a, b, c, d, e) })
+    };
+    let here = libc::AT_FDCWD as usize;
+    let (itself, empty) = (
+        libc::AT_SYMLINK_NOFOLLOW as usize,
+        libc::AT_EMPTY_PATH as usize,
+    );
+    let times = [0i64; 4];
+    let times = times.as_ptr() as usize;
+
+    let dir = std::fs::File::open(root.join("run")).unwrap();
+    let dir = dir.as_raw_fd() as usize;
+    let absolute = root.join("other/file");
+    // `run/leads` is a link to the file outside.
+    for (at, name) in [
+        (here, absolute.to_str().unwrap()),
+        (here, "other/file"),
+        (here, "other"),
+        (here, "run/leads"),
+        (here, "run/../other/file"),
+        (here, "/proc/self/cwd/other/file"),
+        (here, "/proc/self/fd/0"),
+        (dir, "../other/file"),
+        (dir, "leads"),
+        (dir, ".."),
+    ] {
+        let path = CString::new(name).unwrap();
+        let path = path.as_ptr() as usize;
+        for (nr, args) in [
+            (libc::SYS_fchmodat, [at, path, 0o700, 0, 0]),
+            (FCHMODAT2, [at, path, 0o700, 0, 0]),
+            (libc::SYS_utimensat, [at, path, times, 0, 0]),
+            (libc::SYS_utimensat, [at, path, 0, 0, 0]),
+        ] {
+            assert_eq!(call(nr, args), libc::EPERM, "{name} {nr}");
+        }
+        #[cfg(target_arch = "x86_64")]
+        if at == here {
+            assert_eq!(
+                call(libc::SYS_chmod, [path, 0o700, 0, 0, 0]),
+                libc::EPERM,
+                "{name}"
+            );
+        }
+    }
+
+    // Open files: standard input, and one opened by its place only.
+    let pinned = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(&absolute)
+        .unwrap();
+    let none = c"".as_ptr() as usize;
+    for fd in [0, pinned.as_raw_fd() as usize] {
+        for (nr, args) in [
+            (libc::SYS_fchmod, [fd, 0o700, 0, 0, 0]),
+            (FCHMODAT2, [fd, none, 0o700, empty, 0]),
+            (libc::SYS_utimensat, [fd, 0, times, 0, 0]),
+            (libc::SYS_utimensat, [fd, none, times, empty, 0]),
+        ] {
+            assert_eq!(call(nr, args), libc::EPERM, "{fd} {nr}");
+        }
+    }
+
+    // Refused for every file, the run's own too.
+    let file = root.join("run/file");
+    let path = CString::new(file.to_str().unwrap()).unwrap();
+    let path = path.as_ptr() as usize;
+    let name = c"user.cap".as_ptr() as usize;
+    let keep = usize::MAX;
+    for (nr, args) in [
+        (libc::SYS_fchownat, [here, path, keep, keep, 0]),
+        (libc::SYS_fchown, [0, keep, keep, 0, 0]),
+        (libc::SYS_setxattr, [path, name, name, 1, 0]),
+        (libc::SYS_fsetxattr, [0, name, name, 1, 0]),
+        (libc::SYS_removexattr, [path, name, 0, 0, 0]),
+    ] {
+        assert_eq!(call(nr, args), libc::EPERM, "{nr}");
+    }
+    let flags = 0i64;
+    let flags = &raw const flags as usize;
+    assert_eq!(
+        call(libc::SYS_ioctl, [0, SET_FLAGS, flags, 0, 0]),
+        libc::ENOTTY
+    );
+    // A listener of its own. The kernel would refuse the null filter with EFAULT.
+    let listener = [
+        libc::SECCOMP_SET_MODE_FILTER as usize,
+        libc::SECCOMP_FILTER_FLAG_NEW_LISTENER as usize,
+        0,
+        0,
+        0,
+    ];
+    assert_eq!(call(libc::SYS_seccomp, listener), libc::EACCES);
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert_eq!(call(libc::SYS_utimes, [path, 0, 0, 0, 0]), libc::EPERM);
+        // fchmod, fchown and utimensat.
+        for (nr, args) in [(94, [0, 0o700, 0]), (95, [0, -1, -1]), (320, [0, 0, 0])] {
+            assert_eq!(call32(nr, args), -libc::EPERM, "{nr}");
+        }
+        assert_eq!(call32(54, [0, 0x4004_6602, 0]), -libc::ENOTTY);
+    }
+
+    // What stays, by each way to name a file of the run.
+    let mode = |path: &std::path::Path| path.metadata().unwrap().mode() & 0o7777;
+    let set = |path: &std::path::Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set(&file, 0o640);
+    assert_eq!(mode(&file), 0o640);
+    let open = std::fs::File::open(&file).unwrap();
+    open.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .unwrap();
+    assert_eq!(mode(&file), 0o600);
+    let fd = open.as_raw_fd() as usize;
+    assert_eq!(call(libc::SYS_utimensat, [fd, 0, times, 0, 0]), 0);
+    assert_eq!(file.metadata().unwrap().mtime(), 0);
+    let by_fd = CString::new(format!("/proc/self/fd/{fd}")).unwrap();
+    let by_fd = [here, by_fd.as_ptr() as usize, 0o640, 0, 0];
+    assert_eq!(call(libc::SYS_fchmodat, by_fd), 0);
+    let short = c"file".as_ptr() as usize;
+    assert_eq!(call(FCHMODAT2, [dir, short, 0o400, itself, 0]), 0);
+    assert_eq!(mode(&file), 0o400);
+    // A link itself has times and no mode.
+    let link = c"leads".as_ptr() as usize;
+    assert_eq!(call(libc::SYS_utimensat, [dir, link, times, itself, 0]), 0);
+    let leads = root.join("run/leads").symlink_metadata().unwrap();
+    assert_eq!((leads.mtime(), leads.mtime_nsec()), (0, 0));
+    let link = [dir, link, 0o700, itself, 0];
+    assert_eq!(call(FCHMODAT2, link), libc::EOPNOTSUPP);
+    // A directory that its mode closes can be opened again.
+    let sub = root.join("run/sub");
+    std::fs::create_dir(&sub).unwrap();
+    set(&sub, 0);
+    set(&sub, 0o700);
+    let dot = c".".as_ptr() as usize;
+    assert_eq!(call(libc::SYS_utimensat, [dir, dot, times, 0, 0]), 0);
+
+    // Only a directory can have a last slash.
+    let change = |path: &str, mode| {
+        let path = CString::new(path).unwrap();
+        call(FCHMODAT2, [here, path.as_ptr() as usize, mode, 0, 0])
+    };
+    assert_eq!(change("run/sub/", 0o710), 0);
+    assert_eq!(change("run/sub/.", 0o700), 0);
+    let before = state(&file);
+    for name in ["run/file", &format!("/proc/self/fd/{fd}")] {
+        for end in ["/", "/."] {
+            let path = CString::new(format!("{name}{end}")).unwrap();
+            let path = path.as_ptr() as usize;
+            for (nr, args) in [
+                (libc::SYS_fchmodat, [here, path, 0o700, 0, 0]),
+                (FCHMODAT2, [here, path, 0o700, itself, 0]),
+                (libc::SYS_utimensat, [here, path, 0, 0, 0]),
+                (libc::SYS_utimensat, [here, path, 0, itself, 0]),
+            ] {
+                assert_eq!(call(nr, args), libc::ENOTDIR, "{name}{end} {nr}");
+            }
+        }
+    }
+    assert_eq!(state(&file), before);
+
+    // The longest path, and one byte more. Neither starts at the start of a page.
+    let mut pages = vec![0u8; 3 * 4096];
+    let start = 4096 - pages.as_ptr() as usize % 4096 + 100;
+    for (first, dots, want) in [("run//", 2043, 0), ("run/", 2044, libc::ENAMETOOLONG)] {
+        let path = format!("{first}{}file", "./".repeat(dots));
+        assert_eq!(path.len(), if want == 0 { 4095 } else { 4096 });
+        pages[start..start + path.len()].copy_from_slice(path.as_bytes());
+        let path = pages[start..].as_ptr() as usize;
+        assert_eq!(call(FCHMODAT2, [here, path, 0o440, 0, 0]), want);
+    }
+
+    // Its own working directory, which is not cap's. The same name exists below both.
+    let near = sub.join("run/file");
+    std::fs::create_dir(sub.join("run")).unwrap();
+    std::fs::write(&near, "near").unwrap();
+    std::os::unix::fs::symlink("/proc/self/cwd", sub.join("here")).unwrap();
+    std::env::set_current_dir(&sub).unwrap();
+    let before = state(&file);
+    for (path, bits) in [
+        ("run/file", 0o711),
+        ("/proc/self/cwd/run/file", 0o722),
+        ("/proc/thread-self/cwd/run/file", 0o733),
+    ] {
+        assert_eq!(change(path, bits), 0, "{path}");
+        assert_eq!(mode(&near), bits as u32, "{path}");
+    }
+    // Through a link cap would find its own, so this is refused.
+    assert_eq!(change("here/run/file", 0o744), libc::ELOOP);
+    assert_eq!(mode(&near), 0o733);
+    assert_eq!(state(&file), before);
+}
+
+/// Neither by name, through a link nor by an open file. What the run owns it can change.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_source_run_changes_metadata_in_its_own_directory_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    for dir in ["run", "other"] {
+        std::fs::create_dir(root.join(dir)).unwrap();
+        std::fs::write(root.join(dir).join("file"), dir).unwrap();
+    }
+    std::os::unix::fs::symlink("../other/file", root.join("run/leads")).unwrap();
+    let outside = ["", "other", "other/file"].map(|name| root.join(name));
+    let before = outside.each_ref().map(|path| state(path));
+    let exe = std::env::current_exe().unwrap();
+    let args = [
+        "1G",
+        "--profile",
+        "source",
+        "--writable",
+        "run",
+        "--",
+        exe.to_str().unwrap(),
+        "--exact",
+        "metadata_helper",
+        // The process's first thread, which any kernel lets cap serve.
+        "--test-threads=1",
+    ];
+    let out = cap(&args)
+        .current_dir(&root)
+        .env("CAP_METADATA", &root)
+        .stdin(std::fs::File::open(root.join("other/file")).unwrap())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("1 passed"), "{out:?}");
+    check(&args, &out);
+    assert_eq!(outside.each_ref().map(|path| state(path)), before);
 }
 
 /// Runs only as the command of the test below, which gives the address it listens on.
@@ -1624,6 +1912,95 @@ fn every_profile_refuses_each_way_to_a_named_socket() {
     }
 }
 
+/// The script of a process that says its number and lives until it reads a line. The mark
+/// is the argument after it.
+#[cfg(target_os = "linux")]
+const WAITS: &str = "echo $$; read line; echo lived";
+
+/// Runs only as the command of the test below: signals the two processes that have the
+/// mark, as `pkill -f` would. One is its own, the other is outside its sandbox. It scans
+/// for no others: were the sandbox broken, a pattern could end a process of another run.
+#[test]
+#[cfg(target_os = "linux")]
+fn pattern_kill_helper() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let Ok(mark) = std::env::var("CAP_KILL_MARK") else {
+        return;
+    };
+    let other: i32 = std::env::var("CAP_KILL_OTHER").unwrap().parse().unwrap();
+    let mut own = Command::new("sh")
+        .args(["-c", WAITS, &mark])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    BufReader::new(own.stdout.as_mut().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    let own_pid = own.id() as i32;
+    assert_eq!(ready.trim(), own_pid.to_string());
+    let signal = |pid: i32| {
+        // The whole argument, so that a pid taken by another process is left alone.
+        let line = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+        let last = line.split(|b| *b == 0).rfind(|arg| !arg.is_empty());
+        assert_eq!(last, Some(mark.as_bytes()), "{pid}");
+        // SAFETY: kill has no memory-safety preconditions.
+        errno(unsafe { libc::kill(pid, libc::SIGTERM) }.into())
+    };
+    assert_eq!(signal(other), libc::EPERM);
+    assert_eq!(signal(own_pid), 0);
+    assert_eq!(own.wait().unwrap().signal(), Some(libc::SIGTERM));
+}
+
+/// Two runs each have a process with the same command line. One run signals both: it ends
+/// its own and leaves the other run's alone (hgl-ai#3067).
+#[test]
+#[cfg(target_os = "linux")]
+fn a_pattern_kill_in_one_run_leaves_the_other_runs_process_alone() {
+    let mark = format!("cap-kill-mark-{}", std::process::id());
+    let args = ["1G", "--profile", "build", "--", "sh", "-c", WAITS, &mark];
+    let mut other = cap(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = BufReader::new(other.stdout.take().unwrap());
+    let mut pid = String::new();
+    said.read_line(&mut pid).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    for profile in [
+        "seat", "reviewer", "debugger", "build", "test", "fetch", "source",
+    ] {
+        let args = [
+            "1G",
+            "--profile",
+            profile,
+            "--",
+            exe.to_str().unwrap(),
+            "--exact",
+            "pattern_kill_helper",
+        ];
+        // Under the share of the other run, which holds it until this loop ends: on a host
+        // with room for one, a share of its own would be waited for without end.
+        let out = cap(&args)
+            .env(hgl_ai_cap::POOLED_ENV, "1")
+            .env("CAP_KILL_MARK", &mark)
+            .env("CAP_KILL_OTHER", pid.trim())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("1 passed"), "{profile}: {out:?}");
+    }
+    other.stdin.take().unwrap().write_all(b"go\n").unwrap();
+    let mut rest = String::new();
+    said.read_line(&mut rest).unwrap();
+    let out = other.wait_with_output().unwrap();
+    assert_eq!(rest, "lived\n", "{out:?}");
+    assert_eq!(check(&args, &out)["exit"], 0, "{out:?}");
+}
+
 /// Runs only as the command of the test below, with a socket `s` in each of the
 /// directories `in` and `out`, the first of which is the one it asked for.
 #[test]
@@ -2364,10 +2741,11 @@ fn a_cap_inside_a_sandboxed_run_falls_back() {
     assert_eq!(inner["method"], "rlimit", "{log}");
 }
 
-/// Where the filter cannot be installed there is no command, under either method.
+/// Where the filter cannot be installed, or the kernel is too old for the signal scope,
+/// there is no command, under either method.
 #[test]
 #[cfg(target_os = "linux")]
-fn a_host_without_the_filter_starts_no_sandboxed_command() {
+fn a_host_without_the_filter_or_the_signal_scope_starts_no_sandboxed_command() {
     use std::os::unix::process::CommandExt;
     let dir = tempfile::tempdir().unwrap();
     let op = |code: u32, k: u32, jf: u8| libc::sock_filter {
@@ -2376,22 +2754,33 @@ fn a_host_without_the_filter_starts_no_sandboxed_command() {
         jf,
         k,
     };
-    // An outer filter that answers seccomp(2) as a kernel without it does.
-    let outer = [
-        op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
-        op(
-            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
-            libc::SYS_seccomp as u32,
-            1,
-        ),
-        op(
-            libc::BPF_RET | libc::BPF_K,
-            libc::SECCOMP_RET_ERRNO | libc::EINVAL as u32,
-            0,
-        ),
-        op(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW, 0),
-    ];
-    for scope in [true, false] {
+    // An outer filter that answers one call as a kernel without the feature does.
+    let without = |call: libc::c_long, error: i32| {
+        [
+            op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
+            op(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, call as u32, 1),
+            op(
+                libc::BPF_RET | libc::BPF_K,
+                libc::SECCOMP_RET_ERRNO | error as u32,
+                0,
+            ),
+            op(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW, 0),
+        ]
+    };
+    let filter = (
+        without(libc::SYS_seccomp, libc::EINVAL),
+        "hgl-ai cap: cannot apply the sandbox: ",
+    );
+    let signals = (
+        without(libc::SYS_landlock_create_ruleset, libc::E2BIG),
+        "hgl-ai cap: the sandbox needs Linux 6.12 or later",
+    );
+    for ((outer, want), scope) in [
+        (filter, true),
+        (filter, false),
+        (signals, true),
+        (signals, false),
+    ] {
         let args = ["512M", "--profile", "build", "--", "echo", "ran"];
         let mut cmd = cap(&args);
         if !scope {
@@ -2417,10 +2806,7 @@ fn a_host_without_the_filter_starts_no_sandboxed_command() {
         assert!(out.stdout.is_empty(), "{record}");
         assert_eq!(record["exit"], 1, "{record}");
         let error = record["error"].as_str().unwrap();
-        assert!(
-            error.starts_with("hgl-ai cap: cannot apply the sandbox: "),
-            "{error}"
-        );
+        assert!(error.starts_with(want), "{error}");
     }
 }
 

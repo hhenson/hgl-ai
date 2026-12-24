@@ -434,6 +434,24 @@ impl From<HostError> for Prep {
 pub struct Spent {
     pub files: usize,
     pub bytes: u64,
+    /// Each file has the whole limit of bytes for itself.
+    pub each: bool,
+}
+
+impl Spent {
+    /// For files that no step declared: the bytes of one count for no other.
+    pub fn each() -> Self {
+        Self {
+            each: true,
+            ..Self::default()
+        }
+    }
+    fn add(&mut self, bytes: u64) {
+        self.files += 1;
+        if !self.each {
+            self.bytes += bytes;
+        }
+    }
 }
 
 /// Keep the source versions across attempts, while saving each attempt's
@@ -657,7 +675,8 @@ pub trait Executor: Send + Sync {
     fn hgraph_inventory(&self) -> Option<std::collections::BTreeMap<String, String>> {
         self.hgraph_sdks().map(|sdk| sdk.commits)
     }
-    /// Return the selected (tag, commit) for revalidation before each use.
+    /// Return the selected (tag, commit) for revalidation before each use. `waiting` gets
+    /// what an installation waits for at the step pool, and `None` when that ends.
     fn provision_hgraph_sdk(
         &self,
         _ws: &Workspace,
@@ -665,6 +684,7 @@ pub trait Executor: Send + Sync {
         _opts: &crate::driver::Options,
         _compiler: Option<&str>,
         _cancel: &Cancel,
+        _waiting: &mut dyn FnMut(Option<crate::build::AdmissionWait>),
     ) -> Result<Option<(String, String)>, String> {
         Ok(None)
     }

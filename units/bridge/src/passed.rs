@@ -103,12 +103,14 @@ pub(super) async fn arrived(
         // The document alone says whose the note is: a later move, a drop or a
         // turn leaves this one nothing to do.
         let doc = bus.hub.doc_get(&dispatch::note_key(&first)).await?;
-        let waits = doc.is_some_and(|doc| {
-            readable(bus, &first, &doc.value)
-                && doc.value.get("end").is_none()
-                && ways::ours(name, &doc.value["seat"])
+        let ours = doc.filter(|doc| {
+            readable(bus, &first, &doc.value) && ways::ours(name, &doc.value["seat"])
         });
-        if !waits {
+        let end = ours.as_ref().map(|doc| &doc.value["end"]);
+        if end.is_none_or(|end| !end.is_null()) {
+            if end.is_some_and(|end| end["kind"] == "drop" && end.get("cleared").is_some()) {
+                state_drop(bus, name, &first, msg).await?;
+            }
             d.ack().await?;
             return Ok(None);
         }
@@ -125,6 +127,23 @@ pub(super) async fn arrived(
     let (subject, delivered) = (d.subject.clone(), d.delivered);
     let d = Delivery::new(subject, Ok(note), delivered, d.into_acker());
     Ok(Some((d, Some(place))))
+}
+
+/// State the drop of the moved note `first` at the clearing of `name`, or of its
+/// topic for the note's task: a bridge can have stopped between the two. `word` is
+/// the `moved` note, which has the task too: the hub may hold `first` no longer.
+async fn state_drop(bus: &Bus, name: &str, first: &str, word: &Message) -> Result<()> {
+    let msg = bus.hub.fetch(first).await?;
+    let topic = if seat::is_bound(name) {
+        None
+    } else {
+        topics::name(name, msg.as_ref().unwrap_or(word))?
+    };
+    let name = topic.as_deref().unwrap_or(name);
+    match &msg {
+        Some(msg) => completion::dropped(bus, name, msg).await,
+        None => completion::dropped_gone(bus, name, first, word).await,
+    }
 }
 
 impl Known {
@@ -287,13 +306,18 @@ pub(super) fn held_back(
     }
 }
 
-/// For health: the notes that are kept back here, as last looked at.
+/// For health: the notes that are kept back here, as last looked at, and the seats
+/// that their documents hold.
 #[derive(Clone, Default)]
-pub(super) struct Waiting(Arc<Mutex<Vec<String>>>);
+pub(super) struct Waiting(Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<seat::Unread>>>);
 
 impl Waiting {
     pub fn set(&self, rows: Vec<String>) {
         *self.0.lock().unwrap() = rows;
+    }
+
+    pub fn check_seats(&self, host: &str) -> Check {
+        seat::health(&self.1.lock().unwrap(), host)
     }
 
     pub fn check(&self) -> Check {
@@ -334,5 +358,18 @@ impl Bridge {
             rows.extend(bound.list_waiting(state, now));
         }
         self.waiting.set(rows);
+    }
+
+    /// Tell health which seats their documents hold.
+    pub(super) fn list_unread(&self) {
+        let mut rows: BTreeMap<&String, &seat::Unread> = self.state.unread.iter().collect();
+        for (name, seat) in &self.seats {
+            rows.extend(seat.held.as_ref().map(|u| (name, u)));
+            rows.extend(seat.unread.iter());
+        }
+        for (name, bound) in &self.bound {
+            rows.extend(bound.unread.as_ref().map(|u| (name, u)));
+        }
+        *self.waiting.1.lock().unwrap() = rows.into_values().cloned().collect();
     }
 }

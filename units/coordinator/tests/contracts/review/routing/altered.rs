@@ -209,6 +209,9 @@ impl hgl_ai_kit::Hub for Altered {
         self.reads.lock().unwrap().0 -= 1;
         read
     }
+    async fn events_tail(&self) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Place> {
+        self.hub.events_tail().await
+    }
     async fn settled(
         &self,
         identity: &str,
