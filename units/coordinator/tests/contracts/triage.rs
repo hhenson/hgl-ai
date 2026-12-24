@@ -88,12 +88,16 @@ impl Rig {
 
     /// Say that the rules are now as they stand.
     async fn rules_changed(&self) {
+        self.play(&mut self.rules_event().await).await;
+    }
+
+    async fn rules_event(&self) -> Message {
         let doc = self.ctx.hub.doc_get("doc.rules.rules").await.unwrap();
         let revision = doc.unwrap().revision.0;
         let id = format!("rules-rev-{revision}");
         let mut m = given("rules/evt.rules.changed.v1.examples/ok/set", &id);
         m.body["revision"] = json!(revision);
-        self.play(&mut m).await;
+        m
     }
 
     async fn close(&self, number: u64) {
@@ -322,6 +326,39 @@ async fn other_rules_do_not_move_when_the_count_began() {
         assert_eq!(notes[0].body, json!({"cause":"new-issues","opened":3}));
         let now = r.ctx.hub.doc_get(COUNTING).await.unwrap().unwrap();
         assert_eq!(now, began);
+        r.published();
+    }
+}
+
+#[tokio::test]
+async fn a_backlog_begins_each_count_at_the_rules_that_first_named_it() {
+    // What is read before those rules is of another repository, or an old one of
+    // this.
+    for early in ["other", "demo"] {
+        let mut r = Rig::with(json!({"repos":["other"],"new_issues":3})).await;
+        let minute = chrono::Duration::minutes(1);
+        let mut backlog = vec![r.issue(early, 9, "issue-opened")];
+        r.p.clock.advance(minute);
+        r.rules(|rules| rules["triage"]["repos"] = json!(["demo", "other"]))
+            .await;
+        let named = utc_stamp(r.ctx.hub.clock().now());
+        backlog.push(r.rules_event().await);
+        r.p.clock.advance(minute);
+        backlog.extend((1..=3).map(|n| r.issue("demo", n, "issue-opened")));
+        r.p.clock.advance(minute);
+        r.rules(|rules| rules["tasks_in_hand"] = json!(2)).await;
+        backlog.push(r.rules_event().await);
+        // The coordinator reads all of it under the last rules.
+        for m in &mut backlog {
+            r.play(m).await;
+        }
+        let notes = r.notes();
+        assert_eq!(notes.len(), 1, "{early}");
+        let about = notes[0].env.about.as_ref().unwrap();
+        assert_eq!(about.repo.as_deref(), Some("demo"));
+        assert_eq!(notes[0].body, json!({"cause":"new-issues","opened":3}));
+        let began = r.ctx.hub.doc_get(COUNTING).await.unwrap().unwrap();
+        assert_eq!(began.value["demo"], json!(named));
         r.published();
     }
 }

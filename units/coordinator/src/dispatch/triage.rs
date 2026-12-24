@@ -75,11 +75,12 @@ async fn rules_now(hub: &dyn Hub) -> Result<(Rules, Option<String>)> {
     })
 }
 
-/// Since when each repository is counted. One that has no time yet gets that of
-/// the rules that name it. No later rules move it.
+/// Since when each repository is counted. These get the time of the rules that
+/// name them, unless they have an earlier one. So no later rules move it, and
+/// earlier ones that are read late put it right.
 async fn counting(
     hub: &dyn Hub,
-    repos: &BTreeSet<String>,
+    repos: impl IntoIterator<Item = String>,
     written: &str,
 ) -> Result<BTreeMap<String, String>> {
     let doc = hub.doc_get(COUNTING).await?;
@@ -88,12 +89,15 @@ async fn counting(
         Some(doc) => serde_json::from_value(doc.value)?,
         None => BTreeMap::new(),
     };
-    let known = since.len();
+    let mut changed = false;
     for repo in repos {
-        let new = || written.to_owned();
-        since.entry(repo.clone()).or_insert_with(new);
+        // Stamps of one form, so their order is that of time.
+        if since.get(&repo).is_none_or(|at| written < at.as_str()) {
+            since.insert(repo, written.to_owned());
+            changed = true;
+        }
     }
-    if since.len() > known {
+    if changed {
         write(hub, COUNTING, json!(since), revision).await?;
     }
     Ok(since)
@@ -244,7 +248,8 @@ impl Dispatch {
         }
     }
 
-    /// Begin to count for each repository that these rules are the first to name.
+    /// Begin to count for each repository that these rules are the first to name,
+    /// also where an issue that was read before them set a later time.
     /// The event can be read late, so they are read as they were then. If they are
     /// no longer kept, the repository's next issue begins it.
     async fn named(&self, hub: &dyn Hub, m: &Message) -> Result<()> {
@@ -253,7 +258,7 @@ impl Dispatch {
             return Ok(());
         };
         if let Ok(triage) = serde_json::from_value::<Triage>(doc.value["triage"].clone()) {
-            counting(hub, &triage.repos, &utc_stamp(doc.created)).await?;
+            counting(hub, triage.repos, &utc_stamp(doc.created)).await?;
         }
         Ok(())
     }
@@ -317,7 +322,10 @@ impl Dispatch {
             let bound = match (&passes.pass, &written) {
                 (Some(pass), _) => Some(pass.at.clone()),
                 (None, Some(written)) => {
-                    let mut since = counting(hub, &rules.triage.repos, written).await?;
+                    // Of this repository alone: the event of the rules that first
+                    // named another can still be on its way.
+                    let own = [task.repo.clone()];
+                    let mut since = counting(hub, own, written).await?;
                     since.remove(&task.repo)
                 }
                 (None, None) => None,

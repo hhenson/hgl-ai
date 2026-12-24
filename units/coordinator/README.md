@@ -338,11 +338,12 @@ written before the note goes out. The note's ID is made from the ID of the event
 started the pass and the repository, so a redelivery sends the same note once, also
 if the rules have changed since.
 
-`doc.coordinator.counting` keeps when the count of each repository began. It is set
-once, at the `evt.rules.changed` of the rules that name the repository, and no later
-rules or restart move it. If the coordinator did not read that event, or the hub no
-longer keeps those rules, the repository's next opened issue sets it, to the time of
-the rules in force.
+`doc.coordinator.counting` keeps when the count of each repository began: the time of
+the rules that first named it, from their `evt.rules.changed`. No later rules or
+restart move it. If an opened issue of the repository is read before that event, it
+sets the time of the rules in force, for its own repository alone, and the event then
+puts in the earlier time. That time stays if the event never comes or the hub no longer
+keeps those rules.
 
 The health check `triage` shows the seat, the figures and each repository's pass. It
 warns if no seat or more than one has the role: then nothing is sent, and what
