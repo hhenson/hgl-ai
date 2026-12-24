@@ -966,20 +966,69 @@ fn ended_dir(login: &Path) -> io::Result<PathBuf> {
 /// The end of a task in a directory's name, in UTC: `20261223T153856123Z`.
 const ENDED: &str = "%Y%m%dT%H%M%S%3fZ";
 
+/// Held while a transcript moves in and while old ones are deleted, so that a time of
+/// `0d` takes none from under its move. No binding's key begins with a dot.
+fn lock_ended(login: &Path) -> io::Result<Lock> {
+    let file = local(login, Path::new("sessions/.locks/.ended"))?;
+    private_dir(file.parent().unwrap())?;
+    Lock::wait(open_lock(&file)?)
+}
+
+/// Make the directory for what ended `now`, which no earlier transcript has: a second
+/// one of the same millisecond gets the next.
+fn new_ended(login: &Path, binding: &str, now: DateTime<Utc>) -> io::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let ended = ended_dir(login)?;
+    private_dir(&ended)?;
+    let mut end = now;
+    loop {
+        let to = ended.join(format!("{binding}.{}", end.format(ENDED)));
+        match fs::DirBuilder::new().mode(0o700).create(&to) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                end += chrono::Duration::milliseconds(1);
+            }
+            made => return made.map(|()| to),
+        }
+    }
+}
+
+/// Give the owner all permissions on `name` in `at`, and never on what a link there
+/// leads to. rustix has no such chmod for Linux; libc's works there and on macOS.
+fn open_up_at(at: &OwnedFd, name: &std::ffi::OsStr) -> io::Result<()> {
+    use std::os::{fd::AsRawFd as _, unix::ffi::OsStrExt as _};
+    let name = std::ffi::CString::new(name.as_bytes())?;
+    // SAFETY: the descriptor is open and the name is a valid C string.
+    let done = unsafe {
+        libc::fchmodat(
+            at.as_raw_fd(),
+            name.as_ptr(),
+            0o700,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if done == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// The held binding's conversations, opened without following a link, and with the
 /// permissions that a turn took from the owner. `None`: a turn left no directory there.
 fn open_conversations(dir: &Held) -> io::Result<Option<OwnedFd>> {
     use rustix::{
-        fs::{AtFlags, Mode, chmodat, fchmod, openat},
+        fs::{Mode, fchmod, openat},
         io::Errno,
     };
     let mut at = dir.lock.0.as_fd().try_clone_to_owned()?;
     for name in Path::new(CONVERSATIONS) {
         let open = || openat(&at, name, DIR, Mode::empty());
         let opened = match open() {
-            // A link gives another error, so this is a directory.
+            // The second open tells what is there if this fails, as on a link.
             Err(Errno::ACCESS) => {
-                chmodat(&at, name, Mode::RWXU, AtFlags::empty())?;
+                if let Err(e) = open_up_at(&at, name) {
+                    tracing::warn!("the permissions of the conversations: {e}");
+                }
                 open()
             }
             opened => opened,
@@ -1012,7 +1061,9 @@ fn keep(login: &Path, dir: &Held, now: DateTime<Utc>) -> io::Result<()> {
             continue;
         }
         let stat = statat(&from, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        if FileType::from_raw_mode(stat.st_mode as _) == FileType::RegularFile {
+        // Counted before any moves: removing one of two names leaves the other single.
+        if FileType::from_raw_mode(stat.st_mode as _) == FileType::RegularFile && stat.st_nlink == 1
+        {
             files.push(name.to_owned());
         }
     }
@@ -1021,8 +1072,8 @@ fn keep(login: &Path, dir: &Held, now: DateTime<Utc>) -> io::Result<()> {
     }
     // The binding's directory name, which also tells keys apart that differ in case.
     let name = dir.file_name().unwrap().to_string_lossy();
-    let to = ended_dir(login)?.join(format!("{name}.{}", now.format(ENDED)));
-    private_dir(&to)?;
+    let _lock = lock_ended(login)?;
+    let to = new_ended(login, &name, now)?;
     for name in files {
         let kept = to.join(&name);
         renameat(&from, &name, rustix::fs::CWD, &kept)?;
@@ -1046,6 +1097,7 @@ pub fn expire(login: &Path, keep: Duration, now: DateTime<Utc>) -> io::Result<()
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         entries => entries?,
     };
+    let _lock = lock_ended(login)?;
     let mut failed = Ok(());
     for entry in entries {
         let entry = entry?;
@@ -1057,7 +1109,7 @@ pub fn expire(login: &Path, keep: Duration, now: DateTime<Utc>) -> io::Result<()
         let age = ended.and_then(|e| (now - e.and_utc()).to_std().ok());
         if age.is_some_and(|age| age >= keep) {
             match transaction::remove(&entry.path()) {
-                // Another command deletes them too.
+                // Another command deleted it before this one had the lock.
                 Err(e) if e.kind() != io::ErrorKind::NotFound => failed = Err(e),
                 _ => {}
             }
@@ -1142,6 +1194,9 @@ mod tests {
         fs::create_dir(conversations.join("D1.pb")).unwrap();
         std::os::unix::fs::symlink(&secret, conversations.join("L1.pb")).unwrap();
         fs::hard_link(&secret, conversations.join("H1.pb")).unwrap();
+        // Two names of one file, both here.
+        fs::write(conversations.join("T1.pb"), "twice").unwrap();
+        fs::hard_link(conversations.join("T1.pb"), conversations.join("T2.pb")).unwrap();
         // An earlier conversation of the task is one too.
         let earlier = conversations.join("C0.pb");
         fs::write(&earlier, "earlier").unwrap();
@@ -1178,6 +1233,62 @@ mod tests {
         assert_eq!(ended(login).len(), 1);
         expire(login, days(14), at(end + 86_400)).unwrap();
         assert!(ended(login).is_empty());
+    }
+
+    /// A second end in the same millisecond replaces no transcript.
+    #[test]
+    fn two_ends_at_one_time_keep_two_transcripts() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        for text in ["C1\nfirst", "C1\nsecond"] {
+            import_as(login, text.as_bytes()).unwrap();
+            assert!(forget(login, &worker()).unwrap());
+        }
+        let kept: Vec<_> = ended(login)
+            .iter()
+            .map(|dir| fs::read(dir.join("C1.pb")).unwrap())
+            .collect();
+        assert_eq!(kept, [&b"first"[..], b"second"]);
+        expire(login, Duration::ZERO, at(1)).unwrap();
+        assert!(ended(login).is_empty());
+    }
+
+    /// With a time of `0d`, a command that deletes never fails a forget.
+    #[test]
+    fn deleting_waits_for_a_transcript_that_moves_in() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for _ in 0..200 {
+                    expire(login, Duration::ZERO, at(60)).unwrap();
+                }
+            });
+            for _ in 0..50 {
+                import_as(login, b"C1\ndata").unwrap();
+                assert!(forget(login, &worker()).unwrap());
+            }
+        });
+        expire(login, Duration::ZERO, at(60)).unwrap();
+        assert!(ended(login).is_empty());
+    }
+
+    /// The repair of a directory's permissions stops at a link in its place.
+    #[test]
+    fn permissions_are_given_back_to_a_directory_and_not_through_a_link() {
+        let root = tempfile::tempdir().unwrap();
+        let at = OwnedFd::from(fs::File::open(root.path()).unwrap());
+        let mode = |name: &str| root.path().join(name).metadata().unwrap().mode() & 0o777;
+        for name in ["taken", "outside"] {
+            let dir = root.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        std::os::unix::fs::symlink("outside", root.path().join("link")).unwrap();
+        open_up_at(&at, "taken".as_ref()).unwrap();
+        // An error on Linux; on macOS the link's own permissions change.
+        let _ = open_up_at(&at, "link".as_ref());
+        assert_eq!((mode("taken"), mode("outside")), (0o700, 0o500));
     }
 
     /// A turn can put a link in the place of any parent of its conversations.

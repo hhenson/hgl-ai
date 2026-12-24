@@ -297,7 +297,7 @@ impl Config {
                 return Ok(seen);
             }
             let Some(lock) = kept::lock(&root) else {
-                seen.kept.unsure = true;
+                seen.kept.unsure = Some("the kept settings cannot be locked".into());
                 return Ok(seen);
             };
             // What was read before the lock may be older than what another
@@ -528,7 +528,7 @@ mod tests {
             std::fs::write(&host, text).unwrap();
             let c = Config::load(&host, &ctx).unwrap();
             let days = c.keep_transcripts().as_secs() / 86_400;
-            (days, c.kept.bad().count() == 1, c.kept.unsure)
+            (days, c.kept.bad().count() == 1, c.kept.unsure.is_some())
         };
         for (setting, days, bad) in [
             ("keep_transcripts = \"soon\"", 14, true),

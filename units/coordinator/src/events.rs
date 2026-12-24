@@ -51,6 +51,13 @@ pub(crate) struct NotRun {
     pub reason: String,
 }
 
+impl NotRun {
+    /// Whether the builder refused a Ready for the change itself.
+    pub fn refused_change(&self) -> bool {
+        self.ready && self.cause.as_deref() == Some("invalid-request")
+    }
+}
+
 /// The designer's word on one step of this unit (#2693): done, or blocked.
 pub(crate) struct Said {
     pub id: String,

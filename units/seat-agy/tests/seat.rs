@@ -1101,7 +1101,18 @@ fn forget_keeps_the_transcript_for_the_time_that_is_set() {
     for part in ["keep_transcripts: not a duration", "keep_transcripts 14d"] {
         assert!(shown.contains(part), "{shown}");
     }
+    // Nor does a good one that cannot be kept, and health says so.
+    let file = h.root.join("logins").join(hgl_ai_seat_agy::agy::kept::FILE);
+    fs::create_dir(&file).unwrap();
     set("0d");
+    h.where_("agy-a", 2);
+    assert_eq!(list(), kept);
+    let shown = health();
+    assert!(
+        shown.contains("no transcript of an ended task is deleted"),
+        "{shown}"
+    );
+    fs::remove_dir(&file).unwrap();
     h.where_("agy-a", 2);
     assert!(list().is_empty());
 }

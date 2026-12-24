@@ -176,7 +176,8 @@ the task needs it, the task is listed in `doc.coordinator.binds` and tried again
 as above until it can be read, and `open-binds` names the document and the fault.
 A document whose seat is not the one that its key names is such a fault too.
 An event that is judged by the worker's document, as the end of a turn that ran
-out, is kept in the task's row and judged then, in order. The health check
+out or the builder's refusal of a Ready, is kept in the task's row and judged
+then, in order. The health check
 `seat-documents` names every such document at once, also one of no task.
 
 The `park` of a refusal states what the task waits for in `for` (#3886):
@@ -230,7 +231,7 @@ reviews and offers the room, as an allowance that is back does.
 Usage reads the same event and can be behind. A review or a task that is refused
 by the old figures is listed as above, and the `allowance-reset` sends it.
 
-A turn can end on a spent allowance (`evt.bridge.turn` with outcome `quota`)
+A turn can end on a spent allowance (`evt.bridge.turn` `ended`, outcome `quota`)
 before a reading shows it, and the bridge ends its note with it (#4135). From
 then on its account counts as spent, for every task, until a reading collected
 after the turn's end: the bridge holds the login back by the same rule. The list

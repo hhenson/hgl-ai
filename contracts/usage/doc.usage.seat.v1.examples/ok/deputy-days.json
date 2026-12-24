@@ -1,0 +1,67 @@
+{
+  "seat": "deputy",
+  "turns": 9,
+  "outcomes": {
+    "clean": 8,
+    "cannot-start": 1
+  },
+  "input_tokens": 310000000,
+  "output_tokens": 9100000,
+  "last": {
+    "id": "20261223T160000Z-host-a-deputy-1-1",
+    "seat": "deputy",
+    "role": "deputy",
+    "outcome": "clean"
+  },
+  "folded": {
+    "place": 121201,
+    "id": "evt-3953-0002"
+  },
+  "days": [
+    {
+      "day": "2026-12-24",
+      "for": "said",
+      "model": "claude-opus-5-5",
+      "turns": 3,
+      "cost": {
+        "input_tokens": 410000,
+        "output_tokens": 9200,
+        "cost": 1.84,
+        "currency": "USD"
+      }
+    },
+    {
+      "day": "2026-12-24",
+      "for": "said",
+      "model": "gpt-6.2-sol",
+      "turns": 1,
+      "unknown": 1
+    },
+    {
+      "day": "2026-12-24",
+      "for": "wake",
+      "model": "claude-opus-5-5",
+      "turns": 2,
+      "cost": {
+        "input_tokens": 120000,
+        "output_tokens": 1100
+      },
+      "unknown": 1
+    },
+    {
+      "day": "2026-12-24",
+      "for": "wake",
+      "turns": 1
+    },
+    {
+      "day": "2026-12-23",
+      "for": "answer",
+      "model": "claude-opus-5-5",
+      "turns": 2,
+      "cost": {
+        "input_tokens": 98000,
+        "output_tokens": 2400
+      }
+    }
+  ]
+}

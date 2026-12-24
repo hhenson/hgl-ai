@@ -439,9 +439,9 @@ fn str_of<'a>(req: &'a Value, k: &str) -> &'a str {
 }
 
 fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
-    let login = login_of(cfg, account, Some("no-login"))?;
     // The bridge calls this at its own interval, so nothing outstays its time for long.
-    expire(cfg, &login);
+    expire(cfg, account);
+    login_of(cfg, account, Some("no-login"))?;
     let got = runtime(crate::agy::usage::collect(cfg, account))?;
     match got {
         Ok(record) => Ok(serde_json::to_value(record)?),
@@ -453,12 +453,17 @@ fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
     }
 }
 
-/// Delete the transcripts of ended tasks whose time is up; nothing waits for it.
-fn expire(cfg: &Config, login: &Path) {
-    let gone = if cfg.kept.unsure {
-        Err(io::Error::other("the last good settings are not known"))
-    } else {
-        session::expire(login, cfg.keep_transcripts(), chrono::Utc::now())
+/// Delete the transcripts of ended tasks whose time is up; nothing waits for it. As for
+/// forget, the account's store is enough: the native login may be gone.
+fn expire(cfg: &Config, account: &str) {
+    if cfg.account.as_deref() != Some(account) {
+        return;
+    }
+    let gone = match (&cfg.kept.unsure, cfg.logins.checked(account)) {
+        (_, Err(LoginError::Missing(_))) => return,
+        (Some(why), _) => Err(io::Error::other(why.clone())),
+        (None, Err(e)) => Err(io::Error::other(e.to_string())),
+        (None, Ok(login)) => session::expire(&login, cfg.keep_transcripts(), chrono::Utc::now()),
     };
     if let Err(e) = gone {
         tracing::warn!("deleting the old transcripts: {e}");
@@ -588,8 +593,8 @@ fn read_bundle(p: &Path) -> Result<Vec<u8>, String> {
 fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let b = binding_of(req)?;
     let account = str_of(req, "account");
+    expire(cfg, account);
     let login = login_of(cfg, account, Some("no-login"))?;
-    expire(cfg, &login);
     let unusable = |e| refuse(None, format!("the binding's directory: {e}"));
     // A busy binding is refused before the CLI is asked for its version.
     let claim = session::claim(&login, &b).map_err(unusable)?;
@@ -618,11 +623,12 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
 
 fn forget(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let b = binding_of(req)?;
-    let forgotten = match store_of(cfg, str_of(req, "account"), "no-login")? {
+    let account = str_of(req, "account");
+    let forgotten = match store_of(cfg, account, "no-login")? {
         Some(login) => {
             let forgotten = session::forget(&login, &b, chrono::Utc::now())
                 .map_err(|e| refuse(None, format!("forgetting: {e}")))?;
-            expire(cfg, &login);
+            expire(cfg, account);
             forgotten
         }
         None => false,
@@ -664,6 +670,17 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
             format!("correct [{UNIT}] of the host file"),
         )
     }];
+    if let Some(why) = &cfg.kept.unsure {
+        let file = cfg.logins.root.join(crate::agy::kept::FILE);
+        out.push(Check::warn(
+            "transcripts",
+            format!("no transcript of an ended task is deleted: {why}"),
+            format!(
+                "correct [{UNIT}] of the host file, and make {} a file that can be replaced",
+                file.display()
+            ),
+        ));
+    }
     let spec = proc::CmdSpec {
         program: cfg.program.clone(),
         args: Vec::new(),
@@ -882,6 +899,30 @@ mod tests {
         let e = usage_of(&cfg, "agy-a").unwrap_err();
         assert_eq!(code(&e), "not-signed-in");
         assert_eq!(e.to_string(), "the login agy-a is not signed in");
+    }
+
+    /// #4655: forget works after the native login is removed, and so what it kept has
+    /// to go then too.
+    #[test]
+    fn a_transcript_goes_in_time_without_a_native_login() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = cfg(d.path());
+        let native = cfg.home.join(crate::agy::auth::NATIVE);
+        hgl_ai_kit::adaptor::login::private_dir(&native).unwrap();
+        let login = cfg.checked("agy-a").unwrap();
+        std::fs::remove_dir_all(&native).unwrap();
+        let old = login.join("sessions/.ended/worker.impl.demo.12.2.20200101T000000000Z");
+        let req = json!({"account": "agy-a", "binding": worker()});
+        for usage in [true, false] {
+            hgl_ai_kit::adaptor::login::private_dir(&old).unwrap();
+            let refused = if usage {
+                usage_of(&cfg, "agy-a")
+            } else {
+                where_(&cfg, &req)
+            };
+            assert_eq!(code(&refused.unwrap_err()), "no-login");
+            assert!(!old.exists());
+        }
     }
 
     #[test]

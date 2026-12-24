@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "req-0042-7c1e",
+    "kind": "req.bridge.override",
+    "v": 2,
+    "time": "20261218T163400Z",
+    "sender": "operator",
+    "until": "20261218T163900Z",
+    "reply": "_INBOX.operator.7c1e"
+  },
+  "body": {
+    "way": "ready",
+    "item": {
+      "repo": "demo",
+      "issue": 12,
+      "pr": 31
+    },
+    "reason": "the release test is at fault"
+  }
+}

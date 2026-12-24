@@ -71,11 +71,12 @@ directory, the login names too (#4655). A person reads them there. No run
 continues them. Links, files with a second name and anything else there go.
 
 - `forget`, `where` and `usage` delete what ended `keep_transcripts` ago or
-  longer (default `14d`). The bridge calls `usage` at its own interval. A new
-  time holds for what is there already; `0d` keeps nothing.
+  longer (default `14d`), also after the native login is removed. The bridge
+  calls `usage` at its own interval. A new time holds for what is there already;
+  `0d` keeps nothing.
 - With a bad value the last good one stays in force, as for the two waits above,
   and `health` shows both. If the last good values cannot be read or kept,
-  nothing is deleted.
+  nothing is deleted, and `health` warns.
 - An earlier version refuses the key and deletes none of these: before a roll
   back, take the key out of the host file and remove `sessions/.ended/`.
 

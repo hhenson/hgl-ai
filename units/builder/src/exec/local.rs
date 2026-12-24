@@ -40,6 +40,8 @@ pub struct Local {
     /// Starts every child that can change the executor (BUILD-19).
     launcher: Launcher,
     waits: crate::waits::Live,
+    /// Apple's compiler, once it is found.
+    apple: std::sync::Mutex<Option<crate::cache::apple::Tools>>,
     /// A recorded lane's generation of replaceable roots: `jobs.<n>` and `clone.<n>`.
     /// `None`: `jobs/` and `clones/`, as a foreground build and `build shell` use them.
     generation: Option<AtomicU64>,
@@ -87,7 +89,21 @@ impl Local {
             toolchain_host: None,
             probe_observer: None,
             waits: Default::default(),
+            apple: Default::default(),
         }
+    }
+
+    /// Apple's compiler for a step here, on a Mac. A later look only sees that it is still
+    /// there, so another choice of `xcode-select` counts from the next start.
+    fn apple(&self) -> Result<Option<crate::cache::apple::Tools>, String> {
+        if !cfg!(target_os = "macos") {
+            return Ok(None);
+        }
+        let mut known = self.apple.lock().unwrap_or_else(|e| e.into_inner());
+        if known.as_ref().is_none_or(|tools| !tools.is_there()) {
+            *known = Some(crate::cache::apple::find()?);
+        }
+        Ok(known.clone())
     }
 
     /// The waits that a recorded lane follows.
@@ -587,6 +603,11 @@ impl Local {
         if judge.is_dir() {
             readable.push(judge.canonicalize()?);
         }
+        readable.extend(
+            self.apple()
+                .map_err(std::io::Error::other)?
+                .map(|tools| tools.root),
+        );
         let mut roots = vec![PathBuf::from(&ws.build)];
         if let Some(path) = &step.scratch {
             let scratch = Path::new(path);
@@ -647,7 +668,11 @@ impl Local {
             .start("step", &paths(&roots), &paths(&readable))?;
         launch.registration = step.slice.clone();
         let cmd = cmd(&mut launch)?;
-        Ok(launch.run(&cmd, spec, log, cancel))
+        Ok(if self.platform == Platform::Macos {
+            launch.run_whole(&cmd, spec, log, cancel)
+        } else {
+            launch.run(&cmd, spec, log, cancel)
+        })
     }
 
     fn profiled_step(
@@ -677,11 +702,12 @@ impl Local {
         if !cwd.starts_with(&src) || !src.starts_with(work.canonicalize()?) {
             return Err(std::io::Error::other("step cwd outside checkout"));
         }
+        let apple = self.apple().map_err(std::io::Error::other)?;
         // Recipe variables reach only env inside the sandbox, never the launcher
         // or dynamic loader. Drop the daemon's credentials before starting sh.
         let command = |launch: &mut super::launch::Launch| {
             let mut cmd = Command::new("/usr/bin/env");
-            step_environment(&mut cmd, step, &paths, launch.nonce())?;
+            step_environment(&mut cmd, step, &paths, launch.nonce(), apple.as_ref())?;
             cmd.current_dir(cwd);
             Ok(cmd)
         };
@@ -809,7 +835,7 @@ impl Local {
         };
         let path = std::env::var_os("PATH").unwrap_or_default();
         let ensure = super::toolchain::Ensure {
-            src: &src,
+            src: super::toolchain::pin_dir(&src, &checkout),
             cargo: tools.cargo.as_deref(),
             home: &home,
             rustup_home: rustup_home.as_deref(),
@@ -1093,6 +1119,7 @@ fn step_environment(
     step: &StepSpec,
     paths: &[(std::ffi::OsString, std::ffi::OsString)],
     nonce: Option<&str>,
+    apple: Option<&crate::cache::apple::Tools>,
 ) -> std::io::Result<()> {
     cmd.arg("-i");
     // The recorded command's nonce reaches the step's processes (BUILD-19).
@@ -1100,11 +1127,21 @@ fn step_environment(
         cmd.arg(format!("{}={nonce}", crate::container::NONCE_ENV));
     }
     for name in ["PATH", "LANG", "LC_ALL", "DEVELOPER_DIR"] {
-        if let Some(val) = std::env::var_os(name) {
+        if let Some(mut val) = std::env::var_os(name) {
+            if name == "PATH"
+                && let Some(tools) = apple
+            {
+                val = tools.path(&val).map_err(std::io::Error::other)?;
+            }
             let mut pair = std::ffi::OsString::from(format!("{name}="));
             pair.push(val);
             cmd.arg(pair);
         }
+    }
+    if let Some(tools) = apple {
+        let mut pair = std::ffi::OsString::from("SDKROOT=");
+        pair.push(&tools.sdk);
+        cmd.arg(pair);
     }
     // The account's file is in its home, which a step cannot read, and Git stops at
     // one it cannot read. It can also hold credentials. A recipe can name its own.
@@ -1138,6 +1175,7 @@ fn inherited_step(
     tmp: &Path,
     nonce: Option<&str>,
     rustup_home: Option<&Path>,
+    apple: Option<&crate::cache::apple::Tools>,
 ) -> std::io::Result<Command> {
     let mut paths = ["HOME", "CARGO_HOME", "RUSTUP_HOME"]
         .into_iter()
@@ -1150,7 +1188,7 @@ fn inherited_step(
     }
     paths.push(("TMPDIR".into(), tmp.as_os_str().to_owned()));
     let mut cmd = Command::new("/usr/bin/env");
-    step_environment(&mut cmd, step, &paths, nonce)?;
+    step_environment(&mut cmd, step, &paths, nonce, apple)?;
     cmd.current_dir(cwd);
     Ok(cmd)
 }
@@ -1729,6 +1767,9 @@ cargo fetch --offline --locked --target "$host""#;
         cancel: &Cancel,
     ) -> Result<Vec<(String, String)>, String> {
         if self.platform == Platform::Macos {
+            // Before the first step, which without it ends in the linker's own words.
+            self.apple()
+                .map_err(|why| format!("{why}. Repair: {}", crate::cache::apple::REPAIR))?;
             match self.mac_mode(ws) {
                 Ok(MacStepMode::MultiUser) => {
                     return self.profiled_fetch(ws, dir, cargo, sources, log_dir, cancel);
@@ -1798,6 +1839,7 @@ cargo fetch --offline --locked --target "$host""#;
                     Path::new(step.scratch.as_deref().unwrap_or(&ws.tmp)),
                     launch.nonce(),
                     rustup.as_deref(),
+                    None,
                 );
             }
             let mut cmd = direct_step(ws, step);
@@ -1826,6 +1868,7 @@ cargo fetch --offline --locked --target "$host""#;
                 match mode {
                     MacStepMode::MultiUser => self.profiled_step(ws, step, log, cancel, spec),
                     MacStepMode::Inherited => {
+                        let apple = self.apple().map_err(std::io::Error::other)?;
                         let inherited = |launch: &mut super::launch::Launch| {
                             inherited_step(
                                 step,
@@ -1833,6 +1876,7 @@ cargo fetch --offline --locked --target "$host""#;
                                 Path::new(step.scratch.as_deref().unwrap_or(&ws.tmp)),
                                 launch.nonce(),
                                 rustup.as_deref(),
+                                apple.as_ref(),
                             )
                         };
                         self.run_step_cmd(ws, step, inherited, spec, log, cancel)
@@ -2960,7 +3004,7 @@ touch "$TMPDIR/proof""#
         };
         // The recorded command's nonce reaches the step through `env -i` (BUILD-19).
         let nonce = "0123456789abcdef0123456789abcdef";
-        let mut cmd = inherited_step(&step, &cwd, &tmp, Some(nonce), None).unwrap();
+        let mut cmd = inherited_step(&step, &cwd, &tmp, Some(nonce), None, None).unwrap();
         cmd.env("HGL_AI_HUB_CREDENTIAL", "fixture")
             .env("CODEX_HOME", "fixture");
         assert!(cmd.status().unwrap().success());
@@ -3101,11 +3145,13 @@ touch "$TMPDIR/proof""#
                 MacStepMode::MultiUser => {
                     let mut cmd = Command::new("/usr/bin/env");
                     let launcher_paths = [("CARGO_HOME".into(), "builder-cargo-home".into())];
-                    step_environment(&mut cmd, &step, &launcher_paths, None).unwrap();
+                    step_environment(&mut cmd, &step, &launcher_paths, None, None).unwrap();
                     cmd.current_dir(&root);
                     cmd
                 }
-                MacStepMode::Inherited => inherited_step(&step, &root, &root, None, None).unwrap(),
+                MacStepMode::Inherited => {
+                    inherited_step(&step, &root, &root, None, None, None).unwrap()
+                }
                 MacStepMode::ConsoleUser => direct_step(&ws, &step),
             };
             for (name, expected) in [
@@ -3130,6 +3176,47 @@ touch "$TMPDIR/proof""#
                 );
             }
         }
+    }
+
+    /// hgl-ai#4609: a step finds Apple's real compiler before `/usr/bin/cc`, and a recipe
+    /// can still name another SDK.
+    #[test]
+    fn a_step_has_the_real_compiler_and_its_sdk() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("usr/bin")).unwrap();
+        std::fs::create_dir_all(root.join("SDKs/MacOSX.sdk")).unwrap();
+        for name in ["cc", "clang"] {
+            let program = root.join("usr/bin").join(name);
+            std::fs::write(&program, "").unwrap();
+            let run = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+            std::fs::set_permissions(program, run).unwrap();
+        }
+        let tools = crate::cache::apple::at(&root).unwrap();
+        let step = StepSpec {
+            cxx_seed: None,
+            limit_slice: false,
+            track_profile: false,
+            slice: Default::default(),
+            scratch: None,
+            cargo: None,
+            name: "compile".into(),
+            cwd: ".".into(),
+            env: vec![("SDKROOT".into(), "recipe".into())],
+            script: "true".into(),
+            mem_bytes: 1 << 30,
+            time: Duration::from_secs(10),
+            address_limit: true,
+            macos_debug: false,
+        };
+        let mut cmd = Command::new("/usr/bin/env");
+        step_environment(&mut cmd, &step, &[], None, Some(&tools)).unwrap();
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        let sdks: Vec<_> = args.iter().filter(|a| a.starts_with("SDKROOT=")).collect();
+        let own = format!("SDKROOT={}", tools.sdk.display());
+        assert_eq!(sdks, [&own.as_str(), &"SDKROOT=recipe"]);
+        let path = tools.path(&std::env::var_os("PATH").unwrap()).unwrap();
+        assert!(args.contains(&format!("PATH={}", path.display()).as_str()));
     }
 
     /// hgl-ai#4609: a unit's packages can be anywhere in its checkout.
