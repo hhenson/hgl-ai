@@ -12,8 +12,9 @@ mod data;
 mod sample;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use async_nats::jetstream::consumer::DeliverPolicy;
+use async_nats::jetstream::{consumer::DeliverPolicy, stream::Stream};
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use hgl_ai_kit::hub::cred::Credential;
@@ -24,6 +25,8 @@ use hgl_ai_kit::testing::hub_suite::{self, Fixture};
 use hgl_ai_kit::testing::layout::{LaidOut, Layout, Target, UnitRights};
 use hgl_ai_kit::{Clock, Message, Place, Reply, ScriptedClock, Seat, State};
 use serde_json::json;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
 
 const COMMON: &str = "operator = \"operator\"\n\
     [[stream]]\nname = \"EVT\"\nsubjects = [\"evt.>\"]\n\
@@ -278,6 +281,13 @@ async fn a_fetch_reads_a_stream_from_its_start_only_once() {
     assert_eq!(place("c").await, Some(c.seq));
 }
 
+/// Where each reader of `stream` starts, the oldest reader first.
+async fn starts(stream: &Stream) -> Vec<DeliverPolicy> {
+    let mut all: Vec<_> = stream.consumers().try_collect().await.unwrap();
+    all.sort_by_key(|c| c.created);
+    all.into_iter().map(|c| c.config.deliver_policy).collect()
+}
+
 /// A later fetch reads on after the last message read. Of two messages of one id the first
 /// is found, whether they are read by one fetch or by two (hgl-ai#4308).
 #[tokio::test]
@@ -299,21 +309,14 @@ async fn a_later_fetch_reads_only_what_is_new() {
         let found = hub.fetch(id).await.unwrap();
         found.map(|m| m.place.seq)
     };
-    let starts = async || -> Vec<DeliverPolicy> {
-        let all: Vec<_> = stream.consumers().try_collect().await.unwrap();
-        let mut all: Vec<_> = all
-            .iter()
-            .map(|c| (c.created, c.config.deliver_policy))
-            .collect();
-        all.sort_by_key(|(created, _)| *created);
-        all.into_iter().map(|(_, from)| from).collect()
-    };
     let a = sent("a").await;
     let b = sent("b").await;
     assert_eq!(place(&hub, "b").await, Some(b));
-    let first = starts().await;
+    let first = starts(&stream).await;
     assert_eq!(first.last(), Some(&DeliverPolicy::All));
     let bytes = stream.get_raw_message(a).await.unwrap().payload;
+    // test-sleeps: exception: no event of the hub tells that the window has passed, only its
+    // answer to a publish does
     let copy = loop {
         let mut headers = async_nats::HeaderMap::new();
         headers.insert("Nats-Msg-Id", "a");
@@ -326,7 +329,7 @@ async fn a_later_fetch_reads_only_what_is_new() {
     assert_eq!(copy, b + 1);
     let c = sent("c").await;
     assert_eq!(place(&hub, "c").await, Some(c));
-    let then = starts().await;
+    let then = starts(&stream).await;
     let start_sequence = b + 1;
     assert_eq!(then.len(), first.len() + 1);
     assert_eq!(
@@ -336,6 +339,108 @@ async fn a_later_fetch_reads_only_what_is_new() {
     assert_eq!(place(&hub, "a").await, Some(a));
     // One that has read nothing yet meets both in one read.
     assert_eq!(place(&f.connect("fetch").await, "a").await, Some(a));
+    // With the first one gone from the stream's start the second is found, also after a
+    // read that dropped what is below that start.
+    f.remove(&Place::new("EVT", a)).await;
+    let e = sent("e").await;
+    assert_eq!(place(&hub, "e").await, Some(e));
+    assert_eq!(place(&hub, "a").await, Some(copy));
+}
+
+/// What a [`lossy`] line does at the delivery that it loses.
+#[derive(Clone, Copy, Debug)]
+enum Loss {
+    Skip,
+    Cut,
+}
+
+/// A line to the hub at `url` that loses the first delivery of the message `id`, and
+/// whether it has: the delivery alone, or the connection with it.
+async fn lossy(url: &str, id: &str, loss: Loss) -> (String, Arc<AtomicBool>) {
+    let to = url.strip_prefix("nats://").unwrap().to_owned();
+    let mark = format!("Nats-Msg-Id: {id}\r\n").into_bytes();
+    let lost = Arc::new(AtomicBool::new(false));
+    let seen = lost.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let (to, mark, seen) = (to.clone(), mark.clone(), seen.clone());
+            tokio::spawn(async move {
+                let (mut from_client, mut to_client) = client.into_split();
+                let hub = TcpStream::connect(to).await.unwrap();
+                let (from_hub, mut to_hub) = hub.into_split();
+                let mut from_hub = BufReader::new(from_hub);
+                let down = async {
+                    loop {
+                        let mut frame = Vec::new();
+                        if from_hub.read_until(b'\n', &mut frame).await? == 0 {
+                            return Ok(());
+                        }
+                        if frame.starts_with(b"MSG ") || frame.starts_with(b"HMSG ") {
+                            let line = String::from_utf8_lossy(&frame);
+                            let size = line.split_whitespace().last().unwrap();
+                            let end = frame.len() + size.parse::<usize>().unwrap() + 2;
+                            let start = frame.len();
+                            frame.resize(end, 0);
+                            from_hub.read_exact(&mut frame[start..]).await?;
+                        }
+                        let marked = frame.windows(mark.len()).any(|w| w == mark);
+                        if marked && !seen.swap(true, Ordering::SeqCst) {
+                            match loss {
+                                Loss::Skip => continue,
+                                Loss::Cut => return Ok(()),
+                            }
+                        }
+                        to_client.write_all(&frame).await?;
+                    }
+                };
+                let up = tokio::io::copy(&mut from_client, &mut to_hub);
+                // Either end closes both.
+                let _: std::io::Result<()> = tokio::select! {
+                    r = down => r,
+                    r = up => r.map(drop),
+                };
+            });
+        }
+    });
+    (format!("nats://{address}"), lost)
+}
+
+/// A fetch whose read lost a message fails, and does not say that the message is not
+/// there. The next one reads on from the lost message (hgl-ai#4308).
+#[tokio::test]
+async fn a_fetch_after_a_broken_read_goes_on_from_the_lost_message() {
+    for loss in [Loss::Skip, Loss::Cut] {
+        let f = Nats::start().await;
+        let direct = f.connect("fetch").await;
+        let mut seqs = Vec::new();
+        for id in ["a", "b", "c"] {
+            let event = Draft::new("evt.fetch.x", json!({})).id(id);
+            seqs.push(direct.publish(event).await.unwrap().place.seq);
+        }
+        let (url, lost) = lossy(f.hub.url(), "b", loss).await;
+        let clock: Arc<dyn Clock> = Arc::new(f.clock.clone());
+        let key = f.hub.credential("fetch");
+        let hub = NatsHub::connect_with(&url, key, clock).await.unwrap();
+        let broken = hub.fetch("c").await;
+        assert!(lost.load(Ordering::SeqCst), "{loss:?}");
+        assert!(
+            matches!(broken, Err(HubError::Unreachable { .. })),
+            "{loss:?}: {broken:?}"
+        );
+        for (id, seq) in ["b", "c", "a"].into_iter().zip([seqs[1], seqs[2], seqs[0]]) {
+            let found = hub.fetch(id).await.unwrap();
+            assert_eq!(found.map(|m| m.place.seq), Some(seq), "{loss:?}: {id}");
+        }
+        let stream = f.hub.admin().get_stream("EVT").await.unwrap();
+        let start_sequence = seqs[1];
+        assert_eq!(
+            starts(&stream).await.last(),
+            Some(&DeliverPolicy::ByStartSequence { start_sequence }),
+            "{loss:?}"
+        );
+    }
 }
 
 /// The hub's own text of the time, to the nanosecond, and never what a kept handle of
