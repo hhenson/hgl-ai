@@ -60,7 +60,7 @@ command without its group is one of these.
 | Risk evidence or an owner's review that cannot be read | `read REPO N` once the forge is mended. Nothing gets a head past it before that: the lander refuses `override merge` until #2962 |
 | An event that the kit cannot get past | `skip` its ID |
 | The adaptor does not start: a setting, a credential, a document that it cannot read | The owner's step, or the version that saved the document (`hgl-ai deploy override roll`) |
-| The receiver refuses each push | [Receiver](#receiver): `state N`, then `renew N` on the forge's host. There is no command by the hub yet |
+| The receiver refuses each push | [Receiver](#receiver): `state N`, then `renew N` on the forge's host. There is no command by the hub yet. If an attempt of the lander then holds up the others, `hgl-ai land override drop` sets it aside |
 | The receiver cannot read the forge's tables, its settings or the hub | The owner's step in `[receiver]`, or mend the hub: the lander then asks again. Nothing lands before that, since the lander refuses `override merge` until #2962 |
 
 ## A repository that v3 only follows
@@ -447,7 +447,12 @@ states `base_changed` as false, and the comparison stands. After a change of the
 the task waits for a new Ready.
 
 - The pull request ends as closed, not as merged: the adaptor's user may not merge.
-  One that the forge already shows as merged gets no comment.
+  One that the forge already shows as merged gets no comment, unless it landed by an
+  override.
+- For a landing by an override (`mark: override`) the comment says so, with who asked, each
+  prerequisite that did not hold and the reason (#4329). These texts stand in a code block,
+  masked and cut as those of a [review receipt](#review-receipt). The reason is last, so a
+  cut takes none of the rest.
 - The landing is saved in `doc.forge.landed.*` first, and one worker does the rest.
   A repeat finds the comment by its marker and the author, and closes only what is
   open. Once all is done nothing is closed again, so what a person opens later stays
@@ -864,9 +869,22 @@ comes first and refuses both refs, or follows both.
      what to do. It changes nothing. It cannot know if a backup was put back.
   2. Do what it says.
   3. `hgl-ai-forge receive --config FILE --state STATE --push 1 renew N --reason TEXT`.
-     It takes the refs as they are now, and every older attempt is void. The
-     lander then asks for the new identity. `STATE/receiver.log` keeps the reason
-     and the record as it was.
+     It takes the refs as they are now, and every older attempt is void.
+     `STATE/receiver.log` keeps the reason and the record as it was.
+  4. The lander then asks for the new identity. If its last attempt is over,
+     nothing more is needed. If that attempt is not over (saved as `dispatched`, or as
+     `landed` with the landing not yet stated), it holds up every other until the operator
+     [sets it aside](../lander/README.md#an-attempt-that-holds-up-the-others).
+     First see that the forge's address leads to this repository and not to a copy.
+     Line 1 of each waiting ask has the command with its values:
+
+     ```
+     hgl-ai land override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID \
+       --attempt NONCE --was OLD_ID --receiver NEW_ID --reason TEXT
+     ```
+
+     The answer is a refusal that says whether `main` holds the landing. Then run it
+     again with `--outcome landed` or `--outcome missed` added.
 - **A record that cannot be read** refuses everything too. `renew N` keeps it as
   `STATE/N.refs.unread` and starts a new one. If a landing may still be under way,
   it refuses and names the process. It cannot see a fence or an owner's merge that

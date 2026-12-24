@@ -8,7 +8,7 @@ use super::{
     due::{Due, Job, Trouble},
     figures::Source,
     missed::Missed,
-    ready, risk, sync,
+    ready, receipts, risk, sync,
 };
 use crate::{
     MAX_JSON,
@@ -83,6 +83,10 @@ struct Landed {
     /// A skip settled it, so an unskip still has to close what it names.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     skipped: bool,
+    /// What the comment says of an override, masked. None: it landed by no override, or
+    /// this is settled by no skip, and the forge has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    set_aside: Option<String>,
 }
 
 impl Landed {
@@ -127,7 +131,29 @@ fn landed(msg: &Message) -> Result<Landed, Handled> {
             message: msg.to_json(),
         }),
         skipped: false,
+        set_aside: (msg.body["mark"] == "override").then(|| set_aside(&msg.body["override"])),
     })
+}
+
+/// Who asked for an override, what did not hold and why it landed all the same, of a
+/// record that the schema accepts. The reason has no bound, so it is last: a cut takes
+/// none of the rest.
+fn set_aside(record: &Value) -> String {
+    let word = |row: &Value, key: &str| row[key].as_str().unwrap_or_default().to_owned();
+    let unmet = record["unmet"].as_array().into_iter().flatten();
+    let unmet = unmet.map(|line| {
+        let [name, status, record] = ["name", "status", "record"].map(|key| word(line, key));
+        format!("- {name} ({status}): {record}")
+    });
+    let mut unmet = unmet.collect::<Vec<_>>().join("\n");
+    if unmet.is_empty() {
+        unmet = "(the record names nothing)".into();
+    }
+    receipts::block(&format!(
+        "Asked by: {}\n\nDid not hold:\n{unmet}\n\nReason:\n{}",
+        word(record, "by"),
+        word(record, "reason")
+    ))
 }
 
 /// The last settled landing of an issue.
@@ -308,6 +334,7 @@ async fn unskip(ingress: &Ingress, hub: &dyn Hub, given: Landed) -> Handled {
         Err(why) => return Handled::Stuck(why),
     }
     (landed.settled, landed.skipped, landed.given) = (true, false, None);
+    landed.set_aside = None;
     let saved = match revision {
         Some(revision) => hub.doc_update(&key, json!(landed), revision).await,
         None => hub.doc_create(&key, json!(landed)).await,
@@ -477,6 +504,10 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
     }
     landed.settled = true;
     landed.given = None;
+    // An unskip still has to say it.
+    if !landed.skipped {
+        landed.set_aside = None;
+    }
     // The document is written anew now, so keep the time that it had.
     landed.at = landed.at.or(Some(doc.created));
     match hub.doc_update(key, json!(landed), doc.revision).await {
@@ -562,19 +593,9 @@ async fn close(
         return Err("the forge answered with another pull request".into());
     }
     let head = sha_at(&pull, "/head/sha").ok_or(PULL)?;
-    // One that the forge shows as merged has the commit already.
-    if !pull["merged"].as_bool().ok_or(PULL)? {
-        // No issue is named: the forge would take it for a reference.
-        let mut text = format!(
-            "Landed on `{main}` as {}, from head {}.",
-            landed.merge, landed.head
-        );
-        if head != landed.head {
-            text += &format!(" The branch has moved since: {head} has not landed.");
-        }
-        let marker = landed.marker();
-        let held = held.as_deref_mut();
-        comment_once(repo, &api, writer, landed.pr, &text, &marker, held).await?;
+    // One that the forge shows as merged has the commit already, but no mark of an override.
+    if !pull["merged"].as_bool().ok_or(PULL)? || landed.set_aside.is_some() {
+        comment(repo, &api, writer, main, landed, head, held.as_deref_mut()).await?;
     }
     if is_open(&pull).ok_or(PULL)? {
         let what = format!("#{}", landed.pr);
@@ -606,6 +627,27 @@ fn is_open(row: &Value) -> Option<bool> {
         "closed" => Some(false),
         _ => None,
     }
+}
+
+async fn comment(
+    repo: &ForgejoForge,
+    api: &str,
+    writer: u64,
+    main: &str,
+    landed: &Landed,
+    live: &str,
+    held: Option<&mut ready::Held<'_>>,
+) -> Result<(), String> {
+    let Landed { head, merge, .. } = landed;
+    // No issue is named: the forge would take it for a reference.
+    let mut text = format!("Landed on `{main}` as {merge}, from head {head}.");
+    if live != head {
+        text += &format!(" The branch has moved since: {live} has not landed.");
+    }
+    if let Some(set_aside) = &landed.set_aside {
+        text += &format!("\n\n**Landed by an override**, not by the landing rules.\n\n{set_aside}");
+    }
+    comment_once(repo, api, writer, landed.pr, &text, &landed.marker(), held).await
 }
 
 /// The text and then its marker, unless the adaptor has written that comment already.
