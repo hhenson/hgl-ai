@@ -411,35 +411,46 @@ impl Drop for Running {
 }
 
 /// The stand-in's FIFOs in `vendor/`. The test holds each open both ways, so no program waits
-/// to open one, and a renewal that waits for `go` ends with the test.
+/// to open one. Dropped, also by a test that fails, it closes them: a renewal that waits for
+/// `go` ends, and so do the threads that read the events.
 #[cfg(target_os = "linux")]
 struct Paused {
     renewing: std::sync::mpsc::Receiver<String>,
     signed_in: std::sync::mpsc::Receiver<String>,
-    go: std::fs::File,
+    go: Option<std::fs::File>,
+    held: Vec<std::fs::File>,
+    readers: Vec<std::thread::JoinHandle<()>>,
+    files: [PathBuf; 3],
 }
 
 #[cfg(target_os = "linux")]
 impl Paused {
     fn new(h: &Host) -> Self {
         use std::io::BufRead as _;
-        let vendor = h.root.join("vendor");
-        let lines = |name: &str| {
-            let file = super::held_fifo(&vendor.join(name));
+        let files = ["renewing", "signed-in", "go"].map(|f| h.root.join("vendor").join(f));
+        let (mut held, mut readers) = (Vec::new(), Vec::new());
+        let mut lines = |path: &Path| {
+            held.push(super::held_fifo(path));
+            // For reading alone, so that it ends once the one held is closed.
+            let file = std::fs::File::open(path).unwrap();
             let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
+            readers.push(std::thread::spawn(move || {
                 for line in std::io::BufReader::new(file).lines() {
                     if tx.send(line.unwrap()).is_err() {
                         break;
                     }
                 }
-            });
+            }));
             rx
         };
+        let (renewing, signed_in) = (lines(&files[0]), lines(&files[1]));
         Paused {
-            renewing: lines("renewing"),
-            signed_in: lines("signed-in"),
-            go: super::held_fifo(&vendor.join("go")),
+            renewing,
+            signed_in,
+            go: Some(super::held_fifo(&files[2])),
+            held,
+            readers,
+            files,
         }
     }
 
@@ -461,7 +472,22 @@ impl Paused {
 
     fn go(&mut self) {
         use std::io::Write as _;
-        self.go.write_all(b"\n").unwrap();
+        self.go.as_mut().unwrap().write_all(b"\n").unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Paused {
+    fn drop(&mut self) {
+        // First, so that no program that is left opens one that nobody reads.
+        for file in &self.files {
+            let _ = std::fs::remove_file(file);
+        }
+        self.go = None;
+        self.held.clear();
+        for reader in self.readers.drain(..) {
+            let _ = reader.join();
+        }
     }
 }
 

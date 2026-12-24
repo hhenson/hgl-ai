@@ -553,8 +553,11 @@ pub fn signed_in(login: &Path, staged: &Staged) -> io::Result<()> {
     write_new(&part, &new.bytes)?;
     std::fs::rename(part, login.join(FILE))?;
     held.bind(account.as_deref())?;
-    if let Some(named) = named {
-        note_account(login, ours.or(theirs).unwrap_or_default(), Some(named))?;
+    // A login without notes gets all of the new ones, also where they name no account.
+    if (named.is_some() || ours.is_none())
+        && let Some(notes) = ours.or(theirs)
+    {
+        note_account(login, notes, named)?;
     }
     // It is the login's by now. A binding that fails gets it at the next `give`.
     let dirs = held.bindings().unwrap_or_else(|e| {
@@ -732,6 +735,27 @@ mod tests {
         assert!(signed_in(login, &staged).is_err());
         let after = [FILE, ACCOUNT, auth::NOTES].map(|f| text(&login.join(f)));
         assert_eq!(after, before);
+    }
+
+    /// The directory of the sign-in goes, and with it the only other copy of its notes.
+    #[test]
+    fn a_first_sign_in_keeps_its_notes_also_without_an_account() {
+        for named in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let login = d.path();
+            let staged = Staged::new(login).unwrap();
+            let new = r#"{"claudeAiOauth":{"accessToken":"b","refreshToken":"s"}}"#;
+            std::fs::write(staged.dir().join(FILE), new).unwrap();
+            let mut noted = if named { notes("theirs") } else { json!({}) };
+            noted["theme"] = "dark".into();
+            std::fs::write(staged.dir().join(auth::NOTES), noted.to_string()).unwrap();
+            signed_in(login, &staged).unwrap();
+            drop(staged);
+            assert_eq!(text(&login.join(FILE)), new);
+            let kept: Value = serde_json::from_str(&text(&login.join(auth::NOTES))).unwrap();
+            assert_eq!(kept, noted);
+            assert_eq!(auth::account(login).is_some(), named);
+        }
     }
 
     /// Notes that cannot be read now could name the old account later, or hold settings.
