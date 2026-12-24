@@ -29,17 +29,24 @@ anything that I need to decide that should wait rather than forging ahead and wa
 resources".
 
 1. **Before a task is given out:** does it rest on an open question to the owner (the
-   specification, behaviour that users see, a rule of the owner's)? Then it is `blocked`
-   on that question and nobody codes it, not on a trial basis and not "with the
-   recommended option".
+   specification, a break for users that no ruling covers, a rule of the owner's)? Then
+   it gets `needs-owner`, with the question named, and nobody codes it, not on a trial
+   basis and not "with the recommended option".
 2. **A worker that meets such a question** stops there, sends the question (short, with
    options and a recommendation) and ends its turn: no branch for each option, no
-   reviews, no builds. The part of the task that does not depend on it may go on only as
-   a pull request of its own.
-3. **What an earlier ruling, the specification or a principle settles** is not a question
-   to the owner: settle it, and say from what.
-4. **Questions come early.** Triage and the architect look for them when an issue is made
-   ready, not the reviewer at the end.
+   reviews, no builds. The part of the task that does not depend on it may go on.
+3. **What an earlier ruling or the specification settles** is not a question to the
+   owner: settle it, and say from what.
+
+The architect's practice for this, not the owner's words:
+
+- The independent part goes on as a task and pull request of its own, because an open
+  owner question can hold the whole pull request at landing. In v3 a worker cannot open one:
+  it names the part in a `blocked` note, as `units/roles/skills/ask.md` says.
+- Triage and the architect look for such questions when an issue is made ready, not the
+  reviewer at the end.
+- A spike that proves a design (ROLE-4) goes on while the design's open points are the
+  team's to settle. A spike that rests on an open question to the owner waits too.
 
 ## 1. Team
 
@@ -746,14 +753,16 @@ owner's 2026-12-01 preference in hgl-ai#641 within ROLE-11's eligibility rules.
      takes the highest priority and risk of its members.
   7. **Kept apart.** P1s and wrong results a user meets today do not go into a bundle of
      small faults. A group of them with the same cause does make one bundle, at P1 or P2
-     (operator note 172601). Not bundled at all: design questions, anything waiting for
-     the owner, and work of a stage that is running. In hgl-ai and the HGL standard
-     library a bundle stays inside one unit.
+     (operator note 172601). Not bundled at all: design questions and work of a stage
+     that is running. Anything waiting for the owner is neither bundled nor given out
+     alone: it waits (ROLE-29). In hgl-ai and the HGL standard library a bundle stays
+     inside one unit.
   8. **Review findings.** A new small finding goes into the open bundle of its area while
      that has no author yet, not into an issue of its own.
   9. **Order.** First the bundle whose cause removes the most members. The controller
      gives out bundles before single P2 and P3 issues, and single small ones only for
-     what item 7 names. A compiler place is one bundle.
+     P1s, wrong results a user meets today, design questions and work of a running stage.
+     A compiler place is one bundle.
 - **ROLE-15 — Escalate once.** A task whose work is sent back twice for the same
   finding moves up a class (simple to standard, standard to complex). The controller
   judges "the same finding" and sends that second sendback with the next class and a
