@@ -948,6 +948,7 @@ async fn run_held(
                 merge: merge.as_ref(),
                 ready: &ready,
                 limits: &Limits::read(env),
+                relay: control.bridge.is_some(),
             });
             launch::launch(env, &handler, &ck.dir, prompt, idle, out, control, &mut run).await
         };

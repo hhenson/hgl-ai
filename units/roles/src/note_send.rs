@@ -49,6 +49,10 @@ impl<'a> TurnSend<'a> {
         })
     }
 
+    pub fn token(&self) -> &'a str {
+        self.token
+    }
+
     pub async fn submit(&self, name: &str, asked: &impl Serialize) -> Result<Value> {
         endpoint::submit(self.endpoint, self.token, name, asked).await
     }

@@ -33,7 +33,7 @@ the message of what a wait ended names the value. All are durations but
 | `child_grace` | `5s` | 1 s to 60 s | between TERM and KILL for a command that is ended, so that Git removes its lock files |
 | `child_kill_wait` | `5s` | 1 s to 60 s | for that command's process group to be gone after KILL |
 | `bridge_answer` | `60s` | 5 s to 10 min | for the bridge's reply to `prepared` |
-| `relay_answer` | `75s` | 61 s to 10 min | for the bridge's answer to a command of a control seat's run (the bridge waits 60 s for a unit) |
+| `relay_answer` | `75s` | 61 s to 10 min | for the bridge's answer to a command of a run (the bridge waits 60 s for a unit) |
 | `checkout_git` | `5m` | 0 s to 1 h | for another Git process in the checkout to end, before the commit is given up; `0s` tries once |
 | `checkout_git_retry` | `2s` | 1 s to 60 s | between two tries of that commit |
 | `merge_main` | `true` | `true`, `false` | whether the role brings the task's branch up to date with `main` |
@@ -310,19 +310,19 @@ question whose issue the journal does not have holds the Ready.
 A reviewer, an architect at a sign-off and a designer at a read are refused. Their turns never get
 the answer.
 
-## Reaching the hub from a control seat's turn
+## Reaching the hub from a turn
 
-With `--prepared-v1` the run of a control seat gets `HGL_AI_RELAY`, the
-address of the turn's endpoint (#3671). There the endpoint also takes
+With `--prepared-v1` a run gets `HGL_AI_RELAY`, the address of the turn's
+endpoint (#3671; a worker's since #4456). There the endpoint also takes
 `read`, `list` and `send` of `cmd.bridge.relay.v2`, with the turn's own
 token, and passes them to the bridge with the bridge's. The answer comes
 back unchanged. The bridge checks the role again.
 
 | Role | `read`, `list` | `send` |
 | --- | --- | --- |
-| controller | yes | `req.rules.set`, `req.builder.again`, `req.tester.again`, `req.coordinator.again`, `req.builder.log`, `req.tester.log` |
-| any other control seat | yes | `req.builder.log`, `req.tester.log` |
-| a worker | no | nothing |
+| controller | yes | `req.rules.set`, `req.builder.again`, `req.tester.again`, `req.coordinator.again`, `req.builder.log`, `req.tester.log`, `req.forge.find` |
+| any other control seat | yes | `req.builder.log`, `req.tester.log`, `req.forge.find` |
+| a worker | no | `req.forge.find`, `req.forge.write` |
 
 Anything else is refused here with its reason. Events go out with
 `hgl-ai note send`, and none from a controller's turn. The prompt names the
@@ -338,6 +338,36 @@ Where the bridge gives no line within `relay_answer`:
 
 A `send` without a line may have been sent. `unknown` names a request's ID,
 which only the bridge knows.
+
+## Proposing an issue
+
+Inside a worker's turn (#4456, `cmd.roles.issue.v1`):
+
+```
+hgl-ai issue new --title T (--body TEXT | --body-file FILE) [--unit NAME] [--json]
+```
+
+It is one `req.forge.write` with `create_issue` through the relay, in the
+repository of the task. `--unit` gives the one label `unit:NAME`. The bridge
+checks it again and names the proposer in the text. Secrets are masked first.
+
+The `key` is a digest of the turn, the repository, the title, the body and the
+unit, and `first_attempt` is the time in the turn's ID. So the same command
+again in the turn is the same write and makes no second issue. The forge
+adaptor never frees a key, so another unit is another write: a label that the
+forge does not have can be put right. A later turn is another write too.
+
+The run has the turn in `HGL_AI_TURN_ID` and the repository in
+`HGL_AI_TURN_REPO`. An adaptor gives `HGL_AI_TURN` a value of its own.
+
+| Exit | It means |
+| --- | --- |
+| 0 | the issue's number |
+| 1 | refused, with the reason whole. It can say that the issue was made without its label |
+| 10 | no answer: the same command again is safe |
+
+The implementor's prompt names this and `hgl-ai issues find` where the run has
+a relay. A reviewer names follow-ups in the receipt, and its prompt has neither.
 
 ## Instructions
 

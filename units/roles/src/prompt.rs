@@ -17,6 +17,8 @@ pub struct Context<'a> {
     pub merge: Option<&'a Merge>,
     pub ready: &'a Ask,
     pub limits: &'a Limits,
+    /// Whether the run reaches the hub through its bridge.
+    pub relay: bool,
 }
 
 /// What comes from the forge is in JSON, the body as each comment, so no text of it passes
@@ -107,7 +109,7 @@ pub fn build(c: Context<'_>) -> String {
     if let Some(merge) = c.merge {
         merging(&mut s, merge);
     }
-    skills(&mut s, c.ready);
+    skills(&mut s, c.ready, c.relay);
     if j.findings() {
         let _ = write!(
             s,
@@ -124,10 +126,18 @@ pub fn build(c: Context<'_>) -> String {
 
 /// What a worker can ask of the builder, the tester and the helpers. It comes with the
 /// role, so nothing is read from a home and v2's skill is not needed.
-fn skills(s: &mut String, ready: &Ask) {
+fn skills(s: &mut String, ready: &Ask, relay: bool) {
+    let issues = if relay {
+        concat!(
+            "Look up and propose issues\n",
+            include_str!("../skills/issues.md")
+        )
+    } else {
+        ""
+    };
     let _ = write!(
         s,
-        "Ask for a Ready build\n{}\n{}Ask for tests\n{}Ask for debugging\n{}Ask the owner\n{}Replies\n{}",
+        "Ask for a Ready build\n{}\n{}Ask for tests\n{}Ask for debugging\n{}Ask the owner\n{}{issues}Replies\n{}",
         ready.text(),
         include_str!("../skills/build.md"),
         include_str!("../skills/test.md"),
@@ -572,6 +582,7 @@ mod tests {
                 merge: None,
                 ready: &Ask::Plain,
                 limits: &Limits::default(),
+                relay: false,
             })
         };
         let s = render(&v);
@@ -615,6 +626,7 @@ mod tests {
             merge: None,
             ready: &Ask::Plain,
             limits,
+            relay: false,
         })
     }
 
@@ -682,6 +694,29 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_is_told_of_the_issue_commands_where_its_run_has_a_relay() {
+        let told = |relay: bool| {
+            build(Context {
+                job: &Job::parse(&example("assign")).unwrap(),
+                file: &json!({}),
+                held: None,
+                merge: None,
+                ready: &Ask::Plain,
+                limits: &Limits::default(),
+                relay,
+            })
+        };
+        let (with, without) = (told(true), told(false));
+        for command in ["hgl-ai issues find WORDS", "hgl-ai issue new --title"] {
+            assert!(with.contains(command) && !without.contains(command));
+        }
+        // They come before the text that says that there are no others.
+        let at = |part: &str| with.find(part).unwrap();
+        assert!(at("hgl-ai issue new") < at("The only helper commands are the ones above"));
+        assert!(!with.contains("neither does any write to the forge"));
+    }
+
+    #[test]
     fn only_a_send_back_with_findings_says_how_to_dispute() {
         let mut v = example("assign");
         let told = |v: &Value| {
@@ -692,6 +727,7 @@ mod tests {
                 merge: None,
                 ready: &Ask::Plain,
                 limits: &Limits::default(),
+                relay: false,
             })
             .contains("Dispute a finding\n- If a reviewer's finding")
         };
