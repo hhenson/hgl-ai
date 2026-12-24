@@ -290,19 +290,20 @@ fn with_question(mut t: Thread, opened: Option<&Opened>) -> Thread {
 }
 
 /// The message kept as the document `name`, and its revision. One that is not the message of its
-/// key, or that another one said than the same message in `messages`, is an error: its words would
-/// become theirs.
+/// key, or not the same as in `messages`, whose first has the number `older`, is an error: its words
+/// would become those of another.
 async fn whole_at(
     hub: &dyn Hub,
     name: &str,
     messages: &[model::Message],
+    older: u64,
 ) -> Result<Option<(Whole, Revision)>> {
     let Some(doc) = hub.doc_get(name).await? else {
         return Ok(None);
     };
     let revision = doc.revision;
     let whole: Whole = decode(doc)?;
-    if !mend::is_its_own(name, &whole.message, messages) {
+    if !mend::is_its_own(name, &whole, messages, older) {
         return Err(not_its_own(name));
     }
     Ok(Some((whole, revision)))
@@ -314,6 +315,19 @@ fn not_its_own(name: &str) -> Error {
         "{name} holds the words of another ({way} mends it)"
     ))
     .into()
+}
+
+/// The document that keeps `m`, the message number `n` of the thread `id`, which has no id of its
+/// own: the one under the number alone, where that has it already.
+async fn numbered(hub: &dyn Hub, id: &str, m: &model::Message, n: u64) -> Result<String> {
+    let old = format!("{WHOLE}{id}.{n}");
+    match whole_at(hub, &old, std::slice::from_ref(m), n).await {
+        Ok(Some((whole, _))) if whole.message.id.is_none() => Ok(old),
+        Ok(_) | Err(Error::Hub(HubError::Invalid(_))) => {
+            Ok(format!("{WHOLE}{id}.{}{n}", mend::NUMBERED))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Keep beside the record what it leaves out, before it is written over `of`.
@@ -341,25 +355,28 @@ pub(crate) async fn keep(hub: &dyn Hub, id: &str, left: &Left, of: Option<Revisi
             }
         }
     }
-    let name = |m: &model::Message, n: u64| match &m.id {
-        Some(message) => format!("{WHOLE}{id}.{message}"),
-        None => format!("{WHOLE}{id}.{n}"),
-    };
-    for m in left.cut.iter().filter(|m| m.id.is_some()) {
+    for m in &left.cut {
+        // One with no id is kept once it is dropped.
+        let Some(message) = &m.id else {
+            continue;
+        };
         let whole = Whole {
             message: m.clone(),
             n: None,
         };
         // One that is there is this message, kept before it was shortened.
-        let name = name(m, 0);
+        let name = format!("{WHOLE}{id}.{message}");
         if !create(hub, &name, &whole).await? {
-            whole_at(hub, &name, std::slice::from_ref(m)).await?;
+            whole_at(hub, &name, std::slice::from_ref(m), 0).await?;
         }
     }
     for (n, m) in &left.dropped {
-        let name = name(m, *n);
+        let name = match &m.id {
+            Some(message) => format!("{WHOLE}{id}.{message}"),
+            None => numbered(hub, id, m, *n).await?,
+        };
         loop {
-            let there = whole_at(hub, &name, std::slice::from_ref(m)).await?;
+            let there = whole_at(hub, &name, std::slice::from_ref(m), *n).await?;
             let revision = there.as_ref().map(|(_, r)| *r);
             let there = there.map(|(whole, _)| whole);
             // The text is whole there, and the rest is newer in the record.
@@ -386,7 +403,13 @@ pub(crate) async fn keep(hub: &dyn Hub, id: &str, left: &Left, of: Option<Revisi
         }
     }
     if let Some(a) = &left.answer {
-        create(hub, &format!("{ANSWERED}{id}"), a).await?;
+        let name = format!("{ANSWERED}{id}");
+        if !create(hub, &name, a).await?
+            && let Some(there) = read::<Answer>(hub, &name).await?
+            && !a.is_of(&there)
+        {
+            return Err(not_its_own(&name));
+        }
     }
     // The last, as this is the end of an act: nothing before it can fail any more.
     for p in &left.proposals {
@@ -429,6 +452,7 @@ async fn has(hub: &dyn Hub, t: &Thread, id: &str) -> Result<bool> {
         return Ok(t.has(id));
     }
     let whole = read::<Whole>(hub, &format!("{WHOLE}{}.{id}", t.id)).await?;
+    let whole = whole.filter(|w| w.message.id.as_deref() == Some(id));
     Ok(whole.and_then(|w| w.n).is_some_and(|n| n < t.older))
 }
 
@@ -764,11 +788,13 @@ pub async fn record(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Record
 /// The message `id` of `t`, whole, also where the record has dropped it.
 pub(crate) async fn message(hub: &dyn Hub, t: &Thread, id: &str) -> Result<Option<model::Message>> {
     let kept = t.messages.iter().find(|m| m.id.as_deref() == Some(id));
+    let name = format!("{WHOLE}{}.{id}", t.id);
     let whole = match t.partial() {
-        true => whole_at(hub, &format!("{WHOLE}{}.{id}", t.id), &t.messages).await?,
+        true => whole_at(hub, &name, &t.messages, t.older).await?,
         false => None,
     };
     let whole = whole.map(|(whole, _)| whole);
+    let whole = whole.filter(|whole| whole.message.id.as_deref() == Some(id));
     Ok(match (kept, whole) {
         (Some(m), Some(whole)) => Some(model::Message {
             body: whole.message.body,
@@ -1906,7 +1932,8 @@ async fn mark(hub: &dyn Hub, of: &Carried, fate: &Fate) -> Result<bool> {
     };
     let revision = doc.revision;
     let mut whole: Whole = decode(doc)?;
-    if !set(&mut whole.message.fate) {
+    let own = whole.message.id.as_deref() == Some(of.message.as_str());
+    if !own || !set(&mut whole.message.fate) {
         return Ok(true);
     }
     written(hub.doc_update(&name, encode(&whole), revision).await)
@@ -2028,7 +2055,7 @@ async fn whole(hub: &dyn Hub, t: Thread) -> Result<Thread> {
     let mut t = with_question(t, how.as_ref());
     let mut dropped = Vec::new();
     for name in hub.doc_keys(&format!("{WHOLE}{id}.")).await? {
-        let Some((whole, _)) = whole_at(hub, &name, &t.messages).await? else {
+        let Some((whole, _)) = whole_at(hub, &name, &t.messages, t.older).await? else {
             continue;
         };
         // One with no id is beside the record only once it is dropped.
@@ -2049,14 +2076,13 @@ async fn whole(hub: &dyn Hub, t: Thread) -> Result<Thread> {
     }
     // With none in the record it is of a write that did not come to its end.
     let name = format!("{ANSWERED}{id}");
-    if t.answer.is_some()
-        && let Some(a) = read::<Answer>(hub, &name).await?
+    if let Some(a) = &mut t.answer
+        && let Some(whole) = read::<Answer>(hub, &name).await?
     {
-        if !mend::is_the_answer(&a, &t) {
+        if !a.is_of(&whole) {
             return Err(not_its_own(&name));
         }
-        let fate = t.answer.take().map(|a| a.fate).unwrap_or_default();
-        t.answer = Some(Answer { fate, ..a });
+        (a.text, a.note) = (whole.text, whole.note);
     }
     // The record is newer than what is beside it.
     for name in hub.doc_keys(&format!("{DECISION}{id}.")).await? {

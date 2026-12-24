@@ -91,27 +91,29 @@ pub(crate) fn beside(name: &str) -> Option<&str> {
     key.split('.').next()
 }
 
-/// Whether `message`, kept as the document `name`, is the one of that key, and of the same sender as
-/// that one has in `messages`.
-pub(crate) fn is_its_own(name: &str, message: &Message, messages: &[Message]) -> bool {
-    let Some(key) = key(name) else {
+/// Whether `whole`, kept as the document `name`, is the message of that key, and the same as that one
+/// is in `messages`, whose first has the number `older`.
+pub(crate) fn is_its_own(name: &str, whole: &Whole, messages: &[Message], older: u64) -> bool {
+    let (Some(key), message) = (key(name), &whole.message) else {
         return false;
     };
-    match &message.id {
-        Some(id) => {
-            let mut same = messages.iter().filter(|m| m.id.as_ref() == Some(id));
-            id == key && same.all(|m| (&m.sender, &m.user) == (&message.sender, &message.user))
-        }
-        // It is kept by its number.
-        None => key.parse::<u64>().is_ok(),
+    let mut of_key = messages.iter().filter(|m| m.id.as_deref() == Some(key));
+    if let Some(id) = &message.id {
+        return id == key && of_key.all(|m| m.is_of(message));
     }
+    // One with no id is kept by its number, before [`NUMBERED`] under that alone. A message whose
+    // id is that number has the key then.
+    let Ok(n) = key.strip_prefix(NUMBERED).unwrap_or(key).parse::<u64>() else {
+        return false;
+    };
+    let at = n.checked_sub(older).and_then(|at| usize::try_from(at).ok());
+    let there = at.and_then(|at| messages.get(at));
+    let mut there = there.into_iter().filter(|m| m.id.is_none());
+    of_key.next().is_none() && whole.n.is_none_or(|own| own == n) && there.all(|m| m.is_of(message))
 }
 
-/// Whether `answer` is the one that `t` has, where it has one.
-pub(crate) fn is_the_answer(answer: &Answer, t: &Thread) -> bool {
-    let said = |a: &Answer| (a.choice, a.user.clone(), a.at.clone());
-    t.answer.as_ref().is_none_or(|a| said(a) == said(answer))
-}
+/// Before the number in the key of a message that has no id: no id has a dot, so none is such a key.
+pub(crate) const NUMBERED: &str = "n.";
 
 /// What the document `name` beside a record is kept by there: the id of a message, say.
 fn key(name: &str) -> Option<&str> {
@@ -130,21 +132,18 @@ enum Mend {
 }
 
 /// A message or a decision stays only as a whole: with a part of it left out it could say
-/// something else, such as that a struck decision stands. One of another key, or of another sender
-/// than in the record of `t`, goes. What is lost of its place in the thread is left out.
+/// something else, such as that a struck decision stands. One of another key, or that is
+/// not the same in the record `t`, goes. What is lost of its place in the thread is left out.
 fn mend(name: &str, value: &Value, t: &Thread) -> Mend {
     fn read<T: DeserializeOwned>(value: &Value) -> Option<T> {
         serde_json::from_value(value.clone()).ok()
     }
     let (good, new) = if name.starts_with(WHOLE) {
-        let own = |m: &Message| is_its_own(name, m, &t.messages);
-        let new = read::<Message>(&value["message"]).filter(own);
+        let n = value["n"].as_u64();
+        let new = read::<Message>(&value["message"]).map(|message| Whole { message, n });
+        let new = new.filter(|whole| is_its_own(name, whole, &t.messages, t.older));
         let good = new.is_some() && read::<Whole>(value).is_some();
-        let new = new.map(|message| {
-            let n = value["n"].as_u64();
-            encode(&Whole { message, n })
-        });
-        (good, new)
+        (good, new.as_ref().map(encode))
     } else if name.starts_with(DECISION) {
         // Any that the record has is newer.
         let own = |d: &Decision| key(name) == Some(d.id.as_str());
@@ -159,7 +158,7 @@ fn mend(name: &str, value: &Value, t: &Thread) -> Mend {
         let own = |c: &Change| key(name) == Some(c.id.as_str());
         (read::<Change>(value).is_some_and(|c| own(&c)), None)
     } else {
-        let own = |a: &Answer| is_the_answer(a, t);
+        let own = |whole: &Answer| t.answer.as_ref().is_none_or(|a| a.is_of(whole));
         (read::<Answer>(value).is_some_and(|a| own(&a)), None)
     };
     match (good, new) {
@@ -343,7 +342,12 @@ mod tests {
         let whole = format!("{WHOLE}{ID}.m-1");
         let decision = format!("{DECISION}{ID}.d-1");
         let line = json!({ "id": "d-1", "at": AT, "line": "Do it.", "by": "owner" });
-        let t = json!({ "messages": [message("m-1")] });
+        let mut legacy = message("m-1");
+        legacy.as_object_mut().unwrap().remove("id");
+        let by_id = format!("{WHOLE}{ID}.123");
+        let by_number = format!("{WHOLE}{ID}.124");
+        let numbered = format!("{WHOLE}{ID}.n.123");
+        let t = json!({ "messages": [message("m-1"), message("123")] });
         let t = mended(ID, &t, None, AT).unwrap();
         let mut seats = message("m-1");
         seats["sender"] = json!("seat-a");
@@ -378,6 +382,32 @@ mod tests {
                 &decision,
                 json!({ "decision": struck, "of": 4 }),
                 Mend::Removed,
+            ),
+            // One with no id, by its number, and not under the id that another message has.
+            (
+                &by_id,
+                json!({ "message": legacy, "n": "?" }),
+                Mend::Removed,
+            ),
+            (
+                &by_id,
+                json!({ "message": legacy, "n": 123 }),
+                Mend::Removed,
+            ),
+            (
+                &by_number,
+                json!({ "message": legacy, "n": 124 }),
+                Mend::Good,
+            ),
+            (
+                &by_number,
+                json!({ "message": legacy, "n": 3 }),
+                Mend::Removed,
+            ),
+            (
+                &numbered,
+                json!({ "message": legacy, "n": 123 }),
+                Mend::Good,
             ),
             (&format!("{CHANGE}{ID}.c-1"), json!([]), Mend::Removed),
             (&format!("{ANSWERED}{ID}"), json!("yes"), Mend::Removed),

@@ -671,6 +671,12 @@ pub fn shorten_with(s: &mut String, max: usize, marker: &str) -> bool {
     true
 }
 
+/// Whether `short` is `whole`, or what a record has of it.
+fn is_of(short: &str, whole: &str) -> bool {
+    let start = short.strip_suffix(SHORTENED);
+    short == whole || start.is_some_and(|start| whole.starts_with(start))
+}
+
 /// The first of `links` that are at most `max` bytes, encoded; whether some went.
 fn fewer(links: &mut Vec<Link>, max: usize) -> bool {
     // The brackets, less the comma that the last one lacks.
@@ -693,6 +699,32 @@ pub fn clipped(s: &str, max: usize) -> std::borrow::Cow<'_, str> {
     let mut c = s.to_string();
     shorten_with(&mut c, max, CLIPPED);
     c.into()
+}
+
+impl Message {
+    /// Whether this is `whole` as a record has it: by the same one, and with no other words.
+    pub(crate) fn is_of(&self, whole: &Message) -> bool {
+        let by = |m: &Message| {
+            let (id, sender) = (m.id.clone(), m.sender.clone());
+            (id, sender, m.user.clone(), m.at.clone(), m.relayed)
+        };
+        by(self) == by(whole)
+            && is_of(&self.body, &whole.body)
+            && whole.links.starts_with(&self.links)
+    }
+}
+
+impl Answer {
+    /// Whether this is `whole` as a record has it: the same choice, and with no other words.
+    pub(crate) fn is_of(&self, whole: &Answer) -> bool {
+        let said = |a: &Answer| {
+            let by = (a.user.clone(), a.at.clone(), a.relayed);
+            (a.choice, a.option.clone(), by)
+        };
+        said(self) == said(whole)
+            && is_of(&self.text, &whole.text)
+            && is_of(&self.note, &whole.note)
+    }
 }
 
 impl Thread {

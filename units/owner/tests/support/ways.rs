@@ -614,7 +614,15 @@ async fn a_message_beside_the_record_is_mended() {
         "another",
         "another whole",
         "a seat's",
+        "other words",
+        "no id",
+        "a number",
     ] {
+        // A request's id can be a number, as the key of a message with no id was.
+        let said = match case {
+            "no id" | "a number" => "123",
+            _ => "r-2",
+        };
         let fleet = Fleet::new().await;
         let one = Tuning {
             messages_kept: 1,
@@ -623,10 +631,10 @@ async fn a_message_beside_the_record_is_mended() {
         let started = service::start(fleet.owner(), Arc::new(Live::fixed(one))).await;
         let mut up = started.unwrap();
         fleet.question(&mut up).await;
-        fleet.said("r-2", accept(Q)).await;
-        let kept = format!("doc.owner.whole.{Q}.r-2");
+        fleet.said(said, accept(Q)).await;
+        let kept = format!("doc.owner.whole.{Q}.{said}");
         let message = fleet.thread(Q).await["messages"][0].clone();
-        assert_eq!(message["id"], "r-2");
+        assert_eq!(message["id"], said);
         let other = |id: &str| {
             json!({ "id": id, "sender": "impl-demo#12", "at": message["at"],
                 "body": "Not the owner's.", "links": [{ "to": "demo#99" }] })
@@ -636,7 +644,22 @@ async fn a_message_beside_the_record_is_mended() {
             "no place" => json!({ "message": message, "n": "?" }),
             "another" => json!({ "message": other("m-9"), "n": "?" }),
             "another whole" => json!({ "message": other("m-9"), "n": 0 }),
-            _ => json!({ "message": other("r-2"), "n": 0 }),
+            "a seat's" => json!({ "message": other("r-2"), "n": 0 }),
+            "other words" => {
+                let mut message = message.clone();
+                message["body"] = json!("Not the owner's.");
+                json!({ "message": message, "n": 0 })
+            }
+            _ => {
+                let mut message = other("");
+                message.as_object_mut().unwrap().remove("id");
+                let n = if case == "no id" {
+                    json!("?")
+                } else {
+                    json!(123)
+                };
+                json!({ "message": message, "n": n })
+            }
         };
         let hub = fleet.owner();
         hub.doc_create(&kept, bad.clone()).await.unwrap();
@@ -665,7 +688,7 @@ async fn a_message_beside_the_record_is_mended() {
         assert_eq!(record["after"]["beside"], json!({ &kept: new }), "{case}");
         assert_eq!(record["before"]["record"]["state"], "answered");
         assert_eq!(record["after"]["record"]["state"], "answered");
-        let copy = format!("doc.owner.unread.o-1.whole.{Q}.r-2");
+        let copy = format!("doc.owner.unread.o-1.whole.{Q}.{said}");
         assert_eq!(hub.doc_get(&copy).await.unwrap().unwrap().value, bad);
 
         fleet.clock.advance(Duration::seconds(30));
@@ -676,15 +699,76 @@ async fn a_message_beside_the_record_is_mended() {
         .await;
         let shown = fleet.show(&["show", Q]).await.unwrap().value;
         let all = shown["messages"].as_array().unwrap();
-        for id in ["r-2", "o-1", "m-1"] {
+        for id in [said, "o-1", "m-1"] {
             assert!(all.iter().any(|m| m["id"] == id), "{id}: {shown}");
         }
-        let owners = all.iter().find(|m| m["id"] == "r-2").unwrap();
+        let owners = all.iter().find(|m| m["id"] == said).unwrap();
         for field in ["sender", "user", "body", "links"] {
             assert_eq!(owners[field], message[field], "{case} {field}");
         }
         assert!(!shown.to_string().contains("Not the owner's."), "{case}");
     }
+}
+
+/// A message with no id and one whose id is its number are both dropped: each is kept as its own.
+#[tokio::test]
+async fn a_number_is_no_id() {
+    let fleet = Fleet::new().await;
+    let one = Tuning {
+        messages_kept: 1,
+        ..Tuning::default()
+    };
+    let started = service::start(fleet.owner(), Arc::new(Live::fixed(one))).await;
+    let mut up = started.unwrap();
+    fleet.question(&mut up).await;
+    fleet.said("0", accept(Q)).await;
+    let owners = fleet.thread(Q).await["messages"][0].clone();
+    let old = json!({ "sender": "impl-demo#12", "at": owners["at"], "body": "An old one." });
+    let name = format!("doc.owner.thread.{Q}");
+    fleet
+        .breaks(&name, json!({ "messages": [old, owners] }))
+        .await;
+    fleet.said("r-2", say(Q, "Well.")).await;
+    assert_eq!(fleet.texts(Q).await, ["Well."]);
+    let shown = fleet.show(&["show", Q]).await.unwrap().value;
+    let all = shown["messages"].as_array().unwrap();
+    let said: Vec<_> = all.iter().map(|m| (&m["sender"], &m["body"])).collect();
+    assert_eq!(
+        said,
+        [
+            (&old["sender"], &old["body"]),
+            (&owners["sender"], &owners["body"]),
+            (&json!("owner"), &json!("Well.")),
+        ]
+    );
+}
+
+/// The whole answer beside the record gives back what the record shortened, and never another
+/// choice.
+#[tokio::test]
+async fn another_choice_is_not_taken() {
+    let fleet = Fleet::new().await;
+    let mut up = fleet.start().await;
+    fleet.question(&mut up).await;
+    let note = "w".repeat(20 << 10);
+    let answer = json!({ "id": Q, "type": "answer", "user": "github:owner-login",
+        "choice": "option", "option": "b", "note": note });
+    fleet.said("r-2", answer).await;
+    let shown = fleet.show(&["show", Q]).await.unwrap().value;
+    assert_eq!(shown["answer"]["option"], "b");
+    assert!(shown["answer"]["note"] == json!(note));
+
+    let kept = format!("doc.owner.answered.{Q}");
+    fleet.breaks(&kept, json!({ "option": "a" })).await;
+    let shown = fleet.show(&["show", Q]).await.unwrap().value;
+    assert_eq!(shown["answer"]["option"], "b");
+    assert_eq!(fleet.closes("o-1", Q).await.state, State::Done);
+    let record = &fleet.sent("evt.owner.override")[0].2;
+    assert_eq!(record["before"]["beside"][&kept]["option"], "a");
+    assert_eq!(record["after"]["beside"], json!({ &kept: null }));
+    let shown = fleet.show(&["show", Q]).await.unwrap().value;
+    assert_eq!(shown["answer"], fleet.thread(Q).await["answer"]);
+    assert_eq!(shown["answer"]["option"], "b");
 }
 
 /// The unit stops after a close that mended a message beside the record, and that one changes

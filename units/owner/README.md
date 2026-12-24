@@ -252,8 +252,8 @@ Each state in which the unit refuses, waits or stops, against the card in
   comes from `doc.owner.opened`, and no word of the owner is moved.
 - **To mend what is beside a record** is to keep a message or a decision that can be read whole, and
   to remove anything else: a part of it could say something else. One that is not of its key, or
-  of another sender than the same message in the record, is removed too, and no other write takes
-  words from it. The thread then has what its record still holds. The document as it was stays as
+  that is not what the record has or shortened, is removed too, and no other write takes words from
+  it. The thread then has what its record still holds. The document as it was stays as
   `doc.owner.unread.<request>.<key>`, and as the close left it as
   `doc.owner.mended.<request>.<key>`. In the override's record `before` and `after` are then
   `{"record", "beside"}`, with these documents by name, or `{"kept": NAME}` for one that has no
@@ -396,7 +396,7 @@ events for 14 days only, and `thread show` puts it together again.
 | Document | Holds |
 | --- | --- |
 | `doc.owner.opened.<thread>` | The seat by its parts, whether it is the deputy, the task, the version and commit of a release, and the question whole; of a thread of v2 the digest of what came in, and whether it has its end there |
-| `doc.owner.whole.<thread>.<message id>` | A message that the record shortened or dropped |
+| `doc.owner.whole.<thread>.<message id>` | A message that the record shortened or dropped; `n.<number>` for one with no id |
 | `doc.owner.answered.<thread>` | An answer that the record shortened |
 | `doc.owner.decision.<thread>.<decision>` | A decision that the record dropped, and the revision that had it |
 | `doc.owner.change.<thread>.<change>` | A change that the record dropped |
