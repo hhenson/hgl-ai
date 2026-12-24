@@ -286,7 +286,7 @@ impl View {
             Seat::Topic { name, .. } | Seat::Control { name } => {
                 let mut rows = list(&self.rules, "seat").iter();
                 let row = rows.find(|row| row["name"] == name.as_str());
-                let account = row.map_or(&Value::Null, |row| &row["account"]);
+                let account = dispatch_hold::login_of(row.unwrap_or(&Value::Null), name);
                 let host = bindings::holder(self.value(name))?;
                 let role = bound::control_role(&self.rules, name);
                 (name.as_str(), role, json!({"host":host,"account":account}))
@@ -1443,6 +1443,44 @@ mod tests {
             let text = text_of(&done, id);
             assert!(text.contains(hold), "{text}");
             assert_eq!(text.matches("hold clear").count(), 1, "{text}");
+        }
+    }
+
+    /// The fleet table places the desk, so its row names no account: a hold of its profile's
+    /// login, or without one of its own name, keeps its topic's reply.
+    #[tokio::test(start_paused = true)]
+    async fn a_hold_of_the_login_of_a_desk_that_the_fleet_places_is_named() {
+        for (profile, login) in [(Some("shared"), "shared"), (None, "desk")] {
+            let mut rig = Rig::new().await;
+            rig.alive("one").await;
+            let desk = rig.desk(json!([])).await;
+            let seat = json!({"kind":"topic","name":"desk","repo":"demo","issue":33});
+            let (row, summary, record) = Rig::build(&seat, "a-14", BUILD);
+            rig.topic(33, json!([row])).await;
+            rig.replied(&seat, "a-14", "reply", summary).await;
+            rig.recorded(record).await;
+            rig.bound("impl", 33, "one", json!({})).await;
+            rig.taken("tree", &worker("impl", 33)).await;
+            let stated = json!({"id":12,"rules":3,"reason":"maintenance","queued":1});
+            rig.held(desk, stated).await;
+            rig.holds(json!([{"id":12,"reason":"maintenance",
+                "covers":{"kind":"account","account":login}}]))
+                .await;
+            let hub = rig.p.connect("rules");
+            let live = hub.doc_get(RULES).await.unwrap().unwrap();
+            let mut rules = live.value;
+            rules["fleet"] = json!({"bridge_hosts":{"one":["desk"]}});
+            if let Some(profile) = profile {
+                rules["seat"][0]["profile"] = json!(profile);
+            }
+            hub.doc_update(RULES, rules, live.revision).await.unwrap();
+
+            let done = rig.look().await;
+            for (id, waits) in [("reply", "held"), ("tree", "tree")] {
+                assert_eq!(note(&done, id)["waits"], waits, "{login} {id}");
+                let text = text_of(&done, id);
+                assert!(text.contains("`hgl-ai hold clear 12`"), "{login}: {text}");
+            }
         }
     }
 }

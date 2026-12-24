@@ -34,7 +34,8 @@ impl SeatConfig {
         ) {
             return Ok(None);
         }
-        let (account, runtime) = if let Some(a) = row["account"].as_str() {
+        let a = login_of(row, name);
+        let (account, runtime) = if row["account"].is_string() {
             let account = &rules["accounts"][a];
             ensure!(account.is_object(), "unknown account");
             if account["host"] != host {
@@ -49,7 +50,7 @@ impl SeatConfig {
             {
                 return Ok(None);
             }
-            (row["profile"].as_str().unwrap_or(name), &row["runtime"])
+            (a, &row["runtime"])
         };
         // The rules' models alone say whose a model is. A runtime only picks
         // the local model of a legacy row that names none; that model, too,
@@ -89,6 +90,13 @@ impl SeatConfig {
             text: rules["runbook"]["text"].as_str().unwrap_or_default().into(),
         }))
     }
+}
+
+/// The login of the control seat `name`, by its row in the rules. A seat that the fleet
+/// table places names no account: it is its profile's, or its own.
+pub(super) fn login_of<'a>(row: &'a Value, name: &'a str) -> &'a str {
+    let named = row["account"].as_str().or(row["profile"].as_str());
+    named.unwrap_or(name)
 }
 
 #[derive(Deserialize, Clone)]
