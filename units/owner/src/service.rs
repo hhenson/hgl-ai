@@ -179,7 +179,7 @@ impl Unit for Owner {
             ),
         };
         let seat = match store::conversation_seat(hub, None).await {
-            Ok(seat) => Check::ok(
+            Ok((seat, _)) => Check::ok(
                 "controller",
                 format!("a conversation goes to {}", seat.written()),
             ),

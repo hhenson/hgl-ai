@@ -209,14 +209,17 @@ pub struct Message {
     /// The owner's, and all of the terminal: where they were said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<Via>,
-    /// This one and the three below are kept as they are: nothing here writes them yet
-    /// (hgl-ai#3958).
+    /// A seat's: the records that it rests on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<Link>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unknown: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asks_back: bool,
+    /// A seat's: it is for the thread alone, and the owner gets no word of it elsewhere.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub thread_only: bool,
+    /// A seat's: the model that said it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Pasted text was left out of it.
@@ -408,7 +411,7 @@ pub struct Thread {
     /// The repositories that the thread is about, sorted ([`Thread::find_projects`]).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub projects: BTreeSet<String>,
-    /// The owner's choice of a model, kept as it is (hgl-ai#3958).
+    /// The owner's choice of a model for the thread, a row of the deputy's menu.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// The day whose words of the terminal this conversation holds.
