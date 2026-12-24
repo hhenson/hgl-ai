@@ -1982,7 +1982,10 @@ fn a_pattern_kill_in_one_run_leaves_the_other_runs_process_alone() {
             "--exact",
             "pattern_kill_helper",
         ];
+        // Under the share of the other run, which holds it until this loop ends: on a host
+        // with room for one, a share of its own would be waited for without end.
         let out = cap(&args)
+            .env(hgl_ai_cap::POOLED_ENV, "1")
             .env("CAP_KILL_MARK", &mark)
             .env("CAP_KILL_OTHER", pid.trim())
             .output()
