@@ -369,7 +369,8 @@ tester's own environment, and `rustup_home` (an absolute path, default none) is 
 The running service reads these eleven, and `peers`, again before each use, so a
 change needs no restart. A run keeps the `step_artifacts_mib` and the `failed_`
 figures that it started with. A value out of range, or a file that does not load, keeps the last
-good ones.
+good ones; a tester that starts has none, so a bad value, a `step_env` that names
+`CARGO_HOME` among them, stops its start.
 The service's own `health` shows the values in force, and the log has each
 change. `resources.step_min_jobs` (0 to 1024, default 2) is the least jobs
 of a step whose recipe sets no `min_jobs`, while memory allows. A value out

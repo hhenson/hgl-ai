@@ -277,7 +277,10 @@ async fn override_host(h: &dyn Hub, body: &Value, again: Option<&str>) -> Result
             .doc_get(&format!("doc.tester.override-claim.{request}"))
             .await?
     {
-        return Ok(claim.value["env"]["host"].as_str().map(str::to_owned));
+        // The kit's own document: read it as its type, so that a change there is an error.
+        let claim: hgl_ai_kit::Claim = serde_json::from_value(claim.value)
+            .with_context(|| format!("override claim of {request} is not the kit's"))?;
+        return Ok(claim.env["host"].as_str().map(str::to_owned));
     }
     let id = body["item"]["id"].as_str().context("missing run id")?;
     check_build_id(id)?;
@@ -493,7 +496,18 @@ async fn an_override_asked_again_goes_where_it_went_first() {
             let lost = ask.await.unwrap_err().to_string();
             assert!(lost.contains(&format!("--id {}", request.env.id)), "{lost}");
             if sent.is_empty() {
-                let claim = json!({"env":request.env.fixed(),"body":request.body});
+                let claim = hgl_ai_kit::Claim {
+                    request: request.env.id.clone(),
+                    by: request.env.sender.clone(),
+                    way: Some("end".into()),
+                    env: request.env.fixed(),
+                    body: request.body.clone(),
+                    event: format!("{}-event", request.env.id),
+                    refusal: None,
+                    acts: false,
+                    published: false,
+                };
+                let claim = serde_json::to_value(claim).unwrap();
                 let claimed = format!("doc.tester.override-claim.{}", request.env.id);
                 tester.doc_create(&claimed, claim).await.unwrap();
                 if before.is_none() {
@@ -507,6 +521,25 @@ async fn an_override_asked_again_goes_where_it_went_first() {
         // The kit binds the request to these.
         assert_eq!(sent[0].fixed(), sent[1].fixed());
     }
+}
+
+/// hgl-ai#4562: a claim that is not the kit's type is an error. Read by field names it
+/// gave no host, and the retry went out as another request, which the kit refuses.
+#[tokio::test]
+async fn a_claim_that_is_not_the_kits_is_an_error_and_no_other_request() {
+    let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    let tester = hub.connect("tester");
+    let again = "20261218-181500-6e7f81";
+    let name = format!("doc.tester.override-claim.{again}");
+    tester
+        .doc_create(&name, json!({"env":{"host":"test-b"},"body":{}}))
+        .await
+        .unwrap();
+    let body = json!({"way":"end","item":{"id":"20261218-181500-6e7f80"},"reason":"gone"});
+    let e = override_host(&tester, &body, Some(again))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("not the kit's"), "{e}");
 }
 
 #[tokio::test]

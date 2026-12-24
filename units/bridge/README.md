@@ -205,7 +205,7 @@ of that program, `played_tree`, which answers for `hgl-ai tree`, or `tree`, a te
 most `load_history_every_s`), `load_history_every_s` (600), `load_history_s` (86400, at
 most 288 times `load_history_every_s`), `host_every_s` (600), `hub_store_wait_s` (5, in
 force at most `load_every_s`), `hub_store_answer_bytes` (1048576), `volume_wait_s`
-(5, in force at most `load_every_s`), `helper_report_s` (3600) and `tree_limit_s` (600). The file is
+(5, in force at most `load_every_s`), `helper_report_s` (3600), `tree_limit_s` (600) and `override_wait_s` (300). The file is
 read again at each beat of 30 s, so a change
 needs no restart. A file that does not parse, or a value that is not valid,
 leaves the last good ones in force. The health check `settings` shows those,
@@ -243,8 +243,9 @@ while the bridge still starts ends it in the same way.
 `src/ways.rs` serves the ways of the card (`design/v3/3-contracts.md`, #4309), and
 `src/passed.rs` has the seat loop's side of a note's way. The operator's own `[hub]`
 sends a way, to any bridge; a tree's goes to the bridge of its host. `override` alone
-lists them. Without an answer the outcome is not known: ask again with the `--id` that
-the command prints.
+lists them. Without an answer in `override_wait_s` the outcome is not known: ask again
+with the `--id` that the command prints. The command reads that figure at each run from
+its own host's `[bridge.tuning]`. A bad table there gives the default, and the message says why.
 
 ```
 hgl-ai bridge override deliver NOTE --at REVISION|none --reason TEXT [--thread ID] [--id ID]
@@ -287,14 +288,20 @@ without its group is one of these.
   the notes that wait at each beat and lets that one note past the hold and the login, once.
   The turn claims the revision that has the row, so one that a move or a drop refused starts
   nothing.
-- `drop` keeps the whole note in `doc.bridge.aside.<id>` and writes the note's end.
+- `drop` keeps the whole note in `doc.bridge.aside.<id>` and writes the note's end. A
+  dropped reply ends no wait, and a dropped closure ends no topic.
 - `move` takes a control seat of the rules or a worker of the note's task. It sends that
   seat a `note.moved`, whose bridge fetches the first note itself. The first seat's copy is
   acknowledged once the note has its end. The ask that it answers leaves that seat's
-  list by the same proof as an admission there: a reply whose work was replaced ends no
+  list, and its handoff's, by the same proof as an admission there: a reply whose work was replaced ends no
   wait. Until that is settled the request is asked again. A note of the coordinator is refused: `drop` it, then
   `hgl-ai coordinator override step`.
-- `tree remove` and `tree set-branch` run `hgl-ai tree` for at most `tree_limit_s`.
+- `move` sends its notice under the request's id, so an `--id` that is another message's is refused.
+- The record's `before` is the note's document as it was, kept in `doc.bridge.before.<request>`.
+- `tree remove` and `tree set-branch` run `hgl-ai tree` for at most `tree_limit_s`. A key of
+  v2 (`<host>.<seat>.<repo>-<issue>[-review]`) runs `remove SEAT REPO ISSUE [--review]`, which
+  always saves the work; the record's `after` names the place (`salvage`).
+- `turns` leaves out what is no end of the document's own seat and task: `left_out` in the record.
 
 ## Notes that wait
 

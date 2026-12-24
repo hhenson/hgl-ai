@@ -1,7 +1,7 @@
 //! v2 Check, Level, line and any_fail moved to the kit. Unit-specific
 //! checks come from health.v1, never from another unit's private state.
 use crate::{
-    client::{Host, Limits, Policy, Role, Settings, digest, mac},
+    client::{Host, Limits, Policy, Role, Settings, build_home, digest, mac},
     components::{self, Local, Units},
     hub, plan, requests,
     sys::{Cmd, System},
@@ -641,6 +641,7 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         }
     } else {
         if host.role == Role::Build {
+            checks.extend(build_home::rows(&system, host, &s));
             checks.extend(mac::rows(&system, host, &s));
         }
         checks.push(Check::warn(
