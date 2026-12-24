@@ -69,6 +69,8 @@ SCRIPT
 #!/bin/sh
 [ "$1 $2" = "-n --" ] || exit 2
 shift 2
+# `verify` ends when the case says so, and fails.
+if [ "$2" = verify ] && [ -e /t/home/verify ]; then read -r end < /t/home/verify; exit 1; fi
 # Once, the way back dies in the middle of it.
 if [ "$2" = rollback ] && rm /t/home/cut 2>/dev/null; then kill -KILL "$PPID"; exit 1; fi
 exec /t/real/setpriv --reuid=0 --regid=0 --clear-groups -- /t/allowed "$(id -u)" "$@"
@@ -156,14 +158,17 @@ refuse() {
     if "$@" > out 2>&1; then fail "unexpected success: $*"; fi
     grep -F -- "$words" out || fail "not refused with: $words"
 }
-# A program that says when it starts. `bad` never gets ready in a pair. The others end with
-# the number that they are given.
+# A program that says when it starts. `bad` never gets ready in a pair. `work` has work there,
+# and ends it when it is asked to stop. The others end with the number that they are given.
 image() {
     cat > "given/$1" <<PROGRAM
 #!/bin/sh
 echo $1 > "\$HOME/ran"
 [ $1 != bad ] || [ -z "\${NOTIFY_SOCKET:-}" ] || exit 1
 [ -n "\${NOTIFY_SOCKET:-}" ] || exec tail -f /dev/null
+[ $1 != work ] || exec systemd-notify --ready --exec ';' -- sh -c '
+    trap "echo asked > \$HOME/ran; read -r end < \$HOME/end; echo done > \$HOME/ran; exit" TERM
+    echo works > "\$HOME/ran"; tail -f /dev/null & wait'
 exec systemd-notify --ready --exec ';' -- sh -c 'read -r end < "\$HOME/end"; exit "\$end"'
 PROGRAM
 }
@@ -222,7 +227,7 @@ chmod 700 install; ./install install pairs pairs.toml' pairs hgl-ai-install /roo
     cat said
 }
 
-for version in one two three bad; do image $version; done
+for version in one two three bad work; do image $version; done
 mkfifo home/ran home/end
 chown 1 home/ran home/end
 exec 5<> home/ran 6<> home/end
@@ -303,6 +308,14 @@ bridge)
     runs $a
     rests $single
     [ "$(ctl show -P MainPID $a)" = "$was" ]
+    # Or it has both sides enabled still. The whole command that was cut off ends it.
+    ctl enable $single
+    refuse 'runs as a pair already' install pair bridge --release "$(release 2)"
+    install pair bridge --release "$(release 1)"
+    runs $a
+    rests $single
+    [ "$(ctl show -P MainPID $a)" = "$was" ]
+    refuse 'runs as a pair already' install pair bridge --release "$(release 1)"
 
     # Deploy rolls it from now on, and a stage does not.
     roll two 2
@@ -315,12 +328,47 @@ bridge)
     refuse 'runs as a pair' stage three replace
 
     # Back, with the version that deploy brought.
+    cp -p "$units/$a" slot-a
     install pair bridge --back
     next two
     runs $single
     cmp given/two home/.local/share/hgl-v3/services/bin/bridge
     [ ! -e "$units/$a" ] && [ ! -e "$units/$b" ]
     refuse 'is no pair here' install pair bridge --back
+    # One that was cut off as it removed the files: systemd knows no slot b any more.
+    cp -p slot-a "$units/$a"
+    ctl daemon-reload
+    install pair bridge --back
+    runs $single
+    [ ! -e "$units/$a" ]
+
+    # The last check fails, and the slot has work by then. It ends that first.
+    ctl stop $single
+    stage work replace
+    ctl start $single
+    next work
+    mkfifo home/verify moved
+    chown 1 home/verify
+    install pair bridge --release "$(release 8)" > moved 2>&1 &
+    move=$!
+    exec 7< moved
+    next work
+    next works
+    echo no > home/verify
+    next asked
+    # It goes on with its work until the command is past the place where it could kill it.
+    while read -r said <&7; do
+        case $said in *'ends its work before the way back') break ;; esac
+    done
+    [ -n "$said" ] || fail 'the command does not wait for the work'
+    echo 0 >&6
+    next done
+    next work
+    if wait $move; then fail 'the move did not fail'; fi
+    grep -F 'the single service runs again' <&7
+    rm home/verify
+    runs $single
+    rests $b
 
     # The single service went on alone. The pair starts with its version.
     ctl stop $single

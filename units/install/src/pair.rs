@@ -777,9 +777,26 @@ impl Unit {
         self.sync()
     }
 
-    /// Start the single services that `install pair` found, and end what it started. That is
-    /// not ready, so it has no work that is worth a wait, and one that hands over has no limit
-    /// for its end.
+    /// If the service got ready since its last start, so that it can have work. systemd keeps
+    /// both times when it is asked to stop, and after its end.
+    fn got_ready(&self, io: &impl Io, service: &str) -> Result<bool> {
+        let (ready, began) = (
+            "ActiveEnterTimestampMonotonic",
+            "InactiveExitTimestampMonotonic",
+        );
+        let said = io.control(&["show", "-p", ready, "-p", began, service], None)?;
+        let at = |name| -> Result<u64> {
+            let mut lines = said.lines().filter_map(|line| line.split_once('='));
+            let line = lines.find(|(key, _)| *key == name);
+            let (_, time) = line.with_context(|| format!("systemd gives no {name}"))?;
+            Ok(time.parse()?)
+        };
+        Ok(at(ready)? != 0 && at(ready)? >= at(began)?)
+    }
+
+    /// Start the single services that `install pair` found, and end what it started. A slot
+    /// that got ready ends its work first, within the limit of its service. One that did not has
+    /// no work, and one that hands over would hold up the way back without a limit.
     fn restore(&self, io: &impl Io, slots: &[String], ran: &[String]) -> Result<()> {
         self.again(io, ran);
         if !ran.is_empty() {
@@ -787,9 +804,14 @@ impl Unit {
         }
         for service in slots {
             io.control(&["--no-block", "stop", service], None)?;
-            // It fails if nothing is left to kill.
-            let kill = ["kill", "--signal=SIGKILL", "--kill-whom=all", service];
-            let _ = io.control(&kill, None);
+            // Asked after the stop, so it cannot get ready in between.
+            if self.got_ready(io, service)? {
+                report!("{service} got ready, so it ends its work before the way back");
+            } else {
+                // It fails if nothing is left to kill.
+                let kill = ["kill", "--signal=SIGKILL", "--kill-whom=all", service];
+                let _ = io.control(&kill, None);
+            }
             self.stop(io, service)?;
         }
         for service in ran {
@@ -859,8 +881,15 @@ pub fn switch(
         }
     }
     if todo.is_empty() {
+        // With a single service still enabled this is the end of a move that was cut off, and
+        // the same command ends it.
+        let open = unit.apps.iter().any(|app| enabled(home, &single(app)));
+        let same = match release {
+            Some(release) if open => unit.installed(io)? == release,
+            other => other.is_none(),
+        };
         ensure!(
-            release.is_none(),
+            same,
             "{name} runs as a pair already. Deploy rolls its program"
         );
         if unit.write(host, &limits)? {
@@ -1067,8 +1096,12 @@ pub fn back(root: &Path, host: &mut Host, name: &str, io: &impl Io) -> Result<()
         });
     }
     for app in &unit.apps {
-        for s in unit.slots() {
-            unit.stop(io, &slot(app, s))?;
+        for service in unit.slots().iter().map(|s| slot(app, s)) {
+            // A run that was cut off can have removed it, or not have written it yet. systemd
+            // stops no service that it does not know.
+            if there(unit_dir(&host.home).join(&service)) {
+                unit.stop(io, &service)?;
+            }
         }
     }
     unit.sync()?;
