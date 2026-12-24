@@ -22,7 +22,8 @@ use hgl_ai_release::{
     figures::Live,
     installed::Installed,
     prepare::{Preparer, Started},
-    run,
+    revoked::Rules,
+    run, schema,
     sources::{Extra, Foreign, Forge, Github, Landing, Pin, Seen, Tagged},
     sync::Syncer,
 };
@@ -461,6 +462,70 @@ impl Unit for Adaptor {
     }
 }
 
+/// What the coordinator says to a new request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Says {
+    Asked,
+    NotYet,
+    Refused,
+    /// It is a version that does not serve the request.
+    NotServed,
+}
+
+/// The coordinator, as far as `req.coordinator.review` goes: an id gets its first answer
+/// again, unless the kit refused it.
+#[derive(Clone)]
+pub struct Reviews {
+    pub says: Arc<Mutex<Says>>,
+    /// Each request that was taken: its id, its `about` and its body.
+    taken: Arc<Mutex<Vec<(String, Value, Value)>>>,
+    /// What each id was answered.
+    answers: Arc<Mutex<BTreeMap<String, Reply>>>,
+}
+
+impl Reviews {
+    pub fn taken(&self) -> Vec<(String, Value, Value)> {
+        self.taken.lock().unwrap().clone()
+    }
+
+    pub fn say(&self, says: Says) {
+        *self.says.lock().unwrap() = says;
+    }
+}
+
+#[async_trait]
+impl Unit for Reviews {
+    async fn request(&self, _ctx: &Ctx, msg: &Message) -> Reply {
+        let says = *self.says.lock().unwrap();
+        if says == Says::NotServed {
+            return Reply::refused("req.coordinator.review does not match a contract here");
+        }
+        let body = &msg.body;
+        assert!(schema::accepts("req.coordinator.review.v1", body), "{body}");
+        let about = json!(msg.env.about);
+        let mut answers = self.answers.lock().unwrap();
+        if let Some(first) = answers.get(&msg.env.id) {
+            return first.clone();
+        }
+        let mut taken = self.taken.lock().unwrap();
+        taken.push((msg.env.id.clone(), about, body.clone()));
+        let refused = |why: &str, again: bool| Reply {
+            value: Some(json!({ "again": again })),
+            ..Reply::refused(why)
+        };
+        let answer = match says {
+            Says::Asked => Reply {
+                value: Some(json!({ "id": format!("review-{}", taken.len()) })),
+                ..Reply::accepted()
+            },
+            Says::NotYet => refused("no reviewer is free", true),
+            _ => refused("the writers of the pull request are not known", false),
+        };
+        answers.insert(msg.env.id.clone(), answer.clone());
+        answer
+    }
+}
+
 pub struct Bench {
     pub bus: MemoryHub,
     pub clock: ScriptedClock,
@@ -468,6 +533,7 @@ pub struct Bench {
     pub issues: Issues,
     pub board: Arc<Mutex<Board>>,
     pub list: Arc<List>,
+    pub reviews: Reviews,
     dir: OwnedDir,
 }
 
@@ -492,9 +558,15 @@ impl Bench {
             issues: Issues::default(),
             board: Arc::default(),
             list: Arc::new(list),
+            reviews: Reviews {
+                says: Arc::new(Mutex::new(Says::Asked)),
+                taken: Arc::default(),
+                answers: Arc::default(),
+            },
             dir: OwnedDir::new("release-prepare").unwrap(),
         };
         bench.settings("");
+        bench.revoked("");
         bench
     }
 
@@ -505,8 +577,22 @@ impl Bench {
     /// `[release.prepare]` with every release served, and `more`.
     pub fn settings(&self, more: &str) {
         let served: Vec<_> = self.list.releases.iter().map(|r| r.repo.clone()).collect();
-        let text = format!("[release.prepare]\nserves = {served:?}\n{more}\n");
+        let landing = self.landing();
+        let text = format!(
+            "[release]\nlanding = {landing:?}\n[release.prepare]\nserves = {served:?}\n{more}\n"
+        );
         fs::write(self.file(), text).unwrap();
+    }
+
+    /// The lander's settings.
+    pub fn landing(&self) -> PathBuf {
+        self.dir.path().join("landing.toml")
+    }
+
+    /// The lander's settings with these rows of `landing.revoked`.
+    pub fn revoked(&self, rows: &str) {
+        let text = format!("[github.gate]\n[landing]\noverriders = []\nrevoked = [{rows}]\n");
+        fs::write(self.landing(), text).unwrap();
     }
 
     pub fn now(&self) -> Time {
@@ -529,6 +615,7 @@ impl Bench {
             Arc::new(Live::new(Some(self.file()))),
             Arc::new(self.world.clone()),
             Arc::new(self.world.clone()),
+            Rules::new(Some(self.file())),
         )
     }
 
@@ -562,6 +649,13 @@ impl Bench {
             .start(unit)
             .await
             .unwrap()
+    }
+
+    /// Serve the coordinator.
+    pub async fn coordinator(&self) -> Running {
+        let hub = Arc::new(self.bus.connect("coordinator"));
+        let service = Service::new("coordinator", "0.1.0", hub);
+        service.start(self.reviews.clone()).await.unwrap()
     }
 
     /// The operator's `prepare REPO`, and the run as far as it goes.

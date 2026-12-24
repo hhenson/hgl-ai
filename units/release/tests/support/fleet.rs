@@ -198,7 +198,7 @@ pub fn landed(pr: u64, commit: &str, issue: Option<u64>) -> Value {
     whole
 }
 
-/// A reviewer's receipt for the head of a pull request, for the task `issue`.
+/// A reviewer's receipt, by the bridge of host-b, for the head of a pull request, for the task `issue`.
 pub fn receipt(pr: u64, issue: u64, verdict: &str) -> Value {
     let head = head(pr);
     let mut whole = example("roles/evt.roles.receipt.v2.examples/ok/v3-effort-of-its-turn.json");
@@ -208,5 +208,7 @@ pub fn receipt(pr: u64, issue: u64, verdict: &str) -> Value {
     body["reviewer"]["repo"] = json!("hgraph");
     (body["repo"], body["pr"], body["head"]) = (json!("hgraph"), json!(pr), json!(head));
     body["verdict"] = json!(verdict);
+    // Each answers a request of its own.
+    body.as_object_mut().unwrap().remove("receipt_checkout");
     whole
 }

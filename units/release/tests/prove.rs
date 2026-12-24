@@ -3,7 +3,7 @@
 //! nothing here builds or starts a program.
 use std::cell::Cell;
 
-use chrono::Duration;
+use chrono::{Duration, SecondsFormat};
 use hgl_ai_kit::{Draft, Handled, Hub, Running, clock::utc_stamp, hub::HubError};
 use hgl_ai_release::{prepare::Started, service, status};
 use serde_json::{Value, json};
@@ -14,8 +14,8 @@ mod fleet;
 mod inputs;
 #[path = "support/world.rs"]
 mod world;
-use fleet::{Fleet, event, head, landed, receipt};
-use world::{Bench, step};
+use fleet::{Fleet, event, example, head, landed, receipt};
+use world::{Bench, Says, step};
 
 const SETTINGS: &str = "status_by = [\"windows-check\"]\n\
      [release.prepare.gate]\nhgraph = [\"linux-x86_64\"]\nhgl_jetbrains_plugin = [\"linux-x86_64\"]";
@@ -28,6 +28,7 @@ struct Case {
     fleet: Fleet,
     seq: Cell<u64>,
     first: String,
+    coordinator: Option<Running>,
     _services: [Running; 2],
 }
 
@@ -41,11 +42,13 @@ impl Case {
         let first = bench.world.land("hgraph", "Keep the order (#3)", &[]);
         let forge = bench.adaptor(None).await;
         let (fleet, builder) = Fleet::start(&bench).await;
+        let coordinator = bench.coordinator().await;
         let case = Self {
             bench,
             fleet,
             seq: Cell::new(1),
             first: first.clone(),
+            coordinator: Some(coordinator),
             _services: [forge, builder],
         };
         case.landed(3, &first, None).await;
@@ -100,13 +103,33 @@ impl Case {
     }
 
     async fn issue(&self, kind: &str, number: u64, names: &[&str]) {
-        self.says(json!({ "kind": kind, "number": number, "names": names }))
-            .await;
+        self.says(json!({
+            "kind": kind, "number": number, "names": names, "closed_at": self.time(),
+        }))
+        .await;
+    }
+
+    /// The forge's time.
+    fn time(&self) -> String {
+        self.bench.now().to_rfc3339_opts(SecondsFormat::Secs, true)
     }
 
     /// The forge says something of an issue.
     async fn says(&self, body: Value) {
-        self.bench.preparer().issue("hgraph", &body).await.unwrap();
+        let msg = self.told(body);
+        self.bench.preparer().issue("hgraph", &msg).await.unwrap();
+    }
+
+    fn told(&self, body: Value) -> hgl_ai_kit::Message {
+        let name = "forge/evt.forge.issue.v1.examples/ok/closed.json";
+        let mut whole = example(name);
+        whole["env"]["about"] = json!({ "repo": "hgraph" });
+        self.seq.set(self.seq.get() + 1);
+        hgl_ai_kit::Message {
+            env: serde_json::from_value(whole["env"].take()).unwrap(),
+            body,
+            place: hgl_ai_kit::hub::Place::new("EVT", self.seq.get()),
+        }
     }
 
     /// The forge edits a title, and says so.
@@ -689,17 +712,18 @@ async fn a_comment_that_is_not_answered_is_asked_for_again_and_holds_nothing() {
 #[tokio::test]
 async fn a_comment_that_is_late_is_not_said_of_an_issue_that_is_needed_again() {
     let case = unreviewed().await;
+    let over = |case: &Case| case.bench.issues.comments().len() - found(case).len();
     case.bench.board.lock().unwrap().no_comments = true;
     case.receipt(receipt(4, 800, "clean")).await;
     assert_eq!(states(&case.look().await), ["open", "done", "done"]);
     case.receipt(receipt(4, 800, "findings")).await;
     case.bench.board.lock().unwrap().no_comments = false;
     assert_eq!(states(&case.look().await), ["open", "open", "done"]);
-    assert!(case.bench.issues.comments().is_empty());
+    assert_eq!((over(&case), found(&case).len()), (0, 1));
     case.receipt(receipt(4, 800, "clean")).await;
     assert_eq!(states(&case.look().await), ["open", "done", "done"]);
     case.look().await;
-    assert_eq!(case.bench.issues.comments().len(), 1);
+    assert_eq!(over(&case), 1);
 }
 
 // --- What failed -------------------------------------------------------------------------
@@ -1166,13 +1190,6 @@ async fn what_a_review_found_is_mended_by_a_landing_that_closes_its_issue() {
     assert_eq!(case.reviews().len(), 1);
     // A later receipt that finds more is not mended by an earlier landing.
     case.receipt(receipt(4, 800, "findings")).await;
-    case.bench
-        .change("hgraph", |run| {
-            let steps = run["steps"].as_array_mut().unwrap();
-            let reviews = steps.iter_mut().find(|s| s["name"] == "reviews");
-            reviews.unwrap()["state"] = json!("open");
-        })
-        .await;
     assert_eq!(states(&case.look().await)[1], "open");
     // It has its issue, which another landing can close.
     assert_eq!(case.reviews().len(), 1);
@@ -1219,6 +1236,518 @@ async fn no_more_issues_are_open_than_the_setting_allows() {
     assert_eq!(case.filed().len(), 2);
     let text = case.status().await;
     assert!(text.contains(", and 1 more: no issue yet"), "{text}");
+}
+
+// --- Asking for a review -------------------------------------------------------------------
+
+/// The one row of the landing #4.
+async fn landing(case: &Case) -> Value {
+    let unit = case.bench.unit();
+    let doc = unit.doc_get("doc.release.landing.hgraph.4").await;
+    doc.unwrap().unwrap().value
+}
+
+/// The unit's comments that say what a review found.
+fn found(case: &Case) -> Vec<Value> {
+    let mut comments = case.bench.issues.comments();
+    comments.retain(|c| c["key"].as_str().unwrap().starts_with("findings:"));
+    comments
+}
+
+/// Once its issue is there, the coordinator is asked, once, with all that it needs.
+#[tokio::test]
+async fn the_review_of_a_landing_is_asked_for_once() {
+    let case = Case::new().await;
+    // The findings that it landed with are given to the reviewer.
+    case.receipt(receipt(4, 12, "findings")).await;
+    let place = case.seq.get();
+    let commit = case.by_hand(4).await;
+    case.prepare().await;
+    for _ in 0..3 {
+        case.bench.clock.advance(Duration::hours(2));
+        case.look().await;
+    }
+    let taken = case.bench.reviews.taken();
+    assert_eq!(taken.len(), 1, "{taken:?}");
+    let (_, about, body) = &taken[0];
+    let whole = json!({ "repo": "hgraph", "issue": 800, "pr": 4, "head": head(4) });
+    assert_eq!(*about, whole);
+    let base = landed(4, &commit, None)["body"]["merge"]["previous_main"].clone();
+    assert_eq!(*body, json!({ "base": base, "findings": [place] }));
+    let text = case.status().await;
+    for part in [
+        "hgraph#4 (",
+        &head(4),
+        "Its issue is hgraph#800. A reviewer is asked for it since",
+        "(decision review-1)",
+        "hgl-ai release override publish hgraph ",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+}
+
+/// Without the lander's word, the base is the landing before it.
+#[tokio::test]
+async fn the_base_of_a_landing_that_the_lander_did_not_tell_of_is_its_first_parent() {
+    let case = unreviewed().await;
+    let taken = case.bench.reviews.taken();
+    assert_eq!(taken[0].2, json!({ "base": case.first }));
+}
+
+/// The hub goes away at each write of the landing's row in turn: before the id is saved, and
+/// between the sending and the answer. The next start sends the same request.
+#[tokio::test]
+async fn a_stop_around_the_sending_asks_once() {
+    const ROW: &str = "doc.release.landing.hgraph.4";
+    let whole = async |cut: Option<usize>| {
+        let case = Case::new().await;
+        case.by_hand(4).await;
+        let before = case.bench.bus.writes().len();
+        if let Some(after) = cut {
+            case.bench.bus.cut(ROW, after);
+        }
+        case.prepare().await;
+        case.look().await;
+        case.look().await;
+        assert_eq!(case.bench.reviews.taken().len(), 1, "{cut:?}");
+        assert_eq!(case.filed().len(), 1, "{cut:?}");
+        let id = &case.bench.reviews.taken()[0].0;
+        let row = landing(&case).await;
+        assert_eq!(row["request"]["id"], json!(id), "{cut:?}");
+        assert_eq!(row["request"]["tried"]["answer"]["is"], "asked", "{cut:?}");
+        let writes = case.bench.bus.writes().split_off(before);
+        writes.iter().filter(|w| w.name == ROW).count()
+    };
+    let writes = whole(None).await;
+    // The issue before and after it is filed, the request, and its answer.
+    assert_eq!(writes, 4);
+    for after in 0..writes {
+        whole(Some(after)).await;
+    }
+}
+
+/// It stops when the request is saved and not sent: the next start sends the saved one.
+#[tokio::test]
+async fn a_request_that_was_saved_and_not_sent_goes_out_as_it_was_saved() {
+    let case = Case::new().await;
+    case.by_hand(4).await;
+    // The issue before and after it is filed, and the request.
+    let gates = [(); 3].map(|()| case.bench.bus.gate("wrote:doc.release.landing.hgraph.4"));
+    gates[..2].iter().for_each(|gate| gate.open());
+    let unit = case.bench.preparer();
+    unit.start("hgraph", "ask-1", None).await.unwrap();
+    tokio::select! {
+        _ = unit.advance_all() => panic!("it went past the gate"),
+        () = gates[2].reached() => {}
+    }
+    let saved = landing(&case).await["request"].clone();
+    assert_eq!(saved["tried"], Value::Null);
+    assert!(saved["id"].is_string() && case.bench.reviews.taken().is_empty());
+    case.look().await;
+    case.look().await;
+    let taken = case.bench.reviews.taken();
+    assert_eq!(taken.len(), 1);
+    assert_eq!(json!(taken[0].0), saved["id"]);
+}
+
+/// Nobody serves it. The run goes on with the rest, and `status` says so. After `look_every`
+/// the same request is sent again, and not before.
+#[tokio::test]
+async fn a_coordinator_that_does_not_serve_the_request_is_asked_again_by_the_same_id() {
+    let case = Case::new().await;
+    case.bench.reviews.say(Says::NotServed);
+    case.by_hand(4).await;
+    let run = case.prepare().await;
+    assert_eq!(states(&run), ["open", "open", "done"]);
+    let first = landing(&case).await["request"]["id"].clone();
+    let text = case.status().await;
+    assert!(
+        text.contains("has not taken it: it does not serve the request") && text.contains(&head(4)),
+        "{text}"
+    );
+    let sent = |case: &Case| {
+        let calls = case.bench.bus.sent_calls().into_iter();
+        let calls = calls.filter(|(kind, _)| kind == "req.coordinator.review");
+        calls.map(|(_, id)| json!(id)).collect::<Vec<_>>()
+    };
+    case.look().await;
+    assert_eq!(sent(&case), std::slice::from_ref(&first));
+    case.bench.reviews.say(Says::Asked);
+    case.bench.clock.advance(Duration::hours(1));
+    case.look().await;
+    assert_eq!(sent(&case), [first.clone(), first]);
+}
+
+/// The coordinator is not there at all. The unit waits `ask_wait` for it, once in a look.
+#[tokio::test]
+async fn a_coordinator_that_is_silent_is_waited_for_once_in_a_look() {
+    let mut case = Case::new().await;
+    case.coordinator.take().unwrap().stop().await.unwrap();
+    case.by_hand(4).await;
+    case.by_hand(5).await;
+    let unit = case.bench.preparer();
+    unit.start("hgraph", "ask-1", None).await.unwrap();
+    let sent = |hub: &hgl_ai_kit::hub::memory::MemoryHub| {
+        let calls = hub.sent_calls().into_iter();
+        calls
+            .filter(|(kind, _)| kind == "req.coordinator.review")
+            .count()
+    };
+    let late = async {
+        case.bench.bus.until(|hub| sent(hub) == 1).await;
+        case.bench.clock.advance(Duration::minutes(1));
+    };
+    tokio::join!(unit.advance_all(), late);
+    assert_eq!(sent(&case.bench.bus), 1);
+    let text = case.status().await;
+    assert!(
+        text.contains("the unit coordinator did not answer"),
+        "{text}"
+    );
+    assert!(
+        text.contains("The coordinator is not asked for the review yet"),
+        "{text}"
+    );
+}
+
+/// No reviewer is free: it is asked again after `look_every`, each time by a new id, since
+/// the old one keeps its answer. Then one is.
+#[tokio::test]
+async fn while_no_reviewer_is_free_it_is_asked_again() {
+    let case = Case::new().await;
+    case.bench.reviews.say(Says::NotYet);
+    case.by_hand(4).await;
+    case.prepare().await;
+    case.look().await;
+    assert_eq!(case.bench.reviews.taken().len(), 1);
+    let text = case.status().await;
+    assert!(
+        text.contains("no reviewer is free. It is asked again"),
+        "{text}"
+    );
+    let next = case.bench.preparer().advance_all().await;
+    assert_eq!(next, case.bench.now() + Duration::hours(1));
+    case.bench.clock.advance(Duration::hours(1));
+    case.look().await;
+    case.bench.reviews.say(Says::Asked);
+    case.bench.clock.advance(Duration::hours(1));
+    case.look().await;
+    case.bench.clock.advance(Duration::days(1));
+    case.look().await;
+    let taken = case.bench.reviews.taken();
+    assert_eq!(taken.len(), 3);
+    let ids: std::collections::BTreeSet<_> = taken.iter().map(|t| &t.0).collect();
+    assert_eq!(ids.len(), 3);
+    assert!(case.status().await.contains("A reviewer is asked for it"));
+}
+
+/// What waiting does not mend is not asked for again, and `status` has the reason.
+#[tokio::test]
+async fn a_request_that_is_refused_for_good_is_not_made_again() {
+    let case = Case::new().await;
+    case.bench.reviews.say(Says::Refused);
+    case.by_hand(4).await;
+    case.prepare().await;
+    case.bench.clock.advance(Duration::days(1));
+    case.look().await;
+    assert_eq!(case.bench.reviews.taken().len(), 1);
+    let text = case.status().await;
+    assert!(
+        text.contains("refused the review for good at")
+            && text.contains("the writers of the pull request are not known")
+            && text.contains("hgl-ai release override publish hgraph"),
+        "{text}"
+    );
+}
+
+/// What the review found is written on the issue, once, where nobody is notified by it. The
+/// landing that mends it stands with it for a clean receipt, and nothing more is asked for.
+#[tokio::test]
+async fn findings_are_written_on_the_issue_and_mended_by_a_landing() {
+    let case = unreviewed().await;
+    let mut whole = receipt(4, 800, "findings");
+    whole["body"]["evidence"] = json!("```\n@someone token=abcdefghijkl0123 is lost");
+    whole["body"]["findings"] = json!([{ "rule": "PC-4" }]);
+    let msg = case.event(whole, "evt.roles.receipt.v2");
+    for _ in 0..2 {
+        case.bench.preparer().receipt(&msg).await.unwrap();
+        case.look().await;
+    }
+    let comments = found(&case);
+    assert_eq!(comments.len(), 1, "{comments:?}");
+    assert_eq!(comments[0]["number"], 800);
+    let body = comments[0]["body"].as_str().unwrap();
+    for part in [
+        "#4 at ",
+        &head(4),
+        "````text\n```\n@someone",
+        "- PC-4",
+        "needs an author",
+    ] {
+        assert!(body.contains(part), "{part}: {body}");
+    }
+    assert!(!body.contains("abcdefghijkl0123"), "{body}");
+    assert!(case.status().await.contains("The review has findings"));
+
+    let mend = case.fix(5, Some(800)).await;
+    case.close(800).await;
+    case.bench.clock.advance(Duration::minutes(1));
+    let run = case.look().await;
+    assert_eq!((states(&run)[1], &run["commit"]), ("done", &json!(mend)));
+    assert_eq!(case.bench.reviews.taken().len(), 1);
+}
+
+#[tokio::test]
+async fn findings_are_cut_by_the_setting_and_asked_for_until_they_are_written() {
+    let case = unreviewed().await;
+    case.bench
+        .settings(&format!("max_findings = 10\n{SETTINGS}"));
+    case.bench.board.lock().unwrap().no_comments = true;
+    let mut whole = receipt(4, 800, "findings");
+    whole["body"]["evidence"] = json!("0123456789 and more");
+    case.receipt(whole).await;
+    case.look().await;
+    assert!(found(&case).is_empty());
+    case.bench.board.lock().unwrap().no_comments = false;
+    // What was kept is written, whatever the setting is by then.
+    case.bench.settings(SETTINGS);
+    case.look().await;
+    case.look().await;
+    let comments = found(&case);
+    assert_eq!(comments.len(), 1);
+    let body = comments[0]["body"].as_str().unwrap();
+    assert!(body.contains("\n0123456789\n[cut here]\n"), "{body}");
+}
+
+/// The issue is closed by hand after findings, and nothing landed for it: one more review is
+/// asked for, with both. One closing is one request, however often it is told of.
+#[tokio::test]
+async fn an_issue_that_is_closed_by_hand_after_findings_gets_one_more_review() {
+    let case = unreviewed().await;
+    // A closing before the findings answers none.
+    case.close(800).await;
+    case.look().await;
+    let mut whole = receipt(4, 800, "findings");
+    whole["body"]["receipt_checkout"] = answered(4000);
+    case.receipt(whole).await;
+    let first = case.seq.get();
+    case.look().await;
+    assert_eq!(case.bench.reviews.taken().len(), 1);
+
+    let close = async || {
+        case.bench.clock.advance(Duration::minutes(1));
+        let at = case.time();
+        for _ in 0..2 {
+            let told = json!({ "kind": "issue-closed", "number": 800, "closed_at": at });
+            case.says(told).await;
+            case.look().await;
+            case.look().await;
+        }
+        at
+    };
+    let at = close().await;
+    // The bridge sends its old answer again, which is no answer to the new request.
+    let mut copy = receipt(4, 800, "findings");
+    copy["body"]["receipt_checkout"] = answered(4000);
+    case.receipt(copy).await;
+    case.look().await;
+    let taken = case.bench.reviews.taken();
+    assert_eq!(taken.len(), 2);
+    let body = json!({
+        "base": case.first, "findings": [first], "closing": { "closed_at": at },
+    });
+    assert_eq!(taken[1].2, body);
+    assert!(case.status().await.contains("(decision review-2)"));
+
+    // The second review finds something too, and it is closed by hand again.
+    case.receipt(receipt(4, 800, "findings")).await;
+    let second = case.seq.get();
+    case.look().await;
+    assert_eq!(case.bench.reviews.taken().len(), 2);
+    assert_eq!(found(&case).len(), 2);
+    close().await;
+    let taken = case.bench.reviews.taken();
+    assert_eq!(taken.len(), 3);
+    assert_eq!(taken[2].2["findings"], json!([first, second]));
+    case.receipt(receipt(4, 800, "clean")).await;
+    let run = case.look().await;
+    assert_eq!(
+        (states(&run)[1], &run["commit"]),
+        ("done", &json!(case.bench.world.main("hgraph")))
+    );
+    assert_eq!(
+        (case.bench.reviews.taken().len(), case.reviews().len()),
+        (3, 1)
+    );
+}
+
+/// Closed while no run was open, or opened again before the unit looked.
+#[tokio::test]
+async fn a_closing_is_kept_without_a_run_and_ends_with_a_reopening() {
+    for reopened in [false, true] {
+        let case = unreviewed().await;
+        case.receipt(receipt(4, 800, "findings")).await;
+        case.look().await;
+        case.bench
+            .change("hgraph", |run| {
+                run["state"] = json!("withdrawn");
+                run["ended_at"] = json!(utc_stamp(case.bench.now()));
+            })
+            .await;
+        case.bench.clock.advance(Duration::minutes(1));
+        case.close(800).await;
+        if reopened {
+            case.issue("issue-opened", 800, &[]).await;
+        }
+        case.bench.prepare("hgraph", "ask-2").await;
+        let asked = if reopened { 1 } else { 2 };
+        assert_eq!(case.bench.reviews.taken().len(), asked, "{reopened}");
+        assert_eq!(case.reviews().len(), 1);
+    }
+}
+
+/// While the lander may still say that a landing closed the issue, no review is asked for.
+#[tokio::test]
+async fn a_closing_by_a_landing_that_is_not_told_of_yet_asks_for_no_review() {
+    let case = unreviewed().await;
+    case.receipt(receipt(4, 800, "findings")).await;
+    case.look().await;
+    let mend = case.bench.world.land("hgraph", "Fix (#5)", &[]);
+    case.close(800).await;
+    case.look().await;
+    assert_eq!(case.bench.reviews.taken().len(), 1);
+    case.landed(5, &mend, Some(800)).await;
+    let run = case.look().await;
+    assert_eq!((states(&run)[1], &run["commit"]), ("done", &json!(mend)));
+    assert_eq!(case.bench.reviews.taken().len(), 1);
+}
+
+const HOST_B: &str = "{ identity = \"bridge.host-b\", through_seq = SEQ }";
+
+/// The receipts of the tests come from the bridge of host-b. Once that is revoked through its
+/// place, the receipt does not count, also where every step had held, and the unit asks anew.
+#[tokio::test]
+async fn a_receipt_by_a_bridge_that_is_revoked_since_counts_no_longer() {
+    let case = unreviewed().await;
+    case.receipt(receipt(4, 800, "clean")).await;
+    let place = case.seq.get();
+    assert_eq!(states(&case.all_pass().await), DONE);
+    let upto = |seq: u64| HOST_B.replace("SEQ", &seq.to_string());
+    // Through an earlier place, or another bridge: it counts.
+    case.bench.revoked(&format!(
+        "{}, {{ identity = \"bridge.host-a\" }}",
+        upto(place - 1)
+    ));
+    assert_eq!(states(&case.look().await), DONE);
+    case.bench.revoked(&upto(place));
+    let run = case.look().await;
+    assert_eq!(states(&run), ["done", "open", "done"]);
+    let taken = case.bench.reviews.taken();
+    assert_eq!(taken.len(), 2);
+    assert_eq!(taken[1].2, json!({ "base": case.first }));
+    let text = case.status().await;
+    assert!(text.contains("by a bridge that is revoked"), "{text}");
+    case.look().await;
+    assert_eq!(
+        (case.bench.reviews.taken().len(), case.reviews().len()),
+        (2, 1)
+    );
+    // The bridge has a new key, and what it sends now counts.
+    case.receipt(receipt(4, 800, "clean")).await;
+    assert_eq!(states(&case.look().await), DONE);
+    assert_eq!(case.bench.reviews.taken().len(), 2);
+}
+
+/// The revoked bridge sends its old answer again after the place: that is still the old one.
+/// A landing that landed on its review does not go by receipts here.
+#[tokio::test]
+async fn a_copy_of_a_revoked_receipt_does_not_count() {
+    let case = unreviewed().await;
+    case.receipt(receipt(4, 800, "clean")).await;
+    let place = case.seq.get();
+    case.look().await;
+    case.bench
+        .revoked(&HOST_B.replace("SEQ", &place.to_string()));
+    let mut copy = receipt(4, 800, "clean");
+    copy["body"]["receipt_checkout"] = answered(4000);
+    case.receipt(copy).await;
+    // It answers another request than the revoked one, so it is no copy.
+    assert_eq!(states(&case.look().await)[1], "done");
+
+    let case = unreviewed().await;
+    let answer = |request: u64| {
+        let mut whole = receipt(4, 800, "clean");
+        whole["body"]["receipt_checkout"] = answered(request);
+        whole
+    };
+    case.receipt(answer(4000)).await;
+    let place = case.seq.get();
+    case.bench
+        .revoked(&HOST_B.replace("SEQ", &place.to_string()));
+    case.receipt(answer(4000)).await;
+    assert_eq!(states(&case.look().await)[1], "open");
+    case.receipt(answer(4001)).await;
+    assert_eq!(states(&case.look().await)[1], "done");
+}
+
+fn answered(request: u64) -> Value {
+    json!({ "request": request, "base": "main", "main": head(1) })
+}
+
+/// Findings of a revoked bridge are none either: what they held up goes by the receipt before.
+#[tokio::test]
+async fn findings_by_a_revoked_bridge_do_not_count() {
+    let case = unreviewed().await;
+    let mut other = receipt(4, 800, "clean");
+    other["env"]["sender"] = json!("bridge.host-a");
+    other["body"]["receipt_checkout"] = answered(4000);
+    case.receipt(other).await;
+    let mut later = receipt(4, 800, "findings");
+    later["body"]["receipt_checkout"] = answered(4001);
+    case.receipt(later).await;
+    assert_eq!(states(&case.look().await)[1], "open");
+    case.bench.revoked("{ identity = \"bridge.host-b\" }");
+    assert_eq!(states(&case.look().await)[1], "done");
+    assert_eq!(case.bench.reviews.taken().len(), 1);
+}
+
+/// Where the file cannot be read it is not known whom it revokes: no receipt counts, nothing
+/// is asked for, and `status` and `health` say so. It is mended without a restart. What landed
+/// on its review does not wait for it.
+#[tokio::test]
+async fn without_the_landers_settings_no_receipt_counts() {
+    let case = unreviewed().await;
+    case.receipt(receipt(4, 800, "clean")).await;
+    let unit = case.bench.preparer();
+    for bad in [
+        "{ identity = \"bridge.host-b\", through_seq = 4.0 }",
+        "{ identity = 4 }",
+    ] {
+        case.bench.revoked(bad);
+        unit.advance_all().await;
+        let run = case.bench.run("hgraph").await;
+        assert_eq!(states(&run)[1], "open", "{bad}");
+        let text = case.status().await;
+        assert!(
+            text.contains("not known which bridges the owner has revoked"),
+            "{text}"
+        );
+        let checks = unit.checks();
+        let check = checks.iter().find(|c| c.name == "landing").unwrap();
+        assert_eq!(check.level, hgl_ai_kit::way::Level::Warn);
+        assert_eq!(case.bench.reviews.taken().len(), 1);
+    }
+    case.bench.revoked("");
+    unit.advance_all().await;
+    assert_eq!(states(&case.bench.run("hgraph").await)[1], "done");
+    // Also where every step had held.
+    assert_eq!(states(&case.all_pass().await), DONE);
+    std::fs::remove_file(case.bench.landing()).unwrap();
+    assert_eq!(states(&case.look().await)[1], "open");
+
+    let case = Case::new().await;
+    std::fs::remove_file(case.bench.landing()).unwrap();
+    assert_eq!(states(&case.prepare().await)[1], "done");
 }
 
 // --- The blockers ------------------------------------------------------------------------
@@ -1690,7 +2219,10 @@ async fn a_new_cut_before_a_version_landing_waits_for_the_next_one() {
 
     let fix = world.land(REPO, "Fix (#4)", &[]);
     lands(4, &fix, Some(800)).await;
-    let closed = json!({ "kind": "issue-closed", "number": 800 });
+    let mut closed = example("forge/evt.forge.issue.v1.examples/ok/closed.json");
+    closed["env"]["about"] = json!({ "repo": REPO });
+    closed["body"]["number"] = json!(800);
+    let closed = event(&bench, 9, closed, "evt.forge.issue.v1");
     unit.issue(REPO, &closed).await.unwrap();
     bench.clock.advance(Duration::minutes(1));
     unit.advance_all().await;
@@ -1748,10 +2280,14 @@ async fn a_run_that_is_stopped_after_any_write_goes_on_and_does_nothing_twice() 
         };
         let close = async |number: u64| {
             case.bench.board.lock().unwrap().open.remove(&number);
-            let body = json!({ "kind": "issue-closed", "number": number });
+            let closed_at = case.time();
+            let body = json!({
+                "kind": "issue-closed", "number": number, "closed_at": closed_at,
+            });
+            let msg = case.told(body);
             // The hub gives an event again that was not taken.
-            if case.bench.preparer().issue("hgraph", &body).await.is_err() {
-                case.issue("issue-closed", number, &[]).await;
+            if case.bench.preparer().issue("hgraph", &msg).await.is_err() {
+                case.bench.preparer().issue("hgraph", &msg).await.unwrap();
             }
         };
         let run = look().await;
@@ -1925,7 +2461,7 @@ async fn the_service_takes_the_events_of_the_proofs() {
     // The tester's verdict wakes the run, which reads the record.
     let linux = build(&run, "linux-x86_64");
     case.fleet.pass(bench, &linux).await;
-    let mut verdict = fleet::example("tester/evt.tester.verdict.v1.examples/ok/gate-pass.json");
+    let mut verdict = example("tester/evt.tester.verdict.v1.examples/ok/gate-pass.json");
     (verdict["body"]["purpose"], verdict["body"]["unit"]) = (json!("release"), json!("repository"));
     publish("tester.test-a", "verdict-1", verdict).await;
     bench.bus.until(state(linux, "passed")).await;
@@ -1933,7 +2469,7 @@ async fn the_service_takes_the_events_of_the_proofs() {
     let macos = build(&run, "macos-arm64");
     fails(&case, &macos).await;
     let name = "builder/evt.builder.built.v2.examples/ok/release-pass-unit.json";
-    let mut built = fleet::example(name);
+    let mut built = example(name);
     built["body"]["unit"] = json!("repository");
     publish("builder.build-a", "built-1", built).await;
     bench.bus.until(state(macos, "failed")).await;
@@ -1962,9 +2498,9 @@ async fn the_service_takes_the_events_of_the_proofs() {
     );
     let row = bench.unit().doc_get("doc.release.landing.hgraph.9").await;
     let row = row.unwrap().unwrap().value;
-    assert_eq!(row["receipts"][format!("{} 12", head(9))]["clean"], true);
-    assert_eq!(
-        row["receipts"][format!("{} 12", head(9))]["at"],
-        utc_stamp(bench.now())
-    );
+    let kept = json!([{
+        "seq": row["verdicts"][0]["seq"], "head": head(9), "issue": 12, "clean": true,
+        "by": "bridge.host-a", "at": utc_stamp(bench.now()),
+    }]);
+    assert_eq!(row["verdicts"], kept);
 }
