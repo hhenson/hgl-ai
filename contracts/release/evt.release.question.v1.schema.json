@@ -165,7 +165,25 @@
           "type": "string",
           "pattern": "^[A-Za-z0-9_-]{1,160}$"
         }
-      }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "known_bugs"
+          ]
+        },
+        {
+          "description": "The bugs could not be read, and `missing` says so.",
+          "properties": {
+            "known_bugs": {
+              "enum": []
+            }
+          },
+          "required": [
+            "missing"
+          ]
+        }
+      ]
     }
   },
   "oneOf": [

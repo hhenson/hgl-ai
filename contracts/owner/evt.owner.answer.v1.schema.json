@@ -14,5 +14,9 @@
     "note": { "type": "string" },
     "relayed": { "description": "Added: true where the operator relayed the owner's answer.", "type": "boolean" },
     "session": { "description": "Added (hgl-ai#4344): the session of the owner's page that the answer came from, which a passkey opened, by a name that opens nothing: req.owner.answer's `session`. The owner unit takes it from the sender `console` only. Absent for an answer from Slack or from the operator, so never beside `relayed` true.", "type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$" }
-  }
+  },
+  "oneOf": [
+    { "description": "With `session` beside `relayed` true this fails both ways: a relayed answer has no session.", "required": ["session", "relayed"], "properties": { "relayed": { "const": true } } },
+    { "type": "object" }
+  ]
 }
