@@ -17,6 +17,50 @@ impl Trees {
         }
         Ok(())
     }
+
+    /// [`Self::check_ready`] at the head that an override names, which the task's pull
+    /// request `pr` has too, where one is known.
+    pub async fn check_override(
+        &self,
+        task: &TaskFile,
+        head: &str,
+        pr: Option<u64>,
+    ) -> Result<(), String> {
+        let here = self.head().map_err(refusal)?;
+        if here != head {
+            return Err(refusal(format!(
+                "Ready refused: the task tree is at {here}, and the override names {head}"
+            )));
+        }
+        self.check_ready(task, head).await?;
+        let Some(pr) = pr else {
+            return Ok(());
+        };
+        let refname = format!("refs/pull/{pr}/head");
+        let args = ["ls-remote", "origin", &refname];
+        let listed = self.git.remote(&self.checkout, args).await.map_err(|e| {
+            refusal(format!(
+                "Ready refused: cannot read the head of pull request {pr}: {e}"
+            ))
+        })?;
+        match listed_head(&listed, &refname) {
+            Some(at) if at == head => Ok(()),
+            Some(at) => Err(refusal(format!(
+                "Ready refused: pull request {pr} is at {at}, and the override names {head}"
+            ))),
+            None => Err(refusal(format!(
+                "Ready refused: the forge has no head of pull request {pr}"
+            ))),
+        }
+    }
+}
+
+/// The commit of `refname` in what `git ls-remote` printed.
+fn listed_head(listed: &str, refname: &str) -> Option<String> {
+    listed.lines().find_map(|line| {
+        let (sha, name) = line.split_once('\t')?;
+        (name == refname && crate::check_head(sha).is_ok()).then(|| sha.to_string())
+    })
 }
 
 /// Why the matched pass makes no Ready at `head`, which is checked out and pushed.
@@ -67,11 +111,7 @@ async fn require_pushed<F: Future<Output = Result<String, String>> + Send>(
                 "Ready refused: cannot read the pushed head of {branch}: {e}"
             ))
         })?;
-    let pushed = listed.lines().find_map(|line| {
-        let (sha, name) = line.split_once('\t')?;
-        (name == refname && crate::check_head(sha).is_ok()).then(|| sha.to_string())
-    });
-    match pushed {
+    match listed_head(&listed, &refname) {
         Some(pushed) if pushed == head => Ok(()),
         Some(pushed) => Err(refusal(format!(
             "Ready refused: tree HEAD {head} is not the pushed head {pushed} of {branch}; \

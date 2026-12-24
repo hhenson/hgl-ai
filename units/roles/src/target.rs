@@ -176,7 +176,7 @@ impl Choice {
 /// Whether the checkout has a `units/*/unit.toml`, as a commit of it would.
 fn checkout_has_units(checkout: &Path) -> Result<bool> {
     use rustix::{
-        fs::{AtFlags, Dir, Mode, OFlags, open, openat, statat},
+        fs::{AtFlags, Dir, FileType, Mode, OFlags, open, openat, statat},
         io::Errno,
     };
     let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY;
@@ -198,6 +198,8 @@ fn checkout_has_units(checkout: &Path) -> Result<bool> {
             Err(e) => bail!("cannot read units/{name}: {e}"),
         };
         match statat(&unit, "unit.toml", AtFlags::SYMLINK_NOFOLLOW) {
+            // A commit has no entry of its own for a directory (hgl-ai#3574).
+            Ok(at) if FileType::from_raw_mode(at.st_mode).is_dir() => {}
             Ok(_) => return Ok(true),
             Err(Errno::NOENT) => {}
             Err(e) => bail!("cannot read units/{name}/unit.toml: {e}"),
@@ -508,6 +510,10 @@ mod tests {
         fs::write(units.join("Not_a_unit/unit.toml"), HUB_ONLY).unwrap();
         symlink(elsewhere.join("a"), units.join("a")).unwrap();
         assert!(!has());
+        fs::create_dir(units.join("si/unit.toml")).unwrap();
+        fs::write(units.join("si/unit.toml/file"), HUB_ONLY).unwrap();
+        assert!(!has());
+        fs::remove_dir_all(units.join("si/unit.toml")).unwrap();
         fs::write(units.join("si/unit.toml"), HUB_ONLY).unwrap();
         assert!(has());
     }
@@ -555,5 +561,28 @@ mod tests {
             "{text}"
         );
         assert!(!Ask::Plain.text().contains("--unit"));
+    }
+
+    /// Both checks on one tree: what the prompt offers is what the ask takes (hgl-ai#3574).
+    #[cfg(feature = "integration")]
+    #[test]
+    fn a_directory_of_that_name_is_a_unit_in_neither_the_checkout_nor_its_commit() {
+        use crate::testing;
+        let dir = tempfile::tempdir().unwrap();
+        let git = testing::git(dir.path());
+        let (_, seed) = testing::remote(&git, dir.path(), "demo");
+        let unit = seed.join("units/si");
+        std::fs::create_dir_all(unit.join("unit.toml")).unwrap();
+        let trees = Trees::new(seed.clone(), git.clone());
+        let both = |file: &str| {
+            let head = testing::commit(&git, &seed, file, HUB_ONLY, "change");
+            let commit = !units_at(&trees, &head).unwrap().is_empty();
+            (checkout_has_units(&seed).unwrap(), commit)
+        };
+        assert_eq!(both("units/si/unit.toml/file"), (false, false));
+        assert!(matches!(Ask::of(&trees, None).unwrap(), Ask::Plain));
+        assert!(Choice::new(None, None).unwrap().check(&trees).is_ok());
+        std::fs::remove_dir_all(unit.join("unit.toml")).unwrap();
+        assert_eq!(both("units/si/unit.toml"), (true, true));
     }
 }

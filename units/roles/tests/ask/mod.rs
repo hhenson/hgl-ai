@@ -124,6 +124,28 @@ fn an_answered_question_takes_an_outcome_and_no_withdrawal() {
     );
 }
 
+/// The mask makes the title longer than the bridge takes. The model hears it in its turn,
+/// and the turn does not fail (hgl-ai#3574).
+#[test]
+fn a_question_that_its_mask_makes_too_long_is_refused_in_the_turn() {
+    let f = Fixture::new();
+    let title = |n: usize| {
+        format!(
+            "--title '{} token=a' --priority p2 --question Q",
+            "t".repeat(n)
+        )
+    };
+    let text = [
+        refused(&title(191), "long"),
+        format!("hgl-ai ask {} >sent\n", title(189)),
+    ]
+    .concat();
+    let r = f.asks(&text, &assign());
+    assert!(f.said("long").contains("at most 200 characters"));
+    let sent = questions(&r)[0]["body"]["title"].as_str().unwrap();
+    assert_eq!(sent, format!("{} [redacted]", "t".repeat(189)));
+}
+
 #[test]
 fn a_reviewer_does_not_ask() {
     let f = Fixture::reviewer();
