@@ -278,21 +278,13 @@ impl SeatRt {
                 doc.value.clone()
             };
             let cut = work::cut(bus, &value, &rules.value).await?;
-            let Some(mut next) = follow(&value, topic, &cfg, rules.revision.0, cut.as_ref(), now)?
+            let Some(next) = follow(&value, topic, &cfg, rules.revision.0, cut.as_ref(), now)?
             else {
                 return Ok(());
             };
             let mut doc = doc.lock().await;
             if doc.value != value {
                 continue;
-            }
-            if let Some(work::Cut::Admitted(turn)) = &cut {
-                let mut ran = value.clone();
-                ran["turn"] = turn.clone();
-                replies::commit(&doc.name, &mut ran);
-                if let Some(revision) = work::relisted(bus, &doc, &ran).await? {
-                    next["handoff"]["revision"] = json!(revision.0);
-                }
             }
             if doc.save_if_current(bus, next).await? {
                 return work::publish_ends(bus, &mut doc).await;

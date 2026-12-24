@@ -154,44 +154,6 @@ pub(super) async fn release(
     Ok(Release::Nothing)
 }
 
-/// Whether the handoff that the seat of `record` names is the newest one. The hub keeps
-/// few revisions, so before a try writes another, one that an earlier try left there
-/// makes way: the named one is written again and named so. False: look again.
-async fn newest_handoff(bus: &Bus, record: &mut Record) -> Result<bool> {
-    let Some(at) = record.value["handoff"]["revision"].as_u64() else {
-        return Ok(true);
-    };
-    let key = work::handoff_doc(seat::name_of(&record.name));
-    let Some(live) = bus.hub.doc_get(&key).await? else {
-        return Ok(true);
-    };
-    if live.revision.0 == at {
-        return Ok(true);
-    }
-    let Some(named) = bus.hub.doc_get_at(&key, Revision(at)).await? else {
-        return Ok(true);
-    };
-    let revision = if live.value == named.value {
-        // Of a try that did not get to name it.
-        live.revision
-    } else {
-        // Read after the handoff that the write replaces: a seat that has moved since
-        // `record` was read can name a newer one, which stays.
-        let now = bus.hub.doc_get(&record.name).await?.map(|d| d.revision);
-        if now != record.revision {
-            return Ok(false);
-        }
-        match bus.put(&key, named.value, Some(live.revision)).await {
-            Err(HubError::Conflict { .. }) => return Ok(false),
-            other => other?,
-        }
-    };
-    let mut next = record.value.clone();
-    next["handoff"]["revision"] = json!(revision.0);
-    record.save_if_current(bus, next).await?;
-    Ok(false)
-}
-
 fn push(note: &mut Value, field: &str, row: Value) -> Result<()> {
     let fields = note.as_object_mut().context("invalid note document")?;
     let rows = fields.entry(field).or_insert(json!([]));
@@ -701,17 +663,8 @@ impl Ways {
                 match release(&self.bus, &key, &record.value, msg).await? {
                     Release::Nothing => return Ok(true),
                     Release::Later => return Ok(false),
-                    Release::Ends(mut next, found) => {
-                        if !newest_handoff(&self.bus, &mut record).await? {
-                            continue;
-                        }
-                        let ask = &found.ask["id"];
-                        marked(ask).await?;
-                        if !work::unlist(&self.bus, &record, &mut next, ask).await? {
-                            continue;
-                        }
-                        // The document names its handoff by revision, so one that was
-                        // written for a wait that goes on after all is read by nobody.
+                    Release::Ends(next, found) => {
+                        marked(&found.ask["id"]).await?;
                         let of = (key.as_str(), &record.value);
                         if !replies::stands(&self.bus, of, None, msg, &found).await? {
                             return Ok(false);
@@ -1036,7 +989,7 @@ mod tests {
         format!("doc.builder.build.{}", build_of(n))
     }
 
-    /// A worker that waits for five builds, the reply to each, and a bridge to move each.
+    /// A worker that waits for builds, the reply to each, and a bridge to move each.
     struct Moves {
         hub: kit::hub::memory::MemoryHub,
         bridge: kit::hub::memory::MemoryClient,
@@ -1046,7 +999,7 @@ mod tests {
     }
 
     impl Moves {
-        async fn new() -> Self {
+        async fn new(count: usize) -> Self {
             let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
             let contracts = Arc::new(Mutex::new(p.contracts));
             let connect = |unit: &str| p.hub.connect(unit);
@@ -1055,7 +1008,7 @@ mod tests {
             let to = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
             let seat: Seat = serde_json::from_value(to.clone()).unwrap();
             let (mut asks, mut ids, mut replies) = (Vec::new(), Vec::new(), Vec::new());
-            for n in 0..5 {
+            for n in 0..count {
                 let (ask, id) = (format!("ask-{n}"), build_of(n));
                 let head = "1111111111111111111111111111111111111111";
                 let summary = json!({"v":1,"id":id,"repo":"demo","head":head,"host":"build-a",
@@ -1103,11 +1056,11 @@ mod tests {
             bridge.doc_create(&key, away).await.unwrap();
             let senders = replies::Senders::built().unwrap();
             // Each bridge is a process of its own: it shares no lock with another.
-            let ways: Vec<_> = ["first", "second", "third", "fourth", "fifth"]
-                .map(|host| {
+            let ways = (0..count)
+                .map(|n| {
                     Arc::new(Ways {
                         bus: Bus {
-                            hub: Arc::new(connect(&format!("bridge.{host}"))),
+                            hub: Arc::new(connect(&format!("bridge.host-{n}"))),
                             contracts: contracts.clone(),
                             publications: Default::default(),
                             bound: Default::default(),
@@ -1118,7 +1071,7 @@ mod tests {
                         shown: Default::default(),
                     })
                 })
-                .into();
+                .collect();
             Self {
                 hub: p.hub.clone(),
                 bridge,
@@ -1134,16 +1087,27 @@ mod tests {
         }
 
         async fn moves(&self, n: usize) -> bool {
+            self.starts(n).await.unwrap()
+        }
+
+        /// The bridge `n` moves the reply `n`, on its own.
+        fn starts(&self, n: usize) -> tokio::task::JoinHandle<bool> {
+            let (ways, msg) = (self.ways[n].clone(), self.replies[n].clone());
             let mark = format!("doc.bridge.move-way.r{n}");
-            self.ways[n]
-                .release_at(&mark, NAME, &self.replies[n])
-                .await
-                .unwrap()
+            tokio::spawn(async move { ways.release_at(&mark, NAME, &msg).await.unwrap() })
+        }
+
+        /// [`Self::starts`], held as it has proven its reply and read the seat.
+        async fn held(&self, n: usize) -> (kit::hub::memory::Gate, tokio::task::JoinHandle<bool>) {
+            let gate = self.hub.gate(&format!("create:doc.bridge.move-way.r{n}"));
+            let run = self.starts(n);
+            gate.reached().await;
+            (gate, run)
         }
 
         /// What `fresh` does to every build, or as it was before.
         async fn replace(&self, by: Option<Value>) {
-            for n in 0..5 {
+            for n in 0..self.replies.len() {
                 let doc = self.builder.doc_get(&record_of(n)).await.unwrap().unwrap();
                 let mut next = doc.value;
                 match &by {
@@ -1158,6 +1122,19 @@ mod tests {
             }
         }
 
+        async fn bind(&self, more: impl FnOnce(&mut Value)) {
+            let doc = self.seat().await;
+            let mut next = doc.value;
+            next["bindings"] = json!([{"number":1,"host":"host-0","account":"login",
+                "model":"model-a","level":"task-only","proven":true,"step":"seeded"}]);
+            more(&mut next);
+            let key = seat::document(NAME);
+            self.bridge
+                .doc_update(&key, next, doc.revision)
+                .await
+                .unwrap();
+        }
+
         /// The revisions of the handoff after the one that the seat names.
         async fn since(&self) -> usize {
             let doc = self.seat().await;
@@ -1167,144 +1144,186 @@ mod tests {
             of.filter(|w| w.revision.0 > named).count()
         }
 
-        /// Every move that is left ends its wait, and nothing is left over.
-        async fn end(&self, left: std::ops::Range<usize>) {
-            for n in left {
-                assert!(self.moves(n).await);
-            }
+        /// Every reply was moved: no wait is left, and the handoff is as it was.
+        async fn over(&self, handoff: &Value) {
+            let doc = self.seat().await.value;
+            assert_eq!(doc["asks"], json!([]));
+            assert_eq!(doc["handoff"], *handoff);
             assert_eq!(self.since().await, 0);
-            assert_eq!(self.seat().await.value["asks"], json!([]));
-            let handoff = self.bridge.doc_get(HANDOFF).await.unwrap().unwrap();
-            assert_eq!(handoff.value["role"]["asked"], json!([]));
         }
     }
 
-    /// Five bridges move a reply each of one worker, and each has read the handoff that
-    /// the seat names as the newest before any writes one. No last look holds. The hub
-    /// keeps few revisions, and the named one has to stay among them.
+    /// Five bridges move a reply each of one worker, and none of their last looks holds.
+    /// They write no handoff, now or as they are tried again.
     #[tokio::test(start_paused = true)]
-    async fn bridges_that_move_replies_of_one_worker_keep_the_handoff_that_it_names() {
-        let m = Moves::new().await;
-        for at_the_write in [false, true] {
+    async fn bridges_that_move_replies_of_one_worker_write_no_handoff() {
+        let m = Moves::new(5).await;
+        let handoff = m.seat().await.value["handoff"].clone();
+        for _ in 0..2 {
             let mut tries = Vec::new();
-            for (n, (ways, msg)) in m.ways.iter().zip(&m.replies).enumerate() {
-                let mark = format!("doc.bridge.move-way.r{n}");
-                let gate = m.hub.gate(&match at_the_write {
-                    true => format!("put:{HANDOFF}"),
-                    false => format!("create:{mark}"),
-                });
-                let (ways, msg) = (ways.clone(), msg.clone());
-                let run = tokio::spawn(async move { ways.release_at(&mark, NAME, &msg).await });
-                gate.reached().await;
-                tries.push((gate, run));
+            for n in 0..5 {
+                tries.push(m.held(n).await);
             }
             let by = json!({"by":"20261217-030000-bbbbbb","override":"override-1"});
             m.replace(Some(by)).await;
-            for (gate, _) in &tries {
+            for (gate, run) in tries {
                 gate.open();
+                assert!(!run.await.unwrap());
             }
-            for (_, run) in tries {
-                run.await.unwrap().unwrap();
-            }
-            let since = m.since().await;
-            assert!(since <= 2, "{since} {at_the_write}");
+            assert_eq!(m.since().await, 0);
             m.replace(None).await;
         }
-        m.end(0..5).await;
+        for n in 0..5 {
+            assert!(m.moves(n).await);
+        }
+        m.over(&handoff).await;
     }
 
-    /// Bridges that read the seat before, between and after two moves go on once a bind
-    /// has written it again. What they read names older handoffs, which they leave.
+    /// Bridges that read the seat before, between and after two other moves go on once a
+    /// bind has written it again: what they read is old, and none restores a handoff.
     #[tokio::test(start_paused = true)]
     async fn bridges_that_read_the_worker_before_other_moves_restore_no_handoff() {
-        let m = Moves::new().await;
-        let mut read = vec![m.seat().await];
-        for n in 0..2 {
-            assert!(m.moves(n).await);
-            read.push(m.seat().await);
+        let m = Moves::new(7).await;
+        let handoff = m.seat().await.value["handoff"].clone();
+        let mut tries = vec![m.held(0).await, m.held(2).await];
+        assert!(m.moves(5).await);
+        tries.push(m.held(1).await);
+        tries.push(m.held(3).await);
+        assert!(m.moves(6).await);
+        tries.push(m.held(4).await);
+        m.bind(|_| {}).await;
+        // By what each read of the two moves: none, one, none, one, both.
+        tries.swap(1, 2);
+        for (gate, _) in &tries {
+            gate.open();
         }
-        let doc = m.seat().await;
-        let mut bound = doc.value;
-        bound["bindings"] = json!([{"number":1,"host":"first","account":"login",
-            "model":"model-a","level":"task-only","proven":false,"step":"seeded"}]);
-        let key = seat::document(NAME);
-        m.bridge
-            .doc_update(&key, bound, doc.revision)
-            .await
-            .unwrap();
-        for (ways, of) in m.ways.iter().zip([0, 1, 0, 1, 2]) {
-            let mut record = Record {
-                name: key.clone(),
-                revision: Some(read[of].revision),
-                value: read[of].value.clone(),
-                writing: None,
-            };
-            newest_handoff(&ways.bus, &mut record).await.unwrap();
+        for (_, run) in tries {
+            assert!(run.await.unwrap());
         }
-        assert_eq!(m.since().await, 0);
-        m.end(2..5).await;
+        m.over(&handoff).await;
     }
 
-    /// A turn has written its handoff and not named it yet. Three moves restore and name
-    /// the one from before it and write theirs, so the hub drops the turn's: the end
-    /// names one that is still there.
-    #[tokio::test(start_paused = true)]
-    async fn a_turn_that_ends_while_replies_move_names_a_handoff_that_is_kept() {
-        const TURN: &str = "20261219T120000Z-first-impl-demo-12-1-1";
-        let m = Moves::new().await;
-        let doc = m.seat().await;
-        let mut runs = doc.value;
-        runs["bindings"] = json!([{"number":1,"host":"first","account":"login",
-            "model":"model-a","level":"task-only","proven":true,"step":"seeded"}]);
-        runs["turn"] = json!({"id":TURN,"started_at":"20261219T120000Z","notes":["note-1"],
-            "end_id":"evt-1","binding":1,"start":{"phase":"started","id":TURN,"host":"first",
-                "seat":runs["seat"],"role":"implementor","family":"claude",
-                "started_at":"20261219T120000Z","can_write":false,"notes":[{"id":"note-1"}],
-                "task":{"repo":"demo","issue":12},"binding":1}});
-        let key = seat::document(NAME);
-        let at = doc.revision;
-        m.bridge.doc_update(&key, runs, at).await.unwrap();
-        let mut handed = m.bridge.doc_get(HANDOFF).await.unwrap().unwrap().value;
-        handed["model"]["next"] = json!("Land.");
+    const TURN: &str = "20261219T120000Z-host-0-impl-demo-12-1-1";
+
+    /// The worker runs a turn. Its end, with a handoff that has no model's part.
+    async fn runs(m: &Moves) -> TurnOut {
+        m.bind(|seat| {
+            seat["turn"] = json!({"id":TURN,"started_at":"20261219T120000Z",
+                "notes":["note-1"],"end_id":"evt-1","binding":1,
+                "start":{"phase":"started","id":TURN,"host":"host-0","seat":seat["seat"],
+                    "role":"implementor","family":"claude","started_at":"20261219T120000Z",
+                    "can_write":false,"notes":[{"id":"note-1"}],
+                    "task":{"repo":"demo","issue":12},"binding":1}});
+        })
+        .await;
         let mut out = TurnOut::failed("crashed");
-        out.result = json!({"handoff":handed});
-        let ended = m.hub.gate(&format!("wrote:{HANDOFF}"));
-        let bus = m.ways[4].bus.clone();
-        let ending = tokio::spawn(async move {
-            let doc = Arc::new(tokio::sync::Mutex::new(Record {
-                name: key,
-                revision: None,
-                value: Value::Null,
-                writing: None,
-            }));
-            work::finish(&bus, &doc, TURN, &out, true).await
-        });
-        ended.reached().await;
-        let mut tries = Vec::new();
-        for n in 0..3 {
-            // Its first write restores the handoff. It is held after its own.
-            m.hub.gate(&format!("wrote:{HANDOFF}")).open();
-            let wrote = m.hub.gate(&format!("wrote:{HANDOFF}"));
-            let (ways, msg) = (m.ways[n].clone(), m.replies[n].clone());
-            let mark = format!("doc.bridge.move-way.r{n}");
-            let run = tokio::spawn(async move { ways.release_at(&mark, NAME, &msg).await });
-            wrote.reached().await;
-            tries.push((wrote, run));
+        let head = "2222222222222222222222222222222222222222";
+        out.result = json!({"handoff":{"role":{"turn":TURN,"head":head,"asked":[]}}});
+        out
+    }
+
+    fn document() -> Document {
+        Arc::new(tokio::sync::Mutex::new(Record {
+            name: seat::document(NAME),
+            revision: None,
+            value: Value::Null,
+            writing: None,
+        }))
+    }
+
+    /// The turn that ended names the one handoff that it wrote after `first`.
+    async fn wrote_one(m: &Moves, first: &Value) {
+        let doc = m.seat().await.value;
+        assert!(doc.get("turn").is_none());
+        assert_eq!(doc["handoff"]["turn"], TURN);
+        assert_eq!(m.since().await, 0);
+        let live = m.bridge.doc_get(HANDOFF).await.unwrap().unwrap();
+        assert_eq!(live.revision.0, doc["handoff"]["revision"]);
+        assert_eq!(live.value["role"]["turn"], TURN);
+        assert_eq!(live.value["model"]["next"], "Ready build.");
+        let writes = m.hub.writes();
+        let of = writes.iter().filter(|w| w.name == HANDOFF);
+        let first = first["revision"].as_u64().unwrap();
+        assert_eq!(of.filter(|w| w.revision.0 > first).count(), 1);
+    }
+
+    /// A turn has written its handoff and not named it yet, and five replies are moved.
+    /// Its end finds another list of asks, and names the handoff that it wrote.
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_that_ends_while_replies_move_writes_its_handoff_once() {
+        let m = Moves::new(5).await;
+        let first = m.seat().await.value["handoff"].clone();
+        let out = runs(&m).await;
+        let wrote = m.hub.gate(&format!("wrote:{HANDOFF}"));
+        let bus = m.ways[0].bus.clone();
+        let ending =
+            tokio::spawn(async move { work::finish(&bus, &document(), TURN, &out, true).await });
+        wrote.reached().await;
+        for n in 0..5 {
+            assert!(m.moves(n).await);
         }
-        ended.open();
+        assert_eq!(m.since().await, 1);
+        wrote.open();
         assert!(ending.await.unwrap().unwrap());
-        let since = m.since().await;
-        assert!(since < kit::hub::nats::HISTORY as usize, "{since}");
-        for (wrote, run) in tries {
-            wrote.open();
-            assert!(run.await.unwrap().unwrap());
+        assert_eq!(m.seat().await.value["asks"], json!([]));
+        wrote_one(&m, &first).await;
+    }
+
+    /// The hub goes away between the turn's handoff and its end, again and again.
+    #[tokio::test(start_paused = true)]
+    async fn an_end_that_is_tried_again_writes_its_handoff_once() {
+        let m = Moves::new(1).await;
+        let first = m.seat().await.value["handoff"].clone();
+        let out = runs(&m).await;
+        let (bus, doc) = (&m.ways[0].bus, document());
+        for _ in 0..5 {
+            m.hub.cut(&seat::document(NAME), 0);
+            assert!(work::finish(bus, &doc, TURN, &out, true).await.is_err());
+            assert_eq!(m.since().await, 1);
         }
-        m.end(3..5).await;
-        let doc = m.seat().await;
-        assert_eq!(doc.value["handoff"]["turn"], TURN);
-        assert!(doc.value.get("turn").is_none());
-        let handoff = m.bridge.doc_get(HANDOFF).await.unwrap().unwrap();
-        assert_eq!(handoff.value["model"]["next"], "Land.");
+        assert!(work::finish(bus, &doc, TURN, &out, true).await.unwrap());
+        wrote_one(&m, &first).await;
+    }
+
+    /// The stored handoff lists each wait that a move ended. A turn is told of those
+    /// that the seat's document has as the turn starts.
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_is_told_of_no_wait_that_a_move_ended() {
+        let m = Moves::new(5).await;
+        m.bind(|_| {}).await;
+        let rules = m.hub.connect("rules");
+        let rules = rules.doc_create(RULES, json!({})).await.unwrap();
+        assert!(m.moves(0).await);
+        let cfg = SeatConfig {
+            name: NAME.into(),
+            role: "implementor".into(),
+            binding: json!({"number":1,"host":"host-0"}),
+            text: String::new(),
+        };
+        let value = m.seat().await.value;
+        let order = work::Order {
+            cfg: &cfg,
+            value: &value,
+            control: None,
+            note: Some((&m.replies[2], 1)),
+            owing: None,
+            again: false,
+            rules: rules.0,
+        };
+        let bus = &m.ways[0].bus;
+        let mut job = order.job(bus).await.unwrap().unwrap();
+        let told = |job: &Job| job.request["handoff"]["record"]["role"]["asked"].clone();
+        assert_eq!(told(&job), json!(["ask-1", "ask-2", "ask-3", "ask-4"]));
+        // This one lands between the two.
+        assert!(m.moves(1).await);
+        let msg = Some(&m.replies[2]);
+        let begun = work::begin(bus, &document(), &mut job, msg, rules.0, None).await;
+        assert!(matches!(begun.unwrap(), work::Begun::Started));
+        assert_eq!(told(&job), json!(["ask-2", "ask-3", "ask-4"]));
+        assert_eq!(m.since().await, 0);
+        let stored = m.bridge.doc_get(HANDOFF).await.unwrap().unwrap().value;
+        let all = json!(["ask-0", "ask-1", "ask-2", "ask-3", "ask-4"]);
+        assert_eq!(stored["role"]["asked"], all);
     }
 
     #[test]

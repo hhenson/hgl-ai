@@ -293,8 +293,8 @@ without its group is one of these.
 - `move` takes a control seat of the rules or a worker of the note's task. It sends that
   seat a `note.moved`, whose bridge fetches the first note itself. The first seat's copy is
   acknowledged once the note has its end. The ask that it answers leaves that seat's
-  list, and its handoff's, by the same proof as an admission there: a reply whose work was replaced ends no
-  wait. Until that is settled the request is asked again. A note of the coordinator is refused: `drop` it, then
+  list by the same proof as an admission there: a reply whose work was replaced ends no
+  wait. The stored handoff stays as it is. Until that is settled the request is asked again. A note of the coordinator is refused: `drop` it, then
   `hgl-ai coordinator override step`.
 - `move` sends its notice under the request's id, so an `--id` that is another message's is refused.
 - The record's `before` is the note's document as it was, kept in `doc.bridge.before.<request>`.
@@ -620,8 +620,13 @@ request in the record. An admitting turn keeps `claim` until the wait is
 retired, and `matched` by note, which `cmd.roles.turn.v2` states. A topic that
 takes the reply to its control seat's own ask retires that row under the
 parent's lock. Such an older wait and the topic's own for the same task each let
-the other's reply pass. `handoff.role.asked` names every outstanding ask; a turn
-that is cut short after a reply has the list made again.
+the other's reply pass. Each turn is told of the asks
+that the seat's document has as it starts.
+
+Only the bridge that runs a seat's turn writes its handoff: at the preparation, at the
+end, and at a start whose record lacks the ask that is answered. A move, a bind and a cut
+write none, so the stored `role.asked` can list a wait that is over. The hub keeps five
+revisions, so one text is written once: a try again takes the record that is there.
 
 A retry or a `fresh` answers for the ask only where it is the one finished
 attempt in force at the same request: two finished retries are both held. That

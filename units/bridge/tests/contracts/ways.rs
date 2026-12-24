@@ -2,7 +2,6 @@
 //! in which its work stands still to that work going on. An override is asked
 //! as the operator asks it, by a request to the hub.
 use super::*;
-use hgl_ai_kit::hub::Revision;
 use tokio::task::JoinHandle;
 
 /// Notes for `to` from a unit whose notes an operator may move.
@@ -501,16 +500,15 @@ async fn move_ends_the_wait_that_its_note_is_proven_to_answer_and_no_other() {
         let record = done(&h, "r1", body).await;
         let doc = h.doc(name).await;
         let asks = doc["asks"].clone();
-        let named = Revision(doc["handoff"]["revision"].as_u64().unwrap());
-        let listed = bridge.doc_get_at(handoff, named).await.unwrap().unwrap();
-        let listed = &listed.value["role"]["asked"];
+        // The next turn is told of the asks in the seat's document (`ways::tests`).
+        assert_eq!(doc["handoff"]["revision"], kept.0);
+        let live = bridge.doc_get(handoff).await.unwrap().unwrap();
+        assert_eq!((live.revision, live.value), (kept, handed));
         if replaced {
-            assert_eq!(*listed, json!([ASK, "q-0123abcd"]));
             assert_eq!(asks, json!([row]));
             assert!(record.get("set_aside").is_none(), "{record}");
         } else {
             assert_eq!(asks, json!([]), "runs: {runs}");
-            assert_eq!(*listed, json!(["q-0123abcd"]), "runs: {runs}");
             let wait = format!("the wait of worker.impl.demo.18 for {ASK}");
             assert_eq!(record["set_aside"], json!([wait]));
         }
@@ -558,17 +556,14 @@ async fn moves_a_reply_of(h: &H, name: &str) -> (Value, Value) {
     (away, body)
 }
 
-/// `fresh` replaces the build while the move ends its wait: after the proof, before or
-/// after the handoff is written, or as the last look reads its record. The wait is the
-/// new build's now, so it stays.
+/// `fresh` replaces the build while the move ends its wait: after the proof, or as
+/// the last look reads its record. The wait is the new build's now, so it stays.
 #[tokio::test(start_paused = true)]
 async fn a_build_replaced_while_a_move_ends_its_wait_keeps_the_wait() {
     let build = format!("doc.builder.build.{MOVED_BUILD}");
-    let put = format!("put:{HANDOFF}");
     let control = "doc.bridge.seat.control.gone";
     for (name, point, read) in [
         (AWAY, MARK, false),
-        (AWAY, &put, false),
         (AWAY, MARK, true),
         (control, MARK, false),
         (control, MARK, true),
@@ -599,7 +594,6 @@ async fn a_build_replaced_while_a_move_ends_its_wait_keeps_the_wait() {
         gate.open();
         let reply = answer(&h, asked).await;
         assert_eq!(reply["state"], "done", "{reply}");
-        // The handoff that the document names lists the ask as before.
         assert_eq!(h.doc(name).await, away, "{point} {read}");
         let said = self::record(&h, "r1").await;
         assert!(said.get("set_aside").is_none(), "{said}");
@@ -609,9 +603,9 @@ async fn a_build_replaced_while_a_move_ends_its_wait_keeps_the_wait() {
 }
 
 /// The last look fails again and again after a good proof. The hub keeps few revisions
-/// of a document, and the handoff that the seat names has to stay one of them.
+/// of a document, and no try writes over the handoff that the seat names.
 #[tokio::test(start_paused = true)]
-async fn a_move_that_is_tried_again_keeps_the_handoff_that_the_seat_names() {
+async fn a_move_that_is_tried_again_writes_no_handoff() {
     let build = format!("doc.builder.build.{MOVED_BUILD}");
     let mut h = H::new(json!([hold_all()])).await;
     let (_, body) = moves_a_reply_of(&h, AWAY).await;
@@ -644,7 +638,7 @@ async fn a_move_that_is_tried_again_keeps_the_handoff_that_the_seat_names() {
             b.as_object_mut().unwrap().remove("replaced");
         })
         .await;
-        assert!(since(&h).await <= 2);
+        assert_eq!(since(&h).await, 0);
         mark = h.p.hub.gate(MARK);
         reads.open();
     }
@@ -654,7 +648,6 @@ async fn a_move_that_is_tried_again_keeps_the_handoff_that_the_seat_names() {
     let doc = h.doc(AWAY).await;
     assert_eq!(doc["asks"], json!([]));
     assert_eq!(since(&h).await, 0);
-    assert_eq!(h.doc(HANDOFF).await["role"]["asked"], json!([]));
     running.stop().await.unwrap();
     h.check();
 }

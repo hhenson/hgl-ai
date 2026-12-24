@@ -1643,7 +1643,7 @@ impl Bridge {
                 match bindings::bind(old.as_ref(), body, &msg.env.id, host, admitted, now)? {
                     bindings::Bind::Done => break,
                     bindings::Bind::Refused(why) => return Ok(Reply::refused(why)),
-                    bindings::Bind::Write(mut next) => {
+                    bindings::Bind::Write(next) => {
                         if !void {
                             if self.state.invalid || self.state.rules.is_null() {
                                 return Ok(Reply::refused("the rules could not be read"));
@@ -1651,13 +1651,6 @@ impl Bridge {
                             if let Err(why) = bindings::fits(&self.state.rules, body, host) {
                                 return Ok(Reply::refused(why));
                             }
-                        }
-                        if displaces
-                            && admitted
-                            && let Some(value) = &old
-                            && let Some(revision) = work::relisted(&self.bus, &doc, value).await?
-                        {
-                            next["handoff"]["revision"] = json!(revision.0);
                         }
                         if doc.save_if_current(&self.bus, next).await? {
                             break;

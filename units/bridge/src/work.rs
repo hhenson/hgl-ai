@@ -383,13 +383,37 @@ impl Order<'_> {
             }
         }
         turn["start"] = start;
-        Ok(Some(Job {
+        let mut job = Job {
             id,
             turn,
             request,
             delivered: false,
             ready: false,
-        }))
+        };
+        let given_up = match self.note {
+            Some((msg, _)) => replies::given_up(bus, value, msg).await,
+            None => Vec::new(),
+        };
+        job.asks(value, &given_up, None);
+        Ok(Some(job))
+    }
+}
+
+impl Job {
+    /// Tell the turn which asks are outstanding as it starts, by the seat's document
+    /// `value`: its asks, less those `given_up`, with the one that the note answers.
+    /// The stored handoff can still list a wait that is over.
+    fn asks(&mut self, value: &Value, given_up: &[Value], found: Option<&replies::Match>) {
+        let mut asked = replies::outstanding(value);
+        if let Some(ids) = asked.as_array_mut() {
+            ids.retain(|id| !given_up.contains(id));
+            if let Some(found) = found.filter(|f| !ids.contains(&f.ask["id"])) {
+                ids.push(found.ask["id"].clone());
+            }
+        }
+        if let Some(handoff) = self.request.get_mut("handoff") {
+            list_asked(&mut handoff["record"], asked);
+        }
     }
 }
 
@@ -503,9 +527,6 @@ pub(super) async fn begin(
         if let Some(ids) = next["turn"]["answers"].as_array_mut() {
             ids.extend(given_up.iter().cloned());
         }
-        if !delist(bus, &doc, &mut next, job, &given_up).await? {
-            return Ok(Begun::Not);
-        }
         if let Some(found) = &found {
             let at = note.as_ref().and_then(|(_, _, at)| *at);
             replies::claim(&mut next["turn"], &msg.env.id, at, found);
@@ -514,6 +535,8 @@ pub(super) async fn begin(
             }
         }
     }
+    // A wait can have ended since the job was made.
+    job.asks(&doc.value, &given_up, found.as_ref());
     if !doc.save_if_current(bus, next).await? {
         return Ok(Begun::Not);
     }
@@ -602,76 +625,37 @@ async fn relist(
         ids.push(ask["id"].clone());
     }
     record["role"]["asked"] = asked;
-    hand_over(bus, doc, next, job, record).await
-}
-
-/// Take the waits `over` out of the handoff before the turn that ends them with
-/// no reply: roles lists each ask there as outstanding. As [`relist`] otherwise,
-/// which lists one again where the turn does not run after all.
-async fn delist(
-    bus: &Bus,
-    doc: &Record,
-    next: &mut Value,
-    job: &mut Job,
-    over: &[Value],
-) -> Result<bool> {
-    match without(bus, doc, next, over).await? {
-        Some(record) => hand_over(bus, doc, next, job, record).await,
-        None => Ok(true),
-    }
-}
-
-/// The handoff that `value` names, without the waits `over`. None: it lists none.
-async fn without(bus: &Bus, doc: &Record, value: &Value, over: &[Value]) -> Result<Option<Value>> {
-    let Some(at) = value["handoff"]["revision"].as_u64() else {
-        return Ok(None);
-    };
-    let key = handoff_doc(seat::name_of(&doc.name));
-    let Some(old) = bus.hub.doc_get_at(&key, Revision(at)).await? else {
-        return Ok(None);
-    };
-    let mut record = old.value;
-    let Some(asked) = record["role"]["asked"].as_array_mut() else {
-        return Ok(None);
-    };
-    let listed = asked.extract_if(.., |id| over.contains(id)).count() > 0;
-    Ok(listed.then_some(record))
-}
-
-/// Take the wait `ask`, which a move ended, out of the handoff that `next`, the next
-/// value of `doc`, names. Any bridge may do so, and the hub keeps few revisions. So the
-/// write takes the place of the named one alone, and never comes on top of another's.
-/// False: the named one is not the newest, and nothing is written.
-pub(super) async fn unlist(bus: &Bus, doc: &Record, next: &mut Value, ask: &Value) -> Result<bool> {
-    let Some(record) = without(bus, doc, next, std::slice::from_ref(ask)).await? else {
-        return Ok(true);
-    };
-    bus.check("doc.bridge.handoff.v1", &record)?;
-    let key = handoff_doc(seat::name_of(&doc.name));
-    let named = next["handoff"]["revision"].as_u64().map(Revision);
-    match bus.put(&key, record, named).await {
-        Err(kit::HubError::Conflict { .. }) => Ok(false),
-        other => {
-            next["handoff"]["revision"] = json!(other?.0);
-            Ok(true)
-        }
-    }
-}
-
-/// Write `record` as the handoff that the turn of `job` is given.
-async fn hand_over(
-    bus: &Bus,
-    doc: &Record,
-    next: &mut Value,
-    job: &mut Job,
-    record: Value,
-) -> Result<bool> {
     let Some(revision) = put_handoff(bus, doc, &record).await? else {
         return Ok(false);
     };
     next["handoff"]["revision"] = json!(revision.0);
     job.request["handoff"] = json!({"revision":revision.0,"record":record});
     Ok(true)
+}
+
+/// Fill the list of a handoff `record` with the asks that are outstanding.
+fn list_asked(record: &mut Value, asked: Value) {
+    if let Some(role) = record.get_mut("role").and_then(Value::as_object_mut)
+        && (role.contains_key("asked") || asked != json!([]))
+    {
+        role.insert("asked".into(), asked);
+    }
+}
+
+/// Whether the stored record `live` says what `record` would: the same in all but the
+/// list, which lacks none of the asks. The hub keeps few revisions, so one text is
+/// written once.
+fn says(live: &Value, record: &Value) -> bool {
+    let text = |record: &Value| {
+        let mut text = record.clone();
+        if let Some(role) = text.get_mut("role").and_then(Value::as_object_mut) {
+            role.remove("asked");
+        }
+        text
+    };
+    let listed = list(&live["role"], "asked");
+    let mut asked = list(&record["role"], "asked").iter();
+    asked.all(|id| listed.contains(id)) && text(live) == text(record)
 }
 
 /// Write `record` as the handoff of the seat of `doc` while its document stands
@@ -688,42 +672,13 @@ async fn put_handoff(bus: &Bus, doc: &Record, record: &Value) -> Result<Option<R
         if bus.hub.doc_get(&doc.name).await?.map(|d| d.revision) != doc.revision {
             return Ok(None);
         }
+        if says(&live.value, record) {
+            return Ok(Some(live.revision));
+        }
         match bus.put(&key, record.clone(), Some(live.revision)).await {
             Err(kit::HubError::Conflict { .. }) => continue,
             other => return Ok(Some(other?)),
         }
-    }
-}
-
-/// The current handoff with its list made again, where the turn of `value`
-/// ended waits and leaves no handoff of its own: what it ended is outstanding no
-/// more. None: there is nothing to correct.
-async fn unlisted(bus: &Bus, name: &str, value: &Value) -> Result<Option<Value>> {
-    if list(&value["turn"], "answers").is_empty() {
-        return Ok(None);
-    }
-    let Some(at) = value["handoff"]["revision"].as_u64() else {
-        return Ok(None);
-    };
-    let key = handoff_doc(seat::name_of(name));
-    let Some(old) = bus.hub.doc_get_at(&key, Revision(at)).await? else {
-        return Ok(None);
-    };
-    let mut record = old.value;
-    let asked = replies::outstanding(value);
-    if record["role"].get("asked").is_none_or(|a| *a == asked) {
-        return Ok(None);
-    }
-    record["role"]["asked"] = asked;
-    Ok(Some(record))
-}
-
-/// [`unlisted`], written for an end that another write of `doc` decides, which
-/// then names the revision.
-pub(super) async fn relisted(bus: &Bus, doc: &Record, value: &Value) -> Result<Option<Revision>> {
-    match unlisted(bus, &doc.name, value).await? {
-        Some(record) => put_handoff(bus, doc, &record).await,
-        None => Ok(None),
     }
 }
 
@@ -1049,11 +1004,7 @@ pub(super) async fn finish(
     let key = handoff_doc(seat::name_of(&doc.name));
     let now = bus.hub.clock().now();
     loop {
-        let record = match out.result.get("handoff") {
-            Some(record) => Some(record.clone()),
-            None => unlisted(bus, &doc.name, &doc.value).await?,
-        };
-        let handoff = match &record {
+        let handoff = match out.result.get("handoff") {
             Some(record) => match write_handoff(bus, &mut doc, id, record).await? {
                 Some(revision) => Some(revision),
                 None => return Ok(false),
@@ -1061,21 +1012,15 @@ pub(super) async fn finish(
             None => None,
         };
         // The record lists these asks. An end that names it is decided only
-        // while the document has the same ones. It also names the same handoff
-        // as when ours was written: a move that names another writes more of
-        // them, and the hub keeps few, so ours may be gone.
-        let of = |value: &Value| {
-            let named = value["handoff"]["revision"].clone();
-            (replies::outstanding(value), named)
-        };
-        let written = of(&doc.value);
+        // while the document has the same ones.
+        let listed = replies::outstanding(&doc.value);
         let stale = std::sync::atomic::AtomicBool::new(false);
         let decided = doc
             .amend(bus, &|value: &Value| {
                 if value["turn"]["id"] != id {
                     return Ok(None);
                 }
-                if handoff.is_some() && of(value) != written {
+                if handoff.is_some() && replies::outstanding(value) != listed {
                     stale.store(true, std::sync::atomic::Ordering::Relaxed);
                     return Ok(None);
                 }
@@ -1175,13 +1120,13 @@ pub(super) async fn write_handoff(
             return Ok(None);
         }
         // What the seat still waits for is the journal's to say, not roles'.
-        let asked = replies::outstanding(&doc.value);
-        if let Some(role) = record.get_mut("role").and_then(Value::as_object_mut)
-            && (role.contains_key("asked") || asked != json!([]))
-        {
-            role.insert("asked".into(), asked);
-        }
+        list_asked(&mut record, replies::outstanding(&doc.value));
         bus.check("doc.bridge.handoff.v1", &record)?;
+        if let Some(live) = &live
+            && says(&live.value, &record)
+        {
+            return Ok(Some(live.revision));
+        }
         match bus
             .put(&key, record.clone(), live.map(|d| d.revision))
             .await
@@ -2129,10 +2074,12 @@ mod tests {
                 writing: None,
                 value: value.clone(),
             };
+            let mut longer = record.clone();
+            longer["role"]["asked"] = json!(["ask-a", "ask-b"]);
             let held = gates.gate(&format!("put:{handoff}"));
             let writing = tokio::spawn({
-                let (bus, value) = (bus.clone(), value.clone());
-                async move { relisted(&bus, &doc, &value).await }
+                let (bus, longer) = (bus.clone(), longer.clone());
+                async move { put_handoff(&bus, &doc, &longer).await }
             });
             held.reached().await;
             let newer = if case == "cleared" {
