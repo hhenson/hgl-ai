@@ -867,10 +867,11 @@ mod tests {
         }
     }
 
-    /// Roles says of a close that was not accepted that the place is not
-    /// removed. The task is not over: the close comes again.
+    /// Roles says of a close that was not accepted, or whose acceptance it
+    /// missed, that the place is not removed. The task is not over: the close
+    /// comes again.
     #[tokio::test(start_paused = true)]
-    async fn a_close_whose_preparation_is_only_saved_comes_again() {
+    async fn a_close_that_roles_did_not_run_comes_again() {
         for confirmed in [false, true] {
             let (p, handler) = begun("impl", None).await;
             let key = seat::document(&handler.cfg.name);
@@ -888,14 +889,29 @@ mod tests {
             assert_eq!(reply["accepted"].is_object(), confirmed, "{reply}");
             let value = doc(&handler).await;
             assert!(value["turn"]["prepared"].is_object());
-            for outcome in ["prep-failed", "clean"] {
-                let result = json!({"outcome":outcome,"why":"no answer","place_removed":false,
-                    "messages":[]});
+            let failed = |kind: &str| {
+                json!({"outcome":"failed","place_removed":false,"messages":[],
+                    "failure":{"turn_id":T2,"why":"why","ending":{"kind":kind,"reason":"why"}}})
+            };
+            let denied = json!({"outcome":"prep-failed","why":"no answer","place_removed":false,
+                "messages":[]});
+            // With `again` it comes again though the bridge accepted: roles
+            // may have missed the reply. The others did run, once accepted.
+            for (result, again) in [
+                (denied, true),
+                (failed("controller-ended"), true),
+                (failed("crashed"), false),
+                (
+                    json!({"outcome":"clean","place_removed":true,"messages":[]}),
+                    false,
+                ),
+            ] {
                 let (out, _) = role_service::take(&job, &handler, &result).await.unwrap();
                 let now = hub.clock().now();
                 let next = work::ended(&value, &out, None, false, now).unwrap();
-                assert_eq!(next.get("ended").is_some(), confirmed, "{outcome}");
-                assert_eq!(next.get("closing").is_some(), !confirmed, "{outcome}");
+                let again = again || !confirmed;
+                assert_eq!(next.get("closing").is_some(), again, "{result}");
+                assert_eq!(next.get("ended").is_some(), !again, "{result}");
             }
         }
     }

@@ -1439,7 +1439,16 @@ pub(super) fn ended(
         let acted = result["outcome"] == "clean"
             || result.get("place_removed").is_some()
             || result.get("run").is_some();
+        // The bridge's own word is not enough: its acceptance can be lost on
+        // the way, and roles then stops as if it was denied. So does an end
+        // by the controller that came meanwhile, with nothing to send.
+        let ended = out.ending.as_ref().map(|e| &e["kind"]);
+        let denied = result["outcome"] == "prep-failed"
+            || (ended.is_some_and(|kind| kind == "controller-ended")
+                && result["place_removed"] == false
+                && list(result, "messages").is_empty());
         let again = result["outcome"] == "busy"
+            || denied
             || result["unsent"] == true
             || result["unconfirmed"] == true
             || !accepted(&turn)
