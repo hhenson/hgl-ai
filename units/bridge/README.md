@@ -732,6 +732,7 @@ its asker `note.report.v2`, once for each ask, which says that no report came an
 whether a helper is bound to the task. It ends the wait and starts the asker's turn.
 An ask that is still a draft, or whose report is already queued here, is left alone.
 A report that comes later starts a turn as any other note does.
+The coordinator's `note.report.v3`, its refusal of the ask, ends the wait at once.
 
 Where a turn's events need a sender's seat name, a note from no seat under an
 identity with a dot (per host) is named by its unit (`seat-ref.v1`).
