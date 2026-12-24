@@ -357,18 +357,21 @@ impl Ask {
         let base = base.stdout.trim();
         let args = [
             "diff",
-            "--name-only",
+            "--name-status",
             "--no-renames",
             "-z",
             base,
             &head,
             "--",
         ];
-        let changed = trees.git.output(&trees.checkout, args)?;
-        if !changed.ok {
+        let diff = trees.git.output(&trees.checkout, args)?;
+        if !diff.ok {
             return Ok(Self::Units(local));
         }
-        let paths = || changed.stdout.split('\0').filter(|path| !path.is_empty());
+        // Without renames each entry is a status and one path.
+        let fields: Vec<_> = diff.stdout.split_terminator('\0').collect();
+        let (changed, _) = fields.as_chunks::<2>();
+        let paths = || changed.iter().map(|[_, path]| *path);
         let owned = |path: &str| {
             let area = path.split_once('/').map(|(area, _)| area);
             matches!(area, Some("units" | "kit" | "contracts"))
@@ -376,13 +379,18 @@ impl Ask {
         if paths().next().is_some() && !paths().any(owned) {
             return Ok(Self::Repository);
         }
+        // A lock that comes or goes is no refresh: each file is there before and after.
+        let refresh = || {
+            let mut all = changed.iter();
+            all.all(|[how, path]| matches!(*how, "M" | "T") && refreshes(path))
+        };
         // A change of two areas has no one target, but for the kit with the units' locks.
         for area in AREAS {
             let inside = |path: &str| path.split_once('/').is_some_and(|(top, _)| top == area);
             if !paths().any(inside) {
                 continue;
             }
-            let one = paths().all(inside) || (area == "kit" && paths().all(refreshes));
+            let one = paths().all(inside) || (area == "kit" && refresh());
             if one
                 && in_commit(trees, &head, area)?.is_some()
                 && let Ok(target) = choose(&AREA_PLATFORMS, None, &local)
@@ -694,6 +702,48 @@ mod tests {
             "{text}"
         );
         assert!(!Ask::Plain.text().contains("--unit"));
+    }
+
+    /// `checks change` calls it a refresh only where each file is on both sides.
+    #[cfg(feature = "integration")]
+    #[test]
+    fn the_kit_is_offered_with_locks_that_are_modified_and_none_that_comes_or_goes() {
+        use crate::testing;
+        let dir = tempfile::tempdir().unwrap();
+        let git = testing::git(dir.path());
+        let (_, seed) = testing::remote(&git, dir.path(), "demo");
+        for unit in ["cap", "demo"] {
+            std::fs::create_dir_all(seed.join("units").join(unit)).unwrap();
+        }
+        std::fs::create_dir(seed.join("kit")).unwrap();
+        let commit = |file: &str, text: &str| testing::commit(&git, &seed, file, text, "change");
+        commit("units/cap/unit.toml", HUB_ONLY);
+        commit("units/cap/Cargo.lock", "old");
+        commit("kit/Cargo.toml", "old");
+        let main = commit("kit/Cargo.lock", "old");
+        git.run(&seed, ["push", "--quiet", "origin", "main"])
+            .unwrap();
+        let trees = Trees::new(seed.clone(), git.clone());
+        let kit = || {
+            let ask = Ask::of(&trees, Some(&main)).unwrap();
+            assert!(matches!(ask, Ask::Area("kit", _) | Ask::Units(_)));
+            matches!(ask, Ask::Area(..))
+        };
+        commit("kit/Cargo.toml", "new");
+        commit("units/cap/Cargo.lock", "new");
+        assert!(kit());
+        let before = commit("kit/Cargo.lock", "new");
+        assert!(kit());
+        commit("units/demo/Cargo.lock", "new");
+        assert!(!kit(), "a lock was added");
+        git.run(&seed, ["reset", "--quiet", "--hard", &before])
+            .unwrap();
+        git.run(&seed, ["rm", "--quiet", "units/cap/Cargo.lock"])
+            .unwrap();
+        let mut removed = testing::IDENTITY.to_vec();
+        removed.extend(["commit", "--quiet", "-m", "remove"]);
+        git.run(&seed, removed).unwrap();
+        assert!(!kit(), "a lock was removed");
     }
 
     /// Both checks on one tree: what the prompt offers is what the ask takes (hgl-ai#3574).
