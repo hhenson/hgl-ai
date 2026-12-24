@@ -38,7 +38,7 @@ impl Fixture {
 
     /// Run the turn. It leaves the checkout, the index and the forge as they
     /// were, holds the tree as the topic and says nothing but `kinds`.
-    fn signed(&self, req: &Value, outcome: &str, kinds: &[&str]) -> Value {
+    pub fn signed(&self, req: &Value, outcome: &str, kinds: &[&str]) -> Value {
         let state = || {
             (
                 self.head(),
@@ -58,7 +58,7 @@ impl Fixture {
         assert!(!self.src.parent().unwrap().join("work.json").exists());
         assert!(r.get("round_end").is_none() && r.get("handoff").is_none());
         assert_eq!(r["record"]["can_write"], false);
-        assert_eq!(r["record"]["role"], "architect");
+        assert_eq!(r["record"]["role"], req["role"]);
         let sent = r["messages"].as_array().unwrap().iter();
         let sent: Vec<_> = sent
             .map(|m| m["kind"].as_str().unwrap())

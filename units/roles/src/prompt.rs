@@ -336,6 +336,34 @@ pub fn signoff(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool)
     s
 }
 
+/// The designer's read of a contract change (hgl-ai#2692).
+pub fn read(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool) -> String {
+    let b = &j.binding;
+    let mut s = format!(
+        "You are seat `{}` (designer) on host `{}`, running {} with {} model `{}`.\nThe coordinator asks you to read the contract change {}#{} for task {}#{} at head {} on main {}. The task checkout is read-only. Do not edit, build, test, push or write to the forge.\n",
+        j.serves(),
+        b.host,
+        b.runtime,
+        b.family,
+        b.model,
+        j.repo(),
+        r.pr,
+        j.repo(),
+        j.issue(),
+        r.head,
+        scope.main
+    );
+    s.push_str(include_str!("../skills/read.md"));
+    let answer = json!({"kind":"contract-read","repo":j.repo(),"pr":r.pr,"head":r.head,"main":scope.main,
+        "reviewer":j.reviewer(),"family":b.family,"model":b.model,"verdict":"clean","evidence":"","limitations":""});
+    let _ = writeln!(s, "The JSON of an agreement\n{answer}");
+    if relay {
+        s.push_str(&crate::relay::commands(&j.role, limits));
+    }
+    context(j, limits, &mut s);
+    s
+}
+
 fn review_rounds(s: &mut String, review: &Review, scope: &Scope) {
     let stamp = &review.stamp;
     let head = &review.head;

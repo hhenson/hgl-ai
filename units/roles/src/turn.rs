@@ -10,6 +10,7 @@ use crate::{
     prepared::{self, Answer, Bridge},
     prompt, record,
     redact::single_line,
+    review::Kind,
     run_lock::{Idle, RunLock},
     soft_limit::Control,
     target::Ask,
@@ -1202,10 +1203,11 @@ async fn review_turn(
         out: Default::default(),
     };
     let limits = Limits::read(env);
-    let mut prompt = if review.signoff {
-        prompt::signoff(j, review, &scope, &limits, control.bridge.is_some())
-    } else {
-        prompt::review(j, review, &scope, &limits)
+    let relay = control.bridge.is_some();
+    let mut prompt = match review.kind {
+        Kind::Review => prompt::review(j, review, &scope, &limits),
+        Kind::Signoff => prompt::signoff(j, review, &scope, &limits, relay),
+        Kind::Read => prompt::read(j, review, &scope, &limits, relay),
     };
     scope.append_diff(&ck.trees, review, &mut prompt)?;
     let mut run = Run::default();
@@ -1226,10 +1228,10 @@ async fn review_turn(
     } else if let Err(e) = scope.check(&ck.trees, review) {
         fail(j, &mut result, &e.to_string(), None);
     } else if messages.is_empty() {
-        let why = if review.signoff {
-            "missing sign-off"
-        } else {
-            "missing review receipt"
+        let why = match review.kind {
+            Kind::Review => "missing review receipt",
+            Kind::Signoff => "missing sign-off",
+            Kind::Read => "missing answer to the contract read",
         };
         fail(j, &mut result, why, None);
     }

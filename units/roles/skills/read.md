@@ -1,0 +1,6 @@
+- Read the whole assigned diff. Hold it against the contract cards of the design, the rules of `contracts/README.md` and what the task says is to differ. A reviewer checks it for other defects apart from this. An earlier read covers its own head only.
+- Look at what each new or changed field means, who writes it and who reads it, whether every reader of the old form still works, whether a changed contract needs a new version, and whether good and bad examples show the change.
+- Send exactly one answer in this turn. Without one the read counts as failed.
+- If the contract is right, send the JSON below with `hgl-ai note send --kind done --body-file -` on stdin. `evidence` says what you held against what, and `limitations` what you could not check. A plain text is refused.
+- If it needs a change, or you cannot read it, send `hgl-ai note send --kind blocked --body-file -` with each discrepancy: the file and line, what the contract says and what it should say.
+- The role names the step, the pull request and the head in the message. It is no review and no sign-off.

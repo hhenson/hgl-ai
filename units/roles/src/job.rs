@@ -125,15 +125,15 @@ impl Job {
     pub fn parse(v: &Value) -> Result<Self> {
         let mut j: Self = serde_json::from_value(v.clone()).context("invalid worker request")?;
         let reviewer = j.role == "reviewer";
-        let signoff = j.role == "architect";
+        let control = matches!(j.role.as_str(), "architect" | "designer");
         let pins = j.role == "pin-updater";
-        if signoff {
+        if control {
             j.take_topic(&v["topic"])?;
         }
         let b = &j.binding;
         let worker = j.seat["role"].as_str().unwrap_or_default();
         ensure!(
-            signoff
+            control
                 || ((j.role == "implementor" && worker == "impl")
                     || (pins && worker == "pin")
                     || (reviewer && matches(worker, r"^review(-[a-z][a-z0-9-]{0,30})?$")))
@@ -175,7 +175,7 @@ impl Job {
             "invalid turn id or binding"
         );
         ensure!(
-            v["probe"].is_null() && (signoff || v["topic"].is_null()) && v["set_trees"].is_null(),
+            v["probe"].is_null() && (control || v["topic"].is_null()) && v["set_trees"].is_null(),
             "expected a task turn"
         );
         if let Some(o) = &j.ready {
@@ -219,7 +219,7 @@ impl Job {
                 "bad history"
             );
         }
-        if reviewer || signoff {
+        if reviewer || control {
             j.review = Some(crate::review::Review::parse(&j)?);
             ensure!(
                 j.resume().is_some() || j.thread.is_some(),
@@ -322,7 +322,7 @@ impl Job {
                     .as_str()
                     .is_some_and(|s| matches(s, r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"))
                 && seat["issue"].as_u64().is_some_and(|n| n > 0),
-            "expected the architect's own topic of a task"
+            "expected the control seat's own topic of a task"
         );
         if let Some(session) = topic.get("session") {
             let session = session.as_str().context("invalid topic session")?;
@@ -346,11 +346,11 @@ impl Job {
     pub fn resume(&self) -> Option<&str> {
         // The bridge records every run, even if it produced no receipt.
         // A first review (including a retry) always starts with the thread.
-        // A sign-off has no rounds. The bridge gives its topic one or the other.
+        // A control seat has no rounds. The bridge gives its topic one or the other.
         if self
             .review
             .as_ref()
-            .is_some_and(|r| !r.signoff && r.stamp.round == 1)
+            .is_some_and(|r| r.kind == crate::review::Kind::Review && r.stamp.round == 1)
         {
             return None;
         }
