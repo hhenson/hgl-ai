@@ -41,7 +41,7 @@ fn decision(id: &str, message: &str) -> Value {
 }
 
 /// With the note that started the deputy's turn.
-fn of(mut body: Value, note: &str) -> Value {
+pub(super) fn of(mut body: Value, note: &str) -> Value {
     body["note"] = json!(note);
     body
 }
@@ -50,16 +50,16 @@ fn filed(_: &Message) -> Reply {
     Reply::value(json!({ "op": "create_issue", "key": "k", "number": 40, "created": true }))
 }
 
-struct Gate {
-    fleet: Fleet,
-    up: Running,
+pub(super) struct Gate {
+    pub(super) fleet: Fleet,
+    pub(super) up: Running,
     /// A thread of the deputy's, begun by the owner's message `r-1`, and that one's note.
-    thread: String,
-    note: String,
+    pub(super) thread: String,
+    pub(super) note: String,
 }
 
 impl Gate {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         Self::with(Live::default()).await
     }
 
@@ -79,7 +79,7 @@ impl Gate {
     }
 
     /// The deputy proposes `body`, and the unit has read it.
-    async fn proposes(&mut self, body: Value) -> Handled {
+    pub(super) async fn proposes(&mut self, body: Value) -> Handled {
         let event = format!("e-{}", self.fleet.bus.stored().len());
         self.comes("bridge.host-a", ("deputy", "deputy"), &event, body)
             .await
@@ -96,13 +96,13 @@ impl Gate {
         handled(&mut self.up, id).await
     }
 
-    async fn proposal(&self, id: &str) -> Value {
+    pub(super) async fn proposal(&self, id: &str) -> Value {
         let t = self.fleet.thread(&self.thread).await;
         named(&t, id).cloned().unwrap_or_default()
     }
 
     /// The proposal once its state is `state`.
-    async fn becomes(&self, id: &str, state: &str) -> Value {
+    pub(super) async fn becomes(&self, id: &str, state: &str) -> Value {
         let name = format!("doc.owner.thread.{}", self.thread);
         let is = |h: &MemoryHub| {
             let last = h.writes().into_iter().rfind(|w| w.name == name);
@@ -112,7 +112,14 @@ impl Gate {
         self.proposal(id).await
     }
 
-    async fn taps(&self, who: &str, id: &str, kind: &str, proposal: &str, with: Value) -> Reply {
+    pub(super) async fn taps(
+        &self,
+        who: &str,
+        id: &str,
+        kind: &str,
+        proposal: &str,
+        with: Value,
+    ) -> Reply {
         let mut body = json!({ "type": kind, "id": self.thread, "proposal": proposal });
         let with = with.as_object().unwrap().clone();
         body.as_object_mut().unwrap().extend(with);
@@ -126,7 +133,7 @@ impl Gate {
     }
 
     /// The owner's tap on the page.
-    async fn accepts(&self, id: &str, proposal: &str) -> Reply {
+    pub(super) async fn accepts(&self, id: &str, proposal: &str) -> Reply {
         let with = json!({ "session": "ses-1", "user": "github:owner-login" });
         self.taps("console", id, "accept", proposal, with).await
     }
@@ -160,7 +167,7 @@ impl Gate {
 }
 
 /// The acts that are on their way.
-async fn leftovers(fleet: &Fleet) -> Vec<String> {
+pub(super) async fn leftovers(fleet: &Fleet) -> Vec<String> {
     let hub = fleet.owner();
     hub.doc_keys("doc.owner.doing.").await.unwrap()
 }
@@ -169,7 +176,7 @@ fn named<'a>(t: &'a Value, id: &str) -> Option<&'a Value> {
     t["proposals"].as_array()?.iter().find(|p| p["id"] == id)
 }
 
-fn why(p: &Value) -> &str {
+pub(super) fn why(p: &Value) -> &str {
     assert_eq!(p["state"], "refused", "{p}");
     p["reason"].as_str().unwrap()
 }

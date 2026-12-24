@@ -13,7 +13,9 @@ provides = [
 consumes = [
   "evt.roles.question.v1", "evt.release.question.v1", "evt.owner.answer.v1",
   "evt.owner.said.v1", "evt.bridge.note.v1", "evt.rules.changed.v1", "doc.rules.v2", "doc.state.day.v1",
-  # The gate: what the deputy proposes, what the card of a priority shows, and the write.
+  # The gate: what the deputy proposes, what the card of a priority shows, the write,
+  # and the change of a rule.
   "evt.roles.proposed.v1", "doc.state.task.v1", "req.forge.write.v2",
+  "req.rules.set.v1",
 ]
 commands = ["thread"]

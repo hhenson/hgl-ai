@@ -579,21 +579,31 @@ async fn announce(hub: &dyn Hub, ev: &Event, id: String, limits: &Limits) -> Res
     placed(hub, &ev.thread, sent.place.seq).await
 }
 
+/// Whether `key` of the rules is a hold, or all of them.
+pub(crate) fn is_hold(key: &str) -> bool {
+    key == "dispatch_hold" || key.starts_with("dispatch_hold.")
+}
+
 /// Record a change of the rules on the thread that it names: `msg` is an
 /// `evt.rules.changed`, whose body its contract accepts. One that names no thread of this
-/// unit changes nothing.
+/// unit changes nothing, and neither does one that the gate asked for: that is recorded from
+/// the reply.
 pub async fn rules_changed(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<()> {
     let b = &msg.body;
     let Some(thread) = b["thread"].as_str().filter(|id| check_id(id).is_ok()) else {
         return Ok(());
     };
+    if let Some(request) = b["request"].as_str()
+        && gate::sent(hub, thread, request).await?
+    {
+        return Ok(());
+    }
     let keys: Vec<&str> = b["keys"]
         .as_array()
         .into_iter()
         .flatten()
         .flat_map(Value::as_str)
         .collect();
-    let hold = |key: &&str| *key == "dispatch_hold" || key.starts_with("dispatch_hold.");
     let reason = b["reason"].as_str().unwrap_or_default();
     let mut what = reason.split_whitespace().collect::<Vec<_>>().join(" ");
     // One key has its own field.
@@ -605,7 +615,7 @@ pub async fn rules_changed(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Res
     let change = Change {
         id: msg.env.id.clone(),
         at: b["stamp"].as_str().unwrap_or_default().to_owned(),
-        kind: match !keys.is_empty() && keys.iter().all(hold) {
+        kind: match !keys.is_empty() && keys.iter().all(|key| is_hold(key)) {
             true => ChangeKind::Hold,
             false => ChangeKind::Rule,
         },
@@ -849,8 +859,11 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
         (false, true) => return Err(refuse("only the operator relays the owner's words").into()),
         _ => {}
     }
-    if matches!(body, Body::Accept { .. }) {
+    if let Body::Accept { touched_at, .. } = &body {
         gate::proved(msg)?;
+        if touched_at.is_some() && signed.via != Some(Via::Page) {
+            return Err(refuse("only the page has a touch of the passkey").into());
+        }
     }
     let id = &msg.env.id;
     let mut sender = Sender::Owner(signed.clone());
@@ -920,6 +933,28 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
     })
 }
 
+/// The owner's tap that `i` is, and its proposal.
+fn tap(i: &Input) -> Option<(&str, gate::Tap)> {
+    let (proposal, accept, shown, touched_at) = match &i.ev.body {
+        Body::Accept {
+            proposal,
+            shown,
+            touched_at,
+        } => (proposal, true, shown.clone(), touched_at.clone()),
+        Body::Decline { proposal } => (proposal, false, None, None),
+        _ => return None,
+    };
+    let tap = gate::Tap {
+        request: i.ev.id.clone(),
+        user: i.signed.user.clone().filter(|user| !user.is_empty()),
+        accept,
+        shown,
+        relayed: i.signed.relayed,
+        touched_at,
+    };
+    Some((proposal, tap))
+}
+
 /// The note's text, with less of the agent's text where the hub would not take it. The
 /// size of the smallest one, where that is too large too.
 fn fitting(
@@ -972,8 +1007,8 @@ fn may_answer(how: &Opened, i: &Input) -> std::result::Result<(), Refused> {
 /// Whether the input can be taken, before anything is written: the fold, who may answer, the
 /// model, what a decision names, and the note's size (v2's `owner_event`).
 async fn check(hub: &dyn Hub, i: &Input, limits: &Limits) -> Result<()> {
-    if let Body::Accept { proposal } | Body::Decline { proposal } = &i.ev.body {
-        return gate::may_tap(hub, &i.ev.thread, proposal, &i.ev.id).await;
+    if let Some((proposal, tap)) = tap(i) {
+        return gate::may_tap(hub, &i.ev.thread, proposal, &tap, limits).await;
     }
     let old = thread_doc(hub, &i.ev.thread).await?.map(|(t, _)| t);
     if let Some(t) = &old
@@ -1127,13 +1162,7 @@ async fn finish(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<Taken> 
 async fn steps(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<Taken> {
     let i = input(hub, msg).await?;
     let thread = i.ev.thread.clone();
-    if let Body::Accept { proposal } | Body::Decline { proposal } = &i.ev.body {
-        let user = i.signed.user.clone().filter(|user| !user.is_empty());
-        let tap = gate::Tap {
-            request: i.ev.id.clone(),
-            user,
-            accept: matches!(i.ev.body, Body::Accept { .. }),
-        };
+    if let Some((proposal, tap)) = tap(&i) {
         let repeated = gate::tap(hub, &thread, proposal, &tap, limits).await?;
         return Ok(Taken {
             thread,

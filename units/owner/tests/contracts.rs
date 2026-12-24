@@ -39,15 +39,9 @@ const V2: &str = "owner/req.owner.answer.v2.examples/ok/";
 const NEXT: &str = "owner/req.owner.find.v1.examples/ok/decisions-next.json";
 
 /// The good examples of what the unit does not do yet: a plain button (hgl-ai#3974), and the
-/// tap on a proposal of a rule, a landing or a roll, which it refuses as it comes. The unit
-/// tests decline one that waits.
-const LATER: [&str; 5] = [
-    "act-land-in-a-thread",
-    "act-rule",
-    "accept",
-    "accept-a-rule",
-    "decline",
-];
+/// tap on a proposal of a landing or a roll, which it refuses as it comes. The unit tests
+/// decline one that waits.
+const LATER: [&str; 4] = ["act-land-in-a-thread", "act-rule", "accept", "decline"];
 
 fn is_later(name: &str) -> bool {
     let example = name.strip_prefix(V2);
@@ -157,16 +151,20 @@ async fn play(dir: &OwnedDir) {
                 { "name": "architect", "role": "architect", "account": "claude-a",
                     "model": "model-b" }],
             // A decision waits: done, it would replace the one that another example replaces.
-            "powers": { "task": tap, "priority": tap, "decision": tap,
+            "powers": { "task": tap, "priority": tap, "decision": tap, "rule": tap,
                 "pass": { "asked": "at_once", "alone": "at_once" } },
+            // As the example of a tap has it on the card.
+            "tasks_in_hand": 6,
             // The examples of the owner's words choose of this menu.
             "deputy": { "host": "host-a", "default": "quick", "models": {
                 "quick": { "model": "model-a", "accounts": ["claude-a"] },
                 "deep": { "model": "model-b", "accounts": ["claude-a"] } } } });
         let filed = json!({ "op": "create_issue", "key": "k", "number": 40, "created": true });
+        let set = json!({ "state": "changed", "revision": 7 });
         player.fixtures = Fixtures::new()
             .doc("doc.rules.v2", "rules", rules)
-            .reply("req.forge.write.v2", Reply::value(filed));
+            .reply("req.forge.write.v2", Reply::value(filed))
+            .reply("req.rules.set.v1", Reply::value(set));
     };
     let start = |hub: Arc<dyn Hub>| async move {
         seed(hub.as_ref()).await;

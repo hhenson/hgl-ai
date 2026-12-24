@@ -126,6 +126,12 @@ pub enum Body {
     /// The owner's tap on a proposal ([`crate::gate`]): no message of the thread.
     Accept {
         proposal: String,
+        /// A rule's: the value that the card had, null too.
+        #[serde(default, deserialize_with = "present")]
+        shown: Option<serde_json::Value>,
+        /// When the passkey was touched anew for this tap.
+        #[serde(default)]
+        touched_at: Option<String>,
     },
     Decline {
         proposal: String,
@@ -167,6 +173,11 @@ pub enum Body {
     Closed {
         reason: String,
     },
+}
+
+/// A field that is there, also where it is null.
+fn present<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(de).map(Some)
 }
 
 /// Whose words a message carries.
