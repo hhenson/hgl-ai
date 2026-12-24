@@ -276,6 +276,7 @@ pub(crate) mod tests {
     fn a_shared_summary_names_no_path_of_its_host_at_any_depth() {
         let root = std::path::Path::new("/srv/tester root");
         let log = "/srv/tester root/logs/a/unit.log: No such file";
+        let printed = "cc -I/srv/tester root/include /srv/tester root /srv/tester root/a.c";
         let mut s = sample();
         s.reason = Some(log.into());
         let mut step = StepSummary::new("unit", StepStatus::NotRun);
@@ -290,7 +291,7 @@ pub(crate) mod tests {
             artifacts: vec![],
         }));
         s.steps.push(step);
-        let mut finding = Found::new(Severity::Error, format!("in {log}"), 0, 1);
+        let mut finding = Found::new(Severity::Error, format!("{printed}: {log}"), 0, 1);
         finding.file = Some("/srv/tester root/work/a.c".into());
         let mut other = Found::new(Severity::Error, "bad", 0, 1);
         other.file = Some("/usr/include/x.h".into());
@@ -303,7 +304,7 @@ pub(crate) mod tests {
                     xml_id: None,
                     name: "t".into(),
                     outcome: Outcome::Fail,
-                    message: format!("first\n{log}"),
+                    message: format!("first\n{log}\n{printed}"),
                     start: 0,
                     end: 1,
                     source: None,
@@ -321,8 +322,10 @@ pub(crate) mod tests {
         assert_eq!(b.steps[0].reason.as_deref(), Some(told));
         let first = b.steps[0].first_attempt.as_ref().unwrap();
         assert_eq!(first.reason.as_deref(), Some("no retry: [path]: denied"));
-        assert_eq!(b.tests.failures[0].message, format!("first\n{told}"));
-        assert_eq!(b.errors[0].message, format!("in {told}"));
+        let masked = "cc -I[path]/include [path] [path]/a.c";
+        let message = format!("first\n{told}\n{masked}");
+        assert_eq!(b.tests.failures[0].message, message);
+        assert_eq!(b.errors[0].message, format!("{masked}: {told}"));
         assert_eq!(b.errors[0].file.as_deref(), Some("[path]/work/a.c"));
         // Evidence, and no directory of the tester.
         assert_eq!(b.errors[1].file.as_deref(), Some("/usr/include/x.h"));

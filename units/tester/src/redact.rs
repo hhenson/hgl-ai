@@ -284,6 +284,22 @@ static LOCAL_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(^|[\s"'`(=\[:])/[^/\s"'`<>(),:;][^\s"'`<>(),:;]*"#).expect("path pattern")
 });
 
+/// The part of a word after which an absolute path can start: a separator, an escaped line
+/// end, a colour, the start of a file URL, or a compiler's option as in `-I/srv/x`. After
+/// anything else it goes on a longer path or a URL.
+static BEFORE_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"(?:^|["'`(=\[:,;<>{|&@!]|\\[nrt]|\x1b\[[0-9;]*m|\bfile://[^/]*"#,
+        r#"|(?:^|["'`(=\[:,;]|\\[nrt])--?[A-Za-z][A-Za-z0-9_-]*)$"#,
+    ))
+    .expect("path start pattern")
+});
+
+/// What follows a whole path, or a whole directory of one: `/srv/x-old` is not `/srv/x`.
+static AFTER_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^\.*(?:$|[\s"'`<>(),:;\[\]{}|&=?\#!*\\\x1b…])|^/"#).expect("path end pattern")
+});
+
 /// Put a name for each configured path that is absolute, where the text has
 /// it as a path or as the start of one. These can have spaces in them. A
 /// relative one tells nothing about the host and can be a plain word.
@@ -298,19 +314,21 @@ fn name_paths(s: &str, known: &[(&std::path::Path, &str)]) -> String {
             continue;
         };
         let path = path.trim_end_matches('/');
-        if !s.contains(path) {
-            continue;
+        let mut named = String::new();
+        let mut at = 0;
+        // Only looked at: what is around one path can also be around the next.
+        for (from, _) in s.match_indices(path) {
+            let end = from + path.len();
+            let word = s[..from].rsplit(char::is_whitespace).next();
+            if BEFORE_PATH.is_match(word.unwrap_or_default()) && AFTER_PATH.is_match(&s[end..]) {
+                named.push_str(&s[at..from]);
+                named.push_str(name);
+                at = end;
+            }
         }
-        let path = regex::escape(path);
-        let whole = Regex::new(&format!(
-            r#"(^|[\s"'`(=\[:]){path}(?P<after>$|[/\s"'`<>(),:;])"#
-        ));
-        if let Ok(whole) = whole {
-            s = whole
-                .replace_all(&s, |m: &regex::Captures<'_>| {
-                    format!("{}{name}{}", &m[1], &m["after"])
-                })
-                .into_owned();
+        if at > 0 {
+            named.push_str(&s[at..]);
+            s = named;
         }
     }
     s
@@ -586,6 +604,40 @@ pub(crate) mod tests {
             assert_eq!(shared(text, &[root], 240), told);
         }
         assert!(shared(&"a ".repeat(400), &[], 240).len() <= 240);
+    }
+
+    /// hgl-ai#3196
+    #[test]
+    fn each_configured_path_in_a_printed_text_is_named() {
+        let root = std::path::Path::new("/srv/a");
+        for (text, told) in [
+            (
+                "cc -I/srv/a/include -L/srv/a",
+                "cc -I[path]/include -L[path]",
+            ),
+            ("-isystem/srv/a/x", "-isystem[path]/x"),
+            ("-Wl,-rpath,/srv/a/lib", "-Wl,-rpath,[path]/lib"),
+            ("/srv/a /srv/a/logs", "[path] [path]/logs"),
+            ("/srv/a:/srv/a:/srv/a/x", "[path]:[path]:[path]/x"),
+            ("/srv/a\n/srv/a\n", "[path]\n[path]\n"),
+            (r#""x\n/srv/a\n-I/srv/a""#, r#""x\n[path]\n-I[path]""#),
+            (
+                "file:///srv/a/x @/srv/a/args",
+                "file://[path]/x @[path]/args",
+            ),
+            ("in /srv/a. {/srv/a}", "in [path]. {[path]}"),
+        ] {
+            assert_eq!(shared_lines(text, &[root]), told, "{text}");
+            assert_eq!(shared_lines(told, &[root]), told);
+        }
+        for other in [
+            "https://forge/srv/a/x https://my-forge:80/srv/a",
+            "/mnt/srv/a -I/mnt/srv/a demo/srv/a ./srv/a ../srv/a",
+            "/srv/ab /srv/a-old/x /srv/a.live/x -I/srv/ab",
+            "/usr/include/x.h",
+        ] {
+            assert_eq!(shared_lines(other, &[root]), other);
+        }
     }
 
     #[test]
