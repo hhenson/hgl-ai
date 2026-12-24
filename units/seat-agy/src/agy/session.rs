@@ -96,7 +96,7 @@ fn local(root: &Path, relative: &Path) -> io::Result<PathBuf> {
     Ok(p)
 }
 
-// Kit keys start with worker. or topic. Keep the readable lowercase names.
+// Kit keys start with worker., topic. or control. Keep the readable lowercase names.
 // Put mixed-case keys in a separate namespace with case-stable, bounded names
 // even on a case-insensitive volume. Use the same rule for tombstones.
 fn binding_path(login: &Path, path: PathBuf) -> io::Result<PathBuf> {

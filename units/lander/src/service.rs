@@ -906,7 +906,13 @@ impl Lander {
             let done = Journal::renew(self.hub.clone(), repo, &renewal, &mut began).await;
             // The mark can have moved.
             slot.fenced = false;
-            done
+            let done = done?;
+            // A try that stopped after its save left the public queue as it was. Taking the
+            // journal writes that. Another holder has written it already.
+            match self.journal(&mut slot, repo, &s.figures).await {
+                Err(e) if !matches!(e.downcast_ref(), Some(LeaseError::Held { .. })) => Err(e),
+                _ => Ok(done),
+            }
         }
         .await;
         match tried {
