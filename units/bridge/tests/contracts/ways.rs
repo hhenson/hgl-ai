@@ -177,6 +177,25 @@ async fn deliver_takes_one_note_past_the_hold_of_a_control_seat() {
     h.check();
 }
 
+/// A note about a task, which goes to the seat's topic.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn deliver_takes_one_note_of_a_topic_past_its_hold() {
+    let mut h = H::new(json!([hold()])).await;
+    let running = h.start().await;
+    let first = h.send_task("first").await;
+    let second = h.send_task("second").await;
+    h.state("held", Some(2)).await;
+    done(&h, "r1", override_of("deliver", at("second", "none"))).await;
+    h.ack(&second).await;
+    let doc = h.doc(TOPIC).await;
+    assert_eq!(doc["turns"][0]["body"]["notes"][0]["id"], "second");
+    assert_eq!(h.roles.runs().len(), 1);
+    assert!(!h.p.hub.events(&first).contains(&Ev::Ack));
+    running.stop().await.unwrap();
+    h.check();
+}
+
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn deliver_takes_one_note_of_a_worker_past_its_hold() {

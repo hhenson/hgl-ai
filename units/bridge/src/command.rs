@@ -19,6 +19,7 @@ const TEXT: &str = "usage: hgl-ai bridge override WAY ITEM --reason REASON [--th
   move NOTE SEAT --at REVISION|none   give the note to a control seat, or to a worker of its task
                                       (worker.ROLE.REPO.ISSUE)
   ready REPO#ISSUE HEAD [--pr N]      publish Ready for HEAD though no test said pass
+                                      (refused until roles runs it: hgl-ai#4378)
   tree remove TREE                    remove the task's place on its host, its work saved first
   tree set-branch TREE BRANCH         register the tree's branch
   turns REPO#ISSUE                    publish the ends of the task's writing turns again
