@@ -36,6 +36,8 @@ pub struct Tuning {
     pub keep_days: u32,
     /// The first start on a hub: minutes back from it whose urgent events are still sent.
     pub first_start_minutes: u32,
+    /// Headlines of a release that its message shows; the rest are counted.
+    pub release_headlines: u32,
 }
 
 impl Default for Tuning {
@@ -47,6 +49,7 @@ impl Default for Tuning {
             title_chars: 200,
             keep_days: 30,
             first_start_minutes: 60,
+            release_headlines: 5,
         }
     }
 }
@@ -57,7 +60,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut u32,
 }
 
-const KEYS: [Key; 6] = [
+const KEYS: [Key; 7] = [
     Key {
         name: "attempt_seconds",
         range: 1..=120,
@@ -89,6 +92,11 @@ const KEYS: [Key; 6] = [
         name: "first_start_minutes",
         range: 0..=20_160,
         slot: |t| &mut t.first_start_minutes,
+    },
+    Key {
+        name: "release_headlines",
+        range: 1..=20,
+        slot: |t| &mut t.release_headlines,
     },
 ];
 

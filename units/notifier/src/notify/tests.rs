@@ -324,7 +324,7 @@ async fn ntfy_request_shape() {
     let token = secret_file(dir.path(), "ntfy.token", &format!("  {TOKEN}\n"), 0o600);
     let fake = FakeHttp::start(200, "{}").await;
     let notifier = notifier_of(vec![ntfy(fake.url("/hgl-topic"), Some(token))]).unwrap();
-    let title = "Merge ü\n& <ok>?";
+    let title = "Merge ü\t& <ok>?\nThe second line";
     assert_eq!(
         notifier.send(&note(title, Priority::Urgent)).await.unwrap(),
         "ntfy"
