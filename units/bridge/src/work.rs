@@ -1057,15 +1057,21 @@ pub(super) async fn finish(
             None => None,
         };
         // The record lists these asks. An end that names it is decided only
-        // while the document has the same ones.
-        let listed = replies::outstanding(&doc.value);
+        // while the document has the same ones. It also names the same handoff
+        // as when ours was written: a move that names another writes more of
+        // them, and the hub keeps few, so ours may be gone.
+        let of = |value: &Value| {
+            let named = value["handoff"]["revision"].clone();
+            (replies::outstanding(value), named)
+        };
+        let written = of(&doc.value);
         let stale = std::sync::atomic::AtomicBool::new(false);
         let decided = doc
             .amend(bus, &|value: &Value| {
                 if value["turn"]["id"] != id {
                     return Ok(None);
                 }
-                if handoff.is_some() && replies::outstanding(value) != listed {
+                if handoff.is_some() && of(value) != written {
                     stale.store(true, std::sync::atomic::Ordering::Relaxed);
                     return Ok(None);
                 }

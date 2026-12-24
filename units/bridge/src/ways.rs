@@ -1245,6 +1245,68 @@ mod tests {
         m.end(2..5).await;
     }
 
+    /// A turn has written its handoff and not named it yet. Three moves restore and name
+    /// the one from before it and write theirs, so the hub drops the turn's: the end
+    /// names one that is still there.
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_that_ends_while_replies_move_names_a_handoff_that_is_kept() {
+        const TURN: &str = "20261219T120000Z-first-impl-demo-12-1-1";
+        let m = Moves::new().await;
+        let doc = m.seat().await;
+        let mut runs = doc.value;
+        runs["bindings"] = json!([{"number":1,"host":"first","account":"login",
+            "model":"model-a","level":"task-only","proven":true,"step":"seeded"}]);
+        runs["turn"] = json!({"id":TURN,"started_at":"20261219T120000Z","notes":["note-1"],
+            "end_id":"evt-1","binding":1,"start":{"phase":"started","id":TURN,"host":"first",
+                "seat":runs["seat"],"role":"implementor","family":"claude",
+                "started_at":"20261219T120000Z","can_write":false,"notes":[{"id":"note-1"}],
+                "task":{"repo":"demo","issue":12},"binding":1}});
+        let key = seat::document(NAME);
+        let at = doc.revision;
+        m.bridge.doc_update(&key, runs, at).await.unwrap();
+        let mut handed = m.bridge.doc_get(HANDOFF).await.unwrap().unwrap().value;
+        handed["model"]["next"] = json!("Land.");
+        let mut out = TurnOut::failed("crashed");
+        out.result = json!({"handoff":handed});
+        let ended = m.hub.gate(&format!("wrote:{HANDOFF}"));
+        let bus = m.ways[4].bus.clone();
+        let ending = tokio::spawn(async move {
+            let doc = Arc::new(tokio::sync::Mutex::new(Record {
+                name: key,
+                revision: None,
+                value: Value::Null,
+                writing: None,
+            }));
+            work::finish(&bus, &doc, TURN, &out, true).await
+        });
+        ended.reached().await;
+        let mut tries = Vec::new();
+        for n in 0..3 {
+            // Its first write restores the handoff. It is held after its own.
+            m.hub.gate(&format!("wrote:{HANDOFF}")).open();
+            let wrote = m.hub.gate(&format!("wrote:{HANDOFF}"));
+            let (ways, msg) = (m.ways[n].clone(), m.replies[n].clone());
+            let mark = format!("doc.bridge.move-way.r{n}");
+            let run = tokio::spawn(async move { ways.release_at(&mark, NAME, &msg).await });
+            wrote.reached().await;
+            tries.push((wrote, run));
+        }
+        ended.open();
+        assert!(ending.await.unwrap().unwrap());
+        let since = m.since().await;
+        assert!(since < kit::hub::nats::HISTORY as usize, "{since}");
+        for (wrote, run) in tries {
+            wrote.open();
+            assert!(run.await.unwrap().unwrap());
+        }
+        m.end(3..5).await;
+        let doc = m.seat().await;
+        assert_eq!(doc.value["handoff"]["turn"], TURN);
+        assert!(doc.value.get("turn").is_none());
+        let handoff = m.bridge.doc_get(HANDOFF).await.unwrap().unwrap();
+        assert_eq!(handoff.value["model"]["next"], "Land.");
+    }
+
     #[test]
     fn a_v2_trees_key_gives_the_words_of_its_removal() {
         for (key, words) in [
