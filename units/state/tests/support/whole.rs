@@ -628,6 +628,7 @@ async fn a_reader_of_a_missing_part_names_the_rebuild_that_restores_it() {
 #[tokio::test]
 async fn an_unskip_that_fails_asks_for_a_new_one_which_is_then_done() {
     let (bus, c) = context();
+    bus.only("req.*.override", &["operator"]);
     let mut service = hgl_ai_state::start(c.hub.clone()).await.unwrap();
     let operator = bus.connect("operator");
     let key = "doc.state.task.hgl-ai.2399";
