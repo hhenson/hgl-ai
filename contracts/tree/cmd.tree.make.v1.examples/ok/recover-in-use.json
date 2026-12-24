@@ -1,0 +1,39 @@
+{
+  "args": [
+    "--request",
+    "make.json",
+    "--json"
+  ],
+  "exit": 1,
+  "request": {
+    "task": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "create": {
+      "kind": "implement",
+      "title": "",
+      "delivery": {
+        "stream_created": 1734500000000000000,
+        "seq": 115923
+      }
+    },
+    "user": {
+      "kind": "turn",
+      "seat": {
+        "kind": "worker",
+        "role": "impl",
+        "repo": "demo",
+        "issue": 12
+      },
+      "turn": "20261219T094500Z-host-a-impl-demo-12-1-2"
+    },
+    "recover": {
+      "turn": "20261219T083000Z-host-a-impl-demo-12-1-1"
+    }
+  },
+  "result": {
+    "error": "host-a=demo=12 is in use by build 20261219-094102-0a1b2c",
+    "code": "in-use"
+  }
+}
