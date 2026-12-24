@@ -30,6 +30,7 @@ const TEXT: &str = "usage: hgl-ai thread list [--open] [--kind question|conversa
        hgl-ai thread say ID (--body TEXT | --body-file FILE) [RELAY]
        hgl-ai thread start --title TEXT (--body TEXT | --body-file FILE) [--seat SEAT] [--issue REPO#N] [RELAY]
        hgl-ai thread close ID [RELAY]
+       hgl-ai thread accept|decline ID PROPOSAL [RELAY]
        hgl-ai thread decide ID --line TEXT [--issue REPO#N] [--replaces THREAD/DECISION] [--message MESSAGE] [RELAY]
        hgl-ai thread correct ID DECISION [--line TEXT] [--issue REPO#N] [RELAY]
        hgl-ai thread strike ID DECISION [RELAY]
@@ -37,8 +38,9 @@ const TEXT: &str = "usage: hgl-ai thread list [--open] [--kind question|conversa
        hgl-ai thread import FILE [--dry-run]
        hgl-ai thread override [WAY ITEM --reason REASON ...]
        hgl-ai thread serve | health
-The operator relays the owner's words with answer, say, start, close, decide,
-correct and strike. `show` has the ids of decisions, and with --json those of messages.
+The operator relays the owner's words with answer, say, start, close, accept,
+decline, decide, correct and strike. `show` has the ids of decisions and proposals, and
+with --json those of messages.
 `import` brings in v2's threads, as its `thread list --json` prints them, and old decisions.
 `record` keeps words of the operator's terminal in the thread of their day, and tells no seat.
 `find` finds each word also inside a longer one; words in quotes are one phrase. D is a day
@@ -188,7 +190,8 @@ pub fn parse(args: &[&str]) -> Result<Cmd> {
             })
         }
         [
-            verb @ ("answer" | "say" | "start" | "close" | "decide" | "correct" | "strike"),
+            verb @ ("answer" | "say" | "start" | "close" | "accept" | "decline" | "decide"
+            | "correct" | "strike"),
             rest @ ..,
         ] => relay(verb, rest),
         ["record", rest @ ..] => {
@@ -303,6 +306,12 @@ fn relay(verb: &str, args: &[&str]) -> Result<Cmd> {
             }
             format!("decide {id}")
         }
+        ("accept" | "decline", [id, proposal]) => {
+            set("id", Some(id));
+            set("type", Some(verb));
+            set("proposal", Some(proposal));
+            format!("{verb} {id} {proposal}")
+        }
         ("correct" | "strike", [id, decision]) => {
             set("id", Some(id));
             set("type", Some(verb));
@@ -313,8 +322,12 @@ fn relay(verb: &str, args: &[&str]) -> Result<Cmd> {
         }
         _ => return Err(usage(format!("{verb}: wrong arguments"))),
     };
-    if !schema::accepts("req.owner.answer.v1", &body) {
-        return Err(usage(format!("{what} does not match req.owner.answer.v1")));
+    let contract = match verb {
+        "accept" | "decline" => "req.owner.answer.v2",
+        _ => "req.owner.answer.v1",
+    };
+    if !schema::accepts(contract, &body) {
+        return Err(usage(format!("{what} does not match {contract}")));
     }
     let id = flags.get("--id").map(str::to_owned);
     let order = Order {
