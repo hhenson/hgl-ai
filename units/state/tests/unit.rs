@@ -51,7 +51,11 @@ async fn picture(c: &Ctx) -> BTreeMap<String, Value> {
     let mut map = BTreeMap::new();
     for key in c.hub.doc_keys("doc.state.").await.unwrap() {
         // The second is the kit's, which every service writes: no fold makes it.
-        if key.starts_with("doc.state.event.") || key.starts_with("doc.state.alive.") {
+        // The last is the saved picture, which is no projection.
+        if ["event.", "alive.", "picture."]
+            .iter()
+            .any(|own| key.starts_with(&format!("doc.state.{own}")))
+        {
             continue;
         }
         let d = c.hub.doc_get(&key).await.unwrap().unwrap();
@@ -4699,6 +4703,8 @@ async fn rebuild_decision_survives_repeated_target_failures() {
 
 #[path = "support/rejection.rs"]
 mod rejection;
+#[path = "support/saved.rs"]
+mod saved;
 
 #[tokio::test]
 async fn connected_rejection_cannot_refuse_an_installed_rebuild() {

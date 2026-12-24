@@ -2,13 +2,14 @@
 //! The publisher is the builder or tester. Only the result names the asker.
 use super::*;
 use hgl_ai_kit::hub::{Seat, is_host};
+use serde::{Deserialize, Serialize};
 
 /// The singleton tester or the tester of one fleet host.
 pub(super) fn is_tester(sender: &str) -> bool {
     sender == "tester" || sender.strip_prefix("tester.").is_some_and(is_host)
 }
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(super) struct Request {
     pub seat: String,
     task: Option<Task>,
@@ -69,6 +70,7 @@ impl Request {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 struct Pending {
     request: Request,
     wait: Value,
@@ -76,6 +78,7 @@ struct Pending {
     place: u64,
 }
 
+#[derive(Serialize, Deserialize)]
 struct Build {
     // Tester reports the handed-off ID. Fresh replaces the original work.
     id: String,
@@ -100,7 +103,7 @@ fn retry_wait(e: &Event) -> Value {
 // result may be published before its predecessors. Preserve every verdict
 // until explicit replacement evidence accounts for it, even if another
 // unlinked verdict arrived later.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct Release {
     verdicts: BTreeMap<String, RunStart>,
     replaced: BTreeSet<String>,
@@ -108,6 +111,7 @@ struct Release {
     retry: Option<Stopped>,
 }
 
+#[derive(Serialize, Deserialize)]
 struct RunStart {
     tester: String,
     stamp: String,
@@ -125,6 +129,7 @@ impl RunStart {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 struct Stopped {
     wait: Value,
     start: RunStart,
@@ -207,7 +212,7 @@ impl Release {
 
 // Either producer can publish a not-run after its retry has finished.
 // Keep judged work past settlement so only a fresh replacement can reopen it.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct Attempts {
     build: Option<Build>,
     replaced: BTreeSet<String>,
@@ -272,6 +277,7 @@ impl Attempts {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 struct TestRun {
     seat: Option<String>,
     task: Option<Task>,
@@ -279,6 +285,7 @@ struct TestRun {
     build: Option<String>,
 }
 
+#[derive(Serialize, Deserialize)]
 struct TestAdmission {
     seat: String,
     place: u64,
@@ -297,9 +304,10 @@ impl TestRun {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub(super) struct Requests {
     by_seat: BTreeMap<String, Vec<Pending>>,
+    #[serde(with = "saved::pairs")]
     attempts: BTreeMap<Request, Attempts>,
     test_notes: BTreeMap<String, TestRun>,
     admissions: BTreeMap<String, TestAdmission>,

@@ -2,6 +2,7 @@
 //! (hgl-ai#3880). A replay folds the same changes at the same hub times, so
 //! it gives the same figures.
 use super::*;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 // The median is of the last durations alone, so it follows a change of pace.
@@ -19,8 +20,9 @@ pub struct Step {
 // The state, what it waited for, and the unit. No unit: over all tasks.
 type RowKey = (String, String, Option<String>);
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct Usual {
+    #[serde(with = "saved::nested")]
     repos: BTreeMap<String, BTreeMap<RowKey, VecDeque<u64>>>,
     // The last event folded of each repository whose document is behind.
     changed: BTreeMap<String, Value>,

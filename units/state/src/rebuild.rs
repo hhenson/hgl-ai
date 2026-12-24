@@ -275,7 +275,7 @@ async fn attempt(
 
     let writer = claim_writer(hub, true).await?;
     let mut picture = Picture::default();
-    replay(hub, &mut picture, None, None).await?;
+    replay(hub, &mut picture, None, None, &Reading::default()).await?;
     // A competing delivery could have finished after our first read.
     // Even preflight refusals must win the same create as repairs.
     let (repair, at) = match hub.doc_get(name).await? {

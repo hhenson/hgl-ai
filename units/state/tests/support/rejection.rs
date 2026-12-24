@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 pub struct RejectOnce {
     hub: Arc<dyn Hub>,
     point: Mutex<Option<String>>,
+    reads: Mutex<Vec<String>>,
 }
 
 impl RejectOnce {
@@ -17,6 +18,7 @@ impl RejectOnce {
         Arc::new(Self {
             hub,
             point: Mutex::default(),
+            reads: Mutex::default(),
         })
     }
 
@@ -26,6 +28,11 @@ impl RejectOnce {
 
     pub fn fired(&self) -> bool {
         self.point.lock().unwrap().is_none()
+    }
+
+    /// The names of the documents read since the last call.
+    pub fn take_reads(&self) -> Vec<String> {
+        std::mem::take(&mut self.reads.lock().unwrap())
     }
 
     fn check(&self, key: &str) -> Result<()> {
@@ -80,6 +87,7 @@ impl Hub for RejectOnce {
         self.hub.settled(identity, durable, place).await
     }
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
+        self.reads.lock().unwrap().push(name.into());
         self.hub.doc_get(name).await
     }
     async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
@@ -91,6 +99,9 @@ impl Hub for RejectOnce {
     async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
         self.check(name)?;
         self.hub.doc_update(name, value, revision).await
+    }
+    async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
+        self.hub.doc_delete(name, revision).await
     }
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
         self.hub.doc_watch(name).await
