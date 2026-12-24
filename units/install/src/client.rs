@@ -1,5 +1,6 @@
 //! Adopt the account and paths prepared by the platform bootstrap. A
 //! reviewed entry point is an input, never a command line from the profile.
+pub(crate) mod build_home;
 mod launch;
 pub(crate) mod mac;
 mod pins;
@@ -76,6 +77,8 @@ pub struct Stage {
     worker: Option<crate::worker::Worker>,
     /// The contract tree of the workers' build, in a Mac's build home.
     contracts: Option<Policy>,
+    /// What doctor looks for in a Mac's build home.
+    build_home: Option<build_home::BuildHome>,
 }
 /// Figures of the host that the owner can stage. Each command reads those in force. All but
 /// the first are written only where staged, so that an installer from before them reads the
@@ -295,6 +298,8 @@ pub struct Settings {
     /// By worker, the digest of the contract tree that its settings name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     contracts: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "build_home::BuildHome::is_default")]
+    build_home: build_home::BuildHome,
     files: BTreeMap<String, launch::Pin>,
 }
 
@@ -1018,8 +1023,11 @@ impl Host {
             "invalid hub endpoint"
         );
         ensure!(
-            !s.program.is_empty() || !s.manifests.is_empty() || s.limits.is_some_and(Figures::any),
-            "no reviewed programs, manifests or limits"
+            !s.program.is_empty()
+                || !s.manifests.is_empty()
+                || s.limits.is_some_and(Figures::any)
+                || s.build_home.as_ref().is_some_and(|b| !b.is_default()),
+            "no reviewed programs, manifests, limits or build_home"
         );
         let mut settings = if self.tables.contains_key("install") {
             let old = self.settings()?;
@@ -1055,6 +1063,9 @@ impl Host {
         }
         if let Some(limits) = s.limits {
             settings.limits = limits.over(settings.limits, self.role)?;
+        }
+        if let Some(given) = s.build_home.clone() {
+            settings.build_home = given.over(settings.build_home)?;
         }
         if let Some(worker) = s.worker.clone() {
             ensure!(
@@ -1366,6 +1377,13 @@ impl Host {
         }
         for name in alone {
             report!("{name}: the command alone is staged. Its service is install {name} FILE");
+        }
+        // The operator can add a tool later, so a missing one refuses nothing.
+        if self.role == Role::Build {
+            let tools = build_home::tools(self, &settings.build_home);
+            if let Some(fix) = tools.fix {
+                report!("WARNING: {}: {}. To do: {fix}", tools.name, tools.detail);
+            }
         }
         report!("staged reviewed inputs, activation remains separate");
         Ok(())

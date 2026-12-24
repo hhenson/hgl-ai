@@ -81,7 +81,7 @@ fn read(sys: &dyn System, clone: &Path, repo: &str, needs: &mut Needs) -> Result
 }
 
 /// As the tester looks for a tool.
-fn has(dir: &Path, tool: &str) -> bool {
+pub(crate) fn has(dir: &Path, tool: &str) -> bool {
     let found = dir.join(tool).metadata();
     found.is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
