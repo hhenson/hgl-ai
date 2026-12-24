@@ -504,7 +504,7 @@ impl Fleet {
                 // its asks has an answer or can have none, and then ends them
                 // all (hgl-ai#4213).
                 if parts["kind"] == "worker" && e.admitted.iter().any(|n| n["kind"] == "assign") {
-                    self.requests.clear(&key);
+                    self.requests.end(&key, text(&b["started_at"]));
                 }
             } else if s["turn"].is_object()
                 && s["turn"]["started_at"].is_string()

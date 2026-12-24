@@ -49,13 +49,18 @@ decision comes, the report's own reason is shown. `status REPO#N` shows the
 decision's reason in its line.
 
 While the bridge calls a seat `waiting`, an ask of it for a build or a test run
-has no answer, and an `assign` for that seat waits. `waits.detail` then says "an
-assign waits behind an unanswered ask", and the line of `status` says `(assign
-waits)` (hgl-ai#4213). `state.detail` keeps the reason. The event does not say
+has no answer, and an `assign` for that seat waits. `waits.detail` then says `an
+"assign" waits behind an unanswered ask`, and the line of `status` says `(assign
+waits)` (hgl-ai#4213). `state.detail` keeps the reason, in which each quote has a
+backslash, so no reason reads the same. The event does not say
 which ask it is, so with no report of the work `state.for` is `turn`. An `assign`
 that binds the worker again gives no note ID in its decision, so it is not shown.
 The start of a worker's turn with an `assign` ends the waits of its asks: the
-bridge admits one only when no ask can still have an answer. The description of
+bridge admits one only when no ask can still have an answer. It judges by the
+records of the work, so a report can come after that start. A report starts no
+wait if the ID of its work, or of the run that it retries, has a time before the
+turn's `started_at`: the asker chose that ID, so the ask is an ended one. The
+description of
 `waits` in `doc.state.seat.v2` does not yet name that end: a follow-up in a
 contracts change of its own.
 

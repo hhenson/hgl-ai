@@ -271,6 +271,8 @@ struct Attempts {
     // one that stands last.
     stops: Vec<Value>,
     release: Release,
+    // The bridge ended the ask with no answer. No later result is waited for.
+    over: bool,
 }
 
 impl Attempts {
@@ -393,6 +395,17 @@ pub(super) struct Requests {
     attempts: BTreeMap<Request, Attempts>,
     test_notes: BTreeMap<String, TestRun>,
     admissions: BTreeMap<String, TestAdmission>,
+    // When each worker's last turn that an `assign` began was started.
+    assigned: BTreeMap<String, String>,
+}
+
+/// Whether the work `id` was asked before `stamp`. Both begin with their time,
+/// to the second: `YYYYMMDD-HHMMSS` and `YYYYMMDDTHHMMSS`.
+fn asked_before(id: &str, stamp: &str) -> bool {
+    let time = |s: &str| Some((s.get(..8)?.to_owned(), s.get(9..15)?.to_owned()));
+    time(id)
+        .zip(time(stamp))
+        .is_some_and(|(id, stamp)| id < stamp)
 }
 
 impl Requests {
@@ -417,6 +430,27 @@ impl Requests {
 
     pub fn clear(&mut self, seat: &str) {
         self.by_seat.remove(seat);
+    }
+
+    /// A turn that an `assign` began, at `stamp`, ended every ask of `seat`.
+    pub fn end(&mut self, seat: &str, stamp: &str) {
+        for pending in self.by_seat.remove(seat).unwrap_or_default() {
+            self.attempts.entry(pending.request).or_default().over = true;
+        }
+        self.assigned.insert(seat.into(), stamp.into());
+    }
+
+    // The bridge reads the records of the work, which are final before their
+    // events. So the first report of an ask can come after the turn that ended
+    // it. The asker chose the ID of the work: one from before that turn is of
+    // such an ask, and so is each retry of it.
+    fn is_over(&self, request: &Request, e: &Event) -> bool {
+        self.attempts.get(request).is_some_and(|a| a.over)
+            || self.assigned.get(&request.seat).is_some_and(|stamp| {
+                [&e.b["id"], &e.b["retry_of"]]
+                    .into_iter()
+                    .any(|id| asked_before(text(id), stamp))
+            })
     }
 
     pub fn started(&mut self, e: &Event) {
@@ -526,6 +560,14 @@ impl Requests {
 
     pub fn result(&mut self, request: Request, e: &Event) -> bool {
         let b = e.b;
+        if self.is_over(&request, e) {
+            let waits = self.by_seat.entry(request.seat.clone()).or_default();
+            let before = waits.len();
+            waits.retain(|p| p.request != request);
+            let changed = waits.len() != before;
+            self.attempts.entry(request).or_default().over = true;
+            return changed;
+        }
         let waits = self.by_seat.entry(request.seat.clone()).or_default();
         let previous = waits.iter().position(|p| p.request == request);
         if self

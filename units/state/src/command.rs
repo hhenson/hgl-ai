@@ -427,9 +427,7 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
                 } else {
                     workers
                 };
-                // A reason with these words is in both fields.
-                let held =
-                    t["waits"]["detail"] == HELD_ASSIGN && t["state"]["detail"] != HELD_ASSIGN;
+                let held = t["waits"]["detail"] == HELD_ASSIGN;
                 writeln!(
                     lines,
                     "{}#{} {} {} {}{} {}",

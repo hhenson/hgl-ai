@@ -2,11 +2,14 @@
 while [ "$#" -gt 0 ] && [ "$1" != -- ]; do
   case "$1" in
     --profile) [ "$2" = test ] || exit 2 ;;
-    --writable) [ -d "$2" ] || { echo 'cap: expected a writable directory' >&2; exit 1; } ;;
+    --writable) [ -d "$2" ] || { echo 'cap: expected a writable directory' >&2; exit 1; }
+      last=$2 ;;
     # Mark for the test each directory that its step was given to read, and the one for sockets.
     # The host's real rustup home stays as it is.
     --readable) [ -d "$2/toolchains" ] || { [ -d "$2" ] && : >"$2/granted"; } || exit 1 ;;
     --sockets) : >"$2/sockets" ;;
+    # It names no directory: the mark goes in the last writable one, the step's HOME.
+    --terminal) : >"$last/terminal" ;;
   esac
   shift
 done

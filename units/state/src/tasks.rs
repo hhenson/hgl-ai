@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 const NOT_RUN: &str = "not-run";
 
 /// The detail of `waits` while an `assign` waits behind its seat's unanswered
-/// ask (hgl-ai#4213). `state.detail` keeps the reason, so the two differ.
-pub(super) const HELD_ASSIGN: &str = "an assign waits behind an unanswered ask";
+/// ask (hgl-ai#4213). `state.detail` keeps the reason. No reason can read the
+/// same: `single_line` puts a backslash before each quote of one.
+pub(super) const HELD_ASSIGN: &str = r#"an "assign" waits behind an unanswered ask"#;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct LastNote {

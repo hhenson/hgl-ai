@@ -7721,7 +7721,7 @@ async fn a_workers_wait_says_that_its_build_was_not_run() {
     assert_eq!(get(&c, key).await["state"]["detail"], "the disk is full");
 }
 
-const HELD_ASSIGN: &str = "an assign waits behind an unanswered ask";
+const HELD_ASSIGN: &str = r#"an "assign" waits behind an unanswered ask"#;
 
 fn seat_seven(role: &str) -> Value {
     json!({"kind":"worker","role":role,"repo":"demo","issue":7})
@@ -7762,6 +7762,26 @@ fn not_run_seven(on: &str, reason: &str) -> Value {
     v["body"]["notify_parts"] = seat_seven("impl");
     v["body"]["reason"] = json!(reason);
     v
+}
+
+/// The start and the end of the turn that `assign-more` began.
+fn assign_turn_seven() -> [Value; 2] {
+    let [_, start, end] = worker_turn("assign", "coordinator");
+    [start, end].map(|mut v| {
+        v["env"]["about"] = json!({"repo":"demo","issue":7});
+        v["body"]["seat"] = seat_seven("impl");
+        v["body"]["target"]["issue"] = json!(7);
+        v["body"]["task"]["issue"] = json!(7);
+        v["body"]["notes"][0]["id"] = json!("assign-more");
+        v["body"]["notes"][0]["seq"] = json!(122);
+        if v["body"]["phase"] == "started" {
+            v["body"]["note"]["seq"] = json!(122);
+        } else {
+            v["body"]["trigger"][0]["seq"] = json!(122);
+            v["body"]["trigger"][0]["issue"] = json!(7);
+        }
+        v
+    })
 }
 
 async fn status_seven(c: &Ctx) -> String {
@@ -7849,26 +7869,11 @@ async fn an_admitted_assign_ends_the_asks_that_can_have_no_answer() {
         apply(&p, &c, bridge_seven("waiting"), 1).await;
         apply(&p, &c, not_run_seven(on, "ended by operator"), 2).await;
         apply(&p, &c, assign_seven("impl", "assign-more", 122), 3).await;
-        let [_, start, end] = worker_turn("assign", "coordinator");
-        let of_seven = |mut v: Value| {
-            v["env"]["about"] = json!({"repo":"demo","issue":7});
-            v["body"]["seat"] = seat_seven("impl");
-            v["body"]["target"]["issue"] = json!(7);
-            v["body"]["task"]["issue"] = json!(7);
-            v["body"]["notes"][0]["id"] = json!("assign-more");
-            v["body"]["notes"][0]["seq"] = json!(122);
-            if v["body"]["phase"] == "started" {
-                v["body"]["note"]["seq"] = json!(122);
-            } else {
-                v["body"]["trigger"][0]["seq"] = json!(122);
-                v["body"]["trigger"][0]["issue"] = json!(7);
-            }
-            v
-        };
-        apply(&p, &c, of_seven(start.clone()), 4).await;
+        let [start, end] = assign_turn_seven();
+        apply(&p, &c, start, 4).await;
         assert_eq!(get(&c, key).await["state"]["name"], "CODING");
         for handler in [&p, &Projector::default()] {
-            apply(handler, &c, of_seven(end.clone()), 5).await;
+            apply(handler, &c, end.clone(), 5).await;
             let task = get(&c, key).await;
             assert_ne!(task["state"]["for"], on, "{}", task["state"]);
             assert!(task.get("waits").is_none(), "{}", task["waits"]);
@@ -7884,17 +7889,79 @@ async fn an_admitted_assign_ends_the_asks_that_can_have_no_answer() {
     }
 }
 
+// The bridge reads the record of the work, which is final before its event.
 #[tokio::test]
-async fn a_reason_with_the_words_of_a_waiting_assign_shows_none() {
-    for reason in [HELD_ASSIGN.to_owned(), format!("{HELD_ASSIGN}; see log")] {
+async fn a_report_after_the_turn_that_ended_its_ask_starts_no_wait() {
+    // The turn starts at 08:30:00.
+    let old = "20261219-082959-ab0001";
+    let new = "20261219-083001-ab0002";
+    for on in ["test", "build"] {
+        for during in [false, true] {
+            let (_, c) = context();
+            let p = Projector::default();
+            let key = "task.demo.7";
+            let [start, end] = assign_turn_seven();
+            let mut late = not_run_seven(on, "ended by operator");
+            late["body"]["id"] = json!(old);
+            apply(&p, &c, bridge_seven("waiting"), 1).await;
+            apply(&p, &c, assign_seven("impl", "assign-more", 122), 2).await;
+            apply(&p, &c, start, 3).await;
+            let last = if during { [late, end] } else { [end, late] };
+            for (seq, event) in (4..).zip(last) {
+                apply(&p, &c, event, seq).await;
+            }
+            let task = get(&c, key).await;
+            assert_eq!(task["state"]["name"], "QUEUED", "{}", task["state"]);
+            // Nor does a retry of that work, whenever it was made.
+            if on == "test" {
+                let mut retry = not_run_seven(on, "no room");
+                retry["env"]["id"] = json!("retry-of-ended");
+                retry["body"]["id"] = json!(new);
+                retry["body"]["retry_of"] = json!(old);
+                apply(&Projector::default(), &c, retry, 6).await;
+                assert_eq!(get(&c, key).await["state"]["name"], "QUEUED");
+            }
+            // The next assign inherits nothing.
+            apply(&p, &c, bridge_seven("idle"), 7).await;
+            apply(&p, &c, assign_seven("impl", "assign-again", 123), 8).await;
+            let task = get(&c, key).await;
+            assert_eq!(task["state"]["for"], "turn");
+            assert_eq!(task["waits"]["detail"], "assign");
+            // An ask of the turn itself still waits for its answer.
+            let mut asked = not_run_seven(on, "no room");
+            asked["env"]["id"] = json!("asked-in-the-turn");
+            asked["env"]["about"]["ask"] = json!("asked-in-the-turn");
+            asked["body"]["id"] = json!("20261219-083002-ab0003");
+            apply(&Projector::default(), &c, asked, 9).await;
+            let task = get(&c, key).await;
+            assert_eq!(task["state"]["for"], on);
+            assert_eq!(task["state"]["detail"], "no room");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_reason_with_the_words_of_the_marker_neither_shows_nor_hides_it() {
+    for reason in [
+        HELD_ASSIGN.to_owned(),
+        HELD_ASSIGN.replace('"', ""),
+        format!("{HELD_ASSIGN}; see log"),
+    ] {
         let (_, c) = context();
         let p = Projector::default();
+        let key = "task.demo.7";
         apply(&p, &c, bridge_seven("waiting"), 1).await;
         apply(&p, &c, not_run_seven("test", &reason), 2).await;
-        let task = get(&c, "task.demo.7").await;
-        assert_eq!(task["state"]["detail"], reason);
+        let shown = reason.replace('"', "\\\"");
+        assert_eq!(get(&c, key).await["state"]["detail"], shown);
         let line = status_seven(&c).await;
         assert!(!line.contains("(assign waits)"), "{line}");
+        apply(&p, &c, assign_seven("impl", "assign-more", 122), 3).await;
+        let task = get(&c, key).await;
+        assert_eq!(task["state"]["detail"], shown);
+        assert_eq!(task["waits"]["detail"], HELD_ASSIGN);
+        let line = status_seven(&c).await;
+        assert!(line.contains(" test (assign waits)"), "{line}");
     }
 }
 
