@@ -13,7 +13,7 @@ use std::ffi::{CString, OsString};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 /// Linux 6.6. The number is that of every architecture.
@@ -39,15 +39,27 @@ fn is(file: &File, kind: FileType) -> io::Result<bool> {
     Ok(FileType::from_raw_mode(fstat(file)?.st_mode) == kind)
 }
 
+/// Whether the path ends as only a directory's can. `Path` itself leaves that out.
+fn slash(path: &Path) -> bool {
+    let text = path.as_os_str().as_bytes();
+    text.ends_with(b"/") || text.ends_with(b"/.")
+}
+
 /// The file `path` names for the caller, from its directory `at`.
 fn named(caller: &Caller, roots: &[Root], at: RawFd, path: &Path) -> io::Result<File> {
     let (file, parent) = match path.file_name() {
-        // `.`, `/` or a path that ends in `..`.
-        None => (caller.directory(at, path)?, None),
-        Some(name) => {
+        Some(name) if !path.as_os_str().as_bytes().ends_with(b"/.") => {
             let dir = caller.directory(at, path.parent().unwrap_or(Path::new("")))?;
-            (openat(&dir, name, PIN, Mode::empty())?.into(), Some(dir))
+            let file = File::from(openat(&dir, name, PIN, Mode::empty())?);
+            if !slash(path) || is(&file, FileType::Directory)? {
+                (file, Some(dir))
+            } else {
+                // The slash follows a link. Another file is an error.
+                (caller.directory(at, path)?, None)
+            }
         }
+        // `.`, `/` or a path that ends in `/.` or `..`.
+        _ => (caller.directory(at, path)?, None),
     };
     // By the parent first: the mode of a directory can hide what is above it.
     if parent.is_some_and(|dir| holds(roots, &dir))
@@ -126,8 +138,12 @@ pub(super) fn perform(
     let file = match path {
         Some(path) if !path.as_os_str().is_empty() => match Caller::descriptor(&path) {
             // The C library changes a pinned file by this name.
-            Some((fd, rest)) if rest.as_os_str().is_empty() && !nofollow => {
-                open(roots, copy_fd(&caller.task, fd)?)?
+            Some((fd, rest)) if rest.as_os_str().is_empty() && (!nofollow || slash(&path)) => {
+                let file = open(roots, copy_fd(&caller.task, fd)?)?;
+                if slash(&path) && !is(&file, FileType::Directory)? {
+                    return Err(error(libc::ENOTDIR));
+                }
+                file
             }
             _ => named(&caller, roots, at, &path)?,
         },

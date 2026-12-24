@@ -54,7 +54,8 @@ A `source` run changes a file's mode and times only below those same directories
 `chmod`, `fchmod`, `fchmodat`, `fchmodat2` and `utimensat` to cap, outside the sandbox.
 Cap pins the file, checks that it is below one of the directories and makes the change
 itself. A path whose last part is a link is refused unless the call changes the link
-itself. Everything else that changes metadata is refused, inside the directories too:
+itself. So is a path through a process's entries in `/proc` other than the caller's own
+`self/fd` and `self/cwd`, as for `--sockets`. Everything else that changes metadata is refused, inside the directories too:
 owners, extended attributes, the older `utime` calls, all such 32-bit calls, and every
 `ioctl` but a few that ask about terminals and pipes. Before Linux 6.9 only the first
 thread of a process can change a mode or times. The other profiles on Linux do not

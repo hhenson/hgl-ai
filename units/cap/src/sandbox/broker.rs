@@ -13,7 +13,7 @@
 //! A `source` run has no sockets. Its supervisor serves `metadata` instead.
 use super::{filter, metadata, root::Root};
 use crate::settings::SocketCalls;
-use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
+use rustix::fs::{CWD, FileType, Mode, OFlags, ResolveFlags, fstat, openat, openat2};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -256,7 +256,9 @@ impl Caller<'_> {
             let at = from
                 .checked_add(path.len() as u64)
                 .ok_or_else(|| error(libc::EFAULT))?;
-            let part = self.read(at, PAGE - at as usize % PAGE)?;
+            // Nor past the longest path, its end included.
+            let room = libc::PATH_MAX as usize - path.len();
+            let part = self.read(at, room.min(PAGE - at as usize % PAGE))?;
             if let Some(end) = part.iter().position(|b| *b == 0) {
                 path.extend(&part[..end]);
                 return Ok(OsString::from_vec(path).into());
@@ -280,15 +282,18 @@ impl Caller<'_> {
     /// The directory `dir`, pinned, as the caller would find it from its directory `at`.
     pub fn directory(&self, at: RawFd, dir: &Path) -> io::Result<File> {
         let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
-        // Its own descriptors. By this name the supervisor would find its own instead.
-        let (base, rest) = match Self::descriptor(dir) {
-            Some((fd, rest)) => (Some(copy_fd(&self.task, fd)?), rest),
-            None if dir.is_absolute() => (None, dir),
-            None if at != libc::AT_FDCWD => (Some(copy_fd(&self.task, at)?), dir),
-            None => {
-                let cwd = format!("/proc/{}/cwd", self.pid);
-                (Some(openat(CWD, cwd, flags, Mode::empty())?), dir)
-            }
+        let cwd = || openat(CWD, format!("/proc/{}/cwd", self.pid), flags, Mode::empty());
+        // Its own descriptors and working directory. By these names the supervisor would
+        // find its own instead.
+        let in_cwd = ["/proc/self/cwd", "/proc/thread-self/cwd"]
+            .iter()
+            .find_map(|name| dir.strip_prefix(name).ok());
+        let (base, rest) = match (Self::descriptor(dir), in_cwd) {
+            (Some((fd, rest)), _) => (Some(copy_fd(&self.task, fd)?), rest),
+            (None, Some(rest)) => (Some(cwd()?), rest),
+            (None, None) if dir.is_absolute() => (None, dir),
+            (None, None) if at != libc::AT_FDCWD => (Some(copy_fd(&self.task, at)?), dir),
+            (None, None) => (Some(cwd()?), dir),
         };
         let rest = if rest.as_os_str().is_empty() {
             Path::new(".")
@@ -296,7 +301,9 @@ impl Caller<'_> {
             rest
         };
         let base = base.as_ref().map_or(CWD, |fd| fd.as_fd());
-        Ok(openat(base, rest, flags, Mode::empty())?.into())
+        // Any other way to such a name, as through a link, is refused.
+        let resolve = ResolveFlags::NO_MAGICLINKS;
+        Ok(openat2(base, rest, flags, Mode::empty(), resolve)?.into())
     }
 
     fn umask(&self) -> io::Result<libc::mode_t> {

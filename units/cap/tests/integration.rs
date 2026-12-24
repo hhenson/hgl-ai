@@ -716,6 +716,8 @@ fn metadata_helper() {
     // A link itself has times and no mode.
     let link = c"leads".as_ptr() as usize;
     assert_eq!(call(libc::SYS_utimensat, [dir, link, times, itself, 0]), 0);
+    let leads = root.join("run/leads").symlink_metadata().unwrap();
+    assert_eq!((leads.mtime(), leads.mtime_nsec()), (0, 0));
     let link = [dir, link, 0o700, itself, 0];
     assert_eq!(call(FCHMODAT2, link), libc::EOPNOTSUPP);
     // A directory that its mode closes can be opened again.
@@ -725,6 +727,61 @@ fn metadata_helper() {
     set(&sub, 0o700);
     let dot = c".".as_ptr() as usize;
     assert_eq!(call(libc::SYS_utimensat, [dir, dot, times, 0, 0]), 0);
+
+    // Only a directory can have a last slash.
+    let change = |path: &str, mode| {
+        let path = CString::new(path).unwrap();
+        call(FCHMODAT2, [here, path.as_ptr() as usize, mode, 0, 0])
+    };
+    assert_eq!(change("run/sub/", 0o710), 0);
+    assert_eq!(change("run/sub/.", 0o700), 0);
+    let before = state(&file);
+    for name in ["run/file", &format!("/proc/self/fd/{fd}")] {
+        for end in ["/", "/."] {
+            let path = CString::new(format!("{name}{end}")).unwrap();
+            let path = path.as_ptr() as usize;
+            for (nr, args) in [
+                (libc::SYS_fchmodat, [here, path, 0o700, 0, 0]),
+                (FCHMODAT2, [here, path, 0o700, itself, 0]),
+                (libc::SYS_utimensat, [here, path, 0, 0, 0]),
+                (libc::SYS_utimensat, [here, path, 0, itself, 0]),
+            ] {
+                assert_eq!(call(nr, args), libc::ENOTDIR, "{name}{end} {nr}");
+            }
+        }
+    }
+    assert_eq!(state(&file), before);
+
+    // The longest path, and one byte more. Neither starts at the start of a page.
+    let mut pages = vec![0u8; 3 * 4096];
+    let start = 4096 - pages.as_ptr() as usize % 4096 + 100;
+    for (first, dots, want) in [("run//", 2043, 0), ("run/", 2044, libc::ENAMETOOLONG)] {
+        let path = format!("{first}{}file", "./".repeat(dots));
+        assert_eq!(path.len(), if want == 0 { 4095 } else { 4096 });
+        pages[start..start + path.len()].copy_from_slice(path.as_bytes());
+        let path = pages[start..].as_ptr() as usize;
+        assert_eq!(call(FCHMODAT2, [here, path, 0o440, 0, 0]), want);
+    }
+
+    // Its own working directory, which is not cap's. The same name exists below both.
+    let near = sub.join("run/file");
+    std::fs::create_dir(sub.join("run")).unwrap();
+    std::fs::write(&near, "near").unwrap();
+    std::os::unix::fs::symlink("/proc/self/cwd", sub.join("here")).unwrap();
+    std::env::set_current_dir(&sub).unwrap();
+    let before = state(&file);
+    for (path, bits) in [
+        ("run/file", 0o711),
+        ("/proc/self/cwd/run/file", 0o722),
+        ("/proc/thread-self/cwd/run/file", 0o733),
+    ] {
+        assert_eq!(change(path, bits), 0, "{path}");
+        assert_eq!(mode(&near), bits as u32, "{path}");
+    }
+    // Through a link cap would find its own, so this is refused.
+    assert_eq!(change("here/run/file", 0o744), libc::ELOOP);
+    assert_eq!(mode(&near), 0o733);
+    assert_eq!(state(&file), before);
 }
 
 /// Neither by name, through a link nor by an open file. What the run owns it can change.
