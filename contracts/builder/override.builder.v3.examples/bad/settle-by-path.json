@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000505",
+    "kind": "req.builder.override",
+    "v": 3,
+    "time": "20261224T070000Z",
+    "sender": "operator",
+    "until": "20261224T070500Z",
+    "reply": "_INBOX.operator.505"
+  },
+  "body": {
+    "way": "settle",
+    "item": {
+      "id": "records/0f6b1c2d3e4a59687788990a1b2c3d4e",
+      "host": "host-a"
+    },
+    "reason": "names the file, not the nonce"
+  }
+}

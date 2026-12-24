@@ -1,9 +1,33 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "file.release.release: the release list, `units/release/release.toml`, read as JSON. Extracted from v2's `Config`, `Entry`, `Release`, `AdapterRelease`, `VersionConfig`, `Scheme`, `Source`, `Trigger`, `TriggerKind`, `Target`, `Checksums`, `Bottle` and `TapFlow` (crates/forge/src/forge/version_only.rs), with their wire names: v2's file is kept whole (how a version is published). Each `[[release]]` is one of v2's two `Entry` forms, told apart as `Entry::try_from` does: with `version.sources`, a `Release` (explicit version files); without, an `AdapterRelease` (an adapter declaration: `version.source` names the adapter, and the adapter's own inputs are checked when it runs). Added in each `[[release]]`, the card's lists: `[[release.platform]]` (the platforms it publishes for, the target and build options of each, and the units carried on each) and `[[release.package]]` (its packages, each with the platform it is made on; a `target` publishes the package of its name).",
+  "description": "file.release.release: the release list, `units/release/release.toml`, read as JSON. Extracted from v2's `Config`, `Entry`, `Release`, `AdapterRelease`, `VersionConfig`, `Scheme`, `Source`, `Trigger`, `TriggerKind`, `Target`, `Checksums`, `Bottle` and `TapFlow` (crates/forge/src/forge/version_only.rs), with their wire names: v2's file is kept whole (how a version is published). Each `[[release]]` is one of v2's two `Entry` forms, told apart as `Entry::try_from` does: with `version.sources`, a `Release` (explicit version files); without, an `AdapterRelease` (an adapter declaration: `version.source` names the adapter, and the adapter's own inputs are checked when it runs). Added in each `[[release]]`, the card's lists: `[[release.platform]]` (the platforms it publishes for, the target and build options of each, and the units carried on each) and `[[release.package]]` (its packages, each with the platform it is made on; a `target` publishes the package of its name). Added for every repository that is released (hgl-ai#4343, the design on hgl-ai#4341): `sync`; in each `[[release]]` `repo`, `cut`, `note`, `needs`, `prepare`, `proof`, `rehearsal`, `github_release` and `pypi`; and `version.next`. The order between repositories comes from the commits (`needs`, the submodule pins), never from the order here.",
   "type": "object",
   "required": ["release"],
   "properties": {
+    "sync": {
+      "description": "Added (hgl-ai#4343): the repositories that are only synced. Every repository of a `release` entry is synced too, from the forge.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "repo"
+        ],
+        "properties": {
+          "repo": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+          },
+          "from": {
+            "description": "The side that changes first. `forge`: GitHub's `main` is brought up to the forge's. `github`: the forge's `main` is fast-forwarded to GitHub's. Absent: `forge`.",
+            "type": "string",
+            "enum": [
+              "forge",
+              "github"
+            ]
+          }
+        }
+      }
+    },
     "release": {
       "type": "array",
       "items": {
@@ -93,6 +117,132 @@
         ],
         "properties": {
           "name": { "type": "string" },
+          "repo": {
+            "description": "Added (hgl-ai#4343): the repository that this entry releases. Absent: the one that holds the list. No two entries name one repository, and none is in `sync` too (reader check). A repository that is in neither is never pushed.",
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+          },
+          "cut": {
+            "description": "Added (hgl-ai#4343): the commit to release. `main`: the forge's `main` when the preparation starts. `version-landing`: the landing that sets the version, and the note where `note` names one. `before-version-landing`: the commit just before that landing. Absent: `main` where `version.next` is `tag`, else `version-landing`.",
+            "type": "string",
+            "enum": [
+              "main",
+              "version-landing",
+              "before-version-landing"
+            ]
+          },
+          "note": {
+            "description": "Added (hgl-ai#4343): the file of the release note in the repository, with `{version}` for the version. It lands with the version. Absent: the unit writes the note from the headlines of the landings.",
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.{}/-]+$"
+          },
+          "needs": {
+            "description": "Added (hgl-ai#4343): what must be out before this release. The value comes from the file at the cut, never from this list. The submodule pins are not listed: the unit reads them from the cut, and each must be on GitHub's `main`.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "repo",
+                "path",
+                "names"
+              ],
+              "properties": {
+                "repo": {
+                  "description": "The repository that is needed.",
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+                },
+                "path": {
+                  "description": "The file at the cut that names what is needed.",
+                  "type": "string",
+                  "minLength": 1
+                },
+                "key": {
+                  "description": "The key in that file, with dots between its parts, where the file is TOML. Absent: the file holds the name alone.",
+                  "type": "string",
+                  "minLength": 1
+                },
+                "names": {
+                  "description": "What the file names. `release`: a version of `repo`, which must be published. `commit`: a commit of `repo`, which must be on GitHub's `main`.",
+                  "type": "string",
+                  "enum": [
+                    "release",
+                    "commit"
+                  ]
+                }
+              }
+            }
+          },
+          "prepare": {
+            "description": "Added (hgl-ai#4343): when the unit prepares a release by itself, on the tick `release-prepare`. Absent: only when asked (`req.release.run`).",
+            "type": "object",
+            "properties": {
+              "every_days": {
+                "description": "Once this many days have passed since the last release, or since the last run ended as `declined` or `withdrawn` where that is later. `prepare` by the operator does not wait for it.",
+                "type": "integer",
+                "minimum": 1
+              },
+              "after": {
+                "description": "After each release of this repository.",
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+              }
+            },
+            "oneOf": [
+              {
+                "required": [
+                  "every_days"
+                ]
+              },
+              {
+                "required": [
+                  "after"
+                ]
+              }
+            ]
+          },
+          "proof": {
+            "description": "Added (hgl-ai#4343): the platforms to prove the cut on, besides those of the repository's gate. Not `platform`, which says what is published and which units are carried.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "platform"
+              ],
+              "properties": {
+                "platform": {
+                  "type": "string",
+                  "pattern": "^(linux|macos|windows)-(x86_64|arm64)$"
+                },
+                "status": {
+                  "description": "The commit status on the forge that is the proof, by its context. Absent: a release build and its whole release tests.",
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          },
+          "rehearsal": {
+            "description": "Added (hgl-ai#4343): how the workflows of `trigger` are tried without publishing. `branch`: on the branch `release/<version>`, before the owner is asked. `tag`: on the tag, after the yes, since the workflow needs one. `none`: there is no workflow to try. Absent: `branch` where `trigger` names a workflow, else `none`.",
+            "type": "string",
+            "enum": [
+              "branch",
+              "tag",
+              "none"
+            ]
+          },
+          "github_release": {
+            "description": "Added (hgl-ai#4343): true where the unit makes the GitHub release, with the note, once the tag is there and rehearsed; that starts the workflows of `trigger`. Absent, false: the workflow makes it.",
+            "type": "boolean"
+          },
+          "pypi": {
+            "description": "Added (hgl-ai#4343): the packages that PyPI must have at the version after publication. The other checks after publication are the `target` rows, in their order.",
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$"
+            }
+          },
           "version": {
             "type": "object",
             "required": ["scheme", "tag"],
@@ -100,7 +250,15 @@
               "source": { "description": "An `AdapterRelease` needs it (`AdapterSource`). A `Release` may carry it; landers that import adapter-only configurations read it.", "type": "string" },
               "scheme": { "description": "`Scheme`; `script` only in an `AdapterRelease` (`AdapterScheme`).", "type": "string", "enum": ["year.month.count", "semver", "script"] },
               "tag": { "type": "string" },
-              "sources": { "description": "A `Release`'s version files; present, the entry is a `Release`." }
+              "sources": { "description": "A `Release`'s version files; present, the entry is a `Release`." },
+              "next": {
+                "description": "Added (hgl-ai#4343): where the next version comes from. `file`: the version files hold it, and an author lands it. `tag`: the next number after the last tag; no file holds it, so `sources` is there and empty. Absent: `file`.",
+                "type": "string",
+                "enum": [
+                  "file",
+                  "tag"
+                ]
+              }
             }
           },
           "trigger": {
