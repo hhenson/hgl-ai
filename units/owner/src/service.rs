@@ -23,7 +23,7 @@ use crate::{
     model::OPERATOR,
     schema,
     settings::Live,
-    store::{self, ANSWER, Error, Outcome, SAID, Taken},
+    store::{self, ANSWER, Error, Outcome, RELEASE_QUESTION, SAID, Taken},
     way::CLOSE,
 };
 
@@ -32,7 +32,14 @@ const QUESTION: &str = "evt.roles.question";
 const NOTE: &str = "evt.bridge.note";
 /// A change of the rules, which can name the thread that it comes from.
 const RULES_CHANGED: &str = "evt.rules.changed";
-const READ: [&str; 5] = [QUESTION, ANSWER, SAID, NOTE, RULES_CHANGED];
+const READ: [&str; 6] = [
+    QUESTION,
+    RELEASE_QUESTION,
+    ANSWER,
+    SAID,
+    NOTE,
+    RULES_CHANGED,
+];
 const INPUT: &str = "req.owner.answer";
 const FIND: &str = "req.owner.find";
 const IMPORT: &str = "req.owner.import";
@@ -203,7 +210,7 @@ impl Unit for Owner {
         }
         let limits = self.live.refresh().limits();
         let done = match kind {
-            QUESTION => store::question(hub, msg, &limits).await,
+            QUESTION | RELEASE_QUESTION => store::question(hub, msg, &limits).await,
             NOTE => store::ended(hub, msg).await,
             RULES_CHANGED => store::rules_changed(hub, msg, &limits).await,
             _ => store::deliver(hub, msg, &limits).await,
@@ -220,8 +227,13 @@ impl Unit for Owner {
         if ![INPUT, FIND, IMPORT].contains(&kind) {
             return Reply::refused(format!("{kind} is not a request of this unit"));
         }
-        if msg.env.v != 1 || !schema::accepts(&format!("{kind}.v1"), &msg.body) {
-            return Reply::refused(format!("not {kind}.v1"));
+        // v2 of the owner's words has the page's session. v1 stays while a face sends it.
+        let v = match msg.env.v {
+            2 if kind == INPUT => 2,
+            _ => 1,
+        };
+        if msg.env.v != v || !schema::accepts(&format!("{kind}.v{v}"), &msg.body) {
+            return Reply::refused(format!("not {kind}.v{v}"));
         }
         let hub = &self.noted(ctx);
         if kind == FIND {
