@@ -75,7 +75,9 @@ If that run is refused or fails, the task waits for `change` with its reason.
 its last 50 durations, over all tasks and for each `unit:<unit>` label that the
 issue has when the step ends. A new detail alone ends no step. A duration is
 between the times at which the hub took two events. The index keeps them, so a
-backlog or a replay gives the same figures. Read it with
+backlog or a replay gives the same figures. Past 512 KiB the rows of units whose
+last duration is the oldest are left out; each comes back with its next
+duration, and the rows over all tasks always stay. Read it with
 `hgl-ai state get usual.REPO`. `override.state` does not take this key for
 `rebuild`: a full read folds it again.
 
@@ -214,7 +216,7 @@ and the event that caused it.
 
 The service answers `health` while it starts. It publishes `up` only once the
 start is done, so `deploy` waits for that and takes no version that cannot
-restore its picture. The check `picture` fails until then. Its detail counts,
+restore its picture or open its consumer of the events. The check `picture` fails until then. Its detail counts,
 as `picture: reads its history: 12800 of 72007 events read`, and gives the reason
 of a full read. A start that works
 gives another detail from one ask to a later one, and one that hangs gives the

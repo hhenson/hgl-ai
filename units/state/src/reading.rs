@@ -190,20 +190,19 @@ struct Gated {
 
 #[async_trait]
 impl Hub for Gated {
-    /// Opened late, so that no delivery waits past the hub's own limit.
+    /// Opened now, so that a start whose consumer does not open fails before its
+    /// `up`. Its deliveries are first polled once the gate is open: the hub gives
+    /// one only to a reader that asks, so none waits past the hub's own limit.
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
-        let (hub, mut live) = (self.hub.clone(), self.live.clone());
-        let (durable, filters) = (durable.to_owned(), filters.to_vec());
-        let (ahead, projector) = (hub.clone(), self.projector.clone());
+        let deliveries = self.hub.consume(durable, filters).await?;
+        let mut live = self.live.clone();
+        let (ahead, projector) = (self.hub.clone(), self.projector.clone());
         let opened = async move {
             if live.wait_for(|live| *live).await.is_err() {
                 // The start failed, and the service is being stopped.
                 std::future::pending::<()>().await;
             }
-            match hub.consume(&durable, &filters).await {
-                Ok(events) => events,
-                Err(e) => stream::iter([Err(e)]).boxed(),
-            }
+            deliveries
         };
         let events = stream::once(opened).flatten().then(move |event| {
             let (hub, projector) = (ahead.clone(), projector.clone());
