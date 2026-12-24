@@ -696,7 +696,11 @@ fn on_target(build: &Value, request: &Value) -> bool {
 /// A row from before states less.
 fn as_asked(ask: &Value, request: &Value) -> bool {
     let mut asked = json!({});
-    plan(&mut asked, ask["kind"].as_str().unwrap_or_default(), request);
+    plan(
+        &mut asked,
+        ask["kind"].as_str().unwrap_or_default(),
+        request,
+    );
     let scope = [
         "head", "purpose", "platform", "arch", "for", "unit", "host", "expected", "of_build",
     ];
