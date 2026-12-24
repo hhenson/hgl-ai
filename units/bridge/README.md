@@ -499,6 +499,15 @@ its issue was opened again. It stays in the binding, and each turn under that bi
 gives it to roles, so that tree makes the task's place again. Absent: the first life.
 The same step with another `life` is refused.
 
+No bind writes a topic, so its `life` is the one that the binding of the task's
+implementor names, read at each note but a closure (#4612). It stays in the topic's
+document and goes with each of its turns. A cleared topic is opened again, under a new
+binding marked `again`, by a note from after its closure, once that worker is bound in a
+later life and its task goes on; any other note for it is dropped as before. So a note
+that comes before that bind is dropped, and a topic of a task with no implementor has no
+later life. While the implementor's document cannot be read, a note for a cleared topic
+and a sign-off wait.
+
 A clean end of a worker's turn on a note, so of no round end alone and no probe,
 carries `idle` where the worker has nothing open (#3641): the turn sent no role
 event but `run` and `limit`, the document lists no ask, no note waits here, and
@@ -515,7 +524,7 @@ Private fields: in a running turn `round`, `owed`, `ends_task`, `start`,
 `proved` (the forge has its start head) and `retained` (its start was found
 published); in a decided one `prepared` and, until it is published, `began`,
 its start; `closing.message`; `cleared_by.revision`, the clearing that is
-published, and `cleared_by.drained`.
+published, and `cleared_by.drained`; a topic's `life`.
 
 Not here yet: `full` and `replay`, `bridge status` (hgl-ai#4379).
 
