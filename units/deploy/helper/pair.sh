@@ -101,26 +101,47 @@ unused() {
     esac
 }
 
-# Does the unit's process run the program with this SHA-256? The kernel's link leads
-# to the file it was started from, also once another has its name. A unit without a
-# process has none that does.
-runs() {
-    run /bin/sh -c '
-        pid=$(/usr/bin/systemctl "$1" show --property=MainPID --value "$2") || exit 20
-        [ "$pid" != 0 ] || exit 21
-        if sum=$(/usr/bin/sha256sum "/proc/$pid/exe"); then
-            [ "${sum%% *}" = "$3" ] || exit 21
-        else
-            [ ! -e "/proc/$pid" ] || exit 22
-            exit 21
-        fi' runs "$scope" "$@" && return
-    case $? in
-        20) die "$where does not answer" ;;
-        21) return 1 ;;
-        22) die "cannot read which program $1 runs" ;;
-        124) die "$where: no answer within $limit" ;;
-        *) die "cannot ask $where" ;;
-    esac
+# End the unit's process if it runs the program with the SHA-256 REJECTED, and leave
+# it alone if it runs GOOD. Any other is an error: nobody knows then what serves. The
+# kernel's link leads to the file that a process was started from, also once another
+# has its name.
+# The process can crash meanwhile, and systemd then starts the unit with the program
+# put back. So the stop and the kill go to the invocation that was looked at, by its
+# ID, and fail once there is another. That one is looked at in its turn. After the
+# stop systemd starts nothing by itself, so the last stop only waits for the end.
+end_rejected() {
+    for look in 1 2 3; do
+        run /bin/sh -c '
+            scope=$1
+            shown=$(/usr/bin/systemctl "$scope" show --property=MainPID --property=InvocationID "$2") || exit 20
+            pid=${shown#*MainPID=} id=${shown#*InvocationID=}
+            pid=${pid%%[!0-9]*} id=${id%%[!0-9a-f]*}
+            [ -n "$pid" ] || exit 20
+            [ "$pid" != 0 ] || exit 0
+            if ! sum=$(/usr/bin/sha256sum "/proc/$pid/exe"); then
+                [ ! -e "/proc/$pid" ] || exit 22
+                exit 21
+            fi
+            case ${sum%% *} in "$4") exit 0 ;; "$3") ;; *) exit 23 ;; esac
+            [ -n "$id" ] || exit 20
+            invocation() {
+                /usr/bin/busctl "$scope" --timeout=5 call org.freedesktop.systemd1 \
+                    "/org/freedesktop/systemd1/unit/$id" org.freedesktop.systemd1.Unit "$@"
+            }
+            invocation Stop s replace || exit 21
+            invocation Kill si all 9 || :
+            exit 24' rejected "$scope" "$@" && return
+        case $? in
+            20) die "$where does not answer" ;;
+            21) ;;
+            22) die "cannot read which program $1 runs" ;;
+            23) die "$1 runs neither the version put back nor the one taken back" ;;
+            24) ctl stop "$1"; clear_failed "$1"; return ;;
+            124) die "$where: no answer within $limit" ;;
+            *) die "cannot ask $where" ;;
+        esac
+    done
+    die "$1 did not stay the same while its program was looked at"
 }
 
 # End all processes of a unit at once, with no time to finish. The stop comes
@@ -153,14 +174,14 @@ case $1 in
         ctl stop "$unit"
         clear_failed "$unit" ;;
     # A unit that hands over. The old process ends when its work has, which can
-    # take hours. `keep` does nothing to a process that runs, unless that
-    # runs the program with the given digest: the version that was taken back.
+    # take hours. `keep` does nothing to a process that runs, unless a
+    # version was taken back, of which it gets the digest, and that of the one put back.
     release)
         ctl enable "$other"
         ctl disable "$unit"
         ctl --no-block stop "$unit" ;;
     keep)
-        if [ -n "$3" ] && runs "$unit" "$3"; then cut "$unit"; fi
+        [ -z "$3" ] || end_rejected "$unit" "$3" "$4"
         clear_failed "$unit"
         ctl start "$unit" ;;
     cut) cut "$unit" ;;

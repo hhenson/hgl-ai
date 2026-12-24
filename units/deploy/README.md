@@ -441,9 +441,11 @@ beside the new one, for hours if need be:
 `abandon` ends a process with SIGKILL to its whole service, so the work of the
 version that is taken back is lost. It knows that version by the SHA-256 of the
 program that the service's main process runs, so an old process that started again
-at any moment of an install or roll-back, with the right version, works on. A
-repeated `abandon` therefore does nothing. The service must run the program itself,
-not a script: what a script runs is its interpreter.
+at any moment of an install or roll-back, with the right version, works on. It ends
+only the invocation that it looked at, and fails if the process runs neither of the
+two versions. A repeated `abandon` therefore does nothing. The program must be an ELF
+file, not a script, as a script runs as its interpreter: `verify` and the install
+refuse another, also as the version to go back to.
 
 Both services need a `TimeoutStopSec` as long as their work can take, as
 systemd's own default kills them after 90 seconds, and `KillMode=mixed`, else

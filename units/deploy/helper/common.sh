@@ -131,22 +131,33 @@ select_slot() {
     fsync "$state"
 }
 
+digest() {
+    sum=$(/usr/bin/sha256sum "$1")
+    printf '%s\n' "${sum%% *}"
+}
+
+# A unit that hands over is told by the program that its process runs. A script runs as
+# its interpreter, whatever its version, so FILE has to be a program itself.
+native() {
+    [ "$(/usr/bin/head -c 4 "$1" | /usr/bin/od -An -tx1 | /usr/bin/tr -d ' \n')" = 7f454c46 ] ||
+        die "$1 is no ELF program, which a unit with hands_over must be"
+}
+
 # For a unit that hands over. A process that runs the version just rolled back has
-# to go, whether the switch or a crash of the old one started it. Any other process
-# has the right version, with work under way, and is left alone. What it runs says
-# which, not when it started: a slot can start at any moment of a replacement. So a
+# to go, whether the switch or a crash of the old one started it. One that runs the
+# version put back has work under way, and is left alone. What it runs says which,
+# not when it started: a slot can start at any moment of a replacement. So a
 # repeated `abandon` does nothing more.
 put_back() {
     if [ -z "$hands_over" ]; then "$manager" restore "$1"; return; fi
-    rejected=
+    rejected= good=
     if [ "$action" = rollback ]; then
-        rejected=$(/usr/bin/sha256sum "$live/new/${binary##*/}")
-        rejected=${rejected%% *}
-        good=$(/usr/bin/sha256sum "$live/old/${binary##*/}")
+        rejected=$(digest "$live/new/${binary##*/}")
+        good=$(digest "$live/old/${binary##*/}")
         # A build with the same bytes is no other version.
-        [ "$rejected" != "${good%% *}" ] || rejected=
+        [ "$rejected" != "$good" ] || rejected= good=
     fi
-    "$manager" keep "$1" "$rejected"
+    "$manager" keep "$1" "$rejected" "$good"
 }
 pair() {
     [ -n "$manager" ] || die 'not a service'

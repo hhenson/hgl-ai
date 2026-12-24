@@ -11,6 +11,7 @@ src=$(cd "$(dirname "$0")" && pwd)
 # with its name behind it. Told to stop, a process says so, works on, and in the end
 # fails.
 program() {
+    if [ "$1" = script ]; then printf '#!/bin/sh\nexit 1\n'; return; fi
     cat "$(readlink -f /bin/sh)"
     printf '\n%s\n' "$1"
 }
@@ -73,6 +74,9 @@ ctl enable --now v3-a.service
 "$helper" verify > out
 grep -Fx 'hands_over yes' out
 old=$(cat home/a.runs)
+# A script runs as its interpreter, so nothing would tell its version.
+refuse 'is no ELF program' stage script 9
+is a "$old" active
 
 # The new version fails, and is not given time to finish. The old process goes
 # on, however often it is asked.
@@ -191,6 +195,49 @@ right_version
 echo go > how
 left_alone
 umount /usr/bin/mv
+
+# The rejected process crashes while its program is looked at. The one that systemd
+# starts then has the version put back, and is not ended for the other.
+chown 1 placing placed
+cp /usr/bin/sha256sum real/sha256sum
+cat > sha256sum <<SCRIPT
+#!/bin/sh
+sum=\$($base/real/sha256sum "\$@") || exit
+case \$1 in
+    /proc/*)
+        read -r look < $base/look
+        case \$look in
+            wait) echo placing > $base/placing; read -r go < $base/placed ;;
+            other) sum=0 ;;
+        esac ;;
+esac
+printf '%s\n' "\$sum"
+SCRIPT
+chmod 755 sha256sum
+echo wait > look
+chmod 644 look
+stage two 2
+crash "$old"
+[ "${up% *}" = two ]
+"$helper" rollback
+mount --bind sha256sum /usr/bin/sha256sum
+{ "$helper" abandon || { echo failed >&8; false; }; } 9>&- &
+looking=$!
+read -r word <&8
+[ "$word" = placing ]
+crash "$up"
+right_version
+echo go > look
+echo go >&9
+wait "$looking"
+is a "$old" active
+# A program that is neither version is no success, and is not ended.
+echo other > look
+refuse 'runs neither' "$helper" abandon
+is a "$old" active
+umount /usr/bin/sha256sum
+"$helper" abandon
+is a "$old" active
 exec 8>&- 9>&-
 
 # The switch ends while the old process works on. No roll until it has ended.
