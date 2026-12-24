@@ -221,6 +221,8 @@ struct OfflineFetch {
     fetched: std::sync::atomic::AtomicUsize,
     fetch: Fetch,
     asked: std::sync::Mutex<Vec<String>>,
+    /// The checkout and the unit's directory that the fetch and the preflight had.
+    places: std::sync::Mutex<Vec<(String, String)>>,
     /// The URL its checkout's `origin` answers, or `None` as a plain directory does.
     origin_url: Option<String>,
 }
@@ -242,6 +244,7 @@ impl OfflineFetch {
             fetched: Default::default(),
             fetch,
             asked: Default::default(),
+            places: Default::default(),
             origin_url: None,
         }
     }
@@ -298,12 +301,15 @@ impl Executor for OfflineFetch {
     }
     fn fetch_dependencies(
         &self,
-        _: &crate::exec::Workspace,
+        ws: &crate::exec::Workspace,
+        dir: &str,
         _: Option<&crate::exec::CargoPaths>,
         sources: &[crate::recipe::Source],
         _: &Path,
         _: &crate::exec::Cancel,
     ) -> Result<Vec<(String, String)>, String> {
+        let place = (ws.src.clone(), dir.to_owned());
+        self.places.lock().unwrap().push(place);
         self.fetched
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.asked
@@ -333,10 +339,13 @@ impl Executor for OfflineFetch {
     }
     fn gate_preflight(
         &self,
-        _: &crate::exec::Workspace,
+        ws: &crate::exec::Workspace,
+        dir: &str,
         _: &Path,
         _: &crate::exec::Cancel,
     ) -> Option<String> {
+        let place = (ws.src.clone(), dir.to_owned());
+        self.places.lock().unwrap().push(place);
         matches!(self.fetch, Fetch::CacheMiss).then(|| crate::store::CARGO_CACHE_MISS.into())
     }
     fn prepare_step_dirs(
@@ -450,7 +459,7 @@ fn a_failed_dependency_fetch_is_not_run_not_fail() {
 
 /// hgl-ai#1073 (r16 on #1118): a full gate build chooses no step by path, and still runs
 /// the gate preflight. A builder cache the steps would miss offline is not run, never a
-/// failure, and no step runs.
+/// failure, and no step runs. Both see the whole checkout of the unit (hgl-ai#4609).
 #[test]
 fn a_full_gate_build_runs_the_gate_preflight() {
     use crate::build::BuildStatus;
@@ -470,7 +479,7 @@ fn a_full_gate_build_runs_the_gate_preflight() {
         slot: false,
     };
     let recipe = crate::Recipe::parse(
-        "repo = \"demo\"\n[[step]]\nname = \"it\"\nrun = 'cargo test --locked'\npaths = [\"other/**\"]\nmemcap_gb = 1\n",
+        "repo = \"demo\"\nunit = \"demo\"\n[[step]]\nname = \"it\"\nrun = 'cargo test --locked'\npaths = [\"other/**\"]\nmemcap_gb = 1\n",
     )
     .unwrap();
     let meta = Meta {
@@ -498,6 +507,8 @@ fn a_full_gate_build_runs_the_gate_preflight() {
         Some(crate::store::CARGO_CACHE_MISS)
     );
     assert!(d.summary.steps.is_empty());
+    let place = (ws.src.clone(), "units/demo".to_owned());
+    assert_eq!(*ex.places.lock().unwrap(), [place.clone(), place]);
 }
 
 /// hgl-ai#887: a local run selects a recipe by repository, but its checkout is the
@@ -521,6 +532,7 @@ fn a_recipe_is_not_run_in_another_repositorys_checkout() {
         // If the diagnosis is missing, the fetch passes and the step runs (and fails).
         fetch: Fetch::NoSources,
         asked: Default::default(),
+        places: Default::default(),
         origin_url: Some("https://forge.example.test/owner/hgl_core.git".into()),
     };
     let ws = Workspace {
@@ -1123,6 +1135,7 @@ fn a_step_reads_the_sources_it_needs_from_the_fetch() {
             fetched: Default::default(),
             fetch,
             asked: Default::default(),
+            places: Default::default(),
             origin_url: None,
         };
         let ws = Workspace {
