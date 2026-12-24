@@ -1419,7 +1419,10 @@ impl Lander {
             .as_ref()
             .map(Journal::gates)
             .unwrap_or_default();
-        let over = |base: &&String| !gates.iter().any(|row| row.main == **base);
+        let over = |base: &&String| {
+            let mut staged = gates.iter().filter(|row| row.is_staged());
+            !staged.any(|row| row.main == **base)
+        };
         let over: Vec<_> = kept.iter().filter(over).cloned().collect();
         let mut failed = false;
         for base in &over {
