@@ -1,5 +1,5 @@
-//! A head that cannot be read, or that names a page that cannot, is made anew from the
-//! pages and EVT (hgl-ai#4478). A place that neither shows is missing: nothing is taken for
+//! A head that cannot be read, or that rests on a page or a part of the index that cannot,
+//! is made anew from the pages and EVT (hgl-ai#4478). A place that neither shows is missing: nothing is taken for
 //! read that cannot be shown.
 use super::*;
 use crate::unread;
@@ -11,6 +11,8 @@ const PAGE_BYTES: usize = 128 << 10;
 /// The most ranges that the new head names. Past that some are made one, and the facts
 /// between those are given up ([fewer]).
 pub(super) const RANGES: usize = 4096;
+/// The most pages that one document of [LEFT] names.
+const NAMED: usize = 4096;
 /// After [ENDED]: the pages that a rebuilt copy does not rest on.
 const LEFT: &str = "pages-";
 
@@ -32,6 +34,8 @@ struct Page {
     facts: Vec<Message>,
     /// Each of its rows is among `facts`.
     whole: bool,
+    /// It says itself that it is of the EVT that the hub has now.
+    of_now: bool,
 }
 
 /// EVT as the hub has it now.
@@ -88,6 +92,9 @@ async fn earlier(hub: &Arc<dyn Hub>) -> Result<Earlier> {
             None => found.sure = false,
         }
         if value.get("root").is_none_or(Value::is_null) {
+            // Facts in an index without its root: nothing says which pages it named.
+            let indexed = value.get("indexed");
+            found.sure &= indexed.is_none_or(|n| n.as_u64() == Some(0));
             continue;
         }
         let Some(root) = part::<Ref>(&value, "root") else {
@@ -110,8 +117,9 @@ async fn earlier(hub: &Arc<dyn Hub>) -> Result<Earlier> {
     Ok(found)
 }
 
-/// Every page that no earlier copy names, with the rows that can be read.
-async fn pages(hub: &dyn Hub, not: &BTreeSet<String>) -> Result<Vec<Page>> {
+/// Every page that no earlier copy names, with the rows that can be read. One that says it
+/// is of another EVT than the one made at `now` is left out: a reader that lost wrote it.
+async fn pages(hub: &dyn Hub, not: &BTreeSet<String>, now: Time) -> Result<Vec<Page>> {
     let mut found = Vec::new();
     for name in hub.doc_keys(PAGES).await? {
         let id = &name[PAGES.len()..];
@@ -121,6 +129,10 @@ async fn pages(hub: &dyn Hub, not: &BTreeSet<String>) -> Result<Vec<Page>> {
         let Some(Doc { value, .. }) = hub.doc_get(&name).await? else {
             continue;
         };
+        let made = part::<Time>(&value, "made");
+        if made.is_some_and(|made| made != now) {
+            continue;
+        }
         let rows = value["facts"].as_array();
         let facts: Vec<_> = rows
             .into_iter()
@@ -131,6 +143,7 @@ async fn pages(hub: &dyn Hub, not: &BTreeSet<String>) -> Result<Vec<Page>> {
             id: id.into(),
             whole: rows.is_some_and(|rows| rows.len() == facts.len()),
             facts,
+            of_now: made.is_some(),
         });
     }
     Ok(found)
@@ -214,8 +227,13 @@ fn within(all: &[(u64, u64)], seq: u64) -> bool {
     all.get(next).is_some_and(|(a, _)| *a <= seq)
 }
 
-/// Write these facts into new pages. Returns their ids.
-async fn write_pages(hub: &dyn Hub, facts: Vec<&Message>) -> Result<Vec<String>> {
+/// Write these facts of the EVT made at `made` into new pages. Returns the id and the
+/// places of each.
+async fn write_pages(
+    hub: &dyn Hub,
+    made: Time,
+    facts: Vec<&Message>,
+) -> Result<Vec<(String, BTreeSet<u64>)>> {
     let mut parts: Vec<Vec<Value>> = Vec::new();
     let mut size = 0;
     for m in facts {
@@ -232,14 +250,14 @@ async fn write_pages(hub: &dyn Hub, facts: Vec<&Message>) -> Result<Vec<String>>
             }
         }
     }
-    let mut ids = Vec::new();
+    let mut written = Vec::new();
     for rows in parts {
         let id = hub::new_id();
         let name = format!("{PAGES}{id}");
-        hub.doc_create(&name, json!({"facts": rows})).await?;
-        ids.push(id);
+        hub.doc_create(&name, page_of(made, &rows)).await?;
+        written.push((id, rows.iter().map(place).collect::<Result<_>>()?));
     }
-    Ok(ids)
+    Ok(written)
 }
 
 /// Keep the names of pages that the new copy does not rest on, so that none of them
@@ -250,20 +268,57 @@ async fn leave(hub: &dyn Hub, pages: &[Page], ended: Option<Before>, now: Time) 
         return Ok(());
     }
     let ids: Vec<_> = pages.iter().map(|page| page.id.as_str()).collect();
-    let mut value = json!({"pages": ids});
-    if let Some(ended) = ended {
-        value["made"] = json!(ended.made);
-        value["through"] = json!(ended.through);
-    } else {
-        value["same"] = json!(now);
+    let mut parts: Vec<_> = ids.chunks(NAMED).collect();
+    if parts.is_empty() {
+        parts.push(&[]);
     }
-    let digest = format!("{:x}", Sha256::digest(value.to_string()));
-    let name = format!("{ENDED}{LEFT}{}", &digest[..16]);
-    match hub.doc_create(&name, value).await {
-        // Its name is of its content: an interrupted repair wrote it.
-        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
-        Err(e) => Err(e.into()),
+    for ids in parts {
+        // Each says it all: a repair can stop after any of them.
+        let mut value = json!({"pages": ids});
+        if let Some(ended) = ended {
+            value["made"] = json!(ended.made);
+            value["through"] = json!(ended.through);
+        } else {
+            value["same"] = json!(now);
+        }
+        let digest = format!("{:x}", Sha256::digest(value.to_string()));
+        let name = format!("{ENDED}{LEFT}{}", &digest[..16]);
+        match hub.doc_create(&name, value).await {
+            // Its name is of its content: an interrupted repair wrote it.
+            Ok(_) | Err(HubError::Conflict { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
     }
+    Ok(())
+}
+
+/// Name these pages, each with the places that count in it, in the head: the last [LISTED]
+/// by itself and all earlier ones in a new index. So it stays small with any number.
+async fn name_pages(
+    hub: &Arc<dyn Hub>,
+    head: &mut Head,
+    pages: &[(String, BTreeSet<u64>)],
+    found: &BTreeMap<u64, Message>,
+) -> Result<()> {
+    let (away, listed) = pages.split_at(pages.len().saturating_sub(LISTED));
+    // A place in two pages counts once, in the later one, as in [History::load].
+    let mut of = BTreeMap::new();
+    for (id, places) in away {
+        of.extend(places.iter().map(|seq| (*seq, id.as_str())));
+    }
+    for seq in listed.iter().flat_map(|(_, places)| places) {
+        of.remove(seq);
+    }
+    let facts: Vec<_> = of.iter().map(|(seq, id)| (*id, &found[seq])).collect();
+    let mut changes = fact_rows(facts.iter().copied());
+    for (name, pull) in pulls(facts.iter().map(|(_, m)| *m)) {
+        pull_rows(&mut changes, &name, &pull);
+    }
+    let (root, _) = Index::new(hub.clone(), WIDE).update(None, changes).await?;
+    head.root = root;
+    head.indexed = of.len() as u64;
+    head.pages = listed.iter().map(|(id, _)| id.clone()).collect();
+    Ok(())
 }
 
 /// Write a new head for the one that [History::load] refused for this reason. Returns
@@ -292,13 +347,14 @@ pub(super) async fn mend(hub: &Arc<dyn Hub>, why: &anyhow::Error, most: usize) -
     let own = part::<Before>(&raw, "before");
     let before = own.or(ended);
 
-    let mut pages = pages(hub.as_ref(), &named).await?;
+    let mut pages = pages(hub.as_ref(), &named, now).await?;
     if before.is_some() {
-        // No head names the page of a reader that lost, so it can be of an EVT that is
-        // gone. Envelopes carry whole seconds.
-        for page in &mut pages {
+        // No head names the page of a reader that lost, so one that does not say its EVT
+        // can be of one that is gone. Envelopes carry whole seconds, so a fact of the
+        // second in which EVT was made again shows nothing.
+        for page in pages.iter_mut().filter(|page| !page.of_now) {
             let all = page.facts.len();
-            let of_now = |m: &Message| m.env.time.timestamp() >= now.timestamp();
+            let of_now = |m: &Message| m.env.time.timestamp() > now.timestamp();
             page.facts.retain(of_now);
             page.whole &= page.facts.len() == all;
         }
@@ -388,14 +444,16 @@ pub(super) async fn mend(hub: &Arc<dyn Hub>, why: &anyhow::Error, most: usize) -
         })
         .collect();
     whole.sort_unstable();
+    let mut all = Vec::new();
     for (_, id, places) in whole {
-        head.pages.push(id.clone());
-        covered.extend(places);
+        covered.extend(places.iter().copied());
+        all.push((id.clone(), places));
     }
-    let named = head.pages.len();
+    let named = all.len();
     let rest = found.iter().filter(|(seq, _)| !covered.contains(seq));
     let rest = rest.map(|(_, m)| m).collect();
-    head.pages.extend(write_pages(hub.as_ref(), rest).await?);
+    all.extend(write_pages(hub.as_ref(), now, rest).await?);
+    name_pages(hub, &mut head, &all, &found).await?;
 
     let revision = saved.map(|doc| doc.revision);
     write(hub.as_ref(), HEAD, json!(head), revision).await?;
@@ -411,6 +469,33 @@ pub(super) async fn mend(hub: &Arc<dyn Hub>, why: &anyhow::Error, most: usize) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hgl_ai_kit::hub::memory::MemoryHub;
+
+    /// hgl-ai#4713.
+    #[tokio::test]
+    async fn any_number_of_left_pages_is_named_in_documents_of_a_bounded_size() {
+        let (hub, _) = MemoryHub::scripted();
+        let own: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+        let pages = (0..=2 * NAMED).map(|_| Page {
+            id: hub::new_id(),
+            facts: Vec::new(),
+            whole: true,
+            of_now: false,
+        });
+        let pages: Vec<_> = pages.collect();
+        let now = evt_made(own.as_ref()).await.unwrap();
+        leave(own.as_ref(), &pages, None, now).await.unwrap();
+        let writes = hub.writes();
+        assert_eq!(writes.len(), 3);
+        for w in writes {
+            assert!(w.value["pages"].as_array().unwrap().len() <= NAMED);
+        }
+        let found = earlier(&own).await.unwrap();
+        assert!(found.sure && found.before.is_none());
+        assert_eq!(found.same, [now; 3]);
+        let ids: BTreeSet<_> = pages.into_iter().map(|page| page.id).collect();
+        assert_eq!(found.named, ids);
+    }
 
     #[test]
     fn ranges_are_joined_and_past_the_limit_the_oldest_after_a_place_are_made_one() {

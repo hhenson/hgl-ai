@@ -219,6 +219,18 @@ impl Index {
         }
     }
 
+    /// Read each document under this root: an error if one is lost or changed.
+    pub async fn check(&mut self, root: Option<&Ref>) -> Result<()> {
+        let mut open: Vec<Ref> = root.cloned().into_iter().collect();
+        while let Some(at) = open.pop() {
+            let (node, _) = self.node(&at).await?;
+            if let Node::Parts(parts) = &*node {
+                open.extend(parts.iter().cloned());
+            }
+        }
+        Ok(())
+    }
+
     /// Every row whose key begins so, in order.
     pub async fn under(&mut self, root: Option<&Ref>, start: &str) -> Result<Vec<(String, Value)>> {
         let mut found = Vec::new();
@@ -339,6 +351,8 @@ mod tests {
             }
             let mut index = Index::new(own, 4);
             let e = index.under(root.as_ref(), "").await.unwrap_err();
+            assert!(e.to_string().starts_with("lost evidence"), "{e}");
+            let e = index.check(root.as_ref()).await.unwrap_err();
             assert!(e.to_string().starts_with("lost evidence"), "{e}");
         }
         Ok(())
