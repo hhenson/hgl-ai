@@ -27,6 +27,10 @@ pub(super) struct Handler {
     pub turn: String,
     /// The command's turn, which its warnings name.
     pub job: String,
+    /// The command was told that its preparation is accepted, or is about to
+    /// be. One that is only saved is evidence for the recovery, and lets the
+    /// command do nothing. It is not kept: the command ends with this bridge.
+    pub confirmed: AtomicBool,
     /// What the answer is about, where the turn was given a contract read.
     pub read: Option<kit::About>,
     /// Its answer went out, or may have.
@@ -190,6 +194,7 @@ impl Handler {
             doc,
             turn,
             job,
+            confirmed: Default::default(),
             read: None,
             answered: AtomicBool::new(false),
             warning,
@@ -202,9 +207,9 @@ impl Handler {
     }
 
     /// Nothing goes out for a turn that the document no longer shows, as
-    /// after a bind wrote it over, nor for one that has not prepared. A
-    /// control seat's lease is fenced by the revision of each of its own
-    /// writes.
+    /// after a bind wrote it over, nor for one whose preparation is not saved
+    /// and confirmed. A control seat's lease is fenced by the revision of each
+    /// of its own writes.
     async fn current(&self) -> Result<()> {
         if !seat::is_bound(&self.cfg.name) {
             return Ok(());
@@ -216,6 +221,10 @@ impl Handler {
     fn may_send(&self, turn: &Value) -> Result<()> {
         ensure!(turn["id"] == self.turn, "turn ended");
         ensure!(self.prepared_turn(turn), "the turn has not prepared");
+        ensure!(
+            self.confirmed.load(Ordering::Acquire),
+            "the turn's preparation is not confirmed"
+        );
         Ok(())
     }
 
@@ -1070,7 +1079,7 @@ mod relay_tests {
         (p, handler)
     }
 
-    /// Save the preparation of [`bound_relay`]'s turn.
+    /// Save the preparation of [`bound_relay`]'s turn, and confirm it.
     async fn prepare(handler: &Handler) {
         let key = seat::document("worker.debug.demo.12");
         let hub = &handler.bus.hub;
@@ -1078,6 +1087,7 @@ mod relay_tests {
         let mut next = live.value;
         next["turn"]["prepared"] = json!({});
         hub.doc_update(&key, next, live.revision).await.unwrap();
+        handler.confirmed.store(true, Ordering::Release);
     }
 
     /// The contract's new issue, in the repository of [`bound_relay`]'s task.
@@ -1310,6 +1320,7 @@ mod relay_tests {
         next["turn"]["id"] = json!(turn);
         next["turn"]["binding"] = json!(1);
         next["turn"]["prepared"] = json!({});
+        handler.confirmed.store(true, Ordering::Release);
         let hub = &handler.bus.hub;
         hub.doc_update(&key, next, live.revision).await.unwrap();
         let builder = p.connect(&p.identity("builder"));
@@ -1377,6 +1388,7 @@ mod relay_tests {
         let key = seat::document(name);
         handler.cfg.name = name.into();
         handler.cfg.role = "designer".into();
+        handler.confirmed.store(true, Ordering::Release);
         let turn = "20261219T120000Z-one-desk-demo-12-1";
         (handler.turn, handler.job) = (turn.into(), turn.into());
         let host = kit::testing::player::PLAYED_HOST;
@@ -1483,6 +1495,7 @@ mod relay_tests {
         let (mut p, mut handler) = bound_relay().await;
         handler.cfg.name = "topic.architect.demo.12".into();
         handler.cfg.role = "architect".into();
+        handler.confirmed.store(true, Ordering::Release);
         // The turn's own login, which the seat's row may have left since.
         handler.cfg.binding["account"] = json!("login-a");
         let key = seat::document(&handler.cfg.name);
@@ -1543,6 +1556,7 @@ mod relay_tests {
         handler.cfg.name = READ_TOPIC.into();
         handler.cfg.role = "designer".into();
         handler.read = Some(serde_json::from_value(about.clone()).unwrap());
+        handler.confirmed.store(true, Ordering::Release);
         let key = seat::document(READ_TOPIC);
         let value = json!({"seat":handler.cfg.seat(),"repo":"demo","issue":12,
             "bindings":[{"number":1,"host":kit::testing::player::PLAYED_HOST}],

@@ -118,6 +118,12 @@ if [ "$says" != none ]; then
     '{"accepted":'*"\"turn_id\":\"$turn\""*)
       if [[ $says == *'"writes":true'* ]]; then echo "$turn" > "HEAD.last"; fi ;;
     *)
+      # A close says that it left the place (roles, close).
+      case "$request" in
+        *'"kind":"note.landed"'* | *'"kind":"note.closed"'*)
+          echo '{"outcome":"prep-failed","why":"not prepared","place_removed":false,"messages":[]}'
+          exit 0 ;;
+      esac
       echo "{\"outcome\":\"failed\",\"messages\":[],\"failure\":{\"turn_id\":\"$turn\",\"why\":\"not prepared\",\"ending\":{\"kind\":\"start-failed\",\"why\":\"not prepared\"}}}"
       exit 0 ;;
   esac
