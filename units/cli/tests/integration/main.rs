@@ -5,9 +5,9 @@ mod non_utf8_args;
 #[path = "../support/mod.rs"]
 mod support;
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -34,9 +34,26 @@ fn cli(root: &Path) -> Command {
     command
 }
 
+/// Makes the program at `path` with the shell command `make`, given `from` as `$1` and
+/// `path` as `$2`. A child writes it: a fork by another test can inherit a writable
+/// descriptor of this process, and Linux refuses to run a file held so (ETXTBSY).
+fn program(path: &Path, make: &str, from: impl AsRef<OsStr>) {
+    let made = Command::new("/bin/sh")
+        .args(["-c", &format!(r#"{make} && chmod 755 "$2""#), "sh"])
+        .arg(from)
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+}
+
 fn script(path: &Path, body: &str) {
-    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    let text = format!("#!/bin/sh\n{body}\n");
+    program(path, r#"printf %s "$1" >"$2""#, text);
+}
+
+fn copy(from: &Path, path: &Path) {
+    program(path, r#"cp "$1" "$2""#, from);
 }
 
 #[test]
@@ -47,7 +64,7 @@ fn installed_programs_answer_from_the_examples() {
     let player = |unit, group| {
         let path = install(root, unit, &[group]);
         let player = CommandPlayer::new(&roots, RUN, path.parent().unwrap()).unwrap();
-        fs::copy(player.program(), path).unwrap();
+        copy(player.program(), &path);
         player
     };
     let owner = player("owner", "thread");
@@ -87,7 +104,7 @@ fn the_binary_discovers_a_new_unit_beside_its_bin_directory() {
     let root = dir.path();
     fs::create_dir(root.join("bin")).unwrap();
     let path = root.join("bin/hgl-ai");
-    fs::copy(binary(), &path).unwrap();
+    copy(&binary(), &path);
     let help = || {
         let output = Command::new(&path)
             .env_remove("HGL_AI_ROOT")
