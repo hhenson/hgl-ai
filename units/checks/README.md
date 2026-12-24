@@ -22,6 +22,10 @@ list is a string with a `pattern` whose `description` holds ``Open list: `a`, `b
 takes any other as "other".`` `open-list` refuses one that is not written so, or that has no
 `ok` example with an unknown value (hgl-ai#4095; `contracts/README.md`, "Lists of values").
 
+`recipe` also refuses the recipe of a unit with the feature `integration` where no step of a
+pull request runs `cargo clippy --all-targets --all-features --locked -- -D warnings`: a lint
+error in the integration tests would land (hgl-ai#4320).
+
 `literals` takes the names of repositories in `units/release/release.toml`, the release list,
 and in no other file (hgl-ai#4348). Every other literal there is a finding.
 
