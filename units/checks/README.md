@@ -22,6 +22,12 @@ list is a string with a `pattern` whose `description` holds ``Open list: `a`, `b
 takes any other as "other".`` `open-list` refuses one that is not written so, or that has no
 `ok` example with an unknown value (hgl-ai#4095; `contracts/README.md`, "Lists of values").
 
+Such a branch must ask for a property that is new. In a schema that others refer to, one is
+new where the schema did not name it before the change, and no caller names it before or
+after: beside the reference, or in a choice or reference around it (`src/callers.rs`,
+hgl-ai#3095). A caller that has `additionalProperties` there, or that cannot be read, names
+every property.
+
 `recipe` also refuses the recipe of a unit with the feature `integration` where no step of a
 pull request runs `cargo clippy --all-targets --all-features --locked -- -D warnings`: a lint
 error in the integration tests would land (hgl-ai#4320).
@@ -32,10 +38,12 @@ and in no other file (hgl-ai#4348). Every other literal there is a finding.
 `one-area.tsv` lists paths that may change together across areas. A change under
 `recipes/` may include its pin tests and builder recipe examples. The `contracts`
 command still checks example compatibility. A change to `kit/Cargo.toml` or
-`kit/Cargo.lock` may refresh unit locks: each file is there before and after, and nothing
-else changes. No other change crosses areas, also not one that adds this unit's manifest.
+`kit/Cargo.lock` may refresh unit locks: each is a regular file before and after, and
+nothing else changes. No other change crosses areas, also not one that adds this unit's
+manifest.
 `unit-name` refuses the directories `units/kit`, `units/contracts` and
-`units/repository`: those names are targets that are no unit.
+`units/repository`: those names are targets that are no unit. A change may remove a
+directory with a refused name whole.
 
 ## Waits in tests
 
@@ -53,8 +61,8 @@ review.
 ## The native selection
 
 The builder and the lander take what to run from `checks change --json --base REV`: the
-exit and `result.areas` together (hgl-ai#2656). `areas` holds every area of the diff, a
-rename by both its paths and a deletion by its old one.
+exit and `areas`, a top-level field of the printed JSON, together (hgl-ai#2656). `areas`
+holds every area of the diff, a rename by both its paths and a deletion by its old one.
 
 | Exit | `areas` | Run |
 | --- | --- | --- |
@@ -76,16 +84,17 @@ rename by both its paths and a deletion by its old one.
 ## Batches
 
 A batch may cross areas where each member alone keeps `one-area` (`src/batch.rs`), and
-each member must keep it even where their sum does. Its commits prove it: from the tip to
-the base each one is a merge whose subject is `Batch: merge #PR at HEAD` or `Batch ID:
-merge #PR`, and holds what git's own merge of its parents holds. A member that git does
-not merge cleanly is refused and must be rebased: no batch lands with a resolved conflict.
-A change with one such merge that is not proved is refused, whatever it touches. A member
-is judged by its pull request's own diff and by what it changes once merged onto the base.
-What the base holds already is not the member's, also where its branch has several merge
-bases, as one stacked on a pull request that has landed since.
-An earlier member is its base only where its head holds that member's. The check does not
-ask the forge whether a merged head is that pull request's: the batch review does.
+each member must keep it and `unit-name` even where their sum does. Its commits prove
+it: from the tip to the base each one is a merge whose subject is `Batch: merge #PR at
+HEAD` or `Batch ID: merge #PR`, and holds what git's own merge of its parents holds. A
+member that git does not merge cleanly is refused and must be rebased: no batch lands
+with a resolved conflict. A change with one such merge that is not proved is refused,
+whatever it touches. A member is judged by its pull request's own diff and by what it
+changes once merged onto the base. What the base holds already is not the member's, also
+where its branch has several merge bases, as one stacked on a pull request that has
+landed since. An earlier member is its base only where its head holds that member's. The
+check does not ask the forge whether a merged head is that pull request's: the batch
+review does.
 
 Each rule has an `ok` example in its contract that it passes or refuses, as a whole
 fixture. `ci/v3-gate.sh` runs the four commands, and `tests/gate.rs` proves from the

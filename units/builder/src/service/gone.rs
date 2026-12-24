@@ -50,7 +50,7 @@ impl Worker {
         ensure!(
             self.is_gone(h, &host).await?,
             "the builder of {host} has this build: ask there, or, if it will not come back, \
-             run `hgl-ai builder retire --host {host}` first"
+             run `hgl-ai build override retire {host} --reason TEXT` first"
         );
         while pending(&d.value) {
             let r = &mut d.value;

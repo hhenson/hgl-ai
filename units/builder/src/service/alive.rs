@@ -168,8 +168,8 @@ impl Worker {
         let seen = seen(h, &host, hub_now(h, &self.lane.cfg.host).await?).await?;
         Ok((!seen.answers).then(|| {
             format!(
-                "{}; restart it, or, if it will not come back, `hgl-ai builder retire --host \
-                 {host}` on another builder's host",
+                "{}; restart it, or, if it will not come back, `hgl-ai build override retire \
+                 {host} --reason TEXT`",
                 seen.reason(&host)
             )
         }))

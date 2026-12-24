@@ -48,7 +48,6 @@ pub mod nofile;
 pub mod procs;
 pub mod sandbox;
 pub mod seatbelt;
-#[cfg(any(target_os = "macos", test))]
 mod settings;
 
 use std::collections::{HashMap, HashSet};
@@ -2335,6 +2334,10 @@ fn run_prepared(
     let interrupted = outcome.forwarded || RECEIVED.load(Ordering::SeqCst) != 0;
     drop(forwarding);
     #[cfg(target_os = "linux")]
+    let refused = refusal.as_ref().and_then(sandbox::Refusal::calls);
+    #[cfg(not(target_os = "linux"))]
+    let refused = None;
+    #[cfg(target_os = "linux")]
     if let Some((status, message)) = refusal.and_then(sandbox::Refusal::read) {
         eprintln!("{PREFIX}: {message}");
         return Ok(status);
@@ -2349,7 +2352,7 @@ fn run_prepared(
     {
         return run_prepared(spec, Method::Rlimit, base, soft, sandbox, share, subreaper);
     }
-    eprintln!("{}", outcome.result_line(spec));
+    eprintln!("{}", outcome.result_line(spec, refused));
     Ok(outcome.status)
 }
 

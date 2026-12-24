@@ -1,6 +1,8 @@
 //! The service: each release, and each event that a row of the rules makes urgent, becomes one
 //! `doc.notifier.item.<id>`, written before the event is acknowledged, which the
-//! [`Sender`] delivers. The [`Waker`] then counts it where a row of `wakes` names it.
+//! [`Sender`] delivers. The [`Waker`] then counts it where a row of `wakes` names it. One
+//! that waits for the deputy is counted first, and its item has the end of the wait as the
+//! time of its first attempt: that it goes out rests on nothing that comes later.
 
 use std::sync::Arc;
 
@@ -14,11 +16,11 @@ use hgl_ai_kit::{
 use serde_json::{Value, json, to_value};
 
 use crate::{
-    item::{Asked, Item, ItemState, PREFIX, QUESTION, Row, Source, rows},
+    item::{Asked, Item, ItemState, PREFIX, QUESTION, Row, Said, Source, rows},
     release, schema,
     sender::{Channels, Queue, Sender},
     settings::{Live, Tuning},
-    wake::Waker,
+    wake::{self, Hold, Waker},
 };
 
 const DECISION: &str = "evt.coordinator.decision";
@@ -121,6 +123,7 @@ async fn begun(hub: &dyn Hub, tuning: &Tuning) -> hub::Result<Time> {
 async fn restore(hub: &dyn Hub, queue: &Queue, tuning: &Tuning) -> hub::Result<()> {
     let now = hub.clock().now();
     let old = now - Duration::days(tuning.keep_days.into());
+    let holds = wake::holds(hub).await?;
     for name in hub.doc_keys(PREFIX).await? {
         let Some(doc) = hub.doc_get(&name).await? else {
             continue;
@@ -133,7 +136,7 @@ async fn restore(hub: &dyn Hub, queue: &Queue, tuning: &Tuning) -> hub::Result<(
             }
         };
         match item.state {
-            ItemState::Unsent => queue.add(&item, now),
+            ItemState::Unsent => queue.add(&item, now, holds.get(&item.id)),
             ItemState::Sent | ItemState::Dropped if item.created_at.is_some_and(|t| t < old) => {
                 match hub.doc_delete(&name, doc.revision).await {
                     Ok(()) | Err(HubError::Conflict { .. }) => {}
@@ -169,10 +172,14 @@ async fn asked_at(hub: &dyn Hub, source: &Source) -> hub::Result<Option<Asked>> 
 
 impl Notify {
     /// Record the item and hand it to the sender. An event that comes again finds its
-    /// item, and one that is not delivered is still tried.
-    async fn tell(&self, hub: &dyn Hub, msg: &Message) -> hub::Result<()> {
+    /// item, and one that is not delivered is still tried. With `hold` the first attempt is
+    /// at its end, unless the deputy answers before.
+    async fn tell(&self, hub: &dyn Hub, msg: &Message, hold: Option<Hold>) -> hub::Result<()> {
         let now = hub.clock().now();
-        let item = Item::new(msg, &self.live.refresh(), now);
+        let mut item = Item::new(msg, &self.live.refresh(), now);
+        if let Some(hold) = hold.as_ref().filter(|h| h.until > now) {
+            item.next_at = Some(hold.until);
+        }
         let name = item.name();
         let value = to_value(&item).expect("an item is JSON");
         let item = match hub.doc_create(&name, value).await {
@@ -184,7 +191,53 @@ impl Notify {
             Err(e) => return Err(e),
         };
         if let Some(item) = item.filter(|i| i.state == ItemState::Unsent) {
-            self.queue.add(&item, now);
+            self.queue.add(&item, now, hold.as_ref());
+        }
+        Ok(())
+    }
+
+    /// Send what waits for the deputy's answer, where `msg` is one: with its text above the
+    /// event's own title and link. Any other message changes nothing, and what is not sent
+    /// here goes at its time.
+    async fn answered(&self, hub: &dyn Hub, rules: &Value, msg: &Message) -> hub::Result<()> {
+        let Some((note, text)) = wake::answer(rules, msg) else {
+            return Ok(());
+        };
+        for name in self.queue.held(note, hub.clock().now()) {
+            loop {
+                // Looked up again: its time can have come meanwhile.
+                let now = hub.clock().now();
+                if !self.queue.held(note, now).contains(&name) {
+                    break;
+                }
+                let Some(doc) = hub.doc_get(&name).await? else {
+                    break;
+                };
+                let Ok(mut item) = serde_json::from_value::<Item>(doc.value) else {
+                    break;
+                };
+                if item.state != ItemState::Unsent {
+                    break;
+                }
+                let Some(text) = item.above(text) else {
+                    break;
+                };
+                item.said = Some(Said {
+                    id: msg.env.id.clone(),
+                    text,
+                });
+                item.wake = Some(note.to_owned());
+                item.next_at = Some(now);
+                let value = to_value(&item).expect("an item is JSON");
+                match hub.doc_update(&name, value, doc.revision).await {
+                    Ok(_) => {
+                        self.queue.release(&name, now);
+                        break;
+                    }
+                    Err(HubError::Conflict { .. }) => {}
+                    Err(e) => return Err(e),
+                }
+            }
         }
         Ok(())
     }
@@ -239,7 +292,8 @@ impl Unit for Notify {
                 let (read, not): (Vec<_>, Vec<_>) =
                     rows.into_iter().map(|r| r.event).partition(|k| reads(k));
                 let mut detail = format!(
-                    "sent at once: each release, and by the rules: {}",
+                    "sent at once, unless a row of wakes lets it wait: each release, and by \
+                     the rules: {}",
                     list(read)
                 );
                 if !not.is_empty() {
@@ -248,7 +302,7 @@ impl Unit for Notify {
                 Check::ok("urgent", detail)
             }
         });
-        checks.push(self.queue.check());
+        checks.push(self.queue.check(ctx.hub.clock().now()));
         checks.push(self.waker.check(reads).await);
         checks
     }
@@ -272,28 +326,55 @@ impl Unit for Notify {
         if msg.accepted_at().is_some_and(|at| at < self.from) {
             return Handled::Done;
         }
-        // The owner first: what wakes the deputy holds nothing back. The owner is told of
-        // every release (hgl-ai#4341), whatever the rows are.
+        // The owner is told of every release (hgl-ai#4341), whatever the rows are.
         let release = kind == RELEASE;
-        if release && let Err(e) = self.tell(hub, msg).await {
-            return Handled::Stuck(e.to_string());
-        }
         let (rules, rows) = match urgent_rows(hub).await {
             Ok(read) => read,
-            // Told already. Only whether it wakes the deputy is not known.
+            // Only whether it wakes the deputy is not known.
             Err(why) if release => {
                 tracing::warn!("a release is not counted as a wake: {why}");
-                return Handled::Done;
+                return match self.tell(hub, msg, None).await {
+                    Ok(()) => Handled::Done,
+                    Err(e) => Handled::Stuck(e.to_string()),
+                };
             }
             // Not known to be urgent or not, so it waits for the rules.
             Err(why) => return Handled::Stuck(why),
         };
-        let urgent = !release && rows.iter().any(|r| r.matches(kind, &msg.body));
-        if urgent && let Err(e) = self.tell(hub, msg).await {
+        if let Err(e) = self.answered(hub, &rules, msg).await {
             return Handled::Stuck(e.to_string());
         }
-        match self.waker.take(&rules, msg, release || urgent).await {
-            Ok(()) => Handled::Done,
+        let urgent = rows.iter().any(|r| r.matches(kind, &msg.body));
+        let item = release || (urgent && !wake::is_for_thread(msg));
+        let waits = item && wake::may_wait(&rules, msg);
+        // The owner first: a wake holds nothing back, unless a row at `instead` says so.
+        if item
+            && !waits
+            && let Err(e) = self.tell(hub, msg, None).await
+        {
+            return Handled::Stuck(e.to_string());
+        }
+        // An event that comes again can have its item, which may be out: it is not held anew.
+        let held = match waits {
+            true => hub.doc_get(&format!("{PREFIX}{}", msg.env.id)).await,
+            false => Ok(None),
+        };
+        let fresh = match held {
+            Ok(item) => waits && item.is_none(),
+            Err(e) => return Handled::Stuck(e.to_string()),
+        };
+        let taken = self.waker.take(&rules, msg, item, fresh).await;
+        if waits {
+            // Where the wait could not be recorded, it goes at once.
+            let hold = taken.as_ref().ok().cloned().flatten();
+            if let Err(e) = self.tell(hub, msg, hold).await {
+                return Handled::Stuck(e.to_string());
+            }
+            // Its note can be out already, and only now is there an item to name it.
+            self.waker.stir.notify_one();
+        }
+        match taken {
+            Ok(_) => Handled::Done,
             Err(e) => Handled::Stuck(e.to_string()),
         }
     }

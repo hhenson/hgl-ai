@@ -17,6 +17,8 @@ fn step(name: &str) -> String {
 
 pub(super) struct Home {
     _place: tempfile::TempDir,
+    pub(super) memory: MemoryHub,
+    pub(super) clock: ScriptedClock,
     pub(super) site: Site,
     pub(super) origin: std::path::PathBuf,
 }
@@ -24,7 +26,7 @@ pub(super) struct Home {
 impl Home {
     pub(super) async fn new() -> Self {
         let place = tempfile::tempdir().unwrap();
-        let (memory, _) = fleet();
+        let (memory, clock) = fleet();
         let mut site = Site::new(&memory, LINUX).await;
         let root = site.root.path().canonicalize().unwrap();
         // A test can leave the answer of a link's program beside it.
@@ -73,6 +75,8 @@ impl Home {
         commit(&origin, "first");
         Self {
             _place: place,
+            memory,
+            clock,
             site,
             origin,
         }
@@ -421,6 +425,18 @@ async fn the_kit_and_the_contracts_have_the_plan_of_the_pinned_main() {
         why,
         "step suite names gate.sh, which is not in its reviewed plan"
     );
+    // Nor is a pin the candidate's (hgl-ai#4140).
+    let pinned = |rev: char| {
+        let rev = rev.to_string().repeat(40);
+        let pin = format!("[[git]]\nname='compiler'\nrepo='hgl-compiler'\nrev='{rev}'\n");
+        recipe("kit", &(pin + &step("suite")))
+    };
+    home.land(&[(&format!("{PLANS}/kit/recipe.toml"), &pinned('a'))]);
+    let head = home.change(&[("kit/recipe.toml", Some(&pinned('b')))]);
+    for purpose in ["ready", "gate"] {
+        let job = home.prepare(purpose, "kit", &head).unwrap();
+        assert_eq!(job.recipe.git_dependencies[0].rev, "a".repeat(40));
+    }
 }
 
 /// A Ready branch from before the plan changed is built by the new plan. The work of a

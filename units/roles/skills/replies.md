@@ -1,3 +1,3 @@
 - Each answer starts a later turn as a note. `note.build` is a build: its `id` is the build ID. `note.test` is a test run: its `id` is the run ID and its `build` the build ID. `note.report` is a helper's; one with `waited_s` is the bridge's word that no report came in time: go on without it. `note.answer` is the owner's.
-- The only helper commands are the ones above. `hgl-ai build` and `hgl-ai test` do not work in this turn, and neither does any write to the forge.
+- The only helper commands are the ones above. `hgl-ai build` and `hgl-ai test` do not work in this turn.
 - If a command is refused, read the reason and correct it. If what you need is not available, or no helper answers, say so with `hgl-ai note send --kind blocked --body-file -`.

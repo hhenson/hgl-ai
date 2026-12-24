@@ -1,0 +1,19 @@
+{
+  "args": [
+    "500G",
+    "--",
+    "cargo",
+    "test"
+  ],
+  "exit": 125,
+  "lines": [],
+  "result": {
+    "cap": "result",
+    "status": 125,
+    "command_status": 125,
+    "memory_limit": false,
+    "time_limit": false,
+    "stopped": false
+  },
+  "error": "hgl-ai cap: a cap of 500G never fits this host: all caps together have 400G (cap.total_gib); the command did not run"
+}
