@@ -195,6 +195,46 @@ fn explicit_pch_requests_are_distinct_from_other_flag_bypasses() {
     }
 }
 
+/// hgl-ai#4609: a step finds the real compiler first. It is the one that the step hashed.
+#[test]
+fn the_hashed_clang_of_apple_is_cached_by_its_own_path_and_no_other_is() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let launcher = publish(&root).unwrap();
+    for dir in ["apple", "other"] {
+        let clang = root.join(dir).join("clang++");
+        fs::create_dir(root.join(dir)).unwrap();
+        fs::write(&clang, "#!/bin/sh\necho compiled\n").unwrap();
+        fs::set_permissions(&clang, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for (dir, apple, cached) in [
+        ("apple", Some("apple"), true),
+        ("other", Some("apple"), false),
+        ("apple", None, false),
+    ] {
+        let mut run = Command::new("/bin/bash");
+        run.arg(&launcher)
+            .env_clear()
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", root.join(dir).display()),
+            )
+            .env("HGL_AI_CXX_HOST", "macos")
+            .env("HGL_AI_CCACHE", "/bin/echo")
+            .envs(apple.map(|a| ("HGL_AI_CXX_APPLE", root.join(a))))
+            .args(["clang++", "-c", "unit.cpp", "-o", "unit.o"]);
+        let out = run.output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            text.starts_with("clang++ "),
+            cached,
+            "{dir} {apple:?}: {text}"
+        );
+        assert_eq!(text == "compiled\n", !cached, "{dir} {apple:?}: {text}");
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires Apple Clang"]
