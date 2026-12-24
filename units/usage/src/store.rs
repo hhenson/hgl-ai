@@ -3,20 +3,24 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context, Result};
-use hgl_ai_kit::{Doc, Hub, HubError, Revision, clock::utc_stamp};
+use anyhow::{Context, Result, ensure};
+use hgl_ai_kit::{Doc, EventStep, Hub, HubError, Place, Revision, clock::utc_stamp, hub::EVENTS};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::fold::{AccountReading, FoldOutcome, fold_reading};
 use crate::record::{
     Runtime, UsageLabel, UsageRecord, check_account, check_label, forgotten_doc_name,
     label_doc_name, usage_doc_name,
 };
+use crate::way;
 
 const ACCOUNT_PREFIX: &str = "doc.usage.account.";
 const LABEL_PREFIX: &str = "doc.usage.label.";
 const FORGOTTEN_PREFIX: &str = "doc.usage.forgotten.";
 pub(crate) const REWRITE_PREFIX: &str = "doc.usage.rewrite.";
+/// How many of the last events are read first for an account's newest reading.
+const NEWEST_SPAN: u64 = 1024;
 
 /// Private tombstone marking forgotten keys for an account because `Hub` has no delete.
 /// A key stays forgotten while its `doc.usage.account.<key>` `place` is `<=` the stored
@@ -68,20 +72,26 @@ where
     }
 }
 
-/// The label currently in force for `account`, if any.
+/// The label currently in force for `account`, if any. One that cannot be read is none, as
+/// in [`read_labels`]: it does not hold up the account's figures.
 pub async fn read_label(hub: &dyn Hub, account: &str) -> Result<Option<String>> {
     check_account(account)?;
     let key = label_doc_name(account);
-    match hub.doc_get(&key).await? {
-        Some(doc) => {
-            let label: UsageLabel =
-                serde_json::from_value(doc.value).with_context(|| format!("reading {key}"))?;
-            if let Some(l) = &label.label {
-                check_label(l)?;
-            }
-            Ok(label.label)
+    let Some(doc) = hub.doc_get(&key).await? else {
+        return Ok(None);
+    };
+    match serde_json::from_value::<UsageLabel>(doc.value) {
+        Ok(UsageLabel { label, .. }) if label.as_deref().is_none_or(|l| check_label(l).is_ok()) => {
+            Ok(label)
         }
-        None => Ok(None),
+        _ => {
+            tracing::warn!(
+                key,
+                "an unreadable usage label is passed over: `hgl-ai usage label {account} LABEL` \
+                 sets it again"
+            );
+            Ok(None)
+        }
     }
 }
 
@@ -196,12 +206,20 @@ pub async fn read_forgotten(hub: &dyn Hub) -> Result<BTreeMap<String, Forgotten>
     Ok(out)
 }
 
-/// The forgotten-key marker for one account, failing on hub errors or unreadable data.
+/// The forgotten-key marker for one account. One that cannot be read is none, as in
+/// [`read_forgotten`]: it does not hold up the account's figures.
 pub async fn read_forgotten_for(hub: &dyn Hub, account: &str) -> Result<Forgotten> {
     check_account(account)?;
     let key = forgotten_doc_name(account);
     match hub.doc_get(&key).await? {
-        Some(doc) => serde_json::from_value(doc.value).with_context(|| format!("reading {key}")),
+        Some(doc) => Ok(serde_json::from_value(doc.value).unwrap_or_else(|_| {
+            tracing::warn!(
+                key,
+                "an unreadable forgotten marker is passed over: `hgl-ai usage forget {account}` \
+                 sets it again"
+            );
+            Forgotten::default()
+        })),
         None => Ok(Forgotten::default()),
     }
 }
@@ -307,13 +325,117 @@ pub async fn load_record(hub: &dyn Hub, name: &str) -> Result<Option<(UsageRecor
     let Some(doc) = hub.doc_get(name).await? else {
         return Ok(None);
     };
-    let record: UsageRecord =
-        serde_json::from_value(doc.value).with_context(|| format!("reading {name}"))?;
-    record.validate()?;
-    if record.doc_name() != name {
-        anyhow::bail!("{name} holds record for {}", record.doc_name());
+    Ok(Some((parse_record(name, doc.value)?, doc.revision)))
+}
+
+/// `value` as the record that the document `name` has to hold. The error names the way past
+/// one that is not.
+pub(crate) fn parse_record(name: &str, value: Value) -> Result<UsageRecord> {
+    let read = || -> Result<UsageRecord> {
+        let record: UsageRecord = serde_json::from_value(value)?;
+        record.validate()?;
+        ensure!(
+            record.doc_name() == name,
+            "it holds the record of {}",
+            record.key()
+        );
+        Ok(record)
+    };
+    read().with_context(|| {
+        let key = name.strip_prefix(ACCOUNT_PREFIX).unwrap_or(name);
+        format!(
+            "{name} cannot be read; {} writes it anew",
+            way::rewrite_command(key)
+        )
+    })
+}
+
+/// The newest reading of an account that the hub still has, with its place. The events are
+/// read from the end, in spans that grow.
+async fn newest_reading(
+    hub: &dyn Hub,
+    runtime: Runtime,
+    account: &str,
+) -> Result<Option<(AccountReading, u64)>> {
+    let kinds = ["evt.bridge.account".to_owned()];
+    let mut through = hub.events_tail().await?;
+    let mut span = NEWEST_SPAN;
+    while through.seq > 0 {
+        let start = Place::new(EVENTS, through.seq.saturating_sub(span));
+        let mut at = start.clone();
+        let mut newest = None;
+        loop {
+            let step = hub.event_next(&kinds, &at, &through).await?;
+            let Some(place) = step.place() else {
+                break;
+            };
+            at = place.clone();
+            if let EventStep::Event(msg) = step
+                && let Ok(Some(reading)) = AccountReading::of(&msg)
+                && reading.runtime == runtime
+                && reading.account == account
+            {
+                newest = Some((reading, msg.place.seq));
+            }
+        }
+        if newest.is_some() {
+            return Ok(newest);
+        }
+        through = start;
+        span = span.saturating_mul(2);
     }
-    Ok(Some((record, doc.revision)))
+    Ok(None)
+}
+
+/// The record of the document `name` from the account's newest reading alone: its holds,
+/// forecast and earlier exhaustion are not in it. `None`: the hub has no reading of it.
+async fn rebuild(hub: &dyn Hub, name: &str) -> Result<Option<UsageRecord>> {
+    let Some((runtime, account)) = name
+        .strip_prefix(ACCOUNT_PREFIX)
+        .and_then(|key| key.split_once('.'))
+        .and_then(|(runtime, account)| Some((runtime.parse::<Runtime>().ok()?, account)))
+    else {
+        return Ok(None);
+    };
+    let Some((reading, place)) = newest_reading(hub, runtime, account).await? else {
+        return Ok(None);
+    };
+    let label = read_label(hub, account).await?;
+    let FoldOutcome::Write(mut record) = fold_reading(None, &reading, place, label)? else {
+        return Ok(None);
+    };
+    // Its login may have reported another account since.
+    let forgotten = read_forgotten(hub).await?;
+    let siblings = login_siblings(hub, &record, &forgotten).await?;
+    record.replaced_by = reported_after(&record, &siblings).map(|r| r.account.clone());
+    Ok(Some(*record))
+}
+
+/// What a `rewrite` of the document `name`, which holds `value`, starts from. A document
+/// that cannot be read is started anew from the account's newest reading. The inner `Err`
+/// refuses the rewrite.
+pub(crate) async fn rewrite_start(
+    hub: &dyn Hub,
+    name: &str,
+    value: &Value,
+) -> Result<Result<UsageRecord, String>> {
+    let record = match parse_record(name, value.clone()) {
+        Ok(record) => record,
+        Err(why) => {
+            tracing::warn!("a rewrite starts from the newest reading: {why:#}");
+            match rebuild(hub, name).await? {
+                Some(record) => record,
+                None => {
+                    return Ok(Err(format!(
+                        "{name} cannot be read, and the hub has no reading of the account to \
+                         start from: rewrite it again, as a new request, once its bridge has \
+                         sent one"
+                    )));
+                }
+            }
+        }
+    };
+    rewrite_base(hub, &record).await.map(Ok)
 }
 
 /// Read one `doc.usage.account.*` document, propagating hub errors and skipping only
@@ -335,21 +457,22 @@ async fn load_winning_record(hub: &dyn Hub, name: &str) -> Result<Option<UsageRe
 
 /// Every non-forgotten usage record ordered by `<runtime>.<account>`, with live labels applied.
 pub async fn read_records(hub: &dyn Hub) -> Result<Vec<UsageRecord>> {
+    Ok(read_all(hub).await?.0)
+}
+
+/// [`read_records`], and the `<runtime>.<account>` of each document that cannot be read.
+pub(crate) async fn read_all(hub: &dyn Hub) -> Result<(Vec<UsageRecord>, Vec<String>)> {
     let labels = read_labels(hub).await?;
     let forgotten = read_forgotten(hub).await?;
-    let mut records = Vec::new();
+    let (mut records, mut unreadable) = (Vec::new(), Vec::new());
     for name in hub.doc_keys(ACCOUNT_PREFIX).await? {
         let Some(doc) = hub.doc_get(&name).await? else {
             continue;
         };
-        let Ok(mut record) = serde_json::from_value::<UsageRecord>(doc.value) else {
-            tracing::warn!(name, "skipping an unreadable usage record");
+        let Ok(mut record) = parse_record(&name, doc.value) else {
+            unreadable.extend(name.strip_prefix(ACCOUNT_PREFIX).map(str::to_owned));
             continue;
         };
-        if record.validate().is_err() || record.doc_name() != name {
-            tracing::warn!(name, "skipping an invalid or mis-keyed usage record");
-            continue;
-        }
         if is_forgotten(&record, &forgotten) {
             continue;
         }
@@ -357,7 +480,7 @@ pub async fn read_records(hub: &dyn Hub) -> Result<Vec<UsageRecord>> {
         records.push(record);
     }
     records.sort_by_key(UsageRecord::key);
-    Ok(records)
+    Ok((records, unreadable))
 }
 
 fn same_login(a: &UsageRecord, b: &UsageRecord) -> bool {

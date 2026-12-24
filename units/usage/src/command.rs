@@ -43,13 +43,13 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
 }
 
 async fn show(hub: &dyn Hub, all: bool) -> Result<Done> {
-    let mut records = store::read_records(hub).await?;
+    let (mut records, unreadable) = store::read_all(hub).await?;
     let now = hub.clock().now();
     let total = records.len();
     if !all {
         records.retain(|r| display::stale(r, now).is_none());
     }
-    let text = if total == 0 {
+    let mut text = if total == 0 {
         "no usage records\n".to_owned()
     } else if records.is_empty() {
         "every usage record is replaced or not seen; `hgl-ai usage show --all` lists them\n"
@@ -57,6 +57,12 @@ async fn show(hub: &dyn Hub, all: bool) -> Result<Done> {
     } else {
         display::table(&records, now)
     };
+    for key in &unreadable {
+        text.push_str(&format!(
+            "{key}: its record cannot be read: {}\n",
+            way::rewrite_command(key)
+        ));
+    }
     let mut items = Vec::with_capacity(records.len());
     for r in &records {
         let mut v = serde_json::to_value(r)?;
@@ -70,7 +76,11 @@ async fn show(hub: &dyn Hub, all: bool) -> Result<Done> {
         }
         items.push(v);
     }
-    Ok(Done::new(json!({ "records": items }), text))
+    let mut value = json!({ "records": items });
+    if !unreadable.is_empty() {
+        value["unreadable"] = json!(unreadable);
+    }
+    Ok(Done::new(value, text))
 }
 
 async fn set_label(hub: &dyn Hub, account: &str, raw_label: &str) -> Result<Done> {

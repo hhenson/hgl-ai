@@ -38,6 +38,20 @@ so this command connects with `[hub]` of the host file, the caller's own setting
 every other one with `[usage.hub]`. A refusal exits 1 with its reason. With no answer in
 five minutes the outcome is not known: ask again with the `--id` it prints.
 
+### What can stall, and the way past it
+
+| State | Way |
+| --- | --- |
+| A figure, a reset time, an exhaustion or a reached limit that is wrong. `usage show` names each one that keeps work off. | `rewrite` |
+| A record that cannot be read: each reading of the account is stuck, and `rewrite` was refused. | `rewrite`. It starts from the account's newest reading on the hub, so other holds, the forecast and earlier exhaustion are gone. With no reading there it is refused: ask again, as a new request, once the bridge has sent one. |
+| An unfinished `rewrite` of such a record at the start. | None needed: the start finishes or refuses it. |
+| A login whose clock ran ahead reported a shared account, and another login's readings do not count. | `hgl-ai usage forget ACCOUNT`, as `usage show` says |
+| A label or forgotten marker that cannot be read. | None needed: it counts as none, with a warning. `usage label` or `usage forget` sets it again. |
+| A message that usage cannot get past, also each event of a task whose private record cannot be read. | `skip`, then `unskip` |
+| Earlier figures of a task that do not fit their event, at the first start. | None needed: logged and passed over. |
+| The last reading is too old for the coordinator, or a turn ended on a spent allowance since. `rewrite` does not change when the account was read, and the bridge goes by its own readings. | The bridge's next reading. For one task `hgl-ai coordinator override step TASK assign --account ACCOUNT`, and for one note `hgl-ai bridge override deliver NOTE --at REVISION`. |
+| No record of an account. | The bridge's next reading. For one task, `hgl-ai coordinator override step TASK assign --account ACCOUNT`. |
+
 ## Source in v2
 
 Copied and adapted from v2 at `83632c7a3486eed7f24aad4e69ea0b8cf059cafb`

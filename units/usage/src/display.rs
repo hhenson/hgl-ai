@@ -3,6 +3,7 @@
 use hgl_ai_kit::{Time, clock::parse_stamp};
 
 use crate::record::UsageRecord;
+use crate::way;
 
 /// Hours from `now` to a bucket's reset, one decimal; negative once passed.
 pub fn hours_to(resets_at: Option<&str>, now: Time) -> Option<f64> {
@@ -87,6 +88,27 @@ pub fn stale(r: &UsageRecord, now: Time) -> Option<Stale> {
     ((now - seen).num_seconds() > shortest.saturating_mul(60)).then_some(Stale::NotSeen)
 }
 
+/// Each window that keeps work off `r` at `now`, with its end. An `exhaustion` does so
+/// also where the window's own figure is lower.
+fn spent(r: &UsageRecord, now: Time) -> Vec<String> {
+    let open = |resets_at: &str| parse_stamp(resets_at).is_none_or(|end| now < end);
+    let noted = r.exhaustion.iter().filter(|e| open(&e.resets_at));
+    let mut out: Vec<_> = noted
+        .map(|e| format!("{} {} until {}", e.scope, e.window, e.resets_at))
+        .collect();
+    for b in r.buckets.iter().filter(|b| b.used_pct >= 100.0) {
+        let line = match &b.resets_at {
+            Some(end) if !open(end) => continue,
+            Some(end) => format!("{} {} until {end}", b.scope, b.window),
+            None => format!("{} {}", b.scope, b.window),
+        };
+        if !out.contains(&line) {
+            out.push(line);
+        }
+    }
+    out
+}
+
 /// The `usage show` table: one row per bucket, then the records' notes; a STATE column
 /// names each stale record's state (`usage show --all`).
 pub fn table(records: &[UsageRecord], now: Time) -> String {
@@ -146,6 +168,23 @@ pub fn table(records: &[UsageRecord], now: Time) -> String {
         }
         if let Some(l) = &r.limit_reached {
             notes.push(format!("{key}: limit reached: {}", sanitize(l)));
+        }
+        let spent = spent(r, now);
+        for window in &spent {
+            notes.push(format!("{key}: spent: {}", sanitize(window)));
+        }
+        if r.replaced_by.is_none() && (r.limit_reached.is_some() || !spent.is_empty()) {
+            notes.push(format!(
+                "{key}: if it is not spent: {}",
+                way::rewrite_command(&key)
+            ));
+        }
+        if parse_stamp(&r.observed_at).is_some_and(|seen| now < seen) {
+            notes.push(format!(
+                "{key}: observed ahead of the clock, so another login's reading of it does \
+                 not count: `hgl-ai usage forget {}`",
+                r.account
+            ));
         }
         for u in &r.unparsed {
             notes.push(format!("{key}: unparsed: {}", sanitize(u)));
@@ -261,6 +300,8 @@ codex    0123456789ab  team   build-1  pro   all    5h      42%   1.5h   43m
 codex    0123456789ab  team   build-1  pro   all    week    7%    -      43m
 agy      0123456789ab  -      build-1  -     -      -       -     -      2d
 codex.0123456789ab: limit reached: primary
+codex.0123456789ab: if it is not spent: `hgl-ai usage override rewrite codex.0123456789ab \
+--bucket SCOPE WINDOW USED_PCT RESETS_AT --reason REASON`
 codex.0123456789ab: unparsed: odd line
 "
         );

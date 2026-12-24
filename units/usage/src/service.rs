@@ -19,11 +19,11 @@ use crate::fold::{
     AccountReading, FoldOutcome, advance_override_place, apply_rewrite, fold_reading,
     parse_override_item,
 };
-use crate::record::{UsageBucket, UsageRecord, rewrite_doc_name, usage_doc_name};
+use crate::record::{UsageBucket, rewrite_doc_name, usage_doc_name};
 use crate::schema;
 use crate::store;
 use crate::task;
-use crate::way::REWRITE as REWRITE_WAY;
+use crate::way::{NO_RECORD, REWRITE as REWRITE_WAY};
 
 /// Idempotency and crash-recovery journal for a `rewrite` override (`doc.usage.rewrite.<id>`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,30 +144,15 @@ impl UsageService {
     }
 
     async fn handle_account(&self, hub: &dyn Hub, msg: &Message) -> Handled {
-        if msg.env.v != 1 {
-            return Handled::Refused(format!("unsupported evt.bridge.account v{}", msg.env.v));
-        }
-        if !schema::accepts("evt.bridge.account.v1", &msg.body) {
-            return Handled::Refused("invalid evt.bridge.account.v1".into());
-        }
-        // The rules unit checks the same.
-        if let Err(why) = task::bridge_host(msg) {
-            return Handled::Refused(why);
-        }
-        if msg.body["signed_in"] == false {
-            return Handled::Done;
-        }
-        let reading: AccountReading = match serde_json::from_value(msg.body.clone()) {
-            Ok(r) => r,
-            Err(e) => return Handled::Refused(format!("invalid evt.bridge.account.v1: {e}")),
+        let reading = match AccountReading::of(msg) {
+            Ok(Some(reading)) => reading,
+            Ok(None) => return Handled::Done,
+            Err(why) => return Handled::Refused(why),
         };
-        if let Err(e) = reading.validate() {
-            return Handled::Refused(e.to_string());
-        }
         let _guard = self.write_lock.lock().await;
         match self.apply_reading(hub, &reading, msg.place.seq).await {
             Ok(handled) => handled,
-            Err(e) => Handled::Stuck(e.to_string()),
+            Err(e) => Handled::Stuck(format!("{e:#}")),
         }
     }
 
@@ -233,7 +218,7 @@ impl UsageService {
         match task::count(hub, &task, &change).await {
             Ok(Ok(())) => Handled::Done,
             Ok(Err(why)) => Handled::Refused(why),
-            Err(e) => Handled::Stuck(e.to_string()),
+            Err(e) => Handled::Stuck(format!("{e:#}")),
         }
     }
 
@@ -261,7 +246,7 @@ impl UsageService {
             .await
         {
             Ok(()) => Handled::Done,
-            Err(e) => Handled::Stuck(e.to_string()),
+            Err(e) => Handled::Stuck(format!("{e:#}")),
         }
     }
 
@@ -278,8 +263,7 @@ impl UsageService {
             let Some(doc) = hub.doc_get(name).await? else {
                 return Ok(());
             };
-            let mut record: UsageRecord = serde_json::from_value(doc.value.clone())
-                .with_context(|| format!("reading {name}"))?;
+            let mut record = store::parse_record(name, doc.value)?;
             let forgotten = store::read_forgotten_for(hub, account).await?;
             if store::is_record_forgotten(&record, &forgotten) {
                 return Ok(());
@@ -341,7 +325,7 @@ impl UsageService {
             }
 
             let Some(doc) = hub.doc_get(&target).await? else {
-                let reason = format!("no usage record for {runtime}.{account}");
+                let reason = format!("no usage record for {runtime}.{account}: {NO_RECORD}");
                 let entry = RewriteJournal::Refused {
                     reason: reason.clone(),
                 };
@@ -355,13 +339,14 @@ impl UsageService {
                 }
             };
             let before_val = doc.value.clone();
-            let before_rec: UsageRecord = serde_json::from_value(before_val.clone())
-                .with_context(|| format!("reading {target}"))?;
-            let base = store::rewrite_base(hub, &before_rec).await?;
-            let after_rec = match apply_rewrite(&base, &req.env.id, &buckets) {
+            let after = store::rewrite_start(hub, &target, &before_val)
+                .await?
+                .and_then(|base| {
+                    apply_rewrite(&base, &req.env.id, &buckets).map_err(|e| e.to_string())
+                });
+            let after_rec = match after {
                 Ok(r) => r,
-                Err(e) => {
-                    let reason = e.to_string();
+                Err(reason) => {
                     let entry = RewriteJournal::Refused {
                         reason: reason.clone(),
                     };
@@ -526,11 +511,10 @@ impl UsageService {
                     // Target moved since the journal was recorded: either our previous
                     // attempt committed right before a crash/lost ack, or another writer
                     // (e.g. `usage label`) updated it before our write ran.
-                    let current_rec: UsageRecord = serde_json::from_value(doc.value.clone())
-                        .with_context(|| format!("reading {target}"))?;
-                    let already_applied = current_rec
-                        .operator
-                        .as_ref()
+                    // One that cannot be read holds no rewrite.
+                    let already_applied = store::parse_record(&target, doc.value.clone())
+                        .ok()
+                        .and_then(|current| current.operator)
                         .is_some_and(|op| op.windows.iter().any(|w| w.request == request_id));
                     if already_applied {
                         let changed = Changed {
@@ -562,8 +546,8 @@ impl UsageService {
 
                     // Another writer changed the target before our update ran: recompute
                     // against the current record and update the pending journal entry.
-                    let base = match store::rewrite_base(hub, &current_rec).await {
-                        Ok(base) => base,
+                    let start = match store::rewrite_start(hub, &target, &doc.value).await {
+                        Ok(start) => start,
                         Err(e)
                             if retry_hub
                                 && e.downcast_ref::<HubError>().is_some_and(is_retryable) =>
@@ -575,10 +559,12 @@ impl UsageService {
                         }
                         Err(e) => return Err(e),
                     };
-                    let next_rec = match apply_rewrite(&base, &request_id, &buckets) {
+                    let next = start.and_then(|base| {
+                        apply_rewrite(&base, &request_id, &buckets).map_err(|e| e.to_string())
+                    });
+                    let next_rec = match next {
                         Ok(r) => r,
-                        Err(e) => {
-                            let reason = e.to_string();
+                        Err(reason) => {
                             let refused = RewriteJournal::Refused {
                                 reason: reason.clone(),
                             };
@@ -657,7 +643,9 @@ impl Unit for UsageService {
         }
         match self.rewrite(ctx.hub.as_ref(), req, ov).await {
             Ok(outcome) => outcome,
-            Err(e) => WayOutcome::Refused(format!("rewrite failed: {e}")),
+            Err(e) => WayOutcome::Refused(format!(
+                "rewrite failed: {e:#}; ask again without --id, as a new request"
+            )),
         }
     }
 }
