@@ -7,7 +7,7 @@ mod inputs;
 fn cap_contract() {
     let inputs = inputs::Inputs::new();
     let unit = UnitToml::load(&inputs.unit_toml()).unwrap();
-    assert_eq!(unit.provides, ["cmd.cap.run.v1"]);
+    assert_eq!(unit.provides, ["cmd.cap.run.v1", "cmd.cap.run.v2"]);
     assert_eq!(unit.commands, ["cap"]);
     assert!(unit.consumes.is_empty());
     let mut contracts = Contracts::open(&[inputs.contracts()]).unwrap();

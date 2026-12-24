@@ -24,8 +24,8 @@
 //! It fails closed: a figure that cannot be read is an error, never a free host. A signal
 //! to this process ends a wait ([`crate::catch_signals`]).
 //!
-//! From v2's `crates/cap/src/admission.rs`. The names are the same, so v2's caps and
-//! these share one host.
+//! The operator's text is `ADMISSION.md`. From v2's `crates/cap/src/admission.rs`. The
+//! names are the same, so v2's caps and these share one host.
 
 use std::any::Any;
 use std::cell::Cell;
@@ -34,6 +34,9 @@ use std::os::linux::net::SocketAddrExt as _;
 use std::os::unix::net::{SocketAddr, UnixDatagram};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
+
+mod settings;
+pub use settings::host_settings;
 
 use crate::{Admitted, SLICED, cap_level, format_duration, format_size};
 
@@ -585,7 +588,7 @@ pub fn in_sandbox(share: Option<&str>) -> io::Result<()> {
 fn held(share: &str, running: &[Entry]) -> io::Result<()> {
     let sliced = share.strip_suffix(SLICED);
     let outer = Entry::parse(sliced.unwrap_or(share)).filter(|e| e.running);
-    let why = if !outer.is_some_and(|outer| running.contains(&outer)) {
+    let why = if outer.is_none_or(|outer| !running.contains(&outer)) {
         "the cap this one is in has no share of the host"
     } else if sliced.is_none() {
         "the cap this one is in has no slice, and in its sandbox this one cannot take a share"

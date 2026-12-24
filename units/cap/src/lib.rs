@@ -48,9 +48,8 @@ pub mod nofile;
 pub mod procs;
 pub mod sandbox;
 pub mod seatbelt;
+#[cfg(any(target_os = "macos", test))]
 mod settings;
-#[cfg(target_os = "linux")]
-pub use settings::admission as admission_settings;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};

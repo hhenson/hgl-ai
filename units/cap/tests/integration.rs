@@ -63,11 +63,16 @@ fn check(args: &[&str], out: &Output) -> Value {
     }
     let inputs = inputs::Inputs::new();
     let unit = UnitToml::load(&inputs.unit_toml()).unwrap();
-    assert_eq!(unit.provides, ["cmd.cap.run.v1"]);
+    assert_eq!(unit.provides, ["cmd.cap.run.v1", "cmd.cap.run.v2"]);
     assert!(unit.consumes.is_empty());
     let mut schemas = Contracts::open(&[inputs.contracts()]).unwrap();
-    let errors = schemas.check(&unit.provides[0], &record);
-    assert!(errors.is_empty(), "{errors:?} {record}");
+    // Only v2 knows a cap that the host did not admit.
+    let refused = code == 125 && record.get("error").is_some();
+    for id in &unit.provides {
+        let errors = schemas.check(id, &record);
+        let known = !refused || id == "cmd.cap.run.v2";
+        assert_eq!(errors.is_empty(), known, "{id}: {errors:?} {record}");
+    }
     record
 }
 
@@ -1943,7 +1948,9 @@ fn host_file(dir: &Path, name: &str, lines: &str) -> PathBuf {
 
 /// The status 125 and one error line: the command did not run.
 #[cfg(target_os = "linux")]
-fn not_admitted(out: &Output, why: &str) {
+fn not_admitted(args: &[&str], out: &Output, why: &str) {
+    let record = check(args, out);
+    assert!(record.get("result").is_none(), "{record}");
     let text = err(out);
     assert_eq!(out.status.code(), Some(125), "{text}");
     assert!(out.stdout.is_empty(), "{out:?}");
@@ -1965,11 +1972,9 @@ fn a_cap_the_host_can_never_hold_does_not_run() {
         ("reserve_gib = 4000000", "a cap of 2G never fits this host"),
     ] {
         let file = host_file(dir.path(), "host.toml", lines);
-        let out = cap(&["2G", "--", "echo", "ran"])
-            .env("HGL_AI_HOST_FILE", file)
-            .output()
-            .unwrap();
-        not_admitted(&out, why);
+        let args = ["2G", "--", "echo", "ran"];
+        let out = cap(&args).env("HGL_AI_HOST_FILE", file).output().unwrap();
+        not_admitted(&args, &out, why);
     }
 }
 
@@ -1998,11 +2003,13 @@ fn a_waiting_cap_says_so_and_ends_by_a_signal_or_runs_when_there_is_room() {
     assert_eq!(line, "ready\n");
     let full = "total_gib = 1\nblock_for = \"0\"\nrecheck = \"1s\"";
     for signal in [true, false] {
+        let args = ["1G", "--", "echo", "ran"];
         let file = host_file(dir.path(), "full.toml", full);
         let mut second = Command::new("sh")
             .args(["-c", r#"trap '' TERM; exec "$@""#, "sh"])
             .arg(binary())
-            .args(["cap", "1G", "--", "echo", "ran"])
+            .arg("cap")
+            .args(args)
             .env("HGL_AI_HOST_FILE", file)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -2027,8 +2034,9 @@ fn a_waiting_cap_says_so_and_ends_by_a_signal_or_runs_when_there_is_room() {
         let mut out = second.wait_with_output().unwrap();
         out.stderr = text.into_bytes();
         if signal {
-            not_admitted(&out, "stopped while it waited for the host");
+            not_admitted(&args, &out, "stopped while it waited for the host");
         } else {
+            check(&args, &out);
             let text = err(&out);
             assert_eq!(out.status.code(), Some(0), "{text}");
             assert_eq!(out.stdout, b"ran\n");

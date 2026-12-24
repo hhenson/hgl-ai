@@ -120,7 +120,7 @@ fn admit(bytes: u64) -> std::io::Result<Admission> {
         return Ok(Admission::Inside { _share: None });
     }
     let file = hgl_ai_kit::settings::default_path().ok();
-    let (default, read) = hgl_ai_cap::admission_settings(file);
+    let (default, read) = admission::host_settings(file);
     let host = Host::native(default, read)?;
     let say = |line| eprintln!("{PREFIX}: {line}");
     match host.join(share.as_deref(), slice.as_deref(), say)? {
