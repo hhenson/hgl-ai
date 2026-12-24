@@ -134,6 +134,61 @@ impl Remotes {
             .collect())
     }
 
+    /// The last landing here: what the newest mark that states one says, and its merge,
+    /// if `main` holds that. `main` and the mark move in one push.
+    pub(crate) async fn last_landing(&self) -> Result<Option<(Attempt, String)>> {
+        let main = self
+            .ws
+            .fetch_ref_history(&self.forge, MAIN, "refs/hgl/main")
+            .await?
+            .context("main is absent")?;
+        let Some(mark) = self.current_mark().await? else {
+            return Ok(None);
+        };
+        // As [Attempt::message] writes it.
+        let land = "--grep=\"land\":{";
+        let args = [
+            "log",
+            "-z",
+            "-n",
+            "1",
+            "--format=%B",
+            "--fixed-strings",
+            land,
+            &mark,
+        ];
+        let text = self.ws.run_checked(&args, None, None).await?;
+        let mut stated = text
+            .split('\0')
+            .filter_map(|text| Attempt::of_message(text).ok());
+        let Some(attempt) = stated.next() else {
+            return Ok(None);
+        };
+        let Some(Land { base, head, .. }) = &attempt.land else {
+            return Ok(None);
+        };
+        if !full_head(base) || !full_head(head) || !self.ws.commit_exists(base).await? {
+            return Ok(None);
+        }
+        let range = format!("{base}..{main}");
+        let args = ["rev-list", "--merges", "--parents", &range];
+        let merges = self.ws.run_checked(&args, None, None).await?;
+        let parents = format!(" {base} {head}");
+        let merge = merges.lines().find_map(|row| row.strip_suffix(&parents));
+        let merge = merge.map(str::to_owned);
+        Ok(merge.map(|merge| (attempt, merge)))
+    }
+
+    /// Whether `main` holds this commit.
+    pub(crate) async fn on_main(&self, commit: &str) -> Result<bool> {
+        let main = self
+            .ws
+            .fetch_ref_history(&self.forge, MAIN, "refs/hgl/main")
+            .await?
+            .context("main is absent")?;
+        self.ws.is_ancestor(commit, &main).await
+    }
+
     /// The first Git action on startup or takeover: no older push can land
     /// after it. Losing the CAS means the caller must stop and reacquire
     /// before attempting any recovery.

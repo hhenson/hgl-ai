@@ -15,8 +15,8 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
-    Draft, Hub, HubError, Lease, LeaseError, LockRecord, Message, Revision, Time, fenced_write,
-    hub, lock_acquire, lock_get,
+    Doc, Draft, Hub, HubError, Lease, LeaseError, LockRecord, Message, Revision, Time,
+    fenced_write, hub, lock_acquire, lock_get,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -186,9 +186,11 @@ impl Record {
 
 mod gate;
 mod landed;
+mod renew;
 pub use gate::{Asked, Gate, Work, Works};
 pub(crate) use gate::{current_visit, platforms};
 pub(crate) use landed::landed_id;
+pub(crate) use renew::{NotRenewed, Renewal, Renewed, shown};
 
 const OTHER_PRIMARY: &str = "attempt is not bound to this primary";
 const UNSETTLED: &str = "an earlier attempt is not settled";
@@ -341,9 +343,54 @@ struct Kept {
     counted: Counted,
     /// The gates of the open asks.
     gates: Vec<AskedOn>,
+    /// By the request of each `queue-renew` whose answer the kit has not recorded: what
+    /// it set aside.
+    renewed: BTreeMap<String, Vec<String>>,
 }
 
 impl Kept {
+    fn empty(repo: &str) -> Result<Self> {
+        Ok(Self {
+            queue: Queue::new(repo)?,
+            attempt: None,
+            drops: Vec::new(),
+            ends: BTreeMap::new(),
+            fences: Vec::new(),
+            refusal: None,
+            counted: Counted::default(),
+            gates: Vec::new(),
+            renewed: BTreeMap::new(),
+        })
+    }
+
+    /// The dispatch document with this in it.
+    fn value(&self) -> Result<Value> {
+        let mut value = serde_json::to_value(&self.queue)?;
+        value["attempt"] = json!(self.attempt);
+        if !self.drops.is_empty() {
+            value["drops"] = json!(self.drops);
+        }
+        if !self.ends.is_empty() {
+            value["ends"] = json!(self.ends);
+        }
+        if !self.fences.is_empty() {
+            value["fences"] = json!(self.fences);
+        }
+        if let Some(refusal) = &self.refusal {
+            value["refusal"] = json!(refusal);
+        }
+        if !self.counted.is_empty() {
+            value["counted"] = json!(self.counted);
+        }
+        if !self.gates.is_empty() {
+            value["gates"] = json!(self.gates);
+        }
+        if !self.renewed.is_empty() {
+            value["renewed"] = json!(self.renewed);
+        }
+        Ok(value)
+    }
+
     /// What this override dropped. An older drop has a document of its own,
     /// written before it left this one.
     async fn dropped(&self, hub: &dyn Hub, repo: &str, by: &str) -> Result<Option<Dropped>> {
@@ -446,6 +493,30 @@ async fn state_once(hub: &dyn Hub, event: Draft) -> Result<()> {
     Ok(())
 }
 
+/// Why the dispatch document cannot be read, at this revision of it.
+#[derive(Debug)]
+pub struct Unread {
+    name: String,
+    pub at: u64,
+    why: String,
+}
+
+impl std::fmt::Display for Unread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { name, at, why } = self;
+        write!(f, "{name} at revision {at} cannot be read: {why}")
+    }
+}
+
+impl std::error::Error for Unread {}
+
+/// The document without its lease, which the kit keeps in a field of it, and the lease.
+fn split(mut doc: Doc) -> (Doc, Result<Option<LockRecord>>) {
+    let lease = doc.value.as_object_mut().and_then(|v| v.remove("_lease"));
+    let lease = lease.map(serde_json::from_value::<LockRecord>).transpose();
+    (doc, in_part("_lease", lease.map_err(Into::into)))
+}
+
 /// A field of a saved document, if it has it.
 fn part<T: serde::de::DeserializeOwned>(value: &Value, name: &str) -> Result<Option<T>> {
     let read = value.get(name).map(T::deserialize).transpose();
@@ -493,20 +564,17 @@ impl Journal {
 
     /// Whether the saved document can be read, without its lease.
     async fn readable(hub: &dyn Hub, name: &str, repo: &str) -> Result<()> {
-        let Some(mut doc) = hub.doc_get(name).await? else {
+        let Some(doc) = hub.doc_get(name).await? else {
             return Ok(());
         };
-        // The kit keeps the lease in this field, and gives the others without it.
-        let lease = doc.value.as_object_mut().and_then(|v| v.remove("_lease"));
-        let lease = lease.map(serde_json::from_value::<LockRecord>).transpose();
-        let read = in_part("_lease", lease.map_err(Into::into))
-            .and_then(|_| Self::restore(repo, &doc.value));
-        match read {
+        let (doc, lease) = split(doc);
+        match lease.and_then(|_| Self::restore(repo, &doc.value)) {
             Ok(_) => Ok(()),
-            Err(e) => {
-                let at = doc.revision.0;
-                anyhow::bail!("{name} at revision {at} cannot be read: {e:#}")
-            }
+            Err(e) => Err(anyhow::Error::new(Unread {
+                name: name.into(),
+                at: doc.revision.0,
+                why: format!("{e:#}"),
+            })),
         }
     }
 
@@ -559,16 +627,7 @@ impl Journal {
 
     fn restore(repo: &str, value: &Value) -> Result<Kept> {
         if value == &json!({}) {
-            return Ok(Kept {
-                queue: Queue::new(repo)?,
-                attempt: None,
-                drops: Vec::new(),
-                ends: BTreeMap::new(),
-                fences: Vec::new(),
-                refusal: None,
-                counted: Counted::default(),
-                gates: Vec::new(),
-            });
+            return Kept::empty(repo);
         }
         let queue = Queue::restore(repo, value)?;
         let attempt = in_part("attempt", Self::saved_attempt(repo, value, &queue))?;
@@ -593,6 +652,7 @@ impl Journal {
             refusal,
             counted: part(value, "counted")?.unwrap_or_default(),
             gates: part(value, "gates")?.unwrap_or_default(),
+            renewed: part(value, "renewed")?.unwrap_or_default(),
         })
     }
 
@@ -922,30 +982,16 @@ impl Journal {
             write_once(self.hub.as_ref(), &key, json!(drop)).await?;
         }
         kept.drops.retain(|d| !old.contains(d));
-        let mut value = serde_json::to_value(&kept.queue)?;
-        value["attempt"] = json!(kept.attempt);
-        if !kept.drops.is_empty() {
-            value["drops"] = json!(kept.drops);
-        }
-        if !kept.ends.is_empty() {
-            value["ends"] = json!(kept.ends);
-        }
-        if !kept.fences.is_empty() {
-            value["fences"] = json!(kept.fences);
-        }
-        if let Some(refusal) = &kept.refusal {
-            value["refusal"] = json!(refusal);
-        }
-        if !kept.counted.is_empty() {
-            value["counted"] = json!(kept.counted);
+        for id in self.kept.renewed.keys() {
+            let record = format!("doc.lander.override.{id}");
+            if self.hub.doc_get(&record).await?.is_some() {
+                kept.renewed.remove(id);
+            }
         }
         let asks = kept.queue.asks();
         kept.gates
             .retain(|gate| asks.iter().any(|ask| ask.request == gate.request));
-        if !kept.gates.is_empty() {
-            value["gates"] = json!(kept.gates);
-        }
-        Ok(value)
+        kept.value()
     }
 
     /// The main that each gate of an open ask was last asked for on.

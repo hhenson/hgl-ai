@@ -112,6 +112,16 @@ impl Accepted {
         self.joined.clone().unwrap_or_else(|| id.into())
     }
 
+    /// Of a request that opened an entry of its own.
+    pub(crate) fn opened(&self) -> bool {
+        self.joined.is_none()
+    }
+
+    /// The ask as it was first sent.
+    pub(crate) fn asked(&self, repo: &str, id: &str) -> Option<LandAsk> {
+        LandAsk::named(repo, id, &self.fixed["about"])
+    }
+
     pub(crate) fn spent(&self, id: &str) -> Spent {
         Spent {
             seq: self.seq,
@@ -137,6 +147,81 @@ impl Spent {
     /// The entry, if it was this very request.
     pub(crate) fn entry_of(self, m: &Message) -> Option<String> {
         (self.digest == digest(&m.env.fixed(), &m.body)).then_some(self.entry)
+    }
+}
+
+/// What can still be read of a saved queue, row by row (hgl-ai#4581).
+#[derive(Debug, Default)]
+pub(crate) struct Readable {
+    /// In dispatch order, each with its request in `accepted`.
+    pub asks: Vec<LandAsk>,
+    pub accepted: BTreeMap<String, Accepted>,
+    /// Each part that is not among these, and why.
+    pub dropped: Vec<String>,
+}
+
+impl Readable {
+    pub(crate) fn of(repo: &str, value: &Value) -> Self {
+        let mut read = Self::default();
+        read.take_accepted(repo, &value["accepted"]);
+        read.take_asks(repo, &value["asks"]);
+        read
+    }
+
+    fn take_accepted(&mut self, repo: &str, rows: &Value) {
+        let Some(rows) = rows.as_object() else {
+            self.dropped.push("accepted: it is not an object".into());
+            return;
+        };
+        let mut places = BTreeSet::new();
+        for (id, row) in rows {
+            let one = |row: &Value| -> Result<Accepted> {
+                let accepted = Accepted::deserialize(row)?;
+                // Whether the entry that it joined is here is known only after the last.
+                let alone = Accepted {
+                    gone: true,
+                    ..accepted.clone()
+                };
+                Queue::places(repo, &BTreeMap::from([(id.clone(), alone)]))?;
+                Ok(accepted)
+            };
+            match one(row) {
+                Ok(accepted) if places.insert(accepted.seq) => {
+                    self.accepted.insert(id.clone(), accepted);
+                }
+                Ok(_) => {
+                    let why = format!("accepted {id}: another request has its place");
+                    self.dropped.push(why);
+                }
+                Err(e) => self.dropped.push(format!("accepted {id}: {e:#}")),
+            }
+        }
+        let held: BTreeSet<String> = self.accepted.keys().cloned().collect();
+        for accepted in self.accepted.values_mut() {
+            accepted.gone |= accepted.joined.as_ref().is_some_and(|e| !held.contains(e));
+        }
+    }
+
+    fn take_asks(&mut self, repo: &str, rows: &Value) {
+        let Some(rows) = rows.as_array() else {
+            self.dropped.push("asks: it is not a list".into());
+            return;
+        };
+        for (i, row) in rows.iter().enumerate() {
+            let one = || -> Result<Vec<LandAsk>> {
+                let one = entries(repo, &json!({"repo":repo,"asks":[row]}))?;
+                Queue::check_asks(&one, &self.accepted)?;
+                let known = |a: &LandAsk| a.pr == one[0].pr || a.request == one[0].request;
+                ensure!(!self.asks.iter().any(known), "an earlier row is of it");
+                Ok(one)
+            };
+            match one() {
+                Ok(one) => self.asks.extend(one),
+                Err(e) => self.dropped.push(format!("asks row {}: {e:#}", i + 1)),
+            }
+        }
+        let accepted = &self.accepted;
+        self.asks.sort_by_key(|a| accepted[&a.request].seq);
     }
 }
 
@@ -353,6 +438,31 @@ fn pending(mut asks: Vec<LandAsk>, now: Time, overdue: u32) -> Vec<PendingLandAs
 }
 
 impl LandAsk {
+    /// The ask with this request, by the pull request, head and issue that a row or an
+    /// envelope names. It is for an event about it, and is no entry of a queue.
+    pub(crate) fn named(repo: &str, request: &str, about: &Value) -> Option<Self> {
+        let pr = about["pr"].as_u64().filter(|pr| *pr > 0)?;
+        let head = about["head"].as_str().filter(|head| full_head(head))?;
+        let issue = about["issue"].as_u64();
+        Some(Self {
+            repo: repo.into(),
+            pr,
+            issue: issue.filter(|issue| *issue > 0 && *issue != pr),
+            head: head.into(),
+            asked_at: Time::UNIX_EPOCH,
+            request: request.into(),
+            revision: 1,
+            under_way: false,
+        })
+    }
+
+    /// The entry after an attempt that did not land.
+    pub(crate) fn waits_again(mut self) -> Result<Self> {
+        self.bump()?;
+        self.under_way = false;
+        Ok(self)
+    }
+
     pub fn task(&self) -> u64 {
         self.issue.unwrap_or(self.pr)
     }
@@ -394,6 +504,22 @@ impl Queue {
             accepted: BTreeMap::new(),
             dropping: None,
         })
+    }
+
+    /// Of rows that were read one by one ([Readable]).
+    pub(crate) fn of(
+        repo: &str,
+        asks: Vec<LandAsk>,
+        accepted: BTreeMap<String, Accepted>,
+        dropping: Option<LandAsk>,
+    ) -> Self {
+        Self {
+            repo: repo.into(),
+            asks,
+            through: accepted.values().map(|a| a.seq).max().unwrap_or(0),
+            accepted,
+            dropping,
+        }
     }
 
     pub fn asks(&self) -> &[LandAsk] {
