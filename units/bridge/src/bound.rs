@@ -1816,7 +1816,7 @@ mod tests {
         let contracts = std::path::PathBuf::from("../../contracts");
         let p = kit::testing::player::Player::new(std::slice::from_ref(&contracts)).unwrap();
         let coordinator = p.connect("coordinator");
-        let builder = p.connect("builder");
+        let builder = p.connect(&p.identity("builder"));
         let bus = Bus {
             hub: p.connect(&p.identity("bridge")),
             contracts: Arc::new(Mutex::new(p.contracts)),
