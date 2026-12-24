@@ -353,7 +353,7 @@ fn revocations(file: &Value) -> Result<impl Fn(&str, u64) -> bool> {
 
 impl Gate<'_> {
     /// Have the forge read the risk again for this one dispatch, no longer
-    /// than the lease lasts. Every retry asks again.
+    /// than the lease lasts. Every retry asks again. See [super::Proving].
     pub(super) async fn prove(
         &self,
         hub: &dyn Hub,

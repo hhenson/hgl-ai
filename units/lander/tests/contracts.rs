@@ -2,6 +2,9 @@ use hgl_ai_kit::{Message, Place, clock::parse_stamp};
 use hgl_ai_lander::queue::{Queue, Settlement, Withdrawal, read_document};
 use serde_json::{Value, json};
 
+/// The default of `figures.overdue_seconds`.
+const OVERDUE: u32 = 30 * 60;
+
 #[test]
 fn release_suites_use_packed_cargo_targets_and_stable_libtest() {
     let recipe: Value = toml::from_str(include_str!("../tests.toml")).unwrap();
@@ -60,17 +63,17 @@ fn pending_matches_the_fold_at_a_scripted_time() {
     ))
     .unwrap();
     assert_eq!(
-        json!(queue.pending(parse_stamp("20261218T204000Z").unwrap())),
+        json!(queue.pending(parse_stamp("20261218T204000Z").unwrap(), OVERDUE)),
         expected["result"]
     );
-    let at = queue.pending(parse_stamp("20261218T203000Z").unwrap());
+    let at = queue.pending(parse_stamp("20261218T203000Z").unwrap(), OVERDUE);
     assert!(!at[0].overdue);
     assert!(
         at[0]
             .line()
             .ends_with("age 30m (request land-2410-1, revision 3) under way")
     );
-    let later = queue.pending(parse_stamp("20261219T231500Z").unwrap());
+    let later = queue.pending(parse_stamp("20261219T231500Z").unwrap(), OVERDUE);
     assert!(
         later[1]
             .line()
@@ -338,7 +341,7 @@ async fn dispatch_uses_req_order_even_with_equal_intake_or_skewed_clocks() {
     assert_eq!(doc["asks"][1]["under_way"], true);
     assert!(doc.get("through").is_none());
     assert!(Queue::restore("hgl-ai", &doc).is_err());
-    let pending = restarted.pending(parse_stamp("20261218T204001Z").unwrap());
+    let pending = restarted.pending(parse_stamp("20261218T204001Z").unwrap(), OVERDUE);
     assert_eq!(pending[0].entry.pr, 12);
     assert!(pending.iter().all(|p| p.age_seconds == 1801 && p.overdue));
     restarted
@@ -643,10 +646,14 @@ async fn pending_reads_only_public_queues_and_sorts_across_repositories() -> any
         "../../../contracts/lander/cmd.lander.pending.v1.examples/ok/two-asks.json"
     ))?;
     assert_eq!(
-        json!(read_pending(&reader, None).await?),
+        json!(read_pending(&reader, None, OVERDUE).await?),
         expected["result"]
     );
-    assert!(read_pending(&reader, Some("demo")).await?.is_empty());
+    assert!(
+        read_pending(&reader, Some("demo"), OVERDUE)
+            .await?
+            .is_empty()
+    );
     let mut other = queue().document();
     other["repo"] = json!("a.b_c");
     other["asks"][0]["repo"] = json!("a.b_c");
@@ -654,17 +661,20 @@ async fn pending_reads_only_public_queues_and_sorts_across_repositories() -> any
     other["asks"].as_array_mut().unwrap().truncate(1);
     h.doc_create("doc.lander.queue.a_2eb_5fc", other.clone())
         .await?;
-    let all = read_pending(&reader, None).await?;
+    let all = read_pending(&reader, None, OVERDUE).await?;
     assert_eq!(all.len(), 3);
     assert_eq!(all[0].entry.repo, "a.b_c");
     assert_eq!(all[0].age_seconds, 2400);
-    assert_eq!(read_pending(&reader, Some("a.b_c")).await?.len(), 1);
     assert_eq!(
-        json!(read_pending(&reader, Some("hgl-ai")).await?),
+        read_pending(&reader, Some("a.b_c"), OVERDUE).await?.len(),
+        1
+    );
+    assert_eq!(
+        json!(read_pending(&reader, Some("hgl-ai"), OVERDUE).await?),
         expected["result"]
     );
     h.doc_create("doc.lander.queue.wrong", other).await?;
-    assert!(read_pending(&reader, None).await.is_err());
+    assert!(read_pending(&reader, None, OVERDUE).await.is_err());
     assert!(hub.refused_reads().is_empty());
     Ok(())
 }
@@ -679,7 +689,7 @@ async fn replay_and_restart_repair_publication_without_renewing_an_ask() -> anyh
     assert!(journal.enqueue(&request(), intake()).await.is_err());
     let saved = journal.queue().document();
     assert_eq!(saved["asks"][0]["revision"], 1);
-    assert!(read_pending(h.as_ref(), None).await?.is_empty());
+    assert!(read_pending(h.as_ref(), None, OVERDUE).await?.is_empty());
     journal.enqueue(&request(), intake()).await?;
     let published = h.doc_get(VIEW).await?.unwrap();
     assert_eq!(published.value, saved);
@@ -697,7 +707,12 @@ async fn replay_and_restart_repair_publication_without_renewing_an_ask() -> anyh
         next.queue().document()
     );
     next.enqueue(&renewal, intake()).await?;
-    assert_eq!(read_pending(h.as_ref(), None).await?[0].entry.revision, 2);
+    assert_eq!(
+        read_pending(h.as_ref(), None, OVERDUE).await?[0]
+            .entry
+            .revision,
+        2
+    );
     Ok(())
 }
 
@@ -726,7 +741,7 @@ async fn takeover_fences_a_delayed_public_write() -> anyhow::Result<()> {
     next.withdraw(&item).await?;
     gate.open();
     assert!(delayed.await.is_err());
-    assert!(read_pending(h.as_ref(), None).await?.is_empty());
+    assert!(read_pending(h.as_ref(), None, OVERDUE).await?.is_empty());
     let before = h.doc_get(VIEW).await?.unwrap();
     clock.advance(ttl);
     let _third = Journal::acquire(h.clone(), "hgl-ai", "third", ttl).await?;

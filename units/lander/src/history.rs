@@ -84,10 +84,31 @@ pub fn is_fact(m: &Message) -> bool {
     FACTS.contains(&kind) || kind == NOT_RUN || READS.contains(&kind)
 }
 
+/// The facts that can change a judgement without naming the change. The risk
+/// document is out of date after an issue, a comment or a review of an unknown
+/// number (`risk::begins`), and the work of a gate is found by its own ID
+/// (`plan.rs`). Of every other kind the judge takes only what names the change.
+const UNNAMED: [&str; 7] = [
+    "evt.forge.comment",
+    "evt.forge.issue",
+    "evt.forge.review",
+    "evt.builder.built",
+    "evt.builder.not_run",
+    "evt.tester.verdict",
+    NOT_RUN,
+];
+
+/// Whether a fact can be about any change at all. A turn of a control seat
+/// names none, and wakes no loop.
+pub(crate) fn is_news(m: &Message) -> bool {
+    is_fact(m) && (UNNAMED.contains(&m.env.kind.as_str()) || !names(m).1.is_empty())
+}
+
 /// Whether a fact can bear on this change. One that names other work only
-/// cannot. One that names none, or no repository, always can.
+/// cannot. One that names none, or no repository, can where its kind needs no
+/// name ([UNNAMED]).
 pub fn concerns(m: &Message, repo: &str, issue: u64, pr: u64) -> bool {
-    if !is_fact(m) {
+    if !is_news(m) {
         return false;
     }
     let (home, named) = names(m);
