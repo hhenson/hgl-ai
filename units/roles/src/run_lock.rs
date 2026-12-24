@@ -41,11 +41,8 @@ struct Proc {
     token: u64,
 }
 
-impl Proc {
-    fn lives(&self) -> bool {
-        imp::of(self.pid) == Some(*self)
-    }
-}
+/// What is left of a run, each with what binds a signal to that process alone.
+type Found = BTreeMap<Proc, imp::Bound>;
 
 /// A live process of a group, and the token of the process that started it.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
@@ -58,6 +55,9 @@ struct Member {
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 struct Now {
     live: Vec<Member>,
+    /// Those that were in the group before the first of `live` was looked up, and still were
+    /// after the last. While one is there, the group's number is given to no other group.
+    steady: BTreeSet<Proc>,
     /// Proven to have no process that can run. Finding none alive is no proof: one can start
     /// another and end while it is looked up.
     gone: bool,
@@ -75,9 +75,10 @@ impl Groups {
         self.0.entry(group).or_default().extend(holder);
     }
 
-    /// The live processes of the groups that are still the run's: a known process is in the
-    /// group, or one that a known process started. A group with only unknown ones stays
-    /// here, unproven: nothing in it is signalled, and the run is not gone.
+    /// The live processes of the run in its groups: a known one, one that a known one
+    /// started, and where such a one was there all the time, all that were seen with it. A
+    /// group with only unknown ones stays here, unproven: nothing in it is signalled, and
+    /// the run is not gone.
     fn proven(&mut self, mut see: impl FnMut(i32) -> Result<Now>) -> Result<Vec<Proc>> {
         let mut proven = Vec::new();
         let groups: Vec<i32> = self.0.keys().copied().collect();
@@ -85,11 +86,14 @@ impl Groups {
             let now = see(group)?;
             let known = self.0.entry(group).or_default();
             let of_run =
-                |m: &Member| known.contains(&m.proc) || known.iter().any(|k| k.token == m.parent);
-            if now.live.iter().any(of_run) {
-                let live = now.live.iter().map(|m| m.proc);
-                known.extend(live.clone());
-                proven.extend(live);
+                |m: &&Member| known.contains(&m.proc) || known.iter().any(|k| k.token == m.parent);
+            let own: Vec<Proc> = now.live.iter().filter(of_run).map(|m| m.proc).collect();
+            if !own.is_empty() {
+                let one_group = own.iter().any(|p| now.steady.contains(p));
+                let all = now.live.iter().map(|m| m.proc);
+                let admitted: Vec<Proc> = if one_group { all.collect() } else { own };
+                known.extend(&admitted);
+                proven.extend(admitted);
                 continue;
             }
             // No process gets the number of a group that there is. So a leader that is
@@ -171,7 +175,7 @@ impl RunLock {
         let mut saved = groups.clone();
         // The processes left that may be signalled, or none once this role has the lock. A
         // lock that is held with no holder found is never taken for free.
-        let mut left = || -> Result<Option<BTreeSet<Proc>>> {
+        let mut left = || -> Result<Option<Found>> {
             let taken = taken(&file)?;
             if taken && run.is_none() && groups.0.is_empty() {
                 return Ok(None);
@@ -192,7 +196,8 @@ impl RunLock {
             }
             // This can wait for the settings' lock. So look again before the signal.
             let limits = Limits::read(&self.env);
-            let Some(first) = left()? else { break };
+            let Some(mut found) = left()? else { break };
+            let first: BTreeSet<Proc> = found.keys().copied().collect();
             let shown = limits.shown(&wait);
             tracing::warn!(
                 ?first,
@@ -202,12 +207,11 @@ impl RunLock {
             let poll = Duration::from_millis(limits.count(&RUN_POLL_MS));
             let until = Instant::now() + limits.get(&wait);
             let mut sent = BTreeSet::new();
-            let mut found = first.clone();
             loop {
-                for p in &found {
+                for (p, bound) in &found {
                     // What the run starts to clean up after TERM may finish.
                     let meant = signal == libc::SIGKILL || first.contains(p);
-                    if meant && !sent.contains(p) && imp::signal(p, signal) {
+                    if meant && !sent.contains(p) && bound.signal(signal) {
                         sent.insert(*p);
                     }
                 }
@@ -264,10 +268,9 @@ fn taken(file: &File) -> Result<bool> {
 #[cfg(target_os = "linux")]
 mod imp {
     //! `/proc` and pidfds.
-    use super::{Groups, Proc, RUN_ENV};
+    use super::{Found, Groups, Proc, RUN_ENV};
     use anyhow::Result;
     use std::{
-        collections::BTreeSet,
         fs::File,
         os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
         path::Path,
@@ -278,29 +281,49 @@ mod imp {
         Ok(id.trim().to_owned())
     }
 
+    /// A descriptor of one process. A later one with its number is never reached by it.
+    pub struct Bound(OwnedFd);
+
+    impl Bound {
+        /// Whether the process got the signal.
+        pub fn signal(&self, signal: libc::c_int) -> bool {
+            let info = std::ptr::null::<libc::siginfo_t>();
+            // SAFETY: pidfd_send_signal(2) with a null siginfo only sends the signal.
+            let sent = unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    self.0.as_raw_fd(),
+                    signal,
+                    info,
+                    0,
+                )
+            };
+            sent == 0
+        }
+    }
+
+    /// Bind to the process that has the number now, if there is one.
+    pub fn bind(pid: i32) -> Result<Option<Bound>> {
+        // SAFETY: pidfd_open(2) takes a number and flags, and returns a new descriptor.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd < 0 {
+            let e = std::io::Error::last_os_error();
+            return match e.raw_os_error() {
+                // Gone, or the number is a thread's now.
+                Some(libc::ESRCH | libc::EINVAL) => Ok(None),
+                // Never "no process of the run".
+                _ => Err(e.into()),
+            };
+        }
+        // SAFETY: the descriptor is new and owned here.
+        Ok(Some(Bound(unsafe {
+            OwnedFd::from_raw_fd(fd as libc::c_int)
+        })))
+    }
+
     pub fn of(pid: i32) -> Option<Proc> {
         let token = hgl_ai_kit::adaptor::proc::started(pid)?;
         Some(Proc { pid, token })
-    }
-
-    /// Whether this process, and no later one with its number, got the signal.
-    pub fn signal(p: &Proc, signal: libc::c_int) -> bool {
-        // SAFETY: pidfd_open(2) takes a number and flags, and returns a new descriptor.
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, p.pid, 0) };
-        if fd < 0 {
-            return false;
-        }
-        // SAFETY: the descriptor is new and owned here.
-        let fd = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
-        // The descriptor is bound to one process. Alive after that, it is this one.
-        if !p.lives() {
-            return false;
-        }
-        let info = std::ptr::null::<libc::siginfo_t>();
-        // SAFETY: pidfd_send_signal(2) with a null siginfo only sends the signal.
-        let sent =
-            unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), signal, info, 0) };
-        sent == 0
     }
 
     /// The live processes of the run, never this one: those that hold the lock's file, and
@@ -310,13 +333,13 @@ mod imp {
         file: &File,
         run: Option<&str>,
         _groups: &mut Groups,
-    ) -> Result<BTreeSet<Proc>> {
+    ) -> Result<Found> {
         use std::os::unix::fs::MetadataExt as _;
         let id = |m: std::fs::Metadata| (m.dev(), m.ino());
         let lock = id(file.metadata()?);
         let name = run.map(|r| format!("{RUN_ENV}={r}").into_bytes());
         let me = std::process::id() as i32;
-        let mut found = BTreeSet::new();
+        let mut found = Found::new();
         for entry in std::fs::read_dir("/proc")? {
             let entry = entry?;
             let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else {
@@ -325,6 +348,10 @@ mod imp {
             if pid == me {
                 continue;
             }
+            // Bound before anything is read of it.
+            let Some(bound) = bind(pid)? else {
+                continue;
+            };
             let Some(proc) = of(pid) else {
                 continue;
             };
@@ -339,9 +366,9 @@ mod imp {
                         .is_ok_and(|env| env.split(|b| *b == 0).any(|v| v == name))
                 })
             };
-            // The same process before and after: what was read is of no other one.
-            if (holds || named()) && proc.lives() {
-                found.insert(proc);
+            // Still there after the reads, so they were of the process that is bound.
+            if (holds || named()) && bound.signal(0) {
+                found.insert(proc, bound);
             }
         }
         Ok(found)
@@ -352,7 +379,7 @@ mod imp {
 mod imp {
     //! Without `/proc`: `lsof` and libproc. The declarations that libc lacks are as in
     //! `units/cap/src/procs.rs`.
-    use super::{Groups, Member, Now, Proc};
+    use super::{Found, Groups, Member, Now, Proc};
     use anyhow::Result;
     use std::{collections::BTreeSet, ffi::c_int, ffi::c_void, fs::File, path::Path};
 
@@ -440,17 +467,28 @@ mod imp {
         Some(look(pid)?.1.proc)
     }
 
-    /// Whether this process, and no later one with its number, got the signal. An exec
-    /// gives it another version: then the next look tries again.
-    pub fn signal(p: &Proc, signal: libc::c_int) -> bool {
-        let Some(now) = unique(p.pid).filter(|now| now.uniqueid == p.token) else {
-            return false;
-        };
-        let mut token = AuditToken { val: [0; 8] };
-        token.val[5] = p.pid as u32;
-        token.val[7] = now.idversion as u32;
-        // SAFETY: the token is a plain value, and the kernel checks its version.
-        unsafe { proc_signal_with_audittoken(&mut token, signal) == 0 }
+    /// One process, by its unique ID. A later one with its number is never signalled.
+    pub struct Bound(Proc);
+
+    impl Bound {
+        /// Whether the process got the signal. An exec gives it another version: then the
+        /// next look tries again.
+        pub fn signal(&self, signal: libc::c_int) -> bool {
+            let Proc { pid, token } = self.0;
+            let Some(now) = unique(pid).filter(|now| now.uniqueid == token) else {
+                return false;
+            };
+            let mut audit = AuditToken { val: [0; 8] };
+            audit.val[5] = pid as u32;
+            audit.val[7] = now.idversion as u32;
+            // SAFETY: the token is a plain value, and the kernel checks its version.
+            unsafe { proc_signal_with_audittoken(&mut audit, signal) == 0 }
+        }
+    }
+
+    #[cfg(all(test, feature = "integration"))]
+    pub fn bind(pid: i32) -> Result<Option<Bound>> {
+        Ok(of(pid).map(Bound))
     }
 
     /// The numbers of a group's processes at one instant, with those not collected yet.
@@ -482,18 +520,27 @@ mod imp {
 
     fn see(group: i32) -> Result<Now> {
         let pids = listed(group)?;
-        let looked = pids.iter().filter_map(|pid| look(*pid));
-        let live: Vec<Member> = looked
-            .filter(|(of, _)| *of == group)
-            .map(|(_, member)| member)
-            .collect();
+        let look_all = || -> Vec<Member> {
+            let looked = pids.iter().filter_map(|pid| look(*pid));
+            let here = looked.filter(|(of, _)| *of == group);
+            here.map(|(_, member)| member).collect()
+        };
+        let procs = |seen: Vec<Member>| -> BTreeSet<Proc> {
+            seen.into_iter().map(|member| member.proc).collect()
+        };
+        // Each look is at one process at a time, and the number can go to another group
+        // between two of them. Who is there before and after holds it.
+        let before = procs(look_all());
+        let live = look_all();
+        let after = procs(look_all());
+        let steady = before.intersection(&after).copied().collect();
         let gone = live.is_empty() && {
             // One that was listed can have started another before it ended. What had ended
             // before the second list has not, so a list of these alone is the proof.
-            let ended: BTreeSet<i32> = pids.into_iter().filter(|pid| zombie(*pid)).collect();
+            let ended: BTreeSet<i32> = pids.iter().copied().filter(|pid| zombie(*pid)).collect();
             listed(group)?.iter().all(|pid| ended.contains(pid))
         };
-        Ok(Now { live, gone })
+        Ok(Now { live, steady, gone })
     }
 
     /// The live processes of the run, never this one: the holders of the lock's file, and
@@ -503,7 +550,7 @@ mod imp {
         _file: &File,
         _run: Option<&str>,
         groups: &mut Groups,
-    ) -> Result<BTreeSet<Proc>> {
+    ) -> Result<Found> {
         let first: Vec<_> = holders(path)?
             .into_iter()
             .map(|(pid, group)| (group, of(pid)))
@@ -516,21 +563,23 @@ mod imp {
             // Also of a holder that ended meanwhile.
             groups.hold(*group, None);
         }
-        let mut found = BTreeSet::new();
+        let mut found = Found::new();
         if !first.is_empty() {
             // The same process before and after a list that has it: it is the holder.
             let again = holders(path)?;
             for (group, p) in first {
-                let Some(p) = p.filter(|p| again.contains(&(p.pid, group)) && p.lives()) else {
+                let Some(p) =
+                    p.filter(|p| again.contains(&(p.pid, group)) && of(p.pid) == Some(*p))
+                else {
                     continue;
                 };
-                found.insert(p);
+                found.insert(p, Bound(p));
                 if apart(group) {
                     groups.hold(group, Some(p));
                 }
             }
         }
-        found.extend(groups.proven(see)?);
+        found.extend(groups.proven(see)?.into_iter().map(|p| (p, Bound(p))));
         Ok(found)
     }
 
@@ -566,36 +615,22 @@ mod imp {
 mod left {
     use super::*;
 
-    #[test]
-    fn a_number_that_another_process_has_now_is_not_signalled() {
-        let me = imp::of(std::process::id() as i32).unwrap();
-        assert!(me.lives());
-        let gone = Proc {
-            token: me.token + 1,
-            ..me
-        };
-        assert!(!gone.lives());
-        // It would end this test.
-        assert!(!imp::signal(&gone, libc::SIGKILL));
-        assert!(imp::signal(&me, libc::SIGWINCH));
-    }
-
     fn p(pid: i32, token: u64) -> Proc {
         Proc { pid, token }
     }
 
-    /// The live processes of a group as (number, token, the parent's token).
-    fn now(live: &[(i32, u64, u64)]) -> impl FnMut(i32) -> Result<Now> {
+    /// The live processes of a group as (number, token, the parent's token), all of them
+    /// there before and after.
+    fn now(live: &[(i32, u64, u64)]) -> Now {
         let of = |(pid, token, parent): &(i32, u64, u64)| Member {
             proc: p(*pid, *token),
             parent: *parent,
         };
-        let mut live = Some(live.iter().map(of).collect());
-        move |_| {
-            Ok(Now {
-                live: live.take().unwrap(),
-                gone: false,
-            })
+        let live: Vec<Member> = live.iter().map(of).collect();
+        Now {
+            steady: live.iter().map(|m| m.proc).collect(),
+            live,
+            gone: false,
         }
     }
 
@@ -603,30 +638,42 @@ mod left {
     fn a_group_is_the_run_s_for_as_long_as_a_process_of_the_run_is_in_it() {
         let mut groups = Groups::default();
         groups.hold(10, Some(p(10, 5)));
+        let look = |groups: &mut Groups, live: &[_]| groups.proven(|_| Ok(now(live))).unwrap();
         // The holder's child closed the lock. It is known from here on.
-        let found = groups.proven(now(&[(10, 5, 1), (11, 6, 5)])).unwrap();
+        let found = look(&mut groups, &[(10, 5, 1), (11, 6, 5)]);
         assert_eq!(found, [p(10, 5), p(11, 6)]);
         // The holder is gone, and so is the child, which started another one.
-        let found = groups.proven(now(&[(12, 7, 6)])).unwrap();
-        assert_eq!(found, [p(12, 7)]);
+        assert_eq!(look(&mut groups, &[(12, 7, 6)]), [p(12, 7)]);
         // Only processes that nobody knows: no signal, and the run is not gone.
-        assert!(groups.proven(now(&[(13, 9, 8)])).unwrap().is_empty());
+        assert!(look(&mut groups, &[(13, 9, 8)]).is_empty());
         assert_eq!(groups.0.len(), 1);
         // None was seen alive, which is no proof.
-        assert!(groups.proven(now(&[])).unwrap().is_empty());
+        assert!(look(&mut groups, &[]).is_empty());
         assert_eq!(groups.0.len(), 1);
-        let gone = |_| {
-            Ok(Now {
-                live: vec![],
-                gone: true,
-            })
-        };
         let mut ended = groups.clone();
-        assert!(ended.proven(gone).unwrap().is_empty());
-        assert!(ended.0.is_empty());
+        let gone = ended.proven(|_| {
+            Ok(Now {
+                gone: true,
+                ..now(&[])
+            })
+        });
+        assert!(gone.unwrap().is_empty() && ended.0.is_empty());
         // A younger leader has the number now, so the run's group is gone.
-        assert!(groups.proven(now(&[(10, 20, 1)])).unwrap().is_empty());
+        assert!(look(&mut groups, &[(10, 20, 1)]).is_empty());
         assert!(groups.0.is_empty());
+    }
+
+    #[test]
+    fn a_group_that_got_the_number_during_a_look_is_not_the_run_s() {
+        let mut groups = Groups::default();
+        groups.hold(10, Some(p(11, 6)));
+        // The child 11 is seen and ends. Then 10 leads a new group and is seen too.
+        let mut both = now(&[(11, 6, 5), (10, 20, 1)]);
+        both.steady.remove(&p(11, 6));
+        let mut both = Some(both);
+        let found = groups.proven(|_| Ok(both.take().unwrap())).unwrap();
+        assert_eq!(found, [p(11, 6)]);
+        assert_eq!(groups.0[&10], BTreeSet::from([p(11, 6)]));
     }
 
     #[test]
@@ -668,6 +715,21 @@ mod tests {
         assert_eq!(runs.settle().await.err().unwrap().to_string(), "in-use");
         drop(held);
         runs.settle().await.unwrap();
+    }
+
+    #[test]
+    fn a_signal_reaches_the_process_that_was_bound_or_none() {
+        let mut child = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let bound = imp::bind(child.id() as i32).unwrap().unwrap();
+        // It is ignored by default.
+        assert!(bound.signal(libc::SIGWINCH));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // The number is free for another one.
+        assert!(!bound.signal(libc::SIGWINCH));
     }
 
     /// hgl-ai#4880: the holder ends at TERM, and its child neither ends nor has the lock.

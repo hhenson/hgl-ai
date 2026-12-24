@@ -202,14 +202,23 @@ impl<'a> Control<'a> {
     /// Take in the lines that are here, also those that the bridge wrote while this turn did
     /// not wait: an end among them applies before a launch.
     pub async fn heard(&mut self) {
-        // The reader of the bridge's lines shares this task. The first yield polls the
-        // input, and by the end of the next one the reader has run.
-        for _ in 0..3 {
-            tokio::task::yield_now().await;
-        }
-        while let Ok(line) = self.replies.try_recv() {
-            if let Some(reason) = self.apply(&line) {
-                self.ended.get_or_insert(reason);
+        loop {
+            // The reader of the bridge's lines shares this task. The first yield polls the
+            // input, and by the end of the next one the reader has run.
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            let mut quiet = true;
+            while let Ok(line) = self.replies.try_recv() {
+                quiet = false;
+                if let Some(reason) = self.apply(&line) {
+                    self.ended.get_or_insert(reason);
+                }
+            }
+            // A full queue holds the reader up. So it is done only once it had room and
+            // brought nothing.
+            if quiet || self.ended.is_some() {
+                return;
             }
         }
     }
@@ -272,11 +281,16 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_end_that_waits_to_be_read_applies_before_a_launch() {
         let j = Job::parse(&example("assign")).unwrap();
-        let (send, replies) = mpsc::channel(1);
+        let (send, replies) = mpsc::channel(2);
         let mut control = Control::new(&j, replies);
-        let end = json!({"turn":j.turn_id,"reason":"stop","decision":{"action":"end"}});
+        let mut end = json!({"turn":"another","reason":"stop","decision":{"action":"end"}});
         let reader = async {
             tokio::task::yield_now().await;
+            // More lines of other turns than the queue takes, and then the end.
+            for _ in 0..5 {
+                send.send(end.clone()).await.unwrap();
+            }
+            end["turn"] = json!(j.turn_id);
             send.send(end).await.unwrap();
         };
         tokio::join!(control.heard(), reader);
