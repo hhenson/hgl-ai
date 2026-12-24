@@ -13,7 +13,7 @@ use crate::{
     journal::{Asked, Gate, GateUnit, Journal, Stuck, Works},
     landing::{MAIN, Remotes, Staged, pull_ref},
     loss::{self, Lost},
-    overrides::Aside,
+    overrides::{self, Aside},
     plan::{self, State, Told},
     queue::{LandAsk, NotNow, Withdrawal, public_key},
     redact::redact,
@@ -546,6 +546,9 @@ impl Lander {
     async fn drop_(&self, req: &Message, ov: &Override) -> Result<Changed> {
         let s = self.settings.current();
         let (_, repo) = permitted(&s, req, ov)?;
+        if overrides::merge_of(&ov.item)?.is_some() {
+            return self.pass_merge(req, ov, repo).await;
+        }
         let aside = match Aside::of(&ov.item)? {
             Some(named) => Some((named, self.own_remotes(repo, &s).await?)),
             None => None,
@@ -594,6 +597,35 @@ impl Lander {
         Ok(Changed {
             before: Some(json!(ask)),
             after: Some(after),
+            ..Default::default()
+        })
+    }
+
+    /// The way `drop` of a merge by hand that cannot be recorded (#4366). It needs
+    /// neither the journal nor the forge, so nothing that stops those holds it up.
+    async fn pass_merge(&self, req: &Message, ov: &Override, repo: &str) -> Result<Changed> {
+        let r = self.repo(repo);
+        // No look at the merges is under way meanwhile: see `by_hand`.
+        let _slot = r.slot.lock().await;
+        let (by, item) = (&req.env.id, json!(ov.item));
+        let passed = loop {
+            match follow::set_aside(self.hub.as_ref(), repo, by, &item).await {
+                // It can have been written. The kit records this answer for good.
+                Err(e) if e.is::<HubError>() => {
+                    self.note(repo, Some(format!("override {by}: {e:#}")));
+                    let figures = self.settings.current().figures;
+                    let clock = self.hub.clock();
+                    clock
+                        .until(self.now() + seconds(figures.retry_seconds))
+                        .await;
+                }
+                ended => break ended?,
+            }
+        };
+        r.news.send_modify(|n| *n += 1);
+        Ok(Changed {
+            before: Some(json!(passed)),
+            after: Some(Value::Null),
             ..Default::default()
         })
     }
@@ -873,11 +905,11 @@ impl Lander {
         // As soon as a head is known: evidence counts only from here on.
         let unseen = self.see(&mut lane.visits, &lane.repo, remotes).await;
         // Before any landing of this round, so that the events keep the order of `main`.
-        let more = match self.by_hand(&lane.repo, remotes, &file).await {
-            Ok(more) => more,
+        let (more, unrecorded) = match self.by_hand(&lane.repo, remotes, &file).await {
+            Ok(more) => (more, None),
             Err(e) => {
-                trouble.get_or_insert(format!("a merge by hand is not recorded: {e:#}"));
-                false
+                let why = format!("a merge by hand is not recorded: {e:#}");
+                (false, Some(why))
             }
         };
         let mut gating = false;
@@ -892,8 +924,18 @@ impl Lander {
             }
         }
         let trouble = trouble.or(unseen.err().map(|e| format!("{e:#}")));
+        // It can stay for long, so it stands beside the trouble of an ask and hides none.
+        let trouble = match (trouble, unrecorded) {
+            (Some(why), Some(merge)) => Some(format!("{why}; {merge}")),
+            (why, merge) => why.or(merge),
+        };
         // After an error the rest is read at the next look.
-        Ok((more && trouble.is_none(), trouble))
+        let more = more && trouble.is_none();
+        if more {
+            // `keep` runs the next round at once and does not say that this one was well.
+            self.note(&lane.repo, None);
+        }
+        Ok((more, trouble))
     }
 
     /// Record what a person merged on a served repository (#4328). `true`: there is

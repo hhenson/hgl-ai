@@ -103,8 +103,9 @@ impl Remotes {
     }
 
     /// Whether this lander made the merge. v2's lander commits by the same address,
-    /// so a mark on the forge has to state the attempt as well.
-    pub(crate) async fn made(&self, pr: u64, merge: &str) -> Result<bool> {
+    /// so a mark on the forge has to state the attempt as well. Of which pull request
+    /// does not count: Forge can name the merge for each one whose head it brought.
+    pub(crate) async fn made(&self, merge: &str) -> Result<bool> {
         ensure!(full_head(merge), "invalid merge commit");
         let args = ["show", "-s", "--format=%ce", merge];
         let by = self.ws.run_checked(&args, None, None).await?;
@@ -124,7 +125,7 @@ impl Remotes {
         let mut lands = marks
             .split('\0')
             .filter_map(|text| Attempt::of_message(text).ok()?.land);
-        Ok(lands.any(|land| land.pr == pr && land.base == *base && land.head == *head))
+        Ok(lands.any(|land| land.base == *base && land.head == *head))
     }
 
     /// The first Git action on startup or takeover: no older push can land

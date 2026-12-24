@@ -2,6 +2,7 @@
 //! is recorded once with the mark `owner`, and the lander's own landing is not
 //! recorded again.
 use super::follow::{MANIFEST, merged, recorded, told, unmoved};
+use super::renew::{record, refusal};
 use super::repository::with_text;
 use super::*;
 
@@ -128,6 +129,10 @@ async fn a_landers_merge_without_its_event_is_told_apart_by_the_mark() -> Result
                 .await?;
         }
         let own = by_a_lander(&fleet).await?;
+        if marked {
+            // Its head came with the landing of 34 (hgl-ai#4366).
+            told(&fleet, "pr-36", 36, &"e".repeat(40), &own).await?;
+        }
         let head = with_text(ws, &own, "docs/b", "3\n").await?;
         let by_hand = merged(&fleet, &own, &head).await?;
         told(&fleet, "pr-35", 35, &head, &by_hand).await?;
@@ -205,5 +210,141 @@ async fn a_write_that_fails_records_the_merge_by_hand_once() -> Result<()> {
         assert_eq!(recorded(&hub), [34], "{point} {after}");
         running.stop().await?;
     }
+    Ok(())
+}
+
+/// Forge tells of a merge of pull request 36 that `main` does not hold. Returns what
+/// sets it aside, but for the request's ID, and the command for that.
+async fn astray(fleet: &Fleet, hub: &MemoryHub) -> Result<(Value, String)> {
+    let (head, merge) = ("e".repeat(40), "d".repeat(40));
+    told(fleet, "pr-36", 36, &head, &merge).await?;
+    let events = stated(hub, "evt.forge.pr");
+    let at = events.iter().find(|m| m.env.id == "pr-36").unwrap();
+    let at = at.place.seq;
+    let item = json!({"repo":"demo","pr":36,"head":head,"at":at,"id":"pr-36","merge":merge});
+    let command = format!(
+        "hgl-ai land override drop demo#36 {head} --at {at} --event-id pr-36 --merge {merge} \
+         --reason TEXT"
+    );
+    Ok((item, command))
+}
+
+async fn drop_merge(fleet: &Fleet, id: &str, item: &Value) -> Result<Reply> {
+    let body = json!({"way":"drop","item":item,"reason":"gone from main"});
+    let request = Draft::new("req.lander.override", body).id(id);
+    fleet.ask("operator", request).await
+}
+
+/// hgl-ai#4366: the merges after it are recorded once the operator set it aside, and
+/// the health check no longer names it while there is more to read.
+#[tokio::test]
+async fn a_merge_that_cannot_be_recorded_is_set_aside() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    let (ws, s) = (&fleet.rig.primary, fleet.rig.staged.clone());
+    let (item, command) = astray(&fleet, &hub).await?;
+    let first = merged(&fleet, &s.main, &s.head).await?;
+    let next = with_text(ws, &first, "docs/b", "3\n").await?;
+    let second = merged(&fleet, &first, &next).await?;
+    told(&fleet, "pr-34", 34, &s.head, &first).await?;
+    told(&fleet, "pr-35", 35, &next, &second).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let act = async {
+        idle.notified().await;
+        let shown = health(&fleet).await?;
+        assert!(shown.contains("is not on main"), "{shown}");
+        assert!(shown.contains(&command), "{shown}");
+        for (key, other) in [
+            ("merge", json!("c".repeat(40))),
+            ("head", json!("c".repeat(40))),
+            ("id", json!("pr-34")),
+            ("at", json!(item["at"].as_u64().unwrap() + 1)),
+            ("pr", json!(34)),
+        ] {
+            let mut wrong = item.clone();
+            wrong[key] = other;
+            let reply = drop_merge(&fleet, &format!("no-{key}"), &wrong).await?;
+            let why = refusal(reply);
+            assert!(why.contains("not the next one"), "{why}");
+        }
+        assert!(recorded(&hub).is_empty());
+        // The place after the one set aside, after 34 and after 35.
+        let gates = [(); 3].map(|()| hub.gate(&format!("put:{BYHAND}")));
+        gates[0].open();
+        gates[1].open();
+        assert_eq!(drop_merge(&fleet, "drop-1", &item).await?.state, Said::Done);
+        gates[2].reached().await;
+        let shown = health(&fleet).await?;
+        assert!(shown.contains("no landing deferred by an error"), "{shown}");
+        gates[2].open();
+        hub.until(|hub| passed(hub, &second)).await;
+        let why = refusal(drop_merge(&fleet, "drop-2", &item).await?);
+        assert!(why.contains("no merge waits"), "{why}");
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    assert_eq!(recorded(&hub), [34, 35]);
+    let before = &record(&hub, "drop-1")["before"];
+    assert_eq!(before["event"], "pr-36");
+    assert_eq!(before["merge"], item["merge"]);
+    running.stop().await?;
+    Ok(())
+}
+
+/// The answer to an override is kept for good, so a fault of the hub is none.
+#[tokio::test]
+async fn a_write_that_fails_sets_the_merge_aside_later() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    let (item, _) = astray(&fleet, &hub).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let act = async {
+        idle.notified().await;
+        hub.cut(BYHAND, 0);
+        let again = async {
+            idle.notified().await;
+            fleet.clock.advance(seconds(RETRY));
+        };
+        let (reply, ()) = tokio::join!(drop_merge(&fleet, "drop-1", &item), again);
+        assert_eq!(reply?.state, Said::Done);
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    assert!(recorded(&hub).is_empty());
+    running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#4366: a merge that waits does not hide why an ask does.
+#[tokio::test]
+async fn the_trouble_of_an_ask_shows_beside_a_merge_that_waits() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Work::Once("hub unreachable at x: y")).await?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let (_, command) = astray(&fleet, &hub).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let act = async {
+        loop {
+            // The first can be from a look before the gate was asked for.
+            idle.notified().await;
+            let shown = health(&fleet).await?;
+            assert!(shown.contains(&command), "{shown}");
+            if shown.contains("did not take the gate request") {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    running.stop().await?;
     Ok(())
 }
