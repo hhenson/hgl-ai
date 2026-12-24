@@ -634,6 +634,8 @@ Work that was stopped or not run gives no reply. Once every try at it has ended 
 and none is under way, an `assign` to the worker ends the wait and starts its turn
 (hgl-ai#4213), whether it came before that end or after. Until then the note waits
 as any other. The records are read again just before the note is claimed.
+A reused result whose source a `fresh` replaced counts as no result
+(hgl-ai#4635). The note then waits until the attempt that takes over is written.
 
 A wait for a helper's report has a limit (hgl-ai#4217): `helper_report_s`, read
 again at each beat. Once a debug or tests ask is that old, `src/unreported.rs` sends

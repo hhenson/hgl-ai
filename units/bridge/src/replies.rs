@@ -522,9 +522,10 @@ async fn over_without_result(bus: &Bus, value: &Value, ask: &Value) -> Result<bo
 }
 
 /// The records of the work that `ours` takes, from `id` on, less those that a
-/// `fresh` replaced. None at all where one that replaces another is not written
-/// yet. An id starts with the second in which its work was asked for, by the
-/// clock of the host that asked: records an hour older are not read.
+/// `fresh` replaced, or whose reused result it replaced. None at all where an
+/// attempt that takes over from one of these is not written yet. An id starts
+/// with the second in which its work was asked for, by the clock of the host
+/// that asked: records an hour older are not read.
 async fn attempts(
     bus: &Bus,
     of: &str,
@@ -554,7 +555,28 @@ async fn attempts(
         return Ok(Vec::new());
     }
     found.retain(|r| r.get("replaced").is_none());
-    Ok(found)
+    let (mut current, mut successors) = (Vec::new(), Vec::new());
+    for r in found {
+        if let Some(from) = r["reused"]["from"].as_str()
+            && let Some(source) = record(bus, of, from).await?
+            && let Some(by) = source["replaced"]["by"].as_str()
+        {
+            successors.push(by.to_owned());
+        } else {
+            current.push(r);
+        }
+    }
+    // The `fresh` may be another asker's. The attempt that then takes over here
+    // is asked by the same override, so its id is of the same second or later.
+    let taken_over = |by: &String| {
+        let since = made(by.as_str());
+        let id = |r: &Value| r["id"].as_str().and_then(made);
+        current.iter().any(|r| id(r) >= since)
+    };
+    if !successors.iter().all(taken_over) {
+        return Ok(Vec::new());
+    }
+    Ok(current)
 }
 
 /// What a record and a summary both state is equal.
