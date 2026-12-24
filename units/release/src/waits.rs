@@ -42,6 +42,9 @@ pub struct Cause {
     pub key: String,
     pub step: String,
     pub what: String,
+    /// Of a review: how the request for it stands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stands: Option<String>,
     /// The issue that asks for it, or that is itself the blocker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue: Option<u64>,

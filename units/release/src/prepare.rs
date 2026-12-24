@@ -31,6 +31,7 @@ use crate::{
     proof::Records,
     redact::line,
     reviews,
+    revoked::{Revoked, Rules},
     run::{self, Run, State, StepState},
     sources::{Forge, Github, Wrong, wrong},
     waits,
@@ -70,6 +71,7 @@ pub struct Preparer {
     figures: Arc<Live>,
     forge: Arc<dyn Forge>,
     github: Arc<dyn Github>,
+    rules: Rules,
     /// One thing at a time: a run is read, taken on and written by one.
     busy: tokio::sync::Mutex<()>,
     wake: Notify,
@@ -85,6 +87,7 @@ impl Preparer {
         figures: Arc<Live>,
         forge: Arc<dyn Forge>,
         github: Arc<dyn Github>,
+        rules: Rules,
     ) -> Self {
         Self {
             hub,
@@ -92,6 +95,7 @@ impl Preparer {
             figures,
             forge,
             github,
+            rules,
             busy: tokio::sync::Mutex::default(),
             wake: Notify::new(),
             records: Records::default(),
@@ -108,7 +112,7 @@ impl Preparer {
     }
 
     pub fn checks(&self) -> Vec<Check> {
-        let mut checks = vec![self.figures.check(&self.list)];
+        let mut checks = vec![self.figures.check(&self.list), self.rules.check()];
         checks.extend(self.github.check());
         let trouble = self.trouble.lock().unwrap_or_else(PoisonError::into_inner);
         checks.extend(trouble.iter().map(|(repo, why)| {
@@ -400,6 +404,7 @@ impl Preparer {
             revision: doc.revision,
             run,
         };
+        let mut again = false;
         loop {
             if held.run.state != State::Preparing || held.run.stop.is_some() {
                 return Ok(None);
@@ -415,6 +420,13 @@ impl Preparer {
                     Ok(Looked::Waits(next)) => return Ok(next),
                     Err(e) => (step, Err(e)),
                 }
+            } else if !again && !self.reviews_stand(&held.run).await? {
+                again = true;
+                tracing::warn!(repo = %r.repo, "a review counts no longer, by the revoked bridges");
+                let open = json!({ "state": "open", "at": utc_stamp(self.now()) });
+                set_step(&mut held.value, "reviews", open);
+                self.save(&mut held).await?;
+                continue;
             } else {
                 // The question is the next piece's.
                 return Ok(None);
@@ -429,6 +441,18 @@ impl Preparer {
                 Err(e) => return self.failed(&mut held, step, &e, figures).await,
             }
         }
+    }
+
+    /// Whether the reviews that passed still count, which holds until the tag.
+    async fn reviews_stand(&self, run: &Run) -> Result<bool> {
+        if run
+            .step("reviews")
+            .is_none_or(|s| s.state != StepState::Done)
+        {
+            return Ok(true);
+        }
+        let revoked = self.rules.now().map_or(Revoked::Unknown, Revoked::Rows);
+        reviews::stand(self.hub.as_ref(), &run.repo, &run.changes, &revoked).await
     }
 
     /// The version and its cut, where a file holds the version: found on `main`, or asked

@@ -118,15 +118,23 @@ pub fn poster(app: &App, h: &HeaderMap) -> Result<Session, Refused> {
     Ok(s)
 }
 
-/// `GET /api/session`: who is signed in, by the handle and never the email. Without a
-/// session, whether there is a sign-in at all.
+/// `GET /api/session`: who is signed in, by the handle and never the email. `id` tells two
+/// users apart, since a handle can go to another one, and some have none (hgl-ai#4654). Without
+/// a session, whether there is a sign-in at all.
 pub async fn session_info(State(app): AppState, h: HeaderMap) -> Response {
     match session(&app, &h) {
-        Some(s) => Json(json!({
-            "user": app.auth.handle_only(&s.user),
-            "may_enrol": app.auth.may_enrol(&s),
-        }))
-        .into_response(),
+        Some(s) => match app.auth.id_of(&s.user) {
+            Some(id) => Json(json!({
+                "id": id,
+                "user": app.auth.handle_only(&s.user),
+                "may_enrol": app.auth.may_enrol(&s),
+            }))
+            .into_response(),
+            None => json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the console cannot read who you are; try again",
+            ),
+        },
         None => {
             let ready = app.auth.ready().is_ok();
             let answer = json!({ "error": "not signed in", "sign_in": ready });
