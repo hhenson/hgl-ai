@@ -436,14 +436,20 @@ before, and so does a program that could not judge.
   holds what was told, so that holds for every build, builder and start.
 - An event names only the findings that were not told before. A fault that no build met for
   `waits.fault_known` is forgotten.
-- A change can start from an older main. So the program also runs on the newest main that
-  the checkout knows, and what that no longer has is not told. `main` is that commit.
-  The run on it has the time of a step for itself. Without its answer the step passes all
-  the same, and a later build tells the fault.
-- A build only writes the document, once, with the event to send. The builder sends it
-  beside its builds, at its start too, and again after `waits.result_retry` while the hub
-  does not take it. So an alert holds up no build, no result and no start. An event sent
-  again keeps its id.
+- `main` in the event is the commit that the change starts from, and the text names it. It
+  can be older than the newest main, so a fault that main has repaired since can be told
+  once.
+- A build leaves all that it met in `faults/<build>` of the builder's `root`, before its
+  result, and does nothing on the hub for it. So an alert holds up no build, no result and
+  no start.
+- Beside its builds, and at its start, the builder compares that with what was told. The new
+  findings are counted in an event and known in one write of the document, and the file goes
+  after it. While the hub is away it tries again after `waits.result_retry`. An event sent
+  again keeps its id. So neither the hub nor a restart loses a fault that a build with a
+  result met, while the disk of the builder stays. A build that was cut short tells
+  nothing, and the next one that meets the fault does.
+- An event shows at most 256 KiB of findings, and `total` counts all of them. Where a
+  document has no room for more keys, the findings left out are told again.
 
 **Reuse:** the program is an input of the work, by its version and build, or the installed
 one by its content. A Ready pass answers a gate only while the same programs are there.

@@ -237,7 +237,7 @@ pub struct Worker {
     task_trees: TreeLocks,
     unsubmitted: Arc<Mutex<BTreeSet<String>>>,
     retry_landing: Arc<tokio::sync::Notify>,
-    /// A build has kept a fault of main to tell.
+    /// A build has met a fault of main to tell.
     faults: Arc<tokio::sync::Notify>,
     cleanup: Arc<tokio::sync::Mutex<()>>,
     kept: Arc<owner::Kept>,
@@ -666,7 +666,6 @@ impl Worker {
         drop(permit);
         let mut released = false;
         let mut freed = true;
-        let mut main = None;
         let answer = if let Some(leader) = self.landed_work(h.as_ref(), r).await? {
             Some((leader, ReuseKind::Pass))
         } else {
@@ -722,16 +721,16 @@ impl Worker {
                 );
                 tree_key = job.tree_key.clone();
             }
-            main = job.opts.main.clone();
-            let result = self.execute(h.clone(), &mut d, job, cancel.clone()).await?;
+            let result = self.execute(h.clone(), &mut d, job, cancel.clone()).await;
+            // It is on the disk, whatever becomes of the result.
+            if self.lane.has_met(id) {
+                self.faults.notify_one();
+            }
+            let result = result?;
             freed = self.free(&tree_key, id).await?;
             released = true;
             result
         };
-        // Before the result is saved, so that a stop between the two does not lose it.
-        if let Some(main) = main {
-            self.keep_faults(h.as_ref(), &d.value, &main).await;
-        }
         if !released {
             freed = self.free(&tree_key, id).await?;
         }

@@ -7,7 +7,7 @@ use crate::{
     unit::HOME,
 };
 use anyhow::{Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf};
@@ -16,7 +16,7 @@ const UNIT: &str = "checks";
 const PROGRAM: &str = "hgl-ai-checks";
 
 /// A passed artifact of `units/checks` whose files are here.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Landed {
     /// The commit of main that last changed the unit.
     pub version: String,
@@ -157,17 +157,8 @@ impl Lane {
             .into_iter()
             .filter_map(|side| change[side].as_object());
         let changed = paths.flat_map(|files| files.keys().cloned()).collect();
-        // A gate's base and a landed commit can be older than what was fetched.
-        let args = ["merge-base", "--is-ancestor", &commit, "origin/main"];
-        let ahead = (self.exec.git(&ws.src, &args)).is_ok_and(|out| out.ok);
-        let now = if ahead {
-            self.git(&ws.src, &["rev-parse", "origin/main"])?
-        } else {
-            commit.clone()
-        };
         Ok(Some(Main {
             commit,
-            now,
             changed,
             judge: judge.name,
             program: judge.program,

@@ -906,58 +906,31 @@ fn a_retry_that_cannot_start_leaves_the_failure() {
     assert_eq!(log, b"error: first");
 }
 
-/// The review of #4676: the check of the newest main serves the alert alone.
+/// The second ruling on #4676: the comparison that decides the step serves the alert too.
 #[test]
-fn a_newest_main_that_is_not_judged_takes_no_pass_from_a_step() {
+fn an_excused_step_runs_no_command_for_its_alert_alone() {
     let found = serde_json::json!({"rule":"r","file":"f","message":"m"});
     let report = |at: &str| format!("at {at}\n{}\n", serde_json::json!({"findings":[found]}));
-    let ends = |exit| StepRun {
-        exit: Some(exit),
+    let mut build = Build::new(&[("checks-units", &[])]);
+    let main = std::sync::Arc::new(super::known::Main {
+        commit: "older".into(),
         ..Default::default()
-    };
-    for (now, told, status) in [
-        (ends(0), 1, StepStatus::Pass),
-        (
-            StepRun {
-                limit: Some("time"),
-                ..Default::default()
-            },
-            0,
-            StepStatus::Pass,
-        ),
-        (
-            StepRun {
-                unreachable: true,
-                ..Default::default()
-            },
-            0,
-            StepStatus::Stopped,
-        ),
-    ] {
-        let mut build = Build::new(&[("checks-units", &[])]);
-        let main = std::sync::Arc::new(super::known::Main {
-            commit: "old".into(),
-            now: "new".into(),
+    });
+    build.opts.main = Some(main.clone());
+    let ran = std::sync::Mutex::new(Vec::new());
+    let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
+        ran.lock().unwrap().push(step.name.clone());
+        let compares = step.name.ends_with("@main");
+        std::fs::write(log, report("tree") + &report("older")).unwrap();
+        StepRun {
+            exit: Some(if compares { 0 } else { 3 }),
             ..Default::default()
-        });
-        build.opts.main = Some(main.clone());
-        let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
-            let at = step.name.strip_prefix("checks-units").unwrap();
-            let (text, run) = match at {
-                "" => (String::new(), ends(3)),
-                "@main" => (report("tree") + &report("old"), ends(0)),
-                "@now" => (report("new"), now.clone()),
-                _ => panic!("{at}"),
-            };
-            std::fs::write(log, text).unwrap();
-            run
-        });
-        let driven = build.run::<1>(&exec, &Cancel::default(), |_| {});
-        let step = &driven.summary.steps[0];
-        assert_eq!(step.status, status, "{step:?}");
-        assert_eq!(driven.unreachable, status == StepStatus::Stopped);
-        assert_eq!(main.met.lock().unwrap().len(), told);
-    }
+        }
+    });
+    let driven = build.run::<1>(&exec, &Cancel::default(), |_| {});
+    assert_eq!(statuses(&driven.summary), [StepStatus::Pass]);
+    assert_eq!(*ran.lock().unwrap(), ["checks-units", "checks-units@main"]);
+    assert_eq!(main.met.lock().unwrap()[0].findings, [found]);
 }
 
 #[test]
