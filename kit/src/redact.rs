@@ -2,7 +2,7 @@
 //! (hgl-ai#3528). How a unit lays out its own text stays with the unit.
 
 use regex::Regex;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::LazyLock;
 
@@ -377,6 +377,71 @@ impl Line {
     }
 }
 
+/// The quotes that are open at a place on a line, from the outside in. One that is still open
+/// when a quote around it closes was part of that text.
+#[derive(Default)]
+struct Open {
+    quotes: Vec<Quote>,
+    /// Where each stands in `quotes`, and whether its text is literal.
+    places: HashMap<Quote, (usize, bool)>,
+}
+
+impl Open {
+    /// Go past a quote. In a `shell` a backslash in single quotes escapes no quote.
+    fn pass(&mut self, quote: Quote, literal: bool, shell: bool) {
+        read(quote.slashes + 1);
+        let closes = |slashes: usize| {
+            let open = Quote { slashes, ..quote };
+            let (place, literal) = *self.places.get(&open)?;
+            let ends = (quote.slashes - slashes).is_multiple_of(2 * (slashes + 1))
+                || (shell && quote.mark == b'\'' && !literal);
+            ends.then_some(place)
+        };
+        if let Some(place) = (0..=quote.slashes).filter_map(closes).min() {
+            for closed in self.quotes.drain(place..) {
+                self.places.remove(&closed);
+            }
+        } else {
+            self.places.insert(quote, (self.quotes.len(), literal));
+            self.quotes.push(quote);
+        }
+    }
+}
+
+/// What the names on one line share. Each line has its own: to clear a map takes as long as
+/// it once was large.
+#[derive(Default)]
+struct Shared {
+    /// Where a value ends after each step.
+    values: HashMap<Step, usize>,
+    /// Where a text in quotes around a field ends after each step.
+    enclosed: HashMap<Step, usize>,
+    /// The first quotes of the line, so many of which `open` has passed.
+    passed: usize,
+    /// The open quotes, as text with escapes and as a shell reads it.
+    open: [Open; 2],
+}
+
+impl Shared {
+    fn room(&self) -> usize {
+        let places = self.open.iter().map(|open| open.places.capacity());
+        self.values.capacity() + self.enclosed.capacity() + places.sum::<usize>()
+    }
+
+    /// Pass the quotes of the line up to `to`.
+    fn pass(&mut self, s: &str, line: &Line, to: usize) {
+        while let Some(token) = line.quotes.get(self.passed)
+            && token.text() <= to
+        {
+            let literal = line.is_literal(s, self.passed);
+            for (open, shell) in self.open.iter_mut().zip([false, true]) {
+                open.pass(token.quote, literal, shell);
+            }
+            self.passed += 1;
+        }
+    }
+}
+
 /// Whether a `Digest` parameter's value follows `text`: `=`, then only horizontal white space.
 fn separates(text: &str) -> bool {
     let mut text = text;
@@ -411,35 +476,22 @@ fn fields(s: &str) -> Vec<Range<usize>> {
     // Names can share a run of schemes and a value's end. These keep the search linear in
     // the text: the last two runs, before and in a quote, and whether `Digest` is in them,
     // the last value, the last stretch without a quote, the end of the last `Digest` value,
-    // and, for the line, where a value ends after each step, and a text in quotes.
+    // and what the names of the line share.
     let mut runs = [(0..0, false), (0..0, false)];
     let mut value: Option<Range<usize>> = None;
     let mut plain = 0..0;
     let mut word_end = 0;
     let mut digest_end = 0;
     let mut line = Line::default();
-    let mut ends: HashMap<Step, usize> = HashMap::new();
-    let mut enclosed_ends: HashMap<Step, usize> = HashMap::new();
-    // The quotes an odd number of which stand before the name, of the first `counted`.
-    let mut odd: HashSet<Quote> = HashSet::new();
-    let mut counted = 0;
+    let mut shared = Shared::default();
     let mut found = Vec::new();
     for name in NAME.find_iter(s) {
         if name.start() >= line.end {
             line = Line::new(s, line.end, name.start());
-            ends.clear();
-            enclosed_ends.clear();
-            odd.clear();
-            counted = 0;
+            read(shared.room());
+            shared = Shared::default();
         }
-        while let Some(token) = line.quotes.get(counted)
-            && token.text() <= name.end()
-        {
-            if !odd.remove(&token.quote) {
-                odd.insert(token.quote);
-            }
-            counted += 1;
-        }
+        shared.pass(s, &line, name.end());
         let named = name.as_str().contains([':', '=']);
         let mut after_scheme = |at: usize| {
             if let Some((run, digest)) = runs.iter().find(|(run, _)| run.contains(&at)) {
@@ -468,15 +520,23 @@ fn fields(s: &str) -> Vec<Range<usize>> {
         {
             (digest, header) = (true, Some(first));
         }
-        // The quote before the name is the one that these texts are in.
-        let around = |quote| odd.contains(&quote) != (before_quote == Some(quote));
+        let Shared {
+            values: ends,
+            enclosed,
+            open,
+            ..
+        } = &mut shared;
+        // However the line is read. The quote before the name is the one that a text around
+        // the field is in.
+        let is_open = |quote| open.iter().all(|open| open.places.contains_key(&quote));
+        let around = |quote| is_open(quote) && before_quote != Some(quote);
         if named && digest && name.start() >= digest_end {
             digest_end = header.map_or(line.end, |open| {
                 line.enclosed(s, open, true, around, &mut HashMap::new()).0
             });
             found.push(name.start()..digest_end);
         } else if let Some(open) = before
-            && let (end, true) = line.enclosed(s, open, false, around, &mut enclosed_ends)
+            && let (end, true) = line.enclosed(s, open, false, around, enclosed)
         {
             found.push(name.start()..end);
         }
@@ -485,7 +545,7 @@ fn fields(s: &str) -> Vec<Range<usize>> {
         let end = if let Some(value) = known {
             value.end
         } else {
-            let around = |quote| odd.contains(&quote) || before_quote == Some(quote);
+            let around = |quote| is_open(quote) || before_quote == Some(quote);
             let mut end = from;
             let mut passed = Vec::new();
             let mut steps = vec![first.map_or(Step::Word(from), |open| {
@@ -947,6 +1007,12 @@ mod tests {
         ] {
             is_read_a_fixed_number_of_times(shape, &line);
         }
+
+        // The tables of a long line are not cleared again for each line after it.
+        let lines = "token=x ".repeat(4_000) + &"\ntoken=x".repeat(4_000);
+        is_read_a_fixed_number_of_times("many lines", &lines);
+        let quotes = rising("", "\"") + "token=x" + &"\n\"token=x".repeat(4_000);
+        is_read_a_fixed_number_of_times("many quotes, many lines", &quotes);
     }
 
     fn is_read_a_fixed_number_of_times(shape: &str, line: &str) {
