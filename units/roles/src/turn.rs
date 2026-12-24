@@ -1005,6 +1005,7 @@ async fn run_held(
                 ready: &ready,
                 given: kept.given.get(&j.session_name()),
                 limits: &limits,
+                relay: control.bridge.is_some(),
             });
             launch::launch(env, &handler, &ck.dir, prompt, idle, out, control, &mut run).await
         };

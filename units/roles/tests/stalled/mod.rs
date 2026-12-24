@@ -118,7 +118,7 @@ fn a_make_that_tree_refuses_names_the_way_for_its_reason() {
     refuse("not-clean", off);
     let r = f.turn(&assign());
     assert_eq!(r["outcome"], "prep-failed", "{r}");
-    names(&r, off, &[REMOVE, REOPEN]);
+    names(&r, "HEAD is on branch side", &[REMOVE, REOPEN]);
 
     // A tree at another branch than the request's is set to it, and loses nothing.
     let other = "requested branch differs from the working tree";
@@ -148,7 +148,11 @@ fn a_journal_that_cannot_be_read_names_the_way_to_a_new_place() {
         fs::write(f.src.parent().unwrap().join("work.json"), bytes).unwrap();
         let r = f.turn(&next());
         assert_eq!(r["outcome"], "prep-failed", "{r}");
-        names(&r, "work.json", &[REMOVE, REOPEN]);
+        names(
+            &r,
+            "the journal work.json cannot be read",
+            &[REMOVE, REOPEN],
+        );
     }
     assert_eq!(f.run.runs().len(), 1);
 

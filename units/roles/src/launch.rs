@@ -4,9 +4,10 @@ use crate::{
     Env,
     child::Stop,
     endpoint::{ENDPOINT_ENV, Endpoint, TOKEN_ENV},
+    issue::{REPO_ENV, TURN_ENV},
     job::Job,
     note_send::TurnHandler,
-    redact::single_line,
+    redact::{redact, single_line},
     soft_limit,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -91,12 +92,13 @@ pub async fn request(
         if value["code"] == "in-use" {
             bail!("in-use");
         }
-        let why = single_line(value["error"].as_str().unwrap_or("command failed"), 512);
+        let why = value["error"].as_str().unwrap_or("command failed");
         if let Some(code) = value["code"].as_str() {
-            let code = code.to_owned();
+            // Not escaped here: the turn makes its reason one line, once.
+            let (code, why) = (code.to_owned(), redact(why));
             return Err(Refusal { code, why }.into());
         }
-        bail!("{why}");
+        bail!("{}", single_line(why, 512));
     }
     Ok(value)
 }
@@ -528,8 +530,11 @@ pub async fn launch(
         cmd.env("HGL_AI_NOTE_ROUTES_READY", "1");
     }
     let bridge = control.bridge.clone();
-    if j.control() && bridge.is_some() {
+    if bridge.is_some() {
         cmd.env(RELAY_ENV, endpoint.address());
+        if !j.control() {
+            cmd.env(TURN_ENV, &j.turn_id).env(REPO_ENV, j.repo());
+        }
     }
     idle.give(&mut cmd)?;
     let child = cmd.spawn();
