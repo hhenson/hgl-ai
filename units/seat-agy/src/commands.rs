@@ -833,23 +833,21 @@ mod tests {
         assert_eq!(code(&accepts(&bad).unwrap_err()), "bad-tags");
     }
 
-    /// Item 9 of the #2416 ruling: where and forget refuse a seat that is a control seat
-    /// alone, and name the login that is missing.
+    /// #4801: where and forget refuse a control seat that has a repo and an issue (that is
+    /// a topic sent with the wrong kind), and name the login that is missing.
     #[test]
-    fn where_and_forget_refuse_a_control_seat_alone() {
+    fn where_and_forget_refuse_a_control_seat_with_a_topic() {
         let d = tempfile::tempdir().unwrap();
         let cfg = cfg(d.path());
         hgl_ai_kit::adaptor::login::private_dir(&cfg.home.join(crate::agy::auth::NATIVE)).unwrap();
         let control = json!({"account": "agy-a",
-                             "binding": binding(json!({"kind": "control", "name": "controller"}))});
+                             "binding": binding(json!({"kind": "control", "name": "triage",
+                                                       "repo": "demo", "issue": 12}))});
         for f in [where_, forget] {
             let e = f(&cfg, &control).unwrap_err();
             let v = &e.downcast_ref::<WithValue>().unwrap().value;
             assert!(
-                v["error"]
-                    .as_str()
-                    .unwrap()
-                    .contains("a control seat alone"),
+                v["error"].as_str().unwrap().contains("a control seat"),
                 "{v}"
             );
         }

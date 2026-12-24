@@ -9,9 +9,11 @@ use std::{
 };
 
 use chrono::Duration;
+use futures::StreamExt as _;
 use hgl_ai_kit::{
     Answer, Draft, Hub, Reply, UtcClock,
     hub::memory::MemoryHub,
+    key_token,
     testing::{
         hub_process::OwnedDir,
         layout::{LaidOut, Layout},
@@ -164,14 +166,35 @@ async fn live_service_and_commands() {
     let refused = String::from_utf8(asked.stderr).unwrap();
     assert!(refused.contains("does not sync hgl_spec"), "{refused}");
     let text = fs::read_to_string(&served).unwrap();
-    let serves = "[release.sync]\nserves = [\"hgl_spec\"]\n";
+    let serves = "[release.sync]\nserves = [\"hgl_spec\"]\n\
+                  retry_every = \"1s\"\nretry_for = \"1s\"\n";
     fs::write(&served, format!("{text}{serves}")).unwrap();
     let asked = sync("hgl_spec");
     assert!(asked.status.success(), "{asked:?}");
+    // There is no forge here, so it stops, and by its own rights the service says so.
+    let unit = live.connect("release", Arc::new(UtcClock)).await.unwrap();
+    let record = format!("doc.release.stops.sync.{}", key_token("hgl_spec").unwrap());
+    let mut record = unit.doc_watch(&record).await.unwrap();
+    let row = loop {
+        let doc = record.next().await.unwrap().unwrap();
+        let row = doc.value["stops"][0].clone();
+        if row["told"] == true {
+            break row;
+        }
+    };
+    let id = row["id"].as_str().unwrap();
+    let event = unit.fetch(id).await.unwrap().unwrap();
+    assert_eq!(
+        (event.env.kind.as_str(), &event.body),
+        ("evt.release.stopped", &row["body"])
+    );
+    assert_eq!(
+        (&event.body["cause"], &event.body["of"]),
+        (&json!("limit"), &json!("read-forge"))
+    );
 
     let path = "release/doc.release.run.v1.examples/ok/stopped.json";
     let stopped: Value = serde_json::from_str(&CONTRACTS[path]).unwrap();
-    let unit = live.connect("release", Arc::new(UtcClock)).await.unwrap();
     unit.doc_create("doc.release.run.hgraph", stopped)
         .await
         .unwrap();

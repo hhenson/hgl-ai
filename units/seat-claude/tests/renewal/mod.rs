@@ -168,6 +168,8 @@ fn a_sign_in_that_a_worker_made_up_never_becomes_the_logins() {
         sign_in("v", "w", FAR + 1),
         // The real one with another end: no news, and the vendor is not asked.
         sign_in("access-0", "refresh-0", i64::MAX),
+        // Nor with another access token: a renewal has a refresh token of its own.
+        sign_in("u", "refresh-0", i64::MAX),
     ]
     .iter()
     .enumerate()
@@ -182,8 +184,9 @@ fn a_sign_in_that_a_worker_made_up_never_becomes_the_logins() {
     }
     assert_eq!(vendor(&h), ["refused", "refused"]);
     // Beside a real renewal, which still counts.
+    vendor_takes(&h, "refresh-w");
     write(&one, &sign_in("x", "z", i64::MAX));
-    write(&two, &sign_in("access-1", "refresh-0", FAR + 1));
+    write(&two, &sign_in("access-w", "refresh-w", FAR + 1));
     assert_eq!(forget(&h, 1).code, 0);
     assert_eq!(copy(&login), renewed(1));
     assert_eq!(copy(&two), renewed(1));
@@ -221,8 +224,8 @@ fn a_renewal_that_names_another_account_is_refused() {
     }
     // A real renewal still counts after it.
     vendor_names(&h, "ours");
-    vendor_takes(&h, "refresh-0");
-    write(&two, &sign_in("access-1", "refresh-0", FAR + 1));
+    vendor_takes(&h, "refresh-w");
+    write(&two, &sign_in("access-w", "refresh-w", FAR + 1));
     where_out(&h, 1);
     for dir in [&login, &one, &two] {
         assert_eq!(copy(dir), renewed(2), "{}", dir.display());
@@ -281,10 +284,10 @@ fn a_waiting_renewal_does_not_hold_up_the_logins_own() {
 #[test]
 fn a_login_without_a_record_is_bound_to_the_account_it_has() {
     let h = Host::new();
-    let login = login(&h, FAR, "refresh-0");
+    let login = login(&h, FAR, "refresh-w");
     std::fs::remove_file(login.join(".claude.json")).unwrap();
     let one = h.where_("claude-a", 1);
-    let offer = sign_in("access-1", "refresh-0", FAR + 1);
+    let offer = sign_in("access-w", "refresh-w", FAR + 1);
     write(&one, &offer);
     where_out(&h, 2);
     assert_eq!(copy(&one), offer);
@@ -303,14 +306,31 @@ fn a_login_without_a_record_is_bound_to_the_account_it_has() {
 #[test]
 fn an_offer_without_an_answer_holds_up_no_other() {
     let h = Host::new();
-    let login = login(&h, FAR, "refresh-0");
+    let login = login(&h, FAR, "refresh-w");
     let (one, two) = (h.where_("claude-a", 1), h.where_("claude-a", 2));
     let odd = sign_in("x", "unanswered", i64::MAX);
     write(&one, &odd);
-    write(&two, &sign_in("access-1", "refresh-0", FAR + 1));
+    write(&two, &sign_in("access-w", "refresh-w", FAR + 1));
     assert_eq!(forget(&h, 2).code, 0);
     assert_eq!(copy(&login), renewed(1));
     assert_eq!(copy(&one), odd);
+}
+
+/// hgl-ai#3730: the login's own renewal shows that the offer was none of it.
+#[test]
+fn an_offer_without_an_answer_goes_once_the_login_is_renewed() {
+    let h = Host::new();
+    let login = login(&h, FAR, "refresh-0");
+    let one = h.where_("claude-a", 1);
+    write(&one, &sign_in("x", "unanswered", i64::MAX));
+    assert_eq!(forget(&h, 1).code, 1);
+    write(&login, &sign_in("access-0", "refresh-0", ENDED));
+    h.where_("claude-a", 2);
+    assert_eq!(copy(&login), renewed(1));
+    assert_eq!(copy(&one), renewed(1));
+    assert_eq!(forget(&h, 1).code, 0);
+    assert!(!one.exists());
+    assert_eq!(vendor(&h), ["renewed"]);
 }
 
 /// hgl-ai#3826: a person's sign-in repairs the login whatever the bindings hold.
@@ -361,6 +381,223 @@ fn a_new_sign_in_goes_to_every_binding() {
     assert!(!login.join("renewal.offer").exists());
 }
 
+/// A started program. A test that fails ends it and waits for it.
+#[cfg(target_os = "linux")]
+struct Running(Option<std::process::Child>);
+
+#[cfg(target_os = "linux")]
+impl Running {
+    fn start(h: &Host, args: &[&str], input: &[u8]) -> Self {
+        use std::io::Write as _;
+        let child = Command::new(support::binary())
+            .args(args)
+            .arg("--host-file")
+            .arg(&h.host_file)
+            .env("HOME", &h.root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut running = Running(Some(child));
+        let mut stdin = running.0.as_mut().unwrap().stdin.take().unwrap();
+        stdin.write_all(input).unwrap();
+        running
+    }
+
+    fn request(h: &Host, verb: &str, request: Value, input: &[u8]) -> Self {
+        let file = h.root.join(format!("{verb}.json"));
+        std::fs::write(&file, request.to_string()).unwrap();
+        let args = [verb, "--json", "--request", file.to_str().unwrap()];
+        Self::start(h, &args, input)
+    }
+
+    /// Its output, once it has ended well.
+    fn ended(mut self) -> std::process::Output {
+        let out = self.0.take().unwrap().wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        out
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// The stand-in's FIFOs in `vendor/`. The test holds each open both ways, so no program waits
+/// to open one. Dropped, also by a test that fails, it closes them: a renewal that waits for
+/// `go` ends, and so do the threads that read the events.
+#[cfg(target_os = "linux")]
+struct Paused {
+    renewing: std::sync::mpsc::Receiver<String>,
+    signed_in: std::sync::mpsc::Receiver<String>,
+    go: Option<std::fs::File>,
+    held: Vec<std::fs::File>,
+    readers: Vec<std::thread::JoinHandle<()>>,
+    files: [PathBuf; 3],
+}
+
+#[cfg(target_os = "linux")]
+impl Paused {
+    fn new(h: &Host) -> Self {
+        use std::io::BufRead as _;
+        let files = ["renewing", "signed-in", "go"].map(|f| h.root.join("vendor").join(f));
+        let (mut held, mut readers) = (Vec::new(), Vec::new());
+        let mut lines = |path: &Path| {
+            held.push(super::held_fifo(path));
+            // For reading alone, so that it ends once the one held is closed.
+            let file = std::fs::File::open(path).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            readers.push(std::thread::spawn(move || {
+                for line in std::io::BufReader::new(file).lines() {
+                    if tx.send(line.unwrap()).is_err() {
+                        break;
+                    }
+                }
+            }));
+            rx
+        };
+        let (renewing, signed_in) = (lines(&files[0]), lines(&files[1]));
+        Paused {
+            renewing,
+            signed_in,
+            go: Some(super::held_fifo(&files[2])),
+            held,
+            readers,
+            files,
+        }
+    }
+
+    fn event(from: &std::sync::mpsc::Receiver<String>) -> String {
+        let hang = std::time::Duration::from_secs(120);
+        // test-sleeps: exception: a hang guard, for a program that ends before its event
+        from.recv_timeout(hang).expect("the stand-in's event")
+    }
+
+    /// A renewal has started, and waits.
+    fn renewal(&self) {
+        assert_eq!(Self::event(&self.renewing), "started");
+    }
+
+    /// The CLI of a sign-in has written its files.
+    fn sign_in(&self) {
+        assert_eq!(Self::event(&self.signed_in), "done");
+    }
+
+    fn go(&mut self) {
+        use std::io::Write as _;
+        self.go.as_mut().unwrap().write_all(b"\n").unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Paused {
+    fn drop(&mut self) {
+        // First, so that no program that is left opens one that nobody reads.
+        for file in &self.files {
+            let _ = std::fs::remove_file(file);
+        }
+        self.go = None;
+        self.held.clear();
+        for reader in self.readers.drain(..) {
+            let _ = reader.join();
+        }
+    }
+}
+
+/// While a program renews in the login, it holds the lock that a sign-in needs.
+#[cfg(target_os = "linux")]
+fn assert_held(login: &Path) {
+    let lock = std::fs::File::open(login.join(".renewal.lock")).unwrap();
+    let tried = lock.try_lock();
+    let held = matches!(tried, Err(std::fs::TryLockError::WouldBlock));
+    assert!(held, "{tried:?}");
+}
+
+/// A person signs in as `another` account. This returns once the CLI has done its part.
+#[cfg(target_os = "linux")]
+fn person_signs_in(h: &Host, paused: &Paused) -> Running {
+    vendor_names(h, "another");
+    let request = json!({"account": "claude-a", "by": "pasted"});
+    let person = Running::request(h, "login", request, b"good-code\n");
+    paused.sign_in();
+    person
+}
+
+/// The login and `bindings` have the tokens of that sign-in, and the login its account.
+#[cfg(target_os = "linux")]
+fn assert_the_persons(login: &Path, bindings: &[&Path], before: &str) {
+    for dir in [login].iter().chain(bindings) {
+        let tokens = &copy(dir)["claudeAiOauth"];
+        assert_eq!(tokens["accessToken"], "stand-in-access");
+        assert_eq!(tokens["refreshToken"], "stand-in-refresh");
+    }
+    assert_ne!(account(login), before);
+    let notes = std::fs::read_to_string(login.join(".claude.json")).unwrap();
+    let notes: Value = serde_json::from_str(&notes).unwrap();
+    assert_eq!(notes["oauthAccount"]["accountUuid"], "another");
+    assert!(!super::sign_in_left(login));
+}
+
+/// hgl-ai#4670: a person signs in as another account while the login's own sign-in is being
+/// renewed. The renewal ends first, and then the new sign-in is the login's, whole.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sign_in_during_a_renewal_keeps_its_tokens_and_its_account() {
+    let h = Host::new();
+    let login = login(&h, ENDED, "refresh-0");
+    let mut paused = Paused::new(&h);
+    let request = json!({"account": "claude-a", "binding": binding(1)});
+    let renewal = Running::request(&h, "where", request, b"");
+    paused.renewal();
+    let ours = account(&login);
+    let person = person_signs_in(&h, &paused);
+    assert_held(&login);
+    assert_eq!(copy(&login), sign_in("access-0", "refresh-0", ENDED));
+    assert_eq!(account(&login), ours);
+    paused.go();
+    let said: Value = serde_json::from_slice(&renewal.ended().stdout).unwrap();
+    person.ended();
+    assert_eq!(vendor(&h), ["renewed"]);
+    let one = PathBuf::from(said["dir"].as_str().unwrap());
+    assert_the_persons(&login, &[&one], &ours);
+}
+
+/// hgl-ai#4670: the vendor did not answer the login's renewal, so the CLI that `usage` runs in
+/// the login's own directory renews there. A sign-in waits for that one too.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sign_in_while_usage_renews_in_the_login_keeps_its_tokens_and_its_account() {
+    let h = Host::new();
+    let login = login(&h, ENDED, "refresh-0");
+    let mut paused = Paused::new(&h);
+    let down = h.root.join("vendor/down");
+    std::fs::write(&down, "").unwrap();
+    let usage = Running::start(&h, &["usage", "--account", "claude-a", "--json"], b"");
+    // The login's renewal, apart: no answer.
+    paused.renewal();
+    let ours = account(&login);
+    paused.go();
+    // The CLI of `usage` itself, which gets one.
+    paused.renewal();
+    std::fs::remove_file(&down).unwrap();
+    let person = person_signs_in(&h, &paused);
+    assert_held(&login);
+    assert_eq!(copy(&login), sign_in("access-0", "refresh-0", ENDED));
+    assert_eq!(account(&login), ours);
+    paused.go();
+    usage.ended();
+    person.ended();
+    assert_eq!(vendor(&h), ["renewed"]);
+    assert_the_persons(&login, &[], &ours);
+}
+
 /// hgl-ai#3826: a host that stopped left the login's file empty or cut off.
 #[test]
 fn a_login_file_that_cannot_be_read_comes_back_from_a_binding() {
@@ -377,6 +614,23 @@ fn a_login_file_that_cannot_be_read_comes_back_from_a_binding() {
         }
         assert_eq!(copy(&login), renewed(1));
         assert_eq!(copy(&two), renewed(1));
+    }
+}
+
+/// hgl-ai#3730: the login kept its refresh token alone, or lost only its end. The binding's
+/// whole copy of the same sign-in brings it back.
+#[test]
+fn a_partly_cleared_login_comes_back_from_a_binding() {
+    let no_end = json!({"claudeAiOauth": {"accessToken": "access-0", "refreshToken": "refresh-0"}});
+    for left in [sign_in("", "refresh-0", 0), no_end] {
+        let h = Host::new();
+        let login = login(&h, FAR, "refresh-0");
+        let one = h.where_("claude-a", 1);
+        write(&login, &left);
+        h.where_("claude-a", 2);
+        assert_eq!(copy(&login), renewed(1), "{left}");
+        assert_eq!(copy(&one), renewed(1), "{left}");
+        assert_eq!(vendor(&h), ["renewed"], "{left}");
     }
 }
 

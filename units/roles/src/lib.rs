@@ -7,10 +7,12 @@ mod ask;
 mod child;
 mod close;
 mod endpoint;
+mod escalate;
 mod git;
 #[cfg(test)]
 #[path = "../tests/support/inputs.rs"]
 mod inputs;
+mod issue;
 mod job;
 mod launch;
 mod limits;
@@ -33,6 +35,7 @@ mod scripted;
 mod service;
 mod soft_limit;
 mod target;
+mod triage;
 mod turn;
 pub mod work;
 pub use git::Git;
@@ -244,6 +247,7 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
             "cmd.roles.ask.v1" => vec!["ask".into()],
             "cmd.roles.ask-reply.v1" => vec!["ask".into(), "reply".into()],
             "cmd.roles.ask-withdraw.v1" => vec!["ask".into(), "withdraw".into()],
+            "cmd.roles.issue.v1" => vec!["issue".into(), "new".into()],
             _ => vec![],
         }
     }
@@ -289,7 +293,12 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
                     path.as_os_str().to_owned(),
                 );
             }
-            let bridge = bound.then(|| prepared::Bridge::new(&env)).transpose()?;
+            // The bridge gives its flag to a bound turn alone. A triage turn is not one, and
+            // prepares nothing, but all that it does goes through its bridge.
+            let relayed = j.as_ref().is_some_and(|j| j.triage.is_some());
+            let bridge = (bound || relayed)
+                .then(|| prepared::Bridge::new(&env))
+                .transpose()?;
             if let Some(c) = &closing {
                 // No model runs, but a turn-level end still applies.
                 let result = rt.block_on(async {
@@ -318,12 +327,14 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
             rt.block_on(note_send::send_in_turn(env, &args[2..], input))
         } else if args.first().is_some_and(|word| word == "ask") {
             rt.block_on(ask::send_in_turn(env, &args[1..], input))
+        } else if args.starts_with(&["issue".into(), "new".into()]) {
+            rt.block_on(issue::send_in_turn(env, &args[2..], input))
         } else if let Some(at) = args.iter().take(2).position(|word| word == "merge-again")
             && args[..at].iter().all(|word| word == "roles")
         {
             rt.block_on(merge_again::send_in_turn(env, &args[at + 1..]))
         } else {
-            anyhow::bail!("expected roles turn, roles merge-again, note send or ask")
+            anyhow::bail!("expected roles turn, roles merge-again, note send, ask or issue new")
         }
     }
 }

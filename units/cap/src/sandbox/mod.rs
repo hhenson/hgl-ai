@@ -85,6 +85,9 @@ struct LaunchOptions {
     // Named Unix sockets may be below this directory, and nowhere else.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     sockets: Option<std::sync::Arc<Root>>,
+    // The run may open pseudo-terminals. The macOS profiles allow them already.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    terminal: bool,
     read: Vec<PathBuf>,
     credential: Option<PathBuf>,
     agy: Option<agy::Login>,
@@ -213,6 +216,22 @@ impl LaunchOptions {
         Ok(self)
     }
 
+    fn terminal(mut self, asked: bool) -> io::Result<Self> {
+        if asked {
+            match self.role {
+                Role::Source => {
+                    return Err(io::Error::other("the source profile has no terminals"));
+                }
+                Role::Fetch => {
+                    return Err(io::Error::other("the fetch profile has no terminals"));
+                }
+                Role::Seat | Role::BuilderStep => {}
+            }
+        }
+        self.terminal = asked;
+        Ok(self)
+    }
+
     fn new(
         profile: Profile,
         writable: &[PathBuf],
@@ -316,6 +335,7 @@ impl LaunchOptions {
             writable,
             readable: Vec::new(),
             sockets: None,
+            terminal: false,
             read,
             credential,
             agy,
@@ -342,16 +362,24 @@ impl Launch {
         writable: &[PathBuf],
         readable: &[PathBuf],
         sockets: Option<&Path>,
+        terminal: bool,
         program: &Path,
         args: &[OsString],
     ) -> io::Result<Option<Self>> {
         // The reviewer example names its grants without an explicit profile.
-        if profile.is_none() && writable.is_empty() && readable.is_empty() && sockets.is_none() {
+        // A flag of the sandbox never starts an unsandboxed run, so each alone applies one.
+        if profile.is_none()
+            && writable.is_empty()
+            && readable.is_empty()
+            && sockets.is_none()
+            && !terminal
+        {
             return Ok(None);
         }
         let opts = LaunchOptions::new(profile.unwrap_or(Profile::Seat), writable, program, args)?
             .readable(readable)?
-            .sockets(sockets)?;
+            .sockets(sockets)?
+            .terminal(terminal)?;
         // A parent Seatbelt profile can grant the whole checkout. It cannot
         // stand in for the requested narrower grants, and profiles cannot nest.
         #[cfg(target_os = "macos")]
@@ -481,6 +509,18 @@ impl Launch {
             tree,
             _control: control,
         })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn every_profile_but_source_and_fetch_takes_the_terminal_flag() {
+    use clap::ValueEnum;
+    for profile in Profile::value_variants() {
+        let options = || LaunchOptions::new(*profile, &[], Path::new("/bin/sh"), &[]).unwrap();
+        let refused = matches!(profile, Profile::Source | Profile::Fetch);
+        assert_eq!(options().terminal(true).is_err(), refused);
+        assert!(options().terminal(false).is_ok_and(|opts| !opts.terminal));
     }
 }
 

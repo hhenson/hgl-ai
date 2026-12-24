@@ -34,15 +34,18 @@ One loop for each repository of the landing settings, beside the kit's service:
    when they change, and the decision to land. An ask that waits for
    evidence holds up no other. Where line 1 is unmet too, a later line that says
    `missing` may only be one that was not judged.
-4. **Gate.** The first ask that lacks only its gate, and whose gate can be
-   planned, gets a `req.builder.run` for each target on each platform
-   ([below](#what-is-proved)). The
+4. **Gate.** The asks that lack only their gate, and whose gate can be
+   planned, get a `req.builder.run` for each target on each platform
+   ([below](#what-is-proved)), in queue order, up to `figures.gates_ahead` asks at once
+   ([below](#gates-ahead)). The requests of a round leave together, once `main` of each
+   is saved. The
    request ID follows from the ask, head, visit to that head, `main`, unit,
    platform and any replaced build, so a restart repeats the request instead
    of adding one. Work is replaced when its own record or that of the work it
-   reuses says so. The entry and the lease are checked again before a request. A standing pass at the same head and `main`
-   is used again. A failed gate ends the ask, and so does one that the builder
-   refuses twice. The hub keeps the first answer to an ID, so after a late answer or
+   reuses says so. The entry and the lease are checked again before a request. A standing pass
+   at the same head is used again, on the same `main` or on a later one
+   [where it still counts](#gates-ahead). A failed gate ends the ask while its `main`
+   counts, and so does one that the builder refuses twice. The hub keeps the first answer to an ID, so after a late answer or
    one refusal the request goes again under a new ID, not before `retry_seconds` are over.
    Builds, verdicts and replies count from `builder` and `tester`, or from
    `builder.<host>` and `tester.<host>`. The host of a passing build or verdict has to
@@ -88,17 +91,18 @@ each, so the document of an earlier lander gets smaller step by step (#3776).
 at its EVT place before the event is acknowledged. No fact is
 dropped. The head names up to 16 pages. The next one moves them into the index, a tree of
 `doc.lander.evidence.index.<id>` with at most 256 rows each: the page of each fact under
-each subject, and what Forge told of each pull request. A start reads the head's pages, and
-a judgement the parts of the index and the pages with a fact of its change. A place that
-was never delivered stays missing until `unskip` delivers it ([below](#a-loss)). An
-`unskip` of a message from an EVT that is gone is refused, and it stays aside. Nor can
+each subject, and what Forge told of each pull request. Each page has the time when its EVT
+was made. A start reads the head's pages and the whole index, and a judgement the parts of
+the index and the pages with a fact of its change. A place that
+was never delivered stays missing until `unskip` delivers it ([below](#a-loss)). An `unskip` of a message from an EVT that is gone is refused, and it stays aside. Nor can
 `unskip` deliver one whose envelope the kit cannot read: the kit acknowledges that without
 the lander. The copy also keeps the time when the hub made `EVT`, saved before the first
 event is taken. It is compared at each start, before each event is taken, before each
 judgement and at each reading of the tail. A page or fact lost after it was saved is read
 again from EVT, or is missing, while the head names its page
-([below](#a-saved-document-that-cannot-be-read)). Later it is an error when it is read, as
-is a lost or changed part of the index: the changes that it concerns do not land.
+([below](#a-saved-document-that-cannot-be-read)). Later it is an error when it is read: the
+changes that it concerns do not land. So is a lost or changed part of the index, until the
+next start or the next delivery that cannot be saved without it: then the head is rebuilt.
 The health check `evidence` is ok only when the next place is empty and the newest
 place that this run knows of was read; otherwise it says what is unproven. That place is
 of an own event, or of the EVT tail, which each check of an attempt reads.
@@ -278,13 +282,17 @@ each ask and override, and at both checks of an attempt.
   to which that is done. It is saved after the event, whose ID is of the merge.
 - `resulting_main` is `main` as it is when the merge is recorded, as Forge can tell of a
   later merge first.
-- `units` has each `units/<unit>/` that the merge touched and that has a `unit.toml` at that
-  `main`. A unit that a later step of `main` changed is left out, as the landing of that step
-  names it. A refresh of the kit's dependencies is no such step. If the later step was a push
-  without a pull request, no landing names the unit until it changes again. Its platforms are the `verdicts` of its row. Without a row they are those of its
-  `unit.toml`, and where the repository has `verdicts`, only the ones named there. Set
-  one of the two if a `unit.toml` names a platform that has no builder. A refresh of the
-  kit's dependencies names no unit, as after a landing by the rules. Of several pull
+- `units` has each `units/<unit>/` that a step of the merge on `main` touched and that has a
+  `unit.toml` at that `main`. The steps are read one by one along the first parents, as the
+  builder does for a unit's version: a fast-forward that changes a unit and puts it back
+  names it (#4683). A unit that a later step of `main` changed is left out, as the landing of
+  that step names it. So is one whose last step an earlier record named, as when Forge told
+  first of a later merge: the place has the last version named of each unit. The lock of a
+  unit does not count in a step that touches `kit/`, whatever else is in it. If the later step
+  was a push without a pull request, no landing names the unit until it changes again. Its
+  platforms are the `verdicts` of its row. Without a row they are those of its `unit.toml`,
+  and where the repository has `verdicts`, only the ones named there. Set
+  one of the two if a `unit.toml` names a platform that has no builder. Of several pull
   requests that came with one merge, the first one recorded names the units, and the others
   have empty `units`.
 - `previous_main` is there for a merge commit of the head. After a squash, a rebase or a
@@ -329,7 +337,10 @@ that is done. The first look begins at the start of EVT, so older merges are rec
   when a person marks one as merged by hand. Its mark is `owner`, with empty `units`.
 - `resulting_main` is `main` as it is when the merge is recorded, which can be later than
   `merge_commit`: the coordinator and deploy take the last landing stated for the present one.
-- `units` and `previous_main` are as [above](#a-followed-repository), at that `main`.
+- `units` and `previous_main` are as [above](#a-followed-repository), at that `main`. A unit
+  whose last step is a landing of this lander is left out, as that landing names it (#4683).
+  It is known by its event once Forge has told of it, and before that by its mark on the
+  forge. If that mark is lost, a merge that Forge tells of first can name the unit again.
 - **An issue opened again between the merge and its late record.** The record ends the task,
   and the forge adaptor can close the issue again. The opening is older than the end, so it
   starts no new lifetime. If work is to go on, open the issue again after the record; if it
@@ -379,7 +390,7 @@ such copy.
 
 | Document | Rebuilt |
 | --- | --- |
-| `doc.lander.evidence`, the head | from the pages and EVT, as below. So too if it is gone, or a page that it names is unreadable or gone |
+| `doc.lander.evidence`, the head | from the pages and EVT, as below. So too if it is gone, if a page that it names is unreadable or gone, if a part of its index is lost or changed, or if it counts facts in an index and names no root |
 | `doc.lander.visits.<repo>` | rows that read stay. The others are noted anew: older evidence for those pull requests no longer counts, and the visit is not taken for their first |
 | `doc.lander.byhand.<repo>` | from the start of EVT. What is stated is found under its ID |
 | `doc.lander.skipped.<repo>` | rows that read stay. For another one the health check `landing` names `skip-merge` again, once the lander stands at that event |
@@ -387,15 +398,18 @@ such copy.
 The evidence head:
 
 - **Facts** are those of every page, except pages that a kept `doc.lander.evidence.before.*`
-  names. The new head names the pages, and they move into a new index step by step.
+  names, and those that say they are of another EVT. A page from before #4713 does not say it:
+  once EVT was made again, it counts only where the head of this EVT, or what is left of its
+  index, names it, and its facts go into new pages. The new head names the last 16 pages, and
+  a new index the others.
 - **Places.** EVT is read again from its first kept place. A place that neither EVT nor a page
   shows is missing, as is one that the old head missed. So what the hub no longer has can count
   as a [loss](#a-loss). Past 4096 ranges some are made one, and the facts between them are
   given up: first the oldest from after the time in `seats` was saved, which the bridge's
   documents cover. The earlier ones go only where they alone are 4096 or more.
 - **`made`.** If it cannot be read, or a kept `before` cannot, only what EVT still has counts.
-  The other pages are named by `doc.lander.evidence.before.pages-<digest>`, so that none counts
-  later. If `made` cannot be read and the pages do not show that EVT is the same, it counts as
+  The other pages are named by `doc.lander.evidence.before.pages-<digest>`, at most 4096 in
+  each, so that none counts later. If `made` cannot be read and the pages do not show that EVT is the same, it counts as
   made again.
 - **`seats`**, the time of the bridge's stream, stays if it reads and is never read anew. It
   speaks for places from before it was saved only if the old head had read them, each fact that
@@ -476,6 +490,37 @@ No ask, label or result adds to it or takes from it.
   A failed one ends the ask.
 - The attempt in `doc.lander.dispatch` keeps all `proofs`: target, platform, both EVT
   places and the revision of each work record. The landed event has none of them.
+
+### Gates ahead
+
+Several asks have their gates at once, and landings stay one at a time (#4751, `src/past.rs`).
+
+- **The result of a gate on an earlier `main` counts** on the `main` of now if the earlier one
+  is its ancestor, head, visit, unit and platform are the same, and each path that differs
+  is known to be no input. The paths are those between the two `main`s, and those between
+  the merges of the head with each. The merge with the earlier one is made again, and has to be the
+  `tree` that the build states.
+- **No input of a unit** are `design/`, `docs/` and `units/<other>/`, but not
+  `units/checks/` and not a unit that this one reads: `install` reads `rules`, `release`, `deploy`
+  and `seat-agy` (`reads` in `src/past.rs`; a new read of another unit needs its row there).
+  Any other path, such as `kit/`, `contracts/`, the root's files, `.cargo/` or `ci/`,
+  can be one, so the gate no longer counts.
+  So can `units/builder/plans/<repo>/<unit>/`, the plan that the builder holds a first unit to.
+- An earlier `main` that cannot be compared does not count either.
+- `repository`, `kit`, `contracts` and `release` need a gate on the exact `main`.
+- It is worked out at each look and at both checks of an attempt. Line 5 names the earlier
+  `main`, and so do the `proofs` in `doc.lander.dispatch`.
+- **One still under way** is waited for in the same way. `gates` in `doc.lander.dispatch` has
+  the `main` of each, saved before its request leaves, so a restart repeats none after
+  `main` moved. Once that `main` no longer counts, the gate is asked for on the one of now,
+  whatever the earlier one answers.
+- **They land in queue order.** An ask whose gate is under way lands before each ask after it.
+  One of those with its pass waits, and line 1 names the pull request ahead. An ask that lacks
+  other evidence, or whose gate the builder does not take, holds up no other. A gate runs once
+  the builder has its record: a lost reply or a lower `gates_ahead` costs it no place.
+- **Which asks:** those that lack only their gate, in queue order. One with its pass takes no
+  place. Of two asks for one unit both have a gate, and the landing of the first asks for that
+  of the second again: no gate is on the staged merge of the asks before it yet.
 
 **The designer's read** (`src/contract_read.rs`, by the coordinator's rules of #2693). The
 coordinator asks for it at this visit of the head: its newest `forward` decision with the
@@ -688,6 +733,7 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `figures.recheck_seconds` | 60 | longest wait before another look, within the share above |
 | `figures.retry_seconds` | 30 | wait after an error |
 | `figures.ask_seconds` | 30 | wait for the builder's reply |
+| `figures.gates_ahead` | 6 | how many asks have a gate under way [at once](#gates-ahead), at least 1. With 1 only the first in line. The builder's own limits say what runs |
 | `figures.risk_seconds` | 60 | wait for the forge to read the risk again, never past the lease |
 | `figures.git_seconds` | 60 | limit of one Git command |
 | `figures.override_wait_seconds` | 5 | how long an override that merges keeps the lander from other requests and events, below 300 |
@@ -790,7 +836,7 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   separately for every distinct reviewed main. As in v2, the repository's
   `global_paths` extend `.github/`, `Cargo.toml` and `Cargo.lock`.
   The landing file has no separate fleet override. The staged tree still
-  needs a gate pass against current main.
+  needs a gate pass that counts on current main ([above](#gates-ahead)).
   Conflicting answers block dispatch. Findings on the target from an
   unrevoked bridge still set the cutoff when a review cannot earn credit.
   An open finding stops the landing under every policy, also where a stage
@@ -890,6 +936,10 @@ work going on.
 `tests/integration/matrix.rs` does so for the kit and the contracts, with three units on two
 systems. `checks.sh` plays `hgl-ai-checks`. One result is withheld, one is of another
 recipe, main moves, an inventory does not fit, and the designer's read is late.
+
+`ahead.rs` has three asks whose gates overlap, a `main` that moves under a gate, also under
+one that then fails, a restart between the gates, the order of the landings, a gate that no
+builder takes, two asks for one unit and the figure `gates_ahead`.
 
 The integration tier runs isolated NATS servers and bare Git repositories.
 Played peers publish the request, gate events, work documents and rules.

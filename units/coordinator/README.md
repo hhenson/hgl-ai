@@ -69,7 +69,8 @@ idle: the watcher publishes an `owner-question-asked` decision for each hold of 
 task with a worker, also for one that began with another event, such as a pull
 request that became the task's. A question that is taken out of the text and named
 again is a new hold, and so is each edit of a text that names one, since the edits
-before it can have ended the hold. The task keeps its worker, that worker's
+before it can have ended the hold. Questions that replace all those before them are
+a new hold too. The task keeps its worker, that worker's
 place on the account and its pull request's place in the repository cap. The
 bridge starts the turn of the answer at once, without asking the coordinator. The
 task then counts again, so more tasks than N can be in hand for a time, and no
@@ -156,6 +157,10 @@ with the reason. A watcher publishes a `bind-again` decision when
 more. Until then no event of another task asks for it. A `bound` event of that
 worker takes it up at once. An issue that is opened again waits in the same
 list while the bind of its earlier lifetime has no answer to its void.
+
+Each bind of a task whose issue was opened again after its end has `life`, the
+EVT place of that opening, also for a worker first bound after it (#4450). The
+tree unit refuses the task's place to an earlier life. A void has none.
 
 A host in that list takes no new task, so a silent bridge does not fill N. If no
 other account can take the task, its `park` says so with the word `hold`. Only
@@ -328,7 +333,8 @@ one control seat of the rules with the role `triage`. A pass is no task: it bind
 worker, takes no place of N, and has no row and no decision.
 
 `doc.rules` `triage` names the repositories (`repos`), the count (`new_issues`, 10)
-and the schedule (`schedule`, `triage`). It is read at each event. With no
+and the schedule (`schedule`, `triage`). It is read at each event, and other rules
+start a pass at once if enough issues count by them. With no
 repository there nothing starts and nothing is counted. A pass starts
 
 - at an `evt.scheduler.tick` of that schedule, one for each repository. A tick
@@ -357,7 +363,12 @@ the rules that first named it, from their `evt.rules.changed`. No later rules or
 restart move it. If an opened issue of the repository is read before that event, it
 sets the time of the rules in force, for its own repository alone, and the event then
 puts in the earlier time. That time stays if the event never comes or the hub no longer
-keeps those rules.
+keeps those rules. Once the event of those rules or of later ones is read, the time is
+final, and `doc.coordinator.settled` lists the repository. Until then
+`doc.coordinator.early.<repo>.<n>` keeps the openings from before the time that was
+set, 1000 issue numbers to a document. Those from after the final time then count, and
+the documents go. A time that an older coordinator set is not listed, so it is not
+taken for final either.
 
 The health check `triage` shows the seat, the figures and each repository's pass. It
 warns if no seat or more than one has the role: then nothing is sent, and what
@@ -415,7 +426,7 @@ up a decision.
 | `land_ask_seconds` | 30 | 1 to 3600 | Seconds to wait for the lander's reply to one land request |
 | `land_valid_seconds` | 1209600 | 86401 to 31536000 | Seconds for which the lander can take one land request, from each time it is sent. Longer than the day for which the hub takes a repeat for sent already, so that a later try is a new message |
 | `land_retry_seconds` | 300 | 1 to 86400 | Seconds until a land request that waits for the lander is tried again. No other land request goes out while one has had no answer for less than this. A new value counts from the next wait |
-| `not_run_tries` | 3 | 0 to 20 | How often work that was not run is asked for again before the controller is told. The wait is the rules' (see "Work that was not run") |
+| `not_run_tries` | 3 | 0 to 20 | How often work that was not run is asked for again before the controller is told, where the rules have no `stall_limits.not_run_tries`. The wait is the rules' (see "Work that was not run") |
 | `failed_turn_tries` | 3 | 0 to 20 | How often in a row a worker's failed turn is run again before the controller is told (see "A turn that failed") |
 | `accounts_look_seconds` | 5 | 1 to 3600 | Seconds from one look at the accounts' state to the next, at least (see "The state of each account") |
 | `forge_conflicts` | 0 | 0 to 1 | 1: the forge's word that a head does not merge sends it back by itself. Only with an adaptor that says so after the forge's check alone (see "Send-backs") |
@@ -951,10 +962,15 @@ coordinator asks again by itself (#3908, #3729). It is one mechanism for:
 | a worker's own test run | `evt.tester.not_run` | `req.tester.again` |
 
 The first wait is `stall_limits.not_run_wait` of the rules, or 60 seconds if
-they name none. Each later one is twice as long. After `not_run_tries` tries
+they name none. Each later one is twice as long. The number of tries is
+`stall_limits.not_run_tries` of the rules, or `not_run_tries` of the host file
+if they name none. After the last try
 one `escalate` tells the controller which build or run it was, why it was not
 run and the command that asks for it by hand. The figures are read at each
 event, so a change needs no restart, and a wait that has begun keeps its time.
+If the number of tries drops during a worker's wait and none is left at its end,
+the controller is told then and nothing is sent. A request that is already out
+is still settled.
 
 `doc.coordinator.asks` (landings) and `doc.coordinator.reruns` (workers) hold
 the time of each next try. A watcher publishes a `land-again` or `run-again`

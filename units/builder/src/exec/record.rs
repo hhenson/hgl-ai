@@ -32,6 +32,7 @@ pub enum Container {
     Profile {
         sid: u32,
         leader: u64,
+        /// What the step reserves: the name is from when that was its cap.
         cap_bytes: u64,
     },
     /// The session the command leads; `None` until it started. `leader` is the

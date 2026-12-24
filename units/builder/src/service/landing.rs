@@ -280,7 +280,7 @@ impl Worker {
             r["landing"] = issue.into();
             let unavailable = claim.value["unsupported"] == true;
             if unavailable {
-                unsupported(h.as_ref(), &mut r);
+                self.end_unsupported(h.as_ref(), &mut r).await?;
             }
             claim.value["submission"] = r;
             match h.doc_update(name, claim.value, claim.revision).await {

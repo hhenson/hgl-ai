@@ -10,7 +10,7 @@ pub const KIND: &str = "evt.release.published";
 
 /// Bytes of the text and its link together. An ntfy server takes 4096 in a message unless
 /// it is set otherwise, and one that it refuses would be tried again for ever.
-const MOST_BYTES: usize = 4000;
+pub(crate) const MOST_BYTES: usize = 4000;
 /// Bytes of an address. A longer one is counted and not shown, since a part of it is none.
 const LINK_BYTES: usize = 1000;
 /// Of what was missing, of the checks set aside and of the links: how many are shown.

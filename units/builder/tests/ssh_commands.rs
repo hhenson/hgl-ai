@@ -476,6 +476,14 @@ fn a_cancel_ends_the_remote_fetch_of_main() {
     );
     let stopped = matches!(&fetched, Err(HostError::Failed(why)) if why == "stopped");
     assert!(stopped && !runs(&nonce), "{fetched:?}");
+    // So for the fetch of another repository's main (hgl-ai#4140).
+    let cancel = Cancel::default();
+    let (nonce, fetched) = remote.during(
+        || ssh.git_until(src.to_str().unwrap(), &["fetch", "origin"], &cancel),
+        |_, _| cancel.cancel(),
+    );
+    let stopped = matches!(&fetched, Err(HostError::Failed(why)) if why == "stopped");
+    assert!(stopped && !runs(&nonce), "{fetched:?}");
     // Nothing is left for the next cleanup, and the connection still serves.
     ssh.settle(None).unwrap();
     assert!(ssh.git(src.to_str().unwrap(), &["status"]).unwrap().ok);

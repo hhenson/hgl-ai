@@ -126,7 +126,7 @@ impl Asked {
             trigger: self.trigger,
             worker: &self.worker,
             binding: &self.binding,
-            again: false,
+            life: None,
             over: false,
         }
     }
@@ -663,11 +663,11 @@ impl Dispatch {
             return Ok(None);
         }
         let mut silent = None;
-        let again = j.row.reopened();
+        let life = j.row.life();
         let mut open = Vec::new();
         let mut written = Vec::new();
         for asked in &end.binds {
-            match self.revoke(hub, asked, again, &mut silent).await? {
+            match self.revoke(hub, asked, life, &mut silent).await? {
                 Evidence::Written => {
                     if hub.fetch(&asked.id).await?.is_none() {
                         hub.publish(asked.decision()).await?;
@@ -729,10 +729,10 @@ impl Dispatch {
         &self,
         hub: &dyn Hub,
         asked: &Asked,
-        again: bool,
+        life: Option<u64>,
         silent: &mut Option<Unanswered>,
     ) -> Result<Evidence> {
-        let bind = asked.bind().again(again);
+        let bind = asked.bind().of_life(life);
         if hub.fetch(&asked.id).await?.is_some() {
             return Ok(Evidence::Written);
         }

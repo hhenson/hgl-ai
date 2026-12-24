@@ -202,9 +202,13 @@ fn a_refused_push_sends_no_build() {
 impl Fixture {
     /// Commits `file` on the branch and pushes it to `to` as well.
     fn commit(&self, file: &str, to: &str) {
+        self.commit_text(file, "platforms = [\"linux-x86_64\"]\n", to);
+    }
+
+    fn commit_text(&self, file: &str, text: &str, to: &str) {
         let path = self.src.join(file);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, "platforms = [\"linux-x86_64\"]\n").unwrap();
+        fs::write(path, text).unwrap();
         self.git.run(&self.src, ["add", "-A"]).unwrap();
         self.git
             .run(&self.src, ["commit", "-q", "-m", file])
@@ -317,6 +321,10 @@ fn a_change_of_the_kit_or_the_contracts_asks_for_that_target() {
         ));
         for unit in ["cap", "coordinator"] {
             f.commit(&format!("units/{unit}/unit.toml"), "main");
+        }
+        // A refresh changes locks that are there.
+        for lock in files.iter().filter(|file| file.ends_with(".lock")) {
+            f.commit_text(lock, "old\n", "main");
         }
         for file in files {
             f.commit(file, "q12-fix");

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # release-run.sh against a scripted `gh`, `curl`, `sleep` and `date` and local git
-# repositories: no network, no sign-in, no real time. The operator's four scripts are
+# repositories: no network, no sign-in, no real time. The operator's three scripts are
 # stand-ins with their interface: the arguments, the last line and the exit status.
 #   TMPDIR=... bash tooling/test-release-run.sh [GROUP ...]   (no GROUP: all, side by side)
 set -euo pipefail
@@ -18,6 +18,7 @@ mkdir -p "$root/bin" "$root/kit" "$root/install"
 # $STUB/github/REPO.git   the repositories; tap pull requests are in $STUB/pulls.json
 # $STUB/releases/REPO-V   a published release        $STUB/runs/REPO   workflow runs
 # $STUB/log               each change, in order      $STUB/clock       the time
+# $STUB/on-gh, on-sync    what else happens at a call of gh, or at the end of a sync
 # $STUB/crash             the change after which release-run.sh is killed
 cat > "$root/bin/lib.sh" <<'LIB'
 set -euo pipefail
@@ -82,9 +83,21 @@ commit() {
   rm "$index"
   unset GIT_INDEX_FILE
 }
+# pull V FILE=TEXTFILE...: the tap's open pull request has those files at a new head.
+pull() {
+  local head
+  head=$(commit homebrew-hgraph main "${@:2}")
+  jq -nc --arg h "$head" --arg b "example:codex/hgl-$1" \
+    '[{number: 7, state: "open", merged_at: null, merge_commit_sha: null, head: {sha: $h, label: $b}}]' > "$STUB/pulls.json"
+}
+# files_of HEAD: the files that a head of the tap changes, as GitHub lists them.
+files_of() {
+  hub homebrew-hgraph diff -z --name-only "$1^" "$1" |
+    jq -Rsc 'split("\u0000") | map(select(. != "") | {filename: ., status: "modified"})'
+}
 # settle: what the finished runs have published by now.
 settle() {
-  local repo id event v commit start end a files=() head
+  local repo id event v commit start end a files=()
   for repo in hgraph hgl-compiler hgl_jetbrains_plugin; do
     [[ -f $STUB/runs/$repo ]] || continue
     while read -r id event v commit start end; do
@@ -102,10 +115,8 @@ settle() {
           formula hgl "$v" '' "$(cat "$STUB/wrong-bottle" 2> /dev/null || true)" > "$STUB/hgl.rb"
           formula hgl-debug "$v" "$(cat "$STUB/wrong-sum" 2> /dev/null || true)" '' > "$STUB/hgl-debug.rb"
           files=(Formula/hgl.rb="$STUB/hgl.rb" Formula/hgl-debug.rb="$STUB/hgl-debug.rb")
-          [[ ! -f $STUB/extra-file ]] || files+=(Formula/other.rb="$STUB/hgl.rb")
-          head=$(commit homebrew-hgraph main "${files[@]}")
-          jq -nc --arg h "$head" --arg b "example:codex/hgl-$v" \
-            '[{number: 7, state: "open", merged_at: null, merge_commit_sha: null, head: {sha: $h, label: $b}}]' > "$STUB/pulls.json" ;;
+          [[ ! -f $STUB/extra-file ]] || files+=("$(cat "$STUB/extra-file")=$STUB/hgl.rb")
+          pull "$v" "${files[@]}" ;;
       esac
     done < "$STUB/runs/$repo"
   done
@@ -127,6 +138,7 @@ cat > "$root/bin/curl" <<'BIN'
 url=${*: -1}
 v=${url%/json} v=${v##*/}
 project=${url%/"$v"/json} project=${project##*/}
+: > "$STUB/index-read"
 [[ $(cat "$STUB/index" 2> /dev/null) == "$v" && ! -f $STUB/no-index ]] || { echo 'curl: (22) 404' >&2; exit 22; }
 n=${project//-/_}
 jq -n --arg n "$n-$v" '{urls: [{filename: "\($n).tar.gz"}, {filename: "\($n)-cp312-abi3-manylinux_2_28_x86_64.whl"},
@@ -143,6 +155,7 @@ if [[ -f $STUB/gh-down ]]; then
   if [[ $n -gt 0 ]]; then echo $((n - 1)) > "$STUB/gh-down"; echo 'error connecting to api' >&2; exit 1; fi
 fi
 settle
+if [[ -f $STUB/on-gh ]]; then . "$STUB/on-gh"; fi
 case "$1 $2" in
   'auth status') [[ ! -f $STUB/signed-out ]] ;;
   'run list')
@@ -189,17 +202,47 @@ case "$1 $2" in
         hub "$repo" for-each-ref --format='{"ref":"%(refname)","object":{"sha":"%(objectname)"}}' "refs/tags/${path##*/}*" | jq -s . ;;
       "$repo") jq -n --arg u "$STUB/github/$repo.git" '{clone_url: $u}' ;;
       compare/*)
+        if [[ $repo == homebrew-hgraph ]]; then
+          [[ ! -f $STUB/files ]] || { cat "$STUB/files"; exit; }
+          files_of "${path#compare/main...}" | jq -c '{status: "ahead", files: .}'
+          exit
+        fi
         c=${path#compare/} c=${c%%...*}
         hub "$repo" cat-file -e "$c" 2> /dev/null || absent
         if hub "$repo" merge-base --is-ancestor "$c" main; then echo '{"status": "ahead"}'; else echo '{"status": "diverged"}'; fi ;;
-      releases/tags/*) cat "$STUB/releases/$repo-${path##*/}" 2> /dev/null || absent ;;
+      releases/tags/*)
+        [[ ! -f $STUB/no-release ]] || absent
+        cat "$STUB/releases/$repo-${path##*/}" 2> /dev/null || absent ;;
       pulls\?*)
         head=${path#*head=} head=${head%%&*}
         jq -c --arg h "$head" '[.[] | select(.head.label == $h)]' "$STUB/pulls.json" ;;
       pulls/7/files*)
-        head=$(jq -r '.[0].head.sha' "$STUB/pulls.json")
+        # While it is open, these are the files of the branch as it is now, not of the head
+        # that was read: here the branch has just moved to a harmless one.
+        if [[ $(jq -r '.[0].state' "$STUB/pulls.json") == open ]]; then
+          echo '[{"filename": "Formula/hgl.rb", "status": "modified"}]'
+          exit
+        fi
         # Two pages, as gh prints them: one array after the other.
-        hub "$repo" diff --name-only "$head^" "$head" | jq -Rc '[{filename: ., status: "modified"}]' ;;
+        files_of "$(jq -r '.[0].head.sha' "$STUB/pulls.json")" | jq -c '.[] | [.]' ;;
+      commits/*/check-runs*)
+        # They end a minute after the first look at this head.
+        c=${path#commits/} c=${c%%/*}
+        [[ -f $STUB/check-$c ]] || echo $(($(clock) + 60)) > "$STUB/check-$c"
+        status=in_progress conclusion=null
+        if [[ $(clock) -ge $(cat "$STUB/check-$c") ]]; then : > "$STUB/checked"; status=completed conclusion='"success"'; [[ ! -f $STUB/fail-check ]] || conclusion='"failure"'; fi
+        [[ ! -f $STUB/stuck-check ]] || status=in_progress conclusion=null
+        # Two pages. An older run, the run that counts, one of another name, and two later ones
+        # that passed and do not count: from another app, and at another head.
+        jq -n --arg h "$c" --arg s "$status" --argjson x "$conclusion" '
+          def run($id; $name; $app; $head; $status; $end):
+            {id: $id, name: $name, app: {slug: $app}, head_sha: $head, status: $status, conclusion: $end};
+          {check_runs: [run(1; "linux-formula"; "github-actions"; $h; "completed"; "cancelled"),
+            run(9; "other"; "github-actions"; $h; "queued"; null)]},
+          {check_runs: [run(2; "linux-formula"; "github-actions"; $h; $s; $x),
+            run(50; "linux-formula"; "another"; $h; "completed"; "success"),
+            run(60; "linux-formula"; "github-actions"; "0" * 40; "completed"; "success")]}' |
+          if [[ -f $STUB/no-check ]]; then jq '.check_runs |= map(select(.id > 2))'; else cat; fi ;;
       contents/*) hub "$repo" show "${path##*ref=}:$(p=${path#contents/}; echo "${p%%\?*}")" ;;
       *) echo "gh: unscripted $path" >&2; exit 1 ;;
     esac ;;
@@ -207,14 +250,14 @@ case "$1 $2" in
 esac
 BIN
 
-# --- What stands in for the operator's four scripts --------------------------------------------
+# --- What stands in for the operator's three scripts -------------------------------------------
 cat > "$root/kit/release-forge.sh" <<'KIT'
 #!/usr/bin/env bash
 . "$(dirname "$0")/../bin/lib.sh"
 die() { echo "STOP: $*"; exit 1; }
 R=$1 V=$2 SHA=${4:-}
 if read -r; then die 'it was given an answer'; fi
-[[ ! -f $STUB/forge-refuses ]] || die 'the version bump is not landed'
+[[ ! -f $STUB/forge-refuses ]] || die "the version bump is not landed$(cat "$STUB/forge-refuses")"
 hub "$R" rev-parse -q --verify "refs/tags/$V" > /dev/null && die "the tag $V already exists on GitHub"
 git -C "$STUB/forge/$R.git" merge-base --is-ancestor "$SHA" main || die "the expected cut $SHA is not on the forge"
 [[ $3 != --go ]] || die 'its --go tags the sync commit, not the cut'
@@ -224,21 +267,6 @@ for c in $(hub "$R" rev-list "$SHA..main"); do
   hub "$R" merge-base --is-ancestor "$p" "$SHA" || die "${c:0:8}'s forge parent is not on the forge's main"
 done
 echo 'dry run: add --go to sync and tag'
-KIT
-cat > "$root/kit/forge-tag-sync.sh" <<'KIT'
-#!/usr/bin/env bash
-. "$(dirname "$0")/../bin/lib.sh"
-[[ $1 == --go ]]
-for R in hgraph hgl-compiler hgl_jetbrains_plugin; do
-  while read -r tag; do
-    git -C "$STUB/forge/$R.git" rev-parse -q --verify "refs/tags/$tag" > /dev/null && continue
-    if [[ -f $STUB/no-tag-back ]]; then echo "$R $tag: NOT on the forge"; continue; fi
-    hub "$R" push -q "$STUB/forge/$R.git" "refs/tags/$tag"
-    changed "$R tag back"
-    echo "$R: tag $tag on the forge"
-  done < <(hub "$R" for-each-ref --format='%(refname:short)' refs/tags)
-done
-echo 'some tags failed (above) or not. Tell the operator.'
 KIT
 cat > "$root/kit/github-sync.sh" <<'KIT'
 #!/usr/bin/env bash
@@ -255,6 +283,7 @@ for R in hgraph hgl-compiler hgl_jetbrains_plugin; do
   moved=$((moved + 1))
 done
 [[ $moved == 0 ]] || changed 'mains synced'
+if [[ -f $STUB/on-sync ]]; then . "$STUB/on-sync"; fi
 echo "done: $moved synced, $refused need attention"
 KIT
 cat > "$root/kit/release-plugin.sh" <<'KIT'
@@ -307,6 +336,10 @@ fresh() { # each repository: a base on both sides, then the cut and a later land
     cut[$r]=$(git -C "$w" rev-parse HEAD)
     echo later > "$w/file" && git -C "$w" commit -qam later
     git clone -q --bare "$w" "$STUB/forge/$r.git"
+    printf '#!/usr/bin/env bash\n. "%s/bin/lib.sh"\nchanged "%s tag back"\n' "$root" "$r" > "$STUB/forge/$r.git/hooks/post-receive"
+    # shellcheck disable=SC2016 # the hook expands it
+    printf '#!/usr/bin/env bash\n[[ ! -f $STUB/no-tag-back ]] || { echo "no tags today" >&2; exit 1; }\n' > "$STUB/forge/$r.git/hooks/pre-receive"
+    chmod +x "$STUB/forge/$r.git/hooks/"{post,pre}-receive
     rm -rf "$w"
   done
   printf 'scripts_dir = %s\nforge_url = %s\n' "$root/kit" "$STUB/forge" > "$root/install/release-run.local.conf"
@@ -317,7 +350,7 @@ go() {
   # shellcheck disable=SC2016 # the inner shell writes its own process
   { GH_TOKEN=agent PATH="$root/bin:$REAL_PATH" bash -c 'echo $$ > "$STUB/pid"; exec bash "$@"' _ "$run_sh" "$@" > "$STUB/out" 2>&1; } 2> /dev/null || rc=$?
   # A stand-in that outlives a killed run has the lock: this waits for its end.
-  [[ ! -f $root/install/release-run.log ]] || flock "$root/install/release-run.log" true
+  flock "$root/install" true
 }
 fail() { echo "FAIL: $case: $*"; echo '--- said'; cat "$STUB/out"; echo '--- changes'; cat "$STUB/log"; exit 1; }
 ok() { [[ $rc == 0 ]] || fail "exit $rc"; }
@@ -358,9 +391,12 @@ all_three=("${all_hgraph[@]}" "${all_compiler[@]:1}" "${all_plugin[@]:1}")
 whole() {
   begin 'a fresh release of all three, in the order given'
   hgraph; compiler; plugin
+  # The tag of another release, which is not published yet.
+  git -C "$STUB/github/hgl_jetbrains_plugin.git" update-ref refs/tags/2026.12.1 main
   go --go "${args[@]}"
   ok
   changes "${all_three[@]}"
+  [[ $(git -C "$STUB/forge/hgl_jetbrains_plugin.git" tag) == 2026.12.12 ]] || fail 'the forge has the tag of another release'
   at_cut hgraph 0.9.42
   at_cut hgl-compiler 2026.12.11
   at_cut hgl_jetbrains_plugin 2026.12.12
@@ -370,6 +406,7 @@ whole() {
   logged hgl-compiler "${steps[@]}" tap tap-back
   logged hgl_jetbrains_plugin plugin-release workflow files tag-back
   said 'run_minutes = 120, poll_seconds = 30'
+  said 'waiting: the check linux-formula of pull request #7 of homebrew-hgraph is in_progress (run_minutes = 120'
 
   case='again after the end: nothing is done twice'
   go --go "${args[@]}"
@@ -504,15 +541,54 @@ wrong_tag() {
   git -C "$STUB/forge/hgl-compiler.git" update-ref refs/tags/2026.12.11 main
   go --go "${args[@]}"
   stopped 'the forge has the tag 2026.12.11 at'
-  changes "${all_compiler[@]:0:4}"
+  changes ''
+  go "${args[@]}"
+  [[ $rc == 1 ]] || fail "exit $rc of a dry run"
+  said 'the forge has the tag 2026.12.11 at'
+  begin 'the same for the plugin, whose own script tags and publishes'
+  plugin
+  git -C "$STUB/forge/hgl_jetbrains_plugin.git" update-ref refs/tags/2026.12.12 main
+  go --go "${args[@]}"
+  stopped 'the forge has the tag 2026.12.12 at'
+  changes ''
+
+  begin 'another tag of that version comes to the forge during the sync'
+  compiler
+  # shellcheck disable=SC2016 # the scripted sync expands it
+  echo 'git -C "$STUB/forge/hgl-compiler.git" update-ref refs/tags/2026.12.11 main' > "$STUB/on-sync"
+  go --go "${args[@]}"
+  stopped 'the forge has the tag 2026.12.11 at'
+  changes 'mains synced'
+  begin 'the same for the plugin'
+  plugin
+  # shellcheck disable=SC2016 # the scripted sync expands it
+  echo 'git -C "$STUB/forge/hgl_jetbrains_plugin.git" update-ref refs/tags/2026.12.12 main' > "$STUB/on-sync"
+  go --go "${args[@]}"
+  stopped 'the forge has the tag 2026.12.12 at'
+  changes 'mains synced'
+
+  begin 'another tag of that version comes to the forge during the release'
+  compiler
+  # shellcheck disable=SC2016 # the scripted sleep expands it
+  echo 'git -C "$STUB/forge/hgl-compiler.git" update-ref refs/tags/2026.12.11 main' > "$STUB/on-sleep"
+  go --go "${args[@]}"
+  stopped 'the forge has the tag 2026.12.11 at'
+  changes "${all_compiler[@]:0:2}"
+  begin 'and during the checks of the tap'
+  compiler
+  # shellcheck disable=SC2016 # the scripted sleep expands it
+  echo 'if compgen -G "$STUB/check-*" > /dev/null; then git -C "$STUB/forge/hgl-compiler.git" update-ref refs/tags/2026.12.11 main; fi' > "$STUB/on-sleep"
+  go --go "${args[@]}"
+  stopped 'the forge has the tag 2026.12.11 at'
+  changes "${all_compiler[@]:0:2}"
 }
 
 scripts() {
-  begin 'a script that exits 0 and did not do its work'
+  begin 'a forge that takes no tag'
   compiler
   : > "$STUB/no-tag-back"
   go --go "${args[@]}"
-  stopped 'NOT on the forge'
+  stopped 'the forge did not take the tag 2026.12.11: remote: no tags today'
   rm "$STUB/no-tag-back"
   go --go "${args[@]}"
   ok
@@ -533,6 +609,28 @@ scripts() {
   go --go "${args[@]}"
   stopped 'does not record 2026.12.12'
   changes ''
+}
+
+tag_gone() {
+  # The tag goes from GitHub after the files were seen: at the check of tag-back, and at its push.
+  for look in 1 2; do
+    begin "GitHub's tag is gone at look $look of tag-back"
+    hgraph
+    echo "$look" > "$STUB/looks"
+    cat > "$STUB/on-gh" <<'GH'
+if [[ -f $STUB/index-read && "$*" == *hgraph/git/matching-refs/* ]]; then
+  n=$(($(cat "$STUB/looks") - 1))
+  echo "$n" > "$STUB/looks"
+  if [[ $n == 0 ]]; then hub hgraph update-ref -d refs/tags/0.9.42; fi
+fi
+GH
+    go --go "${args[@]}"
+    stopped 'tag-back: GitHub has no tag 0.9.42'
+    # The STOP line alone: an absent tag is not taken for something to do.
+    [[ $(grep -c 'tag-back: GitHub has no tag' "$STUB/out") == 1 ]] || fail 'it began to act without the tag'
+    changes "${all_hgraph[@]:0:2}"
+    [[ -z $(git -C "$STUB/forge/hgraph.git" tag) ]] || fail 'the forge has the tag'
+  done
 }
 
 workflow() {
@@ -594,12 +692,31 @@ published() {
   changes "${all_compiler[@]:0:2}"
 }
 
+# formula_line LINE: the tap's pull request gets a new head, with LINE in Formula/hgl-debug.rb.
+formula_line() (
+  . "$root/bin/lib.sh"
+  { sed '$d' "$STUB/hgl-debug.rb"; printf '%s\nend\n' "$1"; } > "$STUB/odd.rb"
+  pull 2026.12.11 Formula/hgl.rb="$STUB/hgl.rb" Formula/hgl-debug.rb="$STUB/odd.rb"
+)
 tap() {
   begin 'a tap change that touches another file'
   compiler
-  : > "$STUB/extra-file"
+  echo Formula/other.rb > "$STUB/extra-file"
   go --go "${args[@]}"
-  stopped 'changes more than the formulas of 2026.12.11: Formula/other.rb'
+  stopped 'changes more than the formulas of 2026.12.11: "Formula/other.rb" (modified)'
+  changes "${all_compiler[@]:0:2}"
+
+  begin 'one file whose name is two allowed names with a line break'
+  compiler
+  printf 'Formula/hgl.rb\nFormula/hgl-debug.rb' > "$STUB/extra-file"
+  go --go "${args[@]}"
+  stopped 'changes more than the formulas of 2026.12.11: "Formula/hgl.rb\nFormula/hgl-debug.rb" (modified)'
+  case='a list of files that cannot be read'
+  for list in '{"status": "ahead"}' '{"files": []}' '{"files": ['; do
+    echo "$list" > "$STUB/files"
+    go --go "${args[@]}"
+    stopped 'the files of pull request #7 of homebrew-hgraph could not be read'
+  done
   changes "${all_compiler[@]:0:2}"
 
   begin 'a tap branch that moves after the check'
@@ -608,6 +725,108 @@ tap() {
   go --go "${args[@]}"
   stopped 'was not merged: Head branch was modified'
   changes "${all_compiler[@]:0:2}"
+
+  begin 'no published release, and no step that looked before'
+  compiler
+  echo 'hgl-compiler.steps = forge-release workflow tap tap-back tag-back' >> "$root/install/release-run.local.conf"
+  : > "$STUB/no-release"
+  go --go "${args[@]}"
+  stopped 'tap: GitHub has no published release 2026.12.11'
+  changes "${all_compiler[@]:0:2}"
+}
+
+lines() {
+  local line sum url=https://hub.example/hgl-compiler/2026.12.11/hgl-debug-2026.12.11-macos-arm64.tar.gz
+  sum=$(printf x | sha256sum | cut -d' ' -f1)
+  begin 'lines of a formula that name an address or a checksum in another form'
+  compiler
+  : > "$STUB/fail-check"
+  go --go "${args[@]}"
+  stopped 'the check linux-formula'
+  for line in "url(\"$url\")" "sha256(\"$sum\")" "  url \"$url\", using: :nounzip" "url \"$url\"; url \"https://other.example/x\"" \
+    'mirror "https://other.example/x"' "root_url \"${url%/*}\", using: X" 'url' 'version "1"; url "https://other.example/x"' \
+    'x "#{url "https://other.example/x"}"' '#{url "https://other.example/x"}'; do
+    case="a formula with the line: $line"
+    formula_line "$line"
+    go "${args[@]}"
+    [[ $rc == 1 ]] || fail "exit $rc"
+    said 'Formula/hgl-debug.rb has a line that cannot be checked: '
+  done
+  case='control characters in a line of GitHub'
+  formula_line "$(printf 'url "\033]0;x\007\302\233\342\200\256\r"  x')"
+  go "${args[@]}"
+  said 'cannot be checked: url "]0;x " x. Go on with: '
+  case='control characters in what a script says'
+  args=() && hgraph
+  printf ' \033[2K\302\233' > "$STUB/forge-refuses"
+  go "${args[@]}"
+  said '  | STOP: the version bump is not landed [2K'
+  ! LC_ALL=C grep -qP '[\x00-\x08\x0b-\x1f\x7f]|\xc2[\x80-\x9f]|\xe2\x80[\xaa-\xae]' "$STUB/out" || fail 'a control character is shown'
+  case='words that are no address'
+  args=() && compiler
+  rm "$STUB/fail-check"
+  formula_line "$(printf '# the url and its sha256\n  hgl-ai client install --hub <hub-url-from-server-install>')"
+  go --go "${args[@]}"
+  ok
+  changes "${all_compiler[@]}"
+}
+
+checks() {
+  begin "a check of the tap's pull request that failed"
+  compiler
+  : > "$STUB/fail-check"
+  go --go "${args[@]}"
+  stopped 'the check linux-formula of pull request #7 of homebrew-hgraph ended as failure (see: gh pr checks 7 -R example/homebrew-hgraph)'
+  changes "${all_compiler[@]:0:2}"
+  case='one that does not end, and one that does not start'
+  mv "$STUB/fail-check" "$STUB/stuck-check"
+  go --go "${args[@]}"
+  stopped 'is in_progress after 120 minutes (run_minutes = 120)'
+  mv "$STUB/stuck-check" "$STUB/no-check"
+  go --go "${args[@]}"
+  stopped 'GitHub lists no check linux-formula of pull request #7'
+  stopped 'yet after 10 minutes (run_start_minutes = 10)'
+  changes "${all_compiler[@]:0:2}"
+  case='it says so in a dry run'
+  go "${args[@]}"
+  ok
+  said 'these checks of that head must pass: linux-formula'
+
+  begin 'a pull request that moves during its checks'
+  compiler
+  cat > "$STUB/on-sleep" <<'SLEEP'
+if compgen -G "$STUB/check-*" > /dev/null; then
+  rm "$STUB/on-sleep"
+  echo '# more' >> "$STUB/hgl.rb"
+  pull 2026.12.11 Formula/hgl.rb="$STUB/hgl.rb" Formula/hgl-debug.rb="$STUB/hgl-debug.rb"
+fi
+SLEEP
+  go --go "${args[@]}"
+  stopped 'pull request #7 of homebrew-hgraph moved from'
+  changes "${all_compiler[@]:0:2}"
+  go --go "${args[@]}"
+  ok
+  changes "${all_compiler[@]}"
+}
+
+checks_again() {
+  # On the same head, while the rest is looked at once more after the first pass.
+  for again in stuck fail; do
+    begin "a check that is started again after it passed: $again"
+    compiler
+    echo "if [[ -f \$STUB/checked && \"\$*\" == *contents/* ]]; then : > \"\$STUB/$again-check\"; fi" > "$STUB/on-gh"
+    go --go "${args[@]}"
+    if [[ $again == stuck ]]; then
+      stopped 'the check linux-formula of pull request #7 of homebrew-hgraph is in_progress. Go on with'
+    else
+      stopped 'the check linux-formula of pull request #7 of homebrew-hgraph ended as failure'
+    fi
+    changes "${all_compiler[@]:0:2}"
+    rm "$STUB/on-gh" "$STUB/$again-check"
+    go --go "${args[@]}"
+    ok
+    changes "${all_compiler[@]}"
+  done
 }
 
 waits() {
@@ -628,8 +847,9 @@ waits() {
   compiler
   conf=$root/install/release-run.local.conf
   echo 'poll_seconds = 45' >> "$conf"
+  # The whole value: the file names the test's folder too, and that may hold any digits.
   cat > "$STUB/on-sleep" <<SLEEP
-if grep -q 45 '$conf'; then sed -i 's/45/soon/' '$conf'; else sed -i 's/soon/90/' '$conf'; fi
+if grep -q '= 45\$' '$conf'; then sed -i 's/= 45\$/= soon/' '$conf'; else sed -i 's/= soon\$/= 90/' '$conf'; fi
 SLEEP
   go --go "${args[@]}"
   ok
@@ -642,14 +862,19 @@ SLEEP
 refused() {
   begin 'two runs at once'
   compiler
-  : > "$root/install/release-run.log"
-  exec 8< "$root/install/release-run.log"
+  exec 8< "$root/install"
   flock 8
   rc=0
   PATH="$root/bin:$REAL_PATH" bash "$run_sh" --go "${args[@]}" > "$STUB/out" 2>&1 || rc=$?
-  exec 8<&-
   stopped 'another release-run is at work'
+  case='a dry run beside another run'
+  rc=0
+  PATH="$root/bin:$REAL_PATH" bash "$run_sh" "${args[@]}" > "$STUB/out" 2>&1 || rc=$?
+  exec 8<&-
+  [[ $rc == 1 ]] || fail "exit $rc"
+  said 'STOP: another release-run is at work'
   changes ''
+  [[ ! -e $root/install/release-run.log ]] || fail 'it wrote the log'
 
   begin 'refused before the first change'
   compiler
@@ -674,5 +899,6 @@ if [[ $# -gt 0 ]]; then
   exit
 fi
 # Each group has a folder of its own, so four run side by side.
-printf '%s\n' whole killed_compiler killed_plugin past_the_cut wrong_tag scripts workflow published tap waits refused |
+# The longest first.
+printf '%s\n' killed_compiler published checks checks_again killed_plugin tap wrong_tag whole tag_gone workflow lines waits past_the_cut scripts refused |
   xargs -P 4 -n 1 bash "$tooling/test-release-run.sh"

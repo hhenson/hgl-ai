@@ -134,6 +134,7 @@ impl Unit for Release {
                 kept(self.preparer.landed(msg).await, &env.id)
             }
             "evt.roles.receipt" => kept(self.preparer.receipt(msg).await, &env.id),
+            "evt.coordinator.decision" => kept(self.preparer.decided(msg).await, &env.id),
             "evt.forge.issue" => match repo {
                 Some(repo) => kept(self.preparer.issue(repo, msg).await, &env.id),
                 None => refused("it names no repository"),
@@ -202,7 +203,8 @@ pub async fn start(
     syncer: Syncer,
     installed: Installed,
 ) -> hub::Result<Running> {
-    let (preparer, syncer) = (Arc::new(preparer), Arc::new(syncer));
+    let syncer = Arc::new(syncer);
+    let preparer = Arc::new(preparer.beside(syncer.clone()));
     let drives = [
         tokio::spawn(preparer.clone().drive()),
         tokio::spawn(syncer.clone().drive()),
@@ -219,6 +221,7 @@ pub async fn start(
             "evt.lander.landed",
             "evt.release.published",
             "evt.roles.receipt",
+            "evt.coordinator.decision",
             "evt.forge.issue",
             "evt.builder.built",
             "evt.builder.not_run",

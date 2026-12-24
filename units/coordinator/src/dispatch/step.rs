@@ -706,7 +706,7 @@ impl Dispatch {
         if pick.binding.host == host || hub.fetch(&step.id()).await?.is_some() {
             return Ok(Ok(()));
         }
-        let bind = step.request().again(j.row.reopened());
+        let bind = step.request().of_life(j.row.life());
         let mut evidence = reconcile(hub, &bind, "", &mut None).await?;
         if evidence == Evidence::Unknown {
             let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());

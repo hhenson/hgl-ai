@@ -144,7 +144,15 @@ async fn override_records_describe_the_effect() {
     };
     let root = tempfile::tempdir().unwrap();
     let worker = state::seed(ctx.hub.as_ref(), root.path(), &player.contracts).await;
-    let (ways, _) = player.contracts.examples("override.builder.v2").unwrap();
+    let mut ways = Vec::new();
+    for v in [2, 3] {
+        let id = format!("override.builder.v{v}");
+        for mut ex in player.contracts.examples(&id).unwrap().0 {
+            // An example of v3 can have the id of one of v2.
+            ex.value["env"]["id"] = format!("v{v}-{}", ways.len()).into();
+            ways.push(ex);
+        }
+    }
     let builder = Builder::new(player.contracts, worker);
     for (i, ex) in ways.into_iter().enumerate() {
         let msg = Message::decode(
@@ -162,8 +170,12 @@ async fn override_records_describe_the_effect() {
             WayOutcome::Refused(reason) => panic!("{} refused: {reason}", ov.way),
         };
         changed.check().unwrap();
-        let after = changed.after.unwrap();
         let id = &msg.body["item"]["id"];
+        if ov.way == "settle" {
+            assert!(changed.set_aside[0].contains(id.as_str().unwrap()));
+            continue;
+        }
+        let after = changed.after.unwrap();
         match ov.way.as_str() {
             "tree-remove" => {
                 assert_eq!(&after["key"], id);
@@ -172,6 +184,19 @@ async fn override_records_describe_the_effect() {
             }
             "end" => assert_eq!(after["status"], "not-run"),
             "recipe" => assert_eq!(&after["unit"], id),
+            "retire" | "resume" => {
+                let states = match ov.way.as_str() {
+                    "retire" => ("active", "retired"),
+                    _ => ("draining", "active"),
+                };
+                let before = changed.before.unwrap();
+                assert_eq!(before["state"], states.0);
+                assert_eq!(after["state"], states.1);
+                let key = format!("doc.builder.control.{}", id.as_str().unwrap());
+                let control = ctx.hub.doc_get(&key).await.unwrap().unwrap();
+                assert_eq!(control.value, after);
+                assert_eq!(changed.revision, Some(control.revision.0));
+            }
             "fresh" | "without" => {
                 let key = format!("doc.builder.build.{}", after["id"].as_str().unwrap());
                 let build = ctx.hub.doc_get(&key).await.unwrap().unwrap();

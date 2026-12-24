@@ -424,7 +424,16 @@ fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
     };
     // The bridge calls this at its own interval, which renews an idle account's login too,
     // and deletes the transcripts whose time is up.
-    settle(cfg, &login)?;
+    // The CLI runs in the login's own directory and can renew and note there, so the lock is
+    // held until it has ended, also where settling failed: no sign-in comes in between.
+    let _held = match runtime(renewal::settle(cfg, &login, renewal::now()))? {
+        Ok(held) => held,
+        Err(e) => {
+            tracing::warn!("the login's sign-in: {e}");
+            renewal::Held::lock(&login)
+                .map_err(|e| refuse(None, format!("the lock of the login {account}: {e}")))?
+        }
+    };
     expire(cfg, &login);
     let got = runtime(crate::claude::usage::collect(&src, &cfg.host, account))?;
     match got {
@@ -790,23 +799,21 @@ mod tests {
         assert_eq!(code(&accepts(&bad).unwrap_err()), "bad-tags");
     }
 
-    /// Item 9 of the #2416 ruling: where and forget refuse a seat that is a control seat
-    /// alone, and name the login that is missing.
+    /// #4801: where and forget refuse a control seat that has a repo and an issue (that is
+    /// a topic sent with the wrong kind), and name the login that is missing.
     #[test]
-    fn where_and_forget_refuse_a_control_seat_alone() {
+    fn where_and_forget_refuse_a_control_seat_with_a_topic() {
         let d = tempfile::tempdir().unwrap();
         let cfg = cfg(d.path());
         cfg.logins.create("claude-a").unwrap();
         let control = json!({"account": "claude-a",
-                             "binding": binding(json!({"kind": "control", "name": "controller"}))});
+                             "binding": binding(json!({"kind": "control", "name": "triage",
+                                                       "repo": "demo", "issue": 12}))});
         for f in [where_, forget] {
             let e = f(&cfg, &control).unwrap_err();
             let v = &e.downcast_ref::<WithValue>().unwrap().value;
             assert!(
-                v["error"]
-                    .as_str()
-                    .unwrap()
-                    .contains("a control seat alone"),
+                v["error"].as_str().unwrap().contains("a control seat"),
                 "{v}"
             );
         }

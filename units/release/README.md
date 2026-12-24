@@ -9,9 +9,10 @@ and asks the owner nothing. What it writes is its own documents, issues, and `ma
 - Provides `file.release.release.v1` (the list, `release.toml`), `doc.release.run.v1`, the
   kit's `health` with the checks `list`, `landing` (the revoked bridges), `prepare`, `public`
   and `sync` (the settings in force), `start-REPO` (why no run could be started) and `sync-REPO` (how its sync stands),
-  and `override` with `skip` and `unskip`.
+  `evt.release.stopped.v1` (hgl-ai#4564), and `override` with `skip` and `unskip`.
 - Consumes `evt.scheduler.tick.v1` (the schedules `release-prepare` and `github-sync`),
   `evt.lander.landed.v1`, `evt.release.published.v1`, `evt.roles.receipt.v2`,
+  `evt.coordinator.decision.v2` (a review that it asked for, and the end of a task),
   `evt.forge.issue.v1`, `evt.builder.built.v1` and `v2`, `evt.builder.not_run.v1`,
   `evt.tester.verdict.v1`, `evt.tester.not_run.v1`; reads `doc.builder.build.v2` and
   `doc.tester.run.v1` and `v2`; asks `req.forge.write.v2`, `req.forge.read.v1`,
@@ -123,8 +124,16 @@ Once the needs are there, all three are looked at together, at each event and ev
 - **What a review finds** is written on the issue, which then needs an author, and not before.
   Until the forge adaptor says that it is there, it is asked again after `look_every`. If the
   forge declines the comment, `status` says so and names the receipt.
-  If it is closed by hand after findings and no landing closed it, one more review is asked for,
-  with the findings and the closing: one closing, one request.
+  Where there is nothing to mend, say why there, take off the label that gives the issue to an
+  author, and close it. If no landing closed it, that asks for one more review, with the
+  findings and the closing. Once `hgl-ai release status` says that the issue has to be opened
+  again, open it: a review runs only while it is open.
+- **A closing ends the review that is out,** also if the issue is opened again at once. The
+  coordinator may hear of it at any time later than the unit, so the unit goes by the
+  coordinator's own events: a `review` that it decided and then the end of the task, with no
+  receipt between them. The next look then asks again, under a new id, and at no other time:
+  a review too many could pass over what the first one found. While the issue is closed,
+  `status` says to open it.
 - **A receipt of a revoked bridge does not count,** by the lander's rule: up to `through_seq` of
   its row in `landing.revoked`, or without that all of them, and no copy of one that came later.
   So that a copy is known, a clean receipt counts only with a `receipt_checkout` that holds, as
@@ -183,6 +192,7 @@ says why, with every value in force.
 | `status_by` | none | The forge logins whose commit status is a proof |
 | `status_wait` | `3h` | How long a commit status may be missing |
 | `landed_wait` | `15m` | How long the lander has to say what a landing was, and the forge why a blocker is gone |
+| `stop_wait` | `15m` | How long a need, a missing setting or label, or an answer that cannot be read holds a run before the operator is told |
 | `max_issues` | 10 | Issues of one run for what is missing, open at once, at most 1000 |
 | `keep_receipts` | `30d` | A receipt whose pull request has not landed |
 | `max_findings` | 20000 | Characters of a review's findings on the issue, at most 60000 |
@@ -211,8 +221,9 @@ that GitHub's lacks, nothing is pushed, and an issue says so.
 - **One that fails** is tried again every `retry_every` for `retry_for`; the others go on. Then
   it stops, with its reason and `hgl-ai release sync REPO` in `status`, and the next tick
   tries it again. A foreign commit, another tree or a GitHub without a `main` stops it at once.
-- **Nothing is written down.** Each sync reads both sides first, so one that was cut off
-  anywhere is right after the next. How each stands is in memory and in `health`.
+- **How far it came is not written down.** Each sync reads both sides first, so one that was
+  cut off anywhere is right after the next. How each stands is in memory and in `health`; only
+  the stops that the operator is told of are in a document.
 - **The copies.** One copy of a repository has the commits of both sides: the forge's under
   `refs/forge/`, GitHub's `main` under `refs/github/`. GitHub's tags are asked of its API and
   are never in the copy. A command that writes to a copy has it alone.
@@ -230,6 +241,36 @@ what is synced are two lists, each `serves` of its table.
 | `retry_every`, `retry_for` | `1m`, `1h` | A repository that failed |
 
 The schedule is the row `github-sync` of `schedules` in the rules document.
+
+## What the operator is told
+
+`evt.release.stopped` goes out once for each stop of a run or a sync that a person has to end.
+No look, tick or restart repeats it. The notifier's part is not here.
+
+| Cause | Of | Told | Ends when |
+| --- | --- | --- | --- |
+| `stopped` | | At once | The run goes on |
+| `not_run` | The build or the run of tests | At once | It has a fresh attempt |
+| `no_receipt` | The landed commit | Once its issue is there | It is overridden, or out of the range |
+| `need` | Repository and version or commit | After `stop_wait` | It is there |
+| `setting`, `unread` | The setting, label or read | After `stop_wait` | A look finds it there |
+| `foreign_commit`, `other_tree`, `no_main`, `pin`, `submodule`, `limit`, `wrong` | The commit, the repository, the path, or what was done and the status | When the sync stops | A sync passes, or comes past the check that stopped it |
+
+- **A stop that comes back is new** once the unit has found it gone, also if it looks the same.
+  A try that fails before it comes to that check does not show that, nor does a restart. Each
+  read, push, pin and submodule of a sync is a check of its own. For what is told after
+  `stop_wait`, that time starts again.
+- **What a look did not come to** goes on as it was, and does not begin: the later checks where
+  `gate.REPO` or `status_by` is missing, and all that `doc.release.waits.REPO` says while it
+  cannot be read. The run's own `stop` is told of then too.
+- **None is sent** for what has an issue, since that asks for the work; for a need that another
+  run or the sync brings, since that tells of its own stop; for what else a run waits for once
+  it has stopped; and for why no run could be started, which is `start-REPO` in `health`.
+- **The id** of a run's stop is `stop.id` of `doc.release.run.REPO`, written with the stop. The
+  stops that have not ended are in `doc.release.stops.run.REPO` and `doc.release.stops.sync.REPO`,
+  each with its id and its event, written before the event goes out and after it. So one that was
+  cut off sends the same id again, also where the stop has ended by then. No other unit reads them. If one cannot be read, its stops are
+  told of once more.
 
 ## GitHub
 

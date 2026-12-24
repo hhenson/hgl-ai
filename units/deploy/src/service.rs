@@ -1,7 +1,7 @@
 use super::*;
 use end::EndState;
 use hgl_ai_kit::{Changed, Ctx, Handled, Override, Running, Service, Unit, WayOutcome};
-use limits::Limits;
+use limits::{Limits, Live};
 use nkeys::KeyPair;
 use proof::{Cancelled, Flight, Proof, Replaced, Roll, Unprovided};
 
@@ -11,9 +11,13 @@ pub(crate) type Hosts = Map<String, Host>;
 pub struct Options {
     pub repo: String,
     pub host: String,
-    pub contracts: PathBuf,
+    /// What install staged, each file reviewed. Empty: there is no archive.
     #[serde(default)]
     pub manifests: PathBuf,
+    /// Deploy's own copies of what it took from build records. Where the host file does
+    /// not name it, `load` puts it beside `manifests`, or beside the host file.
+    #[serde(default)]
+    pub taken: Option<PathBuf>,
     #[serde(default)]
     pub keys: proto::HostKeys,
     pub hub: String,
@@ -34,8 +38,25 @@ impl Options {
                 local.host_file = path.to_owned();
             }
         }
+        if options.taken.is_none() {
+            let archive = &options.manifests;
+            let beside = if archive.as_os_str().is_empty() {
+                path
+            } else {
+                archive
+            };
+            options.taken = Some(beside.with_file_name("manifests-taken"));
+        }
         options.file = Some(path.to_owned());
         Ok(options)
+    }
+
+    pub(crate) fn files(&self) -> files::Files<'_> {
+        files::Files {
+            archive: (!self.manifests.as_os_str().is_empty()).then_some(&*self.manifests),
+            taken: self.taken.as_deref(),
+            keep: true,
+        }
     }
 
     // Only an operator can request fresh work for a still-current parent.
@@ -47,15 +68,19 @@ impl Options {
             "expected ID and reason"
         );
         let (p, _) = Plan::load(h).await?;
-        let schemas = Schemas::open(self.contracts.clone())?;
+        let schemas = Schemas::built()?;
         let proof = Proof {
             hub: h,
             schemas: &schemas,
             repo: &self.repo,
-            manifests: &self.manifests,
+            // The copies are the service's, which can have another login.
+            files: files::Files {
+                keep: false,
+                ..self.files()
+            },
         };
         let draft = proof.fresh_request(&p, id, reason).await?;
-        ask(h, draft).await
+        ask(h, p.limits.ask_wait(), draft).await
     }
 }
 
@@ -74,6 +99,7 @@ pub struct Deploy {
     pub schemas: Arc<Schemas>,
     pub options: Options,
     signer: KeyPair,
+    live: Live,
 }
 
 impl Deploy {
@@ -84,10 +110,22 @@ impl Deploy {
             "not an install key"
         );
         Ok(Self {
-            schemas: Arc::new(Schemas::open(options.contracts.clone())?),
+            schemas: Arc::new(Schemas::built()?),
             options,
             signer,
+            live: Live::default(),
         })
+    }
+
+    /// The figures in force in this process, for what runs beside its events.
+    pub fn live(&self) -> Live {
+        self.live.clone()
+    }
+
+    fn refresh(&self, p: &mut Plan) -> bool {
+        let changed = p.limits.refresh(self.options.file.as_deref());
+        self.live.set(p.limits.values);
+        changed
     }
 
     pub async fn start(
@@ -133,7 +171,7 @@ impl Deploy {
             hub: h,
             schemas: &self.schemas,
             repo: &self.options.repo,
-            manifests: &self.options.manifests,
+            files: self.options.files(),
         }
     }
 
@@ -142,7 +180,7 @@ impl Deploy {
     // the next file can be a bad one.
     async fn load(&self, h: &dyn Hub) -> Result<(Plan, Revision)> {
         let (mut p, mut rev) = Plan::load(h).await?;
-        if p.limits.refresh(self.options.file.as_deref()) {
+        if self.refresh(&mut p) {
             rev = p.save(h, rev).await?;
         }
         Ok((p, rev))
@@ -151,7 +189,7 @@ impl Deploy {
     async fn reduce(&self, h: &dyn Hub) -> Result<()> {
         // A full set has no room for new limits until it is pruned.
         let (mut p, rev) = Plan::load(h).await?;
-        let limits = p.limits.refresh(self.options.file.as_deref());
+        let limits = self.refresh(&mut p);
         let before = json!(p);
         let pruned = async {
             // An older service named a pending attempt only in its retries.
@@ -160,7 +198,10 @@ impl Deploy {
             self.proof(h).reduce(&mut p).await
         };
         if let Err(e) = pruned.await {
-            self.load(h).await?;
+            // Not read again: the file can be a bad one by now.
+            if limits {
+                put(h, SET, before, rev).await?;
+            }
             return Err(e);
         }
         if limits || json!(p) != before {
@@ -226,11 +267,12 @@ impl Deploy {
             );
             roll.signed = Some(signed);
         } else {
+            // As the hub has it (contracts/deploy/hub.toml). The console and Slack asked
+            // before the owner unit did. One of theirs taken then can be given again.
+            let sender = m.env.sender.as_str();
             ensure!(
-                matches!(
-                    m.env.sender.as_str(),
-                    "console" | "slack" | "operator" | "deploy"
-                ),
+                matches!(sender, "owner" | "operator" | "deploy")
+                    || (matches!(sender, "console" | "slack") && plan.took_request(&m.env.id)),
                 "unknown sender"
             );
         }
@@ -259,7 +301,7 @@ impl Deploy {
     async fn event(&self, h: &dyn Hub, m: &Message) -> Result<()> {
         // The save below stores the limits, once there is room for them.
         let (mut p, rev) = Plan::load(h).await?;
-        let limits = p.limits.refresh(self.options.file.as_deref());
+        let limits = self.refresh(&mut p);
         // The kit gives an event again after a lost acknowledgement, and at
         // its old place after `unskip`. Only `ingest` can tell them apart.
         let before = (!limits && m.place.seq <= p.seq).then(|| json!(p));
@@ -311,17 +353,6 @@ impl Deploy {
         Ok(None)
     }
 
-    // The kit has the record of a decided request, and answers by that.
-    async fn drop_ends(&self, h: &dyn Hub, p: &mut Plan) -> Result<()> {
-        for (id, end) in std::mem::take(&mut p.ends) {
-            let record = format!("doc.deploy.override.{id}");
-            if end.state == EndState::Pending || h.doc_get(&record).await?.is_none() {
-                p.ends.insert(id, end);
-            }
-        }
-        Ok(())
-    }
-
     async fn round(&self, h: &dyn Hub, p: &mut Plan) -> Result<()> {
         if let Some(path) = &self.options.file {
             p.take_settings(path);
@@ -348,7 +379,7 @@ impl Deploy {
         // First of all: what stops the round below can be the flight's own host.
         p.decide_end(&hosts, &unreadable, h.clock().now());
         p.settle_ended(&hosts, &unreadable);
-        self.drop_ends(h, p).await?;
+        p.drop_ends(h).await?;
         ensure!(
             unreadable.is_empty(),
             "unreadable host reports for {}",
@@ -401,7 +432,7 @@ impl Deploy {
         // was accepted for a replaced build, only a new order can name
         // the successor. Keep the original pin out of scheduling.
         let pinned = |id: &str, tests| !p.retried.contains_key(id) && !p.waiting_for(id, tests);
-        let request = p
+        let mut waiting: Vec<_> = p
             .asks
             .iter()
             .filter(|(_, r)| {
@@ -410,8 +441,26 @@ impl Deploy {
                         .as_ref()
                         .is_none_or(|s| pinned(&s.order.operation.build, true))
             })
-            .min_by_key(|(_, r)| r.force.is_none())
-            .map(|(id, r)| (id.clone(), r.clone()));
+            .collect();
+        waiting.sort_by_key(|(_, r)| r.force.is_none());
+        // An ordinary request has done its part once it has set the target. While
+        // that has no proof it gives no order, so the next request goes first.
+        let mut first = 0;
+        if waiting.len() > 1 {
+            for (n, (_, r)) in waiting.iter().enumerate() {
+                let ordinary = r.signed.is_none() && r.force.is_none();
+                if !ordinary
+                    || r.set_at.is_none()
+                    || proof.admit(p, &r.unit, None, &hosts).await.is_ok()
+                {
+                    first = n;
+                    break;
+                }
+            }
+        }
+        let request = waiting
+            .get(first)
+            .map(|(id, r)| ((*id).clone(), (*r).clone()));
         let override_roll = request
             .as_ref()
             .map(|(_, r)| r)
@@ -445,7 +494,9 @@ impl Deploy {
         let rules = self.schemas.doc(h, RULES, "doc.rules.v2").await?.value;
         if let Some(roll) = override_roll {
             for host in hosts.values().filter(|h| h.units.contains_key(&roll.unit)) {
-                proof.target_manifest(p, &roll.unit, &roll.version, &host.platform)?;
+                proof
+                    .target_manifest(p, &roll.unit, &roll.version, &host.platform)
+                    .await?;
             }
         } else {
             if let Some((id, r)) = &request {
@@ -625,8 +676,10 @@ impl Deploy {
                     build,
                 };
                 if !forced {
-                    let judged = allowed(&op, r, &rules, &stamp(h))
-                        .and_then(|_| proof.compatible(&op, &hosts, p));
+                    let judged = match allowed(&op, r, &rules, &stamp(h)) {
+                        Ok(()) => proof.compatible(&op, &hosts, p).await,
+                        Err(e) => Err(e),
+                    };
                     match judged {
                         Ok(contracts) => unprovided = contracts,
                         Err(e) => {
@@ -844,7 +897,7 @@ impl Proof<'_> {
             let draft = Draft::new(format!("req.{unit}.again"), json!({"id":id}))
                 .v(if unit == "builder" { 2 } else { 1 })
                 .id(digest(("again", &unit, &id, refused)));
-            let reply = request_reply(self.hub, draft).await?;
+            let reply = request_reply(self.hub, p.limits.ask_wait(), draft).await?;
             if reply.state == hgl_ai_kit::State::Refused {
                 p.refused_retries.insert(id.clone(), refused + 1);
                 if matches!(
@@ -888,23 +941,14 @@ impl Proof<'_> {
         Ok(())
     }
 
-    // The archive has one directory for each landing.
-    fn manifest(
+    async fn manifest(
         &self,
         plan: &Plan,
         unit: &str,
         version: &str,
     ) -> Result<hgl_ai_kit::testing::player::UnitToml> {
-        ensure!(
-            hgl_ai_kit::hub::is_head(version) && hgl_ai_kit::hub::is_id(unit),
-            "invalid manifest name"
-        );
-        let landing = self.manifests.join(plan.head(unit, version));
-        let path = landing.join(unit).join("unit.toml");
-        let value: toml::Value = toml::from_str(
-            &std::fs::read_to_string(path)
-                .with_context(|| format!("missing manifest {unit} {version}"))?,
-        )?;
+        let text = self.landed_file(plan, unit, version, "unit.toml").await?;
+        let value: toml::Value = toml::from_str(&text)?;
         self.schemas.check("file.unit.v1", &json!(value))?;
         let manifest: hgl_ai_kit::testing::player::UnitToml = value.try_into()?;
         ensure!(manifest.name == unit, "wrong manifest");
@@ -912,7 +956,7 @@ impl Proof<'_> {
     }
 
     // A gate can prove platforms where this version is never installed.
-    pub(crate) fn target_manifest(
+    pub(crate) async fn target_manifest(
         &self,
         plan: &Plan,
         unit: &str,
@@ -926,7 +970,7 @@ impl Proof<'_> {
                 .is_some_and(|platforms| platforms.iter().any(|p| p == platform)),
             "{unit} {version} not landed on {platform}"
         );
-        let manifest = self.manifest(plan, unit, version)?;
+        let manifest = self.manifest(plan, unit, version).await?;
         ensure!(
             manifest.platforms.iter().any(|p| p == platform),
             "unsupported platform {platform} for {unit} {version}"
@@ -936,14 +980,17 @@ impl Proof<'_> {
 
     /// The contracts that the target consumes and no other unit is known to
     /// provide. An error holds the roll.
-    fn compatible(
+    async fn compatible(
         &self,
         op: &Operation,
         hosts: &Map<String, Host>,
         plan: &Plan,
     ) -> Result<Set<String>> {
-        let new = self.target_manifest(plan, &op.unit, &op.version, &hosts[&op.host].platform)?;
-        let old = self.manifest(plan, &op.unit, &op.prior)?;
+        let platform = &hosts[&op.host].platform;
+        let new = self
+            .target_manifest(plan, &op.unit, &op.version, platform)
+            .await?;
+        let old = self.manifest(plan, &op.unit, &op.prior).await?;
         // No external requirement and no withdrawn contract means there
         // is no dependency on another unit's manifest.
         if new
@@ -979,22 +1026,42 @@ impl Proof<'_> {
             if *name == op.unit {
                 continue;
             }
-            let target = self.manifest(plan, name, version)?;
+            let target = self.manifest(plan, name, version).await?;
             providers.insert(name, offered(&target.provides));
         }
+        let still_consumes = |name: &str, consumes: &[String]| -> Result<()> {
+            for c in consumes {
+                ensure!(
+                    !old.provides.contains(c) || new.provides.contains(c),
+                    "{name} still consumes {c}"
+                );
+            }
+            Ok(())
+        };
         let mut instances = Vec::new();
-        for host in hosts.values() {
+        for (key, host) in hosts {
             for (name, r) in &host.units {
                 if *name == op.unit {
                     continue;
                 }
-                let installed = self.manifest(
-                    plan,
-                    name,
-                    r.installed
-                        .as_deref()
-                        .context("unknown installed version")?,
-                )?;
+                // A broken install can leave the version unknown. Once its flight has
+                // ended, it holds no other roll for that. Either version of the flight can
+                // be there, or the reported prior one kept beside them, so all count as
+                // kept ones, and none as installed.
+                let ended = plan.ended.get(key).map(Flight::op);
+                if r.installed.is_none()
+                    && let Some(over) = ended.filter(|over| over.unit == *name)
+                {
+                    for version in [&over.version, &over.prior].into_iter().chain(&r.prior) {
+                        let kept = self.manifest(plan, name, version).await?;
+                        known.extend(offered(&kept.provides));
+                        still_consumes(name, &kept.consumes)?;
+                    }
+                    continue;
+                }
+                let installed = r.installed.as_deref();
+                let installed = installed.context("unknown installed version")?;
+                let installed = self.manifest(plan, name, installed).await?;
                 // An untouched provider can satisfy the same contract, and
                 // a wanted downgrade can hide one that is installed.
                 // Discover all installed versions before checking any.
@@ -1002,21 +1069,15 @@ impl Proof<'_> {
                     .entry(name)
                     .or_default()
                     .extend(offered(&installed.provides));
-                let prior = r
-                    .prior
-                    .as_ref()
-                    .map(|v| self.manifest(plan, name, v))
-                    .transpose()?;
+                let prior = match &r.prior {
+                    Some(version) => Some(self.manifest(plan, name, version).await?),
+                    None => None,
+                };
                 if let Some(prior) = &prior {
                     known.extend(offered(&prior.provides));
                 }
                 for other in std::iter::once(&installed).chain(prior.as_ref()) {
-                    for c in &other.consumes {
-                        ensure!(
-                            !old.provides.contains(c) || new.provides.contains(c),
-                            "{name} still consumes {c}"
-                        );
-                    }
+                    still_consumes(name, &other.consumes)?;
                 }
                 instances.push((name, installed.provides));
             }
@@ -1192,7 +1253,9 @@ impl Unit for Deploy {
             for key in h.doc_keys("doc.deploy.host.").await? {
                 let host = proof.host(&key).await?;
                 if host.units.contains_key(unit) {
-                    proof.target_manifest(&p, unit, version, &host.platform)?;
+                    proof
+                        .target_manifest(&p, unit, version, &host.platform)
+                        .await?;
                     targets.insert(host.platform);
                 }
             }
@@ -1292,13 +1355,16 @@ pub async fn command(h: &dyn Hub, args: &[String]) -> Result<Value> {
             for key in h.doc_keys("doc.deploy.host.").await?{
                 let d=h.doc_get(&key).await?.context("missing report")?;
                 let r=&d.value["units"][unit];
-                if !r.is_null(){
+                // One that the host's settings no longer hold has no version to go back
+                // from, and gets no order (`Proof::host`).
+                let left=!r.is_null() && serde_json::from_value::<Record>(r.clone())?.left();
+                if !r.is_null() && !left{
                     let body=json!({"unit":unit,"version":r["prior"].as_str().context("no previous version")?,"prior":r["installed"].as_str().context("unknown installed version")?});
                     ensure!(pair.as_ref().is_none_or(|p|*p==body),"hosts disagree on rollback");
                     pair=Some(body);
                 }
             }
-            ask(h,Draft::new("req.deploy.roll",pair.context("unknown unit")?)).await
+            ask(h,ask_wait(h).await,Draft::new("req.deploy.roll",pair.context("unknown unit")?)).await
         }
         ["deploy","override","roll",target,flags @ ..]=>{
             ensure!(flags.len()%2==0,"missing option value");
@@ -1320,7 +1386,7 @@ pub async fn command(h: &dyn Hub, args: &[String]) -> Result<Value> {
             }
             ensure!(!string(&draft.body["reason"]).trim().is_empty(),"--reason required");
             if !builds.is_empty(){draft.body["builds"]=json!(builds);}
-            ask(h,draft).await
+            ask(h,ask_wait(h).await,draft).await
         }
         ["deploy","override","end",flight,flags @ ..]=>{
             ensure!(flags.len()%2==0,"missing option value");
@@ -1335,7 +1401,7 @@ pub async fn command(h: &dyn Hub, args: &[String]) -> Result<Value> {
                 }
             }
             ensure!(!string(&body["reason"]).trim().is_empty(),"--reason required");
-            match ask(h,Draft::new("req.deploy.override",body).id(&id)).await{
+            match ask(h,ask_wait(h).await,Draft::new("req.deploy.override",body).id(&id)).await{
                 // It is taken, or will be. Asked again under this ID, it is not another.
                 Err(e) if e.is::<NoAnswer>()=>Ok(json!({"id":id,"state":"pending"})),
                 Ok(done)=>Ok(json!({"id":id,"state":"done","result":done})),

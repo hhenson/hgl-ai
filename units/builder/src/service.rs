@@ -24,6 +24,8 @@ use std::{
 mod admin;
 mod alive;
 pub use admin::Admin;
+pub(crate) use alive::stand_in;
+mod fault;
 mod gone;
 mod inventory;
 mod landing;
@@ -38,6 +40,8 @@ mod queue;
 mod replies;
 pub(crate) mod resources;
 mod routing;
+mod stalls;
+pub(crate) use stalls::note_written;
 #[cfg(test)]
 mod tests;
 type Bus = Arc<dyn Hub>;
@@ -96,6 +100,22 @@ pub(crate) async fn saved_host(h: &dyn Hub, id: &str, follow: bool) -> Result<St
     }
     Ok(field(&row.value, "host")?.to_owned())
 }
+/// A worker reads the logs of its own task alone (hgl-ai#4334). `r` is the record that the
+/// request names, not the work that it reuses. Every other asker is served.
+fn of_own_task(m: &Message, r: &Value) -> Result<()> {
+    let sender = m.env.sender.as_str();
+    if sender != "bridge" && !sender.starts_with("bridge.") {
+        return Ok(());
+    }
+    if let Some(Seat::Worker { repo, issue, .. }) = m.env.from_seat() {
+        ensure!(
+            r["repo"] == repo.as_str() && task_issue(r) == Some(issue),
+            "this build is not of your task {repo}#{issue}, and a worker reads the logs of its \
+             own task alone; read a reused result under the ID of the task's own build"
+        );
+    }
+    Ok(())
+}
 fn next_id(m: &Message, part: &str) -> String {
     let hash = crate::lane::digest(format!("{}:{part}", m.env.id).as_bytes());
     format!(
@@ -103,6 +123,47 @@ fn next_id(m: &Message, part: &str) -> String {
         m.env.time.format("%Y%m%d-%H%M%S"),
         hash & 0xffffff
     )
+}
+
+/// `m` with the time of its first delivery, from which [`next_id`] makes the IDs of its
+/// builds. Sent again outside the hub's deduplication, it has a later time. `made`: the
+/// build that a builder from before this record made for it, whose ID has the time.
+async fn as_first_asked(h: &dyn Hub, m: &Message, made: Option<&str>) -> Result<Message> {
+    let name = format!("doc.builder.first-asked.{}", m.env.id);
+    loop {
+        if let Some(first) = h.doc_get(&name).await? {
+            let mut m = m.clone();
+            m.env.time = hgl_ai_kit::clock::parse_stamp(field(&first.value, "time")?)
+                .context("bad time of the first request")?;
+            return Ok(m);
+        }
+        let time = match made {
+            Some(made) => {
+                crate::build::check_build_id(made)?;
+                format!("{}T{}Z", &made[..8], &made[9..15])
+            }
+            None => utc_stamp(m.env.time),
+        };
+        match h.doc_create(&name, json!({"time":time})).await {
+            Ok(_) | Err(HubError::Conflict { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+/// The replacement of the work of `old` that the `fresh` `m` itself has made.
+async fn replacement_by(h: &dyn Hub, m: &Message, old: &Value) -> Result<Option<String>> {
+    let leader = get(h, work(old)).await?.value;
+    let replaced = &leader["replaced"];
+    let own = replaced["override"] == m.env.id.as_str();
+    let by = replaced["by"].as_str().filter(|_| own);
+    Ok(by.map(str::to_owned))
+}
+fn check_unjudged(id: &str, r: &Value) -> Result<()> {
+    ensure!(
+        !judged(r),
+        "already built; `hgl-ai build override fresh {id} --reason TEXT` builds it again"
+    );
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -120,14 +181,24 @@ impl Builder {
     pub fn service(hub: Bus) -> Service {
         Service::new("builder", env!("CARGO_PKG_VERSION"), hub)
             .consume(&["evt.lander.landed", "evt.coordinator.decision"])
-            .override_versions(&[2])
-            .ways(&["end", "fresh", "without", "recipe", "tree-remove"])
+            // `units/deploy` still sends v2.
+            .override_versions(&[2, 3])
+            .ways(&[
+                "end",
+                "fresh",
+                "without",
+                "recipe",
+                "tree-remove",
+                "settle",
+                "retire",
+                "resume",
+            ])
     }
     fn check(&self, m: &Message) -> Result<()> {
         let id = match m.env.kind.as_str() {
             "evt.coordinator.decision" => "evt.coordinator.decision.v2".into(),
             "req.builder.run" | "req.builder.again" => format!("{}.v2", m.env.kind),
-            "req.builder.override" => "override.builder.v2".into(),
+            "req.builder.override" => format!("override.builder.v{}", m.env.v),
             kind => format!("{kind}.v1"),
         };
         let errors = self.contracts.lock().unwrap().check(&id, &m.to_json());
@@ -236,6 +307,8 @@ pub struct Worker {
     task_trees: TreeLocks,
     unsubmitted: Arc<Mutex<BTreeSet<String>>>,
     retry_landing: Arc<tokio::sync::Notify>,
+    /// A build has met a fault of main to tell.
+    faults: Arc<tokio::sync::Notify>,
     cleanup: Arc<tokio::sync::Mutex<()>>,
     kept: Arc<owner::Kept>,
     admits: Arc<tokio::sync::watch::Sender<bool>>,
@@ -271,6 +344,7 @@ impl Worker {
             replies: Default::default(),
             unsubmitted: Default::default(),
             retry_landing: Default::default(),
+            faults: Default::default(),
             cleanup: Default::default(),
             kept: Default::default(),
             admits: Default::default(),
@@ -717,7 +791,12 @@ impl Worker {
                 );
                 tree_key = job.tree_key.clone();
             }
-            let result = self.execute(h.clone(), &mut d, job, cancel.clone()).await?;
+            let result = self.execute(h.clone(), &mut d, job, cancel.clone()).await;
+            // It is on the disk, whatever becomes of the result.
+            if self.lane.has_met(id) {
+                self.faults.notify_one();
+            }
+            let result = result?;
             freed = self.free(&tree_key, id).await?;
             released = true;
             result
@@ -996,15 +1075,15 @@ impl Worker {
     }
     async fn end(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
         let d = get(h, id).await?;
-        let d = if d.value["host"] == self.lane.cfg.host {
+        let d = if unplaced(&d.value) {
+            // Maybe the end of an earlier delivery, by any builder that stopped after it.
+            self.publish_ended(h, id).await?
+        } else if d.value["host"] == self.lane.cfg.host {
             self.stop(h, id).await?
         } else {
-            self.end_of_gone(h, d).await?
+            self.end_of_gone(h, id).await?
         };
-        ensure!(
-            !judged(&d.value),
-            "already built; `hgl-ai build override fresh {id} --reason TEXT` builds it again"
-        );
+        check_unjudged(id, &d.value)?;
         Ok(d)
     }
     // Cleanup needs a terminal record even if the build won the race with cancellation.
@@ -1440,6 +1519,9 @@ impl Worker {
     }
     async fn read(&self, h: &dyn Hub, m: &Message) -> Result<Reply> {
         let d = get(h, field(&m.body, "id")?).await?;
+        if m.env.kind == "req.builder.log" {
+            of_own_task(m, &d.value)?;
+        }
         let owner = get(h, work(&d.value)).await?;
         ensure!(
             owner.value["host"] == self.lane.cfg.host,
@@ -1816,6 +1898,11 @@ impl Worker {
                 }
                 return Ok(changed);
             }
+            "settle" => return self.set_aside(h.as_ref(), m, item).await,
+            "retire" | "resume" => {
+                let host = field(item, "id")?;
+                return self.set_control(h.as_ref(), m, &ov.way, host).await;
+            }
             "recipe" => {
                 ensure!(
                     item.get("host").is_none() || item["host"] == self.lane.cfg.host,
@@ -1853,6 +1940,8 @@ impl Worker {
                     && let Some(ended) = self.end_claim(&h, id).await?
                     && !pending(&ended.value)
                 {
+                    // Its builder may have built it meanwhile.
+                    check_unjudged(id, &ended.value)?;
                     change.revision = Some(ended.revision.0);
                     change.after = Some(ended.value);
                     return Ok(change);
@@ -1864,6 +1953,11 @@ impl Worker {
                     change.revision = Some(ended.revision.0);
                     change.after = Some(ended.value);
                 } else {
+                    let made = match way {
+                        "fresh" => replacement_by(h.as_ref(), m, &d.value).await?,
+                        _ => None,
+                    };
+                    let m = &as_first_asked(h.as_ref(), m, made.as_deref()).await?;
                     change.after = self.again(h.clone(), m, &d.value, way).await?.value;
                     if way == "fresh"
                         && let Some(after) = &mut change.after

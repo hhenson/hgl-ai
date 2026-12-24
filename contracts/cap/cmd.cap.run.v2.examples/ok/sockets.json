@@ -1,0 +1,31 @@
+{
+  "args": [
+    "8G",
+    "--time",
+    "10m",
+    "--profile",
+    "test",
+    "--writable",
+    "runs/demo/work",
+    "--writable",
+    "runs/demo/scratch/s1",
+    "--sockets",
+    "runs/demo/scratch/s1",
+    "--",
+    "tests/integration"
+  ],
+  "exit": 0,
+  "lines": [],
+  "result": {
+    "cap": "result",
+    "status": 0,
+    "command_status": 0,
+    "method": "scope",
+    "memory_limit": false,
+    "time_limit": false,
+    "stopped": false,
+    "peak_bytes": 209715200,
+    "mem_bytes": 8589934592,
+    "started": true
+  }
+}

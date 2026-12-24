@@ -48,10 +48,10 @@ async fn run(options: Options, args: &[String]) -> Result<serde_json::Value> {
             let signer =
                 Credential::read(options.signer.as_deref().context("missing signer")?)?.keypair();
             let boot = hgl_ai_kit::way::boot().context("cannot read boot")?;
-            let mut running = Deploy::new(options, signer)?
-                .start(hub, boot, boot_id().as_deref())
-                .await?;
-            let mut watch = upgrade::watch_binary();
+            let deploy = Deploy::new(options, signer)?;
+            let live = deploy.live();
+            let mut running = deploy.start(hub, boot, boot_id().as_deref()).await?;
+            let mut watch = upgrade::watch_binary(live);
             tokio::select! {_=upgrade::fired(&mut watch)=>running.stop().await?,_=running.wait(|_|false)=>running.join().await?,}
             std::process::exit(upgrade::EXIT_RESTART);
         }

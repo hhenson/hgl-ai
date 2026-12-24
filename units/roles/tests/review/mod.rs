@@ -102,7 +102,12 @@ exec run/program "$@"
         let r = self.turn(req);
         assert_eq!(r["outcome"], outcome, "{r}");
         assert_eq!(before, snapshot());
-        assert!(!src.parent().unwrap().join("work.json").exists());
+        // The journal has what the session was given, and nothing of a writer.
+        let journal = src.parent().unwrap().join("work.json");
+        if journal.exists() {
+            let kept = read(journal);
+            assert!(kept.as_object().unwrap().keys().all(|k| k == "given"));
+        }
         assert!(r.get("round_end").is_none() && r.get("owed_end").is_none());
         assert!(
             r["messages"]
@@ -206,8 +211,11 @@ exec run/program "$@"
 fn full_findings_then_same_worker_delta_then_a_fresh_final() {
     let f = Fixture::reviewer();
     let prompt = || fs::read_to_string(f.root.join("prompt")).unwrap();
-    let first = f.review("review", "findings");
+    let mut first = f.review("review", "findings");
+    let before = json!({"id":7,"author":"alex","body":"said before","at":"2026-12-19T09:59:59Z"});
+    first["thread"]["text"]["comments"] = json!([before]);
     let result = f.review_run(&first, "findings", 0);
+    assert!(prompt().contains("said before"));
     assert!(prompt().contains("Read the whole diff") && prompt().contains("Fix drain"));
     assert!(prompt().contains("+first") && prompt().contains("one plain sentence for the owner"));
     // A reviewer asks for no build, test or debugger.
@@ -220,9 +228,10 @@ fn full_findings_then_same_worker_delta_then_a_fresh_final() {
     let mut second = f.review("review", "clean");
     second["turn_id"] = json!("20261219T110000Z-host-a-review-demo-12-1-2");
     // The bridge gives a reviewer the thread and its notes in every round.
+    // One comment was made before the first round, and state had not folded it by then.
     second["thread"]["text"]["comments"] = json!([
-        {"id":7,"author":"alex","body":"said before","at":"2026-12-01T10:00:00Z"},
-        {"id":8,"author":"alex","body":"a later ruling","at":"2026-12-31T10:00:00Z"}]);
+        {"id":6,"author":"alex","body":"a late ruling","at":"2026-12-01T10:00:00Z"},
+        before]);
     second["history"] = json!([first["notes"][0]["note"]]);
     second["binding"]["session"] = result["run"]["session"].clone();
     second["notes"][0]["seq"] = json!(116030);
@@ -234,7 +243,7 @@ fn full_findings_then_same_worker_delta_then_a_fresh_final() {
     assert!(prompt().contains(&format!("git diff {earlier} {}", f.head())));
     assert!(prompt().contains("-first") && prompt().contains("+corrected"));
     assert!(prompt().contains("drain answers early") && !prompt().contains("Task thread"));
-    assert!(prompt().contains("a later ruling") && !prompt().contains("said before"));
+    assert!(prompt().contains("a late ruling") && !prompt().contains("said before"));
 
     // A dispute: the same head once more.
     let mut third = f.review("review", "clean");

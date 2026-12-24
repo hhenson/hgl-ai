@@ -659,7 +659,7 @@ impl Ways {
             let record = self.bus.bound.open(name);
             let mut record = record.lock().await;
             loop {
-                record.reload(&self.bus).await?;
+                seat::read(&self.bus, &mut record).await?;
                 match release(&self.bus, &key, &record.value, msg).await? {
                     Release::Nothing => return Ok(true),
                     Release::Later => return Ok(false),
@@ -679,6 +679,7 @@ impl Ways {
         let Some(doc) = self.bus.hub.doc_get(&key).await? else {
             return Ok(true);
         };
+        seat::check(&self.bus, name, Some(doc.revision), &doc.value)?;
         let (next, found) = match release(&self.bus, &key, &doc.value, msg).await? {
             Release::Nothing => return Ok(true),
             Release::Later => return Ok(false),
@@ -1372,6 +1373,31 @@ mod tests {
         let stored = m.handoff().await.value;
         let all = json!(["ask-0", "ask-1", "ask-2", "ask-3", "ask-4"]);
         assert_eq!(stored["role"]["asked"], all);
+    }
+
+    /// The run alone of a turn that a restart cut short starts with no admission. A move
+    /// lands between its request and its write: the request lists the ended wait no more.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_alone_is_told_of_no_wait_that_a_move_ended() {
+        let m = Moves::new(3).await;
+        runs(&m).await;
+        m.bind(|seat| seat["turn"]["round"] = json!(true)).await;
+        let rules = m.rules().await;
+        let (cfg, doc) = (config(NAME, "implementor"), m.document());
+        let save = m.hub.gate(&format!("put:{}", seat::document(NAME)));
+        let mut starting = std::pin::pin!(work::first(&m.ways[0].bus, &doc, &cfg, rules));
+        tokio::select! {
+            () = save.reached() => {}
+            _ = &mut starting => panic!("the run alone saves nothing"),
+        }
+        assert!(m.moves(0).await);
+        save.open();
+        let (id, job) = starting.await.unwrap().unwrap();
+        assert_eq!(id, TURN);
+        assert_eq!(told(&job), json!(["ask-1", "ask-2"]));
+        let turn = m.seat().await.value["turn"].clone();
+        assert_eq!(turn["first"]["id"], json!(job.id));
+        assert_eq!(m.since().await, 0);
     }
 
     /// Replies to two older asks of the control seat take turns to start its topic's turn,

@@ -6,7 +6,11 @@
 //! pins the directory and the socket before it checks them. The run never makes such a
 //! call, so changing the address, the path or the descriptor after the check has no
 //! effect. A call that cannot be checked fails, and with the supervisor gone all do.
+//!
+//! A blocked call holds a thread and the data it sends here, outside the run's memory
+//! limit, so `[cap] socket_calls` bounds how many are held at once (hgl-ai#3523).
 use super::{filter, root::Root};
+use crate::settings::SocketCalls;
 use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -14,7 +18,7 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 // `_IOWR('!', 0, struct seccomp_notif)` and the two after it.
 const RECEIVE: libc::c_ulong = 0xc050_2100;
@@ -49,6 +53,35 @@ fn copy_fd(task: &OwnedFd, fd: RawFd) -> io::Result<OwnedFd> {
     owned(unsafe { libc::syscall(libc::SYS_pidfd_getfd, task.as_raw_fd(), fd, 0) })
 }
 
+/// Refuse, before the command starts, a kernel on which every call would fail.
+pub(super) fn supported() -> io::Result<()> {
+    match pidfd(std::process::id(), PIDFD_THREAD) {
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+            Err(io::Error::other("--sockets needs Linux 6.9 or later"))
+        }
+        other => other.map(drop),
+    }
+}
+
+/// The calls refused because too many were held, and the setting that refused the last.
+#[derive(Default)]
+pub(super) struct Refused(Mutex<(u64, String)>);
+
+impl Refused {
+    fn add(&self, setting: String) {
+        let mut said = self.0.lock().unwrap();
+        *said = (said.0 + 1, setting);
+    }
+
+    pub(super) fn text(&self) -> Option<String> {
+        let said = self.0.lock().unwrap();
+        let (count, setting) = &*said;
+        (*count > 0).then(|| {
+            format!("{count} socket call(s) refused, too many were waiting at once: {setting}")
+        })
+    }
+}
+
 /// In the hidden step, before the command: install the filter that asks, and wait until
 /// the supervisor holds its listener.
 pub(super) fn ask(line: RawFd) -> io::Result<()> {
@@ -64,7 +97,11 @@ pub(super) fn ask(line: RawFd) -> io::Result<()> {
 
 /// In the supervisor: serve the run whose step has the other end of `line`, until none of
 /// its processes is left.
-pub(super) fn serve(root: Arc<Root>, mut line: UnixStream) -> io::Result<()> {
+pub(super) fn serve(
+    root: Arc<Root>,
+    mut line: UnixStream,
+    refused: Arc<Refused>,
+) -> io::Result<()> {
     let run = move || -> io::Result<()> {
         let mut said = [0; 8];
         // The end of the line: the step did not get this far, and says why itself.
@@ -73,12 +110,25 @@ pub(super) fn serve(root: Arc<Root>, mut line: UnixStream) -> io::Result<()> {
         let listener = Arc::new(copy_fd(&pidfd(pid, 0)?, fd as RawFd)?);
         line.write_all(&[0])?;
         drop(line);
+        let mut limit = SocketCalls::new(hgl_ai_kit::settings::default_path().ok());
+        // Each call that is held has a clone.
+        let held = Arc::new(());
         while let Some(call) = next(&listener)? {
-            let (held, root) = (listener.clone(), root.clone());
+            if !limit.allows(Arc::strong_count(&held) - 1) {
+                refused.add(limit.text());
+                reply(&listener, &call, Err(error(libc::EAGAIN)));
+                continue;
+            }
+            let (from, root, slot) = (listener.clone(), root.clone(), held.clone());
             // A call may block, and the others must not wait for it.
             let served = std::thread::Builder::new()
                 .stack_size(256 << 10)
-                .spawn(move || reply(&held, &call, perform(&held, &root, &call)));
+                .spawn(move || {
+                    let result = perform(&from, &root, &call);
+                    // First, or the caller's next call could find its last one held.
+                    drop(slot);
+                    reply(&from, &call, result);
+                });
             if served.is_err() {
                 reply(&listener, &call, Err(error(libc::EAGAIN)));
             }
@@ -217,6 +267,47 @@ fn option(socket: &OwnedFd, name: libc::c_int) -> io::Result<libc::c_int> {
     Ok(value)
 }
 
+fn has_name(socket: &OwnedFd) -> io::Result<bool> {
+    // SAFETY: an address of zeros is a valid value.
+    let mut address: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = size_of_val(&address) as libc::socklen_t;
+    let to = (&raw mut address).cast();
+    // SAFETY: `address` has room for `len` bytes.
+    checked(unsafe { libc::getsockname(socket.as_raw_fd(), to, &raw mut len) }.into())?;
+    Ok(len as usize > FAMILY)
+}
+
+/// Set an option that passes the sender's credentials. With it on, the kernel gives an
+/// unnamed Unix socket an abstract name when it connects or sends, so only a socket that
+/// has a name gets it. A socket never loses its name.
+fn pass_credentials(
+    caller: &Caller,
+    socket: &OwnedFd,
+    args: &[u64; 6],
+) -> io::Result<libc::c_long> {
+    const INT: usize = size_of::<libc::c_int>();
+    if (args[4] as i32) < INT as i32 {
+        return Err(error(libc::EINVAL));
+    }
+    let value = caller.read(args[3], INT)?;
+    let on = value.iter().any(|b| *b != 0);
+    if on && option(socket, libc::SO_DOMAIN)? == libc::AF_UNIX && !has_name(socket)? {
+        return Err(error(libc::EACCES));
+    }
+    caller.waits()?;
+    // SAFETY: `value` is a live copy of `INT` bytes.
+    let done = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            args[1] as libc::c_int,
+            args[2] as libc::c_int,
+            value.as_ptr().cast(),
+            INT as libc::socklen_t,
+        )
+    };
+    checked(done.into())
+}
+
 const FAMILY: usize = size_of::<libc::sa_family_t>();
 
 fn named(path: &[u8]) -> Vec<u8> {
@@ -242,6 +333,9 @@ fn perform(
         id: call.id,
     };
     let socket = copy_fd(&caller.task, args[0] as RawFd)?;
+    if nr == libc::SYS_setsockopt {
+        return pass_credentials(&caller, &socket, &args);
+    }
     let sends = nr == libc::SYS_sendto;
     let [from, len] = if sends {
         [args[4], args[5]]

@@ -1,10 +1,10 @@
 //! Start staged services and wait for each one's own health report.
 use crate::{
     client::{Host, Settings},
-    hub,
+    hub, release,
 };
-use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{Hub, UtcClock, hub::nats::NatsHub, testing::layout::Layout, way::Level};
+use anyhow::{Context, Result, bail, ensure};
+use hgl_ai_kit::{Check, Hub, UtcClock, hub::nats::NatsHub, testing::layout::Layout, way::Level};
 use std::{sync::Arc, time::Duration};
 
 /// The lander judges by every event from the first one (#2410). It must start
@@ -21,8 +21,13 @@ pub async fn first_event_is_there(js: &async_nats::jetstream::Context) -> Result
 }
 
 /// Stop the hub for a snapshot, or start it again. Starting waits until it is
-/// ready. No service may lose it: `free` only checks that.
-pub fn hub(verb: &str, control: impl Fn(&[&str]) -> Result<String>) -> Result<()> {
+/// ready. No service may lose it: `free` only checks that. `apart` gives those that use it
+/// under a login of their own, which this login's manager does not know.
+pub fn hub(
+    verb: &str,
+    control: impl Fn(&[&str]) -> Result<String>,
+    apart: impl Fn() -> Result<Vec<String>>,
+) -> Result<()> {
     if verb != "start" {
         for name in hub::APPLICATIONS {
             let slots = crate::pair::SLOTS.map(|s| crate::pair::slot(name, s));
@@ -35,6 +40,12 @@ pub fn hub(verb: &str, control: impl Fn(&[&str]) -> Result<String>) -> Result<()
                 "{name} uses the hub. Stop and disable the v3 services first"
             );
         }
+        let apart = apart()?;
+        ensure!(
+            apart.is_empty(),
+            "the hub is in use by {}. As root, stop and disable what is named first",
+            apart.join(", ")
+        );
     }
     if verb == "free" {
         return Ok(());
@@ -145,8 +156,35 @@ pub async fn healthy(
                 wait.as_secs()
             )
         })?;
+    settled(name, &checks)
+}
+
+/// Name what is not ready. Only one failed check is an error: the release's own of its list
+/// (hgl-ai#4459). The rights on the forge came from the installed list, and the service could
+/// not verify that this is the one it has built in. The check's detail says why.
+fn settled(name: &str, checks: &[Check]) -> Result<()> {
+    let own_list = |c: &Check| {
+        name == release::NAME && c.level == Level::Fail && c.name == format!("{name} list")
+    };
+    let mut failed = None;
+    let mut others = vec![];
     for check in checks.iter().filter(|c| c.level != Level::Ok) {
-        report!("  not ready yet: {}", check.line());
+        if own_list(check) {
+            failed = Some(check.line());
+        } else {
+            others.push(format!("  not ready yet: {}", check.line()));
+        }
+    }
+    if let Some(line) = failed {
+        // A failed step passes on its error alone, so that holds the others too.
+        others.insert(
+            0,
+            format!("{name} runs, but its check of the list failed: {line}"),
+        );
+        bail!("{}", others.join("\n"));
+    }
+    for line in others {
+        report!("{line}");
     }
     Ok(())
 }
@@ -188,6 +226,46 @@ mod tests {
     use std::cell::RefCell;
 
     #[test]
+    fn a_failed_list_check_of_the_release_is_an_error_and_no_other_is() {
+        // What `install` makes of a unit's report, and the lines that it prints.
+        let go = |unit: &str, rows: &[(&str, &str)]| {
+            let row = |(name, level): &(&str, &str)| {
+                serde_json::json!({
+                    "name": name, "level": level, "detail": "why", "fix": "mend"
+                })
+            };
+            let rows: Vec<_> = rows.iter().map(row).collect();
+            let report = serde_json::json!({"version": "1", "checks": rows}).to_string();
+            let output = crate::sys::Output::success(report);
+            let checks = crate::doctor::command_summary(unit, &output).unwrap();
+            crate::MESSAGES.set(Some(vec![]));
+            let ended = settled(unit, &checks).map_err(|e| e.to_string());
+            (ended, crate::MESSAGES.take().unwrap())
+        };
+        let shown = |line: &str| vec![format!("  not ready yet: {line}: why; fix: mend")];
+
+        let why = go("release", &[("prepare", "fail"), ("list", "fail")]).0;
+        let why = why.unwrap_err();
+        assert!(why.contains("FAIL release list: why; fix: mend"), "{why}");
+        // The other one is not lost.
+        assert!(why.contains(&shown("FAIL release prepare")[0]), "{why}");
+
+        // Any other failed check is printed, and so is a list that is only warned of.
+        for (unit, rows, line) in [
+            (
+                "release",
+                &[("list", "ok"), ("prepare", "fail")][..],
+                "FAIL release prepare",
+            ),
+            ("release", &[("list", "warn")], "warn release list"),
+            ("rules", &[("list", "fail")], "FAIL rules list"),
+        ] {
+            assert_eq!(go(unit, rows), (Ok(()), shown(line)));
+        }
+        assert_eq!(go("release", &[("list", "ok")]), (Ok(()), vec![]));
+    }
+
+    #[test]
     fn the_hub_stops_only_while_no_service_uses_it() {
         let calls = RefCell::new(vec![]);
         let control = |busy: &'static str| {
@@ -197,19 +275,31 @@ mod tests {
                 Ok(if args.join(" ") == busy { "active" } else { "" }.into())
             }
         };
-        let why = super::hub("stop", control("is-active hgl-v3-rules.service")).unwrap_err();
+        let none = || -> Result<Vec<String>> { Ok(vec![]) };
+        let why = super::hub("stop", control("is-active hgl-v3-rules.service"), none).unwrap_err();
         assert!(why.to_string().contains("rules uses the hub"));
         assert!(!calls.take().iter().any(|c| c.starts_with("stop")));
-        super::hub("stop", control("none")).unwrap();
+        // Nor while one with a login of its own does, or while that is not known.
+        let console = || -> Result<Vec<String>> { Ok(vec!["console (the host's own)".into()]) };
+        let unknown = || -> Result<Vec<String>> { bail!("no answer") };
+        for verb in ["free", "stop"] {
+            let why = super::hub(verb, control("none"), console).unwrap_err();
+            assert!(why.to_string().contains("in use by console"), "{why}");
+            assert!(super::hub(verb, control("none"), unknown).is_err());
+        }
+        super::hub("free", control("none"), none).unwrap();
+        assert!(!calls.take().iter().any(|c| c.starts_with("stop")));
+        super::hub("stop", control("none"), none).unwrap();
         assert_eq!(calls.take().last().unwrap(), "stop hgl-v3-nats.service");
         // Starting it again never depends on the services.
-        super::hub("start", control("is-active hgl-v3-rules.service")).unwrap();
+        let rules = control("is-active hgl-v3-rules.service");
+        super::hub("start", rules, unknown).unwrap();
         assert_eq!(calls.take(), ["start hgl-v3-nats.service"]);
     }
 
     #[test]
     fn the_readers_of_the_policy_are_seen_to_run_or_to_be_stopped() {
-        // The state of each service, and whether a stop works.
+        // The state of each service, and whether a stop works. The forge adaptor runs.
         let go = |verb: &str, lander: &str, coordinator: &str, enabled: bool, stops: bool| {
             let stopped = RefCell::new(vec![]);
             let found = readers(
@@ -221,6 +311,7 @@ mod tests {
                     let state = match service.as_str() {
                         "hgl-v3-lander.service" => lander,
                         "hgl-v3-coordinator.service" => coordinator,
+                        "hgl-v3-forge.service" => "active",
                         _ => panic!("{args:?}"),
                     };
                     Ok(match args[0] {
@@ -238,9 +329,9 @@ mod tests {
             );
             (found.map_err(|e| e.to_string()), stopped.into_inner().len())
         };
-        let all = Ok(vec!["lander", "coordinator"]);
+        let all = Ok(vec!["lander", "coordinator", "forge"]);
         assert_eq!(go("running", "active", "active", true, true), (all, 0));
-        let one = Ok(vec!["coordinator"]);
+        let one = Ok(vec!["coordinator", "forge"]);
         assert_eq!(go("running", "failed", "active", true, true), (one, 0));
         let why = go("running", "active", "active", false, true).0;
         assert!(why.unwrap_err().contains("not enabled"));
@@ -248,7 +339,7 @@ mod tests {
         let why = go("running", "activating", "active", true, true).0;
         assert!(why.unwrap_err().contains("neither running nor stopped"));
         let none = Ok(vec![]);
-        assert_eq!(go("stop", "active", "activating", true, true), (none, 2));
+        assert_eq!(go("stop", "active", "activating", true, true), (none, 3));
         assert!(go("stop", "active", "active", true, false).0.is_err());
         let none = readers(
             "stop",

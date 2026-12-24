@@ -7,8 +7,8 @@ use std::os::unix::fs::PermissionsExt as _;
 const LIST: &str = "units/next/list.toml";
 const PROGRAM: &str = "units/checks/src/rules.txt";
 
-/// A program that finds the word `name` in each unit's `list.toml` but the `allowed` one. It
-/// plays the areas of a change as the others do.
+/// A program that finds each line with `name` in each unit's `list.toml` but the `allowed`
+/// one, and says it. It plays the areas of a change as the others do.
 fn program(allowed: &str) -> String {
     let played = Path::new("tests/support/checks").canonicalize().unwrap();
     format!(
@@ -24,7 +24,8 @@ while [ "$#" -gt 0 ]; do
 done
 cd "$root" || exit 1
 found=$(grep -l name units/*/list.toml 2>/dev/null | grep -v '^{allowed}$')
-list=$(printf '%s' "$found" | sed 's|.*|{{"rule":"literal","file":"&","message":"a name"}}|' | paste -sd, -)
+form='{{"rule":"literal","file":"\1","line":\2,"message":"a \3"}}'
+list=$([ -z "$found" ] || grep -Hn name $found | sed "s|^\([^:]*\):\([0-9]*\):\(.*\)|$form|" | paste -sd, -)
 if [ -n "$json" ]; then echo "{{\"findings\":[$list]}}"; else echo "$found"; fi
 [ -z "$found" ] || exit 3
 "#,
@@ -69,6 +70,31 @@ impl Home {
         let artifacts = self.site.worker.lane.cfg.root.join("artifacts");
         let packed = artifacts.join(id).join("pack/bin/hgl-ai-checks");
         install(&packed, &program(allowed));
+    }
+
+    /// The events that tell a fault of main, each as its contract has it.
+    async fn told(&self) -> Vec<Message> {
+        let site = &self.site;
+        site.worker.send_faults(site.h.as_ref()).await.unwrap();
+        self.sent()
+    }
+
+    fn sent(&self) -> Vec<Message> {
+        let mut contracts = Contracts::built().unwrap();
+        let stored = self.memory.stored();
+        let told = stored.iter().filter(|s| s.subject == "evt.builder.fault");
+        told.map(|s| {
+            let event = s.decode().unwrap();
+            let errors = contracts.check("evt.builder.fault.v1", &event.to_json());
+            assert!(errors.is_empty(), "{errors:?} {:?}", event.body);
+            let about = About {
+                repo: Some(HOME.into()),
+                ..Default::default()
+            };
+            assert_eq!(event.env.about, Some(about));
+            event
+        })
+        .collect()
     }
 
     async fn rows(&self, purpose: &str, id: &str, head: &str) -> (Value, Value) {
@@ -162,13 +188,18 @@ async fn a_fault_of_main_is_said_and_only_one_of_the_change_fails_it() {
         assert_eq!(why.contains(LIST), status == "pass", "{why}");
     }
     // A change of the file itself is of the change, also where main has the same finding.
-    let main = Main {
-        commit: home.main(),
-        changed: [LIST.to_owned()].into(),
-        judge: "x".into(),
+    let mut main = Main {
+        commit: "c".into(),
+        ..Default::default()
     };
-    let line = json!({"findings":[{"rule":"literal","file":LIST,"message":"a name"}]});
-    assert_eq!(main.excuse(&format!("{line}\n{line}\n")), None);
+    let found = |line: u32| json!({"rule":"literal","file":LIST,"line":line,"message":"a name"});
+    let at = |name: &str, line| format!("at {name}\n{}\n", json!({"findings":[found(line)]}));
+    let log = at("tree", 1) + &at("c", 1);
+    let (_, excused) = main.excuse(&log).unwrap();
+    assert_eq!(excused, [found(1)]);
+    assert_eq!(main.excuse(&(at("tree", 1) + &at("n", 1))), None);
+    main.changed.insert(LIST.into());
+    assert_eq!(main.excuse(&log), None);
 }
 
 /// The second effect: a failure is not given again once other rules judge.
@@ -192,4 +223,253 @@ async fn a_result_is_reused_only_under_the_program_that_gave_it() {
     install(&home.installed(), &program("-"));
     let (gate, _) = home.rows("gate", &id(4), &head).await;
     assert_eq!(gate["status"], "fail", "{gate}");
+}
+
+/// What the literals step of a build met, for its record.
+fn met(home: &Home, findings: &[Value]) -> crate::lane::Met {
+    crate::lane::Met {
+        repo: HOME.into(),
+        step: "checks-literals".into(),
+        main: home.main(),
+        judge: "x".into(),
+        program: None,
+        findings: findings.to_vec(),
+    }
+}
+
+/// One event for a fault, whichever builds and builders meet it.
+#[tokio::test]
+async fn a_fault_of_main_is_told_once() {
+    let home = Home::with_old_rules().await;
+    let first = home.land(&[(LIST, "name\n")]);
+    let file = "units/demo/src/lib.rs";
+    for (n, purpose) in [(0, "ready"), (1, "gate")] {
+        let head = home.change(&[(file, Some(purpose))]);
+        let (built, _) = home.rows(purpose, &id(n), &head).await;
+        assert_eq!(built["status"], "pass", "{built}");
+        assert_eq!(built["reused"], Value::Null);
+    }
+    let finding = |file: &str| json!({"rule":"literal","file":file,"line":1,"message":"a name"});
+    let [told] = &home.told().await[..] else {
+        panic!("{:?}", home.told().await);
+    };
+    let text = format!(
+        "checks-literals finds 1 fault in main at {first:.12}, in {LIST}, by the installed checks. \
+         No change is held up by it. Check whether main or the rule is wrong"
+    );
+    assert_eq!(
+        told.body,
+        json!({"step":"checks-literals","main":first,"build":id(0),
+            "findings":[finding(LIST)],"total":1,"text":text})
+    );
+
+    // The log that it points to can be asked for.
+    let dir = home.site.worker.lane.log_dir(&id(0)).unwrap();
+    let read = |step| crate::log::saved_redacted(&dir, &id(0), LINUX, Some(step), None);
+    let log = String::from_utf8(read("checks-literals@main").unwrap()).unwrap();
+    assert!(log.contains(&format!("at {first}\n")), "{log}");
+    assert!(log.contains(LIST), "{log}");
+    assert!(read("other@main").is_err());
+
+    // The next fault of the same check is one of its own, also under another program.
+    let other = "units/other/list.toml";
+    home.land(&[(PROGRAM, "new\n"), (other, "name\n")]);
+    home.built_checks(&id(9), "-").await;
+    let head = home.change(&[(file, Some("c"))]);
+    home.rows("ready", &id(2), &head).await;
+    let told = home.told().await;
+    assert_eq!(told.len(), 2);
+    assert_eq!(told[1].body["findings"], json!([finding(other)]));
+    assert_eq!(told[1].body["program"]["build"], id(9));
+
+    // Another builder meets both. Its send tells nothing new.
+    let peer = Site::new(&home.memory, MAC).await;
+    let fault = met(&home, &[finding(LIST), finding(other)]);
+    let build = id(3);
+    let tell = || peer.worker.tell(peer.h.as_ref(), &build, &fault);
+    tell().await.unwrap();
+    assert_eq!(home.told().await.len(), 2);
+    // One that no build met for `waits.fault_known` is new again.
+    peer.worker.lane.cfg.waits.set(crate::waits::Waits {
+        fault_known: std::time::Duration::ZERO,
+        ..Default::default()
+    });
+    tell().await.unwrap();
+    assert_eq!(home.told().await[2].body["total"], 2);
+}
+
+/// A change can start from an older main. The event names that commit.
+#[tokio::test]
+async fn a_fault_that_main_has_repaired_since_is_told_once_with_its_commit() {
+    let home = Home::with_old_rules().await;
+    let older = home.land(&[(LIST, "name\n")]);
+    let file = "units/demo/src/lib.rs";
+    let heads = ["a", "b"].map(|text| home.change(&[(file, Some(text))]));
+    home.land(&[(LIST, "repaired\n")]);
+    for (n, head) in heads.iter().enumerate() {
+        let (built, step) = home.rows("ready", &id(n), head).await;
+        assert_eq!(built["status"], "pass", "{built}");
+        assert_eq!(built["reused"], Value::Null);
+        assert!(step["reason"].as_str().unwrap().contains(LIST), "{step}");
+        let told = home.told().await;
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].body["main"], older);
+        assert_eq!(told[0].body["build"], id(0));
+        let text = told[0].body["text"].as_str().unwrap();
+        assert!(text.contains(&older[..12]), "{text}");
+    }
+}
+
+/// A finding is known as an event shows it.
+#[tokio::test]
+async fn findings_that_differ_only_in_what_is_redacted_are_one() {
+    let home = Home::with_old_rules().await;
+    for (n, line) in ["name seed=1\n", "name seed=2\n"].iter().enumerate() {
+        home.land(&[(LIST, line)]);
+        let text = n.to_string();
+        let head = home.change(&[("units/demo/src/lib.rs", Some(&text))]);
+        let (built, _) = home.rows("ready", &id(n), &head).await;
+        assert_eq!(built["status"], "pass", "{built}");
+        let told = home.told().await;
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].body["build"], id(0));
+        let message = &told[0].body["findings"][0]["message"];
+        assert_eq!(message, "a name [redacted]");
+    }
+}
+
+/// The review of #4676: the hub takes no event while it takes documents. That holds up no
+/// build, no result and no start, and each event comes in the end.
+#[tokio::test]
+async fn an_alert_that_the_hub_does_not_take_holds_up_nothing() {
+    let home = Home::with_old_rules().await;
+    let (h, worker) = (&home.site.h, &home.site.worker);
+    assert_eq!(worker.slots.available_permits(), 1);
+    home.land(&[(LIST, "name\n")]);
+    let head = home.change(&[("units/demo/src/lib.rs", Some("a"))]);
+    // The sender tries again only as the scripted clock goes on: one cut is an outage.
+    home.memory.cut("evt.builder.fault", 0);
+    let started = worker.start(h.clone()).await.unwrap();
+    let held = worker.slots.clone().acquire_owned().await.unwrap();
+    for (n, purpose) in [(0, "ready"), (1, "iterate")] {
+        let mut asked = home.asked(purpose, "demo", &id(n), &head);
+        // So that the second runs too, and takes no result of the first.
+        asked["request"]["body"]["cold"] = (n == 1).into();
+        let row = worker.initial(h.as_ref(), &id(n), asked);
+        worker.submit(h.clone(), row).await.unwrap();
+    }
+    drop(held);
+    worker.drained().await;
+    let ended = async || {
+        for n in [0, 1] {
+            let row = get(h.as_ref(), &id(n)).await.unwrap().value;
+            assert_eq!(row["status"], "pass", "{row}");
+            assert_eq!(row["published"], true, "{row}");
+            assert_eq!(row["reused"], Value::Null, "{row}");
+        }
+    };
+    ended().await;
+    started.abort();
+    assert!(started.await.unwrap_err().is_cancelled());
+    assert!(home.sent().is_empty());
+
+    home.memory.cut("evt.builder.fault", 0);
+    let started = worker.start(h.clone()).await.unwrap();
+    ended().await;
+    assert!(home.sent().is_empty());
+    // Another fault that a build meets meanwhile waits too.
+    home.land(&[("units/other/list.toml", "name\n")]);
+    let head = home.change(&[("units/demo/src/lib.rs", Some("b"))]);
+    let (built, _) = home.rows("ready", &id(2), &head).await;
+    assert_eq!(built["status"], "pass", "{built}");
+    assert!(home.sent().is_empty());
+    let sent = home.memory.until(|_| home.sent().len() == 2);
+    full_hub::with_time(&home.clock, sent).await;
+    let ids: Vec<_> = home.sent().iter().map(|m| m.env.id.clone()).collect();
+    let of = |n| ["fault", &id(n), "checks-literals"].join("-");
+    assert_eq!(ids, [of(0), of(2)]);
+    // Nothing is left to send.
+    assert_eq!(home.told().await.len(), 2);
+    started.abort();
+}
+
+/// The second review of #4676: a write that the hub does not take, a restart, and no other
+/// build that meets the fault.
+#[tokio::test]
+async fn an_alert_outlives_a_fault_of_the_hub_and_a_restart() {
+    let home = Home::with_old_rules().await;
+    let (h, worker) = (&home.site.h, &home.site.worker);
+    home.land(&[(LIST, "name\n")]);
+    let head = home.change(&[("units/demo/src/lib.rs", Some("a"))]);
+    home.memory
+        .cut(&format!("doc.builder.fault.{HOME}.checks-literals"), 0);
+    let started = worker.start(h.clone()).await.unwrap();
+    let (built, _) = home.rows("ready", &id(0), &head).await;
+    assert_eq!(built["status"], "pass", "{built}");
+    assert_eq!(built["published"], true);
+    started.abort();
+    assert!(started.await.unwrap_err().is_cancelled());
+    assert!(home.sent().is_empty());
+
+    let started = worker.start(h.clone()).await.unwrap();
+    let sent = home.memory.until(|_| !home.sent().is_empty());
+    full_hub::with_time(&home.clock, sent).await;
+    started.abort();
+    let only = format!("fault-{}-checks-literals", id(0));
+    assert_eq!(home.sent()[0].env.id, only);
+    assert_eq!(home.told().await.len(), 1);
+    assert!(!worker.lane.has_met(&id(0)));
+}
+
+/// The third review of #4676: a build meets more than an event shows, and the next one the
+/// same and one more behind it.
+#[tokio::test]
+async fn a_new_fault_behind_a_long_list_is_told() {
+    let home = Home::with_old_rules().await;
+    let (h, worker) = (&home.site.h, &home.site.worker);
+    let line = |n: usize| format!("name {n} {}\n", "x".repeat(1000));
+    let long: String = (0..600).map(line).collect();
+    home.land(&[(LIST, &long)]);
+    let head = home.change(&[("units/demo/src/lib.rs", Some("a"))]);
+    home.rows("ready", &id(0), &head).await;
+    let told = home.told().await;
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].body["total"], 600);
+    let shown = told[0].body["findings"].as_array().unwrap().len();
+    assert!((1..600).contains(&shown), "{shown}");
+
+    home.land(&[(LIST, &(long + "name of the last\n"))]);
+    let head = home.change(&[("units/demo/src/lib.rs", Some("b"))]);
+    home.rows("ready", &id(1), &head).await;
+    assert_eq!(home.sent().len(), 1);
+    let started = worker.start(h.clone()).await.unwrap();
+    let told = home.told().await;
+    started.abort();
+    assert_eq!(told.len(), 2, "the new fault is lost");
+    let last = json!({"rule":"literal","file":LIST,"line":601,"message":"a name of the last"});
+    assert_eq!(told[1].body["findings"], json!([last]));
+    assert_eq!(told[1].body["total"], 1);
+}
+
+/// What the document has no room for is not known, so the next build that meets it tells it.
+#[tokio::test]
+async fn a_flood_of_findings_fits_the_hub_and_loses_none() {
+    use hgl_ai_kit::hub::nats::MAX_DOC_BYTES;
+    let home = Home::with_old_rules().await;
+    let (h, worker) = (home.site.h.as_ref(), &home.site.worker);
+    let finding = |n: usize| json!({"rule":"r","file":format!("f{n}"),"message":"m"});
+    let flood = met(&home, &(0..50_000).map(finding).collect::<Vec<_>>());
+    let mut counted = Vec::new();
+    for n in 0..2 {
+        worker.tell(h, &id(n), &flood).await.unwrap();
+        counted.push(home.sent()[n].body["total"].as_u64().unwrap());
+    }
+    let name = format!("doc.builder.fault.{HOME}.checks-literals");
+    let held = h.doc_get(&name).await.unwrap().unwrap().value;
+    let known = held["known"].as_object().unwrap().len() as u64;
+    assert_eq!(counted, [50_000, 50_000 - known]);
+    let writes = home.memory.writes();
+    let sizes = writes.iter().filter(|w| w.name == name);
+    let most = sizes.map(|w| json!(w.value).to_string().len()).max();
+    assert!(most.unwrap() <= MAX_DOC_BYTES, "{most:?}");
 }

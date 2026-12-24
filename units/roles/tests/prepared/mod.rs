@@ -65,6 +65,11 @@ pub fn serve(
 
 impl Fixture {
     pub fn bound_command(&self, req: &Value, listener: &TcpListener) -> Command {
+        self.bridged(req, listener, &ARGS)
+    }
+
+    /// The turn as a bridge at `listener` starts it, with the arguments `args`.
+    pub fn bridged(&self, req: &Value, listener: &TcpListener, args: &[&str]) -> Command {
         let from = self.command(req);
         let mut cmd = Command::new(program());
         for (key, value) in from.get_envs() {
@@ -73,7 +78,7 @@ impl Fixture {
             }
         }
         cmd.arg("turn")
-            .args(ARGS)
+            .args(args)
             .current_dir(&self.root)
             .env(
                 "HGL_AI_NOTE_ENDPOINT",
@@ -221,8 +226,11 @@ fn a_writer_states_its_start_before_it_does_anything() {
     assert!(!f.root.join("leaked").exists());
     let env = fs::read_to_string(f.src.parent().unwrap().join("env")).unwrap();
     assert!(env.contains("HGL_AI_NOTE_TOKEN=") && !env.contains(TOKEN));
-    // A worker does not reach the hub.
-    assert!(!env.contains("HGL_AI_RELAY"));
+    // Its relay is the role's own endpoint, and the turn has a name that no adaptor changes.
+    let get = |key: &str| env.lines().find_map(|l| l.strip_prefix(key)).unwrap();
+    assert_eq!(get("HGL_AI_RELAY="), get("HGL_AI_NOTE_ENDPOINT="));
+    assert_eq!(get("HGL_AI_TURN_ID="), SECOND);
+    assert_eq!(get("HGL_AI_TURN_REPO="), "demo");
 }
 
 #[test]

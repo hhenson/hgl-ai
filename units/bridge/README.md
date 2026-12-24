@@ -36,7 +36,8 @@ the hub cannot be reached (exit 10).
 `hgl-ai-bridge health` checks what a start needs without the hub: `settings`,
 `credential`, `contracts` and `programs`. A running bridge answers
 `req.bridge.health` with `seats`, `settings`, `programs`, `load`, `host`, `notes` (the
-notes that are kept back) and one check for each login. A missing `roles`
+notes that are kept back), `seat-documents` (the seats that their documents hold) and
+one check for each login. A missing `roles`
 fails; a missing adaptor is a warning, since only its runtime is out.
 
 `tests/integration.rs` runs the built program on a live hub with the contracts'
@@ -284,7 +285,8 @@ without its group is one of these.
 | A Ready that a faulty release test keeps back | the task's status | `ready` is refused until roles can run it (hgl-ai#4378). Ask the test again |
 | A tree outlived its task, or stands at the wrong branch | `hgl-ai tree list` | `tree remove` (its work is saved first), `tree set-branch`. Neither goes under a turn |
 | A reader's chain of a task's turns has a gap | the lander's status | `turns` |
-| A seat's document or the drain record cannot be read | the bridge ends with the error | **None yet**: it needs a contract (hgl-ai#4387) |
+| A seat's document cannot be read | `seat-documents`, with its revision and the command | `seat renew`, which no bridge serves yet (hgl-ai#4397) |
+| The drain record cannot be read | the bridge ends with the error | **None yet** (hgl-ai#4387) |
 | A message cannot be taken | the kit's check `messages` | `skip`, then `unskip` |
 | The hub cannot be reached | exit 10, `health` | None here: each way needs the hub |
 
@@ -386,6 +388,10 @@ read, and every write is guarded by its revision.
   topic's admission or closing write, under the seat's record held through
   it, and only once no send of them is publishing.
 
+A control seat's note that names no issue opens no topic, as `note.triage`, which names
+a repository alone (#4554). Its turn is the seat's own: the request has no `topic` and
+no `binding.number`, it claims no tree, and `evt.bridge.turn` names the note and no task.
+
 A new session starts at `task-only`, with the task's thread in one text,
 read under the state's key tokens. Its parts must agree on task and fold. A
 worker or a topic waits while the text is not whole. A reviewer is given the
@@ -450,7 +456,20 @@ A bridge ends its run whose turn a bind took over or back. A bind after a
 note's write settles its answers, and the note does not run. A handoff record
 that neither the live document nor a running turn names is removed at take.
 A run alone or a close run again starts only for the document's own turn. A worker
-whose document cannot be read holds its task's tree. A bind whose
+whose document cannot be read holds its task's tree. A document that the contract or
+the bridge's own reader refuses holds its own seat alone, a control seat, a worker or a
+topic (hgl-ai#4393): it starts no turn, its notes wait, the document stays as it is, and
+each beat looks at it again. The reader also refuses what a start could not state or send
+again: a turn's start, date, notice or end, and a control seat's request. A seat served here
+whose document goes bad is held the same way, and the result of its turn is kept until the
+end can be written. A held control seat that another host has since taken, or whose
+document has another turn, is taken anew as at a start. One that is served on first states
+the ends and follows the topics that its document has now. The end that a repair wrote for a
+kept result is out before the note is acknowledged. No asker of a held seat is told that no
+report came, nor, for a control seat or a worker, for one acknowledgement wait after: its
+inbox was not read. A held topic's notes come by its control seat's inbox, which is read on.
+A control seat's document lists topics of its own only. A document that is no JSON does not
+say whose it is, so each host that looks at it names it. A bind whose
 outcome a failure left unknown is answered at its deadline from
 the document. A cleared worker keeps its inbox for ten quiet beats, then
 marks `cleared_by.drained` and closes it. The bridge's `late-notes` inbox
@@ -460,7 +479,7 @@ whose turn's end is not yet published is acknowledged after it is, as is
 the note of a turn whose end a bind decided. A binding accepted at bind
 time is stated though the rules change; only a pin's host-alone rule is
 checked again. A restart drain answers stopped once each worker here is over, can
-run nothing, or has stated held.
+run nothing, or has stated held. A seat that its document holds can run nothing.
 
 A bind with `again` for a cleared worker starts its next life, after its issue was
 opened again (#3785). A clearing not yet stated is stated first, and the notes
@@ -554,6 +573,12 @@ uncertain outcome leaves the draft for recovery.
   these is refused. A document that is not there is answered `missing`.
 - `version()` says which role may send which kind. `req.coordinator.again` is the
   controller's alone.
+- Every role may send `req.forge.find`. A worker's `req.forge.write` is a new issue
+  only (`create_issue`), in its task's repository and with `unit:*` labels alone.
+  The bridge puts a first line in its text that names the role, task and seat
+  (#4455). A control seat's writes go as they are, and the forge unit checks them.
+- The role `triage` sends `req.forge.find` at v2 and `req.forge.write` at v3; every
+  other role sends v1 (#4554). Only v3 has `close_issue`, so only triage closes an issue.
 - A refusal gives the bridge's own reason in one line, masked and cut. An error of
   the hub or of a library gives no detail.
 - A request with no answer gives `unknown` with its id. So does a build or test
@@ -643,6 +668,15 @@ Work that was stopped or not run gives no reply. Once every try at it has ended 
 and none is under way, an `assign` to the worker ends the wait and starts its turn
 (hgl-ai#4213), whether it came before that end or after. Until then the note waits
 as any other. The records are read again just before the note is claimed.
+A result that a `fresh` replaced, or whose reused source it replaced, counts as no
+result (hgl-ai#4635). The note then waits until the attempt that takes over for this
+ask is written: the `fresh` itself, or after another asker's `fresh` the attempt that
+was made again from the replaced one. For a run that is the one whose `retry_of` names
+it. For a build it is the one that the builder's `answer_again` asks for, known by its
+whole id. Where several attempts at the ask had the replaced result, one made again
+from any of them answers for all. No order is taken from the time in an id, as each has
+the clock of the host that asked. No record links a build that was made again by hand:
+after another asker's `fresh` the wait for it stays.
 
 A wait for a helper's report has a limit (hgl-ai#4217): `helper_report_s`, read
 again at each beat. Once a debug or tests ask is that old, `src/unreported.rs` sends

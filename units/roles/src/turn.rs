@@ -361,6 +361,30 @@ impl Checkout {
         }
         end
     }
+    /// Before a new session starts: what an earlier one of its name was given is void.
+    fn forget_given(&self, j: &Job) -> Result<()> {
+        if j.resume().is_none() {
+            self.journal(|rec| rec.given.remove(&j.session_name()))?;
+        }
+        Ok(())
+    }
+    /// Keep which comments the run's prompt showed its session, once the run ended well.
+    /// Without that a later turn shows them again. `limits` are the prompt's.
+    fn keep_given(&self, j: &Job, run: &Run, control: &Control<'_>, limits: &Limits) {
+        // A control seat has no rounds, and no prompt of it chooses by this.
+        let reads = j.review.as_ref().is_none_or(|r| r.kind == Kind::Review);
+        let well = run.launched && run.error.is_none() && !run.quota && control.ended().is_none();
+        let Some(thread) = j.thread.as_ref().filter(|_| reads && well) else {
+            return;
+        };
+        let kept = self.journal(|rec| {
+            let given = rec.given.entry(j.session_name()).or_default();
+            *given = prompt::given(thread, Some(&*given), limits);
+        });
+        if let Err(e) = kept {
+            tracing::warn!("the next turn shows the task's comments again: {e}");
+        }
+    }
     fn clear_active(&self) -> Result<()> {
         self.journal(|rec| {
             if let Some(writer) = rec.active.take() {
@@ -410,7 +434,8 @@ impl Checkout {
         if waits || j.items().len() != 1 || j.order()? != unsent.order {
             return None;
         }
-        let checked = self.trees.check_ready(&self.file, head).await;
+        let check = self.trees.check_ready(&self.dir, &self.file, head);
+        let checked = check.await;
         let build = checked.and_then(|()| {
             let build = unsent.build.at(&self.trees, head);
             build.map_err(|e| e.to_string())
@@ -498,7 +523,7 @@ fn unpaid(start: &str, why: &str) -> (Value, bool) {
     (end, false)
 }
 
-fn session(j: &Job) -> &'static str {
+pub(crate) fn session(j: &Job) -> &'static str {
     if j.resume().is_some() {
         "resume"
     } else {
@@ -518,11 +543,14 @@ fn unpaid_end(j: &Job, result: &mut Value, why: &str, unmade: Option<&Unmade>) {
     result["why"] = json!(single_line(why, 512));
 }
 
-fn fail(j: &Job, result: &mut Value, why: &str, ending: Option<Value>) {
+pub(crate) fn fail(j: &Job, result: &mut Value, why: &str, ending: Option<Value>) {
     let why = single_line(why, 512);
     result["outcome"] = "failed".into();
     let ending = ending.unwrap_or_else(|| json!({"kind":"crashed","why":why}));
-    result["failure"] = json!({"turn_id":j.turn_id,"task":j.task(),"why":why,"ending":ending});
+    result["failure"] = json!({"turn_id":j.turn_id,"why":why,"ending":ending});
+    if j.triage.is_none() {
+        result["failure"]["task"] = j.task();
+    }
 }
 
 pub async fn turn(
@@ -549,6 +577,12 @@ async fn execute(
     out: &mut dyn Write,
     control: &mut Control<'_>,
 ) -> Result<Value> {
+    if j.escalated() {
+        return crate::escalate::turn(env, j, out, control).await;
+    }
+    if j.triage.is_some() {
+        return crate::triage::turn(env, j, out, control).await;
+    }
     let key = format!("{}={}={}", j.binding.host, j.repo(), j.issue());
     let _claim = claim_lock(env, &key)?;
     // A role can be killed while its run goes on. End that run before tree
@@ -829,10 +863,14 @@ async fn run_held(
     if let Some(cause) = j.pass().map(Cause::Pass).or(over) {
         let pushed = match &j.ready {
             Some(o) => {
-                let check = ck.trees.check_override(&ck.file, &o.head, kept.pr);
+                let trees = &ck.trees;
+                let check = trees.check_override(&ck.dir, &ck.file, &o.head, kept.pr);
                 control.step(check).await
             }
-            None => control.step(ck.trees.check_ready(&ck.file, &start)).await,
+            None => {
+                let check = ck.trees.check_ready(&ck.dir, &ck.file, &start);
+                control.step(check).await
+            }
         };
         let failed = match (control.ended(), pushed) {
             (Some((why, ending)), _) => Some((why, Some(ending))),
@@ -925,12 +963,14 @@ async fn run_held(
         out: Default::default(),
     };
     let mut run = Run::default();
+    let limits = Limits::read(env);
     // From here every way out is through the round end.
     if control.ended().is_none() {
         let launched = async {
             let merge = control.step(ck.merge(env, j)).await?;
             ensure!(control.ended().is_none(), "ended before the run");
             record::reset_audit(&ck.dir);
+            ck.forget_given(j)?;
             let main = work::read_work(&ck.dir)?.main;
             let ready = Ask::of(&ck.trees, main.as_deref())?;
             let prompt = prompt::build(prompt::Context {
@@ -939,7 +979,9 @@ async fn run_held(
                 held: held.as_deref(),
                 merge: merge.as_ref(),
                 ready: &ready,
-                limits: &Limits::read(env),
+                given: kept.given.get(&j.session_name()),
+                limits: &limits,
+                relay: control.bridge.is_some(),
             });
             launch::launch(env, &handler, &ck.dir, prompt, idle, out, control, &mut run).await
         };
@@ -991,6 +1033,7 @@ async fn run_held(
         previous.insert("pushed".into(), true.into());
         previous.remove("refusal");
     }
+    ck.keep_given(j, &run, control, &limits);
     let mut events = handler.out.into_inner();
     if let Err(e) = ck.journal(|rec| ask::keep(j, &events, rec)) {
         tracing::warn!("a question for another issue will hold this task's Ready: {e}");
@@ -1022,7 +1065,8 @@ async fn run_held(
             None
         }
         Some((choice, said)) if end["refusal"].is_null() => {
-            let checked = control.step(ck.trees.check_ready(&ck.file, head)).await;
+            let check = ck.trees.check_ready(&ck.dir, &ck.file, head);
+            let checked = control.step(check).await;
             Some(checked.and_then(|()| {
                 let build = choice.at(&ck.trees, head);
                 let asked = build.and_then(|build| ck.ask_build(j, head, build, said));
@@ -1153,7 +1197,15 @@ async fn pin_turn(
     if let Some((why, ending)) = control.ended() {
         fail(j, &mut result, &why, Some(ending));
     } else if let Some(why) = end["refusal"].as_str() {
-        unpaid_end(j, &mut result, why, ck.unmade.take().as_ref());
+        match ck.unmade.take() {
+            // The round end that pays this one has no note, so it sets no pin. A failed
+            // turn's request comes again (hgl-ai#4661).
+            Some(Unmade::Busy) => {
+                let why = format!("the pins are not committed and pushed: {why}");
+                fail(j, &mut result, &why, None);
+            }
+            unmade => unpaid_end(j, &mut result, why, unmade.as_ref()),
+        }
     }
     result["handoff"] = ck.handoff(j, &end, json!(j.waits()));
     result["round_end"] = end;
@@ -1207,17 +1259,22 @@ async fn review_turn(
     let limits = Limits::read(env);
     let relay = control.bridge.is_some();
     let mut prompt = match review.kind {
-        Kind::Review => prompt::review(j, review, &scope, &limits),
+        Kind::Review => {
+            let given = prior.given.get(&j.session_name());
+            prompt::review(j, review, &scope, given, &limits)
+        }
         Kind::Signoff => prompt::signoff(j, review, &scope, &limits, relay),
         Kind::Read => prompt::read(j, review, &scope, &limits, relay),
     };
     scope.append_diff(&ck.trees, review, &mut prompt)?;
+    ck.forget_given(j)?;
     let mut run = Run::default();
     if let Err(e) =
         launch::launch(env, &handler, &ck.dir, prompt, idle, out, control, &mut run).await
     {
         run.failed(e);
     }
+    ck.keep_given(j, &run, control, &limits);
     let mut result = json!({"outcome":"clean","messages":[]});
     let mut messages = handler.out.into_inner().messages;
     // An accepted draft is provisional until cap and the adaptor finish

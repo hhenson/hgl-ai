@@ -1434,6 +1434,16 @@ if (echo no > "$(dirname "$HGL_AI_CHECKS")/new") 2>/dev/null; then exit 11; fi
             passes,
             "{literals:?}"
         );
+        // The findings as `evt.builder.fault` tells them.
+        let id = record["id"].as_str().unwrap();
+        // Another check finds a fault of main in both.
+        let met = lane.met(id).unwrap();
+        let met: Vec<_> = met.iter().filter(|f| f.step == literals.name).collect();
+        assert_eq!(met.len(), usize::from(passes));
+        for finding in met.iter().flat_map(|fault| &fault.findings) {
+            assert_eq!(finding["file"], "units/next/notes.md");
+            assert!(finding["rule"].is_string() && finding["message"].is_string());
+        }
         let why = literals.reason.clone().unwrap_or_default();
         assert_eq!(
             why.contains("units/next/notes.md") && why.contains(build),

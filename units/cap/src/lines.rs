@@ -1,4 +1,4 @@
-//! cmd.cap.run.v1 records. One warning per threshold, even if the next
+//! cmd.cap.run.v2 records. One warning per threshold, even if the next
 //! sample is below it and a later sample crosses it again.
 use super::{CapOutcome, CapSpec, PREFIX};
 use serde_json::{Value, json};
@@ -40,16 +40,22 @@ fn warning(limit: &str, soft: String) -> Value {
 }
 
 impl CapOutcome {
-    pub(super) fn result_line(&self, spec: &CapSpec) -> Value {
+    /// `refused` says which socket calls of the run a limit of cap's own refused.
+    pub(super) fn result_line(&self, spec: &CapSpec, refused: Option<String>) -> Value {
         let mut line = json!(self);
         line["cap"] = json!("result");
         line["mem_bytes"] = json!(spec.mem_bytes);
-        if let Some(text) = self
+        let text = self
             .report(spec)
             .into_iter()
             .next()
-            .or_else(|| self.peak_line(spec))
-        {
+            .or_else(|| self.peak_line(spec));
+        let text = match (text, refused) {
+            (Some(text), Some(refused)) => Some(format!("{text}; {refused}")),
+            (None, Some(refused)) => Some(format!("{PREFIX}: {refused}")),
+            (text, None) => text,
+        };
+        if let Some(text) = text {
             line["text"] = json!(text);
         }
         line

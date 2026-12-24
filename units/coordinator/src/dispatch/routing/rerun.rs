@@ -277,6 +277,17 @@ impl Dispatch {
                 return Ok(None);
             }
         }
+        // The figure can have dropped since the wait began. A request that went
+        // out is still settled under its own ID.
+        let r = &j.row.reruns[i];
+        if !r.sent && r.done >= Limits::new(&rules(hub).await?, &tuning).tries {
+            let why = format!(
+                "no try is left after it was asked for again {} times",
+                r.done
+            );
+            tell(hub, j, rev, i, &why, &tuning).await?;
+            return Ok(None);
+        }
         if let Some(at) = again::quiet(&RUN, hub).await? {
             return Ok(Some(Later::Held(at)));
         }
@@ -309,20 +320,37 @@ impl Dispatch {
                 return Ok(Some(Later::Record(due())));
             }
             State::Refused => {
-                let to = control(&rules(hub).await?, "controller");
-                let r = &mut j.row.reruns[i];
                 let reason = reply.reason.unwrap_or_default();
                 let reason = single_line(&reason, tuning.lander_text_bytes);
-                let why = format!("the {} refused to run it again ({reason})", r.unit());
-                let report = r.give_up(&why, to, &tuning);
-                if hub.fetch(&report.id()).await?.is_none() {
-                    j.row.reports.push(report);
-                }
+                let why = format!(
+                    "the {} refused to run it again ({reason})",
+                    j.row.reruns[i].unit()
+                );
+                tell(hub, j, rev, i, &why, &tuning).await?;
+                return Ok(None);
             }
         }
         *rev = j.save(hub, Some(*rev)).await?;
         Ok(None)
     }
+}
+
+/// Give this work up, and keep the controller's report of it in the row.
+async fn tell(
+    hub: &dyn Hub,
+    j: &mut Journal,
+    rev: &mut Revision,
+    i: usize,
+    why: &str,
+    tuning: &Tuning,
+) -> Result<()> {
+    let to = control(&rules(hub).await?, "controller");
+    let report = j.row.reruns[i].give_up(why, to, tuning);
+    if hub.fetch(&report.id()).await?.is_none() {
+        j.row.reports.push(report);
+    }
+    *rev = j.save(hub, Some(*rev)).await?;
+    Ok(())
 }
 
 impl Rerun {

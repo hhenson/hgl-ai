@@ -1011,7 +1011,9 @@ async fn the_service_starts_runs_and_takes_them_on() {
     let has = |key: &'static str| {
         move |hub: &hgl_ai_kit::hub::memory::MemoryHub| {
             let writes = hub.writes();
-            let last = writes.iter().rfind(|w| w.name.ends_with("hgl-compiler"));
+            let last = writes
+                .iter()
+                .rfind(|w| w.name == "doc.release.run.hgl-compiler");
             last.is_some_and(|w| !w.value[key].is_null())
         }
     };

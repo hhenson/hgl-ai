@@ -2,12 +2,12 @@
 use super::prepared::accept;
 use super::*;
 
-const AT: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344";
-const WANT: &str = "2c2d6c6fe25b39721abd419a26d0e02e56d000b6";
+pub const AT: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344";
+pub const WANT: &str = "2c2d6c6fe25b39721abd419a26d0e02e56d000b6";
 const SECOND: &str = "20261219T110000Z-host-a-pin-demo-12-1-2";
 
 /// The contract's request, for the task that the played tree has.
-fn pin() -> Value {
+pub fn pin() -> Value {
     let mut v = contract("roles/cmd.roles.turn.v2.examples/ok/pin-worker.json")["request"].take();
     v["turn_id"] = json!("20261219T091000Z-host-a-pin-demo-12-1-1");
     for path in ["/seat", "/target", "/notes/0/note/env/about"] {
@@ -24,7 +24,7 @@ impl Fixture {
     }
 
     /// The tree has a submodule at `vendor/demo` and one that no note names.
-    fn pinned() -> Self {
+    pub fn pinned() -> Self {
         let f = Self::new();
         for path in ["vendor/demo", "vendor/other"] {
             let info = format!("160000,{AT},{path}");
@@ -36,7 +36,7 @@ impl Fixture {
         f
     }
 
-    fn gitlink(&self, path: &str) -> String {
+    pub fn gitlink(&self, path: &str) -> String {
         self.sh(&["rev-parse", &format!("HEAD:{path}")])
     }
 

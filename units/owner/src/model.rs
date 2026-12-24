@@ -804,9 +804,11 @@ impl Thread {
             || self.messages.iter().any(|m| m.sender == OWNER)
     }
 
-    /// Whether it is an open thread of v2, which takes the words for it ([`crate::import`]).
+    /// Whether its messages say that it is v2's ([`crate::import`]). A record can have
+    /// dropped the one that does: [`crate::store::is_v2s`] knows it then too.
     pub fn is_v2s(&self) -> bool {
-        self.has(&crate::import::mark_id(&self.id))
+        matches!(self.state, ThreadState::Open | ThreadState::Closed)
+            && self.has(&crate::import::mark_id(&self.id))
     }
 
     pub fn is_open(&self) -> bool {
@@ -969,14 +971,11 @@ impl Thread {
     }
 }
 
-/// `repo#number` → `(repo, number)`.
+/// `repo#number` → `(repo, number)`, where the hub takes the repository in an envelope.
 pub fn parse_issue(s: &str) -> Option<(String, u64)> {
     let (r, n) = s.rsplit_once('#')?;
-    let ok = !r.is_empty()
-        && r.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
     let n: u64 = n.parse().ok()?;
-    (ok && n > 0).then(|| (r.to_string(), n))
+    (is_repo(r) && n > 0).then(|| (r.to_string(), n))
 }
 
 /// A repository's name as the contracts have it.
@@ -991,7 +990,7 @@ fn is_repo(s: &str) -> bool {
 /// another identifier.
 pub fn issue_ref(s: &str) -> Option<String> {
     let (repo, n) = parse_issue(s)?;
-    (is_repo(&repo) && n < 10u64.pow(19)).then(|| format!("{repo}#{n}"))
+    (n < 10u64.pow(19)).then(|| format!("{repo}#{n}"))
 }
 
 /// Characters of a decision's line at most, as `doc.owner.thread.v1` has it.
@@ -1083,6 +1082,8 @@ mod tests {
         assert_eq!(parse_issue("demo#980"), Some(("demo".into(), 980)));
         assert_eq!(parse_issue("spec/rule-7"), None);
         assert_eq!(parse_issue("a#0"), None);
+        assert_eq!(parse_issue(".demo#1"), None);
+        assert_eq!(parse_issue(&format!("{}#1", "r".repeat(101))), None);
         assert!("p2".parse::<Priority>().unwrap() < Priority::P3);
         assert_eq!(issue_ref("demo#980").as_deref(), Some("demo#980"));
         for bad in ["spec/rule-7", ".demo#1", "demo#18446744073709551615"] {

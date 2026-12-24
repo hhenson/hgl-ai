@@ -5,10 +5,10 @@
 
 use std::collections::BTreeSet;
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, bail};
 
 use super::{Client, Session, Step};
-use crate::sources::{Extra, Foreign, wrong};
+use crate::sources::{At, Extra, Foreign, wrong_by};
 
 /// The first commit of GitHub's `main` that is not an earlier sync commit. `extra` is all
 /// that the forge's `main` lacks, the oldest first. A sync commit has the tree of its second
@@ -36,10 +36,11 @@ impl Session<'_> {
         let main = self.at("heads/main").await?;
         // One that is not there is not made: its repository was not set up for this.
         main.ok_or_else(|| {
-            wrong(format!(
+            let why = format!(
                 "GitHub's {} has no main, and the unit makes none",
                 self.repo
-            ))
+            );
+            wrong_by("no_main", None, why)
         })
     }
 
@@ -66,9 +67,8 @@ impl Session<'_> {
                 "{why}: it brings in {second}, which follows that, so the forge is looked at again"
             );
         }
-        Err(wrong(format!(
-            "{why}: a sync went wrong, or somebody pushed there"
-        )))
+        let why = format!("{why}: a sync went wrong, or somebody pushed there");
+        Err(wrong_by("other_tree", Some(at), why))
     }
 }
 
@@ -77,11 +77,11 @@ impl Client {
     pub(super) async fn synced(&self, repo: &str, main: &str) -> Result<bool> {
         let read = self.step(repo, Step::Read).await?;
         let there = read.main_at().await?;
-        if !read.behind(&there, main).await? {
+        if !At::Range.of(read.behind(&there, main).await)? {
             return Ok(false);
         }
         if there != main {
-            read.same_tree(&there, main).await?;
+            At::Tree.of(read.same_tree(&there, main).await)?;
         }
         Ok(true)
     }
@@ -100,19 +100,20 @@ impl Client {
         if let Some(foreign) = foreign(&git.beyond(repo, &seen, main).await?) {
             return Err(foreign.into());
         }
-        let commit = git.join(repo, &seen, main, by, &message(main)).await?;
-        sync.put("heads/main", &commit, Some(&seen)).await?;
-        let there = sync.main_at().await?;
-        sync.same_tree(&there, main).await?;
+        let commit = git.join(repo, &seen, main, by, &message(main)).await;
+        let commit = At::Push.of(commit)?;
+        At::Push.of(sync.put("heads/main", &commit, Some(&seen)).await)?;
+        // Also where there is none now: it took the push.
+        let there = sync.main_at().await.context(At::After)?;
+        At::After.of(sync.same_tree(&there, main).await)?;
         Ok(there)
     }
 
     pub(super) async fn take(&self, repo: &str) -> Result<String> {
         let read = self.step(repo, Step::Read).await?;
         read.main_at().await?;
-        let remote = read.remote().await?;
-        let taken = self.git.fetch(repo, &remote).await;
-        taken.map_err(|e| anyhow!("GitHub's {repo} cannot be fetched: {e:#}"))
+        let remote = At::Fetch.of(read.remote().await)?;
+        At::Fetch.of(self.git.fetch(repo, &remote).await)
     }
 }
 

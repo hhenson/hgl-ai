@@ -246,8 +246,11 @@ the command line.
    v3 policy outside the service home and the legacy policy directory.
    Staging pins one digest and path, and refuses another policy. Each reader must declare
    `file.lander.landing.v1` and accept the landing setting. The lander
-   provides that contract, the coordinator consumes it. Doctor checks
-   both installed settings. Check remote login, hook and Git rights through their health
+   provides that contract, the coordinator and the forge adaptor consume it. Stage
+   writes the path into the settings of each: `landing_settings` for the adaptor,
+   `landing` for the others. Doctor checks them and names one that differs. An
+   adaptor that was staged without the path needs one stage with `replace = true`,
+   also in the file of `install landing`, and a restart. Check remote login, hook and Git rights through their health
    reports. Enable each reviewed service separately. Automatic rolls need
    the protected helper and compatible service manager (#2667, #2681, #2682).
 
@@ -298,8 +301,9 @@ the bootstrap nor stage does it, and what is missing ends each build as not run
 | `cc`, `git`, `jq`, `tar`, `bash`, `sqlite3`, `nats-server` | macOS and its command line tools have most of them. Put the others in `.local/bin`: the launchers do not look in `/usr/local/bin` or `/opt/homebrew/bin` | `build tools`: each that the launchers' `PATH` does not have. Those of Rust count in `toolchain/bin` alone |
 | The login that reads the forge: `http.<url>.extraHeader` | A 0600 file that the global Git configuration includes (`include.path`). Not a credential helper, nor a key file in the home: the builder's Git cannot use them | `forge read`: a `git ls-remote` as the builder's Git asks, with a copy of the Git configuration and an empty home, without a prompt or a helper. So a login in `.netrc` does not count. It says `can read` or `cannot read`, and nothing of Git's answer |
 
-`build tools` looks whether a program is there, not whether it works: without the
-command line tools macOS has a `cc` and a `git` that only ask for them. Stage looks
+`build tools` looks whether a program is there, not whether it works. Without the
+command line tools macOS has a `cc` and a `git` that only ask for them: where the workers
+would use one of these, it also asks `xcode-select -p`. Stage looks
 for the same tools, warns and goes on. The table `[build_home]` of a stage has the
 settings. It can be staged alone, acts from the next command, and keeps each key that
 it does not name. A refused value leaves the last one in force, which doctor shows:
@@ -648,8 +652,10 @@ key is this App's: the unit's own proof is #4349.
   list), `github` (`app_id`, `key_file`), `forge` (`api_base`, `owner`, `user`, `main`,
   `token_file`), and the owner's `settings` beside them.
 - **The service** is the host's own, `hgl-v3-release.service`. The program must serve: the
-  command ends once it reports its health. Doctor has the rows `release service` and
-  `release login`.
+  command ends once it reports its health, and with an error if its check `list` fails: the
+  service could not verify that the installed list, which the rights on the forge came from, is
+  the one it has built in. The error says why. It only prints other failed checks. Doctor has
+  the rows `release service` and `release login`.
 - **Again** for a new program, list or setting, with the whole file, and after a failure. A new
   version of the unit is always this step of the owner's: a roll by deploy could reach the key.
 - **The operator's command** `hgl-ai release` is the step after, each time: `install stage` as
@@ -932,7 +938,7 @@ first, and a refusal there has changed nothing.
 
 The hub stops for a snapshot, so the v3 services must be stopped and disabled
 before the first run, and before a run that changes the hub. It is one of the
-checks. A snapshot is named for what the hub has then, `# now` of `install profile`.
+checks, also for the console and the release under their own logins, which root stops. A snapshot is named for what the hub has then, `# now` of `install profile`.
 A run that does not change the hub also takes the one of the hub's last start. The command starts those that its file names. Start the others again
 yourself.
 
@@ -1136,16 +1142,19 @@ root has put there. In FILE, the file of the first landing, give `landing.path` 
 `landing.sha256` of the new reviewed rules. Nothing else in it needs to change.
 
 1. It checks the new rules against their contract, the file in force against the
-   pin, and that each staged reader (lander, coordinator) names that path. Each
-   must run and be enabled, or be stopped. A refusal has changed nothing.
+   pin, and that each staged reader (lander, coordinator, forge adaptor) names that
+   path. Each must run and be enabled, or be stopped. A refusal has changed nothing.
 2. It stops the readers. Then it replaces the file at `policy`, and then the pin.
-3. It starts the readers that ran, the lander first. Each has `health_wait` to
-   report its health.
+3. It starts the readers that ran, the lander first and the forge adaptor last. Each
+   has `health_wait` to report its health.
 
-The coordinator reads the rules only at its start, so no reader runs while they
-change: each has the new ones, or is stopped. The receiver reads the file at each
-push. It refuses a landing that was judged by the rules before, and the lander
-judges it again. v2's landings need not stop.
+The coordinator reads the rules only at its start, and the forge adaptor reads
+`followed` again at each use. So no reader runs while they change: each has the new
+ones, or is stopped. The adaptor waits for the others, since what it writes on the
+forge by a new line stays there. At its start it reads what is open on the forge,
+as after any stop. The receiver reads the file at each push. It refuses a landing that
+was judged by the rules before, and the lander judges it again. v2's landings need not
+stop.
 
 After a failure the old rules, their pin and the readers come back. If that
 fails too, or the run was killed, `/etc/hgl-v3/policy-change` keeps the old rules and
@@ -1198,7 +1207,9 @@ with the others.
 stays in it: on a third filesystem it is refused. A new hub begins without the mount, and moves
 there after its first `install apply`:
 
-1. Stop and disable the v3 services, then `install hub stop`.
+1. Stop and disable the v3 services, then `install hub stop`. It refuses while one uses the
+   hub. The console and the release under their own logins are root's to stop, such as
+   `systemctl disable --now hgl-v3-console`.
 2. Make the filesystem, owned by the service login and with mode 0700. Copy the whole folder
    with its owners and modes: `cp -a nats/. NEW/`. Keep the old one, without the name `nats`,
    until step 4 has passed.
@@ -1354,7 +1365,9 @@ the agent's `reboot` helper, which nothing here supplies.
 
 ## Host changes
 
-List other host labels in `other_hosts`. To revoke one, remove it from
+List other host labels in `other_hosts`. A label has at most 24 characters,
+as each host gets a builder and a tester identity and the lander takes no
+result with a longer host. Install refuses a longer one. To revoke one, remove it from
 that list and include it in `remove_hosts`. Quiesce senders, drain the
 host's deliveries and stop its readers. Keep the hub running. Apply checks
 the host's readers before recording removal and again before restart.
@@ -1556,4 +1569,6 @@ programs, played peers and disposable local JetStream servers, including
 v3's hub beside a stand-in of v2's, both 10100 conflicts, interrupted retirement, a late pull across restart and
 connection loss during checks. When the recipe supplies `install-tests.tar`,
 the integration harness also runs the packed `tests.toml` steps in a fresh
-directory with four test threads. No live host setup.
+directory with four test threads. `tests.toml` names the tests that the tester's
+sandbox can never run. They run by `sh ci/v3-gate.sh --integration install` alone,
+on Linux. No live host setup.

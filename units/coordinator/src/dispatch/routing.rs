@@ -354,7 +354,7 @@ impl Order {
             trigger: self.trigger,
             worker,
             binding,
-            again: false,
+            life: None,
             over: false,
         })
     }
@@ -1417,7 +1417,7 @@ impl Dispatch {
         let Some(step) = order.step() else {
             return Ok(Evidence::Written);
         };
-        let step = step.again(j.row.reopened());
+        let step = step.of_life(j.row.life());
         let b = step.binding;
         if hub.fetch(&order.id).await?.is_some() {
             return Ok(Evidence::Written);
@@ -1471,7 +1471,7 @@ impl Dispatch {
         }
         if published(hub, &decision, None).await?.is_none() {
             if let Some(step) = order.step() {
-                let step = step.again(j.row.reopened());
+                let step = step.of_life(j.row.life());
                 let b = step.binding;
                 match reconcile(hub, &step, "", &mut None).await? {
                     Evidence::Written => (),

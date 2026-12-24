@@ -26,8 +26,24 @@ fn err(out: &Output) -> String {
 }
 
 fn cap(args: &[&str]) -> Command {
-    let mut cmd = Command::new(binary());
+    let mut cmd = in_step(Command::new(binary()));
     cmd.arg("cap").args(args);
+    cmd
+}
+
+/// `cmd` in the step that runs this test. In a sandbox its caps can take no share, and the
+/// cap of the step, which holds them, may be of a version without shares. So they run as in
+/// a step that was admitted. The cases of the admission itself skip themselves there.
+#[cfg(target_os = "linux")]
+fn in_step(mut cmd: Command) -> Command {
+    if hgl_ai_cap::admission::confined() {
+        cmd.env(hgl_ai_cap::POOLED_ENV, "1");
+    }
+    cmd
+}
+
+#[cfg(not(target_os = "linux"))]
+fn in_step(cmd: Command) -> Command {
     cmd
 }
 
@@ -40,6 +56,10 @@ fn check(args: &[&str], out: &Output) -> Value {
     let mut lines = stderr.lines().collect::<Vec<_>>();
     let last = lines.pop().expect("no result or error");
     for line in lines {
+        // A busy host makes a cap wait, and it says so.
+        if line.starts_with("hgl-ai cap: ") {
+            continue;
+        }
         let soft: Value = serde_json::from_str(line).unwrap_or_else(|_| panic!("{stderr}"));
         assert_eq!(soft["cap"], "soft");
         record["lines"].as_array_mut().unwrap().push(soft);
@@ -59,11 +79,13 @@ fn check(args: &[&str], out: &Output) -> Value {
     }
     let inputs = inputs::Inputs::new();
     let unit = UnitToml::load(&inputs.unit_toml()).unwrap();
-    assert_eq!(unit.provides, ["cmd.cap.run.v1"]);
+    assert_eq!(unit.provides, ["cmd.cap.run.v2"]);
     assert!(unit.consumes.is_empty());
     let mut schemas = Contracts::open(&[inputs.contracts()]).unwrap();
-    let errors = schemas.check(&unit.provides[0], &record);
-    assert!(errors.is_empty(), "{errors:?} {record}");
+    for id in &unit.provides {
+        let errors = schemas.check(id, &record);
+        assert!(errors.is_empty(), "{id}: {errors:?} {record}");
+    }
     record
 }
 
@@ -71,7 +93,7 @@ fn check(args: &[&str], out: &Output) -> Value {
 fn a_cap_child_argument_that_is_not_utf8_still_runs() {
     use std::os::unix::ffi::OsStrExt as _;
     let arg = std::ffi::OsStr::from_bytes(b"a\xffb");
-    let out = std::process::Command::new(binary())
+    let out = in_step(Command::new(binary()))
         .args(["cap", "1G", "--time", "20s", "--", "/bin/echo"])
         .arg(arg)
         .output()
@@ -86,7 +108,7 @@ fn a_cap_child_argument_that_is_not_utf8_still_runs() {
 #[test]
 fn cap_passes_status_and_reports_limits() {
     let cap = |args: &[&str]| {
-        Command::new(binary())
+        in_step(Command::new(binary()))
             .arg("cap")
             .args(args)
             .output()
@@ -293,7 +315,7 @@ fn a_command_that_loses_the_scope_report_runs_once() {
 #[cfg(target_os = "linux")]
 fn an_unwritable_scope_report_falls_back_before_the_command_runs() {
     let args = ["512M", "--", "sh", "-c", "echo ran; exit 5"];
-    let out = Command::new("sh")
+    let out = in_step(Command::new("sh"))
         .args(["-c", r#"trap '' XFSZ; ulimit -f 0; exec "$@""#, "sh"])
         .arg(binary())
         .arg("cap")
@@ -1686,6 +1708,32 @@ fn asked_sockets_helper() {
     let made = UnixStream::connect("absent").map(drop).map_err(code);
     assert_eq!(made, Err(libc::ENOENT));
 
+    // With such an option on, the kernel names an unnamed socket when it connects or sends.
+    let set = |socket: &UnixDatagram, name, on: libc::c_int| {
+        // SAFETY: the kernel reads one live integer of the size given.
+        let done = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                name,
+                (&raw const on).cast(),
+                size_of_val(&on) as libc::socklen_t,
+            )
+        };
+        errno(done.into())
+    };
+    let unnamed = UnixDatagram::unbound().unwrap();
+    // The second is SO_PASSPIDFD.
+    for name in [libc::SO_PASSCRED, 76] {
+        assert_eq!(set(&unnamed, name, 1), libc::EACCES, "{name}");
+        assert_eq!(set(&unnamed, name, 0), 0, "{name}");
+        assert_eq!(set(&ready, name, 1), 0, "{name}");
+    }
+    assert_eq!(set(&unnamed, libc::SO_RCVBUF, 4096), 0);
+    unnamed.connect("ready").unwrap();
+    unnamed.send(b"x").unwrap();
+    assert!(unnamed.local_addr().unwrap().is_unnamed());
+
     let none = std::ptr::null::<libc::c_void>();
     // SAFETY: the filter refuses each before the kernel looks at the null pointer.
     let [message, messages, listener] = unsafe {
@@ -1710,6 +1758,8 @@ fn asked_sockets_helper() {
         (369, [0; 3]),
         (370, [0; 3]),
         (345, [0; 3]),
+        (366, [0, libc::SOL_SOCKET, libc::SO_PASSCRED]),
+        (366, [0, libc::SOL_SOCKET, 76]),
         (102, [1, 0, 0]),
     ] {
         assert_eq!(call32(nr, args), -libc::EACCES, "{nr}");
@@ -1757,6 +1807,27 @@ fn change_the_address_during_the_call(good: &Path, bad: &Path) {
         }
         done.store(true, Relaxed);
     });
+}
+
+/// Whether this kernel is too old for a run that asks. Then such a run was refused before
+/// its command started, and said why.
+#[cfg(target_os = "linux")]
+fn refused_by_an_old_kernel(args: &[&str], out: &Output) -> bool {
+    // PIDFD_THREAD, of Linux 6.9.
+    // SAFETY: the call takes two integers.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, std::process::id(), libc::O_EXCL) };
+    if fd >= 0 {
+        // SAFETY: the kernel returned a new descriptor, which nothing else holds.
+        unsafe { libc::close(fd as i32) };
+        return false;
+    }
+    assert_eq!(errno(fd), libc::EINVAL);
+    let record = check(args, out);
+    assert_eq!(record["exit"], 1, "{record}");
+    let want = "hgl-ai cap: --sockets needs Linux 6.9 or later";
+    assert_eq!(record["error"], want, "{record}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    true
 }
 
 /// A run that asks has named sockets below that one directory, and nowhere else.
@@ -1811,6 +1882,9 @@ fn a_run_that_asks_has_named_sockets_below_one_directory_only() {
         }
         out
     });
+    if refused_by_an_old_kernel(&args, &out) {
+        return;
+    }
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("1 passed"), "{out:?}");
     check(&args, &out);
@@ -1823,6 +1897,88 @@ fn a_run_that_asks_has_named_sockets_below_one_directory_only() {
             "a socket outside the directory was reached"
         );
     }
+}
+
+/// Runs only as the command of the test below, in the directory it asked for, where cap
+/// holds two calls at once.
+#[test]
+#[cfg(target_os = "linux")]
+fn held_calls_helper() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let Some(work) = std::env::var_os("CAP_HELD_CALLS").map(PathBuf::from) else {
+        return;
+    };
+    let path = work.join("full");
+    let listener = UnixListener::bind(&path).unwrap();
+    // Room for one connection. The next ones wait until it is accepted.
+    // SAFETY: the call takes two integers.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    let _first = UnixStream::connect(&path).unwrap();
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            let (tell, path) = (tell.clone(), &path);
+            scope.spawn(move || tell.send(UnixStream::connect(path)).unwrap());
+        }
+        // Two wait, so the first to end is the one that was refused.
+        let refused = told.recv().unwrap().unwrap_err();
+        assert_eq!(refused.raw_os_error(), Some(libc::EAGAIN));
+        for _ in 0..3 {
+            listener.accept().unwrap();
+        }
+        for _ in 0..2 {
+            told.recv().unwrap().unwrap();
+        }
+    });
+    // Their places are free again.
+    UnixStream::connect(&path).unwrap();
+}
+
+/// A call that waits is held outside the run's memory limit, so there is a limit on them.
+#[test]
+#[cfg(target_os = "linux")]
+fn socket_calls_over_the_limit_are_refused_and_the_result_names_the_setting() {
+    if std::os::unix::net::UnixDatagram::unbound().is_err() {
+        return; // An outer sandbox without sockets: a run inside it gets none.
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (work, host) = (root.join("in"), root.join("host.toml"));
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(&host, "[cap]\nsocket_calls = 2\n").unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let args = [
+        "1G",
+        // Ends a helper that hangs because no call was refused. The error is what is tested.
+        // test-sleeps: exception: a hang guard around the helper's event waits
+        "--time",
+        "5m",
+        "--profile",
+        "test",
+        "--writable",
+        work.to_str().unwrap(),
+        "--sockets",
+        work.to_str().unwrap(),
+        "--",
+        exe.to_str().unwrap(),
+        "--exact",
+        "held_calls_helper",
+    ];
+    let out = cap(&args)
+        .env("CAP_HELD_CALLS", &work)
+        .env("HGL_AI_HOST_FILE", &host)
+        .output()
+        .unwrap();
+    if refused_by_an_old_kernel(&args, &out) {
+        return;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("1 passed"), "{out:?}");
+    let record = check(&args, &out);
+    let text = record["result"]["text"].as_str().unwrap();
+    let want = "1 socket call(s) refused, too many were waiting at once: [cap] socket_calls is 2";
+    assert!(text.ends_with(want), "{text}");
 }
 
 #[test]
@@ -1850,6 +2006,109 @@ fn a_source_run_cannot_ask_for_sockets() {
         "hgl-ai cap: the source profile has no sockets"
     );
     assert!(out.stdout.is_empty(), "{record}");
+}
+
+#[cfg(target_os = "linux")]
+fn open_terminal(path: &str) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::File::options()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(path)
+}
+
+/// Runs only as the command of the test below.
+#[test]
+#[cfg(target_os = "linux")]
+fn terminal_helper() {
+    use std::os::fd::AsRawFd;
+    let Some(want) = std::env::var_os("CAP_TERMINAL_HELPER") else {
+        return;
+    };
+    let code = |e: std::io::Error| e.raw_os_error().unwrap();
+    // Refused with the flag too.
+    let listed = std::fs::read_dir("/dev/pts").map(drop).map_err(code);
+    assert_eq!(listed, Err(libc::EACCES));
+    let own = open_terminal("/dev/tty").map(drop).map_err(code);
+    assert_eq!(own, Err(libc::EACCES));
+    let opened = open_terminal("/dev/ptmx");
+    if want == "closed" {
+        assert_eq!(opened.map(drop).map_err(code), Err(libc::EACCES));
+        return;
+    }
+    let mut near = opened.unwrap();
+    let mut name = [0; 64];
+    // SAFETY: a live descriptor, and a live buffer with its length.
+    unsafe {
+        assert_eq!(libc::unlockpt(near.as_raw_fd()), 0);
+        let named = libc::ptsname_r(near.as_raw_fd(), name.as_mut_ptr(), name.len());
+        assert_eq!(named, 0);
+    }
+    // SAFETY: ptsname_r ended the name with a zero.
+    let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+    let far = open_terminal(name.to_str().unwrap()).unwrap();
+    near.write_all(b"a line\n").unwrap();
+    let mut line = String::new();
+    BufReader::new(far).read_line(&mut line).unwrap();
+    assert_eq!(line, "a line\n");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn only_a_run_that_asks_opens_a_terminal() {
+    // An outer sandbox without the flag keeps terminals from every run inside it.
+    let asked = match open_terminal("/dev/ptmx") {
+        Ok(_) => "open",
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => "closed",
+        Err(e) => panic!("{e}"),
+    };
+    let exe = std::env::current_exe().unwrap();
+    for (flags, want) in [
+        (&["--profile", "seat", "--terminal"][..], asked),
+        (&["--profile", "reviewer", "--terminal"], asked),
+        (&["--profile", "debugger", "--terminal"], asked),
+        (&["--profile", "build", "--terminal"], asked),
+        (&["--profile", "test", "--terminal"], asked),
+        // Alone it applies a sandbox: the helper cannot list /dev/pts.
+        (&["--terminal"], asked),
+        (&["--profile", "seat"], "closed"),
+        (&["--profile", "test"], "closed"),
+    ] {
+        let mut args = vec!["1G"];
+        args.extend(flags);
+        args.extend(["--", exe.to_str().unwrap(), "--exact", "terminal_helper"]);
+        let out = cap(&args)
+            .env("CAP_TERMINAL_HELPER", want)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("1 passed"), "{flags:?}: {out:?}");
+        check(&args, &out);
+    }
+}
+
+#[test]
+fn a_source_or_fetch_run_cannot_ask_for_a_terminal() {
+    for profile in ["source", "fetch"] {
+        let args = [
+            "512M",
+            "--profile",
+            profile,
+            "--terminal",
+            "--",
+            "echo",
+            "ran",
+        ];
+        let out = cap(&args).output().unwrap();
+        let record = check(&args, &out);
+        assert_eq!(record["exit"], 1, "{record}");
+        assert_eq!(
+            record["error"],
+            format!("hgl-ai cap: the {profile} profile has no terminals")
+        );
+        assert!(out.stdout.is_empty(), "{record}");
+    }
 }
 
 #[test]
@@ -1919,6 +2178,145 @@ fn a_sandboxed_command_inherits_no_descriptor_its_caller_left_open() {
     }
 }
 
+/// Whether this test is in a cap's sandbox, where a cap takes no share of the host.
+#[cfg(target_os = "linux")]
+fn confined() -> bool {
+    let confined = hgl_ai_cap::admission::confined();
+    if confined {
+        eprintln!("skipped: this test is in a cap's sandbox, which can take no share");
+    }
+    confined
+}
+
+/// `cmd` as a cap in no other: the one that runs this test has no say in its admission.
+#[cfg(target_os = "linux")]
+fn outermost(mut cmd: Command) -> Command {
+    for name in [
+        hgl_ai_cap::SHARE_ENV,
+        hgl_ai_cap::SLICE_ENV,
+        hgl_ai_cap::POOLED_ENV,
+    ] {
+        cmd.env_remove(name);
+    }
+    cmd
+}
+
+/// A host file with these lines in `[cap]`, for a cap's `HGL_AI_HOST_FILE`.
+#[cfg(target_os = "linux")]
+fn host_file(dir: &Path, name: &str, lines: &str) -> PathBuf {
+    let file = dir.join(name);
+    std::fs::write(&file, format!("[cap]\n{lines}\n")).unwrap();
+    file
+}
+
+/// The status 125 and one error line: the command did not run.
+#[cfg(target_os = "linux")]
+fn not_admitted(args: &[&str], out: &Output, why: &str) {
+    let record = check(args, out);
+    assert!(record.get("result").is_none(), "{record}");
+    let text = err(out);
+    assert_eq!(out.status.code(), Some(125), "{text}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let last = text.lines().last().unwrap();
+    assert!(last.starts_with("hgl-ai cap: "), "{text}");
+    assert!(last.contains(why), "{text}");
+    assert!(last.ends_with("; the command did not run"), "{text}");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_cap_the_host_can_never_hold_does_not_run() {
+    if confined() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for (lines, why) in [
+        ("total_gib = 1", "all caps together have 1G (cap.total_gib)"),
+        ("reserve_gib = 4000000", "a cap of 2G never fits this host"),
+    ] {
+        let file = host_file(dir.path(), "host.toml", lines);
+        let args = ["2G", "--", "echo", "ran"];
+        let mut cmd = outermost(cap(&args));
+        cmd.env("HGL_AI_HOST_FILE", file);
+        not_admitted(&args, &cmd.output().unwrap(), why);
+        // The pool of v2's builder has admitted the step.
+        let out = cmd.env(hgl_ai_cap::POOLED_ENV, "1").output().unwrap();
+        check(&args, &out);
+        assert_eq!(out.stdout, b"ran\n", "{out:?}");
+    }
+}
+
+/// The second of two caps that do not fit together waits. A signal ends the wait, also
+/// where the caller had TERM ignored, as the builder's gate has. Changed settings let the
+/// next one run.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_waiting_cap_says_so_and_ends_by_a_signal_or_runs_when_there_is_room() {
+    if confined() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let ample = "total_gib = 4000000\nreserve_gib = 0\nstart_percent = 0\nblock_for = \"0\"";
+    let ample_file = host_file(dir.path(), "ample.toml", ample);
+    let mut first = outermost(cap(&["1G", "--", "sh", "-c", "echo ready; exec cat"]))
+        .env("HGL_AI_HOST_FILE", ample_file)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(first.stdout.as_mut().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line, "ready\n");
+    let full = "total_gib = 1\nreserve_gib = 0\nstart_percent = 0\nblock_for = \"0\"\n\
+                recheck = \"1s\"";
+    for signal in [true, false] {
+        let args = ["1G", "--", "echo", "ran"];
+        let file = host_file(dir.path(), "full.toml", full);
+        let mut second = outermost(Command::new("sh"))
+            .args(["-c", r#"trap '' TERM; exec "$@""#, "sh"])
+            .arg(binary())
+            .arg("cap")
+            .args(args)
+            .env("HGL_AI_HOST_FILE", file)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = BufReader::new(second.stderr.take().unwrap());
+        let mut text = String::new();
+        stderr.read_line(&mut text).unwrap();
+        assert!(
+            text.starts_with("hgl-ai cap: waiting for memory for ")
+                && text.contains(": this cap needs 1G and "),
+            "{text}"
+        );
+        if signal {
+            // SAFETY: the waiting cap is our unreaped child.
+            assert_eq!(unsafe { libc::kill(second.id() as i32, libc::SIGTERM) }, 0);
+        } else {
+            // Another file in its place, so that no half of it is read.
+            let changed = host_file(dir.path(), "changed.toml", ample);
+            std::fs::rename(changed, dir.path().join("full.toml")).unwrap();
+        }
+        std::io::Read::read_to_string(&mut stderr, &mut text).unwrap();
+        let mut out = second.wait_with_output().unwrap();
+        out.stderr = text.into_bytes();
+        if signal {
+            not_admitted(&args, &out, "stopped while it waited for the host");
+        } else {
+            check(&args, &out);
+            let text = err(&out);
+            assert_eq!(out.status.code(), Some(0), "{text}");
+            assert_eq!(out.stdout, b"ran\n");
+            assert!(text.contains("hgl-ai cap: the host has room; "), "{text}");
+        }
+    }
+    drop(first.stdin.take());
+    assert!(first.wait().unwrap().success());
+}
+
 /// A cap inside a sandboxed run has no bus. It takes the other method and does not fail.
 #[test]
 #[cfg(target_os = "linux")]
@@ -1943,11 +2341,25 @@ fn a_cap_inside_a_sandboxed_run_falls_back() {
         binary.to_str().unwrap(),
         work,
     ];
-    let out = cap(&args).output().unwrap();
+    // Without a slice the outer cap does not hold this one's share, and the sandbox lets it
+    // take none. In a sandbox both are in the step that runs this test.
+    let confined = hgl_ai_cap::admission::confined();
+    let loose = !confined && method() == "rlimit";
+    let mut cmd = cap(&args);
+    if !confined {
+        cmd = outermost(cmd);
+    }
+    let out = cmd.output().unwrap();
     let record = check(&args, &out);
+    let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+    if loose {
+        assert!(out.stdout.is_empty(), "{record}");
+        assert_eq!(record["exit"], 125, "{record}");
+        assert!(log.contains("no slice of a cap with one"), "{log}");
+        return;
+    }
     assert_eq!(out.stdout, b"ran\n", "{record}");
     assert_eq!(record["exit"], 5, "{record}");
-    let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
     let inner: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
     assert_eq!(inner["method"], "rlimit", "{log}");
 }

@@ -5,8 +5,51 @@ use super::*;
 use hgl_ai_kit::clock::Time;
 use std::time::Duration;
 
+const SIGNS: &str = "doc.builder.sign.";
+
 fn name(host: &str) -> String {
-    format!("doc.builder.sign.{host}")
+    format!("{SIGNS}{host}")
+}
+
+/// Another builder that can act for one whose sign of life may hold no longer.
+pub(crate) struct StandIn {
+    pub host: String,
+    /// The sign of the first one is too old for certain.
+    pub gone: bool,
+}
+
+/// Who can act for the builder of `host`. The caller may write no mark, and its own clock
+/// says nothing of the hub's time, which is only known to be that of the newest sign or
+/// later. `None`: no other's sign outlasts the builder's own. So that one still holds, or
+/// all have expired: any other that lives would have signed again.
+pub(crate) async fn stand_in(h: &dyn Hub, host: &str) -> Result<Option<StandIn>> {
+    let mut signs = Vec::new();
+    for name in h.doc_keys(SIGNS).await? {
+        if let Some(of) = name.strip_prefix(SIGNS)
+            && let Some(sign) = h.doc_get(&name).await?
+        {
+            signs.push((sign.created, of.to_owned()));
+        }
+    }
+    signs.sort_unstable();
+    let Some(&(now, _)) = signs.last() else {
+        return Ok(None);
+    };
+    let own = seen(h, host, now).await?;
+    // The newest first: it is the least likely to be gone too.
+    for (_, other) in signs.into_iter().rev() {
+        if other == host {
+            continue;
+        }
+        let its = seen(h, &other, now).await?;
+        if its.answers && its.until > own.until {
+            return Ok(Some(StandIn {
+                host: other,
+                gone: !own.answers,
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// Delete the sign that an older builder of `host` left at the name which is now the kit's,
@@ -56,6 +99,8 @@ pub(super) async fn hub_now(h: &dyn Hub, here: &str) -> Result<Time> {
 #[derive(Debug)]
 pub(super) struct Seen {
     last: Option<Time>,
+    /// When its sign expires.
+    until: Option<Time>,
     /// Its sign still holds, so it takes requests for what it has.
     pub answers: bool,
     /// It can run a build too.
@@ -81,14 +126,17 @@ pub(super) async fn seen(h: &dyn Hub, host: &str, now: Time) -> Result<Seen> {
     let Some(sign) = h.doc_get(&name(host)).await? else {
         return Ok(Seen {
             last: None,
+            until: None,
             answers: false,
             runs: false,
         });
     };
     let holds = Duration::from_secs(sign.value["holds_secs"].as_u64().unwrap_or(0));
-    let answers = now < sign.created + holds.min(crate::waits::MOST_ALIVE_FOR);
+    let until = sign.created + holds.min(crate::waits::MOST_ALIVE_FOR);
+    let answers = now < until;
     Ok(Seen {
         last: Some(sign.created),
+        until: Some(until),
         answers,
         runs: answers && sign.value["runs"] == true,
     })
@@ -168,8 +216,8 @@ impl Worker {
         let seen = seen(h, &host, hub_now(h, &self.lane.cfg.host).await?).await?;
         Ok((!seen.answers).then(|| {
             format!(
-                "{}; restart it, or, if it will not come back, `hgl-ai builder retire --host \
-                 {host}` on another builder's host",
+                "{}; restart it, or, if it will not come back, `hgl-ai build override retire \
+                 {host} --reason TEXT`",
                 seen.reason(&host)
             )
         }))

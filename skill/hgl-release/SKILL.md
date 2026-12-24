@@ -36,6 +36,13 @@ The owner runs the direct flow as one command: `tooling/release-run.sh REPO=VERS
 says what it would do and `--go` does it. Settings and steps are in `tooling/release-run.conf`.
 It writes one line for each finished step to its log. Choosing the version and cut stays manual.
 
+The command is the owner's yes to that version at that cut, and it asks nothing more (owner,
+2026-12-24, hgl-ai#4341). It tags the cut itself right after the sync and waits for no hosted
+result of a sync commit. So have the evidence of "Identify the cut" for that commit before you
+hand the owner the command. After the tag, the release workflow of that tag builds and tests the
+cut and publishes only what passed. Native and docs runs of the C++ runtime do not run on a tag.
+The bullets on syncing and tagging below are for a release by hand.
+
 - Determine the destination before any sync or tag. Check public main
   and tags at entry and after interruption. Verify the full tree including
   gitlinks and record the Forge and public commit IDs.
@@ -48,7 +55,7 @@ It writes one line for each finished step to its log. Choosing the version and c
   required shared repositories before a wrapper that pins them. Inspect
   the helper and dry run. For the direct C++ runtime cut use sync-only
   `github-sync.sh` and separate owner tagging.
-- Before the owner tags the C++ runtime, verify applicable native,
+- By hand only: before the owner tags the C++ runtime, verify applicable native,
   distribution and docs results at the exact public SHA (d920dd2b for
   0.9.36). Tag only that verified commit. Reuse artifacts only from a
   successful exact-SHA push run with the required unexpired artifacts.
