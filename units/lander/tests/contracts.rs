@@ -1319,7 +1319,7 @@ async fn the_fences_of_dropped_heads_leave_the_dispatch_document() -> anyhow::Re
         let by = format!("drop-{seq}");
         assert!(
             journal
-                .drop_ask(&by, &item, &at(made, 1000 + seq))
+                .drop_ask(&by, &item, &at(made, 1000 + seq), &|| Ok(()))
                 .await?
                 .is_some()
         );
@@ -1338,13 +1338,21 @@ async fn the_fences_of_dropped_heads_leave_the_dispatch_document() -> anyhow::Re
     // Each drop still has its own answer.
     for seq in 1..=drops.len() {
         let by = format!("drop-{seq}");
-        let (ask, action) = journal.drop_ask(&by, &json!({}), &evt).await?.unwrap();
+        let (ask, action) = journal
+            .drop_ask(&by, &json!({}), &evt, &|| Ok(()))
+            .await?
+            .unwrap();
         assert_eq!(ask.request, format!("ask-{seq}"));
         assert_eq!(action, Withdrawal::Removed);
         let read = Journal::dropped(h.as_ref(), "hgl-ai", &by).await?;
         assert_eq!(read, Some((ask, Value::Null)));
     }
-    assert_eq!(journal.drop_ask("drop-0", &json!({}), &evt).await?, None);
+    assert_eq!(
+        journal
+            .drop_ask("drop-0", &json!({}), &evt, &|| Ok(()))
+            .await?,
+        None
+    );
     for (n, after) in drops.into_iter().skip(1) {
         assert_eq!(
             journal.dropped_at(50, 50, &head(n), made).await?,
@@ -1365,7 +1373,9 @@ async fn the_fences_of_dropped_heads_leave_the_dispatch_document() -> anyhow::Re
     // An ask for 51 is before it.
     let a = journal.queue().asks().iter().find(|a| a.pr == 50).unwrap();
     let item = json!({"repo":a.repo,"pr":a.pr,"head":a.head,"id":a.request,"at":a.revision});
-    let dropped = journal.drop_ask("again", &item, &at(again, 3)).await?;
+    let dropped = journal
+        .drop_ask("again", &item, &at(again, 3), &|| Ok(()))
+        .await?;
     assert!(dropped.is_some());
     // The next write moves it over the old one.
     journal
@@ -1373,5 +1383,32 @@ async fn the_fences_of_dropped_heads_leave_the_dispatch_document() -> anyhow::Re
         .await?;
     let first = journal.dropped_at(50, 50, &head(1), again).await?;
     assert_eq!(first, Some(3));
+    Ok(())
+}
+
+/// The bucket was made again, and the lease of another holder has the same revision.
+#[tokio::test]
+async fn a_drop_writes_over_no_other_lease_at_its_revision() -> anyhow::Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let h = std::sync::Arc::new(hub.connect("lander"));
+    let ttl = chrono::Duration::seconds(60);
+    let mut journal = Journal::acquire(h.clone(), "hgl-ai", "first", ttl).await?;
+    journal.enqueue(&ask(1, "ask-1", 50, "a"), intake()).await?;
+    let item = front(&journal);
+    let evt = h.stream_state("evt.>").await?;
+    let revision = journal.revision();
+    hub.remake_stream("KV_doc_lander");
+    let filler = "doc.lander.filler";
+    let mut at = h.doc_create(filler, json!({})).await?;
+    while at.0 + 1 < revision.0 {
+        at = h.doc_update(filler, json!({}), at).await?;
+    }
+    let other = Journal::acquire(h.clone(), "hgl-ai", "other", ttl).await?;
+    let before = h.doc_get(DISPATCH).await?.unwrap();
+    assert_eq!(before.revision, revision);
+    let dropped = journal.drop_ask("drop-1", &item, &evt, &|| Ok(())).await;
+    assert!(dropped.unwrap_err().is::<hgl_ai_kit::LeaseError>());
+    assert_eq!(h.doc_get(DISPATCH).await?.unwrap(), before);
+    assert!(other.release().await?);
     Ok(())
 }
