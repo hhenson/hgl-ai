@@ -198,8 +198,7 @@ pub struct Lander {
     /// Each `merge` from the front to [Self::merges], which holds the other end.
     jobs: mpsc::UnboundedSender<merge::Job>,
     merging: Mutex<mpsc::UnboundedReceiver<merge::Job>>,
-    /// Each `merge` that was not over when the front stopped waiting for it.
-    late: std::sync::Mutex<BTreeMap<String, merge::Answer>>,
+    late: std::sync::Mutex<merge::Late>,
 }
 
 struct Front(Arc<Lander>);

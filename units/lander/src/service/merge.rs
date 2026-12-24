@@ -3,19 +3,42 @@
 use super::*;
 use crate::journal::{Ended, Over};
 use hgl_ai_kit::clock::utc_stamp;
-use tokio::sync::oneshot;
+use tokio::sync::oneshot::{self, error::TryRecvError};
 
 /// How often one override is judged and pushed. `main` can move between the two, as
 /// can the staged ref, and nothing else is worth another try: the operator reads why.
 const TRIES: usize = 3;
-/// How many seconds the front waits for an override before it takes other requests and
-/// events. The kit then asks again.
-const WAIT: u32 = 5;
-/// How many seconds the judgement of an override can take.
-const JUDGED: u32 = 60;
 
 /// Where the answer to a [Job] comes.
 pub(super) type Answer = oneshot::Receiver<Result<Option<Changed>>>;
+
+/// Each `merge` that was not over when the front stopped waiting for it, with the time
+/// of that.
+#[derive(Default)]
+pub(super) struct Late(BTreeMap<String, (Time, Answer)>);
+
+impl Late {
+    /// `None` also where it ended without an answer, or with "not yet": that one is
+    /// worth another job at once.
+    fn take(&mut self, id: &str) -> Option<Answer> {
+        let (_, mut answered) = self.0.remove(id)?;
+        match answered.try_recv() {
+            Ok(Ok(None)) | Err(TryRecvError::Closed) => None,
+            Ok(done) => {
+                let (answer, answered) = oneshot::channel();
+                let _ = answer.send(done);
+                Some(answered)
+            }
+            Err(TryRecvError::Empty) => Some(answered),
+        }
+    }
+
+    /// The kit may never ask for an ID again, so those from before `since` go.
+    fn keep(&mut self, id: &str, answered: Answer, now: Time, since: Time) {
+        self.0.retain(|_, (at, _)| *at >= since);
+        self.0.insert(id.into(), (now, answered));
+    }
+}
 
 /// One request on its way from the front to [Lander::merges].
 pub(super) struct Job {
@@ -64,11 +87,11 @@ fn answer(ended: &Ended) -> Result<Changed> {
 
 impl Lander {
     /// The front's part. The judge is not `Send`, so it runs beside the landing loops
-    /// and never in the kit's task, which waits for [WAIT] only. `None`: not yet, also
-    /// where those do not run.
+    /// and never in the kit's task, which waits for `override_wait_seconds` only. `None`:
+    /// not yet, also where those do not run.
     pub(super) async fn hand_over(&self, req: &Message, ov: &Override) -> Result<Option<Changed>> {
         let id = &req.env.id;
-        let late = self.late.lock().expect("overrides").remove(id);
+        let late = self.late.lock().expect("overrides").take(id);
         let mut answered = match late {
             Some(answered) => answered,
             None if self.merging.try_lock().is_ok() => {
@@ -90,15 +113,19 @@ impl Lander {
                 answered
             }
         };
-        let (clock, until) = (self.hub.clock(), self.now() + seconds(WAIT));
+        let figures = self.settings.current().figures;
+        let until = self.now() + seconds(figures.override_wait_seconds);
+        let clock = self.hub.clock();
         tokio::select! {
             biased;
             // Unanswered: the loops ended in the middle of it.
             answer = &mut answered => return answer.unwrap_or(Ok(None)),
             () = clock.until(until) => {}
         }
+        let now = self.now();
+        let since = now - seconds(figures.override_late_seconds);
         let mut late = self.late.lock().expect("overrides");
-        late.insert(id.clone(), answered);
+        late.keep(id, answered, now, since);
         Ok(None)
     }
 
@@ -281,7 +308,8 @@ impl Lander {
             revision: 1,
             under_way: true,
         };
-        let (clock, until) = (self.hub.clock(), self.now() + seconds(JUDGED));
+        let most = self.settings.current().figures.override_judge_seconds;
+        let (clock, until) = (self.hub.clock(), self.now() + seconds(most));
         let looked = tokio::select! {
             biased;
             looked = self.look(lane, s, &ask) => Some(looked),
@@ -361,5 +389,45 @@ impl Lander {
             self.let_go(&repo, &mut slot).await;
         }
         sent
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(second: i64) -> Time {
+        Time::from_timestamp(second, 0).unwrap()
+    }
+
+    #[test]
+    fn a_kept_answer_is_given_and_a_kept_not_yet_is_not() {
+        let mut late = Late::default();
+        let mut keep = |id: &str| {
+            let (answer, answered) = oneshot::channel();
+            late.keep(id, answered, at(0), at(0));
+            answer
+        };
+        let (refused, not_yet, open) = (keep("refused"), keep("not-yet"), keep("open"));
+        drop(keep("gone"));
+        assert!(refused.send(Err(anyhow::anyhow!("no"))).is_ok());
+        assert!(not_yet.send(Ok(None)).is_ok());
+        let mut refused = late.take("refused").expect("a refusal");
+        assert!(matches!(refused.try_recv(), Ok(Err(e)) if e.to_string() == "no"));
+        assert!(late.take("not-yet").is_none());
+        assert!(late.take("gone").is_none());
+        let mut under_way = late.take("open").expect("a job under way");
+        assert!(open.send(Ok(None)).is_ok());
+        assert!(matches!(under_way.try_recv(), Ok(Ok(None))));
+        assert!(late.0.is_empty());
+    }
+
+    #[test]
+    fn an_answer_that_nobody_asks_for_goes() {
+        let mut late = Late::default();
+        for (id, now) in [("a", 0), ("b", 60), ("c", 100)] {
+            late.keep(id, oneshot::channel().1, at(now), at(now - 60));
+        }
+        assert_eq!(late.0.keys().collect::<Vec<_>>(), ["b", "c"]);
     }
 }

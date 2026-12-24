@@ -324,17 +324,18 @@ async fn an_override_that_is_no_longer_allowed_is_not_pushed() -> Result<()> {
 async fn an_override_lands_what_cannot_be_judged_in_time() -> Result<()> {
     let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
     let (lander, mut running) = fleet.start(fleet.site()).await?;
+    fleet.figures("override_wait_seconds=2\noverride_judge_seconds=40")?;
     let judging = hub.gate(&format!("get:{}", adaptor::key(34)));
     let act = async {
         let ask = fleet.ask("operator", over(&fleet, "merge-1"));
         let held = async {
             judging.reached().await;
-            fleet.clock.advance(seconds(5));
+            fleet.clock.advance(seconds(2));
             running.wait(|s| !s.deferred.is_empty()).await;
             health(&fleet).await?;
             assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
             // The judgement is over, and the kit asks again.
-            fleet.clock.advance(seconds(60));
+            fleet.clock.advance(seconds(40));
             Ok::<_, anyhow::Error>(())
         };
         let (reply, held) = tokio::join!(ask, held);
@@ -348,6 +349,40 @@ async fn an_override_lands_what_cannot_be_judged_in_time() -> Result<()> {
     let unmet = events[0].body["override"]["unmet"].to_string();
     assert!(unmet.contains("not judged in time"), "{unmet}");
     assert_eq!(attempts(&fleet.rig.primary).len(), 1);
+    running.stop().await?;
+    Ok(())
+}
+
+/// The front no longer waits when the lander loses the hub. The kit's next round lands it.
+#[tokio::test]
+async fn an_override_that_ended_late_with_not_yet_is_tried_at_the_next_round() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    let (lander, mut running) = fleet.start(fleet.site()).await?;
+    let judging = hub.gate(&format!("get:{}", adaptor::key(34)));
+    let act = async {
+        let ask = fleet.ask("operator", over(&fleet, "merge-1"));
+        let held = async {
+            judging.reached().await;
+            fleet.clock.advance(seconds(5));
+            running.wait(|s| !s.deferred.is_empty()).await;
+            hub.cut(KEY, 0);
+            judging.open();
+            // Overrides are served one at a time: the first is over when this one is.
+            let other = over_of("merge-2", 34, &fleet.rig.staged.main);
+            let why = refusal(fleet.ask("operator", other).await?);
+            assert!(why.contains("the pull request head moved to"), "{why}");
+            assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+            fleet.clock.advance(seconds(RETRY));
+            Ok::<_, anyhow::Error>(())
+        };
+        let (reply, held) = tokio::join!(ask, held);
+        held?;
+        reply
+    };
+    let reply = serving(&lander, act).await?;
+    assert_eq!(reply.state, Said::Done, "{reply:?}");
+    assert_eq!(running.status().deferred, ["merge-1"]);
+    assert_eq!(stated(&hub, LANDED).len(), 1);
     running.stop().await?;
     Ok(())
 }

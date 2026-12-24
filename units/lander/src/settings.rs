@@ -83,6 +83,13 @@ pub struct Figures {
     pub risk_seconds: u32,
     /// How long one Git command has, a push included.
     pub git_seconds: u32,
+    /// How long the front waits for an override that merges before it takes other
+    /// requests and events. The kit then asks again.
+    pub override_wait_seconds: u32,
+    /// How long one judgement of such an override can take. Each try has its own.
+    pub override_judge_seconds: u32,
+    /// How long its answer is kept in memory for the kit to ask again.
+    pub override_late_seconds: u32,
     /// The size at which an evidence page is full.
     pub page_bytes: usize,
     /// How many of a repository's first landing attempts are counted.
@@ -116,6 +123,9 @@ impl Default for Figures {
             ask_seconds: 30,
             risk_seconds: 60,
             git_seconds: 60,
+            override_wait_seconds: 5,
+            override_judge_seconds: 60,
+            override_late_seconds: 600,
             page_bytes: 128 << 10,
             attempts_counted: 20,
             attempts_hub_percent: 10,
@@ -137,12 +147,24 @@ impl Figures {
             ("ask_seconds", self.ask_seconds),
             ("risk_seconds", self.risk_seconds),
             ("git_seconds", self.git_seconds),
+            ("override_wait_seconds", self.override_wait_seconds),
+            ("override_judge_seconds", self.override_judge_seconds),
         ] {
             ensure!(value > 0, "{name} is zero");
         }
         ensure!(
             (2..=self.lease_seconds.max(2)).contains(&self.lease_refreshes),
             "lease_refreshes is below 2 or above lease_seconds"
+        );
+        // The hub gives the request again after that, while the front still waits.
+        ensure!(
+            u64::from(self.override_wait_seconds) < hgl_ai_kit::hub::nats::ACK_WAIT.as_secs(),
+            "override_wait_seconds is not below the hub's wait for an acknowledgement"
+        );
+        // The kit asks again every 30 s.
+        ensure!(
+            self.override_late_seconds >= 60,
+            "override_late_seconds is below 60"
         );
         // The hub's own limit, not a choice of this unit.
         ensure!(
@@ -190,6 +212,7 @@ impl Figures {
         format!(
             "lease_seconds {}, lease_refreshes {}, lease_retries {}, retry_seconds {}, \
              recheck_seconds {}, ask_seconds {}, risk_seconds {}, git_seconds {}, \
+             override_wait_seconds {}, override_judge_seconds {}, override_late_seconds {}, \
              page_bytes {}, attempts_counted {}, attempts_hub_percent {}, \
              review_search_limit {}, review_value_bytes {}, review_reason_bytes {}, \
              policy_id_bytes {}, policy_error_bytes {}",
@@ -201,6 +224,9 @@ impl Figures {
             self.ask_seconds,
             self.risk_seconds,
             self.git_seconds,
+            self.override_wait_seconds,
+            self.override_judge_seconds,
+            self.override_late_seconds,
             self.page_bytes,
             self.attempts_counted,
             self.attempts_hub_percent,
@@ -340,6 +366,10 @@ mod tests {
             "risk_seconds=0",
             "page_bytes=100000000",
             "lease_refreshes=1",
+            "override_wait_seconds=0",
+            "override_wait_seconds=300",
+            "override_judge_seconds=0",
+            "override_late_seconds=59",
         ] {
             write(&format!("[lander.figures]\n{bad}\n"))?;
             assert_eq!(live.current().figures.retry_seconds, 7, "{bad}");
