@@ -211,7 +211,8 @@ readiness closes the permit pipe. Later cancellation signals cap.
 The tester records program exits separately from launch errors.
 
 A suite shares 64 MiB of log space across attempts. Lost output makes
-an otherwise passing attempt inconclusive. The same applies to JUnit
+an otherwise passing attempt inconclusive. If the joined output of a repeated
+step cannot be saved, its row names no log and its ranges into it are 0-0. The same applies to JUnit
 and Catch2 when a matching XML report is missing during collection,
 unreadable or truncated. A flaky pass requires complete evidence from
 both attempts and a fresh pass for each failed XML case. Matching uses
