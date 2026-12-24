@@ -46,6 +46,8 @@ pub(crate) struct NotRun {
     pub ask: Option<String>,
     pub head: Option<String>,
     pub cause: Option<String>,
+    /// A Ready build. It names no steps, so what is invalid in it is the change.
+    pub ready: bool,
     pub reason: String,
 }
 
@@ -645,6 +647,7 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 ask: a.ask.clone(),
                 head: a.head.clone(),
                 cause: text("not_run_cause"),
+                ready: !test && b["purpose"] == "ready",
                 reason: text("reason").unwrap_or_default(),
             })))
         }

@@ -517,6 +517,8 @@ impl Journal {
         row.awaits = None;
         row.short = None;
         row.spent = None;
+        row.refused_builds = None;
+        row.unbuilt = None;
         row.unjudged.clear();
         row.work = Work {
             ended: true,
