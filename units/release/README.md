@@ -12,6 +12,7 @@ and asks the owner nothing. What it writes is its own documents, issues, and `ma
   and `override` with `skip` and `unskip`.
 - Consumes `evt.scheduler.tick.v1` (the schedules `release-prepare` and `github-sync`),
   `evt.lander.landed.v1`, `evt.release.published.v1`, `evt.roles.receipt.v2`,
+  `evt.coordinator.decision.v2` (a review that it asked for, and the end of a task),
   `evt.forge.issue.v1`, `evt.builder.built.v1` and `v2`, `evt.builder.not_run.v1`,
   `evt.tester.verdict.v1`, `evt.tester.not_run.v1`; reads `doc.builder.build.v2` and
   `doc.tester.run.v1` and `v2`; asks `req.forge.write.v2`, `req.forge.read.v1`,
@@ -127,10 +128,12 @@ Once the needs are there, all three are looked at together, at each event and ev
   author, and close it. If no landing closed it, that asks for one more review, with the
   findings and the closing. Once `hgl-ai release status` says that the issue has to be opened
   again, open it: a review runs only while it is open.
-- **A closing ends the review that is out,** and the coordinator may hear of it at any time
-  later than the unit. So once the issue was closed, also if it was opened again at once, the
-  unit asks again every `look_every`, under a new id, until the receipt is there. While the
-  review is out, the coordinator answers with that one. `status` says to open the issue.
+- **A closing ends the review that is out,** also if the issue is opened again at once. The
+  coordinator may hear of it at any time later than the unit, so the unit goes by the
+  coordinator's own events: a `review` that it decided and then the end of the task, with no
+  receipt between them. The next look then asks again, under a new id, and at no other time:
+  a review too many could pass over what the first one found. While the issue is closed,
+  `status` says to open it.
 - **A receipt of a revoked bridge does not count,** by the lander's rule: up to `through_seq` of
   its row in `landing.revoked`, or without that all of them, and no copy of one that came later.
   So that a copy is known, a clean receipt counts only with a `receipt_checkout` that holds, as
@@ -181,7 +184,7 @@ says why, with every value in force.
 | `fetch_wait` | `10m` | One Git command, or one read of the forge |
 | `ask_wait` | `1m` | The answer of the forge adaptor, the builder or the coordinator |
 | `retry_every`, `retry_for` | `1m`, `1h` | A step that failed |
-| `look_every` | `1h` | A run that waits, when no event comes; and a review that was not taken, has no reviewer yet or whose issue was closed is asked for again |
+| `look_every` | `1h` | A run that waits, when no event comes; and a review that was not taken or has no reviewer yet is asked for again |
 | `max_changes` | 1000 | Landings of one release, at most 2500 |
 | `max_title` | 200 | Characters of a headline, at most 200 |
 | `max_note_bytes` | 131072 | The note, at most 262144 |

@@ -479,10 +479,7 @@ impl Unit for Adaptor {
 /// What the coordinator says to a new request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Says {
-    /// A new review.
     Asked,
-    /// The last one is still out.
-    StillOut,
     NotYet,
     /// Not yet, since the issue is closed.
     Closed,
@@ -500,8 +497,6 @@ pub struct Reviews {
     taken: Arc<Mutex<Vec<(String, Value, Value)>>>,
     /// What each id was answered.
     answers: Arc<Mutex<BTreeMap<String, Reply>>>,
-    /// The decision of the last review.
-    last: Arc<Mutex<String>>,
 }
 
 impl Reviews {
@@ -534,13 +529,9 @@ impl Unit for Reviews {
             value: Some(json!({ "again": again })),
             ..Reply::refused(why)
         };
-        let mut last = self.last.lock().unwrap();
-        if says == Says::Asked {
-            *last = format!("review-{}", taken.len());
-        }
         let answer = match says {
-            Says::Asked | Says::StillOut => Reply {
-                value: Some(json!({ "id": *last })),
+            Says::Asked => Reply {
+                value: Some(json!({ "id": format!("review-{}", taken.len()) })),
                 ..Reply::accepted()
             },
             Says::NotYet => refused("no reviewer is free", true),
@@ -591,7 +582,6 @@ impl Bench {
                 says: Arc::new(Mutex::new(Says::Asked)),
                 taken: Arc::default(),
                 answers: Arc::default(),
-                last: Arc::default(),
             },
             dir: OwnedDir::new("release-prepare").unwrap(),
         };

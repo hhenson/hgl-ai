@@ -939,6 +939,14 @@ impl Preparer {
         Ok(())
     }
 
+    /// Keep what the coordinator decided about a review that the unit asked for.
+    pub async fn decided(&self, msg: &Message) -> Result<()> {
+        if self.releases(msg) && reviews::decided(self.hub.as_ref(), msg).await? {
+            self.wake();
+        }
+        Ok(())
+    }
+
     fn releases(&self, msg: &Message) -> bool {
         let repo = msg.env.about.as_ref().and_then(|a| a.repo.as_deref());
         repo.is_some_and(|repo| self.list.release(repo).is_some())

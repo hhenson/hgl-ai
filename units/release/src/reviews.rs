@@ -45,11 +45,10 @@ struct Row {
     /// The last closing of the issue, until it is opened again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     closing: Option<Closing>,
-    /// It was closed at some time, also if it is open again. The coordinator can hear of that
-    /// at any time later than this unit, and it then ends the review that is out. So no answer
-    /// of it is the last word: the review is asked for again until its receipt is there.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    was_closed: bool,
+    /// The coordinator's decisions that asked for a review for the issue, by their ids, and
+    /// whether it has ended the issue's task since, and that review with it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    decisions: BTreeMap<String, bool>,
     /// The last request for the review.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     request: Option<Request>,
@@ -322,8 +321,6 @@ pub async fn asked(
 
 /// Keep that the issue of a review was closed at the forge's time `closed_at`, by the event at
 /// the place `seq`, or with no time that it was opened again. Whether it is one of a review.
-/// A closing ends the review that is out. That is kept in the same write, so a quick closing and
-/// opening is not missed.
 pub async fn closing(
     hub: &dyn Hub,
     repo: &str,
@@ -340,11 +337,40 @@ pub async fn closing(
         // The same closing told again stays at its place.
         if row.closing.as_ref().map(|c| &c.at) != at.as_ref() {
             row.closing = at.map(|at| Closing { at, seq });
-            row.was_closed |= row.closing.is_some();
         }
     })
     .await?;
     Ok(true)
+}
+
+/// Keep that the coordinator asked for a review for the issue of one, or that it ended the
+/// issue's task. Whether it ended one. A closing alone ends no review for sure: the coordinator
+/// can hear of it at any time later than this unit. Its own events have the order in which it
+/// acted, and a review that it asked for after the end is not over.
+pub async fn decided(hub: &dyn Hub, msg: &Message) -> Result<bool> {
+    let about = msg.env.about.as_ref();
+    let about = about.and_then(|about| Some((about.repo.as_deref()?, about.issue?)));
+    let action = msg.body["action"].as_str();
+    let ends = matches!(action, Some("closed" | "landed"));
+    let Some((repo, issue)) = about.filter(|_| ends || action == Some("review")) else {
+        return Ok(false);
+    };
+    if msg.body["state"] != "applied" {
+        return Ok(false);
+    }
+    let Some(of) = hub.doc_get(&asked_key(repo, issue)?).await? else {
+        return Ok(false);
+    };
+    let key = of.value["row"].as_str().context("it names no row")?;
+    change(hub, key.to_owned(), |row| match ends {
+        true => row.decisions.values_mut().for_each(|over| *over = true),
+        // One that is told again stays as it is.
+        false => {
+            row.decisions.entry(msg.env.id.clone()).or_default();
+        }
+    })
+    .await?;
+    Ok(ends)
 }
 
 /// Keep a receipt that a bridge took from a reviewer, for a task. Any other says nothing. Of
