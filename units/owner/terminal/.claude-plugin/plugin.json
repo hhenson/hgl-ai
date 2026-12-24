@@ -25,6 +25,14 @@
       "default": 5000,
       "min": 100,
       "max": 600000
+    },
+    "list_again_seconds": {
+      "type": "number",
+      "title": "Pause after a failure",
+      "description": "Seconds for which no message asks for that list again after it did not come.",
+      "default": 60,
+      "min": 0,
+      "max": 3600
     }
   }
 }

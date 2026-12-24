@@ -18,6 +18,7 @@
 //! Words of the terminal are recorded on the thread of their day, and that is all: they have
 //! no event and no note.
 
+use futures::future::join_all;
 use hgl_ai_kit::{
     About, Doc, Draft, Hub, HubError, Message, Place, Revision, Seat,
     clock::{parse_stamp, utc_stamp},
@@ -1428,15 +1429,21 @@ pub(crate) fn written(done: hgl_ai_kit::hub::Result<Revision>) -> Result<bool> {
 
 // ---- Reads ----
 
+/// The records that are read at the same time.
+const READS: usize = 32;
+
 /// Every thread, newest first. One that cannot be read is named and left out.
 pub async fn list(hub: &dyn Hub) -> Result<(Vec<Thread>, Vec<String>)> {
     let (mut all, mut bad) = (Vec::new(), Vec::new());
-    for name in hub.doc_keys(THREAD).await? {
-        match read::<Thread>(hub, &name).await {
-            Ok(Some(t)) => all.push(t),
-            Ok(None) => {}
-            Err(Error::Hub(HubError::Invalid(why))) => bad.push(why),
-            Err(e) => return Err(e),
+    for names in hub.doc_keys(THREAD).await?.chunks(READS) {
+        let reads = names.iter().map(|name| read::<Thread>(hub, name));
+        for read in join_all(reads).await {
+            match read {
+                Ok(Some(t)) => all.push(t),
+                Ok(None) => {}
+                Err(Error::Hub(HubError::Invalid(why))) => bad.push(why),
+                Err(e) => return Err(e),
+            }
         }
     }
     all.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));

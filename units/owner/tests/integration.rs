@@ -6,8 +6,9 @@
 
 use std::{
     fs,
+    io::Write as _,
     path::{Path, PathBuf},
-    process::{Child, Command, Output},
+    process::{Child, Command, Output, Stdio},
     sync::Arc,
 };
 
@@ -561,6 +562,16 @@ async fn a_search_of_300_threads() {
     let since: Value = serde_json::from_str(&text(&since.unwrap())).unwrap();
     assert_eq!(since["lines"].as_array().unwrap().len(), 20, "{since}");
     assert!(since["more"].as_u64().unwrap() >= 40, "{since}");
+    // The next one, as the mod asks for it: by standard input.
+    let mut next = command(&["thread", "since", "--after-file", "-", "--json"]);
+    let next = next.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut next = next.spawn().unwrap();
+    let given = since["next"].to_string();
+    let mut stdin = next.stdin.take().unwrap();
+    stdin.write_all(given.as_bytes()).unwrap();
+    drop(stdin);
+    let next: Value = serde_json::from_str(&text(&next.wait_with_output().unwrap())).unwrap();
+    assert_eq!(next["lines"], json!([]));
     let released = command(&["thread", "find", "v1.4.0", "--json"]).output();
     let released: Value = serde_json::from_str(&text(&released.unwrap())).unwrap();
     assert_eq!(released["days"][0]["day"], "2026-12-22");

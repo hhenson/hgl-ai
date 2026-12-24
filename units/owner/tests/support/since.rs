@@ -1,7 +1,7 @@
 //! `hgl-ai thread since`, on the hub in memory.
 
 use hgl_ai_kit::command::Done;
-use hgl_ai_owner::since::since;
+use hgl_ai_owner::since::{Start, since};
 
 use super::*;
 
@@ -16,15 +16,16 @@ impl Fleet {
     }
 
     /// The operator's list, a minute after what was before it.
-    async fn since(&self, from: Option<&str>, most: usize) -> Done {
+    async fn since(&self, start: Start, most: usize) -> Done {
         self.clock.advance(Duration::minutes(1));
         let hub = self.bus.connect("operator");
-        since(&hub, from, most).await.unwrap()
+        since(&hub, &start, most).await.unwrap()
     }
 
-    /// The list from the end of `last` on.
+    /// The list after `last`.
     async fn next(&self, last: &Done) -> Done {
-        self.since(last.value["to"].as_str(), 20).await
+        let given = serde_json::from_value(last.value["next"].clone()).unwrap();
+        self.since(Start::After(given), 20).await
     }
 }
 
@@ -33,7 +34,7 @@ async fn one_of_each_kind_and_then_nothing() {
     let fleet = Fleet::new().await;
     let mut up = fleet.start().await;
     fleet.question(&mut up).await;
-    let first = fleet.since(None, 20).await;
+    let first = fleet.since(Start::Back, 20).await;
     assert_eq!(lines(&first).len(), 1);
     let line = lines(&first)[0];
     assert!(
@@ -72,6 +73,59 @@ async fn one_of_each_kind_and_then_nothing() {
     assert_eq!(fleet.next(&done).await.text, "");
 }
 
+/// The time of a change is when the rule was set. The unit can write it down after a list.
+#[tokio::test]
+async fn what_is_recorded_late_is_in_the_next_list() {
+    let fleet = Fleet::new().await;
+    let mut up = fleet.start().await;
+    let c = fleet.said("r-1", start("Cadence")).await;
+    let mut changed = rule(&c, json!(["fleet.x"]));
+    changed["stamp"] = json!(fleet.stamp());
+    let first = fleet.since(Start::Back, 20).await;
+    assert_eq!(lines(&first).len(), 1);
+    fleet.rule_changed(&mut up, "rules-1", changed).await;
+    let next = fleet.next(&first).await;
+    let change = format!("change {c}/rules-1, ");
+    let told = |done: &Done| lines(done).iter().any(|l| l.starts_with(&change));
+    assert!(told(&next), "{}", next.text);
+    assert_eq!(fleet.next(&next).await.text, "");
+}
+
+/// It is told once, and what is new in it comes when it can be read.
+#[tokio::test]
+async fn a_thread_that_cannot_be_read_is_named() {
+    let fleet = Fleet::new().await;
+    let up = fleet.start().await;
+    let c = fleet.said("r-1", start("Cadence")).await;
+    up.stop().await.unwrap();
+    let first = fleet.since(Start::Back, 20).await;
+    let hub = fleet.owner();
+    let name = format!("doc.owner.thread.{c}");
+    let write = async |value: Value| {
+        let there = hub.doc_get(&name).await.unwrap().unwrap().revision;
+        hub.doc_update(&name, value, there).await.unwrap();
+    };
+    let mut whole = fleet.thread(&c).await;
+    write(json!({ "id": c })).await;
+    let bad = fleet.next(&first).await;
+    assert_eq!(lines(&bad).len(), 1);
+    let line = lines(&bad)[0];
+    assert!(
+        line.starts_with("threads that cannot be read: 1, the first: ") && line.contains(&c),
+        "{line}"
+    );
+    assert_eq!(bad.value["unreadable"].as_array().unwrap().len(), 1);
+    let still = fleet.next(&bad).await;
+    assert_eq!(still.text, "");
+    let mut second = whole["messages"][0].clone();
+    second["id"] = json!("r-2");
+    whole["messages"].as_array_mut().unwrap().push(second);
+    write(whole).await;
+    let done = fleet.next(&still).await;
+    let new = format!("thread {c}, open, messages: 1, ");
+    assert!(lines(&done)[0].starts_with(&new), "{}", done.text);
+}
+
 /// The session knows what was said in it. A decision there is one for the other sessions.
 #[tokio::test]
 async fn the_terminals_own_words_are_not_the_chats() {
@@ -79,7 +133,7 @@ async fn the_terminals_own_words_are_not_the_chats() {
     let _up = fleet.start().await;
     let words = record("2026-12-23", "owner", "Land it.");
     let day = fleet.recorded("w-1", words).await;
-    let none = fleet.since(None, 20).await;
+    let none = fleet.since(Start::Back, 20).await;
     assert_eq!(none.text, "");
     let d = fleet.decides("d-1", decide(&day, "It lands today.")).await;
     let done = fleet.next(&none).await;
@@ -113,7 +167,7 @@ async fn an_open_card_on_a_rule_is_always_there() {
         card("p-3", "priority", "waiting"),
     ]);
     write(cards).await;
-    let first = fleet.since(None, 1).await;
+    let first = fleet.since(Start::Back, 1).await;
     let shown = |done: &Done| {
         let line = lines(done)[0].to_owned();
         assert!(line.starts_with(&format!("open card on a rule {c}/p-2, ")));
@@ -129,6 +183,15 @@ async fn an_open_card_on_a_rule_is_always_there() {
     assert_eq!(shown(&second), 1);
     write(json!([card("p-2", "rule", "done")])).await;
     assert_eq!(fleet.next(&second).await.text, "");
+    // One that the bound leaves out is named.
+    write(json!([
+        card("p-4", "rule", "waiting"),
+        card("p-5", "way", "waiting")
+    ]))
+    .await;
+    let cut = fleet.since(Start::Back, 1).await;
+    let rest = "2 more, 1 of them open cards on a rule: hgl-ai thread since ";
+    assert!(cut.value["rest"].as_str().unwrap().starts_with(rest));
 }
 
 #[tokio::test]
@@ -141,30 +204,45 @@ async fn a_long_list_says_how_much_more_there_is() {
         fleet.clock.advance(Duration::minutes(1));
         all.push(fleet.said(&format!("r-{n}"), start("Cadence")).await);
     }
-    let done = fleet.since(Some(&from), 2).await;
+    let done = fleet.since(Start::At(from), 2).await;
     let newest = [&all[4], &all[3]];
     for (line, id) in lines(&done).into_iter().zip(newest) {
         assert!(line.starts_with(&format!("thread {id}, ")), "{line}");
     }
     assert_eq!((lines(&done).len(), &done.value["more"]), (2, &json!(3)));
-    let last = format!("\n3 more: hgl-ai thread find --from {from}\n");
+    // From the oldest that was left out.
+    let created = fleet.thread(&all[0]).await["created_at"].clone();
+    let oldest = created.as_str().unwrap();
+    let last = format!("\n3 more: hgl-ai thread since {oldest} --limit 5\n");
     assert!(done.text.ends_with(&last), "{}", done.text);
+    let whole = fleet.since(Start::At(oldest.into()), 5).await;
+    assert_eq!((lines(&whole).len(), &whole.value["more"]), (5, &json!(0)));
 }
 
 #[test]
-fn the_command_takes_one_time() {
+fn the_command_takes_one_start() {
     let at = "20261224T090000Z";
     let parse = |args: &[&str]| command::parse(args);
-    assert_eq!(
-        parse(&["thread", "since"]).unwrap(),
-        command::Cmd::Since(None)
-    );
-    let one = command::Cmd::Since(Some(at.into()));
-    assert_eq!(parse(&["thread", "since", at]).unwrap(), one);
+    let is = |start: Start, limit| command::Cmd::Since { start, limit };
+    assert_eq!(parse(&["thread", "since"]).unwrap(), is(Start::Back, None));
+    let one = is(Start::At(at.into()), Some(7));
+    assert_eq!(parse(&["since", at, "--limit", "7"]).unwrap(), one);
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let path = file.path().to_str().unwrap();
+    let after = ["since", "--after-file", path];
+    let given = json!({ "at": at, "threads": {}, "unreadable": [] });
+    std::fs::write(path, given.to_string()).unwrap();
+    let start = Start::After(serde_json::from_value(given).unwrap());
+    assert_eq!(parse(&after).unwrap(), is(start, None));
+    // Of another version.
+    std::fs::write(path, "{}").unwrap();
+    assert_eq!(parse(&after).unwrap(), is(Start::Back, None));
     for bad in [
         &["since", "yesterday"][..],
         &["since", at, at],
         &["since", ""],
+        &["since", "--limit", "0"],
+        &["since", at, "--after-file", path],
     ] {
         assert!(parse(bad).is_err(), "{bad:?}");
     }
