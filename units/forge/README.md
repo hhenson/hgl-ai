@@ -32,6 +32,37 @@ v3 URL and credential for identity `forge`. In `[forge]` set the webhook
 `review_bot`. Use a separate v3 hook, private signing key and private API
 token. By default no Ready can write to the forge.
 
+## Ways out
+
+```
+hgl-ai forge override read REPO N --reason TEXT [--thread ID] [--id ID]
+hgl-ai forge override skip|unskip MESSAGE --reason TEXT [--thread ID] [--id ID]
+```
+
+The operator's own `[hub]` sends it. `override` alone lists the ways. Without an answer the
+outcome is not known: ask again with the `--id` that the command prints. In the table a
+command without its group is one of these.
+
+| What stalls | The way past it |
+| --- | --- |
+| A webhook was lost, or an unknown count of threads | `read REPO N` |
+| A Ready that waits for the forge, its history, a row or a file of another version | Mend what the health check `ready-*` names, or `skip` its ID. The task's next Ready goes on |
+| A refused Ready | A new Ready, once what the refusal names is right |
+| The creation of a pull request whose answer was lost | None is needed: it is looked for, and sent again after `settle_s` of `[forge.write]` |
+| The task's pull request is closed | Open it again on the forge, then a new Ready |
+| The task's pull request was deleted | A new issue for the work |
+| A head that returned while the histories had a gap | Push a new commit |
+| A landing that cannot be closed | `skip` the landing's ID, which the health check `landed` shows. One that was saved before #4307 has none: let the token write |
+| A decision or an answer that cannot be written | `skip` its ID, which the health check `decided` shows |
+| A tier label that cannot be set | Set it by hand on the forge |
+| A review receipt that cannot be written | Nothing waits for it |
+| A `req.forge.write` without an answer of the forge | It ends with its request. The same key goes on from there |
+| Risk evidence or an owner's review that cannot be read | `read REPO N` once the forge is mended. Nothing gets a head past it before that: the lander refuses `override merge` until #2962 |
+| An event that the kit cannot get past | `skip` its ID |
+| The adaptor does not start: a setting, a credential, a document that it cannot read | The owner's step, or the version that saved the document (`hgl-ai deploy override roll`) |
+| The receiver refuses each push | [Receiver](#receiver): `state N`, then `renew N` on the forge's host. There is no command by the hub yet. If an attempt of the lander then holds up the others, `hgl-ai land override drop` sets it aside |
+| The receiver cannot read the forge's tables, its settings or the hub | The owner's step in `[receiver]`, or mend the hub: the lander then asks again. Nothing lands before that, since the lander refuses `override merge` until #2962 |
+
 ## A repository that v3 only follows
 
 Set `landing_settings` in `[forge]` to the absolute path of the root-owned landing settings
@@ -150,13 +181,17 @@ a failed acknowledgement or queue advance cannot retry it. A corrected
 Ready with a new ID can still create the PR.
 
 Uncertain outcomes keep the claim spent, including malformed success
-replies and server or gateway failures that may follow creation.
+replies and server or gateway failures that may follow creation. If the
+forge then shows no pull request of the branch for `settle_s` of
+`[forge.write]`, counted from the last try, the next attempt sends the
+creation again with the same marker (#4307). If the first one arrives after
+all, the forge refuses the second, and the next attempt finds the first.
 The adaptor saves any returned number before the next read. After a lost
 reply or restart, it reconciles by branch, writer, marker, any saved
 number and current PR fields. The start finds one that closed meanwhile the
 same way, and publishes its closure. No answer can rule out an in-flight
-write. A crash before sending or before recording a rejection requires
-operator proof of non-creation to reset the claim. Keep the marker until
+write, so only time does. The same holds after a crash before sending or
+before recording a rejection. Keep the marker until
 the binding is confirmed. Never reuse a task branch. A push updates
 the PR on the forge. Each subsequent Ready rechecks the association
 and comparison. A stamped PR must agree.
@@ -177,7 +212,8 @@ changes in the settings, it is refused. Its worker's record and the scopes are r
 again. If its repository's row has left the settings it writes nothing. Health says
 so, and it waits until the row is back or it is skipped. A slot that cannot
 be read, such as one from before the slot named its task and host, holds the later
-Readies of its own task only. Health names its queue. Replace the program
+Readies of its own task only. Health names its queue and, if the slot has an ID, the
+`skip` that ends it. Replace the program
 only while no `ready-*` check fails.
 
 Once the hub confirms settlement, the worker rechecks the assignment
@@ -450,8 +486,11 @@ the task waits for a new Ready.
   close the issue by hand before you delete the document.
 - Nothing is written where the repository has no `[[forge.ready]]` row.
 
-While something could not be done, the health check `landed` names the pull request
-and the reason, and it is tried again. Other events do not wait.
+While something could not be done, the health check `landed` names the pull request,
+the reason and the landing's ID, and it is tried again. Other events do not wait.
+`hgl-ai forge override skip` for that ID ends it, once a try has failed and the hub has
+settled the delivery: what is open stays open, and the issue is read again. `unskip`
+closes it then and there.
 
 ```toml
 [forge.landed]
@@ -496,7 +535,7 @@ states (#3968): a decision's `issue`, an answer's `about`. One that states none 
 
 What is not written yet is owed: without an issue and the rule, without a row, or while
 the forge or the hub is away. The health check `decided` names the first with the event's
-ID and the reason, and it is tried again. `override forge skip` for that ID ends it, once a
+ID and the reason, and it is tried again. `hgl-ai forge override skip` for that ID ends it, once a
 try has failed and the hub has settled the delivery. `unskip` writes it then and there.
 If a later event of the same decision is written already, the comment says that that one
 holds, and where it is.
@@ -823,15 +862,16 @@ comes first and refuses both refs, or follows both.
   them. If not, or if it was killed too, or the host stopped, nothing can tell a
   push that never landed from a landing that a backup undid. A fence or the
   owner's own merge has no such process. The record then stays open, and every
-  question, fence and landing says so. The way out, for the operator:
-  1. See that no push is running, and ask once more.
-  2. `STATE/N.refs` has for each ref where it was (`last`) and where the push
-     would put it (`next`). Compare with `git rev-parse main refs/lander/mark` in
-     the repository, and find out if a backup was put back since. If one was, a
-     landing may be missing: recover it first, or accept its loss.
-  3. If only one of the two refs moved, decide which state of `main` is right.
-  4. Run `renew N`. It takes the refs as they are now, and every older attempt is
-     void. The lander then asks for the new identity. If its last attempt is over,
+  question, fence and landing says so. The way out, for the operator, as the
+  forge's user on its host:
+  1. `hgl-ai-forge receive --config FILE --state STATE --push 1 state N` shows
+     where each ref is, was and would have gone, and says which case it is and
+     what to do. It changes nothing. It cannot know if a backup was put back.
+  2. Do what it says.
+  3. `hgl-ai-forge receive --config FILE --state STATE --push 1 renew N --reason TEXT`.
+     It takes the refs as they are now, and every older attempt is void.
+     `STATE/receiver.log` keeps the reason and the record as it was.
+  4. The lander then asks for the new identity. If its last attempt is over,
      nothing more is needed. If that attempt is not over (saved as `dispatched`, or as
      `landed` with the landing not yet stated), it holds up every other until the operator
      [sets it aside](../lander/README.md#an-attempt-that-holds-up-the-others).
@@ -845,11 +885,16 @@ comes first and refuses both refs, or follows both.
 
      The answer is a refusal that says whether `main` holds the landing. Then run it
      again with `--outcome landed` or `--outcome missed` added.
+- **A record that cannot be read** refuses everything too. `renew N` keeps it as
+  `STATE/N.refs.unread` and starts a new one. If a landing may still be under way,
+  it refuses and names the process. It cannot see a fence or an owner's merge that
+  was accepted and has not ended: see that no push runs before you renew.
 - **Renewal:** `renew N` and the check of an attempt take turns. An attempt that
   the hook has not accepted yet is then refused, because it names the old
   identity. One that it has accepted can still commit, and Git cannot be told
   otherwise. So `renew` waits until that push has ended, and says which process
-  it waits for. After `renew` no older attempt moves a ref. Run it where the
+  it waits for. If that process hangs, end it. After `renew` no older attempt moves
+  a ref, except one that an unreadable record hid (above). Run it where the
   forge's own process numbers are visible, not from outside its container.
 - **Mark:** only the lander can move it, always forward from the last one. Nobody
   else can push any ref at or below `refs/lander`: one could keep Git from making the

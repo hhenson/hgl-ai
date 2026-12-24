@@ -17,6 +17,9 @@ fn main() -> ExitCode {
     if args.iter().take(2).any(|arg| arg == "issues") {
         return hgl_ai_kit::command::main(&Issues);
     }
+    if args.iter().take(2).any(|arg| arg == "forge") {
+        return hgl_ai_forge::way::main();
+    }
     adaptor().report()
 }
 

@@ -204,7 +204,7 @@ impl Pulls {
             (None, Some(first)) => Check::warn(
                 "read",
                 format!("{figures}; no current read of {first}; {more} more"),
-                "repair the forge, or `read` the pull request",
+                "repair the forge, or run `hgl-ai forge override read REPO N --reason TEXT`",
             ),
         }
     }

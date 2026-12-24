@@ -320,7 +320,7 @@ impl Ready<'_> {
             return Err(refuse(
                 Cause::Branch,
                 format!(
-                    "pull request #{number} of branch {branch} is closed: a branch and a task have one pull request, so the operator has to act"
+                    "pull request #{number} of branch {branch} is closed, and a branch and a task have one: the operator has to open it again on the forge, then send a new Ready, or make a new issue for the work"
                 ),
             ));
         }
