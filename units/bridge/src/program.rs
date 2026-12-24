@@ -98,13 +98,14 @@ impl command::Command for Program {
 fn way_out(ctx: &command::Ctx, words: &[&str]) -> Result<command::Done> {
     let mut contracts = Contracts::built().map_err(anyhow::Error::msg)?;
     let order = super::command::parse(words, &mut contracts)?;
+    let tuning = Tuning::for_command(ctx.host_file());
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
             let settings = || Ok(kit::settings::load_from(&ctx.host_file()?, "hub")?);
             let hub = command::hub(ctx, settings).await?;
-            order.send(&*hub).await
+            order.send(&*hub, &tuning).await
         })
 }
 

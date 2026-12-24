@@ -68,6 +68,9 @@ pub struct Tuning {
     pub helper_report_s: u32,
     /// How long `hgl-ai tree` may take for an override of the operator's.
     pub tree_limit_s: u32,
+    /// How long `hgl-ai bridge override` waits for the answer. The command reads it
+    /// from its own host's file, each time that it runs.
+    pub override_wait_s: u32,
 }
 
 const HOUR_S: u32 = 3600;
@@ -95,12 +98,13 @@ impl Default for Tuning {
             volume_wait_s: 5,
             helper_report_s: HOUR_S,
             tree_limit_s: 600,
+            override_wait_s: 300,
         }
     }
 }
 
 impl Tuning {
-    fn rows(&self) -> [(&'static str, u32); 20] {
+    fn rows(&self) -> [(&'static str, u32); 21] {
         [
             ("close_again_s", self.close_again_s),
             ("debt_retry_s", self.debt_retry_s),
@@ -122,6 +126,7 @@ impl Tuning {
             ("volume_wait_s", self.volume_wait_s),
             ("helper_report_s", self.helper_report_s),
             ("tree_limit_s", self.tree_limit_s),
+            ("override_wait_s", self.override_wait_s),
         ]
     }
 
@@ -150,6 +155,28 @@ impl Tuning {
         Err(kit::settings::ConfigError::Invalid(format!(
             "[bridge.tuning] {wrong}"
         )))
+    }
+
+    /// The figures of the host file for a command, which most hosts run with no
+    /// `[bridge]`. A bad table gives the defaults, and why: a way out has to go on.
+    pub(super) fn for_command(file: Result<PathBuf>) -> InForce {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Table {
+            tuning: Tuning,
+        }
+        let Some(file) = file.ok().filter(|file| file.exists()) else {
+            return Default::default();
+        };
+        let read = kit::settings::load_from::<Table>(&file, "bridge");
+        match read.and_then(|table| table.tuning.valid()) {
+            Ok(tuning) => (tuning, None),
+            Err(error) => (Self::default(), Some(error.to_string())),
+        }
+    }
+
+    pub(super) fn override_wait(&self) -> chrono::Duration {
+        chrono::Duration::seconds(self.override_wait_s.into())
     }
 
     pub(super) fn close_again(&self) -> chrono::Duration {
@@ -269,6 +296,31 @@ mod tests {
     }
 
     #[test]
+    fn a_command_goes_by_the_file_as_it_is_and_by_the_defaults_where_that_is_bad() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let read = || Tuning::for_command(Ok(file.clone()));
+        assert_eq!(read(), (Tuning::default(), None));
+        for (text, wait) in [
+            ("[hub]\nurl='x'\n", 300),
+            ("[bridge.tuning]\noverride_wait_s=20\n", 20),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            let (tuning, wrong) = read();
+            assert_eq!(
+                (tuning.override_wait(), wrong),
+                (chrono::Duration::seconds(wait), None)
+            );
+        }
+        for bad in ["override_wait_s=0", "override_wait_s='x'"] {
+            std::fs::write(&file, format!("[bridge.tuning]\n{bad}\n")).unwrap();
+            let (tuning, wrong) = read();
+            assert_eq!(tuning, Tuning::default());
+            assert!(wrong.unwrap().contains("bridge"), "{bad}");
+        }
+    }
+
+    #[test]
     fn a_host_sets_figures_and_a_bad_one_is_refused() {
         let read = |tuning: &str| {
             let text = format!(
@@ -307,6 +359,7 @@ mod tests {
             "volume_wait_s=0",
             "helper_report_s=0",
             "tree_limit_s=0",
+            "override_wait_s=0",
         ] {
             assert!(read(&format!("[bridge.tuning]\n{bad}\n")).is_err(), "{bad}");
         }
