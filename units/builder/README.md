@@ -61,11 +61,12 @@ the key and never its value.
 | `alive_every` | `30s` | 1 s to 30 min | between two signs of life |
 | `alive_for` | `2m` | twice `alive_every` to 1 h | how long a sign of life holds; it goes with the sign, so the peers use this builder's value |
 | `rules_retry` | `30s` | 1 s to 1 h | before the rules document is watched again after its watch ended, and between two tries to show the step figures in force |
-| `result_retry` | `15s` | 1 s to 1 h | between two tries to save the result of an ended build, to free a taken reply and to serve requests again, after the hub did not take a write, as with its storage full |
+| `result_retry` | `15s` | 1 s to 1 h | between two tries to save the result of an ended build, to free a taken reply, to tell a fault of main and to serve requests again, after the hub did not take a write, as with its storage full |
 | `reply_kept` | `30s` | 1 s to 1 h | how long a piece of an artifact that nobody said was taken stays on the hub after its asker's wait ended |
 | `look_retry` | `30s` | 1 s to 1 h | before the landings, the queue and the left checkouts are looked at again after a look that failed |
 | `artifact_copy` | `1m` | 0 s to 10 min | how long the copy of an artifact is tried again after a fault of the host, from its first fault; 0: one try |
 | `artifact_retry` | `5s` | 1 s to 60 s | between two of those tries |
+| `fault_known` | `7d` | 1 h to 90 days | how long a fault of main is known after the last build that met it; one that comes back later is told again |
 
 Each piece of an artifact is a reply that the hub would keep for the age of
 its stream. A short answer takes its place once the asker names it as
@@ -152,10 +153,9 @@ purpose on this host, passed or failed. A step that was stopped does not count.
 - A peak counts with the jobs of its run: with that estimate, each job that a step gets
   beyond those of a measured run adds it to that run's figure (hgl-ai#4461). It gets no
   more jobs than fit in what is free.
-- The limit that ends a step stays `memcap_gb` (32 GiB without it). A step that uses
-  more than it reserved goes on, and its new peak counts from the next run.
-- On macOS a step still reserves its limit: the record of its profile holds the two
-  together.
+- The limit that ends a step stays `memcap_gb` (32 GiB without it), on macOS at most the
+  pool. A step that uses more than it reserved goes on, and its new peak counts from the
+  next run.
 
 The build's record has both for each step, `reserved_bytes` and `peak_bytes`, and `build
 status` shows them as `reserved` and `peak`, the latter with the limit.
@@ -431,11 +431,34 @@ A step runs the program as `$HGL_AI_CHECKS`, which no recipe can set, and cannot
 something, the builder runs the same program on the commit that the change starts from. If
 each finding is there too, and none is in a file that the change touches, the step passes.
 Its `reason` says that it is a fault of main or of the rules, names the files and the
-program, and its `exit` stays 3. The log of the comparison is `<step>@main`. The builder
+program, and its `exit` stays 3. The log of the comparison is `<step>@main`, which
+`req.builder.log` serves by that name. The builder
 passes such a step and does not end the build as not run: main has the fault with or without
 the change, and the repair of a wrong rule must pass too. A build of main itself has no file
 of a change, so its findings never fail an artifact. Any other finding fails the step as
 before, and so does a program that could not judge.
+
+**One alert:** the builder sends `evt.builder.fault` for such a fault, once.
+
+- A fault is known by its repository, its step and the finding's rule, file and message, and
+  not by its line, the commit, the build or the program. `doc.builder.fault.<repo>.<step>`
+  holds what was told, so that holds for every build, builder and start.
+- An event names only the findings that were not told before. A fault that no build met for
+  `waits.fault_known` is forgotten.
+- `main` in the event is the commit that the change starts from, and the text names it. It
+  can be older than the newest main, so a fault that main has repaired since can be told
+  once.
+- A build leaves all that it met in `faults/<build>` of the builder's `root`, before its
+  result, and does nothing on the hub for it. So an alert holds up no build, no result and
+  no start.
+- Beside its builds, and at its start, the builder compares that with what was told. The new
+  findings are counted in an event and known in one write of the document, and the file goes
+  after it. While the hub is away it tries again after `waits.result_retry`. An event sent
+  again keeps its id. So neither the hub nor a restart loses a fault that a build with a
+  result met, while the disk of the builder stays. A build that was cut short tells
+  nothing, and the next one that meets the fault does.
+- An event shows at most 256 KiB of findings, and `total` counts all of them. Where a
+  document has no room for more keys, the findings left out are told again.
 
 **Reuse:** the program is an input of the work, by its version and build, or the installed
 one by its content. A Ready pass answers a gate only while the same programs are there.
@@ -547,10 +570,20 @@ have none, and the builder does not add it to them.
 
 ## Compiler cache
 
-Rust steps have no compiler cache. Run no sccache server for them: it would
-start the compiler that a step names outside the step sandbox and its limits
-(#3101). The builder ignores a former `sccache` setting and passes no
-`RUSTC_WRAPPER` or `SCCACHE_*` of its own environment to a step.
+Rust steps have no compiler cache. The builder ignores a former `sccache`
+setting and passes no `RUSTC_WRAPPER` or `SCCACHE_*` of its own environment to
+a step.
+
+Operator rule (#3101, #3894): on a builder host, or anywhere its steps can
+reach, run no server that starts programs for a client it does not
+authenticate. An sccache server is the example: it starts the compiler that a
+step names, outside the step's sandbox, grants and limits. The rule holds for
+every transport: a Unix socket, a TCP port on loopback (sccache's default is
+4226) or a TCP port on another address. The sandbox does not stop a step from
+reaching such a server over TCP.
+
+A server that the step starts itself is fine: it runs inside the step's sandbox
+and limits.
 
 ## Commands
 

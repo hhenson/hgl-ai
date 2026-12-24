@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use super::{Options, read_log};
+use super::{Options, known::Compared, read_log};
 use crate::build::{FailedAttempt, StepStatus, StepSummary};
 use crate::exec::local::ccache;
 use crate::exec::{Cancel, Executor, HostError, StepRun, StepSpec, Workspace, expand_vars};
@@ -337,11 +337,20 @@ impl StepContext<'_> {
         {
             return first;
         }
-        if let Some(why) = self.of_main(step, &spec, first.summary.exit, cancel) {
-            first.summary.status = StepStatus::Pass;
-            first.summary.reason = Some(why);
-            first.parsed = Parsed::default();
-            return first;
+        match self.of_main(step, &spec, first.summary.exit, cancel) {
+            Compared::Excused(why) => {
+                first.summary.status = StepStatus::Pass;
+                first.summary.reason = Some(why);
+                first.parsed = Parsed::default();
+                return first;
+            }
+            Compared::Lost => {
+                first.unreachable = true;
+                first.summary.status = StepStatus::Stopped;
+                first.summary.reason = Some("the remote dropped".into());
+                return first;
+            }
+            Compared::Fails => {}
         }
         // Verification and the second execution share a fresh attempt budget.
         retrying();
