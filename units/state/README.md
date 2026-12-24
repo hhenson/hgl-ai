@@ -17,7 +17,9 @@ arguments it lists the ways. The hub takes the request from the operator's
 identity alone. If no answer comes, ask again with the printed ID.
 
 A task is in the queue only with the label `ready`. `priority` only orders it
-(hgl-ai#3604); in v2 it was enough alone. A stored row changes at the task's
+(hgl-ai#3604); in v2 it was enough alone. `claimed`, `blocked`, `needs-owner`,
+`pr-ready` or `bundled` keeps it out: a bundle's member is worked in the bundle
+(hgl-ai#4551). A stored row changes at the task's
 next label event, or by `override rebuild`. A reopened issue is queued by the
 labels it kept, since the forge sends no label event for them (hgl-ai#3651).
 The reopen also removes `landed`, which tells of the task's present lifetime
