@@ -82,6 +82,8 @@ async fn rights_come_and_go_while_every_connection_stays() -> Result<()> {
     assert_eq!((&*left[0].of, &*left[0].right), ("rules", "writing note.>"));
     live.untouched(1).await?;
     assert!(may_ask(&rules).await? && !may_note(&rules).await?);
+    // What was left out is no drift.
+    run(&live.p, &live.manager, Mode::Verify).await?;
     // Again it changes nothing.
     live.give(request(&[1], &[])?).await?;
     live.untouched(1).await?;
@@ -149,6 +151,27 @@ async fn more_than_rights_is_refused_and_writes_nothing() -> Result<()> {
     let why = why.unwrap_err().to_string();
     assert!(why.contains("run install apply first"), "{why}");
     assert!(live.files()? == files);
+
+    // A key that root keeps, and a hub that does not start with its host.
+    let by_root = live.p.home.join("by-root");
+    DirBuilder::new().mode(0o700).create(&by_root)?;
+    let kept = hub::Kept {
+        account: live.p.account.clone(),
+        home: live.p.home.clone(),
+        key: Credential::generate("release")?.public_key(),
+    };
+    let key = by_root.join(hub::kept_file("release"));
+    write(&key, &toml::to_string(&kept)?)?;
+    let nothing = || Request::read(&b"{\"in_use\": {}}"[..]);
+    let why = live.give(nothing()?).await.unwrap_err().to_string();
+    assert!(why.contains("more than rights would change"), "{why}");
+    fs::remove_file(key)?;
+    live.manager.enabled.set(false);
+    let why = live.give(nothing()?).await.unwrap_err().to_string();
+    assert!(why.contains("is not enabled"), "{why}");
+    assert!(!live.manager.enabled.get() && live.files()? == files);
+    live.manager.enabled.set(true);
+    live.give(nothing()?).await?;
     live.untouched(2).await
 }
 

@@ -354,22 +354,116 @@ fn a_version_whose_files_nobody_gave_takes_nothing_away() {
     assert!(!may(&record, "state", name));
 }
 
+/// What the account of `unit` imports, as the hub's file has it.
+fn imports(layout: &Layout, unit: &str) -> Vec<String> {
+    let keys = crate::hub::Keys {
+        admin: hgl_ai_kit::hub::cred::Credential::generate("admin").unwrap(),
+        users: vec![],
+        apart: vec![],
+    };
+    let accounts = keys.accounts(layout).unwrap();
+    let (_, account) = accounts.split_once(&format!("\n  \"{unit}\" {{")).unwrap();
+    let (account, _) = account.split_once("\n  }").unwrap();
+    let subjects = account.lines().filter_map(|l| l.split_once("subject: \""));
+    let subjects = subjects.map(|(_, s)| s.split_once('"').unwrap().0.to_owned());
+    subjects.collect()
+}
+
 /// Two imports that match one subject would both carry a message.
 #[test]
-fn a_right_within_another_is_kept_and_not_rendered() {
-    let wide = files(&[(
-        "state",
-        &row("kind = \"subjects\", subject = \"evt.roles.>\"", "w"),
-    )]);
-    let one = row("kind = \"subjects\", subject = \"evt.roles.one\"", "w");
-    let narrow = files(&[("state", &one)]);
+fn a_right_within_another_is_imported_once() {
+    let subject = |s: &str| row(&format!("kind = \"subjects\", subject = \"{s}\""), "w");
+    let feed = row(
+        "kind = \"feed\", stream = \"KV_doc_state\", consumer = \"mine\"",
+        "r",
+    );
+    let wide = files(&[("state", &subject("evt.>"))]);
+    let narrow = files(&[("state", &(subject("evt.roles.one") + &feed))]);
     let mut record = record(&wide);
     let both = [("state", 1, &wide), ("state", 2, &narrow)];
     let left = record.give(request(&[("state", &[1, 2])], &both)).unwrap();
     assert_eq!(left, []);
-    assert!(may(&record, "state", "evt.roles.>") && !may(&record, "state", "evt.roles.one"));
+    let once = |record: &Record| {
+        let all = imports(&record.layout(), "state");
+        for a in &all {
+            let around: Vec<_> = all.iter().filter(|b| *b != a && covers(b, a)).collect();
+            // One answer and several are two kinds.
+            assert!(around.is_empty(), "{a} is within {around:?}");
+        }
+        all
+    };
+    let all = once(&record);
+    let has = |all: &[String], s: &str| all.iter().any(|a| a == s);
+    assert!(has(&all, "evt.>") && !has(&all, "evt.state.>") && !has(&all, "evt.roles.one"));
+    // What only the feed has stays.
+    assert!(has(&all, "$JS.ACK.KV_doc_state.mine.>"));
     record.give(request(&[("state", &[2])], &[])).unwrap();
-    assert!(!may(&record, "state", "evt.roles.>") && may(&record, "state", "evt.roles.one"));
+    let all = once(&record);
+    assert!(!has(&all, "evt.>") && has(&all, "evt.state.>") && has(&all, "evt.roles.one"));
+    // The contracts of the tree have none within another.
+    let contracts = crate::hub::contracts().unwrap();
+    for unit in contracts.accounts() {
+        let services = contracts.services(&unit).len();
+        assert_eq!(imports(&contracts, &unit).len(), services, "{unit}");
+    }
+}
+
+#[test]
+fn a_right_of_the_operators_to_ask_every_unit_goes_with_the_last_version() {
+    let name = "req.*.inspect";
+    let (old, new) = (files(&[]), files(&[("common", &asks(name, &["operator"]))]));
+    let mut record = record(&old);
+    let units: [(&str, &[u8]); 2] = [("state", &[1]), ("tree", &[1])];
+    let given = [("state", 1, &new), ("tree", 1, &new)];
+    let left = record.give(request(&units, &given)).unwrap();
+    assert_eq!(named(&left), [(OPERATOR, "sending req.*.inspect"); 2]);
+    record.apply(&layout(&old)).unwrap();
+    assert!(may(&record, OPERATOR, name));
+    // A command has the common file too.
+    let next = request(&[("state", &[2])], &[("state", 2, &old)]);
+    assert_eq!(record.give(next).unwrap(), []);
+    assert!(may(&record, OPERATOR, name));
+    let next = request(&[("tree", &[2])], &[("tree", 2, &old)]);
+    record.give(next).unwrap();
+    for _ in 0..2 {
+        assert!(!may(&record, OPERATOR, name) && may(&record, OPERATOR, "req.*.health"));
+        // An installer that has it does not bring it back.
+        assert_eq!(record.expected(&layout(&new)), record.layout());
+        record.apply(&layout(&new)).unwrap();
+    }
+}
+
+#[test]
+fn a_request_that_no_key_of_the_unit_may_send_is_named() {
+    let console = "unit = \"console\"\nidentity = \"console\"\n";
+    let new = files(&[
+        ("console", console),
+        ("state", &asks("req.state.find", &["console"])),
+    ]);
+    let mut record = record(&new);
+    let left = record
+        .give(request(&[("console", &[1])], &[("console", 1, &new)]))
+        .unwrap();
+    assert_eq!(named(&left), [("console", "sending req.state.find")]);
+    assert!(!left[0].by_apply);
+}
+
+#[test]
+fn the_files_of_a_held_version_are_filled_in_and_never_replaced() {
+    let name = "req.state.find";
+    let whole = files(&[("state", &asks(name, &["bridge"]))]);
+    let mut part = whole.clone();
+    part.remove("contracts/state/hub.toml");
+    let mut record = record(&files(&[]));
+    let one = |files: &Files| request(&[("bridge", &[1])], &[("bridge", 1, files)]);
+    record.give(one(&part)).unwrap();
+    assert!(!may(&record, "bridge", name));
+    for files in [&whole, &part] {
+        record.give(one(files)).unwrap();
+        assert!(may(&record, "bridge", name));
+    }
+    let why = record.give(one(&files(&[]))).unwrap_err().to_string();
+    assert!(why.contains("is held already with another text"), "{why}");
 }
 
 #[test]

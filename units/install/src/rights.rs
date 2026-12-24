@@ -248,6 +248,11 @@ fn ordinary(unit: &str, row: &AccessRow) -> bool {
     }
 }
 
+/// A request to every unit, of the common file.
+fn is_common(name: &str) -> bool {
+    name.starts_with("req.*.")
+}
+
 /// Whether a landing gives this request.
 fn ordinary_ask(name: &str) -> bool {
     let mut tokens = name.split('.').skip(1);
@@ -266,24 +271,6 @@ fn within(row: &AccessRow, all: &BTreeSet<Service>) -> bool {
         all.any(|o| o.stream == s.stream && covers(&o.subject, &s.subject))
     };
     row.target.services(row.access).iter().all(has)
-}
-
-/// `rows` without what another right gives already. Two imports that match one subject would
-/// both carry a message to the hub.
-fn outermost(own: &BTreeSet<Service>, rows: &[AccessRow]) -> Vec<AccessRow> {
-    let mut rows = rows.to_vec();
-    let mut at = 0;
-    while at < rows.len() {
-        let others = rows.iter().enumerate().filter(|(i, _)| *i != at);
-        let mut all = own.clone();
-        all.extend(others.flat_map(|(_, r)| r.target.services(r.access)));
-        if within(&rows[at], &all) {
-            rows.remove(at);
-        } else {
-            at += 1;
-        }
-    }
-    rows
 }
 
 impl Rights {
@@ -324,8 +311,7 @@ impl Rights {
             .map(|(unit, given)| (unit.as_str(), given));
         let asks = units.map(|(unit, given)| (unit, &given.asks));
         for (who, asks) in asks.chain([(OPERATOR, &self.asks)]) {
-            let inner = |a: &&String| asks.iter().any(|b| b != *a && covers(b, a));
-            for name in asks.iter().filter(|a| !inner(a)) {
+            for name in asks {
                 senders.entry(name).or_default().push(who.into());
             }
         }
@@ -343,24 +329,15 @@ impl Rights {
             unit: unit.clone(),
             identity: Some(given.identity.clone()),
             per_host: given.per_host,
-            access: vec![],
+            access: given.access.clone(),
         });
-        let mut layout = Layout {
+        Layout {
             operator: self.operator.clone(),
             streams: streams.collect(),
             units: units.collect(),
             requests: requests.collect(),
             consumed: None,
-        };
-        let rows = self.units.iter().map(|(unit, given)| {
-            let own = layout.services(unit);
-            outermost(&own, &given.access)
-        });
-        let rows: Vec<_> = rows.collect();
-        for (unit, access) in layout.units.iter_mut().zip(rows) {
-            unit.access = access;
         }
-        layout
     }
 }
 
@@ -438,6 +415,8 @@ struct Stated {
     asks: BTreeSet<String>,
     /// What the operator may ask of this unit, and of every unit.
     operator: BTreeSet<String>,
+    /// The common file is among the files.
+    common: bool,
     operator_identity: Option<String>,
     streams: Vec<Value>,
     /// Whose it is, and what this installer cannot read.
@@ -475,6 +454,7 @@ impl Stated {
                 out.unknown.extend(keys);
             }
             if common {
+                out.common = true;
                 out.operator_identity = file.operator;
                 out.streams = file.stream;
             } else if own {
@@ -570,7 +550,11 @@ impl Record {
                         "{path:?} of {unit} is no file that rights come from"
                     );
                 }
-                let files = new.or_else(|| before.remove(&version).flatten());
+                let old = before.remove(&version).flatten();
+                let files = match (old, new) {
+                    (Some(old), Some(new)) => Some(filled_in(&unit, &version, old, new)?),
+                    (old, new) => new.or(old),
+                };
                 if files.is_none() {
                     report!(
                         "nobody gave the files of {unit}@{version}, so {unit} keeps every right \
@@ -594,6 +578,8 @@ impl Record {
         let before = &self.rights;
         let now = before.layout();
         let (mut out, mut left) = (base, vec![]);
+        // What the operator may ask of every unit is in the common file of each version.
+        let (mut common, mut all_known) = (BTreeSet::new(), !self.held.is_empty());
         for (unit, versions) in &self.held {
             let had = before.units.get(unit);
             let services = had.map(|_| now.services(unit)).unwrap_or_default();
@@ -602,7 +588,7 @@ impl Record {
             let (mut operator, mut keeps) = (BTreeSet::new(), false);
             for (version, files) in versions {
                 let Some(files) = files else {
-                    keeps = true;
+                    (keeps, all_known) = (true, false);
                     continue;
                 };
                 let mut leave = |of: &str, right: String, by_apply: bool| {
@@ -622,6 +608,18 @@ impl Record {
                     let known = Stream::deserialize(&row).is_ok_and(|s| out.streams.contains(&s));
                     if !known {
                         leave("hub", format!("the stream {row}"), false);
+                    }
+                }
+                all_known &= stated.common;
+                let (of_all, of_unit): (BTreeSet<_>, BTreeSet<_>) =
+                    stated.operator.into_iter().partition(|n| is_common(n));
+                for name in of_all {
+                    let has = reaches(&before.asks, &name);
+                    if !has {
+                        leave(OPERATOR, format!("sending {name}"), true);
+                    }
+                    if has || person {
+                        common.insert(name);
                     }
                 }
                 let Some(entry) = &entry else {
@@ -654,17 +652,19 @@ impl Record {
                         access.push(row);
                     }
                 }
+                let mute = crate::hub::asks_nothing(unit);
                 for name in stated.asks {
                     let has = had.is_some_and(|had| reaches(&had.asks, &name));
                     let gives = has || ordinary_ask(&name);
-                    if !gives {
-                        leave(unit, format!("sending {name}"), true);
+                    // The hub's file has such a row, and no key may use it.
+                    if !gives || mute {
+                        leave(unit, format!("sending {name}"), !mute);
                     }
                     if gives || person {
                         asks.insert(name);
                     }
                 }
-                for name in stated.operator {
+                for name in of_unit {
                     let has = reaches(&before.asks, &name);
                     if !has {
                         leave(OPERATOR, format!("sending {name}"), true);
@@ -697,6 +697,12 @@ impl Record {
             };
             out.units.insert(unit.clone(), given);
         }
+        if all_known {
+            out.asks.retain(|name| !is_common(name));
+        } else {
+            common.extend(before.asks.iter().filter(|n| is_common(n)).cloned());
+        }
+        out.asks.extend(common);
         Ok((out, left))
     }
 
@@ -723,7 +729,7 @@ impl Record {
     /// What the hub has if nothing is amiss: what it was given for each unit with files
     /// here, and the contracts of this installer for the others. So a newer installer still
     /// says that it has yet to be applied, and a right left out does not.
-    fn expected(&self, contracts: &Layout) -> Layout {
+    pub fn expected(&self, contracts: &Layout) -> Layout {
         let (mut out, now) = (Rights::of(contracts), &self.rights);
         for unit in self.held.keys() {
             let Some(given) = now.units.get(unit) else {
@@ -735,10 +741,27 @@ impl Record {
             let given = now.asks.iter().filter(|name| name.starts_with(&own));
             out.asks.extend(given.cloned());
         }
-        let common = now.asks.iter().filter(|name| name.starts_with("req.*."));
-        out.asks.extend(common.cloned());
+        if !self.held.is_empty() {
+            out.asks.retain(|name| !is_common(name));
+            out.asks
+                .extend(now.asks.iter().filter(|n| is_common(n)).cloned());
+        }
         out.layout()
     }
+}
+
+/// A version is one commit, so its files never change. With another text for one, a right that
+/// the version needs could go.
+fn filled_in(unit: &str, version: &str, mut held: Files, given: Files) -> Result<Files> {
+    for (path, text) in given {
+        let same = held.get(&path).is_none_or(|old| *old == text);
+        ensure!(
+            same,
+            "{path} of {unit}@{version} is held already with another text"
+        );
+        held.insert(path, text);
+    }
+    Ok(held)
 }
 
 fn unnamed(unit: &str, version: Option<&String>) -> Result<()> {

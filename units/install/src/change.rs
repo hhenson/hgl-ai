@@ -3,7 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{hub::nats::IDENTITY_MARK, testing::layout::local_subject};
+use hgl_ai_kit::{
+    hub::{covers, nats::IDENTITY_MARK},
+    testing::layout::local_subject,
+};
 
 use crate::{
     conf::{Value, parse},
@@ -202,9 +205,15 @@ pub fn between(old: &str, new: &str) -> Result<Change> {
         }
         let now = items(is, "imports");
         for import in items(was, "imports") {
-            if !now.contains(&import) {
-                let subject = import.get("service").and_then(|s| s.get("subject"));
-                lost.right(name, subject.and_then(Value::as_str).unwrap_or("?"));
+            let subject = |import: &Value| {
+                let service = import.get("service").and_then(|s| s.get("subject"));
+                let subject = service.and_then(Value::as_str);
+                subject.unwrap_or("?").to_owned()
+            };
+            let was = subject(import);
+            // A wider import takes the place of one within it (`hub::single_imports`).
+            if !now.contains(&import) && !now.iter().any(|i| covers(&subject(i), &was)) {
+                lost.right(name, &was);
             }
         }
         let [was, is] = [was, is].map(|account| items(account, "users"));

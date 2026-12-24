@@ -1215,7 +1215,8 @@ stdin:
 
 - `in_use` names each unit's versions that are wanted, installed or kept, on any host.
 - `files` has the `files` of each version's build record, whole. Those of a version that is
-  held already need not come again. Files of a version that `in_use` does not name are refused.
+  held already need not come again. Another text for a file that is held is refused, and so are
+  files of a version that `in_use` does not name.
 - A unit with no version named keeps what it has, as the forge's receiver does.
 - A version that nobody gave the files of is said. Its unit then loses nothing.
 
@@ -1235,7 +1236,11 @@ A left-out right that the hub has already is kept and not named. With `--json` t
 `left_out`, a list of `unit`, `version`, `of` (whose right: a unit, `operator` or `hub`), `right`
 and `by_apply` (whether this installer's `install apply` can give it). Leaving rights out is no
 failure: the exit code is 0 and the rest is given. A unit has to wait only for a right that is
-its own (`of`).
+its own (`of`). The console's requests are always named: its row is there, and no key of it may
+send one yet (#3931). A version of it that runs lacks them too.
+
+What the operator may ask of every unit is in the common file of each version. Such a right goes
+with the last version held that has it.
 
 `install prepare` names the left-out rights, and `install apply` gives them. Once `rights` has
 run, apply takes the rights of each unit whose files are held from those and not from its own
@@ -1244,7 +1249,8 @@ identity install the installer that has it, then apply.
 
 The files and the rights given are in `nats/rights`. The first run needs a hub with exactly the
 rights of this installer, else it says to run `install apply` first. It says so also where more
-than rights would change. A run that was cut off is repeated. So is one that says `another
+than rights would change, as a key that root keeps, or where the hub's service is not enabled.
+`verify` takes no left-out right for a drift. A run that was cut off is repeated. So is one that says `another
 installer owns the hub`: `doctor` and each other command on the hub hold its lock while they run.
 If the hub refuses the reload it keeps the old rights, and the command fails.
 

@@ -8,6 +8,7 @@ use async_nats::jetstream::{
 use hgl_ai_kit::{
     Hub, HubError, Place, UtcClock,
     hub::{
+        covers,
         cred::Credential,
         is_host,
         nats::{self, NatsHub, REPLIES, REQUESTS},
@@ -64,6 +65,10 @@ pub const APPLICATIONS: &[&str] = &[
 /// Services that send no request yet, whatever the contracts let them ask. The console
 /// stays here until the corrections to its sign-in are read again (hgl-ai#3931).
 const ASK_NOTHING: &[&str] = &["console"];
+
+pub fn asks_nothing(unit: &str) -> bool {
+    ASK_NOTHING.contains(&unit)
+}
 
 /// Services with a login of their own, under which no agent runs, and which alone holds
 /// their key (`install console`, hgl-ai#3931). Root keeps the public half. While the hub's
@@ -275,10 +280,11 @@ impl Keys {
             line.flatten().map(str::to_owned)
         };
         let full = render(layout)?;
-        Ok(full
+        let full: String = full
             .lines()
             .map(|line| narrow(line).unwrap_or_else(|| line.into()) + "\n")
-            .collect())
+            .collect();
+        Ok(single_imports(&full))
     }
     pub fn audit(&self, layout: &Layout, conf: &str) -> Result<()> {
         let accounts = self.accounts(layout)?;
@@ -456,6 +462,46 @@ fn is_generation(name: &str) -> bool {
 
 /// Before the identity at the end of a key's line.
 const MARK: &str = "  # ";
+
+/// Each key of `conf`, after whose it is.
+pub fn keys(conf: &str) -> BTreeSet<(&str, &str)> {
+    let found = conf.lines().filter_map(|line| {
+        let (head, id) = line.split_once(MARK)?;
+        let (_, key) = head.split_once("nkey: \"")?;
+        Some((id, key.split_once('"')?.0))
+    });
+    found.collect()
+}
+
+/// `accounts` without each import that is within another of the same account: both would carry
+/// a message to the hub. The hub exports a subject and lets a key publish it all the same.
+fn single_imports(accounts: &str) -> String {
+    let quoted = |line: &str, before: &str| -> Option<String> {
+        let (_, rest) = line.split_once(before)?;
+        Some(rest.split_once('"')?.0.to_owned())
+    };
+    let exports = accounts
+        .lines()
+        .filter(|l| l.contains("response_type: stream"));
+    let streams: BTreeSet<_> = exports.filter_map(|l| quoted(l, "{ service: \"")).collect();
+    let import = |line: &str| quoted(line, "{ service: { account: HUB, subject: \"");
+    let lines: Vec<_> = accounts.lines().map(|l| (l, import(l))).collect();
+    let mut out = String::new();
+    // The imports of one account stand together.
+    for block in lines.chunk_by(|a, b| a.1.is_some() == b.1.is_some()) {
+        for (line, subject) in block {
+            let within = subject.as_ref().is_some_and(|s| {
+                let mut others = block.iter().filter_map(|(_, o)| o.as_ref());
+                others.any(|o| o != s && covers(o, s) && streams.contains(o) == streams.contains(s))
+            });
+            if !within {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
 
 /// The configuration that follows the one in force.
 pub struct Next {

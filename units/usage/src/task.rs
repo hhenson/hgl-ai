@@ -392,8 +392,12 @@ async fn record(
     loop {
         let doc = hub.doc_get(&name).await?;
         let mut usage: TaskUsage = match &doc {
-            Some(doc) => serde_json::from_value(doc.value.clone())
-                .with_context(|| format!("reading {name}"))?,
+            Some(doc) => serde_json::from_value(doc.value.clone()).with_context(|| {
+                format!(
+                    "{name} cannot be read; `hgl-ai usage override skip MESSAGE --reason REASON` sets one \
+                         event of the task aside"
+                )
+            })?,
             None => TaskUsage::default(),
         };
         let folded = usage
@@ -573,7 +577,12 @@ pub async fn count_history(hub: &dyn Hub) -> Result<Option<Missed>> {
         }
     }
     for (task, body) in last {
-        state(hub, &task, body).await?;
+        match state(hub, &task, body).await {
+            Err(e) if !e.is::<HubError>() => {
+                tracing::warn!("a task's earlier figures are not stated: {e:#}");
+            }
+            stated => stated?,
+        }
     }
     (missed.gone, missed.unread) = (earlier.gone, earlier.unread);
     missed.unbound.retain(|binding| !stated.contains(binding));

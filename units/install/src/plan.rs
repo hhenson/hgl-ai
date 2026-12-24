@@ -874,6 +874,8 @@ impl Plan {
 
     /// Refuse, before anything is written, what `install rights` leaves to a person.
     fn check_only_rights(&self, running: Option<&str>, name: &str) -> Result<()> {
+        // A key that root keeps joins or changes with no file of its own here.
+        let old = self.old.as_deref().map(hub::keys);
         let running = running.context("the hub does not run, so it takes no rights")?;
         ensure!(
             !self.initializing
@@ -882,7 +884,8 @@ impl Plan {
                 && self.adding.is_empty()
                 && self.retiring.is_empty()
                 && self.change.settings.is_empty()
-                && !self.change.ends,
+                && !self.change.ends
+                && old == Some(hub::keys(&self.conf)),
             "more than rights would change on the hub, and that is a person's step: run install \
              apply first"
         );
@@ -1092,13 +1095,15 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
     let Some((old, mut record)) = Record::read(&paths.managed, &paths.root)? else {
         return carry_out(p, host, mode, layout, (&paths, lock), None).await;
     };
-    let left = record.apply(&layout)?;
-    if matches!(mode, Mode::Prepare | Mode::Apply) {
-        for line in rights::lines(&left) {
+    let layout = if matches!(mode, Mode::Prepare | Mode::Apply) {
+        for line in rights::lines(&record.apply(&layout)?) {
             report!("not given by install rights for {line}");
         }
-    }
-    let layout = record.layout();
+        record.layout()
+    } else {
+        // What only apply gives is no drift of the hub.
+        record.expected(&layout)
+    };
     let rights = Some((Some(old), record));
     carry_out(p, host, mode, layout, (&paths, lock), rights).await
 }
@@ -1175,6 +1180,11 @@ async fn carry_out(
     let busy = host.busy();
     if mode == Mode::Rights {
         plan.check_only_rights(before.as_deref(), &name)?;
+        ensure!(
+            host.control(&["is-enabled", SERVICE])
+                .is_ok_and(|s| s == "enabled"),
+            "the hub's service is not enabled, and that is a person's step: run install apply first"
+        );
         for lost in &plan.change.lost {
             report!("no version in use has it any more: {lost}");
         }
@@ -1227,12 +1237,16 @@ async fn carry_out(
                     .is_ok_and(|s| s == "enabled") => {}
         Mode::Apply | Mode::Rights => {
             plan.install(paths, host.server(), before.as_deref())?;
-            host.control(&["daemon-reload"])?;
+            if mode == Mode::Apply {
+                host.control(&["daemon-reload"])?;
+            }
             ensure!(
                 host.inspect(paths, true)? == pid,
                 "service changed during apply"
             );
-            host.control(&["enable", SERVICE])?;
+            if mode == Mode::Apply {
+                host.control(&["enable", SERVICE])?;
+            }
             if !current {
                 if let Some(before) = &before {
                     let (running, js) = plan.keys.admin(&host.url()).await?;
