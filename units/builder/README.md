@@ -443,6 +443,8 @@ before, and so does a program that could not judge.
 - A fault is known by its repository, its step and the finding's rule, file and message, and
   not by its line, the commit, the build or the program. `doc.builder.fault.<repo>.<step>`
   holds what was told, so that holds for every build, builder and start.
+- The message is redacted and cut at 16 KiB before its key is made. So two findings with the
+  same rule and file whose messages differ only after that count as one.
 - An event names only the findings that were not told before. A fault that no build met for
   `waits.fault_known` is forgotten.
 - `main` in the event is the commit that the change starts from, and the text names it. It
@@ -457,8 +459,10 @@ before, and so does a program that could not judge.
   again keeps its id. So neither the hub nor a restart loses a fault that a build with a
   result met, while the disk of the builder stays. A build that was cut short tells
   nothing, and the next one that meets the fault does.
-- An event shows at most 256 KiB of findings, and `total` counts all of them. Where a
-  document has no room for more keys, the findings left out are told again.
+- An event shows at most 256 KiB of findings, and `total` counts all of them.
+- A document holds the keys of 20,889 findings, those met last. One left out is new to the
+  next build that meets it. So where one step finds more than that in main, each later build
+  that meets them sends one more alert, until main or the rule is mended.
 
 **Reuse:** the program is an input of the work, by its version and build, or the installed
 one by its content. A Ready pass answers a gate only while the same programs are there.
